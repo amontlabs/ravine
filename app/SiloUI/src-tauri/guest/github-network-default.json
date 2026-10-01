@@ -72,7 +72,7 @@
       }
     ]
   },
-  "strict": false,
+  "strict": true,
   "tls": {
     "block_quic_on_intercept": true,
     "bypass": [],
