@@ -21,7 +21,7 @@ const UNAVAILABLE = 'the Keychain is locked or unavailable';
 export function addCommand(name, value) {
   if (!/^WORKSHOP_[A-Z_]+$/.test(name)) throw new Error(`not a Workshop credential name: ${name}`);
   const encoded = PREFIX + Buffer.from(value, 'utf8').toString('base64');
-  const line = `add-generic-password -U -s ${KEYCHAIN_SERVICE} -a ${name} -l "Silo Workshop ${name}" -w ${encoded}\n`;
+  const line = `add-generic-password -U -s ${KEYCHAIN_SERVICE} -a ${name} -l "Skerne Workshop ${name}" -w ${encoded}\n`;
   if (Buffer.byteLength(line) >= MAX_LINE) throw new Failure(`${name} is too long to store in the Keychain in one step`);
   return line;
 }

@@ -14,7 +14,7 @@ test('the stored line for a real 2048-bit PEM is one line under the limit, with 
   assert.ok(!line.includes(' -X '));
   const value = line.match(/ -w (base64:[A-Za-z0-9+/=]+)\n$/)[1];
   assert.equal(decodeValue(value), pem);
-  assert.equal(line, `add-generic-password -U -s silo-workshop -a WORKSHOP_PRIVATE_KEY -l "Silo Workshop WORKSHOP_PRIVATE_KEY" -w ${value}\n`);
+  assert.equal(line, `add-generic-password -U -s skerne-workshop -a WORKSHOP_PRIVATE_KEY -l "Skerne Workshop WORKSHOP_PRIVATE_KEY" -w ${value}\n`);
 });
 
 test('a value whose line would reach 4,000 bytes is refused before anything runs', () => {

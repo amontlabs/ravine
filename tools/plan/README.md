@@ -1,6 +1,6 @@
 # tools/plan
 
-`bin/plan` reads the plan of Silo in [`plan/`](../../plan/), checks it, and records the owner's
+`bin/plan` reads the plan of Skerne in [`plan/`](../../plan/), checks it, and records the owner's
 verdicts. The plan itself, its files, its keys and its statuses, is described in
 [`plan/README.md`](../../plan/README.md); this page does not repeat it.
 
