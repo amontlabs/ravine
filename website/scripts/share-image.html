@@ -3,7 +3,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <title>Silo share image</title>
+    <title>Skerne share image</title>
     <link rel="stylesheet" href="/fonts/fonts.css" />
     <style>
       html,
@@ -13,7 +13,7 @@
         height: 630px;
         overflow: hidden;
         background: #f7f7f4;
-        color: #282a2f;
+        color: #181816;
         font-family: 'IBM Plex Sans', Arial, sans-serif;
         -webkit-font-smoothing: antialiased;
       }
@@ -29,10 +29,11 @@
         top: 37px;
         display: flex;
         align-items: center;
-        gap: 12px;
+        gap: 13px;
         font-size: 34px;
         font-weight: 500;
         letter-spacing: -1.3px;
+        color: #181816;
       }
       .brand svg {
         width: 38px;
@@ -44,7 +45,7 @@
         top: 43px;
         margin: 0;
         font: 20px/1.4 'IBM Plex Mono', monospace;
-        color: #666a73;
+        color: #5e5d58;
       }
       h1 {
         position: absolute;
@@ -54,7 +55,11 @@
         margin: 0;
         font: italic 400 84px/1.08 'IBM Plex Serif', Georgia, serif;
         letter-spacing: -0.024em;
-        color: #995700;
+        color: #181816;
+      }
+      h1 em {
+        font-style: italic;
+        color: #d14922;
       }
       .pitch {
         position: absolute;
@@ -64,35 +69,41 @@
         margin: 0;
         font-size: 28px;
         line-height: 1.44;
-        color: #666a73;
+        color: #5e5d58;
+      }
+      .byline {
+        position: absolute;
+        left: 96px;
+        bottom: 27px;
+        margin: 0;
+        font: 18px/1.4 'IBM Plex Mono', monospace;
+        color: #8c8a83;
       }
     </style>
   </head>
   <body>
     <svg class="frame" viewBox="0 0 1200 630" fill="none" aria-hidden="true">
-      <!-- The frame: two rails, a line under the header and one under the pitch, a diamond at each joint. -->
-      <g stroke="#dfe1df">
+      <!-- The frame: two rails, a line under the header and one under the pitch, a small ring at each joint. -->
+      <g stroke="#dcdcd6">
         <path d="M60.5 0V630M1139.5 0V630M60 112.5H1140M60 550.5H1140" />
-        <g fill="#f7f7f4">
-          <rect x="-4" y="-4" width="8" height="8" transform="translate(60.5 112.5) rotate(45)" />
-          <rect x="-4" y="-4" width="8" height="8" transform="translate(1139.5 112.5) rotate(45)" />
-          <rect x="-4" y="-4" width="8" height="8" transform="translate(60.5 550.5) rotate(45)" />
-          <rect x="-4" y="-4" width="8" height="8" transform="translate(1139.5 550.5) rotate(45)" />
-        </g>
+      </g>
+      <g stroke="#8c8a83" fill="#f7f7f4">
+        <circle cx="60.5" cy="112.5" r="4.5" />
+        <circle cx="1139.5" cy="112.5" r="4.5" />
+        <circle cx="60.5" cy="550.5" r="4.5" />
+        <circle cx="1139.5" cy="550.5" r="4.5" />
       </g>
     </svg>
     <div class="brand">
-      <svg viewBox="21.5 21.5 85 85" aria-hidden="true">
-        <g fill="none" stroke-width="7" stroke-linecap="round">
-          <path d="M60.386 102.832A39 39 0 1 1 98.435 82.309" stroke="currentColor" />
-          <path d="M88.625 72.344A26 26 0 1 1 75.804 40.834" stroke="currentColor" />
-          <path d="M72.591 54.243A13 13 0 1 1 52.316 58.301" stroke="#ff9f0a" />
-        </g>
+      <svg viewBox="8 8 48 48" fill="none" aria-hidden="true">
+        <path d="M11 16C11 13.24 13.24 11 16 11H48C50.76 11 53 13.24 53 16V35H39.24L27.24 23H11V16Z" fill="#181816" />
+        <path d="M11 29H24.76L36.76 41H53V48C53 50.76 50.76 53 48 53H16C13.24 53 11 50.76 11 48V29Z" fill="#d14922" />
       </svg>
-      <span>Silo</span>
+      <span>Skerne</span>
     </div>
-    <p class="address">silo.amontlabs.com</p>
-    <h1>Computers for agents, built on deterministic primitives.</h1>
-    <p class="pitch">Silo runs your usual agents and tools in isolated macOS and Linux computers, sitting outside their reach as a composable base.</p>
+    <p class="address">skerne.dev</p>
+    <h1>Computers for agents, built on <em>deterministic</em> primitives.</h1>
+    <p class="pitch">Skerne runs your usual agents and tools in isolated macOS and Linux computers, sitting outside their reach as a composable base.</p>
+    <p class="byline">by Amont Labs</p>
   </body>
 </html>

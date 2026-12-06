@@ -1,14 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-labelledby="title">
-  <title id="title">Silo</title>
+  <title id="title">Skerne</title>
   <style>
-    .b { fill: #191f23; }
-    .c { fill: #0d6a87; }
+    .a { fill: #181816; }
+    .b { fill: #d14922; }
     @media (prefers-color-scheme: dark) {
-      .b { fill: #ecebe7; }
-      .c { fill: #44b8d6; }
+      .a { fill: #ecebe6; }
+      .b { fill: #ed643b; }
     }
   </style>
-  <path class="b" d="M18 8H29V19L16 32L29 45V56H18L8 46V18Z"/>
-  <path class="b" d="M35 8H46L56 18V46L46 56H35V45L48 32L35 19Z"/>
-  <polygon class="c" points="32,24 40,32 32,40 24,32"/>
+  <path class="a" d="M11 16C11 13.24 13.24 11 16 11H48C50.76 11 53 13.24 53 16V35H39.24L27.24 23H11V16Z"/>
+  <path class="b" d="M11 29H24.76L36.76 41H53V48C53 50.76 50.76 53 48 53H16C13.24 53 11 50.76 11 48V29Z"/>
 </svg>

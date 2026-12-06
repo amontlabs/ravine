@@ -13,7 +13,7 @@ afterEach(() => {
 });
 
 describe('prerender.tsx', () => {
-  it('renders the real Silo plan into root, account, and noscript markup matching initial client render', () => {
+  it('renders the real Skerne plan into root, account, and noscript markup matching initial client render', () => {
     const out = prerender(realData);
     expect(out.root).toContain('Workshop');
     expect(out.root).toContain('ws-map-svg');

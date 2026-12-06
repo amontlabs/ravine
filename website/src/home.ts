@@ -13,8 +13,8 @@ export const VIDEOS = FILMS;
 export const VIDEO_ORDER = FILM_ORDER;
 
 const SPEEDS = [1, 1.25, 1.5, 2] as const;
-const STORAGE_SPEED = 'silo-trilogy-speed';
-const STORAGE_CC = 'silo-trilogy-cc';
+const STORAGE_SPEED = 'skerne-trilogy-speed';
+const STORAGE_CC = 'skerne-trilogy-cc';
 
 type FullscreenDocument = Document & {
   webkitFullscreenEnabled?: boolean;

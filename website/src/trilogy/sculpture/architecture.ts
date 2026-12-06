@@ -1057,7 +1057,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       // what comes back: a reference, nothing to leak
       const ru = seg(t, 6.72, 7.17);
       if (ru > 0 && ru < 1) this.bead(P, lerp(ENV_P.x, s.x, eIO(ru)), lerp(ENV_P.y, s.y, eIO(ru)), 3.6, crimson, a1);
-      this.lbl(P, 'silo_ref_9f2a', ENV_P.x - 14, ENV_P.y - 28, a1 * seg(t, 7.07, 7.47), { align: 'right', color: pal.ink });
+      this.lbl(P, 'skerne_ref_9f2a', ENV_P.x - 14, ENV_P.y - 28, a1 * seg(t, 7.07, 7.47), { align: 'right', color: pal.ink });
       const va = a1 * seg(t, 6.28, 6.77);
       if (va > 0) {
         const rim = polar(g, ang, H0.R + 8);
@@ -1460,7 +1460,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       }
     }
 
-    // selective TLS: a prism on the lanes Silo reads, an unread sleeve beside them
+    // selective TLS: a prism on the lanes Skerne reads, an unread sleeve beside them
     const fa = win(t, 76.1, 77.27, 95.95, 96.5);
     if (fa > 0) {
       const dl = eIO(seg(t, 76.25, 77.42));
@@ -1493,7 +1493,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       P.stroke(pal.ink, 0.85 * fa, P.HW * 1.1);
       this.diamond(P, PRISM.x, PRISM.y, PRISM.R, PRISM.R, eIO(seg(t, 76.83, 78.01)));
       this.lbl(P, 'TLS', PRISM.x, PRISM.y - PRISM.R - 22, fa * seg(t, 77.42, 78.01), { align: 'center', color: pal.ink });
-      // Silo's own trust store vouches for it
+      // Skerne's own trust store vouches for it
       P.check(PRISM.x + 32, PRISM.y - PRISM.R - 24, 14, pal.ok, fa, eO(seg(t, 83.4, 84.0)));
     }
 
@@ -1558,8 +1558,8 @@ export class ArchitectureSculpture implements SculptureFilm {
       this.ripple(P, SWAP_X, y, t, 89.84, 0.6, 6, 26, pal.accent, sa);
       const tx = SWAP_X + 26;
       const ta = sa * seg(t, 89.39, 89.79);
-      P.flipText('silo_ref_9f2a', 'sk_live_••94a', tx, y - 28, 89.9, t, { alpha: ta, size: SMALL, from: pal.ink, to: pal.accentInk });
-      this.lbl(P, 'silo_ref_9f2a', tx, y + 28, ta, { color: pal.ink });
+      P.flipText('skerne_ref_9f2a', 'sk_live_••94a', tx, y - 28, 89.9, t, { alpha: ta, size: SMALL, from: pal.ink, to: pal.accentInk });
+      this.lbl(P, 'skerne_ref_9f2a', tx, y + 28, ta, { color: pal.ink });
       P.stroke(pal.wire, 0.5 * ta, P.HW);
       c.setLineDash([2, 4]);
       P.line(SWAP_X + 12, y + 14, tx - 6, y + 28);
@@ -2133,7 +2133,7 @@ export class ArchitectureSculpture implements SculptureFilm {
         const y = v > 0 ? lerp(g1.y, GH5.y, eIO(v)) : lerp(g0.y, g1.y, eIO(u));
         this.bead(P, x, y, 4, t > 202.3 ? pal.accent : pal.ink, ga * (1 - seg(t, 203.69, 204.0)));
         this.ripple(P, g1.x, g1.y, t, 202.3, 0.6, 6, 26, pal.accent, ga);
-        P.flipText('silo_ref_9f2a', 'sk_live_••94a', 1150, 612, 202.35, t, { alpha: ga, size: SMALL, from: pal.ink, to: pal.accentInk });
+        P.flipText('skerne_ref_9f2a', 'sk_live_••94a', 1150, 612, 202.35, t, { alpha: ga, size: SMALL, from: pal.ink, to: pal.accentInk });
       }
     }
 
@@ -2376,10 +2376,10 @@ export class ArchitectureSculpture implements SculptureFilm {
     if (t < 256.78) return;
     const pal = P.pal;
     const base = MC.y + COL_R + 10;
-    P.text('Silo', MC.x, base + 82, { align: 'center', face: 'sans', size: 64, weight: 600, ls: -0.01, alpha: eO(seg(t, 256.88, 257.58)), halo: false });
+    P.text('Skerne', MC.x, base + 82, { align: 'center', face: 'sans', size: 64, weight: 600, ls: -0.01, alpha: eO(seg(t, 256.88, 257.58)), halo: false });
     P.text('Free and open source', MC.x, base + 142, { align: 'center', size: 24, color: pal.muted, alpha: eO(seg(t, 257.28, 257.98)), halo: false });
     if (this.options.exportMode) {
-      P.text('silo.amontlabs.com', MC.x, base + 186, { align: 'center', size: 24, color: pal.accentInk, alpha: eO(seg(t, 257.68, 258.38)), halo: false });
+      P.text('skerne.dev', MC.x, base + 186, { align: 'center', size: 24, color: pal.accentInk, alpha: eO(seg(t, 257.68, 258.38)), halo: false });
     }
   }
 

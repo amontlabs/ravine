@@ -3,7 +3,7 @@ import type { Painter } from './paint';
 import type { RGB } from './tokens';
 
 // =====================================================================================
-// The Collimator, Silo's mark: two chamfered brackets (the computer, in two halves) with a
+// The Collimator, Skerne's mark: two chamfered brackets (the computer, in two halves) with a
 // diamond core between them (the control, outside both halves). Coordinates are in the mark's
 // own 64-unit box, centred on (32, 32); the mark spans 8..56, so its half-width is 24 units.
 // =====================================================================================

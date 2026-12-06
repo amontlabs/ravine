@@ -8,7 +8,7 @@ import type { BuildData, LiveIssue, LiveState, ProposalKind } from './plan';
 const hash = (text: string) => [...text].reduce((x, ch) => (x * 31 + ch.charCodeAt(0)) >>> 0, 7);
 
 function entryIssue(fields: Partial<LiveIssue>): LiveIssue {
-  return { kind: 'entry', entry: null, title: '', state: 'open', reason: null, up: 0, comments: 0, author: 'silo-workshop[bot]', bot: true, createdAt: '2026-11-14T10:00:00Z', closedAt: null, ...fields };
+  return { kind: 'entry', entry: null, title: '', state: 'open', reason: null, up: 0, comments: 0, author: 'skerne-workshop[bot]', bot: true, createdAt: '2026-11-14T10:00:00Z', closedAt: null, ...fields };
 }
 
 const PEOPLE: [string, string][] = [
@@ -47,7 +47,7 @@ export function fixtureState(data: BuildData): { state: LiveState; comments: Map
   comments.set(9001, [{ id: 91001, author: 'devin-oss', avatar: '', bot: false, createdAt: '2026-11-15T14:00:00Z', text: 'Would use this daily for triage tasks.', up: 3 }]);
   issues[9002] = entryIssue({ kind: 'suggestion', title: 'Share one base computer across a team', author: 'devin-oss', bot: false, up: 9 });
   issues[9003] = entryIssue({ kind: 'technical', title: 'Expose OpenTelemetry spans from the boundary process', author: 'lin-qi', bot: false, up: 11 });
-  return { state: { repo: 'amontlabs/silo', fetchedAt: new Date().toISOString(), issues, threads: threadOf }, comments };
+  return { state: { repo: 'amontlabs/skerne', fetchedAt: new Date().toISOString(), issues, threads: threadOf }, comments };
 }
 
 export function installFixture(data: BuildData, params: URLSearchParams): void {
@@ -62,7 +62,7 @@ export function installFixture(data: BuildData, params: URLSearchParams): void {
   const login = params.get('login');
   api.me = async () => wait(delay, as === 'in' ? { login: login ?? 'visitor-fake', avatar: '' } : null);
   api.issue = async (n: number) => wait(detail, {
-    number: n, title: state.issues[n]?.title ?? '', body: '', url: `https://github.com/amontlabs/silo/issues/${n}`, up: state.issues[n]?.up ?? 0,
+    number: n, title: state.issues[n]?.title ?? '', body: '', url: `https://github.com/amontlabs/skerne/issues/${n}`, up: state.issues[n]?.up ?? 0,
     comments: comments.get(n) ?? [],
   });
   api.myVote = async () => ({ on: false, comments: [] });

@@ -7,7 +7,7 @@ import { BUDGET, createWorkshop } from '../server/workshop.mjs';
 import { readPlanEntries } from '../server/entries.mjs';
 import { ORIGIN, PLAN_ENTRIES, issueOf, setup, withBudget } from './workshop-test-support.mjs';
 
-const ISSUES = /^\/repos\/amontlabs\/silo\/issues$/;
+const ISSUES = /^\/repos\/amontlabs\/skerne\/issues$/;
 const created = (t) => t.fake.state.requests.filter((r) => r.method === 'POST' && ISSUES.test(r.path));
 const entryIssues = (t, id) => [...t.fake.state.issues.values()].filter((i) => i.labels.includes('workshop:entry') && readEntryMarker(i.body) === id).map((i) => i.number);
 // The App's calls to the entry issues that the `open` ceiling counts: not the snapshot's refreshes, which carry `page=`.
@@ -35,19 +35,19 @@ test('the first comment on an entry opens one issue as the App and posts the com
     assert.deepEqual(answer.json, { ok: true, id: answer.json.id, comments: 1, n });
     const issue = issueOf(t.fake, n);
     assert.equal(issue.title, 'Fork a computer');
-    assert.equal(issue.body, `Feature of the Silo plan: ${ORIGIN}/workshop#computers/fork-computers\n\n<!-- silo-entry: fork-computers -->`);
+    assert.equal(issue.body, `Feature of the Skerne plan: ${ORIGIN}/workshop#computers/fork-computers\n\n<!-- skerne-entry: fork-computers -->`);
     assert.deepEqual(issue.labels, ['workshop:entry']);
-    assert.equal(issue.user.login, 'silo-workshop[bot]');
+    assert.equal(issue.user.login, 'skerne-workshop[bot]');
     assert.deepEqual(issue.comments.map((x) => [x.user.login, x.body]), [['visitor-fake', 'Can a fork outlive its parent?']]);
     // The calls, in order, and whose token each used: the App reads the entry issues, opens the issue
     // and reads them again; the person posts their own words.
     await t.workshop.idle();
-    const calls = since(t, before).filter((call) => !/^GET \/repos\/amontlabs\/silo\/issues(\/comments)? installation$/.test(call) || call === 'GET /repos/amontlabs/silo/issues installation');
+    const calls = since(t, before).filter((call) => !/^GET \/repos\/amontlabs\/skerne\/issues(\/comments)? installation$/.test(call) || call === 'GET /repos/amontlabs/skerne/issues installation');
     assert.deepEqual(calls.slice(0, 4), [
-      'GET /repos/amontlabs/silo/issues installation',
-      'POST /repos/amontlabs/silo/issues installation',
-      'GET /repos/amontlabs/silo/issues installation',
-      'POST /repos/amontlabs/silo/issues/N/comments user visitor-fake',
+      'GET /repos/amontlabs/skerne/issues installation',
+      'POST /repos/amontlabs/skerne/issues installation',
+      'GET /repos/amontlabs/skerne/issues installation',
+      'POST /repos/amontlabs/skerne/issues/N/comments user visitor-fake',
     ]);
 
     const state = (await c.call('GET', 'state')).json;
@@ -58,7 +58,7 @@ test('the first comment on an entry opens one issue as the App and posts the com
     const decision = await c.call('POST', 'comment', { body: { entry: 'long-title', text: 'Hm.' } });
     const opened = issueOf(t.fake, decision.json.n);
     assert.ok([...opened.title].length <= 120 && opened.title.endsWith('very…'), opened.title);
-    assert.match(opened.body, /^Decision of the Silo plan: https:\/\/silo\.test\/workshop#technical\/long-title\n/);
+    assert.match(opened.body, /^Decision of the Skerne plan: https:\/\/skerne\.test\/workshop#technical\/long-title\n/);
   } finally { await t.close(); }
 });
 
@@ -75,7 +75,7 @@ test('the first 👍 on an entry opens one issue and gives the 👍 as the perso
     assert.equal(on.status, 200, on.body);
     assert.deepEqual(on.json, { ok: true, up: 1, n: on.json.n });
     const issue = issueOf(t.fake, on.json.n);
-    assert.deepEqual([issue.title, issue.labels, issue.user.login], ['Which Linux distribution do computers start with?', ['workshop:entry'], 'silo-workshop[bot]']);
+    assert.deepEqual([issue.title, issue.labels, issue.user.login], ['Which Linux distribution do computers start with?', ['workshop:entry'], 'skerne-workshop[bot]']);
     assert.deepEqual(issue.reactions.map((r) => r.user.login), ['visitor-fake']);
     const reaction = t.fake.state.requests.findLast((r) => r.method === 'POST' && r.path.endsWith('/reactions'));
     assert.deepEqual([reaction.kind, reaction.login], ['user', 'visitor-fake']);
@@ -99,7 +99,7 @@ test('a second comment, and an issue another instance opened since the snapshot,
     assert.deepEqual(issueOf(t.fake, first.json.n).comments.map((x) => x.body), ['One.', 'Two.']);
 
     // Another instance opened which-distro's thread after this instance's snapshot was read.
-    const elsewhere = t.fake.addIssue({ title: 'Which Linux distribution do computers start with?', body: 'Decision of the Silo plan.\n\n<!-- silo-entry: which-distro -->', labels: ['workshop:entry'] });
+    const elsewhere = t.fake.addIssue({ title: 'Which Linux distribution do computers start with?', body: 'Decision of the Skerne plan.\n\n<!-- skerne-entry: which-distro -->', labels: ['workshop:entry'] });
     const found = await c.call('POST', 'comment', { body: { entry: 'which-distro', text: 'Debian.' } });
     assert.equal(found.json.n, elsewhere.number);
     assert.equal(created(t).length, 1, 'nothing opened');
@@ -302,7 +302,7 @@ test('suggested_in: an entry written from a suggestion keeps the suggestion\'s i
 test('several issues for one id: the lowest number is the thread, and the others are ignored', async () => {
   const t = await setup();
   try {
-    const marker = 'Feature.\n\n<!-- silo-entry: fork-computers -->';
+    const marker = 'Feature.\n\n<!-- skerne-entry: fork-computers -->';
     const low = t.fake.addIssue({ title: 'Fork a computer', body: marker, labels: ['workshop:entry'] }).number;
     const high = t.fake.addIssue({ title: 'Fork a computer', body: marker, labels: ['workshop:entry'] }).number;
     t.fake.addComment(high, 'visitor-fake', 'On the ignored one.');
@@ -365,7 +365,7 @@ test('a thread another instance opened, which this instance\'s snapshot does not
   const t = await setup({ entries: [...PLAN_ENTRIES, ...MORE] });
   try {
     const c = await signedIn(t);
-    const elsewhere = t.fake.addIssue({ title: 'Fork a computer', body: 'Feature.\n\n<!-- silo-entry: fork-computers -->', labels: ['workshop:entry'] });
+    const elsewhere = t.fake.addIssue({ title: 'Fork a computer', body: 'Feature.\n\n<!-- skerne-entry: fork-computers -->', labels: ['workshop:entry'] });
     const posted = await c.call('POST', 'comment', { body: { entry: 'fork-computers', text: 'Found.' } });
     assert.deepEqual([posted.status, posted.json.n], [200, elsewhere.number], posted.body);
     assert.deepEqual(issueOf(t.fake, elsewhere.number).comments.map((x) => x.body), ['Found.']);
@@ -377,11 +377,11 @@ test('an instance with no snapshot reads every page of entry issues: a thread ol
   const t = await setup({ entries: [...PLAN_ENTRIES, ...MORE] });
   try {
     const hoursAgo = new Date(t.clock.t - 5 * 3600_000).toISOString();
-    t.fake.addIssue({ title: 'Entry e1', body: 'Feature.\n\n<!-- silo-entry: e1 -->', labels: ['workshop:entry'], createdAt: hoursAgo });
+    t.fake.addIssue({ title: 'Entry e1', body: 'Feature.\n\n<!-- skerne-entry: e1 -->', labels: ['workshop:entry'], createdAt: hoursAgo });
     const old = [...t.fake.state.issues.values()].find((i) => readEntryMarker(i.body) === 'e1').number;
     // More than a page of newer entry issues for other entries.
     t.clock.t += 60_000;
-    for (let i = 0; i < 105; i += 1) t.fake.addIssue({ title: `Other ${i}`, body: `Feature.\n\n<!-- silo-entry: other-${i} -->`, labels: ['workshop:entry'] });
+    for (let i = 0; i < 105; i += 1) t.fake.addIssue({ title: `Other ${i}`, body: `Feature.\n\n<!-- skerne-entry: other-${i} -->`, labels: ['workshop:entry'] });
     const fresh = createWorkshop({ config: t.config, entries: readPlanEntries([...PLAN_ENTRIES, ...MORE]), now: () => t.clock.t, log: () => {} });
     const c = t.client(fresh);
     await c.signIn('visitor-fake');
@@ -455,7 +455,7 @@ test('a thread from the snapshot whose marker or label was changed on GitHub is 
   const t = await setup();
   try {
     const c = await signedIn(t);
-    issueOf(t.fake, 1).body = 'Moved.\n\n<!-- silo-entry: something-else -->';
+    issueOf(t.fake, 1).body = 'Moved.\n\n<!-- skerne-entry: something-else -->';
     issueOf(t.fake, 2).labels = [];
     for (const id of ['engine-service', 'calls-and-events']) {
       const answer = await c.call('POST', 'comment', { body: { entry: id, text: 'Where?' } });
@@ -476,11 +476,11 @@ test('an issue GitHub created without its label: the App creates the label and a
     assert.equal(answer.status, 200, answer.body);
     assert.deepEqual(issueOf(t.fake, answer.json.n).labels, ['workshop:entry']);
     assert.equal(t.fake.state.missingLabels.size, 0, 'the label was created');
-    const label = t.fake.state.requests.find((r) => r.method === 'POST' && r.path === '/repos/amontlabs/silo/labels');
+    const label = t.fake.state.requests.find((r) => r.method === 'POST' && r.path === '/repos/amontlabs/skerne/labels');
     assert.equal(label.kind, 'installation');
 
     t.fake.state.missingLabels.add('workshop:entry');
-    t.fake.state.hook = (r) => (r.method === 'POST' && r.path === '/repos/amontlabs/silo/labels' ? { status: 500 } : null);
+    t.fake.state.hook = (r) => (r.method === 'POST' && r.path === '/repos/amontlabs/skerne/labels' ? { status: 500 } : null);
     const before = created(t).length;
     const refused = await c.call('POST', 'comment', { body: { entry: 'which-distro', text: 'Labelled?' } });
     t.fake.state.hook = null;
@@ -488,7 +488,7 @@ test('an issue GitHub created without its label: the App creates the label and a
     assert.equal(created(t).length, before + 1);
     const left = [...t.fake.state.issues.values()].filter((i) => readEntryMarker(i.body) === 'which-distro');
     assert.deepEqual(left.map((i) => [i.state, i.state_reason, i.labels, i.comments.length]), [['closed', 'not_planned', [], 0]]);
-    assert.equal([...t.fake.state.issues.values()].some((i) => i.state === 'open' && i.user.login === 'silo-workshop[bot]' && i.labels.length === 0 && readEntryMarker(i.body)), false);
+    assert.equal([...t.fake.state.issues.values()].some((i) => i.state === 'open' && i.user.login === 'skerne-workshop[bot]' && i.labels.length === 0 && readEntryMarker(i.body)), false);
   } finally { t.fake.state.hook = null; await t.close(); }
 });
 
@@ -512,7 +512,7 @@ test('every answer to a write naming an entry whose thread the server knows carr
   const t = await setup();
   try {
     const c = await signedIn(t);
-    t.fake.state.hook = (r) => (r.method === 'GET' && r.path === '/repos/amontlabs/silo/issues/1' ? { status: 500 } : null);
+    t.fake.state.hook = (r) => (r.method === 'GET' && r.path === '/repos/amontlabs/skerne/issues/1' ? { status: 500 } : null);
     for (const [endpoint, body] of [['comment', { entry: 'engine-service', text: 'x' }], ['vote', { entry: 'engine-service', on: true }]]) {
       const failed = await c.call('POST', endpoint, { body });
       assert.deepEqual([failed.status, failed.json.n], [502, 1], failed.body);
@@ -597,7 +597,7 @@ test('GitHub\'s list by label lagging: when the read after the opening shows a l
     // Another instance opened an issue for the entry just before, and the list already shows it.
     t.fake.state.hook = (r) => {
       if (lower || r.method !== 'POST' || !ISSUES.test(r.path)) return null;
-      lower = t.fake.addIssue({ title: 'Fork a computer', body: 'Feature.\n\n<!-- silo-entry: fork-computers -->', labels: ['workshop:entry'] });
+      lower = t.fake.addIssue({ title: 'Fork a computer', body: 'Feature.\n\n<!-- skerne-entry: fork-computers -->', labels: ['workshop:entry'] });
       lower.labelChanged.set('workshop:entry', t.clock.t - 60_000);
       return null;
     };
@@ -666,7 +666,7 @@ test('a request that comes during the read after an opening shares the opening: 
       if (r.kind !== 'installation' || !ISSUES.test(r.path) || /[?&]page=/.test(r.query)) return null;
       if (r.method === 'POST' && !lower) {
         // Another instance opened an issue for the entry just before, and the list already shows it.
-        lower = t.fake.addIssue({ title: 'Fork a computer', body: 'Feature.\n\n<!-- silo-entry: fork-computers -->', labels: ['workshop:entry'] });
+        lower = t.fake.addIssue({ title: 'Fork a computer', body: 'Feature.\n\n<!-- skerne-entry: fork-computers -->', labels: ['workshop:entry'] });
         lower.labelChanged.set('workshop:entry', t.clock.t - 60_000);
       } else if (r.method === 'GET' && lower) {
         reading();
@@ -699,7 +699,7 @@ test('a request that comes after a refresh put the new issue in the snapshot dur
       if (r.kind !== 'installation' || !ISSUES.test(r.path) || /[?&]page=/.test(r.query)) return null;
       if (r.method === 'POST' && !lower) {
         // Another instance's issue for the entry, not labelled yet: no list shows it.
-        lower = t.fake.addIssue({ title: 'Fork a computer', body: 'Feature.\n\n<!-- silo-entry: fork-computers -->' });
+        lower = t.fake.addIssue({ title: 'Fork a computer', body: 'Feature.\n\n<!-- skerne-entry: fork-computers -->' });
       } else if (r.method === 'GET' && lower) {
         reading();
         return { delay: 400 };
@@ -736,14 +736,14 @@ test('an issue the App closes stays out of the snapshot of a refresh that began 
       if (r.kind !== 'installation') return null;
       if (!lower && r.method === 'POST' && ISSUES.test(r.path)) {
         // Another instance opened an issue for the entry just before; the list shows it.
-        lower = t.fake.addIssue({ title: 'Fork a computer', body: 'Feature.\n\n<!-- silo-entry: fork-computers -->', labels: ['workshop:entry'] });
+        lower = t.fake.addIssue({ title: 'Fork a computer', body: 'Feature.\n\n<!-- skerne-entry: fork-computers -->', labels: ['workshop:entry'] });
       } else if (lower && !during && r.method === 'PATCH') {
         // While the App closes its issue, a refresh begins; it reads the issue still labelled, and
         // swaps in after the closing has answered.
         t.clock.t += 31_000;
         during = b.call('GET', 'state?fresh=1');
         return { delay: 100 };
-      } else if (during && !held && r.method === 'GET' && r.path === '/repos/amontlabs/silo/issues/comments') {
+      } else if (during && !held && r.method === 'GET' && r.path === '/repos/amontlabs/skerne/issues/comments') {
         held = true;
         return { delay: 400 };
       }
@@ -770,7 +770,7 @@ test('a refresh whose list shows a lower issue for the entry makes the instance 
     // Another instance opens an issue for the entry just before; the list does not show it yet.
     t.fake.state.hook = (r) => {
       if (!lower && r.kind === 'installation' && r.method === 'POST' && ISSUES.test(r.path)) {
-        lower = t.fake.addIssue({ title: 'Fork a computer', body: 'Feature.\n\n<!-- silo-entry: fork-computers -->', labels: ['workshop:entry'] });
+        lower = t.fake.addIssue({ title: 'Fork a computer', body: 'Feature.\n\n<!-- skerne-entry: fork-computers -->', labels: ['workshop:entry'] });
       }
       return null;
     };
@@ -819,7 +819,7 @@ test('a person\'s read of a thread this instance opened answering 404 is an erro
     const n = (await c.call('POST', 'vote', { body: { entry: 'fork-computers', on: true } })).json.n;
     let missed = false;
     t.fake.state.hook = (r) => {
-      if (missed || r.kind !== 'user' || r.method !== 'GET' || r.path !== `/repos/amontlabs/silo/issues/${n}`) return null;
+      if (missed || r.kind !== 'user' || r.method !== 'GET' || r.path !== `/repos/amontlabs/skerne/issues/${n}`) return null;
       missed = true;
       return { status: 404, body: { message: 'Not Found' } };
     };
@@ -842,7 +842,7 @@ test('an issue the list returns without the label in its own labels is no thread
     lagging(t, 5 * 60_000);
     // The label of engine-service's thread is removed; the list still returns the issue, without it.
     t.fake.setLabels(issueOf(t.fake, 1), []);
-    const listed = await fetch(`${t.fake.url}/repos/amontlabs/silo/issues?labels=workshop:entry&state=all`, { headers: { authorization: `token ${[...t.fake.state.tokens].find(([, v]) => v.kind === 'installation')[0]}` } }).then((r) => r.json());
+    const listed = await fetch(`${t.fake.url}/repos/amontlabs/skerne/issues?labels=workshop:entry&state=all`, { headers: { authorization: `token ${[...t.fake.state.tokens].find(([, v]) => v.kind === 'installation')[0]}` } }).then((r) => r.json());
     assert.deepEqual(listed.find((i) => i.number === 1)?.labels, []);
     const state = await refreshed(t, c);
     assert.equal(state.issues[1], undefined);

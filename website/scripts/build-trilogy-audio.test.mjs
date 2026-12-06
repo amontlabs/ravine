@@ -84,7 +84,7 @@ describe('build-trilogy-audio helpers', () => {
   });
 
   it('aligns lines sequentially and generates deterministic cache keys', () => {
-    const lines = ['Silo moves control outside.', 'Agents get their own computers.'];
+    const lines = ['Skerne moves control outside.', 'Agents get their own computers.'];
     const spans = alignLineSpans(lines.join(' '), lines);
     assert.equal(spans.length, 2);
     assert.equal(spans[0].startIdx, 0);

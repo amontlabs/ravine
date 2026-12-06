@@ -1,7 +1,7 @@
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { buildDataFrom, PlanFileError, readBuildData, readNotes } from './data';
-import { SILO_MAP_PARTS } from './map';
+import { SKERNE_MAP_PARTS } from './map';
 import { buildPlan } from './plan';
 
 const REPOSITORY = resolve(process.cwd(), '..');
@@ -11,7 +11,7 @@ describe('data.ts', () => {
   it('reads the real plan/ directory with all 13 architecture parts, guarantees, and principles', () => {
     const data = readBuildData(REPOSITORY);
     expect(data.hasMap).toBe(true);
-    expect(data.parts.map((p) => p.id)).toEqual(expect.arrayContaining([...SILO_MAP_PARTS]));
+    expect(data.parts.map((p) => p.id)).toEqual(expect.arrayContaining([...SKERNE_MAP_PARTS]));
     expect(data.entries.some((e) => e.kind === 'feature' && e.built !== null)).toBe(true);
     expect(data.properties.length).toBeGreaterThan(0);
     expect(data.properties.some((p) => p.at.length > 0)).toBe(true);

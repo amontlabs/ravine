@@ -10,7 +10,7 @@ export interface SculpturePalette {
   muted: RGB;
   line: RGB;
   wire: RGB;
-  /** Petrol: Silo and its outside control. Never a hairline: strokes of at least 1.9 px, or filled shapes. */
+  /** Petrol: Skerne and its outside control. Never a hairline: strokes of at least 1.9 px, or filled shapes. */
   accent: RGB;
   accentInk: RGB;
   /** Amber: what waits for you, a hold, a gap, a host seen for the first time. */

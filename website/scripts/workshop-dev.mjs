@@ -84,7 +84,7 @@ export async function startDev({ fake = false, planDir = PLAN, port = 4174, host
   let fakeGitHub = null;
   let config;
   if (fake) {
-    fakeGitHub = createFakeGitHub({ repo: 'amontlabs/silo' });
+    fakeGitHub = createFakeGitHub({ repo: 'amontlabs/skerne' });
     await fakeGitHub.listen();
     seedDemo(fakeGitHub, demoEntries(loadEntries(planDir)));
     // The first comment of the first thread has votes: one of the person who signs in as owner-fake, one of visitor-fake.

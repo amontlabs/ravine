@@ -67,7 +67,7 @@ export interface BuildData {
   entries: Entry[];
   properties: Guarantee[];
   principles: Principle[];
-  /** True when the plan holds all 13 parts of the Silo architecture map. */
+  /** True when the plan holds all 13 parts of the Skerne architecture map. */
   hasMap: boolean;
 }
 
@@ -245,7 +245,7 @@ export const PILLAR_DEFS: readonly PillarDef[] = [
   {
     id: 'surfaces',
     title: 'App, CLI & receipts',
-    desc: 'Native Swift Mac app, scriptable silo CLI, and shareable verified receipts for every run and PR.',
+    desc: 'Native Swift Mac app, scriptable skerne CLI, and shareable verified receipts for every run and PR.',
     parts: ['views'],
     highlights: ['mac-app', 'silo-command', 'receipts-of-work', 'receipts-on-pull-requests'],
   },
@@ -260,13 +260,13 @@ export const PILLAR_DEFS: readonly PillarDef[] = [
 
 /** Curated statement headlines + scannable summaries for key architectural decisions. */
 export const DECISION_META: Readonly<Record<string, { head: string; sum: string; featured?: 'open' | 'decided' }>> = {
-  'linux-vm-engine': { head: 'Linux VM engine', sum: 'libkrun with Silo patches on Mac & Linux', featured: 'open' },
+  'linux-vm-engine': { head: 'Linux VM engine', sum: 'libkrun with Skerne patches on Mac & Linux', featured: 'open' },
   'ending-the-encrypted-connection': { head: 'Model traffic inspection', sum: 'Selective TLS termination at the boundary', featured: 'open' },
   'secret-and-prompt-cache': { head: 'Secret wire swap & prompt cache', sum: 'Byte-preserving substitution keeps provider caches warm', featured: 'open' },
-  'network-stack': { head: 'Boundary network stack', sum: 'One Silo-owned stack across Linux and macOS VMs', featured: 'open' },
+  'network-stack': { head: 'Boundary network stack', sum: 'One Skerne-owned stack across Linux and macOS VMs', featured: 'open' },
   'which-process-holds-the-boundary': { head: 'Per-VM helper boundary', sum: 'Helper holds VM + boundary so rules survive engine restarts', featured: 'open' },
   'fork-shares-disk-blocks': { head: 'Copy-on-write fork storage', sum: 'Forks share parent disk blocks via APFS CoW', featured: 'open' },
-  'processes-from-inside-linux': { head: 'In-kernel Linux observer', sum: 'Small observer built into Silo’s Linux kernel for process reports', featured: 'open' },
+  'processes-from-inside-linux': { head: 'In-kernel Linux observer', sum: 'Small observer built into Skerne’s Linux kernel for process reports', featured: 'open' },
   'matching-reports-to-facts': { head: 'Exact-key report matching', sum: 'Match inside reports to outside facts by exact keys, never timestamps', featured: 'open' },
   'guarantees-outside-the-computer': { head: 'Outside guarantee boundary', sum: 'Every safety and liveness property enforced outside the VM', featured: 'open' },
   'computer-reached-over-ssh': { head: 'Named SSH computer access', sum: 'Reach every VM over SSH from any terminal, editor, or agent app', featured: 'open' },
@@ -282,7 +282,7 @@ export const DECISION_META: Readonly<Record<string, { head: string; sum: string;
   'protocol-model-before-code': { head: 'Throwaway TLA+ before code', sum: 'TLC check on concurrent protocols; permanent checks in Zig' },
   'protocol-model-before-code-v2': { head: 'Upfront TLA+ archived in research', sum: 'TLC check before code, specs kept under research/; permanent checks in Zig', featured: 'decided' },
   'file-changes-from-outside': { head: 'Outside file diffs', sum: 'Compare virtual disks between checkpoints from outside', featured: 'decided' },
-  'record-queried-with-ordinary-tools': { head: 'JSON-lines record export', sum: 'Read-only JSONL stream via silo for grep, jq, and SIEMs', featured: 'decided' },
+  'record-queried-with-ordinary-tools': { head: 'JSON-lines record export', sum: 'Read-only JSONL stream via skerne for grep, jq, and SIEMs', featured: 'decided' },
   'security-framing': { head: 'Hostile-agent threat model', sum: 'Assume prompt injection inside; zero prompts, hard outside limits', featured: 'decided' },
   'law-of-triggers': { head: 'Less sure, less power', sum: 'Opinions and inside reports trigger protective precautions only', featured: 'decided' },
   'extension-manifest': { head: 'Isolated extension VMs', sum: 'Every extension runs in its own VM from a manifest', featured: 'decided' },
@@ -452,7 +452,7 @@ export function buildPlan(data: BuildData, live: LiveState | null, closedKeys: R
   });
   const partById = new Map(parts.map((p) => [p.part.id, p]));
 
-  // Build 6 visual pillars for Silo's plan, or fall back to one pillar per part for fixture plans.
+  // Build 6 visual pillars for Skerne's plan, or fall back to one pillar per part for fixture plans.
   const matchedPillarParts = new Set<string>();
   const curatedPillars: PillarGroup[] = PILLAR_DEFS
     .map((def) => {
