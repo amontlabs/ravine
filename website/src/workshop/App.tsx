@@ -1,14 +1,13 @@
-// Skerne Workshop: public showcase of the architecture map, full product capabilities,
+// Skerne Workshop: interactive architecture sculpture, high-level capabilities,
 // technical guarantees & decisions, and community proposals backed by GitHub issues.
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { repoAddress } from '../../../tools/workshop/model/index.js';
 import { loginUrl } from './api';
 import type { Me } from './api';
-import { FeaturesView } from './FeaturesView';
-import { MapView } from './MapView';
-import { buildPlan, FIRST_RELEASE } from './plan';
+import { buildPlan, pillarForPart } from './plan';
 import type { BuildData, Notes, ProposalKind } from './plan';
+import { ProductView } from './ProductView';
 import { ProposeSheet } from './ProposeSheet';
 import { defaultRoute, parseRoute, toHash } from './routes';
 import type { DecisionFilter, FeatureLens, RouteState, Tab } from './routes';
@@ -60,7 +59,7 @@ export function Account({
 export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
   const [route, setRoute] = useState<RouteState>(() => {
     const initialPlan = buildPlan(data, null);
-    if (typeof window === 'undefined') return defaultRoute(initialPlan);
+    if (typeof window === 'undefined') return defaultRoute();
     return parseRoute(window.location.hash, initialPlan);
   });
 
@@ -75,29 +74,21 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
     data.properties.some((p) => p.at.length > 0) ? 'validated' : 'all',
   );
 
-  // Include Map inspector's open feature in the set of open keys so comments/votes load for it too.
-  const activeOpenKeys = useMemo(() => {
-    if (!route.inspFeature) return openRows;
-    const next = new Set(openRows);
-    next.add(`entry-${route.inspFeature}`);
-    return next;
-  }, [openRows, route.inspFeature]);
-
-  const workshop = useWorkshop(data, activeOpenKeys, loadNotes);
+  const workshop = useWorkshop(data, openRows, loadNotes);
   const { plan } = workshop;
 
-  const returnHash = useMemo(() => toHash(route, plan), [route, plan]);
+  const returnHash = useMemo(() => toHash(route), [route]);
 
   const updateRoute = useCallback((next: RouteState, push = false) => {
     setRoute(next);
     if (typeof window === 'undefined') return;
-    const hash = toHash(next, plan);
+    const hash = toHash(next);
     const target = `${window.location.pathname}${window.location.search}${hash}`;
     const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
     if (target === current) return;
     if (push) window.history.pushState(null, '', target);
     else window.history.replaceState(null, '', target);
-  }, [plan]);
+  }, []);
 
   // Keep route synchronized with browser Back/Forward and hash changes.
   useEffect(() => {
@@ -139,34 +130,26 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
   }, [accountSlot, workshop.me]);
 
   const setTab = (tab: Tab) => {
-    updateRoute({ ...route, tab, pillar: null }, true);
+    updateRoute({ ...route, tab }, true);
   };
 
-  const selectPart = (partId: string, focusFeature: string | null = null) => {
-    updateRoute({ ...route, tab: 'map', part: partId, inspFeature: focusFeature }, false);
+  const selectArea = (areaId: string | null) => {
+    updateRoute({ ...route, tab: 'product', area: areaId, lens: areaId ? 'all' : route.lens }, true);
   };
 
-  const selectInspFeature = (featureId: string | null) => {
-    updateRoute({ ...route, tab: 'map', inspFeature: featureId }, false);
-  };
-
-  const openPillarForPart = (partId: string) => {
-    const pil = plan.pillars.find((p) => p.parts.includes(partId));
+  const openAreaForPart = (partId: string) => {
+    const pil = pillarForPart(plan, partId);
     setFeatSearch('');
-    updateRoute({ ...route, tab: 'features', featLens: 'full', pillar: pil?.id ?? null }, true);
+    updateRoute({ ...route, tab: 'product', area: pil?.id ?? null, lens: 'all' }, true);
   };
 
-  const openLens = (featLens: FeatureLens) => {
-    updateRoute({ ...route, tab: 'features', featLens, pillar: null }, true);
+  const openLens = (lens: FeatureLens) => {
+    updateRoute({ ...route, tab: 'product', area: null, lens }, true);
   };
 
-  const openPillar = (pillarId: string | null) => {
-    updateRoute({ ...route, tab: 'features', pillar: pillarId }, true);
-  };
-
-  const openFeatureInPillar = (pillarId: string, rowKey: string) => {
+  const openFeatureInArea = (areaId: string, rowKey: string) => {
     setOpenRows((cur) => new Set(cur).add(rowKey));
-    updateRoute({ ...route, tab: 'features', pillar: pillarId, openKey: rowKey }, true);
+    updateRoute({ ...route, tab: 'product', area: areaId, lens: 'all', openKey: rowKey }, true);
   };
 
   const openDecFilter = (decFilter: DecisionFilter) => {
@@ -196,11 +179,10 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
       updateRoute({ ...route, tab: 'technical', decFilter: 'proposed', openKey: key }, true);
     } else {
       setFeatSearch('');
-      updateRoute({ ...route, tab: 'features', featLens: 'proposed', pillar: null, openKey: key }, true);
+      updateRoute({ ...route, tab: 'product', area: null, lens: 'proposed', openKey: key }, true);
     }
   };
 
-  const v01Built = plan.v01Features.filter((f) => f.status === 'built').length;
   const repoUrl = repoAddress(workshop.live.state?.repo ?? 'amontlabs/skerne');
 
   const account = (
@@ -217,101 +199,87 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
         <div className="ws-inline-account">{account}</div>
       )}
 
-      {/* Compact 2-row Workshop header */}
-      <header className="ws-head">
-        <div className="ws-head-row">
+      {/* Single flush Workshop bar inside the hairline frame */}
+      <header className="ws-head joint">
+        <div className="ws-head-left">
           <h1 className="ws-h1">Workshop</h1>
-          <div className="ws-controls">
-            <div className="ws-seg" role="tablist" aria-label="Workshop views">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={route.tab === 'map'}
-                aria-pressed={route.tab === 'map'}
-                onClick={() => setTab('map')}
-              >
-                Map
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={route.tab === 'features'}
-                aria-pressed={route.tab === 'features'}
-                onClick={() => setTab('features')}
-              >
-                Features
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={route.tab === 'technical'}
-                aria-pressed={route.tab === 'technical'}
-                onClick={() => setTab('technical')}
-              >
-                Technical
-              </button>
-            </div>
+          <div className="ws-telemetry">
             <button
               type="button"
-              className="ws-btn-primary"
-              aria-expanded={proposeOpen}
-              onClick={() => {
-                if (proposeOpen) setProposeOpen(false);
-                else openPropose(route.tab === 'technical' ? 'technical' : 'suggestion');
-              }}
+              className="ws-tel-btn"
+              onClick={() => { setFeatSearch(''); openLens('built'); }}
             >
-              + Propose
+              <i className="ws-dot is-ink" />
+              <span><strong>{plan.builtFeatures.length} / {plan.activeFeatures.length}</strong> built</span>
             </button>
+            {plan.guarantees.length > 0 ? (
+              <>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  className="ws-tel-btn"
+                  onClick={() => setTab('technical')}
+                >
+                  <i className="ws-dot is-ok" />
+                  <span><strong>{plan.validatedCount} / {plan.guarantees.length}</strong> verified</span>
+                </button>
+              </>
+            ) : null}
           </div>
         </div>
 
-        <div className="ws-pulse">
+        <div className="ws-controls">
+          <div className="ws-seg" role="tablist" aria-label="Workshop views">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={route.tab === 'product'}
+              aria-pressed={route.tab === 'product'}
+              onClick={() => setTab('product')}
+            >
+              Product
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={route.tab === 'technical'}
+              aria-pressed={route.tab === 'technical'}
+              onClick={() => setTab('technical')}
+            >
+              Technical
+            </button>
+          </div>
           <button
             type="button"
-            className="ws-pulse-stat"
-            onClick={() => { setFeatSearch(''); openLens('v0.1'); }}
+            className="ws-btn-primary"
+            aria-expanded={proposeOpen}
+            onClick={() => {
+              if (proposeOpen) setProposeOpen(false);
+              else openPropose(route.tab === 'technical' ? 'technical' : 'suggestion');
+            }}
           >
-            <i className="ws-dot is-amber" />
-            <span>{v01Built} / {plan.v01Features.length} toward {FIRST_RELEASE}</span>
-          </button>
-          <span aria-hidden="true">·</span>
-          <button
-            type="button"
-            className="ws-pulse-stat"
-            onClick={() => { setFeatSearch(''); openLens('full'); }}
-          >
-            <i className="ws-dot is-dim" />
-            <span>{plan.builtFeatures.length} / {plan.activeFeatures.length} full product</span>
-          </button>
-          <span aria-hidden="true">·</span>
-          <button
-            type="button"
-            className="ws-pulse-stat"
-            onClick={() => setTab('technical')}
-          >
-            <i className="ws-dot is-ok" />
-            <span>{plan.validatedCount} / {plan.guarantees.length} guarantees validated</span>
+            + Propose
           </button>
         </div>
       </header>
 
-      {/* Notices (sign-in failure, write failure, offline retry) */}
+      {/* Flush status banners */}
       {workshop.signinFailed ? (
-        <div className="ws-banner" role="status">
+        <div className="ws-banner joint" role="status">
           Sign-in did not complete. Try signing in again, or comment directly on GitHub.
         </div>
       ) : null}
       {workshop.notice ? (
-        <div className="ws-banner" role="status">{workshop.notice}</div>
+        <div className="ws-banner joint" role="status">{workshop.notice}</div>
       ) : null}
       {workshop.offline && !workshop.liveOk ? (
-        <div className="ws-banner" role="status">
+        <div className="ws-banner joint" role="status">
           <span>Showing the built plan without live GitHub counts.</span>
           <button type="button" className="ws-inline-link" onClick={workshop.retry}>Retry</button>
         </div>
       ) : null}
 
-      {/* Proposal drawer */}
+      {/* Flush proposal drawer */}
       {proposeOpen ? (
         <ProposeSheet
           kind={proposeKind}
@@ -325,32 +293,19 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
 
       {/* Active view */}
       <div className="ws-body">
-        {route.tab === 'map' ? (
-          <MapView
+        {route.tab === 'product' ? (
+          <ProductView
             plan={plan}
-            selectedPart={route.part}
-            inspFeature={route.inspFeature}
-            onSelectPart={selectPart}
-            onSelectFeature={selectInspFeature}
-            onOpenTechnical={() => setTab('technical')}
-            onOpenPillarForPart={openPillarForPart}
-            onOpenPropose={openPropose}
-            workshop={workshop}
-            returnHash={returnHash}
-          />
-        ) : route.tab === 'features' ? (
-          <FeaturesView
-            plan={plan}
-            lens={route.featLens}
-            pillarId={route.pillar}
+            areaId={route.area}
+            lens={route.lens}
             search={featSearch}
             openRows={openRows}
+            onSelectArea={selectArea}
+            onOpenFeature={openFeatureInArea}
             onLens={openLens}
-            onPillar={openPillar}
-            onOpenFeature={openFeatureInPillar}
             onSearch={setFeatSearch}
             onToggleRow={toggleRow}
-            onOpenPartOnMap={(partId) => selectPart(partId)}
+            onOpenTechnical={() => setTab('technical')}
             onOpenPropose={openPropose}
             workshop={workshop}
             returnHash={returnHash}
@@ -366,7 +321,7 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
             onDecFilter={openDecFilter}
             onSearch={setTechSearch}
             onToggleRow={toggleRow}
-            onOpenPartOnMap={(partId) => selectPart(partId)}
+            onOpenAreaForPart={openAreaForPart}
             onOpenPropose={openPropose}
             workshop={workshop}
             returnHash={returnHash}
@@ -374,12 +329,12 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
         )}
       </div>
 
-      {/* Bottom strip linking to home page videos & GitHub plan */}
+      {/* Flush closing row above main.joint + site-footer */}
       <div className="ws-bottom">
         <div className="ws-video-links">
           <span>Watch:</span>
           <a href="/?watch=overview">Product overview (2:41) ↗</a>
-          <span>·</span>
+          <span aria-hidden="true">·</span>
           <a href="/?watch=architecture">Technical overview (4:21) ↗</a>
         </div>
         <a href={`${repoUrl}/tree/main/plan`} target="_blank" rel="noopener noreferrer">

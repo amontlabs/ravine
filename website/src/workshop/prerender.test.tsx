@@ -16,16 +16,20 @@ describe('prerender.tsx', () => {
   it('renders the real Skerne plan into root, account, and noscript markup matching initial client render', () => {
     const out = prerender(realData);
     expect(out.root).toContain('Workshop');
-    expect(out.root).toContain('ws-map-svg');
-    expect(out.root).toContain('>boundary</text>');
+    expect(out.root).toContain('ws-map-stage');
+    expect(out.root).toContain('data-area="rules"');
+    expect(out.root).toContain('data-area="record"');
+    expect(out.root).toContain('data-area="checkpoints"');
+    expect(out.root).toContain('ws-pillar-grid');
     expect(out.account).toContain('/api/workshop/login?return=%2Fworkshop');
     expect(out.noscript).toContain('Guarantees');
 
     // Verify client first render (pending API) produces valid matching landmarks.
     vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise(() => {}));
     const { container } = render(<App data={realData} accountSlot={false} />);
-    expect(container.querySelector('.ws-map-svg')).not.toBeNull();
-    expect(container.querySelector('.ws-inspector')).not.toBeNull();
+    expect(container.querySelector('.ws-map-stage')).not.toBeNull();
+    expect(container.querySelectorAll('.ws-zone-tab')).toHaveLength(7);
+    expect(container.querySelectorAll('.ws-pillar-cell')).toHaveLength(7);
   });
 
   it('injects markup into the template and rejects templates missing required containers', () => {

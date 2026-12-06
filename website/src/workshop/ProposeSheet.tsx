@@ -1,4 +1,5 @@
-// Collapsible proposal drawer for submitting a feature (`workshop:suggestion`) or technical idea (`workshop:technical`).
+// Flush collapsible proposal band for submitting a feature (`workshop:suggestion`)
+// or technical idea (`workshop:technical`) to GitHub issues.
 import type { FormEvent } from 'react';
 import { loginUrl } from './api';
 import type { ProposalKind } from './plan';
@@ -29,7 +30,7 @@ export function ProposeSheet({
   };
 
   return (
-    <section className="ws-propose-sheet" aria-label={isTech ? 'Propose a technical idea' : 'Propose a feature'}>
+    <section className="ws-propose-band joint" aria-label={isTech ? 'Propose a technical idea' : 'Propose a feature'}>
       <div className="ws-propose-top">
         <span className="ws-propose-title">{isTech ? 'Propose a technical idea' : 'Propose a feature'}</span>
         <div className="ws-propose-right">
@@ -37,7 +38,7 @@ export function ProposeSheet({
             <button type="button" aria-pressed={!isTech} onClick={() => onKind('suggestion')}>Feature</button>
             <button type="button" aria-pressed={isTech} onClick={() => onKind('technical')}>Technical</button>
           </div>
-          <button type="button" className="ws-btn-ghost" onClick={onClose}>Close</button>
+          <button type="button" className="ws-btn-soft" onClick={onClose}>Close</button>
         </div>
       </div>
 

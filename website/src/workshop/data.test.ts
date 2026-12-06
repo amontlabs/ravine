@@ -18,8 +18,8 @@ describe('data.ts', () => {
     expect(data.principles.length).toBeGreaterThan(0);
 
     const plan = buildPlan(data, null);
-    expect(plan.pillars).toHaveLength(6);
-    expect(plan.v01Features.length).toBeGreaterThan(0);
+    expect(plan.pillars).toHaveLength(7);
+    expect(plan.builtFeatures.length).toBeGreaterThan(0);
     expect(plan.validatedCount).toBeGreaterThan(0);
   });
 

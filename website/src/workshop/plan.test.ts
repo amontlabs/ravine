@@ -1,15 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  allOpenDecisionsOf,
   buildPlan,
   decidedHighlightsOf,
   decisionHeadline,
   decisionSummary,
   featureBadge,
   featurePip,
-  FIRST_RELEASE,
   formatCheckMethod,
   openDecisionsOf,
-  partInspectorFeatures,
+  pillarForPart,
   pillarHighlights,
 } from './plan';
 import type { BuildData, LiveState } from './plan';
@@ -99,9 +99,6 @@ describe('plan.ts', () => {
       'computers-linux-main-on-a-mac',
     ]);
     expect(plan.builtFeatures.map((f) => f.id)).toEqual(['engine-program-and-clients']);
-    expect(plan.v01Features.map((f) => f.id)).toEqual(['engine-program-and-clients', 'engine-outlived-by-computers']);
-    expect(plan.v01Features[0].release).toBe(FIRST_RELEASE);
-    expect(plan.activeFeatures[2].release).toBeNull();
     expect(plan.activeFeatures[0].up).toBe(7);
 
     // Validated guarantees sort first.
@@ -115,8 +112,6 @@ describe('plan.ts', () => {
   });
 
   it('a proposal closed as completed on GitHub is not shown as built: its author can close it so', () => {
-    // GitHub lets the author of an issue close it with either reason, without any access to the repository. Only the
-    // plan says what is built; a proposal is declined by the owner with `workshop decline` ("not planned").
     const proposal = (title: string, kind: 'suggestion' | 'technical', reason: 'completed' | 'not_planned' | null) => ({
       kind, title, entry: null, state: reason ? 'closed' as const : 'open' as const, reason, up: 0, comments: 0,
       author: 'visitor', bot: false, createdAt: '2026-11-02T00:00:00Z', closedAt: reason ? '2026-11-03T00:00:00Z' : null,
@@ -144,21 +139,41 @@ describe('plan.ts', () => {
     expect(decisionSummary('no-answer', null)).toBe('Open question awaiting input');
   });
 
-  it('orders open and decided highlights, pillar highlights, and inspector features', () => {
+  it('curates open decisions once MVP has none, instead of dumping all undecided after-mvp rows', () => {
+    const data = makeData();
+    // Mark the MVP decision decided and add 25 later undecided decisions + 1 curated open decision.
+    data.entries = data.entries.map((e) => (e.id === 'linux-vm-engine' ? { ...e, verdict: 'take' } : e));
+    data.entries.push({
+      id: 'fork-identity', kind: 'decision', part: 'computers', stage: 'after-mvp', position: 8,
+      name: 'How is a fork kept from acting as its parent?', what: 'Fresh identity.',
+      needs: [], verdict: null, by: null, replaces: [], replacedBy: null,
+      started: null, built: null, notes: false,
+    });
+    for (let i = 0; i < 25; i++) {
+      data.entries.push({
+        id: `extra-open-${i}`, kind: 'decision', part: 'engine', stage: 'after-mvp', position: 10 + i,
+        name: `Extra question ${i}?`, what: 'Some answer.',
+        needs: [], verdict: null, by: null, replaces: [], replacedBy: null,
+        started: null, built: null, notes: false,
+      });
+    }
+    const plan = buildPlan(data, null);
+    expect(allOpenDecisionsOf(plan).length).toBe(27);
+    expect(openDecisionsOf(plan).map((d) => d.id)).toEqual(['fork-identity']);
+  });
+
+  it('orders open and decided highlights, pillar highlights, and maps parts to pillars', () => {
     const plan = buildPlan(makeData(), null);
     expect(openDecisionsOf(plan).map((d) => d.id)).toEqual(['linux-vm-engine']);
     expect(decidedHighlightsOf(plan).map((d) => d.id)).toEqual(['engine-language']);
 
     const corePillar = plan.pillars.find((p) => p.id === 'core')!;
+    expect(corePillar.guarantees).toBe(1);
+    expect(corePillar.validatedGuarantees).toBe(1);
+    expect(pillarForPart(plan, 'engine')?.id).toBe('core');
     expect(pillarHighlights(corePillar)[0].id).toBe('engine-program-and-clients');
     expect(featurePip(corePillar.features[0])).toBe('built');
     expect(featureBadge(corePillar.features[0])).toBe('Built');
-    expect(featureBadge(corePillar.features[1])).toBe(FIRST_RELEASE);
-
-    const enginePart = plan.partById.get('engine')!;
-    expect(partInspectorFeatures(enginePart).map((f) => f.id)).toEqual([
-      'engine-program-and-clients',
-      'engine-outlived-by-computers',
-    ]);
+    expect(featureBadge(corePillar.features[1])).toBe('Planned');
   });
 });

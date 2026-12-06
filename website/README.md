@@ -5,10 +5,9 @@ The public site at [skerne.dev](https://skerne.dev), built with Vite. It has two
 - **Home** (`index.html`, `src/style.css`, `src/home.ts`, `src/trilogy/`): inside the site's hairline frame (`.page-shell`, `.joint` rows, shared with the Workshop), the headline and pitch above the walkthrough stage (`Product overview` 2:41, `Technical overview` 4:21); then today vs. with Skerne side by side with inline links to the four primitives (`Computers`, `Outside record`, `Rules & secrets`, `Rewind & forks`) joined by one spine into `Small composable core, isolated extensions`; then the closing link to the Workshop and the development notice above a flush closing footer. Nothing on the home page is read from the plan.
   - The hero walkthroughs render as live Light/Dark geometric sculpture canvases synced to stereo audio in `public/audio/`, shareable via `?watch=overview` and `?watch=architecture`. A standalone 1:03 `announcement` cut lives alongside them for offline export. Regenerate narration audio and exact timings from `scripts/trilogy-scripts.json` via `ELEVENLABS_API_KEY=... npm --prefix website run build-audio -- overview --sync-ts`, and export standalone 1080p MP4s with `npm --prefix website run export-video -- <overview|architecture|announcement>`.
   - After changing the home page, with the dev server running, run `npm --prefix website run home-check` (`npm test` does not run it). It checks that the hero stage (`[data-video-stage]`) fits above the fold across Firefox, Chromium, and WebKit.
-- **Workshop** (`workshop/index.html`, `src/workshop/`), at [skerne.dev/workshop](https://skerne.dev/workshop): public showcase of Skerne's architecture, capabilities, technical guarantees, and community proposals across three views:
-  1. **Map**: planar left-to-right spatial SVG diagram (`your Mac` on the outside field → `computers` in a doubled membrane → `boundary` rails, with Skerne's control where calls cross → `internet`) over the `Checked in code` bar. Facts travel on solid lines, reports on dotted lines, and opinions on an indigo dashed line that reaches only precautions. An inline part inspector sits below it, and a card stack replaces the diagram under 1024 px (or for non-Skerne fixture plans), so no label is drawn under 11 px.
-  2. **Features**: release and status lens (`Full product`, `Built`, `v0.1`, `Proposed`) with live search, six visual capability pillars in a 2-column grid with drill-down, and community feature proposals (`workshop:suggestion`).
-  3. **Technical**: four architecture cards, the Guarantees ledger (`Validated` / `Not yet` / `All`) linking directly to `.zig` verification files on GitHub, and searchable Decisions & technical proposals (`Open for input`, `Key decided`, `Proposed` via `workshop:technical`).
+- **Workshop** (`workshop/index.html`, `src/workshop/`), at [skerne.dev/workshop](https://skerne.dev/workshop): public showcase of Skerne's architecture, capabilities, technical guarantees, and community proposals across two views:
+  1. **Product**: live interactive particle sculpture (`SculptureMap.tsx`, reusing the home page's `src/trilogy/sculpture/` engine, with a `1440×620` desktop layout and a `680×620` compact mobile layout) paired with an attached 7-area rail (`01 Computers`, `02 Record`, `03 Rules & secrets`, `04 Checkpoints & forks`, `05 Extensions`, `06 App & CLI`, `07 Engine & checks`); below it sits the searchable Capabilities grid (`All`, `Built`, `Proposed`) with focused area drill-down and community feature proposals (`workshop:suggestion`).
+  2. **Technical**: the Guarantees ledger (`Validated` / `Not yet` / `All`) linking directly to verification files on GitHub, and searchable Decisions & technical proposals (`Open`, `Decided`, `Proposed` via `workshop:technical`).
   Anyone signed in with GitHub can upvote, comment on any feature, decision, or proposal, and submit feature or technical proposals via `+ Propose`. Decisions are taken by the owner outside the browser (`plan take` / `plan drop`); the Workshop never commits to the repository.
 - **Films** (`/films/<id>/`, made by `scripts/films.mjs`): standalone film player pages. See [Films](#films).
 
@@ -49,13 +48,13 @@ npm --prefix website test
 
 At build time, `vite.config.ts` reads `plan/` (or `WORKSHOP_PLAN`) through `tools/plan/read` and validates it with `tools/plan/check` (`src/workshop/data.ts`), exposing `virtual:workshop-data` (parts, stages, entries, properties/guarantees, principles, `hasMap`) and lazy `virtual:workshop-notes`. Any `plan check` error stops the build.
 
-`npm run build` runs `scripts/prerender.mjs`, writing the initial Map view markup into `#workshop-root`, the sign-in button into `#workshop-account`, and a plain fallback list (`NoScript.tsx`) into `<noscript id="workshop-noscript">` inside `dist/workshop/index.html`. `takeover.ts` swaps the hydrated React tree in synchronously so first paint stays stable; `Boundary.tsx` renders a plain fallback list if the client crashes.
+`npm run build` runs `scripts/prerender.mjs`, writing the initial Product view markup into `#workshop-root`, the sign-in button into `#workshop-account`, and a plain fallback list (`NoScript.tsx`) into `<noscript id="workshop-noscript">` inside `dist/workshop/index.html`. `takeover.ts` swaps the hydrated React tree in synchronously so first paint stays stable; `Boundary.tsx` renders a plain fallback list if the client crashes.
 
 Shareable URL hashes (`routes.ts`):
-- `#map/<part>` and `#<part>/<featureId>`
-- `#features`, `#features/built`, `#features/v0.1`, `#features/proposed`, `#features/<pillarId>`
-- `#technical`, `#technical/proposed`, `#technical/<decisionId>`
-- Legacy links (`#suggested`, `#product`, `#<part>/<entryId>`) resolve to their matching view.
+- `#area/<areaId>` and `#area/<areaId>/<featureId>`
+- `#built` and `#proposed`
+- `#technical`, `#technical/decided`, `#technical/proposed`, `#technical/<decisionId>`
+- Legacy links (`#map/*`, `#features/*`, `#v0.1`, `#suggested`, `#product`, `#<part>/<entryId>`) resolve to their matching view.
 
 ## Storage & API
 

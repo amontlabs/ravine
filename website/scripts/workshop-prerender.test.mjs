@@ -37,20 +37,19 @@ await run(process.execPath, [join(website, 'scripts', 'prerender.mjs'), dist], {
 const html = await readFile(join(dist, 'workshop', 'index.html'), 'utf8');
 const between = (open, close) => html.slice(html.indexOf(open) + open.length, html.indexOf(close, html.indexOf(open)));
 
-test('the built page holds the Workshop header, views switch, propose button, and part cards for the sample plan', () => {
+test('the built page holds the Workshop header, views switch, propose button, and capability cells for the sample plan', () => {
   const root = between('<div id="workshop-root" data-prerendered>', '<noscript');
   assert.match(root, /^<div class="ws">/);
   assert.match(root, /<h1 class="ws-h1">Workshop<\/h1>/);
   assert.match(root, /role="tablist" aria-label="Workshop views"/);
-  assert.match(root, />Map<\/button>/);
-  assert.match(root, />Features<\/button>/);
+  assert.match(root, />Product<\/button>/);
   assert.match(root, />Technical<\/button>/);
   assert.match(root, /\+ Propose<\/button>/);
-  // The sample plan lacks Skerne's 13 parts, so it renders the card stack without the Skerne SVG diagram.
-  assert.doesNotMatch(root, /ws-map-svg/);
-  assert.match(root, /ws-mobile-parts is-always/);
+  // The sample plan lacks Skerne's 13 parts, so it skips the Skerne sculpture canvas and renders fallback cells.
+  assert.doesNotMatch(root, /ws-map-stage/);
+  assert.match(root, /ws-pillar-grid/);
   for (const part of parts) {
-    assert.match(root, new RegExp(`data-part="${part.id}"`), `card for ${part.id}`);
+    assert.match(root, new RegExp(`data-part="${part.id}"`), `cell for ${part.id}`);
     assert.ok(root.includes(escape(part.title)), `title of ${part.id}`);
   }
   assert.doesNotMatch(root, /ws-inline-account|Sign in/);

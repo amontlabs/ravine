@@ -78,68 +78,58 @@ afterEach(() => {
 });
 
 describe('Workshop App', () => {
-  it('renders the planar Map view, switches inspected parts, expands a feature, and supports voting & commenting', async () => {
+  it('renders the interactive sculpture + 7 capability areas, focuses an area, expands a feature, and supports voting & commenting', async () => {
     const user = userEvent.setup();
     render(<App data={REAL_DATA} accountSlot={false} loadNotes={async () => ({ 'engine-program-and-clients': 'Engine notes text.' })} />);
 
     expect(screen.getByRole('heading', { name: 'Workshop' })).toBeInTheDocument();
-    expect(screen.getByRole('img', { name: /Skerne spatial architecture map/i })).toBeInTheDocument();
+    expect(document.querySelector('.ws-map-stage')).not.toBeNull();
+    expect(document.querySelectorAll('.ws-zone-tab')).toHaveLength(7);
+    expect(document.querySelectorAll('.ws-pillar-cell')).toHaveLength(7);
 
-    // Default inspector shows The engine and its built feature.
-    const inspector = document.querySelector('.ws-inspector') as HTMLElement;
-    expect(within(inspector).getByRole('heading', { name: 'The engine' })).toBeInTheDocument();
-
-    // Click the built feature inside the inspector to open details + comments + notes.
-    await user.click(within(inspector).getByRole('button', { name: /The engine and the programs that follow it/ }));
-    await waitFor(() => expect(screen.getByText('Great foundation.')).toBeInTheDocument());
-
-    // Vote and comment on the feature.
-    const detail = inspector.querySelector('.ws-insp-detail') as HTMLElement;
-    const voteBtn = within(detail).getByRole('button', { name: /^Vote \(/ });
-    await user.click(voteBtn);
-    await waitFor(() => expect(api.vote).toHaveBeenCalledWith({ entry: 'engine-program-and-clients' }, true));
-
-    const input = within(detail).getByPlaceholderText('Add a comment on this feature…');
-    await user.type(input, 'Looks super clean!');
-    await user.click(within(detail).getByRole('button', { name: 'Comment' }));
-    await waitFor(() => expect(api.comment).toHaveBeenCalledWith({ entry: 'engine-program-and-clients' }, 'Looks super clean!'));
-
-    // Click another block on the SVG map (The boundary) to switch the inspector.
-    const boundaryNode = document.querySelector('.ws-map-svg [data-part="boundary"]') as Element;
-    await user.click(boundaryNode);
-    expect(within(document.querySelector('.ws-inspector') as HTMLElement).getByRole('heading', { name: 'The boundary' })).toBeInTheDocument();
-  });
-
-  it('switches to Features view with 6 product pillars, drill-down, v0.1 release lens, search, and proposals', async () => {
-    const user = userEvent.setup();
-    render(<App data={REAL_DATA} accountSlot={false} />);
-
-    await user.click(screen.getByRole('tab', { name: 'Features' }));
-
-    // 6 visual pillars in Full product view.
-    expect(document.querySelectorAll('.ws-pillar')).toHaveLength(6);
-    expect(screen.getByText('Isolated computers & agents')).toBeInTheDocument();
-    expect(screen.getByText('Boundary, network & secrets')).toBeInTheDocument();
+    // Community feature proposals appear in Product view.
     await waitFor(() => expect(screen.getByText('Start a task from Slack')).toBeInTheDocument());
 
-    // Switch to v0.1 lens.
-    await user.click(screen.getByRole('button', { name: /^v0\.1 \(/ }));
-    expect(screen.getByRole('heading', { name: /v0\.1 · First release/ })).toBeInTheDocument();
+    // Focus area 07 (Engine & checks) via the sculpture zone strip.
+    const coreTab = document.querySelector('.ws-zone-tab[data-area="core"]') as HTMLElement;
+    await user.click(coreTab);
+    expect(screen.getByRole('heading', { name: 'Engine & checks' })).toBeInTheDocument();
 
-    // Search across features.
+    // Expand the built engine feature to load comments, vote, and comment.
+    await user.click(screen.getByRole('button', { name: /The engine and the programs that follow it/ }));
+    await waitFor(() => expect(screen.getByText('Great foundation.')).toBeInTheDocument());
+
+    const row = document.getElementById('entry-engine-program-and-clients') as HTMLElement;
+    await user.click(within(row).getByRole('button', { name: /^Vote \(/ }));
+    await waitFor(() => expect(api.vote).toHaveBeenCalledWith({ entry: 'engine-program-and-clients' }, true));
+
+    const input = within(row).getByPlaceholderText('Add a comment on this feature…');
+    await user.type(input, 'Looks super clean!');
+    await user.click(within(row).getByRole('button', { name: 'Comment' }));
+    await waitFor(() => expect(api.comment).toHaveBeenCalledWith({ entry: 'engine-program-and-clients' }, 'Looks super clean!'));
+
+    // Switch to Built lens & test feature search.
+    const lensGroup = screen.getByRole('group', { name: 'Capability lens' });
+    await user.click(within(lensGroup).getByRole('button', { name: /^Built / }));
+    expect(screen.getByRole('heading', { name: 'Built in main' })).toBeInTheDocument();
+
     await user.type(screen.getByLabelText('Search features'), 'checkpoint');
-    expect(screen.getByRole('heading', { name: /for “checkpoint”/ })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /Search “checkpoint”/ })).toBeInTheDocument();
   });
 
-  it('switches to Technical view with 4 stack cards, Guarantees filter with GitHub code links, and Decisions search', async () => {
+  it('switches to Technical view with Guarantees ledger, curated open decisions, proposals, and full search', async () => {
     const user = userEvent.setup();
     render(<App data={REAL_DATA} accountSlot={false} />);
 
     await user.click(screen.getByRole('tab', { name: 'Technical' }));
 
-    expect(document.querySelectorAll('.ws-stack-card')).toHaveLength(4);
     expect(screen.getByRole('heading', { name: 'Guarantees' })).toBeInTheDocument();
     expect(document.querySelectorAll('.ws-code-pill').length).toBeGreaterThan(0);
+
+    // Open decisions stay curated instead of dumping hundreds of uncurated rows.
+    const openRows = document.querySelectorAll('.ws-rows .ws-row-item');
+    expect(openRows.length).toBeGreaterThan(0);
+    expect(openRows.length).toBeLessThanOrEqual(20);
 
     // Toggle Guarantees to Not yet.
     await user.click(screen.getByRole('button', { name: /^Not yet \(/ }));
