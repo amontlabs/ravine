@@ -303,7 +303,7 @@ pub fn reachOf(effect: *const core.Effect) Reach {
     };
 }
 
-/// The driver `silo-engine` runs with until the helpers land: it completes the effects that
+/// The driver `skerne-engine` runs with until the helpers land: it completes the effects that
 /// change only the engine's metadata, and fails every other one as `driver_unavailable`.
 pub const LocalDriver = struct {
     /// Effects failed because no helper exists yet.

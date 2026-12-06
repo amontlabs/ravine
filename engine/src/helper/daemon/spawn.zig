@@ -218,7 +218,7 @@ test "a child keeps no descriptor of the helper, gets a clean environment and st
     try testing.expect(!flags.setsid);
     try testing.expect(!flags.setpgroup);
     try testing.expect(envAllowed("PATH=/bin"));
-    try testing.expect(!envAllowed("SILO_SECRET=x"));
+    try testing.expect(!envAllowed("SKERNE_SECRET=x"));
     try testing.expect(!envAllowed("PATH"));
     const leaky = [_:null]?[*:0]const u8{"DYLD_INSERT_LIBRARIES=/x"};
     try testing.expectError(error.BadSpec, spawn(.{ .path = "/bin/sh", .argv = &[_:null]?[*:0]const u8{"sh"}, .env = &leaky }));

@@ -1,5 +1,5 @@
-//! The way from `silo proxy` to a computer's SSH server. A computer's helper listens on a Unix
-//! socket of the data directory (`h/<hex16>.sock`, `io.socket.helperSocketPath`). `silo proxy` sends it one line,
+//! The way from `skerne proxy` to a computer's SSH server. A computer's helper listens on a Unix
+//! socket of the data directory (`h/<hex16>.sock`, `io.socket.helperSocketPath`). `skerne proxy` sends it one line,
 //! `{"connect":{"port":22}}`, and the helper answers with one byte and the descriptor of its
 //! connection to the computer's SSH server, passed over the socket (`SCM_RIGHTS`). No port of
 //! the Mac listens for SSH. What a helper answers that is not a descriptor is a refusal.
@@ -13,7 +13,7 @@ const socket = io.socket;
 
 pub const Fd = sys.Fd;
 
-/// How long `silo proxy` waits for the helper to answer: the computer may be starting.
+/// How long `skerne proxy` waits for the helper to answer: the computer may be starting.
 pub const answer_ms = 30_000;
 
 pub const Error = error{
@@ -65,7 +65,7 @@ pub const Helpers = struct {
     }
 };
 
-/// What `silo proxy` asks.
+/// What `skerne proxy` asks.
 pub const request = "{\"connect\":{\"port\":22}}\n";
 
 const testing = std.testing;

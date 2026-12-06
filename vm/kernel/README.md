@@ -1,4 +1,4 @@
-# Silo's arm64 Linux kernel
+# Skerne's arm64 Linux kernel
 
 Run `./build.sh WORKDIR` on arm64 Linux with a kernel build toolchain, curl, patch and xz.
 The script checks the Linux 6.12.119 archive by SHA-256, applies `patches/` in numeric

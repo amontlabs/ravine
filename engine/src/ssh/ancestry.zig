@@ -1,4 +1,4 @@
-//! The ssh programs above `silo proxy`, read from the system. `-J` and `ProxyJump` run an `ssh
+//! The ssh programs above `skerne proxy`, read from the system. `-J` and `ProxyJump` run an `ssh
 //! -W` for each hop, and that inner ssh is the parent of the proxy; the ssh that jumped is its
 //! parent, and says what the whole connection forwards. A wrapper may stand between them. So the
 //! chain is read from the proxy's parent upward, through programs that are no ssh, for at most

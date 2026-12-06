@@ -9,7 +9,7 @@
 //!   (`boundaryLine`);
 //! - **the disk tap** (`outside_fact: disk_tap`): each file fact the journal's observer gives, as
 //!   `file_change`, and each gap it gives as `disk_gap` (`fileChange`, `diskGap`);
-//! - **Silo's kernel** (`inside_report: kernel_ring`): each record of the report rings, as
+//! - **Skerne's kernel** (`inside_report: kernel_ring`): each record of the report rings, as
 //!   `process`, `file` or `connection` (`kernelLine`). These are reports: the recorder marks
 //!   them so.
 //!
@@ -1029,7 +1029,7 @@ fn writeDiskGap(jw: *std.json.Stringify, g: observer.Gap) std.Io.Writer.Error!vo
 }
 
 // ---------------------------------------------------------------------------------------------
-// Lines of Silo's kernel
+// Lines of Skerne's kernel
 // ---------------------------------------------------------------------------------------------
 
 /// A record of the report rings as a line: `process` for a process's life and a touch of one
@@ -1420,7 +1420,7 @@ test "a flood of ordinary lines leaves the room kept for the lines that must not
 }
 
 test "a flood of the kernel's file reports never crowds out a process's life, and the boundary's decisions keep their room" {
-    const link = try Link.create(testing.allocator, "/nowhere-silo-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64 });
+    const link = try Link.create(testing.allocator, "/nowhere-skerne-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64 });
     defer link.destroy();
     const tap = link.kernelTap();
     var r: ring_drain.Record = .{ .ring = .file, .seq = 0, .kind = .write, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 5, .gen = 1, .tid = 3, .dev = 1, .aux32 = 0, .aux = 0, .text = "", .text_whole = true, .passed_over_before = 0 };

@@ -1,4 +1,4 @@
-//! How to use `silo`, a group or an action, printed from the table (`--help`), and what is wrong
+//! How to use `skerne`, a group or an action, printed from the table (`--help`), and what is wrong
 //! with a command line, said in a sentence.
 
 const std = @import("std");
@@ -80,7 +80,7 @@ fn inAnyForm(s: *const table.Spec, name: []const u8) bool {
 /// one of its forms.
 fn writeUsageLine(w: *Writer, action: Action, only: ?[]const []const u8) Error!void {
     const s = table.specOf(action);
-    try w.print("silo {s} {s}", .{ @tagName(table.groupOf(action)), table.nameOf(action) });
+    try w.print("skerne {s} {s}", .{ @tagName(table.groupOf(action)), table.nameOf(action) });
     for (s.params) |*p| {
         var required = p.required;
         if (only) |form| {
@@ -121,15 +121,15 @@ pub fn writeUsageIndented(w: *Writer, action: Action, indent: []const u8) Error!
 pub fn writeHelp(w: *Writer, scope: parse.Scope) Error!void {
     if (scope.action) |a| return writeActionHelp(w, a);
     if (scope.group) |g| return writeGroupHelp(w, g);
-    return writeSiloHelp(w);
+    return writeSkerneHelp(w);
 }
 
-fn writeSiloHelp(w: *Writer) Error!void {
+fn writeSkerneHelp(w: *Writer) Error!void {
     try w.writeAll(
-        \\silo calls Silo's engine on this Mac, through the same API as the Mac app. It prints
+        \\skerne calls Skerne's engine on this Mac, through the same API as the Mac app. It prints
         \\plain text for you, and one JSON object per line with --json.
         \\
-        \\Usage: silo <group> <action> [arguments] [flags]
+        \\Usage: skerne <group> <action> [arguments] [flags]
         \\
         \\Groups:
         \\
@@ -140,14 +140,14 @@ fn writeSiloHelp(w: *Writer) Error!void {
         try w.splatByteAll(' ', 13 - name.len);
         try w.print("{s}\n", .{table.groupAbout(g)});
     }
-    try w.writeAll("\nsilo proxy <computer> is no group: ssh runs it as the ProxyCommand of the entries Silo writes\nfor your SSH settings, and it checks each connection before it hands it over. Beside LANG, LC_* and\nGIT_PROTOCOL, it sends no variable of your Mac unless it is given --allow-env <pattern>.\n");
+    try w.writeAll("\nskerne proxy <computer> is no group: ssh runs it as the ProxyCommand of the entries Skerne writes\nfor your SSH settings, and it checks each connection before it hands it over. Beside LANG, LC_* and\nGIT_PROTOCOL, it sends no variable of your Mac unless it is given --allow-env <pattern>.\n");
     try w.writeAll("\nFlags of every command:\n");
     for (&table.global_params) |*p| try writeParamLine(w, p);
     try writeExitCodes(w);
     try w.writeAll(
         \\
         \\Names are written with _ as the engine's API names them, and - is read as _:
-        \\ssh-info is ssh_info. Run silo <group> --help for a group's actions, and silo --llms
+        \\ssh-info is ssh_info. Run skerne <group> --help for a group's actions, and skerne --llms
         \\for all of this as JSON.
         \\
     );
@@ -159,13 +159,13 @@ fn writeExitCodes(w: *Writer) Error!void {
 }
 
 fn writeGroupHelp(w: *Writer, g: api.Group) Error!void {
-    try w.print("silo {s}: {s}\n\nUsage: silo {s} <action> [arguments] [flags]\n\nActions:\n", .{ @tagName(g), table.groupAbout(g), @tagName(g) });
+    try w.print("skerne {s}: {s}\n\nUsage: skerne {s} <action> [arguments] [flags]\n\nActions:\n", .{ @tagName(g), table.groupAbout(g), @tagName(g) });
     for (std.enums.values(Action)) |a| {
         if (table.groupOf(a) != g) continue;
         try writeUsageIndented(w, a, "  ");
         try w.print("      {s}\n", .{table.specOf(a).about});
     }
-    try w.print("\nRun silo {s} <action> --help for an action's arguments and flags.\n", .{@tagName(g)});
+    try w.print("\nRun skerne {s} <action> --help for an action's arguments and flags.\n", .{@tagName(g)});
 }
 
 fn writeParamLine(w: *Writer, p: *const Param) Error!void {
@@ -188,7 +188,7 @@ fn writeParamLine(w: *Writer, p: *const Param) Error!void {
 
 fn writeActionHelp(w: *Writer, a: Action) Error!void {
     const s = table.specOf(a);
-    try w.print("silo {s} {s}: {s}\n\nUsage:\n", .{ @tagName(table.groupOf(a)), table.nameOf(a), s.about });
+    try w.print("skerne {s} {s}: {s}\n\nUsage:\n", .{ @tagName(table.groupOf(a)), table.nameOf(a), s.about });
     try writeUsageIndented(w, a, "  ");
     var args: usize = 0;
     var flags: usize = 0;
@@ -209,7 +209,7 @@ fn writeActionHelp(w: *Writer, a: Action) Error!void {
         for (s.refusals, 0..) |code, i| try w.print("{s} {s}", .{ if (i == 0) "" else ",", @tagName(code) });
         try w.writeAll(", and those of every call.\n");
     }
-    try w.writeAll("Run silo --help for the flags of every command and the exit codes.\n");
+    try w.writeAll("Run skerne --help for the flags of every command and the exit codes.\n");
 }
 
 /// What an action prints with `--json`, in a sentence.
@@ -303,7 +303,7 @@ pub fn writeProblem(w: *Writer, u: *const parse.Usage) Error!void {
             try w.writeAll(".");
             if (scope.action == null) try w.writeAll(" An action's flags come after the action.");
         },
-        .secret_value_flag => try w.writeAll("A secret's value is never given as an argument, where other programs and the shell's history can read it. Type it at the prompt silo secrets add shows, or give --value-stdin or --value-fd."),
+        .secret_value_flag => try w.writeAll("A secret's value is never given as an argument, where other programs and the shell's history can read it. Type it at the prompt skerne secrets add shows, or give --value-stdin or --value-fd."),
         .global_value => |name| {
             if (std.mem.eql(u8, name, "data")) return w.writeAll("--data needs a directory.");
             try w.print("--{s} takes no value.", .{name});
@@ -393,7 +393,7 @@ pub fn writeProblem(w: *Writer, u: *const parse.Usage) Error!void {
             try w.writeAll(" does not exist.");
         },
         .path_too_long => try w.print("--dest-path, made absolute, is longer than {d} bytes.", .{api.Path.capacity}),
-        .proxy_usage => try w.writeAll("silo proxy takes one computer id: silo proxy <computer> [--data <dir>] [--allow-env <pattern>]... ssh runs it as the ProxyCommand of a Silo entry."),
+        .proxy_usage => try w.writeAll("skerne proxy takes one computer id: skerne proxy <computer> [--data <dir>] [--allow-env <pattern>]... ssh runs it as the ProxyCommand of a Skerne entry."),
     }
 }
 
@@ -410,17 +410,17 @@ test "the usage of an action is written from the table" {
     try writeUsage(&aw.writer, .record_query);
     try writeUsage(&aw.writer, .receipts_get);
     try testing.expectEqualStrings(
-        \\silo secrets add <name> --host <host>... [--value-stdin] [--value-fd <fd>]
-        \\silo record query [<computer>] [--since <time>] [--until <time>] [--kind <kind>]... [--is <is>] [--limit <limit>] [--after <after>]
-        \\silo receipts get <receipt>
-        \\silo receipts get --computer <computer> --from <from> --to <to>
+        \\skerne secrets add <name> --host <host>... [--value-stdin] [--value-fd <fd>]
+        \\skerne record query [<computer>] [--since <time>] [--until <time>] [--kind <kind>]... [--is <is>] [--limit <limit>] [--after <after>]
+        \\skerne receipts get <receipt>
+        \\skerne receipts get --computer <computer> --from <from> --to <to>
         \\
     , aw.written());
     aw.clearRetainingCapacity();
     try writeUsage(&aw.writer, .receipts_export);
     try testing.expectEqualStrings(
-        \\silo receipts export <receipt> [--format <format>] [--include-record] [--include-diffs] [--dest-path <path>]
-        \\silo receipts export --computer <computer> --from <from> --to <to> [--format <format>] [--include-record] [--include-diffs] [--dest-path <path>]
+        \\skerne receipts export <receipt> [--format <format>] [--include-record] [--include-diffs] [--dest-path <path>]
+        \\skerne receipts export --computer <computer> --from <from> --to <to> [--format <format>] [--include-record] [--include-diffs] [--dest-path <path>]
         \\
     , aw.written());
 }

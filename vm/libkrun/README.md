@@ -2,7 +2,7 @@
 
 libkrun is the virtual machine monitor of a Linux computer on a Mac: it runs the guest kernel on
 Hypervisor.framework and gives it its disk, its network link, its consoles and its vsock
-connections to the Mac. Silo runs [libkrun](https://github.com/libkrun/libkrun) with the patches
+connections to the Mac. Skerne runs [libkrun](https://github.com/libkrun/libkrun) with the patches
 here.
 
 ## Base

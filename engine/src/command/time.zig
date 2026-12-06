@@ -1,4 +1,4 @@
-//! Times given to `silo` (`--since`, `--until`): RFC 3339, as the record writes them
+//! Times given to `skerne` (`--since`, `--until`): RFC 3339, as the record writes them
 //! (`2026-11-30T09:00:00.123456789Z`), or shorter, with a fraction of a second of up to nine
 //! digits or none, and `Z` or an offset such as `+01:00`. A time is read into nanoseconds since
 //! 1970 in UTC, which is what the engine's queries take.

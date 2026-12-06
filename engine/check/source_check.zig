@@ -141,7 +141,7 @@ pub const Zone = enum {
     recorder,
     drivers,
     client,
-    /// `silo`, the command (`src/command/`).
+    /// `skerne`, the command (`src/command/`).
     command,
     receipts,
     io,
@@ -1902,7 +1902,7 @@ fn rulesWithoutPlant(report: *const Report) usize {
 
 /// Tests skipped on purpose: each file that can skip one, and why.
 const skips_on_purpose = [_]struct { path: []const u8, reason: []const u8 }{
-    .{ .path = "test/record_version_test.zig", .reason = "writes the fixture of an old record only when SILO_WRITE_RECORD_FIXTURE names where" },
+    .{ .path = "test/record_version_test.zig", .reason = "writes the fixture of an old record only when SKERNE_WRITE_RECORD_FIXTURE names where" },
     .{ .path = "src/io/macos.zig", .reason = "opens Security and CoreFoundation, which only a Mac has" },
     .{ .path = "test/auth_hostile.zig", .reason = "starts a second real process whose audit token only a Mac's kernel gives: skipped off a Mac only" },
     .{ .path = "src/io/peer_auth.zig", .reason = "reads a peer's audit token and code signature, which only a Mac gives: skipped off a Mac only, and a failure on one" },
@@ -2007,10 +2007,10 @@ const Module = struct {
     tested: bool,
     /// Whether `zig build test -Dlimits_profile=tiny` runs this module's tests (default `true`).
     tiny: bool = true,
-    /// Whether the module imports `silo_client_h` or `silo_bin`.
+    /// Whether the module imports `skerne_client_h` or `skerne_bin`.
     header: bool = false,
-    silo_bin: bool = false,
-    /// Whether any boolean flag (`tested`, `tiny`, `header`, `silo_bin`) is not a literal `true`/`false`.
+    skerne_bin: bool = false,
+    /// Whether any boolean flag (`tested`, `tiny`, `header`, `skerne_bin`) is not a literal `true`/`false`.
     non_literal_flags: bool = false,
     /// Whether it imports no module: `.imports = &.{}`.
     imports_none: bool = false,
@@ -2106,8 +2106,8 @@ fn modulesOf(gpa: std.mem.Allocator, tree: *const Ast, out: *std.ArrayList(Modul
                 if (std.mem.eql(u8, name, "header")) {
                     if (parseBool(tree, field)) |b| m.header = b else m.non_literal_flags = true;
                 }
-                if (std.mem.eql(u8, name, "silo_bin")) {
-                    if (parseBool(tree, field)) |b| m.silo_bin = b else m.non_literal_flags = true;
+                if (std.mem.eql(u8, name, "skerne_bin")) {
+                    if (parseBool(tree, field)) |b| m.skerne_bin = b else m.non_literal_flags = true;
                 }
                 if (std.mem.eql(u8, name, "imports")) {
                     // `&.{}`: four tokens, and nothing between the braces.
@@ -2484,7 +2484,7 @@ fn checkProtocolIndependence(gpa: std.mem.Allocator, files: *const Files, say: b
 }
 
 /// Checks every module with `.tiny = false` in `build.zig` is truly independent of
-/// `limits_profile` and `core/limits.zig`: it is not `engine`, does not import `silo_bin` or the
+/// `limits_profile` and `core/limits.zig`: it is not `engine`, does not import `skerne_bin` or the
 /// C header, only imports `"engine"` or other `.tiny = false` modules via a literal list, never
 /// reaches `build_options`, `limits_profile` or `src/core/`, and uses `"engine"` only as
 /// `@import("engine").api`.
@@ -2507,9 +2507,9 @@ fn checkTinyExclusions(gpa: std.mem.Allocator, files: *const Files, modules: []c
             problems += 1;
             if (say) std.debug.print("build.zig: module {s} cannot have .tiny = false\n", .{m.name});
         }
-        if (m.header or m.silo_bin) {
+        if (m.header or m.skerne_bin) {
             problems += 1;
-            if (say) std.debug.print("build.zig: module {s} has .tiny = false while using header or silo_bin\n", .{m.name});
+            if (say) std.debug.print("build.zig: module {s} has .tiny = false while using header or skerne_bin\n", .{m.name});
         }
         if (!m.imports_literal) {
             problems += 1;
@@ -3861,7 +3861,7 @@ test "tiny-profile exclusions are refused whenever a module or protocol depends 
     }
 
     // Bad `build.zig` exclusions: marking `engine`, importing a `.tiny = true` module,
-    // non-literal `.imports`, or `.silo_bin = true`.
+    // non-literal `.imports`, or `.skerne_bin = true`.
     for ([_][]const u8{
         // `engine` marked `.tiny = false`.
         \\const modules = [_]Mod{
@@ -3891,11 +3891,11 @@ test "tiny-profile exclusions are refused whenever a module or protocol depends 
         \\};
         \\fn engineModule(b: *Build) *Module { return b.createModule(.{}); }
         ,
-        // `rec` has `.silo_bin = true`.
+        // `rec` has `.skerne_bin = true`.
         \\const modules = [_]Mod{
         \\    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{} },
         \\    .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"}, .tiny = false },
-        \\    .{ .name = "rec", .root = "src/rec/rec.zig", .imports = &.{"engine"}, .tiny = false, .silo_bin = true },
+        \\    .{ .name = "rec", .root = "src/rec/rec.zig", .imports = &.{"engine"}, .tiny = false, .skerne_bin = true },
         \\    .{ .name = "loop", .root = "src/loop/loop.zig", .imports = &.{"engine"} },
         \\};
         \\fn engineModule(b: *Build) *Module { return b.createModule(.{}); }

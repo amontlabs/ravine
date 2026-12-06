@@ -36,9 +36,9 @@ pub const Is = enum { fact, report };
 pub const Source = union(enum) {
     /// An event of the engine, by its number in its history: a fact.
     engine_event: struct { seq: u64, history: u128 },
-    /// Something Silo sees from outside the computer: a fact.
+    /// Something Skerne sees from outside the computer: a fact.
     outside_fact: Outside,
-    /// Something a program inside the computer told Silo: a report, never a fact.
+    /// Something a program inside the computer told Skerne: a report, never a fact.
     inside_report: Inside,
 
     /// Who sees from outside the computer.
@@ -1119,7 +1119,7 @@ pub const Query = struct {
 };
 
 /// The kinds of line a query can ask for, by bit (`api.RecordKind`): what a computer did, seen
-/// from outside, what Silo did, and what a program inside reported.
+/// from outside, what Skerne did, and what a program inside reported.
 pub const KindIndex = enum(u6) { model_call = 0, tool_call = 1, file_change = 2, host_reached = 3, control = 4, gap = 5, report = 6 };
 
 pub fn kindIndex(is_report: bool, kind: []const u8) KindIndex {

@@ -1,5 +1,5 @@
 //! The helper driver against fake helpers: each one holds its computer's lock and serves its
-//! control socket in this process, as a booted `silo-helper` does, and answers as each test says.
+//! control socket in this process, as a booted `skerne-helper` does, and answers as each test says.
 //! The tests that launch a helper as a process of its own run only on a Mac, where the helper's
 //! `posix_spawn` runs.
 
@@ -793,7 +793,7 @@ test "a setup makes the computer's private folder, its disk from the base, its l
         .limited => {},
         .closed, .open => return error.TestUnexpectedResult,
     }
-    // The managed SSH entries hold the computer, through `silo proxy`.
+    // The managed SSH entries hold the computer, through `skerne proxy`.
     var ssh_buf: sys.PathBuf = undefined;
     const text = try readAll(try sys.pathZ(&ssh_buf, "{s}/ssh/config", .{b.tmp.path()}));
     defer testing.allocator.free(text);
@@ -839,13 +839,13 @@ test "a start leases the generation and its policy, finds its helper booted, and
     try testing.expectEqual(@as(u64, 5), f.secret_id);
     try testing.expectEqualStrings("ghp_value", f.secret_value[0..f.secret_len]);
     try testing.expectEqualStrings("gh", f.secret_name[0..f.secret_name_len]);
-    try testing.expectEqualStrings("silo-secret-5", f.secret_placeholder[0..f.secret_placeholder_len]);
+    try testing.expectEqualStrings("skerne-secret-5", f.secret_placeholder[0..f.secret_placeholder_len]);
     try testing.expectEqual(@as(?u32, 4), b.driver.watching(3));
 }
 
 test "a start whose helper cannot be launched is given up, its lease fenced, and fails since the lock is free" {
     var b: Bench = undefined;
-    try b.make(.{ .start_timeout_ms = 200, .helper_bin = "/nonexistent/silo-helper" });
+    try b.make(.{ .start_timeout_ms = 200, .helper_bin = "/nonexistent/skerne-helper" });
     defer b.deinit();
     try b.setUp(2, "main", .open);
     try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(2), .helper_gen = 1, .policy_epoch = 1 } }));
@@ -1206,10 +1206,10 @@ test "on a Mac: a helper launched by the driver boots, a narrowing it fails ends
     // The helper program: it records its arguments, and holds the lifeline's read end until the
     // engine closes the write end, then says so.
     var script_buf: sys.PathBuf = undefined;
-    const script = try b.tmp.sub(&script_buf, "silo-helper");
+    const script = try b.tmp.sub(&script_buf, "skerne-helper");
     var text_buf: [1024]u8 = undefined;
     const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\n( cat <&3 > /dev/null; echo cut >> {s}/cut ) &\necho \"$@\" > {s}/args\nexit 0\n", .{ b.tmp.path(), b.tmp.path() });
-    try sys.writeFileAtomic(b.tmp.path(), "silo-helper", text);
+    try sys.writeFileAtomic(b.tmp.path(), "skerne-helper", text);
     try sys.chmod(script, 0o700);
     b.driver.config.helper_bin = script;
     try b.setUp(1, "main", .limited);
@@ -1300,7 +1300,7 @@ test "on a Mac: a launchd helper's job is written and bootstrapped through launc
     var plist_buf: sys.PathBuf = undefined;
     const plist = try readAll(try sys.pathZ(&plist_buf, "{s}/helper.plist", .{dir}));
     defer testing.allocator.free(plist);
-    try testing.expect(holds(plist, "<string>dev.silo.helper.0000000000000001</string>"));
+    try testing.expect(holds(plist, "<string>com.amontlabs.skerne.helper.0000000000000001</string>"));
     try testing.expect(!holds(plist, "--lifeline"));
     const log = try readAll(log_path);
     defer testing.allocator.free(log);
@@ -1334,10 +1334,10 @@ test "on a Mac: a restore of a paused computer whose new helper does not pause s
     try b.make(.{});
     defer b.deinit();
     var script_buf: sys.PathBuf = undefined;
-    const script = try b.tmp.sub(&script_buf, "silo-helper");
+    const script = try b.tmp.sub(&script_buf, "skerne-helper");
     var text_buf: [512]u8 = undefined;
     const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$@\" > {s}/args\nexit 0\n", .{b.tmp.path()});
-    try sys.writeFileAtomic(b.tmp.path(), "silo-helper", text);
+    try sys.writeFileAtomic(b.tmp.path(), "skerne-helper", text);
     try sys.chmod(script, 0o700);
     b.driver.config.helper_bin = script;
     try b.setUp(1, "main", .open);
@@ -1474,7 +1474,7 @@ test "a helper adopted after a restart that refuses its lifeline while gvproxy s
     try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
 }
 
-test "a computer's SSH: its alias, its user, and a command that names Silo's entries until the user's settings include them first" {
+test "a computer's SSH: its alias, its user, and a command that names Skerne's entries until the user's settings include them first" {
     var b: Bench = undefined;
     try b.make(.{});
     defer b.deinit();
@@ -1492,7 +1492,7 @@ test "a computer's SSH: its alias, its user, and a command that names Silo's ent
     // No settings file: not installed.
     var info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("main", info.ssh_alias.slice());
-    try testing.expectEqualStrings("silo", info.user.slice());
+    try testing.expectEqualStrings("skerne", info.user.slice());
     try testing.expect(!info.config_installed);
     try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "ssh -F \"{s}\" main", .{entries}), info.ssh_command.slice());
 
@@ -1525,7 +1525,7 @@ fn writeUserConfig(path: [:0]const u8, text: []const u8) !void {
 
 const test_identity = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
 /// An `ssh-ed25519` public key as a `.pub` file holds it: the base64 of its 51-byte blob.
-const test_host_key = b64Of("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" ++ "silo-test-host-key-0123456789abc");
+const test_host_key = b64Of("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" ++ "skerne-test-host-key-0123456789abc");
 
 fn b64Of(comptime blob: []const u8) *const [std.base64.standard.Encoder.calcSize(blob.len)]u8 {
     const encoded = comptime blk: {
@@ -1552,7 +1552,7 @@ test "a setup gives the computer the base's SSH key and pins the base's host key
     var b: Bench = undefined;
     try b.make(.{});
     defer b.deinit();
-    try writeSidecars(&b, "ssh-ed25519 " ++ test_host_key ++ " root@silo-base\n");
+    try writeSidecars(&b, "ssh-ed25519 " ++ test_host_key ++ " root@skerne-base\n");
     try b.setUp(7, "main", .limited);
     var dir_buf: sys.PathBuf = undefined;
     const dir = try computerDir(&dir_buf, b.tmp.path(), 7);
@@ -1569,20 +1569,20 @@ test "a setup gives the computer the base's SSH key and pins the base's host key
     const kh = try readAll(kh_path);
     defer testing.allocator.free(kh);
     // Named by the alias the managed entry gives as HostKeyAlias, the comment left out.
-    try testing.expectEqualStrings("silo-7 ssh-ed25519 " ++ test_host_key ++ "\n", kh);
+    try testing.expectEqualStrings("skerne-7 ssh-ed25519 " ++ test_host_key ++ "\n", kh);
     try testing.expectEqual(@as(u32, 0o600), (try sys.stat(kh_path)).mode & 0o777);
     // A known_hosts already there is the user's: a setup again leaves it.
-    try sys.writeFileAtomic(try sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}), "known_hosts", "silo-7 ssh-ed25519 KEPT\n");
+    try sys.writeFileAtomic(try sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}), "known_hosts", "skerne-7 ssh-ed25519 KEPT\n");
     try testing.expectEqual(ok, try b.run(.{ .setup_computer = .{ .computer = cid(7), .name = try api.ComputerName.init("main"), .network_mode = .limited } }));
     const again = try readAll(kh_path);
     defer testing.allocator.free(again);
-    try testing.expectEqualStrings("silo-7 ssh-ed25519 KEPT\n", again);
+    try testing.expectEqualStrings("skerne-7 ssh-ed25519 KEPT\n", again);
 }
 
 test "a host key beside the base that is not one line of an ssh-ed25519 key is not pinned" {
     const bads = [_][]const u8{
         "ssh-ed25519\n",
-        "ssh-ed25519 " ++ test_host_key ++ "\nsilo-9 ssh-ed25519 " ++ test_host_key ++ "\n",
+        "ssh-ed25519 " ++ test_host_key ++ "\nskerne-9 ssh-ed25519 " ++ test_host_key ++ "\n",
         "ssh-ed25519 AA\x01AA\n",
         "",
         // Another type, with an ed25519 blob or its own.
@@ -1591,7 +1591,7 @@ test "a host key beside the base that is not one line of an ssh-ed25519 key is n
         // Cut short, not base64, or a blob that is not an ed25519 key.
         "ssh-ed25519 " ++ test_host_key[0..40] ++ "\n",
         "ssh-ed25519 " ++ test_host_key[0..67] ++ "!\n",
-        "ssh-ed25519 " ++ b64Of("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x21" ++ "silo-test-host-key-0123456789abc") ++ "\n",
+        "ssh-ed25519 " ++ b64Of("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x21" ++ "skerne-test-host-key-0123456789abc") ++ "\n",
     };
     for (bads) |bad| {
         var b: Bench = undefined;

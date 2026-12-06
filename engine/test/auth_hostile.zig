@@ -473,7 +473,7 @@ test "a malformed frame closes the connection and never reaches the core" {
     try r.stop(gpa);
 }
 
-const canary = "CANARY-7f3c9d2e41b8-silo-secret";
+const canary = "CANARY-7f3c9d2e41b8-skerne-secret";
 
 fn expectNoCanary(text: []const u8) !void {
     var b64: [std.base64.standard.Encoder.calcSize(canary.len)]u8 = undefined;
@@ -542,7 +542,7 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     const pending_links = try cl.readReply(&.{ .links = .{ .list_pending = .{ .after = null } } });
     defer gpa.destroy(pending_links);
     try testing.expectEqual(@as(u16, 1), pending_links.links_list_pending.rows.len);
-    try testing.expect(std.mem.indexOf(u8, pending_links.links_list_pending.rows.items[0].url.slice(), "silo-secret-") != null);
+    try testing.expect(std.mem.indexOf(u8, pending_links.links_list_pending.rows.items[0].url.slice(), "skerne-secret-") != null);
     // A label holding the canary is refused before the core sees it, and takes no number of
     // the session: the next call is carried out.
     try testing.expectEqual(api.Reply{ .refused = .invalid_input }, try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("one " ++ canary) } } }));

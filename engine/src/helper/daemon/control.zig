@@ -583,10 +583,10 @@ pub const Listener = struct {
     }
 };
 
-/// The request `silo proxy` sends for the computer's SSH server.
+/// The request `skerne proxy` sends for the computer's SSH server.
 pub const connect_ssh = "{\"connect\":{\"port\":22}}\n";
 
-/// Sends `fd` over `sock` with one byte of data, as `silo proxy` reads it. `fd` stays open here.
+/// Sends `fd` over `sock` with one byte of data, as `skerne proxy` reads it. `fd` stays open here.
 pub fn sendFd(sock: Fd, fd: Fd) error{SendFailed}!void {
     return io.fdpass.send(sock, fd);
 }
@@ -615,7 +615,7 @@ pub fn takeLifeline(path: []const u8, uid: sys.Uid, timeout_ms: u32) error{ Unre
     return recvFd(fd);
 }
 
-/// Asks the helper at `path` for a connection to the computer's SSH server, as `silo proxy`
+/// Asks the helper at `path` for a connection to the computer's SSH server, as `skerne proxy`
 /// does: the descriptor, or `Refused` when the helper gives none.
 pub fn connectSsh(path: []const u8, uid: sys.Uid, timeout_ms: u32) error{ Unreachable, WrongPeer, RecvFailed, Refused }!Fd {
     const fd = socket.connect(path) catch return error.Unreachable;
@@ -750,8 +750,8 @@ fn clientOn(fd: Fd) *Client {
 
 test "a helper socket is {data}/h/<hex16>.sock, and a path a Unix socket cannot take is refused" {
     var buf: [socket.path_len_max + 1]u8 = undefined;
-    const p = try socketPath(&buf, "/Users/u/Library/Silo", 0xabc);
-    try testing.expectEqualStrings("/Users/u/Library/Silo/h/0000000000000abc.sock", p);
+    const p = try socketPath(&buf, "/Users/u/Library/Skerne", 0xabc);
+    try testing.expectEqualStrings("/Users/u/Library/Skerne/h/0000000000000abc.sock", p);
     try testing.expectEqual(@as(u8, 0), p.ptr[p.len]);
     // 103 bytes is the longest: 79 of directory, 3 + 16 + 5 of the rest.
     var dir: [80]u8 = @splat('d');
@@ -1200,11 +1200,11 @@ test "a secret's epoch, name and placeholder reach the helper, and a detach carr
     var served: Served = .{ .session = &test_session, .fake = &fake, .fd = pair.fds[1], .uid = sys.geteuid() };
     try served.start();
     const cl = clientOn(pair.fds[0]);
-    try cl.send(.{ .attach_secret = .{ .id = 4, .value = "sk-1", .epoch = 9, .name = "OPENAI_API_KEY", .placeholder = "silo-ph-4" } });
+    try cl.send(.{ .attach_secret = .{ .id = 4, .value = "sk-1", .epoch = 9, .name = "OPENAI_API_KEY", .placeholder = "skerne-ph-4" } });
     try testing.expectEqual(Reply.ok, try cl.next());
     try testing.expectEqual(@as(u64, 9), fake.secret_epoch);
     try testing.expectEqualStrings("OPENAI_API_KEY", fake.secret_name[0..fake.secret_name_len]);
-    try testing.expectEqualStrings("silo-ph-4", fake.secret_placeholder[0..fake.secret_placeholder_len]);
+    try testing.expectEqualStrings("skerne-ph-4", fake.secret_placeholder[0..fake.secret_placeholder_len]);
     // The fields are optional on the wire: a frame without them is the old shape, with defaults.
     try socket.sendAll(pair.fds[0], "{\"attach_secret\":{\"id\":5,\"value\":\"sk-2\"}}\n");
     try testing.expectEqual(Reply.ok, try cl.next());

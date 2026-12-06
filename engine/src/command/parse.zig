@@ -255,7 +255,7 @@ pub const Problem = union(enum) {
     no_such_dir: []const u8,
     /// A `--dest-path`, made absolute, is longer than a path the engine takes.
     path_too_long,
-    /// `silo proxy` is given anything but one computer id, with or without `--data`.
+    /// `skerne proxy` is given anything but one computer id, with or without `--data`.
     proxy_usage,
 };
 
@@ -283,14 +283,14 @@ pub const What = union(enum) {
     llms,
     schema: Scope,
     usage: Usage,
-    /// `silo proxy <computer>`, the `ProxyCommand` of the SSH entries: not an action of the API.
+    /// `skerne proxy <computer>`, the `ProxyCommand` of the SSH entries: not an action of the API.
     proxy: ProxyArgs,
 };
 
-/// The most `--allow-env` patterns `silo proxy` takes.
+/// The most `--allow-env` patterns `skerne proxy` takes.
 pub const allow_env_max = 8;
 
-/// What `silo proxy` is given.
+/// What `skerne proxy` is given.
 pub const ProxyArgs = struct {
     computer: u64,
     allow_env: [allow_env_max][]const u8 = undefined,
@@ -432,7 +432,7 @@ pub fn convert(p: *const Param, raw: []const u8) ?Given {
     }
 }
 
-/// `silo proxy <computer> [--data <dir>] [--allow-env <pattern>]...`, the arguments after
+/// `skerne proxy <computer> [--data <dir>] [--allow-env <pattern>]...`, the arguments after
 /// `proxy`. `--help` is the help of the command as a whole.
 fn parseProxy(args: []const []const u8) Request {
     var req: Request = .{ .json = false, .data = null, .what = .version };
@@ -770,7 +770,7 @@ test "a group, an action, its arguments in their places and its flags" {
     try testing.expectEqual(Action.computers_ssh_info, (try run(&.{ "computers", "ssh-info", "1" })).action);
     try testing.expectEqual(Action.links_list_pending, (try run(&.{ "links", "list-pending" })).action);
 
-    // `--data`, and the last one given wins, as for `silo-engine`.
+    // `--data`, and the last one given wins, as for `skerne-engine`.
     const d = parse(&.{ "--data", "/a", "engine", "status", "--data=/b" });
     try testing.expectEqualStrings("/b", d.data.?);
 }
@@ -911,7 +911,7 @@ test "a flag's value is never read as a flag of every command" {
     try testing.expectEqualStrings("-1", parse(&.{ "computers", "get", "-1" }).what.usage.problem.unknown_flag);
 }
 
-test "silo proxy takes one computer id and the data directory, and nothing else" {
+test "skerne proxy takes one computer id and the data directory, and nothing else" {
     switch (parse(&.{ "proxy", "12" }).what) {
         .proxy => |p| try testing.expectEqual(@as(u64, 12), p.computer),
         else => return error.TestUnexpectedResult,
@@ -949,7 +949,7 @@ test "silo proxy takes one computer id and the data directory, and nothing else"
     try testing.expectEqualStrings("proxy", (try problemOf(&.{ "--json", "proxy", "1" })).unknown_group);
 }
 
-test "silo proxy takes the variables the user allows, each a pattern, a few at most" {
+test "skerne proxy takes the variables the user allows, each a pattern, a few at most" {
     switch (parse(&.{ "proxy", "4", "--allow-env", "AWS_REGION", "--allow-env=GH_*" }).what) {
         .proxy => |p| {
             try testing.expectEqual(@as(u64, 4), p.computer);

@@ -1,4 +1,4 @@
-//! The helper's reader of the computer's report rings: the region Silo's kernel writes in place
+//! The helper's reader of the computer's report rings: the region Skerne's kernel writes in place
 //! (`vm/kernel/patches/0001` to `0008`, format version 3, magic "SILORNG3"), read by the host
 //! with no exit to it per report.
 //!
