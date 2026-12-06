@@ -3,5 +3,6 @@
   "answer": "Skerne (pronounced /skɜːrn/), built by Amont Labs. Its Mac app is Skerne.app, its command is `skerne`, its site is skerne.dev, and its repository is github.com/amontlabs/skerne. Earlier decided entries and historical research reports keep the working name Silo.",
   "needs": [
     "the-shape"
-  ]
+  ],
+  "verdict": "take"
 }
