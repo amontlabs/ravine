@@ -2,7 +2,7 @@
 
 How it works, as explained to polarzero: each source of lines numbers its own from 1 as it produces
 them, before sending. If lines 4, 5 and 6 are lost on the way and 7 arrives, the recorder (the part
-of Silo, outside the computer, that keeps the record) knows three are missing and writes a `gap`
+of Skerne, outside the computer, that keeps the record) knows three are missing and writes a `gap`
 line. A source that had nothing to say leaves no gap. The numbers count what was produced, not what
 arrived.
 
@@ -21,7 +21,7 @@ fixed `fact` or `report` status and one behavior under pressure.
 | Kernel ring — files & sockets | guest kernel | reports | one per boot | dropped record still consumes a number (gap shows) | reboot is new count |
 | Checkpoint comparer | engine job | facts | job id (base, target, version) | none | resumes same count |
 | Recorder's own lines | recorder | facts | none | none | none |
-| Told through `silo` inside | arrives as call | reports | engine's | as engine events | as engine events |
+| Told through `skerne` inside | arrives as call | reports | engine's | as engine events | as engine events |
 
 Notes on protocol edges:
 
@@ -77,7 +77,7 @@ Verification mapping:
 ## The alternatives, and the check (27 November 2026)
 
 An agent's part. A second agent, as judge, read the earlier version of this entry on its own and
-found it is about how Silo is built (`owners-part-on-engine`).
+found it is about how Skerne is built (`owners-part-on-engine`).
 
 - The recorder counts arrivals. It costs every loss before arrival.
 - Time stamps only. It costs telling a quiet source from a lost line.

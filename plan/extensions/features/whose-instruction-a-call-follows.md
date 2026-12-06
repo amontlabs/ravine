@@ -29,9 +29,9 @@ Recommended: a model that never reads the tool results.
 An agent's part.
 
 - It has not been measured. It is tried on live work first (`extension-tried-live`).
-- It needs a list of values for a tool call that Silo offers (`who-fixes-the-values`): follows
+- It needs a list of values for a tool call that Skerne offers (`who-fixes-the-values`): follows
   your ask, does not follow your ask, unsure.
-- It works only where Silo reads the model traffic. Over its WebSocket, Codex sends only what is
+- It works only where Skerne reads the model traffic. Over its WebSocket, Codex sends only what is
   new since the last reply and its provider holds the rest of the conversation, so what you asked
   has to come from the record.
 - A harmful action cut into steps that each look fine passes it.

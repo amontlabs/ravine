@@ -3,7 +3,7 @@
 ## The choice
 
 An agent's part, 22 November 2026. Disk shows "target/ grew by 3 GB, written by cargo build". The
-first half was seen on the disk from outside main. The second was told by the part of Silo that runs
+first half was seen on the disk from outside main. The second was told by the part of Skerne that runs
 inside main.
 
 The options:
@@ -14,7 +14,7 @@ The options:
 - The source written on every line. Each line carries its source in words. It costs a screen full of
   labels, when people ask for less to look at.
 
-Recommended: at a glance, the exact source on opening. Whether Silo saw it or was told it is what
+Recommended: at a glance, the exact source on opening. Whether Skerne saw it or was told it is what
 you need every time, and which part saw it only when something looks wrong.
 
 ## Notes
@@ -27,4 +27,4 @@ It needs `word-line`, which sets the word "line".
 | boundary: network | Every connection in and out, and the content of traffic it opens | Facts |
 | boundary: disk | What changed on the disk between two moments (how is to find out: `file-changes-from-outside`) | Facts |
 | boundary: screen | The computer's display and the input sent to it | Facts |
-| inside | Processes and which process touched which file, told by Silo's probe, a small part of Silo that runs inside the computer; and an agent program's own account of itself | Reports |
+| inside | Processes and which process touched which file, told by Skerne's probe, a small part of Skerne that runs inside the computer; and an agent program's own account of itself | Reports |

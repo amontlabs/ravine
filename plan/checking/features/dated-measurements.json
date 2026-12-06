@@ -1,6 +1,6 @@
 {
   "name": "Published measurements",
-  "what": "Silo publishes the measurement of every speed target at each release, met or missed, dated and taken on a named machine. A target not measured yet is shown as not measured.",
+  "what": "Skerne publishes the measurement of every speed target at each release, met or missed, dated and taken on a named machine. A target not measured yet is shown as not measured.",
   "needs": [
     "speed-against-budgets",
     "publishing-measurements",
@@ -8,6 +8,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "Speed is a requirement of Silo, and dated numbers on a named machine are how people can hold it to that."
+    "why": "Speed is a requirement of Skerne, and dated numbers on a named machine are how people can hold it to that."
   }
 }

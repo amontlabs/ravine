@@ -1,10 +1,10 @@
 # Rules and precautions
 
-What Silo does by itself: a rule on a fact, a precaution on a report or an opinion.
+What Skerne does by itself: a rule on a fact, a precaution on a report or an opinion.
 
 ## For
 
-To let Silo act on what it knows while you are away, without letting something that can be
+To let Skerne act on what it knows while you are away, without letting something that can be
 wrong grant anything or destroy anything.
 
 ## Why it is so

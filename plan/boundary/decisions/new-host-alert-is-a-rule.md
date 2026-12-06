@@ -4,7 +4,7 @@
 
 An agent's part, 22 November 2026. You let main run open for a while to learn which hosts it needs,
 and one package install reaches 200 hosts for the first time. You decided that each of them raises
-an alert, and the plan also proposes that Silo never sends you a stream of alerts.
+an alert, and the plan also proposes that Skerne never sends you a stream of alerts.
 
 The options:
 

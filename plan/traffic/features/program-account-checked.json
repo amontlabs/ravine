@@ -1,6 +1,6 @@
 {
   "name": "An agent program's own account, checked",
-  "what": "As an option, Silo collects an agent program's own account of its model requests beside what the boundary saw. A request the boundary saw that the program did not report, or reported with other numbers, raises an alert. The mismatch is handled by a precaution, so it takes only protective actions.",
+  "what": "As an option, Skerne collects an agent program's own account of its model requests beside what the boundary saw. A request the boundary saw that the program did not report, or reported with other numbers, raises an alert. The mismatch is handled by a precaution, so it takes only protective actions.",
   "needs": [
     "model-calls-in-the-record",
     "own-account-as-a-check",
@@ -17,6 +17,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "A disagreement between a program's account and what Silo saw is a rare sign of tampering, worth having as an option."
+    "why": "A disagreement between a program's account and what Skerne saw is a rare sign of tampering, worth having as an option."
   }
 }

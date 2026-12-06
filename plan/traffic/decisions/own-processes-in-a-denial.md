@@ -13,13 +13,13 @@ The options:
 - They fail, and the program waits for its check (recommended). The probe stays as simple as it
   is. A program that stops on such a failure does not pass `denial-per-program`. When the vendor
   documents a setting that avoids it, the app offers it and says what it turns off: for OpenCode,
-  `"snapshot": false` turns off its own undo, which Silo's checkpoints cover. It costs these
+  `"snapshot": false` turns off its own undo, which Skerne's checkpoints cover. It costs these
   programs clean denials until you say yes or the vendor changes the program.
 - The program's own commands are let through. The data file of each program names the commands it
   runs for itself, such as `git` for OpenCode, and the probe lets those run in the window when the
   program starts them directly. It costs a hole: a tool that runs `git` without a shell would get
   through, and the probe has to tell the program's own work from the agent's.
-- Silo turns the setting off itself. It costs a change to the program's settings that you did not
+- Skerne turns the setting off itself. It costs a change to the program's settings that you did not
   ask for, which `unmodified-agent-programs` avoids.
 
 Recommended: they fail, and the program waits for its check. The window exists so that nothing of a

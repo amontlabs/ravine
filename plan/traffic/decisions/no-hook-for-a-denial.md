@@ -23,4 +23,4 @@ An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login
 ## polarzero's words, 2 December 2026
 
 polarzero confirmed the decision (`plan take no-hook-for-a-denial`) and rejected using an agent
-program's own hook here: staying out of agent-harness specifics is one of the main points of Silo.
+program's own hook here: staying out of agent-harness specifics is one of the main points of Skerne.

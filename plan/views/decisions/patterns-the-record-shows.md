@@ -7,14 +7,14 @@ polarzero asked for repeated reads to be noticed, and also decided that file rea
 
 The options:
 
-- Show what Silo can see (recommended). Silo shows repeated calls, repeated writes, and the same
+- Show what Skerne can see (recommended). Skerne shows repeated calls, repeated writes, and the same
   content given to the model again. It catches the twenty reads when they cost you tokens. It costs
   seeing the repeated reads that never reach the model.
 - Record file reads too. Every read of a file is recorded, so repeats can be listed. It costs a
   flooded record and a slower computer, because a single build reads everything.
 
-Recommended: show what Silo can see. What costs you is the content going to the model again, and
-Silo already sees that.
+Recommended: show what Skerne can see. What costs you is the content going to the model again, and
+Skerne already sees that.
 
 This would replace `patterns-in-the-record`, whose wording is yours. The audit's finding is in the
 notes of `file-reads`.

@@ -4,12 +4,12 @@
 
 An agent's part, 22 November 2026. In a macOS computer, an agent runs a test suite that starts 300
 short processes in ten seconds, and one of them writes `config.json`. What the record can say
-depends on what macOS lets Silo see with nobody clicking.
+depends on what macOS lets Skerne see with nobody clicking.
 
 The options:
 
 - Full detail first, then fall back (recommended). First comes Apple's own service for following
-  processes and files, with its permission already set in the image Silo makes, so that no computer
+  processes and files, with its permission already set in the image Skerne makes, so that no computer
   asks you anything. Then Apple's command-line tool that gives the same detail. Last, reading the
   list of processes at intervals. If only the last one works, the record misses most of the 300
   processes, says its process lines are sampled, and never says which process wrote `config.json`.

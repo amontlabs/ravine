@@ -8,9 +8,9 @@ wakes it, and it shows that repository's conversations.
 
 The options:
 
-- Build it (recommended). An extension can show what it found in a view of its own. Silo's app draws
+- Build it (recommended). An extension can show what it found in a view of its own. Skerne's app draws
   it from the extension's data, so no code of the extension runs in the app. It costs a set of
-  building blocks, such as lists, tables and buttons, that Silo keeps stable for the people who
+  building blocks, such as lists, tables and buttons, that Skerne keeps stable for the people who
   write extensions, and one more place for you to look.
 - Leave it out. An extension can only alert you, ask you a question or give opinions on lines of the
   record. It costs summaries like spend per repository, which have nowhere to go but an alert.

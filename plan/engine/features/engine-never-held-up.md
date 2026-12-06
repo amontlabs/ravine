@@ -14,9 +14,9 @@ The options:
   to build and keep. When the build outruns the record, the record gets a gap that says so, and the
   engine is not slowed.
 - Leave it out. Everything goes through one queue, which is simpler. It costs waiting: a large build
-  or a slow classifier delays every ask to Silo, for every computer.
+  or a slow classifier delays every ask to Skerne, for every computer.
 
-Recommended: build it. Large builds are what agents do all day, and Silo should not get slow because
+Recommended: build it. Large builds are what agents do all day, and Skerne should not get slow because
 of them.
 
 ## Notes

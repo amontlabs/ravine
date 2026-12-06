@@ -9,7 +9,7 @@ The options:
 
 - Build it (recommended). One line per host across runs, with how much was sent, the secrets used
   and what was spent, and paste.rs marked as new, with a way to deny it. It costs content shown only
-  where Silo reads the traffic; for the rest you see the sizes.
+  where Skerne reads the traffic; for the rest you see the sizes.
 - Leave it out. You learn of new hosts from alerts and read receipts run by run. It costs the view
   of a whole computer: what main sent, and to whom, over a day.
 

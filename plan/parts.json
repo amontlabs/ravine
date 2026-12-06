@@ -12,7 +12,7 @@
   {
     "id": "record",
     "title": "The record",
-    "line": "What Silo writes down about a computer: facts and reports, written once."
+    "line": "What Skerne writes down about a computer: facts and reports, written once."
   },
   {
     "id": "opinions",
@@ -22,7 +22,7 @@
   {
     "id": "rules",
     "title": "Rules and precautions",
-    "line": "What Silo does by itself: a rule on a fact, a precaution on a report or an opinion."
+    "line": "What Skerne does by itself: a rule on a fact, a precaution on a report or an opinion."
   },
   {
     "id": "extensions",
@@ -62,6 +62,6 @@
   {
     "id": "checking",
     "title": "How it is checked",
-    "line": "How Silo shows that a property holds."
+    "line": "How Skerne shows that a property holds."
   }
 ]

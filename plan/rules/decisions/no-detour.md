@@ -11,7 +11,7 @@ The options:
 - A rule ignores what a precaution did (recommended). The rule counts only the denials that rules
   made, so main is not stopped. To react to the classifier's denials you set a precaution, which can
   pause main and cannot stop it. It costs a count that can be lower than what you see in the record,
-  and Silo has to say so on such a rule.
+  and Skerne has to say so on such a rule.
 - A rule may read it, and then only protects. A rule triggered by what a precaution did can alert or
   pause and nothing more. It costs the meaning of "rule": some rules could do anything you wrote and
   others could not, and you would have to know which is which.

@@ -7,23 +7,23 @@ your Mac, and later the same computers on a Linux host. Something has to run the
 
 The options:
 
-- libkrun 2.0, with Silo's own patches (recommended). One library on a Mac and on Linux, led by
+- libkrun 2.0, with Skerne's own patches (recommended). One library on a Mac and on Linux, led by
   Red Hat with several regular maintainers. Verified on polarzero's Mac on 30 November 2026: a
   328-line Zig helper on libkrun's C interface boots Ubuntu 26.04 with systemd and Docker, accepts
-  Silo's network stack over a socketpair, gives idle memory back to macOS (in `replace` mode plus
+  Skerne's network stack over a socketpair, gives idle memory back to macOS (in `replace` mode plus
   guest idle reclaim), matches native `F_FULLFSYNC` disk durability, and runs each computer in its
   own helper process. It costs live memory forks for now (a Linux fork starts with a cold boot in
-  2.8 s on a trimmed disk with Silo's initrd-free kernel, until memory snapshots land upstream or
-  Silo adds them) and building the Mac window for `linux-screen`.
+  2.8 s on a trimmed disk with Skerne's initrd-free kernel, until memory snapshots land upstream or
+  Skerne adds them) and building the Mac window for `linux-screen`.
 - MicroSandbox. It forks a running computer today, on a Mac and on Linux. It costs what the old
-  Silo already paid: 24 patches and regressions at each upgrade, no way to plug in Silo's network
+  Skerne already paid: 24 patches and regressions at each upgrade, no way to plug in Skerne's network
   stack, no idle memory returned on a Mac, and a copy of libkrun 653 commits behind upstream.
 - Apple's Virtualization framework on the Mac, another virtual machine monitor on Linux. Measured
   on polarzero's Mac on 30 November 2026: it returned 0 MiB of idle memory, and driving its
   traditional balloon made it hold the entire 8 GiB guest RAM (8,208 MiB) because Ubuntu zeroes
   newly allocated balloon pages. It also requires maintaining a second engine on Linux hosts.
 
-Recommended: libkrun 2.0 with Silo's patches. Every Apple Silicon check passed on 30 November
+Recommended: libkrun 2.0 with Skerne's patches. Every Apple Silicon check passed on 30 November
 2026; the remaining gates are a soak test of SSH over vsock before shipping and the Linux-host KVM
 check before `linux-server-host`.
 
@@ -31,7 +31,7 @@ check before `linux-server-host`.
 
 The answer is polarzero's view, given on 19 November 2026, and not yet taken. polarzero also said
 it is decided when the time comes. In polarzero's words: everything is open source, and patches
-are cheap to write with agents; what Silo would add is mostly convenience: snapshots, the screen,
+are cheap to write with agents; what Skerne would add is mostly convenience: snapshots, the screen,
 smoother use.
 
 The research, with its sources and dates, is at the end of these notes. The facts below are as of
@@ -43,15 +43,15 @@ The research, with its sources and dates, is at the end of these notes. The fact
   only on a Mac, and Firecracker and Cloud Hypervisor only on Linux, so each would mean a second
   Linux engine.
 - MicroSandbox is built on libkrun. What it adds on top (the network stack and its rules, secrets,
-  images, checkpoints) is what Silo's design builds itself. What Silo needs is the VM library
+  images, checkpoints) is what Skerne's design builds itself. What Skerne needs is the VM library
   underneath.
-- libkrun takes Silo's network stack through a socket, returns freed memory on a Mac since
+- libkrun takes Skerne's network stack through a socket, returns freed memory on a Mac since
   1.19.8, runs a VM in the process that calls it (the helper of `processes`), and has a C
   interface for the Zig engine. MicroSandbox does none of the four.
 - libkrun is led by Red Hat with several regular maintainers. MicroSandbox rests on two founders
   and one new committer, and its own copy of libkrun is 653 commits behind upstream.
-- Most of what broke in MicroSandbox for the earlier code of Silo was in its snapshot store and
-  disk layers, which Silo would replace.
+- Most of what broke in MicroSandbox for the earlier code of Skerne was in its snapshot store and
+  disk layers, which Skerne would replace.
 
 ## What libkrun lacks
 
@@ -60,7 +60,7 @@ The research, with its sources and dates, is at the end of these notes. The fact
   only, wanted by the maintainers and put off until after libkrun 2.0. 2.0 is not out and has no
   date, the pull request has had no commit since 15 July, copy-on-write restore (which forking
   needs) is not written, and nothing exists for Linux hosts. Nobody has given a date; getting it
-  sooner means Silo doing the work.
+  sooner means Skerne doing the work.
 - A window for the screen: `linux-screen`.
 
 ## Measured before deciding
@@ -79,15 +79,15 @@ To find out:
 Research of 19 November 2026. Every fact is dated by its source; facts change, so check the date
 before relying on one.
 
-The question: which engine runs Silo's Linux computers, on a Mac now and on a Linux host later.
+The question: which engine runs Skerne's Linux computers, on a Mac now and on a Linux host later.
 The candidates that matter are MicroSandbox, libkrun (which MicroSandbox is built on), Apple's
 virtualization framework, and, for Linux hosts only, Firecracker and Cloud Hypervisor.
 
-### 1. What Silo needs from it
+### 1. What Skerne needs from it
 
 From the design (sections 3, 6 and 9):
 
-- Every computer's traffic goes through Silo's own network stack, never a built-in NAT or a
+- Every computer's traffic goes through Skerne's own network stack, never a built-in NAT or a
   built-in policy layer.
 - Disk checkpoints and forks that share blocks; memory checkpoints and forks of a running computer
   later.
@@ -101,7 +101,7 @@ From the design (sections 3, 6 and 9):
 - The same engine on a Mac (Apple Silicon, arm64 guests) and on a Linux host (Decided:
   `engine-on-linux`), and later on a shared server or a cloud (Decided: `where-it-runs`).
 
-What Silo does not need from an engine, because the design builds it: a network policy layer,
+What Skerne does not need from an engine, because the design builds it: a network policy layer,
 secret substitution, an OCI image pipeline, a catalog database, SDKs, a cloud.
 
 ### 2. MicroSandbox
@@ -129,7 +129,7 @@ published since September, 2 critical. They sit in the volume and copy API, snap
 capture, the root-disk journal, the catalog database and the network policy layer. None is a
 VM escape.
 
-**What it offers Silo**
+**What it offers Skerne**
 
 - Memory snapshots and live forks of a running VM with copy-on-write memory, on macOS, Linux and
   Windows, since v0.7.0 (16 September 2026). This is its main advantage: no other open-source
@@ -140,9 +140,9 @@ VM escape.
   works with `--init auto`, with open bug
   [#1676](https://github.com/superradcompany/microsandbox/issues/1676).
 
-**Where it falls short for Silo**
+**Where it falls short for Skerne**
 
-- **No way to plug in Silo's network stack.** Its network stack (smoltcp) is built into the
+- **No way to plug in Skerne's network stack.** Its network stack (smoltcp) is built into the
   runtime; no SDK or C option takes a socket or raw frames.
 - **Memory is not given back on a Mac.** Open issue
   [#1938](https://github.com/superradcompany/microsandbox/issues/1938) (25 October): free page
@@ -154,10 +154,10 @@ VM escape.
   about 200 functions), shaped for Go and not promised stable.
 - **No screen yet.** A maintainer says virtio-gpu is planned for 0.8.x
   ([#1805](https://github.com/superradcompany/microsandbox/issues/1805)).
-- **Silo already pays for it.** The old Silo carried 24 patches and about 16,600 lines on top of
+- **Skerne already pays for it.** The old Skerne carried 24 patches and about 16,600 lines on top of
   MicroSandbox, and each upgrade brought regressions (plan notes, tag `plan-2026-11-18`,
   `vm-runtime`). Most of the pull requests sent upstream fix its snapshot store, disk layers and
-  compaction, which are the parts Silo's design would replace.
+  compaction, which are the parts Skerne's design would replace.
 
 **How its snapshots are built.** In two layers:
 
@@ -183,7 +183,7 @@ HVF (macOS on Apple Silicon) and WHP (Windows).
   on 11 September ([#718](https://github.com/libkrun/libkrun/pull/718)). On 1 September a
   maintainer expected 2.0 in about four weeks; no 2.0 tag exists on 19 November.
 
-**Against Silo's needs**
+**Against Skerne's needs**
 
 - **Own network stack: yes.** `krun_net_device_new_unixgram_fd` and its stream and path variants
   connect the VM's network card to a socket, with raw frames
@@ -193,7 +193,7 @@ HVF (macOS on Apple Silicon) and WHP (Windows).
   is returned to macOS.
 - **One process per VM: yes.** libkrun runs the VM in the process that calls it, which is the
   design's helper per computer.
-- **Disk images:** raw, qcow2, VMDK. Forks that share blocks are Silo's to build (APFS clones on
+- **Disk images:** raw, qcow2, VMDK. Forks that share blocks are Skerne's to build (APFS clones on
   a Mac, reflinks on Linux).
 - **Memory snapshots and forks: not yet.** Upstream has none. An outside contributor's pull
   request ([#762](https://github.com/libkrun/libkrun/pull/762), about 3,200 lines) saves and
@@ -212,7 +212,7 @@ HVF (macOS on Apple Silicon) and WHP (Windows).
   display interface the host program implements (configure a screen, receive each frame and its
   changed area), and an input interface the host program feeds
   ([`src/display/libkrun_display.h`](https://github.com/libkrun/libkrun/blob/main/src/display/libkrun_display.h)).
-  The only viewer upstream is a GTK example for Linux. For Silo, the Swift app would draw the
+  The only viewer upstream is a GTK example for Linux. For Skerne, the Swift app would draw the
   frames.
 - **Full Ubuntu with systemd:** not established by this research.
 - **Work folders:** virtio-fs with a DAX window and cache options. No speed numbers found.
@@ -221,12 +221,12 @@ HVF (macOS on Apple Silicon) and WHP (Windows).
 [fxgl/steamac](https://github.com/fxgl/steamac) (Apache-2.0, started 4 October 2026) runs
 SteamOS on libkrun on Apple Silicon and carries
 [patches](https://github.com/fxgl/steamac/tree/main/host/libkrun/patches) against upstream.
-Against what Silo's issue [#1805](https://github.com/superradcompany/microsandbox/issues/1805)
+Against what Skerne's issue [#1805](https://github.com/superradcompany/microsandbox/issues/1805)
 asks for:
 
 | Wanted | Upstream libkrun, 19 November 2026 |
 |---|---|
-| The screen in a window, with keyboard and mouse | The interfaces exist; the Mac window is Silo's to write |
+| The screen in a window, with keyboard and mouse | The interfaces exist; the Mac window is Skerne's to write |
 | A hardware cursor | No: the display interface has none |
 | Resolution follows the window | No: steamac patch 0012 |
 | Sound | Upstream removed its built-in sound device for a vhost-user one; steamac's CoreAudio backend (0014) is not upstream |
@@ -236,7 +236,7 @@ steamac's input fixes (0004, 0005) and the scanout fix (0006) are upstream since
 
 ### 4. Apple's virtualization framework, for Linux guests
 
-Closed, Apple. Silo uses it for macOS computers (Decided).
+Closed, Apple. Skerne uses it for macOS computers (Decided).
 
 - **Own network stack: yes.** `VZFileHandleNetworkDeviceAttachment` carries raw frames over a
   datagram socket
@@ -280,19 +280,19 @@ Either would mean a second engine beside the one on the Mac.
   competing use.
 - **OrbStack:** closed, paid for business use.
 
-### 7. Building on libkrun with Silo's own patches
+### 7. Building on libkrun with Skerne's own patches
 
 What it would take, from the facts above:
 
-- **Silo builds** disk checkpoints and forks, a small guest agent or SSH, the network stack (planned
+- **Skerne builds** disk checkpoints and forks, a small guest agent or SSH, the network stack (planned
   anyway), and the Mac window for the screen.
-- **Silo gives up for a while** memory snapshots and forks of a running computer, until they land
-  upstream or Silo carries them. The design already starts Linux checkpoints with the disk only
+- **Skerne gives up for a while** memory snapshots and forks of a running computer, until they land
+  upstream or Skerne carries them. The design already starts Linux checkpoints with the disk only
   (9.7).
 - **This is MicroSandbox's strongest point.** It has memory snapshots and forks of a running
-  computer working today, on a Mac and on Linux. With libkrun, Silo either goes without them for
+  computer working today, on a Mac and on Linux. With libkrun, Skerne either goes without them for
   an unknown time or builds them.
-- **Two ways to get memory snapshots.** Port them from `msb_krun` into Silo's own copy, or help
+- **Two ways to get memory snapshots.** Port them from `msb_krun` into Skerne's own copy, or help
   [#762](https://github.com/libkrun/libkrun/pull/762) land upstream. The first means carrying
   thousands of lines of device and memory state code against an upstream in the middle of its 2.0
   rewrite, the way `msb_krun` fell 653 commits behind. The second leaves nothing to carry once
@@ -328,13 +328,13 @@ An agent's part, 24 November 2026, from each project's documentation; the full t
 `research/2026-11-24-linux-host/README.md`. It does not change the answer.
 
 - **What libkrun keeps on Linux.** One engine for both systems (`macos-and-linux-consistent`), and
-  the computer's frames handed to Silo's network stack over a unix socket, the same route as on
+  the computer's frames handed to Skerne's network stack over a unix socket, the same route as on
   the Mac. libkrun's 2.0 interface on its main branch can also pause and resume a computer and
   check for nested virtualization. Firecracker takes a tap device only, which puts the kernel's network between the
-  computer and Silo's stack, and reads raw disks only, which rules out qcow2 on ext4.
+  computer and Skerne's stack, and reads raw disks only, which rules out qcow2 on ext4.
 - **What it costs there.** A fork of a running computer, which matters most on a server (the case
   of `linux-server-host`). Cloud Hypervisor has memory snapshots today, reads qcow2, and can hand
-  frames to a user-space stack through vhost-user, so Silo's boundary could stay in front. It
+  frames to a user-space stack through vhost-user, so Skerne's boundary could stay in front. It
   costs a second engine to build on and keep alike.
 - **A case to bring back to polarzero.** If libkrun's memory snapshots
   ([#762](https://github.com/libkrun/libkrun/pull/762)) have not landed when `linux-server-host`
@@ -353,7 +353,7 @@ a generic vhost-user device (Linux only); the newest release is 1.19.8, which ha
 helper for a Linux main would pin a commit of `main`. Two patches are proposed on top: a hook in
 the block device (extended before upstreaming to pass write payloads for registered byte ranges such
 as ext4 journal extents alongside the dirty-block log, for cheap checkpoints and decoupled live
-file facts) and a kernel-only lockless virtio ring for Silo's built-in Linux kernel reports
+file facts) and a kernel-only lockless virtio ring for Skerne's built-in Linux kernel reports
 (`processes-from-inside-linux`). They are the first entries for `libkrun-patches` and
 `engine-patch-review`.
 
@@ -374,7 +374,7 @@ This was read in source only and not run on a Mac. It applies to Linux-style gue
 `VZGenericPlatformConfiguration`, not to macOS guests (`VZMacPlatformConfiguration`). It does not
 change the `libkrun` choice on its own because Apple's framework still runs only on a Mac and still
 does not return freed guest memory to macOS as `libkrun` does. It is worth checking on a Mac only
-if one of `libkrun`'s five measurements fails or if Silo ever needs a save/restore-capable
+if one of `libkrun`'s five measurements fails or if Skerne ever needs a save/restore-capable
 `VZCustomVirtioDevice` on macOS 27.
 
 ## Measured on this Mac (30 November 2026)
@@ -388,11 +388,11 @@ folders are") no longer applies because `device-not-shared` forbids shared host 
 computer's own virtual disk was measured against native Mac APFS instead.
 
 - **Zig C-FFI helper, systemd, Docker and orderly stop:** A 328-line Zig helper importing
-  `include/libkrun.h` (`libkrun` `main` `715c1c98` + Silo patches) booted Ubuntu 26.04 arm64 with
+  `include/libkrun.h` (`libkrun` `main` `715c1c98` + Skerne patches) booted Ubuntu 26.04 arm64 with
   systemd `running` (0 failed units across all boots), Docker 29 building images and running
   bridged containers with published ports, and 34 of 34 orderly shutdowns via
   `krun_vmm_handle_shutdown` in 1.09–2.53 s (median 1.37 s).
-- **Silo's custom Linux 6.12.119 kernel (no initrd):** Built reproducibly (bit-identical `Image`),
+- **Skerne's custom Linux 6.12.119 kernel (no initrd):** Built reproducibly (bit-identical `Image`),
   booted straight from `/dev/vda1` with 0.19 s kernel time (down from 1.15 s after disabling
   `RAID6_PQ_BENCHMARK` and `MD_AUTODETECT`), reached SSH banner in 2,268 ms vs 4,556 ms for
   Ubuntu+initrd, answered `ssh true` in 2.79 s on a trimmed Ubuntu disk (4.23 s untrimmed vs 5.01 s
@@ -410,7 +410,7 @@ computer's own virtual disk was measured against native Mac APFS instead.
     to 2 GiB inflated footprint to **8,208 MiB** (full 8 GiB guest RAM) because Ubuntu zeroes pages
     on allocation.
   - `libkrun` currently reads the kernel/initrd into host heap buffers that macOS keeps dirty
-    (156.5 MiB here); Silo's patches should load the kernel straight into guest RAM.
+    (156.5 MiB here); Skerne's patches should load the kernel straight into guest RAM.
   - Measure with `phys_footprint` (`proc_pid_rusage`), not `ps` RSS or `footprint`'s summary.
 - **Virtual disk vs native Mac APFS (`full` = `F_FULLFSYNC`):** Synced 4 KiB writes ran at 0.94×
   native (219 vs 232 writes/s), Git build 1.05× (7.85 vs 7.41 s), Git checkouts 0.41× (0.94 vs
@@ -441,7 +441,7 @@ computer's own virtual disk was measured against native Mac APFS instead.
 An agent's part, 2 December 2026, from `research/2026-12-01-vm-kernel-patches-exploit-audit`,
 `research/2026-12-01-vm-kernel-wave2-counter-audit` and
 `research/2026-12-01-linux-vm-hostile-design-and-tla`.
-The list of Silo's libkrun patches gains three changes:
+The list of Skerne's libkrun patches gains three changes:
 
 - Patch `0003` copies each written piece once into a bounce buffer of at most 1 MiB, instead of
   reading the guest's buffer again after the write. Root rewrote the buffer in between and made the

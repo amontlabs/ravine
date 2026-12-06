@@ -10,7 +10,7 @@
   in display it with more knowledgable information". What follows "except" is put forward in
   `what-the-record-keeps-of-a-tool-use`.
 - An agent: it is a fact by the meaning of the word. The use goes from the extension's computer to
-  Silo, so Silo saw it itself, from outside that computer.
+  Skerne, so Skerne saw it itself, from outside that computer.
 - An agent: the entries say "use of a tool". `tool call` is the word for what a model's reply
   asked for.
 - An agent: `file-reads` in the part `record` still holds. It leaves out what the programs of a

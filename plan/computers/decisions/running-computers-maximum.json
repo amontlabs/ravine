@@ -1,6 +1,6 @@
 {
   "asks": "How is the number of computers running at once limited?",
-  "answer": "A Mac holds a few running computers, not fifty. Silo has a fixed maximum that fits the Mac's memory, says it plainly and shows it in the app. Raising it takes a new version of Silo.",
+  "answer": "A Mac holds a few running computers, not fifty. Skerne has a fixed maximum that fits the Mac's memory, says it plainly and shows it in the app. Raising it takes a new version of Skerne.",
   "replaces": [
     "computers-per-mac"
   ],

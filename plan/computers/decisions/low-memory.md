@@ -1,4 +1,4 @@
-# What Silo does when memory runs low
+# What Skerne does when memory runs low
 
 ## The choice
 

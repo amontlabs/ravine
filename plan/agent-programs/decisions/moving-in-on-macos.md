@@ -11,7 +11,7 @@ The options:
   first path works as it comes in. Whether a recipe can put Node at the second one is to find out.
   Where main lacks a path, the first run lists the setting. It costs little: an agent in main sees
   your user name, as it already sees your files.
-- One user name in every computer. Every computer has the same user, such as agent, and Silo
+- One user name in every computer. Every computer has the same user, such as agent, and Skerne
   rewrites the paths it finds as they come in. It costs every path it misses, which breaks the first
   time an agent uses it.
 

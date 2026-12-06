@@ -1,4 +1,4 @@
-# What part Silo plays in the logins of agent programs
+# What part Skerne plays in the logins of agent programs
 
 ## The choice
 
@@ -7,43 +7,43 @@ an OpenAI API key. You make a fresh computer to run a task.
 
 The options:
 
-- Silo stays out of your logins (recommended). In the fresh computer you sign in to Claude Code
-  again, through Anthropic's own page, as on any new machine. Silo passes the login on with each
+- Skerne stays out of your logins (recommended). In the fresh computer you sign in to Claude Code
+  again, through Anthropic's own page, as on any new machine. Skerne passes the login on with each
   request and keeps it nowhere. The API key is there already, because a rule of yours gives that
-  secret to the computer. Silo says plainly that a subscription works in every computer and is not
+  secret to the computer. Skerne says plainly that a subscription works in every computer and is not
   supported as fully as an API key. It costs a sign-in in each fresh computer where you use a
   subscription. It also costs the login itself: any code in the computer can copy the login file and
   use it from anywhere, and a fork that keeps the login signs both computers out once tokens rotate
   (measured with fake providers on 24 November 2026, below).
-- Silo keeps your logins and puts them in each computer. You sign in once on your Mac, and Silo adds
+- Skerne keeps your logins and puts them in each computer. You sign in once on your Mac, and Skerne adds
   your login to the requests of every computer, as it does for an API key. It costs the vendor's
   terms: Anthropic's, as read on 18 November 2026, forbid a developer to collect, store or
   intermediate the login of a Claude subscription. One large product does it anyway, with no public
   agreement with Anthropic. A working prototype of this, a login vault, was measured on 24 November
   2026 (below): a copied login is useless, and computers that share a login no longer sign each
   other out.
-- Promise nothing yet. Silo says nothing about subscriptions until logins are designed as a whole.
+- Promise nothing yet. Skerne says nothing about subscriptions until logins are designed as a whole.
   It costs anyone with a subscription knowing whether theirs works.
 
-Recommended: Silo stays out of your logins. It matches polarzero's words of 18 November, it fits the
-vendors' terms as read, and an API key, which Silo may hold for you, already works in every computer
+Recommended: Skerne stays out of your logins. It matches polarzero's words of 18 November, it fits the
+vendors' terms as read, and an API key, which Skerne may hold for you, already works in every computer
 you choose. An account at risk costs more than signing in again.
 
-The answer also says that Silo never removes, disables or restricts a way of signing in built into
+The answer also says that Skerne never removes, disables or restricts a way of signing in built into
 an agent program. It is one of the two conditions of Anthropic's rule for a product that preinstalls
-or runs Claude Code, kept whether or not that rule applies to Silo. Silo plans no such change, so it
+or runs Claude Code, kept whether or not that rule applies to Skerne. Skerne plans no such change, so it
 costs nothing now.
 
 ## polarzero's position
 
 polarzero said this, on 18 November 2026: how people set up their accounts is their own
-business, and Silo has no say in it. Sharing one login between computers, or switching between
+business, and Skerne has no say in it. Sharing one login between computers, or switching between
 several accounts, is something people do if they want. polarzero does not yet have a clear idea
 of this part and does not want it designed before the whole design is understood.
 
 polarzero said this after reading what is known, on 18 November 2026: how a login gets into a
-computer is not for Silo to solve. A person connects the vendor's own app the official way, over
-SSH, or runs the agent program inside the computer with an API key held as a Silo secret. The
+computer is not for Skerne to solve. A person connects the vendor's own app the official way, over
+SSH, or runs the agent program inside the computer with an API key held as a Skerne secret. The
 question that stays open is wider than logins: how agent apps connect to computers at all
 (`reaching-a-computer`, `following-the-work`, `agents-making-computers`).
 
@@ -57,17 +57,17 @@ question that stays open is wider than logins: how agent apps connect to compute
   gets signed out.
 - Several computers that hold the same login can fight over refreshing it.
 - Many people hold several accounts and switch between them by hand.
-- Signing in again on every fresh machine is among what people mention most (Silo's research of
+- Signing in again on every fresh machine is among what people mention most (Skerne's research of
   18 November 2026).
-- Two mechanisms exist. Either the vendor's program keeps the login inside the computer, or Silo
+- Two mechanisms exist. Either the vendor's program keeps the login inside the computer, or Skerne
   holds it outside and swaps it in like a secret. The second makes one login work in every computer
   and makes assigning an account a rule. Whether a subscription sign-in works with substitution at
-  all was not tried, since Silo holds no subscription login. If this answer is ever replaced, a live
-  check answers it for a provider whose terms allow it: the computer holds a placeholder, Silo swaps
+  all was not tried, since Skerne holds no subscription login. If this answer is ever replaced, a live
+  check answers it for a provider whose terms allow it: the computer holds a placeholder, Skerne swaps
   the real login into each request to the provider, and the check passes when requests succeed and
   the login is renewed without the computer ever holding it. The renewal is where it is expected to
   fail, since the program inside writes the new login itself.
-- The choice is tied to reading model traffic at the boundary (the part `traffic`): if Silo
+- The choice is tied to reading model traffic at the boundary (the part `traffic`): if Skerne
   keeps logins, it already opens the traffic to model providers.
 - Anthropic's terms, read on 18 November 2026, say that a developer may not collect, store or pass
   on the credentials of a Claude subscription, and that the sign-in must complete through
@@ -77,7 +77,7 @@ question that stays open is wider than logins: how agent apps connect to compute
 - Reading the traffic holds no login. Claude Code documents that a proxy which inspects traffic
   works once its certificate is trusted.
 - Claude Code has an official long-lived token for a machine with no window (`claude
-  setup-token`). It can only make model requests. Whether a user may keep it as a Silo secret is
+  setup-token`). It can only make model requests. Whether a user may keep it as a Skerne secret is
   a question for Anthropic.
 
 ## Sign-ins that cross to the Mac (21 November 2026)
@@ -106,7 +106,7 @@ An agent's part. The prototype and its numbers are in `research/2026-11-24-red-t
 The vault sits in the boundary, which already ends the encrypted connection to the providers. The
 program signs in the vendor's own way. The vault keeps the real tokens from the provider's reply and
 gives the program placeholders of the same shape. It swaps the real token into each request,
-answers refreshes itself, and refuses a placeholder used from another computer. A login Silo did not
+answers refreshes itself, and refuses a placeholder used from another computer. A login Skerne did not
 see being made passes unchanged.
 
 Against fake Anthropic and OpenAI servers whose refresh tokens rotate and revoke the login on reuse,

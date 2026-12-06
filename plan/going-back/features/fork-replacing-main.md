@@ -4,7 +4,7 @@
 
 An agent's part, 22 November 2026. A fork has spent the morning moving your project to Node 24, with
 new packages installed and a database migrated. It works, and you make it main. An agent in main had
-committed a fix in `~/code/api` since, so Silo first shows that commit as only in the old main.
+committed a fix in `~/code/api` since, so Skerne first shows that commit as only in the old main.
 
 The options:
 
@@ -36,6 +36,6 @@ their spend and their links, and main's own go with the old main kept aside.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit`. When the fork takes main's name, the SSH alias `main` means
-another computer. In the same step, Silo closes any shared SSH connection for the alias, and rewrites
+another computer. In the same step, Skerne closes any shared SSH connection for the alias, and rewrites
 the entry with the new computer's key and `known_hosts`. Otherwise a shared connection keyed by the
 alias still reaches the old main.

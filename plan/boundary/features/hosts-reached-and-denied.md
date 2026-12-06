@@ -13,7 +13,7 @@ The options:
   allowed host. It costs alerts in the first hours of a computer, when every host is new. They reach
   you grouped, with a count. Keeping what was sent in model traffic also costs disk.
 - Leave it out. Rules allow and deny without a trace you can read. It costs you the answer to "what
-  did it send, and where?", and the rules Silo could propose from it.
+  did it send, and where?", and the rules Skerne could propose from it.
 
-Recommended: build it. An allowed host is still a way out, and the record is what the rest of Silo
+Recommended: build it. An allowed host is still a way out, and the record is what the rest of Skerne
 is built around.

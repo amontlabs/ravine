@@ -7,20 +7,20 @@ runs `npm install` for a package published yesterday.
 
 The options:
 
-- Silo reads the registry traffic (recommended). For the registries the rule names, and only those,
-  Silo opens the encrypted connection with a certificate main trusts. It sees which package and
-  version is asked for, and denies the one from yesterday. Silo puts its certificate in main and in
+- Skerne reads the registry traffic (recommended). For the registries the rule names, and only those,
+  Skerne opens the encrypted connection with a certificate main trusts. It sees which package and
+  version is asked for, and denies the one from yesterday. Skerne puts its certificate in main and in
   the stores that Node, pip and Java keep apart. It costs an install that fails, with nothing
-  fetched, when a program does not trust that certificate. Silo also sees everything sent to those
+  fetched, when a program does not trust that certificate. Skerne also sees everything sent to those
   registries, such as the token of a private one. Which package managers keep a store of their own,
   and how each is given the certificate, is still to find out.
-- Silo stands in for the registry. Main's package managers are pointed at an address Silo serves,
+- Skerne stands in for the registry. Main's package managers are pointed at an address Skerne serves,
   and the real registry is closed to main. No certificate is needed. It costs a setup for each
   package manager in each computer, and an install fails when it names the real registry, by a URL
   in a lockfile or in a script.
 
-Recommended: Silo reads the registry traffic. The same certificate already serves secrets and model
-traffic, and nothing in main has to be set up to point at Silo.
+Recommended: Skerne reads the registry traffic. The same certificate already serves secrets and model
+traffic, and nothing in main has to be set up to point at Skerne.
 
 ## Notes
 
@@ -49,7 +49,7 @@ certificate from a test authority found only in the system's store (Ubuntu, the
   installed by hand, such as one from a tarball, does not get them.
 - yarn 1.22 refused a certificate from an authority outside the system store, so it does check.
 
-So a computer needs Silo's certificate in three places: the system store, Node's (by the
+So a computer needs Skerne's certificate in three places: the system store, Node's (by the
 environment), and uv's (by the environment). A Java installed outside the distribution also needs
 it in its own store.
 
@@ -60,5 +60,5 @@ fetched from GitHub, and the date on a tag's commit is written by whoever made i
 fact. What the boundary could read instead is when GitHub first saw the tag, from GitHub's API,
 which is GitHub's report. CocoaPods' trunk becomes read-only on 2 December 2026, so nothing new is
 published there to judge. An app in a simulator keeps its own certificate store: if a host it calls
-is one where the boundary ends the connection, Silo's certificate has to be added to each simulator.
+is one where the boundary ends the connection, Skerne's certificate has to be added to each simulator.
 Mac test 27 of `research/2026-11-24-mac-and-ios-developers/README.md` checks it.

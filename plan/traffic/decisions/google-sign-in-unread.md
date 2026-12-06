@@ -1,9 +1,9 @@
-# Does Silo read the traffic of an agent program signed in with a Google account
+# Does Skerne read the traffic of an agent program signed in with a Google account
 
 ## The choice
 
 An agent's part, 24 November 2026. You run Antigravity CLI in main, signed in with your Google
-account. Silo could read its traffic as it reads Claude Code's, for spend, budgets and the record.
+account. Skerne could read its traffic as it reads Claude Code's, for spend, budgets and the record.
 
 The options:
 
@@ -17,7 +17,7 @@ The options:
 - Read it, and ask Google first. It costs a wait with no end in sight: Google has answered such
   questions only in a GitHub discussion, and appeals went unanswered for months.
 
-Recommended: pass it unread. Nothing else in Silo depends on reading it, and an account lost to a
+Recommended: pass it unread. Nothing else in Skerne depends on reading it, and an account lost to a
 ban costs more than the features.
 
 ## Notes

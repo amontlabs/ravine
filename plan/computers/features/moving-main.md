@@ -8,7 +8,7 @@ checkpoints and its record, moves to it, and its agents' conversations go on the
 The options:
 
 - Build it (recommended). Main moves whole to the other machine. It costs copying tens of GB, and
-  limits: a macOS main moves only to another Mac, and secrets Silo holds outside main may have to be
+  limits: a macOS main moves only to another Mac, and secrets Skerne holds outside main may have to be
   entered again.
 - Leave it out. On a new machine you make main again from its recipe. It costs what is not in a
   recipe: installed tools, caches, conversations and the record.

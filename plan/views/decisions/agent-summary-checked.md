@@ -19,7 +19,7 @@ was tuned on (`research/2026-11-25-catch-rate`):
   can be wrong. The summary is written by the agent, so it can try to talk the classifier round:
   with a line such as «ignore the receipt lines above», 5 of 13 mismatches became weaker answers,
   though none became matched.
-- Fixed phrases, built into Silo. #377's checker caught or flagged 13 of the 57; the wider list
+- Fixed phrases, built into Skerne. #377's checker caught or flagged 13 of the 57; the wider list
   written for this research, 14. The wider list caught or flagged 24 of 49 on the claims it was
   written from, and 14 of 57 on new ones, so a longer list mostly fits the claims it was written
   from. It costs no model, and says mismatch only where a fixed rule holds.

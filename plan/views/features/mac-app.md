@@ -2,7 +2,7 @@
 
 ## The choice
 
-An agent's part, 28 November 2026 (updated 30 November 2026). You want to use Silo every day on
+An agent's part, 28 November 2026 (updated 30 November 2026). You want to use Skerne every day on
 your Mac: create a computer, switch its network between open, limited and closed, enter a secret
 without pasting it into a chat, approve a browser sign-in, restore a checkpoint, fork a computer,
 review and revert recent actions in History, inspect a receipt and copy or export it to give to an
@@ -12,7 +12,7 @@ The options:
 
 - Build the views-only Swift Mac app early over the settled C interface (recommended). The Swift
   app holds no logic (`mac-app-language`) and calls the exact same Zig client (`mvp-api`) that
-  `silo` calls. Every MVP feature lands in the app as it is built so you never need to touch the
+  `skerne` calls. Every MVP feature lands in the app as it is built so you never need to touch the
   command line, while post-MVP screens (`now-in-the-app`, `disk-in-the-app`, `network-in-the-app`,
   extension panels and held-request queues) wait until after MVP. It costs building and maintaining
   a SwiftUI shell alongside the early engine features.
@@ -33,8 +33,8 @@ can be handed straight to an agent for analysis.
 ## Protocol model
 
 Checked 30 November 2026 on Apple Silicon macOS 26.5 (`tools/tla/tlc`, TLC2 2.19) on throwaway
-branch `trial/mac-app` covering the cross-process `silo-engine` ↔ `libsilo_client` ↔ Swift
-`SiloStore` snapshot, follow, auxiliary-read, reconnection, and in-flight mutation protocol (all
+branch `trial/mac-app` covering the cross-process `skerne-engine` ↔ `libskerne_client` ↔ Swift
+`SkerneStore` snapshot, follow, auxiliary-read, reconnection, and in-flight mutation protocol (all
 four binary triggers apply: cross-process crash/restart, multi-step resync/reconciliation, racing
 external CLI clients, and temporal liveness of UI action resolution and convergence).
 
@@ -45,41 +45,41 @@ external CLI clients, and temporal liveness of UI action resolution and converge
   - The initial draft folded external client mutations into one atomic step, which `tools/tla/tlc`
     rejected with a dead-action failure on `ClientMutationRefused` (`0:0`). Splitting external
     operation start (`ExternalStartOp`) from completion (`DriverFinishOp`) exercised real
-    `SILO_OPERATION_UNDER_WAY` races and ring eviction (`SILO_FOLLOW_RESYNC`), and adding explicit
+    `SKERNE_OPERATION_UNDER_WAY` races and ring eviction (`SKERNE_FOLLOW_RESYNC`), and adding explicit
     `inFlightRead` forced epoch+history gating on slow auxiliary reads (`checkpoints_list`,
     `record_query`, `receipts_list`) so a read started before an engine rebuild cannot poison the
     new history's cache.
 - **Planted fault caught:** removing the race guard (`~cliOpRunning /\ cliOpId >= inFlightMut.opId`)
   in `ClientMutationAccepted` produced a 10-state counterexample violating `NoStuckCompletedOp`
-  when `silo_engine_follow` delivered operation completion before the `SiloAccepted` RPC returned.
+  when `silo_engine_follow` delivered operation completion before the `SkerneAccepted` RPC returned.
 
 | TLA+ property or transition | Enforcing code check |
 |---|---|
-| `AppShowsOnlyRealStates` (no optimistic UI state; every displayed projection state is a real engine state) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift` |
-| `AuxCacheMatchesHistory` (auxiliary reads commit only when both connection epoch and history match) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift` |
-| `NoStuckCompletedOp` (follow finishing an op before `SiloAccepted` returns clears pending action immediately) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift` |
-| `NeverAheadOfEngine` (monotonic seq application within a history; stale snapshots rejected by epoch) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift` |
-| `ActionsEventuallyResolve` (every accepted, refused, or lost action resolves out of pending/unknown) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift` |
-| `EventuallyConverges` (after crash, restart, rebuild, or ring eviction, store converges to live engine) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift`, `app/Tests/SiloE2ETests/` |
-| `EngineCrash` / `ClientMutationLost` (`SILO_OUTCOME_UNKNOWN`, `SILO_ENGINE_UNREACHABLE`, reconnect & resync) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift`, `app/Tests/SiloClientTests/` |
-| `EngineRebuildNewHistory` / `ClientFollowResync` (`SILO_FOLLOW_RESYNC`, `SILO_SESSION_EVICTED`, cache wipe) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift`, `app/Tests/SiloE2ETests/` |
-| `ExternalStartOp` / `ClientMutationRefused` (`SILO_OPERATION_UNDER_WAY` without mutating displayed state) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift`, `app/Tests/SiloClientTests/` |
+| `AppShowsOnlyRealStates` (no optimistic UI state; every displayed projection state is a real engine state) | `app/Tests/SkerneAppTests/StoreStateMachineTests.swift` |
+| `AuxCacheMatchesHistory` (auxiliary reads commit only when both connection epoch and history match) | `app/Tests/SkerneAppTests/StoreStateMachineTests.swift` |
+| `NoStuckCompletedOp` (follow finishing an op before `SkerneAccepted` returns clears pending action immediately) | `app/Tests/SkerneAppTests/StoreStateMachineTests.swift` |
+| `NeverAheadOfEngine` (monotonic seq application within a history; stale snapshots rejected by epoch) | `app/Tests/SkerneAppTests/StoreStateMachineTests.swift` |
+| `ActionsEventuallyResolve` (every accepted, refused, or lost action resolves out of pending/unknown) | `app/Tests/SkerneAppTests/StoreStateMachineTests.swift` |
+| `EventuallyConverges` (after crash, restart, rebuild, or ring eviction, store converges to live engine) | `app/Tests/SkerneAppTests/StoreStateMachineTests.swift`, `app/Tests/SkerneE2ETests/` |
+| `EngineCrash` / `ClientMutationLost` (`SKERNE_OUTCOME_UNKNOWN`, `SKERNE_ENGINE_UNREACHABLE`, reconnect & resync) | `app/Tests/SkerneAppTests/StoreStateMachineTests.swift`, `app/Tests/SkerneClientTests/` |
+| `EngineRebuildNewHistory` / `ClientFollowResync` (`SKERNE_FOLLOW_RESYNC`, `SKERNE_SESSION_EVICTED`, cache wipe) | `app/Tests/SkerneAppTests/StoreStateMachineTests.swift`, `app/Tests/SkerneE2ETests/` |
+| `ExternalStartOp` / `ClientMutationRefused` (`SKERNE_OPERATION_UNDER_WAY` without mutating displayed state) | `app/Tests/SkerneAppTests/StoreStateMachineTests.swift`, `app/Tests/SkerneClientTests/` |
 
 ### One handle pinned to its history (1 December 2026)
 
 Checked 1 December 2026 on Apple Silicon (`tools/tla/tlc`, TLC 2.19) on throwaway branch
-`trial/client-history-pinning`, never merged. The question: can one `libsilo_client` handle stay
+`trial/client-history-pinning`, never merged. The question: can one `libskerne_client` handle stay
 pinned to the history it opened on, so that the app needs no second `reader` handle and no
 `PoisonFlag`?
 
 Before this change, `Client.reconnect` registered a new session in a rebuilt engine and carried
 on. A rebuilt engine numbers its sessions and computers from 1 again, so a call asked on the old
 history could start computer 1 of the new one. Now the client sets a `history_changed` latch
-instead. From then on every call and read of that handle fails with `SILO_HISTORY_CHANGED` (1011).
-A call already written to the engine when it was rebuilt fails with `SILO_OUTCOME_UNKNOWN`. The
+instead. From then on every call and read of that handle fails with `SKERNE_HISTORY_CHANGED` (1011).
+A call already written to the engine when it was rebuilt fails with `SKERNE_OUTCOME_UNKNOWN`. The
 handle stays open until the app closes it and opens a new one. `silo_engine_follow` and
 `silo_engine_snapshot` are not pinned: they follow the engine into the new history, and the follow
-says `SILO_FOLLOW_RESYNC` with it, which is how the app sees the rebuild.
+says `SKERNE_FOLLOW_RESYNC` with it, which is how the app sees the rebuild.
 
 - **State space:** 51,593,088 states generated, 11,988,716 distinct, depth 67, with deadlock and
   liveness checking on (`ActionsEventuallyResolve`, `EventuallyConverges`) and zero dead actions.
@@ -89,28 +89,28 @@ says `SILO_FOLLOW_RESYNC` with it, which is how the app sees the rebuild.
   `NoCrossHistoryMutation` in 19 states: a second action asked on history 1 ran in history 2 with
   session id 1. With every invariant on, the same fault broke `NoCrossHistoryReadCommit` first, in
   20 states: a read answered by history 2 was cached under history 1. A store that keeps a handle
-  after `SILO_OUTCOME_UNKNOWN` broke `ActionsEventuallyResolve` in 25 states.
+  after `SKERNE_OUTCOME_UNKNOWN` broke `ActionsEventuallyResolve` in 25 states.
 - **Found while building the model:** results come back to the store in any order, because
   `perform` and `serve` are separate tasks. The status read's `history == snapshot.history` guard
   is not needed under the pin: without it the state space is the same and the store still shows
-  only the pinned history. An action queued behind a closed handle gets `SILO_HANDLE_CLOSED`.
+  only the pinned history. An action queued behind a closed handle gets `SKERNE_HANDLE_CLOSED`.
   The model's store treated it as an unknown outcome, which cost one extra reconnection. The
-  library returns `SILO_HANDLE_CLOSED` only for a call it never sent, while a call already sent
-  that a close wakes fails with `SILO_OUTCOME_UNKNOWN`. So the app's store resolves
-  `SILO_HANDLE_CLOSED` as not carried out and keeps the connection that replaced the closed one.
+  library returns `SKERNE_HANDLE_CLOSED` only for a call it never sent, while a call already sent
+  that a close wakes fails with `SKERNE_OUTCOME_UNKNOWN`. So the app's store resolves
+  `SKERNE_HANDLE_CLOSED` as not carried out and keeps the connection that replaced the closed one.
 
 | TLA+ property or transition | Check |
 |---|---|
-| `HReconnectNewPinned` (no session in the new history; a call written before is `OutcomeUnknown`, one not written is `HistoryChanged`) | `engine/src/client/client.zig`: "a call sent before the engine was rebuilt has an unknown outcome…", "a call on an idle connection to an engine rebuilt since is never written…", "a call not yet sent when the engine was rebuilt fails with HistoryChanged"; `engine/test/c_api_test.zig`: "a call written before the engine was rebuilt has an unknown outcome, and the next fails with SILO_HISTORY_CHANGED" |
+| `HReconnectNewPinned` (no session in the new history; a call written before is `OutcomeUnknown`, one not written is `HistoryChanged`) | `engine/src/client/client.zig`: "a call sent before the engine was rebuilt has an unknown outcome…", "a call on an idle connection to an engine rebuilt since is never written…", "a call not yet sent when the engine was rebuilt fails with HistoryChanged"; `engine/test/c_api_test.zig`: "a call written before the engine was rebuilt has an unknown outcome, and the next fails with SKERNE_HISTORY_CHANGED" |
 | `HLatched` (a latched handle reaches the engine no more) | `engine/src/client/client.zig`: every pinning test ends by checking that no call or read reaches the engine |
 | `HNewSession` (a new session only in the opened history) | `engine/src/client/client.zig`: "a new session after an unknown outcome is never opened in a rebuilt engine" |
 | `HSend` and `HRecvRead` (a read names the opened history) | `engine/src/client/client.zig`: "a read, a reply and a whole state are never answered from a rebuilt engine" |
-| `NoCrossHistoryMutation`, `NoCrossHistoryReadCommit` | `engine/src/client/client.zig`: "a client never carries out a call or reads in a history it was not opened on, random drops, evictions and rebuilds" (random operations against an engine that drops, evicts and is rebuilt, checked after every step); `app/Tests/SiloAppTests/StoreStateMachineTests.swift` |
+| `NoCrossHistoryMutation`, `NoCrossHistoryReadCommit` | `engine/src/client/client.zig`: "a client never carries out a call or reads in a history it was not opened on, random drops, evictions and rebuilds" (random operations against an engine that drops, evicts and is rebuilt, checked after every step); `app/Tests/SkerneAppTests/StoreStateMachineTests.swift` |
 | `SFollowNewHistory`, `FRingResync` (the follow and the snapshot are not pinned) | `engine/test/c_api_test.zig`: "a handle is pinned to the history it opened on, and a follow resyncs into the new one", "two clients follow a live engine in lockstep, through a resync" |
-| `CloseCore` (a call queued behind a close never reaches the engine) | `engine/test/c_api_test.zig`: "a call queued behind a close returns SILO_HANDLE_CLOSED without reaching the engine" |
+| `CloseCore` (a call queued behind a close never reaches the engine) | `engine/test/c_api_test.zig`: "a call queued behind a close returns SKERNE_HANDLE_CLOSED without reaching the engine" |
 | The C interface fits an app's thread | `engine/test/c_api_test.zig`: "a rebuild seen by a handle fits the stack an app's thread has" (512 KiB and 256 KiB) |
-| `UserPerform`, `SResMut*`, `AuxStart`, `SResReadCommit`, `LivePinned` (one handle, no `PoisonFlag`, the app closes the handle on `SILO_HISTORY_CHANGED`) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift`, `app/Tests/SiloE2ETests/`, with the app change that removes the `reader` handle |
-| `ActionsEventuallyResolve`, `EventuallyConverges` with `SILO_HISTORY_CHANGED` | `app/Tests/SiloAppTests/StoreStateMachineTests.swift`, `app/Tests/SiloE2ETests/` |
+| `UserPerform`, `SResMut*`, `AuxStart`, `SResReadCommit`, `LivePinned` (one handle, no `PoisonFlag`, the app closes the handle on `SKERNE_HISTORY_CHANGED`) | `app/Tests/SkerneAppTests/StoreStateMachineTests.swift`, `app/Tests/SkerneE2ETests/`, with the app change that removes the `reader` handle |
+| `ActionsEventuallyResolve`, `EventuallyConverges` with `SKERNE_HISTORY_CHANGED` | `app/Tests/SkerneAppTests/StoreStateMachineTests.swift`, `app/Tests/SkerneE2ETests/` |
 
 ### One action under way per key, and an acceptance that waits for its state (2 December 2026)
 
@@ -147,7 +147,7 @@ each connection's `CallQueue` worker, the store, an external caller and the driv
      Fix: an action with no event number takes `projection.seq` as its number as soon as the store
      is live on a connection opened after the one its call went on, in `callReturned` too.
   3. *`done` written before the state shows the acceptance, 17 states.* The rule "or a whole state
-     read after `acceptTicket`" trusts `SILO_FOLLOW_RESYNC`. `silo_engine_follow` also says
+     read after `acceptTicket`" trusts `SKERNE_FOLLOW_RESYNC`. `silo_engine_follow` also says
      `RESYNC` when it applied events and had no memory to hand them out, and the state then read
      is the follower's own, not one read again. It can stop one event short of the acceptance.
      Fix: an action that read its event number ends only on `projection.seq >= reaching`, or,
@@ -176,7 +176,7 @@ each connection's `CallQueue` worker, the store, an external caller and the driv
 
 | TLA+ property or transition | Check |
 |---|---|
-| `OneCallPerKey`, `NotStartedSendsNothing` (`Submit`, `SubmitRefusedNotLive`, `SubmitRefusedUnderWay`) | `app/Tests/SiloAppTests/StoreStateMachineTests.swift`: two submits of one key in one main-actor turn start one call; a submit while not live, or of a key under way, sends nothing and says why |
+| `OneCallPerKey`, `NotStartedSendsNothing` (`Submit`, `SubmitRefusedNotLive`, `SubmitRefusedUnderWay`) | `app/Tests/SkerneAppTests/StoreStateMachineTests.swift`: two submits of one key in one main-actor turn start one call; a submit while not live, or of a key under way, sends nothing and says why |
 | `NoGapAfterAccept`, `EndIsFinal` | `StoreStateMachineTests.swift`: from `submit` to its end an action is in `underWay`; an end written is never rewritten, across a new history too |
 | `DoneMeansShown` (`LibStatusRead`, `CallReturned`, `DeliverFollowed`, `DeliverLive`) | `StoreStateMachineTests.swift`: an acceptance with no operation, and `unchanged`, ends `done` only once `projection.seq >= reaching`, with the reply before the events and after them |
 | `EndsAreTrue` | `StoreStateMachineTests.swift`, one case per answer: an engine refusal, `handleClosed` and `historyChanged` end `refused`; an operation that failed ends `failed`; `done` only after an acceptance |
@@ -185,11 +185,11 @@ each connection's `CallQueue` worker, the store, an external caller and the driv
 | Finding 3 (`FollowFalseResync`) | `StoreStateMachineTests.swift`: `sessionResynced(whole: true)` with a state one event short of `reaching` ends nothing |
 | `EveryActionEnds`, `EveryKeyFrees` with no event number (`LibStatusRead` on a closed handle, `LibReconnect` on a rebuilt engine) | `StoreStateMachineTests.swift`: the store replaces the call's connection when it is still the open one, and never a newer one |
 | `EngineRebuild`, `NoCrossHistoryMutation`, `Pinned` | `StoreStateMachineTests.swift`: a new history ends every action under way `unknown` and empties `underWay`; `engine/src/client/client.zig` pinning tests, as in the section above |
-| `LibCancelled`, `RepLost`, `ReqVanish`, `ConnDrop`, `LibGiveUp` (`SILO_OUTCOME_UNKNOWN`, `unknownOutcome(lostAfter:)`) | `StoreStateMachineTests.swift`; `app/Tests/SiloClientTests/` |
-| `Take` behind a close (`SILO_HANDLE_CLOSED`, the newer connection stays) | `engine/test/c_api_test.zig`: "a call queued behind a close returns SILO_HANDLE_CLOSED without reaching the engine"; `StoreStateMachineTests.swift` |
-| The fact the kept rule rests on (`CloseLeak` off) | `engine/test/c_api_test.zig`: "a call whose request the engine reads after its handle was closed returns SILO_OUTCOME_UNKNOWN, never an acceptance", and the same for a call whose acceptance the engine writes after the close |
-| `ExternalFlip`, `ExternalStartOp` (`unchanged`, `operation_under_way`, a row changed back) | `StoreStateMachineTests.swift`; `app/Tests/SiloE2ETests/` |
-| `AppShowsOnlyRealStates`, `ProjectionOnlyFromEngine`, `EventuallyConverges` | `StoreStateMachineTests.swift`, `app/Tests/SiloE2ETests/`, as today |
+| `LibCancelled`, `RepLost`, `ReqVanish`, `ConnDrop`, `LibGiveUp` (`SKERNE_OUTCOME_UNKNOWN`, `unknownOutcome(lostAfter:)`) | `StoreStateMachineTests.swift`; `app/Tests/SkerneClientTests/` |
+| `Take` behind a close (`SKERNE_HANDLE_CLOSED`, the newer connection stays) | `engine/test/c_api_test.zig`: "a call queued behind a close returns SKERNE_HANDLE_CLOSED without reaching the engine"; `StoreStateMachineTests.swift` |
+| The fact the kept rule rests on (`CloseLeak` off) | `engine/test/c_api_test.zig`: "a call whose request the engine reads after its handle was closed returns SKERNE_OUTCOME_UNKNOWN, never an acceptance", and the same for a call whose acceptance the engine writes after the close |
+| `ExternalFlip`, `ExternalStartOp` (`unchanged`, `operation_under_way`, a row changed back) | `StoreStateMachineTests.swift`; `app/Tests/SkerneE2ETests/` |
+| `AppShowsOnlyRealStates`, `ProjectionOnlyFromEngine`, `EventuallyConverges` | `StoreStateMachineTests.swift`, `app/Tests/SkerneE2ETests/`, as today |
 
 ## Audit notes (December 2026)
 

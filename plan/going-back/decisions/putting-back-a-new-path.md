@@ -2,15 +2,15 @@
 
 ## The choice
 
-An agent's part, 25 November 2026. In the morning, Silo's list of what changed shows a new file,
+An agent's part, 25 November 2026. In the morning, Skerne's list of what changed shows a new file,
 `~/Library/LaunchAgents/com.sync.plist`, which Codex wrote at 03:10 and which runs
 `curl … | sh` every time you log in. Claude Code's night in `~/work/site` is good. You run
-`silo put-back 02:40 ~/Library/LaunchAgents/com.sync.plist`.
+`skerne put-back 02:40 ~/Library/LaunchAgents/com.sync.plist`.
 
 The options:
 
 - Remove it (recommended). The preview says "removes ~/Library/LaunchAgents/com.sync.plist: not
-  in 02:40". Silo takes a checkpoint of now, then removes the file inside main. Main is as it was
+  in 02:40". Skerne takes a checkpoint of now, then removes the file inside main. Main is as it was
   at 02:40 at that path, and nothing else changes. It costs one more line in the preview, and a
   put-back that can now delete; the checkpoint before it is what makes that undoable, as for every
   put-back.

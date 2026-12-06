@@ -9,10 +9,10 @@ reads every raw byte of its disk and of the memory it was given, looking for wha
 The options:
 
 - Promise it (recommended). It finds only zeros, and a fork finds only what its parent had. It costs
-  a little speed, since Silo's own parts clear memory before they use it again, and tests that
-  attack from inside a computer, which must pass before Silo says it in public.
+  a little speed, since Skerne's own parts clear memory before they use it again, and tests that
+  attack from inside a computer, which must pass before Skerne says it in public.
 - Leave it to macOS and Linux. They already hand a new file and new memory over as zeros. It costs
-  what they do not cover: memory that Silo's own parts reuse from one computer to the next, such as
+  what they do not cover: memory that Skerne's own parts reuse from one computer to the next, such as
   the part that carries their network traffic, with nothing testing it.
 
 Recommended: promise it. What one computer held is exactly what an agent in another must not read,

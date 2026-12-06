@@ -10,7 +10,7 @@ every user gets.
 
 The options:
 
-- An extension that ships with Silo (recommended). The core keeps what only it can do: reading
+- An extension that ships with Skerne (recommended). The core keeps what only it can do: reading
   model traffic at the boundary and recording each call as facts. Dollars and budgets are added by
   an extension, through the manifest every extension uses (`shipped-extensions-use-the-manifest`).
   A budget stays a rule, as `budget-rule-or-precaution` says: the extension adds the rule and the
@@ -20,7 +20,7 @@ The options:
 - Part of the core, as the entries are filed today. It costs every user a price table and its
   fetch, and it puts in the core a feature that takes a position on how you work.
 
-Recommended: an extension that ships with Silo.
+Recommended: an extension that ships with Skerne.
 
 ## polarzero's words
 

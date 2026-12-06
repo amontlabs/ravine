@@ -2,8 +2,8 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. Silo's classifier that sorts main's requests into model, package
-registry, Git and the rest reads only the record. After a crash, Silo throws away its opinions about
+An agent's part, 22 November 2026. Skerne's classifier that sorts main's requests into model, package
+registry, Git and the rest reads only the record. After a crash, Skerne throws away its opinions about
 main and works them out again. Every request of last week gets the same kind as before.
 
 The options:

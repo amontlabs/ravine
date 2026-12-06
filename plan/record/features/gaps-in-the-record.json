@@ -1,6 +1,6 @@
 {
   "name": "Gaps in the record",
-  "what": "When a source lost facts or reports, the record says so with a gap, and what Silo shows of a run says how complete it is.",
+  "what": "When a source lost facts or reports, the record says so with a gap, and what Skerne shows of a run says how complete it is.",
   "needs": [
     "record-of-a-computer",
     "losses-show",
@@ -8,6 +8,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "A record that hides its losses cannot be relied on, and Silo never fills a hole."
+    "why": "A record that hides its losses cannot be relied on, and Skerne never fills a hole."
   }
 }

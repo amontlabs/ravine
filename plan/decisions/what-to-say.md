@@ -2,10 +2,10 @@
 
 ## The choice
 
-An agent's part, 2 December 2026. Someone asks what Silo is, and you have five sentences. The
-earlier 22 November draft still described Silo as "on your Mac", counted "what it cost" as a core
+An agent's part, 2 December 2026. Someone asks what Skerne is, and you have five sentences. The
+earlier 22 November draft still described Skerne as "on your Mac", counted "what it cost" as a core
 feature (since moved to an extension by `spend-and-budgets-ship-as-an-extension`), and claimed "It
-works under any agent program" without stating the boundary and record model that separates Silo
+works under any agent program" without stating the boundary and record model that separates Skerne
 from local microVM wrappers like Docker Sandboxes
 (`research/2026-12-02-docker-sandboxes-comparison`).
 
@@ -25,7 +25,7 @@ Recommended: deterministic primitives outside.
 
 ## The earlier choice, 22 November 2026
 
-An agent's part, 22 November 2026. Someone at a meetup asks what Silo is, and you have five
+An agent's part, 22 November 2026. Someone at a meetup asks what Skerne is, and you have five
 sentences.
 
 The options:
@@ -36,7 +36,7 @@ The options:
 - What holds people back. "Three things cap what a person gets from agents: what they dare let
   agents do, how fast they can judge the result, and whether they can go back." It costs a listener
   who has nothing to picture.
-- What others lack. Other products checkpoint and fork machines for agents, and Silo adds the
+- What others lack. Other products checkpoint and fork machines for agents, and Skerne adds the
   record. It costs being filed next to those products before anything else is heard.
 
 Recommended: what you get. polarzero asked for accurate, simple words, and five things a person can
@@ -72,12 +72,12 @@ let agents do, how fast they can judge the result, and whether they can go back.
 answers the first, the record the second, checkpoints the third."
 
 Proposed: "Several cloud products checkpoint and fork virtual machines for agents, so "computers
-for agents" does not set Silo apart. The record does, together with going back and macOS
+for agents" does not set Skerne apart. The record does, together with going back and macOS
 computers on your own Mac." The market was checked lightly on 16 November 2026, not surveyed.
 
 An agent's part, 24 November 2026. A survey of about 70 products changes the last part of that
-sentence. Local apps now give agents macOS virtual machines with checkpoints, so neither sets Silo
+sentence. Local apps now give agents macOS virtual machines with checkpoints, so neither sets Skerne
 apart. Proposed in its place: "The record does, together with budgets enforced at the boundary and
 checkpoints taken on their own."
 
-"Approval" here is the approval prompts of agent programs, not anything of Silo's.
+"Approval" here is the approval prompts of agent programs, not anything of Skerne's.

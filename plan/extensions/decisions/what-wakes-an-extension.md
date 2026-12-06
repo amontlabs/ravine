@@ -17,14 +17,14 @@ An agent's part. This says "If it does not answer in time, the wait ends as its 
 `precaution-on-unsure` still asks what a precaution does when its classifier does not answer. An
 extension granted "deny or hold the requests of main" is silent, and its manifest says "let it go
 on": what it exists to stop passes. The audit proposes to narrow `precaution-on-unsure` to "What
-does a precaution do when its classifier answers unsure?". If Silo should bound what a manifest may
+does a precaution do when its classifier answers unsure?". If Skerne should bound what a manifest may
 say (deny or hold, never let go on), that is a new decision naming this one.
 
 The question is put to polarzero in `extension-that-does-not-answer`, under "The choice".
 
 ## Raised on 22 November 2026, by an agent
 
-`extensions-in-sequence`, not decided, has a pattern inside Silo that is unsure about a tool call
+`extensions-in-sequence`, not decided, has a pattern inside Skerne that is unsure about a tool call
 wake an extension that asks a small model. That opinion is not a time, a new line of the record, a
 click or a waiting request, so with this answer nothing wakes the extension. If the feature is
 wanted, "an opinion of a classifier the manifest names" joins what wakes an extension.

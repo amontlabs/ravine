@@ -8,7 +8,7 @@ change to the body. That change now lives in `what-silo-changes-in-traffic`, whi
 points to, so nothing here changes for it. #355 measured that it costs no prompt-cache hit.
 
 One sentence is added, from #358 (attack A3), #363 and #373. The case: an agent sends a request with
-two `Content-Length` headers, or tabs inside a header, or two copies of a JSON key. Silo reads one
+two `Content-Length` headers, or tabs inside a header, or two copies of a JSON key. Skerne reads one
 request and the host reads another, so a rule checks what the host never runs. #358 got past the
 first boundary prototype this way, 7 ways; #363's strict reader refused 46 of 46 such requests and
 read 49 of 49 real ones.
@@ -32,22 +32,22 @@ tokens on every turn, with your Max plan's sign-in in each request.
 The options:
 
 - Unchanged, and the sign-in kept nowhere (recommended). Each request and answer arrives as it was
-  written, apart from the changes Silo records, so Anthropic's cache works as it does without Silo.
+  written, apart from the changes Skerne records, so Anthropic's cache works as it does without Skerne.
   Your sign-in passes and is written nowhere. It costs a record that cannot replay a request
   exactly, since it lacks the sign-in. Anthropic can also tell that something other than Claude Code
   made the connection, as with a company's proxy.
 - A full copy, sign-in included, kept encrypted. You could replay or inspect any request whole. It
-  costs a copy of your login on disk, and Silo then stores a subscription's sign-in, which
+  costs a copy of your login on disk, and Skerne then stores a subscription's sign-in, which
   Anthropic's terms forbid to a developer.
 
 Recommended: unchanged, and the sign-in kept nowhere. Your bill and your agents behave as they do
-without Silo, and nothing of your login stays behind.
+without Skerne, and nothing of your login stays behind.
 
 ## Notes
 
 "The changes listed above" are those of `what-silo-changes-in-traffic`.
 
-That Silo's own boundary forwards byte for byte is still to find out: `reading-each-agent-program`.
+That Skerne's own boundary forwards byte for byte is still to find out: `reading-each-agent-program`.
 
 ## A strict reader, measured (24 November 2026)
 
@@ -134,15 +134,15 @@ offers to fall back.
 
 gRPC is what Google Cloud's client libraries (Firestore, Pub/Sub, Spanner) and OpenTelemetry's
 default exporter use, often with a key in the request's headers (Honeycomb's `x-honeycomb-team`,
-a Google token). So a host Silo reads, to swap a key or hold a request, must be read over HTTP/2
+a Google token). So a host Skerne reads, to swap a key or hold a request, must be read over HTTP/2
 when the client asks for it, with its trailers, which gRPC uses to say how a call ended. Until
 then such hosts can only pass unread, and their keys stay inside the computer. The server is in
 the project files, `research/2026-11-24-trust-libraries/alpnsrv.py`.
 
 ## A reply cut in the middle (24 November 2026)
 
-An agent's part, 24 November 2026. Silo's boundary sits in the middle of each model reply, so a
-restart of the boundary, an update of Silo for example, cuts every reply in flight. Tried by
+An agent's part, 24 November 2026. Skerne's boundary sits in the middle of each model reply, so a
+restart of the boundary, an update of Skerne for example, cuts every reply in flight. Tried by
 cutting a streamed reply after its first events, once with a clean close and once with a reset,
 against Claude Code 2.1.331 and Codex 0.172.0 (over HTTPS, not Codex's WebSocket).
 
@@ -153,7 +153,7 @@ against Claude Code 2.1.331 and Codex 0.172.0 (over HTTPS, not Codex's WebSocket
 - A reply that stops without being closed is different: the earlier measure found that both
   programs wait 300 s before sending again.
 
-What this means for Silo: a restart of the boundary is cheap for the agent if it closes or resets
+What this means for Skerne: a restart of the boundary is cheap for the agent if it closes or resets
 its connections, never if it leaves them open. Cutting a reply is no way to refuse one either,
 since the program sends the request again at once. The scripts are in the project files,
 `research/2026-11-24-reply-cut`.
