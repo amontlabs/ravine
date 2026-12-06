@@ -8,7 +8,7 @@ know which command it is, what started it, and how it ended.
 The options:
 
 - Build it (recommended). The commands a Linux computer ran—plus live file mutations (including
-  `tmpfs` and short-lived files) and socket events—are in the record from Silo's built-in kernel
+  `tmpfs` and short-lived files) and socket events—are in the record from Skerne's built-in kernel
   ring (`processes-from-inside-linux`), each with parent, sampled processor and memory use, exit
   status and exact keys to join outside facts. They remain reports (unverified, never read by
   rules), and macOS computers get Endpoint Security reports after MVP (`processes-from-inside-macos`,

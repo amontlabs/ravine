@@ -11,11 +11,11 @@ The options:
   access control pairs with grant, and the one GitHub uses for a token. It is read as ending a
   permission. It costs rewriting the sentences of the plan that say "take back" today, in 16 files.
 - Take back. It is plainer, and the plan writes it today ("what you granted or took back"). It is
-  read as getting something returned, and next to "Silo takes you back to a saved moment" it can be
+  read as getting something returned, and next to "Skerne takes you back to a saved moment" it can be
   read as going back. It costs that confusion, and it has no noun.
 
 Recommended: revoke. A word that can be read as another is replaced, and "take back" sits too close
-to going back, which is half of what Silo does.
+to going back, which is half of what Skerne does.
 
 ## Notes
 

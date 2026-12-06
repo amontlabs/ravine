@@ -21,7 +21,7 @@ The options:
   It costs a length per known client, kept with the rule, and a keep-alive chosen per format, since
   an unknown event broke OpenCode and Cline.
 - 10 minutes for every hold (#355). It costs the tools that give up sooner: `aws` closes at 60
-  seconds, Silo's words go to a closed connection, and boto3's three resends each join the ask.
+  seconds, Skerne's words go to a closed connection, and boto3's three resends each join the ask.
 - 90 seconds for every hold, as the earlier answer says (#350). It cuts a `git push` hold short for
   no reason, and a model reply held 90 seconds when no program needed it cut.
 
@@ -40,7 +40,7 @@ than two minutes.
 The options:
 
 - Short, under the program's own patience (recommended). The hold lasts 90 seconds unless the rule
-  says otherwise. The agent then gets Silo's message, held and not answered, and can try again
+  says otherwise. The agent then gets Skerne's message, held and not answered, and can try again
   later. It costs you being at the Mac to say yes, and a second try by the agent when you were not.
 - Long, so that you can answer when you are back. The hold lasts an hour. It costs the message: the
   program gives up after its two minutes, the agent sees a bare timeout, and your yes at 10:30 lets
@@ -66,12 +66,12 @@ minutes". Neither program does that today:
 - **Claude Code** waits 120 seconds on a command, then moves it to the background, where it keeps
   running for up to 10 more minutes. The model gets "moved to the background" as the call's result
   and goes on. When the command ends, Claude Code sends its output to the model as a new message,
-  also in `claude -p`. A hold of 150 seconds ended with the model reading Silo's words, 30 seconds
+  also in `claude -p`. A hold of 150 seconds ended with the model reading Skerne's words, 30 seconds
   after the command had gone to the background.
 - **Codex** returns from a command after at most 30 seconds, whatever the model asks, and keeps
   the command running. The model then waits on it with `write_stdin`, up to 300 seconds per wait.
   The command lives as long as the model keeps waiting, and dies when the turn ends. A hold of 200
-  seconds ended with the model reading Silo's words, on its second wait.
+  seconds ended with the model reading Skerne's words, on its second wait.
 
 So the agent program is not what gives up first. The tool inside the command is:
 
@@ -84,10 +84,10 @@ So the agent program is not what gives up first. The tool inside the command is:
 
 With a hold of 90 seconds:
 
-- curl, git and plain Python wait it out, in both programs. The agent reads Silo's words.
+- curl, git and plain Python wait it out, in both programs. The agent reads Skerne's words.
 - npm and node wait it out too.
 - **pip never does.** It gives up at 15 seconds and sends the same request again, six times. Each
-  try is a new request to Silo. If each one starts a hold of its own, you get six asks in 98
+  try is a new request to Skerne. If each one starts a hold of its own, you get six asks in 98
   seconds, and a yes to any of them lets nothing through, because pip has already closed that
   request.
 
@@ -102,12 +102,12 @@ that applies to a request you did not see.
 ## Holding an upload, and boto3 (24 November 2026)
 
 An agent's part, 24 November 2026. The table above measured waiting for a reply. An upload is
-held earlier: Silo reads the request's headers, knows the host, method and path, and stops reading
+held earlier: Skerne reads the request's headers, knows the host, method and path, and stops reading
 the body until you answer. Tried with a 20 MB PUT and a hold of 150 s:
 
 - **curl 8.5 and Python `requests` 2.34 waited it out.** curl asked to continue
   (`Expect: 100-continue`), got no answer, began sending, and its sending simply blocked until
-  Silo read again. `requests` did the same without asking. Both finished with 200 at 150 s.
+  Skerne read again. `requests` did the same without asking. Both finished with 200 at 150 s.
 - **boto3 1.44 did not.** It asked to continue, waited 60 s, closed the connection and sent the
   whole request again, three times, and failed at 184 s with "Connection was closed before we
   received a valid response". boto3's default wait for each step is 60 s (`read_timeout`, which
@@ -161,7 +161,7 @@ An agent's part, 25 November 2026, from `research/2026-11-25-ask-reaches-a-phone
 time to answer on a phone gives these shares of asks answered while the request still waits: 0 to
 1% for pip's 12 seconds, 2 to 10% for 50 seconds, 7 to 18% for 90 seconds, 62 to 68% for 10
 minutes. Away from the Mac, the length chosen here decides little; the late yes of `hold-sentence`
-serves most answers. The lengths per client stand: they keep Silo's words reaching a program that
+serves most answers. The lengths per client stand: they keep Skerne's words reaching a program that
 still listens.
 
 An agent's part, 26 November 2026 (`research/2026-11-25-boundary-end-to-end/heavy-night.md`).

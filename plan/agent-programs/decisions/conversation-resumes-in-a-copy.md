@@ -8,12 +8,12 @@ the login page. In the fork you run `claude --resume`, pick that conversation an
 
 The options:
 
-- Checked for each version (recommended). For each version of Claude Code and Codex that Silo's
+- Checked for each version (recommended). For each version of Claude Code and Codex that Skerne's
   recipes pin, a live check takes a conversation up again in a fork, after a restore, and in a fork
   and its parent at once. A version that passed shows that its conversations can go on in a fork.
   One that failed, or was not checked, shows its conversations as staying in the computer where they
   started. It costs a check with a real account and real model calls for each new version, and a new
-  version waits for its check before Silo says it works.
+  version waits for its check before Skerne says it works.
 - Assumed to work. It costs surprises you find in the middle of work: `--resume` in a fork that
   shows nothing, or two copies of a conversation that change each other's turns.
 
@@ -53,6 +53,6 @@ collide when parent and fork run at once, or pull back post-checkpoint turns aft
 A real-account live check for each pinned version has to catch both failures: concurrent turns from
 parent and fork under the same `session_id` corrupting or merging remote session state, and remote
 sync overwriting or diverging from a restored computer's local transcript. See
-`whole-computer-grain-v2`, which proposes narrowing Silo's core promise to whole-disk (and later
+`whole-computer-grain-v2`, which proposes narrowing Skerne's core promise to whole-disk (and later
 memory) consistency and leaving agent-program-specific session-id rewriting or remote conversation
 handling to optional adapters or extensions.

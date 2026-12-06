@@ -2,12 +2,12 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. You install Silo on a home connection of 100 Mbit/s. Before your
-first agent can work in main, Silo downloads macOS from Apple, over 10 GB, and installs it.
+An agent's part, 22 November 2026. You install Skerne on a home connection of 100 Mbit/s. Before your
+first agent can work in main, Skerne downloads macOS from Apple, over 10 GB, and installs it.
 
 The options:
 
-- One wait, shown step by step (recommended). The download starts as soon as you say yes, and Silo
+- One wait, shown step by step (recommended). The download starts as soon as you say yes, and Skerne
   shows each step and the time left. On that connection the download alone takes more than ten
   minutes, and the install comes after it; the full time is to measure. It costs that wait, once per
   Mac.

@@ -2,7 +2,7 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. Your Mac has 16 GB. Main runs low on memory, Silo pauses it and
+An agent's part, 22 November 2026. Your Mac has 16 GB. Main runs low on memory, Skerne pauses it and
 alerts you. Three runs were alive in main.
 
 The options:

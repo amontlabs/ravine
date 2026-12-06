@@ -16,9 +16,9 @@ One question settles it: is anything of the extension executed?
 
 - Executed means the author wrote what the machine does. A program can do whatever its machine
   lets it do, so it runs in a computer, where rules at the boundary set what it can reach.
-- Not executed means Silo only reads it and picks among choices Silo itself offers, as with
+- Not executed means Skerne only reads it and picks among choices Skerne itself offers, as with
   rules. It can do nothing by itself.
-- In Silo's own process an extension would have what Silo has: every computer, every secret, the
+- In Skerne's own process an extension would have what Skerne has: every computer, every secret, the
   record.
 
 ## What it replaces

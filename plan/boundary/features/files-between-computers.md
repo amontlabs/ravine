@@ -4,7 +4,7 @@
 
 An agent's part, 22 November 2026. An agent in a Linux computer builds a 200 MB test database. The
 agent that needs it works in main. A rule you set allows files from that Linux computer to main, one
-way, and the agent sends the file with a tool of Silo.
+way, and the agent sends the file with a tool of Skerne.
 
 The options:
 
@@ -35,13 +35,13 @@ The need: people who run agents on several machines move files between them by h
 - The plan has no word for a group of computers. One is needed before a rule names a group.
 - The tool the agents use is not designed. `what-an-agent-inside-may-do` binds it: a computer cannot
   get more than it has, so the rule comes from you.
-- Silo sees each crossing from outside, so it is a fact in the record of both computers.
+- Skerne sees each crossing from outside, so it is a fact in the record of both computers.
 - Two cases are already in the plan. Code moves as a commit (`linux-beside-a-macos-main`,
   `code-leaves-through-git`). Chosen files go from a fork to its parent before a drop
   (`before-a-drop`, `keeping-from-a-fork`). This entry is the general case, between any two
   computers.
-- `what-silo-does-not-build` proposes that a file crosses only by a rule you set and that Silo
-  carries nothing else between agents. A file can carry a message. An agent's reading: Silo carries the file and neither reads it nor chooses where
+- `what-silo-does-not-build` proposes that a file crosses only by a rule you set and that Skerne
+  carries nothing else between agents. A file can carry a message. An agent's reading: Skerne carries the file and neither reads it nor chooses where
   it goes. polarzero has not ruled on this.
 - Bad paths to design: the receiving computer is paused, stopped or dropped. Its disk is full. The
   file changes while it is copied. A file of the same name is already there. A hold ends with no

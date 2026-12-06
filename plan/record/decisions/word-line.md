@@ -15,5 +15,5 @@ The options:
 
 Recommended: one fact or one report. A word should say what a thing is, not how it looks.
 
-Split on 22 November 2026 from `sources-number-their-lines`, which keeps how Silo knows that lines
+Split on 22 November 2026 from `sources-number-their-lines`, which keeps how Skerne knows that lines
 are missing.

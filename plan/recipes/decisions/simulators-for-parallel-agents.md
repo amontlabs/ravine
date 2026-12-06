@@ -13,7 +13,7 @@ The options:
 - A simulator and a build folder for each agent, with a maximum booted (recommended). A piece for
   Apple development gives each agent its own simulator, cloned from a base one, and its own build
   folder, through the agent programs' documented settings such as hooks and the environment. The
-  number booted at once fits main's memory and is shown. It costs a piece Silo ships and keeps up
+  number booted at once fits main's memory and is shown. It costs a piece Skerne ships and keeps up
   with Xcode, and an agent can wait for a simulator.
 - Leave it to the agents' own tools. Plugins such as xcfs and Claude Code plugins already do this
   inside one Mac. It costs the case: each user finds and sets up one, they disagree with each other,
@@ -22,7 +22,7 @@ The options:
   main included.
 
 Recommended: a simulator and a build folder for each agent. The two-computer limit puts parallel
-iOS work inside main, so this is where Silo makes it work.
+iOS work inside main, so this is where Skerne makes it work.
 
 ## Notes
 
@@ -37,7 +37,7 @@ The heavy load for an iOS developer is a few booted simulators shared out by thi
 ## The record names who touched a simulator, from a second draft (24 November 2026)
 
 An agent's part, 24 November 2026. A second draft asked the same question under this id, in
-`computers`, and recommended that Silo not choose and only make the clash visible. Two drafts held
+`computers`, and recommended that Skerne not choose and only make the clash visible. Two drafts held
 one id, so it is kept here as a note. What it adds to the answer above: the record shows which
 process booted, erased or installed into each simulator, so that if agent B still erases the
 simulator agent A was testing in, the morning shows it. Two facts it found also stand here: Claude

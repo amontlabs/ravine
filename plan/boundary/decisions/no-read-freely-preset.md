@@ -1,4 +1,4 @@
-# Does Silo offer a preset that lets reads pass and holds writes
+# Does Skerne offer a preset that lets reads pass and holds writes
 
 ## The choice
 
@@ -8,7 +8,7 @@ out.
 
 The options:
 
-- Not offered (recommended). Silo has no setting "read freely, hold every write". You say which
+- Not offered (recommended). Skerne has no setting "read freely, hold every write". You say which
   hosts a computer may reach. It costs a convenient middle setting that other tools offer, so the
   first setup takes a list of hosts.
 - Offered, with a warning. The setting exists and says that a read can carry data out. It costs the

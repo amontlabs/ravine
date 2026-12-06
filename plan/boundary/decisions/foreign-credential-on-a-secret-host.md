@@ -5,26 +5,26 @@
 An agent's part, 25 November 2026, from #355 (page 2), #351 and #353, as #364 (section 6) reconciles them.
 
 The case: main has a GitHub secret limited to `polarzero/silo`. A worm in main reads a token of
-its own from a `.env` file and pushes what it stole to `attacker/loot`, on the same host. Silo swaps
+its own from a `.env` file and pushes what it stole to `attacker/loot`, on the same host. Skerne swaps
 nothing into that request, since it carries no placeholder, so a limit on the secret does not stop
 it.
 
 The options:
 
-- Not refused by Silo itself (recommended). The record notes the request on a host Silo reads, and
-  a rule can refuse it on a host where Silo holds a secret for this computer, or on any host it
+- Not refused by Skerne itself (recommended). The record notes the request on a host Skerne reads, and
+  a rule can refuse it on a host where Skerne holds a secret for this computer, or on any host it
   allows. `gh` signed in inside the computer with your own login keeps working. It leaves the
   worm's case open until you set such a rule or switch on a set of rules such as
   `uploads-to-your-places`.
-- Refused by default on a host where Silo holds a secret for this computer, except the agent
+- Refused by default on a host where Skerne holds a secret for this computer, except the agent
   program's own sign-in to its provider (#355's scope). It closes the worm's case with no rule. It
   costs a program you signed in to inside the computer on such a host, such as `gh` with your own
   login, which then needs its credential given as a secret.
-- Refused by default on every host Silo reads (#351). It also refuses Claude Code's own
+- Refused by default on every host Skerne reads (#351). It also refuses Claude Code's own
   subscription login, which `logins` leaves in the computer, and every command-line tool signed in
   inside, which #353 keeps working on purpose.
 
-Recommended: not refused by Silo itself. Silo then acts the same way everywhere: by itself it
+Recommended: not refused by Skerne itself. Skerne then acts the same way everywhere: by itself it
 records, and a request is refused only by a rule you set or switched on. `secret-placeholder` and
 `signing-keys-re-signed` answer the same way for a placeholder sent to another host.
 

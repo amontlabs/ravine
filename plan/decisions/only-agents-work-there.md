@@ -11,7 +11,7 @@ The options:
 - An account of the whole computer, with what was not seen marked (recommended). The reason is said
   as it is, and a missed minute shows as not seen. It costs a weaker line than "complete".
 - A complete account. This is the answer as it was written. It is the stronger line. It costs the
-  truth on the first minute Silo misses, and polarzero already decided that Silo marks what it did not see
+  truth on the first minute Skerne misses, and polarzero already decided that Skerne marks what it did not see
   and never fills it.
 
 Recommended: the whole computer, with what was not seen marked. "Only agents work there" is your

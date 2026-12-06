@@ -8,7 +8,7 @@ close it and open it again an hour later. How many agents was that: one, two, fi
 The options:
 
 - The everyday word, never counted (recommended). "An agent program at work in a computer, with its
-  model." It is read as loosely as people say it. Where it matters who did something, Silo says the
+  model." It is read as loosely as people say it. Where it matters who did something, Skerne says the
   run or the conversation. It costs the user two more words to learn.
 - An agent is a run. One launch of an agent program is one agent. It is read as "the thing I
   started". It costs the subagents, which are then not agents, and reopening Claude Code makes a new

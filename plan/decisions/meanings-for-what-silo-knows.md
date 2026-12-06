@@ -1,4 +1,4 @@
-# The meanings of the words for what Silo knows
+# The meanings of the words for what Skerne knows
 
 ## The choice
 
@@ -8,16 +8,16 @@ classifier's view is an opinion, kept beside it.
 
 The options:
 
-- The fuller meaning (recommended). "Everything Silo has written down about a computer: its facts
+- The fuller meaning (recommended). "Everything Skerne has written down about a computer: its facts
   and its reports, in the order they came, never changed afterwards. Engineers call this an
   append-only log. Opinions are about it and are kept apart." It is read as one list for each
-  computer, in order, that nothing edits. It costs a longer meaning, and it commits Silo to the
+  computer, in order, that nothing edits. It costs a longer meaning, and it commits Skerne to the
   order and to never changing a line.
 - The meaning in force. "Facts and reports are written once, and together they are the record." It
   is read as a name for the facts and reports taken together. It costs three answers the word then
   does not give: whose record it is, whether it has an order, and where opinions go.
 
-Recommended: the fuller meaning. The record is the centre of Silo, and people rely on exactly
+Recommended: the fuller meaning. The record is the centre of Skerne, and people rely on exactly
 these three things when they read it.
 
 ## Notes

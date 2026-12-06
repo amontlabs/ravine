@@ -17,7 +17,7 @@ whoever builds it.
 The answer's last sentence was added on 22 November 2026, from these lessons.
 
 - **Encode, never concatenate.** Serialize structured output with an encoder that escapes every
-  special character, never by joining strings. The client protocol, record exports and anything Silo
+  special character, never by joining strings. The client protocol, record exports and anything Skerne
   writes as JSON go through one encoder.
   ([source](https://github.com/evmts/guillotine-mini/blob/edafd394bc0aa48a9691b037da36b6f36525121a/test_runner.zig.md?plain=1#L17))
 - **One definition for both sides of a protocol.** Derive request and response types, and the
@@ -26,7 +26,7 @@ The answer's last sentence was added on 22 November 2026, from these lessons.
   the reference for the command line come from that definition.
   ([source](https://github.com/evmts/guillotine-mini/blob/edafd394bc0aa48a9691b037da36b6f36525121a/client/engine/api.zig#L14))
 - **Unknown fields are refused, missing ones get a default.** A newer reader gives a field that
-  older data lacks its default. A reader refuses a field it does not know. An older Silo must never
+  older data lacks its default. A reader refuses a field it does not know. An older Skerne must never
   ignore a field it does not know, such as one in a recipe that closes the network: ignoring it
   would grant more than was written.
   ([source](https://github.com/evmts/guillotine/blob/dbdf61bd7902c726cdfb4cf80d60ed0e02da5663/src/block/README.md?plain=1#L212))
@@ -45,7 +45,7 @@ The answer's last sentence was added on 22 November 2026, from these lessons.
   ([source](https://github.com/evmts/guillotine-mini/blob/edafd394bc0aa48a9691b037da36b6f36525121a/src/call_result.zig#L198))
 - **Opaque handles, stable layouts, numbered errors.** Foreign callers get opaque handles, explicit
   structure layouts and error codes whose numbers are tested. Each result carries its own error
-  text. Guillotine's C API keeps the error text in a buffer that the next call overwrites. In Silo,
+  text. Guillotine's C API keeps the error text in a buffer that the next call overwrites. In Skerne,
   handles are ids with a generation, not pointers.
   ([source](https://github.com/evmts/guillotine/blob/dbdf61bd7902c726cdfb4cf80d60ed0e02da5663/src/evm_c_api.zig#L36))
 - **Check pointers, lengths and types at the boundary.** Validate a foreign pointer, length and

@@ -4,7 +4,7 @@
 
 An agent's part, 22 November 2026. Under the promise "A restore changes only what is inside the
 computer", the site says: "Held in 1 million made-up histories of up to 200 steps, and in tests that
-attack a real computer on macOS 26. Not checked on Linux yet. Silo 0.4, 3 December 2026."
+attack a real computer on macOS 26. Not checked on Linux yet. Skerne 0.4, 3 December 2026."
 
 The options:
 

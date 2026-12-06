@@ -1,4 +1,4 @@
-# What a report or an opinion may lead Silo to do
+# What a report or an opinion may lead Skerne to do
 
 Agent, 22 November 2026. `law-of-triggers` (taken) says "only what can be undone". The word in
 force for such an action is `protective` ("grants nothing and destroys nothing"), and its `not`

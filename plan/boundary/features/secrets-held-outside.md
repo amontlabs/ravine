@@ -2,14 +2,14 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. An agent in main needs your GitHub token. You type it in Silo's
+An agent's part, 22 November 2026. An agent in main needs your GitHub token. You type it in Skerne's
 own prompt. Main holds only a placeholder. An agent that prints its environment or posts it to
 paste.rs sends the placeholder, and the real token goes out only on requests to api.github.com.
 
 The options:
 
 - Build it (recommended). The real value never enters the computer or the record. It costs two
-  things. Silo has to open the encrypted connection to the hosts that get a secret, with a
+  things. Skerne has to open the encrypted connection to the hosts that get a secret, with a
   certificate the computer trusts. And a program that computes something from the secret inside the
   computer, such as the signature AWS asks for on each request, cannot work with a placeholder. How
   to serve those is to find out.
@@ -48,7 +48,7 @@ branches, not yet on `main`.
    per secret. Named by the secret's id alone, a new history gives an old secret a new secret's
    value, and the helper sends it to the old secret's host (TLC, 17 states).
 4. A value read from the Keychain is used only if its digest matches the row's `value_digest`.
-5. At start, the engine reads every Silo item before it writes any text that came from a computer.
+5. At start, the engine reads every Skerne item before it writes any text that came from a computer.
    Values with no row (deleted, of a lost history, of an add that crashed) are kept for searching
    only.
 6. While a value is missing, links wait instead of being dropped, and the app names the secret and
@@ -56,7 +56,7 @@ branches, not yet on `main`.
    protection keychain with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` and an access group,
    so that an engine restarting at 3 a.m. behind a locked screen reads them; both to measure.
 7. A deleted secret is swapped no more, at once. Its value is still searched for until you say it is
-   revoked: deleting it in Silo does not revoke it at GitHub. `secrets.delete` ends only once every
+   revoked: deleting it in Skerne does not revoke it at GitHub. `secrets.delete` ends only once every
    helper that held the value applied a policy without it.
 
 **What a reply can carry back.** A host allowed for a secret can send the value back to the
@@ -87,7 +87,7 @@ or a name from the code, and a test in the real app types a known value into the
 (`research/2026-12-01-apptracer-and-liquid-glass-audit`).
 
 **Placeholders.** `secret-placeholder` gives each secret its own placeholder in each computer; the
-built engine uses `silo-secret-<id>` in every computer. The two cost different things in a fork
+built engine uses `skerne-secret-<id>` in every computer. The two cost different things in a fork
 (`forking-a-computer`'s audit notes). polarzero rules on which.
 
 ## Protocol model
@@ -95,7 +95,7 @@ built engine uses `silo-secret-<id>` in every computer. The two cost different t
 An agent's part, 2 December 2026, on polarzero's M4 Max (16 cores, 64 GB, macOS 26.5), with
 `tools/tla/tlc -workers 4` (TLC 2.19, `tla2tools.jar` 1.7.4, OpenJDK 25.0.1 from Homebrew), deadlock
 checking on, no `-deadlock`, `-simulate`, `-dfid` or `--allow-dead-actions` on the final run. The
-spec is the counter-audit's `SiloBoundaryV2` (`research/2026-12-01-boundary-oauth-tla-counter-audit/`):
+spec is the counter-audit's `SkerneBoundaryV2` (`research/2026-12-01-boundary-oauth-tla-counter-audit/`):
 two computers sharing secrets, one Keychain, `secrets.add` as three durable steps a crash can fall
 between, a Keychain that locks and loses items, and `engine/` lost (ids from 1 again) and put back.
 The only change: `GLink`'s guard (the value is one you typed) moved inside `GLink`, so TLC's

@@ -1,22 +1,22 @@
-# Can you set rules and precautions for when Silo takes checkpoints
+# Can you set rules and precautions for when Skerne takes checkpoints
 
 ## The choice
 
 An agent's part, 29 November 2026. You want main to take a checkpoint whenever a request reaches
 `api.stripe.com` (a fact), whenever a probe reports a database migration starting (a report), or
 whenever a classifier says a run is "not safe" (an opinion). You also want to adjust how often
-Silo's own interval checkpoints run, without learning a second trigger mechanism beside rules and
+Skerne's own interval checkpoints run, without learning a second trigger mechanism beside rules and
 precautions.
 
 The options:
 
-- Drive checkpoint triggers through rules and precautions, and ship Silo's own automatic triggers as
+- Drive checkpoint triggers through rules and precautions, and ship Skerne's own automatic triggers as
   editable rules (recommended). Taking a checkpoint is already filed as `protective`
   (`kinds-of-action`), so facts trigger it through rules and reports or opinions trigger it through
   precautions, using the same mechanism as every other action (`mechanism-not-use`). Built-in
   interval, ask and turn triggers ship as rules you can inspect and edit, matching how
   `thinning-checkpoints` ships thinning as an editable rule. It costs guarding against hostile
-  spam: a computer that emits reports or requests rapidly could trigger many checkpoints, so Silo
+  spam: a computer that emits reports or requests rapidly could trigger many checkpoints, so Skerne
   runs at most one checkpoint at a time per computer, coalesces triggers inside a minimum spacing,
   and thins rule- and precaution-triggered checkpoints as automatic checkpoints rather than keeping
   them forever like checkpoints taken by hand. It also waits until rules and precautions ship after
@@ -39,7 +39,7 @@ disk and I/O under spam.
 ## polarzero's words, 29 November 2026
 
 polarzero proposed letting users set rules for when to checkpoint, triggered by facts, reports and
-opinions from the record, noting that it fits Silo's model of exact facts versus guessed opinions
+opinions from the record, noting that it fits Skerne's model of exact facts versus guessed opinions
 driving actions. polarzero agreed to keep this out of MVP and add it to `after-mvp` beside
 `rule-actions-on-the-computer` and `precautions-you-set`.
 

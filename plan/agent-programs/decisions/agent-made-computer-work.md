@@ -9,7 +9,7 @@ The options:
 
 - Through receipts and Git (recommended). The agent reads the receipt of the test task: what ran,
   how it ended, what it printed. It brings the fork's commits back to main through Git. You see both
-  computers in Silo's window, under the agent that made them. It costs everything else: a file the
+  computers in Skerne's window, under the agent that made them. It costs everything else: a file the
   tests produced, such as a coverage report, comes back only through a rule you set for files
   between computers.
 - A shared folder. The agent that asked can read and write the files of the computers it made. It

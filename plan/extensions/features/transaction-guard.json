@@ -1,6 +1,6 @@
 {
   "name": "The transaction guard",
-  "what": "An extension that ships with Silo. It is asked about each request for a signature that a computer sends to the wallet computer holding your key. It simulates the transaction on a copy of the chain's state and holds the request, with its explanation in the ask, unless you approved that transaction and it simulates as declared. When the chain's receipt comes back, it compares the receipt with its simulation and alerts you if they differ.",
+  "what": "An extension that ships with Skerne. It is asked about each request for a signature that a computer sends to the wallet computer holding your key. It simulates the transaction on a copy of the chain's state and holds the request, with its explanation in the ask, unless you approved that transaction and it simulates as declared. When the chain's receipt comes back, it compares the receipt with its simulation and alerts you if they differ.",
   "needs": [
     "extension-that-protects",
     "request-content-to-an-extension",

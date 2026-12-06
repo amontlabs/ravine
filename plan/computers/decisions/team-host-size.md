@@ -23,7 +23,7 @@ The options:
   host. It costs a server of that size.
 - 64 GB and 2 TB. It fits five idle mains and fewer checkpoints. It costs forks in the day and
   about two weeks of checkpoints.
-- Sized per team, measured on the host by Silo. It costs a team the first night to find out.
+- Sized per team, measured on the host by Skerne. It costs a team the first night to find out.
 
-Recommended: 128 GB, 16 cores and 4 TB, and the measured maximum lowers what Silo shows, as on a Mac
+Recommended: 128 GB, 16 cores and 4 TB, and the measured maximum lowers what Skerne shows, as on a Mac
 (`running-computers-maximum`).

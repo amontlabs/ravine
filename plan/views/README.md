@@ -1,6 +1,6 @@
 # What you see
 
-The Mac app and the `silo` command: what needs you, and four places to look.
+The Mac app and the `skerne` command: what needs you, and four places to look.
 
 ## For
 

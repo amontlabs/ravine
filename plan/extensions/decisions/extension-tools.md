@@ -9,7 +9,7 @@
 - Putting a question to the user and showing a panel are tools, not outputs. An extension can
   wait for the answer to its question.
 - What an extension shows in the app uses components the app already has, such as questions and
-  alerts. Silo offers a tool that creates a panel.
+  alerts. Skerne offers a tool that creates a panel.
 - A tool is not a rule: "rules are actually kind of different and sit at a different layer."
 - "Read" is the word for the first kind, not "see".
 - An alert, a question and a panel do not read as protective to polarzero. Denying, holding and
@@ -37,7 +37,7 @@ it.
   costs the user, which is another question.
 - Choosing the computers at install is how a GitHub app is installed: on all repositories, or on
   selected ones.
-- The record is as exact as a path, because Silo writes it itself from outside.
+- The record is as exact as a path, because Skerne writes it itself from outside.
 
 ## What it replaces
 

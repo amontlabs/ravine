@@ -22,6 +22,6 @@ To undo what an agent did, or to try something risky, without losing what matter
 
 ## One example
 
-An agent works in a fork on a risky change. Before you drop the fork, Silo lists what is "only
+An agent works in a fork on a risky change. Before you drop the fork, Skerne lists what is "only
 here": an uncommitted file and an edited instruction file. You bring the file back to the parent,
 and the fork goes to the bin (`before-a-drop`, `drop-and-bin`).

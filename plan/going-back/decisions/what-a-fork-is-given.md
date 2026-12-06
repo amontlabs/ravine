@@ -22,7 +22,7 @@ follows your decision that no destination is special, and it is part of the ques
 `reaching-a-computer`. A fork then reads a private repository with a secret that only reads, which a
 rule of yours gives it.
 
-Silo keeps a push from happening by giving the fork no secret that can write. A Git credential kept
+Skerne keeps a push from happening by giving the fork no secret that can write. A Git credential kept
 as a file on the disk would still be copied, as a sign-in is (`fork-and-sign-in`). The audit's
 finding is in the notes of `code-leaves-through-git`.
 
@@ -40,7 +40,7 @@ anew."
 An agent's part, 2 December 2026, from `research/2026-12-02-docker-sandboxes-comparison`. Docker
 Sandboxes' `--clone` mode isolates an agent in a private clone and wires a local Git remote on the
 host (`git fetch sandbox-<name>`) so commits come back to the Mac without pushing work-in-progress
-branches to GitHub. In Silo, the same local Git fetch workflow works over the computer's existing
+branches to GitHub. In Skerne, the same local Git fetch workflow works over the computer's existing
 SSH channel (`git fetch silo-<computer>`), giving local commit review on your Mac or parent
 computer while keeping zero `virtio-fs` host folder sharing (avoiding the class of macOS host
 escape seen in Docker Sandboxes' `CVE-2026-77179`). The fetch is initiated by you from outside,

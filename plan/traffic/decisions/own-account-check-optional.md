@@ -3,7 +3,7 @@
 ## The choice
 
 An agent's part, 22 November 2026. You have main and three forks, all running Claude Code. Comparing
-Claude Code's own account with what Silo saw costs some extra work and disk in each computer, and
+Claude Code's own account with what Skerne saw costs some extra work and disk in each computer, and
 alerts you on a mismatch.
 
 The options:
@@ -14,7 +14,7 @@ The options:
   disk in every computer. It also costs false alerts from programs whose account is not yet known to
   match, and alerts that are often wrong stop being read.
 
-Recommended: off until you turn it on. Silo already sees every model call itself, and the check is
+Recommended: off until you turn it on. Skerne already sees every model call itself, and the check is
 for the computer where you have a reason to doubt an agent.
 
 ## Notes

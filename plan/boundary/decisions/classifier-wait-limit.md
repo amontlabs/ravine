@@ -1,4 +1,4 @@
-# Does every wait at the boundary end at Silo's own limit
+# Does every wait at the boundary end at Skerne's own limit
 
 ## The choice
 
@@ -8,10 +8,10 @@ the agent program that made the call has no time limit of its own.
 
 The options:
 
-- Silo's own limit, always (recommended). Silo ends the wait itself, at a limit it keeps, whatever
+- Skerne's own limit, always (recommended). Skerne ends the wait itself, at a limit it keeps, whatever
   is stuck: the extension, your app or the agent program. The call is then denied or left to your
   rules, as the setting of that extension says. A hold for your yes ends the same way. If the part
-  of Silo that holds the call crashes, the call fails with it and nothing passes. It costs a call
+  of Skerne that holds the call crashes, the call fails with it and nothing passes. It costs a call
   refused, or passed to the rules unchecked, when a slow extension would have answered a moment
   later. On a crash, it also costs a broken connection, which the agent reads less well than a
   refusal.
@@ -20,13 +20,13 @@ The options:
 - Best effort. The wait ends when the opinion comes, or when the agent program gives up. It costs an
   agent stuck for good behind an extension that hangs and a program that never gives up.
 
-Recommended: Silo's own limit, always. A hold already ends this way, and a limit that depends on the
+Recommended: Skerne's own limit, always. A hold already ends this way, and a limit that depends on the
 extension or on the agent program does not end the wait when either of them is stuck.
 
 ## Notes
 
 The record's wording, Proposed: "Waiting for a classifier's opinion is not a hold: a hold waits
-for you. That wait ends at Silo's limit in the same way, and what then happens to the request is
+for you. That wait ends at Skerne's limit in the same way, and what then happens to the request is
 the default of 14.1, question 17." That default is asked in `extension-that-does-not-answer` in `extensions`.
 
 The property it sets is row 35 of the record's section 10, whole. For a hold, the part in force
@@ -40,7 +40,7 @@ is `hold-limit`.
 An agent's part, 24 November 2026. A classifier that judges a tool call in the model's reply holds
 that reply, so its wait is bounded by how long the program waits on its model. Measured in
 `how-a-hold-ends`: with nothing new on the stream, Claude Code 2.1.331 and Codex 0.172.0 both
-wait 300 seconds, then send the request again, and that second request is paid again. Silo's limit
+wait 300 seconds, then send the request again, and that second request is paid again. Skerne's limit
 on a classifier's wait has to stay well under 300 seconds, or the program sends the request a second
 time while the first one is still held.
 
@@ -56,7 +56,7 @@ the limit (`boundary/src/hold.zig`).
 An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-extensions-tla-audit`
 and `research/2026-12-01-plan-and-threat-model-audit`.
 "Left to the rules" lets a request pass that no opinion was given about. TLC forwarded one in four
-ways: Silo's limit on the wait (3 states), the classifier at its limit of commands (6), the
+ways: Skerne's limit on the wait (3 states), the classifier at its limit of commands (6), the
 classifier's computer stopped (5), and the recorder's own limit on the classifier's command (5). The
 program inside chooses the second by sending two requests at once, or a tool call of 200 KB. With
 "hold for you" or "deny" the property holds on every state, and "hold for you" also keeps the

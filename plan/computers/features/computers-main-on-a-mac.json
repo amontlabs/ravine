@@ -1,6 +1,6 @@
 {
   "name": "Main on your Mac",
-  "what": "Silo runs main on your Mac: one long-lived macOS computer where your agents live. Several agents work in it at once, across several repositories. Nothing from your Mac is shared into it, and files go in or out only through a channel you grant.",
+  "what": "Skerne runs main on your Mac: one long-lived macOS computer where your agents live. Several agents work in it at once, across several repositories. Nothing from your Mac is shared into it, and files go in or out only through a channel you grant.",
   "needs": [
     "main-and-its-agents",
     "main-on-macos-first",
@@ -26,6 +26,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "Every other feature of the stage app needs main running on your Mac, and it is what Silo is for first."
+    "why": "Every other feature of the stage app needs main running on your Mac, and it is what Skerne is for first."
   }
 }

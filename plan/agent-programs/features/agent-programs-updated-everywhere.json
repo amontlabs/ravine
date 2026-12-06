@@ -1,6 +1,6 @@
 {
   "name": "Agent programs updated in every computer",
-  "what": "One action updates the agent programs in every computer, with each vendor's own updater. Silo takes a checkpoint of each computer first.",
+  "what": "One action updates the agent programs in every computer, with each vendor's own updater. Skerne takes a checkpoint of each computer first.",
   "needs": [
     "agent-programs-run-unmodified",
     "checkpoints-taken-on-their-own",
@@ -8,6 +8,6 @@
   ],
   "suggest": {
     "verdict": "drop",
-    "why": "Agent programs already update the way their vendors set up, checkpoints taken on their own already give the way back, and the action would have Silo run commands in all your computers at once."
+    "why": "Agent programs already update the way their vendors set up, checkpoints taken on their own already give the way back, and the action would have Skerne run commands in all your computers at once."
   }
 }

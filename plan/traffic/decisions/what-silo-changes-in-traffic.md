@@ -1,4 +1,4 @@
-# What Silo changes in model traffic
+# What Skerne changes in model traffic
 
 ## The choice
 
@@ -26,7 +26,7 @@ The options:
 - The same without the third way. It leaves `made-undoable` out until #353's entries are ruled on.
 - One way only, as the earlier answer says. It is already untrue once `secret-values` is taken.
 
-Recommended: three ways, named. The question now covers the traffic Silo reads, not only model
+Recommended: three ways, named. The question now covers the traffic Skerne reads, not only model
 traffic, since re-signing and undoable calls touch other hosts. `forwarded-byte-for-byte` points to
 this answer and needs no change for it.
 
@@ -34,17 +34,17 @@ this answer and needs no change for it.
 
 The choice as it stood before 25 November 2026. The answer it recommended is now an option of the choice above.
 
-An agent's part, 23 November 2026. Silo holds main's Anthropic API key as a secret, and an
+An agent's part, 23 November 2026. Skerne holds main's Anthropic API key as a secret, and an
 extension that protects main denies a tool call.
 
 The options:
 
-- One change only (recommended). Silo puts the real key in on the way out, and the record shows
+- One change only (recommended). Skerne puts the real key in on the way out, and the record shows
   that it did. The denied tool call is made to fail inside main, and the reply passes unchanged
   (`denied-tool-call-mechanism`). Everything else passes as it was written. It costs anything else
-  Silo might do to traffic, such as trimming a long request to save money, which would need your
+  Skerne might do to traffic, such as trimming a long request to save money, which would need your
   yes first.
-- Read only. Silo changes nothing in model traffic. It costs the API key, which then has to sit
+- Read only. Skerne changes nothing in model traffic. It costs the API key, which then has to sit
   inside the computer, where an agent can read it.
 
 Recommended: one change only. It does something you asked for, and the record shows it.
@@ -72,7 +72,7 @@ a stand-in for Bedrock that checks every signature with botocore and knows only 
 So for a Bedrock user, keeping the AWS key out of the computer takes a second change to model
 traffic: the boundary replaces the request's signature, which is neither a swap of a value nor
 nothing. The answer's "changes it in one way only" rules that out, and with it the key outside the
-computer for every Bedrock user. What I would put in its place: "Silo changes model traffic in one
+computer for every Bedrock user. What I would put in its place: "Skerne changes model traffic in one
 way only: it puts a secret to use, by swapping its real value in for its placeholder or by signing
 the request again with it. That change is recorded." The record holds the same as for a swap.
 

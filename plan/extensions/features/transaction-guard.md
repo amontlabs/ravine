@@ -139,7 +139,7 @@ An agent's part, 3 December 2026, from
 (checked against `evmts/guillotine` `v0.1.1` Beta, `main` on 3 December 2026):
 
 - **Coverage and toolchain.** Guillotine is an Ethereum Virtual Machine in Zig `0.17.1`, the same
-  version Silo's engine uses. It passes the official Ethereum Execution Spec Tests through Osaka
+  version Skerne's engine uses. It passes the official Ethereum Execution Spec Tests through Osaka
   (`66,652 / 66,652`), includes Base and OP Stack L2 execution in its `layer2` module (Bedrock
   through Jovian, with L1 data and operator fees), and handles EIP-7702 authorization lists.
 - **Fit for `transaction-guard`.** The Node and Tevm sketch above noted that starting Node per

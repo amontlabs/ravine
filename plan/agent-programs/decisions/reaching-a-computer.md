@@ -19,16 +19,16 @@ proposes that nothing is open in a new computer until you allow it, and these tw
 The options:
 
 - Only your own way in (recommended). One yes lets your Mac into every computer, present and future,
-  and Silo shows it on each one. Repositories get no special treatment. It costs a standing grant
+  and Skerne shows it on each one. Repositories get no special treatment. It costs a standing grant
   that covers computers not made yet. A fork also reads a private repository only once a rule of
   yours gives it a secret that only reads.
 - No exception at all. Each new computer needs your yes before your terminal or your editor reaches
   it. It costs a prompt on every fork.
 - Both stay as defaults. Your way in and read-only access to repositories exist on every new
   computer. It costs the principle, which is reworded to name both exceptions, and your decision
-  that no destination is special, since Silo then treats repository hosts apart.
+  that no destination is special, since Skerne then treats repository hosts apart.
 
-Recommended: only your own way in. Reaching your own computers is what Silo is for. Treating
+Recommended: only your own way in. Reaching your own computers is what Skerne is for. Treating
 repositories apart goes against your decision that no destination is special.
 
 With this answer, "repository access" leaves the list of channels (`channel-list`) and your way in
@@ -62,7 +62,7 @@ definition, or a token that the host itself limits to reading.
 - From the researchers: Lima and GitHub Codespaces each generate SSH entries for their machines,
   which the user's SSH settings include.
 - The protocols that attach a window to a conversation (the Agent Client Protocol, and one VS Code
-  is building) leave open how a window finds a conversation. Silo sees every computer from
+  is building) leave open how a window finds a conversation. Skerne sees every computer from
   outside, so it is placed to answer that. How a conversation is recognised is still open
   (`recognising-a-conversation`).
 
@@ -89,6 +89,6 @@ here that the yes grants it to every computer, present and future. A second audi
 An agent's part, 2 December 2026, from `research/2026-12-02-docker-sandboxes-comparison`. Docker
 Sandboxes' `sbx setup ssh` confirms this named SSH-entry approach: it writes host SSH entries
 (`<name>.sbx`) so VS Code, Cursor and desktop apps attach by name without manual configuration, and
-`--auto-create` wires desktop app profiles on macOS and Windows. Silo follows the same zero-prompt
+`--auto-create` wires desktop app profiles on macOS and Windows. Skerne follows the same zero-prompt
 named SSH config pattern while keeping `ForwardAgent no` by default (`computer-reached-over-ssh`),
 unlike Docker Sandboxes' default SSH agent forwarding without per-host policy (`ssh-keys`).

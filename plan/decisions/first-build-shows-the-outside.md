@@ -5,7 +5,7 @@
 An agent's part, 27 November 2026. The first build proposed on 24 November
 ([the research](../../research/2026-11-24-first-build.md)) is a macOS main with checkpoints,
 restore and a record of file changes. It says of itself: "There is no app, no rules, no model
-traffic", and it leaves the boundary to the third build. polarzero then said what Silo is for, in
+traffic", and it leaves the boundary to the third build. polarzero then said what Skerne is for, in
 the words quoted in `one-sentence`, and added on 27 November:
 
 > I think that whole thing really should be a good mvp we want to achieve fast.
@@ -16,7 +16,7 @@ outside, comparing with what is reported from inside, and an extension at the bo
 What you would do with the build proposed here:
 
 1. You run Claude Code with every approval off in a computer that holds only a placeholder for
-   its API key. `silo` lists each model call the boundary read: the model, the tokens, the tool
+   its API key. `skerne` lists each model call the boundary read: the model, the tokens, the tool
    calls. These are facts.
 2. Beside each call sits Claude Code's own account of it, a report, joined by the provider's
    request id (`own-account-as-a-check`). A model call made with `curl`, around Claude Code, has
@@ -24,7 +24,7 @@ What you would do with the build proposed here:
    the extension `said-compared-with-done` gives its opinion on that sentence from the record: the
    last tool call that ran the tests came back with a failure.
 3. The extension `transaction-guard` holds one request a program in the computer sends. You answer
-   the ask in `silo`, and the record keeps the ask and your answer.
+   the ask in `skerne`, and the record keeps the ask and your answer.
 
 The options:
 
@@ -36,7 +36,7 @@ The options:
   anything is built. Counted with a script that follows `needs`, the 32 places of this build need
   153 decisions with no verdict, and the 17 places of the build of 24 November need 70. It also
   costs going back, which arrives later.
-- The build of 24 November. It needs fewer decisions and gives a Silo you can sleep on. It costs a
+- The build of 24 November. It needs fewer decisions and gives a Skerne you can sleep on. It costs a
   first build that an agent program with a snapshot tool could match, and it shows none of the
   three steps above.
 - Both at once. It costs the most decisions, and the first thing you can try arrives last.
@@ -47,7 +47,7 @@ Recommended: the outside first.
 
 An agent's part, 27 November 2026, from reading the research. It bounds what "fast" can mean.
 
-- Every prototype ran on Linux, in containers. No virtual machine has booted under Silo, and
+- Every prototype ran on Linux, in containers. No virtual machine has booted under Skerne, and
   nothing has run on a Mac.
 - One boundary written in Zig passed its 39 cases: the placeholder swapped for a secret, a
   certificate per host, a recorder, and holds answered by a separate process
@@ -55,7 +55,7 @@ An agent's part, 27 November 2026, from reading the research. It bounds what "fa
   network namespaces. Claude Code ran through it against stand-in providers.
 - No real API key carried agent traffic through it.
 - Claude Code's own account matched the traffic on every request, behind an ordinary inspecting
-  proxy and not behind Silo's boundary (`own-account-matches`).
+  proxy and not behind Skerne's boundary (`own-account-matches`).
 - The reader of `agent-summary-checked` was measured on records rebuilt from public issues, never
   on the record of a real night.
 - Nothing about a transaction guard has been tried.
