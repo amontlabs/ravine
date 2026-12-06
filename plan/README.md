@@ -287,8 +287,8 @@ These keys hold ids of other items, or paths. The check refuses an id that does 
 ### States
 
 The tool gives each entry a state internally. On the public Workshop, features show as Built,
-Building, their release target (such as v0.1), or Planned; guarantees show as Validated or Not yet;
-and decisions show as Decided or Open (`workshop-state-words`). `by` changes no state.
+Building, or Planned; guarantees show as Validated or Not yet; and decisions show as Decided or Open
+(`workshop-status-words`). `by` changes no state.
 
 | Kind | State | When | The Workshop says |
 |---|---|---|---|
@@ -297,9 +297,9 @@ and decisions show as Decided or Open (`workshop-state-words`). `by` changes no 
 | | `taken` | Taken, and not replaced. | Decided |
 | | `replaced` | Taken, and `replaced_by` names the decision that replaced it. It is no longer in force. | Replaced |
 | | `dropped` | The verdict. | Dropped |
-| Feature | `undecided` | No verdict. | Release target (v0.1) or Planned |
-| | `taken` | Taken, not started, and something it needs is not done. | Release target (v0.1) or Planned |
-| | `ready` | Taken, not started, and everything it needs is done. | Release target (v0.1) or Planned |
+| Feature | `undecided` | No verdict. | Planned |
+| | `taken` | Taken, not started, and something it needs is not done. | Planned |
+| | `ready` | Taken, not started, and everything it needs is done. | Planned |
 | | `building` | Taken, and `started` holds the date. | Building |
 | | `built` | `built` holds the date. | Built |
 | | `dropped` | The verdict. | Dropped |
