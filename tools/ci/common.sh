@@ -48,11 +48,11 @@ npm_deps() {
 
 # Background jobs and temporary directories owned by the main gate shell, cleaned up on
 # EXIT/INT/TERM before the RAM disk is unmounted.
-SILO_BG_PIDS=()
-SILO_TEMP_DIRS=()
-SILO_RAMDISK_DEV=
-SILO_RAMDISK_CONTAINER=
-SILO_RAMDISK_MNT=
+SKERNE_BG_PIDS=()
+SKERNE_TEMP_DIRS=()
+SKERNE_RAMDISK_DEV=
+SKERNE_RAMDISK_CONTAINER=
+SKERNE_RAMDISK_MNT=
 
 # descendants_of PID: prints every descendant PID of PID from a single ps snapshot.
 descendants_of() {
@@ -79,9 +79,9 @@ descendants_of() {
 # stop_bg_jobs: terminates every tracked background job's process group and full descendant tree,
 # waits for them to exit (escalating to SIGKILL after 2 s), and reaps direct children.
 stop_bg_jobs() {
-  [ "${#SILO_BG_PIDS[@]}" -gt 0 ] || return 0
+  [ "${#SKERNE_BG_PIDS[@]}" -gt 0 ] || return 0
   local pid d all_pids=() alive=() next_alive=() tries=0 any_alive
-  for pid in "${SILO_BG_PIDS[@]}"; do
+  for pid in "${SKERNE_BG_PIDS[@]}"; do
     all_pids+=("$pid")
     while IFS= read -r d; do
       [ -n "$d" ] && all_pids+=("$d")
@@ -108,7 +108,7 @@ stop_bg_jobs() {
     else
       alive=()
     fi
-    for pid in "${SILO_BG_PIDS[@]}"; do
+    for pid in "${SKERNE_BG_PIDS[@]}"; do
       if kill -0 -- "-$pid" 2>/dev/null; then
         any_alive=1
         # If the leader exited while members of its process group remain (e.g. spawned inside a
@@ -122,7 +122,7 @@ stop_bg_jobs() {
     sleep 0.1
     tries=$((tries + 1))
   done
-  for pid in "${SILO_BG_PIDS[@]}"; do
+  for pid in "${SKERNE_BG_PIDS[@]}"; do
     if kill -0 -- "-$pid" 2>/dev/null; then
       kill -KILL -- "-$pid" 2>/dev/null || true
     fi
@@ -133,20 +133,20 @@ stop_bg_jobs() {
   if [ "${#alive[@]}" -gt 0 ]; then
     kill -KILL "${alive[@]}" 2>/dev/null || true
   fi
-  for pid in "${SILO_BG_PIDS[@]}"; do
+  for pid in "${SKERNE_BG_PIDS[@]}"; do
     wait "$pid" 2>/dev/null || true
   done
-  SILO_BG_PIDS=()
+  SKERNE_BG_PIDS=()
 }
 
 # cleanup_temp_dirs: removes tracked temporary directories owned by the main gate shell.
 cleanup_temp_dirs() {
-  [ "${#SILO_TEMP_DIRS[@]}" -gt 0 ] || return 0
+  [ "${#SKERNE_TEMP_DIRS[@]}" -gt 0 ] || return 0
   local dir
-  for dir in "${SILO_TEMP_DIRS[@]}"; do
+  for dir in "${SKERNE_TEMP_DIRS[@]}"; do
     [ -n "$dir" ] && rm -rf "$dir" 2>/dev/null || true
   done
-  SILO_TEMP_DIRS=()
+  SKERNE_TEMP_DIRS=()
 }
 
 # prefer_direct_git: on macOS, /usr/bin/git is an xcrun shim that adds process-launch overhead
@@ -159,9 +159,9 @@ prefer_direct_git() {
   local real_git bin_dir
   real_git=$(xcrun -f git 2>/dev/null) || return 0
   [ -x "$real_git" ] || return 0
-  bin_dir=$(mktemp -d /tmp/silo-git-bin.XXXXXX 2>/dev/null) || return 0
+  bin_dir=$(mktemp -d /tmp/skerne-git-bin.XXXXXX 2>/dev/null) || return 0
   if ln -s "$real_git" "$bin_dir/git" 2>/dev/null; then
-    SILO_TEMP_DIRS+=("$bin_dir")
+    SKERNE_TEMP_DIRS+=("$bin_dir")
     export PATH="$bin_dir:$PATH"
   else
     rmdir "$bin_dir" >/dev/null 2>&1 || true
@@ -171,13 +171,13 @@ prefer_direct_git() {
 # APFS RAM disk on macOS: keeps temporary test directories on a real APFS volume in RAM so
 # F_FULLFSYNC and clonefile run without NVMe flush latency, while keeping a short /tmp mount path
 # for Unix domain sockets. Falls back silently to the caller's TMPDIR/ATELIER_TMP on non-macOS,
-# when SILO_NO_RAMDISK=1, or when hdiutil/diskutil is unavailable (e.g. inside a restricted sandbox).
+# when SKERNE_NO_RAMDISK=1, or when hdiutil/diskutil is unavailable (e.g. inside a restricted sandbox).
 
-# reclaim_stale_ramdisks: detaches leftover SiloRam-<pid> virtual disk images whose owning PID
+# reclaim_stale_ramdisks: detaches leftover SkerneRam-<pid> virtual disk images whose owning PID
 # is no longer alive (e.g. after SIGKILL or a crashed terminal session). Only volumes that already
-# carry the SiloRam-<pid> name are touched; unnamed RAM disks are intentionally left alone.
+# carry the SkerneRam-<pid> name are touched; unnamed RAM disks are intentionally left alone.
 reclaim_stale_ramdisks() {
-  diskutil list 2>/dev/null | grep -q 'SiloRam' || return 0
+  diskutil list 2>/dev/null | grep -q 'SkerneRam' || return 0
   local pid cdev pdev mnt
   while IFS=$'\t' read -r pid cdev pdev mnt; do
     [ -n "$pid" ] && [ -n "$pdev" ] || continue
@@ -198,9 +198,9 @@ reclaim_stale_ramdisks() {
           rmdir "$mnt" >/dev/null 2>&1 || true
           ;;
       esac
-      echo "reclaimed stale RAM disk SiloRam-$pid (/dev/$pdev)" >&2
+      echo "reclaimed stale RAM disk SkerneRam-$pid (/dev/$pdev)" >&2
     else
-      echo "warning: failed to reclaim stale RAM disk SiloRam-$pid (/dev/$pdev)" >&2
+      echo "warning: failed to reclaim stale RAM disk SkerneRam-$pid (/dev/$pdev)" >&2
     fi
   done < <(
     diskutil apfs list 2>/dev/null | awk '
@@ -227,9 +227,9 @@ reclaim_stale_ramdisks() {
         line = $0
         sub(/^.*Name:[[:space:]]*/, "", line)
         sub(/[[:space:]]*\(.*$/, "", line)
-        if (line ~ /^SiloRam-?[0-9]+$/) {
+        if (line ~ /^SkerneRam-?[0-9]+$/) {
           vpid = line
-          sub(/^SiloRam-?/, "", vpid)
+          sub(/^SkerneRam-?/, "", vpid)
         }
         next
       }
@@ -251,48 +251,48 @@ reclaim_stale_ramdisks() {
 # returns non-zero so a later exit trap can retry and callers see the failure.
 cleanup_ramdisk() {
   local rc=0 unmount_ok=1
-  if [ -n "$SILO_RAMDISK_MNT" ]; then
-    if ! diskutil unmount force "$SILO_RAMDISK_MNT" >/dev/null 2>&1; then
+  if [ -n "$SKERNE_RAMDISK_MNT" ]; then
+    if ! diskutil unmount force "$SKERNE_RAMDISK_MNT" >/dev/null 2>&1; then
       unmount_ok=0
     fi
   fi
-  if [ -n "$SILO_RAMDISK_DEV" ]; then
-    if hdiutil detach -force "$SILO_RAMDISK_DEV" >/dev/null 2>&1; then
-      SILO_RAMDISK_DEV=
-      if [ -n "$SILO_RAMDISK_CONTAINER" ] && [ ! -e "$SILO_RAMDISK_CONTAINER" ]; then
-        SILO_RAMDISK_CONTAINER=
+  if [ -n "$SKERNE_RAMDISK_DEV" ]; then
+    if hdiutil detach -force "$SKERNE_RAMDISK_DEV" >/dev/null 2>&1; then
+      SKERNE_RAMDISK_DEV=
+      if [ -n "$SKERNE_RAMDISK_CONTAINER" ] && [ ! -e "$SKERNE_RAMDISK_CONTAINER" ]; then
+        SKERNE_RAMDISK_CONTAINER=
       fi
-    elif [ -n "$SILO_RAMDISK_CONTAINER" ] && hdiutil detach -force "$SILO_RAMDISK_CONTAINER" >/dev/null 2>&1; then
-      SILO_RAMDISK_CONTAINER=
-      if [ ! -e "$SILO_RAMDISK_DEV" ] || hdiutil detach -force "$SILO_RAMDISK_DEV" >/dev/null 2>&1; then
-        SILO_RAMDISK_DEV=
+    elif [ -n "$SKERNE_RAMDISK_CONTAINER" ] && hdiutil detach -force "$SKERNE_RAMDISK_CONTAINER" >/dev/null 2>&1; then
+      SKERNE_RAMDISK_CONTAINER=
+      if [ ! -e "$SKERNE_RAMDISK_DEV" ] || hdiutil detach -force "$SKERNE_RAMDISK_DEV" >/dev/null 2>&1; then
+        SKERNE_RAMDISK_DEV=
       fi
     fi
-    if [ -n "$SILO_RAMDISK_DEV" ]; then
-      echo "warning: failed to detach RAM disk $SILO_RAMDISK_DEV" >&2
+    if [ -n "$SKERNE_RAMDISK_DEV" ]; then
+      echo "warning: failed to detach RAM disk $SKERNE_RAMDISK_DEV" >&2
       rc=1
     fi
   fi
-  if [ -n "$SILO_RAMDISK_CONTAINER" ]; then
-    if hdiutil detach -force "$SILO_RAMDISK_CONTAINER" >/dev/null 2>&1; then
-      SILO_RAMDISK_CONTAINER=
+  if [ -n "$SKERNE_RAMDISK_CONTAINER" ]; then
+    if hdiutil detach -force "$SKERNE_RAMDISK_CONTAINER" >/dev/null 2>&1; then
+      SKERNE_RAMDISK_CONTAINER=
     else
-      echo "warning: failed to detach APFS container $SILO_RAMDISK_CONTAINER" >&2
+      echo "warning: failed to detach APFS container $SKERNE_RAMDISK_CONTAINER" >&2
       rc=1
     fi
   fi
-  if [ -n "$SILO_RAMDISK_MNT" ]; then
+  if [ -n "$SKERNE_RAMDISK_MNT" ]; then
     # Remove the mount directory only after unmount or detach succeeded, so a failed unmount
-    # whose detach also failed keeps SILO_RAMDISK_MNT for an exit-trap retry.
-    if [ "$unmount_ok" -eq 1 ] || { [ -z "$SILO_RAMDISK_DEV" ] && [ -z "$SILO_RAMDISK_CONTAINER" ]; }; then
-      if [ ! -d "$SILO_RAMDISK_MNT" ] || rmdir "$SILO_RAMDISK_MNT" >/dev/null 2>&1; then
-        SILO_RAMDISK_MNT=
+    # whose detach also failed keeps SKERNE_RAMDISK_MNT for an exit-trap retry.
+    if [ "$unmount_ok" -eq 1 ] || { [ -z "$SKERNE_RAMDISK_DEV" ] && [ -z "$SKERNE_RAMDISK_CONTAINER" ]; }; then
+      if [ ! -d "$SKERNE_RAMDISK_MNT" ] || rmdir "$SKERNE_RAMDISK_MNT" >/dev/null 2>&1; then
+        SKERNE_RAMDISK_MNT=
       else
-        echo "warning: failed to remove RAM disk mount $SILO_RAMDISK_MNT" >&2
+        echo "warning: failed to remove RAM disk mount $SKERNE_RAMDISK_MNT" >&2
         rc=1
       fi
     else
-      echo "warning: failed to unmount RAM disk $SILO_RAMDISK_MNT" >&2
+      echo "warning: failed to unmount RAM disk $SKERNE_RAMDISK_MNT" >&2
       rc=1
     fi
   fi
@@ -302,7 +302,7 @@ cleanup_ramdisk() {
 cleanup_all() {
   stop_bg_jobs
   cleanup_temp_dirs
-  if [ -n "$SILO_RAMDISK_MNT" ] || [ -n "$SILO_RAMDISK_CONTAINER" ] || [ -n "$SILO_RAMDISK_DEV" ]; then
+  if [ -n "$SKERNE_RAMDISK_MNT" ] || [ -n "$SKERNE_RAMDISK_CONTAINER" ] || [ -n "$SKERNE_RAMDISK_DEV" ]; then
     cleanup_ramdisk || true
   fi
 }
@@ -313,25 +313,25 @@ trap 'cleanup_all; exit 143' TERM
 
 setup_ramdisk() {
   [ "$(uname -s)" = "Darwin" ] || return 0
-  [ "${SILO_NO_RAMDISK:-0}" != "1" ] || return 0
-  [ -z "${SILO_RAMDISK_MNT:-}" ] || return 0
+  [ "${SKERNE_NO_RAMDISK:-0}" != "1" ] || return 0
+  [ -z "${SKERNE_RAMDISK_MNT:-}" ] || return 0
   command -v hdiutil >/dev/null 2>&1 && command -v diskutil >/dev/null 2>&1 || return 0
   reclaim_stale_ramdisks
   local dev cdev_name cdev vol_name vdev_name vdev mnt
   # 1 GiB (2097152 * 512 B) APFS RAM disk.
   dev=$(hdiutil attach -nomount ram://2097152 2>/dev/null | awk '{print $1; exit}') || return 0
   [ -n "$dev" ] || return 0
-  SILO_RAMDISK_DEV=$dev
+  SKERNE_RAMDISK_DEV=$dev
   cdev_name=$(diskutil apfs createContainer "$dev" 2>/dev/null | awk '/^Disk from APFS operation:/ { print $NF }') || { cleanup_ramdisk || true; return 0; }
   [ -n "$cdev_name" ] || { cleanup_ramdisk || true; return 0; }
   cdev="/dev/$cdev_name"
-  SILO_RAMDISK_CONTAINER=$cdev
-  vol_name="SiloRam-$$"
+  SKERNE_RAMDISK_CONTAINER=$cdev
+  vol_name="SkerneRam-$$"
   vdev_name=$(diskutil apfs addVolume "$cdev" APFS "$vol_name" -nomount 2>/dev/null | awk '/^Disk from APFS operation:/ { print $NF }') || { cleanup_ramdisk || true; return 0; }
   [ -n "$vdev_name" ] || { cleanup_ramdisk || true; return 0; }
   vdev="/dev/$vdev_name"
   mnt=$(mktemp -d /tmp/sr-XXXXXX 2>/dev/null) || { cleanup_ramdisk || true; return 0; }
-  SILO_RAMDISK_MNT=$mnt
+  SKERNE_RAMDISK_MNT=$mnt
   if ! diskutil mount nobrowse -mountPoint "$mnt" "$vdev" >/dev/null 2>&1; then
     cleanup_ramdisk || true
     return 0

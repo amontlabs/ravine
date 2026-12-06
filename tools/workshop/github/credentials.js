@@ -1,5 +1,5 @@
 // Credential lookup: environment, then the Keychain, then
-// ~/.config/silo-workshop/credentials.json (mode 0600 or refused). Values are
+// ~/.config/skerne-workshop/credentials.json (mode 0600 or refused). Values are
 // returned to callers and never printed; only their sources are reported.
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -7,12 +7,12 @@ import { Failure, NotConfigured } from './errors.js';
 
 /** @param {string} home */
 export function credentialsFile(home) {
-  return join(home, '.config', 'silo-workshop', 'credentials.json');
+  return join(home, '.config', 'skerne-workshop', 'credentials.json');
 }
 
 /** @param {string} home */
 export function stateDir(home) {
-  return join(home, '.local', 'state', 'silo-workshop');
+  return join(home, '.local', 'state', 'skerne-workshop');
 }
 
 /** @param {string} home */
