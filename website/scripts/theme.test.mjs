@@ -5,11 +5,11 @@ import { JSDOM } from 'jsdom';
 const markup = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 const script = readFileSync(new URL('../public/theme.js', import.meta.url), 'utf8');
 function setup({ stored, dark = false, blocked = false } = {}) {
-  const dom = new JSDOM(markup, { url: 'https://silo.test', runScripts: 'outside-only' });
+  const dom = new JSDOM(markup, { url: 'https://skerne.test', runScripts: 'outside-only' });
   const w = dom.window;
   const media = new w.EventTarget(); media.matches = dark;
   w.matchMedia = () => media;
-  if (stored) w.localStorage.setItem('silo-website-theme', stored);
+  if (stored) w.localStorage.setItem('skerne-website-theme', stored);
   if (blocked) Object.defineProperty(w, 'localStorage', { get() { throw new Error('Blocked'); } });
   w.eval(script);
   w.document.dispatchEvent(new w.Event('DOMContentLoaded'));
@@ -30,7 +30,7 @@ test('Explicit selection persists, ignores system changes, and can return to Sys
   t.choose('light');
   t.media.dispatchEvent(new t.w.Event('change'));
   assert.equal(t.theme(), 'light');
-  assert.equal(t.w.localStorage.getItem('silo-website-theme'), 'light');
+  assert.equal(t.w.localStorage.getItem('skerne-website-theme'), 'light');
   t.choose('system'); assert.equal(t.theme(), 'dark'); t.close();
   const saved = setup({ stored: 'dark' }); assert.equal(saved.theme(), 'dark'); saved.close();
 });
@@ -40,7 +40,7 @@ test('Blocked storage and invalid preferences fall back safely', () => {
 });
 test('Other same-origin documents synchronize through storage events', () => {
   const t = setup();
-  t.w.dispatchEvent(new t.w.StorageEvent('storage', { key: 'silo-website-theme', newValue: 'dark' }));
+  t.w.dispatchEvent(new t.w.StorageEvent('storage', { key: 'skerne-website-theme', newValue: 'dark' }));
   assert.equal(t.theme(), 'dark');
   t.w.dispatchEvent(new t.w.StorageEvent('storage', { key: null })); assert.equal(t.theme(), 'light'); t.close();
 });

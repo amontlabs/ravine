@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { checkFiles, formatProblem } from '../../../tools/plan/check/index.js';
 import { loadDir, parsePlan } from '../../../tools/plan/read/index.js';
-import { hasSiloMap } from './map.ts';
+import { hasSkerneMap } from './map.ts';
 import type { BuildData, Entry, Guarantee, Notes, Principle, Verdict } from './plan.ts';
 
 export const PLAN_DIR = 'plan';
@@ -116,7 +116,7 @@ export function toBuildData(plan: RawPlan): BuildData {
     entries,
     properties,
     principles,
-    hasMap: hasSiloMap(parts.map((p) => p.id)),
+    hasMap: hasSkerneMap(parts.map((p) => p.id)),
   };
 }
 

@@ -2,7 +2,7 @@ import { createAnnouncementStage } from '../sculpture/announcement';
 import type { FilmModule, SceneMeta, StageEngineApi, SubtitleCue, TimelineData } from '../types';
 
 export const ANNOUNCEMENT_TIMELINE: TimelineData = {
-  title: 'Silo · Announcement',
+  title: 'Skerne · Announcement',
   scenes: [
     {
       index: 0,
@@ -42,7 +42,7 @@ export const ANNOUNCEMENT_TIMELINE: TimelineData = {
       lines: [
         {
           index: 0,
-          text: 'Silo moves control outside.',
+          text: 'Skerne moves control outside.',
           start: 17.72,
           end: 19.84,
           localStart: 0.18,
@@ -51,7 +51,7 @@ export const ANNOUNCEMENT_TIMELINE: TimelineData = {
         },
         {
           index: 1,
-          text: 'Your usual agents get isolated macOS or Linux computers with sudo and their own screen. Nothing they run can reach your machine, your local network, or turn Silo off.',
+          text: 'Your usual agents get isolated macOS or Linux computers with sudo and their own screen. Nothing they run can reach your machine, your local network, or turn Skerne off.',
           start: 20.04,
           end: 30.68,
           localStart: 2.5,
@@ -119,7 +119,7 @@ export const ANNOUNCEMENT_TIMELINE: TimelineData = {
     {
       index: 4,
       id: 'close',
-      title: 'Silo',
+      title: 'Skerne',
       start: 59.26,
       end: 62.76,
       duration: 3.5,
@@ -165,7 +165,7 @@ export const ANNOUNCEMENT_SUBTITLES: SubtitleCue[] = [
     index: 6,
     start: 17.72,
     end: 19.84,
-    text: 'Silo moves control outside.',
+    text: 'Skerne moves control outside.',
   },
   {
     index: 7,
@@ -183,7 +183,7 @@ export const ANNOUNCEMENT_SUBTITLES: SubtitleCue[] = [
     index: 9,
     start: 25.96,
     end: 30.68,
-    text: 'Nothing they run can reach your machine, your local network, or turn Silo off.',
+    text: 'Nothing they run can reach your machine, your local network, or turn Skerne off.',
   },
   {
     index: 10,
@@ -234,7 +234,7 @@ function makeFallbackScene(host: HTMLElement, meta: SceneMeta, E: StageEngineApi
   host.innerHTML = `
     <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;padding:120px;text-align:center;">
       <div class="st-mono" style="font-size:20px;letter-spacing:0.12em;text-transform:uppercase;color:var(--st-muted);">${meta.title}</div>
-      <div style="max-width:1180px;font-family:var(--sans);font-size:38px;line-height:1.35;color:var(--st-ink);">${meta.lines.map((l) => l.text).join(' ') || 'Silo · Free and open source'}</div>
+      <div style="max-width:1180px;font-family:var(--sans);font-size:38px;line-height:1.35;color:var(--st-ink);">${meta.lines.map((l) => l.text).join(' ') || 'Skerne · Free and open source'}</div>
     </div>
   `;
   return () => {
@@ -254,8 +254,8 @@ export const announcementFilm: FilmModule = {
   poster(host: HTMLElement, E: StageEngineApi) {
     host.innerHTML = `
       <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;">
-        ${E.SILO_MARK(76)}
-        <div class="st-mono" style="font-size:22px;letter-spacing:0.08em;text-transform:uppercase;color:var(--st-muted);">Silo · Announcement</div>
+        ${E.SKERNE_MARK(76)}
+        <div class="st-mono" style="font-size:22px;letter-spacing:0.08em;text-transform:uppercase;color:var(--st-muted);">Skerne · Announcement</div>
       </div>
     `;
   },

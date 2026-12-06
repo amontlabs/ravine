@@ -8,7 +8,7 @@
       if (/(?:^|;\s*)workshop-hint=1(?:;|$)/.test(document.cookie)) {
         document.documentElement.classList.add('ws-session');
         try {
-          const width = Number(localStorage.getItem('silo-workshop-account-width'));
+          const width = Number(localStorage.getItem('skerne-workshop-account-width'));
           if (width >= 60 && width <= 200) document.documentElement.style.setProperty('--ws-account-w', `${width}px`);
         } catch { /* Storage is optional. */ }
       }
@@ -31,25 +31,25 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#f7f7f4" />
-    <meta name="description" content="Explore Silo's architecture map, full product capabilities, validated guarantees, and open technical decisions. Propose features and ideas." />
-    <meta property="og:title" content="Workshop — Silo" />
-    <meta property="og:description" content="Explore Silo's architecture map, full product capabilities, validated guarantees, and open technical decisions. Propose features and ideas." />
+    <meta name="description" content="Explore Skerne's architecture map, full product capabilities, validated guarantees, and open technical decisions. Propose features and ideas." />
+    <meta property="og:title" content="Workshop — Skerne" />
+    <meta property="og:description" content="Explore Skerne's architecture map, full product capabilities, validated guarantees, and open technical decisions. Propose features and ideas." />
     <meta property="og:type" content="website" />
-    <meta property="og:url" content="https://silo.amontlabs.com/workshop" />
-    <link rel="canonical" href="https://silo.amontlabs.com/workshop" />
-    <title>Workshop — Silo</title>
+    <meta property="og:url" content="https://skerne.dev/workshop" />
+    <link rel="canonical" href="https://skerne.dev/workshop" />
+    <title>Workshop — Skerne</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <!-- First-paint sizing also applies before external styles arrive. -->
     <style>
       html { background: #f7f7f4; }
-      html[data-theme="dark"] { background: #101416; }
+      html[data-theme="dark"] { background: #11110f; }
       .out { width: 9px; height: 9px; margin-left: 5px; fill: none; stroke: currentColor; stroke-width: 1.2; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
       .site-header nav a { display: inline-flex; align-items: center; }
       body { margin: 0; }
       .symbols { position: absolute; width: 0; height: 0; overflow: hidden; }
       .brand { display: inline-flex; align-items: center; gap: 7px; font-size: 20px; font-weight: 500; }
       .brand svg { width: 20px; height: 20px; }
-      .brand-core { fill: var(--accent, #0d6a87); }
+      .brand-core { fill: var(--accent, #d14922); }
       .icon { width: 17px; height: 17px; }
       .skip-link { position: fixed; top: -80px; left: 20px; z-index: 20; }
       .skip-link:focus { top: 10px; }
@@ -68,10 +68,9 @@
   <body>
     <svg class="symbols" width="0" height="0" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
       <defs>
-        <symbol id="silo" viewBox="8 8 48 48">
-          <path d="M18 8H29V19L16 32L29 45V56H18L8 46V18Z" fill="currentColor" />
-          <path d="M35 8H46L56 18V46L46 56H35V45L48 32L35 19Z" fill="currentColor" />
-          <polygon class="brand-core" points="32,24 40,32 32,40 24,32" />
+        <symbol id="skerne" viewBox="8 8 48 48">
+          <path d="M11 16C11 13.24 13.24 11 16 11H48C50.76 11 53 13.24 53 16V35H39.24L27.24 23H11V16Z" fill="currentColor" />
+          <path class="brand-core" d="M11 29H24.76L36.76 41H53V48C53 50.76 50.76 53 48 53H16C13.24 53 11 50.76 11 48V29Z" />
         </symbol>
         <symbol id="out" viewBox="0 0 9 9"><path d="M2 7 7.5 1.5M3.2 1.5h4.3v4.3" /></symbol>
         <symbol id="github-icon" viewBox="0 0 24 24">
@@ -85,13 +84,13 @@
     <a class="skip-link" href="#main">Skip to content</a>
     <div class="page-shell workshop-shell">
       <header class="site-header joint">
-        <a class="brand" href="/" aria-label="Silo home"
-          ><svg width="20" height="20" aria-hidden="true"><use href="#silo" /></svg
-          ><span>Silo</span></a
+        <a class="brand" href="/" aria-label="Skerne home"
+          ><svg width="20" height="20" aria-hidden="true"><use href="#skerne" /></svg
+          ><span>Skerne</span></a
         >
         <nav aria-label="Main navigation">
           <a href="/workshop" aria-current="page">Workshop</a>
-          <a href="https://github.com/amontlabs/silo">GitHub<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
+          <a href="https://github.com/amontlabs/skerne">GitHub<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
         </nav>
         <div class="header-actions">
           <div class="theme-switch" data-theme-picker>
@@ -115,11 +114,11 @@
         <p class="footer-meta">
           <a href="https://amontlabs.com">Amont Labs<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
           <span aria-hidden="true">·</span>
-          <a href="https://github.com/amontlabs/silo/blob/main/LICENSE">MIT License<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
+          <a href="https://github.com/amontlabs/skerne/blob/main/LICENSE">MIT License<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
         </p>
         <nav aria-label="Footer navigation">
-          <a href="https://github.com/amontlabs/silo/security/advisories/new">Security<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
-          <a href="https://github.com/amontlabs/silo/issues">Report an issue<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
+          <a href="https://github.com/amontlabs/skerne/security/advisories/new">Security<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
+          <a href="https://github.com/amontlabs/skerne/issues">Report an issue<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
         </nav>
       </footer>
     </div>

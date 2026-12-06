@@ -1,7 +1,7 @@
-// The planar spatial map of Silo: 13 parts across OUTSIDE (Mac), INSIDE (Isolated VMs),
+// The planar spatial map of Skerne: 13 parts across OUTSIDE (Mac), INSIDE (Isolated VMs),
 // THE BOUNDARY spine, WORLD, and the Verification bedrock.
 
-export const SILO_MAP_PARTS = [
+export const SKERNE_MAP_PARTS = [
   'views',
   'engine',
   'extensions',
@@ -17,12 +17,12 @@ export const SILO_MAP_PARTS = [
   'checking',
 ] as const;
 
-export type SiloMapPartId = (typeof SILO_MAP_PARTS)[number];
+export type SkerneMapPartId = (typeof SKERNE_MAP_PARTS)[number];
 
-/** True when a plan contains every part drawn on Silo's spatial architecture map. */
-export function hasSiloMap(partIds: readonly string[]): boolean {
+/** True when a plan contains every part drawn on Skerne's spatial architecture map. */
+export function hasSkerneMap(partIds: readonly string[]): boolean {
   const set = new Set(partIds);
-  return SILO_MAP_PARTS.every((id) => set.has(id));
+  return SKERNE_MAP_PARTS.every((id) => set.has(id));
 }
 
 /** Compact role phrases shown inside each node of the spatial map (and mobile cards). */

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// On-demand standalone 1080p MP4 exporter for any Silo sculpture film (zero corner watermarks).
+// On-demand standalone 1080p MP4 exporter for any Skerne sculpture film (zero corner watermarks).
 // Usage:
 //   node scripts/export-video.mjs <overview|architecture|announcement> [--theme dark|light] [--fps 60] [--browser auto|chromium|webkit|firefox] [--nosubs] [--out <path.mp4>]
 
@@ -33,8 +33,8 @@ if (!VALID_FILMS.includes(film)) {
 }
 const theme = values.theme === 'light' ? 'light' : 'dark';
 const fps = Math.max(24, Math.min(60, Number.parseInt(values.fps, 10) || 60));
-const outPath = resolve(values.out ?? join(websiteDir, 'dist', 'exports', `silo-${film}-${theme}.mp4`));
-const audioPath = join(websiteDir, 'public', 'audio', `silo-${film}.m4a`);
+const outPath = resolve(values.out ?? join(websiteDir, 'dist', 'exports', `skerne-${film}-${theme}.mp4`));
+const audioPath = join(websiteDir, 'public', 'audio', `skerne-${film}.m4a`);
 
 async function launchBrowser(choice) {
   const order = choice === 'auto' ? ['chromium', 'webkit', 'firefox'] : [choice];

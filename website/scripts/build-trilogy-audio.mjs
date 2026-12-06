@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Synthesize and master Silo's trilogy narration tracks with ElevenLabs (Simone · eleven_v4),
+// Synthesize and master Skerne's trilogy narration tracks with ElevenLabs (Simone · eleven_v4),
 // producing stereo 48 kHz AAC (.m4a) tracks with a ducked felt-piano bed plus exact character-level
 // scene/line/subtitle timings.
 //
@@ -7,7 +7,7 @@
 //   node scripts/build-trilogy-audio.mjs [overview|architecture|announcement ...]
 //     [--key-file <path>]       Read ElevenLabs API key from file (falls back to ELEVENLABS_API_KEY)
 //     [--scripts <path>]        Override trilogy-scripts.json path
-//     [--cache-dir <dir>]       Per-scene content-hash cache (default: $TMPDIR/silo-trilogy-audio-cache)
+//     [--cache-dir <dir>]       Per-scene content-hash cache (default: $TMPDIR/skerne-trilogy-audio-cache)
 //     [--timings-out <path>]    Optional JSON manifest output path
 //     [--sync-ts]               Rewrite *_TIMELINE and *_SUBTITLES in src/trilogy/films/<id>.ts
 //     [--no-cache]              Ignore cached takes and re-synthesize
@@ -787,7 +787,7 @@ async function main() {
   }
 
   const cacheDir = resolve(
-    values['cache-dir'] ?? join(tmpdir(), 'silo-trilogy-audio-cache', `simone_v4_${manifest.voice.id}`),
+    values['cache-dir'] ?? join(tmpdir(), 'skerne-trilogy-audio-cache', `simone_v4_${manifest.voice.id}`),
   );
   await mkdir(cacheDir, { recursive: true });
 

@@ -2,7 +2,7 @@ import { createArchitectureSculpture, createArchitectureStage } from '../sculptu
 import type { FilmModule, SceneMeta, StageEngineApi, SubtitleCue, TimelineData } from '../types';
 
 export const ARCHITECTURE_TIMELINE: TimelineData = {
-  title: 'Silo · Technical overview',
+  title: 'Skerne · Technical overview',
   scenes: [
     {
       index: 0,
@@ -79,7 +79,7 @@ export const ARCHITECTURE_TIMELINE: TimelineData = {
       lines: [
         {
           index: 0,
-          text: 'Every packet crosses a userspace network stack in the helper. Even in open mode, Silo resolves addresses outside and blocks your host, local network, private tunnels, and cloud metadata. Tightening a rule cuts disallowed connections right away. In limited mode, Silo handles name lookups at the edge and rejects raw addresses or hidden hostnames.',
+          text: 'Every packet crosses a userspace network stack in the helper. Even in open mode, Skerne resolves addresses outside and blocks your host, local network, private tunnels, and cloud metadata. Tightening a rule cuts disallowed connections right away. In limited mode, Skerne handles name lookups at the edge and rejects raw addresses or hidden hostnames.',
           start: 53.89,
           end: 75.81,
           localStart: 0.28,
@@ -88,7 +88,7 @@ export const ARCHITECTURE_TIMELINE: TimelineData = {
         },
         {
           index: 1,
-          text: 'Silo opens encrypted traffic only for model providers, hosts receiving secrets, package registries, and endpoints a rule inspects. Other traffic stays unread, and uninspectable traffic is refused. Real secrets swap only into declared fields, never request bodies, with replies decoded and scrubbed.',
+          text: 'Skerne opens encrypted traffic only for model providers, hosts receiving secrets, package registries, and endpoints a rule inspects. Other traffic stays unread, and uninspectable traffic is refused. Real secrets swap only into declared fields, never request bodies, with replies decoded and scrubbed.',
           start: 76.05,
           end: 95.57,
           localStart: 22.44,
@@ -190,7 +190,7 @@ export const ARCHITECTURE_TIMELINE: TimelineData = {
         },
         {
           index: 1,
-          text: 'A plain-text recipe proposes the system image, packages, allowed hosts, secrets, and holds. Silo validates it and asks for your approval before anything runs.',
+          text: 'A plain-text recipe proposes the system image, packages, allowed hosts, secrets, and holds. Skerne validates it and asks for your approval before anything runs.',
           start: 205.72,
           end: 216.12,
           localStart: 15.48,
@@ -330,7 +330,7 @@ export const ARCHITECTURE_SUBTITLES: SubtitleCue[] = [
     index: 15,
     start: 57.73,
     end: 62.53,
-    text: 'Even in open mode, Silo resolves addresses outside and blocks your host,',
+    text: 'Even in open mode, Skerne resolves addresses outside and blocks your host,',
   },
   {
     index: 16,
@@ -348,7 +348,7 @@ export const ARCHITECTURE_SUBTITLES: SubtitleCue[] = [
     index: 18,
     start: 69.41,
     end: 72.93,
-    text: 'In limited mode, Silo handles name lookups at the edge and',
+    text: 'In limited mode, Skerne handles name lookups at the edge and',
   },
   {
     index: 19,
@@ -360,7 +360,7 @@ export const ARCHITECTURE_SUBTITLES: SubtitleCue[] = [
     index: 20,
     start: 76.05,
     end: 79.49,
-    text: 'Silo opens encrypted traffic only for model providers,',
+    text: 'Skerne opens encrypted traffic only for model providers,',
   },
   {
     index: 21,
@@ -564,7 +564,7 @@ export const ARCHITECTURE_SUBTITLES: SubtitleCue[] = [
     index: 54,
     start: 212.12,
     end: 216.12,
-    text: 'Silo validates it and asks for your approval before anything runs.',
+    text: 'Skerne validates it and asks for your approval before anything runs.',
   },
   {
     index: 55,
@@ -627,7 +627,7 @@ function makeFallbackScene(host: HTMLElement, meta: SceneMeta, E: StageEngineApi
   host.innerHTML = `
     <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;padding:120px;text-align:center;">
       <div class="st-mono" style="font-size:20px;letter-spacing:0.12em;text-transform:uppercase;color:var(--st-muted);">${meta.title}</div>
-      <div style="max-width:1180px;font-family:var(--sans);font-size:38px;line-height:1.35;color:var(--st-ink);">${meta.lines.map((l) => l.text).join(' ') || 'Silo · Free and open source'}</div>
+      <div style="max-width:1180px;font-family:var(--sans);font-size:38px;line-height:1.35;color:var(--st-ink);">${meta.lines.map((l) => l.text).join(' ') || 'Skerne · Free and open source'}</div>
     </div>
   `;
   return () => {
@@ -648,8 +648,8 @@ export const architectureFilm: FilmModule = {
   poster(host: HTMLElement, E: StageEngineApi) {
     host.innerHTML = `
       <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;">
-        ${E.SILO_MARK(76)}
-        <div class="st-mono" style="font-size:22px;letter-spacing:0.08em;text-transform:uppercase;color:var(--st-muted);">Silo · Technical overview</div>
+        ${E.SKERNE_MARK(76)}
+        <div class="st-mono" style="font-size:22px;letter-spacing:0.08em;text-transform:uppercase;color:var(--st-muted);">Skerne · Technical overview</div>
       </div>
     `;
   },

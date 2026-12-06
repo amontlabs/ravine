@@ -13,7 +13,7 @@ const REAL_DATA = readBuildData(REPOSITORY);
 
 function liveState(): LiveState {
   return {
-    repo: 'amontlabs/silo',
+    repo: 'amontlabs/skerne',
     fetchedAt: new Date().toISOString(),
     threads: {
       'engine-program-and-clients': 101,
@@ -22,12 +22,12 @@ function liveState(): LiveState {
     issues: {
       101: {
         kind: 'entry', entry: 'engine-program-and-clients', title: 'Engine program and clients',
-        state: 'open', reason: null, up: 6, comments: 1, author: 'silo-workshop[bot]', bot: true,
+        state: 'open', reason: null, up: 6, comments: 1, author: 'skerne-workshop[bot]', bot: true,
         createdAt: '2026-11-01T10:00:00Z', closedAt: null,
       },
       102: {
         kind: 'entry', entry: 'linux-vm-engine', title: 'Linux VM engine',
-        state: 'open', reason: null, up: 4, comments: 0, author: 'silo-workshop[bot]', bot: true,
+        state: 'open', reason: null, up: 4, comments: 0, author: 'skerne-workshop[bot]', bot: true,
         createdAt: '2026-11-02T10:00:00Z', closedAt: null,
       },
       201: {
@@ -58,7 +58,7 @@ beforeEach(() => {
     number: n,
     title: `Issue ${n}`,
     body: n === 201 ? 'Trigger a fork from Slack.' : '',
-    url: `https://github.com/amontlabs/silo/issues/${n}`,
+    url: `https://github.com/amontlabs/skerne/issues/${n}`,
     up: 6,
     comments: n === 101 ? [{ id: 501, author: 'bob', avatar: '', bot: false, createdAt: '2026-11-15T10:00:00Z', text: 'Great foundation.', up: 2 }] : [],
   }));
@@ -83,7 +83,7 @@ describe('Workshop App', () => {
     render(<App data={REAL_DATA} accountSlot={false} loadNotes={async () => ({ 'engine-program-and-clients': 'Engine notes text.' })} />);
 
     expect(screen.getByRole('heading', { name: 'Workshop' })).toBeInTheDocument();
-    expect(screen.getByRole('img', { name: /Silo spatial architecture map/i })).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: /Skerne spatial architecture map/i })).toBeInTheDocument();
 
     // Default inspector shows The engine and its built feature.
     const inspector = document.querySelector('.ws-inspector') as HTMLElement;

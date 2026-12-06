@@ -27,7 +27,7 @@ async function idsIn(dir, kinds) {
 }
 const escape = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-const dir = await mkdtemp(join(tmpdir(), 'silo-prerender-'));
+const dir = await mkdtemp(join(tmpdir(), 'skerne-prerender-'));
 const dist = join(dir, 'dist');
 test.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -46,7 +46,7 @@ test('the built page holds the Workshop header, views switch, propose button, an
   assert.match(root, />Features<\/button>/);
   assert.match(root, />Technical<\/button>/);
   assert.match(root, /\+ Propose<\/button>/);
-  // The sample plan lacks Silo's 13 parts, so it renders the card stack without the Silo SVG diagram.
+  // The sample plan lacks Skerne's 13 parts, so it renders the card stack without the Skerne SVG diagram.
   assert.doesNotMatch(root, /ws-map-svg/);
   assert.match(root, /ws-mobile-parts is-always/);
   for (const part of parts) {

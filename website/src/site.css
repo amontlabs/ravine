@@ -1,29 +1,29 @@
 /* Shared by the home page and the Workshop: tokens, the frame and its diamonds, the header, buttons and icons. */
 :root {
   color-scheme: light;
-  /* Mineral paper and ink. */
+  /* Warm mineral stone paper and carbon ink. */
   --paper: #f7f7f4;
   --surface: #fcfcfa;
   --surface-hover: #fff;
   --media: #eeefeb;
-  --ink: #191f23;
-  --muted: #5d646a;
-  --line: #dcdfdc;
-  --wire: #858b90;
-  /* Optical Petrol: Silo itself and its outside control. Never drawn thinner than 1.9 px. */
-  --accent: #0d6a87;
-  --accent-ink: #085974;
-  --accent-hover: #0a5c75;
-  --accent-wash: #e2f4f9;
+  --ink: #181816;
+  --muted: #5e5d58;
+  --line: #dcdcd6;
+  --wire: #8c8a83;
+  /* Signal Vermilion: Skerne's mark and outside control accent. */
+  --accent: #d14922;
+  --accent-ink: #b03a18;
+  --accent-hover: #b83d1b;
+  --accent-wash: #fcedea;
   --on-accent: #fff;
   /* Amber: waits for you, held, a gap, a host seen for the first time. */
-  --warn: #c07a0c;
+  --warn: #b87908;
   --warn-ink: #875200;
   --warn-wash: #fbf1df;
-  /* Crimson: wrong, denied, a contradiction. */
-  --bad: #c2352e;
-  --bad-ink: #a42a24;
-  --bad-wash: #fbe9e7;
+  /* Carmine: wrong, denied, a contradiction (shifted cooler away from Signal Vermilion). */
+  --bad: #b8253a;
+  --bad-ink: #9a1c2f;
+  --bad-wash: #fbe8eb;
   /* Emerald: running, passed, validated in code. */
   --ok: #17804a;
   --ok-ink: #11683b;
@@ -60,25 +60,25 @@
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --paper: #101416;
-  --surface: #161a1d;
-  --surface-hover: #1d2226;
-  --media: #14191b;
-  --ink: #ecebe7;
-  --muted: #99a0a4;
-  --line: #2a3135;
-  --wire: #636c71;
-  --accent: #44b8d6;
-  --accent-ink: #88d5e7;
-  --accent-hover: #5cc4df;
-  --accent-wash: #0f2932;
-  --on-accent: #08171c;
-  --warn: #e3a03a;
+  --paper: #11110f;
+  --surface: #181815;
+  --surface-hover: #20201c;
+  --media: #151513;
+  --ink: #ecebe6;
+  --muted: #99978f;
+  --line: #2b2a26;
+  --wire: #6c6a62;
+  --accent: #ed643b;
+  --accent-ink: #f48664;
+  --accent-hover: #f2754e;
+  --accent-wash: #2d1912;
+  --on-accent: #180c08;
+  --warn: #e5a835;
   --warn-ink: #f0bf6c;
   --warn-wash: #2c2314;
-  --bad: #f0716a;
-  --bad-ink: #f59c96;
-  --bad-wash: #2e1918;
+  --bad: #f06278;
+  --bad-ink: #f694a3;
+  --bad-wash: #2e161b;
   --ok: #3dd68c;
   --ok-ink: #6fe3a9;
   --ok-wash: #11281d;
@@ -122,7 +122,7 @@ a:focus-visible,
 select:focus-visible,
 summary:focus-visible,
 [tabindex]:focus-visible {
-  outline: 2px solid var(--accent-ink);
+  outline: 2px solid var(--ink);
   outline-offset: 5px;
 }
 button:disabled {

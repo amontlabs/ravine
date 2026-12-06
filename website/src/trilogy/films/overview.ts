@@ -2,7 +2,7 @@ import { createOverviewSculpture, createOverviewStage } from '../sculpture/overv
 import type { FilmModule, SceneMeta, StageEngineApi, SubtitleCue, TimelineData } from '../types';
 
 export const OVERVIEW_TIMELINE: TimelineData = {
-  title: 'Silo · Product overview',
+  title: 'Skerne · Product overview',
   scenes: [
     {
       index: 0,
@@ -42,7 +42,7 @@ export const OVERVIEW_TIMELINE: TimelineData = {
       lines: [
         {
           index: 0,
-          text: 'Silo moves control outside.',
+          text: 'Skerne moves control outside.',
           start: 32.51,
           end: 34.51,
           localStart: 0.28,
@@ -51,7 +51,7 @@ export const OVERVIEW_TIMELINE: TimelineData = {
         },
         {
           index: 1,
-          text: 'You keep your usual agents and editors, and your agents get their own isolated macOS or Linux computers on your machines. Inside, they have sudo and run whatever software the work needs, like Docker, a browser, or Xcode, on their own screen without touching your mouse, focus, or ports. Nothing they run can reach your machine, your local network, or turn Silo off.',
+          text: 'You keep your usual agents and editors, and your agents get their own isolated macOS or Linux computers on your machines. Inside, they have sudo and run whatever software the work needs, like Docker, a browser, or Xcode, on their own screen without touching your mouse, focus, or ports. Nothing they run can reach your machine, your local network, or turn Skerne off.',
           start: 34.99,
           end: 58.27,
           localStart: 2.76,
@@ -117,7 +117,7 @@ export const OVERVIEW_TIMELINE: TimelineData = {
       lines: [
         {
           index: 0,
-          text: 'Silo takes checkpoints while agents work. One click rewinds the whole computer, including its files, packages, and local state. You can also fork a checkpoint into parallel runs.',
+          text: 'Skerne takes checkpoints while agents work. One click rewinds the whole computer, including its files, packages, and local state. You can also fork a checkpoint into parallel runs.',
           start: 112.66,
           end: 124.02,
           localStart: 0.28,
@@ -126,7 +126,7 @@ export const OVERVIEW_TIMELINE: TimelineData = {
         },
         {
           index: 1,
-          text: 'Everything ships as deterministic primitives you can build on. Add extensions like spend budgets or request checks, and test them on past records first. Each runs whatever code you write in its own isolated computer, with its own boundary rules and the same uneditable outside record you or your agents can inspect. To act on your other computers, Silo provides tools to read records, show alerts, and take protective actions like holding, pausing, or denying. None of those tools are destructive, and only your rules or you can allow access.',
+          text: 'Everything ships as deterministic primitives you can build on. Add extensions like spend budgets or request checks, and test them on past records first. Each runs whatever code you write in its own isolated computer, with its own boundary rules and the same uneditable outside record you or your agents can inspect. To act on your other computers, Skerne provides tools to read records, show alerts, and take protective actions like holding, pausing, or denying. None of those tools are destructive, and only your rules or you can allow access.',
           start: 124.26,
           end: 156.82,
           localStart: 11.88,
@@ -196,7 +196,7 @@ export const OVERVIEW_SUBTITLES: SubtitleCue[] = [
     index: 8,
     start: 32.51,
     end: 34.51,
-    text: 'Silo moves control outside.',
+    text: 'Skerne moves control outside.',
   },
   {
     index: 9,
@@ -226,7 +226,7 @@ export const OVERVIEW_SUBTITLES: SubtitleCue[] = [
     index: 13,
     start: 53.55,
     end: 58.27,
-    text: 'Nothing they run can reach your machine, your local network, or turn Silo off.',
+    text: 'Nothing they run can reach your machine, your local network, or turn Skerne off.',
   },
   {
     index: 14,
@@ -322,7 +322,7 @@ export const OVERVIEW_SUBTITLES: SubtitleCue[] = [
     index: 29,
     start: 112.66,
     end: 115.14,
-    text: 'Silo takes checkpoints while agents work.',
+    text: 'Skerne takes checkpoints while agents work.',
   },
   {
     index: 30,
@@ -376,7 +376,7 @@ export const OVERVIEW_SUBTITLES: SubtitleCue[] = [
     index: 38,
     start: 143.06,
     end: 147.06,
-    text: 'To act on your other computers, Silo provides tools to read records,',
+    text: 'To act on your other computers, Skerne provides tools to read records,',
   },
   {
     index: 39,
@@ -397,7 +397,7 @@ function makeFallbackScene(host: HTMLElement, meta: SceneMeta, E: StageEngineApi
   host.innerHTML = `
     <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;padding:120px;text-align:center;">
       <div class="st-mono" style="font-size:20px;letter-spacing:0.12em;text-transform:uppercase;color:var(--st-muted);">${meta.title}</div>
-      <div style="max-width:1180px;font-family:var(--sans);font-size:38px;line-height:1.35;color:var(--st-ink);">${meta.lines.map((l) => l.text).join(' ') || 'Silo · Free and open source'}</div>
+      <div style="max-width:1180px;font-family:var(--sans);font-size:38px;line-height:1.35;color:var(--st-ink);">${meta.lines.map((l) => l.text).join(' ') || 'Skerne · Free and open source'}</div>
     </div>
   `;
   return () => {
@@ -419,8 +419,8 @@ export const overviewFilm: FilmModule = {
   poster(host: HTMLElement, E: StageEngineApi) {
     host.innerHTML = `
       <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;">
-        ${E.SILO_MARK(76)}
-        <div class="st-mono" style="font-size:22px;letter-spacing:0.08em;text-transform:uppercase;color:var(--st-muted);">Silo · Product overview</div>
+        ${E.SKERNE_MARK(76)}
+        <div class="st-mono" style="font-size:22px;letter-spacing:0.08em;text-transform:uppercase;color:var(--st-muted);">Skerne · Product overview</div>
       </div>
     `;
   },

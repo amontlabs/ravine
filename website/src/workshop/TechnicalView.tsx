@@ -56,7 +56,7 @@ export function TechnicalView({
   workshop: Workshop;
   returnHash: string;
 }) {
-  const repo = workshop.live.state?.repo ?? 'amontlabs/silo';
+  const repo = workshop.live.state?.repo ?? 'amontlabs/skerne';
   const repoUrl = repoAddress(repo);
 
   const visibleGuarantees: Guarantee[] = plan.guarantees.filter((g) => {

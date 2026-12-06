@@ -35,7 +35,7 @@ export function createGitHub({ apiBase, fetch = globalThis.fetch, now = Date.now
     const url = path.startsWith('http') ? path : apiBase + path;
     const headers = {
       'Accept': accept,
-      'User-Agent': 'silo-workshop',
+      'User-Agent': 'skerne-workshop',
       'X-GitHub-Api-Version': '2022-11-28',
     };
     if (token) headers.Authorization = `${auth} ${token}`;

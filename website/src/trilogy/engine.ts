@@ -174,7 +174,7 @@ const svgIcon = (name: string, size = 20, color = 'currentColor', sw = 1.85) =>
   `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;display:block" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 
 // The Collimator: two chamfered brackets around a diamond core, with real slits between them.
-const SILO_MARK = (size = 48, ids: readonly string[] = []) => `
+const SKERNE_MARK = (size = 48, ids: readonly string[] = []) => `
   <svg width="${size}" height="${size}" viewBox="8 8 48 48" aria-hidden="true">
     <path ${ids[0] ? `id="${ids[0]}"` : ''} d="M18 8H29V19L16 32L29 45V56H18L8 46V18Z" fill="currentColor" />
     <path ${ids[1] ? `id="${ids[1]}"` : ''} d="M35 8H46L56 18V46L46 56H35V45L48 32L35 19Z" fill="currentColor" />
@@ -302,7 +302,7 @@ export class TrilogyEngine {
       reveal: (el, lt, at, opts) => this.reveal(el, lt, at, opts),
       beat: (el, lt, inAt, outAt, opts) => this.beat(el, lt, inAt, outAt, opts),
       svgIcon,
-      SILO_MARK,
+      SKERNE_MARK,
     };
   }
 
