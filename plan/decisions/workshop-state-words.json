@@ -4,5 +4,6 @@
   "replaces": [
     "one-set-of-state-words"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "workshop-status-words"
 }
