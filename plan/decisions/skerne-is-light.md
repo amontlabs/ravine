@@ -21,8 +21,8 @@ and a virtual machine is already heavy enough.
 Agent, 22 November 2026, from Guillotine and guillotine-mini (evmts), two Zig codebases by one
 maintainer.
 
-polarzero, 21 November 2026: "My wish being that anything silo is as lightweight as possible and
-barely demands anything (excluding stuff like vms of course which is not silo but
+polarzero, 21 November 2026: "My wish being that anything skerne is as lightweight as possible and
+barely demands anything (excluding stuff like vms of course which is not skerne but
 libkrun/microsandbox/third party)."
 
 - `core-is-not-the-slow-part` stays: it is about the core, which decides rarely. This principle is

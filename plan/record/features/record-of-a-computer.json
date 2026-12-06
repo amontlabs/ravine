@@ -1,11 +1,11 @@
 {
   "name": "The record of a computer",
-  "what": "Silo writes down what happens to a computer, outside it. What Silo saw is a fact, and what a program inside told it is a report. Each line is written once and says its time, its computer and its source.",
+  "what": "Skerne writes down what happens to a computer, outside it. What Skerne saw is a fact, and what a program inside told it is a report. Each line is written once and says its time, its computer and its source.",
   "needs": [
     "engine-program-and-clients",
     "computers-linux-main-on-a-mac",
     "open-limited-or-closed",
-    "words-for-what-silo-knows",
+    "words-for-what-skerne-knows",
     "what-the-record-holds",
     "what-a-fact-carries",
     "what-a-report-carries",
@@ -15,7 +15,7 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "The outside record is the core of Silo, and receipts, diffs and model calls all write to and read from it."
+    "why": "The outside record is the core of Skerne, and receipts, diffs and model calls all write to and read from it."
   },
   "verdict": "take",
   "started": "2026-12-03",

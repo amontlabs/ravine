@@ -38,7 +38,7 @@ branches, not yet on `main`.
   whole record still hold it for about 11 s. A read costs what it hands out, not what the record
   holds, and the loop shares its time between connections by work done.
 - **A full engine.** With nearly every connection busy, the engine closes a busy connection to admit
-  a new one, which loses work already sent (`silo-command`'s audit notes). Refusing the newcomer
+  a new one, which loses work already sent (`skerne-command`'s audit notes). Refusing the newcomer
   loses nothing; its cost is that 64 connections that stay busy keep callers out for up to 10
   minutes. polarzero's to rule.
 - **Memory.** One failed allocation while an input's record line is written stops the engine

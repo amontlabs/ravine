@@ -2,6 +2,6 @@
   "asks": "Does Skerne cut an agent program's own telemetry?",
   "answer": "No, by default. Skerne sets up an agent program as its vendor ships it, telemetry included, and the network rules Skerne proposes for that program allow the hosts it reports to. You can turn the telemetry off with the program's own setting.",
   "needs": [
-    "what-silo-sends-home"
+    "what-skerne-sends-home"
   ]
 }

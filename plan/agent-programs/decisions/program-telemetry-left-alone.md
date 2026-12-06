@@ -9,7 +9,7 @@ them. In April 2026 a lead of Claude Code gave, as one reason for acting against
 that used a subscription, that their traffic came without the usual telemetry, in pages another
 agent read on 27 November 2026. A computer of Skerne's would then look like one of those clients.
 
-`what-silo-sends-home` is about what Skerne itself sends. This entry is about what the vendor's
+`what-skerne-sends-home` is about what Skerne itself sends. This entry is about what the vendor's
 program sends.
 
 The options:

@@ -2,7 +2,7 @@
   "asks": "What does the word alert mean?",
   "answer": "Rule and precaution keep the meanings in force. An alert is what Skerne raises for your attention. A rule or a precaution raises it, or Skerne raises it about itself, as when a computer stopped.",
   "needs": [
-    "words-for-what-silo-does"
+    "words-for-what-skerne-does"
   ],
   "sets": [
     {

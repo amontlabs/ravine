@@ -12,7 +12,7 @@ the promises by the simulator, by reviews and by engineers polarzero trusts.
 polarzero, asked whether agents should take the entries about engineering practice themselves:
 "it doesn't really make sense to me that I'd need to go through all the decisions about generic
 engineering practices if you're confident they are good and applicable, but rather spend my time on
-what's specific to silo". On the bar an agent proposed, which included contradicting nothing
+what's specific to skerne". On the bar an agent proposed, which included contradicting nothing
 polarzero had decided: "maybe if really I decided something strong, but I mean if earlier I accepted
 something without much thought and there is a new, better practice, it shouldn't be refused just
 for the sake of it". And: "I want you to do all of that, and for me to have remaining only

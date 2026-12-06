@@ -2,6 +2,6 @@
   "asks": "How are the extensions that ship with Skerne shipped?",
   "answer": "As files anyone can read, the same as for an extension someone else wrote: its manifest, its rules, its recipe and the source of the code its computer runs. The user can open each of them in Skerne before installing it.",
   "needs": [
-    "what-ships-with-silo"
+    "what-ships-with-skerne"
   ]
 }

@@ -19,7 +19,7 @@ answers it with what Skerne saw.
 
 ## An agent's notes (21 November 2026)
 
-From polarzero's list of smaller features, where most are extensions (`what-ships-with-silo`).
+From polarzero's list of smaller features, where most are extensions (`what-ships-with-skerne`).
 
 - For `spend-split-and-forecast`, `budgets-on-rates` and `plan-limit-reached`, each model call
   needs as facts: the effort level and speed mode requested, the cache reads and writes, and a

@@ -6,7 +6,7 @@ An agent's part, 25 November 2026, from `research/2026-11-25-first-run-option-a/
 #378 proposes a network card for main that leads nowhere: its other end, on the Mac, answers ARP
 for one router address and drops every other frame. The only way out is a proxy in main at
 `127.0.0.1:3128`, carried over vsock to Skerne on the Mac, and the way in is SSH carried over vsock
-by the same relay. Apple's provisioning (`mac-silo-needs`) creates the user and turns on Remote
+by the same relay. Apple's provisioning (`mac-skerne-needs`) creates the user and turns on Remote
 Login, which listens on the network card. On a card that leads nowhere, the first SSH has no road,
 and the relay that would carry it must be installed over SSH.
 
@@ -40,7 +40,7 @@ host around it):
   first build, and #359's test 07 as a blocker, which #378 freed option A from.
 - The relay written onto main's disk before its first start, as the open-source tool cove does with
   its vsock agent. Nothing would ever reach main over a network card. It goes against
-  `mac-silo-needs`' "nothing written to its disk from outside", and Lume starts a computer once
+  `mac-skerne-needs`' "nothing written to its disk from outside", and Lume starts a computer once
   before writing, so it may still need one of the ways above. Not run.
 - The serial console. A Linux main gets a shell there from its kernel's command line, and 2 MB
   went through it intact in 37 s with no network card at all. A macOS computer runs no login on its

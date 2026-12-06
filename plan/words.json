@@ -5,7 +5,7 @@
   },
   {
     "word": "probe",
-    "means": "A small part of Silo that runs inside the computer."
+    "means": "A small part of Skerne that runs inside the computer."
   },
   {
     "word": "boundary",
@@ -28,14 +28,14 @@
   },
   {
     "word": "fact",
-    "means": "One thing Silo saw itself, from outside the computer. Written once.",
+    "means": "One thing Skerne saw itself, from outside the computer. Written once.",
     "not": [
       "outside fact"
     ]
   },
   {
     "word": "report",
-    "means": "One thing a program inside the computer told Silo. Written once. An agent with full access can interfere with it.",
+    "means": "One thing a program inside the computer told Skerne. Written once. An agent with full access can interfere with it.",
     "not": [
       "inside fact"
     ]
@@ -113,11 +113,11 @@
   },
   {
     "word": "engine",
-    "means": "The program at the centre of Silo. The app, the command line and every tool only talk to it."
+    "means": "The program at the centre of Skerne. The app, the command line and every tool only talk to it."
   },
   {
     "word": "extension",
-    "means": "Rules, a computer, or both, added to Silo through a manifest."
+    "means": "Rules, a computer, or both, added to Skerne through a manifest."
   },
   {
     "word": "manifest",
@@ -145,7 +145,7 @@
   },
   {
     "word": "unverified",
-    "means": "Told to Silo, not seen by it. Said of every report, and of a result computed from reports."
+    "means": "Told to Skerne, not seen by it. Said of every report, and of a result computed from reports."
   },
   {
     "word": "matched",
@@ -161,7 +161,7 @@
   },
   {
     "word": "driver",
-    "means": "A part of Silo that does what an effect asks."
+    "means": "A part of Skerne that does what an effect asks."
   },
   {
     "word": "call",
@@ -177,7 +177,7 @@
   },
   {
     "word": "recorder",
-    "means": "The part of Silo, outside the computer, that keeps the record."
+    "means": "The part of Skerne, outside the computer, that keeps the record."
   },
   {
     "word": "helper",

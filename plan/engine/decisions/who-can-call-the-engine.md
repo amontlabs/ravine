@@ -56,4 +56,4 @@ answer leaves "how the app and the command line prove who they are" to find out,
   threat model proposes: "A call that grants or destroys is answered only in Skerne's app, or with
   Touch ID. From any other program it is a request for your answer. Each call records the program
   that made it, by path and signature, as a fact." That needs `agents-may-do-and-who-answers` taken,
-  and in the `needs` of `mvp-api-v2`, `mac-app` and `silo-command`. polarzero's to rule.
+  and in the `needs` of `mvp-api-v2`, `mac-app` and `skerne-command`. polarzero's to rule.

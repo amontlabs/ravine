@@ -3,8 +3,8 @@
 ## The choice
 
 An agent's part, 25 November 2026. #355 (page 5) challenged this entry together with
-`what-silo-changes-in-traffic`: swapping a value you just made a secret in later model requests is a
-change to the body. That change now lives in `what-silo-changes-in-traffic`, which this answer
+`what-skerne-changes-in-traffic`: swapping a value you just made a secret in later model requests is a
+change to the body. That change now lives in `what-skerne-changes-in-traffic`, which this answer
 points to, so nothing here changes for it. #355 measured that it costs no prompt-cache hit.
 
 One sentence is added, from #358 (attack A3), #363 and #373. The case: an agent sends a request with
@@ -45,7 +45,7 @@ without Skerne, and nothing of your login stays behind.
 
 ## Notes
 
-"The changes listed above" are those of `what-silo-changes-in-traffic`.
+"The changes listed above" are those of `what-skerne-changes-in-traffic`.
 
 That Skerne's own boundary forwards byte for byte is still to find out: `reading-each-agent-program`.
 

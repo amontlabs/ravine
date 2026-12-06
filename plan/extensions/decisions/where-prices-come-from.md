@@ -95,7 +95,7 @@ An agent's part, 25 November 2026, from `research/2026-11-25-price-channel`. The
 holds what follows; before, it had one key and a fetch of its own.
 
 **One request home.** The table is named by the same daily file as the latest version of Skerne
-(`what-silo-sends-home`), and that file's request carries nothing about the Mac that sends it. The
+(`what-skerne-sends-home`), and that file's request carries nothing about the Mac that sends it. The
 table is 2.3 KB gzipped, so the app fetches a whole table when its version changes, never a
 difference, which would name the version a Mac holds.
 

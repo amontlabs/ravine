@@ -20,14 +20,14 @@ exist, and it removes the main reason a secret ends up in a conversation.
 
 ## polarzero's words (21 November 2026)
 
-> Stuff such as asking a secret for instance could just be a silo tool shouldn't be?
+> Stuff such as asking a secret for instance could just be a skerne tool shouldn't be?
 
 So the agent asks with a tool of the `skerne` command inside the computer, and the answer comes from
-you in Skerne's prompt. The `skerne` command so far only reads (`silo-command-reads-the-app`); this adds
+you in Skerne's prompt. The `skerne` command so far only reads (`skerne-command-reads-the-app`); this adds
 asks to it.
 
 From the list of smaller features polarzero put on the roadmap on 21 November 2026. polarzero's
-words on the list are in `what-ships-with-silo`.
+words on the list are in `what-ships-with-skerne`.
 
 ## An agent's notes
 

@@ -56,7 +56,7 @@ Can one subscription or account be used from every computer with no work from th
 
 ## To weigh against other entries
 
-- `what-silo-does-not-build`, which has no verdict, proposes that Skerne "builds no chat window". An
+- `what-skerne-does-not-build`, which has no verdict, proposes that Skerne "builds no chat window". An
   integration kept in Skerne's own fork of T3 Code makes Skerne maintain part of one.
 - `mac-agent-not-the-main-path`, taken, is not touched: T3 Code on the Mac is where you talk, and
   the agents run inside computers.

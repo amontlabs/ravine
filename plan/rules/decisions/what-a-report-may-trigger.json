@@ -1,5 +1,5 @@
 {
-  "asks": "What may a report or an opinion lead Silo to do?",
+  "asks": "What may a report or an opinion lead Skerne to do?",
   "answer": "A report or an opinion may trigger only protective actions.",
   "replaces": [
     "law-of-triggers"

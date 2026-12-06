@@ -57,4 +57,4 @@ An agent's part, from [option B's specs](../../../research/2026-11-25-linux-main
 answer's last sentence becomes "Skerne starts with a Linux main on a Mac", and this entry moves to
 the first build's block of the order with it. Counted on #348's tree, that first build needs 96
 open decisions, not the 94 the comparison above gave: `files-through-a-channel` and
-`mac-silo-needs` are needed by a Linux main too.
+`mac-skerne-needs` are needed by a Linux main too.

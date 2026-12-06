@@ -47,7 +47,7 @@ reading by an agent, not a lawyer's.
   to copy `~/.codex/auth.json` to a headless machine, and its Sign in with ChatGPT Terms allow
   storage "local and under the user's control". So `logins` is stricter than OpenAI asks. It stays
   as it is until OpenAI says yes in writing.
-- No provider allows a tool to make its own requests on a user's plan: `silos-own-model-calls`.
+- No provider allows a tool to make its own requests on a user's plan: `skernes-own-model-calls`.
 - Every case a provider enforced in 2026 was a program that is not the vendor's using a plan's
   sign-in from its own code, often posing as the vendor's program. None was a proxy that carries
   the vendor's own program, unmodified, with the user's own sign-in. `disguising` and

@@ -1,5 +1,5 @@
 {
-  "asks": "What does the model see when Silo denies one of its tool calls?",
+  "asks": "What does the model see when Skerne denies one of its tool calls?",
   "answer": "The model sees its own call, unchanged, with an error that says it was denied.",
   "replaces": [
     "denied-call-in-the-reply"
@@ -9,7 +9,7 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "It states the target, and leaves how Silo makes the error exist to be found out (denied-tool-call-mechanism)."
+    "why": "It states the target, and leaves how Skerne makes the error exist to be found out (denied-tool-call-mechanism)."
   },
   "verdict": "take"
 }

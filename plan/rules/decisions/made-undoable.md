@@ -33,7 +33,7 @@ operations where the provider or one cheap call makes that possible.
   the copy of a customer's records. So it is granting, triggered by you or a rule. A change that
   can only make the provider refuse more, such as PostgREST's `Prefer: max-affected`, is
   protective.
-- `what-silo-changes-in-traffic`, answered, says Skerne changes model traffic only by swapping a
+- `what-skerne-changes-in-traffic`, answered, says Skerne changes model traffic only by swapping a
   secret. This entry is about the traffic to other hosts, but it is a second change Skerne makes to
   a request, and `no-silent-change-to-traffic` applies: the original and what was sent are both
   facts.

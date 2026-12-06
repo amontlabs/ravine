@@ -22,7 +22,7 @@ Recommended: everything except the checks. It is polarzero's own reason in `wher
 agent should not know what can trigger a precaution.
 
 Two decisions polarzero took say that an agent reads everything, `what-an-agent-inside-may-do` and
-`silo-command-reads-the-app`, so this one replaces both and keeps the rest of what they say. The
+`skerne-command-reads-the-app`, so this one replaces both and keeps the rest of what they say. The
 lines of the record about an opinion or a precaution are hidden with them. The audit's finding is in
 the notes of `what-an-agent-inside-may-do`.
 

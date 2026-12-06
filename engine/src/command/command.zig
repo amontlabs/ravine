@@ -1,4 +1,4 @@
-//! `skerne`, the command on your Mac (`silo-command`): every MVP feature, through the same Zig
+//! `skerne`, the command on your Mac (`skerne-command`): every MVP feature, through the same Zig
 //! client the Swift app links (`mvp-api-v2`, `engine-client`), as plain text for a person or,
 //! with `--json`, one JSON object per line, each with `"v":3`.
 //!

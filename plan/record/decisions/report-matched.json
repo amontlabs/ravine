@@ -7,7 +7,7 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "\"Verified\" would say the report is true, and Silo only knows that two accounts agree."
+    "why": "\"Verified\" would say the report is true, and Skerne only knows that two accounts agree."
   },
   "verdict": "take"
 }

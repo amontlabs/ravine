@@ -20,12 +20,12 @@ own already gives the way back.
 ## Notes
 
 From the list of smaller features polarzero put on the roadmap on 21 November 2026. polarzero's
-words on the list are in `what-ships-with-silo`.
+words on the list are in `what-ships-with-skerne`.
 
 ## An agent's notes
 
 - Skerne runs each vendor's own updater inside each computer. It ships no agent program, as
-  `what-silo-does-not-build` proposes.
+  `what-skerne-does-not-build` proposes.
 - The checkpoint is the way back when an update breaks a program. Restoring main sends everyone in
   it back (`restore-main`), so it helps most right after the update.
 - Bad paths to design: a run is using the program while it is updated. The update works in one

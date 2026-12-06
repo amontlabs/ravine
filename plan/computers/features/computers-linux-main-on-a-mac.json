@@ -1,6 +1,6 @@
 {
   "name": "Linux computers on your Mac",
-  "what": "Silo creates and runs Linux computers on your Mac: Ubuntu for arm64, booted with a locked-down kernel Silo builds and the computer cannot replace. Nothing from your Mac is shared into a computer; files move between your Mac and a computer only through an explicit channel you grant.",
+  "what": "Skerne creates and runs Linux computers on your Mac: Ubuntu for arm64, booted with a locked-down kernel Skerne builds and the computer cannot replace. Nothing from your Mac is shared into a computer; files move between your Mac and a computer only through an explicit channel you grant.",
   "needs": [
     "computers-are-peers",
     "device-not-shared",
@@ -15,7 +15,7 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "Linux computers on Apple Silicon are verified on polarzero's Mac (30 November 2026): Zig helper on libkrun, Silo's initrd-free Linux 6.12 kernel, Docker and systemd working, idle memory returned, and the sealed network stack verified."
+    "why": "Linux computers on Apple Silicon are verified on polarzero's Mac (30 November 2026): Zig helper on libkrun, Skerne's initrd-free Linux 6.12 kernel, Docker and systemd working, idle memory returned, and the sealed network stack verified."
   },
   "verdict": "take",
   "started": "2026-12-03",

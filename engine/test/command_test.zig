@@ -1,4 +1,4 @@
-//! The `skerne` command (`silo-command`) against a live engine on a thread of the test, through
+//! The `skerne` command (`skerne-command`) against a live engine on a thread of the test, through
 //! the client the app links, under `std.testing.allocator`, which fails a test that leaks a byte:
 //!
 //! - every action of the nine groups, with `--json` and as text, each JSON line held to the

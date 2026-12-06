@@ -12,7 +12,7 @@ The options:
 - A rule refuses the request in a limited or closed computer (recommended). Skerne already reads
   the request on its way to the provider. When the request turns on a tool that the provider runs,
   the request is not sent unless your rules allow that tool, and the program gets an error that
-  says why. This changes nothing in the traffic, as `what-silo-changes-in-traffic` asks: a refused
+  says why. This changes nothing in the traffic, as `what-skerne-changes-in-traffic` asks: a refused
   request is not sent at all. It costs web search and page fetching run by the provider in limited
   computers, until you allow them. It also costs a list, kept for each provider format, of the kinds
   of tool the provider runs. A new kind is refused until Skerne knows it.
@@ -20,7 +20,7 @@ The options:
   you are alerted. It costs the meaning of "limited": the computer reaches a host that is not on
   its list.
 - Take the tool out of the request. Skerne removes it and sends the rest. It costs a change to the
-  traffic, which `what-silo-changes-in-traffic` rules out, and a model that is told about a tool
+  traffic, which `what-skerne-changes-in-traffic` rules out, and a model that is told about a tool
   it then cannot use.
 
 Recommended: a rule refuses the request. A limited computer should reach only what its list says,

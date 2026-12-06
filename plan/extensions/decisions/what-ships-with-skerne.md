@@ -28,13 +28,13 @@ Skerne are the features `which-run-did-it`, `how-a-path-comes-back`, `kind-of-ea
 polarzero wants them "in our plan on the roadmap so we decide later when we get to specifics", and
 said of the list:
 
-> most of these really being stuff that could be extensions on silo that either we ship builtin or
+> most of these really being stuff that could be extensions on skerne that either we ship builtin or
 > people might want to contribute.
 
 polarzero said "most" and did not say which. On the secret asked mid-task, polarzero added (21
 November 2026):
 
-> Stuff such as asking a secret for instance could just be a silo tool shouldn't be?
+> Stuff such as asking a secret for instance could just be a skerne tool shouldn't be?
 
 An agent's reading, which polarzero asked for: the list holds four kinds of thing, and only the
 last are extensions.

@@ -62,7 +62,7 @@ decision undecided and to keep the word out of the fifth film.
 
 ## Found by an audit, 22 November 2026
 
-An agent's part. `meanings-for-what-silo-knows` sets `classifier` as "Whatever gives an opinion",
+An agent's part. `meanings-for-what-skerne-knows` sets `classifier` as "Whatever gives an opinion",
 and this entry as "An extension that gives a value from a fixed list": the second take overwrites
 the first. The built-in classifier for heat is a function that `processes` runs in the recorder, not
 an extension with a computer. The audit proposes that this entry alone sets the word: "Whatever

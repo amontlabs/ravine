@@ -46,7 +46,7 @@ every later run used stand-in providers that sent none.
 
 ## polarzero's words, 28 November 2026
 
-Owner: "it should be clear what exactly silo sees as facts, and what it \"guesses\" as intent which
+Owner: "it should be clear what exactly skerne sees as facts, and what it \"guesses\" as intent which
 we need to decide what goes into extension area."
 
 An agent's part. The answer now says the split. Fact: seen from outside, by the core. Report: said

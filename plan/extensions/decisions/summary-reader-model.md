@@ -5,7 +5,7 @@
 An agent's part, 25 November 2026, from `research/2026-11-25-reader-model`. You run Claude Code
 on your Max plan in main, and install the reader of `agent-summary-checked`. Each morning it reads
 every run's last words beside the run's receipt, three model calls a run. Your plan's sign-in
-passes through the boundary with every request, but `silos-own-model-calls` keeps the reader off
+passes through the boundary with every request, but `skernes-own-model-calls` keeps the reader off
 it. So the reader asks some other model, and that model sees what you asked, what the agent said
 and the facts of the receipt: commands, paths, hosts, exits.
 
@@ -44,13 +44,13 @@ Recommended: an API key, with a model in the reader's own computer as the other 
 install offers. The key gives the fewest false alarms for a fifth of a percent of what the agents
 spend. The model in the computer is the only way that sends nothing out and changes no property,
 and its false alarms cost a look, since an opinion changes nothing (`never-shown-as-a-fact`).
-The plan's sign-in is not an option: `silos-own-model-calls` says why.
+The plan's sign-in is not an option: `skernes-own-model-calls` says why.
 
 ## Notes
 
 An agent's part, 25 November 2026.
 
-- `silos-own-model-calls` says a classifier with no key "does not ask" a model. That leaves out a
+- `skernes-own-model-calls` says a classifier with no key "does not ask" a model. That leaves out a
   model that needs no key because it runs in the reader's own computer. Its answer would need "a
   model that runs in a computer of Skerne's, or on your Mac when that is granted, needs no key".
   This is noted on that entry.

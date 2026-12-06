@@ -1,5 +1,5 @@
 //! `skerne --llms` and `skerne --schema`: the whole command described as JSON, for a program that
-//! drives it (`silo-command`). Both are written from the table the parser reads and from the
+//! drives it (`skerne-command`). Both are written from the table the parser reads and from the
 //! protocol's own types, which the JSON encoder writes, so what they say cannot drift from what
 //! the command takes and prints.
 //!

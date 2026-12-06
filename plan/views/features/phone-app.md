@@ -26,7 +26,7 @@ wait for a burst, and the yes released the request 20 ms after the phone sent it
 
 To rule: an iPhone app gets pushes only from a server holding its publisher's push key, so the
 phone app needs a relay Amont Labs runs. It would see a sealed message's size and time, not what
-the ask says. See the notes of `what-silo-sends-home`.
+the ask says. See the notes of `what-skerne-sends-home`.
 
 A Mac that sleeps reads no answer. The relay keeps the answer until the Mac wakes, so an answer
 should stay valid for as long as its ask is open.

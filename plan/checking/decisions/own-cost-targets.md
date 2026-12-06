@@ -26,7 +26,7 @@ Agent, 22 November 2026, from Guillotine and guillotine-mini (evmts), two Zig co
 maintainer.
 
 - `speed-budgets` covers fork, start, checkpoint and an idle computer's memory. This covers the
-  processes Skerne adds on top, as `silo-is-light` asks.
+  processes Skerne adds on top, as `skerne-is-light` asks.
 
 ## From Guillotine
 

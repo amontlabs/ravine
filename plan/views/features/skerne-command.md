@@ -13,7 +13,7 @@ The options:
 - The app first, as `app-as-text` orders it today, since it needs `now-in-the-app`. It costs the
   first build months of app work before anything can be used.
 
-Recommended: the command first. `silo-command-reads-the-app` is taken, and the record's own entry
+Recommended: the command first. `skerne-command-reads-the-app` is taken, and the record's own entry
 already prints JSON lines (`record-queried-with-ordinary-tools`).
 
 ## Notes

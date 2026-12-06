@@ -21,7 +21,7 @@ happened.
 
 ## An agent's notes (21 November 2026)
 
-From polarzero's list of smaller features, where most are extensions (`what-ships-with-silo`).
+From polarzero's list of smaller features, where most are extensions (`what-ships-with-skerne`).
 
 - For `stopping-a-run`, `memory-and-cpu-per-run` and `stuck-run-alert`, the record needs, per run,
   the tree of processes it started and the memory and CPU each used over time. The command and

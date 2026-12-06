@@ -41,5 +41,5 @@ ask that names the service ("This message to Anthropic holds what looks like a S
 You can send it as it is, or keep the key in Skerne, which then knows the host the key belongs to
 from its form. Keeping it means sending a placeholder where you typed the key, in this request and
 every later one of the conversation, which is a second change to model traffic beside the swap.
-`what-silo-changes-in-traffic` allows only the swap, so that part is for the owner. The scripts
+`what-skerne-changes-in-traffic` allows only the swap, so that part is for the owner. The scripts
 are in the project files, `research/2026-11-24-pasted-keys`.

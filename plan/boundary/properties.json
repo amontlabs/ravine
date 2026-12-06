@@ -1,7 +1,7 @@
 [
   {
     "id": "record-shows-what-was-sent",
-    "says": "The record shows what was sent to each host for the traffic Silo opens, and the sizes for the rest, not only which hosts were reached.",
+    "says": "The record shows what was sent to each host for the traffic Skerne opens, and the sizes for the rest, not only which hosts were reached.",
     "kind": "safety",
     "check": [
       "live check"
@@ -25,7 +25,7 @@
   },
   {
     "id": "secret-value-never-inside",
-    "says": "Silo never puts the real value of a secret into a computer.",
+    "says": "Skerne never puts the real value of a secret into a computer.",
     "kind": "safety",
     "check": [
       "hostile test"

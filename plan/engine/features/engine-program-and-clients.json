@@ -1,6 +1,6 @@
 {
   "name": "The engine and the programs that follow it",
-  "what": "Silo's engine runs as a program of its own on your Mac. The app and the command line both talk to it through one client and follow its events, so they show the same state, and never a state the engine never had. A call that is sent twice is carried out once.",
+  "what": "Skerne's engine runs as a program of its own on your Mac. The app and the command line both talk to it through one client and follow its events, so they show the same state, and never a state the engine never had. A call that is sent twice is carried out once.",
   "needs": [
     "engine-language",
     "engine-design",
@@ -19,7 +19,7 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "Every feature of Silo talks to the engine through this core and client."
+    "why": "Every feature of Skerne talks to the engine through this core and client."
   },
   "verdict": "take",
   "started": "2026-11-28",

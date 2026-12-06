@@ -11,8 +11,8 @@ the app's Now place to be built first.
 The options:
 
 - Drop the need on `now-in-the-app`, and let a view reach the command line first (recommended). It is
-  what `silo-command-reads-the-app`, which polarzero took, already allows, and what #348's
-  `silo-command` builds. It costs a view whose text format is set before the app shows it.
+  what `skerne-command-reads-the-app`, which polarzero took, already allows, and what #348's
+  `skerne-command` builds. It costs a view whose text format is set before the app shows it.
 - Keep the need, as the earlier text says. It costs the first build its only surface.
 
 Recommended: let a view reach the command line first.
@@ -50,7 +50,7 @@ Asked about gathering what happened in a computer to hand it to an agent:
 
 ## What the plan already says, from an agent
 
-- `silo-command-reads-the-app`, taken, is this feature: an agent reads the record with the `skerne`
+- `skerne-command-reads-the-app`, taken, is this feature: an agent reads the record with the `skerne`
   command.
 - `what-an-agent-inside-may-do`, taken, gives agents inside a computer every tool, scoped by where
   they are.

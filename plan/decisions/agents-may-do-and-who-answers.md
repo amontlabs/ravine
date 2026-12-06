@@ -30,5 +30,5 @@ command", is not taken, and the built `skerne` command answers links. No check o
 `skerne` run by you from `skerne` run by an agent: it is the same signed file. Proposed: "A call that
 grants or destroys is answered only in Skerne's app, or with Touch ID. From any other program it is a
 request for your answer. Each call records the program that made it, by path and signature, as a
-fact." Then take this entry and add it to the needs of `mvp-api-v2`, `mac-app` and `silo-command`.
+fact." Then take this entry and add it to the needs of `mvp-api-v2`, `mac-app` and `skerne-command`.
 polarzero's to rule.

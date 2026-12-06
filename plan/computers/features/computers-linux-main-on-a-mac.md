@@ -28,7 +28,7 @@ keeps its id (`computers-linux-main-on-a-mac`) so downstream `needs` and site li
 
 Benchmarks on polarzero's M4 Max (30 November 2026) verified the full Linux computer stack:
 [`2026-11-30-libkrun-mac-benchmark`](../../../research/2026-11-30-libkrun-mac-benchmark/README.md)
-and [`2026-11-30-silo-kernel-benchmark`](../../../research/2026-11-30-silo-kernel-benchmark/README.md)
+and [the Linux kernel benchmark](../../../research/2026-11-30-silo-kernel-benchmark/README.md)
 (2.8 s cold boot to SSH on a trimmed Ubuntu 26.04 disk with Skerne's initrd-free 6.12.119 kernel,
 `systemd` running with 0 failed units, Docker 29 working on bridged containers, and root lockdown
 passing every hostile check).
