@@ -677,9 +677,8 @@ function entriesOf(files) {
  * says whether any commit of the merged history wrote the entry a verdict with no `by`. Null, a
  * history that is not whole (a shallow or partial clone), refuses the verdict: it cannot be checked.
  * - an entry whose file is gone while it is decided: it has a verdict in the merged plan, in an
- *   owner's take since the base (`ownerTakes`), or any commit of the history of HEAD or the base
- *   gave it a verdict, the owner's or the agents' (`decidedIds`). A decided entry stays; its file
- *   may move to another part.
+ *   owner's take since the base (`ownerTakes`), or in any commit since the base (`decidedIds`),
+ *   the owner's or the agents'. A decided entry stays; its file may move to another part.
  * - a statement of the lists that is not as the owner's takes left it: the merged plan's statement,
  *   unless an owner's take since the base (`ownerTakes`, parents first, each the plan before and
  *   after it) added, changed, moved, gave to another entry or removed it, in which case as the

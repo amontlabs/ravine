@@ -84,23 +84,25 @@ export function readSteps(root, ref = 'HEAD') {
 }
 
 /**
- * Every text an entry's file held in a commit reachable from any of `refs`, on every branch that
- * was merged and not only the first-parent chain, as `{ path, text }` with the path relative to
- * `plan/`. Notes and files that are not regular files are left out. Null when that history cannot
- * be read whole: a shallow clone, a partial clone (an object it does not hold), a ref that does not
- * resolve, or git failing. Never throws.
- * @param {string} root @param {string[]} refs
+ * Every text an entry's file held in a commit reachable from any of `refs` (and not reachable from
+ * any of `exclude`), on every branch that was merged and not only the first-parent chain, as
+ * `{ path, text }` with the path relative to `plan/`. Notes and files that are not regular files
+ * are left out. Null when that history cannot be read whole: a shallow clone, a partial clone (an
+ * object it does not hold), a ref that does not resolve, or git failing. Never throws.
+ * @param {string} root @param {string[]} refs @param {{ exclude?: string[] }} [options]
  * @returns {{ path: string, text: string }[] | null}
  */
-export function readVersions(root, refs) {
+export function readVersions(root, refs, { exclude = [] } = {}) {
   const { execFileSync } = process.getBuiltinModule('node:child_process');
   const git = (args, input) => execFileSync('git', ['-C', root, ...args], { input, stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: BUFFER, env: { ...process.env, ...HISTORY_ENV } });
   try {
     if (git(['rev-parse', '--is-shallow-repository']).toString().trim() !== 'false') return null;
-    const commits = refs.map((ref) => git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).toString().trim());
+    const resolveRef = (ref) => git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).toString().trim();
+    const commits = refs.map(resolveRef);
+    const excluded = exclude.map((ref) => `^${resolveRef(ref)}`);
     // Every commit that changed an entry, and a merge compared with each of its parents: each text a
     // file ever held is the new side of one of these records, wherever the branch that wrote it went.
-    const log = git(['log', '--full-history', '-m', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-relative', '--root', '--format=%x01%H', ...commits, '--', ...PATHSPECS]).toString('utf8');
+    const log = git(['log', '--full-history', '-m', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-relative', '--root', '--format=%x01%H', ...commits, ...excluded, '--', ...PATHSPECS]).toString('utf8');
     /** @type {Map<string, string>} the path each wanted object was found at, by its id */
     const wanted = new Map();
     const tokens = log.split('\0');
