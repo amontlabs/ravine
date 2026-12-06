@@ -14,8 +14,8 @@
       }
     </script>
     <script>
-      // The built page holds the Map view's markup. At any other address (#features, #technical, a sign-in that
-      // failed), the body stays hidden until the script draws that view, so no frame flashes Map first.
+      // The built page holds the Product view's markup. At any other address (#technical, #area/..., a sign-in that
+      // failed), the body stays hidden until the script draws that view, so no frame flashes Product first.
       (() => {
         const root = document.documentElement;
         const bare = () => {
@@ -90,7 +90,7 @@
         >
         <nav aria-label="Main navigation">
           <a href="/workshop" aria-current="page">Workshop</a>
-          <a href="https://github.com/amontlabs/skerne">GitHub<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
+          <a class="source-nav" href="https://github.com/amontlabs/skerne">GitHub<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
         </nav>
         <div class="header-actions">
           <div class="theme-switch" data-theme-picker>

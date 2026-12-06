@@ -16,7 +16,12 @@ const DATA: BuildData = {
       replaces: [], replacedBy: null, started: null, built: '2026-10-01', notes: false,
     },
     {
-      id: 'engine-language', kind: 'decision', part: 'engine', stage: 'mvp', position: 2,
+      id: 'secrets-held-outside', kind: 'feature', part: 'boundary', stage: 'mvp', position: 2,
+      name: 'Secrets outside', what: 'Swapped on wire.', needs: [], verdict: 'take', by: null,
+      replaces: [], replacedBy: null, started: null, built: '2026-10-02', notes: false,
+    },
+    {
+      id: 'engine-language', kind: 'decision', part: 'engine', stage: 'mvp', position: 3,
       name: 'Language?', what: 'Zig.', needs: [], verdict: 'take', by: null,
       replaces: [], replacedBy: null, started: null, built: null, notes: false,
     },
@@ -29,31 +34,34 @@ const DATA: BuildData = {
 const plan = buildPlan(DATA, null);
 
 describe('routes.ts', () => {
-  it('parses and serializes Map, Features, and Technical routes', () => {
-    expect(parseRoute('', plan)).toEqual(defaultRoute(plan));
-    expect(toHash(defaultRoute(plan), plan)).toBe('');
+  it('parses and serializes Product and Technical routes', () => {
+    expect(parseRoute('', plan)).toEqual(defaultRoute());
+    expect(toHash(defaultRoute())).toBe('');
 
-    const mapPart = parseRoute('#map/boundary', plan);
-    expect(mapPart).toMatchObject({ tab: 'map', part: 'boundary', inspFeature: null });
-    expect(toHash(mapPart, plan)).toBe('#map/boundary');
+    const area = parseRoute('#area/rules', plan);
+    expect(area).toMatchObject({ tab: 'product', area: 'rules', lens: 'all' });
+    expect(toHash(area)).toBe('#area/rules');
 
-    const v01 = parseRoute('#features/v0.1', plan);
-    expect(v01).toMatchObject({ tab: 'features', featLens: 'v0.1', pillar: null });
-    expect(toHash(v01, plan)).toBe('#features/v0.1');
+    // Legacy alias #area/edge resolves cleanly to rules
+    expect(parseRoute('#area/edge', plan)).toMatchObject({ tab: 'product', area: 'rules', lens: 'all' });
 
-    const pillar = parseRoute('#features/core', plan);
-    expect(pillar).toMatchObject({ tab: 'features', pillar: 'core' });
-    expect(toHash(pillar, plan)).toBe('#features/core');
+    const built = parseRoute('#built', plan);
+    expect(built).toMatchObject({ tab: 'product', area: null, lens: 'built' });
+    expect(toHash(built)).toBe('#built');
 
     const techProp = parseRoute('#technical/proposed', plan);
     expect(techProp).toMatchObject({ tab: 'technical', decFilter: 'proposed' });
-    expect(toHash(techProp, plan)).toBe('#technical/proposed');
+    expect(toHash(techProp)).toBe('#technical/proposed');
   });
 
-  it('keeps legacy deep links working across features, decisions, product, and suggestions', () => {
-    expect(parseRoute('#suggested/42', plan)).toMatchObject({ tab: 'features', featLens: 'proposed', openKey: 'issue-42' });
-    expect(parseRoute('#product/engine-language', plan)).toMatchObject({ tab: 'technical', openKey: 'entry-engine-language' });
-    expect(parseRoute('#engine/engine-program-and-clients', plan)).toMatchObject({ tab: 'map', part: 'engine', inspFeature: 'engine-program-and-clients' });
+  it('keeps legacy #map, #features, #v0.1, #suggested, #product, and #<part>/<id> deep links working', () => {
+    expect(parseRoute('#map/boundary', plan)).toMatchObject({ tab: 'product', area: 'rules' });
+    expect(parseRoute('#v0.1', plan)).toMatchObject({ tab: 'product', lens: 'built', area: null });
+    expect(parseRoute('#features/v0.1', plan)).toMatchObject({ tab: 'product', lens: 'built', area: null });
+    expect(parseRoute('#features/core', plan)).toMatchObject({ tab: 'product', area: 'core' });
+    expect(parseRoute('#suggested/42', plan)).toMatchObject({ tab: 'product', lens: 'proposed', openKey: 'issue-42' });
+    expect(parseRoute('#product/engine-language', plan)).toMatchObject({ tab: 'technical', decFilter: 'decided', openKey: 'entry-engine-language' });
+    expect(parseRoute('#engine/engine-program-and-clients', plan)).toMatchObject({ tab: 'product', area: 'core', openKey: 'entry-engine-program-and-clients' });
     expect(parseRoute('#engine/engine-language', plan)).toMatchObject({ tab: 'technical', decFilter: 'decided', openKey: 'entry-engine-language' });
     expect(parseRoute('#technical/engine-language', plan)).toMatchObject({ tab: 'technical', decFilter: 'decided', openKey: 'entry-engine-language' });
   });

@@ -1,5 +1,4 @@
-// The planar spatial map of Skerne: 13 parts across OUTSIDE (Mac), INSIDE (Isolated VMs),
-// THE BOUNDARY spine, WORLD, and the Verification bedrock.
+// The 13 plan parts that populate Skerne's interactive 7-area architecture sculpture.
 
 export const SKERNE_MAP_PARTS = [
   'views',
@@ -19,25 +18,8 @@ export const SKERNE_MAP_PARTS = [
 
 export type SkerneMapPartId = (typeof SKERNE_MAP_PARTS)[number];
 
-/** True when a plan contains every part drawn on Skerne's spatial architecture map. */
+/** True when a plan contains every part represented on Skerne's architecture sculpture. */
 export function hasSkerneMap(partIds: readonly string[]): boolean {
   const set = new Set(partIds);
   return SKERNE_MAP_PARTS.every((id) => set.has(id));
 }
-
-/** Compact role phrases shown inside each node of the spatial map (and mobile cards). */
-export const MAP_ROLES: Readonly<Record<string, string>> = {
-  views: 'Mac app, CLI & receipts',
-  engine: 'Zig core & single API',
-  extensions: 'Spend, guards, own VMs',
-  opinions: 'Classifiers kept apart',
-  record: 'Immutable outside facts',
-  rules: 'Allow/deny · pauses',
-  computers: 'macOS & Linux VMs · Desktops',
-  'agent-programs': 'Claude, Codex, SSH, T3 Code',
-  'going-back': 'Auto CoW checkpoints & forks',
-  recipes: 'Plain-text VM setups & runs',
-  traffic: 'LLM calls & tools',
-  boundary: 'Network & wire secret swap',
-  checking: 'TLA+ · Zig sim · Hostile',
-};

@@ -111,8 +111,6 @@ export interface Row {
   issue: number | null;
   status: Status;
   stage: string | null;
-  /** Release label shown to visitors (e.g. 'v0.1') when targeted for the first release. */
-  release: string | null;
   part: string | null;
   n: number | null;
   notes: boolean;
@@ -132,6 +130,8 @@ export interface Row {
 
 export interface PillarDef {
   id: string;
+  num: string;
+  short: string;
   title: string;
   desc: string;
   parts: string[];
@@ -142,8 +142,9 @@ export interface PillarGroup extends PillarDef {
   features: Row[];
   built: number;
   building: number;
-  v01: number;
   total: number;
+  guarantees: number;
+  validatedGuarantees: number;
 }
 
 export interface PartSummary {
@@ -152,16 +153,9 @@ export interface PartSummary {
   decisions: Row[];
   built: number;
   building: number;
-  v01: number;
   total: number;
   guarantees: number;
   validatedGuarantees: number;
-}
-
-export interface ArchCard {
-  eyebrow: string;
-  title: string;
-  body: string;
 }
 
 export interface Plan {
@@ -173,9 +167,7 @@ export interface Plan {
   activeFeatures: Row[];
   /** Features already built. */
   builtFeatures: Row[];
-  /** Features targeted for v0.1 (stage === 'mvp', not dropped). */
-  v01Features: Row[];
-  /** Six visual capability pillars for the full product vision. */
+  /** Seven product capability areas mapped 1-to-1 to the interactive sculpture. */
   pillars: PillarGroup[];
   /** Community feature proposals (workshop:suggestion). */
   featureProposals: Row[];
@@ -188,71 +180,67 @@ export interface Plan {
   hasMap: boolean;
 }
 
-export const FIRST_RELEASE = 'v0.1';
-
-export const ARCH_CARDS: readonly ArchCard[] = [
-  {
-    eyebrow: 'Engine',
-    title: 'Zig core + per-VM helpers',
-    body: 'Pure deterministic state machine with injected I/O. One helper per VM holds the boundary and outlives restarts.',
-  },
-  {
-    eyebrow: 'Isolation',
-    title: 'Hostile VMs, outside boundary',
-    body: 'Zero approval prompts inside the VM. Network limits, TLS inspection, and wire-only secret swaps happen strictly outside.',
-  },
-  {
-    eyebrow: 'Policy model',
-    title: 'Facts → Rules · Guesses → Precautions',
-    body: 'Only exact outside facts (or you) can grant or destroy. Reports and classifier opinions trigger protective actions only.',
-  },
-  {
-    eyebrow: 'Verification',
-    title: 'TLA+ + deterministic fault simulation',
-    body: 'Throwaway TLC models before concurrent code; Zig core/disk simulator, OOM injection, fuzzing, and hostile tests.',
-  },
-];
-
 export const PILLAR_DEFS: readonly PillarDef[] = [
   {
     id: 'compute',
-    title: 'Isolated computers & agents',
-    desc: 'Unmodified agents running at full speed in macOS & Linux VMs, with real desktops and plain-text recipes.',
+    num: '01',
+    short: 'Computers',
+    title: 'Computers & agents',
+    desc: 'Unmodified agents running at full speed in macOS and Linux VMs, with real desktops and plain-text recipes.',
     parts: ['computers', 'agent-programs', 'recipes'],
     highlights: ['computers-linux-main-on-a-mac', 'agent-programs-reach-every-computer', 'computers-main-on-a-mac', 'made-from-a-recipe'],
   },
   {
-    id: 'edge',
-    title: 'Boundary, network & secrets',
-    desc: 'Network limits, wire-only secret swaps, held asks, and full LLM call visibility enforced strictly outside.',
-    parts: ['boundary', 'traffic'],
-    highlights: ['secrets-held-outside', 'open-limited-or-closed', 'model-traffic-read', 'held-requests-and-asks'],
+    id: 'record',
+    num: '02',
+    short: 'Record',
+    title: 'Record',
+    desc: 'Disk writes and model calls written once outside as untampered facts, inside reports, and separate opinions on top.',
+    parts: ['record', 'traffic', 'opinions'],
+    highlights: ['record-of-a-computer', 'file-changes-in-the-record', 'model-calls-in-the-record', 'opinions-beside-the-record'],
   },
   {
-    id: 'memory',
-    title: 'Outside record & rewind',
-    desc: 'Outside record of model calls and disk diffs, plus automatic CoW checkpoints and instant forks.',
-    parts: ['record', 'going-back'],
-    highlights: ['record-of-a-computer', 'checkpoints-taken-on-their-own', 'forking-a-computer', 'a-path-from-a-checkpoint'],
+    id: 'rules',
+    num: '03',
+    short: 'Rules & secrets',
+    title: 'Rules & secrets',
+    desc: 'Exact rules that allow, hold or deny requests, network limits, and wire-only secret swaps kept off the computer.',
+    parts: ['boundary', 'rules'],
+    highlights: ['open-limited-or-closed', 'secrets-held-outside', 'allow-hold-or-deny', 'held-requests-and-asks'],
   },
   {
-    id: 'policy',
-    title: 'Rules, classifiers & extensions',
-    desc: 'Deterministic hard rules on facts, protective precautions on guesses, and isolated VM extensions.',
-    parts: ['rules', 'opinions', 'extensions'],
-    highlights: ['allow-hold-or-deny', 'spend-per-conversation', 'said-compared-with-done', 'transaction-guard'],
+    id: 'checkpoints',
+    num: '04',
+    short: 'Checkpoints & forks',
+    title: 'Checkpoints & forks',
+    desc: 'Automatic whole-computer checkpoints, one-click restore, and instant copy-on-write forks.',
+    parts: ['going-back'],
+    highlights: ['checkpoints-taken-on-their-own', 'restore-to-a-checkpoint', 'forking-a-computer', 'a-path-from-a-checkpoint'],
+  },
+  {
+    id: 'extensions',
+    num: '05',
+    short: 'Extensions',
+    title: 'Extensions',
+    desc: 'Spend budgets, claim audits, and custom guards running in their own isolated VMs with protective precautions.',
+    parts: ['extensions'],
+    highlights: ['spend-per-conversation', 'said-compared-with-done', 'transaction-guard', 'extension-that-protects'],
   },
   {
     id: 'surfaces',
-    title: 'App, CLI & receipts',
-    desc: 'Native Swift Mac app, scriptable skerne CLI, and shareable verified receipts for every run and PR.',
+    num: '06',
+    short: 'App & CLI',
+    title: 'App & CLI',
+    desc: 'Native Swift Mac app, scriptable skerne CLI, and unopinionated receipts for every run and pull request.',
     parts: ['views'],
     highlights: ['mac-app', 'silo-command', 'receipts-of-work', 'receipts-on-pull-requests'],
   },
   {
     id: 'core',
-    title: 'Engine & verification',
-    desc: 'Deterministic Zig engine, crash-resilient per-VM helpers, fault simulators, and hostile verification.',
+    num: '07',
+    short: 'Engine & checks',
+    title: 'Engine & checks',
+    desc: 'Deterministic Zig core, crash-resilient per-VM helpers, fault simulators, and hostile tests.',
     parts: ['engine', 'checking'],
     highlights: ['engine-program-and-clients', 'engine-outlived-by-computers', 'simulated-core-histories', 'hostile-tests-on-the-real-thing'],
   },
@@ -260,23 +248,97 @@ export const PILLAR_DEFS: readonly PillarDef[] = [
 
 /** Curated statement headlines + scannable summaries for key architectural decisions. */
 export const DECISION_META: Readonly<Record<string, { head: string; sum: string; featured?: 'open' | 'decided' }>> = {
-  'linux-vm-engine': { head: 'Linux VM engine', sum: 'libkrun with Skerne patches on Mac & Linux', featured: 'open' },
-  'ending-the-encrypted-connection': { head: 'Model traffic inspection', sum: 'Selective TLS termination at the boundary', featured: 'open' },
-  'secret-and-prompt-cache': { head: 'Secret wire swap & prompt cache', sum: 'Byte-preserving substitution keeps provider caches warm', featured: 'open' },
-  'network-stack': { head: 'Boundary network stack', sum: 'One Skerne-owned stack across Linux and macOS VMs', featured: 'open' },
-  'which-process-holds-the-boundary': { head: 'Per-VM helper boundary', sum: 'Helper holds VM + boundary so rules survive engine restarts', featured: 'open' },
-  'fork-shares-disk-blocks': { head: 'Copy-on-write fork storage', sum: 'Forks share parent disk blocks via APFS CoW', featured: 'open' },
-  'processes-from-inside-linux': { head: 'In-kernel Linux observer', sum: 'Small observer built into Skerne’s Linux kernel for process reports', featured: 'open' },
-  'matching-reports-to-facts': { head: 'Exact-key report matching', sum: 'Match inside reports to outside facts by exact keys, never timestamps', featured: 'open' },
-  'guarantees-outside-the-computer': { head: 'Outside guarantee boundary', sum: 'Every safety and liveness property enforced outside the VM', featured: 'open' },
-  'computer-reached-over-ssh': { head: 'Named SSH computer access', sum: 'Reach every VM over SSH from any terminal, editor, or agent app', featured: 'open' },
-  'network-modes': { head: 'Open, limited, or closed network', sum: 'Three modes per computer; Mac, LAN, VPN, and metadata always blocked', featured: 'open' },
-  'secret-placeholder': { head: 'Placeholder wire swap', sum: 'VM sees only placeholders; boundary swaps real values mid-flight', featured: 'open' },
-  'checkpoint-per-system': { head: 'Outside copy-on-write checkpoints', sum: 'Snapshots taken from outside the VM without trusting the guest', featured: 'open' },
-  'mac-app-design': { head: 'Mac app design', sum: 'Native Swift views-only client following engine events', featured: 'open' },
-  'what-a-receipt-is': { head: 'Verified work receipts', sum: 'Outside account of model calls, file diffs, and hosts for a run or fork', featured: 'open' },
-  'record-path-and-core': { head: 'Dedicated record path', sum: 'Facts flow to storage on their own path without stalling the core', featured: 'open' },
+  // High-impact open after-mvp decisions curated for "Open for input"
+  'fork-identity': {
+    head: 'Fork identity & services',
+    sum: 'Fresh machine ID, SSH keys, and paused cron/CI/Tailscale so forks never act as main',
+    featured: 'open',
+  },
+  'fork-becomes-main': {
+    head: 'Promoting a fork to main',
+    sum: 'Atomic swap stops old main, transfers rules and secrets, and keeps old main aside',
+    featured: 'open',
+  },
+  'enforcing-and-recording': {
+    head: 'Enforcing under recorder backpressure',
+    sum: 'Boundary holds new decisions when the record buffer fills rather than dropping them in a gap',
+    featured: 'open',
+  },
+  'ask-reaches-you': {
+    head: 'Where held asks can be answered',
+    sum: 'Chat apps can notify and link back; only Skerne apps can approve a held ask',
+    featured: 'open',
+  },
+  'asks-for-a-burst': {
+    head: 'Coalescing bursts of held asks',
+    sum: 'One versioned open ask per computer with a 2-second gather window and retry deduplication',
+    featured: 'open',
+  },
+  'made-undoable': {
+    head: 'Making destructive calls undoable',
+    sum: 'Third ask option takes a provider snapshot or copy before letting a destructive request pass',
+    featured: 'open',
+  },
+  'classifier-asked-synchronously': {
+    head: 'Synchronous classifier check on tool calls',
+    sum: 'Optional precaution holds model tool calls at the boundary while a classifier weighs in',
+    featured: 'open',
+  },
+  'budgets-in-dollars-or-a-window': {
+    head: 'Exact dollar rules vs. window precautions',
+    sum: 'Dollar and reserve limits enforce as rules; estimated run and plan shares stay precautions',
+    featured: 'open',
+  },
+  'agents-making-computers': {
+    head: 'Agents spawning forks or fresh computers',
+    sum: 'Requested via skerne CLI inside the VM, capped to the parent’s rules, secrets, and budget',
+    featured: 'open',
+  },
+  'agent-summary-checked': {
+    head: 'Auditing agent claims against receipts',
+    sum: 'Isolated Audit extension checks claims, prompt drift, and silent edits strictly as opinions',
+    featured: 'open',
+  },
+  'files-through-a-channel': {
+    head: 'Moving files across the boundary',
+    sum: 'Files enter or leave a computer only through an explicitly granted channel',
+    featured: 'open',
+  },
+  'blockchain-keys': {
+    head: 'Signing keys in a wallet computer',
+    sum: 'Keys stay in a separate wallet computer reached through a rule-gated signing channel',
+    featured: 'open',
+  },
+  'when-the-engine-stops': {
+    head: 'Computers outliving engine restarts',
+    sum: 'Per-VM helpers keep computers running under active rules while the engine is down',
+    featured: 'open',
+  },
+  'what-silo-cannot-see': {
+    head: 'Limits of outside observation',
+    sum: 'Names every blind spot explicitly and separates outside facts, inside reports, and opinions',
+    featured: 'open',
+  },
 
+  // Settled early decisions (keep curated headlines for search & deep links)
+  'linux-vm-engine': { head: 'Linux VM engine', sum: 'libkrun with Skerne patches on Mac & Linux', featured: 'open' },
+  'ending-the-encrypted-connection': { head: 'Model traffic inspection', sum: 'Selective TLS termination at the boundary' },
+  'secret-and-prompt-cache': { head: 'Secret wire swap & prompt cache', sum: 'Byte-preserving substitution keeps provider caches warm' },
+  'network-stack': { head: 'Boundary network stack', sum: 'One Skerne-owned stack across Linux and macOS VMs' },
+  'which-process-holds-the-boundary': { head: 'Per-VM helper boundary', sum: 'Helper holds VM + boundary so rules survive engine restarts' },
+  'fork-shares-disk-blocks': { head: 'Copy-on-write fork storage', sum: 'Forks share parent disk blocks via APFS CoW' },
+  'processes-from-inside-linux': { head: 'In-kernel Linux observer', sum: 'Small observer built into Skerne’s Linux kernel for process reports' },
+  'matching-reports-to-facts': { head: 'Exact-key report matching', sum: 'Match inside reports to outside facts by exact keys, never timestamps' },
+  'guarantees-outside-the-computer': { head: 'Outside guarantee boundary', sum: 'Every safety and liveness property enforced outside the VM' },
+  'computer-reached-over-ssh': { head: 'Named SSH computer access', sum: 'Reach every VM over SSH from any terminal, editor, or agent app' },
+  'network-modes': { head: 'Open, limited, or closed network', sum: 'Three modes per computer; Mac, LAN, VPN, and metadata always blocked' },
+  'secret-placeholder': { head: 'Placeholder wire swap', sum: 'VM sees only placeholders; boundary swaps real values mid-flight' },
+  'checkpoint-per-system': { head: 'Outside copy-on-write checkpoints', sum: 'Snapshots taken from outside the VM without trusting the guest' },
+  'mac-app-design': { head: 'Mac app design', sum: 'Native Swift views-only client following engine events' },
+  'what-a-receipt-is': { head: 'Unopinionated work receipts', sum: 'Outside account of model calls, file diffs, and hosts for a run or fork' },
+  'record-path-and-core': { head: 'Dedicated record path', sum: 'Facts flow to storage on their own path without stalling the core' },
+
+  // Key decided architectural foundations
   'engine-language': { head: 'Zig engine core', sum: 'Deterministic memory, compile-time exhaustiveness, C ABI', featured: 'decided' },
   'engine-shape': { head: 'Pure core + effect drivers', sum: 'Core decides transitions and touches zero I/O', featured: 'decided' },
   'protocol-model-before-code': { head: 'Throwaway TLA+ before code', sum: 'TLC check on concurrent protocols; permanent checks in Zig' },
@@ -346,17 +408,15 @@ function proposalStatus(live: LiveIssue): Status {
   return 'undecided';
 }
 
-export function featurePip(row: Row): 'built' | 'building' | 'next' | 'plan' {
+export function featurePip(row: Row): 'built' | 'building' | 'plan' {
   if (row.status === 'built') return 'built';
   if (row.status === 'building') return 'building';
-  if (row.release !== null) return 'next';
   return 'plan';
 }
 
 export function featureBadge(row: Row): string {
   if (row.status === 'built') return 'Built';
   if (row.status === 'building') return 'Building';
-  if (row.release) return row.release;
   return 'Planned';
 }
 
@@ -404,7 +464,6 @@ export function buildPlan(data: BuildData, live: LiveState | null, closedKeys: R
       issue: Number.isSafeInteger(threads[entry.id]) ? threads[entry.id] : null,
       status,
       stage: entry.stage,
-      release: entry.kind === 'feature' && entry.stage === 'mvp' && status !== 'dropped' ? FIRST_RELEASE : null,
       part: entry.part,
       n: entry.position,
       notes: entry.notes,
@@ -429,7 +488,6 @@ export function buildPlan(data: BuildData, live: LiveState | null, closedKeys: R
   const decisions = entryRows.filter((row) => row.of === 'decision');
   const activeFeatures = features.filter((row) => row.status !== 'dropped');
   const builtFeatures = activeFeatures.filter((row) => row.status === 'built');
-  const v01Features = activeFeatures.filter((row) => row.release === FIRST_RELEASE);
 
   const guarantees = [...data.properties].sort((a, b) => Number(b.at.length > 0) - Number(a.at.length > 0));
   const validatedCount = guarantees.filter((g) => g.at.length > 0).length;
@@ -444,7 +502,6 @@ export function buildPlan(data: BuildData, live: LiveState | null, closedKeys: R
       decisions: partDecs,
       built: partFeats.filter((f) => f.status === 'built').length,
       building: partFeats.filter((f) => f.status === 'building').length,
-      v01: partFeats.filter((f) => f.release === FIRST_RELEASE).length,
       total: partFeats.length,
       guarantees: partProps.length,
       validatedGuarantees: partProps.filter((g) => g.at.length > 0).length,
@@ -459,22 +516,27 @@ export function buildPlan(data: BuildData, live: LiveState | null, closedKeys: R
       const presentParts = def.parts.filter((pid) => partById.has(pid));
       for (const pid of presentParts) matchedPillarParts.add(pid);
       const list = activeFeatures.filter((f) => f.part !== null && presentParts.includes(f.part));
+      const pGuarantees = presentParts.reduce((acc, pid) => acc + (partById.get(pid)?.guarantees ?? 0), 0);
+      const pValidated = presentParts.reduce((acc, pid) => acc + (partById.get(pid)?.validatedGuarantees ?? 0), 0);
       return {
         ...def,
         parts: presentParts,
         features: list,
         built: list.filter((f) => f.status === 'built').length,
         building: list.filter((f) => f.status === 'building').length,
-        v01: list.filter((f) => f.release === FIRST_RELEASE).length,
         total: list.length,
+        guarantees: pGuarantees,
+        validatedGuarantees: pValidated,
       };
     })
-    .filter((p) => p.parts.length > 0 && p.total > 0);
+    .filter((p) => p.parts.length > 0 && (p.total > 0 || p.guarantees > 0 || p.parts.some((pid) => (partById.get(pid)?.decisions.length ?? 0) > 0)));
 
   const fallbackPillars: PillarGroup[] = parts
-    .filter((p) => !matchedPillarParts.has(p.part.id) && p.total > 0)
-    .map((p) => ({
+    .filter((p) => !matchedPillarParts.has(p.part.id))
+    .map((p, i) => ({
       id: p.part.id,
+      num: String(curatedPillars.length + i + 1).padStart(2, '0'),
+      short: p.part.title,
       title: p.part.title,
       desc: p.part.line,
       parts: [p.part.id],
@@ -482,8 +544,9 @@ export function buildPlan(data: BuildData, live: LiveState | null, closedKeys: R
       features: p.features,
       built: p.built,
       building: p.building,
-      v01: p.v01,
       total: p.total,
+      guarantees: p.guarantees,
+      validatedGuarantees: p.validatedGuarantees,
     }));
 
   const pillars = [...curatedPillars, ...fallbackPillars];
@@ -506,7 +569,6 @@ export function buildPlan(data: BuildData, live: LiveState | null, closedKeys: R
         issue: number,
         status: proposalStatus(issue),
         stage: null,
-        release: null,
         part: null,
         n: null,
         notes: false,
@@ -537,7 +599,6 @@ export function buildPlan(data: BuildData, live: LiveState | null, closedKeys: R
     decisions,
     activeFeatures,
     builtFeatures,
-    v01Features,
     pillars,
     featureProposals: makeProposals('suggestion'),
     technicalProposals: makeProposals('technical'),
@@ -552,26 +613,40 @@ export function allRows(plan: Plan): Row[] {
   return [...plan.features, ...plan.decisions, ...plan.featureProposals, ...plan.technicalProposals];
 }
 
-/** Curated + open MVP decisions for the default "Open for input" list in Technical. */
-export function openDecisionsOf(plan: Plan): Row[] {
-  const open = plan.decisions.filter((d) => d.status === 'undecided');
-  const mvp = open.filter((d) => d.stage === 'mvp');
-  const pool = mvp.length ? mvp : open;
-  return [...pool].sort((a, b) => {
-    const af = DECISION_META[a.id]?.featured === 'open' ? 0 : 1;
-    const bf = DECISION_META[b.id]?.featured === 'open' ? 0 : 1;
-    return af - bf || (a.n ?? 0) - (b.n ?? 0);
-  });
+/** Finds the capability pillar containing a given plan part id. */
+export function pillarForPart(plan: Plan, partId: string | null): PillarGroup | null {
+  if (!partId) return null;
+  return plan.pillars.find((p) => p.parts.includes(partId)) ?? null;
 }
 
-/** Key decided architectural decisions for the "Decided" list in Technical (all 591 remain searchable). */
+/** All undecided decisions in plan order. */
+export function allOpenDecisionsOf(plan: Plan): Row[] {
+  return plan.decisions
+    .filter((d) => d.status === 'undecided')
+    .sort((a, b) => {
+      const af = DECISION_META[a.id]?.featured === 'open' ? 0 : 1;
+      const bf = DECISION_META[b.id]?.featured === 'open' ? 0 : 1;
+      return af - bf || (a.n ?? 0) - (b.n ?? 0);
+    });
+}
+
+/** Curated open decisions for "Open for input" in Technical (avoids dumping hundreds of uncurated rows). */
+export function openDecisionsOf(plan: Plan): Row[] {
+  const open = allOpenDecisionsOf(plan);
+  const mvp = open.filter((d) => d.stage === 'mvp');
+  if (mvp.length > 0) return mvp;
+  const featured = open.filter((d) => DECISION_META[d.id]?.featured === 'open');
+  return featured.length > 0 ? featured : open.slice(0, 16);
+}
+
+/** Key decided architectural decisions for the "Decided" list in Technical (all decisions remain searchable). */
 export function decidedHighlightsOf(plan: Plan): Row[] {
   const decided = plan.decisions.filter((d) => d.status === 'decided');
   const featured = decided.filter((d) => DECISION_META[d.id]?.featured === 'decided');
   return featured.length ? featured : decided.slice(0, 20);
 }
 
-/** Highlight features for a pillar card: built first, then curated highlights, then v0.1/remaining up to 4. */
+/** Highlight features for a pillar cell: built first, then curated highlights, then remaining up to 4. */
 export function pillarHighlights(pillar: PillarGroup): Row[] {
   const byId = new Map(pillar.features.map((f) => [f.id, f]));
   const picked: Row[] = [];
@@ -583,26 +658,7 @@ export function pillarHighlights(pillar: PillarGroup): Row[] {
   };
   for (const row of pillar.features.filter((f) => f.status === 'built' || f.status === 'building')) add(row);
   for (const id of pillar.highlights) add(byId.get(id));
-  for (const row of pillar.features.filter((f) => f.release === FIRST_RELEASE)) add(row);
   for (const row of pillar.features) add(row);
-  return picked;
-}
-
-/** Top flagship features shown in the inline Map inspector for one part (built + v0.1 + curated, up to 6). */
-export function partInspectorFeatures(part: PartSummary): Row[] {
-  if (part.features.length <= 6) return part.features;
-  const highlightSet = new Set(PILLAR_DEFS.flatMap((p) => p.highlights));
-  const picked: Row[] = [];
-  const seen = new Set<string>();
-  const add = (row: Row) => {
-    if (seen.has(row.id) || picked.length >= 6) return;
-    seen.add(row.id);
-    picked.push(row);
-  };
-  for (const row of part.features.filter((f) => f.status === 'built' || f.status === 'building')) add(row);
-  for (const row of part.features.filter((f) => f.release === FIRST_RELEASE)) add(row);
-  for (const row of part.features.filter((f) => highlightSet.has(f.id))) add(row);
-  for (const row of part.features) add(row);
   return picked;
 }
 
