@@ -21,7 +21,7 @@ export const FILMS: Record<FilmId, FilmCatalogEntry> = {
     duration: '2:41',
     durationSpoken: '2 minutes 41 seconds',
     playLabel: 'Play product overview',
-    audioSrc: '/audio/silo-overview.m4a',
+    audioSrc: '/audio/skerne-overview.m4a',
     nextId: 'architecture',
     nextLabel: 'Watch technical overview (4:21)',
   },
@@ -31,7 +31,7 @@ export const FILMS: Record<FilmId, FilmCatalogEntry> = {
     duration: '4:21',
     durationSpoken: '4 minutes 21 seconds',
     playLabel: 'Play technical overview',
-    audioSrc: '/audio/silo-architecture.m4a',
+    audioSrc: '/audio/skerne-architecture.m4a',
   },
 };
 

@@ -61,7 +61,7 @@ describe('the home page', () => {
       const entry = VIDEOS[id];
       expect(existsSync(join(process.cwd(), 'public', entry.audioSrc)), entry.audioSrc).toBe(true);
     }
-    expect(existsSync(join(process.cwd(), 'public/audio/silo-announcement.m4a'))).toBe(true);
+    expect(existsSync(join(process.cwd(), 'public/audio/skerne-announcement.m4a'))).toBe(true);
     expect(doc.querySelector('video')).toBeNull();
     const audio = doc.querySelector<HTMLAudioElement>('[data-stage-audio]')!;
     expect(audio.getAttribute('src')).toBe(VIDEOS.overview.audioSrc);

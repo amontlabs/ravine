@@ -91,11 +91,16 @@ test('the page never waits on fonts, and preloads only the serif italic, sans an
   assert.doesNotMatch(html, /DOMContentLoaded/);
 });
 
-test('prepare-vercel takes the new build output', async () => {
+test('prepare-vercel takes the new build output and writes legacy-host redirects', async () => {
   const outputDir = join(dir, '.vercel', 'output');
-  await prepareVercel({ siteDir: website, distDir: dist, outputDir });
+  const { config } = await prepareVercel({ siteDir: website, distDir: dist, outputDir });
   const served = await readFile(join(outputDir, 'static', 'workshop', 'index.html'), 'utf8');
   assert.equal(served, html);
+  for (const host of ['silo.amontlabs.com', 'silo.polarzero.xyz', 'www.skerne.dev']) {
+    const rule = config.routes.find((r) => r.status === 308 && r.has?.some((h) => h.type === 'host' && h.value === host));
+    assert.ok(rule, `308 redirect for ${host}`);
+    assert.equal(rule.headers.Location, 'https://skerne.dev/$1');
+  }
 });
 
 test('a prerender that cannot place the markup fails, and leaves the page as it was', async () => {

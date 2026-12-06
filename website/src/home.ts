@@ -1452,7 +1452,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
 /**
  * Links from the comparison band to a primitive row scroll only when the row is not fully shown,
- * then mark the row once with a fading petrol edge without changing the URL hash (so nothing stays
+ * then mark the row once with a fading vermilion edge without changing the URL hash (so nothing stays
  * stuck in `:target`).
  */
 export function mountPrimitiveLinks(doc: Document = document): () => void {
