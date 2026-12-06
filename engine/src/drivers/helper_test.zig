@@ -1525,7 +1525,7 @@ fn writeUserConfig(path: [:0]const u8, text: []const u8) !void {
 
 const test_identity = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
 /// An `ssh-ed25519` public key as a `.pub` file holds it: the base64 of its 51-byte blob.
-const test_host_key = b64Of("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" ++ "skerne-test-host-key-0123456789abc");
+const test_host_key = b64Of("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" ++ "skerne-test-host-key-0123456789a");
 
 fn b64Of(comptime blob: []const u8) *const [std.base64.standard.Encoder.calcSize(blob.len)]u8 {
     const encoded = comptime blk: {
@@ -1591,7 +1591,7 @@ test "a host key beside the base that is not one line of an ssh-ed25519 key is n
         // Cut short, not base64, or a blob that is not an ed25519 key.
         "ssh-ed25519 " ++ test_host_key[0..40] ++ "\n",
         "ssh-ed25519 " ++ test_host_key[0..67] ++ "!\n",
-        "ssh-ed25519 " ++ b64Of("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x21" ++ "skerne-test-host-key-0123456789abc") ++ "\n",
+        "ssh-ed25519 " ++ b64Of("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x21" ++ "skerne-test-host-key-0123456789ab") ++ "\n",
     };
     for (bads) |bad| {
         var b: Bench = undefined;
