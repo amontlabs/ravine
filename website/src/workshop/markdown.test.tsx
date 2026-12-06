@@ -18,7 +18,7 @@ const SAMPLE_NOTES = [
   '2. Second',
   '',
   '```',
-  'silo engine start',
+  'skerne engine start',
   '```',
 ].join('\n');
 
@@ -43,7 +43,7 @@ describe('Markdown', () => {
     expect(lists[0].querySelector('li > ul > li')).toHaveTextContent('one per verb');
     expect([...lists[1].querySelectorAll('li')].map((li) => li.textContent)).toEqual(['First', 'Second']);
     expect(lists[0].querySelector('code')).toHaveTextContent('engine.call');
-    expect(md.querySelector('pre > code')?.textContent).toBe('silo engine start');
+    expect(md.querySelector('pre > code')?.textContent).toBe('skerne engine start');
   });
 
   it('keeps one level of parentheses inside http or https URLs', () => {

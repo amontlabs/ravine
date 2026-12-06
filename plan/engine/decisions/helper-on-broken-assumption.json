@@ -1,5 +1,5 @@
 {
-  "asks": "When the part of Silo that runs one computer finds a bug in itself, what does it do?",
+  "asks": "When the part of Skerne that runs one computer finds a bug in itself, what does it do?",
   "answer": "It stops, and its computer stops with it. That part is the helper. The programs running in the computer end, and at worst what happened since its last checkpoint is lost. Other computers keep running.",
   "needs": [
     "processes"

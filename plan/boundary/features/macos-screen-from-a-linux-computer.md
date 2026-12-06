@@ -34,4 +34,4 @@ The need: the code and the agent are on Linux, and what must be tried runs only 
 - Apple allows two macOS computers running on one Mac. With a macOS main, the screen is main's or
   that of one macOS fork, and the agents in main may be using main's screen (`when-a-fork-is-made`).
 - How the iOS simulator is reached without the whole screen is to find out.
-- It is a channel, so it is part of Silo and not an extension.
+- It is a channel, so it is part of Skerne and not an extension.

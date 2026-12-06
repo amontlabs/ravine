@@ -2,20 +2,20 @@
 
 ## The choice
 
-An agent's part, 30 November 2026. You install Silo on your Mac and create a Linux computer from an
+An agent's part, 30 November 2026. You install Skerne on your Mac and create a Linux computer from an
 arm64 Ubuntu image (or a recipe). Your terminal, editor and agent programs reach it over SSH, with
-full access and Docker inside, while Silo stays outside to enforce the network boundary and record
+full access and Docker inside, while Skerne stays outside to enforce the network boundary and record
 what happens. Nothing from your Mac is shared into the computer; files move between your Mac and
 the computer only through an explicit channel you grant.
 
 The options:
 
 - Build it in MVP (recommended). Ships fast, verified Linux computers on Apple Silicon first (Zig
-  helper on libkrun, Silo's locked-down 6.12 kernel with no initrd, sealed network stack), avoiding
+  helper on libkrun, Skerne's locked-down 6.12 kernel with no initrd, sealed network stack), avoiding
   macOS-guest unknowns (macOS restore download, Apple provisioning, Apple's two-VM cap, Keychain
   over SSH). macOS computers follow after MVP on the same engine and boundary. It costs Xcode and
   macOS-native builds during MVP.
-- Wait for macOS computers first. Delays the first working Silo behind unverified macOS-guest work.
+- Wait for macOS computers first. Delays the first working Skerne behind unverified macOS-guest work.
 
 Recommended: build it in MVP.
 
@@ -29,7 +29,7 @@ keeps its id (`computers-linux-main-on-a-mac`) so downstream `needs` and site li
 Benchmarks on polarzero's M4 Max (30 November 2026) verified the full Linux computer stack:
 [`2026-11-30-libkrun-mac-benchmark`](../../../research/2026-11-30-libkrun-mac-benchmark/README.md)
 and [`2026-11-30-silo-kernel-benchmark`](../../../research/2026-11-30-silo-kernel-benchmark/README.md)
-(2.8 s cold boot to SSH on a trimmed Ubuntu 26.04 disk with Silo's initrd-free 6.12.119 kernel,
+(2.8 s cold boot to SSH on a trimmed Ubuntu 26.04 disk with Skerne's initrd-free 6.12.119 kernel,
 `systemd` running with 0 failed units, Docker 29 working on bridged containers, and root lockdown
 passing every hostile check).
 
@@ -85,7 +85,7 @@ off.
 10. To give up a start, the engine writes and flushes the lease's fence (`run = false` with the
     start's effect) before it reads the lock.
 11. A computer's folder, lease, lock, socket, SSH key and launchd label are named so that no history
-    ever repeats them: a random 64-bit id per computer, or a start that lists launchd's Silo jobs
+    ever repeats them: a random 64-bit id per computer, or a start that lists launchd's Skerne jobs
     and the folders and raises the id counter past every id it finds. Case: after the engine loses
     its record, the next computer gets id 1 again and writes its lease and disk under a helper that
     still runs. Today `State.init` restarts every counter.
@@ -119,7 +119,7 @@ sleep 600`, then pause, resume and stop; each answers within its deadline.
   that are not on the disk in 192 of 300 writes. The same code sized a host buffer by descriptors
   that all point at the same guest pages: 64 MiB for a computer with 1 MiB of memory. The fix copies
   each piece once into a bounce buffer of at most 1 MiB (21 of 21 tests).
-- The root filesystem goes on the whole disk, and Silo's kernel sets
+- The root filesystem goes on the whole disk, and Skerne's kernel sets
   `CONFIG_BLK_DEV_WRITE_MOUNTED=n`. Shown on Linux 7.0: with root on `/dev/vda1`, the option refuses
   writes there and accepts the same bytes through `/dev/vda` or a loop device over it. With the
   filesystem on the whole disk, it refuses both.
@@ -130,8 +130,8 @@ sleep 600`, then pause, resume and stop; each answers within its deadline.
 - `-sealed` lets traffic leave only through the interface of the Mac's default route, and refuses
   to open the network when that route is a tunnel. Today its deny list reads the Mac's interface
   addresses and never its routes, so the ranges a split-tunnel VPN routes are reachable; shown on a
-  real `utun0` route. Silo's boundary binds its own sockets the same way.
-- `-sealed` requires Silo's own resolver. Today it asks the Mac's: `.local` names go out as
+  real `utun0` route. Skerne's boundary binds its own sockets the same way.
+- `-sealed` requires Skerne's own resolver. Today it asks the Mac's: `.local` names go out as
   multicast on your network, a VPN's domains to the VPN's resolver, and PTR lookups to your router.
 - What one computer holds of the Mac is bounded, as shares of one budget per Mac: UDP flows (1,024
   in the patch), pings in flight (64), name lookups (128), TCP relays and hand-off buffers. Today any
@@ -159,24 +159,24 @@ and a disk that fills while other computers write.
 
 An agent's part, 2 December 2026, on polarzero's M4 Max (16 cores, 64 GB, macOS 26.5), with
 `tools/tla/tlc -workers 4` (TLC 2.19, `tla2tools.jar` 1.7.4, OpenJDK 25.0.3). Throwaway trial
-`trial/cluster-a-helper`. Two specs: `SiloSplit` (the counter-audit's model, unchanged) and
-`SiloHelper` (Track 4's model with A1, A2, A4 and A5 ported). Deadlock checking on, no
+`trial/cluster-a-helper`. Two specs: `SkerneSplit` (the counter-audit's model, unchanged) and
+`SkerneHelper` (Track 4's model with A1, A2, A4 and A5 ported). Deadlock checking on, no
 `-deadlock`, `-simulate`, `-dfid` or `--allow-dead-actions`. No `.tla` or `.cfg` file is in the
 repository.
 
-- **`SiloSplit`.** `tools/tla/tlc -workers 4 -config SiloSplit.cfg SiloSplit.tla`: ten invariants,
+- **`SkerneSplit`.** `tools/tla/tlc -workers 4 -config SkerneSplit.cfg SkerneSplit.tla`: ten invariants,
   `Converges`, `EveryOpEnds`, `StartRunsIfNoFault`. 655,181 states generated, 212,359 distinct,
   depth 62, no error, 21 s. All 38 actions besides `Init` fired; `HGiveUp` and `Rest` only into
   states already found. Planted fault: `EStartFailed` records a start failed without a free lock and
   with the job live. TLC printed an 11-state trace ending in `RecordedStoppedIsDead`.
-- **`SiloHelper`, hardened.** `tools/tla/tlc -workers 4 -config SiloHelper.cfg SiloHelper.tla`:
+- **`SkerneHelper`, hardened.** `tools/tla/tlc -workers 4 -config SkerneHelper.cfg SkerneHelper.tla`:
   twelve invariants (Track 4's ten, `RecordedStoppedIsDead`, `DropLeavesNoLaunch`), the action
   property `KillsOnlyUnwanted`, and `Converges`, `EveryOpEnds`, `StartRunsIfNoFault` under weak
   fairness, including on `EStartGiveUp`, `EStartFailed` and `EDeadline`. 15,124,536 states
   generated, 3,156,169 distinct, depth 50, no error, 40 min 54 s. All 57 actions besides `Init`
   fired; `HGiveUp`, `GuestExit` and `Rest` only into states already found. Bounds: two helper
   generations, three calls, one fault, one mode change, two messages in flight each way.
-- **Planted faults in `SiloHelper`.** (a) `EStopDone` ends a stop once the stop command is sent
+- **Planted faults in `SkerneHelper`.** (a) `EStopDone` ends a stop once the stop command is sent
   (`Cmd \in toH \/ Dead`): 16-state trace ending in `NoSplitBrain`. (b) With no fault, a helper
   never takes the lock and exits: 18 states, then stuttering, with `faults = 0`, breaking
   `StartRunsIfNoFault`.

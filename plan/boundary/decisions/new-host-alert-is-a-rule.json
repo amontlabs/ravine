@@ -1,6 +1,6 @@
 {
   "asks": "What happens when a computer reaches hundreds of hosts for the first time?",
-  "answer": "A rule that ships with Silo, switched on, alerts you when a computer reaches a host for the first time. You can narrow it or switch it off.",
+  "answer": "A rule that ships with Skerne, switched on, alerts you when a computer reaches a host for the first time. You can narrow it or switch it off.",
   "needs": [
     "alert-only-on-a-change"
   ],
@@ -11,7 +11,7 @@
     {
       "in": "boundary/properties",
       "id": "new-host-raises-an-alert",
-      "says": "A rule that ships with Silo, switched on until you narrow it or switch it off, alerts you when a computer reaches a host for the first time.",
+      "says": "A rule that ships with Skerne, switched on until you narrow it or switch it off, alerts you when a computer reaches a host for the first time.",
       "kind": "safety",
       "check": [
         "simulator"

@@ -2,7 +2,7 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. An agent in a fork sends Silo a malformed message, by accident or
+An agent's part, 22 November 2026. An agent in a fork sends Skerne a malformed message, by accident or
 on purpose, and it reaches a line of the engine that nobody expected it to reach.
 
 The options:
@@ -17,7 +17,7 @@ The options:
   after each restart.
 
 Recommended: a bad input is refused. An agent is treated as hostile, so nothing it can send may stop
-Silo for the other computers.
+Skerne for the other computers.
 
 ## Notes
 

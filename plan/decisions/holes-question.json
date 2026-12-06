@@ -1,6 +1,6 @@
 {
-  "asks": "Is \"Silo never fills a hole\" a principle for every addition?",
-  "answer": "Yes. Silo never fills a hole. Every addition is asked what it shows when it does not know.",
+  "asks": "Is \"Skerne never fills a hole\" a principle for every addition?",
+  "answer": "Yes. Skerne never fills a hole. Every addition is asked what it shows when it does not know.",
   "needs": [
     "holes"
   ],
@@ -8,7 +8,7 @@
     {
       "in": "principles",
       "id": "never-fills-a-hole",
-      "says": "Silo never fills a hole.",
+      "says": "Skerne never fills a hole.",
       "asks": "What does it show when it does not know?"
     }
   ]

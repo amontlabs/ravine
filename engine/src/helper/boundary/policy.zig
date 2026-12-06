@@ -87,7 +87,7 @@ pub fn decide(p: *const Config, ask: Ask) Decision {
         .closed => return .{ .refuse = "network-closed" },
         .open => {
             if (ask.no_name or ask.name_is_address) return .pass;
-            // An encrypted name (ECH, or Chrome's GREASE of it) changes nothing on a host Silo
+            // An encrypted name (ECH, or Chrome's GREASE of it) changes nothing on a host Skerne
             // reads: it ends the connection itself, and a client that really encrypted its name
             // stops at the certificate (`ech_required`).
             if (p.isRead(ask.host)) return .read;
@@ -98,7 +98,7 @@ pub fn decide(p: *const Config, ask: Ask) Decision {
             if (ask.no_name) return .{ .refuse = "no-server-name" };
             if (ask.name_is_address) return .{ .refuse = "address-as-server-name" };
             if (namesInside(ask.host)) return .{ .refuse = "name-inside" };
-            // A read host's connection Silo ends itself: an encrypted name hides nothing there.
+            // A read host's connection Skerne ends itself: an encrypted name hides nothing there.
             if (p.isRead(ask.host)) return .read;
             // A connection passed unread is allowed by the name it gives, which an encrypted
             // name may not be: refused.
@@ -113,11 +113,11 @@ pub fn decide(p: *const Config, ask: Ask) Decision {
 pub const Lookup = enum {
     /// Answered `REFUSED`: a closed computer looks nothing up.
     refuse,
-    /// Answered "no such name" by Silo, and asked of no other server.
+    /// Answered "no such name" by Skerne, and asked of no other server.
     not_found,
-    /// An open computer's: asked of Silo's upstream resolver as it came.
+    /// An open computer's: asked of Skerne's upstream resolver as it came.
     forward,
-    /// A limited computer's host on its lists: asked of Silo's upstream resolver in one form only,
+    /// A limited computer's host on its lists: asked of Skerne's upstream resolver in one form only,
     /// its name lowercase and its type a standard one, so that nothing else a program chooses
     /// leaves the Mac in it.
     listed,
@@ -490,7 +490,7 @@ test "a limited computer refuses names inside, addresses, encrypted names and ho
     try testing.expectEqualStrings("no-server-name", decide(&p, .{ .host = "", .no_name = true }).refuse);
     try testing.expectEqualStrings("encrypted-server-name", decide(&p, .{ .host = "github.com", .ech = true }).refuse);
     // An encrypted name is refused where the name decides a connection passed unread, and
-    // changes nothing where Silo ends the connection itself.
+    // changes nothing where Skerne ends the connection itself.
     try testing.expect(decide(&p, .{ .host = "registry.npmjs.org", .ech = true }).same(.read));
     try testing.expectEqualStrings("host-not-on-the-list", decide(&p, .{ .host = "example.com" }).refuse);
 }

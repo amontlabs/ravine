@@ -1,6 +1,6 @@
 import type { Flex } from './membrane';
 import { TAU, clamp, lerp, seg } from './math';
-import { hullK, paintCollimator } from './collimator';
+import { hullK, paintMark } from './mark';
 import { MONO, SANS, css, type RGB, type SculpturePalette } from './tokens';
 
 /** Logical size of the stage: every coordinate in the film is in these pixels. */
@@ -199,10 +199,10 @@ export class Painter {
     c.lineCap = 'butt';
   }
 
-  /** The mark drawn small: the seal on a receipt. Brackets in the given colour, the core in petrol. */
+  /** The mark drawn small: the seal on a receipt. Upper half in the given colour, lower half in Signal Vermilion. */
   seal(x: number, y: number, r: number, color: RGB, _lw: number, alpha: number) {
     if (alpha <= 0.004) return;
-    paintCollimator(this, x, y, r, color, this.pal.accent, alpha);
+    paintMark(this, x, y, r, color, this.pal.accent, alpha);
   }
 
   /**

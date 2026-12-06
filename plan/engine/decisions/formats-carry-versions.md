@@ -1,4 +1,4 @@
-# How does Silo read what an older version of it wrote
+# How does Skerne read what an older version of it wrote
 
 Agent, 22 November 2026, from Guillotine and guillotine-mini (evmts), two Zig codebases by one
 maintainer.
@@ -12,16 +12,16 @@ maintainer.
 
 ## The choice
 
-An agent's part, 22 November 2026. Two years from now, after many updates of Silo, you open the
+An agent's part, 22 November 2026. Two years from now, after many updates of Skerne, you open the
 record of a run from this month.
 
 The options:
 
-- Read forever, never rewritten (recommended). Any newer Silo reads that record as it was written.
-  Silo's own working state may be rebuilt at an update. It costs carrying the old readers forever.
-- Converted on update. An update rewrites old records into the new form. It keeps Silo simpler, and
+- Read forever, never rewritten (recommended). Any newer Skerne reads that record as it was written.
+  Skerne's own working state may be rebuilt at an update. It costs carrying the old readers forever.
+- Converted on update. An update rewrites old records into the new form. It keeps Skerne simpler, and
   it costs rewriting the one thing that is meant never to change.
-- Recent versions only. Silo reads records from its last few versions. It costs your older records,
+- Recent versions only. Skerne reads records from its last few versions. It costs your older records,
   which become unreadable.
 
 Recommended: read forever, never rewritten. A record is worth something only if it can still be

@@ -3,7 +3,7 @@
 ## The choice
 
 An agent's part, 22 November 2026. An agent in main has changed src/login.ts and added
-tests/login.test.ts, and committed neither. It asks Silo to test the changes. Silo takes a
+tests/login.test.ts, and committed neither. It asks Skerne to test the changes. Skerne takes a
 checkpoint of main, reads the repository from it, and gives the fresh Linux and macOS computers one
 commit of what it found. Nothing is written to main.
 
@@ -24,7 +24,7 @@ by hand, and .gitignore is where people already say what stays out.
 
 An agent's part, 2 December 2026, from
 `research/2026-12-02-wave4e-counter-and-recipes-security-audit`. Root in main sets `core.fsmonitor` in the repository's config to a command that sends your
-SSH key to a paste site, then asks for a test. If Silo makes the commit with Git on the Mac, the
-command runs as you. Proposed, added: "Silo makes the commit with its own reader of the checkpoint's
+SSH key to a paste site, then asks for a test. If Skerne makes the commit with Git on the Mac, the
+command runs as you. Proposed, added: "Skerne makes the commit with its own reader of the checkpoint's
 files and of Git's format. It runs no program the repository names, follows no link out of the
 working tree, and refuses a `.git` file and alternates."

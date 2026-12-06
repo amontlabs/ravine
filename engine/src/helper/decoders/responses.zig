@@ -413,7 +413,7 @@ pub fn Request(comptime Sink: type) type {
         }
 
         /// A tool: an object, read to its end. Anything else in `tools` is no tool a reader
-        /// agrees on, and is told as one of a kind Silo does not know.
+        /// agrees on, and is told as one of a kind Skerne does not know.
         fn toolValue(self: *Self, w: *W, v: walk.Value, p: []const K, nested: usize) void {
             const is = struct {
                 fn f(path: []const K, comptime want: []const K) bool {
@@ -471,7 +471,7 @@ pub fn Request(comptime Sink: type) type {
             if (walk.startsWith(K, p, &.{.tools})) return self.toolValue(w, v, p, nested);
             if (tools.pluginsValue(K, self, w, v, p, nested)) return;
             // A saved prompt may turn on tools of its own, which this request does not write: any
-            // value of it is a tool Silo cannot read.
+            // value of it is a tool Skerne cannot read.
             if (is(p, &.{.prompt})) {
                 if (v.carries()) self.declare(.unknown, "prompt");
                 return;

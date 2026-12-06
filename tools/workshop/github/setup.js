@@ -1,9 +1,9 @@
-// `workshop setup`: registers the "Silo Workshop" App with GitHub's
+// `workshop setup`: registers the "Skerne Workshop" App with GitHub's
 // app-manifest flow. A server on 127.0.0.1 serves a page whose form posts the
 // manifest to GitHub; GitHub sends the browser back to our local callback with
 // a one-hour `code` (and our `state`), which is exchanged for the App's id,
 // client id, client secret and private key. Those go to the Keychain; the
-// variables Vercel needs go to ~/.local/state/silo-workshop/vercel.env (0600).
+// variables Vercel needs go to ~/.local/state/skerne-workshop/vercel.env (0600).
 // https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
@@ -22,9 +22,9 @@ const escapeHtml = (text) =>
 
 export function manifest({ site, redirectUrl }) {
   return {
-    name: 'Silo Workshop',
+    name: 'Skerne Workshop',
     url: `${site}/workshop`,
-    description: 'Votes, comments and proposals on the Silo plan, stored as issues of amontlabs/silo.',
+    description: 'Votes, comments and proposals on the Skerne plan, stored as issues of amontlabs/skerne.',
     redirect_url: redirectUrl,
     callback_urls: [`${site}/api/workshop/callback`],
     public: true,
@@ -126,9 +126,9 @@ export async function setup({ org, site, replace, deps }) {
       return send(
         200,
         page(
-          'Create the Silo Workshop App',
+          'Create the Skerne Workshop App',
           `<form id="f" method="post" action="${escapeHtml(action)}"><input type="hidden" name="manifest" value="${escapeHtml(json)}">
-<p>Creating the Silo Workshop App on GitHub for ${escapeHtml(org)}…</p><button type="submit">Continue on GitHub</button></form>
+<p>Creating the Skerne Workshop App on GitHub for ${escapeHtml(org)}…</p><button type="submit">Continue on GitHub</button></form>
 <script>document.getElementById('f').submit()</script>`,
         ),
       );
@@ -145,7 +145,7 @@ export async function setup({ org, site, replace, deps }) {
         const result = await exchange({ gh, code, origin, deps, web });
         send(
           200,
-          page('Silo Workshop created', `<p>The App is created. Install it on ${escapeHtml(deps.repo)}:</p><p><a href="${escapeHtml(result.installUrl)}">${escapeHtml(result.installUrl)}</a></p>`),
+          page('Skerne Workshop created', `<p>The App is created. Install it on ${escapeHtml(deps.repo)}:</p><p><a href="${escapeHtml(result.installUrl)}">${escapeHtml(result.installUrl)}</a></p>`),
         );
         finish(result);
       } catch (error) {

@@ -3,12 +3,12 @@
 ## The choice
 
 An agent's part, 30 November 2026 (updated with M4 Max measurements). You start a Linux computer
-on your Mac and want every packet subject to Silo's rules, secrets and record without slowing down
+on your Mac and want every packet subject to Skerne's rules, secrets and record without slowing down
 package installs or transfers.
 
 The options:
 
-- Silo's patched `gvproxy` stack from the start, with the property `nothing-inside-reaches-the-stack`
+- Skerne's patched `gvproxy` stack from the start, with the property `nothing-inside-reaches-the-stack`
   (recommended). Verified on polarzero's M4 Max on 30 November 2026: blocked 37 of 37 hostile cases
   from root inside a live VM (Mac loopback, Wi-Fi/Ethernet/direct-link/Tailscale, router, peer
   machines, metadata ping, gvproxy API, unused gateway ports), survived root's 4-byte short frames
@@ -23,7 +23,7 @@ The options:
   profiling showed 76–78% of `gvproxy`'s CPU is macOS datagram syscalls while gVisor's TCP stack is
   only 3–5%, so a custom stack would pay the same per-frame syscall floor.
 
-Recommended: Silo's patched `gvproxy` stack from the start, setting `nothing-inside-reaches-the-stack`.
+Recommended: Skerne's patched `gvproxy` stack from the start, setting `nothing-inside-reaches-the-stack`.
 For a closed or allowlist-only computer without raw UDP/ICMP, `#378`'s vsock `CONNECT` proxy stays
 available as a clean fallback (8.2 / 6.9 Gbit/s measured).
 
@@ -45,17 +45,17 @@ What each draft says:
   your Mac that listen on every address. This answer would then read "never Apple's NAT once rules
   exist".
 - #373 (option A): the first build records model calls and hosts, which are facts only when every
-  packet passes the boundary, so main is on Silo's stack from its first start, as this answer
+  packet passes the boundary, so main is on Skerne's stack from its first start, as this answer
   already says, and test 07 and #358's fix come first.
 
 The options:
 
-- Silo's stack from main's first start, gvproxy only as the sealed copy (recommended if polarzero
+- Skerne's stack from main's first start, gvproxy only as the sealed copy (recommended if polarzero
   takes option A). It costs test 07 passing before main starts.
 - Apple's NAT in the first build until test 07 passes (with option B, or if test 07 fails). It costs
   a first build whose main reaches your network unchecked, which the first run has to say.
 
-Recommended: Silo's stack from the start, with the sealed gvproxy, since #373 recommends option A. If
+Recommended: Skerne's stack from the start, with the sealed gvproxy, since #373 recommends option A. If
 polarzero takes option B, the second option and #364's wording apply instead. #358's proposed
 property, that nothing inside reaches the stack's own services except name lookups
 (`nothing-inside-reaches-the-stack`), goes with it; the hostile test of #363 checks it.
@@ -70,21 +70,21 @@ network of its own, which lets a computer out with no rule.
 
 The options:
 
-- Silo's own network (recommended). Every packet of the computer passes through Silo, on macOS
+- Skerne's own network (recommended). Every packet of the computer passes through Skerne, on macOS
   computers as on Linux ones, so rules, holds and secrets kept outside all work there. If that part
-  of Silo stops, the computer has no network until it is back, and nothing goes around it. It costs
+  of Skerne stops, the computer has no network until it is back, and nothing goes around it. It costs
   speed on network-heavy work against a plain machine. That cost is not measured yet, and it is
   measured before anything relies on it.
-- Apple's network for macOS computers. Nothing of Silo sits between the computer and the internet.
+- Apple's network for macOS computers. Nothing of Skerne sits between the computer and the internet.
   It costs every limit at the edge of a macOS computer: no rule, no hold, no secret kept outside,
   and no record of what was sent.
 
-Recommended: Silo's own network. The limits on what leaves a computer are the reason it has a
+Recommended: Skerne's own network. The limits on what leaves a computer are the reason it has a
 boundary, and with Apple's network a macOS computer would have none.
 
 ## Notes
 
-The record's table of what can be seen per system gives "Silo's network stack" for a Linux
+The record's table of what can be seen per system gives "Skerne's network stack" for a Linux
 computer, and for a macOS computer "The same. Never Apple's NAT." The first has no mark, the
 second is marked Notes.
 
@@ -105,7 +105,7 @@ the host, and refuses to dial loopback, private, link-local and the host's own a
 | A port opened on the Mac's every interface | yes | no | no |
 | A service on the Mac's LAN address | reached | reached | not reached |
 | A host on the internet | reached | reached | reached |
-| Silo opens a port from the Mac, on its own socket | works | works | works |
+| Skerne opens a port from the Mac, on its own socket | works | works | works |
 
 A suggestion for the answer: no address inside a computer reaches an API or a service of the stack,
 except name lookups. That is the property `nothing-inside-reaches-the-stack` that #358 proposes, and
@@ -125,14 +125,14 @@ The scripts are in `research/2026-11-24-linux-host/`.
 | gvproxy, MTU 1500 | 1.4 Gbit/s | 0.96 Gbit/s | 187 µs | about 1,580 |
 | gvproxy, MTU 65520 | 4.1 Gbit/s | 3.0 Gbit/s | 193 µs | about 1,490 |
 
-- The kernel path cannot be Silo's boundary: nftables sees addresses and ports, not a request or a
+- The kernel path cannot be Skerne's boundary: nftables sees addresses and ports, not a request or a
   secret. It shows what a user-space stack costs against a plain machine: 3 to 15 times the
   throughput and 3 to 5 times the round trip.
 - An `npm install` or an image download rarely passes 1 Gbit/s, so it is not slowed. Two computers
   that exchange gigabytes through the boundary are.
 - gvproxy at MTU 1500, the usual setting, was under 1 Gbit/s into the computer, and three times
-  faster at MTU 65520. Silo's stack should take large frames from the start.
-- These are a floor for Silo's stack, which also reads HTTP. Measured on a Linux container, not on
+  faster at MTU 65520. Skerne's stack should take large frames from the start.
+- These are a floor for Skerne's stack, which also reads HTTP. Measured on a Linux container, not on
   a Mac.
 
 ## vmnet networks on macOS 27 (24 November 2026)
@@ -143,9 +143,9 @@ made by an app, and on macOS 27 attached to a virtual machine with
 The app can "configure the DHCP settings for the network, or add rules to forward TCP or UDP host
 ports to specific virtual machines", and pass the network to another process over XPC. So each
 computer can have a network of its own, and a port of main can reach your Mac, without Apple's
-shared NAT. It is still Apple's network, and the session shows no way for Silo to read or refuse a
+shared NAT. It is still Apple's network, and the session shows no way for Skerne to read or refuse a
 packet on it, so it does not replace the stack this answer is about for the boundary. It could
-carry a computer whose network is open and unread, or Silo's own way in to a computer.
+carry a computer whose network is open and unread, or Skerne's own way in to a computer.
 
 ## The first build's spec
 
@@ -162,7 +162,7 @@ SSH entries stay the same.
 
 An agent's part, 24 November 2026, from [the comparison of first builds](../../../research/2026-11-24-first-build-and-the-record/README.md). #370's specs run main on Apple's NAT until a patched
 gvproxy passes the Mac kit's test 07. If model calls and hosts are in the first build's record,
-main is on Silo's stack from its first start, as this answer already says, because a host or a
+main is on Skerne's stack from its first start, as this answer already says, because a host or a
 call is a fact only when every packet passes the boundary. Test 07 and #358's fix for gvproxy's API
 then come before main's first start.
 
@@ -172,20 +172,20 @@ Agent, 25 November 2026, from `research/2026-11-25-techniques-from-two-tools/`. 
 for the first build, between Apple's NAT and a patched gvproxy: main gets a network card whose
 other end, on the Mac, answers ARP for one router address and drops every other frame. Main has
 no route and no name server. The only way out is a proxy at `127.0.0.1:3128` in main, carried over
-vsock to Silo on the Mac, which checks each `CONNECT host:port` against the rules and looks the
+vsock to Skerne on the Mac, which checks each `CONNECT host:port` against the rules and looks the
 name up itself. A packet that does not go to the proxy goes nowhere, so every packet that leaves
-passes Silo, as the answer asks, with no stack to build or patch.
+passes Skerne, as the answer asks, with no stack to build or patch.
 
 Measured on Linux with a Unix socket in place of vsock: Claude Code worked through the proxy, each
 of its connections was logged by host name, and without the proxy settings it reached nothing.
 What it gives up: a program that ignores proxy settings, UDP (QUIC, DNS), ICMP and raw TCP to other
-ports get nothing, where Silo's stack would carry them under rules. An open-source tool already
+ports get nothing, where Skerne's stack would carry them under rules. An open-source tool already
 runs macOS 27 guests this way; a macOS guest needs the ARP answer, or it stays offline.
 
 Recommended for the first build over Apple's NAT: it is closed or allowlisted from the first day,
-and it does not wait on #359's test 07. Silo's full stack stays the answer for later.
+and it does not wait on #359's test 07. Skerne's full stack stays the answer for later.
 
-## gvproxy as Silo's stack, measured (25 November 2026)
+## gvproxy as Skerne's stack, measured (25 November 2026)
 
 An agent's part, 25 November 2026, from `research/2026-11-25-gvproxy-component/`. Run on Linux, in
 network namespaces, with no virtual machine and no Mac.
@@ -196,8 +196,8 @@ network namespaces, with no virtual machine and no Mac.
   reach.
 - A patch of about 330 lines adds five options to gvproxy: no API on the computer's gateway, no
   address that leads to the Mac's loopback, a list of destinations that no TCP, UDP or ping may
-  reach, lookups sent to a server Silo names or refused, and a hand-off of every TCP connection to
-  Silo's boundary, after a PROXY protocol v2 header, so that gvproxy dials nothing. In 23 cases
+  reach, lookups sent to a server Skerne names or refused, and a hand-off of every TCP connection to
+  Skerne's boundary, after a PROXY protocol v2 header, so that gvproxy dials nothing. In 23 cases
   from inside a computer, it reaches nothing of the Mac or the local network. Closed, it reaches
   nothing at all and SSH still gets in. With the boundary stopped, it reaches nothing.
 - The options cost nothing measurable against stock gvproxy: 1.4 Gbit/s out and 1.1 Gbit/s in at
@@ -214,12 +214,12 @@ What I would choose, with #378's card that leads nowhere as one of the paths:
 - An open main with rules, where every program works unchanged: gvproxy with this patch, run as a
   fork pinned to an upstream commit, with the five options proposed upstream so that the fork ends
   if they merge. Proposing them is public, so it is polarzero's call.
-- Silo writes no TCP/IP of its own until a measured need. The costs measured come from gVisor's
-  TCP engine and the socket that carries frames, so a program of Silo's own on the same engine
+- Skerne writes no TCP/IP of its own until a measured need. The costs measured come from gVisor's
+  TCP engine and the socket that carries frames, so a program of Skerne's own on the same engine
   would be no faster.
 
-The answer above stays as it is: every packet still passes Silo, and nothing goes around it when
-Silo's part stops.
+The answer above stays as it is: every packet still passes Skerne, and nothing goes around it when
+Skerne's part stops.
 
 ## Where the drafts of 25 November disagreed (integration)
 
@@ -275,7 +275,7 @@ the helper's child, one per computer:
 What a restart costs either way: every connection open at that moment is lost, because gvproxy
 keeps its half in memory. A connection that sends is reset at once; one that only waits (a model's
 streamed reply, a held reply) waits until its program's own timeout, or for ever. gvproxy's forwards
-are lost too, so the helper opens Silo's way in again. A second `VFKT` reaching a gvproxy that
+are lost too, so the helper opens Skerne's way in again. A second `VFKT` reaching a gvproxy that
 already has its computer cuts that computer off for good with nothing logged, so the helper says it
 once per start.
 
@@ -303,21 +303,21 @@ faults above has a fix, and a test that fails without it.
   as #380 runs it. #374, which knows a computer by an address, skipped both its checks for a
   connection from an address no computer has: a key nobody was given reached the provider, and no
   budget applied. Patched, such a connection is refused with "this connection comes from no computer
-  Silo knows".
+  Skerne knows".
 
 An agent's part, 26 November 2026 (research `2026-11-25-gvproxy-upstream`). #380's patch to gvproxy
 is now ten patches against upstream: nine written to be sent upstream as separate pull requests and
-one, the `-sealed` and `-closed` shorthands, kept only by Silo. If the nine merge, Silo runs
+one, the `-sealed` and `-closed` shorthands, kept only by Skerne. If the nine merge, Skerne runs
 upstream gvproxy with its own flags and keeps no fork. Three of the nine fix bugs that the stack
 has today, each shown failing first: `-ec2-metadata-access` does nothing, so #395's metadata path
 needs the fix; ping reaches 169.254.0.0/16, which TCP and UDP refuse; and a connection to a port of
 the gateway where gvproxy serves nothing goes to the same address on the host's network. #380's
-suite, extended, passes every case with the series in all seven settings Silo would use. Sending
+suite, extended, passes every case with the series in all seven settings Skerne would use. Sending
 anything upstream is polarzero's call.
 
 ## Settled in the consolidation (27 November 2026)
 
-Settled, 27 November 2026, in the consolidation: the answer stands, and each point above is in it or in another entry. #378's card that leads nowhere, with the proxy and SSH over vsock, is one way in of Silo's stack, so a closed main needs no Apple's NAT. Where gvproxy is used, it is #380's patch (`-outbound-deny`), which hands the metadata address to the boundary. Computers are told apart by one socket per computer on each way in. The first start is `way-in-before-the-relay`'s.
+Settled, 27 November 2026, in the consolidation: the answer stands, and each point above is in it or in another entry. #378's card that leads nowhere, with the proxy and SSH over vsock, is one way in of Skerne's stack, so a closed main needs no Apple's NAT. Where gvproxy is used, it is #380's patch (`-outbound-deny`), which hands the metadata address to the boundary. Computers are told apart by one socket per computer on each way in. The first start is `way-in-before-the-relay`'s.
 
 ## More research on this (27 November 2026)
 
@@ -339,7 +339,7 @@ loopback services, Wi-Fi/Ethernet, direct link and Tailscale).
   host, `100.100.100.100`, `169.254.169.254` ping, gvproxy API, 1,031 unused gateway ports). Stock
   gvproxy and upstream `main` (`3711fba6`) failed all of them and let one guest `curl` open a
   LAN-reachable port on `0.0.0.0`. Note: under `-sealed` alone without `-closed`, `-dns-upstream`
-  or hand-off, DNS on gateway port 53 still reaches the Mac's resolver, so Silo must bind DNS to
+  or hand-off, DNS on gateway port 53 still reaches the Mac's resolver, so Skerne must bind DNS to
   its own boundary resolver or refuse it in closed mode. Also `host-networks` inspects interface
   masks, not tunnel routes (Tailscale `100.64.0.0/10` is covered by `private`; a VPN routing a
   public CIDR would need route inspection).
@@ -389,11 +389,11 @@ and `research/2026-12-01-boundary-parsers-exploit-audit`. The build requirements
   helper, and the helper starts it again with the mode the computer has now."
 - The private-address rule is a list of addresses, and a VPN's networks are routes: a split-tunnel
   VPN's ranges were reachable. Proposed: "an open network leaves the Mac only through the interface
-  of its default route, never through a tunnel's routes", and when the default route is a VPN, Silo
+  of its default route, never through a tunnel's routes", and when the default route is a VPN, Skerne
   says the network cannot be opened without going through it. Binding does not cover the Mac's own
   addresses and loopback, so the `private` and `host` deny lists stay.
 - "only DNS on port 53 when enabled" reached the home router, mDNS and the VPN's resolver through
-  the Mac's resolver. Proposed: "DNS when enabled is answered by Silo's resolver, which answers
+  the Mac's resolver. Proposed: "DNS when enabled is answered by Skerne's resolver, which answers
   public names only", and `-sealed` does not start without it.
 - What one computer may hold of the Mac's ports and sockets is not said; the UDP bound written so far
   is per computer, so 16 computers can take the Mac's 16,384 ports. Proposed: shares of one budget

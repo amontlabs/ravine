@@ -1,4 +1,4 @@
-# What a report or an opinion may lead Silo to do
+# What a report or an opinion may lead Skerne to do
 
 The principle `less-sure-less-power` is the law these sentences apply.
 
@@ -10,7 +10,7 @@ The principle `less-sure-less-power` is the law these sentences apply.
 | A fact | a rule you set | anything the rule says |
 | A report or an opinion | a precaution you set | only protective actions |
 
-## The two ways Silo acts
+## The two ways Skerne acts
 
 | Word | Triggered by | May do |
 |---|---|---|

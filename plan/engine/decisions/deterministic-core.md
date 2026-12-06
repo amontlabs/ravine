@@ -11,7 +11,7 @@ The options:
   every random number, and runs on one thread. Given the same inputs in the same order it always
   ends in the same state, so that night can be replayed step by step, and a test can run millions of
   made-up nights. It costs strictness: the deciding part may use no library that reads a clock or
-  starts a thread. It may cost speed, since every decision goes through one queue; Silo tracks
+  starts a thread. It may cost speed, since every decision goes through one queue; Skerne tracks
   dozens of computers, so this is not expected to show, and it is not measured yet.
 - An ordinary program. Threads where they help, and the clock read where it is needed. It costs the
   replay: a failure seen once may never be seen again, and the simulator cannot check this part.

@@ -106,7 +106,7 @@ test('the owner\'s takes since the base, a replace among them, and edits of what
     assert.equal((await run(root, ['take', 'nothing-without-a-reason'])).code, 0);
     // A new decision replaces it and sets its principle again: the take moves the id to the new entry's adds.
     writeJson(root, 'decisions/fewer-grants.json', {
-      asks: 'What may a piece of Silo be given, once more?',
+      asks: 'What may a piece of Skerne be given, once more?',
       answer: 'Only what a reason names.',
       replaces: ['nothing-without-a-reason'],
       sets: [{ in: 'principles', id: 'least-privilege', says: 'Nothing is given without a reason it names.', asks: 'Which reason names it?', known_as: 'least privilege' }],

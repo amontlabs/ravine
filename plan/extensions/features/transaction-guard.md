@@ -63,7 +63,7 @@ written yet (`extension-tools`), and the call to tevm is from memory. It shows t
 real one is much longer, the interface is wrong. It leaves out the comparison with the receipt.
 
 ```json
-{ "name": "transaction-guard", "version": "0.1.0", "recipe": "recipe.silo",
+{ "name": "transaction-guard", "version": "0.1.0", "recipe": "recipe.skerne",
   "rules": [{ "read": { "channel": "wallet" }, "as": "json-rpc" }],
   "tools": [
     { "reads": "requests", "to": "rules" },
@@ -74,7 +74,7 @@ real one is much longer, the interface is wrong. It leaves out the comparison wi
 ```
 
 ```ts
-import { wake, answer, read } from "@silo/extension";
+import { wake, answer, read } from "@skerne/extension";
 import { createMemoryClient, http } from "tevm";
 import { keccak256, toHex } from "viem";
 
@@ -139,7 +139,7 @@ An agent's part, 3 December 2026, from
 (checked against `evmts/guillotine` `v0.1.1` Beta, `main` on 3 December 2026):
 
 - **Coverage and toolchain.** Guillotine is an Ethereum Virtual Machine in Zig `0.17.1`, the same
-  version Silo's engine uses. It passes the official Ethereum Execution Spec Tests through Osaka
+  version Skerne's engine uses. It passes the official Ethereum Execution Spec Tests through Osaka
   (`66,652 / 66,652`), includes Base and OP Stack L2 execution in its `layer2` module (Bedrock
   through Jovian, with L1 data and operator fees), and handles EIP-7702 authorization lists.
 - **Fit for `transaction-guard`.** The Node and Tevm sketch above noted that starting Node per

@@ -21,7 +21,7 @@ The options:
 - Count it as "shows". The opinion appears in the app, like an alert. It costs the kind its meaning:
   what an extension shows wastes your attention at worst, while an opinion can trigger a precaution
   that pauses a computer.
-- Keep three kinds. Only Silo's own classifiers give opinions. It costs every judgement Silo did not
+- Keep three kinds. Only Skerne's own classifiers give opinions. It costs every judgement Skerne did not
   think of: an extension could only alert you, and no precaution could act on what it found.
 
 Recommended: a fourth kind. polarzero asked for a list like the scopes of a GitHub token, and an opinion

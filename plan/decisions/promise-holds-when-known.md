@@ -2,7 +2,7 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. An agent in main reads your rules on screen and Silo's source,
+An agent's part, 22 November 2026. An agent in main reads your rules on screen and Skerne's source,
 which is public. It now knows that every push to GitHub is held for your answer.
 
 The options:
@@ -14,7 +14,7 @@ The options:
 - Case by case. Only rules carry the sentence, as polarzero said it. It costs the other promises, about
   budgets, the record or going back, which could then rest on the agent not knowing.
 
-Recommended: a principle. Silo's source and the user's rules are readable, so a promise that needs
+Recommended: a principle. Skerne's source and the user's rules are readable, so a promise that needs
 them hidden is not one. Security engineers know this as no security through obscurity.
 
 ## Notes

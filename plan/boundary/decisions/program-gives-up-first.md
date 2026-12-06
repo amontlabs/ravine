@@ -1,9 +1,9 @@
-# What does Silo see when an agent program gives up on a hold
+# What does Skerne see when an agent program gives up on a hold
 
 ## The choice
 
 An agent's part, 22 November 2026. A rule holds a push from main to github.com, and an ask waits in
-your Silo app. Thirty seconds in, the agent program gives up on the command and closes its
+your Skerne app. Thirty seconds in, the agent program gives up on the command and closes its
 connection.
 
 The options:
@@ -34,6 +34,6 @@ happened. No case gave up without closing.
   model "stopped after reaching its background time limit".
 - Codex killed a held `curl` when its turn ended, after 10 or 30 seconds in these runs, because the
   fake model ended the turn instead of waiting on the command.
-- pip closed each try at 15 seconds, then sent the same request again. To Silo that is a close
+- pip closed each try at 15 seconds, then sent the same request again. To Skerne that is a close
   followed by a new request, which this answer ends and the next one starts again. That is the
   case `hold-limit-length` proposes to join to the open ask.

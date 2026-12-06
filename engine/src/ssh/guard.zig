@@ -1,7 +1,7 @@
-//! What `silo proxy` checks before it hands a connection over. The computer is hostile to the
+//! What `skerne proxy` checks before it hands a connection over. The computer is hostile to the
 //! extent its `sshd` is the agent's, and an ssh command line can turn on, for one connection,
 //! what the managed entry turns off. So the check reads the settings ssh will use (`ssh -G`,
-//! with the arguments of the ssh that started `silo proxy`) and refuses, whatever the file said:
+//! with the arguments of the ssh that started `skerne proxy`) and refuses, whatever the file said:
 //!
 //! - `ForwardAgent`, `ForwardX11` and `ForwardX11Trusted` anything but `no`: the computer would
 //!   use the Mac's keys or its screen;
@@ -9,7 +9,7 @@
 //!   computer would use the Mac's network, with nothing in the record (S4);
 //! - `Tunnel` anything but `no`: a network device in the Mac (`-w`);
 //! - `ControlMaster` anything but `no`, or a `ControlPath` other than `none`: a later `ssh -O
-//!   forward` through the shared connection starts no `silo proxy` and passes no check (S3);
+//!   forward` through the shared connection starts no `skerne proxy` and passes no check (S3);
 //! - a `SendEnv` or `SetEnv` of anything beyond `LANG`, `LC_*` and `GIT_PROTOCOL` (git sends it
 //!   so that a server speaks protocol 2), which the policy lists as allowed: values of the Mac
 //!   would be sent to a computer whose `sshd` accepts them (S5);
@@ -17,7 +17,7 @@
 //!   it is off or the escape character is none;
 //! - a way to sign in other than the key (a password, a keyboard prompt the computer writes), a
 //!   host key check weaker than `yes`, an agent, delegated credentials, and a proxy command that
-//!   is not `silo proxy` of the computer asked for (S2): the entry sets them, and an option on
+//!   is not `skerne proxy` of the computer asked for (S2): the entry sets them, and an option on
 //!   the command line could turn them back on;
 //!
 //! A local forward (`-L`) and a dynamic one (`-D`) listen on the Mac and carry nothing of it into
@@ -32,8 +32,8 @@ pub const Policy = struct {
     /// Names or patterns of variables that may be sent besides `LANG`, `LC_*` and git's
     /// `GIT_PROTOCOL`, as ssh writes them in `SendEnv`. None unless the user said so.
     extra_env: []const []const u8 = &.{},
-    /// The computer `silo proxy` was given: the connection must run the proxy of that computer.
-    /// Null for an ssh that only jumped through one, which runs no proxy of Silo's.
+    /// The computer `skerne proxy` was given: the connection must run the proxy of that computer.
+    /// Null for an ssh that only jumped through one, which runs no proxy of Skerne's.
     computer: ?u64 = null,
 };
 
@@ -56,7 +56,7 @@ pub const Reason = enum {
     host_key_checking,
     delegated_credentials,
     identity_agent,
-    /// The connection does not run `silo proxy` of the computer it was started for.
+    /// The connection does not run `skerne proxy` of the computer it was started for.
     other_computer,
     /// A setting the check needs is not in what ssh printed.
     missing_setting,
@@ -315,7 +315,7 @@ pub fn describe(w: *std.Io.Writer, r: Refusal) std.Io.Writer.Error!void {
         .set_env => try w.print("the connection sets the variable {s} in the computer ({s}). Only LANG, LC_* and GIT_PROTOCOL are set, and what you allow with --allow-env. Remove it from SetEnv.", .{ r.value, r.key }),
         .escape_commandline => try w.print("the connection allows the escape command line ({s} {s}), through which a forward can be added later. Run it with EnableEscapeCommandline no.", .{ r.key, r.value }),
         .password_login, .keyboard_login, .login_methods => try w.print("the connection may sign in with a password or a keyboard prompt the computer writes ({s} {s}). Only the key is used: run it without that option.", .{ r.key, r.value }),
-        .host_key_checking => try w.print("the connection does not hold the computer to the host key Silo wrote ({s} {s}). Run it with StrictHostKeyChecking yes.", .{ r.key, r.value }),
+        .host_key_checking => try w.print("the connection does not hold the computer to the host key Skerne wrote ({s} {s}). Run it with StrictHostKeyChecking yes.", .{ r.key, r.value }),
         .delegated_credentials, .identity_agent => try w.print("the connection reaches for credentials of the Mac ({s} {s}). Run it with GSSAPIDelegateCredentials no and IdentityAgent none.", .{ r.key, r.value }),
         .other_computer => try w.print("the connection runs the proxy of another computer ({s} {s}).", .{ r.key, r.value }),
         .missing_setting => try w.print("ssh did not print its setting {s} as expected, so the connection is not allowed.", .{r.key}),
@@ -343,7 +343,7 @@ const plain =
     \\identityagent none
     \\enableescapecommandline no
     \\escapechar ~
-    \\proxycommand "/usr/local/bin/silo" proxy 1
+    \\proxycommand "/usr/local/bin/skerne" proxy 1
     \\sendenv LANG
     \\sendenv LC_*
     \\controlpersist no
@@ -506,7 +506,7 @@ fn liveOutput(td: *testdir.TestDir, after: []const u8, args: []const []const u8)
     return effective.run(testing.allocator, &live_out, "/usr/bin/ssh", argv[0 .. 3 + args.len]);
 }
 
-/// The policy `silo proxy` runs with for computer 1.
+/// The policy `skerne proxy` runs with for computer 1.
 const policy_one: Policy = .{ .computer = 1 };
 
 fn judgeLive(td: *testdir.TestDir, after: []const u8, args: []const []const u8) !Verdict {
@@ -554,10 +554,10 @@ test "live: the agent, X11, remote forwards, tunnels and shared connections are 
     try expectLive(.control_master, "", &.{"-M"});
     try expectLive(.control_master, "", &.{ "-o", "ControlMaster=yes" });
     try expectLive(.control_master, "", &.{ "-o", "ControlMaster=auto" });
-    try expectLive(.control_path, "", &.{ "-S", "/tmp/silo-m" });
-    try expectLive(.control_path, "", &.{ "-o", "ControlPath=/tmp/silo-m" });
+    try expectLive(.control_path, "", &.{ "-S", "/tmp/skerne-m" });
+    try expectLive(.control_path, "", &.{ "-o", "ControlPath=/tmp/skerne-m" });
     // `-M -S`, the two together.
-    try expectLive(.control_master, "", &.{ "-M", "-S", "/tmp/silo-m" });
+    try expectLive(.control_master, "", &.{ "-M", "-S", "/tmp/skerne-m" });
 }
 
 test "live: variables of the Mac sent to the computer are refused and the pattern is named" {
@@ -595,8 +595,8 @@ test "live: the entry turns off the ways to sign in that the computer could ask"
         "gssapidelegatecredentials no\n",
         "addkeystoagent false\n",
         "proxyusefdpass yes\n",
-        "proxycommand \"/usr/local/bin/silo\" proxy 1\n",
-        "hostkeyalias silo-1\n",
+        "proxycommand \"/usr/local/bin/skerne\" proxy 1\n",
+        "hostkeyalias skerne-1\n",
         "controlpersist no\n",
     }) |want| {
         var found = false;
@@ -689,9 +689,9 @@ const atoms = [_]Atom{
     .{ .args = &.{ "-R", "9999:localhost:22" }, .refused = true },
     .{ .args = &.{ "-w", "1:1" }, .refused = true },
     .{ .args = &.{"-M"}, .refused = true },
-    .{ .args = &.{ "-S", "/tmp/silo-m" }, .refused = true },
+    .{ .args = &.{ "-S", "/tmp/skerne-m" }, .refused = true },
     .{ .args = &.{ "-o", "ControlMaster=auto" }, .refused = true },
-    .{ .args = &.{ "-o", "ControlPath=/tmp/silo-m" }, .refused = true },
+    .{ .args = &.{ "-o", "ControlPath=/tmp/skerne-m" }, .refused = true },
     .{ .args = &.{ "-o", "SendEnv=FOO" }, .refused = true },
     .{ .args = &.{ "-o", "SetEnv=FOO=1" }, .refused = true },
     .{ .args = &.{ "-o", "ForwardAgent=yes" }, .refused = true },
@@ -860,26 +860,26 @@ test "the proxy command must run the proxy of the computer asked for" {
         .refused => return error.TestUnexpectedResult,
     }
     inline for (.{
-        "proxycommand \"/usr/local/bin/silo\" proxy 2",
-        "proxycommand \"/usr/local/bin/silo\" proxy 12",
-        "proxycommand \"/usr/local/bin/silo\" proxy 10",
+        "proxycommand \"/usr/local/bin/skerne\" proxy 2",
+        "proxycommand \"/usr/local/bin/skerne\" proxy 12",
+        "proxycommand \"/usr/local/bin/skerne\" proxy 10",
         "proxycommand nc %h %p",
-        "proxycommand \"/usr/local/bin/silo\" proxy",
-        "proxycommand \"/usr/local/bin/silo\" proxy x 1",
-        "proxycommand \"/usr/local/bin/silo\" proxyy 1",
+        "proxycommand \"/usr/local/bin/skerne\" proxy",
+        "proxycommand \"/usr/local/bin/skerne\" proxy x 1",
+        "proxycommand \"/usr/local/bin/skerne\" proxyy 1",
     }) |line| {
-        switch (judge(swap("proxycommand \"/usr/local/bin/silo\" proxy 1", line), one)) {
+        switch (judge(swap("proxycommand \"/usr/local/bin/skerne\" proxy 1", line), one)) {
             .refused => |r| try testing.expectEqual(Reason.other_computer, r.reason),
             .allowed => return error.TestUnexpectedResult,
         }
     }
-    // No proxy command at all: not an entry of Silo's.
-    switch (judge(swap("proxycommand \"/usr/local/bin/silo\" proxy 1\n", ""), one)) {
+    // No proxy command at all: not an entry of Skerne's.
+    switch (judge(swap("proxycommand \"/usr/local/bin/skerne\" proxy 1\n", ""), one)) {
         .refused => |r| try testing.expectEqual(Reason.other_computer, r.reason),
         .allowed => return error.TestUnexpectedResult,
     }
     // After the id come the flags of the entry.
-    switch (judge(swap("proxy 1", "proxy 1 --data \"/Users/me/Library/Application Support/Silo\" --allow-env AWS_REGION"), one)) {
+    switch (judge(swap("proxy 1", "proxy 1 --data \"/Users/me/Library/Application Support/Skerne\" --allow-env AWS_REGION"), one)) {
         .allowed => {},
         .refused => return error.TestUnexpectedResult,
     }

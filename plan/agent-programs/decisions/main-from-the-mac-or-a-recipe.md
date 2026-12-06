@@ -14,7 +14,7 @@ The options:
 - A copy of your Mac's user. Main gets your whole user account, as Migration Assistant would move it
   to a new Mac. It costs what comes with it: every login, key and file you forgot you had, in a
   computer where agents have full access, and a main that cannot be made again.
-- A guided recipe from scratch. Silo asks which programs and tools you want and ignores your Mac. It
+- A guided recipe from scratch. Skerne asks which programs and tools you want and ignores your Mac. It
   costs setting up your habits again by hand.
 
 Recommended: a recipe written from your Mac. You keep your setup, main can be made again if it

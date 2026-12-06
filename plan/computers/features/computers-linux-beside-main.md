@@ -3,7 +3,7 @@
 ## The choice
 
 An agent's part, 22 November 2026. An agent in main wants to run the tests of `~/work/app` on Linux,
-with a Postgres in Docker. Silo makes a Linux computer from the repository's recipe and hands it a
+with a Postgres in Docker. Skerne makes a Linux computer from the repository's recipe and hands it a
 commit of main's current work.
 
 The options:

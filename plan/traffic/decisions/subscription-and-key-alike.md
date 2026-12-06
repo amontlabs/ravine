@@ -1,4 +1,4 @@
-# Does a subscription sign-in change how Silo reads traffic
+# Does a subscription sign-in change how Skerne reads traffic
 
 polarzero said this, on 18 November 2026.
 

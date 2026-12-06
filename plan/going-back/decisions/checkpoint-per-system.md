@@ -12,10 +12,10 @@ test 01.
 
 The options:
 
-- From Silo's own list of the blocks written where Silo carries the writes, and a clone where it does
+- From Skerne's own list of the blocks written where Skerne carries the writes, and a clone where it does
   not (recommended). #365's prototype: the checkpoint's moment under 1 µs, the longest write during
   a checkpoint 0.16 to 0.31 seconds, and every checkpoint held exactly the writes up to its moment.
-  #366 agrees on a Linux host. It costs a block layer of Silo's own in the path of every write, and
+  #366 agrees on a Linux host. It costs a block layer of Skerne's own in the path of every write, and
   for a macOS computer a disk served over NBD, which nobody has booted macOS from yet: Mac kit tests
   31 and 32 check it.
 - A clone of the image, as the earlier answer says. It costs main's writes stalling longer as main
@@ -23,7 +23,7 @@ The options:
 - A volume snapshot. The fastest on Btrfs, but an APFS snapshot needs an entitlement Apple grants
   only to backup apps.
 
-Recommended: the list of blocks where Silo carries the writes. Until tests 31 and 32 pass, the clone
+Recommended: the list of blocks where Skerne carries the writes. Until tests 31 and 32 pass, the clone
 stays the way on a Mac, and if it stalls main's writes on APFS as on XFS, a checkpoint at each turn
 needs #352's minimum gap. DiskImageKit layers per checkpoint are not an option: #352 read UTM's source,
 and the layers of a running disk cannot change.
@@ -32,7 +32,7 @@ and the layers of a running disk cannot change.
 
 The choice as it stood before 25 November 2026. The answer it recommended is now an option of the choice above.
 
-An agent's part, 22 November 2026. At 14:00 Silo takes a checkpoint of main while a dev server runs
+An agent's part, 22 November 2026. At 14:00 Skerne takes a checkpoint of main while a dev server runs
 on port 3000 and Claude Code is in the middle of a reply. At 15:00 you restore main to 14:00.
 
 The options:
@@ -74,15 +74,15 @@ A stand-in for the computer writes 4 KiB blocks, 1,000 a second; its usual write
 - **A clone of the image (the answer).** Every write waited 9.2 to 11.8 s per checkpoint, the whole
   clone, and with a checkpoint at each turn the turn waits as long. How long on APFS is #359's
   test 01.
-- **Silo sees the writes.** Silo marks each block written in a bitmap, where the writes pass: in
-  libkrun's virtio-blk for a Linux computer (Silo patches libkrun already, `libkrun-patches`), or
-  in a disk Silo serves over NBD for a macOS computer, which Apple's framework allows
+- **Skerne sees the writes.** Skerne marks each block written in a bitmap, where the writes pass: in
+  libkrun's virtio-blk for a Linux computer (Skerne patches libkrun already, `libkrun-patches`), or
+  in a disk Skerne serves over NBD for a macOS computer, which Apple's framework allows
   (`VZNetworkBlockDeviceStorageDeviceAttachment`, macOS 14). The checkpoint's moment is a swap of
-  two bitmaps between two writes, under 1 µs; Silo then copies the marked blocks into a clone of
+  two bitmaps between two writes, under 1 µs; Skerne then copies the marked blocks into a clone of
   the last checkpoint, and a write to a block not yet copied copies it first. The longest write
   during a checkpoint was 0.16 to 0.31 s, and every checkpoint held exactly the writes up to its
   moment. The bitmap is also the list of blocks each checkpoint changed. It costs a block layer of
-  Silo's own in the path of every write, and for a macOS computer the NBD route, which nobody has
+  Skerne's own in the path of every write, and for a macOS computer the NBD route, which nobody has
   shown to boot macOS or measured on a Mac.
 - **A volume snapshot.** The best on a Linux host with Btrfs (0.42 to 0.56 s, writes waiting up to
   0.37 s), but on a Mac an APFS snapshot needs an entitlement Apple grants only to backup apps.
@@ -98,8 +98,8 @@ stopped anyway.
 
 A challenge to the answer, on that case: "taken from outside the computer by the same means as a
 fork's disk" ties a checkpoint to a clone of the image, and the clone is what makes main wait,
-longer as main ages. The proposal: a checkpoint is taken from Silo's own record of the blocks
-written where Silo sees them, and by a clone where it does not; the "to find out" becomes the three
+longer as main ages. The proposal: a checkpoint is taken from Skerne's own record of the blocks
+written where Skerne sees them, and by a clone where it does not; the "to find out" becomes the three
 Mac tests in the research's README (a clone of a file sharing blocks with the live image, an NBD
 disk under a macOS computer, and what a write refused for lack of space does to the computer).
 
@@ -151,7 +151,7 @@ copy-on-write semantics for snapshots". Writes go to the top layer, read-only la
 by multiple concurrent stacks", and the stack is attached with
 `VZDiskImageStorageDeviceAttachment(diskImage:)`.
 
-For Silo: a checkpoint is a new empty top layer, and the layer below stops changing, so nothing is
+For Skerne: a checkpoint is a new empty top layer, and the layer below stops changing, so nothing is
 copied and no clone of a large file is needed while the computer runs. A fork is a new top layer
 over the same layers (`fork-shares-disk-blocks`). The cost is the depth: Apple says "shallow stacks
 perform better", so checkpoints every few minutes need layers merged in the background, and a
@@ -168,7 +168,7 @@ disk that shares blocks with it", so the answer as written excludes it. Proposed
 "On every system, a checkpoint is a copy of the computer's disk at one moment, taken from outside
 the computer: either a copy that shares blocks with the disk, by the same means as a fork's disk
 (`fork-shares-disk-blocks`), or the blocks the computer overwrites after that moment, copied just
-before each write, where Silo sees the computer's writes." Silo sees them for a Linux computer
+before each write, where Skerne sees the computer's writes." Skerne sees them for a Linux computer
 through a hook in libkrun's block device, and for a macOS computer only if its disk is served over
 NBD.
 
@@ -186,13 +186,13 @@ checkpoints failed every time without the rule and passed every time with it. Th
 hook's documented promise that no other change happens while it runs; if libkrun ever writes from
 several threads, the hook needs a second call after each write instead.
 
-## Compression needs checkpoints as Silo's own files
+## Compression needs checkpoints as Skerne's own files
 
 An agent's part, 25 November 2026, from `research/2026-11-25-checkpoint-disk-use/`. A 512 GB Mac with an agent rewriting 2 GiB an
 hour keeps 4.3 days of checkpoints under #389's limit. Compressed with zstd, the same blocks take
 24% of their size, and the same Mac keeps 26.3 days. An APFS clone cannot be compressed or
 deduplicated: APFS has no block dedup, and its file compression is undone when the file is written.
-So that gain exists only when checkpoints are files Silo writes, as in #365's `delta`.
+So that gain exists only when checkpoints are files Skerne writes, as in #365's `delta`.
 
 In #365's `delta`, the oldest checkpoint is still a clone. It held 25% of the checkpoints' space at
 2 GiB an hour and 68% on a macOS computer without TRIM, which brings the gain down to 13.3 days, and
@@ -203,17 +203,17 @@ which one compressed full copy renewed each week bounds.
 
 A challenge to the answer: "a copy of the computer's disk that shares blocks with it" would rule
 out compression. Proposed instead: a checkpoint is a file of the blocks it alone holds, written and
-compressed by Silo outside the computer, with one full compressed copy as an anchor.
+compressed by Skerne outside the computer, with one full compressed copy as an anchor.
 
 ## Where the drafts disagreed, third pass (integration)
 
 An agent's part, 25 November 2026, written while merging #397 to #412 onto #391 (`research/2026-11-25-integration-2/`).
 
-Three drafts challenge this answer from different sides, and they fit together. #381 asks that "a copy that shares blocks" also allow the blocks copied just before each write (#365's `delta`). #411 shows that only checkpoints written as Silo's own files can be compressed, which takes a 512 GB Mac from 4.3 to 26.3 days back, and that `delta`'s oldest checkpoint is still a clone, which keeps most of that gain away. #398 adds the rule for the write in flight at the checkpoint's moment. Recommended: one rewrite. Where Silo sees the computer's writes, a checkpoint is a compressed file of the blocks it alone holds, copied just before each write, with one full compressed copy as an anchor; a clone that shares blocks only where Silo does not see the writes.
+Three drafts challenge this answer from different sides, and they fit together. #381 asks that "a copy that shares blocks" also allow the blocks copied just before each write (#365's `delta`). #411 shows that only checkpoints written as Skerne's own files can be compressed, which takes a 512 GB Mac from 4.3 to 26.3 days back, and that `delta`'s oldest checkpoint is still a clone, which keeps most of that gain away. #398 adds the rule for the write in flight at the checkpoint's moment. Recommended: one rewrite. Where Skerne sees the computer's writes, a checkpoint is a compressed file of the blocks it alone holds, copied just before each write, with one full compressed copy as an anchor; a clone that shares blocks only where Skerne does not see the writes.
 
 ## Settled in the consolidation (27 November 2026)
 
-Settled, 27 November 2026, in the consolidation: the answer stands, the simpler of the two. A checkpoint is a list of written blocks where Silo carries the writes and a clone where it does not. Silo's own compressed files (#411), which reach about six times further back on a 512 GB Mac, are kept as the option to take if the reach of `thinning-checkpoints` proves too short on a real Mac.
+Settled, 27 November 2026, in the consolidation: the answer stands, the simpler of the two. A checkpoint is a list of written blocks where Skerne carries the writes and a clone where it does not. Skerne's own compressed files (#411), which reach about six times further back on a 512 GB Mac, are kept as the option to take if the reach of `thinning-checkpoints` proves too short on a real Mac.
 
 ## Measured on this Mac (30 November 2026)
 

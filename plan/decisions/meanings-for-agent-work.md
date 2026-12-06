@@ -11,7 +11,7 @@ The options:
 - Agent program said by what it does (recommended). "A program that runs a model and carries out
   what it asks for: Claude Code, Codex and the like." It is read as any program that does this, so
   one built on an agent SDK is an agent program too. It costs a wider word than the vendors'
-  programs Silo reads today.
+  programs Skerne reads today.
 - Agent program said by examples. "Claude Code, Codex and the like." It is read at once. It costs an
   answer each time someone asks whether a new vendor's program, or their own, is one.
 

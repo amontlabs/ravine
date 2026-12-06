@@ -1,7 +1,7 @@
 [
   {
     "word": "computer",
-    "means": "A virtual machine that Silo runs. It has macOS or Linux inside."
+    "means": "A virtual machine that Skerne runs. It has macOS or Linux inside."
   },
   {
     "word": "fork",
@@ -9,7 +9,7 @@
   },
   {
     "word": "boundary",
-    "means": "The edge of a computer. Everything that enters or leaves it passes through parts of Silo that run outside it.",
+    "means": "The edge of a computer. Everything that enters or leaves it passes through parts of Skerne that run outside it.",
     "not": [
       "wall"
     ]
@@ -23,11 +23,11 @@
   },
   {
     "word": "fact",
-    "means": "One thing Silo saw itself, from outside the computer. Written once."
+    "means": "One thing Skerne saw itself, from outside the computer. Written once."
   },
   {
     "word": "report",
-    "means": "One thing a program inside the computer told Silo. Written once. The agent can interfere with it."
+    "means": "One thing a program inside the computer told Skerne. Written once. The agent can interfere with it."
   },
   {
     "word": "opinion",

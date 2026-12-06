@@ -3,10 +3,10 @@
 ## The choice
 
 An agent's part, 27 November 2026. polarzero's principle is a strong core with few opinions, and
-opinionated extensions on top, some shipped with Silo. `mechanism-or-use` gives the test. Spend
+opinionated extensions on top, some shipped with Skerne. `mechanism-or-use` gives the test. Spend
 and budgets were the first to move (`spend-and-budgets-ship-as-an-extension`). What ships next
-decides what Silo looks like on the first day. It also tests the extension interface, since each
-of Silo's own extensions has to be written against it.
+decides what Skerne looks like on the first day. It also tests the extension interface, since each
+of Skerne's own extensions has to be written against it.
 
 The options:
 
@@ -28,7 +28,7 @@ Recommended: four that each use a different part of the interface.
 
 Receipts stay a view of the core for now. A receipt is made from the record, and which lines
 matter in it is a position, so it belongs with these. No tool lets an extension write a document
-or add output to the `silo` command yet. To find out.
+or add output to the `skerne` command yet. To find out.
 
 ## Update, 30 November 2026
 

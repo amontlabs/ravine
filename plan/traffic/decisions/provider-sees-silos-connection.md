@@ -1,16 +1,16 @@
-# Does a provider treat a subscription's traffic differently when Silo's network stack makes the connection
+# Does a provider treat a subscription's traffic differently when Skerne's network stack makes the connection
 
 ## The choice
 
 An agent's part, 22 November 2026. You use Claude Code on your Max plan in main all day. Anthropic
-sees each connection made by Silo and not by Claude Code itself, as it would behind a company's
+sees each connection made by Skerne and not by Claude Code itself, as it would behind a company's
 inspecting proxy. One short test on 19 November got normal answers from Anthropic and from OpenAI.
 
 The options:
 
-- Your own plan, watched (recommended). Silo records every answer from a provider that is not a
+- Your own plan, watched (recommended). Skerne records every answer from a provider that is not a
   normal reply: a challenge, a refused sign-in, an unusual error or limit. These are compared with
-  the same programs used without Silo. At the first difference, or a warning from a provider, you
+  the same programs used without Skerne. At the first difference, or a warning from a provider, you
   decide before anything more is built on reading a subscription. It costs the risk on the plan you
   work with: a provider that dislikes the connection could limit it or suspend it.
 - A second plan first. A separate subscription carries the risk while the comparison runs, and your
@@ -22,7 +22,7 @@ Claude Code, and OpenAI gives Codex a setting for one, so this is a setup both a
 
 ## Notes
 
-To find out. One point is specific to a subscription. The provider then sees a connection made by Silo's network stack and not by the agent program, as it does behind any company's inspecting proxy.
+To find out. One point is specific to a subscription. The provider then sees a connection made by Skerne's network stack and not by the agent program, as it does behind any company's inspecting proxy.
 
 In the first test of 19 November 2026 both providers answered normally to a connection the proxy had opened (`reading-each-agent-program`).
 
@@ -43,8 +43,8 @@ in the project's files, under `research/2026-11-24-ja4/`.
 | node 22 `fetch` | `t13d5212h1_b262b3658495_8e6e362c5eac` | `http/1.1` |
 | curl 8.5 | `t13d3112h2_e8f1e7e78f70_b26ce05bbdd6` | `h2`, `http/1.1` |
 
-- Through Silo, the provider sees the spike's fingerprint, not the program's. To a provider that
-  looks, every Silo user's Claude Code and Codex look like one other client.
+- Through Skerne, the provider sees the spike's fingerprint, not the program's. To a provider that
+  looks, every Skerne user's Claude Code and Codex look like one other client.
 - The boundary can offer the program's own ClientHello instead. OpenSSL, set with Claude Code's
   ciphers, signature schemes and options, came within one difference: OpenSSL signals secure
   renegotiation with a cipher value (`00ff`) where Claude Code sends an extension (`ff01`), and
@@ -54,7 +54,7 @@ in the project's files, under `research/2026-11-24-ja4/`.
   is one more difference that is easy to drop.
 
 A proposal: the boundary connects upstream with the ClientHello of the program it carries, read
-from the connection the program opened, so that the provider sees what it would see without Silo.
+from the connection the program opened, so that the provider sees what it would see without Skerne.
 Whether that is worth a second TLS library is the owner's to weigh, against the risk this entry
 watches for. A plainly different fingerprint is also what any company's inspecting proxy shows.
 
@@ -62,5 +62,5 @@ watches for. A plainly different fingerprint is also what any company's inspecti
 
 An agent's part, from `research/2026-11-25-key-or-plan/`. Under `claude-key-or-plan`, a computer
 set for a plan has its connections to api.anthropic.com passed on from the program's own TLS
-handshake, so Anthropic sees Claude Code's fingerprint there, not Silo's. Only computers whose
-Anthropic traffic Silo reads show Silo's.
+handshake, so Anthropic sees Claude Code's fingerprint there, not Skerne's. Only computers whose
+Anthropic traffic Skerne reads show Skerne's.

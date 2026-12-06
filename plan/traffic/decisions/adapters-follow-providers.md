@@ -1,4 +1,4 @@
-# Do Silo's adapters follow agent programs or model providers
+# Do Skerne's adapters follow agent programs or model providers
 
 ## Challenged, 25 November 2026
 

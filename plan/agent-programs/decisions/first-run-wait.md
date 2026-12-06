@@ -2,15 +2,15 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. You install Silo. Before main exists, macOS has to download more
+An agent's part, 22 November 2026. You install Skerne. Before main exists, macOS has to download more
 than 10 GB and then install.
 
 The options:
 
 - Ask during the wait (recommended). The first run asks what to bring in, how main's network starts
   and which rules to switch on while the download runs, and shows how far it is. Main is ready when
-  the install ends. It costs answering before main exists, from what Silo found on your Mac.
-- Progress and a tour. The first run shows the progress and a short tour of Silo, and asks its
+  the install ends. It costs answering before main exists, from what Skerne found on your Mac.
+- Progress and a tour. The first run shows the progress and a short tour of Skerne, and asks its
   questions once main is installed. It costs a second wait, after the questions, before main is
   ready.
 

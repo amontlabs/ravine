@@ -1,4 +1,4 @@
-# Does Silo open the model's hidden reasoning
+# Does Skerne open the model's hidden reasoning
 
 ## The choice
 
@@ -14,7 +14,7 @@ The options:
 - Keep no thinking at all. The record says only that thinking passed, and its size, even for the
   summary. It costs the best clue to why an agent did something, when you look back at a turn.
 
-Recommended: keep what is plain. Silo never tries to open the sealed part, which it has no key for
+Recommended: keep what is plain. Skerne never tries to open the sealed part, which it has no key for
 and which OpenAI's policies forbid trying to extract.
 
 ## Notes

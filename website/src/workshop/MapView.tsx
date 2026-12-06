@@ -66,7 +66,7 @@ export function MapView({
   const valWidth = plan.validatedCount > 0 ? Math.max(12, valRatio) : 0;
 
   return (
-    <section className="ws-map-card" aria-label="Silo architecture map">
+    <section className="ws-map-card" aria-label="Skerne architecture map">
       {plan.hasMap ? (
         <div className="ws-map-diagram">
           <div className="ws-map-top">
@@ -78,23 +78,23 @@ export function MapView({
             </div>
           </div>
 
-          <svg className="ws-map-svg" viewBox="0 0 980 464" role="img" aria-label="Silo spatial architecture map">
+          <svg className="ws-map-svg" viewBox="0 0 980 464" role="img" aria-label="Skerne spatial architecture map">
             <defs>
               <pattern id="ws-field" width="14" height="14" patternUnits="userSpaceOnUse">
                 <circle className="z-dot" cx="7" cy="7" r="0.9" />
               </pattern>
             </defs>
 
-            {/* OUTSIDE · YOUR MAC: the calm field of points Silo's own parts sit on */}
+            {/* OUTSIDE · YOUR MAC: the calm field of points Skerne's own parts sit on */}
             <rect className="z-field" x="10" y="44" width="392" height="348" />
             <text className="z-tag" x="24" y="30">your Mac</text>
 
-            {/* INSIDE: one membrane, doubled once Silo holds it */}
+            {/* INSIDE: one membrane, doubled once Skerne holds it */}
             <rect className="z-vm-2" x="414" y="44" width="234" height="314" rx="40" />
             <rect className="z-vm" x="420" y="50" width="222" height="302" rx="34" />
             <text className="z-tag" x="531" y="30" textAnchor="middle">computers</text>
 
-            {/* THE BOUNDARY: two rails; Silo's control sits on them where calls cross */}
+            {/* THE BOUNDARY: two rails; Skerne's control sits on them where calls cross */}
             <path className="z-rail" d="M664 44 V358" />
             <path className="z-rail" d="M818 44 V358" />
             <text className="z-tag z-tag-hot" x="741" y="30" textAnchor="middle">boundary</text>
@@ -248,7 +248,7 @@ export function MapView({
         </div>
       ) : null}
 
-      {/* Mobile card stack (or primary selector for non-Silo fixture plans) */}
+      {/* Mobile card stack (or primary selector for non-Skerne fixture plans) */}
       <div className={`ws-mobile-parts${plan.hasMap ? '' : ' is-always'}`}>
         {plan.parts.map((item) => {
           const isChecking = item.part.id === 'checking';

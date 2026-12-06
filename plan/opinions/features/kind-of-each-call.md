@@ -9,8 +9,8 @@ that change something stand out.
 
 The options:
 
-- Build it (recommended). Each request gets its kind, as Silo's opinion. It costs some wrong kinds:
-  a request to an API Silo does not know shows as other, and a POST that only searches can show as
+- Build it (recommended). Each request gets its kind, as Skerne's opinion. It costs some wrong kinds:
+  a request to an API Skerne does not know shows as other, and a POST that only searches can show as
   changing something.
 - Leave it out. Network lists hosts and counts only. It costs the sorting: you tell the model and
   the package registry from a deploy yourself, and no precaution can hold what changes something
@@ -21,9 +21,9 @@ among a thousand that only fetch.
 
 ## Notes
 
-Which requests change something elsewhere is not a fact. From outside the computer Silo sees a
+Which requests change something elsewhere is not a fact. From outside the computer Skerne sees a
 request, not what it changed on someone else's server. So an outside action is this classifier's
-opinion, and Silo lists outside actions marked as that opinion. The list can miss one or hold one
+opinion, and Skerne lists outside actions marked as that opinion. The list can miss one or hold one
 wrongly.
 
 One use: before you restore main to 14:00, you want to know what an agent did after 14:00 that a

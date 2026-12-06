@@ -15,10 +15,10 @@ The options:
 
 - The reader in the core, the lists in an extension (recommended). The lists are rules, so they
   are data, shown before you install them (`rules-are-data`), and the extension needs no computer.
-  Someone can ship the list for a provider Silo does not cover. It costs keeping the reader's
+  Someone can ship the list for a provider Skerne does not cover. It costs keeping the reader's
   formats general, with JSON-RPC added for `transaction-guard`.
 - All of it in the core, as `operation-of-a-request` and `outcome-of-a-call` read today. It costs
-  a release of Silo for every vendor's new API.
+  a release of Skerne for every vendor's new API.
 - All of it in an extension's computer, parsing included. It costs speed on every request, and a
   rule could no longer be exact about an operation.
 

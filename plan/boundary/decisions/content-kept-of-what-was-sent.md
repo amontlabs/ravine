@@ -12,12 +12,12 @@ POSTs of similar size to github.com. The boundary already reads the method of th
 
 The options:
 
-- Keep the method, the host and the path of each request Silo reads, the length of its query
+- Keep the method, the host and the path of each request Skerne reads, the length of its query
   string, and for a push the branches it moved; of the rest, sizes (recommended). It costs what a
   path can hold: `/users/jane@example.com` puts an address in the record. The query string, which
   more often holds a token or personal data, stays out.
 - Sizes only, as the earlier answer says. It costs every case above.
-- Keep the whole request. It costs the record holding bodies Silo has no reason to keep.
+- Keep the whole request. It costs the record holding bodies Skerne has no reason to keep.
 
 Recommended: method, host, path, and the branches of a push. The earlier notes do not weigh this
 case. The property `record-shows-what-was-sent` changes with the answer.
@@ -27,8 +27,8 @@ case. The property `record-shows-what-was-sent` changes with the answer.
 The choice as it stood before 25 November 2026. The answer it recommended is now an option of the choice above.
 
 An agent's part, 22 November 2026. An agent pushes a private repository to GitHub with your token,
-and you later want to know what left. Silo opens that connection to put the token in, and the
-promise in force says that the record shows what was sent for the traffic Silo opens.
+and you later want to know what left. Skerne opens that connection to put the token in, and the
+promise in force says that the record shows what was sent for the traffic Skerne opens.
 
 The options:
 

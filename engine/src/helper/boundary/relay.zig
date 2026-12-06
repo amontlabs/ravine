@@ -75,7 +75,7 @@ pub const Applied = struct {
     gpa: std.mem.Allocator,
     cfg: config.Config,
     host_sets: []HostSet = &.{},
-    /// Every placeholder Silo gave any computer, to note where one is seen.
+    /// Every placeholder Skerne gave any computer, to note where one is seen.
     placeholders: ?match.Set = null,
     /// Every value of this policy, for the record's last search.
     values: ?match.Set = null,
@@ -387,9 +387,9 @@ pub const Shared = struct {
     next_id: std.atomic.Value(u64) = .init(1),
     /// The format decoders of model calls, as the helper hands them over.
     decoders: ?model.Decoders = null,
-    /// Every address Silo's resolver gave, with the host it answered (`name-lookups`).
+    /// Every address Skerne's resolver gave, with the host it answered (`name-lookups`).
     resolved: dns.ResolvedCache = .{},
-    /// Where Silo's resolver, and the boundary's own lookups, ask.
+    /// Where Skerne's resolver, and the boundary's own lookups, ask.
     upstream: dns.Upstream = .{},
     /// How the boundary connects to hosts: always held to the deny list and the default route,
     /// but in tests that reach a fixture on loopback.
@@ -418,7 +418,7 @@ pub const Shared = struct {
             .gpa = gpa,
             .record = record,
             .policies = Policies.init(gpa, record, first),
-            .authority = try mint.Authority.create(gpa, authority_seed, "Silo authority", now, 3650),
+            .authority = try mint.Authority.create(gpa, authority_seed, "Skerne authority", now, 3650),
             .leaf_key = mint.KeyPair.generateDeterministic(leaf_seed) catch return error.KeyFailed,
             .server_ctx = server_ctx,
             .client_ctx = client_ctx,
@@ -427,7 +427,7 @@ pub const Shared = struct {
         return self;
     }
 
-    /// Silo's resolver for this computer, answering by the policy in force and writing what it
+    /// Skerne's resolver for this computer, answering by the policy in force and writing what it
     /// answered to the record. It holds `self`, which must outlive it.
     pub fn resolver(self: *Shared) dns.Resolver {
         return .{
@@ -455,7 +455,7 @@ pub const Shared = struct {
         self.record.write("\"kind\":\"first-seen-host\",\"host\":\"{s}\"", .{rec.esc(&esc_buf, name)});
     }
 
-    /// Whether a limited computer may connect to `a` for `host`: Silo's resolver gave it.
+    /// Whether a limited computer may connect to `a` for `host`: Skerne's resolver gave it.
     fn resolvedFor(self: *Shared, a: net.Address, host: []const u8) bool {
         if (builtin.is_test and self.test_any_resolved) return true;
         return self.resolved.allows(a, host);
@@ -836,7 +836,7 @@ const Connection = struct {
         host_z[self.host.len] = 0;
         const host = host_z[0..self.host.len :0];
         // Where the host is reached. An open computer's, at the address it asked for: a fact.
-        // A limited computer's, at an address Silo's resolver gave for the host its hello names,
+        // A limited computer's, at an address Skerne's resolver gave for the host its hello names,
         // and no other (`name-lookups`). A host the configuration places is reached there.
         const address: net.Address = switch (cfg.mode) {
             .open => self.asked orelse cfg.addressOf(self.host) orelse self.lookUp(host, &hello) orelse return,
@@ -881,7 +881,7 @@ const Connection = struct {
         }
     }
 
-    /// Looks the host up with Silo's resolver; refuses the connection and returns null when it
+    /// Looks the host up with Skerne's resolver; refuses the connection and returns null when it
     /// has no address a connection may reach.
     fn lookUp(self: *Connection, host: []const u8, hello: *const clienthello.Hello) ?net.Address {
         var up = self.shared.upstream;
@@ -1339,7 +1339,7 @@ const Exchange = struct {
     fn answer(self: *Exchange, status: []const u8, why: []const u8) void {
         var buf: [512]u8 = undefined;
         var body_buf: [200]u8 = undefined;
-        const body = std.fmt.bufPrint(&body_buf, "Silo did not forward this: {s}.\n", .{why}) catch return;
+        const body = std.fmt.bufPrint(&body_buf, "Skerne did not forward this: {s}.\n", .{why}) catch return;
         const text = std.fmt.bufPrint(&buf, "HTTP/1.1 {s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, body.len, body }) catch return;
         bestEffort(self.conn.client.writeAll(text, idle_ms));
     }
@@ -1403,7 +1403,7 @@ const Exchange = struct {
             .limited => config.Config.inList(self.applied.cfg.model_hosts, self.conn.host),
             .open, .closed => false,
         };
-        // A credential of the program's own is noted on every host Silo reads
+        // A credential of the program's own is noted on every host Skerne reads
         // (`foreign-credential-on-a-secret-host`), and refused only on a limited computer's
         // model host.
         if (self.foreignCredential(head, &request)) |place| {
@@ -1448,7 +1448,7 @@ const Exchange = struct {
         var out_head = swapped.head;
         const searched = if (self.host_set) |_| true else false;
         if (request.fields.upgrade_websocket and searched) {
-            // A host Silo searches is offered no WebSocket extension: `permessage-deflate` would
+            // A host Skerne searches is offered no WebSocket extension: `permessage-deflate` would
             // compress what it sends back, which the frame search does not decode.
             if (out_head.ptr != self.out.ptr) {
                 std.mem.copyForwards(u8, self.out[0..out_head.len], out_head);
@@ -2886,7 +2886,7 @@ fn testSocketPath(buf: []u8, tag: []const u8) ![]const u8 {
     const dir = if (c.getenv("TMPDIR")) |d| std.mem.trimEnd(u8, std.mem.span(d), "/") else "/tmp";
     var rnd: [4]u8 = undefined;
     net.entropy(&rnd);
-    return std.fmt.bufPrint(buf, "{s}/silo-{s}-{x}.sock", .{ dir, tag, std.mem.readInt(u32, &rnd, .little) });
+    return std.fmt.bufPrint(buf, "{s}/skerne-{s}-{x}.sock", .{ dir, tag, std.mem.readInt(u32, &rnd, .little) });
 }
 
 /// Connects to the Unix socket at `path`.
@@ -2974,7 +2974,7 @@ test "a connection handed over on the Unix socket reaches the host the computer 
     try testing.expectEqual(@as(u32, 1), host.served.load(.acquire));
 }
 
-test "a limited computer's handoff reaches only an address Silo resolved for the host its hello names" {
+test "a limited computer's handoff reaches only an address Skerne resolved for the host its hello names" {
     var host: MockHost = .{};
     try host.start();
     defer host.stop();
@@ -2992,10 +2992,10 @@ test "a limited computer's handoff reaches only an address Silo resolved for the
     var buf: [4096]u8 = undefined;
     const denied = clienthello.alert(clienthello.alert_access_denied);
 
-    // An address Silo never gave: refused, nothing dialed.
+    // An address Skerne never gave: refused, nothing dialed.
     try testing.expectEqualSlices(u8, &denied, try handOff(path, dst, "example.com", &buf));
     try testing.expect(std.mem.find(u8, try h.lines(), "\"way\":\"refused\",\"why\":\"address-not-resolved-for-host\"") != null);
-    // Silo gave it for example.com: example.com reaches it, pypi.org, listed too, does not.
+    // Skerne gave it for example.com: example.com reaches it, pypi.org, listed too, does not.
     h.shared.resolved.put(dst, "example.com", 60);
     try testing.expect(std.mem.endsWith(u8, try handOff(path, dst, "example.com", &buf), "\r\n\r\nok"));
     try testing.expectEqualSlices(u8, &denied, try handOff(path, dst, "pypi.org", &buf));

@@ -19,7 +19,7 @@ The options:
 - A declaration is a report, and you answer it once (recommended). Twelve asks become one. The
   extension never hears from the agent: it reads the declaration in the record, like any report,
   so `extension-tools-for-agents` keeps its answer. It costs a new word and a way to write a
-  report from inside, through the `silo` command a computer already has
+  report from inside, through the `skerne` command a computer already has
   (`computer-reads-its-record`).
 - No declaration. Every transaction that moves value is held. It costs your attention, and the
   agent cannot say in advance what it will do.

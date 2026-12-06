@@ -49,7 +49,7 @@
       "engine/src/helper/boundary/test/track5_ported_test.zig",
       "engine/src/helper/boundary/record.zig",
       "engine/test/record_stream_test.zig",
-      "app/Tests/SiloAppTests/AppTracerTests.swift"
+      "app/Tests/SkerneAppTests/AppTracerTests.swift"
     ]
   },
   {

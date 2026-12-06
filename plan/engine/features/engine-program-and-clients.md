@@ -45,7 +45,7 @@ An agent's part, 2 December 2026. The engine is built; these are what the audits
   (`research/2026-12-01-server-socket-oom-and-cross-stack-audit`)
 - **Launched as a hostile process would launch it.** The simulator hands out descriptors from 3
   and runs one process, so it cannot show a bug at that edge: one failed write made the engine
-  refuse its own data. A check runs the built `silo-engine` with its standard descriptors closed,
+  refuse its own data. A check runs the built `skerne-engine` with its standard descriptors closed,
   beside a second engine with the lock file removed, with a FIFO in place of each file, and with
   SIGTERM at each step of its start. (`research/2026-12-01-sys-simsys-driver-wave4-audit`)
 - **An observation that changes the state is never refused.** The driver's 64 places refuse an

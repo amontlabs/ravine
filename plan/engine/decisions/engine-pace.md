@@ -9,8 +9,8 @@ The options:
 
 - Slowly on the engine (recommended). Each piece is researched, and tried in a small trial when
   nobody knows yet whether it works, before anything is built on it. It costs a longer wait before
-  you use Silo yourself, with little to show meanwhile.
-- The first usable Silo sooner. The engine is written from the plan and corrected as problems show.
+  you use Skerne yourself, with little to show meanwhile.
+- The first usable Skerne sooner. The engine is written from the plan and corrected as problems show.
   It costs rework underneath everything else: the record, the rules and the app all stand on the
   engine, and a wrong base is paid for in each of them.
 

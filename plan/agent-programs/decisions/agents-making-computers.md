@@ -12,7 +12,7 @@ The options:
   they spend counts against main's budget. It costs room on your Mac: a Mac runs only a few
   computers, and with main on macOS the fork takes the one other macOS computer Apple allows. When
   the Mac is full, the agent is told no, with the reason.
-- Only with your yes each time. Silo asks you before an agent makes a computer. It costs a wait for
+- Only with your yes each time. Skerne asks you before an agent makes a computer. It costs a wait for
   you each time, so the tests run only when you are there.
 - No. Only you make computers. It costs the agents the clean machine and the risky try: they do both
   in main, or wait for you.
@@ -32,11 +32,11 @@ No answer is put forward. How the agent's work there reaches the user is
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit`. Four gaps, from a model of the `silo` command inside a
+An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit`. Four gaps, from a model of the `skerne` command inside a
 computer:
 
 - Count every computer an agent made, running or stopped, and its disk, against a limit.
-- Say that the `silo` command inside a computer acts only on its own computer and the ones it made.
+- Say that the `skerne` command inside a computer acts only on its own computer and the ones it made.
 - Name the network mode in "never has more than".
 - The command is a way between computers: add it to `channel-list`. `mvp-api-v2` defines three
   surfaces, all on the Mac, so this needs a fourth, inside every computer, defined before it is

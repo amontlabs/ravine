@@ -2,7 +2,7 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. The part of Silo that decides who may get what is the first code
+An agent's part, 22 November 2026. The part of Skerne that decides who may get what is the first code
 written: which computer holds which secret and may reach which host. A test runs it on every
 possible sequence of a few calls, among three computers, two secrets and two hosts, and checks after
 each call that nothing was granted except by you or by a rule you set.
@@ -14,7 +14,7 @@ The options:
 
 - Build it (recommended). Every short history is tried, not a sample, so a sequence such as fork,
   grant, then restore that would let a secret into a fork is found before a release. It costs time
-  at the start: this part is written and checked before the rest of Silo is built on it, and it must
+  at the start: this part is written and checked before the rest of Skerne is built on it, and it must
   stay small enough for a person to read.
 - Leave it out. It costs the strongest check of the promise people care most about, and it goes
   against a decision polarzero took.

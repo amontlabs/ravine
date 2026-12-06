@@ -12,7 +12,7 @@ The options:
   time. It costs a list to keep for each such host, and a wrong line in it lets a write through.
 - Reading means GET only. It costs the case above: the fork cannot fetch the repository with a token
   limited to reading.
-- No limit to reading in Silo. You make a read-only token at GitHub, and Silo keeps only the end
+- No limit to reading in Skerne. You make a read-only token at GitHub, and Skerne keeps only the end
   time. It costs every service that offers no read-only token.
 
 Recommended: reading means GET, plus listed reads. A limit that refuses a Git fetch would be
@@ -25,7 +25,7 @@ and HEAD" gets it wrong. Git and AWS were captured here: git 2.43 against a loca
 server, and the AWS CLI against the stand-in of `secret-placeholder`. The rest are from each
 protocol's specification.
 
-| Where | A read is sent as | A write is sent as | Silo tells them apart by |
+| Where | A read is sent as | A write is sent as | Skerne tells them apart by |
 | --- | --- | --- | --- |
 | Git over HTTPS (github.com, gitlab.com, any Git host) | `GET …/info/refs?service=git-upload-pack`, then `POST …/git-upload-pack`, for a clone, a fetch or `ls-remote` alike | `GET …/info/refs?service=git-receive-pack`, then `POST …/git-receive-pack` | the path |
 | AWS, Query protocol (STS, EC2, IAM, …) | `POST /`, form body `Action=GetCallerIdentity`, `Describe…`, `List…` | `POST /`, `Action=Run…`, `Create…`, `Delete…` | the body's `Action` |

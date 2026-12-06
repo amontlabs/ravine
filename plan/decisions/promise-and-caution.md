@@ -8,7 +8,7 @@ add a classifier that pauses main when a command looks destructive.
 The options:
 
 - A principle (recommended). The app tells the two apart: the rule is the promise, and the
-  classifier is extra caution. It costs the pitch: Silo never presents a classifier as protection,
+  classifier is extra caution. It costs the pitch: Skerne never presents a classifier as protection,
   however good it gets.
 - Both are protection. The pitch is simpler. It costs a broken promise on the day a classifier is
   fooled.

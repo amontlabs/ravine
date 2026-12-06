@@ -8,7 +8,7 @@ budget on a run is a precaution and is evaluated with the precautions."
 ## The alternatives, and the check (27 November 2026)
 
 An agent's part. A second agent, as judge, read this entry on its own and found it is about how
-Silo is built, so agents may take it once the entries it needs are taken (`owners-part-on-engine`).
+Skerne is built, so agents may take it once the entries it needs are taken (`owners-part-on-engine`).
 
 - The core holds runs and conversations as rows. It costs opinions inside the deterministic state.
 - The core holds budgets per run. It costs a change of the core for each new idea about agents.

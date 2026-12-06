@@ -1,4 +1,4 @@
-// Silo Workshop: public showcase of the architecture map, full product capabilities,
+// Skerne Workshop: public showcase of the architecture map, full product capabilities,
 // technical guarantees & decisions, and community proposals backed by GitHub issues.
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -27,7 +27,7 @@ export interface AppProps {
   accountSlot?: Element | null | false;
 }
 
-const ACCOUNT_WIDTH = 'silo-workshop-account-width';
+const ACCOUNT_WIDTH = 'skerne-workshop-account-width';
 const noNotes = () => Promise.resolve({});
 
 export function Account({
@@ -201,7 +201,7 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
   };
 
   const v01Built = plan.v01Features.filter((f) => f.status === 'built').length;
-  const repoUrl = repoAddress(workshop.live.state?.repo ?? 'amontlabs/silo');
+  const repoUrl = repoAddress(workshop.live.state?.repo ?? 'amontlabs/skerne');
 
   const account = (
     <Account

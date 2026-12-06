@@ -14,7 +14,7 @@ asks for a test computer made from the recipe.
 
 The options:
 
-- Only with your yes (recommended). What the file lists is a proposal. Silo shows it and switches it
+- Only with your yes (recommended). What the file lists is a proposal. Skerne shows it and switches it
   on with your yes. It costs you one more yes each time the list changes.
 - No rules in the file. A recipe in a repository describes only the machine. It costs you setting
   its hosts and secrets in the app by hand, and it goes against your decision that a recipe may name

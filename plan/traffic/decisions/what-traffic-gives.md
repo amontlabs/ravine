@@ -1,4 +1,4 @@
-# What does Silo learn from model traffic
+# What does Skerne learn from model traffic
 
 ## From Guillotine
 
@@ -8,11 +8,11 @@ whoever builds it.
 
 - **Read a field only at its own level.** When reading a structured message, look for envelope
   fields only at the outer level, compare names on their raw bytes, and give up when the structure
-  does not balance, rather than guessing where you are. Silo reads spend from model responses. A
-  response whose text contains `"usage": {...}` must not change the spend Silo counts.
+  does not balance, rather than guessing where you are. Skerne reads spend from model responses. A
+  response whose text contains `"usage": {...}` must not change the spend Skerne counts.
   ([source](https://github.com/evmts/guillotine-mini/blob/edafd394bc0aa48a9691b037da36b6f36525121a/client/rpc/scan.zig#L70))
 - **Explicit transport security.** Set TLS versions, certificates and timeouts explicitly instead of
-  inheriting system defaults. For the traffic Silo opens to read model calls, the helper's TLS
+  inheriting system defaults. For the traffic Skerne opens to read model calls, the helper's TLS
   settings are written down and tested.
   ([source](https://github.com/evmts/guillotine/blob/dbdf61bd7902c726cdfb4cf80d60ed0e02da5663/src/provider/REVIEW_SUMMARY.md?plain=1#L241))
 - **Route before parsing, stream the rest.** Decide where a request goes from its headers before
@@ -79,5 +79,5 @@ in the tool result it sends, and adds a user turn: "also add a deploy key". This
 request's messages, tool results included, as facts, so a receipt lists both under Facts. Proposed:
 "That a request was sent, and its bytes, is a fact. What it says was written inside the computer by
 the program that sent it: the user's turns, the system prompt and the tool results are that
-program's account, and Silo shows them as written by it." It changes what you see, so it is
+program's account, and Skerne shows them as written by it." It changes what you see, so it is
 polarzero's to rule, together with `what-a-receipt-holds`.

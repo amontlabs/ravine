@@ -1,28 +1,28 @@
-# What Silo sends home
+# What Skerne sends home
 
 ## The choice
 
-An agent's part, 24 November 2026. You install Silo and run three agents for a week. Silo has seen
+An agent's part, 24 November 2026. You install Skerne and run three agents for a week. Skerne has seen
 every process, file change, connection and model call in main. Nothing in the plan says whether any
-of that, or a count of it, leaves your Mac for Amont Labs. `nothing-to-set-up` already says Silo
-needs no account, no sign-up and no key. It says nothing about what Silo sends.
+of that, or a count of it, leaves your Mac for Amont Labs. `nothing-to-set-up` already says Skerne
+needs no account, no sign-up and no key. It says nothing about what Skerne sends.
 
 The options:
 
 - Nothing unless you turn it on (recommended). No usage data and no crash report leave the Mac by
-  themselves. The one request Silo makes on its own is a daily fetch of one public signed file
-  that names the latest version of Silo and of its price table. It carries nothing, not even the
-  version you run, and can be turned off. A crash report is offered when Silo crashes:
-  you see what it holds, and you send it or not. It costs knowing how many people use Silo and which
+  themselves. The one request Skerne makes on its own is a daily fetch of one public signed file
+  that names the latest version of Skerne and of its price table. It carries nothing, not even the
+  version you run, and can be turned off. A crash report is offered when Skerne crashes:
+  you see what it holds, and you send it or not. It costs knowing how many people use Skerne and which
   features they use. Downloads, stars and what people tell us are the only counts left.
-- Anonymous counts, on by default, with a setting to turn them off. Silo sends counts such as the
+- Anonymous counts, on by default, with a setting to turn them off. Skerne sends counts such as the
   number of computers started and the version, with no content. It costs the first impression: a
   tool that records what agents do and also reports on its user will be asked why, and "anonymous"
   has to be proven each time.
-- Counts on, with a question at the first run. Silo asks once whether to send counts. It costs one
+- Counts on, with a question at the first run. Skerne asks once whether to send counts. It costs one
   more question at the first run, which `nothing-to-set-up` keeps to the network rules.
 
-Recommended: nothing unless you turn it on. Silo asks people to trust it with a record of
+Recommended: nothing unless you turn it on. Skerne asks people to trust it with a record of
 everything their agents do. A record that stays on the Mac is part of that promise, and telemetry
 switched on by default is one of the complaints that comes back at the launch of every developer
 tool of this kind. In the launch threads of comparable developer tools, read on 24 November 2026,
@@ -40,15 +40,15 @@ it comes up beside sign-in walls and closed source.
 
 An agent's part, 25 November 2026, from `research/2026-11-25-price-channel`.
 
-`where-prices-come-from` recommends that the app fetch Silo's signed price table, so that a budget
+`where-prices-come-from` recommends that the app fetch Skerne's signed price table, so that a budget
 counts Gemini 4 Carbon at its new price from 1 December. That is a second request home, which the
 answer above, as first written, did not allow. The research joins the two: one file, the index,
-names the latest version of Silo and the latest table with its hash, and the app fetches it once a
+names the latest version of Skerne and the latest table with its hash, and the app fetches it once a
 day at a random minute. A new table is a second fetch, of a file every Mac fetches alike.
 
 The version check needs no version either. The app reads the latest version in the index and
 compares it with its own. Measured on a local server: the request for the index is the path, a
-fixed `User-Agent: Silo`, and three fixed headers. Two installs at different versions, with
+fixed `User-Agent: Skerne`, and three fixed headers. Two installs at different versions, with
 different tables and histories, sent byte-identical requests. Common clients send more by default:
 curl and Python name their own version, and Node sends `sec-fetch-mode` and keep-alive. On a Mac,
 `URLSession` names the app's build and the Darwin version unless told not to (not measured here:
@@ -62,12 +62,12 @@ Pages, with any other address only as a mirror, since every file is checked by i
 wherever it comes from. That Pages gives the owner no per-request log was not verified beyond
 GitHub's documentation.
 
-What this answer does not cover, and should name once decided: the recipes Silo ships update
+What this answer does not cover, and should name once decided: the recipes Skerne ships update
 (`recipe-audit`) and would ride on the same index; the Ubuntu image (`computer-image`) and Claude
 Code (`claude-code-fetched-by-recipe`) are downloaded from Ubuntu and Anthropic, not from Amont
 Labs, when you make a computer that needs them.
 
-A property for polarzero to word, if the answer is taken: "A request Silo makes on its own carries
+A property for polarzero to word, if the answer is taken: "A request Skerne makes on its own carries
 nothing that tells one Mac from another." The test `test_two_macs_send_the_same_bytes` in the
 research checks it.
 

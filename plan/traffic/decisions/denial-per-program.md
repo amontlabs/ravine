@@ -11,7 +11,7 @@ The options:
 - Checked per program and version (recommended). A test denies one call of each tool. It shows
   that the program runs nothing of it, sends the error to the model, and goes on working, also
   after the conversation is resumed. A precaution can deny tool calls in a program only once it
-  passes. On a version not checked yet, Silo does not pass on a reply whose tool call is denied,
+  passes. On a version not checked yet, Skerne does not pass on a reply whose tool call is denied,
   and the app says so. It costs a wait before tool calls are denied cleanly in a new program or a
   new version.
 - Offered for every program at once. It costs a program that misreads the failure: it may stop, or
@@ -31,7 +31,7 @@ computer is not.
 ## What a first test found (24 November 2026)
 
 An agent's part, 24 November 2026. A first run of the check this entry asks for, on Linux, with
-stand-ins for the boundary and the probe. It is not Silo, and it is not a Mac.
+stand-ins for the boundary and the probe. It is not Skerne, and it is not a Mac.
 
 ### How it was run
 

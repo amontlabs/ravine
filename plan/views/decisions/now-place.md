@@ -8,7 +8,7 @@ it runs `sleep 600`.
 
 The options:
 
-- One line per run, with its state (recommended). claude #2's line says "stuck", shown as Silo's
+- One line per run, with its state (recommended). claude #2's line says "stuck", shown as Skerne's
   opinion, with what it rests on. It costs a wrong state now and then, such as a long build that
   looks stuck. That is why the state is shown as an opinion and never as a fact.
 - One line per run, facts only. The line says "no model call for 38 min" and leaves the judging to

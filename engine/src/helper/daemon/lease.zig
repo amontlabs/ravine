@@ -8,7 +8,7 @@
 //!
 //! Its format is binary, little endian, and ends with a CRC-32 of everything before it:
 //!
-//!   magic "SILOLEAS" (8), version u16, flags u16 (bit 0: run), computer u64, generation u64,
+//!   magic "SKRNLEAS" (8), version u16, flags u16 (bit 0: run), computer u64, generation u64,
 //!   effect u64, fence_effect u64, disk u64, policy_epoch u64, mode u8, host count u8,
 //!   secret count u8, a zero byte, each host as its length (u8) and bytes, each secret ref
 //!   (u64), crc32 u32.
@@ -27,7 +27,7 @@ const sys = io.sys;
 /// The name of the lease file in a computer's folder.
 pub const file_name = "lease";
 
-pub const magic = "SILOLEAS".*;
+pub const magic = "SKRNLEAS".*;
 pub const version: u16 = 1;
 
 /// Hosts a limited computer may reach, at most.

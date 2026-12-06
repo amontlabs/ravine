@@ -52,7 +52,7 @@ An agent's part, 25 November 2026.
 
 - `silos-own-model-calls` says a classifier with no key "does not ask" a model. That leaves out a
   model that needs no key because it runs in the reader's own computer. Its answer would need "a
-  model that runs in a computer of Silo's, or on your Mac when that is granted, needs no key".
+  model that runs in a computer of Skerne's, or on your Mac when that is granted, needs no key".
   This is noted on that entry.
 - Both choices are the extension's own recipe: the key is a secret it names
   (`extension-secrets`), and the model file is part of the computer it ships

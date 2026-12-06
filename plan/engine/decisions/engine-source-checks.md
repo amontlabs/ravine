@@ -24,14 +24,14 @@ entry, for
 whoever builds it.
 
 - **Pin the exact Zig version.** Pin the exact compiler version, upgrade it in a change of its own,
-  and write the removed and the new form of each changed API side by side. Silo's trial ran on Zig
+  and write the removed and the new form of each changed API side by side. Skerne's trial ran on Zig
   0.17.1. Guillotine pins 0.15.1 and keeps a note of the API changes agents get wrong.
   ([source](https://github.com/evmts/guillotine/blob/dbdf61bd7902c726cdfb4cf80d60ed0e02da5663/CONTRIBUTING.md?plain=1#L179))
 
 ## The alternatives, and the check (27 November 2026)
 
 An agent's part. A second agent, as judge, read this entry on its own and found it is about how
-Silo is built, so agents may take it once the entries it needs are taken (`owners-part-on-engine`).
+Skerne is built, so agents may take it once the entries it needs are taken (`owners-part-on-engine`).
 
 - Review only. It costs every file after the first, once the reviewer tires.
 - The compiler only. Zig refuses none of these.

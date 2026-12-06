@@ -210,7 +210,7 @@ test "a placeholder shaped like its value gives away its public prefix, and no m
     const s: Secret = .{ .name = "a", .computer = "c1", .placeholder = "sk-ant-" ++ "api03-PLACEHOLDERxxxxxxxxxxxxxxxxxxxxxxxx", .value = "sk-ant-" ++ "api03-R3alV4lueR3alV4lueR3alV4lueR3alV4l", .hosts = &.{}, .places = &.{} };
     try std.testing.expectEqual(@as(usize, 13), knownPrefix(s, 0));
     try std.testing.expectEqual(@as(usize, 20), knownPrefix(s, 20));
-    const opaque_ph: Secret = .{ .name = "b", .computer = "c1", .placeholder = "silo-secret-7", .value = "ghp" ++ "_0a1B2c3D4e5F6g7H8i9J0k", .hosts = &.{}, .places = &.{} };
+    const opaque_ph: Secret = .{ .name = "b", .computer = "c1", .placeholder = "skerne-secret-7", .value = "ghp" ++ "_0a1B2c3D4e5F6g7H8i9J0k", .hosts = &.{}, .places = &.{} };
     try std.testing.expectEqual(@as(usize, 0), knownPrefix(opaque_ph, 0));
 }
 

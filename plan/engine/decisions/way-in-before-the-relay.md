@@ -1,11 +1,11 @@
-# How the first run reaches a new macOS computer before Silo's relay is in it
+# How the first run reaches a new macOS computer before Skerne's relay is in it
 
 ## The choice
 
 An agent's part, 25 November 2026, from `research/2026-11-25-first-run-option-a/` (gap 1 there).
 #378 proposes a network card for main that leads nowhere: its other end, on the Mac, answers ARP
 for one router address and drops every other frame. The only way out is a proxy in main at
-`127.0.0.1:3128`, carried over vsock to Silo on the Mac, and the way in is SSH carried over vsock
+`127.0.0.1:3128`, carried over vsock to Skerne on the Mac, and the way in is SSH carried over vsock
 by the same relay. Apple's provisioning (`mac-silo-needs`) creates the user and turns on Remote
 Login, which listens on the network card. On a card that leads nowhere, the first SSH has no road,
 and the relay that would carry it must be installed over SSH.
@@ -17,7 +17,7 @@ host around it):
 
 - The Mac end of the card makes the one connection (recommended). The program on the Mac end of
   #378's card, which answers ARP for one router address and drops the rest, also opens one TCP
-  connection to main's port 22 when Silo asks. Main finds no DHCP server, so macOS gives itself a
+  connection to main's port 22 when Skerne asks. Main finds no DHCP server, so macOS gives itself a
   169.254 address and announces it by ARP; the Mac end learns it from that frame. The TCP code is
   gVisor's netstack, the one gvproxy uses, and it sees only the frames of that connection: every
   other frame is dropped and counted before it. Measured: SSH got in and copied 2 MB intact; from
@@ -27,13 +27,13 @@ host around it):
   about 370 lines in Go with gVisor's netstack, and three Mac facts not checked yet: that a
   provisioned macOS 27 main gives itself a 169.254 address on a card with no DHCP, how long that
   takes, and that Remote Login listens on it.
-- Apple's NAT for the first start only. Main starts on Apple's NAT, Silo connects over SSH, installs
+- Apple's NAT for the first start only. Main starts on Apple's NAT, Skerne connects over SSH, installs
   the relay and writes the proxy settings, then stops main and starts it again on the dead-end
   card. Measured on a stand-in for Apple's NAT: during that start, main reached the Mac's own
   addresses and the services listening on them, every machine of the local network (TCP, UDP and
   ping), the internet, and the Mac's resolver, which saw a made-up name looked up from inside. It
   costs one more start and goes against `network-stack`'s "Never Apple's NAT", so the record says
-  so. Only Apple's setup and Silo's own steps run then.
+  so. Only Apple's setup and Skerne's own steps run then.
 - gvproxy with `-closed` (#380) for the first start only. Measured: main reached nothing, SSH got in
   through the forward on gvproxy's socket, and gvproxy's DNS port 53 stayed open on the gateway,
   refusing every name. It keeps `network-stack`'s answer and costs a second start, gvproxy in the
@@ -56,7 +56,7 @@ What is not known: whether Apple's provisioning can start a program given in its
 would let the relay start with no SSH at all. Neither #352 file 10, #378 nor this research found
 such an option.
 
-Once the relay is in, Silo reaches main only through it: each vsock connection gets its own
+Once the relay is in, Skerne reaches main only through it: each vsock connection gets its own
 `sshd -i`, so Remote Login on the card can be turned off and main listens on no TCP port for
 SSH. Measured on Linux with a Unix socket standing in for vsock.
 
@@ -104,7 +104,7 @@ program grown by about 110 lines.
 
 ## Settled in the consolidation (27 November 2026)
 
-Settled, 27 November 2026, in the consolidation: the recommendation above is out of date. #402 measured the card that leads only to Silo, and the answer now takes it: no packet of main goes through Apple's NAT, even at its first start. The Mac kit's test 43 checks it on a Mac.
+Settled, 27 November 2026, in the consolidation: the recommendation above is out of date. #402 measured the card that leads only to Skerne, and the answer now takes it: no packet of main goes through Apple's NAT, even at its first start. The Mac kit's test 43 checks it on a Mac.
 
 ## More research on this (27 November 2026)
 

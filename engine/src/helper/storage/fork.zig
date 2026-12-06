@@ -209,7 +209,7 @@ test "a fork that fails after its rename leaves no made disk" {
     defer store.deinit();
     try store.moment(1);
     _ = try store.flushDisk();
-    var job = try Job.start(&store, .{ .checkpoint = 1 }, 9, &.{"SILOTOKEN-"});
+    var job = try Job.start(&store, .{ .checkpoint = 1 }, 9, &.{"SKERNETOK-"});
     for (0..4) |_| try job.advance(&store);
     // The rename lands; the folder flush after it fails.
     sim.fault = .{ .at = sim.op_calls[@backingInt(io_mod.Op.sync_dir)] + 1, .op = .sync_dir, .effect = .no_space };
@@ -242,7 +242,7 @@ test "a fork stops cleanly at the most forks a folder holds" {
     defer store.deinit();
     try store.moment(1);
     _ = try store.flushDisk();
-    try testing.expectError(error.TooMany, Job.start(&store, .{ .checkpoint = 1 }, forks_max + 1, &.{"SILOTOKEN-"}));
+    try testing.expectError(error.TooMany, Job.start(&store, .{ .checkpoint = 1 }, forks_max + 1, &.{"SKERNETOK-"}));
 }
 
 test "two forks started at one short of the most cannot both be made" {
@@ -255,8 +255,8 @@ test "two forks started at one short of the most cannot both be made" {
     defer store.deinit();
     try store.moment(1);
     _ = try store.flushDisk();
-    var a = try Job.start(&store, .{ .checkpoint = 1 }, 500, &.{"SILOTOKEN-"});
-    var b = try Job.start(&store, .{ .checkpoint = 1 }, 501, &.{"SILOTOKEN-"});
+    var a = try Job.start(&store, .{ .checkpoint = 1 }, 500, &.{"SKERNETOK-"});
+    var b = try Job.start(&store, .{ .checkpoint = 1 }, 501, &.{"SKERNETOK-"});
     try a.advance(&store);
     try testing.expectError(error.TooMany, b.advance(&store));
     try testing.expect(sim.contents(chain_mod.fork_tmp(&rb, 501)) == null);

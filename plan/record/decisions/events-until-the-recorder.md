@@ -33,7 +33,7 @@ in step 1, which is earlier than #348 puts `record-of-a-computer`.
 ## The alternatives, and the check (27 November 2026)
 
 An agent's part. A second agent, as judge, read this entry on its own and found it is about how
-Silo is built, so agents may take it once the entries it needs are taken (`owners-part-on-engine`).
+Skerne is built, so agents may take it once the entries it needs are taken (`owners-part-on-engine`).
 
 - A journal file of its own. It costs two files to keep in step at a crash.
 - The recorder reads the engine's log. It costs tying it to the engine's format.

@@ -208,8 +208,8 @@ try {
   {
     const { page, close } = await open([1440, 900]);
     for (const [id, expectedSrc, expectedScene] of [
-      ['overview', '/audio/silo-overview.m4a', 'poster'],
-      ['architecture', '/audio/silo-architecture.m4a', 'poster'],
+      ['overview', '/audio/skerne-overview.m4a', 'poster'],
+      ['architecture', '/audio/skerne-architecture.m4a', 'poster'],
     ]) {
       await page.click(`[data-video-tab="${id}"]`);
       const state = await page.evaluate(async () => {

@@ -14,8 +14,8 @@
   "films": [
     {
       "id": "overview",
-      "title": "Silo · Product overview",
-      "audioFile": "silo-overview.m4a",
+      "title": "Skerne · Product overview",
+      "audioFile": "skerne-overview.m4a",
       "scenes": [
         {
           "id": "hook",
@@ -33,8 +33,8 @@
           "before": 0.28,
           "after": 0.62,
           "lines": [
-            "Silo moves control outside.",
-            "You keep your usual agents and editors, and your agents get their own isolated macOS or Linux computers on your machines. Inside, they have sudo and run whatever software the work needs, like Docker, a browser, or Xcode, on their own screen without touching your mouse, focus, or ports. Nothing they run can reach your machine, your local network, or turn Silo off."
+            "Skerne moves control outside.",
+            "You keep your usual agents and editors, and your agents get their own isolated macOS or Linux computers on your machines. Inside, they have sudo and run whatever software the work needs, like Docker, a browser, or Xcode, on their own screen without touching your mouse, focus, or ports. Nothing they run can reach your machine, your local network, or turn Skerne off."
           ]
         },
         {
@@ -62,8 +62,8 @@
           "before": 0.28,
           "after": 0.75,
           "lines": [
-            "Silo takes checkpoints while agents work. One click rewinds the whole computer, including its files, packages, and local state. You can also fork a checkpoint into parallel runs.",
-            "Everything ships as deterministic primitives you can build on. Add extensions like spend budgets or request checks, and test them on past records first. Each runs whatever code you write in its own isolated computer, with its own boundary rules and the same uneditable outside record you or your agents can inspect. To act on your other computers, Silo provides tools to read records, show alerts, and take protective actions like holding, pausing, or denying. None of those tools are destructive, and only your rules or you can allow access."
+            "Skerne takes checkpoints while agents work. One click rewinds the whole computer, including its files, packages, and local state. You can also fork a checkpoint into parallel runs.",
+            "Everything ships as deterministic primitives you can build on. Add extensions like spend budgets or request checks, and test them on past records first. Each runs whatever code you write in its own isolated computer, with its own boundary rules and the same uneditable outside record you or your agents can inspect. To act on your other computers, Skerne provides tools to read records, show alerts, and take protective actions like holding, pausing, or denying. None of those tools are destructive, and only your rules or you can allow access."
           ]
         },
         {
@@ -78,8 +78,8 @@
     },
     {
       "id": "announcement",
-      "title": "Silo · Announcement",
-      "audioFile": "silo-announcement.m4a",
+      "title": "Skerne · Announcement",
+      "audioFile": "skerne-announcement.m4a",
       "scenes": [
         {
           "id": "hook",
@@ -97,8 +97,8 @@
           "before": 0.18,
           "after": 0.38,
           "lines": [
-            "Silo moves control outside.",
-            "Your usual agents get isolated macOS or Linux computers with sudo and their own screen. Nothing they run can reach your machine, your local network, or turn Silo off."
+            "Skerne moves control outside.",
+            "Your usual agents get isolated macOS or Linux computers with sudo and their own screen. Nothing they run can reach your machine, your local network, or turn Skerne off."
           ]
         },
         {
@@ -123,7 +123,7 @@
         },
         {
           "id": "close",
-          "title": "Silo",
+          "title": "Skerne",
           "before": 0,
           "after": 0,
           "silentDuration": 3.5,
@@ -133,8 +133,8 @@
     },
     {
       "id": "architecture",
-      "title": "Silo · Technical overview",
-      "audioFile": "silo-architecture.m4a",
+      "title": "Skerne · Technical overview",
+      "audioFile": "skerne-architecture.m4a",
       "scenes": [
         {
           "id": "proofs",
@@ -163,8 +163,8 @@
           "before": 0.28,
           "after": 0.65,
           "lines": [
-            "Every packet crosses a userspace network stack in the helper. Even in open mode, Silo resolves addresses outside and blocks your host, local network, private tunnels, and cloud metadata. Tightening a rule cuts disallowed connections right away. In limited mode, Silo handles name lookups at the edge and rejects raw addresses or hidden hostnames.",
-            "Silo opens encrypted traffic only for model providers, hosts receiving secrets, package registries, and endpoints a rule inspects. Other traffic stays unread, and uninspectable traffic is refused. Real secrets swap only into declared fields, never request bodies, with replies decoded and scrubbed."
+            "Every packet crosses a userspace network stack in the helper. Even in open mode, Skerne resolves addresses outside and blocks your host, local network, private tunnels, and cloud metadata. Tightening a rule cuts disallowed connections right away. In limited mode, Skerne handles name lookups at the edge and rejects raw addresses or hidden hostnames.",
+            "Skerne opens encrypted traffic only for model providers, hosts receiving secrets, package registries, and endpoints a rule inspects. Other traffic stays unread, and uninspectable traffic is refused. Real secrets swap only into declared fields, never request bodies, with replies decoded and scrubbed."
           ]
         },
         {
@@ -196,7 +196,7 @@
           "after": 0.65,
           "lines": [
             "Terminal access uses a dedicated key per computer with key and port forwarding off, and editor links back to your Mac show as explicit channels. Git pushes use HTTPS so tokens swap at the boundary instead of living inside.",
-            "A plain-text recipe proposes the system image, packages, allowed hosts, secrets, and holds. Silo validates it and asks for your approval before anything runs."
+            "A plain-text recipe proposes the system image, packages, allowed hosts, secrets, and holds. Skerne validates it and asks for your approval before anything runs."
           ]
         },
         {

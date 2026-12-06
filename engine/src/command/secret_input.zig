@@ -1,4 +1,4 @@
-//! A secret's value, read for `silo secrets add` (`secret-entry`, `secret-never-written-down`).
+//! A secret's value, read for `skerne secrets add` (`secret-entry`, `secret-never-written-down`).
 //! You type it at a prompt with the terminal's echo off, or it is read to its end from standard
 //! input or another file descriptor; never from an argument, which `ps` and the shell's history
 //! show. The bytes go into one buffer the caller holds and wipes, read with `read` and never

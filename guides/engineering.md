@@ -1,10 +1,10 @@
 # Engineering
 
-How anything in Silo is designed, named and specified: a concept, a feature, an interface, a
+How anything in Skerne is designed, named and specified: a concept, a feature, an interface, a
 type, or the entry that states one. Read it before you do any of that, or review it. A lookup or
 a mechanical change does not need it.
 
-The examples come from Silo's own design. Its words are in `plan/words.json`.
+The examples come from Skerne's own design. Its words are in `plan/words.json`.
 
 ## The bar
 
@@ -20,7 +20,7 @@ Two steps come first, in this order.
 1. **Explain the owner's direction back in one sentence,** before you design anything from it.
 2. **Look for how it is already done.** When a known practice does the same job, take it as the
    model and say exactly what differs.
-   - Right: the words for computers are Git's. What differs: Git versions files and Silo versions
+   - Right: the words for computers are Git's. What differs: Git versions files and Skerne versions
      something alive, so a fork must not act as its parent.
 
 Derive something new only when neither settles it.
@@ -140,7 +140,7 @@ Discard scratch files and delete any `trial/<id>` branch and worktree. Never com
      the feature is designed.
 7. **Design from real use.** How agents and sandboxes are really used and what people really
    want, not what is clean on paper.
-   - Wrong: "Silo acts only on facts." Clean on paper, and people want an opinion to be able to
+   - Wrong: "Skerne acts only on facts." Clean on paper, and people want an opinion to be able to
      pause a computer.
    - Right: an opinion can act, through a precaution.
 8. **Decide, with an opinion.** Lay out the real options, choose one, and say what it costs and
@@ -187,7 +187,7 @@ Discard scratch files and delete any `trial/<id>` branch and worktree. Never com
    - Wrong: "label", which says how it looks. Right: "opinion", which says it can be wrong.
 6. **Between two accurate words, take the plainer.**
 7. **No word is used before it is defined, and nothing is pointed at vaguely.**
-   - Wrong: "Silo writes a gap." Which part of Silo, where, and how does it know?
+   - Wrong: "Skerne writes a gap." Which part of Skerne, where, and how does it know?
    - Right: "The recorder, which keeps the record outside the computer, writes a line of the kind
      "gap"."
 8. **When a word or a sentence changes, it changes everywhere in the same change.** Search for the

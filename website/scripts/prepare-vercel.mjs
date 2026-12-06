@@ -127,6 +127,10 @@ export async function prepareVercel({ siteDir = website, distDir = join(siteDir,
   const config = {
     version: 3,
     routes: [
+      // Permanent redirects from legacy hostnames and www to the canonical domain.
+      { src: '^/(.*)$', has: [{ type: 'host', value: 'silo.amontlabs.com' }], status: 308, headers: { Location: 'https://skerne.dev/$1' } },
+      { src: '^/(.*)$', has: [{ type: 'host', value: 'silo.polarzero.xyz' }], status: 308, headers: { Location: 'https://skerne.dev/$1' } },
+      { src: '^/(.*)$', has: [{ type: 'host', value: 'www.skerne.dev' }], status: 308, headers: { Location: 'https://skerne.dev/$1' } },
       // A route's src matches without regard to case unless caseSensitive is set: /FILMS/ must not get the looser rule.
       { src: '^/(?!films/).*$', caseSensitive: true, headers: FRAME_HEADERS, continue: true },
       { src: '^/films/.*$', caseSensitive: true, headers: FILM_FRAME_HEADERS, continue: true },

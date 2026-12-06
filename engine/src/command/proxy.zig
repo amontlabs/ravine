@@ -1,4 +1,4 @@
-//! `silo proxy <computer>`: the `ProxyCommand` of the SSH entries Silo writes (`ssh/`). ssh starts
+//! `skerne proxy <computer>`: the `ProxyCommand` of the SSH entries Skerne writes (`ssh/`). ssh starts
 //! it for each connection to a computer; it checks that the connection forwards nothing of the
 //! Mac into the computer, asks the computer's helper for a connection to its SSH server, and hands
 //! it to ssh. It is no command of the API: it calls no engine, takes no `--json`, and says on
@@ -20,12 +20,12 @@ const Exit = table.Exit;
 const Failure = ssh.proxy.Failure;
 const World = calls.World;
 
-/// Carries out `silo proxy <computer>`, and returns its exit code.
+/// Carries out `skerne proxy <computer>`, and returns its exit code.
 pub fn run(world: *const World, data_arg: ?[]const u8, computer: parse.ProxyArgs) u8 {
     var data_buf: sys.PathBuf = undefined;
     const data = data_arg orelse (default_data.defaultData(&data_buf, world.env, world.darwin) catch |err| switch (err) {
         error.NameTooLong => return fail(world, "the default data directory's path is too long: give --data.", .failed),
-    }) orelse return fail(world, "no data directory: give --data, or set SILO_DATA or HOME.", .failed);
+    }) orelse return fail(world, "no data directory: give --data, or set SKERNE_DATA or HOME.", .failed);
 
     // The relay writes to pipes that may close: that is an error to read, not a signal.
     ssh.proxy.ignoreSigpipe();
@@ -63,7 +63,7 @@ fn exitOf(f: Failure) Exit {
 /// Says `message` on standard error, as ssh shows what its proxy says, and gives the exit code.
 fn fail(world: *const World, message: []const u8, exit: Exit) u8 {
     say: {
-        world.err.print("silo proxy: {s}\n", .{message}) catch break :say;
+        world.err.print("skerne proxy: {s}\n", .{message}) catch break :say;
         world.err.flush() catch break :say;
     }
     return @backingInt(exit);
@@ -89,15 +89,15 @@ test "every failure of the proxy has an exit code and a sentence" {
     try testing.expectEqual(Exit.engine_unreachable, exitOf(.unreachable_computer));
 }
 
-test "run by hand, silo proxy hands nothing over and says it is started by ssh" {
+test "run by hand, skerne proxy hands nothing over and says it is started by ssh" {
     var err_buf: [1024]u8 = undefined;
     var err_w: std.Io.Writer = .fixed(&err_buf);
     var out_buf: [16]u8 = undefined;
     var out_w: std.Io.Writer = .fixed(&out_buf);
     const world: World = .{ .gpa = testing.allocator, .out = &out_w, .err = &err_w, .env = default_data.Env.process };
     // The parent of this test is the build's runner, which is not ssh.
-    const code = run(&world, "/nonexistent-silo-data", .{ .computer = 1 });
+    const code = run(&world, "/nonexistent-skerne-data", .{ .computer = 1 });
     try testing.expectEqual(@as(u8, 2), code);
-    try testing.expect(std.mem.startsWith(u8, err_w.buffered(), "silo proxy: silo proxy is started by ssh"));
+    try testing.expect(std.mem.startsWith(u8, err_w.buffered(), "skerne proxy: skerne proxy is started by ssh"));
     try testing.expectEqual(@as(usize, 0), out_w.buffered().len);
 }

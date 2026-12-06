@@ -15,10 +15,10 @@
 #include <zstd.h>
 #include <brotli/decode.h>
 
-enum { SILO_GZIP = 1, SILO_ZLIB = 2, SILO_RAW_DEFLATE = 3, SILO_ZSTD = 4, SILO_BROTLI = 5 };
-enum { SILO_MORE = 0, SILO_END = 1, SILO_BAD = -1, SILO_NO_MEMORY = -2 };
+enum { SKERNE_GZIP = 1, SKERNE_ZLIB = 2, SKERNE_RAW_DEFLATE = 3, SKERNE_ZSTD = 4, SKERNE_BROTLI = 5 };
+enum { SKERNE_MORE = 0, SKERNE_END = 1, SKERNE_BAD = -1, SKERNE_NO_MEMORY = -2 };
 
-typedef struct silo_dec {
+typedef struct skerne_dec {
     int kind;
     z_stream z;
     int z_open;
@@ -28,33 +28,33 @@ typedef struct silo_dec {
     // Whether a zstd frame is under way: the end of input inside one is a cut stream.
     int zstd_mid_frame;
     BrotliDecoderState *br;
-} silo_dec;
+} skerne_dec;
 
 static int z_window(int kind) {
     switch (kind) {
-    case SILO_GZIP: return 15 + 16;
-    case SILO_ZLIB: return 15;
+    case SKERNE_GZIP: return 15 + 16;
+    case SKERNE_ZLIB: return 15;
     default: return -15;
     }
 }
 
-silo_dec *silo_dec_new(int kind) {
-    silo_dec *d = calloc(1, sizeof *d);
+skerne_dec *skerne_dec_new(int kind) {
+    skerne_dec *d = calloc(1, sizeof *d);
     if (!d) return NULL;
     d->kind = kind;
     switch (kind) {
-    case SILO_GZIP:
-    case SILO_ZLIB:
-    case SILO_RAW_DEFLATE:
+    case SKERNE_GZIP:
+    case SKERNE_ZLIB:
+    case SKERNE_RAW_DEFLATE:
         if (inflateInit2(&d->z, z_window(kind)) != Z_OK) { free(d); return NULL; }
         d->z_open = 1;
         break;
-    case SILO_ZSTD:
+    case SKERNE_ZSTD:
         d->zstd = ZSTD_createDStream();
         if (!d->zstd) { free(d); return NULL; }
         ZSTD_DCtx_setParameter(d->zstd, ZSTD_d_windowLogMax, 23);
         break;
-    case SILO_BROTLI:
+    case SKERNE_BROTLI:
         d->br = BrotliDecoderCreateInstance(NULL, NULL, NULL);
         if (!d->br) { free(d); return NULL; }
         break;
@@ -65,7 +65,7 @@ silo_dec *silo_dec_new(int kind) {
     return d;
 }
 
-void silo_dec_free(silo_dec *d) {
+void skerne_dec_free(skerne_dec *d) {
     if (!d) return;
     if (d->z_open) inflateEnd(&d->z);
     if (d->zstd) ZSTD_freeDStream(d->zstd);
@@ -73,22 +73,22 @@ void silo_dec_free(silo_dec *d) {
     free(d);
 }
 
-// Decodes from `in` into `out`. Returns SILO_MORE when it can go on with more input or more room
-// for output, SILO_END when the stream ended and nothing is left of it, or an error.
-int silo_dec_step(silo_dec *d, const uint8_t *in, size_t in_len, size_t *in_used,
+// Decodes from `in` into `out`. Returns SKERNE_MORE when it can go on with more input or more room
+// for output, SKERNE_END when the stream ended and nothing is left of it, or an error.
+int skerne_dec_step(skerne_dec *d, const uint8_t *in, size_t in_len, size_t *in_used,
                   uint8_t *out, size_t out_cap, size_t *out_made) {
     *in_used = 0;
     *out_made = 0;
     switch (d->kind) {
-    case SILO_GZIP:
-    case SILO_ZLIB:
-    case SILO_RAW_DEFLATE: {
+    case SKERNE_GZIP:
+    case SKERNE_ZLIB:
+    case SKERNE_RAW_DEFLATE: {
         if (d->z_ended) {
-            if (in_len == 0) return SILO_END;
+            if (in_len == 0) return SKERNE_END;
             // Bytes after the end of a gzip member are another member. After a zlib or a raw
             // stream they are not part of it.
-            if (d->kind != SILO_GZIP) return SILO_BAD;
-            if (inflateReset(&d->z) != Z_OK) return SILO_BAD;
+            if (d->kind != SKERNE_GZIP) return SKERNE_BAD;
+            if (inflateReset(&d->z) != Z_OK) return SKERNE_BAD;
             d->z_ended = 0;
         }
         d->z.next_in = (Bytef *)in;
@@ -101,49 +101,49 @@ int silo_dec_step(silo_dec *d, const uint8_t *in, size_t in_len, size_t *in_used
         *out_made = out_before - d->z.avail_out;
         if (rc == Z_STREAM_END) {
             d->z_ended = 1;
-            return *in_used < in_len ? SILO_MORE : SILO_END;
+            return *in_used < in_len ? SKERNE_MORE : SKERNE_END;
         }
-        if (rc == Z_OK || rc == Z_BUF_ERROR) return SILO_MORE;
-        if (rc == Z_MEM_ERROR) return SILO_NO_MEMORY;
-        return SILO_BAD;
+        if (rc == Z_OK || rc == Z_BUF_ERROR) return SKERNE_MORE;
+        if (rc == Z_MEM_ERROR) return SKERNE_NO_MEMORY;
+        return SKERNE_BAD;
     }
-    case SILO_ZSTD: {
+    case SKERNE_ZSTD: {
         ZSTD_inBuffer zin = { in, in_len, 0 };
         ZSTD_outBuffer zout = { out, out_cap, 0 };
         size_t rc = ZSTD_decompressStream(d->zstd, &zout, &zin);
         *in_used = zin.pos;
         *out_made = zout.pos;
-        if (ZSTD_isError(rc)) return ZSTD_getErrorCode(rc) == ZSTD_error_memory_allocation ? SILO_NO_MEMORY : SILO_BAD;
+        if (ZSTD_isError(rc)) return ZSTD_getErrorCode(rc) == ZSTD_error_memory_allocation ? SKERNE_NO_MEMORY : SKERNE_BAD;
         d->zstd_mid_frame = rc != 0;
         // 0 says a frame ended and all of it was written. Another frame may follow.
-        return (rc == 0 && zin.pos == in_len) ? SILO_END : SILO_MORE;
+        return (rc == 0 && zin.pos == in_len) ? SKERNE_END : SKERNE_MORE;
     }
-    case SILO_BROTLI: {
+    case SKERNE_BROTLI: {
         size_t avail_in = in_len, avail_out = out_cap;
         const uint8_t *next_in = in;
         uint8_t *next_out = out;
-        if (BrotliDecoderIsFinished(d->br)) return in_len == 0 ? SILO_END : SILO_BAD;
+        if (BrotliDecoderIsFinished(d->br)) return in_len == 0 ? SKERNE_END : SKERNE_BAD;
         BrotliDecoderResult rc = BrotliDecoderDecompressStream(d->br, &avail_in, &next_in, &avail_out, &next_out, NULL);
         *in_used = in_len - avail_in;
         *out_made = out_cap - avail_out;
-        if (rc == BROTLI_DECODER_RESULT_ERROR) return SILO_BAD;
-        if (rc == BROTLI_DECODER_RESULT_SUCCESS) return avail_in == 0 ? SILO_END : SILO_BAD;
-        return SILO_MORE;
+        if (rc == BROTLI_DECODER_RESULT_ERROR) return SKERNE_BAD;
+        if (rc == BROTLI_DECODER_RESULT_SUCCESS) return avail_in == 0 ? SKERNE_END : SKERNE_BAD;
+        return SKERNE_MORE;
     }
     }
-    return SILO_BAD;
+    return SKERNE_BAD;
 }
 
 // Whether the input so far ends where a stream ends: not inside a member or a frame.
-int silo_dec_at_end(silo_dec *d) {
+int skerne_dec_at_end(skerne_dec *d) {
     switch (d->kind) {
-    case SILO_GZIP:
-    case SILO_ZLIB:
-    case SILO_RAW_DEFLATE:
+    case SKERNE_GZIP:
+    case SKERNE_ZLIB:
+    case SKERNE_RAW_DEFLATE:
         return d->z_ended;
-    case SILO_ZSTD:
+    case SKERNE_ZSTD:
         return !d->zstd_mid_frame;
-    case SILO_BROTLI:
+    case SKERNE_BROTLI:
         return BrotliDecoderIsFinished(d->br);
     }
     return 0;
@@ -152,7 +152,7 @@ int silo_dec_at_end(silo_dec *d) {
 // For the messages of a WebSocket with `permessage-deflate`: each message is a piece of one raw
 // deflate stream that goes on from message to message. Nothing to do between two messages but
 // feed the four bytes the sender left out, which the caller does.
-const char *silo_codec_versions(void) {
+const char *skerne_codec_versions(void) {
     static char text[96];
     uint32_t br = BrotliDecoderVersion();
     snprintf(text, sizeof text, "zlib %s, zstd %s, brotli %u.%u.%u", zlibVersion(), ZSTD_versionString(),

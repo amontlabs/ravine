@@ -13,7 +13,7 @@ The options:
 - No filter. Each feature is weighed by itself. It costs an order decided again each time, with no
   line to point to.
 
-Recommended: a principle. It says in one sentence what Silo is for, and it gives a reason to say
+Recommended: a principle. It says in one sentence what Skerne is for, and it gives a reason to say
 "later".
 
 ## Notes

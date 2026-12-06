@@ -13,12 +13,12 @@ const unescape = proto.unescape;
 const testing = std.testing;
 const gpa = testing.allocator;
 
-extern fn silo_bench_compress(kind: c_int, in: [*]const u8, in_len: usize, out: [*]u8, out_cap: usize, flush_every: usize) usize;
+extern fn skerne_bench_compress(kind: c_int, in: [*]const u8, in_len: usize, out: [*]u8, out_cap: usize, flush_every: usize) usize;
 
 fn compress(kind: c_int, plain: []const u8) ![]u8 {
     const out = try gpa.alloc(u8, plain.len + plain.len / 2 + 4096);
     defer gpa.free(out);
-    const n = silo_bench_compress(kind, plain.ptr, plain.len, out.ptr, out.len, 0);
+    const n = skerne_bench_compress(kind, plain.ptr, plain.len, out.ptr, out.len, 0);
     if (n == 0) return error.CompressFailed;
     return gpa.dupe(u8, out[0..n]);
 }

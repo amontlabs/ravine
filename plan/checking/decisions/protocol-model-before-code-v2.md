@@ -6,7 +6,7 @@ An agent's part, 3 December 2026. Replaces `protocol-model-before-code`, which p
 29 November 2026.
 
 The case: on 2 December 2026 a TLA+ trial modeled the source-to-recorder line count protocol
-(`SiloRecordCounts`, in [`record-of-a-computer`](../../record/features/record-of-a-computer.md)):
+(`SkerneRecordCounts`, in [`record-of-a-computer`](../../record/features/record-of-a-computer.md)):
 30 actions, 5 invariants, 5 temporal liveness properties, 372,614 distinct states, and 6 min 55 s
 in `tools/tla/tlc`. It caught two protocol bugs before the code was written, and its `.tla` and
 `.cfg` files were deleted when the trial ended, as `protocol-model-before-code` requires. Two
@@ -15,14 +15,14 @@ things break under that rule:
 - When December's counter-audits tightened `tools/tla/tlc` and
   [`guides/engineering.md`](../../../guides/engineering.md) (requiring explicit action lists for
   uninstantiated actions and no-fault progress witnesses that weak fairness on a clock cannot
-  satisfy vacuously), deleted specs like `SiloRecordCounts` could not be re-run against the
+  satisfy vacuously), deleted specs like `SkerneRecordCounts` could not be re-run against the
   stricter gate without rewriting them from prose.
 - When a later decision changes that protocol (for instance, interacting with off-Mac record heads
   or adding batching), the next agent has to rebuild a 30-action model from notes instead of
   editing the earlier `.tla` file. Meanwhile, several December research reports pasted raw `.tla`
-  modules inside 60–80 KB Markdown files anyway (such as `SiloCheckpoints` in
+  modules inside 60–80 KB Markdown files anyway (such as `SkerneCheckpoints` in
   [`research/2026-12-01-checkpoints-durability-tla-and-audit/README.md`](../../../research/2026-12-01-checkpoints-durability-tla-and-audit/README.md)
-  and `SiloSplit` in
+  and `SkerneSplit` in
   [`research/2026-12-01-linux-vm-tla-counter-audit/README.md`](../../../research/2026-12-01-linux-vm-tla-counter-audit/README.md)),
   giving the storage cost without runnable files.
 

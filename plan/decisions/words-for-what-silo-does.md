@@ -1,4 +1,4 @@
-# Which words name what Silo does
+# Which words name what Skerne does
 
 In force. The design record's section 2, with polarzero's later word "protective" for the third kind of action.
 

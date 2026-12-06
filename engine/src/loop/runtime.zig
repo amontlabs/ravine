@@ -88,7 +88,7 @@ pub const Options = struct {
     /// shown to catch what the core's digest keeps out.
     item_digest_only: bool = false,
     /// Where the values of secrets are kept across restarts: the Mac's Keychain for
-    /// `silo-engine`, or, when null, a Keychain in the runtime's memory that lives as long as it
+    /// `skerne-engine`, or, when null, a Keychain in the runtime's memory that lives as long as it
     /// does, for tests.
     keychain: ?*const keychain.Keychain = null,
     /// Optional caller-owned buffers (`Buffers`) reused across simulated restarts.
@@ -283,12 +283,12 @@ pub const Runtime = struct {
         return secret_vault.accountOf(buf, @backingInt(rt.store.state.history), id);
     }
 
-    /// Fills the vault from every item of Silo's in the Keychain (`VaultGate`, `OrphanSearch`).
+    /// Fills the vault from every item of Skerne's in the Keychain (`VaultGate`, `OrphanSearch`).
     /// An item of this history whose secret the state holds, whose own digest holds
     /// (`DigestCheck`), and whose value is the one the core recorded the secret was added with,
     /// gives the secret its live value; every other value,
     /// of a secret deleted since, of a lost history, of an add that did not finish, or that is
-    /// not its secret's own, is kept to search for only. An item Silo did not write is left.
+    /// not its secret's own, is kept to search for only. An item Skerne did not write is left.
     fn loadVault(rt: *Runtime) OpenError!void {
         const items = rt.keychain.list(rt.gpa) catch |err| switch (err) {
             error.Locked => return error.KeychainLocked,

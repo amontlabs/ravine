@@ -8,13 +8,13 @@ rewritten.
 
 The options:
 
-- Build it (recommended). Silo writes down, outside main, what it saw and what programs inside told
+- Build it (recommended). Skerne writes down, outside main, what it saw and what programs inside told
   it. Each line is written once, with its time and where it came from. It costs disk on your Mac and
   some speed in main, each with a limit.
-- Leave it out. Silo runs computers and takes checkpoints, with no account of what happened in them.
+- Leave it out. Skerne runs computers and takes checkpoints, with no account of what happened in them.
   It costs nearly everything else: fifteen features read the record, receipts and rules among them.
 
-Recommended: build it. The record is the centre of Silo.
+Recommended: build it. The record is the centre of Skerne.
 
 ## Audit notes (December 2026)
 
@@ -59,7 +59,7 @@ An agent's part, 2 December 2026.
 ## Protocol model
 
 An agent's trial, 2 December 2026, on polarzero's Mac (16 cores, 64 GB), TLC 1.7.4 through
-`tools/tla/tlc -workers 4` (deadlock checking on; dead-action gate passed). Spec `SiloRecordCounts`
+`tools/tla/tlc -workers 4` (deadlock checking on; dead-action gate passed). Spec `SkerneRecordCounts`
 (`sources-number-their-lines-v2`): one outside source and the recorder. The source numbers its lines
 in a count the recorder gives, keeps each until acknowledged, drops under a flood so the number
 shows, sends its last number when it has nothing new, ends its count with its final number, and

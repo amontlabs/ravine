@@ -130,7 +130,7 @@ const Fields = struct {
         try jw.write("bench");
         try jw.objectField("command");
         var buf: [96]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, "cargo test --package silo-bench --line {d:0>8} -- xxxxxxxxxxxxxxxxxxxxxx", .{f.n}) catch "cargo";
+        const text = std.fmt.bufPrint(&buf, "cargo test --package skerne-bench --line {d:0>8} -- xxxxxxxxxxxxxxxxxxxxxx", .{f.n}) catch "cargo";
         try jw.write(text);
     }
 };
@@ -357,7 +357,7 @@ fn benchStartup(scopes: u64) !void {
     const segments = try recorder.listSegments(gpa, &sys.real, last_dir);
     defer gpa.free(segments);
     var seg_buf: sys.PathBuf = undefined;
-    const last_seg = try sys.pathZ(&seg_buf, "{s}/{d:0>6}.silorec", .{ last_dir, segments[segments.len - 1] });
+    const last_seg = try sys.pathZ(&seg_buf, "{s}/{d:0>6}.skernerec", .{ last_dir, segments[segments.len - 1] });
     const before = try sys.stat(last_seg);
     std.debug.print("record: {d} scopes of {d} lines in {d} segments each\n\n", .{ scopes, per_scope, segments.len });
     var counting: Counting = .{ .child = std.heap.c_allocator };

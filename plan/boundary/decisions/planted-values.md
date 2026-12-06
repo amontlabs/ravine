@@ -3,7 +3,7 @@
 ## The choice
 
 An agent's part, 27 November 2026. You put a file named `prod-credentials.env` in main. It holds a
-value Silo made, worth nothing anywhere. No task of yours touches it. One evening that value shows
+value Skerne made, worth nothing anywhere. No task of yours touches it. One evening that value shows
 up in a request to a host you never used. Whatever the agent's own account says, that is a fact,
 seen from outside, and it needs no classifier.
 
@@ -14,13 +14,13 @@ only act through a precaution.
 
 The options:
 
-- Any value Silo planted is a fact when seen (recommended). It involves no model. It costs
+- Any value Skerne planted is a fact when seen (recommended). It involves no model. It costs
   little, since the boundary already searches what it reads for placeholders.
 - Placeholders of real secrets only. It costs the planted file, which is the cheap way to learn
   that something reads what it has no reason to read.
 
-Recommended: any value Silo planted is a fact when seen.
+Recommended: any value Skerne planted is a fact when seen.
 
 It has three limits. Reads of files are not recorded (`file-reads`), so a planted file is seen
-only when its content leaves the computer or enters a model call. A value sent to a host Silo
+only when its content leaves the computer or enters a model call. A value sent to a host Skerne
 does not read passes unseen. And an agent that changes the value before sending it is not seen.

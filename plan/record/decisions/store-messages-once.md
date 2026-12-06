@@ -9,7 +9,7 @@ length.
 
 ## Challenged, 25 November 2026
 
-An agent's part. #355 challenge this answer on one case: a plain hash lets anyone holding the record test guesses of a short password Silo kept out of a message. The replacement is `message-identity-keyed`, which names this decision in `replaces`, for polarzero to take or drop. Until then this answer stays in force. The reasons are in `research/2026-11-25-challenged-decisions/README.md`.
+An agent's part. #355 challenge this answer on one case: a plain hash lets anyone holding the record test guesses of a short password Skerne kept out of a message. The replacement is `message-identity-keyed`, which names this decision in `replaces`, for polarzero to take or drop. Until then this answer stays in force. The reasons are in `research/2026-11-25-challenged-decisions/README.md`.
 
 ## Challenge: the list of hashes grows with the square too
 
@@ -22,7 +22,7 @@ each request names the model-call line whose request it extends and lists only t
 since. The messages themselves take 13.1 MB stored once, against 935 MB stored whole with each
 request.
 
-In its place: "Silo stores each retained message once by hash. A request names the request it
+In its place: "Skerne stores each retained message once by hash. A request names the request it
 extends and lists the messages it added; when the program changed an earlier message, it lists all
 of them." Claude Code changes earlier messages it resends (#371, finding 1), so some requests carry
 the full list; the model assumed 5% of them. How often it happens on a real night is to measure.

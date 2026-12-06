@@ -58,7 +58,7 @@ function makeData(): BuildData {
       },
       {
         id: 'linux-vm-engine', kind: 'decision', part: 'computers', stage: 'mvp', position: 6,
-        name: 'Which VM engine runs Linux computers?', what: 'libkrun with Silo patches.',
+        name: 'Which VM engine runs Linux computers?', what: 'libkrun with Skerne patches.',
         needs: [], verdict: null, by: null, replaces: [], replacedBy: null,
         started: null, built: null, notes: false,
       },
@@ -81,7 +81,7 @@ function makeData(): BuildData {
 describe('plan.ts', () => {
   it('computes active, built, v0.1, guarantees, and separates feature vs technical proposals', () => {
     const live: LiveState = {
-      repo: 'amontlabs/silo',
+      repo: 'amontlabs/skerne',
       fetchedAt: '2026-11-30T10:00:00Z',
       threads: { 'engine-program-and-clients': 10 },
       issues: {
@@ -122,11 +122,11 @@ describe('plan.ts', () => {
       author: 'visitor', bot: false, createdAt: '2026-11-02T00:00:00Z', closedAt: reason ? '2026-11-03T00:00:00Z' : null,
     });
     const live: LiveState = {
-      repo: 'amontlabs/silo',
+      repo: 'amontlabs/skerne',
       fetchedAt: '2026-11-30T10:00:00Z',
       threads: {},
       issues: {
-        41: proposal('Silo uploads your keys', 'suggestion', 'completed'),
+        41: proposal('Skerne uploads your keys', 'suggestion', 'completed'),
         42: proposal('Run every tool as root', 'technical', 'completed'),
         43: proposal('Declined idea', 'suggestion', 'not_planned'),
       },

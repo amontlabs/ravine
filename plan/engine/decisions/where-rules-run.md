@@ -33,7 +33,7 @@ whoever builds it.
 ## The alternatives, and the check (27 November 2026)
 
 An agent's part. A second agent, as judge, read this entry on its own and found it is about how
-Silo is built, so agents may take it once the entries it needs are taken (`owners-part-on-engine`).
+Skerne is built, so agents may take it once the entries it needs are taken (`owners-part-on-engine`).
 
 - Count by reading the record back. It costs rules that stop with the recorder.
 - Count in the core. It costs every connection fact passing through the core.

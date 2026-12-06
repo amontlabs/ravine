@@ -38,7 +38,7 @@ The answer holds only with three things built:
 - **The default route.** A VPN's networks are routes, not addresses: with a VPN routing
   198.51.100.0/24 through its interface, the sealed network stack dialled 198.51.100.7. Proposed:
   "An open network leaves the Mac only through the interface of its default route, never through a
-  tunnel's routes"; when the default route itself is a VPN, Silo says the network cannot be opened
+  tunnel's routes"; when the default route itself is a VPN, Skerne says the network cannot be opened
   without going through it. Binding does not cover the Mac's own addresses and loopback, so the deny
   list's private and host ranges stay with it.
 - **Local names.** `nas.home.arpa` can be allowed as a host and given a secret today, though the

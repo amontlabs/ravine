@@ -10,15 +10,15 @@ cannot be signed into in a virtual machine. Simulator runtimes come from Apple w
 The options:
 
 - Copy it in from your Mac (recommended). You already have Xcode, or download it once on your Mac
-  with your own account. Silo copies it into the computer, checks Apple's signature on the copy,
+  with your own account. Skerne copies it into the computer, checks Apple's signature on the copy,
   accepts the license and runs the first launch over SSH, then fetches the runtime. It costs the
-  copy, several GB once per Xcode version, and it assumes you have Xcode on your Mac. Silo keeps
+  copy, several GB once per Xcode version, and it assumes you have Xcode on your Mac. Skerne keeps
   the result, so later macOS computers start from a clone with Xcode already in.
 - Your Apple Account in the computer. A tool such as `xcodes` downloads Xcode in the computer
   with your account. It costs your Apple Account's session inside a computer where an agent has
   `sudo`, and a two-factor code that someone types each time.
 - You install it by hand, on the computer's screen. It costs your time at each new computer, and
-  nothing Silo can repeat.
+  nothing Skerne can repeat.
 
 Recommended: copy it in from your Mac. Nothing of your account goes in, and Apple's signature
 shows the copy is Apple's Xcode.
@@ -31,5 +31,5 @@ Apple silicon is 9.0 GB. Mac test 23 of the kit measures the copy, the signature
 launch over SSH and the size of Xcode 27 in a computer.
 
 A copy of Xcode is an import you ask for, as `files-imported-from-your-mac` says. A simulator
-runtime is signed by Apple, so a store of runtimes that only Silo fills fits what `shared-cache`
+runtime is signed by Apple, so a store of runtimes that only Skerne fills fits what `shared-cache`
 allows.

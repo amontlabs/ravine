@@ -14,7 +14,7 @@ The options:
 - Name the forms that are removed: as it is, base64, and any run of 12 or more of its characters,
   in headers and bodies, compressed or not (recommended). Each removal keeps the length, and is a
   fact in the record. It costs a search of every reply over a small table per secret, and holding
-  back tens of bytes of a reply; its speed in Silo's boundary is not measured yet.
+  back tens of bytes of a reply; its speed in Skerne's boundary is not measured yet.
 - Only as it is, as the earlier answer says. It costs the base64 echo, which is common.
 
 Recommended: name the forms. A promise a hostile test can check is worth more than a wider one it
@@ -24,19 +24,19 @@ cannot.
 
 The choice as it stood before 25 November 2026. The answer it recommended is now an option of the choice above.
 
-An agent's part, 22 November 2026. An agent in main uses your API key through Silo. The service has
+An agent's part, 22 November 2026. An agent in main uses your API key through Skerne. The service has
 a page that shows the key it was called with, and the agent asks for that page.
 
 The options:
 
-- Silo never lets it in or writes it down (recommended). Silo never gives the value to a computer
+- Skerne never lets it in or writes it down (recommended). Skerne never gives the value to a computer
   and never writes it anywhere. It also removes the value from what those hosts send back, where it
   appears as it is. It costs one case the promise does not cover: a host that sends the key back in
   disguise.
 - Nothing inside can ever get it. The promise covers every way, whatever a host sends back. It costs
   a promise nobody knows how to keep, so it could not be said in public.
 
-Recommended: Silo never lets it in or writes it down. It is the strongest sentence a test can show
+Recommended: Skerne never lets it in or writes it down. It is the strongest sentence a test can show
 true, and it says where it ends.
 
 ## Notes
