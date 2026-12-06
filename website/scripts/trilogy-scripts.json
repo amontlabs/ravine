@@ -15,7 +15,7 @@
     {
       "id": "overview",
       "title": "Skerne · Product overview",
-      "audioFile": "silo-overview.m4a",
+      "audioFile": "skerne-overview.m4a",
       "scenes": [
         {
           "id": "hook",
@@ -79,7 +79,7 @@
     {
       "id": "announcement",
       "title": "Skerne · Announcement",
-      "audioFile": "silo-announcement.m4a",
+      "audioFile": "skerne-announcement.m4a",
       "scenes": [
         {
           "id": "hook",
@@ -134,7 +134,7 @@
     {
       "id": "architecture",
       "title": "Skerne · Technical overview",
-      "audioFile": "silo-architecture.m4a",
+      "audioFile": "skerne-architecture.m4a",
       "scenes": [
         {
           "id": "proofs",

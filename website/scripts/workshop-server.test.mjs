@@ -779,6 +779,9 @@ test('Build Output layout: static site, one Node.js function at every endpoint, 
     await prepareVercel({ siteDir: website, distDir: join(site, 'dist'), outputDir });
     const config = JSON.parse(await readFile(join(outputDir, 'config.json'), 'utf8'));
     assert.deepEqual(config, { version: 3, routes: [
+      { src: '^/(.*)$', has: [{ type: 'host', value: 'silo.amontlabs.com' }], status: 308, headers: { Location: 'https://skerne.dev/$1' } },
+      { src: '^/(.*)$', has: [{ type: 'host', value: 'silo.polarzero.xyz' }], status: 308, headers: { Location: 'https://skerne.dev/$1' } },
+      { src: '^/(.*)$', has: [{ type: 'host', value: 'www.skerne.dev' }], status: 308, headers: { Location: 'https://skerne.dev/$1' } },
       { src: '^/(?!films/).*$', caseSensitive: true, headers: { 'Content-Security-Policy': "frame-ancestors 'none'", 'X-Frame-Options': 'DENY' }, continue: true },
       { src: '^/films/.*$', caseSensitive: true, headers: { 'Content-Security-Policy': "frame-ancestors 'self'", 'X-Frame-Options': 'SAMEORIGIN' }, continue: true },
       { src: '^/workshop/?$', dest: '/workshop/index.html' },
@@ -787,11 +790,13 @@ test('Build Output layout: static site, one Node.js function at every endpoint, 
       { handle: 'hit' },
       { src: '^/(assets/.*|fonts/.*\\.woff2)$', headers: { 'Cache-Control': 'public, max-age=31536000, immutable' }, continue: true },
     ] });
-    // The headers each path gets, as Vercel applies the routes before `filesystem` in order: a route's src
-    // matches without regard to case unless caseSensitive is set, and a later route's header replaces an earlier one's.
+    // The headers each path gets on the canonical host, as Vercel applies the non-redirect routes before `filesystem`
+    // in order: a route's src matches without regard to case unless caseSensitive is set, and a later route's header
+    // replaces an earlier one's.
+    const siteRoutes = config.routes.filter((route) => !route.has);
     const headersOf = (path) => {
       const headers = {};
-      for (const route of config.routes.slice(0, config.routes.findIndex((r) => r.handle))) {
+      for (const route of siteRoutes.slice(0, siteRoutes.findIndex((r) => r.handle))) {
         if (route.headers && new RegExp(route.src, route.caseSensitive ? '' : 'i').test(path)) Object.assign(headers, route.headers);
       }
       return headers;
@@ -800,23 +805,23 @@ test('Build Output layout: static site, one Node.js function at every endpoint, 
     const loose = { 'Content-Security-Policy': "frame-ancestors 'self'", 'X-Frame-Options': 'SAMEORIGIN' };
     for (const path of ['/', '/workshop/', '/films', '/FILMS/a/', '/Films/a/index.html', '/x/films/a/', '/api/workshop/state']) assert.deepEqual(headersOf(path), strict, path);
     for (const path of ['/films/a/', '/films/a', '/films/a/index.html', '/films/player/kit.js']) assert.deepEqual(headersOf(path), loose, path);
-    assert.deepEqual(config.routes.map((route) => [route.src ?? route.handle, route.caseSensitive === true]), [
+    assert.deepEqual(siteRoutes.map((route) => [route.src ?? route.handle, route.caseSensitive === true]), [
       ['^/(?!films/).*$', true], ['^/films/.*$', true], ['^/workshop/?$', false], ['^/films/([a-z0-9][a-z0-9-]*)/?$', true],
       ['filesystem', false], ['hit', false], ['^/(assets/.*|fonts/.*\\.woff2)$', false],
     ]);
     // No page may be framed but a film's, and that one only by a page of the site.
-    for (const path of ['/', '/workshop', '/assets/x.js', '/api/workshop/state', '/films', '/x/films/a/']) assert.match(path, new RegExp(config.routes[0].src));
-    for (const path of ['/films/a/', '/films/a/index.html', '/films/player/kit.js']) assert.doesNotMatch(path, new RegExp(config.routes[0].src));
-    for (const path of ['/films/a/', '/films/player/kit.js']) assert.match(path, new RegExp(config.routes[1].src));
-    for (const path of ['/', '/films', '/workshop']) assert.doesNotMatch(path, new RegExp(config.routes[1].src));
-    for (const path of ['/workshop', '/workshop/']) assert.match(path, new RegExp(config.routes[2].src));
-    for (const path of ['/workshops', '/workshop/x', '/api/workshop/state']) assert.doesNotMatch(path, new RegExp(config.routes[2].src));
-    for (const path of ['/films/engine-one-call', '/films/engine-one-call/']) assert.equal(path.replace(new RegExp(config.routes[3].src), config.routes[3].dest), '/films/engine-one-call/index.html');
-    for (const path of ['/films/', '/films/a/voice/b.mp3', '/films/a/explainer.js', '/films/A/']) assert.doesNotMatch(path, new RegExp(config.routes[3].src));
+    for (const path of ['/', '/workshop', '/assets/x.js', '/api/workshop/state', '/films', '/x/films/a/']) assert.match(path, new RegExp(siteRoutes[0].src));
+    for (const path of ['/films/a/', '/films/a/index.html', '/films/player/kit.js']) assert.doesNotMatch(path, new RegExp(siteRoutes[0].src));
+    for (const path of ['/films/a/', '/films/player/kit.js']) assert.match(path, new RegExp(siteRoutes[1].src));
+    for (const path of ['/', '/films', '/workshop']) assert.doesNotMatch(path, new RegExp(siteRoutes[1].src));
+    for (const path of ['/workshop', '/workshop/']) assert.match(path, new RegExp(siteRoutes[2].src));
+    for (const path of ['/workshops', '/workshop/x', '/api/workshop/state']) assert.doesNotMatch(path, new RegExp(siteRoutes[2].src));
+    for (const path of ['/films/engine-one-call', '/films/engine-one-call/']) assert.equal(path.replace(new RegExp(siteRoutes[3].src), siteRoutes[3].dest), '/films/engine-one-call/index.html');
+    for (const path of ['/films/', '/films/a/voice/b.mp3', '/films/a/explainer.js', '/films/A/']) assert.doesNotMatch(path, new RegExp(siteRoutes[3].src));
     // Only what never changes under its name is kept by the browser: hashed assets and font files, and
     // only when the file exists (the `hit` phase).
-    for (const path of ['/assets/main-2DSE1Vge.js', '/assets/main-DpTBd47T.css', '/fonts/ibm-plex-sans-400-normal.woff2']) assert.match(path, new RegExp(config.routes[6].src));
-    for (const path of ['/', '/workshop', '/workshop/index.html', '/theme.js', '/og.png', '/favicon.svg', '/fonts/fonts.css', '/fonts/OFL.txt', '/api/workshop/state', '/x/assets/y.js']) assert.doesNotMatch(path, new RegExp(config.routes[6].src));
+    for (const path of ['/assets/main-2DSE1Vge.js', '/assets/main-DpTBd47T.css', '/fonts/ibm-plex-sans-400-normal.woff2']) assert.match(path, new RegExp(siteRoutes[6].src));
+    for (const path of ['/', '/workshop', '/workshop/index.html', '/theme.js', '/og.png', '/favicon.svg', '/fonts/fonts.css', '/fonts/OFL.txt', '/api/workshop/state', '/x/assets/y.js']) assert.doesNotMatch(path, new RegExp(siteRoutes[6].src));
     assert.equal(await readFile(join(outputDir, 'static', 'workshop', 'index.html'), 'utf8'), '<!doctype html><title>Workshop</title>');
     assert.ok((await lstat(join(outputDir, 'static', 'index.html'))).isFile());
 
@@ -888,7 +893,7 @@ test('Build Output layout: static site, one Node.js function at every endpoint, 
     const flat = await fixtureSite('workshop.html');
     try {
       const result = await prepareVercel({ siteDir: website, distDir: join(flat, 'dist'), outputDir: join(flat, '.vercel', 'output') });
-      assert.equal(result.config.routes[2].dest, '/workshop.html');
+      assert.equal(result.config.routes.find((r) => r.src === '^/workshop/?$').dest, '/workshop.html');
     } finally { await rm(flat, { recursive: true, force: true }); }
     const none = await fixtureSite(null);
     try {

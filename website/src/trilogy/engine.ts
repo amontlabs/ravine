@@ -173,12 +173,11 @@ const ICONS: Record<string, string> = {
 const svgIcon = (name: string, size = 20, color = 'currentColor', sw = 1.85) =>
   `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;display:block" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 
-// The Collimator: two chamfered brackets around a diamond core, with real slits between them.
+// The Fault Interlock (5A): two interlocking halves across a stepped NW->SE boundary.
 const SKERNE_MARK = (size = 48, ids: readonly string[] = []) => `
   <svg width="${size}" height="${size}" viewBox="8 8 48 48" aria-hidden="true">
-    <path ${ids[0] ? `id="${ids[0]}"` : ''} d="M18 8H29V19L16 32L29 45V56H18L8 46V18Z" fill="currentColor" />
-    <path ${ids[1] ? `id="${ids[1]}"` : ''} d="M35 8H46L56 18V46L46 56H35V45L48 32L35 19Z" fill="currentColor" />
-    <polygon ${ids[2] ? `id="${ids[2]}"` : ''} points="32,24 40,32 32,40 24,32" fill="var(--accent)" />
+    <path ${ids[0] ? `id="${ids[0]}"` : ''} d="M11 16C11 13.24 13.24 11 16 11H48C50.76 11 53 13.24 53 16V35H39.24L27.24 23H11V16Z" fill="currentColor" />
+    <path ${ids[1] ? `id="${ids[1]}"` : ''} d="M11 29H24.76L36.76 41H53V48C53 50.76 50.76 53 48 53H16C13.24 53 11 50.76 11 48V29Z" fill="var(--accent)" />
   </svg>`;
 
 interface BuiltScene {
