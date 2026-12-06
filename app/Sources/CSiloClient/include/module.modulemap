@@ -1,4 +1,0 @@
-module CSiloClient {
-    header "csilo_client.h"
-    export *
-}

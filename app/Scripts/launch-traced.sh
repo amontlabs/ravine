@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launches app/.build/Silo.app with AppTracer on, against a data directory of its own, so an agent
+# Launches app/.build/Skerne.app with AppTracer on, against a data directory of its own, so an agent
 # driving the app never reaches the owner's computers. It prints key=value lines an agent reads:
 # the app's pid, the trace file and the commands that dump the app's state, stop it and remove
 # what the run left.
@@ -7,8 +7,8 @@
 #   Scripts/launch-traced.sh [--trace <mode>] [--trace-file <path>] [--data <dir> | --live-data]
 #                            [--engine none|mock|local] [--build] [--wait]
 #
-# The app is started from its bundle's executable, Silo.app/Contents/MacOS/Silo: macOS still
-# knows it as com.silo.app, it keeps the environment it is given, and $! is its own pid, which
+# The app is started from its bundle's executable, Skerne.app/Contents/MacOS/Skerne: macOS still
+# knows it as com.amontlabs.skerne, it keeps the environment it is given, and $! is its own pid, which
 # `kill -USR1` reaches. `open` would start it through launchd, which hands it no environment
 # without --env and no pid at all. So it runs only from a shell that may start desktop apps.
 set -euo pipefail
@@ -19,16 +19,16 @@ usage() {
   cat <<'EOF'
 usage: app/Scripts/launch-traced.sh [options]
 
-  --trace <mode>        SILO_TRACE: debug, full, off, or categories such as input,focus,store
+  --trace <mode>        SKERNE_TRACE: debug, full, off, or categories such as input,focus,store
                         (default: full)
-  --trace-file <path>   SILO_TRACE_FILE, made absolute, and never in the owner's data
+  --trace-file <path>   SKERNE_TRACE_FILE, made absolute, and never in the owner's data
                         (default: <run_dir>/trace.jsonl)
-  --data <dir>          SILO_DATA, kept short so <dir>/run/engine.sock fits in 103 bytes, never
+  --data <dir>          SKERNE_DATA, kept short so <dir>/run/engine.sock fits in 103 bytes, never
                         the owner's data, and with no link at run or run/engine.sock
                         (default: a new folder <run_dir>/d)
-  --live-data           the owner's own data, only when the owner asks: $SILO_DATA when set,
-                        else ~/Library/Application Support/Silo
-  --engine <kind>       none (default), mock (silo-e2e-engine) or local (silo-engine)
+  --live-data           the owner's own data, only when the owner asks: $SKERNE_DATA when set,
+                        else ~/Library/Application Support/Skerne
+  --engine <kind>       none (default), mock (skerne-e2e-engine) or local (skerne-engine)
   --build               run app/Scripts/bundle-app.sh debug first, and build the mock engine
                         when --engine mock
   --wait                stay until the app exits, stop the engine this script started, and exit
@@ -53,11 +53,11 @@ fail() {
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 app="$(cd -- "$here/.." && pwd -P)"
 repo="$(cd -- "$app/.." && pwd -P)"
-bundle="$app/.build/Silo.app"
-app_exe="$bundle/Contents/MacOS/Silo"
-bundle_id="com.silo.app"
+bundle="$app/.build/Skerne.app"
+app_exe="$bundle/Contents/MacOS/Skerne"
+bundle_id="com.amontlabs.skerne"
 # Where the engine listens under its data directory, and the longest socket path macOS takes
-# without its ending zero (as in app/Tests/SiloE2ETests/EngineProcess.swift).
+# without its ending zero (as in app/Tests/SkerneE2ETests/EngineProcess.swift).
 socket_name="/run/engine.sock"
 socket_path_max=103
 # How long the engine has to say it is ready, as in EngineProcess.swift.
@@ -93,7 +93,7 @@ case "$engine" in
   none | mock | local) ;;
   *) fail "--engine is none, mock or local, not $engine" ;;
 esac
-# The values SILO_TRACE takes, as AppTracer reads them (TracerConfig.fromEnvironment). The app
+# The values SKERNE_TRACE takes, as AppTracer reads them (TracerConfig.fromEnvironment). The app
 # turns tracing off for any other word, and an app that does not trace is ended by the SIGUSR1
 # of dump_cmd: so a word the app does not know is refused, and dump_cmd is printed only while the
 # app traces.
@@ -143,10 +143,10 @@ resolved() {
   fi
 }
 
-# The owner's data, found the way the app finds it (SiloPaths.defaultDataDirectory).
-live_dir="$(resolved "${SILO_DATA:-$HOME/Library/Application Support/Silo}")"
-# The default folder is the owner's even when $SILO_DATA points elsewhere.
-home_live_dir="$(resolved "$HOME/Library/Application Support/Silo")"
+# The owner's data, found the way the app finds it (SkernePaths.defaultDataDirectory).
+live_dir="$(resolved "${SKERNE_DATA:-$HOME/Library/Application Support/Skerne}")"
+# The default folder is the owner's even when $SKERNE_DATA points elsewhere.
+home_live_dir="$(resolved "$HOME/Library/Application Support/Skerne")"
 # The default folder under the home the system knows for this user, which the owner's own
 # engine uses even when $HOME here names another folder. Tilde expansion reads it from the
 # user database.
@@ -154,7 +154,7 @@ owners_dirs=("$live_dir" "$home_live_dir")
 user_name="$(id -un)"
 if [[ "$user_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
   user_home="$(eval "printf '%s' ~$user_name")"
-  if [[ "$user_home" == /* ]]; then owners_dirs+=("$(resolved "$user_home/Library/Application Support/Silo")"); fi
+  if [[ "$user_home" == /* ]]; then owners_dirs+=("$(resolved "$user_home/Library/Application Support/Skerne")"); fi
 fi
 
 # $1 as APFS compares names by default: without case, and in one Unicode normalization, so
@@ -283,14 +283,14 @@ fi
 engine_exe=""
 case "$engine" in
   mock)
-    engine_exe="$(engine_program silo-e2e-engine)" ||
-      fail "silo-e2e-engine is not built: run (cd engine && \${ZIG:-zig} build e2e-engine --prefix ../app/.zig-out), or pass --build"
-    ready_marker="silo-e2e-engine: ready "
+    engine_exe="$(engine_program skerne-e2e-engine)" ||
+      fail "skerne-e2e-engine is not built: run (cd engine && \${ZIG:-zig} build e2e-engine --prefix ../app/.zig-out), or pass --build"
+    ready_marker="skerne-e2e-engine: ready "
     ;;
   local)
-    engine_exe="$(engine_program silo-engine)" ||
-      fail "silo-engine is not built: run app/Scripts/build-engine-lib.sh, or pass --build"
-    ready_marker="silo-engine: running, data at "
+    engine_exe="$(engine_program skerne-engine)" ||
+      fail "skerne-engine is not built: run app/Scripts/build-engine-lib.sh, or pass --build"
+    ready_marker="skerne-engine: running, data at "
     ;;
 esac
 
@@ -326,7 +326,7 @@ if [[ -n "${ATELIER_TMP:-}" && -d "$ATELIER_TMP" ]]; then
   done
   if [[ $in_owners -eq 0 && $(byte_length "$atelier_tmp") -lt 64 ]]; then base="$atelier_tmp"; fi
 fi
-run_dir="$(mktemp -d "$base/silo-traced-XXXXXX")"
+run_dir="$(mktemp -d "$base/skerne-traced-XXXXXX")"
 run_dir="$(cd -- "$run_dir" && pwd -P)"
 
 if [[ -z "$data_dir" ]]; then
@@ -368,9 +368,9 @@ if [[ -n "$engine_exe" ]]; then
   # SIGHUP so a command runner that cleans up its process group when this script exits leaves the
   # engine running for LCU. `exec` replaces perl in place, keeping `$!` as the engine's own pid.
   if [[ $wait_app -eq 1 ]]; then
-    env -u SILO_DATA "$engine_exe" --data "$data_dir" </dev/null >"$engine_log" 2>&1 &
+    env -u SKERNE_DATA "$engine_exe" --data "$data_dir" </dev/null >"$engine_log" 2>&1 &
   else
-    /usr/bin/perl -MPOSIX=setsid -e 'POSIX::setsid(); $SIG{HUP} = "IGNORE"; delete $ENV{SILO_DATA}; exec { $ARGV[0] } @ARGV or die "exec $ARGV[0]: $!\n"' -- \
+    /usr/bin/perl -MPOSIX=setsid -e 'POSIX::setsid(); $SIG{HUP} = "IGNORE"; delete $ENV{SKERNE_DATA}; exec { $ARGV[0] } @ARGV or die "exec $ARGV[0]: $!\n"' -- \
       "$engine_exe" --data "$data_dir" </dev/null >"$engine_log" 2>&1 &
   fi
   engine_pid=$!
@@ -397,10 +397,10 @@ fi
 
 app_log="$run_dir/app.log"
 if [[ $wait_app -eq 1 ]]; then
-  env SILO_DATA="$data_dir" SILO_TRACE="$trace_mode" SILO_TRACE_FILE="$trace_file" \
+  env SKERNE_DATA="$data_dir" SKERNE_TRACE="$trace_mode" SKERNE_TRACE_FILE="$trace_file" \
     "$app_exe" </dev/null >"$app_log" 2>&1 &
 else
-  SILO_DATA="$data_dir" SILO_TRACE="$trace_mode" SILO_TRACE_FILE="$trace_file" \
+  SKERNE_DATA="$data_dir" SKERNE_TRACE="$trace_mode" SKERNE_TRACE_FILE="$trace_file" \
     /usr/bin/perl -MPOSIX=setsid -e 'POSIX::setsid(); $SIG{HUP} = "IGNORE"; exec { $ARGV[0] } @ARGV or die "exec $ARGV[0]: $!\n"' -- \
     "$app_exe" </dev/null >"$app_log" 2>&1 &
 fi
@@ -411,7 +411,7 @@ app_pid=$!
 sleep 0.5
 if ! kill -0 "$app_pid" 2>/dev/null; then
   tail -n 20 "$app_log" >&2 || true
-  fail "Silo exited at launch; its log is $app_log"
+  fail "Skerne exited at launch; its log is $app_log"
 fi
 launched=1
 
