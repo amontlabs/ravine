@@ -181,4 +181,4 @@ can be used now or later, by you, by an agent or by an extension. Comparing what
 what Skerne saw is now one use among others (`said-compared-with-done`) and is no longer in the
 sentence. The sentence says "record" where polarzero says observability, as `guides/writing.md`
 asks. "Costs nothing" is not in it, because what Skerne costs in memory and speed is not measured
-yet (`silo-is-light`, `record-speed-cost`). It is still undecided.
+yet (`skerne-is-light`, `record-speed-cost`). It is still undecided.

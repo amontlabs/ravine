@@ -19,7 +19,7 @@ ship that precaution ready to switch on.
 ## Notes
 
 From the list of smaller features polarzero put on the roadmap on 21 November 2026. polarzero's
-words on the list are in `what-ships-with-silo`.
+words on the list are in `what-ships-with-skerne`.
 
 Split from polarzero's line on pausing on a schedule: see `pause-on-a-schedule`.
 

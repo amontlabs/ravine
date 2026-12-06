@@ -36,7 +36,7 @@ repository.
   `tokenEndpoint` and serve sentinel tokens, refreshing host-side".
 - The first endpoints to describe: Anthropic's and OpenAI's sign-in, Google's, Microsoft's and
   GitHub's.
-- This changes a token's way back, not the request. `what-silo-changes-in-traffic` allows one
+- This changes a token's way back, not the request. `what-skerne-changes-in-traffic` allows one
   change, the swap; this would be a second, made on a reply. It has to be named there if it is
   taken.
 

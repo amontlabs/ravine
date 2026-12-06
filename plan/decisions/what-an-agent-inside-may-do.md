@@ -9,7 +9,7 @@ record, so the principle is not in force yet.
 ## Found by an audit, 22 November 2026
 
 An agent's part. This gives agents inside "anything the user could do in the app", and
-`silo-command-reads-the-app` lets `skerne` read everything the app shows. `where-precautions-live`,
+`skerne-command-reads-the-app` lets `skerne` read everything the app shows. `where-precautions-live`,
 with polarzero's words, says a computer sees nothing of the opinions and precautions about it. An
 agent in main runs `skerne` and reads the precaution that pauses main. The audit proposes that
 `where-precautions-live` wins and that both entries say "except see the opinions and precautions

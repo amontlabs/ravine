@@ -20,7 +20,7 @@ and it moves no run and gives no work to anyone.
 ## Notes
 
 From the list of smaller features polarzero put on the roadmap on 21 November 2026. polarzero's
-words on the list are in `what-ships-with-silo`.
+words on the list are in `what-ships-with-skerne`.
 
 A checkout is the working copy of a repository in one folder.
 

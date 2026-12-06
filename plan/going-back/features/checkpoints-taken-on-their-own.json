@@ -1,6 +1,6 @@
 {
   "name": "Checkpoints taken on their own",
-  "what": "While agents work, Silo takes checkpoints of their computer by itself, at intervals and at moments the engine sees. A checkpoint captures the computer's disk from outside (copy-before-write deltas where Silo carries the writes, or a block-sharing clone otherwise), so it holds the agents' conversations too, and it is stored where nothing inside the computer can reach it. It never changes once saved.",
+  "what": "While agents work, Skerne takes checkpoints of their computer by itself, at intervals and at moments the engine sees. A checkpoint captures the computer's disk from outside (copy-before-write deltas where Skerne carries the writes, or a block-sharing clone otherwise), so it holds the agents' conversations too, and it is stored where nothing inside the computer can reach it. It never changes once saved.",
   "needs": [
     "computers-linux-main-on-a-mac",
     "record-of-a-computer",

@@ -1,5 +1,5 @@
 {
-  "asks": "When does Silo rest on a report and not on a fact?",
+  "asks": "When does Skerne rest on a report and not on a fact?",
   "answer": "Only for what cannot be seen from outside the computer.",
   "adds": [
     "facts-before-reports"

@@ -6,7 +6,7 @@ An agent's part, 23 November 2026. To deny `rm -rf ~/projects/site` in Claude Co
 plan, Skerne no longer changes the reply or any later request: the probe makes the command fail
 inside main (`denied-tool-call-mechanism`). The one change left in model traffic is a secret
 swapped in for its placeholder, on traffic that signs in with an API key
-(`what-silo-changes-in-traffic`).
+(`what-skerne-changes-in-traffic`).
 
 The options:
 

@@ -9,7 +9,7 @@ needs no setup first.
 
 ## Why it is so
 
-- **Where a recipe is kept** (`recipe-stored-by-silo`, `no-project-folder`).
+- **Where a recipe is kept** (`recipe-stored-by-skerne`, `no-project-folder`).
 - **What a recipe is for** (`what-a-recipe-sets-up`).
 - **Tasks** (`tasks-start-ready`).
 

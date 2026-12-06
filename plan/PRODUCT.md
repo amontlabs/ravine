@@ -56,7 +56,7 @@ placeholders, the outside record, disk checkpoints and forks, model calls at the
 receipts with copy and export (`mvp-scope`). Where computers run beyond the user's first machine:
 `where-it-runs` (with `where-computers-run` still to decide). The sentence for the home page is
 still to decide: `one-sentence`. What Skerne cannot see from outside is still to decide:
-`what-silo-cannot-see`.
+`what-skerne-cannot-see`.
 
 ## Why it is so
 
@@ -72,7 +72,7 @@ still to decide: `one-sentence`. What Skerne cannot see from outside is still to
 - **The core holds the mechanism, and a use of it is an extension** (`mechanism-or-use`,
   `mechanism-not-use`). Spend and budgets ship with Skerne as an extension
   (`spend-and-budgets-ship-as-an-extension`). Which others do is still to decide
-  (`what-ships-with-silo`, `first-extensions-that-ship`).
+  (`what-ships-with-skerne`, `first-extensions-that-ship`).
 - **Each thing is done in the most reliable way that can do it**, a rule wherever a rule can do it
   (`which-way-first`, still to decide).
 - **Every addition answers the same questions** (`questions-for-an-addition`): what kind each of
@@ -80,8 +80,8 @@ still to decide: `one-sentence`. What Skerne cannot see from outside is still to
   (`bad-paths-principle`, still to decide).
 - **How much security work comes now:** `security-is-not-the-focus`.
 
-What Skerne is not: `what-silo-is-not`. What it does not build is still to decide:
-`what-silo-does-not-build`.
+What Skerne is not: `what-skerne-is-not`. What it does not build is still to decide:
+`what-skerne-does-not-build`.
 
 ## Two examples
 

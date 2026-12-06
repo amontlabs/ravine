@@ -11,7 +11,7 @@ can be purged. polarzero called this the core.
 
 ## Why it is so
 
-- **Two ways into the record, kept apart by how Skerne knows** (`words-for-what-silo-knows`,
+- **Two ways into the record, kept apart by how Skerne knows** (`words-for-what-skerne-knows`,
   `what-the-record-holds`, `what-a-report-carries`). What a program inside says can be interfered
   with by the agent, so it is never taken for what Skerne saw from outside. Opinions are computed on
   top, in the part `opinions`.

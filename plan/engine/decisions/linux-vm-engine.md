@@ -381,7 +381,7 @@ if one of `libkrun`'s five measurements fails or if Skerne ever needs a save/res
 
 An agent's part, 30 November 2026, from
 [`research/2026-11-30-libkrun-mac-benchmark/`](../../../research/2026-11-30-libkrun-mac-benchmark/README.md),
-[`research/2026-11-30-silo-kernel-benchmark/`](../../../research/2026-11-30-silo-kernel-benchmark/README.md)
+[the Linux kernel benchmark](../../../research/2026-11-30-silo-kernel-benchmark/README.md)
 and [`research/2026-11-30-apfs-checkpoints-durability/`](../../../research/2026-11-30-apfs-checkpoints-durability/README.md)
 on polarzero's M4 Max (16 cores, 64 GB, macOS 26.5). Stale measurement 5 ("how fast the work
 folders are") no longer applies because `device-not-shared` forbids shared host folders; the

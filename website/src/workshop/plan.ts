@@ -233,7 +233,7 @@ export const PILLAR_DEFS: readonly PillarDef[] = [
     title: 'App & CLI',
     desc: 'Native Swift Mac app, scriptable skerne CLI, and unopinionated receipts for every run and pull request.',
     parts: ['views'],
-    highlights: ['mac-app', 'silo-command', 'receipts-of-work', 'receipts-on-pull-requests'],
+    highlights: ['mac-app', 'skerne-command', 'receipts-of-work', 'receipts-on-pull-requests'],
   },
   {
     id: 'core',
@@ -314,7 +314,7 @@ export const DECISION_META: Readonly<Record<string, { head: string; sum: string;
     sum: 'Per-VM helpers keep computers running under active rules while the engine is down',
     featured: 'open',
   },
-  'what-silo-cannot-see': {
+  'what-skerne-cannot-see': {
     head: 'Limits of outside observation',
     sum: 'Names every blind spot explicitly and separates outside facts, inside reports, and opinions',
     featured: 'open',

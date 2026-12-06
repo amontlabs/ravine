@@ -47,7 +47,7 @@ with the fourth row:
 "This is pretty weird and seems like a smell that we're not framing it correctly. I mean an
 extension can provide an output that is an opinion. It can also show and what it shows could very
 well be an opinion. Protecting it might do based on an opinion. It can use the tools that are at its
-disposal, to interact with silo, and it can very well use these tools based on opinions, that's also
+disposal, to interact with skerne, and it can very well use these tools based on opinions, that's also
 why we only provide tools to extensions that can only take non-destructive actions. So I'm not sure
 you're thinking the right way when you want to add that fourth thing which seems unrelated."
 

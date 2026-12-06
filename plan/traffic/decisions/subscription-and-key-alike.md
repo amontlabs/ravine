@@ -2,7 +2,7 @@
 
 polarzero said this, on 18 November 2026.
 
-- What is specific to a subscription: `provider-sees-silos-connection`.
+- What is specific to a subscription: `provider-sees-skernes-connection`.
 
 ## How Claude Code sends each kind (24 November 2026)
 

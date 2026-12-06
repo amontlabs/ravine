@@ -34,7 +34,7 @@ into MVP so live process and in-memory file reports ship beside the outside disk
 ## Measured on this Mac (30 November 2026)
 
 An agent's part, 30 November 2026, from
-[`research/2026-11-30-silo-kernel-benchmark/`](../../../research/2026-11-30-silo-kernel-benchmark/README.md)
+[the Linux kernel benchmark](../../../research/2026-11-30-silo-kernel-benchmark/README.md)
 on polarzero's M4 Max (reproducible Linux 6.12.119 arm64 kernel with no initrd on libkrun).
 
 - **Overhead (8 paired rounds, 24 runs per workload, `lsm` vs `base`):**

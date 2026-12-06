@@ -1,5 +1,5 @@
 {
-  "asks": "In which words does Silo say how far a feature or a decision is?",
+  "asks": "In which words does Skerne say how far a feature or a decision is?",
   "answer": "One set of words everywhere: not decided, decided, being built, built. The plan records that a feature is being built, as it records that it is built.",
   "verdict": "take",
   "replaced_by": "workshop-state-words"

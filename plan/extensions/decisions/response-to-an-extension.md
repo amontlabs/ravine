@@ -73,7 +73,7 @@ An agent's part, 3 December 2026.
 
 - **Secrets in replies.** Skerne replaces configured secrets and exchanged tokens with their
   placeholders before handing the response to an extension in either mode
-  (`secret-value-never-inside`, `what-silo-changes-in-traffic`). The extension never sees a real
+  (`secret-value-never-inside`, `what-skerne-changes-in-traffic`). The extension never sees a real
   secret value.
 - **Timeouts, oversized bodies and unreadable framing.** Under a synchronous precaution, a hostile
   server or a program inside can try to bypass inspection by stalling the extension past Skerne's wait
@@ -87,7 +87,7 @@ An agent's part, 3 December 2026.
   precaution on one host does not end encryption on or delay traffic from other hosts. As in
   `request-content-to-an-extension`, a program that pins its own certificate fails on read hosts.
 - **No silent edits and no over-powering an opinion.** An extension checking a waiting response
-  cannot rewrite its body (`what-silo-changes-in-traffic`), cannot allow a response that a boundary
+  cannot rewrite its body (`what-skerne-changes-in-traffic`), cannot allow a response that a boundary
   rule on facts denies (`deny-beats-hold-beats-allow`), and cannot grant access, destroy anything or
   stop the computer (`precaution-grants-nothing`, `no-tool-grants-or-destroys`). When it denies a
   response, the program inside gets a refusal that says so (`refusal-says-so`,

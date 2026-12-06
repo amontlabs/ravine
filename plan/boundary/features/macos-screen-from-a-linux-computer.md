@@ -21,7 +21,7 @@ agents on a macOS screen first, and both are worth having without it.
 ## Notes
 
 From the list of smaller features polarzero put on the roadmap on 21 November 2026. polarzero's
-words on the list are in `what-ships-with-silo`.
+words on the list are in `what-ships-with-skerne`.
 
 The need: the code and the agent are on Linux, and what must be tried runs only on macOS.
 

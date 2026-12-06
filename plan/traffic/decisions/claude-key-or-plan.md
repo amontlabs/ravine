@@ -75,7 +75,7 @@ Three things the trial showed:
 
 - **Anthropic sees Claude Code's own connection in a computer set for a plan.** The boundary passes
   the program's own TLS handshake on, so the fingerprint is Claude Code's, not Skerne's
-  (`provider-sees-silos-connection`).
+  (`provider-sees-skernes-connection`).
 - **A key set wrongly is not caught.** In a computer set for a plan, an API key's spend passes
   uncounted, and Skerne cannot know. The app should say, on a computer set for a plan, that a key
   there is not counted.

@@ -1,5 +1,5 @@
 {
-  "asks": "What kind is each action Silo can take?",
+  "asks": "What kind is each action Skerne can take?",
   "answer": "Each action is granting, destructive or protective, as the table in the notes files it. Taking back a secret and closing a network or any other channel are protective, so a precaution can do them: an opinion alone can cut a computer's network or take back its secret.",
   "verdict": "take",
   "replaced_by": "kinds-of-action-v2"

@@ -8,6 +8,6 @@
   ],
   "replaces": [
     "what-an-agent-inside-may-do",
-    "silo-command-reads-the-app"
+    "skerne-command-reads-the-app"
   ]
 }

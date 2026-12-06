@@ -1,4 +1,4 @@
-//! What `skerne` prints for a person (`silo-command`, `never-shown-as-a-fact`): one value as a
+//! What `skerne` prints for a person (`skerne-command`, `never-shown-as-a-fact`): one value as a
 //! list of its fields, rows as a table whose columns are the fields `--json` names, a record
 //! line marked as a fact, a report, which is unverified, or a gap, and what the engine accepted
 //! as a sentence.

@@ -36,5 +36,5 @@ Recommended: you choose, and nothing waits.
 - Sending model calls on to a gateway has not been tried. Claude Code documents the setting for it
   (`ANTHROPIC_BASE_URL`), another agent read on 27 November 2026.
 - What a provider does over days of real use is recorded as facts
-  (`provider-sees-silos-connection`).
+  (`provider-sees-skernes-connection`).
 - A Google sign-in stays unread (`google-sign-in-unread`).

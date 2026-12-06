@@ -18,4 +18,4 @@ as T3 Code, and Skerne's window is where you see the work.
 
 ## Notes
 
-The question is put to polarzero in `what-silo-does-not-build`, under "The choice".
+The question is put to polarzero in `what-skerne-does-not-build`, under "The choice".

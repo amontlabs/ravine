@@ -140,7 +140,7 @@ count while a budget covers the computer, inside a host Skerne reads. The option
   It costs a program that cannot be told to ask for usage.
 - Let it pass, settled on an estimate by time, and marked estimated in the app. It costs a count
   that can be several times off either way.
-- Add `include_usage` to the request. It changes the request, which `what-silo-changes-in-traffic`
+- Add `include_usage` to the request. It changes the request, which `what-skerne-changes-in-traffic`
   rules out, and adds a chunk the program did not ask for.
 
 Not checked: which programs leave `include_usage` unset. Aider, Cline and OpenCode, which #369

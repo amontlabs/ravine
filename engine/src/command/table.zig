@@ -1,4 +1,4 @@
-//! Every group, action, argument and flag of the `skerne` command, in one table (`silo-command`,
+//! Every group, action, argument and flag of the `skerne` command, in one table (`skerne-command`,
 //! `mvp-api-v2`). The parser reads the command line against it, `--help` prints it, and `--llms`
 //! and `--schema` describe it as JSON, so none of them can say what the others do not. Its
 //! groups and actions are the protocol's: each call of `api.MutationCall` and `api.ReadCall` is
@@ -637,7 +637,7 @@ pub const ErrorLine = struct {
     message: []const u8,
 };
 
-/// The exit codes, from `mvp-api-v2` and `silo-command`.
+/// The exit codes, from `mvp-api-v2` and `skerne-command`.
 pub const Exit = enum(u8) {
     done = 0,
     refused = 1,

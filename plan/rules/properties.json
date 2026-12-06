@@ -78,7 +78,7 @@
   },
   {
     "id": "every-action-has-a-kind",
-    "says": "Every action Silo can take is filed as granting, destructive or protective.",
+    "says": "Every action Skerne can take is filed as granting, destructive or protective.",
     "kind": "safety",
     "from": "kind-before-design",
     "check": [

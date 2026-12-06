@@ -19,7 +19,7 @@ eye on the clock.
 ## Notes
 
 From the list of smaller features polarzero put on the roadmap on 21 November 2026. polarzero's
-words on the list are in `what-ships-with-silo`.
+words on the list are in `what-ships-with-skerne`.
 
 The need: a run that reaches the limit of a plan waits until the limit resets, and people want to
 know when to come back to it.
@@ -28,7 +28,7 @@ know when to come back to it.
 
 - The provider's answer is read at the boundary (`model-traffic-read`), so it is a fact and this is
   a rule. A checkpoint and an alert are both protective.
-- Skerne does not start the run again at the reset time. `what-silo-does-not-build` proposes no
+- Skerne does not start the run again at the reset time. `what-skerne-does-not-build` proposes no
   orchestration.
 - `checkpoints-taken-on-their-own` takes checkpoints at moments the engine sees. This may be one
   more such moment and not an action of its own.

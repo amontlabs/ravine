@@ -52,7 +52,7 @@ general form of that. Engineers know it as the separation of mechanism and polic
 
 ## Notes
 
-polarzero said it about what a classifier's program does, and asked that it be "very customizable". Those cases are the decisions `what-defines-a-classifier` and `what-ships-with-silo`.
+polarzero said it about what a classifier's program does, and asked that it be "very customizable". Those cases are the decisions `what-defines-a-classifier` and `what-ships-with-skerne`.
 
 The general sentence is an agent's, put forward on 20 November 2026. polarzero has not answered it.
 

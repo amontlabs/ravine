@@ -1,6 +1,6 @@
 # A recipe's source in a repository
 
-The lesson behind `recipe-stored-by-silo` and `no-project-folder` was that an agent can edit a
+The lesson behind `recipe-stored-by-skerne` and `no-project-folder` was that an agent can edit a
 rules file that sits in a repository. This answer lets a repository name rules and keeps the rules in
 force out of it.
 

@@ -15,7 +15,7 @@ that happened.
 - **Lists ranked by cost, and a tree for subagents** (`patterns-ranked-by-cost`,
   `subagents-as-a-tree`), so that what costs the most is what is seen first.
 - **No logic in the app** (`mac-app-language`), and the same content for programs
-  (`silo-command-reads-the-app`), so that an agent and a person read one record.
+  (`skerne-command-reads-the-app`), so that an agent and a person read one record.
 
 ## One example
 

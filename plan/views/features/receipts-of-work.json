@@ -1,8 +1,8 @@
 {
   "name": "Receipts",
-  "what": "Request a core, unopinionated receipt along any causal checkpoint path—from an ancestor checkpoint to a descendant on the same computer (across restores, keeping restore markers) or on a fork derived from it: the file diff between checkpoints, the model-call wire facts and provider replies, the hosts reached, bytes sent and dropped packets, and any gap in the record, cut per source by the engine at each checkpoint. The agent program's request contents (user turns, system prompt, tool results) and inside reports (`processes-in-the-record`) are kept apart from facts and clearly marked unverified. Both restore and drop take a checkpoint first. In the Swift Mac app, selecting a causal checkpoint span scopes Record, Diff, Network and Traffic to that receipt (with Copy and Export in Markdown, JSONL or a `.silo-bundle`-marked bundle, with no secret values), and `silo` prints and exports the same bytes. Extensions can build on any receipt.",
+  "what": "Request a core, unopinionated receipt along any causal checkpoint path—from an ancestor checkpoint to a descendant on the same computer (across restores, keeping restore markers) or on a fork derived from it: the file diff between checkpoints, the model-call wire facts and provider replies, the hosts reached, bytes sent and dropped packets, and any gap in the record, cut per source by the engine at each checkpoint. The agent program's request contents (user turns, system prompt, tool results) and inside reports (`processes-in-the-record`) are kept apart from facts and clearly marked unverified. Both restore and drop take a checkpoint first. In the Swift Mac app, selecting a causal checkpoint span scopes Record, Diff, Network and Traffic to that receipt (with Copy and Export in Markdown, JSONL or a `.skerne-bundle`-marked bundle, with no secret values), and `skerne` prints and exports the same bytes. Extensions can build on any receipt.",
   "needs": [
-    "silo-command",
+    "skerne-command",
     "mac-app",
     "record-of-a-computer",
     "file-changes-in-the-record",

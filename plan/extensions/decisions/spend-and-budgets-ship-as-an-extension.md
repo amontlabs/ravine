@@ -14,7 +14,7 @@ The options:
   model traffic at the boundary and recording each call as facts. Dollars and budgets are added by
   an extension, through the manifest every extension uses (`shipped-extensions-use-the-manifest`).
   A budget stays a rule, as `budget-rule-or-precaution` says: the extension adds the rule and the
-  boundary enforces it. It makes `what-silo-sends-home` simpler, since the fetch of the price table
+  boundary enforces it. It makes `what-skerne-sends-home` simpler, since the fetch of the price table
   belongs to the extension. It costs a manifest that can carry rules on model calls and a price
   table, which no entry describes yet.
 - Part of the core, as the entries are filed today. It costs every user a price table and its
