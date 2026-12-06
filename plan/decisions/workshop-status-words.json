@@ -1,0 +1,7 @@
+{
+  "asks": "In which words does the Workshop show how far a feature, guarantee, or decision is?",
+  "answer": "The plan tool keeps its internal states (open, answered, taken, ready, building, built, replaced, dropped). On the public Workshop, features show as Built, Building, or Planned without release target badges such as v0.1; guarantees show as Validated (linked to their check file) or Not yet; and decisions show as Decided or Open.",
+  "replaces": [
+    "workshop-state-words"
+  ]
+}

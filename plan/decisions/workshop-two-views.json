@@ -1,0 +1,7 @@
+{
+  "asks": "What is the Workshop for, and who writes verdicts there?",
+  "answer": "The Workshop is a public page at skerne.dev/workshop with two views: Product (an interactive particle sculpture of the seven capability areas—Computers, Record, Rules & secrets, Checkpoints & forks, Extensions, App & CLI, and Engine & checks—paired with the searchable Capabilities grid and feature proposals) and Technical (the Guarantees ledger linked to verification files, curated Decisions, and technical proposals). Decisions are taken through the plan tool, not in the browser, so the Workshop GitHub App needs no repository contents write permission. Anyone signed in with GitHub can vote, comment, and propose features (workshop:suggestion) or technical ideas (workshop:technical).",
+  "replaces": [
+    "workshop-as-showcase"
+  ]
+}
