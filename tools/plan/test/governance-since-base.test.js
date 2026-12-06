@@ -87,7 +87,7 @@ test('a statement an owner\'s take added since the base is not removed by hand',
   });
 });
 
-test('an entry the owner took since the base is not deleted', async () => {
+test('an entry the owner took since the base is not deleted, until a removal is merged into origin/main', async () => {
   await withRepo(async (root) => {
     assert.equal((await run(root, ['take', 'linux-vm-engine'])).code, 0);
     rmSync(join(root, 'plan', 'engine/decisions/linux-vm-engine.json'));
@@ -98,6 +98,10 @@ test('an entry the owner took since the base is not deleted', async () => {
     writeJson(root, 'engine/features/start-computer.json', { ...start, needs: start.needs.filter((id) => id !== 'linux-vm-engine') });
     commit(root, 'Plan: tidy');
     await refused(root, 'linux-vm-engine, taken by the owner since the base, deleted');
+    // Once origin/main moves to the owner's removal, the check accepts it again.
+    git(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+    const ok = await run(root, ['check']);
+    assert.equal(ok.code, 0, ok.out + ok.err);
   });
 });
 

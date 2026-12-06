@@ -118,7 +118,7 @@ Each problem names the file, the field, what is wrong and the fix.
     one). A verdict taken away by hand passes, and so does a plan whose merged plan holds no entry
     (the remote's old plan, until the first push);
   - an entry whose file is gone while it is decided: it has a verdict in the merged plan or in an
-    owner's take since the base, or any commit of the history of `HEAD` or the base, on any merged
+    owner's take since the base, or any commit since the base (`origin/main..HEAD`), on any merged
     branch, gave it a verdict, the owner's or the agents'. A decided entry stays in the plan. Its
     file may move to another part;
   - a statement of `words.json`, `principles.json` or a `properties.json` that is not as the
@@ -157,7 +157,7 @@ replaced decision.
 | `read/` | Reads `plan/` from a directory or a git ref into one plan object. |
 | `check/` | `checkFiles(files, { exists })` for a tree, `checkChange(files, baseFiles)` against the merged plan, `formatProblem`. |
 | `write/` | `take(files, id)` and `drop(files, id)`: pure functions, files in and changed files out, and `verdictSubject`, the subject of the commit that records a verdict. The Workshop's Take and Drop call them as they are (`website/server/verdicts.mjs`). |
-| `history/` | `readSteps(root)` reads from git the commits that changed an entry, and `entryHistory(steps)` turns them into each entry's changes, and `ownerRuled(steps)` into the ids of the entries that held a verdict with no `by` in any step. `readSteps(root, ref)` reads the history as of `ref` (`HEAD` by default). `readVersions(root, refs)` reads every text an entry's file held in any commit reachable from `refs`, on merged branches too, or null when the history is not whole, `ownerVerdicts(versions)` the ids of the entries the owner ruled on, against which the agents' verdict is checked, and `decidedVerdicts(versions)` the ids of every entry ever decided, whose file must stay. None is a command. `entryHistory` and the names it uses import no `node:` module, so the site can use them. |
+| `history/` | `readSteps(root)` reads from git the commits that changed an entry, and `entryHistory(steps)` turns them into each entry's changes, and `ownerRuled(steps)` into the ids of the entries that held a verdict with no `by` in any step. `readSteps(root, ref)` reads the history as of `ref` (`HEAD` by default). `readVersions(root, refs, { exclude })` reads every text an entry's file held in any commit reachable from `refs` and not from `exclude`, on merged branches too, or null when the history is not whole, `ownerVerdicts(versions)` the ids of the entries the owner ruled on, against which the agents' verdict is checked, and `decidedVerdicts(versions)` the ids of every entry decided in those commits, whose file must stay. None is a command. `entryHistory` and the names it uses import no `node:` module, so the site can use them. |
 | `cli/` | The command: arguments, the checkout, git. |
 | `bin/plan` | The entry point. |
 

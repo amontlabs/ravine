@@ -167,25 +167,35 @@ export function baseFiles(root) {
  * whose `by` is not `agents`. The history is read once, on the first ask. The answer is null,
  * unknown, when the history is not whole: a shallow or partial clone, HEAD or the base that cannot
  * be read, or git failing. A verdict by the agents is never written or accepted on that.
- * `decided()` gives every entry that any of those commits gave a verdict, the owner's or the
- * agents', or null on the same history: a decided entry stays in the plan.
+ * `decided()` gives every entry that any commit since the base `ref` (reachable from HEAD and not
+ * from `ref`, merged branches included) gave a verdict, the owner's or the agents', or null when
+ * that history is not whole: a decided entry in the base or since the base stays in the plan.
  * @param {string} root @param {string | undefined} ref the base
  * @returns {((id: string) => boolean | null) & { decided: () => Set<string> | null }}
  */
 export const ownerRuledIn = (root, ref) => {
-  /** @type {{ owner: Set<string>, decided: Set<string> } | null | undefined} */
-  let ids;
-  const read = () => {
-    if (ids === undefined) {
+  /** @type {Set<string> | null | undefined} */
+  let owner;
+  /** @type {Set<string> | null | undefined} */
+  let decided;
+  const readOwner = () => {
+    if (owner === undefined) {
       const versions = readVersions(root, [...new Set(['HEAD', ...(ref ? [ref] : [])])]);
-      ids = versions === null ? null : { owner: ownerVerdicts(versions), decided: decidedVerdicts(versions) };
+      owner = versions === null ? null : ownerVerdicts(versions);
     }
-    return ids;
+    return owner;
+  };
+  const readDecided = () => {
+    if (decided === undefined) {
+      const versions = readVersions(root, ['HEAD'], ref ? { exclude: [ref] } : {});
+      decided = versions === null ? null : decidedVerdicts(versions);
+    }
+    return decided;
   };
   return Object.assign((/** @type {string} */ id) => {
-    const all = read();
-    return all === null ? null : all.owner.has(id);
-  }, { decided: () => read()?.decided ?? null });
+    const all = readOwner();
+    return all === null ? null : all.has(id);
+  }, { decided: () => readDecided() });
 };
 
 /**
