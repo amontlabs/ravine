@@ -17,10 +17,10 @@ The options:
 
 - A budget on all of a member's computers, enforced on that Mac (recommended). The team's rule set
   carries "$1,500 a month for each member", and each Skerne enforces it as a rule, exactly, like a
-  budget on a computer. The team total is the sum of what the Silos report, and is shown as a sum,
+  budget on a computer. The team total is the sum of what the Skernes report, and is shown as a sum,
   not as a limit. It costs a pooled budget: a member who spends little does not leave room for one
   who spends more.
-- A pooled budget across Macs. All Silos count against one total. It costs a shared count that each
+- A pooled budget across Macs. All Skernes count against one total. It costs a shared count that each
   Mac must reach before every model call, so a server, or Macs that wait on each other. When one
   cannot be reached, either the budget is no longer exact or every agent stops.
 - No team budget. Each member sets their own. It costs the case above.

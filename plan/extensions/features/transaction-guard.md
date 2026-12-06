@@ -63,7 +63,7 @@ written yet (`extension-tools`), and the call to tevm is from memory. It shows t
 real one is much longer, the interface is wrong. It leaves out the comparison with the receipt.
 
 ```json
-{ "name": "transaction-guard", "version": "0.1.0", "recipe": "recipe.silo",
+{ "name": "transaction-guard", "version": "0.1.0", "recipe": "recipe.skerne",
   "rules": [{ "read": { "channel": "wallet" }, "as": "json-rpc" }],
   "tools": [
     { "reads": "requests", "to": "rules" },
@@ -74,7 +74,7 @@ real one is much longer, the interface is wrong. It leaves out the comparison wi
 ```
 
 ```ts
-import { wake, answer, read } from "@silo/extension";
+import { wake, answer, read } from "@skerne/extension";
 import { createMemoryClient, http } from "tevm";
 import { keccak256, toHex } from "viem";
 

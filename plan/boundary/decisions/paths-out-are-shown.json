@@ -5,7 +5,7 @@
     {
       "in": "boundary/properties",
       "id": "every-way-out-is-shown",
-      "says": "Every path by which data can leave a computer is among the paths Silo shows for it.",
+      "says": "Every path by which data can leave a computer is among the paths Skerne shows for it.",
       "kind": "safety",
       "check": [
         "hostile test"

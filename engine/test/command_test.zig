@@ -1990,7 +1990,7 @@ test "reports and gaps, read live, are marked, wrapped and escaped; a damaged re
         defer sys.freeNames(gpa, names);
         var segment: ?[]const u8 = null;
         for (names) |n| {
-            if (std.mem.endsWith(u8, n, ".silorec")) segment = n;
+            if (std.mem.endsWith(u8, n, ".skernerec")) segment = n;
         }
         var seg_buf: sys.PathBuf = undefined;
         const seg = try sys.pathZ(&seg_buf, "{s}/{s}", .{ dir, segment.? });

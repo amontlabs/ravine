@@ -367,10 +367,10 @@ test "the scrub replays the journal, punches free blocks and overwrites tokens" 
     defer gpa.free(logical);
     // A login file at block 30 holds a token; block 31, freed, an older one; a transcript at 32
     // quotes it across its end.
-    const tok = "SILOTOKEN-";
-    @memcpy(disk[30 * block_size ..][0..14], "SILOTOKEN-v2ab");
-    @memcpy(disk[31 * block_size ..][0..14], "SILOTOKEN-v1zz");
-    @memcpy(disk[33 * block_size - 5 ..][0..14], "SILOTOKEN-v2ab");
+    const tok = "SKERNETOK-";
+    @memcpy(disk[30 * block_size ..][0..14], "SKERNETOK-v2ab");
+    @memcpy(disk[31 * block_size ..][0..14], "SKERNETOK-v1zz");
+    @memcpy(disk[33 * block_size - 5 ..][0..14], "SKERNETOK-v2ab");
     image.setBlockUsed(logical, 30, true);
     image.setBlockUsed(logical, 32, true);
     image.setBlockUsed(logical, 33, true);
@@ -427,7 +427,7 @@ test "the scrub keeps the superblocks' checksums whole" {
     std.mem.writeInt(u32, sb[0x60..0x64], ext4.le32(sb, 0x60) | ext4.incompat_recover, .little);
     meta_csum.sealSuper(sb);
     meta_csum.sealJournalSuper(disk[image.journal_block * block_size ..][0..1024]);
-    const out = try scrubbed(&sim, disk, &.{"SILOTOKEN-"});
+    const out = try scrubbed(&sim, disk, &.{"SKERNETOK-"});
     try testing.expect(ext4.le32(out[1024..2048], 0x60) & ext4.incompat_recover == 0);
     try testing.expect(meta_csum.superOk(out[1024..2048]));
     try testing.expect(meta_csum.journalSuperOk(out[image.journal_block * block_size ..][0..1024]));
@@ -454,7 +454,7 @@ test "the scrub removes main's host keys, its agents' login files and private ke
     try image.makeFile(d, 24, 51, 50, "auth.json", "{\"k\":\"codexsecret\"}");
     // A transcript quoting a private key.
     try image.makeFile(d, 25, 52, root, "notes.txt", "said: -----BEGIN RSA PRIVATE KEY-----\nTUlJRXBRSUJBQUtD+/=\n-----END RSA PRIVATE KEY----- ok");
-    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    const out = try scrubbed(&sim, d, &.{"SKERNETOK-"});
     for ([_][]const u8{ "b3BlbnNzaC1rZXk", "credsecret", "claudejsonsecret", "codexsecret", "TUlJRXBRSUJBQUtD", "BEGIN RSA PRIVATE" }) |secret| {
         if (std.mem.indexOf(u8, out, secret) != null) {
             std.debug.print("still there: {s}\n", .{secret});
@@ -480,12 +480,12 @@ test "the scrub finds a token split across a file's blocks that are not next to 
     image.setInodeUsed(d, 26, true);
     for ([_]u64{ 53, 54, 55 }) |b| image.setBlockUsed(d, b, true);
     try image.addEntry(d, image.root_block, 26, "chat.log", 1);
-    @memcpy(d[54 * block_size - 7 ..][0..7], "SILOTOK");
-    @memcpy(d[55 * block_size ..][0..15], "EN-v1fragsecret");
+    @memcpy(d[54 * block_size - 7 ..][0..7], "SKERNET");
+    @memcpy(d[55 * block_size ..][0..15], "OK-v1fragsecret");
     @memset(d[54 * block_size ..][0..block_size], 'x');
-    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    const out = try scrubbed(&sim, d, &.{"SKERNETOK-"});
     try testing.expect(std.mem.indexOf(u8, out, "fragsecret") == null);
-    try testing.expect(std.mem.indexOf(u8, out, "SILOTOK") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "SKERNET") == null);
 }
 
 test "the scrub empties the blocks of files on the orphan list" {
@@ -499,7 +499,7 @@ test "the scrub empties the blocks of files on the orphan list" {
     image.setBlockUsed(d, 56, true);
     @memcpy(d[56 * block_size ..][0..20], "{\"r\":\"orphansecret\"}");
     std.mem.writeInt(u32, d[1024 + 0xE8 ..][0..4], 27, .little);
-    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    const out = try scrubbed(&sim, d, &.{"SKERNETOK-"});
     try testing.expect(std.mem.indexOf(u8, out, "orphansecret") == null);
 }
 
@@ -516,7 +516,7 @@ test "a journal that replays a broken superblock fails the scrub, and frees what
     defer touched.deinit(testing.allocator);
     var j: image.Journal = .{};
     try j.commit(logical, disk, &.{0}, &touched, testing.allocator);
-    try testing.expectError(error.NotExt4, scrubbed(&sim, disk, &.{"SILOTOKEN-"}));
+    try testing.expectError(error.NotExt4, scrubbed(&sim, disk, &.{"SKERNETOK-"}));
 }
 
 test "an orphan list that loops or names no inode fails the scrub" {
@@ -529,7 +529,7 @@ test "an orphan list that loops or names no inode fails the scrub" {
         image.setInodeUsed(d, 27, true);
         std.mem.writeInt(u32, d[(image.itable_block * block_size) + 26 * image.inode_size + 20 ..][0..4], next, .little);
         std.mem.writeInt(u32, d[1024 + 0xE8 ..][0..4], 27, .little);
-        try testing.expectError(error.Orphans, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+        try testing.expectError(error.Orphans, scrubbed(&sim, d, &.{"SKERNETOK-"}));
     }
 }
 
@@ -539,7 +539,7 @@ test "orphan_present on a filesystem with no orphan file is refused" {
     const d = try testImage();
     defer testing.allocator.free(d);
     std.mem.writeInt(u32, d[1024 + 0x64 ..][0..4], ext4.le32(d[1024..2048], 0x64) | ext4.ro_orphan_present, .little);
-    try testing.expectError(error.Feature, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+    try testing.expectError(error.Feature, scrubbed(&sim, d, &.{"SKERNETOK-"}));
 }
 
 /// The orphan file's inode and its one block, as mke2fs places them: inode 12 of generation 5.
@@ -588,7 +588,7 @@ test "the scrub empties the blocks of files on the orphan file alone, and its ch
         // Slot 3 names 30, a free inode: the orphan file is written outside the journal and can
         // still name a file whose deletion the journal replayed.
         orphanFileDisk(d, &.{ 0, 0, 27, 30 }, ext4.orphan_block_magic, csum, false);
-        const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+        const out = try scrubbed(&sim, d, &.{"SKERNETOK-"});
         try testing.expect(std.mem.indexOf(u8, out, "orphansecret") == null);
         try testing.expect(!image.blockUsed(out, 56) or std.mem.allEqual(u8, out[56 * block_size ..][0..block_size], 0));
         // The orphan file is left for the fork's kernel, as it was.
@@ -614,7 +614,7 @@ test "an orphan file with a wrong magic, a wrong checksum or an inode past the f
         const d = try testImage();
         defer testing.allocator.free(d);
         orphanFileDisk(d, c.slots, c.magic, c.csum, c.bad_sum);
-        try testing.expectError(c.err, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+        try testing.expectError(c.err, scrubbed(&sim, d, &.{"SKERNETOK-"}));
     }
 }
 
@@ -643,7 +643,7 @@ test "an orphan file that is empty, has a hole, no link, or whose size is not it
                 image.writeInode(d, orphan_ino, 0x8180, block_size, 1, orphan_block, 2, orphan_gen);
             },
         }
-        if (scrubbed(&sim, d, &.{"SILOTOKEN-"})) |_| {
+        if (scrubbed(&sim, d, &.{"SKERNETOK-"})) |_| {
             std.debug.print("shape {t}\n", .{shape});
             return error.TestUnexpectedResult;
         } else |err| try testing.expectEqual(error.Orphans, err);
@@ -658,7 +658,7 @@ test "an orphan file is checked even with no orphan in it, and a forged one fail
         const d = try testImage();
         defer testing.allocator.free(d);
         orphanFileDiskWith(d, &.{}, ext4.orphan_block_magic, true, false, false);
-        _ = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+        _ = try scrubbed(&sim, d, &.{"SKERNETOK-"});
     }
     // The inode the superblock names, a file of anything else: its blocks have no magic, or
     // its checksums fail. Never passed over as an orphan file.
@@ -671,7 +671,7 @@ test "an orphan file is checked even with no orphan in it, and a forged one fail
         const d = try testImage();
         defer testing.allocator.free(d);
         orphanFileDiskWith(d, &.{}, c.magic, true, c.bad_sum, false);
-        try testing.expectError(c.err, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+        try testing.expectError(c.err, scrubbed(&sim, d, &.{"SKERNETOK-"}));
     }
 }
 
@@ -690,9 +690,9 @@ test "a token whose whole prefix ends one block and whose body starts another is
     const d = try testImage();
     defer testing.allocator.free(d);
     try twoBlockFile(d);
-    @memcpy(d[54 * block_size - 10 ..][0..10], "SILOTOKEN-");
+    @memcpy(d[54 * block_size - 10 ..][0..10], "SKERNETOK-");
     @memcpy(d[55 * block_size ..][0..12], "v1bodysecret");
-    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    const out = try scrubbed(&sim, d, &.{"SKERNETOK-"});
     try testing.expect(std.mem.indexOf(u8, out, "bodysecret") == null);
 }
 
@@ -706,7 +706,7 @@ test "a private key across a file's blocks goes, and the text after it stays" {
     const split = 40;
     @memcpy(d[54 * block_size - split ..][0..split], key[0..split]);
     @memcpy(d[55 * block_size ..][0 .. key.len - split], key[split..]);
-    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    const out = try scrubbed(&sim, d, &.{"SKERNETOK-"});
     try testing.expect(std.mem.indexOf(u8, out, "keybodyone") == null);
     try testing.expect(std.mem.indexOf(u8, out, "keybodytwo") == null);
     try testing.expect(std.mem.indexOf(u8, out, "KEEP THIS TEXT") != null);
@@ -760,7 +760,7 @@ test "secrets are removed as ext4 removes files, and every checksum holds" {
     for (1..30) |i| meta_csum.sealInode(seed, @intCast(i), inodeBytes(d, @intCast(i)));
     meta_csum.sealSuper(sb);
 
-    const out = try testing.allocator.dupe(u8, try scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+    const out = try testing.allocator.dupe(u8, try scrubbed(&sim, d, &.{"SKERNETOK-"}));
     defer testing.allocator.free(out);
     for ([_][]const u8{ "hostkeysecret", "codexsecret", "claudesecret" }) |secret| {
         try testing.expect(std.mem.indexOf(u8, out, secret) == null);
@@ -825,14 +825,14 @@ test "on a checksummed filesystem, a directory block with no checksum tail or a 
         const d = try testImage();
         defer testing.allocator.free(d);
         try checksummedLogin(d, tail);
-        try testing.expectError(error.Checksum, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+        try testing.expectError(error.Checksum, scrubbed(&sim, d, &.{"SKERNETOK-"}));
     }
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();
     const d = try testImage();
     defer testing.allocator.free(d);
     try checksummedLogin(d, .good);
-    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    const out = try scrubbed(&sim, d, &.{"SKERNETOK-"});
     try testing.expect(std.mem.indexOf(u8, out, "claudesecret") == null);
 }
 
@@ -857,7 +857,7 @@ test "a private key longer than 16 KiB goes whole, and the text after it stays" 
     while (text.items.len < 24 * 1024) try text.appendSlice(testing.allocator, "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0123456789+/\n");
     try text.appendSlice(testing.allocator, "-----END RSA PRIVATE KEY-----\nKEEP THIS TEXT\n");
     try bigFile(d, text.items);
-    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    const out = try scrubbed(&sim, d, &.{"SKERNETOK-"});
     try testing.expect(std.mem.indexOf(u8, out, "QUJDREVG") == null);
     try testing.expect(std.mem.indexOf(u8, out, "PRIVATE KEY") == null);
     try testing.expect(std.mem.indexOf(u8, out, "KEEP THIS TEXT") != null);
@@ -874,7 +874,7 @@ test "a private key with no end past 256 KiB fails the scrub" {
     try text.appendSlice(testing.allocator, "-----BEGIN RSA PRIVATE KEY-----\n");
     while (text.items.len < 72 * block_size) try text.appendSlice(testing.allocator, "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0123456789+/\n");
     try bigFile(d, text.items[0 .. 72 * block_size]);
-    try testing.expectError(error.Pem, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+    try testing.expectError(error.Pem, scrubbed(&sim, d, &.{"SKERNETOK-"}));
 }
 
 test "an orphan list that names a free inode fails the scrub" {
@@ -884,12 +884,12 @@ test "an orphan list that names a free inode fails the scrub" {
     defer testing.allocator.free(d);
     // Inode 27 is free: not in the inode bitmap, all zeros.
     std.mem.writeInt(u32, d[1024 + 0xE8 ..][0..4], 27, .little);
-    try testing.expectError(error.Orphans, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+    try testing.expectError(error.Orphans, scrubbed(&sim, d, &.{"SKERNETOK-"}));
     // In the bitmap, but with no mode: as free.
     var sim2 = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim2.deinit();
     image.setInodeUsed(d, 27, true);
-    try testing.expectError(error.Orphans, scrubbed(&sim2, d, &.{"SILOTOKEN-"}));
+    try testing.expectError(error.Orphans, scrubbed(&sim2, d, &.{"SKERNETOK-"}));
 }
 
 test "a private key with punctuation in its body goes whole, in one block or across two" {
@@ -903,7 +903,7 @@ test "a private key with punctuation in its body goes whole, in one block or acr
         try text.appendNTimes(testing.allocator, 'n', at);
         try text.appendSlice(testing.allocator, "\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAone!bang\n# comment; (x)\nAAAAtwo?\n-----END OPENSSH PRIVATE KEY-----\nKEEP THIS TEXT\n");
         try bigFile(d, text.items);
-        const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+        const out = try scrubbed(&sim, d, &.{"SKERNETOK-"});
         for ([_][]const u8{ "AAAAone", "bang", "comment", "AAAAtwo", "PRIVATE KEY" }) |left| {
             if (std.mem.indexOf(u8, out, left) != null) {
                 std.debug.print("still there at {d}: {s}\n", .{ at, left });
@@ -934,7 +934,7 @@ test "a key's end line across the edge of a window is read whole, and the text a
         // More of the file, so a window ends inside the key.
         try text.appendNTimes(testing.allocator, 't', 2 * block_size);
         try bigFile(d, text.items);
-        const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+        const out = try scrubbed(&sim, d, &.{"SKERNETOK-"});
         try testing.expect(std.mem.indexOf(u8, out, "QQQQ") == null);
         try testing.expect(std.mem.indexOf(u8, out, "PRIVATE KEY") == null);
         if (std.mem.indexOf(u8, out, "KEEP THIS TEXT\n") == null) {
@@ -975,7 +975,7 @@ test "a file mapped by indirect blocks, as the resize inode, is read in its own 
     for ([_]u32{ 44, 42, 43 }, 0..) |leaf, i| pointTo(d, 41, i, leaf);
     for (40..45) |b| image.setBlockUsed(d, b, true);
     for (42..45) |b| @memset(d[b * block_size ..][0..block_size], @intCast(b));
-    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    const out = try scrubbed(&sim, d, &.{"SKERNETOK-"});
     try testing.expectEqualSlices(u8, d[40 * block_size .. 45 * block_size], out[40 * block_size .. 45 * block_size]);
 }
 
@@ -992,11 +992,11 @@ test "a token split between a direct block and the first indirect one is overwri
     for (45..48) |b| image.setBlockUsed(d, b, true);
     try image.addEntry(d, image.root_block, 26, "chat.log", 1);
     @memset(d[45 * block_size ..][0..block_size], 'x');
-    @memcpy(d[46 * block_size - 7 ..][0..7], "SILOTOK");
-    @memcpy(d[47 * block_size ..][0..15], "EN-v1fragsecret");
-    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    @memcpy(d[46 * block_size - 7 ..][0..7], "SKERNET");
+    @memcpy(d[47 * block_size ..][0..15], "OK-v1fragsecret");
+    const out = try scrubbed(&sim, d, &.{"SKERNETOK-"});
     try testing.expect(std.mem.indexOf(u8, out, "fragsecret") == null);
-    try testing.expect(std.mem.indexOf(u8, out, "SILOTOK") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "SKERNET") == null);
     // The indirect block keeps its pointer.
     try testing.expectEqual(@as(u32, 47), ext4.le32(out, 46 * block_size));
 }
@@ -1010,10 +1010,10 @@ test "a hole between two blocks of a block-mapped file ends what reads on" {
     for ([_]u64{ 45, 47 }) |b| image.setBlockUsed(d, b, true);
     try image.addEntry(d, image.root_block, 26, "chat.log", 1);
     @memset(d[45 * block_size ..][0..block_size], 'x');
-    @memcpy(d[46 * block_size - 7 ..][0..7], "SILOTOK");
-    @memcpy(d[47 * block_size ..][0..12], "EN-v1keepers");
-    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
-    try testing.expect(std.mem.indexOf(u8, out, "EN-v1keepers") != null);
+    @memcpy(d[46 * block_size - 7 ..][0..7], "SKERNET");
+    @memcpy(d[47 * block_size ..][0..12], "OK-v1keepers");
+    const out = try scrubbed(&sim, d, &.{"SKERNETOK-"});
+    try testing.expect(std.mem.indexOf(u8, out, "OK-v1keepers") != null);
 }
 
 test "a block-mapped file with a pointer past the disk, or a tree that loops, fails the scrub" {
@@ -1033,7 +1033,7 @@ test "a block-mapped file with a pointer past the disk, or a tree that loops, fa
                 image.setBlockUsed(d, 40, true);
             },
         }
-        try testing.expectError(error.Extent, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+        try testing.expectError(error.Extent, scrubbed(&sim, d, &.{"SKERNETOK-"}));
     }
 }
 
@@ -1071,7 +1071,7 @@ test "a private key's markers in a program's bytes, with no key after them, are 
         defer sim.deinit();
         const d = try binaryDisk(head, 76 * block_size);
         defer testing.allocator.free(d);
-        const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+        const out = try scrubbed(&sim, d, &.{"SKERNETOK-"});
         try testing.expectEqualSlices(u8, d[30 * block_size ..][0 .. 76 * block_size], out[30 * block_size ..][0 .. 76 * block_size]);
     }
 }
@@ -1091,7 +1091,7 @@ test "a private key goes whole with CR LF, a blank line, a header line, or a NUL
         var text: [512]u8 = undefined;
         const body = try std.fmt.bufPrint(&text, "before {s}after", .{key});
         try image.makeFile(d, 26, 30, image.root_block, "key.pem", body);
-        const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+        const out = try scrubbed(&sim, d, &.{"SKERNETOK-"});
         for ([_][]const u8{ "BEGIN", "TUlJ", "PRIVATE KEY", "Proc-Type" }) |gone| {
             if (std.mem.indexOf(u8, out, gone) != null) {
                 std.debug.print("still there: {s} of {s}\n", .{ gone, key[0..20] });
@@ -1159,10 +1159,10 @@ test "a block-mapped file whose data names one of its own index blocks fails the
             },
         };
         image.setBlockUsed(d, index_block, true);
-        @memcpy(d[index_block * block_size + 2048 ..][0..17], "SILOTOKEN-v1inner");
+        @memcpy(d[index_block * block_size + 2048 ..][0..17], "SKERNETOK-v1inner");
         try image.addEntry(d, image.root_block, 26, "chat.log", 1);
         const before = d[index_block * block_size ..][0..block_size].*;
-        try testing.expectError(error.Extent, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+        try testing.expectError(error.Extent, scrubbed(&sim, d, &.{"SKERNETOK-"}));
         const s = sim.storage();
         const h = try s.open("fork.tmp");
         defer s.close(h);

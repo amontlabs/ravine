@@ -2,7 +2,7 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. Your repository silo-site holds two recipes in a file at its
+An agent's part, 22 November 2026. Your repository skerne-site holds two recipes in a file at its
 root, one for macOS computers and one for Linux computers. An agent in main asks Skerne to test its
 changes, and Skerne makes both computers from those two recipes.
 

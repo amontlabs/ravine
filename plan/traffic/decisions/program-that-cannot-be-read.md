@@ -102,7 +102,7 @@ An agent's part, from `research/2026-11-25-local-models`. It answers the questio
 design and a prototype against stand-ins of Ollama and LM Studio (no real server ran).
 
 - **The channel.** You grant one computer one model server of your Mac. Inside, it gets
-  `models.silo.internal:11434`. The boundary, on the Mac, is the only one that dials the Mac's
+  `models.skerne.internal:11434`. The boundary, on the Mac, is the only one that dials the Mac's
   loopback, with the Host that server expects and no Origin.
 - **Only calls that run or list a model pass.** Pulling, pushing, creating, copying and deleting a
   model, and LM Studio's download and load, are refused with a 400 in the route's format and never

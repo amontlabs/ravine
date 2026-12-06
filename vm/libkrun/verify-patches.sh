@@ -1,5 +1,5 @@
 #!/bin/bash
-# Applies Silo's libkrun series to its upstream base in a temporary clone and, with --test, runs
+# Applies Skerne's libkrun series to its upstream base in a temporary clone and, with --test, runs
 # the tests of the crates the series touches. The clone is removed on exit.
 #
 #   verify-patches.sh [--test] [--keep DIR]
@@ -23,10 +23,10 @@ if [ -n "$keep" ]; then
   [ ! -e "$keep" ] || { echo "$keep exists" >&2; exit 1; }
   W="$keep"
 else
-  W="$(mktemp -d "${TMPDIR:-/tmp}/silo-libkrun.XXXXXX")"
+  W="$(mktemp -d "${TMPDIR:-/tmp}/skerne-libkrun.XXXXXX")"
   trap 'rm -rf "$W"' EXIT
 fi
-git() { command git -c user.name=Silo -c user.email=silo@localhost -c commit.gpgsign=false "$@"; }
+git() { command git -c user.name=Skerne -c user.email=skerne@localhost -c commit.gpgsign=false "$@"; }
 
 git clone -q "$REPO" "$W"
 cd "$W"

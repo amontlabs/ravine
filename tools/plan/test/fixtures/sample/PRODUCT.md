@@ -1,3 +1,3 @@
-# Silo
+# Skerne
 
-Silo runs coding agents in computers of their own, and shows what they did.
+Skerne runs coding agents in computers of their own, and shows what they did.

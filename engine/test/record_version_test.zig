@@ -145,7 +145,7 @@ test "a segment begun and cut short is removed, and the next line follows the on
         const dir = try scopeWith(&tmp, fixture, &dir_buf);
         try writeHead(dir, fixture_lines);
         var seg2_buf: sys.PathBuf = undefined;
-        const seg2 = try sys.pathZ(&seg2_buf, "{s}/000002.silorec", .{dir});
+        const seg2 = try sys.pathZ(&seg2_buf, "{s}/000002.skernerec", .{dir});
         {
             const fd = try sys.open(seg2, .write_create);
             defer sys.close(fd);
@@ -354,7 +354,7 @@ test "uncommitted line in segment 1 followed by empty valid segment 2 header rec
     const seg1_report = try recorder.verify(gpa, dir, fixture_computer);
     try testing.expectEqual(recorder.Outcome.intact, seg1_report.outcome);
     var seg2_path: sys.PathBuf = undefined;
-    const p2 = try sys.pathZ(&seg2_path, "{s}/000002.silorec", .{dir});
+    const p2 = try sys.pathZ(&seg2_path, "{s}/000002.skernerec", .{dir});
     var hdr2: [segment.header_size]u8 = undefined;
     segment.encodeHeader(.{
         .computer = fixture_computer,
@@ -523,7 +523,7 @@ test "a failure or a crash at any call while lines are added after an old record
         try a.run(&ops);
         total = sim.calls;
         try Machine.check(&sim, fixture_lines + added);
-        try testing.expect(sim.exists("/rec/c1/000002.silorec"));
+        try testing.expect(sim.exists("/rec/c1/000002.skernerec"));
     }
     for (1..total + 1) |k| for (std.enums.values(io.sim_sys.Effect)) |effect| {
         var sim = Machine.make(k, head);

@@ -8,7 +8,7 @@
     {
       "in": "computers/properties",
       "id": "running-computers-have-a-maximum",
-      "says": "Silo never runs more computers at once than the maximum it shows.",
+      "says": "Skerne never runs more computers at once than the maximum it shows.",
       "kind": "safety",
       "check": [
         "simulator"

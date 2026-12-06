@@ -33,11 +33,11 @@ known contract.
 - **C interface (`libskerne_client` / `skerne_client.h`):**
   - `skerne_client_init` and `skerne_client_deinit` exist from version 1.
   - Handles are opaque numeric ids checked on every call (`invalid_handle`, `handle_closed`).
-  - Owned buffers are freed through `silo_buf_free` on the Zig side; results returned to Swift are
+  - Owned buffers are freed through `skerne_buf_free` on the Zig side; results returned to Swift are
     owned copies.
   - Every function returns a status struct `{ code, message }` rather than a global error slot.
-  - Swift stays reactive with zero logic by calling `silo_engine_snapshot` (full state at
-    `history_id` and `event_seq = N`) and then `silo_engine_follow` from `(history_id, N)`. If `N`
+  - Swift stays reactive with zero logic by calling `skerne_engine_snapshot` (full state at
+    `history_id` and `event_seq = N`) and then `skerne_engine_follow` from `(history_id, N)`. If `N`
     left the engine's ring or `history_id` changed, the stream delivers `resync` and Swift takes a
     fresh snapshot.
 - **Command line (`skerne <group> <action> [--json]`):** Links the same Zig client. Default output is
@@ -47,7 +47,7 @@ known contract.
 ## Operations
 
 Names follow `one-name-per-concept` and `mechanism-not-use`: the same group and action name is used
-in Zig, in the C interface (`silo_<group>_<action>`), in the Swift app and in
+in Zig, in the C interface (`skerne_<group>_<action>`), in the Swift app and in
 `skerne <group> <action>`, named by mechanism rather than by one use.
 
 | Group | Action | Kind | Inputs -> Output | Main refusals |

@@ -45,7 +45,7 @@ forwarder. The app's own fetches, WebSocket, storage and cookie worked in all se
 |---|---|
 | The port at localhost, as this entry says today | 26, the Mac's localhost cookie and a service on the Mac among them |
 | A strict content policy added by the forwarder | 10: navigations, speculation rules, popups, WebRTC |
-| An origin of its own per port, such as `3000.c1.silo.localhost` | 10, with the Mac's cookies out of reach |
+| An origin of its own per port, such as `3000.c1.skerne.localhost` | 10, with the Mac's cookies out of reach |
 | A Skerne page that holds the app in a sandboxed frame | 3, all WebRTC |
 | That page in a browser Skerne starts, whose requests go through the computer's rules | 0; what the page tried was denied and recorded |
 
@@ -62,7 +62,7 @@ An agent's part, from `research/2026-11-25-port-previews`, which builds on #363'
 The wrapper was built as one component (a forwarder and a rule proxy per computer) and tried
 against what #363 did not try, in Chromium on Linux.
 
-- **Each computer needs a site of its own.** Under names like `3000.c1.silo.localhost`, a page in c1
+- **Each computer needs a site of its own.** Under names like `3000.c1.skerne.localhost`, a page in c1
   set a cookie for `skerne.localhost` from script, and c2's app received c1's secret in it. With
   `3000.<computer id>.localhost` and the Skerne page at `skerne.<computer id>.localhost/3000`, nothing
   crossed, and the app's own sign-in cookie still worked in the frame.

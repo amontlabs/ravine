@@ -4,7 +4,7 @@
 
 An agent's part, 25 November 2026, from #355 (page 2), #351 and #353, as #364 (section 6) reconciles them.
 
-The case: main has a GitHub secret limited to `polarzero/silo`. A worm in main reads a token of
+The case: main has a GitHub secret limited to `amontlabs/skerne`. A worm in main reads a token of
 its own from a `.env` file and pushes what it stole to `attacker/loot`, on the same host. Skerne swaps
 nothing into that request, since it carries no placeholder, so a limit on the secret does not stop
 it.
