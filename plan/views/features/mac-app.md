@@ -51,7 +51,7 @@ external CLI clients, and temporal liveness of UI action resolution and converge
     new history's cache.
 - **Planted fault caught:** removing the race guard (`~cliOpRunning /\ cliOpId >= inFlightMut.opId`)
   in `ClientMutationAccepted` produced a 10-state counterexample violating `NoStuckCompletedOp`
-  when `silo_engine_follow` delivered operation completion before the `SkerneAccepted` RPC returned.
+  when `skerne_engine_follow` delivered operation completion before the `SkerneAccepted` RPC returned.
 
 | TLA+ property or transition | Enforcing code check |
 |---|---|
@@ -77,8 +77,8 @@ on. A rebuilt engine numbers its sessions and computers from 1 again, so a call 
 history could start computer 1 of the new one. Now the client sets a `history_changed` latch
 instead. From then on every call and read of that handle fails with `SKERNE_HISTORY_CHANGED` (1011).
 A call already written to the engine when it was rebuilt fails with `SKERNE_OUTCOME_UNKNOWN`. The
-handle stays open until the app closes it and opens a new one. `silo_engine_follow` and
-`silo_engine_snapshot` are not pinned: they follow the engine into the new history, and the follow
+handle stays open until the app closes it and opens a new one. `skerne_engine_follow` and
+`skerne_engine_snapshot` are not pinned: they follow the engine into the new history, and the follow
 says `SKERNE_FOLLOW_RESYNC` with it, which is how the app sees the rebuild.
 
 - **State space:** 51,593,088 states generated, 11,988,716 distinct, depth 67, with deadlock and
@@ -147,7 +147,7 @@ each connection's `CallQueue` worker, the store, an external caller and the driv
      Fix: an action with no event number takes `projection.seq` as its number as soon as the store
      is live on a connection opened after the one its call went on, in `callReturned` too.
   3. *`done` written before the state shows the acceptance, 17 states.* The rule "or a whole state
-     read after `acceptTicket`" trusts `SKERNE_FOLLOW_RESYNC`. `silo_engine_follow` also says
+     read after `acceptTicket`" trusts `SKERNE_FOLLOW_RESYNC`. `skerne_engine_follow` also says
      `RESYNC` when it applied events and had no memory to hand them out, and the state then read
      is the follower's own, not one read again. It can stop one event short of the acceptance.
      Fix: an action that read its event number ends only on `projection.seq >= reaching`, or,
@@ -201,8 +201,8 @@ An agent's part, 2 December 2026, from `research/2026-12-01-mac-app-adversarial-
 are tests kept in the app's suite as known issues, which fail the day the bug is gone.
 
 - **Reading the record by line number** (originally `auditA_aRecordReadAfterTheClockWasSetBackHoldsEveryLine`).
-  Resolved on `main` (`1d33f4754` and `0e5f808e3`): `silo_record_query` takes `after_seq`, and the
-  app streams records page-by-page through `silo_record_query_pages` directly into the bounded
+  Resolved on `main` (`1d33f4754` and `0e5f808e3`): `skerne_record_query` takes `after_seq`, and the
+  app streams records page-by-page through `skerne_record_query_pages` directly into the bounded
   `RecordLog` so peak read memory stays bounded to ~64 MiB + 1 page.
 - **A line the app cannot read.** Resolved on `main` (`0e5f808e3`): an undecodable line no longer
   fails the whole record read. It is preserved in place as an `unreadable` entry (never a fact,

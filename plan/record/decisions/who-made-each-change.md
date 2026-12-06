@@ -37,7 +37,7 @@ your person, as #362's `person-in-a-control-fact` proposes.
 
 An agent's part, 25 November 2026, from [the record's format](../../../research/2026-11-25-record-format/format.md). The format
 writes `author` as `{"by":…,"person":…}`, with `by` one of you, rule, precaution, extension,
-silo and `device`, and `person` required when `by` is you (#362's `person-in-a-control-fact`).
+skerne and `device`, and `person` required when `by` is you (#362's `person-in-a-control-fact`).
 The prototype's verifier refuses a control fact with no author, an author outside the six, or "you"
 with no person. Recommended: add `device` to this entry's answer and to the property
 `every-control-fact-has-its-author`, as "you, a rule, a precaution, an extension, Skerne, or the Mac

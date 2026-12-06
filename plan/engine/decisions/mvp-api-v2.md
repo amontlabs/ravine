@@ -35,11 +35,11 @@ Recommended: replace `mvp-api` with the settled v2 contract.
     pinned to the engine history they opened on (`history_changed` once the engine starts a new
     history; an already-sent call interrupted by a rebuild returns `outcome_unknown` and latches the
     handle).
-  - Owned buffers are freed through `silo_buf_free` on the Zig side; results returned to Swift are
+  - Owned buffers are freed through `skerne_buf_free` on the Zig side; results returned to Swift are
     owned copies.
   - Every function returns a status struct `{ code, message }` rather than a global error slot.
-  - Swift stays reactive with zero logic by calling `silo_engine_snapshot` (full state at
-    `history_id` and `event_seq = N`) and then `silo_engine_follow` from `(history_id, N)`. Both
+  - Swift stays reactive with zero logic by calling `skerne_engine_snapshot` (full state at
+    `history_id` and `event_seq = N`) and then `skerne_engine_follow` from `(history_id, N)`. Both
     follow the engine stream and are not pinned to one history; when `N` leaves the engine's ring or
     `history_id` changes, `follow` delivers `resync`, and Swift takes a fresh snapshot or closes and
     reopens the handle on a new history.
@@ -50,7 +50,7 @@ Recommended: replace `mvp-api` with the settled v2 contract.
 ## Operations
 
 Names follow `one-name-per-concept` and `mechanism-not-use`: the same group and action name is used
-in Zig, in the C interface (`silo_<group>_<action>`), in the Swift app and in
+in Zig, in the C interface (`skerne_<group>_<action>`), in the Swift app and in
 `skerne <group> <action>`, named by mechanism rather than by one use.
 
 | Group | Action | Kind | Inputs -> Output | Main refusals |
@@ -85,7 +85,7 @@ in Zig, in the C interface (`silo_<group>_<action>`), in the Swift app and in
 | | `verify` | read | `{ computer_id? }` (omitted / `0` in C: engine's own record) -> `{ ok, checked_lines, first_bad_seq? }` | `unknown_computer` |
 | `receipts` | `list` | read | `{ computer_id, since?, until? }` -> `[ReceiptSummary]` | `unknown_computer` |
 | | `get` | read | `{ receipt_id }` or `{ computer_id, from_checkpoint_id, to_checkpoint_id }` (including across forks from an ancestor checkpoint) -> `Receipt` | `unknown_computer`, `unknown_checkpoint`, `unknown_receipt` |
-| | `export` | read | `{ receipt_id }` or `{ computer_id, from_checkpoint_id, to_checkpoint_id }`, plus `format: markdown\|jsonl\|bundle`, `include_record`, `include_diffs`, `dest_path?` (`silo_receipts_export` / `silo_receipts_export_between`) -> owned text or written path | `unknown_computer`, `unknown_checkpoint`, `unknown_receipt`, `invalid_input`, `write_failed` |
+| | `export` | read | `{ receipt_id }` or `{ computer_id, from_checkpoint_id, to_checkpoint_id }`, plus `format: markdown\|jsonl\|bundle`, `include_record`, `include_diffs`, `dest_path?` (`skerne_receipts_export` / `skerne_receipts_export_between`) -> owned text or written path | `unknown_computer`, `unknown_checkpoint`, `unknown_receipt`, `invalid_input`, `write_failed` |
 
 ## Cross-cutting rules
 
@@ -145,7 +145,7 @@ and `research/2026-12-01-unified-engine-torture-test`.
   browser. The port forwards the one request to the `redirect_uri` path that carries the link's
   `state`, never records its query, answers every other request without forwarding it, and closes
   at its time limit or when the computer stops."
-- **`record.query` by line number.** `after_seq` is now on `silo_record_query` (`1d33f4754`); add
+- **`record.query` by line number.** `after_seq` is now on `skerne_record_query` (`1d33f4754`); add
   it to the operations table above when `mvp-api-v2` is next revised.
 - **A line the client cannot decode:** replaced by `mvp-api-v3` and shipped on `main` (`0e5f808e3`),
   handed on in place as its stored text and number, shown apart (`mac-app`'s audit notes).

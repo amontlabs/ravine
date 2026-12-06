@@ -24,6 +24,6 @@ others, keeps the non-destructive cap in one place, and integrates directly into
 ## polarzero's words, 29 November 2026
 
 polarzero described using one computer with an agent and Skerne tools to oversee the other work
-computers (like Skerne 1 overseeing the other silos), with roughly the same controls as the app
+computers (like Skerne 1 overseeing the other computers), with roughly the same controls as the app
 except destructive actions, and suggested either an opt-in tool in that computer or encapsulating
 it as an extension backed by a computer with dedicated views in the app.

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Applies Silo's gvproxy series to its base in a temporary clone and, with --test, builds
+# Applies Skerne's gvproxy series to its base in a temporary clone and, with --test, builds
 # gvproxy for macOS and Linux and runs the tests of every package the series touches, then the
 # standalone egress package. The clone is removed on exit.
 #
@@ -25,10 +25,10 @@ if [ -n "$keep" ]; then
   [ ! -e "$keep" ] || { echo "$keep exists" >&2; exit 1; }
   W="$keep"
 else
-  W="$(mktemp -d "${TMPDIR:-/tmp}/silo-gvproxy.XXXXXX")"
+  W="$(mktemp -d "${TMPDIR:-/tmp}/skerne-gvproxy.XXXXXX")"
   trap 'rm -rf "$W"' EXIT
 fi
-git() { command git -c user.name=Silo -c user.email=silo@localhost -c commit.gpgsign=false "$@"; }
+git() { command git -c user.name=Skerne -c user.email=skerne@localhost -c commit.gpgsign=false "$@"; }
 
 git clone -q "$REPO" "$W"
 cd "$W"

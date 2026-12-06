@@ -38,7 +38,7 @@ An agent's sketch. It was never run, and the names of the interface are invented
 interface is written yet (`extension-tools`). It shows the length an extension should have.
 
 ```json
-{ "name": "said-compared-with-done", "version": "0.1.0", "recipe": "recipe.silo",
+{ "name": "said-compared-with-done", "version": "0.1.0", "recipe": "recipe.skerne",
   "tools": [
     { "reads": "record", "kinds": ["model call", "file", "connection", "process"] },
     { "shows": "opinion", "about": "model call", "list": "compared-with-the-facts" }],
@@ -48,7 +48,7 @@ interface is written yet (`extension-tools`). It shows the length an extension s
 
 ```ts
 import Anthropic from "@anthropic-ai/sdk";
-import { wake, read, opinion } from "@silo/extension";
+import { wake, read, opinion } from "@skerne/extension";
 
 const client = new Anthropic();   // the key is the secret the recipe names
 const ask = async (system: string, text: string) => {

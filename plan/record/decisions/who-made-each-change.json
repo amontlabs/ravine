@@ -5,7 +5,7 @@
     {
       "in": "record/properties",
       "id": "every-control-fact-has-its-author",
-      "says": "Every control fact says who did it: you, a rule, a precaution, an extension or Silo.",
+      "says": "Every control fact says who did it: you, a rule, a precaution, an extension or Skerne.",
       "kind": "safety",
       "check": [
         "simulator"

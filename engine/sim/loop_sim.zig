@@ -889,7 +889,7 @@ pub const World = struct {
             },
             .record_damaged => {
                 var buf: sys.PathBuf = undefined;
-                const path = sys.pathZ(&buf, "{s}/engine/000001.silorec", .{p.recording.rootZ()}) catch @panic("a path too long");
+                const path = sys.pathZ(&buf, "{s}/engine/000001.skernerec", .{p.recording.rootZ()}) catch @panic("a path too long");
                 const bytes = w.machine.contents(path) orelse return;
                 // A byte of the first line, past its frame's header.
                 const at = recorder.segment.header_size + recorder.segment.frame_header_size + 8;

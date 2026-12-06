@@ -8,7 +8,7 @@
     {
       "in": "boundary/properties",
       "id": "every-wait-ends",
-      "says": "Every wait at the boundary ends. When nothing else ended it, Silo ends it at its own limit.",
+      "says": "Every wait at the boundary ends. When nothing else ended it, Skerne ends it at its own limit.",
       "kind": "liveness",
       "check": [
         "simulator"

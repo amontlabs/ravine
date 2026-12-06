@@ -75,7 +75,7 @@ and `research/2026-12-01-plan-and-threat-model-audit`. `books-balance` is kept b
 - **Export.** An export of a large span holds about 22 times the span's size: the span is bounded,
   or the export is written as it is read. `receipts export` replaces a directory that holds only
   `receipt.md`, `record.jsonl` and `diffs.json`, so a folder of your notes named `receipt.md` is
-  replaced without a word. A file only Skerne writes, such as `.silo-bundle`, tells them apart.
+  replaced without a word. A file only Skerne writes, such as `.skerne-bundle`, tells them apart.
 - **What a receipt files under Facts.** A request's content is the agent program's account
   (the audit notes of `model-calls-in-the-record`), and what Skerne cannot see is listed in
   `what-silo-cannot-see`, which the threat model proposes this feature should need.

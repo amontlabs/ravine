@@ -12,7 +12,7 @@
     {
       "in": "words",
       "word": "classifier",
-      "means": "A pattern or a function inside Silo, or an extension, that gives its opinion as a value from a fixed list.",
+      "means": "A pattern or a function inside Skerne, or an extension, that gives its opinion as a value from a fixed list.",
       "not": [
         "judge",
         "labeler"

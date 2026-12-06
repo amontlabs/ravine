@@ -868,7 +868,7 @@ fn fuzzNames(_: void, smith: *Smith) anyerror!void {
 test "fuzz: the names of the record's directories and files" {
     var corpus: std.ArrayList([]const u8) = .empty;
     defer freeCorpus(&corpus);
-    for ([_][]const u8{ "c1", "c18446744073709551615", "engine", "000001.silorec", "c0", "c-1" }) |name| try entry(&corpus, name);
+    for ([_][]const u8{ "c1", "c18446744073709551615", "engine", "000001.skernerec", "000001.silorec", "c0", "c-1" }) |name| try entry(&corpus, name);
     try testing.fuzz({}, fuzzNames, .{ .corpus = corpus.items });
 }
 
@@ -1246,7 +1246,7 @@ test "fuzz: the vault's redaction of any text, with any two values" {
 fn checkScope(seg: []const u8, head: ?[]const u8) !void {
     var sim: SimSys = .init(gpa, .{});
     defer sim.deinit();
-    sim.writeDurable("/r/c1/000001.silorec", seg);
+    sim.writeDurable("/r/c1/000001.skernerec", seg);
     if (head) |h| sim.writeDurable("/r/c1/head", h);
     const ops = sim.ops();
     const report = try recorder.verifyWithSys(gpa, &ops, "/r/c1", 1);
@@ -1692,7 +1692,7 @@ test "a head that names a line its segment does not hold is damage to the writer
     try checkScope(seg.items, wrong);
     var sim: SimSys = .init(gpa, .{});
     defer sim.deinit();
-    sim.writeDurable("/r/c1/000001.silorec", seg.items);
+    sim.writeDurable("/r/c1/000001.skernerec", seg.items);
     sim.writeDurable("/r/c1/head", wrong);
     const ops = sim.ops();
     try testing.expect((try recorder.verifyWithSys(gpa, &ops, "/r/c1", 1)).outcome != .intact);

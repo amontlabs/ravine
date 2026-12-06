@@ -2,7 +2,7 @@
 
 Run `./build.sh WORKDIR` on arm64 Linux with a kernel build toolchain, curl, patch and xz.
 The script checks the Linux 6.12.119 archive by SHA-256, applies `patches/` in numeric
-order, and merges `silo-arm64.config` over arm64 defconfig. It checks the resolved
+order, and merges `skerne-arm64.config` over arm64 defconfig. It checks the resolved
 configuration before building `WORKDIR/Image` and saving `WORKDIR/config`.
 
 Boot the image with `root=/dev/vda rw rootfstype=ext4 rootwait console=hvc0`.
