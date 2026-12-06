@@ -4,5 +4,6 @@
   "replaces": [
     "workshop-is-public"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "workshop-two-views"
 }
