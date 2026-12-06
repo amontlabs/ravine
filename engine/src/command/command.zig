@@ -1,18 +1,18 @@
-//! `silo`, the command on your Mac (`silo-command`): every MVP feature, through the same Zig
+//! `skerne`, the command on your Mac (`silo-command`): every MVP feature, through the same Zig
 //! client the Swift app links (`mvp-api-v2`, `engine-client`), as plain text for a person or,
 //! with `--json`, one JSON object per line, each with `"v":3`.
 //!
 //! ```
-//! silo <group> <action> [arguments] [flags]
+//! skerne <group> <action> [arguments] [flags]
 //! ```
 //!
-//! The data directory is `--data`, else `$SILO_DATA`, else `~/Library/Application Support/Silo`
-//! on a Mac and `$XDG_DATA_HOME/silo` or `~/.local/share/silo` on Linux, as for `silo-engine`; a
+//! The data directory is `--data`, else `$SKERNE_DATA`, else `~/Library/Application Support/Skerne`
+//! on a Mac and `$XDG_DATA_HOME/skerne` or `~/.local/share/skerne` on Linux, as for `skerne-engine`; a
 //! variable set to nothing counts as not set. It exits 0 when done; 1 when the call is refused
 //! with a named error, by the engine or before it is sent when the engine's validation refuses
 //! its input whatever its state, or a check failed; 2 on wrong arguments or another failure; 3
 //! when no engine answers; 4 when `engine follow`, stopped by a signal, may end inside a line it
-//! was printing. The root of the `command` module, and of the program `silo`.
+//! was printing. The root of the `command` module, and of the program `skerne`.
 
 const std = @import("std");
 const io = @import("io");
@@ -41,7 +41,7 @@ pub const World = calls.World;
 /// `--json`.
 pub fn run(world: *const World, args: []const []const u8) u8 {
     const req = parse.parse(args);
-    // `silo proxy` is ssh's ProxyCommand: it speaks to ssh on standard output, and says its
+    // `skerne proxy` is ssh's ProxyCommand: it speaks to ssh on standard output, and says its
     // failures as plain text for the terminal ssh was run in.
     switch (req.what) {
         .proxy => |given| return proxy.run(world, req.data, given),
@@ -102,13 +102,13 @@ fn executeRaw(world: *const World, req: *const parse.Request) error{ OutOfMemory
 
 fn writeVersion(w: *Writer, json: bool) Writer.Error!void {
     const protocol = @import("engine").api.version;
-    if (!json) return w.print("silo {s}, protocol {d}\n", .{ manifest.version, protocol });
+    if (!json) return w.print("skerne {s}, protocol {d}\n", .{ manifest.version, protocol });
     var jw: io.json.Stringify = .{ .writer = w };
     try jw.beginObject();
     try jw.objectField("v");
     try jw.write(io.json.form_version);
     try jw.objectField("program");
-    try jw.write("silo");
+    try jw.write("skerne");
     try jw.objectField("version");
     try jw.write(manifest.version);
     try jw.objectField("protocol");
@@ -149,7 +149,7 @@ fn report(world: *const World, json: bool, f: Failure) Writer.Error!void {
         try jsonl.errorLine(w, failure.nameOf(f), failure.exitOf(f), message.buffered());
         return w.flush();
     }
-    try w.writeAll("silo: ");
+    try w.writeAll("skerne: ");
     try writeMessage(w, &f);
     try w.writeAll("\n");
     switch (f) {
@@ -157,10 +157,10 @@ fn report(world: *const World, json: bool, f: Failure) Writer.Error!void {
         .usage => |u| if (u.refusal() != null) {} else if (u.scope.action) |a| {
             try w.writeAll("Usage:\n");
             try help.writeUsageIndented(w, a, "  ");
-            try w.print("Run silo {s} {s} --help for its arguments and flags.\n", .{ @tagName(table.groupOf(a)), table.nameOf(a) });
+            try w.print("Run skerne {s} {s} --help for its arguments and flags.\n", .{ @tagName(table.groupOf(a)), table.nameOf(a) });
         } else if (u.scope.group) |g| {
-            try w.print("Run silo {s} --help for its actions.\n", .{@tagName(g)});
-        } else try w.writeAll("Run silo --help for the groups.\n"),
+            try w.print("Run skerne {s} --help for its actions.\n", .{@tagName(g)});
+        } else try w.writeAll("Run skerne --help for the groups.\n"),
         .refused, .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed => {},
         .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty => {},
         .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on => {},
@@ -291,7 +291,7 @@ fn failEarlyLine(err_w: *Writer, json: bool, f: Failure) u8 {
         if (json) {
             jsonl.errorLine(err_w, failure.nameOf(f), failure.exitOf(f), failure.about(f)) catch break :say;
         } else {
-            err_w.print("silo: {s}\n", .{failure.about(f)}) catch break :say;
+            err_w.print("skerne: {s}\n", .{failure.about(f)}) catch break :say;
         }
         err_w.flush() catch break :say;
     }
@@ -386,7 +386,7 @@ test "early failures before argument parsing exit 2 in text and JSON" {
         var text_buf: [512]u8 = undefined;
         var text_w: Writer = .fixed(&text_buf);
         try testing.expectEqual(@as(u8, 2), failEarlyLine(&text_w, false, f));
-        try testing.expect(std.mem.startsWith(u8, text_w.buffered(), "silo: "));
+        try testing.expect(std.mem.startsWith(u8, text_w.buffered(), "skerne: "));
         try testing.expect(std.mem.indexOf(u8, text_w.buffered(), failure.about(f)) != null);
 
         var json_buf: [512]u8 = undefined;

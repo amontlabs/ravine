@@ -1,4 +1,4 @@
-//! `old-records-stay-readable` (record): a newer Silo reads the records of an older one and never
+//! `old-records-stay-readable` (record): a newer Skerne reads the records of an older one and never
 //! rewrites them (`formats-carry-versions`).
 //!
 //! `fixtures/record-v1/000001.silorec` is a segment of format 1 written by the recorder of the
@@ -168,11 +168,11 @@ test "a segment begun and cut short is removed, and the next line follows the on
     }
 }
 
-// Writes a fixture, only when `SILO_WRITE_RECORD_FIXTURE` names a directory. The first version
+// Writes a fixture, only when `SKERNE_WRITE_RECORD_FIXTURE` names a directory. The first version
 // ran it once and its output is the frozen fixture; as it stands now it writes lines of today's
 // form, whose engine sources also name their history.
 test "write the fixture" {
-    const dest = sys.getenv("SILO_WRITE_RECORD_FIXTURE") orelse return error.SkipZigTest;
+    const dest = sys.getenv("SKERNE_WRITE_RECORD_FIXTURE") orelse return error.SkipZigTest;
     var buf: sys.PathBuf = undefined;
     const dir = try sys.pathZ(&buf, "{s}", .{dest});
     var scope = try recorder.Scope.open(gpa, dir, fixture_computer);

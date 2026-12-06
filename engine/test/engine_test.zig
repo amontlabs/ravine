@@ -55,10 +55,10 @@ test "the engine refuses, by name, a data directory it must not use" {
     const long = try sys.pathZ(&long_buf, "{s}/{s}", .{ tmp.path(), &ds });
     try startFails(error.SocketPathTooLong, .{ .data = long, .driver = mock.driver() });
 
-    // A layout of a later Silo.
+    // A layout of a later Skerne.
     const later = try tmp.sub(&buf, "later");
     try sys.mkdirPrivate(later);
-    try sys.writeFileAtomic(later, "LAYOUT", "silo-data 2\n");
+    try sys.writeFileAtomic(later, "LAYOUT", "skerne-data 2\n");
     try startFails(error.VersionUnsupported, .{ .data = later, .driver = mock.driver() });
 
     // A second engine on the same data.
@@ -681,7 +681,7 @@ const World = struct {
                 defer gpa.free(sj);
                 const fj = try io.json.alloc(gpa, client_mod.Projection, f.view());
                 defer gpa.free(fj);
-                if (sys.getenv("SILO_DUMP")) |d| {
+                if (sys.getenv("SKERNE_DUMP")) |d| {
                     var b1: sys.PathBuf = undefined;
                     var b2: sys.PathBuf = undefined;
                     try sys.writeFileAtomic(try sys.pathZ(&b1, "{s}", .{d}), "engine.json", sj);

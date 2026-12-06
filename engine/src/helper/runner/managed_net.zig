@@ -1,4 +1,4 @@
-//! A managed computer's network: its boundary, Silo's resolver, the hand-off socket gvproxy
+//! A managed computer's network: its boundary, Skerne's resolver, the hand-off socket gvproxy
 //! passes connections through, and gvproxy itself under its guard (`open-limited-or-closed`,
 //! `secrets-held-outside`).
 //!
@@ -65,7 +65,7 @@ pub const Secret = struct {
 /// How gvproxy runs: its program, its guard, and a stand-in's arguments in tests.
 pub const Gvproxy = struct {
     program: [:0]const u8,
-    /// The guard's program: `silo-helper` itself, run with `guard_flag`.
+    /// The guard's program: `skerne-helper` itself, run with `guard_flag`.
     guard: [:0]const u8,
     guard_flag: ?[:0]const u8 = "--gvproxy-guard",
     /// Arguments in place of gvproxy's, for a program that stands in for it.
@@ -123,7 +123,7 @@ pub const Net = struct {
     test_faults: u32 = 0,
     test_fault: ApplyError = error.Failed,
 
-    /// Starts the boundary with `policy` and `secrets`, Silo's resolver and the hand-off socket
+    /// Starts the boundary with `policy` and `secrets`, Skerne's resolver and the hand-off socket
     /// in `dir`, and gvproxy when `gv` is given. `lifeline` is the engine's: without one, the
     /// helper makes its own and keeps its write end for `takeLifeline`.
     pub fn start(n: *Net, dir: []const u8, policy: *const lease.Policy, secrets: []const Secret, gv: ?Gvproxy, lifeline: ?Fd, leased: *const lease.Policy, applied: *lease.Policy) StartError!void {
@@ -643,7 +643,7 @@ test "a configuration holds the policy, the model hosts and each secret's places
     try p.hosts.add("github.com");
     try p.hosts.add("api.anthropic.com");
     const hosts = [_][]const u8{"api.anthropic.com"};
-    const secrets = [_]Secret{.{ .id = 5, .name = "an \"anthropic\" key", .placeholder = "silo-secret-0000000000000005", .value = "sk-ant-\\real\x01", .hosts = &hosts }};
+    const secrets = [_]Secret{.{ .id = 5, .name = "an \"anthropic\" key", .placeholder = "skerne-secret-0000000000000005", .value = "sk-ant-\\real\x01", .hosts = &hosts }};
     var cfg = try configOf(testing.allocator, "00000000000000aa", "/etc/ssl/cert.pem", 9, &p, &secrets);
     defer cfg.deinit();
     try testing.expectEqual(@as(u64, 9), cfg.epoch);

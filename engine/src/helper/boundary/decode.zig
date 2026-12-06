@@ -47,15 +47,15 @@ pub fn codingOf(value: ?[]const u8) Coding {
     return .unknown;
 }
 
-const silo_dec = opaque {};
-extern fn silo_dec_new(kind: c_int) ?*silo_dec;
-extern fn silo_dec_free(d: ?*silo_dec) void;
-extern fn silo_dec_step(d: *silo_dec, in: [*]const u8, in_len: usize, in_used: *usize, out: [*]u8, out_cap: usize, out_made: *usize) c_int;
-extern fn silo_dec_at_end(d: *silo_dec) c_int;
-extern fn silo_codec_versions() [*:0]const u8;
+const skerne_dec = opaque {};
+extern fn skerne_dec_new(kind: c_int) ?*skerne_dec;
+extern fn skerne_dec_free(d: ?*skerne_dec) void;
+extern fn skerne_dec_step(d: *skerne_dec, in: [*]const u8, in_len: usize, in_used: *usize, out: [*]u8, out_cap: usize, out_made: *usize) c_int;
+extern fn skerne_dec_at_end(d: *skerne_dec) c_int;
+extern fn skerne_codec_versions() [*:0]const u8;
 
 pub fn versions() []const u8 {
-    return std.mem.span(silo_codec_versions());
+    return std.mem.span(skerne_codec_versions());
 }
 
 pub const Kind = enum(c_int) { gzip = 1, zlib = 2, raw_deflate = 3, zstd = 4, brotli = 5 };
@@ -69,7 +69,7 @@ pub const Error = error{
 };
 
 pub const Decoder = struct {
-    d: ?*silo_dec = null,
+    d: ?*skerne_dec = null,
     coding: Coding,
     /// `deflate` is zlib's format by the standard, and bare deflate from some servers: the first
     /// byte tells.
@@ -101,11 +101,11 @@ pub const Decoder = struct {
     }
 
     fn open(self: *Decoder, kind: Kind) Error!void {
-        self.d = silo_dec_new(@backingInt(kind)) orelse return error.OutOfMemory;
+        self.d = skerne_dec_new(@backingInt(kind)) orelse return error.OutOfMemory;
     }
 
     pub fn deinit(self: *Decoder) void {
-        silo_dec_free(self.d);
+        skerne_dec_free(self.d);
         self.d = null;
     }
 
@@ -124,7 +124,7 @@ pub const Decoder = struct {
         while (true) {
             var used: usize = 0;
             var made: usize = 0;
-            const rc = silo_dec_step(d, input.ptr, input.len, &used, scratch.ptr, scratch.len, &made);
+            const rc = skerne_dec_step(d, input.ptr, input.len, &used, scratch.ptr, scratch.len, &made);
             if (rc == -2) return error.OutOfMemory;
             if (rc < 0) return error.BadCoding;
             input = input[used..];
@@ -144,7 +144,7 @@ pub const Decoder = struct {
     /// Whether the bytes so far end where the coded stream ends.
     pub fn atEnd(self: *const Decoder) bool {
         const d = self.d orelse return false;
-        return silo_dec_at_end(d) != 0;
+        return skerne_dec_at_end(d) != 0;
     }
 };
 

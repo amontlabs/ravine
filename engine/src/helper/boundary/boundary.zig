@@ -1,7 +1,7 @@
 //! The helper's network boundary (`open-limited-or-closed`, `secrets-held-outside`,
 //! `model-traffic-read`): what is done with each connection a computer opens.
 //!
-//! It ends the encrypted connection to each host Silo reads, reads HTTP/1.1 and WebSocket
+//! It ends the encrypted connection to each host Skerne reads, reads HTTP/1.1 and WebSocket
 //! strictly, swaps a secret's placeholder for its value in the secret's declared places, and
 //! searches every byte a host sends back for the values that went to it, raw, decoded and in
 //! the forms the readers of text undo, before any of it reaches the computer. A computer's

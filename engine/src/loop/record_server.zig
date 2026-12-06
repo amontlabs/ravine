@@ -1,7 +1,7 @@
 //! The engine's end of the lines its computers' sources send: `{data}/run/record.sock`
 //! (`lines-bypass-the-core`, `sources-number-their-lines-v2`).
 //!
-//! A helper sends the lines of its computer's sources here: the boundary, the disk tap and Silo's
+//! A helper sends the lines of its computer's sources here: the boundary, the disk tap and Skerne's
 //! kernel. They go straight to the counts of the computer's scope of the record
 //! (`recorder.counts`), which numbers them, writes their gaps, passes their strings through the
 //! secret vault's filter and refuses them while a secret has no value (`VaultGate`). They never

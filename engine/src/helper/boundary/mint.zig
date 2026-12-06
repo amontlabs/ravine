@@ -1,4 +1,4 @@
-//! Makes Silo's certificate authority and the certificate the boundary presents for each host
+//! Makes Skerne's certificate authority and the certificate the boundary presents for each host
 //! (`ending-the-encrypted-connection`).
 //!
 //! Everything is written here, in Zig, with the standard library's ECDSA: no TLS library is asked
@@ -202,7 +202,7 @@ pub const Authority = struct {
 };
 
 fn makeAuthority(d: Der, key: KeyPair, common_name: []const u8, now: i64, days: u32) !struct { cert: []u8, name: []u8 } {
-    const name = try d.seq(&.{ try d.attribute(&oid_organization, "Silo"), try d.attribute(&oid_common_name, common_name) });
+    const name = try d.seq(&.{ try d.attribute(&oid_organization, "Skerne"), try d.attribute(&oid_common_name, common_name) });
     const id = keyId(key.public_key);
     // The serial is the start of the key's identifier: fixed for one key, as an authority is.
     const extensions = try d.seq(&.{
@@ -340,7 +340,7 @@ const Certificate = std.crypto.Certificate;
 test "an authority and a host's certificate: the standard library's own checks take them" {
     const gpa = testing.allocator;
     const now: i64 = 1_796_000_000;
-    var authority = try Authority.create(gpa, @splat(7), "Silo authority for tests", now, 3650);
+    var authority = try Authority.create(gpa, @splat(7), "Skerne authority for tests", now, 3650);
     defer authority.deinit(gpa);
     const leaf_key = try KeyPair.generateDeterministic(@splat(9));
     const der = try leafCertificate(gpa, &authority, leaf_key.public_key, "api.anthropic.com", @splat(0xab), now, 30);
@@ -361,7 +361,7 @@ test "an authority and a host's certificate: the standard library's own checks t
     try testing.expectError(error.CertificateExpired, parsed.verify(ca_parsed, now + 31 * day));
 
     // Another authority's signature does not pass for this one's.
-    var other = try Authority.create(gpa, @splat(8), "Silo authority for tests", now, 3650);
+    var other = try Authority.create(gpa, @splat(8), "Skerne authority for tests", now, 3650);
     defer other.deinit(gpa);
     const other_ca: Certificate = .{ .buffer = other.cert, .index = 0 };
     const other_parsed = try other_ca.parse();
@@ -371,7 +371,7 @@ test "an authority and a host's certificate: the standard library's own checks t
 test "names a certificate cannot carry are refused, and a long host is named in subjectAltName" {
     const gpa = testing.allocator;
     const now: i64 = 1_796_000_000;
-    var authority = try Authority.create(gpa, @splat(7), "Silo authority for tests", now, 3650);
+    var authority = try Authority.create(gpa, @splat(7), "Skerne authority for tests", now, 3650);
     defer authority.deinit(gpa);
     const leaf_key = try KeyPair.generateDeterministic(@splat(9));
     for ([_][]const u8{ "", "a..b", ".a", "a.", "127.0.0.1:443", "host name", "h\x00st", "*.example.com" }) |bad| {

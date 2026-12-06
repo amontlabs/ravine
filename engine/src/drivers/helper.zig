@@ -1,6 +1,6 @@
 //! The helper driver: the driver that carries out every effect with the helpers of the Mac
 //! (`computers-linux-main-on-a-mac`). It sets up each computer's folder, its disk and its lease,
-//! launches the computer's `silo-helper` (by `posix_spawn`, or as a launchd job), talks to it
+//! launches the computer's `skerne-helper` (by `posix_spawn`, or as a launchd job), talks to it
 //! over its control socket (`{data}/h/<hex16>.sock`), takes checkpoints, restores and forks with
 //! the storage of a stopped computer, writes the managed SSH entries, and opens sign-in links in
 //! the browser.
@@ -69,7 +69,7 @@ pub const Config = struct {
     /// The engine's data directory: `{data}/computers/c-<hex16>/` holds each computer, and
     /// `{data}/h/` the helpers' sockets.
     data_dir: []const u8,
-    /// `silo-helper`, by its full path.
+    /// `skerne-helper`, by its full path.
     helper_bin: []const u8,
     libkrun_path: []const u8 = "",
     gvproxy_path: []const u8 = "",
@@ -81,11 +81,11 @@ pub const Config = struct {
     launchctl_path: []const u8 = launchd.launchctl,
     /// The name of the managed SSH entries file, under `{data}/ssh/`.
     ssh_config_name: []const u8 = "config",
-    /// The `silo` program the SSH entries run as their proxy.
-    silo_bin: []const u8 = "/usr/local/bin/silo",
+    /// The `skerne` program the SSH entries run as their proxy.
+    skerne_bin: []const u8 = "/usr/local/bin/skerne",
     /// The user each SSH entry logs in as, in the computer.
-    ssh_user: []const u8 = "silo",
-    /// The user's own SSH settings, `~/.ssh/config`: read to tell whether they include Silo's
+    ssh_user: []const u8 = "skerne",
+    /// The user's own SSH settings, `~/.ssh/config`: read to tell whether they include Skerne's
     /// entries, never written by the driver. Null: they are taken as not including them.
     user_ssh_config: ?[]const u8 = null,
     /// What opens a link in the browser; null for `/usr/bin/open`, run with no shell. A test
@@ -284,7 +284,7 @@ pub const HelperDriver = struct {
     }
 
     /// How a Mac reaches the computer named `name`: its alias, its user, and the command, which
-    /// names Silo's entries file unless the user's settings include it first.
+    /// names Skerne's entries file unless the user's settings include it first.
     fn sshInfo(ctx: *anyopaque, computer: core.ids.ComputerId, name: []const u8) ?api.SshInfo {
         const self: *HelperDriver = @ptrCast(@alignCast(ctx));
         const alias = sshAlias(ctx, computer, name) orelse return null;
@@ -716,7 +716,7 @@ pub const HelperDriver = struct {
         const ssh_dir = try sys.pathZ(&ssh_buf, "{s}/ssh", .{self.config.data_dir});
         const text = try self.gpa.alloc(u8, ssh.config.text_max);
         defer self.gpa.free(text);
-        try ssh.config.writeManaged(self.gpa, ssh_dir, self.config.ssh_config_name, text, .{ .silo = self.config.silo_bin, .data_dir = self.config.data_dir }, entries[0..n], null);
+        try ssh.config.writeManaged(self.gpa, ssh_dir, self.config.ssh_config_name, text, .{ .skerne = self.config.skerne_bin, .data_dir = self.config.data_dir }, entries[0..n], null);
     }
 
     fn stripe(self: *HelperDriver, computer: u64) *sys.Mutex {
@@ -764,7 +764,7 @@ pub const HelperDriver = struct {
     /// Gives the computer in `dir` what its managed SSH entry names: `ssh/id_ed25519`, the key
     /// `ssh` signs in with, copied from `from` (a source's folder) or else from beside the base
     /// disk; and, for a computer set up from the base (`from` null), `ssh/known_hosts` pinning
-    /// the host key `prep-base.sh` saved beside it, as `silo-<id>`, the entry's HostKeyAlias. A
+    /// the host key `prep-base.sh` saved beside it, as `skerne-<id>`, the entry's HostKeyAlias. A
     /// fork pins nothing here: it makes its own host keys at its first boot, and the helper pins
     /// them at the first SSH connection. A file already there is kept, also one another writer
     /// puts there between the check and the write, and a file missing beside the base, as on a
@@ -2093,7 +2093,7 @@ const ed25519_blob_prefix = "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20";
 const ed25519_blob_len = ed25519_blob_prefix.len + 32;
 
 /// The line of `known_hosts` that pins the host key `text` (an OpenSSH `.pub`: `ssh-ed25519`,
-/// the key's blob in base64 and maybe a comment, on one line) for `silo-<id>`; null when `text`
+/// the key's blob in base64 and maybe a comment, on one line) for `skerne-<id>`; null when `text`
 /// is not one such line or its blob is not one `ssh-ed25519` key.
 fn knownHostsLine(out: []u8, id: u64, text: []const u8) ?[]const u8 {
     const line = if (std.mem.endsWith(u8, text, "\n")) text[0 .. text.len - 1] else text;
@@ -2108,7 +2108,7 @@ fn knownHostsLine(out: []u8, id: u64, text: []const u8) ?[]const u8 {
     var blob: [ed25519_blob_len]u8 = undefined;
     dec.decode(&blob, key) catch return null;
     if (!std.mem.eql(u8, blob[0..ed25519_blob_prefix.len], ed25519_blob_prefix)) return null;
-    return std.fmt.bufPrint(out, "silo-{d} ssh-ed25519 {s}\n", .{ id, key }) catch null;
+    return std.fmt.bufPrint(out, "skerne-{d} ssh-ed25519 {s}\n", .{ id, key }) catch null;
 }
 
 /// The awake time `ms` from now; null when the clock does not read.

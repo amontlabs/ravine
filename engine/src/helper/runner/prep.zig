@@ -1,8 +1,8 @@
-//! `silo-helper`'s prep boot: one Linux machine booted offline, as `vm/image/prep-base.sh` runs it
+//! `skerne-helper`'s prep boot: one Linux machine booted offline, as `vm/image/prep-base.sh` runs it
 //! to prepare the base disk.
 //!
 //! ```
-//! silo-helper --kernel <path> --cmdline <str> --disk <path> [--seed <iso>] --ssh-sock <path>
+//! skerne-helper --kernel <path> --cmdline <str> --disk <path> [--seed <iso>] --ssh-sock <path>
 //!             --ctl-sock <path> [--cpus <n>] [--mem <mib>] [--libkrun <path>]
 //! ```
 //!

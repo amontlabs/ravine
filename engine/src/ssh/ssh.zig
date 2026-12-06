@@ -1,6 +1,6 @@
 //! How a Mac reaches a computer over SSH (`agent-programs-reach-every-computer`,
 //! `computer-reached-over-ssh`): the managed entries file the user's ssh includes, the one
-//! `Include` line Silo adds to the user's settings with their yes, and `silo proxy`, the
+//! `Include` line Skerne adds to the user's settings with their yes, and `skerne proxy`, the
 //! `ProxyCommand` of every entry, which checks each connection before it hands it over. The root
 //! of the `ssh` module.
 
@@ -26,13 +26,13 @@ test "ssh reads the entries through the include line, in a path with a space, an
     const support = try sys.pathZ(&support_buf, "{s}/Application Support", .{td.path()});
     try sys.mkdirPrivate(support);
     var dir_buf: sys.PathBuf = undefined;
-    const managed_dir = try sys.pathZ(&dir_buf, "{s}/Silo", .{support});
+    const managed_dir = try sys.pathZ(&dir_buf, "{s}/Skerne", .{support});
     var text: [8192]u8 = undefined;
-    try config.writeManaged(std.testing.allocator, managed_dir, "ssh.conf", &text, .{ .silo = "/usr/local/bin/silo" }, &.{.{
+    try config.writeManaged(std.testing.allocator, managed_dir, "ssh.conf", &text, .{ .skerne = "/usr/local/bin/skerne" }, &.{.{
         .alias = "main",
-        .user = "silo",
-        .identity_file = "/Users/me/Application Support/Silo/computers/1/ssh/id_ed25519",
-        .known_hosts_file = "/Users/me/Application Support/Silo/computers/1/ssh/known_hosts",
+        .user = "skerne",
+        .identity_file = "/Users/me/Application Support/Skerne/computers/1/ssh/id_ed25519",
+        .known_hosts_file = "/Users/me/Application Support/Skerne/computers/1/ssh/known_hosts",
         .computer = 1,
     }}, null);
     var include_buf: sys.PathBuf = undefined;
@@ -53,7 +53,7 @@ test "ssh reads the entries through the include line, in a path with a space, an
 
     var out: [32768]u8 = undefined;
     const got = try effective.run(std.testing.allocator, &out, "/usr/bin/ssh", &.{ "-F", config_path, "main" });
-    for ([_][]const u8{ "\nuser silo\n", "\nforwardagent no\n", "\npasswordauthentication no\n", "\nproxycommand \"/usr/local/bin/silo\" proxy 1\n", "\nproxyusefdpass yes\n" }) |want| {
+    for ([_][]const u8{ "\nuser skerne\n", "\nforwardagent no\n", "\npasswordauthentication no\n", "\nproxycommand \"/usr/local/bin/skerne\" proxy 1\n", "\nproxyusefdpass yes\n" }) |want| {
         try std.testing.expect(std.mem.indexOf(u8, got, want) != null);
     }
     switch (guard.judge(got, .{})) {
@@ -63,7 +63,7 @@ test "ssh reads the entries through the include line, in a path with a space, an
     // After an uninstall the entry is gone: ssh treats `main` as a plain host.
     try std.testing.expect(try include.uninstall(std.testing.allocator, ssh_dir, "config", include_path));
     const after = try effective.run(std.testing.allocator, &out, "/usr/bin/ssh", &.{ "-F", config_path, "main" });
-    try std.testing.expect(std.mem.indexOf(u8, after, "silo proxy") == null);
+    try std.testing.expect(std.mem.indexOf(u8, after, "skerne proxy") == null);
 }
 
 test {

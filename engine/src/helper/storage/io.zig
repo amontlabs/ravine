@@ -1051,7 +1051,7 @@ test "every crash mode keeps the drive's bytes" {
 test "the Mac's calls in a folder" {
     var path_buf: [path_max]u8 = undefined;
     const base = std.mem.sliceTo(c.getenv("TMPDIR") orelse "/tmp", 0);
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/silo-storage-io-{d}", .{ std.mem.trimEnd(u8, base, "/"), c.getpid() });
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/skerne-storage-io-{d}", .{ std.mem.trimEnd(u8, base, "/"), c.getpid() });
     var z: [path_max:0]u8 = @splat(0);
     @memcpy(z[0..path.len], path);
     _ = c.mkdir(&z, 0o700);

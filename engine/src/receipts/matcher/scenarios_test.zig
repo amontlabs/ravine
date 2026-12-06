@@ -59,7 +59,7 @@ fn World(comptime planted: match.Planted) type {
         fn launch(self: *Self, pser: types.Serial, name: []const u8, value: []const u8) !void {
             try self.rep(1, .{ .fork = .{ .child = pser } });
             var buf: [128]u8 = undefined;
-            const argv = try std.fmt.bufPrint(&buf, "/usr/local/bin/silo-run\x00--token\x00{s}\x00{s}\x00sh\x00", .{ value, name });
+            const argv = try std.fmt.bufPrint(&buf, "/usr/local/bin/skerne-run\x00--token\x00{s}\x00{s}\x00sh\x00", .{ value, name });
             try self.rep(pser, .{ .exec = .{ .argv = try .of(argv) } });
         }
 
@@ -255,11 +255,11 @@ test "M10: a serial given twice names no one process from the second fork on" {
     try w.expect(c60, .{ .unattributed = .serial_reused });
 }
 
-test "M11: an exec that names silo-run with no value the helper put in starts nothing" {
+test "M11: an exec that names skerne-run with no value the helper put in starts nothing" {
     var w = try W.init();
     defer w.deinit();
     try w.rep(200, .{ .fork = .{ .child = 300 } });
-    try w.rep(300, .{ .exec = .{ .argv = try .of("/bin/true\x00/tmp/silo-run\x00A\x00") } });
+    try w.rep(300, .{ .exec = .{ .argv = try .of("/bin/true\x00/tmp/skerne-run\x00A\x00") } });
     try w.rep(300, write(notes, 70));
     const c70 = try w.commit(70, &.{wfact(notes, 5000)});
     try w.expect(c70, .{ .matched = run_b });
@@ -269,7 +269,7 @@ test "M12: A's launch value read and exec'd again by B starts nothing: a value i
     var w = try W.init();
     defer w.deinit();
     try w.rep(200, .{ .fork = .{ .child = 300 } });
-    try w.rep(300, .{ .exec = .{ .argv = try .of("/usr/local/bin/silo-run\x00--token\x00" ++ value_a ++ "\x00A\x00sh\x00") } });
+    try w.rep(300, .{ .exec = .{ .argv = try .of("/usr/local/bin/skerne-run\x00--token\x00" ++ value_a ++ "\x00A\x00sh\x00") } });
     try w.rep(300, write(notes, 70));
     const c70 = try w.commit(70, &.{wfact(notes, 5000)});
     try w.expect(c70, .{ .matched = run_b });

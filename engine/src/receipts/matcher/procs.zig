@@ -1,7 +1,7 @@
 //! Processes and runs (`processes-in-the-record`). A process belongs to a run when the walk up
 //! the processes that made it reaches that run's launch. A launch is an exec that carries a value
 //! the helper put in it, outside the computer, for that run, and no exec before it carried: any
-//! other exec that names `silo-run` starts nothing (`matching-reports-to-facts-v2`). Every lookup
+//! other exec that names `skerne-run` starts nothing (`matching-reports-to-facts-v2`). Every lookup
 //! is made from a point of a count, and sees only the reports in that point's past: a restore
 //! takes the processes back with the guest.
 
@@ -48,7 +48,7 @@ pub const Procs = struct {
     launch_len: u32 = 0,
     touches: [limits.touches]Touch = undefined,
     touch_len: u32 = 0,
-    /// Execs that named `silo-run` and carried no value the helper put in, or a spent one.
+    /// Execs that named `skerne-run` and carried no value the helper put in, or a spent one.
     forged: u32 = 0,
 
     /// The helper put `value` in the launch of run `run`, named `name`.
@@ -65,7 +65,7 @@ pub const Procs = struct {
     }
 
     /// An exec: the process becomes a run's root when its arguments hold
-    /// `…/silo-run --token VALUE NAME`, the helper put VALUE in the launch of the run named NAME,
+    /// `…/skerne-run --token VALUE NAME`, the helper put VALUE in the launch of the run named NAME,
     /// and no exec carried VALUE before. A value is spent once, whatever count saw it: the helper
     /// puts a new one in every launch.
     pub fn exec(self: *Procs, at: At, serial: Serial, argv: []const u8) Error!void {
@@ -80,7 +80,7 @@ pub const Procs = struct {
         }
         var i: usize = 0;
         while (i < n) : (i += 1) {
-            if (!std.mem.endsWith(u8, args[i], "/silo-run")) continue;
+            if (!std.mem.endsWith(u8, args[i], "/skerne-run")) continue;
             if (i + 3 >= n or !std.mem.eql(u8, args[i + 1], "--token")) {
                 self.forged += 1;
                 return;
@@ -192,14 +192,14 @@ test "a run starts only from a value the helper put in, once" {
     var p: Procs = .{};
     try p.launch(1, "A", "aaaa");
     try p.fork(.{ .count = c, .n = 0 }, 1, 100);
-    try p.exec(.{ .count = c, .n = 1 }, 100, "/usr/local/bin/silo-run\x00--token\x00aaaa\x00A\x00sh\x00");
+    try p.exec(.{ .count = c, .n = 1 }, 100, "/usr/local/bin/skerne-run\x00--token\x00aaaa\x00A\x00sh\x00");
     try p.fork(.{ .count = c, .n = 2 }, 100, 101);
     try testing.expectEqual(RunOf{ .run = 1 }, p.runOf(&counts, 101, .{ .count = c, .n = 3 }));
     // The same value again, and a launch with none, start nothing.
     try p.fork(.{ .count = c, .n = 4 }, 1, 300);
-    try p.exec(.{ .count = c, .n = 5 }, 300, "/usr/local/bin/silo-run\x00--token\x00aaaa\x00A\x00sh\x00");
+    try p.exec(.{ .count = c, .n = 5 }, 300, "/usr/local/bin/skerne-run\x00--token\x00aaaa\x00A\x00sh\x00");
     try p.fork(.{ .count = c, .n = 6 }, 1, 301);
-    try p.exec(.{ .count = c, .n = 7 }, 301, "/bin/true\x00/tmp/silo-run\x00A\x00");
+    try p.exec(.{ .count = c, .n = 7 }, 301, "/bin/true\x00/tmp/skerne-run\x00A\x00");
     try testing.expectEqual(RunOf{ .none = .no_run }, p.runOf(&counts, 300, .{ .count = c, .n = 8 }));
     try testing.expectEqual(RunOf{ .none = .no_run }, p.runOf(&counts, 301, .{ .count = c, .n = 8 }));
     try testing.expectEqual(@as(u32, 2), p.forged);

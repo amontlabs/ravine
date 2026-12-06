@@ -1,6 +1,6 @@
 //! Receipts (`mvp-api`): what happened in a computer between two of its checkpoints, built from
 //! its record and written as Markdown, as JSON lines, or as a bundle of three files. The app's
-//! copy and export buttons and `silo receipts export` all come through here, so they produce the
+//! copy and export buttons and `skerne receipts export` all come through here, so they produce the
 //! same bytes for the same record.
 //!
 //! A receipt keeps the facts, which the engine saw from outside the computer, apart from the
@@ -716,7 +716,7 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
     try writeProse(w, r.to_time);
     try w.writeAll("\n");
 
-    try w.writeAll("\n## Facts\n\nSeen by Silo from outside the computer.\n");
+    try w.writeAll("\n## Facts\n\nSeen by Skerne from outside the computer.\n");
     try writeMdSection(w, src, "Model calls", .model_calls);
     try writeMdSection(w, src, "Tool calls", .tool_calls);
     try writeMdSection(w, src, "File changes", .file_diffs);
@@ -733,9 +733,9 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
         }
     }
     try writeMdSection(w, src, "Gaps in the record", .gaps);
-    try writeMdSection(w, src, "Changes made by Silo", .engine);
+    try writeMdSection(w, src, "Changes made by Skerne", .engine);
 
-    try w.writeAll("\n## Reports (unverified)\n\nWhat programs inside the computer said about themselves. Silo has not checked them.\n\n");
+    try w.writeAll("\n## Reports (unverified)\n\nWhat programs inside the computer said about themselves. Skerne has not checked them.\n\n");
     var any = false;
     src.rewind();
     while (try src.next()) |l| {
@@ -1116,7 +1116,7 @@ test "a receipt with nothing in it, and checkpoints the record does not show" {
     try std.testing.expectEqual(@as(usize, 1), r.lines.len);
     const md = try render(arena, &r, .markdown, false, false);
     try std.testing.expect(std.mem.indexOf(u8, md, "### Hosts\n\nNone.\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, md, "## Reports (unverified)\n\nWhat programs inside the computer said about themselves. Silo has not checked them.\n\nNone.\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "## Reports (unverified)\n\nWhat programs inside the computer said about themselves. Skerne has not checked them.\n\nNone.\n") != null);
     // From a checkpoint to itself: no line.
     const same = try receiptBetween("c1", lines, all, 2, 2);
     try std.testing.expectEqual(@as(usize, 0), same.lines.len);
@@ -1216,7 +1216,7 @@ fn expectOwnHeadings(md: []const u8) !void {
     var facts: usize = 0;
     while (it.next()) |l| {
         if (!std.mem.startsWith(u8, std.mem.trimStart(u8, l, " "), "#")) continue;
-        const own = for ([_][]const u8{ "## Facts", "### Model calls", "### Tool calls", "### File changes", "### Hosts", "### Gaps in the record", "### Changes made by Silo", "## Reports (unverified)", "## Diffs", "## Record" }) |h| {
+        const own = for ([_][]const u8{ "## Facts", "### Model calls", "### Tool calls", "### File changes", "### Hosts", "### Gaps in the record", "### Changes made by Skerne", "## Reports (unverified)", "## Diffs", "## Record" }) |h| {
             if (std.mem.eql(u8, l, h)) break true;
         } else std.mem.startsWith(u8, l, "# Receipt ");
         if (!own) {

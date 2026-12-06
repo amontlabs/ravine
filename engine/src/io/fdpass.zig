@@ -1,5 +1,5 @@
 //! A descriptor passed over a Unix socket (`SCM_RIGHTS`), the one implementation the engine, the
-//! helper and `silo proxy` share.
+//! helper and `skerne proxy` share.
 //!
 //! - **One byte, one descriptor.** A message is one byte of data with exactly one descriptor.
 //!   A byte with none is a refusal, and so is a message with a second descriptor or a control

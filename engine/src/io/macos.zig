@@ -128,6 +128,6 @@ test "on a Mac both frameworks open and every function and constant is found; no
     if (!sys.is_darwin) return error.SkipZigTest;
     var f = try Frameworks.open();
     defer f.close();
-    const s = try f.string("silo");
+    const s = try f.string("skerne");
     f.CFRelease(s);
 }

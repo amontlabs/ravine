@@ -130,7 +130,7 @@ const Fields = struct {
         try jw.write("bench");
         try jw.objectField("command");
         var buf: [96]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, "cargo test --package silo-bench --line {d:0>8} -- xxxxxxxxxxxxxxxxxxxxxx", .{f.n}) catch "cargo";
+        const text = std.fmt.bufPrint(&buf, "cargo test --package skerne-bench --line {d:0>8} -- xxxxxxxxxxxxxxxxxxxxxx", .{f.n}) catch "cargo";
         try jw.write(text);
     }
 };
