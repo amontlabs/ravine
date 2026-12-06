@@ -7,7 +7,7 @@ committing them, and wants to run the tests on Linux.
 
 The options:
 
-- A Linux computer made from the recipe, with the code as a commit (recommended). Silo makes the
+- A Linux computer made from the recipe, with the code as a commit (recommended). Skerne makes the
   Linux computer from the repository's recipe and hands it one commit of main's current work, the 12
   changed files included. It costs a recipe that works on Linux, and anything outside the
   repository, such as a local database, does not come along.

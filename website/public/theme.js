@@ -1,6 +1,6 @@
 // Shared by the home page and the Workshop, before first paint.
 (() => {
-  const key = 'silo-website-theme';
+  const key = 'skerne-website-theme';
   const system = matchMedia('(prefers-color-scheme: dark)');
   const valid = value => ['light', 'dark'].includes(value) ? value : 'system';
   let preference = 'system';
@@ -10,7 +10,7 @@
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
     document.documentElement.classList.toggle('dark', dark);
     document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#101416' : '#f7f7f4');
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#11110f' : '#f7f7f4');
     document.querySelectorAll('[data-theme-trigger]').forEach(trigger => { trigger.title = `Color theme: ${preference[0].toUpperCase()}${preference.slice(1)}`; });
     document.querySelectorAll('[data-theme-option]').forEach(option => { option.setAttribute('aria-checked', String(option.dataset.themeOption === preference)); });
   }

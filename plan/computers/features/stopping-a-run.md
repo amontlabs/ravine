@@ -8,8 +8,8 @@ agents keep working.
 
 The options:
 
-- Build it (recommended). Silo ends the agent program and everything it started. It costs certainty:
-  which processes belong to a run is told to Silo from inside main, so a process that detached
+- Build it (recommended). Skerne ends the agent program and everything it started. It costs certainty:
+  which processes belong to a run is told to Skerne from inside main, so a process that detached
   itself can survive, and on macOS that information may not exist at first. What the run held in
   memory is lost.
 - Leave it out. You end it from inside main, with `kill` over SSH, or you stop all of main. It costs
@@ -30,7 +30,7 @@ words on the list are in `what-ships-with-silo`.
   is the same action, and whether "stop" is the word for it, is to settle
   (`kinds-of-other-actions`).
 - If it is destructive, only you or a rule does it, and no tool of an extension does
-  (`what-an-extension-never-does`). So this is part of Silo and not an extension.
+  (`what-an-extension-never-does`). So this is part of Skerne and not an extension.
 - Which processes descend from a run is known from reports from inside the computer
   (`processes-in-the-record`). "Everything it started" is as sure as those reports.
 - Bad paths to design: a process detached itself from the run's tree. Two runs use one process, such

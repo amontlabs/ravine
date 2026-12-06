@@ -12,7 +12,7 @@ You ruled on an earlier wording of this entry, so only you can close it.
 
 The options:
 
-- At the boundary (recommended). Silo reads the package requests where they leave the computer, so
+- At the boundary (recommended). Skerne reads the package requests where they leave the computer, so
   the rule holds whatever tool the agent uses. It costs nothing new.
 - In the package manager inside the computer. It costs the rule: any other tool gets around it.
 

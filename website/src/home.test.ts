@@ -17,7 +17,7 @@ const filmSources = [
 
 const HEADLINE = 'Computers for agents, built on deterministic primitives.';
 const DESCRIPTION =
-  'Silo runs your usual agents and tools in isolated macOS and Linux computers, sitting outside their reach as a composable base.';
+  'Skerne runs your usual agents and tools in isolated macOS and Linux computers, sitting outside their reach as a composable base.';
 
 const parse = (source: string) => new DOMParser().parseFromString(source, 'text/html');
 const doc = parse(html);
@@ -32,15 +32,15 @@ afterEach(() => {
 });
 
 describe('the home page', () => {
-  it('leads with the headline, pitch and metadata, and is titled Silo', () => {
+  it('leads with the headline, pitch and metadata, and is titled Skerne', () => {
     expect(text('h1')).toEqual([HEADLINE]);
     expect(text('.pitch span')).toEqual([
-      'Silo runs your usual agents and tools in isolated macOS and Linux computers, sitting outside their reach as a composable base.',
+      'Skerne runs your usual agents and tools in isolated macOS and Linux computers, sitting outside their reach as a composable base.',
     ]);
     expect(doc.querySelector('meta[name="description"]')?.getAttribute('content')).toBe(DESCRIPTION);
     expect(doc.querySelector('meta[property="og:description"]')?.getAttribute('content')).toBe(DESCRIPTION);
-    expect(doc.title).toBe('Silo');
-    expect(doc.querySelector('meta[property="og:title"]')?.getAttribute('content')).toBe('Silo');
+    expect(doc.title).toBe('Skerne');
+    expect(doc.querySelector('meta[property="og:title"]')?.getAttribute('content')).toBe('Skerne');
   });
 
   it('sits in the hairline frame: hero, control, primitives, closing and notice as joint rows above a flush footer', () => {
@@ -61,7 +61,7 @@ describe('the home page', () => {
       const entry = VIDEOS[id];
       expect(existsSync(join(process.cwd(), 'public', entry.audioSrc)), entry.audioSrc).toBe(true);
     }
-    expect(existsSync(join(process.cwd(), 'public/audio/silo-announcement.m4a'))).toBe(true);
+    expect(existsSync(join(process.cwd(), 'public/audio/skerne-announcement.m4a'))).toBe(true);
     expect(doc.querySelector('video')).toBeNull();
     const audio = doc.querySelector<HTMLAudioElement>('[data-stage-audio]')!;
     expect(audio.getAttribute('src')).toBe(VIDEOS.overview.audioSrc);
@@ -69,12 +69,12 @@ describe('the home page', () => {
     expect(text('[data-video-tab] .reel-time')).toEqual(['2:41', '4:21']);
   });
 
-  it('contrasts today inside with Silo outside and links straight to the four primitive rows', () => {
+  it('contrasts today inside with Skerne outside and links straight to the four primitive rows', () => {
     expect(text('#control-title')).toEqual(["Control outside the agent's reach"]);
-    expect(text('.side-tag')).toEqual(['today · inside', 'with silo · outside']);
+    expect(text('.side-tag')).toEqual(['today · inside', 'with skerne · outside']);
     expect(doc.querySelectorAll('.side')).toHaveLength(2);
-    expect(doc.querySelectorAll('.side.is-silo')).toHaveLength(1);
-    const links = [...doc.querySelectorAll<HTMLAnchorElement>('.side.is-silo a.prim-link')];
+    expect(doc.querySelectorAll('.side.is-skerne')).toHaveLength(1);
+    const links = [...doc.querySelectorAll<HTMLAnchorElement>('.side.is-skerne a.prim-link')];
     expect(links.map((a) => a.getAttribute('href'))).toEqual(['#prim-01', '#prim-02', '#prim-03', '#prim-04']);
   });
 
@@ -86,7 +86,7 @@ describe('the home page', () => {
     expect(rulesText).not.toMatch(/spend|package age|\$25|precaution/i);
     expect(doc.querySelector('main')?.textContent ?? '').not.toMatch(/\bjbd2\b|boundary TLS|hash-chained/i);
     expect(text('#core-title')).toEqual(['Small composable core, isolated extensions']);
-    expect(doc.querySelector('.core-row svg.core-mark use')?.getAttribute('href')).toBe('#silo');
+    expect(doc.querySelector('.core-row svg.core-mark use')?.getAttribute('href')).toBe('#skerne');
     const coreText = doc.querySelector('.core-row .ledger-body')?.textContent ?? '';
     expect(coreText).toMatch(/spend budgets/i);
     expect(coreText).toMatch(/deploy guards/i);
@@ -120,7 +120,7 @@ describe('the home page', () => {
   it('has the shared header and flush footer navigation on both Home and Workshop', () => {
     const links = [...doc.querySelectorAll('.site-header nav a')];
     expect(links.map((link) => link.textContent?.trim())).toEqual(['Workshop', 'GitHub']);
-    expect(links.map((link) => link.getAttribute('href'))).toEqual(['/workshop', 'https://github.com/amontlabs/silo']);
+    expect(links.map((link) => link.getAttribute('href'))).toEqual(['/workshop', 'https://github.com/amontlabs/skerne']);
     const wsDoc = parse(workshop);
     expect(wsDoc.querySelector('main.workshop.joint')).not.toBeNull();
     for (const pageDoc of [doc, wsDoc]) {
@@ -165,7 +165,7 @@ describe('the home page', () => {
 
   it('gives a shared link a valid 1200 x 630 PNG share image', () => {
     const content = (selector: string) => doc.querySelector(selector)?.getAttribute('content');
-    expect(content('meta[property="og:image"]')).toBe('https://silo.amontlabs.com/og.png');
+    expect(content('meta[property="og:image"]')).toBe('https://skerne.dev/og.png');
     expect(content('meta[name="twitter:card"]')).toBe('summary_large_image');
     const image = readFileSync(join(process.cwd(), 'public/og.png'));
     expect(image.subarray(1, 4).toString('latin1')).toBe('PNG');
@@ -191,16 +191,16 @@ describe('the home page', () => {
     expect(css).toMatch(/\.hero h1 \{\s*font: italic 400 38px\/1\.14 var\(--serif\);/);
   });
 
-  it('draws the Collimator mark, with its core in the theme accent, on both pages and as the icon', () => {
+  it('draws the Fault Interlock mark, with its lower half in the theme accent, on both pages and as the icon', () => {
     for (const page of [html, workshop]) {
-      const symbol = parse(page).querySelector('symbol#silo');
+      const symbol = parse(page).querySelector('symbol#skerne');
       expect(symbol?.getAttribute('viewBox')).toBe('8 8 48 48');
       expect(symbol?.querySelectorAll('path')).toHaveLength(2);
-      expect(symbol?.querySelector('polygon')?.getAttribute('points')).toBe('32,24 40,32 32,40 24,32');
+      expect(symbol?.querySelector('path.brand-core')?.getAttribute('d')).toContain('M11 29H24.76');
       expect(symbol?.innerHTML ?? '').not.toMatch(/#[0-9a-f]{3,8}/i);
     }
     const icon = read('public/favicon.svg');
-    expect(icon).toContain('M18 8H29V19L16 32L29 45V56H18L8 46V18Z');
+    expect(icon).toContain('M11 16C11 13.24 13.24 11 16 11H48');
     expect(icon).toContain('prefers-color-scheme: dark');
   });
 
@@ -326,7 +326,7 @@ describe('live trilogy stage', () => {
     const lines = [...transcriptEl.querySelectorAll<HTMLButtonElement>('.stage-transcript-line')];
     expect(lines.length).toBeGreaterThan(6);
     lines[2].click();
-    expect(sub.textContent).toBe('Silo moves control outside.');
+    expect(sub.textContent).toBe('Skerne moves control outside.');
 
     muteBtn.click();
     expect(audio.muted).toBe(true);

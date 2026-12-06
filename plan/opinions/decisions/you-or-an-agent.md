@@ -1,4 +1,4 @@
-# How does Silo know whether you or an agent did something in a computer
+# How does Skerne know whether you or an agent did something in a computer
 
 ## The choice
 
@@ -10,7 +10,7 @@ The options:
 
 - You, a run, or unattributed (recommended). The npm install is yours, the pnpm install belongs to
   Claude Code's run, and the log rotation is unattributed. It costs some names you may find odd: a
-  background service you set up yourself shows as unattributed, an agent program Silo does not know
+  background service you set up yourself shows as unattributed, an agent program Skerne does not know
   shows as you when you start it from your terminal, and the commands an agent app on your Mac runs
   itself count as yours. Each name is an opinion, since an agent inside can make its work look like
   yours. A promise in force, that what runs wrote adds up to what changed, has to count what you did
@@ -20,4 +20,4 @@ The options:
 - Only runs. The npm install and the log rotation are both unattributed. It costs your own work
   being mixed with what nothing explains.
 
-Recommended: you, a run, or unattributed. Silo then names someone only when it has a reason to.
+Recommended: you, a run, or unattributed. Skerne then names someone only when it has a reason to.

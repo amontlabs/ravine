@@ -28,7 +28,7 @@ def read_plan(plan=PLAN):
     """Every statement and every entry of plan/, by id."""
     found = {}
     if not plan.is_dir():
-        raise SystemExit(f"{plan} is missing: the films are built inside the Silo repository.")
+        raise SystemExit(f"{plan} is missing: the films are built inside the Skerne repository.")
     for path in sorted(plan.rglob("*.json")):
         rel = path.relative_to(plan)
         if any(p.startswith(".") for p in rel.parts) or rel.name in ("order.json", "parts.json"):

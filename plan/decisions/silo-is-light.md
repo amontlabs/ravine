@@ -1,8 +1,8 @@
-# Is "What Silo adds costs as little as it can" a principle of Silo
+# Is "What Skerne adds costs as little as it can" a principle of Skerne
 
 ## The choice
 
-An agent's part, 22 November 2026. Main runs a large build that changes 40,000 files, and Silo
+An agent's part, 22 November 2026. Main runs a large build that changes 40,000 files, and Skerne
 records every change while it runs.
 
 The options:
@@ -13,7 +13,7 @@ The options:
 - Measure when it is slow. Features are built first and tuned when someone complains. It costs
   weight that builds up unseen and is expensive to remove later.
 
-Recommended: a principle. polarzero asked on 21 November that anything of Silo's be as light as possible,
+Recommended: a principle. polarzero asked on 21 November that anything of Skerne's be as light as possible,
 and a virtual machine is already heavy enough.
 
 ## Notes
@@ -26,5 +26,5 @@ barely demands anything (excluding stuff like vms of course which is not silo bu
 libkrun/microsandbox/third party)."
 
 - `core-is-not-the-slow-part` stays: it is about the core, which decides rarely. This principle is
-  about everything else Silo runs: the helper, the recorder, the probe, the engine and the app.
+  about everything else Skerne runs: the helper, the recorder, the probe, the engine and the app.
 - The targets are `own-cost-targets`, in the part `checking`.

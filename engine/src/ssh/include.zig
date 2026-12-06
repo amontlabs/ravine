@@ -1,4 +1,4 @@
-//! The one line Silo adds to the user's own SSH settings, with the user's yes: an `Include` of the
+//! The one line Skerne adds to the user's own SSH settings, with the user's yes: an `Include` of the
 //! managed entries file (`agent-programs-reach-every-computer`). It goes first in the file, since
 //! ssh takes the first value of an option and an `Include` inside a `Host` or `Match` block is
 //! only conditional. Nothing else of the file is read as a setting or changed: every other byte
@@ -281,7 +281,7 @@ pub fn checkAliases(gpa: std.mem.Allocator, config: [:0]const u8, aliases: []con
 // Writing the line
 // ---------------------------------------------------------------------------------------------
 
-const lock_name = ".silo-config.lock";
+const lock_name = ".skerne-config.lock";
 
 /// The lock that keeps two runs from rewriting the settings at once, held for the whole of a read,
 /// a change and a rename. A run that finds it taken stops: it never waits, and never writes over
@@ -315,7 +315,7 @@ const Lock = struct {
 /// it under a name of its own, flushed, then renamed over it, then the directory flushed.
 fn replaceKeeping(dir: [:0]const u8, name: []const u8, bytes: []const u8, mode: u32) Error!void {
     var tmp_name_buf: [96]u8 = undefined;
-    const tmp_name = sys.uniqueName(&tmp_name_buf, ".silo-new-") catch |err| switch (err) {
+    const tmp_name = sys.uniqueName(&tmp_name_buf, ".skerne-new-") catch |err| switch (err) {
         error.EntropyFailed => return error.WriteFailed,
         error.NameTooLong => return error.NameTooLong,
     };
@@ -408,7 +408,7 @@ pub fn uninstall(gpa: std.mem.Allocator, ssh_dir: [:0]const u8, config_name: []c
 const testing = std.testing;
 const testdir = @import("testdir.zig");
 
-const inc = "/Users/me/Library/Application Support/Silo/ssh/silo.conf";
+const inc = "/Users/me/Library/Application Support/Skerne/ssh/skerne.conf";
 const inc_line = "Include \"" ++ inc ++ "\"";
 
 fn writeFile(path: [:0]const u8, bytes: []const u8, mode: u32) !void {

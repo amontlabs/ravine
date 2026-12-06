@@ -62,7 +62,7 @@ directory's block count at each transaction. A chain of directories any user mak
 `cd` cost the export memory quadratic in its depth, and named a wrong path past 4,096 levels or
 inside a loop. Root made the tap hold one entry per journal block without bound. Each is fixed in
 the reports' patches; 1,027,964 and 6,120,000 fuzz iterations then found nothing. The port into
-Silo keeps every bound and every fuzz target.
+Skerne keeps every bound and every fuzz target.
 
 **Paths.** How a fact names a file with no short path is open. The audit proposes: "A fact names a
 file's path from the root, up to 4,096 bytes; past that, from the deepest directory whose path

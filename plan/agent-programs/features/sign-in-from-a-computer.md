@@ -10,7 +10,7 @@ The options:
 
 - Build it (recommended). A sign-in started in any computer finishes in your own browser. It costs a
   yes each time, and a new way for a computer to reach your Mac: it can open a page in your browser.
-  The code the provider sends back passes through Silo and stays out of the record. How Silo learns
+  The code the provider sends back passes through Skerne and stays out of the record. How Skerne learns
   the link, and where the answer has to go, is still to find out.
 - Leave it out. You copy the link into your browser yourself. A sign-in that offers a code to paste,
   as Claude Code's own does, still works. It costs every sign-in that waits for its answer on the
@@ -41,7 +41,7 @@ the browser are on different machines.
 - Two things cross. The link goes out, from the computer to the browser on your Mac. One request
   comes in, from the Mac to a port of the computer.
 - The program often picks the port at random for each sign-in, so a grant set in advance does not
-  fit. Opening a port is granting, so Silo asks you. How Silo learns the link and the port is to
+  fit. Opening a port is granting, so Skerne asks you. How Skerne learns the link and the port is to
   find out.
 - Opening a link on your Mac is not one of the channels of `channel-list`. Whether it is a channel
   of its own is to settle there.
@@ -50,7 +50,7 @@ the browser are on different machines.
   short time. It passes through and stays out of the record, as the value of a secret does. How is
   to design.
 - polarzero said on 18 November 2026, in `logins`, that how a login gets into a computer is not for
-  Silo to solve. This entry holds no login and moves none. It lets the vendor's flow finish across
+  Skerne to solve. This entry holds no login and moves none. It lets the vendor's flow finish across
   two machines.
 - A macOS computer has a browser of its own, where a sign-in can finish with nothing crossing. You
   then sign in to the provider again inside the computer. A Linux computer with no desktop has no
@@ -58,19 +58,19 @@ the browser are on different machines.
 - Bad paths to design: you say no. No answer comes from the provider. The program gave up waiting
   before the answer arrived. Two sign-ins wait on the same port number in two computers.
 
-## How Silo learns the link and the port (24 November 2026)
+## How Skerne learns the link and the port (24 November 2026)
 
 An agent's part, 24 November 2026. Tried on Linux with a fake MCP server that signs in with OAuth
 (dynamic registration, a code with PKCE, then tokens), and `mcp login` in Claude Code 2.1.331 and
-Codex 0.172.0. `BROWSER` pointed at a small script standing in for Silo: it logged the link it was
+Codex 0.172.0. `BROWSER` pointed at a small script standing in for Skerne: it logged the link it was
 given, followed the server's redirect, and called the address it was sent to, as your browser
 would after your yes.
 
 - **Both open the link through `BROWSER`.** Each ran the script with the link as its one argument.
-  So a command of Silo's in the computer, named by `BROWSER` in its environment, learns every link
+  So a command of Skerne's in the computer, named by `BROWSER` in its environment, learns every link
   a program opens, with no change to the program. `xdg-open` reads the same variable.
 - **The port is in the link.** Each link carried `redirect_uri=http://localhost:50946/callback`
-  (Claude Code) or `http://127.0.0.1:37285/callback/<id>` (Codex), a new port each time. Silo reads
+  (Claude Code) or `http://127.0.0.1:37285/callback/<id>` (Codex), a new port each time. Skerne reads
   it there before it opens anything.
 - **Both finished.** The script's call to that address got a 200, and each program saved its
   tokens: "Authenticated with "fake"" and "Successfully logged in to MCP server 'fake'".
@@ -79,10 +79,10 @@ would after your yes.
   interactive terminal". Codex has `--no-browser`, which prints the link and takes the answer the
   same way.
 
-So the two crossings of the notes are known before they happen: Silo gets the link from its
+So the two crossings of the notes are known before they happen: Skerne gets the link from its
 `BROWSER` command, opens it on your Mac with your yes, and listens on the port named in the link,
 on your Mac, only until that one answer comes, then passes it to the same port in the computer.
-Two computers that pick the same port at once is the case left: Silo can refuse the second until
+Two computers that pick the same port at once is the case left: Skerne can refuse the second until
 the first is done. The scripts are in the project files, `research/2026-11-24-mcp-oauth`.
 
 ## Audit notes (December 2026)
@@ -99,18 +99,18 @@ polarzero's Mac, found what follows (`research/2026-12-01-boundary-secrets-links
   set to 1 and `SO_REUSEADDR` set to 1, and never `SO_REUSEPORT`. If either bind fails, it releases
   the other and the open fails. A `127.0.0.1` or `[::1]` redirect binds that address only. Measured:
   with this, none of 40 attempts by another program received a callback. With `SO_REUSEPORT` on
-  Silo's sockets, a later bind took 9 callbacks of 9. Without `SO_REUSEADDR`, binding the same port
+  Skerne's sockets, a later bind took 9 callbacks of 9. Without `SO_REUSEADDR`, binding the same port
   again right after a callback failed (`TIME_WAIT`). Case without the second address: another
   program binds `[::1]:P`, the browser tries `::1` first, and that program gets the code.
 - A failed open ends the sign-in before the redirect reaches the browser. In the one run where
-  Silo's open failed and the flow went on, the other program received every callback.
+  Skerne's open failed and the flow went on, the other program received every callback.
 - A link is resolved only once its port is open. Until then a failed open is tried again until the
   link's time limit, and the browser is opened only on `opened`. Today an open that fails, even
   against your own `codex login`, ends the sign-in for good, and a resent open can then bind the
   port with no row in the engine.
 
 **The one-shot port.** As built and as `mvp-api-v2` words it, the browser may reach the port before
-Silo holds it, a favicon or a prefetch takes the one forward, and "then closes" hands the port, and
+Skerne holds it, a favicon or a prefetch takes the one forward, and "then closes" hands the port, and
 the browser's retry with the same code, to the next program that binds it. The port is opened first,
 then the link in your browser. It forwards the one request to the `redirect_uri` path that carries
 the link's `state`, never records its query, answers every other request without forwarding it, and
@@ -136,7 +136,7 @@ its length; a closed computer opens no link. polarzero's to rule.
 An agent's part, 2 December 2026, on polarzero's M4 Max (16 cores, 64 GB, macOS 26.5), with
 `tools/tla/tlc -workers 4` (TLC 2.19, `tla2tools.jar` 1.7.4, OpenJDK 25.0.1 from Homebrew), deadlock
 checking on, no `-deadlock`, `-simulate`, `-dfid` or `--allow-dead-actions` on the final run. The
-spec is the counter-audit's `SiloSignInV2`: link L and its one-shot callback port P, the two
+spec is the counter-audit's `SkerneSignInV2`: link L and its one-shot callback port P, the two
 addresses `localhost` names, another program that binds one of them and may leave, another
 computer's one-shot port on the same port, a restore of the running computer, and time that need not
 pass. The only change: the six `\E` over a message set are named actions (`ERecv`, `LoseToE`,

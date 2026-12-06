@@ -15,7 +15,7 @@ The options:
   keep the login on your Mac and hand main a short-lived token, and the Codex app signs in on main
   itself, so its login lands on main's disk. It costs a check with a real account for each app,
   again whenever an app changes how it signs in.
-- Not checked. Silo keeps logins out of forks only for programs you sign in to inside the computer,
+- Not checked. Skerne keeps logins out of forks only for programs you sign in to inside the computer,
   and says it cannot vouch for a computer you drove from an app. It costs that promise for a common
   way of working: from the app on your Mac.
 

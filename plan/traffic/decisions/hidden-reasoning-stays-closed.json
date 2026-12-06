@@ -1,4 +1,4 @@
 {
-  "asks": "Does Silo open the model's hidden reasoning?",
-  "answer": "Reasoning that the provider sends in plain text, such as a summary of the model's thinking, is part of the reply and is kept with it. Reasoning that the provider sends sealed is forwarded unchanged, and Silo never tries to open it. The record says that it passed, and its size."
+  "asks": "Does Skerne open the model's hidden reasoning?",
+  "answer": "Reasoning that the provider sends in plain text, such as a summary of the model's thinking, is part of the reply and is kept with it. Reasoning that the provider sends sealed is forwarded unchanged, and Skerne never tries to open it. The record says that it passed, and its size."
 }

@@ -16,11 +16,11 @@ Cursor's Agent Trace record which lines an agent wrote, in Git notes or in JSON 
 
 The options:
 
-- Receipts printed for the pull request, at a level the member picks (recommended). `silo` prints
+- Receipts printed for the pull request, at a level the member picks (recommended). `skerne` prints
   the receipts of the runs whose commits are in the pull request as Markdown. The summary level
   leaves out what was asked word for word and the conversation, for a public repository. The full
   level holds the whole receipt, for a private one. Line by line attribution in Agent Trace or Git
-  notes is written by an extension, since Silo writes no export format of its own
+  notes is written by an extension, since Skerne writes no export format of its own
   (`record-queried-with-ordinary-tools`). It costs a step the member takes, or asks the agent to
   take.
 - A link to the receipt. It costs a place that serves receipts to the reviewer, so a server, and a
@@ -31,5 +31,5 @@ The options:
 Recommended: receipts printed at a level the member picks. A reviewer reads them where they already
 review, and nothing is published that the member did not choose.
 
-Which commits a run made: a commit made in a computer changes files there, which Silo sees from
+Which commits a run made: a commit made in a computer changes files there, which Skerne sees from
 outside; joining the commit to the run that made it is as sure as `the-chain` makes it.

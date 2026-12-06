@@ -117,7 +117,7 @@ measurements.
   aside, alerts forgotten) cut the reach on a 1 TB Mac from 14 to 8 days. A checkpoint by hand each
   night, which thinning never removes, held 720 GiB after 30 nights at 5 GiB an hour and filled the
   disk. A proposal: these count against the limit and the limit never removes them; when they
-  alone hold more than half of it, Silo asks you to set some aside and shows what each one holds.
+  alone hold more than half of it, Skerne asks you to set some aside and shows what each one holds.
 - **The first of each day.** With agents at work through the night, the first checkpoint after
   midnight is the middle of a run. Starting the day at 07:00 makes the daily checkpoint the end of
   the night and cost no disk in the simulation. Which moment people want is polarzero's to say.
@@ -135,11 +135,11 @@ one hour from 15 to 63.
 
 An agent's part, 25 November 2026, from `research/2026-11-25-checkpoint-disk-use/`. The limit's reach of 4.3 days on a 512 GB Mac at
 2 GiB an hour becomes 17.3 days with lz4, 26.3 with zstd, and 30 with dedup and zstd or with
-rebuildable folders left out and zstd. These need checkpoints as Silo's own files
+rebuildable folders left out and zstd. These need checkpoints as Skerne's own files
 (`checkpoint-per-system`). With them, the 30 days of this answer are reachable on most Macs, and the
 limit stays as it is.
 
-## With everything else Silo keeps (26 November 2026)
+## With everything else Skerne keeps (26 November 2026)
 
 An agent's part, 26 November 2026, from `research/2026-11-25-disk-budget/`. The limit above treats checkpoints as alone on
 the disk. With the bin (two forks a day for 7 days: 42 GiB), recordings (19 GiB in 30 days), the

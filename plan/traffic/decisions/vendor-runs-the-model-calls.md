@@ -1,4 +1,4 @@
-# What does Silo read of an agent program whose vendor's server calls the model
+# What does Skerne read of an agent program whose vendor's server calls the model
 
 ## The choice
 
@@ -8,20 +8,20 @@ budget of 50 dollars.
 
 The options:
 
-- Read a vendor only in a format Silo has (recommended). GitHub Copilot's server speaks the
-  providers' formats, so Silo reads it once a live check shows it. Cursor, Windsurf, Amp and Kiro
+- Read a vendor only in a format Skerne has (recommended). GitHub Copilot's server speaks the
+  providers' formats, so Skerne reads it once a live check shows it. Cursor, Windsurf, Amp and Kiro
   speak their own protocols, so their model traffic is allowed or denied by the rules and never
   read. The app says that their conversations, spend and tool calls are not covered, and under a
-  budget their traffic is denied. It costs these programs most of what Silo does with model
+  budget their traffic is denied. It costs these programs most of what Skerne does with model
   traffic.
-- Write a reader for each vendor's protocol. Silo decodes Cursor's protobuf and the others. It
+- Write a reader for each vendor's protocol. Skerne decodes Cursor's protobuf and the others. It
   costs a reader per program, where `adapters-follow-providers` chose readers per format. Cursor
   and Windsurf do not document their protocols, so each of their updates can break the reader
-  without warning, and the spend Silo shows would be a guess at the vendor's own prices.
+  without warning, and the spend Skerne shows would be a guess at the vendor's own prices.
 - Do not offer these programs. It costs the people who use them, who still install them the
   vendor's way (`unmodified-agent-programs`) and get the same result as the first option.
 
-Recommended: read a vendor only in a format Silo has. A reader of an undocumented protocol fails
+Recommended: read a vendor only in a format Skerne has. A reader of an undocumented protocol fails
 silently after an update, and a budget that counts wrong is worse than one that says it does not
 count.
 
@@ -41,12 +41,12 @@ vendor's host, with a fake key, so none got past its own sign-in.
 | Kiro CLI | AWS (`q.us-east-1.amazonaws.com` and others) | Not run. Kiro's documentation names only proxy variables, no setting for a company certificate |
 | Windsurf | Codeium's servers | Not run: an editor with no command-line agent. Its documentation treats a company's inspecting proxy as a trust problem for IT to solve |
 
-All three that ran trusted Silo's certificate from the system's store, and worked over HTTP/1.1.
-So Silo can always see their hosts, sizes and timing, and can deny their traffic. What it cannot do
+All three that ran trusted Skerne's certificate from the system's store, and worked over HTTP/1.1.
+So Skerne can always see their hosts, sizes and timing, and can deny their traffic. What it cannot do
 without a reader is count their spend or see their tool calls.
 
 These vendors also run tools on their own servers: a web search in the vendor's server never
-crosses the boundary at all, whatever Silo reads.
+crosses the boundary at all, whatever Skerne reads.
 
 ### Copilot's own route and Kiro, further (24 November 2026)
 
@@ -66,8 +66,8 @@ An agent's part, 24 November 2026, from the research in `research/2026-11-24-age
   `KIRO_API_KEY` it calls AWS-style JSON services on `management.<region>.kiro.dev` and
   `runtime.<region>.kiro.dev`, with the key as a bearer token. Its own code names the model call
   `KiroRuntimeService.GenerateAssistantResponse`, answered as an AWS event stream, the framing of
-  Bedrock. It trusted Silo's certificate from the system's store. It stopped at its model list, so
+  Bedrock. It trusted Skerne's certificate from the system's store. It stopped at its model list, so
   no model call was seen.
 - **Kiro asks for its own spend.** Each start calls `GetUsageLimits`, whose answer is Kiro's
-  account of the credits used. Silo could read that answer as it passes, without reading the
+  account of the credits used. Skerne could read that answer as it passes, without reading the
   conversation, and show what the vendor says was spent.

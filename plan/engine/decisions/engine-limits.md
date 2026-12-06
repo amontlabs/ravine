@@ -8,12 +8,12 @@ ten thousand times.
 The options:
 
 - Fixed limits, and a refusal that says why (recommended). The engine has a fixed number of places
-  for computers, rules, secrets and everything else it tracks, chosen when Silo is built. When one
+  for computers, rules, secrets and everything else it tracks, chosen when Skerne is built. When one
   is full, the next ask is refused with an error that names the limit, and nothing else changes. The
   engine's memory is known in advance and never grows. It costs a ceiling you can meet: past a limit
-  Silo says no even if your Mac had room, and raising a limit takes a new version of Silo.
+  Skerne says no even if your Mac had room, and raising a limit takes a new version of Skerne.
 - Grow as needed. The engine takes memory as asks come in, and refuses nothing by count. It costs
-  the bad day: the loop above grows Silo until the Mac runs short of memory, and everything slows or
+  the bad day: the loop above grows Skerne until the Mac runs short of memory, and everything slows or
   dies together.
 
 Recommended: fixed limits. An agent can read a refusal with a reason and act on it, which it cannot

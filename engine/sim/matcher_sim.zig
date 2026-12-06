@@ -353,8 +353,8 @@ pub fn World(comptime planted: Planted) type {
                 try x.procs.launch(run_a, "A", "value-of-a");
                 try x.procs.launch(run_b, "B", "value-of-b");
             }
-            try self.launch(100, "/usr/local/bin/silo-run\x00--token\x00value-of-a\x00A\x00sh\x00");
-            try self.launch(200, "/usr/local/bin/silo-run\x00--token\x00value-of-b\x00B\x00sh\x00");
+            try self.launch(100, "/usr/local/bin/skerne-run\x00--token\x00value-of-a\x00A\x00sh\x00");
+            try self.launch(200, "/usr/local/bin/skerne-run\x00--token\x00value-of-b\x00B\x00sh\x00");
             try self.both("drained", .{ self.m.count(), self.kq });
             self.window_lo = self.kq;
             return self;

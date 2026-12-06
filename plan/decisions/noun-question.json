@@ -1,11 +1,11 @@
 {
   "asks": "Does every addition have to do without a new noun?",
-  "answer": "Everything is a computer or is defined through one, or it is something Silo knows, or something Silo does.",
+  "answer": "Everything is a computer or is defined through one, or it is something Skerne knows, or something Skerne does.",
   "sets": [
     {
       "in": "principles",
       "id": "no-new-noun",
-      "says": "Everything is a computer or is defined through one, or it is something Silo knows, or something Silo does.",
+      "says": "Everything is a computer or is defined through one, or it is something Skerne knows, or something Skerne does.",
       "asks": "Does it need a new noun?",
       "why": "An addition that needs another noun deserves suspicion."
     }

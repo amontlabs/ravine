@@ -2,7 +2,7 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. A test program plays a made-up night of work against Silo's
+An agent's part, 22 November 2026. A test program plays a made-up night of work against Skerne's
 engine: three computers, forks and checkpoints, a virtual machine that dies, a disk that fills, a
 reply that never comes. It checks every promise after every step and plays millions of such nights.
 When one fails, it cuts the night down to the few steps that still fail.
@@ -16,10 +16,10 @@ The options:
   with the shortest way to reproduce it. It costs fake virtual machines, disks and networks that
   fail on purpose and must be kept in step with the real ones. It checks the engine only: the real
   virtual machines and network need tests of their own.
-- Leave it out. It costs the main way Silo's promises are checked, and it goes against decisions in
+- Leave it out. It costs the main way Skerne's promises are checked, and it goes against decisions in
   force.
 
-Recommended: build it. Most of what Silo promises is about what happens when something goes wrong,
+Recommended: build it. Most of what Skerne promises is about what happens when something goes wrong,
 and only a simulator tries enough of those cases.
 
 ## Notes

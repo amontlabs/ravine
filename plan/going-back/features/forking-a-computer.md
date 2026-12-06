@@ -47,7 +47,7 @@ An agent's part, 2 December 2026, from `research/2026-12-01-checkpoints-durabili
   stays in its freed blocks, and every renewal that rewrote the file left an earlier refresh token
   in freed blocks too. Root in the fork reads the raw disk. A replaced refresh token used from the
   fork makes the provider revoke the whole login, so main is signed out (TLC, 5 and 7 states). After
-  replaying the journal of the fork's copy, Silo punches every block ext4 marks free, keeps
+  replaying the journal of the fork's copy, Skerne punches every block ext4 marks free, keeps
   `inline_data` and `data=journal` off in its images, and overwrites the copies of tokens of the
   programs it knows, found by their form (a transcript that holds `cat ~/.codex/auth.json`). A login
   that rotates is never carried into a fork. The rest is `fork-and-sign-in`, after MVP. The punch
@@ -64,7 +64,7 @@ An agent's part, 2 December 2026, from `research/2026-12-01-checkpoints-durabili
 An agent's part, 2 December 2026, on polarzero's M4 Max (16 cores, 64 GB, macOS 26.5), with
 TLC 2.19 (`tla2tools.jar` 1.7.4) and four workers. Deadlock checking and the dead-action gate were on.
 The trial is
-Wave 2C's `SiloCheckpoints` (`research/2026-12-01-checkpoints-durability-tla-and-audit`) with Wave
+Wave 2C's `SkerneCheckpoints` (`research/2026-12-01-checkpoints-durability-tla-and-audit`) with Wave
 3G's late full-volume faults, grandchild fork and progress properties
 (`research/2026-12-01-storage-parsers-wave3-hardening`) folded into one spec, and hardened:
 
@@ -81,10 +81,10 @@ Wave 2C's `SiloCheckpoints` (`research/2026-12-01-checkpoints-durability-tla-and
   overwrite every copy of a known program's token) is its own step, `KScrub`, after the deltas are
   laid over the clone (`KApply`) and before the flush (`KSync`). Every crash and full volume can
   strike between those steps. `ForkDiskClean` is checked when the fork is recorded made. This
-  closes the gap left by `SiloLoginIsolation`, whose fork copies and scrubs in one atomic step.
+  closes the gap left by `SkerneLoginIsolation`, whose fork copies and scrubs in one atomic step.
 - A fork of a fork (grandchild C3) starts only from a fork recorded made, in the same spec.
 
-**The strict run.** `./tlc -workers 4 -lncheck final -config SiloCheckpoints.cfg SiloCheckpoints.tla`
+**The strict run.** `./tlc -workers 4 -lncheck final -config SkerneCheckpoints.cfg SkerneCheckpoints.tla`
 in `trial/cluster-c`. The trial's copy of `tools/tla/tlc` fixes a broken pipe in the coverage gate.
 The bounds were one block, one guest change, three checkpoint ids, one fault, one change in flight,
 one restore, one fork and one grandchild. TLC checked the 12 invariants and seven temporal
@@ -130,7 +130,7 @@ one `F_FULLFSYNC` in seven states.
 
 1. *`ForkDiskClean`, 13 states,* with the scrub placed right after the clone. Laying a checkpoint's
    deltas over the clone brings back blocks from before a renewal, which can hold an earlier refresh
-   token (`SiloLoginIsolation`'s L2). Fix: the scrub runs after the last delta is laid, and the
+   token (`SkerneLoginIsolation`'s L2). Fix: the scrub runs after the last delta is laid, and the
    flush after the scrub.
 2. *`CrashImage`, 10 states,* with batching and no wait: the case of the table above. Fix: a write
    to a block whose copy is not yet flushed joins the batch.
@@ -147,11 +147,11 @@ one `F_FULLFSYNC` in seven states.
    steps in `ProgressEnabled`. Every other fair action's guard was then checked against its
    disjunct.
 
-**Limits.** The model uses one abstract login mark for the fork's disk. `SiloLoginIsolation` checks
+**Limits.** The model uses one abstract login mark for the fork's disk. `SkerneLoginIsolation` checks
 the rules for finding older versions and allocated copies. The storage simulator still needs to
 check the actual scrub. The first fork has no login changes of its own, so the grandchild inherits
-the first fork's scrub of main's login. `SiloCheckpoints` restores the checkpoint bytes. Preserving
-current login files is a separate `SiloLoginIsolation` result, and keeping them across a restore
+the first fork's scrub of main's login. `SkerneCheckpoints` restores the checkpoint bytes. Preserving
+current login files is a separate `SkerneLoginIsolation` result, and keeping them across a restore
 is an open plan decision. The full spec with two changes did not finish: it stopped for memory
 after 459,850,378 generated states and 111,042,477 distinct states at depth 36, with no error
 reported. Two changes waiting on one batch are checked instead in `BatchCheckpoints`, which keeps
@@ -167,7 +167,7 @@ Add full sync, clone and hole punching to `io.sim_sys` with their crash behavior
 at writes, flushes and metadata changes. `zig build sim` runs `sim/laws.zig` over seeds, and
 `zig build loop-sim` crashes the runtime at each call. Set and check a step bound for each new
 liveness law as required by `liveness-has-a-number`. The four login laws come from the separate
-`SiloLoginIsolation` model.
+`SkerneLoginIsolation` model.
 
 | TLA+ | Kind | Entry | Zig check that will enforce it |
 |---|---|---|---|
@@ -180,9 +180,9 @@ liveness law as required by `liveness-has-a-number`. The four login laws come fr
 | `RestoreExact` | safety | R | `sim` law `restored_disk_is_the_checkpoint`, with `storage-sim` holding the restored disk |
 | `NoBootOnHalfRestore` | safety | R | `core/moves.zig`: start refused while a restore is under way; `sim` law `computersMoveByTheTable` covers the cell |
 | `ForkIsolation` | safety | F | `sim` law `fork_holds_its_source`; `storage-sim` crashes at every call of a fork |
-| `ForkDiskClean` (also in `SiloLoginIsolation`) | safety | F | `storage-sim` seeds synthetic tokens in the login file, freed blocks and a transcript. Crash across clone, apply, scrub and flush. The durable disk of a fork recorded made contains none of the tokens. Add `sim` law `fork_holds_no_login_of_main`. |
-| `ForkCannotRevokeMain` (`SiloLoginIsolation`) | safety | F | Add `sim` law `fork_cannot_revoke_main` with a fake provider that revokes a token family on reuse. Verify in `storage-sim` that the punch removes earlier token versions from the fork. |
-| `MainNeverSignedOut` (`SiloLoginIsolation`) | safety | R | If the plan takes login retention, add `sim` law `restore_keeps_current_login`: a restore past a renewal preserves current login files. Use `loop-sim` across each restore call, including that write. |
+| `ForkDiskClean` (also in `SkerneLoginIsolation`) | safety | F | `storage-sim` seeds synthetic tokens in the login file, freed blocks and a transcript. Crash across clone, apply, scrub and flush. The durable disk of a fork recorded made contains none of the tokens. Add `sim` law `fork_holds_no_login_of_main`. |
+| `ForkCannotRevokeMain` (`SkerneLoginIsolation`) | safety | F | Add `sim` law `fork_cannot_revoke_main` with a fake provider that revokes a token family on reuse. Verify in `storage-sim` that the punch removes earlier token versions from the fork. |
+| `MainNeverSignedOut` (`SkerneLoginIsolation`) | safety | R | If the plan takes login retention, add `sim` law `restore_keeps_current_login`: a restore past a renewal preserves current login files. Use `loop-sim` across each restore call, including that write. |
 | `GrandchildIsolation` | safety | F | `core/moves.zig`: a fork of a fork refused unless its source is recorded made; `sim` law `grandchild_holds_its_source`; `storage-sim` crashes at every call of both forks |
 | `GrandchildDiskClean` | safety | F | `storage-sim`: a grandchild recorded made holds no marked token of main |
 | `Converges` | liveness | C R F | Add `sim` law `checkpoint_work_settles` to `settle` in `sim/world.zig`. After new work stops and drivers answer, check the step bound for draining requests and releasing pins. |
@@ -192,7 +192,7 @@ liveness law as required by `liveness-has-a-number`. The four login laws come fr
 | `ForkSucceedsIfNoFault` | liveness | F | Apply that law to a fork reaching made with a scrubbed disk. Check the record and read the fork in `loop-sim`. |
 | `ThinSucceedsIfNoFault` | liveness | C | Apply that law to a selected checkpoint becoming gone within the step bound. Read the kept checkpoints in `storage-sim`. |
 | `GrandchildSucceedsIfNoFault` | liveness | F | Apply that law to a grandchild reaching made with a made parent. Read back the grandchild in `storage-sim`. |
-| `MainEndsSignedIn` (`SiloLoginIsolation`) | liveness | R F | Add `sim` law `main_ends_signed_in` with a fake provider that rotates tokens. Drive checkpoints and forks, and add restore with login retention if the plan takes it. |
+| `MainEndsSignedIn` (`SkerneLoginIsolation`) | liveness | R F | Add `sim` law `main_ends_signed_in` with a fake provider that rotates tokens. Drive checkpoints and forks, and add restore with login retention if the plan takes it. |
 | `PowerCut` | fault | C R F | Use all `storage-sim` crash modes and the Mac kit's forced power-off (C2). |
 | `HCrash` | fault | C | Add a helper crash action to `sim/actions.zig`. Drop in-flight changes and requests, and keep the page cache. |
 | `HRestart` | recovery | C | In `sim/world.zig`, reopen the helper's delta chain, check the interrupted moment's verdict and flush deltas before starting the guest. |

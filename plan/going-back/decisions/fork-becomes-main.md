@@ -8,7 +8,7 @@ You make the fork main.
 
 The options:
 
-- The fork takes main's place whole (recommended). Silo first shows the fix as only in the old main,
+- The fork takes main's place whole (recommended). Skerne first shows the fix as only in the old main,
   so you can bring it over. Then the old main stops and is kept aside, and the fork gets main's
   name, rules, secrets, budget and grants. It costs the work in progress of the agents still running
   in main: they stop, and you start them again in the new main.
@@ -31,7 +31,7 @@ Part of the question:
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit`. When the fork takes main's name, Silo's SSH entry for that
+An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login-ssh-tla-audit`. When the fork takes main's name, Skerne's SSH entry for that
 name has to move to the fork's key and `known_hosts` in the same step, and any shared connection for
 the name be closed. Otherwise `ssh main` reaches the old main, or a connection still open to it,
 after the swap.

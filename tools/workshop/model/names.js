@@ -23,8 +23,8 @@ export const LABELS = Object.freeze([
  */
 export const SET_LABELS = LABELS;
 
-export const DEFAULT_REPO = 'amontlabs/silo';
-export const DEFAULT_SITE = 'https://silo.amontlabs.com';
+export const DEFAULT_REPO = 'amontlabs/skerne';
+export const DEFAULT_SITE = 'https://skerne.dev';
 export const DEFAULT_WEB = 'https://github.com';
 
 /** The public https address of a repository on GitHub: the page's links to its commits and issues, and the build's fetch of its history, start from it. */

@@ -5,7 +5,7 @@
 import { createHash, generateKeyPairSync, randomBytes, verify } from 'node:crypto';
 import { createServer } from 'node:http';
 
-export const FAKE_APP = { appId: '1001', slug: 'silo-workshop', clientId: 'Iv1.fakeclient', installationId: 7, repoId: 4242 };
+export const FAKE_APP = { appId: '1001', slug: 'skerne-workshop', clientId: 'Iv1.fakeclient', installationId: 7, repoId: 4242 };
 
 function json(res, status, body, headers = {}) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', ...headers });
@@ -14,7 +14,7 @@ function json(res, status, body, headers = {}) {
 
 const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
-export function createFakeGitHub({ repo = 'amontlabs/silo', now = Date.now, clientSecret = randomBytes(16).toString('hex') } = {}) {
+export function createFakeGitHub({ repo = 'amontlabs/skerne', now = Date.now, clientSecret = randomBytes(16).toString('hex') } = {}) {
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const state = {
     users: new Map(),
@@ -58,7 +58,7 @@ export function createFakeGitHub({ repo = 'amontlabs/silo', now = Date.now, clie
     return { id: user.id, login: user.login, type: user.type, avatar_url: user.avatar_url };
   }
 
-  const bot = { id: 900, login: 'silo-workshop[bot]', type: 'Bot', avatar_url: 'https://avatars.example.test/bot.png', permission: 'write' };
+  const bot = { id: 900, login: 'skerne-workshop[bot]', type: 'Bot', avatar_url: 'https://avatars.example.test/bot.png', permission: 'write' };
 
   // Sets an issue's labels, noting when each label was added or removed, for the list's lag.
   function setLabels(issue, labels) {
@@ -553,13 +553,13 @@ export function seedDemo(fake, features = []) {
   const list = features.length ? features : [
     { id: 'engine-service', name: 'The engine runs on its own', what: 'A background engine owns every computer.' },
     { id: 'calls-and-events', name: 'Every call and event defined once', what: 'Each thing the engine can be asked is written down once.' },
-    { id: 'vm-runtime', name: 'The VM runtime, packaged', what: 'Silo ships the program that runs each computer.' },
+    { id: 'vm-runtime', name: 'The VM runtime, packaged', what: 'Skerne ships the program that runs each computer.' },
   ];
   const numbers = new Map();
   for (const feature of list) {
     const labels = ['workshop:entry'];
     const closed = feature.built ? 'completed' : null;
-    const issue = fake.addIssue({ title: feature.name, body: `${feature.what}\n<!-- silo-entry: ${feature.id} -->`, labels, ...(closed ? { state: 'closed', reason: closed } : {}) });
+    const issue = fake.addIssue({ title: feature.name, body: `${feature.what}\n<!-- skerne-entry: ${feature.id} -->`, labels, ...(closed ? { state: 'closed', reason: closed } : {}) });
     numbers.set(feature.id, issue.number);
   }
   fake.addComment(1, 'visitor-fake', 'Looking forward to this.\nSee https://example.com for `context`.');

@@ -457,7 +457,7 @@ fn arbitraryText(comptime T: type, r: std.Random) T {
         .label => numbered(T, "label-", r.uintLessThan(u32, 4)),
         // A link with a loopback callback, or one without.
         .url => text(T, if (r.boolean()) url else plain_url),
-        .path => numbered(T, "/tmp/silo-", r.uintLessThan(u32, 4)),
+        .path => numbered(T, "/tmp/skerne-", r.uintLessThan(u32, 4)),
         .secret_value => numbered(T, "value-", r.int(u32)),
         .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk => text(T, "x"),
     };

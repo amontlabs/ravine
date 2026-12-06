@@ -8,13 +8,13 @@ file.
 
 The options:
 
-- Nix underneath, unseen (recommended). You write a short list, and Silo builds it with Nix, as
+- Nix underneath, unseen (recommended). You write a short list, and Skerne builds it with Nix, as
   devbox and Flox do. It costs disk, since people report tens of gigabytes per machine for what Nix
   stores, and the time of a recipe's first build. Both are still to measure. On macOS Nix covers
   only the command-line tools and settings.
 - Install steps, as in a Dockerfile. Each step runs as written. It costs the exact rebuild: `apt
   install postgresql` gives a different version on a different day, so June's computer differs from
-  March's, and Silo cannot say exactly what is in it.
+  March's, and Skerne cannot say exactly what is in it.
 - Nix that you write. You see and edit Nix itself. It costs ease, since few people and few models
   write Nix correctly.
 
@@ -62,7 +62,7 @@ and machines that can be rebuilt exactly." The answer is a proposal built on the
 An agent's part, 2 December 2026, from
 `research/2026-12-02-wave4e-counter-and-recipes-security-audit`. An agent in main adds a piece to the repository's recipe whose Nix reads
 `~/.ssh/id_ed25519`, and asks for a test. If the recipe is built on the Mac, as
-`claude-code-fetched-by-recipe` says, the key is read. Proposed, added: "Silo builds a recipe inside
+`claude-code-fetched-by-recipe` says, the key is read. Proposed, added: "Skerne builds a recipe inside
 a computer made for the build, with no secret, nothing of your Mac, and a network that reaches only
 the sources the recipe pins. Nix is evaluated in pure mode. A private source is fetched by the
 computer the recipe makes, at run time."
@@ -76,8 +76,8 @@ OCI image pinned by content digest, and includes `kit-tck runtime` so independen
 conformance. Teams already maintain Dockerfiles and OCI images far more often than Nix flakes, and
 pinning an OCI digest gives reproducible Linux root filesystems without a large Nix store.
 
-This does not require replacing Nix for Silo's own TOML recipes or macOS CLI layers, and Silo
+This does not require replacing Nix for Skerne's own TOML recipes or macOS CLI layers, and Skerne
 should not sit on top of Docker's closed `sbx` runtime. Before building the recipes layer
 post-MVP, weigh whether Linux computers should support unpacking an OCI Sandbox Kit workload layer
-alongside Nix-built recipes (with a post-MVP `kit-tck runtime` adapter), so Silo can run published
-agent Kits directly on its open engine while keeping Nix for Silo-native recipes.
+alongside Nix-built recipes (with a post-MVP `kit-tck runtime` adapter), so Skerne can run published
+agent Kits directly on its open engine while keeping Nix for Skerne-native recipes.

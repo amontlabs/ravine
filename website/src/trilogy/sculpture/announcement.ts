@@ -5,7 +5,7 @@ import { DEG, TAU, clamp, click, eI, eIO, eIO5, eO, hash01, lerp, rng, seat, seg
 import { Painter, STAGE_H, STAGE_W, type TextOptions } from './paint';
 import { createSculptureStage, type SculptureFilm } from './stage';
 import { NP, SwarmClock, assignByX, dotText, evalSwarm, makeSeeds, type Attractor, type DotText, type SwarmFrame, type SwarmSeeds } from './swarm';
-import { COL_CORE, COL_HALF, bracketSlots, hullK, paintBrackets, paintCore } from './collimator';
+import { MARK_CORE, MARK_HALF, hullK, markSlots, paintControlBead, paintMark } from './mark';
 import { css, mix, type RGB } from './tokens';
 
 // =====================================================================================
@@ -88,9 +88,9 @@ const EXT: readonly Geo[] = [
 /** The small isolated computer a returning reply is checked in, outside the boundary. */
 const CHK: Geo = { x: 905, y: 205, R: 68 };
 const MC: Pt = { x: 960, y: 425 };
-/** Pixels per unit of the mark the film closes on (the Collimator, 48 units across). */
-const COL_S = 5.4;
-const COL_R = COL_HALF * COL_S;
+/** Pixels per unit of the mark the film closes on (the Fault Interlock, 48 units across). */
+const MARK_S = 5.4;
+const MARK_R = MARK_HALF * MARK_S;
 const POSTER: Geo = { x: 740, y: 470, R: 270 };
 
 /** Distance from the boundary to the detent where the control rests outside. */
@@ -351,7 +351,7 @@ interface Amber {
   y: number;
   r: number;
   a: number;
-  /** 1 while it is still the real key inside the computer (amber), 0 once it is Silo's control (petrol). */
+  /** 1 while it is still the real key inside the computer (amber), 0 once it is Skerne's control (Signal Vermilion). */
   warm: number;
   /** 0 a disc, 1 the diamond core of the mark. */
   morph: number;
@@ -470,7 +470,7 @@ export class AnnouncementSculpture implements SculptureFilm {
   private geoA(t: number): Geo {
     const g = track(L1, A_KEYS, t);
     const em = eIO(seg(t, GLIDE0, GLIDE1));
-    return em > 0 ? lerpGeo(g, { x: MC.x, y: MC.y, R: COL_R }, em) : g;
+    return em > 0 ? lerpGeo(g, { x: MC.x, y: MC.y, R: MARK_R }, em) : g;
   }
 
   /** Where each fork sits: the centre copy is the original computer; the others fold back into it. */
@@ -485,7 +485,7 @@ export class AnnouncementSculpture implements SculptureFilm {
   /** Each extension computer, until it glides into its arc of the mark. */
   private extGeo(j: number, t: number): Geo {
     const em = eIO(seg(t, GLIDE0, GLIDE1));
-    return em > 0 ? lerpGeo(EXT[j], { x: MC.x, y: MC.y, R: (j === 0 ? 1.6 : 1.2) * COL_CORE * COL_S }, em) : EXT[j];
+    return em > 0 ? lerpGeo(EXT[j], { x: MC.x, y: MC.y, R: (j === 0 ? 1.6 : 1.2) * MARK_CORE * MARK_S }, em) : EXT[j];
   }
 
   /** The boundary each membrane follows in the closing fold. */
@@ -596,7 +596,7 @@ export class AnnouncementSculpture implements SculptureFilm {
   private ringSlots() {
     if (!this.slots) {
       this.basePositions(0, SLOT_T, this.tmpX, this.tmpY);
-      const { tx, ty } = bracketSlots(this.tmpX, this.tmpY, this.visibleCount(0, SLOT_T));
+      const { tx, ty } = markSlots(this.tmpX, this.tmpY, this.visibleCount(0, SLOT_T));
       this.slots = [tx, ty];
     }
     return this.slots;
@@ -650,7 +650,7 @@ export class AnnouncementSculpture implements SculptureFilm {
     am.morph = 0;
     this.echoForm = 0;
 
-    // The calm outside field arrives with Silo, when control moves outside.
+    // The calm outside field arrives with Skerne, when control moves outside.
     this.field = eIO(seg(t, 17.5, 18.6)) * (1 - seg(t, 57.28, 58.38));
 
     // ----- swarms: base positions -----
@@ -740,7 +740,7 @@ export class AnnouncementSculpture implements SculptureFilm {
     const am = this.amber;
     if (t < KEY_T) return;
     am.a = 1;
-    // The real key inside the computer is amber; pushed outside, it becomes Silo's control.
+    // The real key inside the computer is amber; pushed outside, it becomes Skerne's control.
     am.warm = 1 - seg(t, PUSH0, SEATED);
     if (t < SURGE_U0) {
       const f = this.frameA(t);
@@ -1192,8 +1192,8 @@ export class AnnouncementSculpture implements SculptureFilm {
         if (!s.on) continue;
         const g = this.memGeo(o, t);
         for (let i = 0; i < NP; i++) {
-          const gx = o === 0 ? g.x + tx[i] * COL_S : g.x;
-          const gy = o === 0 ? g.y + ty[i] * COL_S : g.y;
+          const gx = o === 0 ? g.x + tx[i] * MARK_S : g.x;
+          const gy = o === 0 ? g.y + ty[i] * MARK_S : g.y;
           s.x[i] = lerp(s.x[i], gx, form);
           s.y[i] = lerp(s.y[i], gy, form);
           s.size[i] *= o === 0 ? shrink : 1 - seg(t, 58.0, 58.7);
@@ -1231,7 +1231,7 @@ export class AnnouncementSculpture implements SculptureFilm {
     this.frontEnding(P, t);
     this.frontClose(P, t);
     const fuse = eIO(seg(t, 58.83, 59.53));
-    if (fuse > 0) paintBrackets(P, MC.x, MC.y, COL_S, P.pal.ink, fuse);
+    if (fuse > 0) paintMark(P, MC.x, MC.y, MARK_R, P.pal.ink, P.pal.accent, fuse);
     this.paintAmber(P);
   }
 
@@ -1322,7 +1322,7 @@ export class AnnouncementSculpture implements SculptureFilm {
     const am = this.amber;
     if (am.a <= 0.003 || am.r <= 0.05) return;
     const color = am.warm > 0 ? mix(P.pal.accent, P.pal.warn, am.warm) : P.pal.accent;
-    paintCore(P, am.x, am.y, am.r, COL_CORE * COL_S, am.morph, color, am.a);
+    paintControlBead(P, am.x, am.y, am.r, am.morph, color, am.a);
   }
 
   /** Short rail with a calibrated detent around the control, outside the computer. */
@@ -1567,7 +1567,7 @@ export class AnnouncementSculpture implements SculptureFilm {
     // full power inside, no reach outside
     if (t >= T_TYPE && t < 30.4) {
       const g = this.geoA(t);
-      const cmd = '$ sudo pkill silo';
+      const cmd = '$ sudo pkill skerne';
       P.typeText(cmd, g.x - P.measure(cmd, CMD) / 2, g.y - g.R + 88, T_TYPE, 20, t, { size: CMD, alpha: 1 - seg(t, 29.95, 30.35) });
     }
   }
@@ -1752,14 +1752,14 @@ export class AnnouncementSculpture implements SculptureFilm {
       for (const tt of [33.53, 33.93]) this.ripple(P, p.x, p.y, t, tt, 0.5, 11, 28, pal.ink, 0.6 * tokA);
       // inside, the agents only ever see the reference
       const inA = seg(t, 31.88, 32.28) * (1 - seg(t, 34.33, 34.58)) * tokA;
-      this.label(P, 'silo_ref_9f2a', p.x - 32, p.y, { align: 'right', color: pal.muted, alpha: inA });
+      this.label(P, 'skerne_ref_9f2a', p.x - 32, p.y, { align: 'right', color: pal.muted, alpha: inA });
       // past the gate, outside, the reference is swapped for the key, and back on the way in
       const anchor = polar(g, RA[0], g.R + 34);
       const ax = anchor.x + 22;
       const ay = anchor.y + 32;
       const outA = seg(t, 34.48, 34.73) * (1 - seg(t, 37.83, 38.18)) * out;
-      if (t < 37.58) P.flipText('silo_ref_9f2a', 'sk_live_••94a', ax, ay, 35.23, t, { alpha: outA, size: LBL, from: pal.muted, to: pal.accentInk });
-      else P.flipText('sk_live_••94a', 'silo_ref_9f2a', ax, ay, 37.58, t, { alpha: outA, size: LBL, from: pal.accentInk, to: pal.muted });
+      if (t < 37.58) P.flipText('skerne_ref_9f2a', 'sk_live_••94a', ax, ay, 35.23, t, { alpha: outA, size: LBL, from: pal.muted, to: pal.accentInk });
+      else P.flipText('sk_live_••94a', 'skerne_ref_9f2a', ax, ay, 37.58, t, { alpha: outA, size: LBL, from: pal.accentInk, to: pal.muted });
     }
     // the vault and its impulse into the gate
     const va = seg(t, 33.78, 34.18) * (1 - seg(t, 37.88, 38.38)) * out;
@@ -2071,11 +2071,11 @@ export class AnnouncementSculpture implements SculptureFilm {
   private frontClose(P: Painter, t: number) {
     if (t < 59.58) return;
     const pal = P.pal;
-    const base = MC.y + COL_R + 10;
-    P.text('Silo', MC.x, base + 82, { align: 'center', face: 'sans', size: 64, weight: 600, ls: -0.01, alpha: eO(seg(t, 59.63, 60.33)), halo: false });
+    const base = MC.y + MARK_R + 10;
+    P.text('Skerne', MC.x, base + 82, { align: 'center', face: 'sans', size: 64, weight: 600, ls: -0.01, alpha: eO(seg(t, 59.63, 60.33)), halo: false });
     P.text('Free and open source', MC.x, base + 142, { align: 'center', size: 24, color: pal.muted, alpha: eO(seg(t, 59.98, 60.68)), halo: false });
     if (this.options.exportMode) {
-      P.text('silo.amontlabs.com', MC.x, base + 186, { align: 'center', size: 24, color: pal.accentInk, alpha: eO(seg(t, 60.33, 61.03)), halo: false });
+      P.text('skerne.dev', MC.x, base + 186, { align: 'center', size: 24, color: pal.accentInk, alpha: eO(seg(t, 60.33, 61.03)), halo: false });
     }
   }
 

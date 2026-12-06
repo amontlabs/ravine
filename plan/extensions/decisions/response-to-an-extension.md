@@ -33,7 +33,7 @@ The options:
   secrets. By default nothing waits, and the connection line wakes the extension from a queue with a
   limit (`what-wakes-an-extension`). When you accept a precaution on a computer resting on an
   extension with a protective tool for inbound responses on those hosts or channels, the helper
-  holds matching responses at the boundary before delivering them, bounded by Silo's own wait limit
+  holds matching responses at the boundary before delivering them, bounded by Skerne's own wait limit
   (`classifier-wait-limit`). Its precaution takes only protective actions
   (`precaution-grants-nothing`, `no-tool-grants-or-destroys`, `what-a-precaution-may-do`). On the
   waiting response the extension answers let it go on, deny it, or hold it for you, and the
@@ -71,14 +71,14 @@ installed extension reads.
 
 An agent's part, 3 December 2026.
 
-- **Secrets in replies.** Silo replaces configured secrets and exchanged tokens with their
+- **Secrets in replies.** Skerne replaces configured secrets and exchanged tokens with their
   placeholders before handing the response to an extension in either mode
   (`secret-value-never-inside`, `what-silo-changes-in-traffic`). The extension never sees a real
   secret value.
 - **Timeouts, oversized bodies and unreadable framing.** Under a synchronous precaution, a hostile
-  server or a program inside can try to bypass inspection by stalling the extension past Silo's wait
-  limit, returning a body larger than Silo's buffer limit or sending ambiguous framing. None of
-  those lets the response pass silently unchecked. Silo ends the wait at its own limit
+  server or a program inside can try to bypass inspection by stalling the extension past Skerne's wait
+  limit, returning a body larger than Skerne's buffer limit or sending ambiguous framing. None of
+  those lets the response pass silently unchecked. Skerne ends the wait at its own limit
   (`classifier-wait-limit`) and holds the response for you or denies it as the precaution says
   (matching `forwarded-byte-for-byte` and the December 2026 audit notes on `classifier-wait-limit`
   and `extension-that-does-not-answer`).

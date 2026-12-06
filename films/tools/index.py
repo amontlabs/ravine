@@ -63,7 +63,7 @@ PAGE = """<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Silo: the films</title>
+<title>Skerne: the films</title>
 <style>
   :root {{ --bg: #f4f5f7; --card: #ffffff; --ink: #14171c; --muted: #5d6673; --line: #dfe3e8; --accent: #2f5fd0; --you: #6a58d8; }}
   @media (prefers-color-scheme: dark) {{
@@ -87,7 +87,7 @@ PAGE = """<!doctype html>
   @media (max-width: 560px) {{ .film {{ grid-template-columns: 26px 1fr; }} .meta {{ grid-column: 2; justify-items: start; grid-auto-flow: column; gap: 10px; }} }}
 </style>
 <main>
-  <h1>Silo: the films</h1>
+  <h1>Skerne: the films</h1>
   <p class="sub">Watch them in this order.</p>
 {films}
 {background}

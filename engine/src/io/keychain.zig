@@ -2,7 +2,7 @@
 //! the macOS Keychain, each named by an account the caller makes unique and holding bytes the
 //! caller encodes. `Keychain` is the interface; `system` is the Mac's data protection Keychain,
 //! and `Memory` holds items in the engine's memory, for tests and the loop's simulator, with the
-//! Keychain's failures planted on demand. No test reaches `system`: only `silo-engine` names it.
+//! Keychain's failures planted on demand. No test reaches `system`: only `skerne-engine` names it.
 //!
 //! Every item is a generic password of the service `service`, made in the data protection
 //! Keychain with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, so a locked screen does not
@@ -20,8 +20,8 @@
 const std = @import("std");
 const sys = @import("sys.zig");
 
-/// The service of every item of Silo's.
-pub const service = "dev.silo.engine.secret";
+/// The service of every item of Skerne's.
+pub const service = "com.amontlabs.skerne.engine.secret";
 /// The longest account name, and the most bytes an item holds.
 pub const account_max = 96;
 pub const data_max = 4096;
@@ -272,7 +272,7 @@ const System = struct {
         return macos.frameworks();
     }
 
-    /// The query that names the items of Silo's in the data protection Keychain: the item
+    /// The query that names the items of Skerne's in the data protection Keychain: the item
     /// `account`, or every item when it is null, with `extra_keys` and `extra_values`.
     fn query(f: *const Frameworks, account: CFTypeRef, svc: CFTypeRef, extra_keys: []const CFTypeRef, extra_values: []const CFTypeRef) Error!CFTypeRef {
         var keys: [8]CFTypeRef = undefined;
@@ -382,7 +382,7 @@ const System = struct {
             const acc = f.CFDictionaryGetValue(attrs, f.kSecAttrAccount.*);
             if (acc == null or f.CFGetTypeID(acc) != f.CFStringGetTypeID()) continue;
             var name_buf: [account_max + 1]u8 = undefined;
-            // An account longer than Silo makes is not Silo's.
+            // An account longer than Skerne makes is not Skerne's.
             if (f.CFStringGetCString(acc, &name_buf, name_buf.len, macos.kCFStringEncodingUTF8) == 0) continue;
             const name = std.mem.sliceTo(&name_buf, 0);
             const one = try query(f, acc, svc, &.{ f.kSecMatchLimit.*, f.kSecReturnData.* }, &.{ f.kSecMatchLimitOne.*, f.kCFBooleanTrue.* });

@@ -1,5 +1,5 @@
 //! The helper's binding to libkrun (`computers-linux-main-on-a-mac`, Cluster A `SiloHelper`), the
-//! virtual machine monitor of a Linux computer on a Mac, built with Silo's patches 0001 to 0023
+//! virtual machine monitor of a Linux computer on a Mac, built with Skerne's patches 0001 to 0023
 //! (`vm/libkrun/`).
 //!
 //! libkrun is opened at run time with `dlopen` and every symbol the helper calls is resolved at
@@ -121,9 +121,9 @@ pub const error_vmm_feature_disabled: KrunResult = vmm_error_tag | 7;
 pub const error_vmm_boot_error: KrunResult = vmm_error_tag | 8;
 pub const error_vmm_internal: KrunResult = vmm_error_tag | 9;
 
-/// The virtio-net features Silo offers: CSUM, GUEST_CSUM, GUEST_TSO4, GUEST_UFO, HOST_TSO4 and
+/// The virtio-net features Skerne offers: CSUM, GUEST_CSUM, GUEST_TSO4, GUEST_UFO, HOST_TSO4 and
 /// HOST_UFO, those of libkrun's examples.
-pub const silo_net_features: u32 = (1 << 0) | (1 << 1) | (1 << 7) | (1 << 10) | (1 << 11) | (1 << 14);
+pub const skerne_net_features: u32 = (1 << 0) | (1 << 1) | (1 << 7) | (1 << 10) | (1 << 11) | (1 << 14);
 
 /// The kernel's command line: the root disk is the first, the console hvc0, and `lockdown`
 /// keeps root in the guest out of the running kernel.
@@ -514,7 +514,7 @@ pub const Net = struct {
     /// network worker takes it, or `deinit`, which closes it.
     fd: c_int,
     mac: [6]u8,
-    features: u32 = silo_net_features,
+    features: u32 = skerne_net_features,
     flags: u32 = net_flags_vfkit,
 };
 
@@ -1305,7 +1305,7 @@ test "the C types have libkrun.h's layout on this machine" {
     try testing.expectEqual(16, @offsetOf(KrunPushStrVtable, "push"));
     try testing.expectEqual(8, @sizeOf(KrunResult));
     try testing.expectEqual(@sizeOf(usize), @sizeOf(KrunHandle));
-    try testing.expectEqual(0x4C83, silo_net_features);
+    try testing.expectEqual(0x4C83, skerne_net_features);
     try testing.expectEqual((16777217 << 32) | 7, error_vmm_feature_disabled);
     try testing.expectEqual((16777217 << 32) | 9, error_vmm_internal);
     try testing.expectEqualStrings("root=/dev/vda rw rootfstype=ext4 rootwait console=hvc0 lockdown=integrity", default_cmdline);
@@ -1316,7 +1316,7 @@ test "the C types have libkrun.h's layout on this machine" {
 }
 
 test "a library not on disk, or one without libkrun's symbols, is refused and closed" {
-    try testing.expectError(error.OpenFailed, Lib.open("/nonexistent/silo/libkrun.dylib", null));
+    try testing.expectError(error.OpenFailed, Lib.open("/nonexistent/skerne/libkrun.dylib", null));
     const libc_path: [*:0]const u8 = switch (builtin.os.tag) {
         .macos => "/usr/lib/libSystem.B.dylib",
         else => "libc.so.6",
@@ -1337,7 +1337,7 @@ const Fixture = struct {
     /// The master and the slave of a pty: the slave is hvc0.
     pty: [2]c_int = .{ -1, -1 },
 
-    const ports = [_]VsockPort{ .{ .port = 22, .path = "/run/silo/ssh.sock" }, .{ .port = 1024, .path = "/run/silo/agent.sock" } };
+    const ports = [_]VsockPort{ .{ .port = 22, .path = "/run/skerne/ssh.sock" }, .{ .port = 1024, .path = "/run/skerne/agent.sock" } };
 
     fn init(f: *Fixture) !void {
         f.* = .{};
@@ -1396,7 +1396,7 @@ test "a machine with every device builds, runs until its event loop fails, and f
     try testing.expect(Mock.write_hook != null and Mock.written_hook != null and Mock.done_hook != null);
     try testing.expectEqual(@as(?*const anyopaque, &f.hook), Mock.hook_user);
     try testing.expectEqual(2, Mock.ports);
-    try testing.expectEqual(silo_net_features, Mock.net_features);
+    try testing.expectEqual(skerne_net_features, Mock.net_features);
     try testing.expectEqual(net_flags_vfkit, Mock.net_flags);
     try testing.expectEqual([6]u8{ 0x5a, 0x94, 0xef, 0xe4, 0x0c, 0x01 }, Mock.net_mac);
     // hvc0 is the pty's slave.

@@ -41,7 +41,7 @@ const Kind = storage.delta.Kind;
 
 const bs = image.block_size;
 const disk_blocks = 48;
-const token = "SILOTOKEN-";
+const token = "SKERNETOK-";
 const tokens = [_][]const u8{token};
 const login_ino = image.first_ino;
 const transcript_ino = image.first_ino + 1;

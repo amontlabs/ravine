@@ -867,7 +867,7 @@ pub const World = struct {
 
     fn plantAfterStop(w: *World) void {
         switch (w.opts.planted) {
-            .layout_damaged => w.machine.writeDurable(data_path ++ "/LAYOUT", "silo-data 9\n"),
+            .layout_damaged => w.machine.writeDurable(data_path ++ "/LAYOUT", "skerne-data 9\n"),
             .values_swapped => w.swapValues(),
             .none, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .ack_before_flush, .parent_rewritten => {},
         }
@@ -889,7 +889,7 @@ pub const World = struct {
             },
             .record_damaged => {
                 var buf: sys.PathBuf = undefined;
-                const path = sys.pathZ(&buf, "{s}/engine/000001.silorec", .{p.recording.rootZ()}) catch @panic("a path too long");
+                const path = sys.pathZ(&buf, "{s}/engine/000001.skernerec", .{p.recording.rootZ()}) catch @panic("a path too long");
                 const bytes = w.machine.contents(path) orelse return;
                 // A byte of the first line, past its frame's header.
                 const at = recorder.segment.header_size + recorder.segment.frame_header_size + 8;
@@ -2731,7 +2731,7 @@ test "a bundle replaces only an empty directory or an earlier bundle, whatever m
     const names = [_][]const u8{ loop.bundle_marker, "receipt.md", "record.jsonl", "diffs.json", "notes.txt" };
     var md = "new\n".*;
     const b: receipts.Bundle = .{ .receipt_md = &md, .record_jsonl = null, .diffs_json = null };
-    // Every set of files the place can hold, its marker Silo's text or another, and no place
+    // Every set of files the place can hold, its marker Skerne's text or another, and no place
     // at all.
     var set: u32 = 0;
     while (set <= 1 << (names.len + 1)) : (set += 1) {
@@ -2740,13 +2740,13 @@ test "a bundle replaces only an empty directory or an earlier bundle, whatever m
         const ops = sim.ops();
         sim.mkdirDurable("/out");
         const absent = set == 1 << (names.len + 1);
-        // The last bit: the marker holds what Silo writes in it.
-        const silo_marker = set & (1 << names.len) != 0;
+        // The last bit: the marker holds what Skerne writes in it.
+        const skerne_marker = set & (1 << names.len) != 0;
         if (!absent) {
             sim.mkdirDurable("/out/place");
             for (names, 0..) |n, i| if (set & (@as(u32, 1) << @intCast(i)) != 0) {
                 var buf: [64]u8 = undefined;
-                const held_text = if (i == 0 and silo_marker) loop.bundle_marker_text else "mine\n";
+                const held_text = if (i == 0 and skerne_marker) loop.bundle_marker_text else "mine\n";
                 sim.writeDurable(try std.fmt.bufPrint(&buf, "/out/place/{s}", .{n}), held_text);
             };
         }
@@ -2756,7 +2756,7 @@ test "a bundle replaces only an empty directory or an earlier bundle, whatever m
             }
         }.bit;
         const files = set & ((1 << names.len) - 1);
-        const takes = absent or files == 0 or (!has(set, 4) and has(set, 0) and silo_marker and has(set, 1));
+        const takes = absent or files == 0 or (!has(set, 4) and has(set, 0) and skerne_marker and has(set, 1));
         if (loop.writeBundle(&ops, "/out/place", &b)) |_| {
             try testing.expect(takes);
             try testing.expectEqualStrings("new\n", sim.contents("/out/place/receipt.md").?);
@@ -2767,7 +2767,7 @@ test "a bundle replaces only an empty directory or an earlier bundle, whatever m
             try testing.expect(!takes);
             for (names, 0..) |n, i| if (has(set, @intCast(i))) {
                 var buf: [64]u8 = undefined;
-                const held_text = if (i == 0 and silo_marker) loop.bundle_marker_text else "mine\n";
+                const held_text = if (i == 0 and skerne_marker) loop.bundle_marker_text else "mine\n";
                 try testing.expectEqualStrings(held_text, sim.contents(try std.fmt.bufPrint(&buf, "/out/place/{s}", .{n})).?);
             };
         }

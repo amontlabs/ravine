@@ -1,4 +1,4 @@
-/* Silo Workshop. Shared tokens (--paper, --surface, --ink, --muted, --line, --wire, --accent (petrol: Silo's
+/* Skerne Workshop. Shared tokens (--paper, --surface, --ink, --muted, --line, --wire, --accent (Signal Vermilion: Skerne's
    control and the selection), --warn, --bad, --ok, --opinion, --sans, --mono, --gutter) come from site.css. */
 :root {
   --ws-ok: var(--ok);
@@ -336,7 +336,7 @@ textarea.ws-field { resize: vertical; font-family: var(--sans); line-height: 1.4
 .ws-node.is-built rect.nbox { fill: var(--surface-hover); stroke: var(--ink); stroke-width: 1.5; }
 .ws-node.is-bound rect.nbox { stroke: var(--ink); stroke-width: 1.4; }
 .ws-node.is-check rect.nbox { fill: var(--ws-ok-bg); stroke: var(--ws-ok); stroke-width: 1.5; }
-/* The selection edge is Silo's petrol, thick enough to keep its colour. */
+/* The selection edge is Skerne's Signal Vermilion, thick enough to keep its colour. */
 .ws-node.is-sel rect.nbox,
 .ws-node:hover rect.nbox,
 .ws-node:focus-visible rect.nbox { stroke: var(--accent); stroke-width: 2.2; }

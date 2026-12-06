@@ -32,8 +32,8 @@ const peer_auth = @import("peer_auth.zig");
 /// Who the peer of every socket of a simulated machine is.
 pub const sim_peer: peer_auth.Identity = blk: {
     var id: peer_auth.Identity = .{ .known = true, .token = .{ 0, 501, 20, 501, 20, 4242, 100001, 1 }, .pid = 4242, .signing = .ad_hoc, .valid = true };
-    id.setPath("/Applications/Silo.app/Contents/MacOS/Silo");
-    id.setIdentifier("dev.silo.app");
+    id.setPath("/Applications/Skerne.app/Contents/MacOS/Skerne");
+    id.setIdentifier("com.amontlabs.skerne");
     break :blk id;
 };
 
@@ -973,7 +973,7 @@ pub const SimSys = struct {
         .peerIdentity = peerIdentity,
     };
 
-    /// Every peer of a simulated machine is the same program, the same on every run: Silo's
+    /// Every peer of a simulated machine is the same program, the same on every run: Skerne's
     /// app as a development build signs it, ad hoc. Not counted.
     fn peerIdentity(_: *anyopaque, _: Fd, out: *peer_auth.Identity) void {
         out.* = sim_peer;

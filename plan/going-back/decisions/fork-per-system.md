@@ -11,9 +11,9 @@ The options:
   boots like a computer turned on. The dev server and the watcher are not running in it until an
   agent or you starts them. It costs the wait of a boot, longer for a macOS computer than for a
   Linux one, and the programs to start again. If the copy fails, as on a full disk, no fork is made
-  and Silo says why.
+  and Skerne says why.
 - Forks that keep the running programs, and no fork of a running computer until then. It costs forks
-  of Linux computers until Silo can save a Linux computer's memory, and forks of a running macOS
+  of Linux computers until Skerne can save a Linux computer's memory, and forks of a running macOS
   computer for good, since Apple's framework cannot move a saved memory to a new identity.
 
 Recommended: a cold boot. A fork is mostly for trying something risky on the same files, and that

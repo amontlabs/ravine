@@ -23,35 +23,35 @@ Recommended: replace `mvp-api` with the settled v2 contract.
 
 - **Host Unix socket (`run/engine.sock`):** Only local processes running as your macOS user may
   connect (`getpeereid` checked before reading a byte). Every frame carries a 64-byte header
-  (`magic` `SILO`, `version` `u16` = 2, `kind` `u16`, `body_size` `u32` capped at 64 KiB, `body_crc`
+  (`magic` `SKERNE`, `version` `u16` = 2, `kind` `u16`, `body_size` `u32` capped at 64 KiB, `body_crc`
   `u32` CRC-32C, `session` `u64`, `number` `u64`, 32 reserved zero bytes) and a body. Any malformed
   frame closes the connection before reaching the core.
 - **No computer socket in MVP:** Computers cannot reach `run/engine.sock`. The `computer` caller
   scope exists in the protocol types so scoped tools inside computers can be added after MVP
   without changing the wire layout.
-- **C interface (`libsilo_client` / `silo_client.h`):**
-  - `silo_client_init` and `silo_client_deinit` manage library lifetime.
+- **C interface (`libskerne_client` / `skerne_client.h`):**
+  - `skerne_client_init` and `skerne_client_deinit` manage library lifetime.
   - Handles are opaque numeric ids checked on every call (`invalid_handle`, `handle_closed`) and
     pinned to the engine history they opened on (`history_changed` once the engine starts a new
     history; an already-sent call interrupted by a rebuild returns `outcome_unknown` and latches the
     handle).
-  - Owned buffers are freed through `silo_buf_free` on the Zig side; results returned to Swift are
+  - Owned buffers are freed through `skerne_buf_free` on the Zig side; results returned to Swift are
     owned copies.
   - Every function returns a status struct `{ code, message }` rather than a global error slot.
-  - Swift stays reactive with zero logic by calling `silo_engine_snapshot` (full state at
-    `history_id` and `event_seq = N`) and then `silo_engine_follow` from `(history_id, N)`. Both
+  - Swift stays reactive with zero logic by calling `skerne_engine_snapshot` (full state at
+    `history_id` and `event_seq = N`) and then `skerne_engine_follow` from `(history_id, N)`. Both
     follow the engine stream and are not pinned to one history; when `N` leaves the engine's ring or
     `history_id` changes, `follow` delivers `resync`, and Swift takes a fresh snapshot or closes and
     reopens the handle on a new history.
-- **Command line (`silo <group> <action> [--json]`):** Links the same Zig client. Default output is
+- **Command line (`skerne <group> <action> [--json]`):** Links the same Zig client. Default output is
   plain text for a person; `--json` prints one versioned JSON object per line (`"v":2`). Exit codes
   are `0` done, `1` refused with named error, `2` wrong arguments, `3` engine unreachable.
 
 ## Operations
 
 Names follow `one-name-per-concept` and `mechanism-not-use`: the same group and action name is used
-in Zig, in the C interface (`silo_<group>_<action>`), in the Swift app and in
-`silo <group> <action>`, named by mechanism rather than by one use.
+in Zig, in the C interface (`skerne_<group>_<action>`), in the Swift app and in
+`skerne <group> <action>`, named by mechanism rather than by one use.
 
 | Group | Action | Kind | Inputs -> Output | Main refusals |
 |---|---|---|---|---|
@@ -85,7 +85,7 @@ in Zig, in the C interface (`silo_<group>_<action>`), in the Swift app and in
 | | `verify` | read | `{ computer_id? }` (omitted / `0` in C: engine's own record) -> `{ ok, checked_lines, first_bad_seq? }` | `unknown_computer` |
 | `receipts` | `list` | read | `{ computer_id, since?, until? }` -> `[ReceiptSummary]` | `unknown_computer` |
 | | `get` | read | `{ receipt_id }` or `{ computer_id, from_checkpoint_id, to_checkpoint_id }` (including across forks from an ancestor checkpoint) -> `Receipt` | `unknown_computer`, `unknown_checkpoint`, `unknown_receipt` |
-| | `export` | read | `{ receipt_id }` or `{ computer_id, from_checkpoint_id, to_checkpoint_id }`, plus `format: markdown\|jsonl\|bundle`, `include_record`, `include_diffs`, `dest_path?` (`silo_receipts_export` / `silo_receipts_export_between`) -> owned text or written path | `unknown_computer`, `unknown_checkpoint`, `unknown_receipt`, `invalid_input`, `write_failed` |
+| | `export` | read | `{ receipt_id }` or `{ computer_id, from_checkpoint_id, to_checkpoint_id }`, plus `format: markdown\|jsonl\|bundle`, `include_record`, `include_diffs`, `dest_path?` (`skerne_receipts_export` / `skerne_receipts_export_between`) -> owned text or written path | `unknown_computer`, `unknown_checkpoint`, `unknown_receipt`, `invalid_input`, `write_failed` |
 
 ## Cross-cutting rules
 
@@ -117,11 +117,11 @@ in Zig, in the C interface (`silo_<group>_<action>`), in the Swift app and in
   value never enters `State`, the engine log, any `Event`, the record, a receipt or an export.
   `secrets.list` returns only names, allowed hosts and attached computer ids.
 - **Receipt and export format (`receipts.export`):** Built in Zig so the Swift app's Copy and
-  Export buttons and `silo receipts export` produce identical output. Every export carries `"v":2`,
+  Export buttons and `skerne receipts export` produce identical output. Every export carries `"v":2`,
   the computer id and checkpoint/time bounds, and outside facts (model calls, tool calls read from
   traffic, file changes between checkpoints, hosts reached and bytes sent, any gaps or missing
   sources), keeping facts apart from any unverified reports so a person or agent reading the export
-  can tell Silo's facts from claims made inside a computer.
+  can tell Skerne's facts from claims made inside a computer.
 
 ## polarzero's words, 1 December 2026
 
@@ -138,25 +138,25 @@ An agent's part, 2 December 2026, from `research/2026-12-01-boundary-secrets-lin
 and `research/2026-12-01-unified-engine-torture-test`.
 
 - **The one-shot port.** "atomically opens a `oneshot_callback` port that forwards one response …
-  and then closes" gave three counterexamples: the browser may reach the port before Silo holds it,
+  and then closes" gave three counterexamples: the browser may reach the port before Skerne holds it,
   a favicon takes the one forward, and "then closes" hands the port, and the browser's retry with
   the same code, to the next program that binds it. Proposed: "Approving a link that carries a
   loopback `redirect_uri` first opens a `oneshot_callback` port, then opens the link in your
   browser. The port forwards the one request to the `redirect_uri` path that carries the link's
   `state`, never records its query, answers every other request without forwarding it, and closes
   at its time limit or when the computer stops."
-- **`record.query` by line number.** `after_seq` is now on `silo_record_query` (`1d33f4754`); add
+- **`record.query` by line number.** `after_seq` is now on `skerne_record_query` (`1d33f4754`); add
   it to the operations table above when `mvp-api-v2` is next revised.
 - **A line the client cannot decode:** replaced by `mvp-api-v3` and shipped on `main` (`0e5f808e3`),
   handed on in place as its stored text and number, shown apart (`mac-app`'s audit notes).
 - **A close and a follower.** The header says a close wakes a call under way; `c.zig` cannot wake a
   follower that is still connecting. Either the header says so, or the follower is made cancellable
-  before it connects. And if no caller needs `silo_client_deinit` while calls run, the simpler rule
+  before it connects. And if no caller needs `skerne_client_deinit` while calls run, the simpler rule
   is to stop the library only once every call has returned.
 - **A peer that ends its side** between frames still gets every answer it is owed, then the
   connection closes.
 - **One value, two names**: `secret_name` in the C interface's JSON, `name` in the protocol and in
-  `silo --json`.
+  `skerne --json`.
 - **A receipt's span** is bounded, or its export is written as it is read: today an export holds
   about 22 times the span.
 - **A full engine** closes a busy connection to admit a new one; refusing the newcomer would lose

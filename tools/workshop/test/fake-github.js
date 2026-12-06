@@ -30,7 +30,7 @@ const json = (res, status, body, headers = {}) => {
   res.end(body === undefined ? '' : JSON.stringify(body));
 };
 
-export async function startFake({ appId = '4242', slug = 'silo-workshop', repo = 'amontlabs/silo', publicKey = appKeys().publicKey } = {}) {
+export async function startFake({ appId = '4242', slug = 'skerne-workshop', repo = 'amontlabs/skerne', publicKey = appKeys().publicKey } = {}) {
   const fake = {
     appId,
     slug,
@@ -142,7 +142,7 @@ export async function startFake({ appId = '4242', slug = 'silo-workshop', repo =
     event(number, 'reopened', actorOf(login));
   };
   fake.commentsOn = (number) => fake.comments.filter((c) => c.issue === number);
-  fake.entry = (id) => [...fake.issues.values()].find((i) => i.user.login === bot.login && (i.body ?? '').trim().endsWith(`<!-- silo-entry: ${id} -->`));
+  fake.entry = (id) => [...fake.issues.values()].find((i) => i.user.login === bot.login && (i.body ?? '').trim().endsWith(`<!-- skerne-entry: ${id} -->`));
   fake.snapshot = () => JSON.stringify({ issues: [...fake.issues.values()].map((i) => ({ number: i.number, title: i.title, body: i.body, labels: [...i.labels].sort(), state: i.state, state_reason: i.state_reason })), comments: fake.comments.map((c) => [c.id, c.body]), labels: fake.labels.map((l) => l.name) });
 
   const page = (res, items, url) => {
@@ -212,7 +212,7 @@ export async function startFake({ appId = '4242', slug = 'silo-workshop', repo =
     // Reading an App without authentication: a public App answers, a private one is not found.
     const appBySlug = p.match(/^\/apps\/([^/]+)$/);
     if (appBySlug && req.method === 'GET' && !auth) {
-      return fake.public && appBySlug[1] === slug ? json(res, 200, { id: Number(appId), slug, name: 'Silo Workshop' }) : json(res, 404, { message: 'Not Found' });
+      return fake.public && appBySlug[1] === slug ? json(res, 200, { id: Number(appId), slug, name: 'Skerne Workshop' }) : json(res, 404, { message: 'Not Found' });
     }
 
     // App authentication.
@@ -225,7 +225,7 @@ export async function startFake({ appId = '4242', slug = 'silo-workshop', repo =
         return json(res, 401, { message: 'A JSON web token could not be decoded' });
       }
       fake.jwts.push(jwt);
-      if (p === '/app') return json(res, 200, { id: Number(appId), slug, name: 'Silo Workshop' });
+      if (p === '/app') return json(res, 200, { id: Number(appId), slug, name: 'Skerne Workshop' });
       if (p === `${issuePath}/installation`) {
         return fake.installed ? json(res, 200, { id: 77, permissions: fake.installationPermissions }) : json(res, 404, { message: 'Not Found' });
       }

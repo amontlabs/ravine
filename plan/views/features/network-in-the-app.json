@@ -1,6 +1,6 @@
 {
   "name": "Network",
-  "what": "The place Network shows where a computer connected, what it sent, what it spent, and, for the registries whose traffic Silo reads, the packages it installed.",
+  "what": "The place Network shows where a computer connected, what it sent, what it spent, and, for the registries whose traffic Skerne reads, the packages it installed.",
   "needs": [
     "network-place",
     "kinds-look-different",

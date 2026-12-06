@@ -1,4 +1,4 @@
-# May Silo hide something that is the user's to know?
+# May Skerne hide something that is the user's to know?
 
 ## The choice
 

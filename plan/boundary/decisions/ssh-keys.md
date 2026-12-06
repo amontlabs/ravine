@@ -12,17 +12,17 @@ The options:
 - HTTPS for Git, and an agent held by the boundary for the rest (recommended). Inside the
   computer, Git rewrites `git@github.com:` to `https://github.com/`, so a clone and a push use the
   token swap that already exists, with its limits. For `ssh` itself, the computer gets an SSH agent
-  that Silo serves from your Mac. The key never enters the computer. The agent signs a login only
-  when Silo saw that connection leave the computer, to a host on the key's list, with a host key
-  Silo checked against its own list. It costs an SSH agent in the boundary. Programs that do not
+  that Skerne serves from your Mac. The key never enters the computer. The agent signs a login only
+  when Skerne saw that connection leave the computer, to a host on the key's list, with a host key
+  Skerne checked against its own list. It costs an SSH agent in the boundary. Programs that do not
   say which connection a signature is for (OpenSSH before 8.9, Paramiko, Go's SSH library) are not
-  refused: Silo finds the connection from the session id in what they ask it to sign.
-- Silo logs in for the computer. The boundary ends the computer's SSH connection with a host key
+  refused: Skerne finds the connection from the session id in what they ask it to sign.
+- Skerne logs in for the computer. The boundary ends the computer's SSH connection with a host key
   of its own, and opens a second one to the real host with your key. It sees every Git push over
   SSH, so it can limit them. It costs a whole SSH server and client in the boundary, and forwarded
   ports, jumps through other hosts and file transfer need work one by one.
-- Short-lived certificates. The computer holds a key of its own, and Silo signs a certificate for
-  it that lasts minutes. It costs every host you reach: each must trust Silo's authority, which
+- Short-lived certificates. The computer holds a key of its own, and Skerne signs a certificate for
+  it that lasts minutes. It costs every host you reach: each must trust Skerne's authority, which
   you can arrange on your own servers but not on GitHub for most accounts.
 - The key inside the computer. Everything works. It costs the key: an agent can read it and use it
   from anywhere.
@@ -38,7 +38,7 @@ repository.
 - The danger of a forwarded agent is a relay, not a stolen key. Someone outside opens a connection
   to GitHub, passes what must be signed into the computer, and the agent inside signs it. The
   signature is sent back out, and they are logged in as you. Since OpenSSH 8.9, a client tells the
-  agent which connection a signature is for, with the host's own signature of that connection. Silo
+  agent which connection a signature is for, with the host's own signature of that connection. Skerne
   can check that signature against the ones it saw cross the boundary, in the clear, at the start of
   each SSH connection the computer opened. A connection opened elsewhere was never seen, so the
   relay fails. No product read in this research makes that check, because none of them holds the
@@ -57,20 +57,20 @@ repository. A prototype of the recommended agent ran on Linux against OpenSSH 9.
 asyncssh, Go's `x/crypto/ssh` and Git.
 
 - It works. OpenSSH logged in, cloned, pushed and signed a commit with the key on the Mac.
-- It refused each case it should: a host not on the key's list, a host key Silo does not know, a
+- It refused each case it should: a host not on the key's list, a host key Skerne does not know, a
   server reached without crossing the boundary, the relay above, a signature asked with no
   connection behind it, a file signature outside the `git` namespace, and `ssh -A` onward from the
   server. Plain forwarding allowed every one.
 - Paramiko, asyncssh and Go send no bind. The boundary can still tie their request to a connection:
   the data to sign holds the session id, and the host signed that session id in the clear at the
-  start of the connection. Silo checks that signature against each open SSH connection it carries.
+  start of the connection. Skerne checks that signature against each open SSH connection it carries.
   With that, all three worked, and every refusal above held. The choice above is reworded to match.
 - A tunnel gets through. An outsider who reaches a program in the computer can have it open the
-  connection to `github.com` and carry the outsider's own SSH session inside it. Silo sees a real
+  connection to `github.com` and carry the outsider's own SSH session inside it. Skerne sees a real
   connection from the computer, to an allowed host, with the right host key, and the agent signs.
   The outsider holds the session and is logged in as you. So the relay fails only for a connection
-  Silo never carried. What the agent promises is narrower: it signs for connections that cross the
-  boundary, to hosts on the key's list, with a host key Silo checked. Only a boundary that ends SSH
+  Skerne never carried. What the agent promises is narrower: it signs for connections that cross the
+  boundary, to hosts on the key's list, with a host key Skerne checked. Only a boundary that ends SSH
   itself sees what a session does.
 - The rewrite to HTTPS is followed by `git` and by cargo (libgit2). go-git ignores it and uses the
   SSH agent, which then works through the agent above.
@@ -119,7 +119,7 @@ measurements on a Mac, where the computer is a virtual machine.
 The options for this entry:
 
 - Keep the agent as above, and state its limit: it signs for connections that cross the boundary,
-  to hosts on the key's list, with a host key Silo checked. It does not know who drives them.
+  to hosts on the key's list, with a host key Skerne checked. It does not know who drives them.
 - Add the deadline (recommended). It costs a timer per signature, and closes the case of an
   outsider using a stock SSH client through a tunnel from farther away than the deadline. Each
   login's time from signature to answer becomes part of the signature's fact, so the record shows

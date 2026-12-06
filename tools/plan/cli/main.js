@@ -14,7 +14,7 @@ import { baseFiles, existsIn, findRoot, git, planFiles, ownerRuledIn, ownerTakes
 export const COMMANDS = [
   { name: '', usage: 'plan', what: 'What is next: the first entry with no verdict, the features being built, those ready to build, the features that wait and for what.' },
   { name: 'show', usage: 'plan show <id>', what: 'One entry, part or statement. An entry with what it links to and what binds it (--all: the whole product\'s decisions in full); a part with what is next in it.' },
-  { name: 'take', usage: 'plan take <id> [--by agents]', what: "The owner's yes: writes what the entry sets into the lists and commits \"Owner: take <id>\". On an entry the agents took, it is the owner's confirmation. --by agents: the agents' yes, for an entry about how Silo is built, never on what the owner ruled or on words, principles and properties; commits \"Agents: take <id>\"." },
+  { name: 'take', usage: 'plan take <id> [--by agents]', what: "The owner's yes: writes what the entry sets into the lists and commits \"Owner: take <id>\". On an entry the agents took, it is the owner's confirmation. --by agents: the agents' yes, for an entry about how Skerne is built, never on what the owner ruled or on words, principles and properties; commits \"Agents: take <id>\"." },
   { name: 'drop', usage: 'plan drop <id> [--by agents]', what: "The owner's no: commits \"Owner: drop <id>\". On an entry the agents dropped, it is the owner's confirmation. --by agents: the agents' no, never on what the owner ruled; commits \"Agents: drop <id>\"." },
   { name: 'check', usage: 'plan check', what: 'The plan holds together. The merge gate and the site\'s build run it.' },
 ];
@@ -83,7 +83,7 @@ function help(ctx, argv) {
   }
   const line = (item) => `  ${item.usage.padEnd(30)}  ${item.what}`;
   ctx.out([
-    'plan: the plan of Silo, in plan/. The model is plan/README.md.',
+    'plan: the plan of Skerne, in plan/. The model is plan/README.md.',
     '',
     ...COMMANDS.map(line),
     '',

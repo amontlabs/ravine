@@ -3,35 +3,35 @@
 ## The choice
 
 An agent's part, 22 November 2026. You want to work with Claude Code and Codex in main. On 19
-November an ordinary inspecting proxy, standing in for Silo, read Claude Code 2.1.327 on a Claude
-subscription and Codex 0.170.0 on a ChatGPT sign-in. Silo itself has not been tried yet, nor signing
+November an ordinary inspecting proxy, standing in for Skerne, read Claude Code 2.1.327 on a Claude
+subscription and Codex 0.170.0 on a ChatGPT sign-in. Skerne itself has not been tried yet, nor signing
 in from scratch through it.
 
 The options:
 
 - Shown as read only after its check (recommended). For each program, and each new version a recipe
-  gives it, a test through Silo shows four things: the program accepts Silo's certificate, each way
+  gives it, a test through Skerne shows four things: the program accepts Skerne's certificate, each way
   it talks to its model is read, signing in and renewing a sign-in work, and its requests leave
-  unchanged. A program whose model Silo cannot read still runs, and the app says that its
-  conversations, spend and budgets are not covered. A program that refuses Silo's certificate cannot
-  reach its model through Silo, so Silo does not offer it and says why. It costs a wait before a new
+  unchanged. A program whose model Skerne cannot read still runs, and the app says that its
+  conversations, spend and budgets are not covered. A program that refuses Skerne's certificate cannot
+  reach its model through Skerne, so Skerne does not offer it and says why. It costs a wait before a new
   program or version is read.
 - Read on trust. The first test and the vendors' support for company proxies are taken as enough for
   every program and version. It costs silent gaps: a version that moves to a new host or a new way
   of talking to its model stops being read, while the app still shows its spend as complete.
 
 Recommended: shown as read only after its check. Spend, budgets and denied tool calls are worth only
-what Silo really reads, so what the app calls read has to have been seen read.
+what Skerne really reads, so what the app calls read has to have been seen read.
 
 ## Notes
 
 To find out. A first test on 19 November 2026 says yes for Claude Code and Codex.
 
-What has to be checked is narrow: that each agent program accepts a certificate from Silo. Companies inspect traffic this way, and agent programs offer a setting for a company certificate, so this is expected to work. It is a test to run once per program.
+What has to be checked is narrow: that each agent program accepts a certificate from Skerne. Companies inspect traffic this way, and agent programs offer a setting for a company certificate, so this is expected to work. It is a test to run once per program.
 
 ## For each agent program and provider
 
-- Does the program accept Silo's certificate, or does it refuse the connection?
+- Does the program accept Skerne's certificate, or does it refuse the connection?
 - Which transport does it use (plain requests, a stream, a persistent socket), and can each be read?
 - Does the sign-in flow of a subscription still work?
 - Does reading leave requests unchanged byte for byte?
@@ -47,7 +47,7 @@ Claude Code 2.1.327 under a Claude subscription and Codex 0.170.0 under a ChatGP
 
 ## Still to find out
 
-Signing in from scratch and the renewal of a token through the boundary; trust through the computer's trust store alone, with no setting in the program; that Silo's own boundary forwards byte for byte; other agent programs.
+Signing in from scratch and the renewal of a token through the boundary; trust through the computer's trust store alone, with no setting in the program; that Skerne's own boundary forwards byte for byte; other agent programs.
 
 ## What the vendors' terms say (read on 19 November 2026)
 
@@ -68,7 +68,7 @@ Nothing was added to the system's trust store. The proxy, its certificate and th
 deleted afterwards. The summary files that were kept hold, per request, header names, sizes,
 hashes and counts. They hold no sign-in and no conversation text.
 
-The proxy is not Silo's boundary. The table says what a proxy in that place could read.
+The proxy is not Skerne's boundary. The table says what a proxy in that place could read.
 
 | | Claude Code 2.1.327, Claude subscription | Codex 0.170.0, ChatGPT sign-in |
 |---|---|---|
@@ -119,7 +119,7 @@ Read directly on 19 November 2026. The pages show no date.
   without prior notice".
 - The Commercial Terms (effective 17 June 2025) and the Service Specific Terms (effective
   31 August 2026) were read in full. They do not mention Claude Code, recipes or preinstalling.
-  They forbid to "reverse engineer or duplicate the Services". Nothing in Silo takes Claude Code
+  They forbid to "reverse engineer or duplicate the Services". Nothing in Skerne takes Claude Code
   apart: the boundary reads requests and answers as they pass. Whether reading them counts under
   that clause was not asked of Anthropic.
 
@@ -145,8 +145,8 @@ Read on 19 November 2026, from the English pages.
   unauthorized access, reverse engineering, or circumvention of safeguards." The decision is
   `hidden-reasoning-stays-closed`.
 - The part of the service terms on "Sign in with ChatGPT" addresses a developer who uses that
-  sign-in "in your services". In Silo the user signs in to Codex itself. The separate "Sign in
-  with ChatGPT Terms" were not read in full, so whether they bear on Silo is to confirm.
+  sign-in "in your services". In Skerne the user signs in to Codex itself. The separate "Sign in
+  with ChatGPT Terms" were not read in full, so whether they bear on Skerne is to confirm.
 - OpenAI's documentation: "If your network uses a corporate TLS proxy or private root CA, set
   `CODEX_CA_CERTIFICATE` to a PEM bundle before logging in" (learn.chatgpt.com/docs/auth, read by
   a researcher). Codex is open source under Apache-2.0.
@@ -159,7 +159,7 @@ a Claude subscription: "You sign in on the host, and the proxy handles token ref
 Its proxy "looks up the matching credential on the host, and overwrites the auth header before
 forwarding". No public agreement between Docker and Anthropic was found, and Anthropic's rule
 begins with "Unless we've mutually agreed otherwise". So this shows what one large vendor ships,
-not what the terms allow. Silo's path does not lean on it and does less: the boundary keeps no
+not what the terms allow. Skerne's path does not lean on it and does less: the boundary keeps no
 sign-in and injects none.
 
 ### What other products do
@@ -184,8 +184,8 @@ sign-in and injects none.
 - From the researchers, not read directly: Homebrew's package downloads Claude Code from
   Anthropic and hands out no copy, and the Nix package set marks Claude Code's licence as unfree.
 
-Silo's path is the common one, and it does less than some of these products. A recipe fetches
-Claude Code from Anthropic and Silo ships no copy (`claude-code-fetched-by-recipe`). The boundary
+Skerne's path is the common one, and it does less than some of these products. A recipe fetches
+Claude Code from Anthropic and Skerne ships no copy (`claude-code-fetched-by-recipe`). The boundary
 forwards the sign-in inside each request and stores it nowhere (`logins`).
 
 ### How sure this is
@@ -232,7 +232,7 @@ On the Mac, read from the programs' own code (not run on a Mac):
   `CODEX_CA_CERTIFICATE` or `SSL_CERT_FILE` set it builds a second client with that file as its
   list. Its Bedrock client is a separate one, from the AWS SDK.
 
-So an authority Silo adds to the computer's keychain should be enough on a Mac too, for the
+So an authority Skerne adds to the computer's keychain should be enough on a Mac too, for the
 model requests of both. What stays to try on a Mac: that the keychain entry is enough for Codex's
 Bedrock client and for its side connection to `github.com`, and that a program with its own
 setting set by the user does not drop the keychain.
@@ -302,7 +302,7 @@ An agent's part, 24 November 2026. The research in `research/2026-11-24-every-ag
 nine more programs against a stand-in for their providers, with fake keys, and five of them
 through the spike of the boundary. Linux only, no real sign-in.
 
-**Trust.** With Silo's test authority in the system's store and no setting in the program:
+**Trust.** With Skerne's test authority in the system's store and no setting in the program:
 
 - Works: Claude Code, Codex, Cline, OpenCode, Goose, GitHub Copilot CLI, Amp, Cursor CLI. Cline
   builds a bundle of its own from the system's store at start.
@@ -347,7 +347,7 @@ to read what a Codex subagent was asked.
 
 ## Native builds through the proxy
 
-Agent, 25 November 2026, from `research/2026-11-25-native-builds-through-the-proxy/`. The two runs the note above asks for, on Linux through #378's closed network. The Claude Code `install.sh` installs (2.1.332, a Bun executable, its SHA-256 checked against `downloads.claude.ai`'s list) follows `HTTPS_PROXY` and `https_proxy`, and trusts Silo's authority through `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` or the system's store, signed in with a key or with a plan token. Codex 0.172.0 opens its WebSocket to `api.openai.com` as a `CONNECT` with no setting of its own, and trusts the authority through `SSL_CERT_FILE` or the system's store. So main's environment sets `HTTPS_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and `NODE_USE_ENV_PROXY=1`, and puts the authority in the system's store. Still not tried: Codex signed in with ChatGPT up to its model call (the stand-in could not answer its workspace lookup), and which protocol each program picks when HTTP/2 is offered.
+Agent, 25 November 2026, from `research/2026-11-25-native-builds-through-the-proxy/`. The two runs the note above asks for, on Linux through #378's closed network. The Claude Code `install.sh` installs (2.1.332, a Bun executable, its SHA-256 checked against `downloads.claude.ai`'s list) follows `HTTPS_PROXY` and `https_proxy`, and trusts Skerne's authority through `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` or the system's store, signed in with a key or with a plan token. Codex 0.172.0 opens its WebSocket to `api.openai.com` as a `CONNECT` with no setting of its own, and trusts the authority through `SSL_CERT_FILE` or the system's store. So main's environment sets `HTTPS_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and `NODE_USE_ENV_PROXY=1`, and puts the authority in the system's store. Still not tried: Codex signed in with ChatGPT up to its model call (the stand-in could not answer its workspace lookup), and which protocol each program picks when HTTP/2 is offered.
 
 ## Codex read in full, signed in with ChatGPT (25 November 2026)
 
@@ -378,7 +378,7 @@ sign-in.
 eight releases of each program from May to November 2026, through #374's boundary against stand-in
 providers. Claude Code released 158 times in those six months and changed its betas, tools or
 headers in most steps, but never what the boundary reads: all checks pass from 2.1.152 to 2.1.332,
-also with Silo's authority only in the computer's trust store. Codex changed what the boundary reads
+also with Skerne's authority only in the computer's trust store. Codex changed what the boundary reads
 three times (its session in 0.142.5, every tool into `additional_tools` in 0.146.1,
 `custom_tool_call_output` in 0.167.0), and sends its model calls over a WebSocket by default, where
 #374's boundary counts no call. Gemini CLI did not change.

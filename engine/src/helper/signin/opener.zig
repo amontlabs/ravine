@@ -3,7 +3,7 @@
 //!
 //! - **`BindFirst`:** `openLink` takes the listener whose port must be bound already, and refuses
 //!   when it is not: the browser is never sent before the port waits for it, so the callback
-//!   cannot reach the port before Silo holds it, and a bind that fails ends the sign-in before the
+//!   cannot reach the port before Skerne holds it, and a bind that fails ends the sign-in before the
 //!   browser has a link.
 //! - The listener must be the link's own: the link is read again (`url.parse`), and the family,
 //!   port, path and `state` of its `redirect_uri` must be those the listener holds. A link whose

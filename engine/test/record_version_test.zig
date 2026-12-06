@@ -1,4 +1,4 @@
-//! `old-records-stay-readable` (record): a newer Silo reads the records of an older one and never
+//! `old-records-stay-readable` (record): a newer Skerne reads the records of an older one and never
 //! rewrites them (`formats-carry-versions`).
 //!
 //! `fixtures/record-v1/000001.silorec` is a segment of format 1 written by the recorder of the
@@ -145,7 +145,7 @@ test "a segment begun and cut short is removed, and the next line follows the on
         const dir = try scopeWith(&tmp, fixture, &dir_buf);
         try writeHead(dir, fixture_lines);
         var seg2_buf: sys.PathBuf = undefined;
-        const seg2 = try sys.pathZ(&seg2_buf, "{s}/000002.silorec", .{dir});
+        const seg2 = try sys.pathZ(&seg2_buf, "{s}/000002.skernerec", .{dir});
         {
             const fd = try sys.open(seg2, .write_create);
             defer sys.close(fd);
@@ -168,11 +168,11 @@ test "a segment begun and cut short is removed, and the next line follows the on
     }
 }
 
-// Writes a fixture, only when `SILO_WRITE_RECORD_FIXTURE` names a directory. The first version
+// Writes a fixture, only when `SKERNE_WRITE_RECORD_FIXTURE` names a directory. The first version
 // ran it once and its output is the frozen fixture; as it stands now it writes lines of today's
 // form, whose engine sources also name their history.
 test "write the fixture" {
-    const dest = sys.getenv("SILO_WRITE_RECORD_FIXTURE") orelse return error.SkipZigTest;
+    const dest = sys.getenv("SKERNE_WRITE_RECORD_FIXTURE") orelse return error.SkipZigTest;
     var buf: sys.PathBuf = undefined;
     const dir = try sys.pathZ(&buf, "{s}", .{dest});
     var scope = try recorder.Scope.open(gpa, dir, fixture_computer);
@@ -354,7 +354,7 @@ test "uncommitted line in segment 1 followed by empty valid segment 2 header rec
     const seg1_report = try recorder.verify(gpa, dir, fixture_computer);
     try testing.expectEqual(recorder.Outcome.intact, seg1_report.outcome);
     var seg2_path: sys.PathBuf = undefined;
-    const p2 = try sys.pathZ(&seg2_path, "{s}/000002.silorec", .{dir});
+    const p2 = try sys.pathZ(&seg2_path, "{s}/000002.skernerec", .{dir});
     var hdr2: [segment.header_size]u8 = undefined;
     segment.encodeHeader(.{
         .computer = fixture_computer,
@@ -523,7 +523,7 @@ test "a failure or a crash at any call while lines are added after an old record
         try a.run(&ops);
         total = sim.calls;
         try Machine.check(&sim, fixture_lines + added);
-        try testing.expect(sim.exists("/rec/c1/000002.silorec"));
+        try testing.expect(sim.exists("/rec/c1/000002.skernerec"));
     }
     for (1..total + 1) |k| for (std.enums.values(io.sim_sys.Effect)) |effect| {
         var sim = Machine.make(k, head);

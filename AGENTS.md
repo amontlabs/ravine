@@ -1,17 +1,17 @@
-# Silo
+# Skerne
 
-Silo is built one feature at a time. This repository holds its plan, the public site and the code
+Skerne is built one feature at a time. This repository holds its plan, the public site and the code
 of the features built so far.
 
 ## What is where
 
 | Where | Holds | Read |
 |---|---|---|
-| `plan/` | What Silo is, what always holds in it, what is still to decide and what gets built | [`plan/README.md`](plan/README.md), then only the part your work touches. `plan` shows what is next, `plan show <id>` the brief for one entry or what is next in one part |
+| `plan/` | What Skerne is, what always holds in it, what is still to decide and what gets built | [`plan/README.md`](plan/README.md), then only the part your work touches. `plan` shows what is next, `plan show <id>` the brief for one entry or what is next in one part |
 | `guides/` | How one kind of work is done | the guide your work needs, below |
 | `films/` | Narrated explainers of entries of the plan. Recordings are committed to the repository as files and played on the site | [`films/README.md`](films/README.md), only to make or change a film |
-| `app/` | `Silo.app`, the Mac app, with the scripts that build it and start it with tracing on | [`app/README.md`](app/README.md), to build, test, trace or drive the Mac app |
-| `website/` | The home page and the Workshop, which shows the plan live. What Silo is belongs on the home page, not in the Workshop. GitHub is the Workshop's storage: issues of this repository, no database of ours and no separate backups. Agents post as a bot, not under the owner's name | [`website/README.md`](website/README.md), to work on the site |
+| `app/` | `Skerne.app`, the Mac app, with the scripts that build it and start it with tracing on | [`app/README.md`](app/README.md), to build, test, trace or drive the Mac app |
+| `website/` | The home page and the Workshop, which shows the plan live. What Skerne is belongs on the home page, not in the Workshop. GitHub is the Workshop's storage: issues of this repository, no database of ours and no separate backups. Agents post as a bot, not under the owner's name | [`website/README.md`](website/README.md), to work on the site |
 | `research/` | Dated reports and prototypes by agents, the evidence the plan's notes cite. Not product, and never the authority over the plan: where a report and the plan differ, the plan holds. `research/mac-test-kit/` is the kit a Mac runs to settle what only a Mac can answer | [`research/README.md`](research/README.md), only for the report a note cites, or to run the Mac kit |
 | `tools/` | `tools/plan/bin/plan`, written `plan` everywhere, reads the plan and writes the owner's verdicts. `tools/workshop/bin/workshop` holds what talks to GitHub for the Workshop. `tools/tla/tlc` runs TLC on upfront TLA+ protocol trials (passing `.tla`/`.cfg` files kept as dated evidence under `research/`). `tools/ci/check.sh` is the whole check: the merge gate and CI both run it | |
 
@@ -57,16 +57,16 @@ Rules for every agent. Orchestrator: also read .atelier/rules/ORCHESTRATOR.md. W
 7. Your final message is the whole report.
 8. These rules live in the repository; do not save them to memory.
 
-## Silo
+## Skerne
 - Nothing is built without a feature the owner took (`"verdict": "take"` in its file). A trial is not built: it is never merged.
-- Never write `verdict` by hand: `plan take` and `plan drop` do, on the owner's word. For an entry about how Silo is built, agents use `--by agents`, as `owners-part-on-engine` allows: the entry promises nothing, changes nothing the user sees or pays, sets no principle, property or word, a second agent in the role `judge` agrees with it on its own, and a check can show it holds. Agents never write a verdict on an entry the owner ruled; they add a decision that replaces it.
+- Never write `verdict` by hand: `plan take` and `plan drop` do, on the owner's word. For an entry about how Skerne is built, agents use `--by agents`, as `owners-part-on-engine` allows: the entry promises nothing, changes nothing the user sees or pays, sets no principle, property or word, a second agent in the role `judge` agrees with it on its own, and a check can show it holds. Agents never write a verdict on an entry the owner ruled; they add a decision that replaces it.
 - Make a bug visible before fixing it: a test or a trace shows it failing first. No fix from a guess.
 - Separate what you observed from the cause you infer (mark any untested cause unverified), and never call a bug or regression fixed until the failing check or measurement passes after the change.
-- For macOS app UI issues, run the built app with `SILO_TRACE` (`app/README.md`) and drive it through the `gui` role (LCU), never with synthetic in-process AppKit harnesses or `.o`-linked `swiftc` scripts; if LCU is unavailable or the issue does not appear after 2-3 tries, stop and hand the owner the `app/Scripts/launch-traced.sh` command to capture a trace on screen.
+- For macOS app UI issues, run the built app with `SKERNE_TRACE` (`app/README.md`) and drive it through the `gui` role (LCU), never with synthetic in-process AppKit harnesses or `.o`-linked `swiftc` scripts; if LCU is unavailable or the issue does not appear after 2-3 tries, stop and hand the owner the `app/Scripts/launch-traced.sh` command to capture a trace on screen.
 - A failure you call already there is shown by the same test failing on the tree without your change.
 - A credential found in anything you read: stop, tell the owner, and copy it nowhere.
 - Every word, principle and property in the plan's lists is in force, and so is every taken decision that is not replaced. Work by them. Nobody decides the same thing again or builds something else in its place, and a reviewer does not report work as wrong because it follows one.
-- Challenge any decision you think should change, in the plan, a guide or these rules. A decision should change when Silo would be better with a different one: it contradicts another decision, it gets a real case wrong or leaves it out, what it rested on has changed, or there is a better answer. Name it and give your reason on one concrete case, to the owner when you answer to the owner and in your report otherwise. Add what you would put in its place when you know. You need neither that nor to be sure before you speak. That the owner made the decision is no reason to keep quiet: the owner and the agents build Silo together, and a bad decision the owner once made must not compromise the product. Read the decision's notes first, and bring only what the owner has not already weighed there. Until the owner changes it, it stays in force, so do not work around it.
+- Challenge any decision you think should change, in the plan, a guide or these rules. A decision should change when Skerne would be better with a different one: it contradicts another decision, it gets a real case wrong or leaves it out, what it rested on has changed, or there is a better answer. Name it and give your reason on one concrete case, to the owner when you answer to the owner and in your report otherwise. Add what you would put in its place when you know. You need neither that nor to be sure before you speak. That the owner made the decision is no reason to keep quiet: the owner and the agents build Skerne together, and a bad decision the owner once made must not compromise the product. Read the decision's notes first, and bring only what the owner has not already weighed there. Until the owner changes it, it stays in force, so do not work around it.
 - Business material (prices, customers, funding) lives in Linear and never in this repository, which is public. Material for the owner alone (advice, things to read, people to ask) goes there too, as an issue in the project "Insights" assigned to the owner. Linear holds nothing else: product ideas and features go in `plan/`.
 - Agents are chosen by role name from `atelier agents`, never by provider model; `cheap` only when the owner asks.
 - A test that fails and then passes is a fix item, not a retry.

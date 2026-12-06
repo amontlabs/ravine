@@ -10,7 +10,7 @@ an extension (`spend-and-budgets-ship-as-an-extension`).
 
 One case shows the difference. Claude Code keeps its own log of what it did, and its own rules for
 what it may do. Both are files and processes inside the computer, and an agent with `sudo` can
-change them. Silo's record and Silo's holds are outside the computer, out of that agent's reach.
+change them. Skerne's record and Skerne's holds are outside the computer, out of that agent's reach.
 
 The options:
 
@@ -28,7 +28,7 @@ counts spending and keeps a record, when each exists as a separate tool.
 
 The options:
 
-- One position gives all four (recommended). Silo sits outside the computer, where the agent cannot
+- One position gives all four (recommended). Skerne sits outside the computer, where the agent cannot
   touch it, and from there it can do the four. It costs tying the pitch to a virtual machine, which
   some people hear as heavy.
 - Four features. Each is presented by itself. It costs a product that reads as a bundle, and no
@@ -45,7 +45,7 @@ The design record gives this with no mark, and this comparison:
 |---|---|---|
 | Sandboxes and virtual machines for agents | yes | of the network at most |
 | Agent programs | no: their rules live inside, next to the agent | of themselves only |
-| Silo | yes | of everything in the computer, under any agent program |
+| Skerne | yes | of everything in the computer, under any agent program |
 
 An agent's part, 24 November 2026: the cell for sandboxes was "no". Some of them now log the
 network decisions at their proxy, or the model requests with their tokens, so the cell says "of the
@@ -53,6 +53,6 @@ network at most". None found records the processes and file changes of the machi
 
 ## polarzero's words, 28 November 2026
 
-Owner, asked whether this is what Silo is for: "Yes roughly". He added that comparing what the
-agent says with what Silo saw is one strong use and not the whole of it. The answer lists it as one
+Owner, asked whether this is what Skerne is for: "Yes roughly". He added that comparing what the
+agent says with what Skerne saw is one strong use and not the whole of it. The answer lists it as one
 of five things the position gives.

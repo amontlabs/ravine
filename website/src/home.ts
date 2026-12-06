@@ -13,8 +13,8 @@ export const VIDEOS = FILMS;
 export const VIDEO_ORDER = FILM_ORDER;
 
 const SPEEDS = [1, 1.25, 1.5, 2] as const;
-const STORAGE_SPEED = 'silo-trilogy-speed';
-const STORAGE_CC = 'silo-trilogy-cc';
+const STORAGE_SPEED = 'skerne-trilogy-speed';
+const STORAGE_CC = 'skerne-trilogy-cc';
 
 type FullscreenDocument = Document & {
   webkitFullscreenEnabled?: boolean;
@@ -1452,7 +1452,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
 /**
  * Links from the comparison band to a primitive row scroll only when the row is not fully shown,
- * then mark the row once with a fading petrol edge without changing the URL hash (so nothing stays
+ * then mark the row once with a fading vermilion edge without changing the URL hash (so nothing stays
  * stuck in `:target`).
  */
 export function mountPrimitiveLinks(doc: Document = document): () => void {

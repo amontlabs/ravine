@@ -8,7 +8,7 @@ An agent's part, 22 November 2026. Today in main one conversation cost 12.30 dol
 The options:
 
 - Build it (recommended). You see what each conversation and each computer spent. It costs a price
-  list for each model, which Silo keeps up to date, and a model it has no price for shows as
+  list for each model, which Skerne keeps up to date, and a model it has no price for shows as
   unknown.
 - Leave it out. You see spend only on the provider's own page, for your whole account. It costs
   spend per computer and per conversation, and the budgets that are built on it.

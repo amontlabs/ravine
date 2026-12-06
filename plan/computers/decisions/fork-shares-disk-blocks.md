@@ -104,7 +104,7 @@ places, and the image was copied while it wrote. The copy was then read back.
   see as a frozen computer. Btrfs did the same work five to six times faster.
 - A qcow2 layer costs the same at any age, but each checkpoint adds a layer to read through, and
   64 KiB of disk per scattered write.
-- APFS clones on the Mac, Silo's first host, may behave like XFS here. That is the measurement to
+- APFS clones on the Mac, Skerne's first host, may behave like XFS here. That is the measurement to
   make next, before the checkpoint's speed target (`speed-budgets`) is written: the same script on
   a Mac, an 8 GiB image, `cp -c` in place of `cp --reflink=always`.
 

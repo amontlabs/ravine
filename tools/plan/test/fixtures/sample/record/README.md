@@ -1,6 +1,6 @@
 # The record
 
-What Silo writes down about a computer, and what it may do with it.
+What Skerne writes down about a computer, and what it may do with it.
 
 ## For
 

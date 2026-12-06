@@ -1,12 +1,12 @@
-# What the model sees when Silo denies one of its tool calls
+# What the model sees when Skerne denies one of its tool calls
 
 - polarzero's model is an agent program's automatic mode, where an error comes back from the tool call, saying it was refused, maybe with a reason.
-- This rewords a line polarzero agreed, the answer of `denied-call-in-the-reply`: "Silo changes the model's reply at the boundary, and records the original and the replacement". That answer stays in force until this one is taken.
+- This rewords a line polarzero agreed, the answer of `denied-call-in-the-reply`: "Skerne changes the model's reply at the boundary, and records the original and the replacement". That answer stays in force until this one is taken.
 - It also rules out turning the call into plain text.
 
 ## What differs from an automatic mode
 
-Who runs the tool. An automatic mode decides inside the agent program, which runs the tools and can answer a call with an error. Silo decides before the agent program: the tool has not run, and nobody has produced a result for that call. The target is the same.
+Who runs the tool. An automatic mode decides inside the agent program, which runs the tools and can answer a call with an error. Skerne decides before the agent program: the tool has not run, and nobody has produced a result for that call. The target is the same.
 
 ## How the error is made to exist
 
@@ -16,7 +16,7 @@ Left for when it is built: `denied-tool-call-mechanism`.
 
 polarzero does not see what differs from an automatic mode: in both, the model sends the tool
 call and receives a refusal. The only difference polarzero sees is where the classifier is: on the
-provider's servers for Claude Code, at the boundary for Silo.
+provider's servers for Claude Code, at the boundary for Skerne.
 
 ## What an automatic mode does, as read on 20 November 2026
 
@@ -33,10 +33,10 @@ agent program does.
 
 ## polarzero's answer (21 November 2026)
 
-Accept that Silo can do this. How is decided later, in the Workshop, and no more time goes to it
+Accept that Skerne can do this. How is decided later, in the Workshop, and no more time goes to it
 now. The scene stays in film 4, as a good example.
 
-The one open point polarzero calls real is Silo sending a request of its own: it is in
+The one open point polarzero calls real is Skerne sending a request of its own: it is in
 `denied-tool-call-mechanism`.
 
 This decision takes the place of `denied-call-in-the-reply`, whose answer named a mechanism: "the

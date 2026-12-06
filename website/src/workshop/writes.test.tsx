@@ -6,7 +6,7 @@ const NOW = Date.parse('2026-11-30T12:00:00Z');
 
 function baseState(fetchedAt = new Date(NOW).toISOString()): LiveState {
   return {
-    repo: 'amontlabs/silo',
+    repo: 'amontlabs/skerne',
     fetchedAt,
     threads: { 'engine-program-and-clients': 10 },
     issues: {

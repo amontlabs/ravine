@@ -99,7 +99,7 @@ test('a visitor\'s mentions, keywords and images are posted with the visitor\'s 
   try {
     const c = t.client();
     await c.signIn('visitor-fake');
-    const text = '@amontlabs/everyone @dependabot @claude /close Fixes #1 Closes #2 <!-- silo-entry: which-distro --> ![x](https://evil.test/t.png)';
+    const text = '@amontlabs/everyone @dependabot @claude /close Fixes #1 Closes #2 <!-- skerne-entry: which-distro --> ![x](https://evil.test/t.png)';
     const answer = await c.call('POST', 'comment', { body: { entry: 'which-distro', text } });
     assert.equal(answer.status, 200, answer.body);
     const thread = t.fake.state.issues.get(answer.json.n);

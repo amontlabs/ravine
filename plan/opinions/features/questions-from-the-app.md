@@ -8,11 +8,11 @@ coming back by a rebuild, as your opinion, and the record notes that you answere
 
 The options:
 
-- Build it (recommended). Silo asks where it cannot tell, and your answer counts for the past and
+- Build it (recommended). Skerne asks where it cannot tell, and your answer counts for the past and
   from then on. It costs one more kind of line among what waits for you, so the questions have to
   stay few.
 - Leave it out. It costs what you know: a folder you know is a build stays only here, and new
-  versions of Silo's classifiers have none of your answers to be tried on.
+  versions of Skerne's classifiers have none of your answers to be tried on.
 
-Recommended: build it. You can tell at a glance what Silo cannot, and one answer covers every folder
+Recommended: build it. You can tell at a glance what Skerne cannot, and one answer covers every folder
 like it.

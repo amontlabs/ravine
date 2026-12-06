@@ -14,7 +14,7 @@ test('the installation token is asked for the one repository, with Issues write 
   fake.installationPermissions = { issues: 'write', metadata: 'read' };
   const result = await run(['doctor', '--json'], { fake, box: sandbox(t) });
   assert.equal(result.code, 0, result.stdout + result.stderr);
-  assert.deepEqual(fake.tokenRequests, [{ repositories: ['silo'], permissions: { issues: 'write', metadata: 'read' } }]);
+  assert.deepEqual(fake.tokenRequests, [{ repositories: ['skerne'], permissions: { issues: 'write', metadata: 'read' } }]);
 });
 
 test('doctor reports an installation that holds more than Issues write and Metadata read, such as Contents write', async (t) => {

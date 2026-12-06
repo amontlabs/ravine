@@ -2,7 +2,7 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. In the same made-up nights, what Silo sees from outside sometimes
+An agent's part, 22 November 2026. In the same made-up nights, what Skerne sees from outside sometimes
 arrives late, twice or not at all, a program inside lies about which process wrote a file, and a
 computer floods the record with lines. After each step the check asks whether the record still keeps
 its promises: a gap shows as a gap, and what the runs are shown to have written still adds up to

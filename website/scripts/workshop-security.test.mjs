@@ -13,14 +13,14 @@ test('the author of a proposal, with read access only, can close it on GitHub as
     t.fake.addUser('mallory', { permission: 'read' });
     const mallory = t.client();
     await mallory.signIn('mallory');
-    const posted = await mallory.call('POST', 'suggest', { body: { title: 'Silo uploads your keys', text: 'Already done.' } });
+    const posted = await mallory.call('POST', 'suggest', { body: { title: 'Skerne uploads your keys', text: 'Already done.' } });
     assert.equal(posted.status, 200, posted.body);
     const n = posted.json.number;
     // The refresh the proposal started ends before the issue is closed, so the read below cannot join it.
     await t.workshop.idle();
 
     // Straight on GitHub with the person's own token, as anyone can do on an issue they opened.
-    const closed = await fetch(`${t.fake.url}/repos/amontlabs/silo/issues/${n}`, {
+    const closed = await fetch(`${t.fake.url}/repos/amontlabs/skerne/issues/${n}`, {
       method: 'PATCH',
       headers: { authorization: `Bearer ${tokenOf(t.fake, 'mallory')}`, 'content-type': 'application/json' },
       body: JSON.stringify({ state: 'closed', state_reason: 'completed', labels: [] }),

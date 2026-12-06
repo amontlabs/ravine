@@ -1,6 +1,6 @@
 {
   "name": "From a run to its conversation",
-  "what": "From a run in Silo's window, one action opens a terminal in the right computer, in the right conversation. Silo's window shows all the work, whichever agent program did it, and the agent program's own app stays where you talk to one agent in one computer.",
+  "what": "From a run in Skerne's window, one action opens a terminal in the right computer, in the right conversation. Skerne's window shows all the work, whichever agent program did it, and the agent program's own app stays where you talk to one agent in one computer.",
   "needs": [
     "agent-programs-reach-every-computer",
     "terminal-from-a-run",
@@ -11,6 +11,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "Going from a run that needs you to its conversation is what Silo's window is for, and it should take one step."
+    "why": "Going from a run that needs you to its conversation is what Skerne's window is for, and it should take one step."
   }
 }

@@ -3,7 +3,7 @@
 ## polarzero's words
 
 - First, on 19 November 2026, of what was then called a plugin: it has a structure that must
-  match what Silo supports. It says when it is triggered, what its input is, where it runs, what
+  match what Skerne supports. It says when it is triggered, what its input is, where it runs, what
   its output is, and the rules, and perhaps the precautions, that come with it. Those are put
   forward at install and accepted explicitly. What happens inside can be anything.
 - On 21 November 2026: "extension" is the word, and "manifest" is the word for what it says of

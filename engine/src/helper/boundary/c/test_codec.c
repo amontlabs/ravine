@@ -9,7 +9,7 @@
 // Compresses `in` into `out` in one of the codings a reply can be in. `flush_every` cuts the
 // stream into pieces that each decode on their own, as a host does for a stream of events; 0
 // compresses it in one piece. Returns the size, or 0 when `out` is too small.
-size_t silo_bench_compress(int kind, const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap, size_t flush_every) {
+size_t skerne_bench_compress(int kind, const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap, size_t flush_every) {
     if (kind == 1 || kind == 2) {
         z_stream z;
         memset(&z, 0, sizeof z);

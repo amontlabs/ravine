@@ -21,7 +21,7 @@ The answer's last sentence was added on 22 November 2026, from these lessons.
 - **The checked build is the shipped build.** Checks and limits behave the same in every build. Only
   optional diagnostics, such as traces and dumps, may be switched off, and no setting can switch off
   a check in a release build. Guillotine compiles its checks out of its fast build and turns its
-  instruction limit off there, so what it tests is not what it ships. In Silo the check script runs
+  instruction limit off there, so what it tests is not what it ships. In Skerne the check script runs
   the build that ships.
   ([source](https://github.com/evmts/guillotine/blob/dbdf61bd7902c726cdfb4cf80d60ed0e02da5663/src/frame/frame.zig#L393))
 - **Checks never wait for an observer.** An invariant check that guards an unchecked step runs

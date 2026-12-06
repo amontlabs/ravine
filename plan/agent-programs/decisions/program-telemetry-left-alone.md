@@ -3,13 +3,13 @@
 ## The choice
 
 An agent's part, 27 November 2026. Claude Code reports usage to Anthropic as it runs. Main's
-network is limited to the hosts you allowed. If the rules Silo proposes leave the reporting host
+network is limited to the hosts you allowed. If the rules Skerne proposes leave the reporting host
 out, Claude Code's model calls reach Anthropic with none of the reports that usually come with
 them. In April 2026 a lead of Claude Code gave, as one reason for acting against other clients
 that used a subscription, that their traffic came without the usual telemetry, in pages another
-agent read on 27 November 2026. A computer of Silo's would then look like one of those clients.
+agent read on 27 November 2026. A computer of Skerne's would then look like one of those clients.
 
-`what-silo-sends-home` is about what Silo itself sends. This entry is about what the vendor's
+`what-silo-sends-home` is about what Skerne itself sends. This entry is about what the vendor's
 program sends.
 
 The options:

@@ -2,7 +2,7 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. A developer who builds a Linux server app installs Silo on a Mac
+An agent's part, 22 November 2026. A developer who builds a Linux server app installs Skerne on a Mac
 and wants main to be Linux: lighter, giving idle memory back, and with more than one fork running
 beside it.
 
@@ -54,7 +54,7 @@ against 88 for a macOS main with the record of model traffic.
 
 An agent's part, from [option B's specs](../../../research/2026-11-25-linux-main/README.md). The fallback above is now specified: the feature
 `computers-linux-main-on-a-mac`, placed after this entry. If it is taken for the first build, the
-answer's last sentence becomes "Silo starts with a Linux main on a Mac", and this entry moves to
+answer's last sentence becomes "Skerne starts with a Linux main on a Mac", and this entry moves to
 the first build's block of the order with it. Counted on #348's tree, that first build needs 96
 open decisions, not the 94 the comparison above gave: `files-through-a-channel` and
 `mac-silo-needs` are needed by a Linux main too.

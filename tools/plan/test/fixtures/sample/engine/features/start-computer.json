@@ -9,7 +9,7 @@
     "precaution-grants-nothing"
   ],
   "surfaces": {
-    "cli": "silo start"
+    "cli": "skerne start"
   },
   "verdict": "take"
 }

@@ -3,7 +3,7 @@
 ## The choice
 
 An agent's part, 30 November 2026 (updating the 25 November entry from #367 and #369). Calling these
-"adapters" blurred the line between Silo's boundary and extensions. Meanwhile, #367 and #369 showed
+"adapters" blurred the line between Skerne's boundary and extensions. Meanwhile, #367 and #369 showed
 that one host (`api.openai.com`) serves both Chat Completions (Aider) and Responses (Codex, Cline,
 OpenCode, Goose), so picking a parser by host picks the wrong one.
 
@@ -14,7 +14,7 @@ The options:
   `/v1/chat/completions`, `generateContent`) and emit raw **facts** (model, tokens, limits, tool
   calls) in MVP with no extension runtime needed. Domain uses (pricing, budgets, audits) and
   custom-API interpreters stay in extensions, which run in their own computers and emit opinions or
-  panels. It costs maintaining a small, fuzzed parser for each standard wire format inside Silo.
+  panels. It costs maintaining a small, fuzzed parser for each standard wire format inside Skerne.
 - Move model-call parsing to an extension. It costs delaying structured model calls behind the
   post-MVP extension runtime, and extensions cannot emit inline boundary **facts** that hard rules
   and budgets trigger on.

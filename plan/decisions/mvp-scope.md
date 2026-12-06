@@ -1,8 +1,8 @@
-# What is in Silo's MVP
+# What is in Skerne's MVP
 
 ## The choice
 
-An agent's part, 28 November 2026. You want to start shipping Silo on your Mac and use it with your
+An agent's part, 28 November 2026. You want to start shipping Skerne on your Mac and use it with your
 agent programs every day, without wading through more than a hundred undecided decisions before
 writing the first line of code.
 
@@ -10,11 +10,11 @@ The options:
 
 - Tight daily-driver MVP with boundary secrets, full Swift Mac app control and one settled API
   (recommended). Settle the engine API first (`mvp-api`), then build the Zig engine, the views-only
-  Swift Mac app and the `silo` command over that same API, a Linux main on your Mac reached over SSH
+  Swift Mac app and the `skerne` command over that same API, a Linux main on your Mac reached over SSH
   with browser sign-in, an outside network boundary (open, limited or closed), plain secret
   placeholder swapping at the boundary, the append-only record, APFS disk checkpoints with restore
   and forks, outside file diffs, model traffic at the boundary, and receipts comparing what an agent
-  claimed with what Silo saw, with copy and export buttons so you can hand a receipt and its record
+  claimed with what Skerne saw, with copy and export buttons so you can hand a receipt and its record
   data to any agent for analysis. It costs deferring tools inside computers, a macOS main, the
   extension runtime, classifiers, precautions, held requests, Nix recipes, non-swap secrets (SSH
   signing, OAuth exchanges, cloud signing) and spend budgets until after MVP.
@@ -37,7 +37,7 @@ polarzero confirmed the Linux-main-first MVP cut and refined it with four points
 - Include plain secret placeholder swapping at the boundary (`secrets-held-outside`).
 - Handle every MVP control and view from the Swift Mac app so you do not have to touch the command
   line.
-- Cut Silo tools inside computers from MVP, and focus instead on copy and export in the interface so
+- Cut Skerne tools inside computers from MVP, and focus instead on copy and export in the interface so
   you can export a full receipt and its relevant record and diff data to give to an agent for
   analysis.
 - Settle the API contract up front (`mvp-api`) and build API-first.

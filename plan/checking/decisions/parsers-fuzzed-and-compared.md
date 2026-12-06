@@ -5,10 +5,10 @@
 An agent's part, 25 November 2026, from #352 (file 11), with #358 and #363. `fuzz-untrusted-parsers` was taken
 by agents, so this replacement is the agents' to take with a judge, and polarzero confirms it or not.
 
-The case: an agent crafts a directory in main's disk that Silo's reader, outside the computer, reads
+The case: an agent crafts a directory in main's disk that Skerne's reader, outside the computer, reads
 as one tree and macOS reads as another. Nothing crashes, so fuzzing for crashes finds nothing, and
-Silo reports changes that are not the ones macOS sees. The boundary has the same case: a request with
-two `Content-Length` headers is one request to Silo and another to the host (#358); #363's strict
+Skerne reports changes that are not the ones macOS sees. The boundary has the same case: a request with
+two `Content-Length` headers is one request to Skerne and another to the host (#358); #363's strict
 reader refused 46 of 46 such requests.
 
 The options:

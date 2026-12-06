@@ -3,7 +3,7 @@
 ## The choice
 
 An agent's part, 22 November 2026. You import Disk watch from a folder. Before anything changes,
-Silo shows that it adds no rules, makes a Linux computer from its recipe, wakes every minute, may
+Skerne shows that it adds no rules, makes a Linux computer from its recipe, wakes every minute, may
 read /work on main and alert you, and that main's files can then reach hooks.slack.com through it.
 You install it on main only, and give it the Slack address its recipe asks for as a secret.
 

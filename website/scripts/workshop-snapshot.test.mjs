@@ -5,8 +5,8 @@ import { createSnapshot, SNAPSHOT } from '../server/snapshot.mjs';
 import { BUDGET } from '../server/workshop.mjs';
 import { count, setup, withBudget } from './workshop-test-support.mjs';
 
-const LIST = /^\/repos\/amontlabs\/silo\/issues$/;
-const COMMENTS = /^\/repos\/amontlabs\/silo\/issues\/comments$/;
+const LIST = /^\/repos\/amontlabs\/skerne\/issues$/;
+const COMMENTS = /^\/repos\/amontlabs\/skerne\/issues\/comments$/;
 // Every issue list page, and one per refresh (the first page of the entries list, read first).
 const allLists = (t) => t.fake.state.requests.filter((r) => r.method === 'GET' && LIST.test(r.path));
 const lists = (t) => allLists(t).filter((r) => r.query.includes('workshop%3Aentry') && /[?&]page=1$/.test(r.query));
@@ -81,7 +81,7 @@ test('changes on GitHub show up after the next refresh; a deleted comment within
     t.fake.editComment(1, t.fake.state.issues.get(1).comments[0].id, 'Edited.');
     t.fake.react(3, 'visitor-fake');
     const fresh = t.fake.addIssue({ title: 'New decision', labels: ['workshop:decision'] });
-    const fresh2 = t.fake.addIssue({ title: 'New entry', body: 'x\n<!-- silo-entry: new-one -->', labels: ['workshop:entry'] });
+    const fresh2 = t.fake.addIssue({ title: 'New entry', body: 'x\n<!-- skerne-entry: new-one -->', labels: ['workshop:entry'] });
     Object.assign(t.fake.state.issues.get(6), { state: 'closed', state_reason: 'not_planned', closed_at: new Date(t.clock.t).toISOString() });
     t.clock.t += 61_000;
     const state = (await settle(t)).json.issues;
@@ -274,8 +274,8 @@ test('the refresh counts against the installation backstop', async () => {
 
 test('an issue taken out of the snapshot stays out when a refresh that read it before swaps in', async () => {
   const thread = {
-    number: 5, title: 'Fork a computer', body: 'Feature.\n\n<!-- silo-entry: fork-computers -->', labels: [{ name: 'workshop:entry' }],
-    state: 'open', user: { login: 'silo-workshop[bot]', type: 'Bot' }, created_at: '2026-11-20T12:00:00Z', html_url: 'https://github.com/amontlabs/silo/issues/5',
+    number: 5, title: 'Fork a computer', body: 'Feature.\n\n<!-- skerne-entry: fork-computers -->', labels: [{ name: 'workshop:entry' }],
+    state: 'open', user: { login: 'skerne-workshop[bot]', type: 'Bot' }, created_at: '2026-11-20T12:00:00Z', html_url: 'https://github.com/amontlabs/skerne/issues/5',
     comments: 0, reactions: { '+1': 0 },
   };
   let clock = Date.parse('2026-11-20T12:00:00Z');
@@ -286,7 +286,7 @@ test('an issue taken out of the snapshot stays out when a refresh that read it b
     else if (url.includes('workshop%3Aentry')) listed?.();
     return { status: 200, data: url.includes('workshop%3Aentry') ? [thread] : [], headers: new Headers() };
   };
-  const snapshots = createSnapshot({ repo: 'amontlabs/silo', request, now: () => clock });
+  const snapshots = createSnapshot({ repo: 'amontlabs/skerne', request, now: () => clock });
   assert.ok(snapshots.stateAnswer((await snapshots.read()).snapshot).issues[5]);
 
   // A refresh begins and reads the list with #5 in it; its comments are held back.

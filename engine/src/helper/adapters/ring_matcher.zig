@@ -2,7 +2,7 @@
 //! `matching-reports-to-facts-v2`, `file-changes-from-outside-v2`).
 //!
 //! Reports come from the report rings (`helper_daemon.ring_drain`), one `Record` at a time, each
-//! decoded field by field as Silo's kernel writes it (`vm/kernel/patches/0001` to `0007`):
+//! decoded field by field as Skerne's kernel writes it (`vm/kernel/patches/0001` to `0007`):
 //!
 //!   kind          report pser    what the matcher is told
 //!   fork          tid (creator)  child = pser, thread = SILO_F_THREAD
@@ -779,7 +779,7 @@ fn isEmpty(stop: ring_drain.Stop) bool {
 
 /// setattr's size is cut at 2^48 - 1: that value says only "this or more".
 const size_limit: u64 = (1 << 48) - 1;
-/// blkwrite's ways (`enum silo_blk_op`): write, discard, secure erase, zero-out, punch.
+/// blkwrite's ways (`enum skerne_blk_op`): write, discard, secure erase, zero-out, punch.
 const blk_ways = 4;
 const ip_tcp = 6;
 const ip_udp = 17;

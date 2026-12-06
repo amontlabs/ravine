@@ -11,7 +11,7 @@ The options:
   restart the engine looks at what really exists, then finishes the fork or removes what the fork
   had created so far, and nothing else. You never find half a fork. It costs a write to disk per
   step, and sometimes asking again for something that was rolled back.
-- Report what is left. After the restart Silo lists what it found half-made, and you clean up. It is
+- Report what is left. After the restart Skerne lists what it found half-made, and you clean up. It is
   simpler to build. It costs you the cleaning, the disk the leftovers use, and a half-made computer
   whose rules may not all be in place.
 

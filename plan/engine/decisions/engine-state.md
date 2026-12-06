@@ -35,7 +35,7 @@ The answer's last sentence was added on 22 November 2026, from these lessons.
 ## The alternatives, and the check (27 November 2026)
 
 An agent's part. A second agent, as judge, read this entry on its own and found it is about how
-Silo is built, so agents may take it once the entries it needs are taken (`owners-part-on-engine`).
+Skerne is built, so agents may take it once the entries it needs are taken (`owners-part-on-engine`).
 
 - Objects linked by pointers. It costs saving and replaying the state byte for byte.
 - An embedded database. It costs a dependency and allocation in the core.

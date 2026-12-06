@@ -8,10 +8,10 @@ install`.
 
 The options:
 
-- A rule you can set (recommended). You set an age, such as seven days, and Silo refuses any younger
+- A rule you can set (recommended). You set an age, such as seven days, and Skerne refuses any younger
   package from the registries the rule names. It costs a fix published today, which waits until it
-  is old enough unless you allow it by name. It also costs Silo reading the traffic to those
-  registries, which can break a package manager that does not accept Silo's certificate.
+  is old enough unless you allow it by name. It also costs Skerne reading the traffic to those
+  registries, which can break a package manager that does not accept Skerne's certificate.
 - Left to the package managers. pnpm, npm, Yarn and uv each have this setting. It costs the point of
   the rule: an agent with full access changes the setting or fetches the package by hand.
 
@@ -51,13 +51,13 @@ What it means for the rule:
   it there.
 - For pnpm, yarn and bun, the same registry gives no age, because they ask for the short form. The
   whole document is 2 to 3 times larger (`express`: 824 KB against 343 KB). The boundary has to ask
-  the registry for it separately, or change what the program asked for. Silo changes traffic it
+  the registry for it separately, or change what the program asked for. Skerne changes traffic it
   reads in one way only, and only model traffic (`what-silo-changes-in-traffic`), so it asks
   separately.
 - For Go, the time from the proxy is not the publish time. A version published today can carry a
   commit from years ago, so a rule that trusts it can be fooled at no cost. The time the proxy first
   saw a version is in the feed of `index.golang.org`, which can only be read in order, not asked
-  per module. How Silo reads a trustworthy Go age is still to find out.
+  per module. How Skerne reads a trustworthy Go age is still to find out.
 - For RubyGems, the age is in `/api/v1/versions/<gem>.json` (`created_at`), which `gem` does not
   ask for. For Maven Central, it is in the files' `Last-Modified`, or in Central's search service.
 - So the boundary asks each registry for the age itself, from one source per registry, and keeps

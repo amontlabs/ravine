@@ -11,7 +11,7 @@ freshness to checkpoint cadence unnecessarily.
 The options:
 
 - Stream committed disk transactions / compare-only marks from the block write hook, reconciled at
-  checkpoints (recommended). Silo already hooks every `virtio-blk` write in `libkrun` and reads
+  checkpoints (recommended). Skerne already hooks every `virtio-blk` write in `libkrun` and reads
   checksum-verified ext4 `jbd2` journals. Copying write payloads for journal extents only (~2 to 5%
   of disk writes) lets a host thread emit file facts within seconds of each commit (and immediately
   on `fsync`), keyed by `(inode, generation)` so renames are exact, with checkpoints kept purely for
@@ -43,7 +43,7 @@ filesystems, compare-only temporary disk marks and live `jbd2` journal tapping:
   alone. Blocks written outside any file, metadata or journal are flagged so books balance at block
   level too.
 - polarzero chose to benchmark the live `jbd2` commit tap right away alongside compare-only marks so
-  Silo can ship the stronger option directly if it passes the overhead bar, paired with the built-in
+  Skerne can ship the stronger option directly if it passes the overhead bar, paired with the built-in
   Linux kernel report ring (`processes-from-inside-linux`) to cover in-memory and short-lived files
   as reports.
 
@@ -206,8 +206,8 @@ trial's code is.
 
 Agent, 24 November 2026, from [the build specs of the first
 build](../../../research/2026-11-24-first-build-specs/README.md). The spec of step 5 builds #352's
-reader (files 09 and 11): Silo's own, never a mount, run in a process with no rights, comparing by
-leaf address, and a gap for a disk it cannot read. It finds one more need: `silo look` and `silo
+reader (files 09 and 11): Skerne's own, never a mount, run in a process with no rights, comparing by
+leaf address, and a gap for a disk it cannot read. It finds one more need: `skerne look` and `skerne
 put-back` read file contents, with APFS's compression, which the metadata-only reader of #352 does
 not. It writes a rename as a delete and a create, as `file-changes-in-the-record` says, with the
 APFS object id on both lines so they can be joined later.
@@ -281,4 +281,4 @@ An agent's part, 2 December 2026, from `research/2026-12-01-vm-kernel-wave2-coun
 - `parsers-fuzzed-and-compared` (after MVP) asks that a parser of a format another program reads
   refuse any input that program could read differently. This decision does not need it: a directory
   whose hashed index and linear entries disagree reads one way to the computer's kernel and another
-  to Silo's reader (`research/2026-12-01-plan-and-threat-model-audit`).
+  to Skerne's reader (`research/2026-12-01-plan-and-threat-model-audit`).

@@ -1,9 +1,9 @@
-# A value shaped like a secret that Silo was not given
+# A value shaped like a secret that Skerne was not given
 
 ## The choice
 
 An agent's part, 25 November 2026. An agent runs `cat .env` in main. The file holds an AWS access
-key that you put there yourself, not through Silo's prompt, so by `secret-entry` it is not a
+key that you put there yourself, not through Skerne's prompt, so by `secret-entry` it is not a
 secret. The agent sends the file's text to the model, and the record keeps that request. The key
 now sits in the record for as long as the record keeps the message.
 

@@ -7,7 +7,7 @@
 //! its times, the receipts' lines and every form a receipt is written in from them, the names of
 //! the record's directories, the vault's redaction of any text, the escaping of any text
 //! (`io/printable.zig` and the JSON encoder's strings), which never lets a control or an
-//! invisible character reach a terminal, and the `silo` command's command line, the times it is
+//! invisible character reach a terminal, and the `skerne` command's command line, the times it is
 //! given, a record line it writes for a person and a secret's value it reads from a descriptor.
 //! Each target reads any bytes without a crash, a hang or a broken assertion, and what it reads
 //! whole it writes back the same. `zig build test` runs every target on its corpus;
@@ -601,10 +601,10 @@ fn sameJson(a: std.mem.Allocator, x: []const u8, y: []const u8) !bool {
 }
 
 /// The headings a receipt's Markdown has of its own, each once.
-const own_headings = [_][]const u8{ "## Facts", "### Model calls", "### Tool calls", "### File changes", "### Hosts", "### Gaps in the record", "### Changes made by Silo", "## Reports (unverified)", "## Diffs", "## Record" };
+const own_headings = [_][]const u8{ "## Facts", "### Model calls", "### Tool calls", "### File changes", "### Hosts", "### Gaps in the record", "### Changes made by Skerne", "## Reports (unverified)", "## Diffs", "## Record" };
 
 /// The lines of a receipt's Markdown that are neither a heading, an item, a row nor in a fence.
-const own_prose = [_][]const u8{ "", "None.", "Seen by Silo from outside the computer.", "What programs inside the computer said about themselves. Silo has not checked them." };
+const own_prose = [_][]const u8{ "", "None.", "Seen by Skerne from outside the computer.", "What programs inside the computer said about themselves. Skerne has not checked them." };
 
 /// Fails unless `md` is a receipt's Markdown in the engine's own shape, whatever the record held:
 /// nothing a terminal must not show and no `<`; its first line the title; every other line one
@@ -868,7 +868,7 @@ fn fuzzNames(_: void, smith: *Smith) anyerror!void {
 test "fuzz: the names of the record's directories and files" {
     var corpus: std.ArrayList([]const u8) = .empty;
     defer freeCorpus(&corpus);
-    for ([_][]const u8{ "c1", "c18446744073709551615", "engine", "000001.silorec", "c0", "c-1" }) |name| try entry(&corpus, name);
+    for ([_][]const u8{ "c1", "c18446744073709551615", "engine", "000001.skernerec", "000001.silorec", "c0", "c-1" }) |name| try entry(&corpus, name);
     try testing.fuzz({}, fuzzNames, .{ .corpus = corpus.items });
 }
 
@@ -1167,8 +1167,8 @@ fn checkRedact(comptime redact: fn (*const loop.secret_vault.Vault, std.mem.Allo
     const rest = try gpa.dupe(u8, out);
     defer gpa.free(rest);
     var at: usize = 0;
-    while (std.mem.indexOfPos(u8, rest, at, "silo-secret-")) |i| {
-        var end = i + "silo-secret-".len;
+    while (std.mem.indexOfPos(u8, rest, at, "skerne-secret-")) |i| {
+        var end = i + "skerne-secret-".len;
         while (end < rest.len and std.ascii.isDigit(rest[end])) end += 1;
         @memset(rest[i..end], cut);
         at = end;
@@ -1213,7 +1213,7 @@ fn redactCorpus(corpus: *std.ArrayList([]const u8)) !void {
     const cases = [_][3][]const u8{
         .{ "hunter2", "", "https://x/?a=hunter2&b=aHVudGVyMg&c=aHVudGVyMg==" },
         .{ "a\"b\\c", "b\\c+/", "{\"v\":\"a\\\"b\\\\c\"} b\\c+/ YVwiYlxj" },
-        .{ "abcd", "cdef", "xxabcdefyy silo-secret-1 abcdabcd" },
+        .{ "abcd", "cdef", "xxabcdefyy skerne-secret-1 abcdabcd" },
         .{ "~~~???", "?", "fn5+Pz8/ fn5-Pz8_ ~~~???" },
     };
     for (cases) |case| {
@@ -1246,7 +1246,7 @@ test "fuzz: the vault's redaction of any text, with any two values" {
 fn checkScope(seg: []const u8, head: ?[]const u8) !void {
     var sim: SimSys = .init(gpa, .{});
     defer sim.deinit();
-    sim.writeDurable("/r/c1/000001.silorec", seg);
+    sim.writeDurable("/r/c1/000001.skernerec", seg);
     if (head) |h| sim.writeDurable("/r/c1/head", h);
     const ops = sim.ops();
     const report = try recorder.verifyWithSys(gpa, &ops, "/r/c1", 1);
@@ -1386,7 +1386,7 @@ fn checkCommandLine(comptime parseFn: fn ([]const []const u8) command.parse.Requ
             }
         },
         .version, .llms, .schema => {},
-        // `silo proxy`: the id is a computer's, never zero.
+        // `skerne proxy`: the id is a computer's, never zero.
         .proxy => |p| if (p.computer == 0) return error.RequiredMissing,
     }
 }
@@ -1401,7 +1401,7 @@ fn fuzzCommandLine(_: void, smith: *Smith) anyerror!void {
     try checkCommandLine(command.parse.parse, words, &out);
 }
 
-test "fuzz: the command line of silo" {
+test "fuzz: the command line of skerne" {
     var corpus: std.ArrayList([]const u8) = .empty;
     defer freeCorpus(&corpus);
     for ([_][]const u8{
@@ -1431,7 +1431,7 @@ fn fuzzCommandTime(_: void, smith: *Smith) anyerror!void {
     try testing.expectEqual(@as(?i64, t), command.time.parse(json.rfc3339(&out, t)));
 }
 
-test "fuzz: a time given to silo" {
+test "fuzz: a time given to skerne" {
     var corpus: std.ArrayList([]const u8) = .empty;
     defer freeCorpus(&corpus);
     for ([_][]const u8{ "2026-11-30T09:00:00Z", "2025-11-28T19:20:41.123456789Z", "2025-11-28T20:20:41.1+01:00", "2262-04-11T23:47:16.854775807Z", "1970-01-01T00:00:00z" }) |t| try entry(&corpus, t);
@@ -1692,7 +1692,7 @@ test "a head that names a line its segment does not hold is damage to the writer
     try checkScope(seg.items, wrong);
     var sim: SimSys = .init(gpa, .{});
     defer sim.deinit();
-    sim.writeDurable("/r/c1/000001.silorec", seg.items);
+    sim.writeDurable("/r/c1/000001.skernerec", seg.items);
     sim.writeDurable("/r/c1/head", wrong);
     const ops = sim.ops();
     try testing.expect((try recorder.verifyWithSys(gpa, &ops, "/r/c1", 1)).outcome != .intact);

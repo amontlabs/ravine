@@ -17,14 +17,14 @@ The options:
   wrong holds and alerts, on real work.
 
 Recommended: build it. Spam filters and fraud checks are tried on past data before they go live for
-the same reason, and Silo already keeps the past.
+the same reason, and Skerne already keeps the past.
 
 ## Notes
 
 Set aside for later by polarzero. The text, put forward before:
 
 > **What it does.** This is measured. Because the record is kept, an added classifier can be run
-> against recorded history before it goes live. Silo replays the past to it in a fresh computer
+> against recorded history before it goes live. Skerne replays the past to it in a fresh computer
 > and shows its receipt: which opinions it gave, which calls it made, where it tried to connect.
 > Your own answers give it a score.
 

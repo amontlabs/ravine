@@ -46,7 +46,7 @@ pub fn make() error{TestUnexpectedResult}!TestDir {
     var out: TestDir = .{ .buf = undefined, .len = 0 };
     var rnd: [8]u8 = undefined;
     sys.randomBytes(&rnd) catch return error.TestUnexpectedResult;
-    const p = sys.pathZ(&out.buf, "/tmp/silo-ssh-{x}", .{std.mem.readInt(u64, &rnd, .little)}) catch return error.TestUnexpectedResult;
+    const p = sys.pathZ(&out.buf, "/tmp/skerne-ssh-{x}", .{std.mem.readInt(u64, &rnd, .little)}) catch return error.TestUnexpectedResult;
     out.len = p.len;
     sys.mkdirExclusive(p) catch return error.TestUnexpectedResult;
     return out;

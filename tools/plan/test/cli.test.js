@@ -225,7 +225,7 @@ test('show on a part: its taken entries as ids, then the ones with no verdict in
     assert.deepEqual(record.properties[0], { id: 'rule-reads-only-facts', says: 'A rule reads only facts.' });
     const text = (await run(root, ['show', 'record'])).out;
     assert.match(text, /^Taken: 0\.$/m);
-    assert.match(text, /^next {2}losses-show {2}decision {2}answered {3}What does the record say when Silo missed something\?$/m);
+    assert.match(text, /^next {2}losses-show {2}decision {2}answered {3}What does the record say when Skerne missed something\?$/m);
     assert.match(text, /^Properties:\n {2}rule-reads-only-facts: A rule reads only facts\.$/m);
 
     assert.equal((await run(root, ['show', 'engine', '--all'])).code, 2);
@@ -619,7 +619,7 @@ test('rule 11: the owner\'s verdict after the change lifts the rule; a later pla
     const name = 'record/decisions/losses-show.json';
     // On the branch: the verdict cleared and the question changed, then dropped again by the owner.
     const { verdict: _verdict, ...entry } = readJson(root, name);
-    writeJson(root, name, { ...entry, asks: 'What does the record say when Silo missed a fact?' });
+    writeJson(root, name, { ...entry, asks: 'What does the record say when Skerne missed a fact?' });
     git(root, 'commit', '-q', '-am', 'Reword losses-show');
     assert.equal((await run(root, ['check'])).code, 0);
     const dropped = await run(root, ['drop', 'losses-show']);
@@ -627,7 +627,7 @@ test('rule 11: the owner\'s verdict after the change lifts the rule; a later pla
     const ok = await run(root, ['check']);
     assert.equal(ok.code, 0, ok.out + ok.err);
     // A plain edit of the text after the owner's verdict: uncommitted, then committed.
-    writeJson(root, name, { ...readJson(root, name), asks: 'What does the record say when Silo missed a report?' });
+    writeJson(root, name, { ...readJson(root, name), asks: 'What does the record say when Skerne missed a report?' });
     const edited = JSON.parse((await run(root, ['check', '--json'])).out);
     assert.deepEqual(edited.errors.map((e) => `${e.file} ${e.field}`), [`plan/${name} asks`]);
     git(root, 'commit', '-q', '-am', 'Reword again');

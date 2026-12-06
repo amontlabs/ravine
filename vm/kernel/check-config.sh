@@ -60,4 +60,4 @@ awk '
     }
     exit failed
   }
-' "$here/silo-arm64.config" "$1"
+' "$here/skerne-arm64.config" "$1"

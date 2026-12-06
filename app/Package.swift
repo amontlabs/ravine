@@ -8,44 +8,44 @@ import PackageDescription
 // any checkout of the repository builds without a path of one machine. The archive is passed by
 // its path, so the linker takes it and no other library of the same name.
 let appDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-let engineArchive = appDirectory.appendingPathComponent(".zig-out/lib/libsilo_client.a").path
+let engineArchive = appDirectory.appendingPathComponent(".zig-out/lib/libskerne_client.a").path
 
 let package = Package(
-    name: "Silo",
+    name: "Skerne",
     platforms: [.macOS(.v15)],
     products: [
-        .library(name: "SiloClient", targets: ["SiloClient"]),
-        .library(name: "SiloAppCore", targets: ["SiloAppCore"]),
-        .library(name: "SiloAppUI", targets: ["SiloAppUI"]),
-        .executable(name: "SiloApp", targets: ["SiloApp"]),
+        .library(name: "SkerneClient", targets: ["SkerneClient"]),
+        .library(name: "SkerneAppCore", targets: ["SkerneAppCore"]),
+        .library(name: "SkerneAppUI", targets: ["SkerneAppUI"]),
+        .executable(name: "SkerneApp", targets: ["SkerneApp"]),
     ],
     targets: [
         // The C interface of the engine's client as a module: the header installed in
         // `app/.zig-out/include` with the archive, so the two are always of one build.
-        .target(name: "CSiloClient"),
+        .target(name: "CSkerneClient"),
         .target(
-            name: "SiloClient",
-            dependencies: ["CSiloClient"],
+            name: "SkerneClient",
+            dependencies: ["CSkerneClient"],
             linkerSettings: [.unsafeFlags([engineArchive])]
         ),
         // The store and the view models: everything the views read, and no view.
-        .target(name: "SiloAppCore", dependencies: ["SiloClient"]),
+        .target(name: "SkerneAppCore", dependencies: ["SkerneClient"]),
         // The views, the scenes and the app's delegate: everything the app shows, apart from the
         // program, so tests can import them.
-        .target(name: "SiloAppUI", dependencies: ["SiloClient", "SiloAppCore"]),
-        // The program alone: its `@main` type shows the scenes of `SiloAppUI`.
-        .executableTarget(name: "SiloApp", dependencies: ["SiloClient", "SiloAppCore", "SiloAppUI"]),
-        // What test targets share: the gate that runs one suite at a time on `libsilo_client`.
-        .target(name: "SiloTestSupport", path: "Tests/SiloTestSupport"),
+        .target(name: "SkerneAppUI", dependencies: ["SkerneClient", "SkerneAppCore"]),
+        // The program alone: its `@main` type shows the scenes of `SkerneAppUI`.
+        .executableTarget(name: "SkerneApp", dependencies: ["SkerneClient", "SkerneAppCore", "SkerneAppUI"]),
+        // What test targets share: the gate that runs one suite at a time on `libskerne_client`.
+        .target(name: "SkerneTestSupport", path: "Tests/SkerneTestSupport"),
         .testTarget(
-            name: "SiloClientTests",
-            dependencies: ["SiloClient", "SiloTestSupport"],
+            name: "SkerneClientTests",
+            dependencies: ["SkerneClient", "SkerneTestSupport"],
             resources: [.copy("Fixtures")]
         ),
-        .testTarget(name: "SiloAppTests", dependencies: ["SiloAppCore", "SiloClient", "SiloAppUI"]),
+        .testTarget(name: "SkerneAppTests", dependencies: ["SkerneAppCore", "SkerneClient", "SkerneAppUI"]),
         // End to end: the store, the client and the library against real engine programs, which
         // `Scripts/build-engine-lib.sh` and `zig build e2e-engine` build into `app/.zig-out`.
-        .testTarget(name: "SiloE2ETests", dependencies: ["SiloAppCore", "SiloClient", "SiloTestSupport"]),
+        .testTarget(name: "SkerneE2ETests", dependencies: ["SkerneAppCore", "SkerneClient", "SkerneTestSupport"]),
     ],
     swiftLanguageModes: [.v6]
 )

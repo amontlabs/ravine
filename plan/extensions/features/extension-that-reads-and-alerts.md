@@ -8,9 +8,9 @@ node_modules at 14:10.
 
 The options:
 
-- Build it (recommended). You add checks Silo does not ship, written by you or by anyone. It costs a
+- Build it (recommended). You add checks Skerne does not ship, written by you or by anyone. It costs a
   computer that runs for each such extension, and a line in the record for each read and each alert.
-- Leave it out. Silo alerts you only on what Silo itself knows to look for. It costs every check
+- Leave it out. Skerne alerts you only on what Skerne itself knows to look for. It costs every check
   particular to your work: a disk limit, spend by project, a run that writes where it should not.
 
 Recommended: build it. Watching a lot of work your own way is the first thing extensions are for,

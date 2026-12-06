@@ -12,7 +12,7 @@ The options:
 
 - Keep recording (recommended). The recorder leaves the damaged segment as it is, starts a new one
   after the last line it could read, and writes a fact naming the damaged segment and the place.
-  `silo verify` names the damage until you look at it, and the first screen says it. It costs a
+  `skerne verify` names the damage until you look at it, and the first screen says it. It costs a
   record that carries on past a damage nobody has looked at yet.
 - Stop until you look. The recorder refuses to start. Under `enforcing-and-recording`, every
   computer then stops getting anything that needs a new decision, and the engine refuses calls with
@@ -30,7 +30,7 @@ where a sector did not arrive, or a later sector without an earlier one. A simul
 writer through 4,100 power cuts per model, with every flush `F_FULLFSYNC`, lost no acknowledged line,
 but the start took 119 of those states for damage, since the bad frame was not the last thing in
 the file. With the recommended option, each such power cut would leave a damaged segment that
-`silo verify` and the first screen show until you look.
+`skerne verify` and the first screen show until you look.
 
 A rule tells the two apart: in the last segment, a bad frame or a line that does not follow, after
 the line the head on disk names, is a write that was never acknowledged. The start cuts it, keeps

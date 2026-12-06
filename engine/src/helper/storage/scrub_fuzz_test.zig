@@ -15,7 +15,7 @@ const testing = std.testing;
 const gpa = testing.allocator;
 const bs = image.block_size;
 const blocks = 40;
-const token = "SILOTOKEN-";
+const token = "SKERNETOK-";
 
 fn take(smith: *Smith, buf: []u8) struct { data: []const u8, knob: u64 } {
     const n = smith.sliceWithHash(buf, 0x5401);

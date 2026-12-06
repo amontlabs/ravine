@@ -27,7 +27,7 @@ async function idsIn(dir, kinds) {
 }
 const escape = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-const dir = await mkdtemp(join(tmpdir(), 'silo-prerender-'));
+const dir = await mkdtemp(join(tmpdir(), 'skerne-prerender-'));
 const dist = join(dir, 'dist');
 test.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -46,7 +46,7 @@ test('the built page holds the Workshop header, views switch, propose button, an
   assert.match(root, />Features<\/button>/);
   assert.match(root, />Technical<\/button>/);
   assert.match(root, /\+ Propose<\/button>/);
-  // The sample plan lacks Silo's 13 parts, so it renders the card stack without the Silo SVG diagram.
+  // The sample plan lacks Skerne's 13 parts, so it renders the card stack without the Skerne SVG diagram.
   assert.doesNotMatch(root, /ws-map-svg/);
   assert.match(root, /ws-mobile-parts is-always/);
   for (const part of parts) {
@@ -91,11 +91,16 @@ test('the page never waits on fonts, and preloads only the serif italic, sans an
   assert.doesNotMatch(html, /DOMContentLoaded/);
 });
 
-test('prepare-vercel takes the new build output', async () => {
+test('prepare-vercel takes the new build output and writes legacy-host redirects', async () => {
   const outputDir = join(dir, '.vercel', 'output');
-  await prepareVercel({ siteDir: website, distDir: dist, outputDir });
+  const { config } = await prepareVercel({ siteDir: website, distDir: dist, outputDir });
   const served = await readFile(join(outputDir, 'static', 'workshop', 'index.html'), 'utf8');
   assert.equal(served, html);
+  for (const host of ['silo.amontlabs.com', 'silo.polarzero.xyz', 'www.skerne.dev']) {
+    const rule = config.routes.find((r) => r.status === 308 && r.has?.some((h) => h.type === 'host' && h.value === host));
+    assert.ok(rule, `308 redirect for ${host}`);
+    assert.equal(rule.headers.Location, 'https://skerne.dev/$1');
+  }
 });
 
 test('a prerender that cannot place the markup fails, and leaves the page as it was', async () => {

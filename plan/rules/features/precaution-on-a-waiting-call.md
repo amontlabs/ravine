@@ -10,7 +10,7 @@ extension answers "hold", and you get an ask that shows its opinion.
 The options:
 
 - Build it (recommended). A call the extension refuses does not run. It costs time on every tool
-  call and whatever the extension spends to form its answer, which you pay. It works only where Silo
+  call and whatever the extension spends to form its answer, which you pay. It works only where Skerne
   can read the model traffic, and it can be fooled by a bad action cut into harmless steps.
 - Leave it out. An extension can still pause a computer after the fact. It costs the first bad call,
   which has run by then.
@@ -32,7 +32,7 @@ The flaw that `no-detour` names, a rule that counts denials, likely touches
 
 ## How a denial is made
 
-An agent's part, 23 November 2026. Silo passes the reply on unchanged, and the probe makes the
+An agent's part, 23 November 2026. Skerne passes the reply on unchanged, and the probe makes the
 denied call fail inside the computer (`denied-tool-call-mechanism`). Denying a tool call is a
 precaution's, never a rule's (`rule-on-a-tool-calls-text`), so this feature now needs what
 `denied-tool-calls` needed, and that feature is proposed for a drop.
@@ -45,7 +45,7 @@ An agent's part, 2 December 2026, from `research/2026-12-01-rules-precautions-ex
 `research/2026-12-01-plan-and-threat-model-audit`.
 
 - **A wait that ends with no opinion holds the request for you, or denies it.** It is never left to
-  the rules, whatever ended it: Silo's limit on the wait, the classifier at its limit of commands,
+  the rules, whatever ended it: Skerne's limit on the wait, the classifier at its limit of commands,
   the classifier's computer stopped, or the recorder's limit on its command. The guest chooses the
   second by sending two requests at once, and with "left to the rules" every request then passes as
   if no precaution were set (TLC, 3 to 6 states). "Hold for you" also keeps the request passable on

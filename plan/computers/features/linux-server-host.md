@@ -2,16 +2,16 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. You run Silo on a Linux server with 128 GB of memory. Twenty
+An agent's part, 22 November 2026. You run Skerne on a Linux server with 128 GB of memory. Twenty
 forks of a Linux main try twenty fixes at once, on Intel processors, and you follow them from your
 Mac.
 
 The options:
 
-- Build it (recommended). Silo runs computers on a Linux server as on a Mac. It costs a second host
-  system to build and test, and a way into Silo from your Mac to the server that has to be guarded.
-- Leave it out. Silo runs only on your Mac. It costs the many-forks case and Intel Linux computers,
-  and it goes back on what polarzero decided: that Silo also runs on Linux, and that computers run on a
+- Build it (recommended). Skerne runs computers on a Linux server as on a Mac. It costs a second host
+  system to build and test, and a way into Skerne from your Mac to the server that has to be guarded.
+- Leave it out. Skerne runs only on your Mac. It costs the many-forks case and Intel Linux computers,
+  and it goes back on what polarzero decided: that Skerne also runs on Linux, and that computers run on a
   server after your own machine.
 
 Recommended: build it, in its later stage. A Mac holds a few computers, and a server is where the
@@ -23,7 +23,7 @@ An agent's part, 24 November 2026. Measured in a Linux cloud container and read 
 project's documentation; the scripts and every number are in `research/2026-11-24-linux-host/`.
 Nothing here changes the recommendation above.
 
-- **KVM.** Every virtual machine monitor Silo could use needs `/dev/kvm` on Linux. That rules out
+- **KVM.** Every virtual machine monitor Skerne could use needs `/dev/kvm` on Linux. That rules out
   most cloud sandboxes: the container these measurements ran in has KVM's modules in its kernel
   and no `/dev/kvm`. A host is a workstation, a rented dedicated server, a cloud "metal" instance,
   or a cloud virtual machine with nested virtualization on: AWS added it in February 2026 on Intel
@@ -57,6 +57,6 @@ can be decided one by one:
 - The network: `computer-known-by-its-link` (on a shared bridge, a computer that took a stopped
   computer's address got its owner's cloud token), `host-out-of-reach`.
 - Secrets and records: `secrets-on-a-shared-host`, `records-on-a-shared-host`. The host's
-  administrator can read both, and Silo says so.
+  administrator can read both, and Skerne says so.
 - Spend: `pooled-budget-ledger`, exact on one host.
 - Size: `team-host-size`, 128 GB, 16 cores and 4 TB for five.
