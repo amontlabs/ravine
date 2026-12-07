@@ -1,6 +1,15 @@
 # Ravine in one sentence
 
-The wording is proposed. The design behind it is agreed.
+The wording was settled by polarzero on 7 December 2026 to match the finalized home page
+(`website/index.html`):
+
+> Computers for agents, built on deterministic primitives. Give your agents full autonomy in
+> isolated macOS and Linux computers you can rewind and fork, while Ravine controls traffic and
+> secrets, keeps untamperable logs and lets you build any workflow on top.
+
+The earlier 2 December draft ("Ravine runs your usual agents and tools in isolated macOS and Linux
+computers, sitting outside their reach as a composable base.") ended on a passive tack-on and left
+out rewind/fork, traffic/secret control, untamperable logs, and workflows built on top.
 
 The design record follows the sentence with: "The computer is a virtual machine on your Mac. It
 runs macOS or Linux. Nothing of yours is inside unless you put it there."

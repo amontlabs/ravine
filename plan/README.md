@@ -287,8 +287,8 @@ These keys hold ids of other items, or paths. The check refuses an id that does 
 ### States
 
 The tool gives each entry a state internally. On the public Workshop, features show as Built,
-Building, or Planned; guarantees show as Validated or Not yet; and decisions show as Decided or Open
-(`workshop-status-words`). `by` changes no state.
+Building, or Planned; properties show as Checked or Not yet; and decisions show as Decided or Open
+(`workshop-property-words`). `by` changes no state.
 
 | Kind | State | When | The Workshop says |
 |---|---|---|---|

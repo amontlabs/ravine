@@ -13,40 +13,36 @@ agent controls. Stacking probabilistic guesses on top of a probabilistic agent y
 behavior; placing deterministic hooks inside the guest still leaves them within reach of an agent
 with full access. Neither gives ground truth or a boundary that holds.
 
-| | Probabilistic (guesses) | Deterministic (exact rules and facts) |
+| | Probabilistic (guesses) | Deterministic (rules and facts) |
 |---|---|---|
 | **Inside** (agent can reach or bypass) | Auto-mode classifiers, prompt rules, agent self-summaries | In-guest hooks, local command allowlists |
-| **Outside** (agent cannot reach or alter) | External LLM judges watching logs | **Ravine**: isolated computers with untamperable, deterministic primitives outside |
+| **Outside** (agent cannot reach or alter) | External LLM classifiers watching logs | **Ravine**: isolated computers with untamperable, deterministic primitives outside |
 
-Ravine treats agents as untrusted tools and separates raw autonomy inside from predictable,
-deterministic control outside. Your usual agents and tools run with full access inside isolated
-macOS and Linux computers (`full-access-inside`, `computers-are-peers`), while Ravine stays strictly
-outside the network and virtual disk edges where nothing inside can reach (`one-position`). From
-that one position, Ravine provides untamperable, deterministic, composable primitives: isolated
-computers, an outside record that separates facts from inside reports and opinions, exact boundary
-rules, secrets kept off the computer, and copy-on-write checkpoints and forks (`record`, `boundary`,
-`the-shape`).
+Ravine treats agents as untrusted tools and separates full autonomy inside from deterministic
+control outside. Agents get full access inside isolated macOS and Linux computers
+(`full-access-inside`, `computers-are-peers`), while Ravine controls the network and virtual disk
+boundary from outside the VM where nothing inside can read or alter it (`one-position`). From that
+position, Ravine exposes composable primitives: isolated computers, an outside record that separates
+facts from inside reports and opinions, boundary rules, off-computer secrets, and copy-on-write
+checkpoints and forks (`record`, `boundary`, `the-shape`).
 
 ## Positioning
 
 Ravine is open-source runtime containment and deterministic control infrastructure for autonomous
-agents, not a convenience wrapper around local virtual machines.
+agents.
 
-- **Predictable guarantees around non-deterministic agents.** Deterministic rules act only on exact
-  outside facts, while Ravine's own state machine is a pure deterministic core verified under fault
-  simulation. Probabilistic classifiers still have a place, but strictly outside as isolated
-  extensions limited to protective precautions that can hold, checkpoint, pause or alert and can
-  never grant access or destroy data (`less-sure-less-power`, `grant-needs-a-fact-or-you`,
-  `precaution-grants-nothing`).
-- **Untamperable by position, not by convention.** Because the network edge, virtual disk journal,
-  secret swap and recorder all run outside the guest address space, an agent with full access inside
-  cannot inspect, silence or forge what Ravine sees or enforces (`one-position`,
-  `facts-before-reports`).
-- **Primitives to build upon, not one opinionated wrapper.** Like cryptographic primitives replaced
-  self-reported trust with independent verification, Ravine's engine holds only mechanisms and never
-  domain policy (`mechanism-or-use`, `mechanism-not-use`). Anyone (you, your agents or external
-  tools) can verify what actually happened from the outside record and compose custom validation,
-  budgets, deploy guards or AI control extensions upon a solid, untamperable base.
+- **Checked properties around non-deterministic agents.** Deterministic rules match facts at the
+  boundary, while Ravine's own state machine is a pure deterministic core tested under fault
+  simulation. Probabilistic classifiers still have a place, running outside as isolated extensions
+  limited to precautions that can hold, checkpoint, pause or alert and can never grant access or
+  destroy data (`less-sure-less-power`, `grant-needs-a-fact-or-you`, `precaution-grants-nothing`).
+- **Untamperable by position.** Because the network boundary, virtual disk journal, secret swap and
+  recorder all run outside the guest address space, an agent with full access inside cannot
+  inspect, silence or forge what Ravine sees or enforces (`one-position`, `facts-before-reports`).
+- **Composable primitives over one opinionated wrapper.** Ravine's core holds only mechanisms and
+  never domain policy (`mechanism-or-use`, `mechanism-not-use`). Anyone (you, your agents or
+  external tools) can verify what happened from the record and build custom audits, budgets, deploy
+  guards or workflow extensions on top.
 
 ## For
 
@@ -54,9 +50,8 @@ The first user is polarzero, on a Mac (`who-it-is-for`). The MVP starts with a L
 the Mac, one settled engine API driving the Swift Mac app and the `ravine` command, boundary secret
 placeholders, the outside record, disk checkpoints and forks, model calls at the boundary, and
 receipts with copy and export (`mvp-scope`). Where computers run beyond the user's first machine:
-`where-it-runs` (with `where-computers-run` still to decide). The sentence for the home page is
-still to decide: `one-sentence`. What Ravine cannot see from outside is still to decide:
-`what-ravine-cannot-see`.
+`where-it-runs` (with `where-computers-run` still to decide). The sentence for the home page:
+`one-sentence`. What Ravine cannot see from outside is still to decide: `what-ravine-cannot-see`.
 
 ## Why it is so
 

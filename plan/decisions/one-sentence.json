@@ -1,4 +1,4 @@
 {
   "asks": "What is Ravine, in one sentence?",
-  "answer": "Computers for agents, built on deterministic primitives. Ravine runs your usual agents and tools in isolated macOS and Linux computers, sitting outside their reach as a composable base."
+  "answer": "Computers for agents, built on deterministic primitives. Give your agents full autonomy in isolated macOS and Linux computers you can rewind and fork, while Ravine controls traffic and secrets, keeps untamperable logs and lets you build any workflow on top."
 }
