@@ -22,9 +22,14 @@ Read this before you build a page or a screen: the site, the Workshop, the app.
 - Before a page is designed, write its paths: each kind of person it should interest, what each
   wants to know, and each thing they look at or press to find it. Then fit the paths together, and
   decide what a person sees first. A design that serves every path looks obvious afterwards.
-- A view that is new, or that changes how a page is used, is drawn first as a static page with
-  real content, by an agent given these rules and nothing to build. The owner looks at the
-  picture before anyone builds it.
+- A view that is new, or that changes how a page is used, is drawn first in the HTML workbench
+  ([`design/workbench/index.html`](../design/workbench/index.html)) with real content, by an agent
+  given these rules. The owner looks at the picture before anyone ports it to Swift.
+- Shared Mac app tokens, optical geometry and copy live once under `design/` (`tokens.json`,
+  `geometry.json`, `copy.json`, `fixtures/`). After changing any of them, run
+  `node tools/design/sync.mjs` to regenerate both `design/workbench/generated/` and
+  `app/Sources/RavineAppUI/DesignSystem/GeneratedDesign.swift`; never hand-edit generated files.
+  [`design/README.md`](../design/README.md) documents the workflow.
 - Nothing stays blank and then fills in. Content that arrives after the page shows gets a
   placeholder in its exact place.
 - Design the wait out first: show the last answer from a cache, and never wait on the server on

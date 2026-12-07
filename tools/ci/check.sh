@@ -2,7 +2,7 @@
 # The whole check of this repository. CI and the merge gate both run it.
 #
 #   check.sh          every part, in order
-#   check.sh PART     one part: deps, typecheck, tests, build, engine, app, plan or links
+#   check.sh PART     one part: deps, typecheck, tests, build, engine, app, plan, design or links
 #
 # The links part needs lychee 0.24.2: $LYCHEE when set, otherwise lychee on PATH.
 # The engine and app parts need zig 0.17.1: $ZIG when set, otherwise zig on PATH.
@@ -583,6 +583,14 @@ plan_check() { (cd "$ROOT" && "$ROOT/tools/plan/bin/plan" check); }
 
 plan() { step plan-check plan_check; }
 
+# Shared design definitions: generated HTML workbench and Swift files must match design/*.json.
+design_check() {
+  node "$ROOT/tools/design/sync.mjs" --check || return 1
+  node_suite 1 "$ROOT/tools/design"
+}
+
+design() { step design-check design_check; }
+
 # Relative links in every tracked Markdown file, offline so web links never
 # make the check flaky.
 lychee_links() {
@@ -607,10 +615,10 @@ lychee_links() {
 links() { step links lychee_links; }
 
 part=${1:-all}
-[ $# -le 1 ] || die "usage: check.sh [deps|typecheck|tests|build|engine|app|plan|links]"
+[ $# -le 1 ] || die "usage: check.sh [deps|typecheck|tests|build|engine|app|plan|design|links]"
 case "$part" in
-  all) deps; typecheck; tests; build; engine; app; plan; links ;;
-  deps | typecheck | tests | build | engine | app | plan | links) "$part" ;;
-  *) die "unknown part '$part' (deps, typecheck, tests, build, engine, app, plan or links)" ;;
+  all) deps; typecheck; tests; build; engine; app; plan; design; links ;;
+  deps | typecheck | tests | build | engine | app | plan | design | links) "$part" ;;
+  *) die "unknown part '$part' (deps, typecheck, tests, build, engine, app, plan, design or links)" ;;
 esac
 finish
