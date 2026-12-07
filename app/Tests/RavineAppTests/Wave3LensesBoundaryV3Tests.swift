@@ -351,12 +351,13 @@ import Testing
         #expect(diff.contains("Text(\"Diff\")"))
     }
 
-    @Test func inspectorSublistsCapAtNewestTwoHundredItemsAndUseLazyVStack() throws {
+    @Test func inspectorSublistsCapAtNewestItemsAndUseLazyVStack() throws {
         let hostLines = (1...250).map { reached(UInt64($0), "api.example.com", out: 10) }
         let cappedHost = NetworkHostTally.recentLines(hostLines)
-        #expect(cappedHost.count == 200)
+        #expect(cappedHost.count == NetworkHostTally.inspectorLineLimit)
+        #expect(NetworkHostTally.inspectorLineLimit == 60)
         #expect(cappedHost.first?.line.seq == 250)
-        #expect(cappedHost.last?.line.seq == 51)
+        #expect(cappedHost.last?.line.seq == 191)
         let smallHost = NetworkHostTally.recentLines(Array(hostLines.prefix(25)))
         #expect(smallHost.count == 25)
         #expect(smallHost.first?.line.seq == 25)
@@ -375,10 +376,67 @@ import Testing
 
         let network = try Self.code("Workspace/NetworkLensView.swift")
         #expect(network.contains("LazyVStack(alignment: .leading, spacing: 0)"))
-        #expect(network.contains("Showing newest \\(NetworkHostTally.inspectorLineLimit) of \\(totalLines)"))
+        #expect(network.contains("· last \\(NetworkHostTally.inspectorLineLimit)"))
 
         let traffic = try Self.code("Workspace/TrafficLensView.swift")
         #expect(traffic.contains("LazyVStack(alignment: .leading, spacing: 0)"))
         #expect(traffic.contains("Showing newest \\(TrafficGroup.inspectorRowLimit) of \\(totalCalls)"))
+    }
+
+    @Test func networkToBoundaryHighlightNormalizesHostAndClearsOnDockClose() {
+        let shell = ShellState()
+        shell.openBoundary(for: 7, highlightingHost: "api.anthropic.com:443")
+        #expect(shell.dock(for: .computer(7)) == .boundary)
+        #expect(shell.highlightedBoundaryHost(for: 7) == "api.anthropic.com")
+
+        shell.highlightBoundaryHost("registry.npmjs.org:443", for: 7)
+        #expect(shell.highlightedBoundaryHost(for: 7) == "registry.npmjs.org")
+
+        shell.closeDock(for: .computer(7))
+        #expect(shell.dock(for: .computer(7)) == nil)
+        #expect(shell.highlightedBoundaryHost(for: 7) == nil)
+    }
+
+    @Test func trafficConversationsPairRequestsWithRepliesAndToolsNewestFirst() throws {
+        let rows: [PresentedRecordLine] = [
+            PresentedRecordLine(line(1, at: 10, kind: "model_call", fields: [
+                "conversation_id": "conv-a", "request": 1, "side": "request",
+                "provider": "anthropic", "model": "claude-sonnet-4-6", "bytes_out": 4_200,
+            ])),
+            PresentedRecordLine(line(2, at: 12, kind: "model_call", fields: [
+                "conversation_id": "conv-a", "request": 1, "side": "reply",
+                "status": 200, "tokens_in": 12_000, "tokens_out": 800, "ms": 3_200,
+            ])),
+            PresentedRecordLine(line(3, at: 13, kind: "tool_call", fields: [
+                "conversation_id": "conv-a", "request": 1, "side": "request",
+                "tool": "edit", "path": "src/main.rs",
+            ])),
+            PresentedRecordLine(line(4, at: 14, kind: "tool_call", fields: [
+                "conversation_id": "conv-a", "request": 1, "side": "reply",
+                "tool": "edit", "path": "src/main.rs", "exit": 0, "ms": 90,
+            ])),
+            PresentedRecordLine(line(5, at: 20, kind: "model_call", fields: [
+                "conversation_id": "conv-a", "request": 2, "side": "request",
+                "provider": "anthropic", "model": "claude-sonnet-4-6",
+            ])),
+        ]
+        let conversations = TrafficConversation.build(rows)
+        #expect(conversations.count == 1)
+        let conv = try #require(conversations.first)
+        #expect(conv.conversation == "conv-a")
+        #expect(conv.provider == "anthropic")
+        #expect(conv.model == "claude-sonnet-4-6")
+        #expect(conv.requests.map(\.requestText) == ["2", "1"])
+
+        let req1 = conv.requests[1]
+        #expect(req1.reqLine?.line.seq == 1)
+        #expect(req1.repLine?.line.seq == 2)
+        #expect(req1.toolLines.map(\.line.seq) == [3, 4])
+        #expect(req1.toolRequestCount == 1)
+
+        #expect(TrafficConversation.filter(conversations, query: "main.rs").first?.requests.map(\.requestText) == ["1"])
+        #expect(TrafficConversation.filter(conversations, query: "request 2").first?.requests.map(\.requestText) == ["2"])
+        #expect(TrafficConversation.filter(conversations, query: "sonnet").first?.requests.count == 2)
+        #expect(TrafficConversation.filter(conversations, query: "nonexistent").isEmpty)
     }
 }

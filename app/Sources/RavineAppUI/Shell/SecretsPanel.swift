@@ -28,7 +28,9 @@ struct SecretsDockContent: View {
     /// The add the form sent, until the form is edited, cancelled or closed.
     @State private var mine: Submission?
     @FocusState private var addNameFocused: Bool
+    @FocusState private var hostsFieldFocused: Bool
     @Environment(\.palette) private var palette
+    @Environment(\.displayScale) private var displayScale
 
     private var trimmedName: String {
         newName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -53,7 +55,7 @@ struct SecretsDockContent: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            Hairline()
+                .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
             ScrollView {
                 if mode.isAdding {
                     addForm
@@ -61,7 +63,9 @@ struct SecretsDockContent: View {
                 }
                 content
             }
+            .workspaceHardScrollTop()
         }
+        .background(palette.e2)
         .onAppear {
             secretHandle.onSubmit = { addSecret() }
             shell.registerInlineDockEscape(for: host) { handleInlineEscape() }
@@ -105,28 +109,26 @@ struct SecretsDockContent: View {
     // MARK: Parts
 
     private var header: some View {
-        HStack(spacing: 8) {
+        let count = store.projection?.secrets.count ?? 0
+        return HStack(spacing: 8) {
             if let backToComputer {
-                Button {
+                SecretsBackButton(title: backToComputer) {
                     shell.returnFromSecrets(for: host)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                        Text(backToComputer)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
                 }
-                .buttonStyle(ShellPillStyle())
                 .help("Back to Boundary")
                 .accessibilityLabel("Back to \(backToComputer) Boundary")
             }
-            Text("Secrets")
-                .font(.ravine(.title, weight: .semibold))
-                .foregroundStyle(palette.ink)
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 0)
-            ActionButton(title: "Add", symbol: "plus", size: .compact) {
+            HStack(spacing: 6) {
+                Text("Secrets")
+                    .font(.ravine(.body, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+                    .accessibilityAddTraits(.isHeader)
+                Text(verbatim: "\(count)")
+                    .font(RavineFonts.monoFont(size: 12))
+                    .foregroundStyle(palette.ink3)
+            }
+            Spacer(minLength: 4)
+            ActionButton(title: "Add", symbol: "plus", role: .secondary, size: .compact) {
                 if mode.isAdding { cancelAdd() } else { startAdd() }
             }
             .disabled(store.projection == nil)
@@ -136,8 +138,9 @@ struct SecretsDockContent: View {
             }
             .accessibilityIdentifier(RavineAccessibilityID.panelSecretsClose)
         }
-        .padding(.horizontal, 12)
-        .frame(height: 44)
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .frame(height: Metrics.lensbarHeight)
     }
 
     private var content: some View {
@@ -153,21 +156,23 @@ struct SecretsDockContent: View {
                 HStack(spacing: 8) {
                     BusySpinner(size: 11, color: palette.ink2)
                     Text(store.connectionState.userMessage)
-                        .font(.ravine(.body))
+                        .font(.ravine(.small))
                         .foregroundStyle(palette.ink2)
                 }
-                .padding(12)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
             } else if secrets.isEmpty, pending.isEmpty, !mode.isAdding {
                 Text("No secrets yet.")
-                    .font(.ravine(.body))
-                    .foregroundStyle(palette.ink2)
-                    .padding(12)
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.ink3)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
             }
             ForEach(secrets, id: \.id) { secret in
                 SecretRowView(
                     store: store, secret: secret, isConfirmingDelete: mode.confirmingDelete == secret.id,
                     onToggleDelete: { toggleDelete(secret.id) }, onCancelDelete: { mode.cancelDelete(of: secret.id) })
-                Hairline().padding(.horizontal, 12)
+                Hairline().padding(.horizontal, 14)
             }
             if !pending.isEmpty {
                 VStack(spacing: 6) {
@@ -175,17 +180,27 @@ struct SecretsDockContent: View {
                         GhostPendingRow(progress: row.progress, subject: row.subject)
                     }
                 }
-                .padding(12)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.bottom, 12)
     }
 
     private var addForm: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 10) {
-                field("Name") {
-                    FieldShell(isFocused: addNameFocused) {
+        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Add secret")
+                .font(RavineFonts.font(size: 10.5, weight: .medium))
+                .textCase(.uppercase)
+                .tracking(0.95)
+                .foregroundStyle(palette.ink3)
+                .accessibilityAddTraits(.isHeader)
+
+            VStack(alignment: .leading, spacing: 6) {
+                formRow("Name") {
+                    FieldShell(compact: false, isFocused: addNameFocused) {
                         ZStack(alignment: .leading) {
                             if newName.isEmpty {
                                 Text("github")
@@ -199,51 +214,101 @@ struct SecretsDockContent: View {
                                 .foregroundStyle(palette.ink)
                                 .tint(palette.ink)
                                 .focused($addNameFocused)
+                                .onSubmit { hostsFieldFocused = true }
                                 .accessibilityLabel("github")
                                 .accessibilityIdentifier(RavineAccessibilityID.panelSecretsNameField)
                         }
-                        .font(.ravineMono(Metrics.controlTextSize(compact: false)))
+                        .font(RavineFonts.monoFont(size: 12))
                     }
                     .onTapGesture { addNameFocused = true }
                 }
-                field("Value", caption: "NEVER SHOWN") {
-                    SecureSecretField(
-                        handle: secretHandle, placeholder: "Paste or type the value",
-                        accessibilityIdentifier: RavineAccessibilityID.panelSecretsValueField)
-                }
-            }
-            .disabled(sendingOwn)
-            field("Allowed hosts") {
-                VStack(alignment: .leading, spacing: 6) {
-                    RavineTextField(
-                        placeholder: "api.github.com", text: $hostDraft, monospaced: true,
-                        accessibilityIdentifier: RavineAccessibilityID.panelSecretsHostsField, onSubmit: commitHostDraft)
+
+                formRow("Allowed hosts", alignment: .top) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        FlowLayout(spacing: 4) {
+                            ForEach(hosts, id: \.self) { host in
+                                MachinedHostChip(host: host, onRemove: {
+                                    hosts.removeAll { $0 == host }
+                                }, removeTitle: "Remove \(host)")
+                            }
+                            ZStack(alignment: .leading) {
+                                if hosts.isEmpty && hostDraft.isEmpty {
+                                    Text("api.github.com")
+                                        .foregroundStyle(palette.ink3)
+                                        .lineLimit(1)
+                                        .allowsHitTesting(false)
+                                        .accessibilityHidden(true)
+                                }
+                                TextField("", text: $hostDraft)
+                                    .textFieldStyle(.plain)
+                                    .foregroundStyle(palette.ink)
+                                    .tint(palette.ink)
+                                    .focused($hostsFieldFocused)
+                                    .onSubmit { commitHostDraft() }
+                                    .onKeyPress(.delete) {
+                                        if hostDraft.isEmpty, !hosts.isEmpty {
+                                            hosts.removeLast()
+                                            return .handled
+                                        }
+                                        return .ignored
+                                    }
+                                    .accessibilityLabel("api.github.com")
+                                    .accessibilityIdentifier(RavineAccessibilityID.panelSecretsHostsField)
+                            }
+                            .font(RavineFonts.monoFont(size: 12))
+                            .padding(.leading, 4)
+                            .frame(minWidth: hosts.isEmpty ? 120 : 68, minHeight: 20, alignment: .leading)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 3)
+                    .frame(minHeight: Metrics.regularHeight, alignment: .leading)
+                    .machinedRecess()
+                    .overlay {
+                        if hostsFieldFocused {
+                            shape.strokeBorder(palette.clay, lineWidth: Metrics.focusRingWidth)
+                        } else if palette.highContrast {
+                            shape.strokeBorder(palette.lineStrong, lineWidth: 1 / max(displayScale, 1))
+                        }
+                    }
+                    .contentShape(shape)
+                    .onTapGesture { hostsFieldFocused = true }
                     .onChange(of: hostDraft) { _, draft in
                         if draft.contains(where: { $0 == "," || $0.isWhitespace }) { commitHostDraft() }
                     }
-                    let draftHosts = Self.splitHosts(hostDraft)
-                    var seen = Set<String>()
-                    let preview = (hosts + draftHosts).filter { seen.insert($0).inserted }
-                    if !preview.isEmpty {
-                        FlowLayout(spacing: 4) {
-                            ForEach(preview, id: \.self) { host in
-                                MachinedHostChip(host: host, onRemove: {
-                                    hosts.removeAll { $0 == host }
-                                    hostDraft = draftHosts.filter { $0 != host }.joined(separator: ", ")
-                                }, removeTitle: "Remove \(host)")
+                }
+
+                formRow("Secret value") {
+                    HStack(spacing: 6) {
+                        SecureSecretField(
+                            handle: secretHandle, placeholder: "Paste the value", compact: false,
+                            accessibilityIdentifier: RavineAccessibilityID.panelSecretsValueField)
+                        Text("Never shown")
+                            .font(RavineFonts.monoFont(size: 9.5, weight: .medium))
+                            .textCase(.uppercase)
+                            .tracking(0.6)
+                            .foregroundStyle(palette.ink3)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 3.5)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
+                                    .strokeBorder(palette.line2, lineWidth: 1)
                             }
-                        }
+                            .fixedSize()
+                            .help("Never shown again")
                     }
                 }
             }
             .disabled(sendingOwn)
-            HStack(spacing: 8) {
+
+            HStack(spacing: 6) {
                 // What the add sent says first: why it was not done, or that its outcome is not
                 // known yet, which asking to try again once connected would contradict.
                 if let text = store.sent(mine)?.text {
                     Text(text)
                         .font(.ravine(.small))
-                        .foregroundStyle(palette.crimsonText)
+                        .foregroundStyle(palette.carmine)
                         .fixedSize(horizontal: false, vertical: true)
                 } else if !store.connectionState.isLive {
                     // Checked before anything is taken from the field, so the value typed stays.
@@ -252,17 +317,18 @@ struct SecretsDockContent: View {
                         .foregroundStyle(palette.ink2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 0)
-                ActionButton(title: "Cancel", size: .compact) { cancelAdd() }
+                Spacer(minLength: 4)
+                ActionButton(title: "Cancel", size: .regular) { cancelAdd() }
                     .accessibilityIdentifier(RavineAccessibilityID.panelSecretsCancelAdd)
-                ActionButton(title: "Save", role: .primary, size: .compact, isBusy: addBusy) {
+                ActionButton(title: "Add secret", symbol: "plus", role: .primary, size: .regular, isBusy: addBusy) {
                     addSecret()
                 }
                 .disabled(!canAdd && !addBusy)
                 .accessibilityIdentifier(RavineAccessibilityID.panelSecretsSubmitAdd)
             }
+            .padding(.top, 2)
         }
-        .padding(16)
+        .padding(14)
         .background(palette.e1)
         .onAppear {
             addNameFocused = true
@@ -274,22 +340,19 @@ struct SecretsDockContent: View {
         }
     }
 
-    private func field<Content: View>(
-        _ title: String, caption: String? = nil, @ViewBuilder content: () -> Content
+    private func formRow<Content: View>(
+        _ title: String, alignment: VerticalAlignment = .center, @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            SectionHeader(title: title) {
-                if let caption {
-                    Text(caption)
-                        .font(.ravine(.micro, weight: .medium))
-                        .tracking(Metrics.capsTracking)
-                        .foregroundStyle(palette.ink3)
-                        .lineLimit(1)
-                }
-            }
+        HStack(alignment: alignment, spacing: 10) {
+            Text(title)
+                .font(.ravine(.small))
+                .foregroundStyle(palette.ink3)
+                .lineLimit(1)
+                .frame(width: 86, alignment: .leading)
+                .padding(.top, alignment == .top ? 5 : 0)
             content()
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: Actions
@@ -365,6 +428,38 @@ struct SecretsDockContent: View {
               !secretHandle.isEmpty, let value = secretHandle.takeSecretBytesAndClear()
         else { return }
         mine.record(store.submit(.addSecret(name: name, allowedHosts: hosts, value: value), history: addHistory))
+    }
+}
+
+/// Compact header back-crumb matching `.back` in `design/workbench/index.html`.
+private struct SecretsBackButton: View {
+    let title: String
+    let action: @MainActor () -> Void
+
+    @State private var hovering = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 10, weight: .semibold))
+                Text(title)
+                    .font(RavineFonts.font(size: 12.5, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .foregroundStyle(hovering ? palette.ink : palette.ink2)
+            .padding(.leading, 3)
+            .padding(.trailing, 6)
+            .frame(height: 24)
+            .background(shape.fill(hovering ? palette.e3 : .clear))
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .ravineAnimation(Motion.hover, value: hovering)
     }
 }
 
@@ -446,6 +541,7 @@ private struct SecretRowView: View {
     /// only in the history it was made in.
     @State private var attachTo = HistoryPick<UInt64>()
     @State private var envVar = ""
+    @State private var copiedPlaceholderAt: ContinuousClock.Instant?
 
     @Environment(\.palette) private var palette
 
@@ -478,47 +574,105 @@ private struct SecretRowView: View {
         return nil
     }
 
+    /// The ENV_VAR this secret is most often read under, or `NAME_KEY` when not yet attached.
+    private var suggestedEnvVar: String {
+        var counts: [String: Int] = [:]
+        for attachment in attachments {
+            counts[attachment.envVar, default: 0] += 1
+        }
+        if let best = counts.max(by: { a, b in
+            a.value == b.value ? a.key > b.key : a.value < b.value
+        }) {
+            return best.key
+        }
+        let sanitized = secret.name.uppercased().map { ch -> Character in
+            (ch.isASCII && (ch.isLetter || ch.isNumber)) ? ch : "_"
+        }
+        return String(sanitized) + "_KEY"
+    }
+
     var body: some View {
         let attached = Set(attachments.map(\.computer))
         let free = store.peerComputers.filter { !attached.contains($0.id) }
         // The history this row is drawn in: what it picks and sends names things of it only.
         let history = store.projection?.history
+        let placeholder = "ravine-secret-\(secret.id)"
 
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "key.horizontal")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(palette.ink2)
                     .accessibilityHidden(true)
                 Text(secret.name)
-                    .font(.ravineMono(.body, weight: .semibold))
+                    .font(RavineFonts.monoFont(size: 12.5, weight: .semibold))
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Spacer(minLength: 8)
-                ShellCopyPill(text: "ravine-secret-\(secret.id)", symbol: "doc.on.doc", title: "Copy placeholder")
-                IconButton(symbol: "trash", title: "Delete secret", compact: true, isOn: isConfirmingDelete) {
-                    onToggleDelete()
+                Spacer(minLength: 6)
+                WidthLockedCopyButton(
+                    copied: copiedPlaceholderAt != nil,
+                    help: "Copy placeholder",
+                    accessibilityTitle: "Copy placeholder, \(placeholder)",
+                    style: .recessedPlaceholder
+                ) {
+                    Clipboard.copy(placeholder)
+                    copiedPlaceholderAt = .now
+                } idleContent: {
+                    HStack(spacing: 5) {
+                        Text(placeholder)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 10, weight: .medium))
+                            .accessibilityHidden(true)
+                    }
+                    .frame(maxWidth: 166)
                 }
-                .disabled(deleteBusy || !live)
+                if deleteBusy {
+                    HStack(spacing: 5) {
+                        BusySpinner(size: 10, color: palette.ink2)
+                        Text(DesignCopy.Progress.deleteSecret)
+                            .font(.ravine(.caption))
+                            .foregroundStyle(palette.ink2)
+                            .lineLimit(1)
+                    }
+                } else {
+                    IconButton(symbol: "trash", title: "Delete secret", compact: true, isOn: isConfirmingDelete) {
+                        onToggleDelete()
+                    }
+                    .disabled(!live)
+                    .accessibilityLabel("Delete \(secret.name)")
+                }
             }
 
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("Sent only to")
-                    .font(.ravine(.small))
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: "shield")
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(palette.ink2)
-                    .fixedSize()
+                    .accessibilityHidden(true)
                 FlowLayout(spacing: 4) {
                     ForEach(secret.hosts, id: \.self) { host in
                         MachinedHostChip(host: host)
                     }
                 }
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Sent only to \(secret.hosts.joined(separator: ", "))")
 
             if !attachments.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 0) {
                     ForEach(attachments, id: \.computer) { attachment in
-                        attachmentRow(attachment, history: history)
+                        SecretAttachmentRow(
+                            computerName: store.projection?.computer(attachment.computer)?.name
+                                ?? store.fleetSummary.computers.first { $0.id == attachment.computer }?.name
+                                ?? "Computer \(attachment.computer)",
+                            envVar: attachment.envVar,
+                            isBusy: attachmentBusy(attachment.computer),
+                            live: live
+                        ) {
+                            detach(computer: attachment.computer, history: history)
+                        }
                     }
                 }
             }
@@ -530,7 +684,7 @@ private struct SecretRowView: View {
             if let problem {
                 Text(problem)
                     .font(.ravine(.small))
-                    .foregroundStyle(palette.crimsonText)
+                    .foregroundStyle(palette.carmine)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -539,9 +693,15 @@ private struct SecretRowView: View {
                     .transition(.opacity)
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .ravineAnimation(Motion.select, value: isConfirmingDelete)
+        .task(id: copiedPlaceholderAt) {
+            guard copiedPlaceholderAt != nil else { return }
+            do { try await Task.sleep(for: .seconds(1.5)) }
+            catch { return }
+            copiedPlaceholderAt = nil
+        }
         .onChange(of: history) {
             attachTo.set(nil, in: history)
             envVar = ""
@@ -555,38 +715,6 @@ private struct SecretRowView: View {
         }
     }
 
-    private func attachmentRow(_ attachment: AttachmentRow, history: String?) -> some View {
-        let computer = store.fleetSummary.computers.first { $0.id == attachment.computer }
-        let fallbackName = store.projection?.computer(attachment.computer)?.name
-
-        return HStack(spacing: 8) {
-            if let computer {
-                ShellAperture(store: store, computer: computer)
-            }
-            Text(computer?.name ?? fallbackName ?? "Computer \(attachment.computer)")
-                .font(.ravine(.small, weight: .medium))
-                .foregroundStyle(palette.ink)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Image(systemName: "arrow.right")
-                .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(palette.ink2)
-                .accessibilityHidden(true)
-            Text(attachment.envVar)
-                .font(.ravineMono(.small))
-                .foregroundStyle(palette.ink)
-                .lineLimit(1)
-                .textSelection(.enabled)
-            Spacer(minLength: 8)
-            ActionButton(title: "Detach", size: .compact, isBusy: attachmentBusy(attachment.computer)) {
-                detach(computer: attachment.computer, history: history)
-            }
-            .disabled(!live && !attachmentBusy(attachment.computer))
-        }
-        .frame(height: Metrics.rowHeight + 4)
-        .accessibilityElement(children: .contain)
-    }
-
     private func attachRow(_ free: [ComputerRow], history: String?) -> some View {
         let env = envVar.trimmingCharacters(in: .whitespacesAndNewlines)
         let picked = attachTo.value(in: history)
@@ -594,17 +722,21 @@ private struct SecretRowView: View {
         return HStack(spacing: 6) {
             MachinedMenuPicker(
                 selection: Binding(get: { picked }, set: { attachTo.set($0, in: history) }),
-                items: free.map { .init(value: $0.id, title: $0.name) },
-                placeholder: "Computer", compact: true, maxWidth: 132, accessibilityTitle: "Attach to computer"
+                items: free.map {
+                    .init(value: $0.id, title: $0.name, detail: $0.state == .running ? nil : $0.state.title)
+                },
+                placeholder: "Computer", compact: false, maxWidth: 118, accessibilityTitle: "Attach to computer"
             )
             .disabled(attachBusy)
-            RavineTextField(placeholder: "ENV_VAR", text: $envVar, compact: true, monospaced: true) {
+            RavineTextField(placeholder: suggestedEnvVar, text: $envVar, compact: false, monospaced: true, blurOnEscape: true) {
                 attach(history: history)
             }
             .frame(minWidth: 72)
             .disabled(attachBusy)
-            ActionButton(title: "Attach", size: .compact, isBusy: attachBusy) { attach(history: history) }
-                .disabled(!attachBusy && (picked == nil || env.isEmpty || !live))
+            ActionButton(title: "Attach", role: .secondary, size: .regular, isBusy: attachBusy) {
+                attach(history: history)
+            }
+            .disabled(!attachBusy && (picked == nil || env.isEmpty || !live))
         }
     }
 
@@ -614,21 +746,22 @@ private struct SecretRowView: View {
         let suffix = kind.consequence.map { " \($0)" } ?? ""
 
         return HStack(spacing: 8) {
-            Text("Delete secret \(Text(secret.name).font(.ravineMono(.small, weight: .semibold)))?\(suffix)")
+            Text("Delete secret \(Text(secret.name).font(RavineFonts.monoFont(size: 12, weight: .semibold)))?\(suffix)")
                 .font(.ravine(.small))
-                .foregroundStyle(palette.crimsonText)
+                .foregroundStyle(palette.ink)
                 .lineLimit(2)
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
             ActionButton(title: "Cancel", size: .compact) { onCancelDelete() }
                 .disabled(deleteBusy)
             ActionButton(
                 title: "Delete", role: kind.isDestructive ? .destructive : .primary, size: .compact, isBusy: deleteBusy
             ) { delete(history: history) }
                 .disabled(!deleteBusy && !live)
+                .keyboardShortcut(.return, modifiers: .command)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(shape.fill(palette.crimsonWash))
+        .background(shape.fill(palette.carmineWash))
     }
 
     // MARK: Actions
@@ -649,6 +782,53 @@ private struct SecretRowView: View {
     private func delete(history: String?) {
         guard live, !deleteBusy else { return }
         store.submit(.deleteSecret(secret: secret.id), history: history)
+    }
+}
+
+private struct SecretAttachmentRow: View {
+    let computerName: String
+    let envVar: String
+    let isBusy: Bool
+    let live: Bool
+    let onDetach: @MainActor () -> Void
+
+    @State private var hovering = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+        HStack(spacing: 6) {
+            WidthCap(max: 120) {
+                Text(computerName)
+                    .font(RavineFonts.font(size: 12.5, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Text(verbatim: "→")
+                .font(RavineFonts.monoFont(size: 12))
+                .foregroundStyle(palette.ink3)
+            Text(envVar)
+                .font(RavineFonts.monoFont(size: 12))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+            Spacer(minLength: 6)
+            ActionButton(title: "Detach", role: .ghost, size: .compact, isBusy: isBusy) {
+                onDetach()
+            }
+            .disabled(!live && !isBusy)
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, 4)
+        .frame(height: Metrics.rowHeight)
+        .background(shape.fill(hovering ? palette.e3 : .clear))
+        .contentShape(shape)
+        .padding(.horizontal, -8)
+        .onHover { hovering = $0 }
+        .ravineAnimation(Motion.hover, value: hovering)
+        .accessibilityElement(children: .contain)
     }
 }
 

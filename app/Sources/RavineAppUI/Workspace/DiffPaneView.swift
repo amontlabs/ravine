@@ -12,15 +12,32 @@ struct DiffPaneView: View {
     let computerId: UInt64
     let scope: ComputerScope
     var focusFilterTrigger: UUID? = nil
+    var externalFilter: String? = nil
+    var showsInspector: Bool = true
+    var selectedPathRequest: String? = nil
+    var stepEvent: LensStepEvent? = nil
+    var onCountChange: (@MainActor (Int) -> Void)? = nil
+    var onSelectionSpanChange: (@MainActor (SelectedRecordTimeSpan?) -> Void)? = nil
+    var onOpenInspector: (@MainActor () -> Void)? = nil
+    var onCloseInspector: (@MainActor () -> Void)? = nil
+    var onJumpToLine: (@MainActor (UInt64) -> Void)? = nil
+    var onClearFilter: (@MainActor () -> Void)? = nil
+
+    enum Selection: Equatable {
+        case path(String)
+        case gap(String)
+    }
 
     /// The ends picked in Live. An end not picked follows the checkpoints: `to` the newest,
     /// `from` the one before `to`.
     @State private var livePick = LiveDiffPick()
-    @State private var selectedPath: String?
+    @State private var selection: Selection?
     @State private var query = ""
-    @State private var width: CGFloat = .infinity
     @Environment(\.palette) private var palette
     @Environment(\.workspaceSuppressesInspector) private var suppressesInspector
+
+    private var usesExternalControls: Bool { externalFilter != nil }
+    private var effectiveQuery: String { externalFilter ?? query }
 
     var body: some View {
         let checkpoints = WorkspaceScoping.sortedCheckpoints(store: store, computer: computerId)
@@ -28,23 +45,161 @@ struct DiffPaneView: View {
         let pair = comparedPair(order)
         let key = pair.map { DiffKey(computer: computerId, from: $0.from, to: $0.to) }
         let facts = recordedFacts(pair: pair)
-        VStack(spacing: 0) {
-            DiffHeader(
-                scope: scope, order: order, rows: fromRows(order, checkpoints: checkpoints), pair: pair,
-                diffRows: key.flatMap { store.diffCache[$0]?.value }, livePick: $livePick, query: $query,
-                focusFilterTrigger: focusFilterTrigger)
-            Hairline()
-            content(key: key, pair: pair, facts: facts)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        let state = key.flatMap { store.diffCache[$0] }
+        let rows = state?.value ?? []
+        let shownRows = DiffRowText.filter(rows, query: effectiveQuery)
+        let resolvedSelection = resolveSelection(rows: shownRows, gaps: facts.gaps)
+        let selectedRow: DiffRow? = if case .path(let p)? = resolvedSelection {
+            shownRows.first { $0.path == p }
+        } else { nil }
+        let selectedGap: DiffGapItem? = if case .gap(let id)? = resolvedSelection {
+            facts.gaps.first { $0.id == id }
+        } else { nil }
+        let selectionSpan = computeSelectionSpan(selectedRow: selectedRow, selectedGap: selectedGap, facts: facts)
+
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                if usesExternalControls {
+                    workbenchHeader(checkpoints: checkpoints)
+                } else {
+                    DiffHeader(
+                        scope: scope, order: order, rows: fromRows(order, checkpoints: checkpoints), pair: pair,
+                        diffRows: key.flatMap { store.diffCache[$0]?.value }, livePick: $livePick, query: $query,
+                        focusFilterTrigger: focusFilterTrigger)
+                }
+                Hairline()
+                content(
+                    key: key, pair: pair, state: state, shownRows: shownRows, facts: facts,
+                    resolvedSelection: resolvedSelection)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .padding(.top, usesExternalControls ? Metrics.lensbarHeight : 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            SlidingSidePanel(
+                isOpen: showsInspector && !suppressesInspector,
+                width: Metrics.inspectorWidth,
+                background: palette.e1,
+                animation: Motion.select
+            ) {
+                DiffInspector(
+                    store: store,
+                    computerId: computerId,
+                    row: selectedRow,
+                    gap: selectedGap,
+                    lines: facts.lines,
+                    span: facts.span,
+                    onClose: {
+                        if let onCloseInspector {
+                            onCloseInspector()
+                        } else {
+                            selection = nil
+                        }
+                    },
+                    onJumpToLine: onJumpToLine)
+            }
         }
         .background(palette.e1)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .task(id: WorkspaceReload(id: key, store: store)) {
             guard let key, store.connectionState.isLive else { return }
             await store.loadDiff(key)
         }
-        .onChange(of: key) { selectedPath = nil }
+        .onChange(of: key) { selection = nil }
         .onChange(of: order) { _, order in livePick = livePick.reconciled(with: order) }
+        .onChange(of: rows.count, initial: true) { _, count in
+            onCountChange?(count)
+        }
+        .onChange(of: selectedPathRequest, initial: true) { _, requested in
+            if let requested { selection = .path(requested) }
+        }
+        .onChange(of: stepEvent) { _, event in
+            guard let event else { return }
+            let items: [Selection] = facts.gaps.map { .gap($0.id) } + shownRows.map { .path($0.path) }
+            guard !items.isEmpty else { return }
+            switch event.action {
+            case .newest:
+                selection = items.first
+            case .step(let delta):
+                let cur = resolvedSelection.flatMap { items.firstIndex(of: $0) } ?? 0
+                let next = min(max(cur + delta, 0), items.count - 1)
+                selection = items[next]
+            }
+        }
+        .onChange(of: selectionSpan, initial: true) { _, span in
+            onSelectionSpanChange?(span)
+        }
+    }
+
+    private func workbenchHeader(checkpoints: [CheckpointRow]) -> some View {
+        HStack(spacing: 10) {
+            switch scope {
+            case .receipt(let span):
+                HStack(spacing: 4) {
+                    Text("Disk at")
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink3)
+                    Text(verbatim: span.from.map { "#\($0)" } ?? "start")
+                        .font(.ravineMono(.small, weight: .medium))
+                        .foregroundStyle(palette.ink2)
+                    Text("→")
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink3)
+                    Text(verbatim: "#\(span.to)")
+                        .font(.ravineMono(.small, weight: .medium))
+                        .foregroundStyle(palette.ink2)
+                }
+            case .live:
+                let last = checkpoints.last?.id
+                HStack(spacing: 4) {
+                    Text("Disk now · since")
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink3)
+                    Text(verbatim: last.map { "#\($0)" } ?? "set-up")
+                        .font(.ravineMono(.small, weight: .medium))
+                        .foregroundStyle(palette.ink2)
+                }
+            }
+            Spacer(minLength: 8)
+            Text("Δ size")
+                .font(.ravineMono(.small))
+                .foregroundStyle(palette.ink3)
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 24)
+        .frame(height: Metrics.lensHeaderHeight)
+        .background(palette.e1)
+    }
+
+    private func resolveSelection(rows: [DiffRow], gaps: [DiffGapItem]) -> Selection? {
+        if let selection {
+            switch selection {
+            case .path(let p) where rows.contains(where: { $0.path == p }):
+                return selection
+            case .gap(let id) where gaps.contains(where: { $0.id == id }):
+                return selection
+            default:
+                break
+            }
+        }
+        if let firstGap = gaps.first { return .gap(firstGap.id) }
+        if let firstRow = rows.first { return .path(firstRow.path) }
+        return nil
+    }
+
+    private func computeSelectionSpan(
+        selectedRow: DiffRow?, selectedGap: DiffGapItem?, facts: RecordedFacts
+    ) -> SelectedRecordTimeSpan? {
+        if let selectedGap, let seq = selectedGap.seq,
+           let line = facts.span?.receiptLines.first(where: { $0.seq == seq }) {
+            let cid: UInt64 = if case .computer(let c) = line.computer { c } else { computerId }
+            return SelectedRecordTimeSpan(computerId: cid, startNs: line.timeNs, endNs: line.timeNs)
+        }
+        if let selectedRow,
+           let first = facts.lines.first(where: { $0.line.fields["path"]?.stringValue == selectedRow.path }) {
+            let cid: UInt64 = if case .computer(let c) = first.line.computer { c } else { computerId }
+            return SelectedRecordTimeSpan(computerId: cid, startNs: first.line.timeNs, endNs: first.line.timeNs)
+        }
+        return nil
     }
 
     // MARK: Which checkpoints
@@ -120,39 +275,43 @@ struct DiffPaneView: View {
     // MARK: Content
 
     @ViewBuilder
-    private func content(key: DiffKey?, pair: (from: UInt64, to: UInt64)?, facts: RecordedFacts) -> some View {
+    private func content(
+        key: DiffKey?,
+        pair: (from: UInt64, to: UInt64)?,
+        state: LoadState<[DiffRow]>?,
+        shownRows: [DiffRow],
+        facts: RecordedFacts,
+        resolvedSelection: Selection?
+    ) -> some View {
         if let key, let pair {
-            let state = store.diffCache[key]
             if let rows = state?.value {
-                if rows.isEmpty {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 8) {
-                            DiffGapRows(gaps: facts.gaps)
-                            WorkspaceNotice(symbol: "equal.circle", text: "No files changed between #\(pair.from) and #\(pair.to).")
-                                .padding(.horizontal, WorkspaceMetrics.gutter)
-                                .padding(.top, 8)
-                            factsList(facts)
-                        }
+                if rows.isEmpty && facts.gaps.isEmpty {
+                    VStack(spacing: 8) {
+                        Text("No changes on disk")
+                            .font(.ravine(.body, weight: .medium))
+                            .foregroundStyle(palette.ink2)
                     }
-                    .workspaceHardScrollTop()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    let shown = DiffRowText.filter(rows, query: query)
-                    let selected = shown.first { $0.path == selectedPath } ?? shown.first
-                    HStack(spacing: 0) {
-                        DiffFileList(rows: shown, gaps: facts.gaps, selection: selected?.path, query: query) { selectedPath = $0 }
-                            .frame(maxWidth: .infinity)
-                        if !suppressesInspector, LensLayout.showsInspector(width: width), let selected {
-                            Hairline(vertical: true)
-                            DiffFileDetail(
-                                store: store, computerId: computerId, row: selected, lines: facts.lines, span: facts.span)
-                                .frame(width: LensLayout.inspectorWidth)
-                        }
-                    }
+                    DiffFileList(
+                        rows: shownRows,
+                        gaps: facts.gaps,
+                        selection: resolvedSelection,
+                        query: effectiveQuery,
+                        onSelect: { selection = $0 },
+                        onDoubleClick: { next in
+                            selection = next
+                            onOpenInspector?()
+                        },
+                        onClearFilter: {
+                            query = ""
+                            onClearFilter?()
+                        })
                 }
             } else if state?.unsupportedReason != nil {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        DiffGapRows(gaps: facts.gaps)
+                        DiffGapRows(gaps: facts.gaps, selection: resolvedSelection) { selection = .gap($0) }
                         DiffUnavailableCard(pair: pair, reason: state?.unsupportedReason)
                             .padding(.horizontal, WorkspaceMetrics.gutter)
                         factsList(facts)
@@ -266,7 +425,7 @@ struct DiffPaneView: View {
 /// The inspector beside a lens list, and the narrowest lens that still has room for it: below
 /// that, as when the right dock is open in a small window, the list takes the whole width.
 enum LensLayout {
-    static let inspectorWidth: CGFloat = 320
+    static let inspectorWidth: CGFloat = Metrics.inspectorWidth
     static let inspectorMinLensWidth: CGFloat = 720
 
     static func showsInspector(width: CGFloat) -> Bool { width >= inspectorMinLensWidth }
@@ -323,6 +482,9 @@ struct DiffGapItem: Identifiable, Equatable {
     let text: String
     let time: String?
     let seq: UInt64?
+    var count: UInt64? = nil
+    var source: String? = nil
+    var why: String? = nil
     var tampered = false
 
     /// The record's gap lines, newest first, then the gaps the receipt names.
@@ -330,8 +492,13 @@ struct DiffGapItem: Identifiable, Equatable {
     static func of(lines: [RecordLine], receiptGaps: [PresentedFact], computer: UInt64, pin: VerifyPin?) -> [DiffGapItem] {
         let recorded = lines.filter { $0.kind == .gap }.reversed().map { line in
             DiffGapItem(
-                id: "line:\(line.computer):\(line.seq)", text: WorkspaceRecordText.summary(line),
-                time: WorkspaceFormat.clock(line.time), seq: line.seq,
+                id: "line:\(line.computer):\(line.seq)",
+                text: WorkspaceRecordText.summary(line),
+                time: WorkbenchFormat.clock(ns: line.timeNs),
+                seq: line.seq,
+                count: line.fields["count"]?.uint64Value,
+                source: line.fields["source"]?.stringValue,
+                why: line.fields["why"]?.stringValue,
                 tampered: LensVerifyMark.isTampered(line, computer: computer, pin: pin))
         }
         let named = receiptGaps.enumerated().map { index, fact in
@@ -341,7 +508,7 @@ struct DiffGapItem: Identifiable, Equatable {
     }
 }
 
-// MARK: - Header
+// MARK: - Standalone Header
 
 private struct DiffHeader: View {
     let scope: ComputerScope
@@ -449,170 +616,196 @@ private struct DiffCounts: View {
 private struct DiffFileList: View {
     let rows: [DiffRow]
     let gaps: [DiffGapItem]
-    let selection: String?
+    let selection: DiffPaneView.Selection?
     let query: String
-    let select: (String) -> Void
+    let onSelect: (DiffPaneView.Selection) -> Void
+    let onDoubleClick: (DiffPaneView.Selection) -> Void
+    let onClearFilter: @MainActor () -> Void
 
     @Environment(\.palette) private var palette
 
     var body: some View {
-        ScrollView {
-            LazyVStack(spacing: 0) {
-                DiffGapRows(gaps: gaps)
-                ForEach(rows, id: \.path) { row in
-                    let selected = selection == row.path
-                    Button {
-                        select(row.path)
-                    } label: {
-                        DiffFileRow(row: row)
-                    }
-                    .buttonStyle(DiffFileRowStyle(isSelected: selected))
-                    .focusEffectDisabled()
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                }
-                if rows.isEmpty {
-                    Text(verbatim: "No path holds \u{201C}\(query)\u{201D}")
-                        .font(.ravine(.small))
-                        .foregroundStyle(palette.ink2)
-                        .frame(maxWidth: .infinity, minHeight: Metrics.rowHeight)
+        if rows.isEmpty && gaps.isEmpty {
+            VStack(spacing: 8) {
+                Text("No changes on disk")
+                    .font(.ravine(.body, weight: .medium))
+                    .foregroundStyle(palette.ink2)
+                if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    ActionButton(title: "Clear filter", role: .secondary, size: .compact, action: onClearFilter)
                 }
             }
-            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    DiffGapRows(gaps: gaps, selection: selection) { id in
+                        onSelect(.gap(id))
+                    } onDoubleClick: { id in
+                        onDoubleClick(.gap(id))
+                    }
+                    ForEach(rows, id: \.path) { row in
+                        let selected = selection == .path(row.path)
+                        DiffFileRow(row: row, isSelected: selected) {
+                            onSelect(.path(row.path))
+                        } onDoubleClick: {
+                            onDoubleClick(.path(row.path))
+                        }
+                    }
+                    if rows.isEmpty, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        VStack(spacing: 8) {
+                            Text(verbatim: "No changes on disk")
+                                .font(.ravine(.small))
+                                .foregroundStyle(palette.ink3)
+                            ActionButton(title: "Clear filter", role: .secondary, size: .compact, action: onClearFilter)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 20)
+                    }
+                }
+            }
+            .workspaceHardScrollTop()
         }
-        .workspaceHardScrollTop()
     }
 }
 
-/// The gaps of the span, each a row ahead of the files: the file list may miss what changed then.
+/// The gaps of the span, each a selectable 28pt row ahead of the files: disk changes while
+/// Ravine missed lines may have no line in the record.
 private struct DiffGapRows: View {
     let gaps: [DiffGapItem]
-
-    @Environment(\.palette) private var palette
+    let selection: DiffPaneView.Selection?
+    let onSelect: (String) -> Void
+    var onDoubleClick: ((String) -> Void)? = nil
 
     var body: some View {
         ForEach(gaps) { gap in
+            DiffGapRowView(
+                gap: gap,
+                isSelected: selection == .gap(gap.id),
+                onSelect: { onSelect(gap.id) },
+                onDoubleClick: { onDoubleClick?(gap.id) })
+        }
+    }
+}
+
+private struct DiffGapRowView: View {
+    let gap: DiffGapItem
+    let isSelected: Bool
+    let onSelect: () -> Void
+    let onDoubleClick: () -> Void
+
+    @State private var hovering = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Color.clear.frame(width: 12)
+            Text(verbatim: "?")
+                .font(.ravineMono(.small, weight: .semibold))
+                .foregroundStyle(palette.amber)
+                .frame(width: 14, alignment: .leading)
+                .padding(.trailing, 12)
+                .help("Disk changes may be missing")
+                .accessibilityHidden(true)
             HStack(spacing: 8) {
-                EpistemicRail(kind: .gap, tampered: gap.tampered)
-                Text(verbatim: "?")
-                    .font(.ravineMono(.small, weight: .bold))
-                    .foregroundStyle(palette.amberText)
-                    .frame(width: 18, height: 16)
-                    .background(RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous).fill(palette.amberWash))
-                    .accessibilityHidden(true)
-                EpistemicBadge(kind: .gap)
-                Text(gap.text)
-                    .font(.ravineMono(.small))
-                    .foregroundStyle(palette.ink2)
+                WorkbenchInlineTag(text: DesignCopy.EpistemicBadge.gap, style: .gap)
+                Text(gapSummary)
+                    .font(RavineFonts.font(size: 12.5))
+                    .foregroundStyle(palette.ink)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .help(gap.text)
-                Spacer(minLength: 6)
                 if let time = gap.time {
-                    Text(time)
+                    Text(verbatim: "· \(time)")
                         .font(.ravineMono(.small))
                         .foregroundStyle(palette.ink3)
-                        .fixedSize()
-                }
-                if let seq = gap.seq {
-                    Text(verbatim: "seq \(seq)")
-                        .font(.ravineMono(.small))
-                        .foregroundStyle(palette.ink3)
-                        .fixedSize()
+                        .lineLimit(1)
                 }
             }
-            .padding(.horizontal, WorkspaceMetrics.gutter)
-            .frame(height: Metrics.rowHeight)
-            .background(palette.amberWash.opacity(0.5))
-            .help("Changes on the disk may be missing")
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Record gap: changes on the disk may be missing. \(gap.text)")
+            Spacer(minLength: 8)
+            Text("—")
+                .font(.ravineMono(.small))
+                .foregroundStyle(palette.ink3)
+                .padding(.leading, 14)
         }
+        .padding(.trailing, 14)
+        .frame(height: DesignTokens.Layout.rowHeight)
+        .background(isSelected ? palette.e3 : (hovering ? palette.e2 : .clear))
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { onDoubleClick() }
+        .onTapGesture(count: 1) { onSelect() }
+        .onHover { hovering = $0 }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Record gap: disk changes may be missing. \(gap.text)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var gapSummary: String {
+        if let count = gap.count {
+            return "\(WorkbenchFormat.number(count)) disk lines missing"
+        }
+        return gap.text
     }
 }
 
 private struct DiffFileRow: View {
     let row: DiffRow
+    let isSelected: Bool
+    let onSelect: () -> Void
+    let onDoubleClick: () -> Void
 
+    @State private var hovering = false
     @Environment(\.palette) private var palette
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 0) {
+            Color.clear.frame(width: 12)
             DiffKindLetter(kind: row.kind)
+                .padding(.trailing, 12)
             Text(row.path)
-                .font(.ravineMono(.small))
+                .font(RavineFonts.monoFont(size: 12))
                 .foregroundStyle(palette.ink)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .help(row.path)
-            Spacer(minLength: 6)
+            Spacer(minLength: 8)
             Text(DiffRowText.size(row))
-                .font(.ravineMono(.small))
-                .foregroundStyle(row.kind == .removed ? palette.crimsonText : palette.ink2)
+                .font(RavineFonts.monoFont(size: 12))
+                .foregroundStyle(palette.ink)
+                .padding(.leading, 14)
                 .fixedSize()
         }
+        .padding(.trailing, 14)
+        .frame(height: DesignTokens.Layout.rowHeight)
+        .background(isSelected ? palette.e3 : (hovering ? palette.e2 : .clear))
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { onDoubleClick() }
+        .onTapGesture(count: 1) { onSelect() }
+        .onHover { hovering = $0 }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(row.kind.workspaceTitle): \(row.path), \(DiffRowText.size(row))")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
-private struct DiffFileRowStyle: ButtonStyle {
-    let isSelected: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        DiffFileRowBody(configuration: configuration, isSelected: isSelected)
-    }
-}
-
-private struct DiffFileRowBody: View {
-    let configuration: ButtonStyleConfiguration
-    let isSelected: Bool
-
-    @State private var hovering = false
-    @Environment(\.isFocused) private var isFocused
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        configuration.label
-            .padding(.horizontal, WorkspaceMetrics.gutter)
-            .frame(height: DesignTokens.Layout.rowHeight)
-            .background(isSelected || configuration.isPressed ? palette.activeFill : (hovering ? palette.hover : .clear))
-            .overlay { FocusRing(visible: isFocused, radius: Metrics.Radius.control).padding(3) }
-            .contentShape(Rectangle())
-            .onHover { hovering = $0 }
-    }
-}
-
-/// `A`, `D` or `M` in a small mono pill: added is emerald, removed crimson, changed in ink.
+/// `A`, `M` or `D` matching `.dl.A / .dl.M / .dl.D` (`emerald` / `ink2` / `carmine`).
 private struct DiffKindLetter: View {
     let kind: DiffKind
 
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
         Text(DiffRowText.letter(kind))
-            .font(.ravineMono(.small, weight: .bold))
+            .font(RavineFonts.monoFont(size: 12, weight: .semibold))
             .foregroundStyle(foreground)
-            .frame(width: 18, height: 16)
-            .background(shape.fill(fill))
-            .overlay(shape.strokeBorder(foreground.opacity(0.35), lineWidth: 0.5))
+            .frame(width: 14, alignment: .leading)
             .help(kind.workspaceTitle)
             .accessibilityHidden(true)
     }
 
     private var foreground: Color {
         switch kind {
-        case .added: palette.emeraldText
-        case .removed: palette.crimsonText
-        case .changed: palette.ink
-        }
-    }
-
-    private var fill: Color {
-        switch kind {
-        case .added: palette.emeraldWash
-        case .removed: palette.crimsonWash
-        case .changed: palette.e3
+        case .added: palette.emerald
+        case .removed: palette.carmine
+        case .changed: palette.ink2
         }
     }
 }
@@ -627,111 +820,169 @@ extension DiffKind {
     }
 }
 
-// MARK: - Inspector
+// MARK: - Sliding 340pt Inspector
 
-/// One file of the diff: what the engine's `DiffRow` says of it, and the record's lines about the
-/// same path, newest first.
-private struct DiffFileDetail: View {
+private struct DiffInspector: View {
     let store: RavineStore
     let computerId: UInt64
-    let row: DiffRow
+    let row: DiffRow?
+    let gap: DiffGapItem?
     let lines: [PresentedRecordLine]
     let span: WorkspaceSpan?
+    let onClose: @MainActor () -> Void
+    var onJumpToLine: (@MainActor (UInt64) -> Void)?
 
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let matching = lines.filter { $0.line.fields["path"]?.stringValue == row.path }.reversed()
-        let pin = store.feed(computerId).verifyFailure
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    DiffKindLetter(kind: row.kind)
-                    Text(row.path)
-                        .font(.ravineMono(.body, weight: .medium))
+        VStack(spacing: 0) {
+            header
+                .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let gap {
+                        gapBody(gap)
+                    } else if let row {
+                        fileBody(row)
+                    } else {
+                        Text("Nothing selected")
+                            .font(.ravine(.small))
+                            .foregroundStyle(palette.ink3)
+                    }
+                }
+                .padding(.top, 12)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .workspaceHardScrollTop()
+        }
+        .background(palette.e1, ignoresSafeAreaEdges: [])
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            if let gap {
+                WorkbenchInlineTag(text: DesignCopy.EpistemicBadge.gap, style: .gap)
+                if let seq = gap.seq {
+                    Text(WorkbenchFormat.number(seq))
+                        .font(.ravineMono(.small))
+                        .foregroundStyle(palette.ink3)
+                }
+            } else if let row {
+                DiffKindLetter(kind: row.kind)
+                Text(row.path.split(separator: "/").last.map(String.init) ?? row.path)
+                    .font(RavineFonts.monoFont(size: 12.5, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else {
+                Text("Inspector")
+                    .font(.ravine(.body, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+            }
+            Spacer(minLength: 8)
+            IconButton(symbol: "xmark", title: "Close inspector (⌘I)", compact: true, action: onClose)
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .frame(height: 36)
+    }
+
+    @ViewBuilder
+    private func gapBody(_ gap: DiffGapItem) -> some View {
+        let rows: [(String, String, Bool)] = {
+            var out: [(String, String, Bool)] = []
+            if let src = gap.source { out.append(("source", src, false)) }
+            if let count = gap.count { out.append(("count", WorkbenchFormat.number(count), false)) }
+            if let why = gap.why { out.append(("why", why, true)) }
+            if out.isEmpty { out.append(("detail", gap.text, true)) }
+            return out
+        }()
+        kvRows(rows)
+        if let seq = gap.seq {
+            WorkbenchInspectorLinkRow(
+                seq: seq,
+                text: "record gap · \(gap.source ?? "disk")",
+                trailing: gap.time ?? "",
+                action: { onJumpToLine?(seq) })
+        }
+    }
+
+    @ViewBuilder
+    private func fileBody(_ row: DiffRow) -> some View {
+        let matching = Array(lines.filter {
+            $0.line.fields["path"]?.stringValue == row.path || $0.line.fields["old_path"]?.stringValue == row.path
+        }.reversed())
+        kvRows([
+            ("path", row.path, false),
+            ("kind", row.kind.rawValue, false),
+            ("before", row.sizeBefore.map { "\(WorkbenchFormat.number($0)) B" } ?? "—", false),
+            ("after", row.sizeAfter.map { "\(WorkbenchFormat.number($0)) B" } ?? "—", false),
+            ("change", DiffRowText.size(row), false),
+        ])
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("RECORDED CHANGES")
+                    .font(RavineFonts.font(size: 10.5, weight: .medium))
+                    .tracking(0.95)
+                    .foregroundStyle(palette.ink3)
+                Text(WorkbenchFormat.number(matching.count))
+                    .font(.ravineMono(.caption))
+                    .foregroundStyle(palette.ink3)
+            }
+            if let span, let badge = SpanWholenessBadge.of(SpanWholeness(span)) {
+                HStack(spacing: 6) {
+                    WorkbenchInlineTag(text: badge.text, style: .miniGap)
+                    Text("Lines about this path may be missing")
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink2)
+                }
+            }
+            if matching.isEmpty {
+                if let span, WorkspaceRecordState.blocks(span) {
+                    WorkspaceRecordState(store: store, computerId: computerId, span: span)
+                } else if let span, !SpanWholeness(span).mayLackLines {
+                    Text("The record holds no line about this path for this span.")
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink3)
+                }
+            } else {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(matching) { presented in
+                        let op = presented.line.fields["op"]?.stringValue ?? "change"
+                        let sizeText: String = op == "delete"
+                            ? "—"
+                            : (presented.line.fields["size"]?.uint64Value.map(WorkbenchFormat.bytes) ?? "—")
+                        WorkbenchInspectorLinkRow(
+                            seq: presented.line.seq,
+                            text: "\(op) · \(sizeText)",
+                            trailing: WorkbenchFormat.clock(ns: presented.line.timeNs),
+                            action: { onJumpToLine?(presented.line.seq) })
+                    }
+                }
+            }
+        }
+    }
+
+    private func kvRows(_ pairs: [(String, String, Bool)]) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(Array(pairs.enumerated()), id: \.offset) { _, pair in
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(pair.0)
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink3)
+                        .frame(width: 86, alignment: .leading)
+                        .lineLimit(1)
+                    Text(pair.1)
+                        .font(pair.2 ? .ravine(.small) : .ravineMono(.small))
                         .foregroundStyle(palette.ink)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
-                }
-                WorkspaceFactGrid(rows: [
-                    ("Change", row.kind.workspaceTitle),
-                    ("Size before", row.sizeBefore.map(ByteText.of) ?? "–"),
-                    ("Size after", row.sizeAfter.map(ByteText.of) ?? "–"),
-                    ("Size", DiffRowText.size(row)),
-                ])
-                SectionHeader("In the record")
-                if let span, let badge = SpanWholenessBadge.of(SpanWholeness(span)) {
-                    HStack(spacing: 6) {
-                        if badge == .gap {
-                            EpistemicBadge(kind: .gap)
-                        } else {
-                            StatusBadge(text: badge.text, tone: .neutral, mono: false)
-                        }
-                        Text("Lines about this path may be missing")
-                            .font(.ravine(.small))
-                            .foregroundStyle(palette.ink2)
-                    }
-                }
-                if matching.isEmpty {
-                    if let span, WorkspaceRecordState.blocks(span) {
-                        WorkspaceRecordState(store: store, computerId: computerId, span: span)
-                    } else if let span, !SpanWholeness(span).mayLackLines {
-                        WorkspaceNotice(symbol: "doc", text: "The record holds no line about this path for this span.")
-                    }
-                } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(Array(matching)) { line in
-                            DiffRecordedLine(
-                                row: line, from: WorkspaceScoping.otherComputer(line.line, shown: computerId, store: store),
-                                tampered: LensVerifyMark.isTampered(line.line, computer: computerId, pin: pin))
-                        }
-                    }
+                    Spacer(minLength: 0)
                 }
             }
-            .padding(WorkspaceMetrics.gutter)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .workspaceHardScrollTop()
-        .background(palette.e2)
-    }
-}
-
-/// A `file_change` line of the record, with its fields as stored, and the computer whose record
-/// holds it when that is another than the one open.
-private struct DiffRecordedLine: View {
-    let row: PresentedRecordLine
-    /// The computer the line is of, when it is not the one open.
-    let from: String?
-    var tampered = false
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let spec = row.visual
-        HStack(alignment: .top, spacing: 8) {
-            EpistemicRail(
-                kind: row.kind, alert: row.kind != .opinion && WorkspaceRecordText.isAlert(row.line), tampered: tampered)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(WorkspaceFormat.clock(row.line.time))
-                        .font(.ravineMono(.small))
-                        .foregroundStyle(palette.ink2)
-                    Text(verbatim: "seq \(row.line.seq)")
-                        .font(.ravineMono(.small))
-                        .foregroundStyle(palette.ink3)
-                    if let from {
-                        Text(from)
-                            .font(.ravine(.small, weight: .medium))
-                            .foregroundStyle(palette.ink2)
-                    }
-                    WorkspaceKindBadge(spec: spec)
-                }
-                WorkspaceRecordedJSON(line: row.line, font: .ravineMono(.small, italic: spec.usesItalicText))
-                    .textSelection(.enabled)
-            }
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(spec.accessibilityText(WorkspaceRecordText.summary(row.line)))
     }
 }
 

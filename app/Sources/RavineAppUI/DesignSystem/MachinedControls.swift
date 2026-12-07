@@ -8,8 +8,8 @@ import SwiftUI
 
 // MARK: - Machined surfaces
 
-/// The fill of a machined surface and the layers of its edges, drawn as `design/tokens.json`
-/// writes them in CSS: outer layers behind the fill, inner layers inside its shape.
+/// The fill of a machined surface and the layers of its edges, drawn directly on the GPU via
+/// native SwiftUI strokes, drop shadows and inner shadows without offscreen compositing passes.
 struct MachinedBackground: View {
     let fill: Color
     let layers: [ShadowLayer]
@@ -17,44 +17,72 @@ struct MachinedBackground: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let outerLayers = layers.filter { !$0.inset }
+        let innerLayers = layers.filter { $0.inset }
+
         ZStack {
-            ForEach(Array(layers.enumerated()), id: \.offset) { _, layer in
-                if !layer.inset { outer(layer) }
+            // Outer lip strokes (blur == 0) and drop shadows behind the fill.
+            ForEach(Array(outerLayers.enumerated()), id: \.offset) { _, layer in
+                if layer.blur == 0, layer.spread > 0, layer.x == 0, layer.y == 0 {
+                    RoundedRectangle(cornerRadius: radius + layer.spread, style: .continuous)
+                        .strokeBorder(layer.color.color, lineWidth: layer.spread)
+                        .padding(-layer.spread)
+                } else if layer.blur == 0, layer.spread == 0 {
+                    shape
+                        .fill(layer.color.color)
+                        .offset(x: layer.x, y: layer.y)
+                } else {
+                    RoundedRectangle(cornerRadius: radius + max(0, layer.spread), style: .continuous)
+                        .fill(fill)
+                        .padding(-max(0, layer.spread))
+                        .shadow(color: layer.color.color, radius: layer.blur / 2, x: layer.x, y: layer.y)
+                }
             }
-            shape.fill(fill)
-            ForEach(Array(layers.enumerated()), id: \.offset) { _, layer in
-                if layer.inset { inner(layer, shape: shape) }
+
+            // Base fill with GPU inner shadows (for blurred inner recesses / specular hairlines).
+            baseShape(shape, innerLayers: innerLayers)
+
+            // Crisp 0-blur inner border hairlines (`inset 0 0 0 1px var(--line)`).
+            ForEach(Array(innerLayers.enumerated()), id: \.offset) { _, layer in
+                if layer.blur == 0, layer.spread > 0, layer.x == 0, layer.y == 0 {
+                    shape.strokeBorder(layer.color.color, lineWidth: layer.spread)
+                }
             }
         }
         .accessibilityHidden(true)
     }
 
-    /// An outer layer: the shape grown by its spread, moved by its offset and blurred, behind
-    /// the fill so that only what passes the edge shows.
-    private func outer(_ layer: ShadowLayer) -> some View {
-        RoundedRectangle(cornerRadius: radius + max(0, layer.spread), style: .continuous)
-            .fill(layer.color.color)
-            .padding(-layer.spread)
-            .offset(x: layer.x, y: layer.y)
-            .blur(radius: layer.blur / 2)
-    }
-
-    /// An inner layer: the color everywhere inside the shape except where the shape, moved by
-    /// the offset and shrunk by the spread, still covers it.
-    private func inner(_ layer: ShadowLayer, shape: RoundedRectangle) -> some View {
-        Rectangle()
-            .fill(layer.color.color)
-            .mask {
-                ZStack {
-                    Rectangle()
-                    shape.inset(by: layer.spread)
-                        .offset(x: layer.x, y: layer.y)
-                        .blur(radius: layer.blur / 2)
-                        .blendMode(.destinationOut)
+    @ViewBuilder
+    private func baseShape(_ shape: RoundedRectangle, innerLayers: [ShadowLayer]) -> some View {
+        let shadowInners = innerLayers.filter { !($0.blur == 0 && $0.spread > 0 && $0.x == 0 && $0.y == 0) }
+        if shadowInners.isEmpty {
+            shape.fill(fill)
+        } else {
+            ZStack {
+                shape.fill(fill)
+                ForEach(Array(shadowInners.enumerated()), id: \.offset) { _, layer in
+                    if layer.blur == 0, layer.spread == 0, layer.x == 0, layer.y != 0 {
+                        // Top or bottom 1px specular hairline clipped cleanly inside the rounded shape.
+                        VStack(spacing: 0) {
+                            if layer.y > 0 {
+                                Rectangle().fill(layer.color.color).frame(height: abs(layer.y))
+                                Spacer(minLength: 0)
+                            } else {
+                                Spacer(minLength: 0)
+                                Rectangle().fill(layer.color.color).frame(height: abs(layer.y))
+                            }
+                        }
+                        .clipShape(shape)
+                    } else {
+                        shape.fill(
+                            .clear.shadow(
+                                .inner(color: layer.color.color, radius: layer.blur / 2, x: layer.x, y: layer.y)
+                            )
+                        )
+                    }
                 }
-                .compositingGroup()
             }
-            .clipShape(shape)
+        }
     }
 }
 
@@ -490,3 +518,459 @@ struct MachinedHostChip: View {
 
 /// A key or a shortcut, written as the keys are named on the Mac: `⌘K`.
 typealias KeyCap = Keycap
+
+// MARK: - Smooth motion containers & workbench chrome primitives
+
+/// A strip under the titlebar that slides smoothly from 0 to its intrinsic height on `Motion.dock`,
+/// keeping its content mounted while folding shut so nothing ever blanks mid-transition.
+struct CollapsibleStrip<Content: View>: View {
+    let isOpen: Bool
+    @ViewBuilder var content: () -> Content
+
+    @State private var measuredHeight: CGFloat = 0
+    @State private var keepMounted = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            if isOpen || keepMounted {
+                content()
+                    .background {
+                        GeometryReader { geo in
+                            Color.clear
+                                .onAppear { measuredHeight = geo.size.height }
+                                .onChange(of: geo.size.height) { _, h in
+                                    if h > 0 { measuredHeight = h }
+                                }
+                        }
+                    }
+            }
+        }
+        .frame(height: isOpen ? (measuredHeight > 0 ? measuredHeight : nil) : 0, alignment: .top)
+        .clipped()
+        .allowsHitTesting(isOpen)
+        .accessibilityHidden(!isOpen)
+        .ravineAnimation(Motion.dock, value: isOpen)
+        .onChange(of: isOpen, initial: true) { _, open in
+            if open {
+                keepMounted = true
+            } else if reduceMotion {
+                keepMounted = false
+            }
+        }
+        .task(id: isOpen) {
+            guard !isOpen, !reduceMotion else { return }
+            try? await Task.sleep(for: .milliseconds(Int(Metrics.dockDuration * 1000) + 30))
+            guard !Task.isCancelled else { return }
+            if !isOpen { keepMounted = false }
+        }
+    }
+}
+
+/// A right-side Inspector (`340pt`, `e1`) or Dock (`360pt`, `e2`) that slides horizontally on the
+/// workbench curve while keeping its inner width constant so text never reflows mid-slide.
+struct SlidingSidePanel<Content: View>: View {
+    let isOpen: Bool
+    let width: CGFloat
+    let background: Color
+    var animation: Animation = Motion.select
+    @ViewBuilder var content: () -> Content
+
+    @State private var keepMounted = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Hairline(color: isOpen ? palette.line : .clear, vertical: true)
+            if isOpen || keepMounted {
+                content()
+                    .frame(width: width)
+            } else {
+                Color.clear.frame(width: width)
+            }
+        }
+        .frame(width: isOpen ? width : 0, alignment: .leading)
+        .background(background, ignoresSafeAreaEdges: [])
+        .clipped()
+        .allowsHitTesting(isOpen)
+        .accessibilityHidden(!isOpen)
+        .ravineAnimation(animation, value: isOpen)
+        .onChange(of: isOpen, initial: true) { _, open in
+            if open {
+                keepMounted = true
+            } else if reduceMotion {
+                keepMounted = false
+            }
+        }
+        .task(id: isOpen) {
+            guard !isOpen, !reduceMotion else { return }
+            try? await Task.sleep(for: .milliseconds(Int(Metrics.dockDuration * 1000) + 40))
+            guard !Task.isCancelled else { return }
+            if !isOpen { keepMounted = false }
+        }
+    }
+}
+
+/// Applies the workbench `.more-b` 22pt bottom alpha fade whenever more rows wait below.
+struct ScrollBottomFadeModifier: ViewModifier {
+    let active: Bool
+
+    func body(content: Content) -> some View {
+        if active {
+            content.mask {
+                VStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(
+                        colors: [.black, .black.opacity(0.18)],
+                        startPoint: .top, endPoint: .bottom
+                    )
+                    .frame(height: 22)
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    func scrollBottomFade(_ active: Bool) -> some View {
+        modifier(ScrollBottomFadeModifier(active: active))
+    }
+}
+
+/// A machined copy button that locks its resting width while flashing `"Copied"` so nothing
+/// beside it jumps or shifts.
+struct WidthLockedCopyButton<IdleContent: View>: View {
+    let copied: Bool
+    let help: String
+    var accessibilityTitle: String? = nil
+    var accessibilityID: String? = nil
+    var isDisabled: Bool = false
+    var style: CopyStyle = .machined
+    let action: @MainActor () -> Void
+    @ViewBuilder var idleContent: () -> IdleContent
+
+    enum CopyStyle: Sendable { case machined, recessedPlaceholder }
+
+    @State private var lockedWidth: CGFloat?
+    @State private var hovering = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                idleContent()
+                    .opacity(copied ? 0 : 1)
+                if copied {
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: style == .recessedPlaceholder ? 10 : 11, weight: .semibold))
+                        Text("Copied")
+                    }
+                    .foregroundStyle(style == .recessedPlaceholder ? palette.emerald : palette.ink)
+                }
+            }
+            .font(style == .recessedPlaceholder ? .ravineMono(.caption) : .ravine(.small, weight: .medium))
+            .foregroundStyle(style == .recessedPlaceholder ? (hovering ? palette.ink : palette.ink2) : palette.ink)
+            .padding(.horizontal, style == .recessedPlaceholder ? 6 : 9)
+            .frame(minWidth: lockedWidth, minHeight: style == .recessedPlaceholder ? 22 : 26)
+            .frame(height: style == .recessedPlaceholder ? 22 : 26)
+            .background {
+                if style == .recessedPlaceholder {
+                    MachinedBackground(fill: palette.e0, layers: palette.shadow(.recess), radius: Metrics.Radius.badge)
+                } else {
+                    MachinedBackground(
+                        fill: hovering ? palette.e4 : palette.e3,
+                        layers: palette.shadow(.spec) + palette.shadow(.lip) + palette.shadow(.contact),
+                        radius: Metrics.Radius.control
+                    )
+                }
+            }
+            .background {
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { if !copied, geo.size.width > 0 { lockedWidth = geo.size.width } }
+                        .onChange(of: geo.size.width) { _, w in
+                            if !copied, w > 0 { lockedWidth = w }
+                        }
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: style == .recessedPlaceholder ? Metrics.Radius.badge : Metrics.Radius.control, style: .continuous))
+            .opacity(isDisabled ? Metrics.disabledOpacity : 1)
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .help(help)
+        .accessibilityLabel(accessibilityTitle ?? help)
+        .accessibilityIdentifier(ifSet: accessibilityID)
+        .onHover { hovering = $0 }
+        .ravineAnimation(Motion.hover, value: hovering)
+    }
+}
+
+/// The workbench `.split` machined button (`Copy receipt | ⌄`), keeping one outer lip and a
+/// 1px divider between primary action and dropdown trigger.
+struct MachinedSplitButton<LeadingContent: View>: View {
+    let copied: Bool
+    let primaryHelp: String
+    let menuHelp: String
+    let onPrimary: @MainActor () -> Void
+    let onMenu: @MainActor () -> Void
+    @ViewBuilder var leadingContent: () -> LeadingContent
+
+    @State private var hoverLeft = false
+    @State private var hoverRight = false
+    @State private var lockedLeftWidth: CGFloat?
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+        HStack(spacing: 0) {
+            Button(action: onPrimary) {
+                ZStack {
+                    leadingContent().opacity(copied ? 0 : 1)
+                    if copied {
+                        HStack(spacing: 5) {
+                            Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
+                            Text("Copied")
+                        }
+                    }
+                }
+                .font(.ravine(.small, weight: .medium))
+                .foregroundStyle(palette.ink)
+                .padding(.horizontal, 9)
+                .frame(minWidth: lockedLeftWidth)
+                .frame(height: 26)
+                .background(hoverLeft ? palette.e4 : .clear)
+                .background {
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { if !copied, geo.size.width > 0 { lockedLeftWidth = geo.size.width } }
+                            .onChange(of: geo.size.width) { _, w in
+                                if !copied, w > 0 { lockedLeftWidth = w }
+                            }
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(primaryHelp)
+            .onHover { hoverLeft = $0 }
+
+            Hairline(vertical: true)
+                .frame(height: 26)
+
+            Button(action: onMenu) {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(palette.ink2)
+                    .frame(width: 22, height: 26)
+                    .background(hoverRight ? palette.e4 : .clear)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(menuHelp)
+            .accessibilityLabel(menuHelp)
+            .onHover { hoverRight = $0 }
+        }
+        .frame(height: 26)
+        .clipShape(shape)
+        .background {
+            MachinedBackground(
+                fill: palette.e3,
+                layers: palette.shadow(.spec) + palette.shadow(.lip) + palette.shadow(.contact),
+                radius: Metrics.Radius.control
+            )
+        }
+        .ravineAnimation(Motion.hover, value: hoverLeft || hoverRight)
+    }
+}
+
+/// Inline epistemic and boundary tags matching HTML `.tag.*`, `.nph`, and `.gb`.
+struct WorkbenchInlineTag: View {
+    enum Style: Sendable {
+        case report
+        case gap
+        case unreadable
+        case verifyFailed
+        case noPlainHost
+        case miniGap
+    }
+
+    let text: String
+    let style: Style
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let radius = Metrics.Radius.badge
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        Text(text)
+            .font(RavineFonts.monoFont(size: 9.5, weight: .medium))
+            .tracking(style == .miniGap ? 0.5 : 0.7)
+            .foregroundStyle(foreground)
+            .padding(.horizontal, style == .miniGap ? 4 : 5)
+            .padding(.vertical, style == .miniGap ? 2 : 3)
+            .overlay {
+                switch style {
+                case .report:
+                    shape.strokeBorder(palette.ink3, style: StrokeStyle(lineWidth: 1, dash: [1.5, 2]))
+                case .gap, .noPlainHost:
+                    shape.strokeBorder(palette.amber, lineWidth: 1)
+                case .miniGap:
+                    shape.strokeBorder(palette.amber.opacity(0.55), lineWidth: 1)
+                case .unreadable:
+                    ZStack {
+                        shape.strokeBorder(palette.ink3, lineWidth: 1)
+                        shape.inset(by: 2).strokeBorder(palette.ink3, lineWidth: 1)
+                    }
+                case .verifyFailed:
+                    shape.strokeBorder(palette.carmine, lineWidth: 1)
+                }
+            }
+            .fixedSize()
+    }
+
+    private var foreground: Color {
+        switch style {
+        case .report, .unreadable: palette.ink2
+        case .gap, .noPlainHost, .miniGap: palette.amber
+        case .verifyFailed: palette.carmine
+        }
+    }
+}
+
+/// Opaque machined menu container matching HTML `.menu` (`e3`, 10pt radius, 5pt padding, spec+pop).
+struct MachinedMenuSurface<Content: View>: View {
+    var minWidth: CGFloat = 220
+    @ViewBuilder var content: () -> Content
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            content()
+        }
+        .padding(5)
+        .frame(minWidth: minWidth, alignment: .leading)
+        .background(palette.e3)
+        .environment(\.colorScheme, palette.isDark ? .dark : .light)
+    }
+}
+
+/// One 28pt row inside a `MachinedMenuSurface`, matching HTML `.mi`.
+struct MachinedMenuRow: View {
+    let title: String
+    var symbol: String? = nil
+    var checked: Bool? = nil
+    var detail: String? = nil
+    var shortcut: String? = nil
+    var tone: Tone = .normal
+    var isDisabled: Bool = false
+    var isActive: Bool = false
+    let action: @MainActor () -> Void
+
+    enum Tone: Sendable { case normal, danger, ok, bad }
+
+    @State private var hovering = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                if let checked {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                        .opacity(checked ? 1 : 0)
+                        .frame(width: 14)
+                }
+                if let symbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(symbolColor)
+                        .frame(width: 14)
+                }
+                Text(title)
+                    .font(.ravine(.small, weight: isActive ? .semibold : .regular))
+                    .foregroundStyle(titleColor)
+                    .lineLimit(1)
+                if let detail {
+                    Text(detail)
+                        .font(.ravineMono(.caption))
+                        .foregroundStyle(palette.ink3)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 14)
+                if let shortcut {
+                    Text(shortcut)
+                        .font(.ravineMono(.micro))
+                        .foregroundStyle(palette.ink3)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 9)
+            .frame(minHeight: DesignTokens.Layout.rowHeight)
+            .background {
+                RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
+                    .fill((hovering && !isDisabled) || isActive ? palette.e4 : .clear)
+            }
+            .contentShape(Rectangle())
+            .opacity(isDisabled ? Metrics.disabledOpacity : 1)
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .onHover { hovering = $0 }
+    }
+
+    private var titleColor: Color {
+        switch tone {
+        case .normal: palette.ink
+        case .danger, .bad: palette.carmine
+        case .ok: palette.emerald
+        }
+    }
+
+    private var symbolColor: Color {
+        switch tone {
+        case .normal: palette.ink2
+        case .danger, .bad: palette.carmine
+        case .ok: palette.emerald
+        }
+    }
+}
+
+struct MachinedMenuSectionHeader: View {
+    let title: String
+    var detail: String? = nil
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(RavineFonts.font(size: 10, weight: .medium))
+                .textCase(.uppercase)
+                .tracking(0.9)
+                .foregroundStyle(palette.ink3)
+            if let detail {
+                Text(detail)
+                    .font(.ravineMono(.caption))
+                    .foregroundStyle(palette.ink3)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.top, 8)
+        .padding(.bottom, 5)
+    }
+}
+
+struct MachinedMenuSeparator: View {
+    var body: some View {
+        Hairline()
+            .padding(.vertical, 5)
+            .padding(.horizontal, 4)
+    }
+}

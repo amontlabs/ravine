@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import Darwin
 import RavineAppCore
 import RavineClient
 import SwiftUI
@@ -54,11 +55,8 @@ extension RavineStore {
 
 // MARK: - Root
 
-/// The window: a 40pt top bar over the stage. Banners about the connection sit under the bar;
-/// the list of computers, the floating panels and the notices float above everything, in that
-/// order.
-///
-/// The stage is one of two slots: Overview, or the workspace of the computer the window shows.
+/// The window: a 40pt titlebar over three collapsible strips (confirmation, health, waiting asks)
+/// and the stage. The computer switcher, floating panels and notices float above everything.
 struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     let store: RavineStore
     let shell: ShellState
@@ -68,6 +66,7 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     @State private var isFullScreen = false
     /// Where the traffic lights end, as the window reports it.
     @State private var leadingChromeInset = TopBar.defaultLeadingInset
+    @State private var windowWidth: CGFloat = 1260
     @Environment(\.palette) private var palette
 
     init(
@@ -82,27 +81,42 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         self.workspace = workspace
     }
 
+    private var isNarrow: Bool { windowWidth < Metrics.narrowBreakpoint }
+    private var isExtraNarrow: Bool { windowWidth < Metrics.extraNarrowBreakpoint }
+
     var body: some View {
         VStack(spacing: 0) {
-            TopBar(store: store, shell: shell, isFullScreen: isFullScreen, leadingChromeInset: leadingChromeInset)
-                .zIndex(1)
-            ShellBanners(store: store)
+            TopBar(
+                store: store,
+                shell: shell,
+                isFullScreen: isFullScreen,
+                leadingChromeInset: leadingChromeInset,
+                narrow: isNarrow,
+                extraNarrow: isExtraNarrow
+            )
+            .zIndex(1)
+
+            ShellConfirmationStrip(store: store, shell: shell, narrow: isNarrow)
                 .zIndex(0)
+            ShellHealthStrip(store: store, shell: shell)
+                .zIndex(0)
+            ShellWaitingAsksStrip(store: store, narrow: isNarrow)
+                .zIndex(0)
+
             stage
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
                 .zIndex(0)
         }
-        // The bar stays at the top and the window keeps its size whatever the stage draws.
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(palette.canvas)
+        .background(palette.e1)
         .coordinateSpace(name: ShellSpace.name)
-        // Each layer animates only itself: an animation on the whole window would carry every
-        // open and close through the stage and the top bar too.
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            if width > 0, abs(width - windowWidth) > 0.5 {
+                windowWidth = width
+            }
+        }
         .overlay(alignment: .topLeading) {
-            // The layer that fades out stays in the tree for a moment. `PanelFade` makes that
-            // copy take no clicks from the moment the list closes, so the top bar answers at
-            // once, even if the list opens again while the old copy is still going.
             ZStack(alignment: .topLeading) {
                 if shell.showsSwitcher {
                     PeerSwitcherLayer(store: store, shell: shell)
@@ -112,8 +126,6 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
             .ravineAnimation(Motion.hover, value: shell.showsSwitcher)
         }
         .overlay {
-            // The same for a panel: each one fades on its own, so its backdrop never catches a
-            // click while it fades out, whatever opens next.
             ZStack {
                 panelLayer
             }
@@ -128,10 +140,9 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         .background { FleetApertureClockObserver(store: store) }
         .environment(\.shellState, shell)
         .environment(\.shellEscape, handleEscape)
+        .environment(\.shellWindowWidth, windowWidth)
         .onExitCommand { handleEscape() }
-        // Watches the keyboard from the window's first moment, so its first Tab shows the ring.
         .onAppear { KeyboardFocusTracker.shared.install() }
-        // Keeps active computer feeds polling across both Overview and Workspace while visible.
         .task(id: FleetPollKey(epoch: store.epoch, isLive: store.connectionState.isLive)) {
             guard store.connectionState.isLive else { return }
             while !Task.isCancelled && store.connectionState.isLive {
@@ -146,10 +157,10 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         }
         .onChange(of: store.projection?.history) { _, _ in
             shell.retainComputerDocks(in: [])
+            shell.cancelConfirmation()
         }
         .onChange(of: store.peerTabOrder) { _, order in
             shell.retainComputerDocks(in: Set(order))
-            // A computer that is gone has no workspace to show.
             if let id = store.activeComputerId, !order.contains(id) {
                 store.showOverview()
             }
@@ -180,10 +191,22 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     }
 
     private var overviewStage: some View {
-        HStack(spacing: 0) {
+        let showsSecrets = shell.dock(for: .overview)?.isSecrets == true
+        return HStack(spacing: 0) {
             overview { shell.open(.newComputer) }
-            if let content = shell.dock(for: .overview), content.isSecrets {
-                DockColumn(host: .overview, content: content) {
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            SlidingSidePanel(
+                isOpen: showsSecrets,
+                width: Metrics.dockWidth,
+                background: palette.e2,
+                animation: Motion.dock
+            ) {
+                DockColumn(
+                    host: .overview,
+                    content: .secrets(returnToBoundary: false),
+                    isPresented: showsSecrets,
+                    drawsLeadingHairline: false
+                ) {
                     SecretsDockContent(store: store, shell: shell, host: .overview)
                 }
             }
@@ -260,9 +283,9 @@ private enum FleetFollow {
     }
 }
 
-/// Window-level Escape monitor so Escape always closes floating overlays even if a background
-/// text field holds focus, and unwinds open docks or Receipt scope when the window itself holds
-/// first responder and SwiftUI's `.onExitCommand` does not fire.
+/// Window-level Escape & `⌘↩` monitor so Escape always closes overlays or cancels confirmation
+/// strips even while a text field holds focus, `⌘↩` confirms an open confirmation strip, and
+/// Escape unwinds open docks or Receipt scope when the window holds first responder.
 struct ShellEscapeMonitor: NSViewRepresentable {
     let store: RavineStore
     let shell: ShellState
@@ -291,12 +314,23 @@ struct ShellEscapeMonitor: NSViewRepresentable {
 
     @MainActor
     static func handle(event: NSEvent, in window: NSWindow, store: RavineStore, shell: ShellState) -> Bool {
-        guard event.keyCode == UInt16(kVK_Escape),
-              event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
-              !hasVisiblePopoverOrSheet(on: window)
-        else { return false }
+        guard !hasVisiblePopoverOrSheet(on: window) else { return false }
 
-        if shell.overlay != .none {
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control])
+
+        // ⌘↩ confirms the open confirmation strip directly under the titlebar.
+        if event.keyCode == UInt16(kVK_Return), modifiers == .command, shell.overlay == .none,
+           let confirmation = shell.pendingConfirmation, confirmation.holds(in: store),
+           let action = confirmation.action {
+            let pinnedHistory = confirmation.history
+            shell.cancelConfirmation()
+            store.submit(action, history: pinnedHistory)
+            return true
+        }
+
+        guard event.keyCode == UInt16(kVK_Escape), modifiers.isEmpty else { return false }
+
+        if shell.overlay != .none || shell.pendingConfirmation != nil {
             shell.unwindEscape(in: store)
             return true
         }
@@ -307,8 +341,11 @@ struct ShellEscapeMonitor: NSViewRepresentable {
 
         let host = shell.currentDockHost(for: store)
         let hasDock = shell.dock(for: host) != nil
+        let hasInspector = store.activeComputerId.map { id in
+            shell.isInspectorOpen(computer: id, lens: store.lens(of: id))
+        } ?? false
         let inReceipt = store.activeComputerId.map { !store.scope(of: $0).isLive } ?? false
-        guard hasDock || inReceipt else { return false }
+        guard hasDock || hasInspector || inReceipt else { return false }
 
         shell.unwindEscape(in: store)
         return true
@@ -373,7 +410,11 @@ private struct TopBar: View {
     let shell: ShellState
     let isFullScreen: Bool
     let leadingChromeInset: CGFloat
+    let narrow: Bool
+    let extraNarrow: Bool
 
+    @State private var sshCopied = false
+    @State private var sshCopyToken: UInt64 = 0
     @Environment(\.palette) private var palette
 
     nonisolated static var defaultLeadingInset: CGFloat {
@@ -387,20 +428,29 @@ private struct TopBar: View {
         let active = fleet.computers.first { $0.id == activeId }
 
         HStack(spacing: 6) {
-            overviewPill
+            overviewButton
+
             if let active {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(palette.ink3)
+                    .padding(.horizontal, -2)
                     .accessibilityHidden(true)
+
                 ComputerSwitcher(store: store, shell: shell, computer: active)
+
+                waitingPill(fleet, activeId: active.id)
+
+                if let alias = active.sshAlias {
+                    sshCopyButton(computer: active, alias: alias)
+                }
             }
-            waitingPill(fleet, activeId: activeId)
-            recorderBehindPill(fleet)
-            Spacer(minLength: 8)
+
+            Spacer(minLength: 6)
+
             trailingControls(fleet: fleet, active: active)
         }
-        .padding(.leading, isFullScreen ? 12 : leadingChromeInset)
+        .padding(.leading, isFullScreen ? 14 : leadingChromeInset)
         .padding(.trailing, 10)
         .frame(height: DesignTokens.Layout.titlebarHeight)
         .background(WindowDragHandle())
@@ -410,10 +460,18 @@ private struct TopBar: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(RavineAccessibilityID.topBar)
         .accessibilityLabel("Top bar")
+        .onChange(of: activeId) { _, _ in
+            sshCopied = false
+        }
         .task(id: SshRead(computer: activeId, connected: store.connectionState.isLive)) {
             if let activeId, active?.sshAlias == nil, store.connectionState.isLive {
                 await store.loadSshInfo(computer: activeId)
             }
+        }
+        .task(id: sshCopyToken) {
+            guard sshCopied else { return }
+            do { try await Task.sleep(for: .milliseconds(1200)) } catch { return }
+            sshCopied = false
         }
     }
 
@@ -422,111 +480,154 @@ private struct TopBar: View {
         let connected: Bool
     }
 
-    private var overviewPill: some View {
+    private var overviewButton: some View {
         Button(action: openOverview) {
-            HStack(spacing: 6) {
+            HStack(spacing: 7) {
                 RavineLogoMark(size: 18)
                 Text("Overview")
+                    .font(.ravine(.body, weight: .semibold))
+                    .foregroundStyle(palette.ink)
             }
         }
-        .buttonStyle(ShellPillStyle(active: store.activeView == .overview))
+        .buttonStyle(TitlebarFlatButtonStyle(active: false, leadingPadding: 5, trailingPadding: 8))
         .help("Overview (⌘1)")
         .accessibilityIdentifier(RavineAccessibilityID.topBarOverview)
         .tracedTopBarFrame(RavineAccessibilityID.topBarOverview)
     }
 
     @ViewBuilder
-    private func waitingPill(_ fleet: FleetSummary, activeId: UInt64?) -> some View {
-        if let activeId {
-            let otherLinks = fleet.computers
-                .filter { $0.id != activeId }
-                .reduce(0) { $0 + $1.waitingLinkCount }
-            let otherPeers = fleet.otherPeersWaitingCount(excluding: activeId)
-            if otherLinks > 0 || otherPeers > 0 {
-                let text = otherLinks > 0 ? "\(otherLinks) waiting" : "\(otherPeers) waiting"
-                let spoken = otherLinks > 0
-                    ? (otherLinks == 1 ? "1 link waiting on another computer" : "\(otherLinks) links waiting on other computers")
-                    : (otherPeers == 1 ? "1 other computer needs attention" : "\(otherPeers) other computers need attention")
-                Button(action: openOverview) {
-                    AlertChip(tone: .amber, text: text)
-                }
-                .buttonStyle(.plain)
-                .help("Open Overview")
+    private func waitingPill(_ fleet: FleetSummary, activeId: UInt64) -> some View {
+        let otherPeers = fleet.otherPeersWaitingCount(excluding: activeId)
+        if otherPeers > 0 {
+            let spoken = otherPeers == 1
+                ? "1 other computer needs you"
+                : "\(otherPeers) other computers need you"
+            FleetWaitingPill(count: otherPeers, narrow: narrow, action: openOverview)
+                .help(spoken)
                 .accessibilityLabel(spoken)
                 .accessibilityIdentifier(RavineAccessibilityID.topBarWaiting)
                 .tracedTopBarFrame(RavineAccessibilityID.topBarWaiting)
+        }
+    }
+
+    private func sshCopyButton(computer: FleetComputerSummary, alias: String) -> some View {
+        let command = "ssh \(alias)"
+        let disabled = computer.state != .running
+        return WidthLockedCopyButton(
+            copied: sshCopied,
+            help: disabled ? "Computer is not running" : "Copy the SSH command",
+            accessibilityTitle: "Copy SSH command, \(command)",
+            accessibilityID: RavineAccessibilityID.topBarSshCopy,
+            isDisabled: disabled,
+            style: .machined
+        ) {
+            Clipboard.copy(command)
+            sshCopied = true
+            sshCopyToken &+= 1
+        } idleContent: {
+            HStack(spacing: 6) {
+                Image(systemName: "terminal")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.ink2)
+                    .accessibilityHidden(true)
+                Text(verbatim: command)
+                    .font(RavineFonts.monoFont(size: 12, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(palette.ink3)
+                    .accessibilityHidden(true)
             }
         }
+        .id(computer.id)
+        .tracedTopBarFrame(RavineAccessibilityID.topBarSshCopy)
     }
 
     @ViewBuilder
     private func recorderBehindPill(_ fleet: FleetSummary) -> some View {
-        if fleet.recorderState == .behind {
-            let text: String = if let lag = fleet.recorderLag, lag > 0 {
-                "Recorder behind · \(lag)"
+        if store.connectionState.isLive, fleet.recorderState == .behind, !fleet.computers.isEmpty {
+            let lagText: String? = if !extraNarrow, let lag = fleet.recorderLag, lag > 0 {
+                " · \(WorkbenchFormat.number(lag)) event\(lag == 1 ? "" : "s")"
             } else {
-                "Recorder behind"
+                nil
             }
-            AlertChip(tone: .amber, text: text)
-                .help("The recorder is catching up with engine events.")
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(palette.amber)
+                    .frame(width: 6, height: 6)
+                Text(verbatim: "Recorder behind\(lagText ?? "")")
+                    .font(RavineFonts.font(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.amber)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 20)
+            .background(Capsule().fill(palette.amberWash))
+            .overlay(Capsule().strokeBorder(palette.amber.opacity(0.35), lineWidth: 1))
+            .fixedSize()
+            .help("Newest events not yet written")
+            .accessibilityElement(children: .combine)
         }
     }
 
     private func trailingControls(fleet: FleetSummary, active: FleetComputerSummary?) -> some View {
         let host = shell.currentDockHost(for: store)
         let count = fleet.secretCount
+        let secretsOpen = shell.dock(for: host)?.isSecrets == true
 
         return HStack(spacing: 6) {
-            if let active, let alias = active.sshAlias {
-                let stopped = active.state == .stopped
-                ShellCopyPill(
-                    text: "ssh \(alias)", symbol: "terminal",
-                    title: stopped ? "Computer is stopped" : "Copy SSH command")
-                    .disabled(stopped)
-                    .help(stopped ? "Computer is stopped" : "Copy SSH command")
-                    .id(active.id)
-                    .accessibilityIdentifier(RavineAccessibilityID.topBarSshCopy)
-                    .tracedTopBarFrame(RavineAccessibilityID.topBarSshCopy)
-            }
+            recorderBehindPill(fleet)
 
-            Button { shell.toggle(.newComputer) } label: {
-                Image(systemName: "plus")
+            if active == nil {
+                Button { shell.toggle(.newComputer) } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .medium))
+                            .accessibilityHidden(true)
+                        Text("New computer")
+                    }
+                }
+                .buttonStyle(TitlebarMachinedButtonStyle(active: shell.panel == .newComputer))
+                .help("New computer (⌘N)")
+                .accessibilityIdentifier(RavineAccessibilityID.topBarNewComputer)
+                .tracedTopBarFrame(RavineAccessibilityID.topBarNewComputer)
             }
-            .buttonStyle(ShellPillStyle(active: shell.panel == .newComputer))
-            .help("New computer (⌘N)")
-            .accessibilityLabel("New computer")
-            .accessibilityIdentifier(RavineAccessibilityID.topBarNewComputer)
-            .tracedTopBarFrame(RavineAccessibilityID.topBarNewComputer)
 
             Button { shell.toggle(.jumpTo) } label: {
-                HStack(spacing: 6) {
+                if narrow {
                     Image(systemName: "magnifyingglass")
-                    Text("Jump to")
-                    Keycap(text: "⌘K")
+                        .font(.system(size: 12, weight: .medium))
+                } else {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(palette.ink2)
+                            .accessibilityHidden(true)
+                        Text("Jump to")
+                        Keycap(text: DesignCopy.Shortcut.jumpTo)
+                    }
                 }
             }
-            .buttonStyle(ShellPillStyle(active: shell.panel == .jumpTo, resting: .recess))
+            .buttonStyle(TitlebarMachinedButtonStyle(active: shell.panel == .jumpTo, iconOnly: narrow))
             .help("Jump to (⌘K)")
+            .accessibilityLabel("Jump to")
             .accessibilityIdentifier(RavineAccessibilityID.topBarJumpTo)
             .tracedTopBarFrame(RavineAccessibilityID.topBarJumpTo)
 
             Button { shell.toggleSecrets(for: host) } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "key.horizontal")
-                    if count > 0 { Text("\(count)").monospacedDigit() }
-                    Keycap(text: "⌘5")
-                }
+                Image(systemName: "key.horizontal")
+                    .font(.system(size: 12, weight: .medium))
+                    .accessibilityHidden(true)
             }
-            .buttonStyle(ShellPillStyle(active: shell.dock(for: host)?.isSecrets == true))
+            .buttonStyle(TitlebarMachinedButtonStyle(active: secretsOpen, iconOnly: true))
             .help("Secrets (⌘5)")
             .accessibilityLabel("Secrets")
             .accessibilityValue(Text(verbatim: "\(count)"))
-            .accessibilityAddTraits(shell.dock(for: host)?.isSecrets == true ? .isSelected : [])
+            .accessibilityAddTraits(secretsOpen ? .isSelected : [])
             .accessibilityIdentifier(RavineAccessibilityID.topBarSecrets)
             .tracedTopBarFrame(RavineAccessibilityID.topBarSecrets)
-
-            ConnectionButton(store: store)
-                .tracedTopBarFrame(RavineAccessibilityID.topBarConnection)
         }
     }
 
@@ -536,30 +637,706 @@ private struct TopBar: View {
     }
 }
 
-/// The connection's mark. A click shows where the connection stands, the engine's status
-/// when it is read, and a way to connect again now.
-private struct ConnectionButton: View {
-    let store: RavineStore
+private struct FleetWaitingPill: View {
+    let count: Int
+    let narrow: Bool
+    let action: @MainActor () -> Void
 
-    @State private var showsDetails = false
+    @State private var hovering = false
+    @Environment(\.palette) private var palette
 
     var body: some View {
-        Button {
-            showsDetails.toggle()
-        } label: {
-            ConnectionDot(connection: store.connectionMark)
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(palette.amber)
+                    .frame(width: 6, height: 6)
+                Text(verbatim: narrow ? "\(count)" : "\(count) waiting")
+                    .font(RavineFonts.font(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.amber)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 7)
+            .frame(height: 20)
+            .background(Capsule().fill(hovering ? palette.amber.opacity(0.18) : palette.amberWash))
+            .overlay(Capsule().strokeBorder(palette.amber.opacity(0.35), lineWidth: 1))
+            .fixedSize()
         }
-        .buttonStyle(ShellPillStyle(active: showsDetails))
-        .help(store.connectionMark.title)
-        .accessibilityLabel("Engine \(store.connectionMark.title.lowercased())")
-        .accessibilityIdentifier(RavineAccessibilityID.topBarConnection)
-        .popover(isPresented: $showsDetails, arrowEdge: .bottom) {
-            ConnectionDetails(store: store)
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .ravineAnimation(Motion.hover, value: hovering)
+    }
+}
+
+// MARK: - Confirmation strip
+
+/// 40pt inline confirmation strip directly under the titlebar for Stop, Drop or Restore,
+/// smoothly collapsing via `CollapsibleStrip` with zero mid-fold blanking.
+private struct ShellConfirmationStrip: View {
+    let store: RavineStore
+    let shell: ShellState
+    let narrow: Bool
+
+    @State private var displayed: DestructiveConfirmation?
+    @Environment(\.palette) private var palette
+
+    private var active: DestructiveConfirmation? {
+        guard let pending = shell.pendingConfirmation, pending.holds(in: store) else { return nil }
+        return pending
+    }
+
+    var body: some View {
+        CollapsibleStrip(isOpen: active != nil) {
+            if let confirmation = active ?? displayed {
+                stripContent(confirmation)
+            }
+        }
+        .onChange(of: active, initial: true) { _, next in
+            if let next {
+                displayed = next
+            } else if shell.pendingConfirmation != nil {
+                shell.cancelConfirmation()
+            }
+        }
+    }
+
+    private func stripContent(_ confirmation: DestructiveConfirmation) -> some View {
+        let isDanger = confirmation.kind == .drop
+        let name = store.computerName(confirmation.computer) ?? "computer #\(confirmation.computer)"
+        let verb = Self.verb(for: confirmation.kind)
+        let question = Self.question(for: confirmation, name: name)
+        let consequence = Self.consequence(for: confirmation.kind)
+
+        return HStack(spacing: 10) {
+            Text(verbatim: question)
+                .font(.ravine(.body, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+                .fixedSize()
+
+            Text(consequence)
+                .font(.ravine(.body))
+                .foregroundStyle(palette.ink2)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if confirmation.kind == .restoreCheckpoint, !narrow {
+                Text("Takes a before-restore checkpoint first.")
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.ink3)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+
+            Button {
+                shell.cancelConfirmation()
+            } label: {
+                Text("Cancel")
+            }
+            .buttonStyle(TitlebarMachinedButtonStyle())
+
+            ConfirmationActionButton(verb: verb, isDanger: isDanger) {
+                confirm(confirmation)
+            }
+            .disabled(!confirmation.holds(in: store))
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 10)
+        .frame(height: 40)
+        .background {
+            ZStack {
+                palette.e2
+                if isDanger {
+                    palette.carmine.opacity(0.07)
+                }
+            }
+        }
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(isDanger ? palette.carmine : palette.ink2)
+                .frame(width: 2)
+                .allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(question)
+    }
+
+    private func confirm(_ confirmation: DestructiveConfirmation) {
+        guard confirmation.holds(in: store), let action = confirmation.action else {
+            shell.cancelConfirmation()
+            return
+        }
+        let pinnedHistory = confirmation.history
+        shell.cancelConfirmation()
+        store.submit(action, history: pinnedHistory)
+    }
+
+    static func verb(for kind: UserAction.Kind) -> String {
+        switch kind {
+        case .stop: "Stop"
+        case .drop: "Drop"
+        case .restoreCheckpoint: "Restore"
+        default: kind.title
+        }
+    }
+
+    static func question(for confirmation: DestructiveConfirmation, name: String) -> String {
+        if confirmation.kind == .restoreCheckpoint, let cp = confirmation.checkpoint {
+            return "Restore \(name) to #\(cp)?"
+        }
+        return "\(verb(for: confirmation.kind)) \(name)?"
+    }
+
+    static func consequence(for kind: UserAction.Kind) -> String {
+        switch kind {
+        case .stop: DesignCopy.Consequence.stop
+        case .drop: DesignCopy.Consequence.drop
+        case .restoreCheckpoint: DesignCopy.Consequence.restore
+        default: kind.consequence ?? ""
         }
     }
 }
 
-/// What the connection button shows.
+private struct ConfirmationActionButton: View {
+    let verb: String
+    let isDanger: Bool
+    let action: @MainActor () -> Void
+
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+        let fg: Color = isDanger ? .white : palette.invInk
+        let bg: Color = isDanger ? palette.dangerBg : palette.inv
+        let hoverOverlay: Color = isDanger
+            ? .black.opacity(hovering ? 0.12 : 0)
+            : (palette.isDark ? .black.opacity(hovering ? 0.10 : 0) : .white.opacity(hovering ? 0.14 : 0))
+
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Text(verb)
+                Text("⌘↩")
+                    .font(RavineFonts.monoFont(size: 10.5, weight: .medium))
+                    .foregroundStyle(fg.opacity(0.65))
+                    .padding(.horizontal, 4)
+                    .frame(minHeight: 16)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
+                            .strokeBorder(fg.opacity(0.65), lineWidth: 1)
+                    )
+            }
+            .font(RavineFonts.font(size: 12.5, weight: .medium))
+            .foregroundStyle(fg)
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background {
+                MachinedBackground(fill: bg, layers: palette.shadow(.primaryLip), radius: Metrics.Radius.control)
+                    .overlay(shape.fill(hoverOverlay))
+            }
+            .contentShape(shape)
+            .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .ravineAnimation(Motion.hover, value: hovering)
+    }
+}
+
+// MARK: - Health strip
+
+/// 28pt status rows under the confirmation strip: disconnected, recorder stopped, outcome
+/// unknown, and failed record verification on the active computer.
+private struct ShellHealthStrip: View {
+    let store: RavineStore
+    let shell: ShellState
+
+    @State private var lastRows: [HealthRowModel] = []
+    @Environment(\.palette) private var palette
+
+    private var activeRows: [HealthRowModel] {
+        guard store.projection != nil else { return [] }
+        var rows: [HealthRowModel] = []
+        let unknown = store.actions.underWay.filter(\.isUnknown)
+        let unknownSaysIt = store.connectionState == .resyncing(reason: .outcomeUnknown) && !unknown.isEmpty
+
+        if !store.connectionState.isLive, !unknownSaysIt {
+            if !store.connectionState.isConnected {
+                rows.append(.disconnected)
+            } else {
+                rows.append(.syncing(store.connectionState.userMessage))
+            }
+        } else if store.fleetSummary.recorderState == .stopped {
+            rows.append(.recorderStopped(lastSeq: store.engineStatus.value?.recorderAckedSeq))
+        }
+
+        if let first = unknown.first {
+            rows.append(.outcomeUnknown(Self.unknownSummary(first, more: unknown.count - 1, store: store)))
+        }
+
+        if let activeId = store.activeComputerId, let pin = store.feed(activeId).verifyFailure {
+            rows.append(.verifyFailed(computer: activeId, seq: pin.seq))
+        }
+
+        return rows
+    }
+
+    var body: some View {
+        let current = activeRows
+        CollapsibleStrip(isOpen: !current.isEmpty) {
+            VStack(spacing: 0) {
+                ForEach(current.isEmpty ? lastRows : current) { row in
+                    healthRow(row)
+                }
+            }
+        }
+        .onChange(of: current, initial: true) { _, next in
+            if !next.isEmpty { lastRows = next }
+        }
+    }
+
+    @ViewBuilder
+    private func healthRow(_ row: HealthRowModel) -> some View {
+        switch row {
+        case .disconnected:
+            HealthStripRow(tone: .neutral) {
+                Circle().fill(palette.ink2).frame(width: 7, height: 7)
+            } message: {
+                let lead = Text("Not connected to Ravine's engine.").fontWeight(.semibold)
+                Text("\(lead) Actions are off until it answers. Trying again.")
+                    .foregroundStyle(palette.ink)
+            } trailing: {
+                Button("Reconnect now") { store.reconnectNow() }
+                    .buttonStyle(TitlebarMachinedButtonStyle(compact: true))
+            }
+
+        case .syncing(let message):
+            HealthStripRow(tone: .neutral) {
+                BusySpinner(size: 11, color: palette.ink2)
+            } message: {
+                Text(message).foregroundStyle(palette.ink)
+            } trailing: {
+                EmptyView()
+            }
+
+        case .recorderStopped(let lastSeq):
+            HealthStripRow(tone: .bad) {
+                Circle().fill(palette.carmine).frame(width: 7, height: 7)
+            } message: {
+                let tail = lastSeq.map { " Last line written: event \(WorkbenchFormat.number($0))." } ?? ""
+                let lead = Text("The recorder stopped.").fontWeight(.semibold)
+                Text("\(lead) What computers do now is not recorded.\(tail)")
+                    .foregroundStyle(palette.ink)
+            } trailing: {
+                EmptyView()
+            }
+
+        case .outcomeUnknown(let summary):
+            HealthStripRow(tone: .neutral) {
+                Text("?")
+                    .font(RavineFonts.monoFont(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.ink2)
+                    .frame(width: 14, height: 14)
+                    .overlay(Circle().strokeBorder(palette.ink2, lineWidth: 1))
+            } message: {
+                let lead = Text("Outcome unknown:").fontWeight(.semibold)
+                Text("\(lead) \(summary)")
+                    .foregroundStyle(palette.ink)
+            } trailing: {
+                EmptyView()
+            }
+
+        case .verifyFailed(let computer, let seq):
+            HealthStripRow(tone: .bad) {
+                Circle().fill(palette.carmine).frame(width: 7, height: 7)
+            } message: {
+                let heading = seq.map { "Verify failed at line \(WorkbenchFormat.number($0))" } ?? "Verify failed"
+                Text(heading)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(palette.ink)
+            } trailing: {
+                if let seq {
+                    Button("Show") {
+                        shell.requestRecordNavigation(computer: computer, action: .jump(seq))
+                        store.selectLens(.record, computer: computer)
+                    }
+                    .buttonStyle(TitlebarMachinedButtonStyle(compact: true))
+                }
+            }
+        }
+    }
+
+    static func unknownSummary(_ action: ActionUnderWay, more: Int, store: RavineStore) -> String {
+        var what = action.kind.title
+        if let subject = action.key.subject { what += " \(subject)" }
+        if let computer = action.key.computer {
+            what += " on \(store.computerName(computer) ?? "computer \(computer)")"
+        }
+        let rest = more > 0 ? " and \(more) more" : ""
+        return "\(what)\(rest). It shows here once the engine's state says how it ended."
+    }
+}
+
+private enum HealthRowModel: Equatable, Identifiable {
+    case disconnected
+    case syncing(String)
+    case recorderStopped(lastSeq: UInt64?)
+    case outcomeUnknown(String)
+    case verifyFailed(computer: UInt64, seq: UInt64?)
+
+    var id: String {
+        switch self {
+        case .disconnected: "disconnected"
+        case .syncing: "syncing"
+        case .recorderStopped: "recorderStopped"
+        case .outcomeUnknown: "outcomeUnknown"
+        case .verifyFailed(let computer, _): "verifyFailed-\(computer)"
+        }
+    }
+}
+
+private struct HealthStripRow<Leading: View, Message: View, Trailing: View>: View {
+    enum Tone { case neutral, bad }
+
+    let tone: Tone
+    @ViewBuilder var leading: () -> Leading
+    @ViewBuilder var message: () -> Message
+    @ViewBuilder var trailing: () -> Trailing
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 10) {
+            leading()
+            message()
+                .font(RavineFonts.font(size: 12.5))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            trailing()
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 10)
+        .frame(height: 28)
+        .background(tone == .bad ? palette.carmineWash : palette.e2, ignoresSafeAreaEdges: [])
+        .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
+        .accessibilityElement(children: .contain)
+    }
+}
+
+// MARK: - Waiting asks strip
+
+/// Browser sign-in link requests waiting for the owner, global on Overview and scoped to the
+/// active computer in Workspace. Capped at 3 visible rows with an expand row for the rest.
+private struct ShellWaitingAsksStrip: View {
+    let store: RavineStore
+    let narrow: Bool
+
+    @State private var showAll = false
+    @State private var expandedIds: Set<UInt64> = []
+    @State private var lastLinks: [LinkRow] = []
+    @Environment(\.palette) private var palette
+
+    private static let maxCollapsed = 3
+
+    private var visibleLinks: [LinkRow] {
+        guard let p = store.projection, !p.computers.isEmpty else { return [] }
+        if let activeId = store.activeComputerId {
+            return p.links.filter { $0.computer == activeId }
+        }
+        return p.links
+    }
+
+    var body: some View {
+        let current = visibleLinks
+        let rendered = current.isEmpty ? lastLinks : current
+        let shown = showAll ? rendered : Array(rendered.prefix(Self.maxCollapsed))
+        let remaining = max(0, rendered.count - shown.count)
+
+        CollapsibleStrip(isOpen: !current.isEmpty) {
+            VStack(spacing: 0) {
+                ForEach(shown, id: \.id) { link in
+                    WaitingAskRow(
+                        store: store,
+                        link: link,
+                        narrow: narrow,
+                        expanded: expandedIds.contains(link.id)
+                    ) {
+                        if expandedIds.contains(link.id) {
+                            expandedIds.remove(link.id)
+                        } else {
+                            expandedIds.insert(link.id)
+                        }
+                    }
+                }
+                if remaining > 0 {
+                    WaitingAsksMoreRow(remaining: remaining) {
+                        showAll = true
+                    }
+                }
+            }
+            .background(palette.e1, ignoresSafeAreaEdges: [])
+        }
+        .onChange(of: current, initial: true) { _, next in
+            if !next.isEmpty {
+                lastLinks = next
+            } else {
+                showAll = false
+            }
+        }
+    }
+}
+
+private struct WaitingAskRow: View {
+    let store: RavineStore
+    let link: LinkRow
+    let narrow: Bool
+    let expanded: Bool
+    let onToggleExpand: @MainActor () -> Void
+
+    @State private var hovering = false
+    @Environment(\.palette) private var palette
+
+    private var computerName: String {
+        store.projection?.computer(link.computer)?.name ?? "Computer #\(link.computer)"
+    }
+
+    var body: some View {
+        let live = store.connectionState.isLive
+        let host = LinkHost.plain(of: link.url)
+        let answer = LinkAnswer(store: store, link: link.id)
+        let pinnedHistory = store.projection?.history
+        let askedText = Self.askedClockText(for: link, in: store)
+
+        HStack(alignment: .center, spacing: 12) {
+            Text(verbatim: computerName)
+                .font(.ravine(.body, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(width: 104, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 8) {
+                    if let host {
+                        Text(verbatim: host)
+                            .font(RavineFonts.font(size: 13.5, weight: .semibold))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        WorkbenchInlineTag(text: DesignCopy.EpistemicBadge.noPlainHost, style: .noPlainHost)
+                            .help("Link hides its host")
+                    }
+                    if let port = link.callbackPort {
+                        Text(verbatim: "callback :\(port)")
+                            .font(RavineFonts.monoFont(size: 12))
+                            .foregroundStyle(palette.ink3)
+                            .lineLimit(1)
+                    }
+                }
+
+                HStack(alignment: .top, spacing: 4) {
+                    Group {
+                        if host == nil || expanded {
+                            Text(verbatim: link.url)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text(verbatim: link.url)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                    .font(RavineFonts.monoFont(size: 11.5))
+                    .lineSpacing(2)
+                    .foregroundStyle(palette.ink2)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if host != nil {
+                        Button(action: onToggleExpand) {
+                            Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(palette.ink3)
+                                .frame(width: 18, height: 17)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(AskExpandButtonStyle())
+                        .accessibilityLabel(expanded ? "Hide the full link" : "Show the full link")
+                    }
+                }
+
+                if let problem = answer.problem {
+                    Text(problem)
+                        .font(RavineFonts.font(size: 11.5))
+                        .foregroundStyle(palette.carmine)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(minWidth: 60, maxWidth: .infinity, alignment: .leading)
+
+            if !narrow, let askedText {
+                Text(verbatim: askedText)
+                    .font(RavineFonts.monoFont(size: 11.5))
+                    .foregroundStyle(palette.ink3)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+                if let underWay = answer.underWay {
+                    HStack(spacing: 8) {
+                        BusySpinner(size: 11, color: palette.ink2)
+                        Text(underWay == .approveLink ? DesignCopy.Progress.approve : DesignCopy.Progress.deny)
+                            .font(RavineFonts.font(size: 12.5, weight: .medium))
+                            .foregroundStyle(palette.ink2)
+                            .lineLimit(1)
+                    }
+                    .frame(height: 26)
+                } else {
+                    Button("Deny") {
+                        store.submit(.denyLink(link: link.id), history: pinnedHistory)
+                    }
+                    .buttonStyle(TitlebarMachinedButtonStyle())
+                    .disabled(answer.isDisabled(live: live))
+
+                    ActionButton(
+                        title: "Open in browser",
+                        symbol: "arrow.up.right.square",
+                        role: host != nil ? .primary : .secondary
+                    ) {
+                        store.submit(.approveLink(link: link.id), history: pinnedHistory)
+                    }
+                    .disabled(answer.isDisabled(live: live))
+                    .help(host != nil ? "Open in browser" : "Read the whole link first")
+                }
+            }
+            .frame(minWidth: 214, alignment: .trailing)
+        }
+        .padding(.vertical, 7)
+        .padding(.leading, 14)
+        .padding(.trailing, 10)
+        .background(hovering ? palette.e2.opacity(0.6) : palette.e1)
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(palette.amber)
+                .frame(width: 2)
+                .allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
+        .onHover { hovering = $0 }
+        .ravineAnimation(Motion.hover, value: hovering)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Link from \(computerName)")
+    }
+
+    @MainActor
+    private static var askedClockCache: [UInt64: (logVersion: UInt64, text: String?)] = [:]
+
+    /// Formats `asked HH:MM:SS` from the record line or monotonic awake delta when valid,
+    /// cached per `(link.id, feed.logVersion)` so hover state never rescans the log.
+    @MainActor
+    static func askedClockText(for link: LinkRow, in store: RavineStore) -> String? {
+        if link.requestedAwakeNs >= 1_500_000_000_000_000_000 {
+            return "asked \(WorkbenchFormat.clock(ns: Int64(bitPattern: link.requestedAwakeNs)))"
+        }
+        let feed = store.feed(link.computer)
+        let version = feed.logVersion
+        if let hit = askedClockCache[link.id], hit.logVersion == version {
+            return hit.text
+        }
+        if askedClockCache.count > 128 { askedClockCache.removeAll(keepingCapacity: true) }
+        var resolved: String?
+        let lines = feed.log.lines
+        for line in lines.reversed() {
+            guard case .engineEvent = line.source,
+                  line.kind == .event(.linkRequested),
+                  let event = try? line.engineEvent(),
+                  case .linkRequested(let row) = event,
+                  row.id == link.id
+            else { continue }
+            resolved = "asked \(WorkbenchFormat.clock(ns: line.timeNs))"
+            break
+        }
+        if resolved == nil {
+            let nowAwake = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            if link.requestedAwakeNs > 1_000_000_000, nowAwake >= link.requestedAwakeNs {
+                let delta = nowAwake - link.requestedAwakeNs
+                if delta < 86_400_000_000_000 {
+                    let wallNs = GrainBenchClock.nowNs() - Int64(delta)
+                    resolved = "asked \(WorkbenchFormat.clock(ns: wallNs))"
+                }
+            }
+        }
+        askedClockCache[link.id] = (version, resolved)
+        return resolved
+    }
+}
+
+private struct AskExpandButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Content(configuration: configuration)
+    }
+
+    private struct Content: View {
+        let configuration: Configuration
+        @State private var hovering = false
+        @Environment(\.palette) private var palette
+
+        var body: some View {
+            configuration.label
+                .background(
+                    RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
+                        .fill(hovering || configuration.isPressed ? palette.e3 : .clear)
+                )
+                .onHover { hovering = $0 }
+        }
+    }
+}
+
+private struct WaitingAsksMoreRow: View {
+    let remaining: Int
+    let action: @MainActor () -> Void
+
+    @State private var hovering = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                Text(verbatim: "\(remaining) more waiting")
+                    .font(.ravine(.small, weight: .medium))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(hovering ? palette.ink : palette.ink2)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 5)
+            .background(hovering ? palette.e2 : palette.e1)
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(palette.amber)
+                    .frame(width: 2)
+                    .allowsHitTesting(false)
+            }
+            .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .ravineAnimation(Motion.hover, value: hovering)
+    }
+}
+
+// MARK: - Connection details & engine wait
+
+/// Connection diagnostics view retained for programmatic and test inspection.
 struct ConnectionDetails: View {
     let store: RavineStore
 
@@ -629,135 +1406,6 @@ extension RecorderState {
     }
 }
 
-// MARK: - Banners and the wait for the engine
-
-/// Bands under the top bar that say what the app does not know yet: the connection is not
-/// live, or an action's outcome is unknown. They never block the window.
-private struct ShellBanners: View {
-    let store: RavineStore
-
-    var body: some View {
-        let recorderStopped = store.projection != nil && store.fleetSummary.recorderState == .stopped
-
-        VStack(spacing: 0) {
-            if recorderStopped {
-                ShellBanner(busy: false, alertSymbol: "exclamationmark.octagon.fill", tone: .carmine) {
-                    Text("The recorder stopped. What computers do now is not recorded.")
-                }
-                .transition(.opacity)
-            }
-            if store.projection != nil, !store.connectionState.isLive, !unknownSaysIt {
-                ConnectionBanner(store: store)
-                    .transition(.opacity)
-            }
-            if let first = unknown.first {
-                // While disconnected nothing is being read, so nothing turns.
-                ShellBanner(busy: store.connectionState.isConnected) {
-                    Text(Self.unknownText(first, more: unknown.count - 1, store: store))
-                }
-                .transition(.opacity)
-            }
-        }
-        .ravineAnimation(Motion.select, value: recorderStopped)
-        .ravineAnimation(Motion.select, value: store.connectionState)
-        .ravineAnimation(Motion.select, value: unknown.isEmpty)
-    }
-
-    private var unknown: [ActionUnderWay] {
-        store.actions.underWay.filter(\.isUnknown)
-    }
-
-    /// A resync for an unknown outcome is already said by the band that names the action, so
-    /// the connection band stays hidden while that band shows.
-    private var unknownSaysIt: Bool {
-        store.connectionState == .resyncing(reason: .outcomeUnknown) && !unknown.isEmpty
-    }
-
-    /// `Outcome unknown: Start on dev-box.`, naming the oldest such action and how many more.
-    static func unknownText(_ action: ActionUnderWay, more: Int, store: RavineStore) -> String {
-        var what = action.kind.title
-        if let subject = action.key.subject { what += " \(subject)" }
-        if let computer = action.key.computer {
-            what += " on \(store.computerName(computer) ?? "computer \(computer)")"
-        }
-        let rest = more > 0 ? " and \(more) more" : ""
-        return "Outcome unknown: \(what)\(rest). It shows here once the engine's state says how it ended."
-    }
-}
-
-private struct ConnectionBanner: View {
-    let store: RavineStore
-
-    var body: some View {
-        let disconnected = !store.connectionState.isConnected
-
-        ShellBanner(busy: !disconnected, connection: disconnected ? .disconnected : nil) {
-            Text(store.connectionState.userMessage)
-        } trailing: {
-            if disconnected {
-                ActionButton(title: "Reconnect now", symbol: "arrow.clockwise", size: .compact) {
-                    store.reconnectNow()
-                }
-            }
-        }
-    }
-}
-
-/// One band: a mark, one line of text, and an optional button.
-private struct ShellBanner<Message: View, Trailing: View>: View {
-    enum Tone { case neutral, carmine }
-
-    var busy: Bool
-    var connection: EngineConnection?
-    var alertSymbol: String? = nil
-    var tone: Tone = .neutral
-    @ViewBuilder var message: Message
-    @ViewBuilder var trailing: Trailing
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Group {
-                    if let alertSymbol {
-                        Image(systemName: alertSymbol)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(tone == .carmine ? palette.carmine : palette.ink2)
-                            .accessibilityHidden(true)
-                    } else if let connection {
-                        ConnectionDot(connection: connection)
-                    } else if busy {
-                        BusySpinner(size: 11, color: palette.ink2)
-                    }
-                }
-                .frame(width: 12)
-                message
-                    .font(.ravine(.small, weight: tone == .carmine ? .medium : .regular))
-                    .foregroundStyle(tone == .carmine ? palette.carmine : palette.ink2)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 8)
-                trailing
-            }
-            .padding(.horizontal, 14)
-            .frame(height: 32)
-            .background(tone == .carmine ? palette.carmineWash : palette.plane, ignoresSafeAreaEdges: [])
-            Hairline(color: tone == .carmine ? palette.carmine.opacity(0.35) : nil)
-        }
-        .accessibilityElement(children: .contain)
-    }
-}
-
-extension ShellBanner where Trailing == EmptyView {
-    init(
-        busy: Bool, connection: EngineConnection? = nil, alertSymbol: String? = nil, tone: Tone = .neutral,
-        @ViewBuilder message: () -> Message
-    ) {
-        self.init(busy: busy, connection: connection, alertSymbol: alertSymbol, tone: tone, message: message) { EmptyView() }
-    }
-}
-
 /// The stage before the engine's first state arrives.
 private struct WaitingForEngineView: View {
     let store: RavineStore
@@ -766,7 +1414,7 @@ private struct WaitingForEngineView: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            RavineLogoMark(size: 40)
+            RavineLogoMark(size: 44, isEmpty: true)
             switch store.connectionState {
             case .disconnected(let error):
                 VStack(spacing: 6) {
@@ -778,8 +1426,6 @@ private struct WaitingForEngineView: View {
                             .font(.ravine(.body))
                             .foregroundStyle(palette.ink2)
                     } else if let error {
-                        // The engine is there but the connection cannot work as it is: what to do
-                        // differs, so the reason is the headline.
                         Text(error.userMessage)
                             .font(.ravine(.title, weight: .semibold))
                             .foregroundStyle(palette.ink)
@@ -800,13 +1446,11 @@ private struct WaitingForEngineView: View {
                 }
             }
         }
-        .padding(32)
+        .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.canvas, ignoresSafeAreaEdges: [])
     }
 
-    /// No engine answered yet: nothing went wrong but its absence.
-    static func engineNotRunning(_ error: RavineError?) -> Bool {
+    private static func engineNotRunning(_ error: RavineError?) -> Bool {
         guard let error else { return true }
         if case .failed(.engineUnreachable, _) = error { return true }
         return false

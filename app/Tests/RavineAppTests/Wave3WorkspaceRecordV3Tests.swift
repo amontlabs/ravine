@@ -130,13 +130,17 @@ import Testing
         #expect(LensKeyMonitor.resolve(keyCode: 5, characters: "g", modifiers: []) == .newest)
         #expect(LensKeyMonitor.resolve(keyCode: 38, characters: "j", modifiers: []) == .step(1))
         #expect(LensKeyMonitor.resolve(keyCode: 40, characters: "k", modifiers: []) == .step(-1))
+        #expect(LensKeyMonitor.resolve(keyCode: 125, characters: nil, modifiers: [], isTableFocused: false) == .step(1))
+        #expect(LensKeyMonitor.resolve(keyCode: 126, characters: nil, modifiers: [], isTableFocused: false) == .step(-1))
+        #expect(LensKeyMonitor.resolve(keyCode: 125, characters: nil, modifiers: [], isTableFocused: true) == nil)
+        #expect(LensKeyMonitor.resolve(keyCode: 126, characters: nil, modifiers: [], isTableFocused: true) == nil)
     }
 
     @MainActor
-    @Test func anOpenDockHidesTheInspectorOnlyBelow1160Points() {
-        #expect(ComputerWorkspaceView.suppressesInspector(width: 1159, dockOpen: true))
-        #expect(!ComputerWorkspaceView.suppressesInspector(width: 1159, dockOpen: false))
-        #expect(!ComputerWorkspaceView.suppressesInspector(width: 1160, dockOpen: true))
+    @Test func anOpenDockHidesTheInspectorOnlyBelow1360Points() {
+        #expect(ComputerWorkspaceView.suppressesInspector(width: 1359, dockOpen: true))
+        #expect(!ComputerWorkspaceView.suppressesInspector(width: 1359, dockOpen: false))
+        #expect(!ComputerWorkspaceView.suppressesInspector(width: 1360, dockOpen: true))
         #expect(!ComputerWorkspaceView.suppressesInspector(width: 0, dockOpen: true))
     }
 
@@ -193,5 +197,160 @@ import Testing
         #expect(ComputerWorkspaceView.receiptShortcutSpan(ownCheckpoints: own, lastReceipt: nil) == ReceiptSpan(endingAt: 5))
         let previous = ReceiptSpan(from: 1, to: 2)
         #expect(ComputerWorkspaceView.receiptShortcutSpan(ownCheckpoints: own, lastReceipt: previous) == previous)
+    }
+
+    @MainActor
+    @Test func consecutiveIdenticalRunsFoldAtThreeAndUnfoldWithBrackets() async throws {
+        let baseNs: Int64 = 1_764_000_000_000_000_000
+        let lines: [RecordLine] = [
+            Wire.recordLine(
+                seq: 1, history: Wire.historyHex(1), eventSeq: 1, computer: 1, timeNs: baseNs + 1_000_000_000,
+                kind: "tool_call", fields: ["tool": "bash", "side": "request", "command": "ls"]),
+            Wire.recordLine(
+                seq: 2, history: Wire.historyHex(1), eventSeq: 2, computer: 1, timeNs: baseNs + 2_000_000_000,
+                kind: "tool_call", fields: ["tool": "bash", "side": "request", "command": "ls"]),
+            Wire.recordLine(
+                seq: 3, history: Wire.historyHex(1), eventSeq: 3, computer: 1, timeNs: baseNs + 3_000_000_000,
+                kind: "host_reached", fields: ["host": "api.anthropic.com:443", "bytes_out": 1_000, "bytes_in": 500]),
+            Wire.recordLine(
+                seq: 4, history: Wire.historyHex(1), eventSeq: 4, computer: 1, timeNs: baseNs + 4_000_000_000,
+                kind: "host_reached", fields: ["host": "api.anthropic.com:443", "bytes_out": 2_000, "bytes_in": 1_500]),
+            Wire.recordLine(
+                seq: 5, history: Wire.historyHex(1), eventSeq: 5, computer: 1, timeNs: baseNs + 5_000_000_000,
+                kind: "host_reached", fields: ["host": "api.anthropic.com:443", "bytes_out": 3_000, "bytes_in": 2_000]),
+            Wire.recordLine(
+                seq: 6, history: Wire.historyHex(1), eventSeq: 6, computer: 1, timeNs: baseNs + 6_000_000_000,
+                kind: "file_change", fields: ["op": "write", "path": "src/main.swift", "size": 1_800]),
+        ]
+        let folded = try #require(await RecorderModel.build(lines: lines, key: WorkspaceReviewTests.key(lines), version: 1))
+        // Newest first: [seq 6, folded(3..5), seq 2, seq 1]. A 2-line run must not fold.
+        #expect(folded.entries.count == 4)
+        guard case .line(let top, let topBracket, _, _) = folded.entries[0] else {
+            Issue.record("expected single newest entry")
+            return
+        }
+        #expect(top.id.seq == 6 && topBracket == nil)
+        guard case .folded(let run) = folded.entries[1] else {
+            Issue.record("expected ≥3 identical host_reached lines to fold")
+            return
+        }
+        #expect(run.count == 3)
+        #expect(run.oldest.id.seq == 3 && run.newest.id.seq == 5)
+        #expect(run.aggregatedMetric == "↑ 6.0 KB ↓ 4.0 KB")
+        let span = folded.selectionSpan(for: run.id, fallbackComputer: 1)
+        #expect(span == SelectedRecordTimeSpan(computerId: 1, startNs: baseNs + 3_000_000_000, endNs: baseNs + 5_000_000_000))
+
+        let unfoldKey = RecorderKey(
+            count: lines.count, firstSeq: lines.first?.seq, lastSeq: lines.last?.seq, shown: lines.count,
+            versions: [1], epoch: 1, window: .live, pill: .all, search: "", unfoldedKeys: [run.foldKey])
+        let unfolded = try #require(await RecorderModel.build(lines: lines, key: unfoldKey, version: 2, reusing: folded))
+        #expect(unfolded.entries.count == 6)
+        let brackets: [(UInt64, RecorderModel.FoldBracket?, String?, Int?)] = unfolded.entries[1...3].compactMap { entry in
+            guard case .line(let row, let bracket, let fk, let count) = entry else { return nil }
+            return (row.id.seq, bracket, fk, count)
+        }
+        #expect(brackets.count == 3)
+        #expect(brackets[0] == (5, .top, run.foldKey, 3))
+        #expect(brackets[1] == (4, .mid, run.foldKey, 3))
+        #expect(brackets[2] == (3, .bot, run.foldKey, 3))
+        #expect(unfolded.newestLineID(inFoldKey: run.foldKey)?.seq == 5)
+        #expect(unfolded.oldestLineID(inFoldKey: run.foldKey)?.seq == 3)
+    }
+
+    @MainActor
+    @Test func crossForkSegmentsInsertHeadersAboveEachComputersSlice() async throws {
+        let baseNs: Int64 = 1_764_000_000_000_000_000
+        let lines: [RecordLine] = [
+            Wire.recordLine(seq: 10, history: Wire.historyHex(1), eventSeq: 10, computer: 9, timeNs: baseNs + 1, kind: "file_change", fields: ["op": "write", "path": "a.rs"]),
+            Wire.recordLine(seq: 11, history: Wire.historyHex(1), eventSeq: 11, computer: 9, timeNs: baseNs + 2, kind: "file_change", fields: ["op": "write", "path": "b.rs"]),
+            Wire.recordLine(seq: 1, history: Wire.historyHex(1), eventSeq: 12, computer: 1, timeNs: baseNs + 3, kind: "file_change", fields: ["op": "write", "path": "c.rs"]),
+            Wire.recordLine(seq: 2, history: Wire.historyHex(1), eventSeq: 13, computer: 1, timeNs: baseNs + 4, kind: "file_change", fields: ["op": "write", "path": "d.rs"]),
+        ]
+        let segments = [
+            RecorderSegmentMeta(scope: .computer(9), computerName: "dev-box", spanDetail: "from start → #13"),
+            RecorderSegmentMeta(scope: .computer(1), computerName: "fix-auth", spanDetail: "from fork at #13 → #15"),
+        ]
+        let key = RecorderKey(
+            count: lines.count, firstSeq: lines.first?.seq, lastSeq: lines.last?.seq, shown: lines.count,
+            versions: [1], epoch: 1, window: .live, pill: .all, search: "", segments: segments)
+        let model = try #require(await RecorderModel.build(lines: lines, key: key, version: 1))
+        #expect(model.entries.count == 6)
+        guard case .segment(_, let childName, let childDetail) = model.entries[0],
+              case .segment(_, let parentName, let parentDetail) = model.entries[3]
+        else {
+            Issue.record("expected cross-fork segment headers above each computer's slice")
+            return
+        }
+        #expect(childName == "fix-auth" && childDetail == "from fork at #13 → #15")
+        #expect(parentName == "dev-box" && parentDetail == "from start → #13")
+        #expect(model.entries[1].primaryLineID == RecordLineID(scope: .computer(1), seq: 2))
+        #expect(model.entries[4].primaryLineID == RecordLineID(scope: .computer(9), seq: 11))
+    }
+
+    @Test func workbenchFormatNumbersBytesMetricsAndFoldKeys() {
+        #expect(WorkbenchFormat.number(2_333) == "2\u{202F}333")
+        #expect(WorkbenchFormat.number(42) == "42")
+        #expect(WorkbenchFormat.bytes(512) == "512 B")
+        #expect(WorkbenchFormat.bytes(1_800) == "1.8 KB")
+        #expect(WorkbenchFormat.bytes(47_000) == "47 KB")
+        #expect(WorkbenchFormat.bytes(3_300_000) == "3.3 MB")
+        #expect(WorkbenchFormat.signedBytes(1_200) == "+1.2 KB")
+        #expect(WorkbenchFormat.signedBytes(-420) == "−420 B")
+        #expect(WorkbenchFormat.signedBytes(0) == "±0 B")
+        #expect(WorkbenchFormat.tokens(950) == "950")
+        #expect(WorkbenchFormat.tokens(28_100) == "28.1k")
+        #expect(WorkbenchFormat.durationMs(162) == "162 ms")
+        #expect(WorkbenchFormat.durationMs(8_200) == "8.2 s")
+
+        let modelReply = Wire.recordLine(
+            seq: 1, history: Wire.historyHex(1), eventSeq: 1, computer: 1, timeNs: 1, kind: "model_call",
+            fields: ["side": "reply", "tokens_in": 28_100, "tokens_out": 1_900, "ms": 8_200])
+        #expect(WorkbenchFormat.recordMetric(for: modelReply) == "28.1k in · 1.9k out · 8.2 s")
+        #expect(WorkbenchFormat.foldKey(for: modelReply) == nil)
+
+        let toolReply = Wire.recordLine(
+            seq: 2, history: Wire.historyHex(1), eventSeq: 2, computer: 1, timeNs: 2, kind: "tool_call",
+            fields: ["side": "reply", "tool": "edit", "path": "a.rs", "ms": 162])
+        #expect(WorkbenchFormat.recordMetric(for: toolReply) == "162 ms")
+        #expect(WorkbenchFormat.foldKey(for: toolReply) == "t|edit|reply|a.rs")
+
+        let hostAllowed = Wire.recordLine(
+            seq: 3, history: Wire.historyHex(1), eventSeq: 3, computer: 1, timeNs: 3, kind: "host_reached",
+            fields: ["host": "api.anthropic.com:443", "bytes_out": 47_000, "bytes_in": 7_400])
+        #expect(WorkbenchFormat.recordMetric(for: hostAllowed) == "↑ 47 KB ↓ 7.4 KB")
+        #expect(WorkbenchFormat.foldKey(for: hostAllowed) == "h|api.anthropic.com:443|false")
+
+        let hostRefused = Wire.recordLine(
+            seq: 4, history: Wire.historyHex(1), eventSeq: 4, computer: 1, timeNs: 4, kind: "host_reached",
+            fields: ["host": "evil.example:443", "denied": true, "bytes_out": 100])
+        #expect(WorkbenchFormat.recordMetric(for: hostRefused) == "")
+        #expect(WorkbenchFormat.foldKey(for: hostRefused) == "h|evil.example:443|true")
+
+        let reportLine = Wire.recordLine(
+            seq: 5, history: Wire.historyHex(1), eventSeq: 5, computer: 1, timeNs: 5, kind: "host_reached",
+            is: "report", fields: ["host": "api.anthropic.com:443"], outside: "agent")
+        #expect(WorkbenchFormat.foldKey(for: reportLine) == nil)
+    }
+
+    @Test func computerAddedWithNullParentCheckpointFormatsAsSetUpNotForkedNull() {
+        let added = Wire.recordLine(
+            seq: 1, history: Wire.historyHex(1), eventSeq: 1, computer: 1, timeNs: 1, kind: "computer_added",
+            fields: ["name": "fix-auth", "parent_checkpoint": NSNull()])
+        #expect(WorkbenchRecordFormatter.controlText(added) == "Set up fix-auth")
+
+        let forked = Wire.recordLine(
+            seq: 2, history: Wire.historyHex(1), eventSeq: 2, computer: 2, timeNs: 2, kind: "computer_added",
+            fields: ["name": "try-b", "parent_checkpoint": 13])
+        #expect(WorkbenchRecordFormatter.controlText(forked) == "Forked try-b at #13")
+
+        let opStart = Wire.recordLine(
+            seq: 3, history: Wire.historyHex(1), eventSeq: 3, computer: 1, timeNs: 3, kind: "operation_started",
+            fields: ["op": 2, "operation_kind": "start"])
+        #expect(WorkbenchRecordFormatter.controlText(opStart) == "Started start #2")
+
+        let opDone = Wire.recordLine(
+            seq: 4, history: Wire.historyHex(1), eventSeq: 4, computer: 1, timeNs: 4, kind: "operation_finished",
+            fields: ["op": 2, "outcome": ["kind": "done"]])
+        #expect(WorkbenchRecordFormatter.controlText(opDone) == "Operation #2 finished")
     }
 }

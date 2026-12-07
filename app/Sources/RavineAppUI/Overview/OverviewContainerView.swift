@@ -1,120 +1,815 @@
+import AppKit
+import Carbon.HIToolbox
 import RavineAppCore
 import RavineClient
 import SwiftUI
 
 // MARK: - Overview
 
-/// The first screen (`first-screen-overview-v2`): the links that wait for the owner, only while
-/// one waits, above the timeline of every computer, and History below it on the same screen,
-/// behind a divider that resizes and folds it. Picking a History entry drops a Clay crosshair on
-/// its moment across the timeline.
+/// The Overview screen (`design/workbench/index.html` 1:1):
+/// - Empty state: centered 44pt brand mark, "No computers yet", primary "+ New computer" on `e1`.
+/// - Non-empty: branching peer timeline above, 7pt draggable/double-clickable divider, and
+///   searchable, filterable History below, linked by a Clay crosshair and keyboard navigation.
 struct OverviewContainerView: View {
     let store: RavineStore
     let onOpenNewComputer: () -> Void
 
-    /// True while the timeline shows only the computers that are flagged.
-    @State private var flaggedOnly = false
     @State private var gaps = OverviewGapIndex()
-    /// The History entry picked, which the timeline's crosshair follows.
     @State private var selectedEntryId: HistoryEntry.ID?
-    /// The height History had when the divider was taken hold of.
+    @State private var confirmingEntryId: HistoryEntry.ID?
+    @State private var crosshairOverride: (ns: Int64, computer: UInt64)?
+    @State private var checkpointStepIndex: Int = -1
+    @State private var displayKinds: Set<HistoryDisplayKind> = []
+    @State private var chipOrder: [HistoryFilterChip] = []
+    @State private var searchQuery = ""
+    @State private var searchSuggestionsOpen = false
     @State private var dragStartHeight: Double?
+    @State private var liveDragHeight: Double?
+    @FocusState private var searchFieldFocused: Bool
+
     @AppStorage("ravine.overview.historyHeight") private var historyHeight: Double = OverviewSplit.defaultHeight
+    @AppStorage("ravine.overview.historyAuto") private var historyAuto = true
     @AppStorage("ravine.overview.historyCollapsed") private var historyCollapsed = false
 
     @Environment(\.palette) private var palette
     @Environment(\.shellEscape) private var shellEscape
+    @Environment(\.shellState) private var shell
 
     var body: some View {
-        let links = store.projection?.links ?? []
+        let computers = store.projection?.computers ?? []
         let flags = OverviewFlags(store: store, gaps: gaps)
-        // History's filters are the store's, so they outlast this view while a computer is open.
-        @Bindable var store = store
-        let selected = selectedEntryId.flatMap { id in store.visibleHistory.first { $0.id == id } }
+        @Bindable var bindableStore = store
 
-        VStack(spacing: 0) {
-            if !links.isEmpty {
-                OverviewAsksStrip(store: store, links: links)
-                    .transition(.opacity)
+        Group {
+            if computers.isEmpty {
+                emptyState
+            } else {
+                populatedOverview(flags: flags, categories: $bindableStore.historyCategories, computers: $bindableStore.historyComputers)
             }
-            OverviewTimelineBar(store: store, flags: flags, flaggedOnly: $flaggedOnly, onOpenNewComputer: onOpenNewComputer)
-            Hairline()
-            // Shown only once the engine's first state is in: before it, the window shows the wait
-            // for the engine instead of Overview.
-            GeometryReader { geometry in
-                let shown = OverviewSplit.height(historyHeight, total: geometry.size.height)
-                VStack(spacing: 0) {
-                    OverviewTimelineView(
-                        store: store, flags: flags, gaps: gaps, onlyFlagged: flaggedOnly && !flags.isEmpty,
-                        onOpenNewComputer: onOpenNewComputer,
-                        crosshairNs: selected?.time.map(TimelineTime.ns), crosshairComputer: selected?.computer,
-                        onClearCrosshair: { selectedEntryId = nil })
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    OverviewSplitDivider(collapsed: historyCollapsed) { translation in
-                        let start = dragStartHeight ?? (historyCollapsed ? OverviewSplit.minHeight : shown)
-                        if dragStartHeight == nil { dragStartHeight = start }
-                        let next = OverviewSplit.height(start - Double(translation), total: geometry.size.height)
-                        if historyCollapsed, translation < -OverviewSplit.unfoldDistance { historyCollapsed = false }
-                        if !historyCollapsed { historyHeight = next }
-                    } onEnd: {
-                        dragStartHeight = nil
-                    } onToggle: {
-                        historyCollapsed.toggle()
+        }
+        .background(palette.e1, ignoresSafeAreaEdges: [])
+        .onChange(of: store.historyFilter, initial: true) { _, id in
+            guard let id else { return }
+            addComputerFilter(id)
+            store.historyFilter = nil
+        }
+        .onChange(of: store.projection?.history) { _, _ in
+            selectedEntryId = nil
+            confirmingEntryId = nil
+            crosshairOverride = nil
+            checkpointStepIndex = -1
+            chipOrder.removeAll { if case .computer = $0 { return true }; return false }
+        }
+        .onExitCommand { handleOverviewEscape() }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 14) {
+            RavineLogoMark(size: 44, isEmpty: true)
+            Text("No computers yet")
+                .font(RavineFonts.font(size: 17, weight: .semibold))
+                .foregroundStyle(palette.ink)
+            ActionButton(title: "New computer", symbol: "plus", role: .primary) {
+                onOpenNewComputer()
+            }
+        }
+        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.e1, ignoresSafeAreaEdges: [])
+    }
+
+    private func populatedOverview(
+        flags: OverviewFlags,
+        categories: Binding<Set<HistoryCategory>>,
+        computers: Binding<Set<UInt64>>
+    ) -> some View {
+        let allEntries = store.visibleHistory
+        let shownEntries = HistoryQueryFilter.filter(
+            entries: allEntries,
+            displayKinds: displayKinds,
+            categories: categories.wrappedValue,
+            computers: computers.wrappedValue,
+            query: searchQuery,
+            computerName: computerName(_:)
+        )
+        let selected = selectedEntryId.flatMap { id in allEntries.first { $0.id == id } }
+        let crossNs: Int64? = selected?.time.map(TimelineTime.ns) ?? crosshairOverride?.ns
+        let crossComp: UInt64? = selected?.computer ?? crosshairOverride?.computer
+        let suggestions = tagSuggestions(selectedComputers: computers.wrappedValue)
+        let showsSuggestions = !historyCollapsed && searchFieldFocused && searchSuggestionsOpen && !suggestions.isEmpty
+
+        let laneCount = (store.projection?.computers.count ?? 0) + store.actions.underWay.filter {
+            switch $0.intent {
+            case .setUpComputer, .forkComputer: true
+            default: false
+            }
+        }.count
+
+        return GeometryReader { geometry in
+            let wantedHeight = liveDragHeight ?? (historyAuto
+                ? OverviewSplit.autoHeight(laneCount: laneCount, total: geometry.size.height)
+                : historyHeight)
+            let shownHeight = OverviewSplit.height(wantedHeight, total: geometry.size.height)
+            let paneHeight = historyCollapsed ? OverviewSplit.barHeight : (CGFloat(shownHeight) + OverviewSplit.barHeight)
+
+            VStack(spacing: 0) {
+                OverviewTimelineView(
+                    store: store,
+                    flags: flags,
+                    gaps: gaps,
+                    onOpenNewComputer: onOpenNewComputer,
+                    crosshairNs: crossNs,
+                    crosshairComputer: crossComp,
+                    onClearCrosshair: {
+                        selectedEntryId = nil
+                        confirmingEntryId = nil
+                        crosshairOverride = nil
+                        checkpointStepIndex = -1
                     }
-                    OverviewHistoryBar(
-                        store: store, categories: $store.historyCategories, computers: $store.historyComputers,
-                        collapsed: $historyCollapsed)
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+
+                OverviewSplitDivider(collapsed: historyCollapsed) { translation in
+                    let start = dragStartHeight ?? (historyCollapsed ? OverviewSplit.minHeight : shownHeight)
+                    if dragStartHeight == nil { dragStartHeight = start }
+                    let next = OverviewSplit.height(start - Double(translation), total: geometry.size.height)
+                    if historyCollapsed, translation < -OverviewSplit.unfoldDistance { historyCollapsed = false }
                     if !historyCollapsed {
-                        Hairline()
+                        liveDragHeight = next
+                    }
+                } onEnd: {
+                    if let committed = liveDragHeight {
+                        historyAuto = false
+                        historyHeight = committed
+                    }
+                    liveDragHeight = nil
+                    dragStartHeight = nil
+                } onToggle: {
+                    historyCollapsed.toggle()
+                }
+
+                VStack(spacing: 0) {
+                    OverviewHistoryHeaderBar(
+                        store: store,
+                        totalCount: allEntries.count,
+                        shownCount: shownEntries.count,
+                        latestEntry: allEntries.first,
+                        collapsed: $historyCollapsed,
+                        chips: activeChips(categories: categories.wrappedValue, computers: computers.wrappedValue),
+                        searchQuery: $searchQuery,
+                        searchFocused: $searchFieldFocused,
+                        onRemoveChip: removeChip(_:),
+                        onBackspaceEmpty: removeLastChip,
+                        onSubmitSearch: {
+                            if let first = suggestions.first {
+                                applySuggestion(first)
+                            }
+                        },
+                        onEscapeSearch: {
+                            searchSuggestionsOpen = false
+                            searchFieldFocused = false
+                        },
+                        computerName: computerName(_:)
+                    )
+
+                    if !historyCollapsed {
                         OverviewHistoryView(
-                            store: store, categories: store.historyCategories, computers: store.historyComputers,
-                            selectedEntryId: $selectedEntryId)
-                            .frame(height: shown)
+                            store: store,
+                            categories: categories.wrappedValue,
+                            computers: computers.wrappedValue,
+                            displayKinds: displayKinds,
+                            searchQuery: searchQuery,
+                            selectedEntryId: Binding(
+                                get: { selectedEntryId },
+                                set: { next in
+                                    selectedEntryId = next
+                                    if next != nil { crosshairOverride = nil }
+                                }
+                            ),
+                            confirmingEntryId: $confirmingEntryId
+                        )
+                        .frame(maxHeight: .infinity)
+                    }
+                }
+                .frame(height: paneHeight, alignment: .top)
+                .clipped()
+                .background(palette.e1, ignoresSafeAreaEdges: [])
+                .ravineAnimation(Motion.dock, value: historyCollapsed)
+                .overlay(alignment: .topTrailing) {
+                    if showsSuggestions {
+                        let estimatedHeight = CGFloat(suggestions.count) * DesignTokens.Layout.rowHeight + 10
+                        let openUpward = CGFloat(shownHeight) < estimatedHeight + 12
+                        HistoryTagSuggestionsOverlay(suggestions: suggestions) { item in
+                            applySuggestion(item)
+                        }
+                        .padding(.trailing, 10)
+                        .offset(y: openUpward ? -(estimatedHeight + 4) : (OverviewSplit.barHeight + 2))
+                        .transition(PanelFade())
+                        .zIndex(10)
                     }
                 }
             }
         }
-        .background(palette.canvas, ignoresSafeAreaEdges: [])
-        .ravineAnimation(Motion.select, value: links.isEmpty)
-        .ravineAnimation(Motion.dock, value: historyCollapsed)
-        // The narrowing ends with the last flagged computer, like the pill that asked for it, and
-        // never comes back on its own with the next one.
-        .onChange(of: flags.isEmpty) { _, empty in
-            if empty { flaggedOnly = false }
+        .background(
+            OverviewKeyboardMonitor(
+                isEnabled: (shell.map { $0.overlay == .none } ?? true) && shell?.pendingConfirmation == nil,
+                canHandleEscape: searchSuggestionsOpen || confirmingEntryId != nil || selectedEntryId != nil || crosshairOverride != nil,
+                canConfirmRestore: confirmingEntryId != nil,
+                onMoveHistory: { delta in moveHistory(delta: delta, shown: shownEntries) },
+                onStepCheckpoints: { delta in stepCheckpoints(delta: delta, allHistory: allEntries) },
+                onOpenSelected: {
+                    if let selected { HistoryRowOpen.open(selected, in: store, shell: shell) }
+                },
+                onConfirmRestore: {
+                    confirmInlineRestore(in: allEntries)
+                },
+                onEscape: { handleOverviewEscape() }
+            )
+        )
+        .onChange(of: searchFieldFocused) { _, focused in
+            searchSuggestionsOpen = focused
         }
-        // A computer the store was asked to narrow History to becomes one of the picked
-        // computers, so one set of filters says what History shows.
-        .onChange(of: store.historyFilter, initial: true) { _, id in
-            guard let id else { return }
-            store.historyComputers.insert(id)
-            store.historyFilter = nil
+        .onChange(of: searchQuery) { _, _ in
+            if searchFieldFocused { searchSuggestionsOpen = true }
         }
-        // An entry no longer listed is no longer picked.
         .onChange(of: selected == nil) { _, gone in
             if gone, selectedEntryId != nil { selectedEntryId = nil }
         }
-        .onExitCommand {
-            if selectedEntryId != nil {
-                selectedEntryId = nil
+    }
+
+    // MARK: - Tag filter state
+
+    private func computerName(_ id: UInt64) -> String {
+        store.projection?.computer(id)?.name
+            ?? store.observedComputerNames[id]
+            ?? store.historyComputerNames[id]
+            ?? "Computer #\(id)"
+    }
+
+    private func activeChips(categories: Set<HistoryCategory>, computers: Set<UInt64>) -> [HistoryFilterChip] {
+        var result: [HistoryFilterChip] = []
+        var seen = Set<HistoryFilterChip>()
+        for chip in chipOrder {
+            switch chip {
+            case .kind(let k) where displayKinds.contains(k):
+                if seen.insert(chip).inserted { result.append(chip) }
+            case .category(let cat) where categories.contains(cat):
+                if seen.insert(chip).inserted { result.append(chip) }
+            case .computer(let id) where computers.contains(id):
+                if seen.insert(chip).inserted { result.append(chip) }
+            default:
+                break
+            }
+        }
+        for k in HistoryDisplayKind.allCases where displayKinds.contains(k) {
+            let chip = HistoryFilterChip.kind(k)
+            if seen.insert(chip).inserted { result.append(chip) }
+        }
+        for cat in HistoryCategory.allCases where categories.contains(cat) {
+            let chip = HistoryFilterChip.category(cat)
+            if seen.insert(chip).inserted { result.append(chip) }
+        }
+        for id in computers.sorted() {
+            let chip = HistoryFilterChip.computer(id)
+            if seen.insert(chip).inserted { result.append(chip) }
+        }
+        return result
+    }
+
+    private func tagSuggestions(selectedComputers: Set<UInt64>) -> [HistoryTagSuggestion] {
+        let needle = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var items: [HistoryTagSuggestion] = []
+        for kind in HistoryDisplayKind.allCases where !displayKinds.contains(kind) {
+            if needle.isEmpty || kind.rawValue.lowercased().contains(needle) {
+                items.append(.kind(kind))
+            }
+        }
+        for comp in store.historyFilterComputers where !selectedComputers.contains(comp.id) {
+            if needle.isEmpty || comp.name.lowercased().contains(needle) {
+                items.append(.computer(id: comp.id, name: comp.name))
+            }
+        }
+        return Array(items.prefix(8))
+    }
+
+    private func applySuggestion(_ suggestion: HistoryTagSuggestion) {
+        switch suggestion {
+        case .kind(let kind):
+            displayKinds.insert(kind)
+            chipOrder.removeAll { $0 == .kind(kind) }
+            chipOrder.append(.kind(kind))
+        case .computer(let id, _):
+            addComputerFilter(id)
+        }
+        searchQuery = ""
+        searchSuggestionsOpen = false
+        searchFieldFocused = true
+    }
+
+    private func addComputerFilter(_ id: UInt64) {
+        store.historyComputers.insert(id)
+        chipOrder.removeAll { $0 == .computer(id) }
+        chipOrder.append(.computer(id))
+    }
+
+    private func removeChip(_ chip: HistoryFilterChip) {
+        switch chip {
+        case .kind(let k): displayKinds.remove(k)
+        case .category(let cat): store.historyCategories.remove(cat)
+        case .computer(let id): store.historyComputers.remove(id)
+        }
+        chipOrder.removeAll { $0 == chip }
+    }
+
+    private func removeLastChip() {
+        let chips = activeChips(categories: store.historyCategories, computers: store.historyComputers)
+        guard let last = chips.last else { return }
+        removeChip(last)
+    }
+
+    // MARK: - Keyboard navigation
+
+    private func moveHistory(delta: Int, shown: [HistoryEntry]) {
+        guard !shown.isEmpty else { return }
+        let idx = shown.firstIndex { $0.id == selectedEntryId }
+        let nextIndex: Int
+        if let idx {
+            nextIndex = min(max(idx + delta, 0), shown.count - 1)
+        } else {
+            nextIndex = delta > 0 ? 0 : shown.count - 1
+        }
+        selectedEntryId = shown[nextIndex].id
+        crosshairOverride = nil
+    }
+
+    private func stepCheckpoints(delta: Int, allHistory: [HistoryEntry]) {
+        var all: [(computerId: UInt64, row: CheckpointRow)] = []
+        for comp in store.fleetSummary.computers {
+            for cp in store.checkpointsByComputer[comp.id]?.value ?? [] {
+                all.append((comp.id, cp))
+            }
+        }
+        all.sort { ($0.row.createdAtNs, $0.row.id) < ($1.row.createdAtNs, $1.row.id) }
+        guard !all.isEmpty else { return }
+        let next: Int = if checkpointStepIndex < 0 {
+            delta > 0 ? 0 : all.count - 1
+        } else {
+            min(max(checkpointStepIndex + delta, 0), all.count - 1)
+        }
+        checkpointStepIndex = next
+        let picked = all[next]
+        if let match = allHistory.first(where: {
+            $0.computer == picked.computerId && HistoryRowOpen.checkpointId(of: $0) == picked.row.id
+        }) {
+            selectedEntryId = match.id
+            crosshairOverride = nil
+        } else {
+            selectedEntryId = nil
+            crosshairOverride = (picked.row.createdAtNs, picked.computerId)
+        }
+    }
+
+    private func confirmInlineRestore(in allEntries: [HistoryEntry]) {
+        guard let id = confirmingEntryId,
+              let entry = allEntries.first(where: { $0.id == id }),
+              let revert = entry.revert,
+              case .restoreCheckpoint(let computerId, let checkpointId) = revert.call,
+              store.connectionState.isLive,
+              store.actions[revert.action.key] == nil,
+              !store.computerIsHeld(computerId)
+        else { return }
+        let pinnedHistory = revert.history
+        confirmingEntryId = nil
+        _ = store.submit(.restoreCheckpoint(computer: computerId, checkpoint: checkpointId), history: pinnedHistory)
+    }
+
+    private func handleOverviewEscape() {
+        if searchSuggestionsOpen {
+            searchSuggestionsOpen = false
+        } else if confirmingEntryId != nil {
+            confirmingEntryId = nil
+        } else if selectedEntryId != nil || crosshairOverride != nil {
+            selectedEntryId = nil
+            crosshairOverride = nil
+            checkpointStepIndex = -1
+        } else {
+            shellEscape()
+        }
+    }
+}
+
+// MARK: - 32pt History Header Bar & Tag Suggestions
+
+private enum HistoryTagSuggestion: Hashable, Identifiable {
+    case kind(HistoryDisplayKind)
+    case computer(id: UInt64, name: String)
+
+    var id: String {
+        switch self {
+        case .kind(let k): "sug-k-\(k.rawValue)"
+        case .computer(let id, _): "sug-c-\(id)"
+        }
+    }
+
+    var prefix: String {
+        switch self {
+        case .kind: "kind"
+        case .computer: "computer"
+        }
+    }
+
+    var value: String {
+        switch self {
+        case .kind(let k): k.rawValue
+        case .computer(_, let name): name
+        }
+    }
+}
+
+private struct OverviewHistoryHeaderBar: View {
+    let store: RavineStore
+    let totalCount: Int
+    let shownCount: Int
+    let latestEntry: HistoryEntry?
+    @Binding var collapsed: Bool
+    let chips: [HistoryFilterChip]
+    @Binding var searchQuery: String
+    var searchFocused: FocusState<Bool>.Binding
+    let onRemoveChip: @MainActor (HistoryFilterChip) -> Void
+    let onBackspaceEmpty: @MainActor () -> Void
+    let onSubmitSearch: @MainActor () -> Void
+    let onEscapeSearch: @MainActor () -> Void
+    let computerName: (UInt64) -> String
+
+    @State private var chevHovered = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let countText = shownCount == totalCount ? "\(totalCount)" : "\(shownCount) of \(totalCount)"
+
+        HStack(spacing: 8) {
+            Button {
+                collapsed.toggle()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(palette.ink2)
+                    .rotationEffect(.degrees(collapsed ? -90 : 0))
+                    .ravineAnimation(Motion.select, value: collapsed)
+                    .frame(width: 22, height: 22)
+                    .background(RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous).fill(chevHovered ? palette.e3 : .clear))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { chevHovered = $0 }
+            .help(collapsed ? "Show History" : "Fold History")
+            .accessibilityLabel(collapsed ? "Show History" : "Fold History")
+
+            Text("History")
+                .font(.ravine(.body, weight: .semibold))
+                .foregroundStyle(palette.ink)
+
+            Text(verbatim: countText)
+                .font(RavineFonts.monoFont(size: 12))
+                .monospacedDigit()
+                .foregroundStyle(palette.ink3)
+
+            if collapsed {
+                if let summary = foldedSummary {
+                    Text(verbatim: summary)
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink3)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                Spacer(minLength: 0)
             } else {
-                shellEscape()
+                if store.historyIsPartial {
+                    StatusBadge(text: "May be incomplete", mono: false)
+                        .help("History may be missing some entries")
+                }
+
+                Spacer(minLength: 8)
+
+                if !chips.isEmpty {
+                    HStack(spacing: 4) {
+                        ForEach(chips) { chip in
+                            HistoryFilterChipPill(
+                                chip: chip,
+                                computerName: computerName
+                            ) {
+                                onRemoveChip(chip)
+                            }
+                        }
+                    }
+                }
+
+                HistorySearchBox(
+                    query: $searchQuery,
+                    focused: searchFocused,
+                    onBackspaceEmpty: onBackspaceEmpty,
+                    onSubmit: onSubmitSearch,
+                    onEscape: onEscapeSearch
+                )
+            }
+        }
+        .padding(.leading, 6)
+        .padding(.trailing, 10)
+        .frame(height: OverviewSplit.barHeight)
+        .background(palette.e1, ignoresSafeAreaEdges: [])
+        .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
+    }
+
+    private var foldedSummary: String? {
+        guard let last = latestEntry else { return nil }
+        let timeStr: String = if let t = last.time {
+            WorkbenchFormat.clock(ns: TimelineTime.ns(t))
+        } else {
+            "recent"
+        }
+        if let cid = last.computer {
+            return "· last \(timeStr) · \(computerName(cid)) · \(last.title)"
+        }
+        return "· last \(timeStr) · \(last.title)"
+    }
+}
+
+private struct HistoryFilterChipPill: View {
+    let chip: HistoryFilterChip
+    let computerName: (UInt64) -> String
+    let onRemove: @MainActor () -> Void
+
+    @State private var xHovered = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let key: String
+        let val: String
+        switch chip {
+        case .kind(let k):
+            key = "kind"
+            val = k.rawValue
+        case .category(let cat):
+            key = "kind"
+            val = cat.title
+        case .computer(let id):
+            key = "computer"
+            val = computerName(id)
+        }
+
+        return HStack(spacing: 4) {
+            Text(verbatim: key)
+                .font(RavineFonts.font(size: 11.5))
+                .foregroundStyle(palette.ink3)
+            Text(verbatim: val)
+                .font(RavineFonts.font(size: 11.5, weight: .medium))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(xHovered ? palette.ink : palette.ink3)
+                    .frame(width: 14, height: 14)
+                    .background(Circle().fill(xHovered ? palette.e4 : .clear))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .onHover { xHovered = $0 }
+            .accessibilityLabel("Remove \(val)")
+        }
+        .padding(.leading, 7)
+        .padding(.trailing, 4)
+        .frame(height: 20)
+        .background {
+            MachinedBackground(fill: palette.e3, layers: palette.shadow(.lip), radius: 10)
+        }
+        .fixedSize()
+    }
+}
+
+private struct HistorySearchBox: View {
+    @Binding var query: String
+    var focused: FocusState<Bool>.Binding
+    let onBackspaceEmpty: @MainActor () -> Void
+    let onSubmit: @MainActor () -> Void
+    let onEscape: @MainActor () -> Void
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(palette.ink3)
+                .accessibilityHidden(true)
+            ZStack(alignment: .leading) {
+                if query.isEmpty {
+                    Text("Filter by kind, computer or text")
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink3)
+                        .lineLimit(1)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+                TextField("", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.ink)
+                    .tint(palette.ink)
+                    .focused(focused)
+                    .onSubmit { onSubmit() }
+                    .onKeyPress(.delete) {
+                        guard query.isEmpty else { return .ignored }
+                        onBackspaceEmpty()
+                        return .handled
+                    }
+                    .onKeyPress(.escape) {
+                        onEscape()
+                        return .handled
+                    }
+                    .accessibilityLabel("Filter by kind, computer or text")
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(width: 220, height: 24)
+        .background {
+            MachinedBackground(fill: palette.e0, layers: palette.shadow(.recess), radius: Metrics.Radius.control)
+        }
+        .overlay {
+            if focused.wrappedValue {
+                shape.strokeBorder(palette.clay, lineWidth: 1.5)
+            }
+        }
+        .contentShape(shape)
+        .onTapGesture { focused.wrappedValue = true }
+    }
+}
+
+private struct HistoryTagSuggestionsOverlay: View {
+    let suggestions: [HistoryTagSuggestion]
+    let onPick: @MainActor (HistoryTagSuggestion) -> Void
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        MachinedMenuSurface(minWidth: 220) {
+            ForEach(Array(suggestions.enumerated()), id: \.element.id) { index, item in
+                ShellRow(highlighted: index == 0, radius: Metrics.Radius.badge, horizontalPadding: 9) {
+                    onPick(item)
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(verbatim: item.prefix)
+                            .font(RavineFonts.monoFont(size: 11.5))
+                            .foregroundStyle(palette.ink3)
+                            .frame(width: 62, alignment: .leading)
+                        Text(verbatim: item.value)
+                            .font(RavineFonts.font(size: 12.5))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .frame(height: DesignTokens.Layout.rowHeight)
+                }
+            }
+        }
+        .frame(width: 220)
+        .clipShape(RoundedRectangle(cornerRadius: Metrics.Radius.popover, style: .continuous))
+        .machinedPopover()
+    }
+}
+
+// MARK: - Overview Keyboard Monitor
+
+/// Window-local keyboard navigation for Overview when no text field or overlay holds focus:
+/// `↑/↓` & `j/k` step History + Clay crosshair, `←/→` & `h/l` step checkpoints, `↩` opens
+/// selected History entry, `Esc` clears crosshair/selection.
+private struct OverviewKeyboardMonitor: NSViewRepresentable {
+    let isEnabled: Bool
+    let canHandleEscape: Bool
+    let canConfirmRestore: Bool
+    let onMoveHistory: @MainActor (Int) -> Void
+    let onStepCheckpoints: @MainActor (Int) -> Void
+    let onOpenSelected: @MainActor () -> Void
+    let onConfirmRestore: @MainActor () -> Void
+    let onEscape: @MainActor () -> Void
+
+    func makeNSView(context: Context) -> MonitorView {
+        let view = MonitorView()
+        update(view)
+        return view
+    }
+
+    func updateNSView(_ view: MonitorView, context: Context) {
+        update(view)
+    }
+
+    static func dismantleNSView(_ view: MonitorView, coordinator: ()) {
+        view.removeMonitor()
+    }
+
+    private func update(_ view: MonitorView) {
+        view.isActive = isEnabled
+        view.canHandleEscape = canHandleEscape
+        view.canConfirmRestore = canConfirmRestore
+        view.onMoveHistory = onMoveHistory
+        view.onStepCheckpoints = onStepCheckpoints
+        view.onOpenSelected = onOpenSelected
+        view.onConfirmRestore = onConfirmRestore
+        view.onEscape = onEscape
+    }
+
+    final class MonitorView: NSView {
+        var isActive = true
+        var canHandleEscape = false
+        var canConfirmRestore = false
+        var onMoveHistory: (@MainActor (Int) -> Void)?
+        var onStepCheckpoints: (@MainActor (Int) -> Void)?
+        var onOpenSelected: (@MainActor () -> Void)?
+        var onConfirmRestore: (@MainActor () -> Void)?
+        var onEscape: (@MainActor () -> Void)?
+        nonisolated(unsafe) private var monitor: Any?
+
+        deinit {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeMonitor()
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, self.isActive, let window = self.window, window.isKeyWindow, event.window === window,
+                      !ShellEscapeMonitor.hasVisiblePopoverOrSheet(on: window)
+                else { return event }
+
+                let mods = event.modifierFlags.intersection([.command, .option, .control])
+                if event.keyCode == UInt16(kVK_Return), mods == .command, self.canConfirmRestore {
+                    self.onConfirmRestore?()
+                    return nil
+                }
+
+                guard !Self.isTypingInField(window), mods.isEmpty else { return event }
+
+                switch event.keyCode {
+                case UInt16(kVK_Escape):
+                    guard self.canHandleEscape else { return event }
+                    self.onEscape?(); return nil
+                case UInt16(kVK_DownArrow):
+                    self.onMoveHistory?(1); return nil
+                case UInt16(kVK_UpArrow):
+                    self.onMoveHistory?(-1); return nil
+                case UInt16(kVK_RightArrow):
+                    self.onStepCheckpoints?(1); return nil
+                case UInt16(kVK_LeftArrow):
+                    self.onStepCheckpoints?(-1); return nil
+                case UInt16(kVK_Return):
+                    self.onOpenSelected?(); return nil
+                default:
+                    break
+                }
+
+                switch event.charactersIgnoringModifiers?.lowercased() {
+                case "j":
+                    self.onMoveHistory?(1); return nil
+                case "k":
+                    self.onMoveHistory?(-1); return nil
+                case "l":
+                    self.onStepCheckpoints?(1); return nil
+                case "h":
+                    self.onStepCheckpoints?(-1); return nil
+                default:
+                    return event
+                }
+            }
+        }
+
+        private static func isTypingInField(_ window: NSWindow) -> Bool {
+            let responder = window.firstResponder
+            return responder is NSTextView || responder is NSTextField
+        }
+
+        fileprivate func removeMonitor() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
             }
         }
     }
 }
 
-// MARK: - Split
+// MARK: - Split & Divider
 
 /// How tall History is below the timeline: as the owner left it, held so the timeline keeps
-/// room for a lane or two and History for a few rows.
+/// room for lanes and History for several rows.
 enum OverviewSplit {
     static let defaultHeight: Double = 260
-    static let minHeight: Double = 112
-    /// The timeline keeps at least this much above the divider.
+    static let minHeight: Double = 120
     static let minTimeline: Double = 160
-    static let barHeight: CGFloat = 30
-    static let dividerHeight: CGFloat = 8
-    /// How far up a folded History must be dragged to unfold.
+    static let barHeight: CGFloat = 32
+    static let dividerHeight: CGFloat = 7
     static let unfoldDistance: CGFloat = 24
 
     static func height(_ wanted: Double, total: CGFloat) -> Double {
@@ -122,10 +817,23 @@ enum OverviewSplit {
         let high = max(minHeight, room)
         return min(max(wanted.isFinite ? wanted : defaultHeight, minHeight), high)
     }
+
+    /// Initial workbench `sizeHist()` height so History fills the slack below a small fleet
+    /// (32%..62% of Overview height) until the user drags the divider manually.
+    static func autoHeight(laneCount: Int, total: CGFloat) -> Double {
+        let lanesH = Double(max(laneCount, 1)) * Double(TimelineLayout.laneHeight)
+            + Double(TimelineLayout.axisBarHeight) + 16
+        let totalHist = Double(total) - lanesH - Double(dividerHeight)
+        let minTotal = max(140.0, Double(total) * 0.32)
+        let maxTotal = max(minTotal, Double(total) * 0.62)
+        let clampedTotal = min(max(totalHist, minTotal), maxTotal)
+        return height(clampedTotal - Double(barHeight), total: total)
+    }
 }
 
-/// The divider between the timeline and History: 8pt to take hold of, a grip at its centre. A
-/// drag resizes History; a double click folds or unfolds it.
+/// 7pt draggable divider matching `.divider` in `design/workbench/index.html`:
+/// centered 1px `line2` hairline brightening to `ink3` on hover, `row-resize` cursor,
+/// double-click toggles History fold.
 private struct OverviewSplitDivider: View {
     let collapsed: Bool
     let onDrag: @MainActor (CGFloat) -> Void
@@ -137,12 +845,10 @@ private struct OverviewSplitDivider: View {
 
     var body: some View {
         ZStack {
-            palette.e2
-            Hairline(color: palette.lineStrong)
-                .frame(maxHeight: .infinity, alignment: .top)
-            RoundedRectangle(cornerRadius: 1, style: .continuous)
-                .fill(hovering ? palette.ink2 : palette.ink3)
-                .frame(width: 28, height: 2)
+            palette.e1
+            Rectangle()
+                .fill(hovering ? palette.ink3 : palette.line2)
+                .frame(height: 1)
                 .accessibilityHidden(true)
         }
         .frame(height: OverviewSplit.dividerHeight)
@@ -157,7 +863,7 @@ private struct OverviewSplitDivider: View {
                 .onEnded { _ in onEnd() })
         .onTapGesture(count: 2) { onToggle() }
         .ravineAnimation(Motion.hover, value: hovering)
-        .help(collapsed ? "Drag up to show History" : "Drag to resize History")
+        .help("Drag to resize · double-click to fold")
         .accessibilityElement()
         .accessibilityLabel("History divider")
         .accessibilityValue(collapsed ? "Hidden" : "Shown")
@@ -165,21 +871,15 @@ private struct OverviewSplitDivider: View {
     }
 }
 
-// MARK: - Layout
+// MARK: - Layout, Gaps, Flags & Shared Types
 
-/// The sizes Overview's bars share.
 enum OverviewLayout {
     static let barHeight: CGFloat = 36
-    static let gutter: CGFloat = 16
+    static let gutter: CGFloat = 14
     static let askRowHeight: CGFloat = 40
-    /// More asks than this scroll, and half a row shows that they do.
     static let visibleAsks = 3
 }
 
-// MARK: - Gaps
-
-/// When each computer's record says something is missing, read once per record read: a record
-/// holds up to ten thousand lines, and Overview asks on every change of state.
 @MainActor
 final class OverviewGapIndex {
     private struct Key: Equatable {
@@ -189,7 +889,6 @@ final class OverviewGapIndex {
 
     private var cache: [UInt64: (key: Key, times: [Int64])] = [:]
 
-    /// The times of the gaps in the record of `computer`, oldest first.
     func gaps(_ computer: UInt64, in store: RavineStore) -> [Int64] {
         let feed = store.feed(computer)
         let key = Key(feed: ObjectIdentifier(feed), version: feed.logVersion)
@@ -200,11 +899,6 @@ final class OverviewGapIndex {
     }
 }
 
-// MARK: - Flags
-
-/// The computers the timeline flags, each with the first reason, in plain words. Every reason is
-/// an alert read from the engine: a link that waits, a record that did not check, a gap in the
-/// record, or an action whose outcome is unknown.
 struct OverviewFlags: Equatable {
     private(set) var reasons: [UInt64: String] = [:]
 
@@ -232,81 +926,10 @@ struct OverviewFlags: Equatable {
     func reason(_ computer: UInt64) -> String? { reasons[computer] }
 }
 
-// MARK: - Asks
-
-/// The links a program inside a computer asked to open in the owner's browser, one row each. The
-/// strip is there only while one waits. Each row shows what the engine holds of the link and
-/// nothing more.
-private struct OverviewAsksStrip: View {
-    let store: RavineStore
-    let links: [LinkRow]
-
-    @State private var collapsed = false
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        VStack(spacing: 0) {
-            header
-            if !collapsed {
-                Hairline()
-                if links.count > OverviewLayout.visibleAsks {
-                    ScrollView(.vertical) { rows }
-                        .frame(height: (CGFloat(OverviewLayout.visibleAsks) - 0.5) * OverviewLayout.askRowHeight)
-                } else {
-                    rows
-                }
-            }
-            Hairline(color: palette.lineStrong)
-        }
-        .background(palette.plane, ignoresSafeAreaEdges: [])
-        .clipped()
-        .ravineAnimation(Motion.select, value: collapsed)
-    }
-
-    private var header: some View {
-        Button {
-            collapsed.toggle()
-        } label: {
-            HStack(spacing: 8) {
-                Rectangle()
-                    .fill(palette.amber)
-                    .frame(width: 2, height: 14)
-                    .accessibilityHidden(true)
-                Text(verbatim: links.count == 1 ? "1 link waiting" : "\(links.count) links waiting")
-                    .font(.ravine(.small, weight: .semibold))
-                    .foregroundStyle(palette.amberText)
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(palette.ink2)
-                    .rotationEffect(.degrees(collapsed ? -90 : 0))
-                    .accessibilityHidden(true)
-            }
-            .padding(.horizontal, OverviewLayout.gutter)
-            .frame(height: 28)
-        }
-        .buttonStyle(OverviewRowButtonStyle())
-        .focusEffectDisabled()
-        .help(collapsed ? "Show waiting links" : "Hide waiting links")
-        .accessibilityValue(collapsed ? "Hidden" : "Shown")
-    }
-
-    private var rows: some View {
-        VStack(spacing: 0) {
-            ForEach(links, id: \.id) { link in
-                OverviewAskRow(store: store, link: link)
-            }
-        }
-    }
-}
-
-/// The answer to one link as every view of it shows it, read from the store: which answer is
-/// under way, and why the last one was not done. The menu bar's row reads the same.
+/// The answer to one link as every view of it shows it, read from the store. Shared by the
+/// window's waiting asks strip and the menu bar panel.
 struct LinkAnswer: Equatable {
-    /// The answer under way: approve or deny.
     let underWay: UserAction.Kind?
-    /// Why the last answer was not done.
     let problem: String?
 
     @MainActor
@@ -315,227 +938,7 @@ struct LinkAnswer: Equatable {
         problem = store.lastProblem(.link(link))
     }
 
-    /// Whether the buttons are off: an answer is under way, or nothing can be sent.
     func isDisabled(live: Bool) -> Bool { underWay != nil || !live }
-}
-
-/// One link: which computer asked, where the link leads, the callback port it opens when one is
-/// asked, and the answer.
-struct OverviewAskRow: View {
-    let store: RavineStore
-    let link: LinkRow
-
-    @State private var hovering = false
-
-    @Environment(\.palette) private var palette
-
-    private var computerName: String {
-        store.projection?.computer(link.computer)?.name ?? "Computer #\(link.computer)"
-    }
-
-    var body: some View {
-        let live = store.connectionState.isLive
-        let host = LinkHost.plain(of: link.url)
-        let answer = LinkAnswer(store: store, link: link.id)
-        // The history the row is drawn in: an answer clicked after the engine was rebuilt is
-        // not sent in the new history.
-        let history = store.projection?.history
-
-        HStack(spacing: 10) {
-            Rectangle()
-                .fill(palette.amber)
-                .frame(width: 2, height: 24)
-                .help("Waits for your answer")
-                .accessibilityHidden(true)
-            OverviewNameTag(name: computerName)
-                .frame(maxWidth: 140, alignment: .leading)
-            if let host {
-                Text(verbatim: host)
-                    .font(.ravine(.body, weight: .medium))
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .layoutPriority(1)
-            } else {
-                StatusBadge(text: DesignCopy.EpistemicBadge.noPlainHost, tone: .attention)
-            }
-            VStack(alignment: .leading, spacing: 1) {
-                Group {
-                    if host != nil {
-                        Text(verbatim: link.url)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    } else {
-                        Text(verbatim: link.url)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .font(.ravineMono(.small))
-                .foregroundStyle(host == nil ? palette.ink : palette.ink2)
-                .textSelection(.enabled)
-                .help(link.url)
-                if let problem = answer.problem {
-                    // Why the last answer was not done, under the link it was about.
-                    Text(problem)
-                        .font(.ravine(.small))
-                        .foregroundStyle(palette.crimsonText)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .frame(minWidth: 40, maxWidth: .infinity, alignment: .leading)
-            if let port = link.callbackPort {
-                StatusBadge(text: "localhost:\(port)", tone: .attention)
-                    .help("Opens a one-shot callback port")
-            }
-            Text(verbatim: "#\(link.id)")
-                .font(.ravineMono(.small))
-                .foregroundStyle(palette.ink2)
-                .lineLimit(1)
-                .fixedSize()
-            ActionButton(title: "Deny", role: .secondary, size: .compact, isBusy: answer.underWay == .denyLink) {
-                store.submit(.denyLink(link: link.id), history: history)
-            }
-            .disabled(answer.isDisabled(live: live))
-            ActionButton(
-                title: "Open in browser", role: host != nil ? .amber : .secondary, size: .compact,
-                isBusy: answer.underWay == .approveLink
-            ) {
-                store.submit(.approveLink(link: link.id), history: history)
-            }
-            .disabled(answer.isDisabled(live: live))
-        }
-        .padding(.horizontal, OverviewLayout.gutter)
-        .padding(.vertical, host == nil ? 6 : 0)
-        // Taller while a non-plain-host URL wraps or a refusal is said under the link.
-        .frame(minHeight: OverviewLayout.askRowHeight)
-        .background(hovering ? palette.hover : .clear)
-        .onHover { hovering = $0 }
-        .ravineAnimation(Motion.hover, value: hovering)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(computerName) asks to open \(link.url)")
-    }
-}
-
-/// A computer's name in a small tag that shortens a long name instead of overflowing.
-struct OverviewNameTag: View {
-    let name: String
-
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
-        Text(verbatim: name)
-            .font(.ravineMono(.small, weight: .medium))
-            .foregroundStyle(palette.ink2)
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .padding(.horizontal, 5)
-            .frame(minHeight: 16)
-            .background(shape.fill(palette.hover))
-            .overlay(shape.strokeBorder(palette.line, lineWidth: 1 / max(displayScale, 1)))
-            .help(name)
-    }
-}
-
-// MARK: - Bars
-
-/// Above the timeline: what narrows it, how many computers there are, and a new one.
-private struct OverviewTimelineBar: View {
-    let store: RavineStore
-    let flags: OverviewFlags
-    @Binding var flaggedOnly: Bool
-    let onOpenNewComputer: () -> Void
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Text("Timeline")
-                .font(.ravine(.small, weight: .semibold))
-                .foregroundStyle(palette.ink)
-            if !flags.isEmpty {
-                FilterPill(title: "Flagged", count: flags.count, isSelected: flaggedOnly) {
-                    flaggedOnly.toggle()
-                }
-                .help(flaggedOnly ? "Show every computer" : "Show flagged computers only")
-            }
-            Spacer(minLength: 8)
-            let count = store.projection?.computers.count ?? 0
-            if count > 0 {
-                Text(verbatim: count == 1 ? "1 computer" : "\(count) computers")
-                    .font(.ravine(.small))
-                    .foregroundStyle(palette.ink2)
-                    .lineLimit(1)
-                    .fixedSize()
-                ActionButton(title: "New computer", symbol: "plus", role: .ghost, size: .compact) {
-                    onOpenNewComputer()
-                }
-            }
-        }
-        .padding(.horizontal, OverviewLayout.gutter)
-        .frame(height: OverviewLayout.barHeight)
-        .background(palette.plane, ignoresSafeAreaEdges: [])
-    }
-}
-
-/// History's bar, right under the divider: its name and count, its filters, whether it may be
-/// incomplete, and the fold.
-private struct OverviewHistoryBar: View {
-    let store: RavineStore
-    @Binding var categories: Set<HistoryCategory>
-    @Binding var computers: Set<UInt64>
-    @Binding var collapsed: Bool
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let count = store.visibleHistory.count { entry in
-            (categories.isEmpty || categories.contains(entry.category))
-                && (computers.isEmpty || entry.computer.map(computers.contains) == true)
-        }
-        HStack(spacing: 8) {
-            Text("History")
-                .font(.ravine(.small, weight: .semibold))
-                .foregroundStyle(palette.ink)
-            Text(verbatim: "\(count)")
-                .font(.ravineMono(.small))
-                .monospacedDigit()
-                .foregroundStyle(palette.ink3)
-            HistoryFilterBar(store: store, categories: $categories, computers: $computers)
-            // Said in the bar, where it never moves the list under the pointer.
-            if store.historyIsPartial {
-                StatusBadge(text: "May be incomplete", mono: false)
-                    .help("History may be missing some entries")
-            }
-            Button {
-                collapsed.toggle()
-            } label: {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(palette.ink2)
-                    .rotationEffect(.degrees(collapsed ? 180 : 0))
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(OverviewRowButtonStyle(radius: Metrics.Radius.badge))
-            .focusEffectDisabled()
-            .help(collapsed ? "Show History" : "Hide History")
-            .accessibilityLabel(collapsed ? "Show History" : "Hide History")
-        }
-        .padding(.horizontal, OverviewLayout.gutter)
-        .frame(height: OverviewSplit.barHeight)
-        .background(palette.plane, ignoresSafeAreaEdges: [])
-    }
-}
-
-// MARK: - History filters
-
-/// One thing History can be narrowed to: a kind of entry or a computer.
-private enum HistoryFilterItem: Hashable {
-    case category(HistoryCategory)
-    case computer(UInt64)
 }
 
 /// A computer History can be narrowed to. `state` is nil for a computer that was dropped.
@@ -543,19 +946,6 @@ struct HistoryFilterComputer: Identifiable, Hashable {
     let id: UInt64
     let name: String
     let state: ComputerState?
-}
-
-extension HistoryCategory {
-    /// The symbol that marks the kind in History's filters.
-    fileprivate var filterSymbol: String {
-        switch self {
-        case .checkpoint: "smallcircle.filled.circle"
-        case .fork: "arrow.triangle.branch"
-        case .restore: "arrow.counterclockwise"
-        case .boundary: "network"
-        case .lifecycle: "power"
-        }
-    }
 }
 
 extension RavineStore {
@@ -577,409 +967,9 @@ extension RavineStore {
     }
 }
 
-/// History's filters: a field that finds a kind of entry or a computer as it is typed, then each
-/// one picked as a tag, kinds first and computers after, each taken off by its ×. Tags of one
-/// group widen History, and the two groups narrow each other.
-private struct HistoryFilterBar: View {
-    let store: RavineStore
-    @Binding var categories: Set<HistoryCategory>
-    @Binding var computers: Set<UInt64>
-
-    @State private var choosing = false
-
-    @Environment(\.palette) private var palette
-
-    private var count: Int { categories.count + computers.count }
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Button {
-                choosing.toggle()
-            } label: {
-                Text(count == 0 ? "Filter categories or computers" : "Add filter")
-            }
-            .buttonStyle(HistoryFilterFieldStyle())
-            .focusEffectDisabled()
-            .help("Filter by kind or computer")
-            .accessibilityLabel("Filter categories or computers")
-            .accessibilityValue(count == 0 ? "No filters" : count == 1 ? "1 filter" : "\(count) filters")
-            .popover(isPresented: $choosing, arrowEdge: .bottom) {
-                HistoryFilterChoices(store: store, categories: $categories, computers: $computers) {
-                    choosing = false
-                }
-            }
-            tags
-            if count > 0 {
-                ActionButton(title: "Clear", role: .ghost, size: .compact) {
-                    categories = []
-                    computers = []
-                }
-                .help("Remove every filter")
-            }
-        }
-    }
-
-    /// The picked filters, in a row that scrolls sideways instead of widening the bar.
-    private var tags: some View {
-        let kinds = HistoryCategory.allCases.filter { categories.contains($0) }
-        let known = store.historyFilterComputers.filter { computers.contains($0.id) }
-        let unknown = computers.subtracting(known.map(\.id)).sorted().map {
-            HistoryFilterComputer(id: $0, name: "Computer #\($0)", state: nil)
-        }
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                ForEach(kinds, id: \.self) { kind in
-                    HistoryFilterTag(kind: .category, symbol: kind.filterSymbol, title: kind.title) {
-                        _ = categories.remove(kind)
-                    }
-                }
-                if !kinds.isEmpty && !computers.isEmpty {
-                    Hairline(color: palette.lineStrong, vertical: true)
-                        .frame(height: 14)
-                        .padding(.horizontal, 4)
-                }
-                ForEach(known + unknown) { computer in
-                    HistoryFilterTag(
-                        kind: .computer, symbol: "desktopcomputer", title: computer.name, dropped: computer.state == nil
-                    ) {
-                        _ = computers.remove(computer.id)
-                    }
-                }
-            }
-            .padding(.horizontal, 3)
-            .frame(maxHeight: .infinity)
-        }
-        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: OverviewSplit.barHeight)
-    }
-}
-
-/// The field that opens History's filter choices: it looks like the field it opens.
-private struct HistoryFilterFieldStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HistoryFilterFieldBody(configuration: configuration)
-    }
-}
-
-private struct HistoryFilterFieldBody: View {
-    let configuration: ButtonStyleConfiguration
-
-    @State private var hovering = false
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.isFocused) private var isFocused
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        // A button that opens the choices: a click shows no ring, Tab does.
-        FieldShell(compact: true, symbol: "line.3.horizontal.decrease", isFocused: isEnabled && isFocused, keyboardOnly: true) {
-            configuration.label
-                .font(.ravine(Metrics.controlTextSize(compact: true)))
-                .foregroundStyle(hovering || configuration.isPressed ? palette.ink2 : palette.ink3)
-                .lineLimit(1)
-                .fixedSize()
-        }
-        .onHover { hovering = isEnabled && $0 }
-        .ravineAnimation(Motion.hover, value: hovering)
-    }
-}
-
-/// One picked filter: its mark, its name and the × that takes it off. A computer's tag stands
-/// on the raised surface with the stronger border, a kind's on the plain one, so the two groups
-/// read apart at a glance.
-private struct HistoryFilterTag: View {
-    enum Kind { case category, computer }
-
-    let kind: Kind
-    let symbol: String
-    let title: String
-    var dropped = false
-    let remove: @MainActor () -> Void
-
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
-        HStack(spacing: 5) {
-            Image(systemName: symbol)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(palette.ink2)
-                .accessibilityHidden(true)
-            Text(verbatim: title)
-                .font(.ravine(.small, weight: .medium))
-                .foregroundStyle(dropped ? palette.ink2 : palette.ink)
-                .strikethrough(dropped, color: palette.ink2)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: 160, alignment: .leading)
-                .help(dropped ? "\(title), dropped" : title)
-            Button(action: remove) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(palette.ink2)
-                    .frame(width: 16, height: 16)
-            }
-            .buttonStyle(OverviewRowButtonStyle(radius: Metrics.Radius.badge))
-            .focusEffectDisabled()
-            .help("Remove filter")
-            .accessibilityLabel("Remove \(title)")
-        }
-        .padding(.leading, 7)
-        .padding(.trailing, 3)
-        .frame(height: Metrics.compactHeight)
-        .background(shape.fill(kind == .computer ? palette.elevated : palette.hover))
-        .overlay(shape.strokeBorder(kind == .computer ? palette.lineStrong : palette.line, lineWidth: 1 / max(displayScale, 1)))
-        .fixedSize()
-        .accessibilityElement(children: .contain)
-    }
-}
-
-/// What the filter field opens: a search over the kinds of entry and the computers, in two
-/// groups, each choice with how many entries it holds under the other group's filters. A choice
-/// is picked or taken off by a click, or by the arrows and Return; the search empties after each,
-/// so the next can be typed at once.
-private struct HistoryFilterChoices: View {
-    let store: RavineStore
-    @Binding var categories: Set<HistoryCategory>
-    @Binding var computers: Set<UInt64>
-    let close: @MainActor () -> Void
-
-    @State private var query = ""
-    /// The choice the arrows moved to, while it is listed.
-    @State private var highlighted: HistoryFilterItem?
-    @FocusState private var fieldFocused: Bool
-
-    @Environment(\.palette) private var palette
-
-    private static let rowHeight: CGFloat = DesignTokens.Layout.rowHeight
-
-    /// The quietest ink in the popover, on its opaque raised surface.
-    private var quietInk: Color { palette.ink2 }
-
-    var body: some View {
-        let needle = query.trimmingCharacters(in: .whitespaces)
-        let kinds = HistoryCategory.allCases.filter { needle.isEmpty || $0.title.localizedStandardContains(needle) }
-        let machines = store.historyFilterComputers.filter { needle.isEmpty || $0.name.localizedStandardContains(needle) }
-        let items = kinds.map(HistoryFilterItem.category) + machines.map { HistoryFilterItem.computer($0.id) }
-        let picked = pickedItem(in: items, searching: !needle.isEmpty)
-        let counts = entryCounts()
-
-        VStack(spacing: 0) {
-            field(items, picked: picked)
-            Hairline()
-            if items.isEmpty {
-                Text("No matching filters.")
-                    .font(.ravine(.body))
-                    .foregroundStyle(palette.ink2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
-                    .frame(height: Self.rowHeight + 12)
-            } else {
-                ScrollViewReader { scroller in
-                    ScrollView(.vertical) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            if !kinds.isEmpty {
-                                section("Categories")
-                                ForEach(kinds, id: \.self) { kind in
-                                    row(
-                                        .category(kind), symbol: kind.filterSymbol, title: kind.title,
-                                        summary: nil, state: nil, dropped: false,
-                                        count: counts.categories[kind] ?? 0,
-                                        selected: categories.contains(kind), highlighted: picked == .category(kind))
-                                }
-                            }
-                            if !kinds.isEmpty && !machines.isEmpty {
-                                Hairline().padding(.vertical, 4)
-                            }
-                            if !machines.isEmpty {
-                                let summaries = Dictionary(
-                                    store.fleetSummary.computers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-                                section("Computers")
-                                ForEach(machines) { computer in
-                                    row(
-                                        .computer(computer.id), symbol: "desktopcomputer", title: computer.name,
-                                        summary: summaries[computer.id], state: computer.state, dropped: computer.state == nil,
-                                        count: counts.computers[computer.id] ?? 0,
-                                        selected: computers.contains(computer.id),
-                                        highlighted: picked == .computer(computer.id))
-                                }
-                            }
-                        }
-                        .padding(6)
-                    }
-                    .frame(maxHeight: 360)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .onChange(of: picked) { _, item in
-                        if let item { scroller.scrollTo(item) }
-                    }
-                }
-            }
-        }
-        .frame(width: 300)
-        .overviewPopoverSurface()
-        .onAppear { fieldFocused = true }
-        .onChange(of: query) { highlighted = nil }
-        .onExitCommand { close() }
-    }
-
-    // MARK: Parts
-
-    private func field(_ items: [HistoryFilterItem], picked: HistoryFilterItem?) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(quietInk)
-                .accessibilityHidden(true)
-            ZStack(alignment: .leading) {
-                if query.isEmpty {
-                    Text("Filter categories or computers")
-                        .foregroundStyle(quietInk)
-                        .lineLimit(1)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-                TextField("", text: $query)
-                    .textFieldStyle(.plain)
-                    .foregroundStyle(palette.ink)
-                    .tint(palette.ink)
-                    .focused($fieldFocused)
-                    .onSubmit { toggle(picked) }
-                    .onKeyPress(.downArrow) {
-                        move(1, in: items, from: picked)
-                        return .handled
-                    }
-                    .onKeyPress(.upArrow) {
-                        move(-1, in: items, from: picked)
-                        return .handled
-                    }
-                    .onKeyPress(.escape) {
-                        close()
-                        return .handled
-                    }
-                    .accessibilityLabel("Filter categories or computers")
-            }
-            .font(.ravine(.body))
-        }
-        .padding(.horizontal, 14)
-        .frame(height: 36)
-    }
-
-    private func section(_ title: String) -> some View {
-        SectionHeader(title, color: quietInk)
-            .padding(.horizontal, 8)
-            .frame(height: 24)
-    }
-
-    private func row(
-        _ item: HistoryFilterItem, symbol: String, title: String, summary: FleetComputerSummary?,
-        state: ComputerState?, dropped: Bool, count: Int, selected: Bool, highlighted: Bool
-    ) -> some View {
-        Button {
-            toggle(item)
-        } label: {
-            HStack(spacing: 8) {
-                if let summary {
-                    ShellAperture(store: store, computer: summary)
-                } else {
-                    Image(systemName: symbol)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(palette.ink2)
-                        .frame(width: DesignGeometry.Aperture.titlebarSize)
-                        .accessibilityHidden(true)
-                }
-                Text(verbatim: title)
-                    .font(.ravine(.body))
-                    .foregroundStyle(dropped ? palette.ink2 : palette.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if summary == nil, let state {
-                    Text(verbatim: state.title)
-                        .font(.ravine(.caption))
-                        .foregroundStyle(palette.ink2)
-                }
-                if dropped {
-                    StatusBadge(text: "Dropped", mono: false)
-                }
-                Spacer(minLength: 12)
-                Text(verbatim: "\(count)")
-                    .font(.ravineMono(.small))
-                    .monospacedDigit()
-                    .foregroundStyle(quietInk)
-                Image(systemName: "checkmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(palette.ink)
-                    .frame(width: 12)
-                    .opacity(selected ? 1 : 0)
-                    .accessibilityHidden(true)
-            }
-            .padding(.horizontal, 8)
-            .frame(height: Self.rowHeight)
-        }
-        .buttonStyle(OverviewRowButtonStyle(selected: highlighted, radius: Metrics.Radius.control, concentric: true))
-        .focusEffectDisabled()
-        .id(item)
-        .onHover { inside in
-            if inside { self.highlighted = item }
-        }
-        .accessibilityValue(count == 1 ? "1 entry" : "\(count) entries")
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    // MARK: Choosing
-
-    /// How many entries each kind holds among the picked computers, and each computer among
-    /// the picked kinds.
-    private func entryCounts() -> (categories: [HistoryCategory: Int], computers: [UInt64: Int]) {
-        var kinds: [HistoryCategory: Int] = [:]
-        var machines: [UInt64: Int] = [:]
-        for entry in store.visibleHistory {
-            if computers.isEmpty || entry.computer.map(computers.contains) == true {
-                kinds[entry.category, default: 0] += 1
-            }
-            if categories.isEmpty || categories.contains(entry.category), let id = entry.computer {
-                machines[id, default: 0] += 1
-            }
-        }
-        return (kinds, machines)
-    }
-
-    /// The choice Return acts on: the one the arrows or the pointer moved to while it is listed,
-    /// else the first match of a search.
-    private func pickedItem(in items: [HistoryFilterItem], searching: Bool) -> HistoryFilterItem? {
-        if let highlighted, items.contains(highlighted) { return highlighted }
-        return searching ? items.first : nil
-    }
-
-    private func move(_ step: Int, in items: [HistoryFilterItem], from current: HistoryFilterItem?) {
-        guard !items.isEmpty else { return }
-        guard let current, let index = items.firstIndex(of: current) else {
-            highlighted = step > 0 ? items.first : items.last
-            return
-        }
-        highlighted = items[(index + step + items.count) % items.count]
-    }
-
-    private func toggle(_ item: HistoryFilterItem?) {
-        guard let item else { return }
-        switch item {
-        case .category(let kind): categories.formSymmetricDifference([kind])
-        case .computer(let id): computers.formSymmetricDifference([id])
-        }
-        query = ""
-        fieldFocused = true
-    }
-}
-
-// MARK: - Row button
-
-/// A row that is a button: lit under the pointer, when pressed and when picked, with the
-/// family's focus ring drawn inside it so a list or a scroll view never cuts it off.
 struct OverviewRowButtonStyle: ButtonStyle {
     var selected = false
     var radius: CGFloat = 0
-    /// On macOS 26 the corners follow those of the container the row sits in, as a menu's rows
-    /// follow the menu's, and are never tighter than `radius`.
     var concentric = false
 
     func makeBody(configuration: Configuration) -> some View {
@@ -1002,7 +992,6 @@ private struct OverviewRowButtonBody: View {
         if concentric {
             if #available(macOS 26, *) {
                 let shape = ConcentricRectangle(corners: .concentric(minimum: .fixed(radius)), isUniform: true)
-                // The shape cannot be inset, so the ring is drawn half its width inside the row.
                 row(shape) {
                     shape
                         .stroke(palette.focusRing, lineWidth: Metrics.focusRingWidth)
@@ -1042,10 +1031,6 @@ private struct OverviewRowButtonBody: View {
     }
 }
 
-// MARK: - Popover surface
-
-/// The surface under a popover's content: the opaque raised surface of a machined popover, so
-/// no glass shows inside the window, whatever the system draws around it.
 struct OverviewPopoverSurface: ViewModifier {
     @Environment(\.palette) private var palette
 

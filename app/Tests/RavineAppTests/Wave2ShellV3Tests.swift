@@ -124,6 +124,25 @@ import Testing
         // 5. Receipt returns to Live.
         shell.unwindEscape(in: store)
         #expect(store.scope(of: id).isLive)
+
+        // 6. Open Record Inspector unwinds before Boundary dock on wide windows, and after on narrow windows.
+        shell.setInspectorOpen(true, computer: id, lens: .record)
+        shell.openBoundary(for: id)
+        shell.isNarrowDock = false
+        shell.unwindEscape(in: store)
+        #expect(!shell.isInspectorOpen(computer: id, lens: .record))
+        #expect(shell.dock(for: host) == .boundary)
+        shell.unwindEscape(in: store)
+        #expect(shell.dock(for: host) == nil)
+
+        shell.setInspectorOpen(true, computer: id, lens: .record)
+        shell.openBoundary(for: id)
+        shell.isNarrowDock = true
+        shell.unwindEscape(in: store)
+        #expect(shell.dock(for: host) == nil)
+        #expect(shell.isInspectorOpen(computer: id, lens: .record))
+        shell.unwindEscape(in: store)
+        #expect(!shell.isInspectorOpen(computer: id, lens: .record))
         await harness.stop()
     }
 
@@ -151,6 +170,8 @@ import Testing
         #expect(JumpToPalette.parseReceiptSpan("#2 #5") == ReceiptSpan(from: 2, to: 5))
         #expect(JumpToPalette.parseReceiptSpan("#7 -> #3") == ReceiptSpan(from: 7, to: 3))
         #expect(JumpToPalette.parseReceiptSpan("#1 → #9") == ReceiptSpan(from: 1, to: 9))
+        #expect(JumpToPalette.parseReceiptSpan("#12-#15") == ReceiptSpan(from: 12, to: 15))
+        #expect(JumpToPalette.parseReceiptSpan("#12..#15") == ReceiptSpan(from: 12, to: 15))
         #expect(JumpToPalette.parseReceiptSpan("#2 #2") == nil)
         #expect(JumpToPalette.parseReceiptSpan("#0 #2") == nil)
         #expect(JumpToPalette.parseReceiptSpan("2 5") == nil)
@@ -329,5 +350,78 @@ import Testing
         shell.open(.jumpTo)
         #expect(!ShellEscapeMonitor.handle(event: escapeEvent, in: window, store: store, shell: shell))
         #expect(shell.panel == .jumpTo)
+    }
+
+    @Test func switcherOrdersFlaggedComputersFirstPreservingRelativeOrder() {
+        func peer(_ id: UInt64, _ name: String, links: Int = 0, gap: Bool = false, verify: Bool = false) -> FleetComputerSummary {
+            FleetComputerSummary(
+                id: id, name: name, state: .running, networkMode: .limited, sshAlias: nil,
+                waitingLinkCount: links, recentRefusedCount: 0, hasRecentGap: gap, hasVerifyFailure: verify
+            )
+        }
+        let input = [
+            peer(1, "quiet-a"),
+            peer(2, "gap-box", gap: true),
+            peer(3, "quiet-b"),
+            peer(4, "link-box", links: 1),
+            peer(5, "verify-box", verify: true),
+        ]
+        let ordered = PeerSwitcherLayer.orderedPeers(input)
+        #expect(ordered.map(\.name) == ["gap-box", "link-box", "verify-box", "quiet-a", "quiet-b"])
+    }
+
+    @Test func jumpToSnapsListHeightToWholeRowsWithinMaxHeight() {
+        // 3 rows under 1 header: 5 + 24 + 3*32 + 5 = 130 <= 330
+        #expect(JumpToPalette.snappedListHeight(sectionHeaders: [true, false, false]) == 130)
+        // 12 rows across 2 headers exceeds 330; snapped height must never cut a row or end on a header.
+        let many: [Bool] = [true] + Array(repeating: false, count: 5) + [true] + Array(repeating: false, count: 5)
+        let snapped = JumpToPalette.snappedListHeight(sectionHeaders: many)
+        #expect(snapped <= JumpToPalette.maxListHeight)
+        // Header1 (24) + 6 rows (192) + Header2 (24) + 2 rows (64) + padding (10) = 314
+        #expect(snapped == 314)
+    }
+
+    @Test func shellEscapeMonitorCancelsAndConfirmsPendingConfirmationStrip() async throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        let harness = Harness()
+        try await harness.start()
+        let id = try await StoreStateMachineTests().computer(harness, "worker")
+        harness.engine.autoFinish = true
+        await harness.store.submitAnswered(.start(computer: id))
+        try await harness.eventually("running") {
+            harness.store.projection?.computer(id)?.state == .running && harness.store.actions.isEmpty
+        }
+        harness.engine.autoFinish = false
+
+        let store = harness.store
+        let shell = ShellState()
+        let pinnedHistory = store.projection?.history
+        let escapeEvent = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "\u{1b}",
+            charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: UInt16(kVK_Escape)))
+        let cmdReturnEvent = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "\r",
+            charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: UInt16(kVK_Return)))
+
+        // Escape cancels pending confirmation strip.
+        shell.askConfirmation(DestructiveConfirmation(kind: .stop, computer: id, history: pinnedHistory))
+        #expect(shell.pendingConfirmation != nil)
+        #expect(ShellEscapeMonitor.handle(event: escapeEvent, in: window, store: store, shell: shell))
+        #expect(shell.pendingConfirmation == nil)
+
+        // ⌘↩ confirms pending confirmation strip with pinned history.
+        shell.askConfirmation(DestructiveConfirmation(kind: .stop, computer: id, history: pinnedHistory))
+        #expect(ShellEscapeMonitor.handle(event: cmdReturnEvent, in: window, store: store, shell: shell))
+        #expect(shell.pendingConfirmation == nil)
+        #expect(store.actions[.computer(id)]?.kind == .stop)
+        await harness.stop()
     }
 }

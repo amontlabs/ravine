@@ -1,12 +1,29 @@
 import RavineAppCore
 import SwiftUI
 
+// MARK: - Window width environment
+
+private struct ShellWindowWidthKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 1260
+}
+
+extension EnvironmentValues {
+    /// The width of the Ravine window, measured once at the shell root so titlebar, strips and
+    /// Overview share the `narrow` (1120pt) and `extraNarrow` (1024pt) breakpoints.
+    var shellWindowWidth: CGFloat {
+        get { self[ShellWindowWidthKey.self] }
+        set { self[ShellWindowWidthKey.self] = newValue }
+    }
+}
+
 // MARK: - Rows and floating panels
 
 /// A row that is a button: a hover fill, a stronger fill while pressed or picked by the arrow
 /// keys, and the family's focus ring. It never takes the keyboard, so typing stays in a field.
 struct ShellRow<Label: View>: View {
     var highlighted: Bool = false
+    var radius: CGFloat = Metrics.Radius.badge
+    var horizontalPadding: CGFloat = 9
     let action: @MainActor () -> Void
     @ViewBuilder var label: Label
 
@@ -15,9 +32,9 @@ struct ShellRow<Label: View>: View {
     var body: some View {
         Button(action: action) {
             label
-                .padding(.horizontal, 8)
+                .padding(.horizontal, horizontalPadding)
         }
-        .buttonStyle(ShellRowStyle(hovered: hovering, selected: highlighted))
+        .buttonStyle(ShellRowStyle(hovered: hovering, selected: highlighted, radius: radius))
         .focusable(false)
         .onHover { hovering = $0 }
     }
@@ -26,9 +43,10 @@ struct ShellRow<Label: View>: View {
 struct ShellRowStyle: ButtonStyle {
     var hovered: Bool = false
     var selected: Bool = false
+    var radius: CGFloat = Metrics.Radius.badge
 
     func makeBody(configuration: Configuration) -> some View {
-        ShellRowBody(configuration: configuration, hovered: hovered, selected: selected)
+        ShellRowBody(configuration: configuration, hovered: hovered, selected: selected, radius: radius)
     }
 }
 
@@ -36,11 +54,12 @@ private struct ShellRowBody: View {
     let configuration: ButtonStyleConfiguration
     let hovered: Bool
     let selected: Bool
+    let radius: CGFloat
 
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control)
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         configuration.label
             .foregroundStyle(palette.ink)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -70,20 +89,21 @@ struct KeyFocusSink: View {
     }
 }
 
-/// How a panel or the list of computers comes and goes: it fades, and the copy that is going
-/// takes no clicks. The phase belongs to that one view, so a view that is fading out stays
-/// closed to clicks even when the same panel or another one opens before it has finished.
+/// How a panel or the list of computers comes and goes: it fades with a 3pt pop, and the copy
+/// that is going takes no clicks. The phase belongs to that one view, so a view that is fading
+/// out stays closed to clicks even when the same panel or another one opens before it has finished.
 struct PanelFade: Transition {
     func body(content: Content, phase: TransitionPhase) -> some View {
         content
             .opacity(phase.isIdentity ? 1 : 0)
+            .offset(y: phase.isIdentity ? 0 : -3)
             .allowsHitTesting(phase.isIdentity)
     }
 }
 
-/// A dimmed backdrop with one panel on it. The panel hangs near the top of the window, so its
-/// top edge stays put while its height changes, and is never taller than three quarters of the
-/// window: a scroll view inside it gives up height first. A click on the backdrop closes it.
+/// A backdrop with one machined popover panel on it. The panel hangs near the top of the window,
+/// so its top edge stays put while its height changes, and is never taller than three quarters of
+/// the window: a scroll view inside it gives up height first. A click on the backdrop closes it.
 struct FloatingPanelLayer<Panel: View>: View {
     let width: CGFloat
     let onDismiss: @MainActor () -> Void
@@ -92,6 +112,7 @@ struct FloatingPanelLayer<Panel: View>: View {
     /// What VoiceOver calls the panel.
     var accessibilityTitle: String? = nil
     var topInset: CGFloat? = nil
+    var dimBackdrop: Bool = true
     @ViewBuilder let panel: Panel
 
     @Environment(\.palette) private var palette
@@ -99,7 +120,7 @@ struct FloatingPanelLayer<Panel: View>: View {
     var body: some View {
         GeometryReader { proxy in
             ZStack(alignment: .top) {
-                Color.black.opacity(palette.isDark ? 0.36 : 0.16)
+                (dimBackdrop ? Color.black.opacity(palette.isDark ? 0.30 : 0.12) : Color.clear)
                     .contentShape(Rectangle())
                     .onTapGesture {
                         AppKitTracerBridge.shared.noteBackdropTap(panel: accessibilityIdentifier)
@@ -116,11 +137,12 @@ struct FloatingPanelLayer<Panel: View>: View {
                 HeightCap(cap: max((proxy.size.height * 0.75).rounded(), 0)) {
                     panel
                 }
-                .frame(width: min(width, max(proxy.size.width - 32, 0)))
+                .frame(width: min(width, max(proxy.size.width - 40, 0)))
+                .clipShape(RoundedRectangle(cornerRadius: Metrics.Radius.popover, style: .continuous))
                 .machinedPopover()
                 .modifier(PanelIdentifier(id: accessibilityIdentifier, title: accessibilityTitle))
-                    .padding(.top, topInset ?? (proxy.size.height * 0.16).rounded())
-                    .accessibilityAddTraits(.isModal)
+                .padding(.top, topInset ?? 64)
+                .accessibilityAddTraits(.isModal)
             }
             .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
         }
@@ -192,8 +214,13 @@ extension PanelHeader where Trailing == EmptyView {
 struct DockColumn<Content: View>: View {
     let host: DockHost
     let content: DockContent
+    /// Set to `false` while sliding shut inside `SlidingSidePanel` so tracer mount counts
+    /// match `ShellState.dock(for:)` immediately without waiting for the slide to finish.
+    var isPresented: Bool = true
+    var drawsLeadingHairline: Bool = true
     @ViewBuilder let bodyContent: Content
 
+    @State private var reportedMounted = false
     @Environment(\.palette) private var palette
 
     var body: some View {
@@ -201,19 +228,139 @@ struct DockColumn<Content: View>: View {
             .frame(width: DesignTokens.Layout.dockWidth)
             .frame(maxHeight: .infinity, alignment: .top)
             .background(palette.e2)
-            .overlay(alignment: .leading) { Hairline(vertical: true).allowsHitTesting(false) }
+            .overlay(alignment: .leading) {
+                if drawsLeadingHairline {
+                    Hairline(vertical: true).allowsHitTesting(false)
+                }
+            }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier(content.isSecrets ? RavineAccessibilityID.dockSecrets : RavineAccessibilityID.dockBoundary)
             .accessibilityLabel(content.isSecrets ? "Secrets" : "Boundary")
-            .onAppear { AppKitTracerBridge.shared.noteDockMounted(host: host, content: content, mounted: true) }
+            .onAppear {
+                if isPresented, !reportedMounted {
+                    reportedMounted = true
+                    AppKitTracerBridge.shared.noteDockMounted(host: host, content: content, mounted: true)
+                }
+            }
             .onDisappear {
                 ShellState.releaseOrphanedResponder()
-                AppKitTracerBridge.shared.noteDockMounted(host: host, content: content, mounted: false)
+                if reportedMounted {
+                    reportedMounted = false
+                    AppKitTracerBridge.shared.noteDockMounted(host: host, content: content, mounted: false)
+                }
+            }
+            .onChange(of: isPresented) { _, presented in
+                if presented, !reportedMounted {
+                    reportedMounted = true
+                    AppKitTracerBridge.shared.noteDockMounted(host: host, content: content, mounted: true)
+                } else if !presented, reportedMounted {
+                    reportedMounted = false
+                    ShellState.releaseOrphanedResponder()
+                    AppKitTracerBridge.shared.noteDockMounted(host: host, content: content, mounted: false)
+                }
             }
             .onChange(of: content) { previous, next in
+                guard reportedMounted else { return }
                 AppKitTracerBridge.shared.noteDockMounted(host: host, content: previous, mounted: false)
                 AppKitTracerBridge.shared.noteDockMounted(host: host, content: next, mounted: true)
             }
+    }
+}
+
+/// Flat 28pt titlebar trigger matching `.home` and `.sw` in `design/workbench/index.html`:
+/// no border or fill at rest, `e3` fill on hover or while its menu is open, `6pt` radius.
+struct TitlebarFlatButtonStyle: ButtonStyle {
+    var active: Bool = false
+    var leadingPadding: CGFloat = 5
+    var trailingPadding: CGFloat = 8
+
+    func makeBody(configuration: Configuration) -> some View {
+        TitlebarFlatBody(
+            configuration: configuration,
+            active: active,
+            leadingPadding: leadingPadding,
+            trailingPadding: trailingPadding
+        )
+    }
+
+    private struct TitlebarFlatBody: View {
+        let configuration: Configuration
+        let active: Bool
+        let leadingPadding: CGFloat
+        let trailingPadding: CGFloat
+
+        @State private var hovering = false
+        @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.isFocused) private var isFocused
+        @Environment(\.palette) private var palette
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+            let lit = isEnabled && (active || hovering || configuration.isPressed)
+            configuration.label
+                .font(.ravine(.body, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .padding(.leading, leadingPadding)
+                .padding(.trailing, trailingPadding)
+                .frame(height: 28)
+                .background(shape.fill(lit ? palette.e3 : .clear))
+                .overlay { FocusRing(visible: isEnabled && isFocused, radius: Metrics.Radius.control) }
+                .contentShape(shape)
+                .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
+                .onHover { hovering = $0 }
+                .ravineAnimation(Motion.hover, value: lit)
+        }
+    }
+}
+
+/// Raised 26pt machined titlebar/strip button matching `.btn` and `.btn.icon` in
+/// `design/workbench/index.html`: `e3` at rest with `spec + lip + contact`, `e4` on hover,
+/// `e4` with `pressed` shadow while held or toggled on.
+struct TitlebarMachinedButtonStyle: ButtonStyle {
+    var active: Bool = false
+    var iconOnly: Bool = false
+    var compact: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        TitlebarMachinedBody(configuration: configuration, active: active, iconOnly: iconOnly, compact: compact)
+    }
+
+    private struct TitlebarMachinedBody: View {
+        let configuration: Configuration
+        let active: Bool
+        let iconOnly: Bool
+        let compact: Bool
+
+        @State private var hovering = false
+        @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.isFocused) private var isFocused
+        @Environment(\.palette) private var palette
+
+        var body: some View {
+            let height: CGFloat = compact ? 22 : 26
+            let radius: CGFloat = compact ? Metrics.Radius.badge : Metrics.Radius.control
+            let isDown = isEnabled && (active || configuration.isPressed)
+            let isHover = isEnabled && hovering && !isDown
+            let fill: Color = isDown || isHover ? palette.e4 : palette.e3
+            let layers: [ShadowLayer] = isDown
+                ? palette.shadow(.pressed)
+                : palette.shadow(.spec) + palette.shadow(.lip) + palette.shadow(.contact)
+
+            configuration.label
+                .font(RavineFonts.font(size: compact ? 12 : 12.5, weight: .medium))
+                .foregroundStyle(palette.ink)
+                .padding(.horizontal, iconOnly ? 0 : (compact ? 7 : 9))
+                .frame(width: iconOnly ? (compact ? 22 : 28) : nil, height: height)
+                .background {
+                    MachinedBackground(fill: fill, layers: layers, radius: radius)
+                }
+                .offset(y: configuration.isPressed && isEnabled ? 0.5 : 0)
+                .overlay { FocusRing(visible: isEnabled && isFocused, radius: radius) }
+                .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
+                .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+                .onHover { hovering = $0 }
+                .ravineAnimation(Motion.hover, value: isHover || isDown)
+        }
     }
 }
 
@@ -315,7 +462,7 @@ struct ShellCopyPill: View {
         .accessibilityValue(copiedAt == nil ? "" : "Copied")
         .task(id: copiedAt) {
             guard copiedAt != nil else { return }
-            do { try await Task.sleep(for: .seconds(1.5)) }
+            do { try await Task.sleep(for: .seconds(1.2)) }
             catch { return }
             copiedAt = nil
         }

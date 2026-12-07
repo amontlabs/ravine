@@ -49,8 +49,22 @@ final class ShellState {
     private(set) var overlay: ShellOverlay = .none
     private(set) var docks: [DockHost: DockContent] = [:]
     private(set) var pendingRecordNavigation: PendingRecordNavigation?
+    /// Inline confirmation strip under the titlebar for Stop, Drop, or Restore.
+    private(set) var pendingConfirmation: DestructiveConfirmation?
+    /// Per-(computer, lens) inspector open state. Defaults: closed for Record, open for Diff/Network/Traffic.
+    private var inspectorOpenByKey: [InspectorKey: Bool] = [:]
+    /// Host highlighted in the Boundary dock (e.g. picked from the Network lens).
+    private var highlightedBoundaryHosts: [UInt64: String] = [:]
     /// Where the computer breadcrumb is, in the shell's coordinate space.
     var switcherAnchor: CGRect = .zero
+    /// Whether the active workspace window is below `Metrics.narrowDockBreakpoint` (where an
+    /// open dock suppresses the lens inspector).
+    @ObservationIgnored var isNarrowDock = false
+
+    struct InspectorKey: Hashable, Sendable {
+        let computer: UInt64
+        let lens: ComputerLens
+    }
     /// Optional inline escape handler registered by an active overlay (e.g. Jump to confirmation).
     @ObservationIgnored var inlineOverlayEscape: (@MainActor () -> Bool)? {
         didSet { inlineOverlayEscapeOwner = nil }
@@ -144,8 +158,59 @@ final class ShellState {
         openDock(.boundary, for: .computer(computerId))
     }
 
+    func openBoundary(for computerId: UInt64, highlightingHost host: String?) {
+        highlightedBoundaryHosts[computerId] = host.map(Self.normalizedHost)
+        openDock(.boundary, for: .computer(computerId))
+    }
+
     func toggleBoundary(for computerId: UInt64) {
         toggleDock(.boundary, for: .computer(computerId))
+    }
+
+    func highlightedBoundaryHost(for computerId: UInt64) -> String? {
+        highlightedBoundaryHosts[computerId]
+    }
+
+    func highlightBoundaryHost(_ host: String?, for computerId: UInt64) {
+        highlightedBoundaryHosts[computerId] = host.map(Self.normalizedHost)
+    }
+
+    private static func normalizedHost(_ raw: String) -> String {
+        if let colon = raw.lastIndex(of: ":"), raw[raw.index(after: colon)...].allSatisfy(\.isNumber) {
+            return String(raw[..<colon])
+        }
+        return raw
+    }
+
+    func askConfirmation(_ confirmation: DestructiveConfirmation) {
+        pendingConfirmation = confirmation
+    }
+
+    func cancelConfirmation() {
+        pendingConfirmation = nil
+    }
+
+    func isInspectorOpen(computer: UInt64, lens: ComputerLens) -> Bool {
+        inspectorOpenByKey[InspectorKey(computer: computer, lens: lens)] ?? (lens != .record)
+    }
+
+    func setInspectorOpen(_ open: Bool, computer: UInt64, lens: ComputerLens, narrowDock: Bool = false) {
+        inspectorOpenByKey[InspectorKey(computer: computer, lens: lens)] = open
+        if open && narrowDock && dock(for: .computer(computer)) != nil {
+            closeDock(for: .computer(computer))
+        }
+    }
+
+    func toggleInspector(computer: UInt64, lens: ComputerLens, narrowDock: Bool) {
+        if narrowDock, dock(for: .computer(computer)) != nil {
+            closeDock(for: .computer(computer))
+            if !isInspectorOpen(computer: computer, lens: lens) {
+                inspectorOpenByKey[InspectorKey(computer: computer, lens: lens)] = true
+            }
+            return
+        }
+        let next = !isInspectorOpen(computer: computer, lens: lens)
+        inspectorOpenByKey[InspectorKey(computer: computer, lens: lens)] = next
     }
 
     func currentDockHost(for store: RavineStore) -> DockHost {
@@ -194,6 +259,15 @@ final class ShellState {
                 setDock(nil, for: host, preservingLiveResponder: true)
             }
         }
+        for key in inspectorOpenByKey.keys where !ids.contains(key.computer) {
+            inspectorOpenByKey.removeValue(forKey: key)
+        }
+        for id in highlightedBoundaryHosts.keys where !ids.contains(id) {
+            highlightedBoundaryHosts.removeValue(forKey: id)
+        }
+        if let pending = pendingConfirmation, !ids.contains(pending.computer) {
+            pendingConfirmation = nil
+        }
         if let pending = pendingRecordNavigation, !ids.contains(pending.computer) {
             pendingRecordNavigation = nil
         }
@@ -211,10 +285,17 @@ final class ShellState {
             } else {
                 close()
             }
+        } else if pendingConfirmation != nil {
+            pendingConfirmation = nil
         } else if inlineOwnedHere, inlineDockEscape?() == true {
             // Handled inline inside the active dock (e.g. cancelled delete confirm or add form).
         } else if case .secrets(returnToBoundary: true) = dockBefore {
             returnFromSecrets(for: host)
+        } else if case .secrets(returnToBoundary: false) = dockBefore {
+            closeDock(for: host)
+        } else if case .computer(let id) = host, isInspectorOpen(computer: id, lens: store.lens(of: id)),
+                  !(dockBefore != nil && isNarrowDock) {
+            setInspectorOpen(false, computer: id, lens: store.lens(of: id))
         } else if dockBefore != nil {
             closeDock(for: host)
         } else if case .computer(let id) = host, !store.scope(of: id).isLive {
@@ -236,6 +317,9 @@ final class ShellState {
         }
         guard before != next else { return }
         docks[host] = next
+        if next == nil, case .computer(let id) = host {
+            highlightedBoundaryHosts.removeValue(forKey: id)
+        }
         if next == nil || (before?.isSecrets == true && next?.isSecrets != true) {
             Self.releaseDismissedPanelFocus(preservingLiveResponder: preservingLiveResponder || overlay != .none)
         }

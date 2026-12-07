@@ -228,6 +228,19 @@ private struct RavineCommands: Commands {
         }
 
         CommandGroup(after: .toolbar) {
+            Button("Toggle Inspector") {
+                guard let id = store.activeComputerId else { return }
+                let lens = store.lens(of: id)
+                let winWidth = RavineMainWindow.current?.contentLayoutRect.width ?? 0
+                let narrowDock = winWidth > 0 && winWidth < Metrics.narrowDockBreakpoint
+                shell.toggleInspector(computer: id, lens: lens, narrowDock: narrowDock)
+                RavineMainWindow.bringForward(openWindow)
+            }
+            .keyboardShortcut("i", modifiers: .command)
+            .disabled(store.activeComputerId == nil)
+
+            Divider()
+
             Picker("Appearance", selection: $appearance) {
                 ForEach(AppearanceChoice.allCases) { choice in
                     Text(choice.title).tag(choice)

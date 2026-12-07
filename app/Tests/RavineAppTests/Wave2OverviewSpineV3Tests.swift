@@ -255,8 +255,8 @@ import Testing
             id: 1, name: "agent", state: .running, networkMode: .limited, sshAlias: nil, waitingLinkCount: 2,
             recentRefusedCount: 3, hasRecentGap: true, hasVerifyFailure: true)
         let alerts = OverviewLaneAlerts(summary: summary).alerts
-        #expect(alerts.map(\.text) == ["2 links", "gap", "3 refused", "verify"])
-        #expect(alerts.map(\.tone) == [.amber, .amber, .carmine, .carmine])
+        #expect(alerts.map(\.text) == ["2 links", "3 refused", "gap", "verify"])
+        #expect(alerts.map(\.tone) == [.amber, .carmine, .amber, .carmine])
         #expect(!alerts.contains { $0.text.localizedCaseInsensitiveContains("running") || $0.text.contains("limited") })
         let quiet = FleetComputerSummary(
             id: 2, name: "idle", state: .stopped, networkMode: .closed, sshAlias: nil, waitingLinkCount: 0,
@@ -273,7 +273,7 @@ import Testing
         #expect(TimelineLayout.laneHeight == 48)
         #expect(TimelineLayout.wideRail == 216)
         #expect(TimelineLayout.narrowRail == 188)
-        #expect(TimelineLayout.wideFrom == 1160)
+        #expect(TimelineLayout.wideFrom == 1120)
         // The strata sit below the line, inside the lane.
         let style = GrainBenchStyle.lane(strataTop: TimelineLayout.lineOffset + TimelineLayout.grainOffset, height: 48)
         #expect(style.strataTop == DesignGeometry.OverviewTimeline.grainTopOffset)
@@ -290,6 +290,12 @@ import Testing
         // A window too short for both still shows a few rows.
         #expect(OverviewSplit.height(5_000, total: 200) == OverviewSplit.minHeight)
         #expect(OverviewSplit.height(.nan, total: 800) == OverviewSplit.defaultHeight)
+        // Auto-sizing fills slack below a small fleet up to 62% of Overview height.
+        let autoSmall = OverviewSplit.autoHeight(laneCount: 2, total: 860)
+        let autoLarge = OverviewSplit.autoHeight(laneCount: 14, total: 860)
+        #expect(autoSmall > OverviewSplit.defaultHeight)
+        #expect(autoSmall > autoLarge)
+        #expect(autoLarge >= OverviewSplit.minHeight)
     }
 
     // MARK: History
@@ -530,6 +536,85 @@ import Testing
         #expect(SpineScale.clampedLabelX(200, width: 400) == 200)
         #expect(SpineScale.clampedLabelX(390, width: 400) == 400 - SpineScale.edgePad)
         #expect(SpineScale.clampedLabelX(10, width: 60) == 30)
+    }
+
+    @Test func overviewTimeRangeMapsLinearTimeAndPicksAdaptiveTicks() {
+        let hour = OverviewTimeRange.hourNs
+        let range = OverviewTimeRange(t0Ns: 9 * hour, t1Ns: 14 * hour + 32 * OverviewTimeRange.minuteNs)
+        let width: CGFloat = 1000
+        #expect(range.x(for: range.t0Ns, width: width) == OverviewTimeRange.leftMargin)
+        #expect(range.x(for: range.t1Ns, width: width) == width - OverviewTimeRange.rightMargin)
+        // 5.5 hours across ~942pt -> ~2.84 pt/min -> 30-min ticks (>= 70pt apart).
+        #expect(range.tickStepMinutes(width: width) == 30)
+        // Short 10-min span across ~942pt -> ~94 pt/min -> 1-min ticks.
+        let short = OverviewTimeRange(t0Ns: 0, t1Ns: 10 * OverviewTimeRange.minuteNs)
+        #expect(short.tickStepMinutes(width: width) == 1)
+    }
+
+    @Test func overviewCausalSpanValidatesLineageAndStaticRasterDrawsImage() throws {
+        let cp1 = WorkspaceReviewTests.checkpoint(1, parent: nil)
+        let cp2 = WorkspaceReviewTests.checkpoint(2, parent: 1)
+        let cp3 = WorkspaceReviewTests.checkpoint(3, parent: 1) // fork child checkpoint
+        let cp4 = WorkspaceReviewTests.checkpoint(4, parent: nil) // unrelated computer
+        let lane1 = OverviewWorkbenchModel.Lane(
+            id: "c-1", computerId: 1, name: "dev-box", state: .running, isGhost: false, ghostSubtitle: nil,
+            startNs: 0, endNs: 300 * Self.second, parentComputerId: nil, parentCheckpointId: nil,
+            waitingLinkCount: 1, checkpoints: [cp1, cp2], restoreArcs: [], grainVersion: 0, logVersion: 0
+        )
+        let lane2 = OverviewWorkbenchModel.Lane(
+            id: "c-2", computerId: 2, name: "fix-auth", state: .paused, isGhost: false, ghostSubtitle: nil,
+            startNs: 100 * Self.second, endNs: 250 * Self.second, parentComputerId: 1, parentCheckpointId: 1,
+            waitingLinkCount: 0, checkpoints: [cp3], restoreArcs: [], grainVersion: 0, logVersion: 0
+        )
+        let lane3 = OverviewWorkbenchModel.Lane(
+            id: "c-3", computerId: 3, name: "scratch", state: .stopped, isGhost: false, ghostSubtitle: nil,
+            startNs: 120 * Self.second, endNs: 200 * Self.second, parentComputerId: nil, parentCheckpointId: nil,
+            waitingLinkCount: 0, checkpoints: [cp4], restoreArcs: [], grainVersion: 0, logVersion: 0
+        )
+        let model = OverviewWorkbenchModel(
+            lanes: [lane1, lane2, lane3],
+            range: OverviewTimeRange(t0Ns: 0, t1Ns: 300 * Self.second)
+        )
+
+        #expect(
+            model.causalSpan(between: TimelineNodeKey(lane: 1, checkpoint: 1), and: TimelineNodeKey(lane: 1, checkpoint: 2))
+                == TimelineSpan(computer: 1, span: ReceiptSpan(from: 1, to: 2))
+        )
+        #expect(
+            model.causalSpan(between: TimelineNodeKey(lane: 1, checkpoint: 1), and: TimelineNodeKey(lane: 2, checkpoint: 3))
+                == TimelineSpan(computer: 2, span: ReceiptSpan(from: 1, to: 3))
+        )
+        #expect(
+            model.causalSpan(between: TimelineNodeKey(lane: 1, checkpoint: 2), and: TimelineNodeKey(lane: 3, checkpoint: 4))
+                == nil
+        )
+
+        let image = try #require(OverviewTimelineCanvasNSView.renderStaticImage(
+            model: model, store: nil, width: 600, height: 144, scale: 2, palette: Palette(scheme: .dark)
+        ))
+        #expect(image.width == 1200 && image.height == 288)
+    }
+
+    @Test func historyDisplayKindsAndQueryFilterMatchWorkbenchCategories() {
+        let entries = [
+            HistoryEntry(id: "h:1", eventSeq: 1, time: nil, computer: 1, category: .checkpoint, title: "Checkpoint #18 of dev-box", kind: .fact, source: .record(lineSeq: 1), revert: nil),
+            HistoryEntry(id: "h:2", eventSeq: 2, time: nil, computer: 2, category: .boundary, title: "Allowed github.com on fix-auth", kind: .fact, source: .record(lineSeq: 2), revert: nil),
+            HistoryEntry(id: "h:3", eventSeq: 3, time: nil, computer: 2, category: .boundary, title: "Gave secret github to fix-auth as GITHUB_TOKEN", kind: .fact, source: .record(lineSeq: 3), revert: nil),
+            HistoryEntry(id: "h:4", eventSeq: 4, time: nil, computer: 2, category: .boundary, title: "Approved a browser sign-in link", kind: .fact, source: .record(lineSeq: 4), revert: nil),
+            HistoryEntry(id: "h:5", eventSeq: 5, time: nil, computer: 3, category: .lifecycle, title: "Stopped scratch", kind: .fact, source: .record(lineSeq: 5), revert: nil),
+        ]
+        #expect(entries.map(HistoryDisplayKind.of) == [.checkpoint, .network, .secret, .link, .lifecycle])
+
+        let names: [UInt64: String] = [1: "dev-box", 2: "fix-auth", 3: "scratch"]
+        let filtered = HistoryQueryFilter.filter(
+            entries: entries,
+            displayKinds: [.network, .secret],
+            categories: [],
+            computers: [2],
+            query: "github",
+            computerName: { names[$0] ?? "" }
+        )
+        #expect(filtered.map(\.id) == ["h:2", "h:3"])
     }
 
     // MARK: Pixels

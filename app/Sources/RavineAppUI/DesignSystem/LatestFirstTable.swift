@@ -107,6 +107,8 @@ struct LatestFirstTable: View {
     let isActive: Bool
     var escapeToShellFirst: Bool = false
     let onEscape: @MainActor @Sendable () -> Void
+    var onToggleFold: (@MainActor (String, RecordLineID) -> Void)? = nil
+    var onDoubleClick: (@MainActor (RecordLineID) -> Void)? = nil
 
     @State private var newCount = 0
     @State private var topRequest: UUID?
@@ -116,13 +118,14 @@ struct LatestFirstTable: View {
         Table(
             model: model, selection: $selection, newCount: $newCount, reveal: reveal, topRequest: topRequest,
             palette: palette, failedFrom: failedFrom, computerId: computerId, isActive: isActive,
-            escapeToShellFirst: escapeToShellFirst, reduceMotion: reduceMotion, onEscape: onEscape)
+            escapeToShellFirst: escapeToShellFirst, reduceMotion: reduceMotion,
+            onEscape: onEscape, onToggleFold: onToggleFold, onDoubleClick: onDoubleClick)
             .overlay(alignment: .top) {
                 if newCount > 0 {
                     Button {
                         topRequest = UUID()
                     } label: {
-                        Text("\(newCount.formatted()) new ↑")
+                        Text("\(WorkbenchFormat.number(newCount)) new ↑")
                             .font(.ravineMono(.small, weight: .medium))
                             .foregroundStyle(palette.ink)
                             .padding(.horizontal, 9)
@@ -150,6 +153,8 @@ private struct Table: NSViewRepresentable {
     let escapeToShellFirst: Bool
     let reduceMotion: Bool
     let onEscape: @MainActor @Sendable () -> Void
+    let onToggleFold: (@MainActor (String, RecordLineID) -> Void)?
+    let onDoubleClick: (@MainActor (RecordLineID) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -209,6 +214,11 @@ private struct Table: NSViewRepresentable {
             self.scroll = scroll
             table.dataSource = self
             table.delegate = self
+            table.target = self
+            table.doubleAction = #selector(rowDoubleClicked)
+            table.onToggleFoldRow = { [weak self] row in
+                self?.toggleFold(at: row) ?? false
+            }
             table.observeScrolling(of: scroll)
             scroll.contentView.postsBoundsChangedNotifications = true
             scroll.contentView.postsFrameChangedNotifications = true
@@ -234,9 +244,9 @@ private struct Table: NSViewRepresentable {
             table.escapeToShellFirst = next.escapeToShellFirst
             table.isInteractive = next.isActive
             if before?.palette != next.palette {
-                scroll.backgroundColor = next.palette.nsCanvas
+                scroll.backgroundColor = next.palette.nsE1
                 scroll.appearance = NSAppearance(named: next.palette.isDark ? .darkAqua : .aqua)
-                table.backgroundColor = next.palette.nsCanvas
+                table.backgroundColor = next.palette.nsE1
                 table.focusColor = next.palette.nsFocusRing
             }
             if before?.reveal != next.reveal || (before != nil && selectedLine != next.selection && next.selection != nil) {
@@ -263,6 +273,37 @@ private struct Table: NSViewRepresentable {
                 scrollToTop(animated: !next.reduceMotion)
             }
             scheduleReveal()
+        }
+
+        private func toggleFold(at row: Int) -> Bool {
+            guard shown.entries.indices.contains(row), let configuration else { return false }
+            switch shown.entries[row] {
+            case .folded(let run):
+                configuration.onToggleFold?(run.foldKey, run.newest.id)
+                return true
+            case .line(_, _, let foldKey?, _):
+                let target = shown.newestLineID(inFoldKey: foldKey) ?? shown.entries[row].primaryLineID
+                if let target {
+                    configuration.onToggleFold?(foldKey, target)
+                    return true
+                }
+                return false
+            case .segment, .line:
+                return false
+            }
+        }
+
+        @objc private func rowDoubleClicked() {
+            guard let table, let configuration else { return }
+            let row = table.clickedRow
+            guard shown.entries.indices.contains(row),
+                  let lineId = shown.entries[row].primaryLineID
+            else { return }
+            if table.selectedRow != row {
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
+            configuration.selection = lineId
+            configuration.onDoubleClick?(lineId)
         }
 
         @objc private func boundsChanged() {
@@ -310,8 +351,9 @@ private struct Table: NSViewRepresentable {
         private func apply(_ incoming: RecorderModel) {
             guard let table, let scroll else { return }
             let sameContext = shown.key?.context == incoming.key?.context
-            let oldCount = shown.rows.count
-            let delta = incoming.revision.delta(from: shown.revision, oldCount: oldCount, newCount: incoming.rows.count)
+            let oldCount = shown.entries.count
+            let delta = incoming.entriesRevision.delta(
+                from: shown.entriesRevision, oldCount: oldCount, newCount: incoming.entries.count)
             let origin = scroll.contentView.bounds.origin
             let inset = scroll.contentInsets.top
             let anchor = topAnchor()
@@ -345,8 +387,8 @@ private struct Table: NSViewRepresentable {
                             viewport.clear()
                             scrollToTop(animated: false)
                         } else if let anchor {
-                            let row = shown.displayRow(anchor.line) ?? max(0, incoming.rows.count - 1)
-                            let y = incoming.rows.isEmpty ? -inset : table.rect(ofRow: row).minY + anchor.offset
+                            let row = shown.entryIndex(for: anchor.line) ?? max(0, incoming.entries.count - 1)
+                            let y = incoming.entries.isEmpty ? -inset : table.rect(ofRow: row).minY + anchor.offset
                             scrollClip(to: NSPoint(x: origin.x, y: y))
                         }
                     }
@@ -362,9 +404,14 @@ private struct Table: NSViewRepresentable {
         private func topAnchor() -> (line: RecordLineID, offset: CGFloat)? {
             guard let table, let scroll else { return nil }
             let top = scroll.contentView.bounds.minY
-            let row = table.row(at: NSPoint(x: 0, y: max(0, top)))
-            guard shown.rows.indices.contains(row) else { return nil }
-            return (shown.row(atDisplay: row).id, top - table.rect(ofRow: row).minY)
+            var row = table.row(at: NSPoint(x: 0, y: max(0, top)))
+            while shown.entries.indices.contains(row) {
+                if let id = shown.entries[row].primaryLineID {
+                    return (id, top - table.rect(ofRow: row).minY)
+                }
+                row += 1
+            }
+            return nil
         }
 
         private func scrollToTop(animated: Bool) {
@@ -407,23 +454,25 @@ private struct Table: NSViewRepresentable {
         }
 
         private var selectedLine: RecordLineID? {
-            guard let table, shown.rows.indices.contains(table.selectedRow) else { return nil }
-            return shown.row(atDisplay: table.selectedRow).id
+            guard let table, shown.entries.indices.contains(table.selectedRow) else { return nil }
+            return shown.entries[table.selectedRow].primaryLineID
         }
 
         private func syncSelection() {
-            guard let table, let configuration, configuration.selection != selectedLine else { return }
+            guard let table, let configuration else { return }
             guard let wanted = configuration.selection else {
-                table.deselectAll(nil)
+                if table.selectedRow >= 0 { table.deselectAll(nil) }
                 return
             }
-            if let row = shown.displayRow(wanted) {
-                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            if let row = shown.entryIndex(for: wanted) {
+                if table.selectedRow != row {
+                    table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                }
             } else {
                 table.deselectAll(nil)
                 Task { @MainActor [weak self] in
                     guard let self, let configuration = self.configuration, configuration.selection == wanted,
-                          shown.version == configuration.model.version, shown.displayRow(wanted) == nil
+                          shown.version == configuration.model.version, shown.entryIndex(for: wanted) == nil
                     else { return }
                     configuration.selection = nil
                     revealPending = false
@@ -433,10 +482,12 @@ private struct Table: NSViewRepresentable {
 
         private func refreshVisibleRows() {
             table?.enumerateAvailableRowViews { rowView, row in
-                guard shown.rows.indices.contains(row), let configuration else { return }
+                guard shown.entries.indices.contains(row), let configuration else { return }
+                let entry = shown.entries[row]
                 if let rowView = rowView as? RecorderRowView {
                     rowView.palette = configuration.palette
-                    rowView.isGap = shown.row(atDisplay: row).kind == .gap
+                    rowView.isSegment = entry.isSegment
+                    rowView.isGap = false
                     rowView.needsDisplay = true
                 }
                 if let cell = rowView.view(atColumn: 0) as? FlightRecorderRowView {
@@ -446,16 +497,21 @@ private struct Table: NSViewRepresentable {
         }
 
         private func configure(_ cell: FlightRecorderRowView, at row: Int, with configuration: Table) {
-            let item = shown.row(atDisplay: row)
+            let entry = shown.entries[row]
             cell.configure(
-                item, palette: configuration.palette, phase: CGFloat(row) * DesignTokens.Layout.rowHeight,
-                isTampered: item.isTampered(failedFrom: configuration.failedFrom, computerId: configuration.computerId))
+                entry, palette: configuration.palette, phase: CGFloat(row) * DesignTokens.Layout.rowHeight,
+                failedFrom: configuration.failedFrom, computerId: configuration.computerId)
         }
 
-        func numberOfRows(in tableView: NSTableView) -> Int { shown.rows.count }
+        func numberOfRows(in tableView: NSTableView) -> Int { shown.entries.count }
+
+        func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+            guard shown.entries.indices.contains(row) else { return false }
+            return !shown.entries[row].isSegment
+        }
 
         func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
-            guard shown.rows.indices.contains(row), let configuration else { return nil }
+            guard shown.entries.indices.contains(row), let configuration else { return nil }
             let cell = tableView.makeView(withIdentifier: FlightRecorderRowView.reuseIdentifier, owner: nil)
                 as? FlightRecorderRowView ?? FlightRecorderRowView()
             configure(cell, at: row, with: configuration)
@@ -466,15 +522,19 @@ private struct Table: NSViewRepresentable {
             let view = tableView.makeView(withIdentifier: RecorderRowView.reuseIdentifier, owner: nil)
                 as? RecorderRowView ?? RecorderRowView()
             if let configuration { view.palette = configuration.palette }
-            view.isGap = shown.rows.indices.contains(row) && shown.row(atDisplay: row).kind == .gap
-            view.isHovered = (tableView as? RecorderTableView)?.hoveredRow == row
+            let isSeg = shown.entries.indices.contains(row) && shown.entries[row].isSegment
+            view.isSegment = isSeg
+            view.isGap = false
+            view.isHovered = !isSeg && (tableView as? RecorderTableView)?.hoveredRow == row
             return view
         }
 
         func tableViewSelectionDidChange(_ notification: Notification) {
-            guard !isSyncing, let configuration, configuration.selection != selectedLine else { return }
+            guard !isSyncing, let configuration else { return }
+            let next = selectedLine
+            guard configuration.selection != next else { return }
             revealPending = false
-            configuration.selection = selectedLine
+            configuration.selection = next
         }
     }
 }

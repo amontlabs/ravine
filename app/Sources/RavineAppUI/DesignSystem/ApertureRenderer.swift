@@ -126,6 +126,8 @@ struct ApertureModel: Equatable, Sendable {
     var computerName: String
     var lifecycle: ApertureLifecycle
     var boundaryMode: ApertureBoundaryMode
+    /// Exact user-facing state word (e.g. `"stopping"`, `"restoring"`, `"dropping"`), nil falls back to `lifecycle`.
+    var stateWord: String? = nil
     var modelCount: Int = 0
     var toolCount: Int = 0
     var fileCount: Int = 0

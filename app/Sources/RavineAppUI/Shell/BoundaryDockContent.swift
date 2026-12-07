@@ -12,51 +12,76 @@ struct BoundaryDockContent: View {
     let computer: ComputerRow
 
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         // The row as the engine has it now: the dock stays open while the computer changes.
         let row = store.projection?.computer(computer.id) ?? computer
         let ports = (store.projection?.ports ?? []).filter { $0.computer == row.id }.sorted { $0.guestPort < $1.guestPort }
         let ghosts = BoundaryGhosts(actions: store.actions.underWay, computer: row.id, ports: ports)
-        let freshness = SettingsFreshness(store.connectionState)
         let held = store.computerIsHeld(row.id)
+        let highlightedHost = shell.highlightedBoundaryHost(for: row.id)
 
         VStack(spacing: 0) {
-            PanelHeader(title: "Boundary", closesOnEscape: false, onClose: { shell.closeDock(for: .computer(row.id)) }) {
+            HStack(spacing: 8) {
                 HStack(spacing: 6) {
-                    StatusBadge(text: freshness.title, tone: freshness.tone, mono: false)
-                        .help(freshness.help)
+                    Text("Boundary")
+                        .font(.ravine(.body, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                        .accessibilityAddTraits(.isHeader)
                     Text(row.name)
-                        .font(.ravineMono(.small))
-                        .foregroundStyle(palette.ink2)
+                        .font(RavineFonts.monoFont(size: 12))
+                        .foregroundStyle(palette.ink3)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .padding(.horizontal, 6)
-                        .frame(height: 18)
-                        .machinedRecess(radius: Metrics.Radius.badge)
                 }
-                .padding(.trailing, 4)
+                Spacer(minLength: 4)
+                IconButton(symbol: "xmark", title: "Close (B)", compact: true) {
+                    shell.closeDock(for: .computer(row.id))
+                }
             }
-            Hairline()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    if !store.connectionState.isLive {
-                        WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
-                    } else if held {
-                        WorkspaceNotice(symbol: "hourglass", text: store.computerBusyTitle(row), tone: .attention)
+            .padding(.leading, 14)
+            .padding(.trailing, 8)
+            .frame(height: Metrics.lensbarHeight)
+            .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if !store.connectionState.isLive {
+                            WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
+                        } else if held {
+                            WorkspaceNotice(symbol: "hourglass", text: store.computerBusyTitle(row), tone: .attention)
+                        }
+                        BoundaryModeSection(store: store, computer: row, ghosts: ghosts, held: held)
+                        BoundaryAllowedSection(
+                            store: store, computer: row, ghosts: ghosts, highlightedHost: highlightedHost)
+                        BoundarySeenSection(
+                            store: store, computer: row, highlightedHost: highlightedHost)
+                        BoundaryPortsSection(store: store, computer: row, ports: ports, ghosts: ghosts)
+                        BoundarySecretsSection(store: store, computer: row, ghosts: ghosts) {
+                            shell.openDock(.secrets(returnToBoundary: true), for: .computer(row.id))
+                        }
                     }
-                    BoundaryModeSection(store: store, computer: row, ghosts: ghosts, held: held)
-                    BoundaryAllowedSection(store: store, computer: row, ghosts: ghosts)
-                    BoundarySeenSection(store: store, computer: row)
-                    BoundaryPortsSection(store: store, computer: row, ports: ports, ghosts: ghosts)
-                    BoundarySecretsSection(store: store, computer: row, ghosts: ghosts) {
-                        shell.openDock(.secrets(returnToBoundary: true), for: .computer(row.id))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 12)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 20)
+                }
+                .workspaceHardScrollTop()
+                .task(id: highlightedHost) {
+                    guard let host = highlightedHost else { return }
+                    try? await Task.sleep(for: .milliseconds(30))
+                    guard !Task.isCancelled else { return }
+                    if reduceMotion {
+                        proxy.scrollTo("host:\(host)", anchor: nil)
+                    } else {
+                        withAnimation(Motion.select) {
+                            proxy.scrollTo("host:\(host)", anchor: nil)
+                        }
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(14)
             }
-            .workspaceHardScrollTop()
         }
         .background(palette.e2)
         .task(id: WorkspaceReload(id: computer.id, store: store)) {
@@ -185,9 +210,9 @@ struct BoundarySeenHost: Equatable, Identifiable {
     }
 }
 
-// MARK: - Sections
+// MARK: - Sections & Rows
 
-/// A section title with an optional count, as the dock writes them.
+/// A workbench `.sh` section title with an optional mono count directly beside it and trailing controls.
 private struct BoundarySectionTitle<Trailing: View>: View {
     let title: String
     var count: Int?
@@ -196,16 +221,22 @@ private struct BoundarySectionTitle<Trailing: View>: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        SectionHeader(title: title) {
-            HStack(spacing: 6) {
-                if let count {
-                    Text(verbatim: "\(count)")
-                        .font(.ravineMono(.small))
-                        .foregroundStyle(palette.ink3)
-                }
-                Spacer(minLength: 0)
-                trailing
+        HStack(spacing: 8) {
+            Text(title)
+                .font(RavineFonts.font(size: 10.5, weight: .medium))
+                .textCase(.uppercase)
+                .tracking(0.95)
+                .foregroundStyle(palette.ink3)
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+            if let count {
+                Text(verbatim: "\(count)")
+                    .font(RavineFonts.monoFont(size: 10.5, weight: .medium))
+                    .foregroundStyle(palette.ink3)
+                    .lineLimit(1)
             }
+            Spacer(minLength: 0)
+            trailing
         }
     }
 }
@@ -216,19 +247,73 @@ extension BoundarySectionTitle where Trailing == EmptyView {
     }
 }
 
-/// A row of the dock: what the engine holds, in one line, with its action at the end.
+/// A workbench `.hr` row inside the Boundary dock: hover `e3` bleed, optional `2pt` Clay left bar
+/// when highlighted from the Network lens, single-line 30pt or two-line height.
 private struct BoundaryRow<Leading: View, Trailing: View>: View {
+    var isLit: Bool = false
+    var twoLine: Bool = false
     @ViewBuilder var leading: Leading
     @ViewBuilder var trailing: Trailing
 
+    @State private var hovering = false
+    @Environment(\.palette) private var palette
+
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
         HStack(spacing: 8) {
             leading
             Spacer(minLength: 6)
             trailing
         }
-        .padding(.horizontal, 8)
-        .frame(height: 30)
+        .padding(.leading, 8)
+        .padding(.trailing, 4)
+        .padding(.vertical, twoLine ? 6 : 0)
+        .frame(minHeight: 30)
+        .frame(height: twoLine ? nil : 30)
+        .background {
+            shape.fill(isLit || hovering ? palette.e3 : .clear)
+        }
+        .overlay(alignment: .leading) {
+            if isLit {
+                Rectangle()
+                    .fill(palette.clay)
+                    .frame(width: 2)
+                    .padding(.vertical, 5)
+            }
+        }
+        .contentShape(shape)
+        .padding(.horizontal, -8)
+        .onHover { hovering = $0 }
+        .ravineAnimation(Motion.hover, value: hovering)
+        .ravineAnimation(Motion.select, value: isLit)
+    }
+}
+
+/// Compact 22×22pt inline `×` remove/close button matching `.hr .x` in the HTML workbench.
+private struct BoundaryRemoveButton: View {
+    let title: String
+    let action: @MainActor () -> Void
+
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(hovering && isEnabled ? palette.ink : palette.ink3)
+                .frame(width: 22, height: 22)
+                .background(shape.fill(hovering && isEnabled ? palette.e4 : .clear))
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
+        .help(title)
+        .accessibilityLabel(title)
+        .onHover { hovering = $0 }
+        .ravineAnimation(Motion.hover, value: hovering)
     }
 }
 
@@ -238,8 +323,6 @@ private struct BoundaryModeSection: View {
     let ghosts: BoundaryGhosts
     let held: Bool
 
-    @Environment(\.palette) private var palette
-
     var body: some View {
         let key = ActionKey.networkMode(computer: computer.id)
         let change = store.actions[key]
@@ -248,18 +331,15 @@ private struct BoundaryModeSection: View {
             BoundarySectionTitle("Network mode")
             SegmentedGhostControl(
                 options: [.closed, .limited, .open], active: computer.networkMode, pending: ghosts.mode,
-                title: \.title, compact: true,
+                title: \.rawValue, compact: false,
                 pendingText: ghosts.modeIsUnknown ? "Outcome unknown" : DesignCopy.Progress.mode
             ) { mode in
                 guard change == nil else { return }
                 store.submit(.setNetworkMode(computer: computer.id, mode: mode), history: history)
             }
             .disabled(!store.connectionState.isLive || held)
+            .help(computer.networkMode.summary)
             .accessibilityLabel("Network mode")
-            Text(computer.networkMode.summary)
-                .font(.ravine(.small))
-                .foregroundStyle(palette.ink2)
-                .lineLimit(2)
             if let problem = store.lastProblem(key) {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
             }
@@ -271,6 +351,7 @@ private struct BoundaryAllowedSection: View {
     let store: RavineStore
     let computer: ComputerRow
     let ghosts: BoundaryGhosts
+    let highlightedHost: String?
 
     @State private var newHost = ""
     /// The host this form sent, until the field is edited again.
@@ -283,41 +364,55 @@ private struct BoundaryAllowedSection: View {
         let sent = store.sent(mine)
         VStack(alignment: .leading, spacing: 6) {
             BoundarySectionTitle("Allowed hosts", count: allowed.count)
-            if allowed.isEmpty && ghosts.allowing.isEmpty {
-                Text(computer.networkMode == .limited ? "None: the computer reaches nothing" : "None")
-                    .font(.ravine(.small))
-                    .foregroundStyle(palette.ink3)
-            }
-            ForEach(allowed, id: \.self) { host in
-                let key = ActionKey.host(computer: computer.id, host: host)
-                BoundaryRow {
-                    Text(host)
-                        .font(.ravineMono(.small))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                } trailing: {
-                    ActionButton(title: "Revoke", role: .ghost, size: .compact, isBusy: store.actions[key] != nil) {
-                        store.submit(.revokeHost(computer: computer.id, host: host), history: history)
+            VStack(alignment: .leading, spacing: 0) {
+                if allowed.isEmpty && ghosts.allowing.isEmpty {
+                    Text(computer.networkMode == .limited ? "None: the computer reaches nothing" : "None")
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink3)
+                        .padding(.vertical, 2)
+                }
+                ForEach(allowed, id: \.self) { host in
+                    let key = ActionKey.host(computer: computer.id, host: host)
+                    let bare = BoundarySeenHost.bare(host)
+                    let lit = highlightedHost != nil && highlightedHost == bare
+                    BoundaryRow(isLit: lit) {
+                        Text(host)
+                            .font(RavineFonts.monoFont(size: 12))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    } trailing: {
+                        if store.actions[key] != nil {
+                            BusySpinner(size: 11, color: palette.ink3)
+                                .frame(width: 22, height: 22)
+                        } else {
+                            BoundaryRemoveButton(title: "Revoke \(host)") {
+                                store.submit(.revokeHost(computer: computer.id, host: host), history: history)
+                            }
+                            .disabled(!store.connectionState.isLive)
+                        }
                     }
-                    .disabled(!store.connectionState.isLive)
+                    .id("host:\(bare)")
+                    if let problem = store.lastProblem(key) {
+                        WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
+                            .padding(.top, 4)
+                    }
                 }
-                if let problem = store.lastProblem(key) {
-                    WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
+                ForEach(ghosts.allowing.filter { !allowed.contains($0) }, id: \.self) { host in
+                    GhostPendingRow(progress: DesignCopy.Progress.allow, subject: host)
+                        .padding(.top, 2)
                 }
-            }
-            ForEach(ghosts.allowing.filter { !allowed.contains($0) }, id: \.self) { host in
-                GhostPendingRow(progress: DesignCopy.Progress.allow, subject: host)
-            }
-            ForEach(ghosts.revoking.filter { allowed.contains($0) }, id: \.self) { host in
-                GhostPendingRow(progress: DesignCopy.Progress.revoke, subject: host)
+                ForEach(ghosts.revoking.filter { allowed.contains($0) }, id: \.self) { host in
+                    GhostPendingRow(progress: DesignCopy.Progress.revoke, subject: host)
+                        .padding(.top, 2)
+                }
             }
             HStack(spacing: 6) {
-                RavineTextField(placeholder: "host.example.com", text: $newHost, compact: true, monospaced: true) {
+                RavineTextField(placeholder: "host.example.com", text: $newHost, compact: false, monospaced: true, blurOnEscape: true) {
                     allow(history: history)
                 }
-                ActionButton(title: "Allow", role: .secondary, size: .compact, isBusy: busy) {
+                ActionButton(title: "Allow host", role: .secondary, size: .regular, isBusy: busy) {
                     allow(history: history)
                 }
                 .disabled(trimmed.isEmpty || !store.connectionState.isLive)
@@ -354,8 +449,11 @@ private struct BoundaryAllowedSection: View {
 private struct BoundarySeenSection: View {
     let store: RavineStore
     let computer: ComputerRow
+    let highlightedHost: String?
 
     @Environment(\.palette) private var palette
+
+    private static let freshWindowNs: Int64 = 10 * 60 * 1_000_000_000
 
     var body: some View {
         let lists = store.hostsByComputer[computer.id]
@@ -364,15 +462,16 @@ private struct BoundarySeenSection: View {
         let seen = BoundarySeenHost.build(
             lists: lists?.value, lines: feed.log.lines, allowed: computer.hosts)
         let history = store.projection?.history
+        let nowNs = Int64(Date().timeIntervalSince1970 * 1_000_000_000)
+        let referenceNs: Int64 = if let latest = feed.log.lines.last?.timeNs {
+            abs(nowNs - latest) < 3_600_000_000_000 ? max(nowNs, latest) : latest
+        } else {
+            nowNs
+        }
         VStack(alignment: .leading, spacing: 6) {
-            BoundarySectionTitle(title: "Seen, not allowed") {
+            BoundarySectionTitle(title: "Seen, not on the list") {
                 if lists?.isLoading == true {
                     BusySpinner(size: 10, color: palette.ink3)
-                } else if lists?.value != nil, lists?.error == nil {
-                    IconButton(symbol: "arrow.clockwise", title: "Read again", compact: true) {
-                        Task { await store.loadHosts(computer: computer.id) }
-                    }
-                    .disabled(!store.connectionState.isLive)
                 }
             }
             // A read that failed is said, even over the lists an older read left: those may no
@@ -399,36 +498,63 @@ private struct BoundarySeenSection: View {
                     .font(.ravine(.small))
                     .foregroundStyle(palette.ink3)
             }
-            ForEach(seen) { entry in
-                let key = ActionKey.host(computer: computer.id, host: entry.host)
-                BoundaryRow {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(entry.host)
-                            .font(.ravineMono(.small))
-                            .foregroundStyle(palette.ink)
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(seen) { entry in
+                    let key = ActionKey.host(computer: computer.id, host: entry.host)
+                    let lit = highlightedHost != nil && highlightedHost == entry.host
+                    let fresh: Bool = if let first = entry.firstSeenNs {
+                        referenceNs >= first && (referenceNs - first) < Self.freshWindowNs
+                    } else {
+                        false
+                    }
+                    BoundaryRow(isLit: lit, twoLine: true) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.host)
+                                .font(RavineFonts.monoFont(size: 12))
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                            HStack(spacing: 0) {
+                                Text(entry.summary)
+                                    .font(RavineFonts.monoFont(size: 11, weight: entry.isRefused ? .medium : .regular))
+                                    .foregroundStyle(entry.isRefused ? palette.carmine : palette.ink3)
+                                if fresh, let first = entry.firstSeenNs {
+                                    Text(verbatim: " · ")
+                                        .font(RavineFonts.monoFont(size: 11))
+                                        .foregroundStyle(palette.ink3)
+                                    Text(verbatim: "first seen \(WorkbenchFormat.clock(ns: first))")
+                                        .font(RavineFonts.monoFont(size: 11))
+                                        .foregroundStyle(palette.amber)
+                                }
+                            }
                             .lineLimit(1)
-                            .truncationMode(.middle)
-                            .textSelection(.enabled)
-                        HStack(spacing: 4) {
-                            Text(entry.summary)
-                                .foregroundStyle(entry.isRefused ? palette.carmine : palette.ink2)
-                            if let first = entry.firstSeenNs {
-                                Text(verbatim: "· first seen \(WorkspaceFormat.clock(WorkspaceFormat.date(ns: first)))")
-                                    .foregroundStyle(palette.ink3)
+                        }
+                    } trailing: {
+                        HStack(spacing: 8) {
+                            if fresh, let first = entry.firstSeenNs {
+                                Circle()
+                                    .fill(palette.amber)
+                                    .frame(width: 6, height: 6)
+                                    .help("First seen \(WorkbenchFormat.clock(ns: first))")
+                                    .accessibilityHidden(true)
+                            }
+                            if store.actions[key] != nil {
+                                BusySpinner(size: 11, color: palette.ink3)
+                                    .frame(width: 22, height: 22)
+                            } else {
+                                ActionButton(title: "Allow", role: .secondary, size: .compact) {
+                                    store.submit(.allowHost(computer: computer.id, host: entry.host), history: history)
+                                }
+                                .disabled(!store.connectionState.isLive)
                             }
                         }
-                        .font(.ravine(.caption))
-                        .lineLimit(1)
                     }
-                } trailing: {
-                    ActionButton(title: "Allow", role: .secondary, size: .compact, isBusy: store.actions[key] != nil) {
-                        store.submit(.allowHost(computer: computer.id, host: entry.host), history: history)
+                    .id("host:\(entry.host)")
+                    if let problem = store.lastProblem(key) {
+                        WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
+                            .padding(.top, 4)
                     }
-                    .disabled(!store.connectionState.isLive)
-                }
-                .frame(height: 36)
-                if let problem = store.lastProblem(key) {
-                    WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
                 }
             }
         }
@@ -452,54 +578,69 @@ private struct BoundaryPortsSection: View {
         let sent = store.sent(mine)
         VStack(alignment: .leading, spacing: 6) {
             BoundarySectionTitle("Ports", count: ports.count)
-            if ports.isEmpty && ghosts.opening.isEmpty {
-                Text("None open")
-                    .font(.ravine(.small))
-                    .foregroundStyle(palette.ink3)
-            }
-            ForEach(ports, id: \.id) { port in
-                let key = ActionKey.port(port.id)
-                BoundaryRow {
-                    HStack(spacing: 6) {
-                        Text(verbatim: "\(port.guestPort) → localhost:\(port.hostPort)")
-                            .font(.ravineMono(.small))
-                            .foregroundStyle(palette.ink)
-                            .lineLimit(1)
-                            .textSelection(.enabled)
-                        StatusBadge(text: port.kind.boundaryTitle, mono: false)
-                        if port.state != .open {
-                            StatusBadge(text: port.state.workspaceTitle, mono: false)
+            VStack(alignment: .leading, spacing: 0) {
+                if ports.isEmpty && ghosts.opening.isEmpty {
+                    Text("None open")
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink3)
+                        .padding(.vertical, 2)
+                }
+                ForEach(ports, id: \.id) { port in
+                    let key = ActionKey.port(port.id)
+                    let kindText = port.kind == .forward
+                        ? DesignCopy.PortKindLabel.forward
+                        : DesignCopy.PortKindLabel.oneshot_callback
+                    BoundaryRow {
+                        HStack(spacing: 4) {
+                            Text(verbatim: "\(port.guestPort) → localhost:\(port.hostPort)")
+                                .font(RavineFonts.monoFont(size: 12))
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+                                .textSelection(.enabled)
+                            Text(verbatim: "· \(kindText)")
+                                .font(RavineFonts.monoFont(size: 11.5))
+                                .foregroundStyle(palette.ink3)
+                                .lineLimit(1)
+                            if port.state != .open {
+                                StatusBadge(text: port.state.workspaceTitle, mono: false)
+                            }
+                        }
+                    } trailing: {
+                        if store.actions[key] != nil || port.state == .closing {
+                            BusySpinner(size: 11, color: palette.ink3)
+                                .frame(width: 22, height: 22)
+                        } else {
+                            BoundaryRemoveButton(title: "Close port \(port.guestPort)") {
+                                store.submit(.closePort(port: port.id), history: history)
+                            }
+                            .disabled(!store.connectionState.isLive)
                         }
                     }
-                } trailing: {
-                    ActionButton(
-                        title: "Close", role: .ghost, size: .compact,
-                        isBusy: store.actions[key] != nil || port.state == .closing
-                    ) {
-                        store.submit(.closePort(port: port.id), history: history)
+                    if let problem = store.lastProblem(key) {
+                        WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
+                            .padding(.top, 4)
                     }
-                    .disabled(!store.connectionState.isLive)
                 }
-                if let problem = store.lastProblem(key) {
-                    WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
+                ForEach(ghosts.opening.filter { open in !ports.contains { $0.guestPort == open.guestPort } }, id: \.guestPort) { open in
+                    GhostPendingRow(progress: DesignCopy.Progress.openPort, subject: "\(open.guestPort) · \(open.kind.boundaryTitle)")
+                        .padding(.top, 2)
                 }
-            }
-            ForEach(ghosts.opening.filter { open in !ports.contains { $0.guestPort == open.guestPort } }, id: \.guestPort) { open in
-                GhostPendingRow(progress: DesignCopy.Progress.openPort, subject: "\(open.guestPort) · \(open.kind.boundaryTitle)")
-            }
-            ForEach(ghosts.closing, id: \.self) { port in
-                GhostPendingRow(progress: DesignCopy.Progress.closePort, subject: "\(port)")
+                ForEach(ghosts.closing, id: \.self) { port in
+                    GhostPendingRow(progress: DesignCopy.Progress.closePort, subject: "\(port)")
+                        .padding(.top, 2)
+                }
             }
             HStack(spacing: 6) {
-                RavineTextField(placeholder: "port", text: $guestPort, compact: true, monospaced: true) {
+                RavineTextField(placeholder: "port", text: $guestPort, compact: false, monospaced: true, blurOnEscape: true) {
                     open(history: history)
                 }
-                .frame(width: 76)
+                .frame(minWidth: 58)
                 SegmentedGhostControl(
                     options: [PortKind.forward, .oneshotCallback], active: kind, title: \.boundaryTitle, compact: true
                 ) { kind = $0 }
+                .fixedSize()
                 .accessibilityLabel("Port kind")
-                ActionButton(title: "Open", role: .secondary, size: .compact, isBusy: busy) {
+                ActionButton(title: "Open port", role: .secondary, size: .regular, isBusy: busy) {
                     open(history: history)
                 }
                 .disabled(port == nil || !store.connectionState.isLive)
@@ -566,32 +707,33 @@ private struct BoundarySecretsSection: View {
                 Button(action: onAllSecrets) {
                     HStack(spacing: 4) {
                         Text("All secrets")
-                        KeyCap(text: "⌘5")
+                        KeyCap(text: DesignCopy.Shortcut.secrets)
                     }
                 }
                 .buttonStyle(ActionButtonStyle(role: .ghost, compact: true))
                 .focusEffectDisabled()
             }
-            if attachments.isEmpty && ghosts.attaching.isEmpty {
-                Text("None")
-                    .font(.ravine(.small))
-                    .foregroundStyle(palette.ink3)
-            }
-            ForEach(attachments, id: \.secret) { attachment in
-                let key = ActionKey.attachment(secret: attachment.secret, computer: computer.id)
-                VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 0) {
+                if attachments.isEmpty && ghosts.attaching.isEmpty {
+                    Text("None")
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink3)
+                        .padding(.vertical, 2)
+                }
+                ForEach(attachments, id: \.secret) { attachment in
+                    let key = ActionKey.attachment(secret: attachment.secret, computer: computer.id)
                     BoundaryRow {
                         HStack(spacing: 5) {
                             Text(name(attachment.secret))
-                                .font(.ravine(.small, weight: .medium))
+                                .font(RavineFonts.monoFont(size: 12))
                                 .foregroundStyle(palette.ink)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Text(verbatim: "→")
-                                .font(.ravine(.small))
+                                .font(RavineFonts.monoFont(size: 11.5))
                                 .foregroundStyle(palette.ink3)
                             Text(attachment.envVar)
-                                .font(.ravineMono(.small))
+                                .font(RavineFonts.monoFont(size: 12))
                                 .foregroundStyle(palette.ink)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
@@ -603,20 +745,19 @@ private struct BoundarySecretsSection: View {
                         }
                         .disabled(!store.connectionState.isLive)
                     }
-                    ShellCopyPill(
-                        text: "ravine-secret-\(attachment.secret)", symbol: "doc.on.doc", title: "Copy placeholder")
-                        .padding(.horizontal, 8)
+                    if let problem = store.lastProblem(key) {
+                        WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
+                            .padding(.top, 4)
+                    }
                 }
-                .padding(.bottom, 4)
-                if let problem = store.lastProblem(key) {
-                    WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
+                ForEach(ghosts.attaching.filter { !attachedIds.contains($0.secretId) }, id: \.secretId) { attach in
+                    GhostPendingRow(progress: DesignCopy.Progress.attach, subject: "\(name(attach.secretId)) → \(attach.envVar)")
+                        .padding(.top, 2)
                 }
-            }
-            ForEach(ghosts.attaching.filter { !attachedIds.contains($0.secretId) }, id: \.secretId) { attach in
-                GhostPendingRow(progress: DesignCopy.Progress.attach, subject: "\(name(attach.secretId)) → \(attach.envVar)")
-            }
-            ForEach(ghosts.detaching.filter { attachedIds.contains($0) }, id: \.self) { secret in
-                GhostPendingRow(progress: DesignCopy.Progress.detach, subject: name(secret))
+                ForEach(ghosts.detaching.filter { attachedIds.contains($0) }, id: \.self) { secret in
+                    GhostPendingRow(progress: DesignCopy.Progress.detach, subject: name(secret))
+                        .padding(.top, 2)
+                }
             }
             if !free.isEmpty {
                 HStack(spacing: 6) {
@@ -625,12 +766,12 @@ private struct BoundarySecretsSection: View {
                             get: { picked.value(in: history) },
                             set: { picked.set($0, in: history) }
                         ),
-                        items: free.map { .init(value: $0.id, title: $0.name) },
-                        placeholder: "Secret", compact: true, maxWidth: 120, accessibilityTitle: "Secret")
-                    RavineTextField(placeholder: "ENV_VAR", text: $envVar, compact: true, monospaced: true) {
+                        items: free.map { .init(value: $0.id, title: $0.name, detail: $0.hosts.first) },
+                        placeholder: "Secret", compact: false, maxWidth: 112, accessibilityTitle: "Secret")
+                    RavineTextField(placeholder: "ENV_VAR", text: $envVar, compact: false, monospaced: true, blurOnEscape: true) {
                         attach(free: free, history: history)
                     }
-                    ActionButton(title: "Attach", role: .secondary, size: .compact, isBusy: store.sent(mine)?.isBusy == true) {
+                    ActionButton(title: "Attach", role: .secondary, size: .regular, isBusy: store.sent(mine)?.isBusy == true) {
                         attach(free: free, history: history)
                     }
                     .disabled(chosen == nil || trimmed.isEmpty || !store.connectionState.isLive)

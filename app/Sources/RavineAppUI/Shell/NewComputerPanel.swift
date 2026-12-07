@@ -2,42 +2,32 @@ import RavineAppCore
 import RavineClient
 import SwiftUI
 
-/// The panel that sets up a computer: its name and the network it starts on.
+/// The sleek machined `e3` dialog that sets up a computer: its name and starting network mode.
 ///
-/// Nothing is shown before the engine has it (`app-shows-only-real-states`): the panel waits
-/// while its action is under way, its outcome unknown included. Once the action is done, the
-/// state shown holds the computer: the panel closes and opens the computer the engine said it
-/// made. A refusal, a failure or an unknown outcome is said in the panel, which stays open with
-/// what was typed. The panel follows its setup only while it is open: a setup that ends after
-/// it closed opens nothing.
+/// Nothing is shown before the engine has it (`app-shows-only-real-states`): the dialog waits
+/// while setup is under way. Once done, it closes and opens the new computer.
 struct NewComputerPanel: View {
     let store: RavineStore
-    /// Closes this panel, and no other that opened since.
     let onClose: @MainActor () -> Void
 
     @State private var name = ""
     @State private var choice = NetworkMode.limited
-    /// The setup this panel sent, until the form is edited again or the panel closes.
     @State private var mine: Submission?
-    /// The name and the history the setup was asked with.
     @State private var asked: (name: String, history: String?)?
     @FocusState private var nameFocused: Bool
 
     @Environment(\.palette) private var palette
 
-    private static let width: CGFloat = 440
+    private static let width: CGFloat = 400
 
     private var trimmedName: String {
         name.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// This panel's own setup is under way: what it asked stays as it was sent.
     private var sendingOwn: Bool {
         store.sent(mine)?.isBusy == true
     }
 
-    /// Busy too while a setup of the same name is under way, sent from a panel that has closed
-    /// since.
     private var busy: Bool {
         sendingOwn || store.actions[.newComputer(name: trimmedName)] != nil
     }
@@ -45,7 +35,7 @@ struct NewComputerPanel: View {
     var body: some View {
         FloatingPanelLayer(
             width: Self.width, onDismiss: close, accessibilityIdentifier: RavineAccessibilityID.panelNewComputer,
-            accessibilityTitle: "New computer"
+            accessibilityTitle: "New computer", topInset: 64, dimBackdrop: false
         ) {
             VStack(alignment: .leading, spacing: 0) {
                 PanelHeader(
@@ -56,6 +46,7 @@ struct NewComputerPanel: View {
                 Hairline()
                 footer
             }
+            .background(palette.e3)
             .onKeyPress(.escape) {
                 escape()
                 return .handled
@@ -84,13 +75,13 @@ struct NewComputerPanel: View {
     }
 
     private var form: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 6) {
                 SectionHeader("Name")
                 FieldShell(isFocused: nameFocused) {
                     ZStack(alignment: .leading) {
                         if name.isEmpty {
-                            Text("api-worker")
+                            Text("name")
                                 .foregroundStyle(palette.ink3)
                                 .lineLimit(1)
                                 .allowsHitTesting(false)
@@ -102,7 +93,7 @@ struct NewComputerPanel: View {
                             .tint(palette.ink)
                             .focused($nameFocused)
                             .onSubmit { create() }
-                            .accessibilityLabel("api-worker")
+                            .accessibilityLabel("Name")
                             .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerNameField)
                     }
                     .font(.ravineMono(Metrics.controlTextSize(compact: false)))
@@ -128,7 +119,7 @@ struct NewComputerPanel: View {
             if let text = store.sent(mine)?.text {
                 Text(text)
                     .font(.ravine(.small))
-                    .foregroundStyle(store.sent(mine)?.isBusy == true ? palette.ink2 : palette.crimsonText)
+                    .foregroundStyle(store.sent(mine)?.isBusy == true ? palette.ink2 : palette.carmine)
                     .fixedSize(horizontal: false, vertical: true)
             } else if !store.connectionState.isLive && !busy {
                 Text(store.connectionState.userMessage)
@@ -137,27 +128,30 @@ struct NewComputerPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(16)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var footer: some View {
         HStack(spacing: 8) {
             if busy, store.sent(mine)?.text == nil {
-                Text(UserAction.Kind.setUpComputer.progressText)
-                    .font(.ravine(.small))
-                    .foregroundStyle(palette.ink2)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    BusySpinner(size: 11, color: palette.ink2)
+                    Text(UserAction.Kind.setUpComputer.progressText)
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink2)
+                        .lineLimit(1)
+                }
             }
             Spacer(minLength: 0)
             ActionButton(title: "Cancel") { close() }
                 .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerCancel)
-            ActionButton(title: "Create computer", role: .primary, isBusy: busy) { create() }
+            ActionButton(title: "Set up", role: .primary, isBusy: busy) { create() }
                 .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerCreate)
                 .disabled(!busy && (trimmedName.isEmpty || !store.connectionState.isLive))
         }
-        .padding(.horizontal, 16)
-        .frame(height: 52)
+        .padding(.horizontal, 14)
+        .frame(height: 46)
     }
 
     private func escape() {
@@ -165,9 +159,6 @@ struct NewComputerPanel: View {
         close()
     }
 
-    /// Closes the panel and stops following its setup at once: the panel fades out after it
-    /// closed, and a setup that ends meanwhile must neither open the computer nor close a panel
-    /// opened since.
     private func close() {
         mine = nil
         asked = nil
@@ -193,8 +184,6 @@ struct NewComputerPanel: View {
         return p.computers.first { $0.name == name }?.id
     }
 
-    /// Closes the panel once the setup is done, and opens the computer it made when it is
-    /// known. Done means the state shown holds it.
     private func openMade() {
         guard case .started(let id)? = mine, case .ended(let ended)? = store.actions[id],
               case .done(let accepted) = ended.end

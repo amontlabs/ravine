@@ -1,147 +1,1740 @@
 import AppKit
+import CoreText
+import QuartzCore
 import RavineAppCore
 import RavineClient
 import SwiftUI
 
-// MARK: - Timeline
+// MARK: - Overview timeline
 
-/// Every computer on one shared time axis, in the order of their tabs: each a peer, its line
-/// running from checkpoint to checkpoint along each checkpoint's parent, so a restore shows as
-/// the line going on from the checkpoint gone back to, with what was left raised beside it, and a
-/// fork's line coming down from the checkpoint it was made from (`first-screen-branching-timeline`,
-/// `computers-are-peers`).
+/// Every computer on one shared linear time axis (`design/workbench/index.html` 1:1):
+/// 28pt axis bar (`COMPUTERS N` + Retina CoreGraphics `OverviewAxisCanvasNSView`) over a
+/// scrollable split of 48pt left rows (32pt interactive aperture + bold name + inline alert chips)
+/// and a dual-layer `CALayer` CoreGraphics `OverviewTimelineCanvasNSView` (cached static Retina
+/// image + 120fps dynamic hover/NOW/Shift-anchor/Clay-crosshair overlay).
+/// Isolated observable hover & tooltip state so 120fps mouse motion across Overview never
+/// re-runs `OverviewTimelineView.body` or rebuilds `OverviewWorkbenchModel`.
+@MainActor @Observable
+private final class OverviewInteractionBox {
+    var hoveredLaneIndex: Int?
+    var tooltip: OverviewTooltipState?
+    @ObservationIgnored weak var canvasView: OverviewTimelineCanvasNSView?
+
+    func setLeftRowHover(index: Int, inside: Bool) {
+        if inside {
+            hoveredLaneIndex = index
+            canvasView?.setExternalHoverLane(index)
+        } else if hoveredLaneIndex == index {
+            hoveredLaneIndex = nil
+            canvasView?.setExternalHoverLane(nil)
+        }
+    }
+}
+
+/// Caches decoded restore arcs per computer feed & log version so `OverviewWorkbenchModel.build`
+/// never re-decodes `engineEvent()` across the full log on unrelated updates.
+@MainActor
+final class OverviewRestoreArcCache {
+    private struct Key: Equatable {
+        let feed: ObjectIdentifier
+        let logVersion: UInt64
+        let checkpointSignature: Int
+    }
+
+    private var cache: [UInt64: (key: Key, arcs: [OverviewWorkbenchModel.RestoreArc])] = [:]
+
+    func arcs(
+        for computerId: UInt64,
+        feed: ComputerFeed,
+        allCheckpointsById: [UInt64: CheckpointRow]
+    ) -> [OverviewWorkbenchModel.RestoreArc] {
+        var hasher = Hasher()
+        hasher.combine(allCheckpointsById.count)
+        let key = Key(feed: ObjectIdentifier(feed), logVersion: feed.logVersion, checkpointSignature: hasher.finalize())
+        if let hit = cache[computerId], hit.key == key {
+            return hit.arcs
+        }
+        var arcs: [OverviewWorkbenchModel.RestoreArc] = []
+        for line in feed.log.lines {
+            guard case .engineEvent = line.source,
+                  line.kind == .event(.computerCheckpoint),
+                  let event = try? line.engineEvent(),
+                  case .computerCheckpoint(let cpEvent) = event,
+                  !cpEvent.taken,
+                  let target = allCheckpointsById[cpEvent.checkpoint]
+            else { continue }
+            arcs.append(.init(restoreNs: line.timeNs, targetCheckpointId: target.id, targetNs: target.createdAtNs))
+        }
+        cache[computerId] = (key, arcs)
+        return arcs
+    }
+}
+
 struct OverviewTimelineView: View {
     let store: RavineStore
     let flags: OverviewFlags
     let gaps: OverviewGapIndex
-    /// Shows only the flagged computers.
-    let onlyFlagged: Bool
+    /// Kept for compatibility with callers that narrow to flagged computers.
+    var onlyFlagged: Bool = false
     let onOpenNewComputer: () -> Void
     /// The moment of the History entry selected below the timeline, and its computer: a Clay
-    /// crosshair drops on it across every lane.
+    /// crosshair drops across every lane and pins its timestamp pill in the axis bar.
     var crosshairNs: Int64? = nil
     var crosshairComputer: UInt64? = nil
-    /// A click on empty timeline gives up the History entry selected.
+    /// Clicking empty timeline clears History selection & crosshair.
     var onClearCrosshair: @MainActor () -> Void = {}
+    /// Optional status notice shown at bottom-right of the timeline (e.g. Shift-click span status).
+    var statusMessage: Binding<String?> = .constant(nil)
 
-    /// The width of the whole timeline, measured: it sets the width of the left column.
-    @State private var width: CGFloat = 0
-    /// The width of the graph, measured, so the scene is placed for it.
-    @State private var graphWidth: CGFloat = 0
-    @State private var heads = TimelineHeadMemory()
-    @State private var sceneCache = TimelineSceneCache()
-    /// The live end of the axis. It moves once the live end has moved one whole point, and only
-    /// while the window shows.
+    @State private var interaction = OverviewInteractionBox()
+    @State private var restoreArcCache = OverviewRestoreArcCache()
+    @State private var shiftAnchor = HistoryPick<TimelineNodeKey>()
+    @State private var localMessage: String?
+    @State private var lanesScrollHasMore = false
     @State private var nowNs = GrainBenchClock.nowNs()
+
+    @Environment(\.palette) private var palette
+    @Environment(\.shellState) private var shell
+    @Environment(\.shellWindowWidth) private var windowWidth
+
+    private var history: String? { store.projection?.history }
+    private var narrow: Bool { windowWidth < Metrics.narrowBreakpoint }
+    private var railWidth: CGFloat { narrow ? TimelineLayout.narrowRail : TimelineLayout.wideRail }
+
+    private var activeShiftAnchor: TimelineNodeKey? {
+        shiftAnchor.value(in: history)
+    }
+
+    private var shownMessage: String? {
+        statusMessage.wrappedValue ?? localMessage
+    }
+
+    var body: some View {
+        let model = OverviewWorkbenchModel.build(
+            store: store, nowNs: nowNs, onlyFlagged: onlyFlagged, flags: flags, restoreArcCache: restoreArcCache)
+        let recorderBehind = store.connectionState.isLive && store.fleetSummary.recorderState == .behind
+        let lanesHeight = CGFloat(max(model.lanes.count, 1)) * TimelineLayout.laneHeight
+
+        ZStack(alignment: .bottomTrailing) {
+            VStack(spacing: 0) {
+                // 28pt Axis Bar
+                HStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        Text("Computers")
+                            .font(RavineFonts.font(size: 10.5, weight: .medium))
+                            .textCase(.uppercase)
+                            .tracking(0.9)
+                            .foregroundStyle(palette.ink3)
+                        Text(verbatim: "\(store.fleetSummary.computers.count)")
+                            .font(RavineFonts.monoFont(size: 12))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.ink3)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.leading, 14)
+                    .padding(.trailing, 12)
+                    .frame(width: railWidth, height: TimelineLayout.axisBarHeight)
+                    .background(palette.e1)
+
+                    Hairline(vertical: true)
+
+                    OverviewAxisCanvasRepresentable(
+                        range: model.range,
+                        crosshairNs: crosshairNs,
+                        recorderBehind: recorderBehind
+                    )
+                    .frame(maxWidth: .infinity)
+                    .frame(height: TimelineLayout.axisBarHeight)
+                    .background(palette.e1)
+                }
+                .frame(height: TimelineLayout.axisBarHeight)
+
+                Hairline()
+
+                // Scrollable Lanes Area with .more-b bottom fade cue
+                ScrollViewReader { scroller in
+                    ScrollView(.vertical) {
+                        ZStack(alignment: .topLeading) {
+                            HStack(alignment: .top, spacing: 0) {
+                                // Left column: 48pt rows
+                                VStack(alignment: .leading, spacing: 0) {
+                                    ForEach(Array(model.lanes.enumerated()), id: \.element.id) { index, lane in
+                                        OverviewLaneRowView(
+                                            store: store,
+                                            lane: lane,
+                                            laneIndex: index,
+                                            interaction: interaction,
+                                            onOpenComputer: { id in store.openComputer(id) },
+                                            onJumpToLine: { id, seq in
+                                                shell?.requestRecordNavigation(computer: id, action: .jump(seq))
+                                                store.openComputer(id)
+                                                store.selectLens(.record, computer: id)
+                                            },
+                                            onFilterKind: { id, kind in
+                                                shell?.requestRecordNavigation(computer: id, action: .filter(kind))
+                                                store.openComputer(id)
+                                                store.selectLens(.record, computer: id)
+                                            }
+                                        )
+                                        .id(lane.id)
+                                    }
+                                }
+                                .frame(width: railWidth)
+
+                                Hairline(vertical: true)
+                                    .frame(height: lanesHeight)
+
+                                // Right column: Dual-layer CALayer CoreGraphics timeline
+                                OverviewTimelineCanvasRepresentable(
+                                    store: store,
+                                    model: model,
+                                    interaction: interaction,
+                                    shiftAnchor: activeShiftAnchor,
+                                    crosshairNs: crosshairNs,
+                                    crosshairComputer: crosshairComputer,
+                                    onClickCheckpoint: { cid, checkpoint, isShift in
+                                        handleCheckpointClick(computerId: cid, checkpoint: checkpoint, isShift: isShift, model: model)
+                                    },
+                                    onClickLane: { cid in
+                                        store.openComputer(cid)
+                                    },
+                                    onClickEmpty: {
+                                        shiftAnchor.set(nil, in: history)
+                                        localMessage = nil
+                                        statusMessage.wrappedValue = nil
+                                        onClearCrosshair()
+                                    }
+                                )
+                                .frame(maxWidth: .infinity)
+                                .frame(height: lanesHeight)
+                            }
+
+                            OverviewTooltipOverlay(interaction: interaction, railWidth: railWidth)
+                        }
+                    }
+                    .scrollBottomFade(lanesScrollHasMore)
+                    .onScrollGeometryChange(for: Bool.self) { geo in
+                        geo.contentSize.height - geo.contentOffset.y - geo.containerSize.height > 2
+                    } action: { _, hasMore in
+                        if lanesScrollHasMore != hasMore { lanesScrollHasMore = hasMore }
+                    }
+                    .onChange(of: crosshairComputer) { _, cid in
+                        guard let cid else { return }
+                        withAnimation(Motion.hover) {
+                            scroller.scrollTo("c-\(cid)", anchor: .center)
+                        }
+                    }
+                }
+                .background(palette.e1)
+            }
+
+            if let msg = shownMessage {
+                Text(msg)
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.ink2)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .machinedPopover(radius: Metrics.Radius.control)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 10)
+                    .transition(.opacity)
+            }
+        }
+        .background(palette.e1, ignoresSafeAreaEdges: [])
+        .onAppear { loadAllCheckpointsIfNeeded() }
+        .onChange(of: store.fleetSummary.computers.map(\.id)) { _, _ in
+            loadAllCheckpointsIfNeeded()
+        }
+        // Keep the live NOW edge fresh once every 15s while visible (never a frame loop).
+        .task(id: nowNs) {
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            while !Task.isCancelled {
+                let visible = (RavineMainWindow.current ?? NSApp.mainWindow)?.occlusionState.contains(.visible) ?? false
+                if visible {
+                    nowNs = GrainBenchClock.nowNs()
+                    return
+                }
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { note in
+            let window = RavineMainWindow.current ?? NSApp.mainWindow
+            guard let window, (note.object as? NSWindow) === window,
+                  window.occlusionState.contains(.visible)
+            else { return }
+            nowNs = GrainBenchClock.nowNs()
+        }
+    }
+
+    private func loadAllCheckpointsIfNeeded() {
+        guard store.connectionState.isLive else { return }
+        let store = store
+        for computer in store.fleetSummary.computers where store.checkpointsByComputer[computer.id] == nil {
+            Task { await store.loadCheckpoints(computer: computer.id) }
+        }
+    }
+
+    private func handleCheckpointClick(
+        computerId: UInt64, checkpoint: CheckpointRow, isShift: Bool, model: OverviewWorkbenchModel
+    ) {
+        let clicked = TimelineNodeKey(lane: computerId, checkpoint: checkpoint.id)
+        if isShift {
+            guard let first = activeShiftAnchor else {
+                shiftAnchor.set(clicked, in: history)
+                localMessage = "#\(checkpoint.id) picked"
+                return
+            }
+            shiftAnchor.set(nil, in: history)
+            if let span = model.causalSpan(between: first, and: clicked) {
+                localMessage = nil
+                statusMessage.wrappedValue = nil
+                _ = store.openReceipt(computer: span.computer, span: span.span)
+            } else {
+                let low = min(first.checkpoint, clicked.checkpoint)
+                let high = max(first.checkpoint, clicked.checkpoint)
+                localMessage = "#\(low) is not on the way to #\(high)"
+            }
+            return
+        }
+        shiftAnchor.set(nil, in: history)
+        localMessage = nil
+        _ = store.openReceipt(computer: computerId, span: ReceiptSpan(endingAt: checkpoint.id))
+    }
+}
+
+// MARK: - Left lane row
+
+private struct OverviewTooltipOverlay: View {
+    let interaction: OverviewInteractionBox
+    let railWidth: CGFloat
+
+    var body: some View {
+        if let tooltip = interaction.tooltip {
+            OverviewTimelineTooltipView(tooltip: tooltip)
+                .offset(x: railWidth + 1 + tooltip.position.x, y: tooltip.position.y)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct OverviewLaneRowView: View {
+    let store: RavineStore
+    let lane: OverviewWorkbenchModel.Lane
+    let laneIndex: Int
+    let interaction: OverviewInteractionBox
+    let onOpenComputer: @MainActor (UInt64) -> Void
+    let onJumpToLine: @MainActor (UInt64, UInt64) -> Void
+    let onFilterKind: @MainActor (UInt64, ApertureParticleKind) -> Void
+
+    @State private var apertureHovered = false
+    @Environment(\.palette) private var palette
+
+    private var hovered: Bool { interaction.hoveredLaneIndex == laneIndex }
+
+    var body: some View {
+        let summary = lane.computerId.flatMap { cid in store.fleetSummary.computers.first { $0.id == cid } }
+        let alerts = OverviewLaneAlerts(summary: summary).alerts
+        let stopped = lane.state == .stopped
+
+        HStack(alignment: .center, spacing: 10) {
+            if let cid = lane.computerId, let summary {
+                OverviewLaneApertureCell(
+                    feed: store.feed(cid),
+                    summary: summary,
+                    hovered: apertureHovered,
+                    onJumpToLine: { seq in onJumpToLine(cid, seq) },
+                    onFilterKind: { kind in onFilterKind(cid, kind) }
+                )
+                .onHover { apertureHovered = $0 }
+            } else {
+                ZStack {
+                    BusySpinner(size: 14, color: palette.ink3)
+                }
+                .frame(width: 36, height: 36)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: lane.name)
+                    .font(.ravine(.body, weight: lane.isGhost || stopped ? .medium : .semibold))
+                    .foregroundStyle(lane.isGhost ? palette.ink2 : (stopped ? palette.ink3 : palette.ink))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if let ghostSubtitle = lane.ghostSubtitle {
+                    Text(verbatim: ghostSubtitle)
+                        .font(RavineFonts.font(size: 11.5))
+                        .foregroundStyle(palette.ink3)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else if !alerts.isEmpty {
+                    HStack(spacing: 4) {
+                        ForEach(alerts, id: \.self) { alert in
+                            AlertChip(tone: alert.tone, text: alert.text)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, 10)
+        .frame(height: TimelineLayout.laneHeight)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(hovered ? palette.e2 : palette.e1)
+        .overlay(alignment: .bottom) { Hairline() }
+        .contentShape(Rectangle())
+        .onHover { inside in interaction.setLeftRowHover(index: laneIndex, inside: inside) }
+        .onTapGesture {
+            if let cid = lane.computerId { onOpenComputer(cid) }
+        }
+        .ravineAnimation(Motion.hover, value: hovered)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilityText(alerts: alerts))
+        .accessibilityHint(lane.computerId == nil ? "" : "Opens the computer live")
+    }
+
+    private func accessibilityText(alerts: [OverviewLaneAlerts.Alert]) -> String {
+        var parts = [lane.name, lane.state.workbenchTitle]
+        parts += alerts.map(\.text)
+        return parts.joined(separator: ", ")
+    }
+}
+
+private struct OverviewLaneApertureCell: View {
+    let feed: ComputerFeed
+    let summary: FleetComputerSummary
+    let hovered: Bool
+    let onJumpToLine: @MainActor (UInt64) -> Void
+    let onFilterKind: @MainActor (ApertureParticleKind) -> Void
 
     @Environment(\.palette) private var palette
 
     var body: some View {
-        if store.projection?.computers.isEmpty ?? true {
-            zeroState
-        } else {
-            let railWidth = width < TimelineLayout.wideFrom ? TimelineLayout.narrowRail : TimelineLayout.wideRail
-            // Reading the key reads everything the scene is built from, so any change to it
-            // still reaches this view; the scene is built again only when the key differs.
-            let key = TimelineSceneCache.Key(
-                store: store, gaps: gaps, onlyFlagged: onlyFlagged, flags: flags, viewportWidth: graphWidth)
-            let scene = sceneCache.scene(for: key) {
-                TimelineScene(
-                    store: store, gaps: gaps, heads: heads, onlyFlagged: onlyFlagged, flags: flags,
-                    viewportWidth: graphWidth)
-            }
-            // The scene is built here and nowhere below: what the pointer, the pick and the
-            // scrolling change lives below, so none of it builds the scene again.
-            let grainAxis = OverviewGrainAxis.make(scene: scene, leadNs: OverviewGrainAxis.leadNs(store: store, scene: scene), nowNs: nowNs)
-            let crosshair = OverviewCrosshair(
-                x: crosshairNs.flatMap { grainAxis.x(for: $0) }, ns: crosshairNs, computer: crosshairComputer)
-            TimelineBody(
-                store: store, scene: scene, flags: flags, railWidth: railWidth, graphWidth: graphWidth,
-                grainAxis: grainAxis, crosshair: crosshair, onClearCrosshair: onClearCrosshair
-            ) { new in
-                if abs(new - graphWidth) > 0.01 { graphWidth = new }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { new in
-                if abs(new - width) > 0.5 { width = new }
-            }
-            // One sleep until the live end has moved a whole point, never a frame loop. While the
-            // window is hidden or occluded, never mutate `nowNs` so the timeline stays idle.
-            .task(id: nowNs) {
-                let delay = GrainBenchClock.refreshDelaySeconds(axis: grainAxis) ?? GrainBenchClock.maximumSeconds
-                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-                while !Task.isCancelled {
-                    let visible = (RavineMainWindow.current ?? NSApp.mainWindow)?.occlusionState.contains(.visible) ?? false
-                    if visible {
-                        nowNs = GrainBenchClock.nowNs()
-                        return
-                    }
-                    do { try await Task.sleep(for: .seconds(GrainBenchClock.maximumSeconds)) } catch { return }
-                }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { note in
-                let window = RavineMainWindow.current ?? NSApp.mainWindow
-                guard let window, (note.object as? NSWindow) === window,
-                      window.occlusionState.contains(.visible)
-                else { return }
-                nowNs = GrainBenchClock.nowNs()
-            }
+        ZStack {
+            RoundedRectangle(cornerRadius: Metrics.Radius.apertureButton, style: .continuous)
+                .fill(hovered ? palette.e4 : .clear)
+            ContainmentApertureView(
+                model: ApertureModel(
+                    summary: summary,
+                    profile: feed.aperture,
+                    isObserved: summary.state != .notObserved
+                ),
+                size: DesignGeometry.Aperture.overviewLaneSize,
+                pulseToken: feed.pulseToken,
+                pulseStratum: feed.pulseStratum,
+                denialToken: feed.denialToken,
+                opensPreview: true,
+                onJumpToLine: onJumpToLine,
+                onFilterKind: onFilterKind
+            )
+            .frame(width: DesignGeometry.Aperture.overviewLaneSize, height: DesignGeometry.Aperture.overviewLaneSize)
         }
-    }
-
-    private var zeroState: some View {
-        Surface(level: .elevated, radius: Metrics.Radius.floating) {
-            VStack(spacing: 10) {
-                Text("No computers yet")
-                    .font(.ravine(.title, weight: .semibold))
-                    .foregroundStyle(palette.ink)
-                Text("Set up a computer to give an agent its own virtual machine.")
-                    .font(.ravine(.body))
-                    .foregroundStyle(palette.ink2)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                ActionButton(title: "New computer", symbol: "plus", role: .primary) {
-                    onOpenNewComputer()
-                }
-                .padding(.top, 4)
-            }
-            .padding(24)
-            .frame(maxWidth: 360)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(OverviewLayout.gutter)
+        .frame(width: 36, height: 36)
+        .ravineAnimation(Motion.hover, value: hovered)
     }
 }
 
-// MARK: - Layout
+// MARK: - Tooltip
+
+struct OverviewTooltipState: Equatable {
+    let checkpointNumber: UInt64?
+    let headline: String
+    let meta: String
+    let position: CGPoint
+}
+
+private struct OverviewTimelineTooltipView: View {
+    let tooltip: OverviewTooltipState
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if let n = tooltip.checkpointNumber {
+                Text(verbatim: "#\(n)")
+                    .font(.ravine(.small, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+            }
+            if !tooltip.headline.isEmpty {
+                Text(verbatim: tooltip.headline)
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.ink)
+            }
+            Text(verbatim: tooltip.meta)
+                .font(RavineFonts.monoFont(size: 11.5))
+                .foregroundStyle(palette.ink3)
+        }
+        .lineLimit(1)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .machinedPopover(radius: Metrics.Radius.control)
+        .fixedSize()
+    }
+}
+
+// MARK: - Workbench model & time range
+
+struct OverviewTimeRange: Equatable, Sendable {
+    static let leftMargin: CGFloat = 14
+    static let rightMargin: CGFloat = 44
+    static let hourNs: Int64 = 3_600_000_000_000
+    static let minuteNs: Int64 = 60_000_000_000
+
+    let t0Ns: Int64
+    let t1Ns: Int64
+
+    var spanNs: Double {
+        max(Double(Self.minuteNs), TimelineAxis.span(t0Ns, t1Ns))
+    }
+
+    func x(for ns: Int64, width: CGFloat) -> CGFloat {
+        let usable = max(1, width - Self.leftMargin - Self.rightMargin)
+        let part = TimelineAxis.span(t0Ns, ns) / spanNs
+        return Self.leftMargin + CGFloat(part) * usable
+    }
+
+    func timeNs(at x: CGFloat, width: CGFloat) -> Int64 {
+        let usable = max(1, width - Self.leftMargin - Self.rightMargin)
+        let part = Double((x - Self.leftMargin) / usable)
+        let clamped = max(0, min(1, part))
+        return t0Ns &+ Int64(clamped * spanNs)
+    }
+
+    /// Adaptive tick step in minutes (`[1, 5, 10, 15, 30, 60, 120, ...]`) so adjacent ticks stay
+    /// at least 70pt apart, matching `drawAxis` in `design/workbench/index.html`.
+    func tickStepMinutes(width: CGFloat) -> Int {
+        let usable = max(1, width - Self.leftMargin - Self.rightMargin)
+        let spanMinutes = max(1, spanNs / Double(Self.minuteNs))
+        let pxPerMin = usable / CGFloat(spanMinutes)
+        let candidates = [1, 5, 10, 15, 30, 60, 120, 240, 360, 720, 1440]
+        return candidates.first { CGFloat($0) * pxPerMin >= 70 } ?? 1440
+    }
+
+    static func fit(earliestNs: Int64?, latestNs: Int64?, nowNs: Int64) -> OverviewTimeRange {
+        let t1 = max(nowNs, latestNs ?? nowNs)
+        let rawStart = earliestNs ?? (t1 - hourNs)
+        let rawSpanSec = max(60, TimelineAxis.span(rawStart, t1) / 1_000_000_000)
+
+        let stepNs: Int64
+        if rawSpanSec >= 3600 {
+            stepNs = hourNs
+        } else if rawSpanSec >= 900 {
+            stepNs = 15 * minuteNs
+        } else if rawSpanSec >= 180 {
+            stepNs = minuteNs
+        } else {
+            let lead = min(rawStart, t1 - minuteNs) - 30_000_000_000
+            return OverviewTimeRange(t0Ns: lead, t1Ns: max(t1, lead + minuteNs))
+        }
+        let floored = (rawStart >= 0 ? (rawStart / stepNs) : ((rawStart - stepNs + 1) / stepNs)) * stepNs
+        return OverviewTimeRange(t0Ns: min(floored, t1 - minuteNs), t1Ns: t1)
+    }
+}
+
+struct OverviewWorkbenchModel: Equatable {
+    struct RestoreArc: Equatable, Sendable {
+        let restoreNs: Int64
+        let targetCheckpointId: UInt64
+        let targetNs: Int64
+    }
+
+    struct Lane: Identifiable, Equatable {
+        let id: String
+        let computerId: UInt64?
+        let name: String
+        let state: ComputerState
+        let isGhost: Bool
+        let ghostSubtitle: String?
+        let startNs: Int64
+        let endNs: Int64
+        let parentComputerId: UInt64?
+        let parentCheckpointId: UInt64?
+        let waitingLinkCount: Int
+        let checkpoints: [CheckpointRow]
+        let restoreArcs: [RestoreArc]
+        let grainVersion: UInt64
+        let logVersion: UInt64
+    }
+
+    let lanes: [Lane]
+    let range: OverviewTimeRange
+
+    /// Tree-orders computers (roots sorted by start time, each root followed recursively by its
+    /// forks sorted by start time) and appends any in-flight setup/fork ghost lanes.
+    @MainActor
+    static func build(
+        store: RavineStore, nowNs: Int64, onlyFlagged: Bool = false, flags: OverviewFlags? = nil,
+        restoreArcCache: OverviewRestoreArcCache? = nil
+    ) -> OverviewWorkbenchModel {
+        guard let projection = store.projection else {
+            return OverviewWorkbenchModel(lanes: [], range: OverviewTimeRange.fit(earliestNs: nil, latestNs: nil, nowNs: nowNs))
+        }
+
+        let byId = Dictionary(projection.computers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let summaryById = Dictionary(store.fleetSummary.computers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let orderedRows = store.peerComputers.filter { row in
+            !onlyFlagged || flags?.reason(row.id) != nil
+        }
+        let presentIds = Set(orderedRows.map(\.id))
+
+        // Gather checkpoints & timestamps per computer first so we can sort tree siblings by start time.
+        var checkpointsByComputer: [UInt64: [CheckpointRow]] = [:]
+        var allCheckpointsById: [UInt64: CheckpointRow] = [:]
+        var startByComputer: [UInt64: Int64] = [:]
+        var endByComputer: [UInt64: Int64] = [:]
+
+        for row in orderedRows {
+            let feed = store.feed(row.id)
+            _ = feed.logVersion
+            _ = feed.grainVersion
+            let cps = (store.checkpointsByComputer[row.id]?.value ?? [])
+                .sorted { ($0.createdAtNs, $0.id) < ($1.createdAtNs, $1.id) }
+            checkpointsByComputer[row.id] = cps
+            for cp in cps { allCheckpointsById[cp.id] = cp }
+
+            let firstLineNs = feed.log.lines.first?.timeNs
+            let lastLineNs = feed.log.lines.last?.timeNs
+            let firstCpNs = cps.first?.createdAtNs
+            let lastCpNs = cps.last?.createdAtNs
+
+            let candidatesStart = [firstLineNs, firstCpNs].compactMap { $0 }
+            let startNs = candidatesStart.min() ?? (nowNs - 5 * OverviewTimeRange.minuteNs)
+            startByComputer[row.id] = startNs
+
+            if row.state == .stopped || row.state == .paused {
+                let candidatesEnd = [lastLineNs, lastCpNs, startNs].compactMap { $0 }
+                endByComputer[row.id] = max(startNs, candidatesEnd.max() ?? startNs)
+            } else {
+                endByComputer[row.id] = max(nowNs, lastLineNs ?? nowNs, lastCpNs ?? nowNs)
+            }
+        }
+
+        // Build parent -> children map matching `ovLanes()` in `design/workbench/index.html`.
+        var children: [UInt64: [UInt64]] = [:]
+        var roots: [UInt64] = []
+        let orderIndex = Dictionary(orderedRows.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { a, _ in a })
+
+        for row in orderedRows {
+            if let parent = row.parentComputer, presentIds.contains(parent), parent != row.id {
+                children[parent, default: []].append(row.id)
+            } else {
+                roots.append(row.id)
+            }
+        }
+
+        func sortIds(_ ids: [UInt64]) -> [UInt64] {
+            ids.sorted { a, b in
+                let sa = startByComputer[a] ?? 0
+                let sb = startByComputer[b] ?? 0
+                if sa != sb { return sa < sb }
+                return (orderIndex[a] ?? 0) < (orderIndex[b] ?? 0)
+            }
+        }
+
+        var walkedIds: [UInt64] = []
+        var visited = Set<UInt64>()
+        func walk(_ id: UInt64) {
+            guard visited.insert(id).inserted else { return }
+            walkedIds.append(id)
+            for child in sortIds(children[id] ?? []) { walk(child) }
+        }
+        for root in sortIds(roots) { walk(root) }
+        for row in orderedRows where !visited.contains(row.id) { walk(row.id) }
+
+        var lanes: [Lane] = []
+        var earliestNs: Int64?
+        var latestNs: Int64?
+
+        for id in walkedIds {
+            guard let row = byId[id] else { continue }
+            let feed = store.feed(id)
+            let cps = checkpointsByComputer[id] ?? []
+            let parentLane = ForkSource.lane(
+                parentComputer: row.parentComputer,
+                parentCheckpoint: row.parentCheckpoint,
+                of: row.id,
+                shown: presentIds,
+                parentOf: { byId[$0]?.parentComputer },
+                holds: { laneId, cpId in checkpointsByComputer[laneId]?.contains { $0.id == cpId } == true }
+            )
+            // Exclude the inherited fork checkpoint from the child lane if the parent draws it.
+            let ownCps = cps.filter { parentLane == nil || $0.id != row.parentCheckpoint }
+
+            var startNs = startByComputer[id] ?? nowNs
+            if let pcp = row.parentCheckpoint, let parentRow = allCheckpointsById[pcp] {
+                startNs = max(startNs, parentRow.createdAtNs)
+            }
+            let endNs = max(startNs, endByComputer[id] ?? nowNs)
+
+            // Restore arcs cached per (feed, logVersion) so hover/render never re-decodes the log.
+            let arcs: [RestoreArc]
+            if let restoreArcCache {
+                arcs = restoreArcCache.arcs(for: id, feed: feed, allCheckpointsById: allCheckpointsById)
+            } else {
+                var built: [RestoreArc] = []
+                for line in feed.log.lines {
+                    guard case .engineEvent = line.source,
+                          line.kind == .event(.computerCheckpoint),
+                          let event = try? line.engineEvent(),
+                          case .computerCheckpoint(let cpEvent) = event,
+                          !cpEvent.taken,
+                          let target = allCheckpointsById[cpEvent.checkpoint]
+                    else { continue }
+                    built.append(RestoreArc(restoreNs: line.timeNs, targetCheckpointId: target.id, targetNs: target.createdAtNs))
+                }
+                arcs = built
+            }
+
+            earliestNs = earliestNs.map { min($0, startNs) } ?? startNs
+            latestNs = latestNs.map { max($0, endNs) } ?? endNs
+            for cp in ownCps {
+                earliestNs = earliestNs.map { min($0, cp.createdAtNs) } ?? cp.createdAtNs
+                latestNs = latestNs.map { max($0, cp.createdAtNs) } ?? cp.createdAtNs
+            }
+
+            lanes.append(Lane(
+                id: "c-\(id)",
+                computerId: id,
+                name: row.name,
+                state: row.state,
+                isGhost: false,
+                ghostSubtitle: nil,
+                startNs: startNs,
+                endNs: endNs,
+                parentComputerId: parentLane ?? row.parentComputer,
+                parentCheckpointId: row.parentCheckpoint,
+                waitingLinkCount: summaryById[id]?.waitingLinkCount ?? 0,
+                checkpoints: ownCps,
+                restoreArcs: arcs,
+                grainVersion: feed.grainVersion,
+                logVersion: feed.logVersion
+            ))
+        }
+
+        // Append ghost lanes for in-flight setups and forks.
+        for action in store.actions.underWay {
+            guard let intent = action.intent else { continue }
+            switch intent {
+            case .setUpComputer(let name, _):
+                lanes.append(Lane(
+                    id: "g-setup-\(action.id.value)",
+                    computerId: nil,
+                    name: name,
+                    state: .settingUp,
+                    isGhost: true,
+                    ghostSubtitle: DesignCopy.StateWord.settingUp,
+                    startNs: nowNs - 30_000_000_000,
+                    endNs: nowNs,
+                    parentComputerId: nil,
+                    parentCheckpointId: nil,
+                    waitingLinkCount: 0,
+                    checkpoints: [],
+                    restoreArcs: [],
+                    grainVersion: 0,
+                    logVersion: 0
+                ))
+            case .forkComputer(let source, let cpId, let name):
+                let sourceName = store.computerName(source) ?? "#\(source)"
+                lanes.append(Lane(
+                    id: "g-fork-\(action.id.value)",
+                    computerId: nil,
+                    name: name,
+                    state: .settingUp,
+                    isGhost: true,
+                    ghostSubtitle: "\(DesignCopy.StateWord.settingUp) · fork of \(sourceName) #\(cpId)",
+                    startNs: nowNs - 30_000_000_000,
+                    endNs: nowNs,
+                    parentComputerId: source,
+                    parentCheckpointId: cpId,
+                    waitingLinkCount: 0,
+                    checkpoints: [],
+                    restoreArcs: [],
+                    grainVersion: 0,
+                    logVersion: 0
+                ))
+            default:
+                break
+            }
+        }
+
+        let range = OverviewTimeRange.fit(earliestNs: earliestNs, latestNs: latestNs, nowNs: nowNs)
+        return OverviewWorkbenchModel(lanes: lanes, range: range)
+    }
+
+    func lane(for computerId: UInt64) -> Lane? {
+        lanes.first { $0.computerId == computerId }
+    }
+
+    func checkpoint(_ key: TimelineNodeKey) -> CheckpointRow? {
+        lane(for: key.lane)?.checkpoints.first { $0.id == key.checkpoint }
+    }
+
+    /// Validates whether two checkpoints form a causal span along one computer or through a fork
+    /// lineage (`validSpan` in `design/workbench/index.html`).
+    func causalSpan(between a: TimelineNodeKey, and b: TimelineNodeKey) -> TimelineSpan? {
+        guard a != b, a.checkpoint != b.checkpoint,
+              let ca = checkpoint(a), let cb = checkpoint(b)
+        else { return nil }
+
+        let (from, to) = (ca.createdAtNs, ca.id) <= (cb.createdAtNs, cb.id) ? (a, b) : (b, a)
+        if isCausalAncestor(from, of: to) {
+            return TimelineSpan(computer: to.lane, span: ReceiptSpan(from: from.checkpoint, to: to.checkpoint))
+        }
+        return nil
+    }
+
+    private func isCausalAncestor(_ ancestor: TimelineNodeKey, of descendant: TimelineNodeKey) -> Bool {
+        var currentLaneId: UInt64? = descendant.lane
+        var currentCpId: UInt64? = descendant.checkpoint
+        var steps = 0
+
+        while let laneId = currentLaneId, let cpId = currentCpId, steps < 4096 {
+            steps += 1
+            if laneId == ancestor.lane && cpId == ancestor.checkpoint { return true }
+            guard let currentLane = lane(for: laneId) else { return false }
+            if let cp = currentLane.checkpoints.first(where: { $0.id == cpId }) {
+                if let parent = cp.parent {
+                    if currentLane.checkpoints.contains(where: { $0.id == parent }) {
+                        currentCpId = parent
+                        continue
+                    }
+                    // Parent checkpoint lives on an ancestor computer across a fork boundary.
+                    if let parentComp = currentLane.parentComputerId {
+                        currentLaneId = parentComp
+                        currentCpId = parent
+                        continue
+                    }
+                } else if let parentComp = currentLane.parentComputerId, let parentCp = currentLane.parentCheckpointId {
+                    currentLaneId = parentComp
+                    currentCpId = parentCp
+                    continue
+                }
+            }
+            return false
+        }
+        return false
+    }
+}
+
+// MARK: - CoreGraphics Text Helper
+
+private enum OverviewCGText {
+    static func width(_ text: String, font: NSFont) -> CGFloat {
+        let attr = NSAttributedString(string: text, attributes: [.font: font])
+        let line = CTLineCreateWithAttributedString(attr)
+        return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+    }
+
+    /// Draws crisp, right-side-up text in a y-flipped CoreGraphics context centered vertically at `centerY`.
+    static func draw(
+        _ text: String, font: NSFont, color: CGColor, x: CGFloat, centerY: CGFloat, in ctx: CGContext
+    ) {
+        let attr = NSAttributedString(
+            string: text,
+            attributes: [.font: font, .foregroundColor: NSColor(cgColor: color) ?? NSColor.white]
+        )
+        let line = CTLineCreateWithAttributedString(attr)
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        var leading: CGFloat = 0
+        CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+        let baselineY = centerY + (ascent - descent) / 2
+        ctx.saveGState()
+        ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+        ctx.textPosition = CGPoint(x: x, y: baselineY)
+        CTLineDraw(line, ctx)
+        ctx.restoreGState()
+    }
+}
+
+// MARK: - 28pt Retina CoreGraphics Axis Canvas
+
+private struct OverviewAxisCanvasRepresentable: NSViewRepresentable {
+    let range: OverviewTimeRange
+    let crosshairNs: Int64?
+    let recorderBehind: Bool
+
+    func makeNSView(context: Context) -> OverviewAxisCanvasNSView {
+        let view = OverviewAxisCanvasNSView()
+        update(view, context: context)
+        return view
+    }
+
+    func updateNSView(_ view: OverviewAxisCanvasNSView, context: Context) {
+        update(view, context: context)
+    }
+
+    private func update(_ view: OverviewAxisCanvasNSView, context: Context) {
+        view.apply(
+            range: range,
+            crosshairNs: crosshairNs,
+            recorderBehind: recorderBehind,
+            palette: context.environment.palette
+        )
+    }
+}
+
+/// 28pt CoreGraphics Retina axis bar drawing adaptive `HH:MM` ticks, neutral/amber `HH:MM` NOW
+/// timestamp, and a solid Clay rounded pill with `e1` `HH:MM:SS` text when History's crosshair
+/// is active, hiding any tick text that would collide with the pill.
+@MainActor
+final class OverviewAxisCanvasNSView: NSView {
+    private var range = OverviewTimeRange(t0Ns: 0, t1Ns: OverviewTimeRange.hourNs)
+    private var crosshairNs: Int64?
+    private var recorderBehind = false
+    private var palette = Palette(scheme: .dark)
+
+    override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .duringViewResize
+        setAccessibilityElement(false)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        needsDisplay = true
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsDisplay = true
+    }
+
+    func apply(range: OverviewTimeRange, crosshairNs: Int64?, recorderBehind: Bool, palette: Palette) {
+        if self.range == range && self.crosshairNs == crosshairNs && self.recorderBehind == recorderBehind && self.palette == palette {
+            return
+        }
+        self.range = range
+        self.crosshairNs = crosshairNs
+        self.recorderBehind = recorderBehind
+        self.palette = palette
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext, bounds.width > 10 else { return }
+        let W = bounds.width
+        let h = bounds.height
+        let font = RavineFonts.monoNSFont(size: 10, weight: .regular)
+
+        let nx = range.x(for: range.t1Ns, width: W)
+        let nowTxt = WorkbenchFormat.hourMinute(ns: range.t1Ns)
+        let crossX = crosshairNs.map { range.x(for: $0, width: W) }
+
+        // Precompute Clay crosshair pill bounds so colliding ticks & NOW text stay hidden under it.
+        var pillRect: CGRect?
+        var pillText: String?
+        if let crossNs = crosshairNs, let cx = crossX {
+            let s = WorkbenchFormat.clock(ns: crossNs)
+            let tw = OverviewCGText.width(s, font: font)
+            let bx = max(0, min(W - tw - 10, cx - tw / 2 - 5))
+            pillRect = CGRect(x: bx, y: 4, width: tw + 10, height: 16)
+            pillText = s
+        }
+
+        // Adaptive HH:MM ticks
+        let stepMin = range.tickStepMinutes(width: W)
+        let stepNs = Int64(stepMin) * OverviewTimeRange.minuteNs
+        let firstTick: Int64 = {
+            if range.t0Ns >= 0 {
+                let rem = range.t0Ns % stepNs
+                return rem == 0 ? range.t0Ns : range.t0Ns + (stepNs - rem)
+            }
+            return (range.t0Ns / stepNs) * stepNs
+        }()
+
+        let tickColor = palette.swatch(.ink3).opacity(0.7).cgColor
+        let textColor = palette.swatch(.ink3).cgColor
+
+        var t = firstTick
+        var guardCount = 0
+        while t <= range.t1Ns, guardCount < 512 {
+            guardCount += 1
+            let tx = range.x(for: t, width: W).rounded()
+            let s = WorkbenchFormat.hourMinute(ns: t)
+            let tw = OverviewCGText.width(s, font: font)
+            let l0 = max(4, tx - tw / 2)
+
+            ctx.setFillColor(tickColor)
+            ctx.fill(CGRect(x: tx, y: h - 5, width: 1, height: 5))
+
+            let hitsNow = abs(tx - nx) < tw + 14 || s == nowTxt
+            let hitsPill = pillRect.map { l0 < $0.maxX + 6 && l0 + tw > $0.minX - 6 } ?? false
+            if !hitsNow && !hitsPill {
+                OverviewCGText.draw(s, font: font, color: textColor, x: l0, centerY: 12, in: ctx)
+            }
+            let (next, overflow) = t.addingReportingOverflow(stepNs)
+            if overflow { break }
+            t = next
+        }
+
+        // NOW timestamp & 7pt tick (neutral ink, or amber while recorder is behind)
+        do {
+            let tw = OverviewCGText.width(nowTxt, font: font)
+            let n0 = min(W - tw - 2, nx - tw / 2)
+            let nowSwatch = recorderBehind ? palette.swatch(.amber) : palette.swatch(.ink)
+            let hitsPill = pillRect.map { n0 < $0.maxX + 4 && n0 + tw > $0.minX - 4 } ?? false
+            if !hitsPill {
+                OverviewCGText.draw(nowTxt, font: font, color: nowSwatch.opacity(0.9).cgColor, x: n0, centerY: 12, in: ctx)
+            }
+            ctx.setFillColor(nowSwatch.cgColor)
+            ctx.fill(CGRect(x: nx.rounded(), y: h - 7, width: 1, height: 7))
+        }
+
+        // Solid Clay crosshair pill + connector down to the lanes
+        if let pill = pillRect, let s = pillText, let cx = crossX {
+            let clay = palette.swatch(.clay).cgColor
+            ctx.setFillColor(clay)
+            ctx.addPath(CGPath(roundedRect: pill, cornerWidth: 3, cornerHeight: 3, transform: nil))
+            ctx.fillPath()
+            OverviewCGText.draw(s, font: font, color: palette.swatch(.e1).cgColor, x: pill.minX + 5, centerY: 12.5, in: ctx)
+            ctx.setFillColor(clay)
+            ctx.fill(CGRect(x: cx.rounded(), y: 20, width: 1, height: h - 20))
+        }
+    }
+}
+
+// MARK: - Dual-Layer CALayer CoreGraphics Overview Timeline Canvas
+
+private struct OverviewTimelineCanvasRepresentable: NSViewRepresentable {
+    let store: RavineStore
+    let model: OverviewWorkbenchModel
+    let interaction: OverviewInteractionBox
+    let shiftAnchor: TimelineNodeKey?
+    let crosshairNs: Int64?
+    let crosshairComputer: UInt64?
+    let onClickCheckpoint: @MainActor (UInt64, CheckpointRow, Bool) -> Void
+    let onClickLane: @MainActor (UInt64) -> Void
+    let onClickEmpty: @MainActor () -> Void
+
+    func makeNSView(context: Context) -> OverviewTimelineCanvasNSView {
+        let view = OverviewTimelineCanvasNSView()
+        interaction.canvasView = view
+        update(view, context: context)
+        return view
+    }
+
+    func updateNSView(_ view: OverviewTimelineCanvasNSView, context: Context) {
+        interaction.canvasView = view
+        update(view, context: context)
+    }
+
+    static func dismantleNSView(_ view: OverviewTimelineCanvasNSView, coordinator: ()) {
+        view.resetCursor()
+    }
+
+    private func update(_ view: OverviewTimelineCanvasNSView, context: Context) {
+        let interaction = interaction
+        view.onHoverLane = { idx in
+            if interaction.hoveredLaneIndex != idx { interaction.hoveredLaneIndex = idx }
+        }
+        view.onHoverTooltip = { tip in
+            if interaction.tooltip != tip { interaction.tooltip = tip }
+        }
+        view.onClickCheckpoint = onClickCheckpoint
+        view.onClickLane = onClickLane
+        view.onClickEmpty = onClickEmpty
+        view.apply(
+            store: store,
+            model: model,
+            externalHoverLane: view.currentExternalHoverLane,
+            shiftAnchor: shiftAnchor,
+            crosshairNs: crosshairNs,
+            crosshairComputer: crosshairComputer,
+            palette: context.environment.palette
+        )
+    }
+}
+
+/// 120fps dual-layer `CALayer` CoreGraphics canvas for Overview's branching peer timeline:
+/// - `staticLayer`: one cached Retina `CGImage` (`ovStatic` 1:1), invalidated ONLY when data,
+///   size, scale, or palette changes.
+/// - `hoverLaneLayer`, `nowRuleLayer`, `hoverRingLayer`, `shiftAnchorLayer`, `crosshairLineLayer`,
+///   `crosshairDotLayer`: zero-raster GPU layers updated on mouse move & crosshair scrubs.
+@MainActor
+final class OverviewTimelineCanvasNSView: NSView {
+    var onHoverLane: (@MainActor (Int?) -> Void)?
+    var onHoverTooltip: (@MainActor (OverviewTooltipState?) -> Void)?
+    var onClickCheckpoint: (@MainActor (UInt64, CheckpointRow, Bool) -> Void)?
+    var onClickLane: (@MainActor (UInt64) -> Void)?
+    var onClickEmpty: (@MainActor () -> Void)?
+
+    private weak var store: RavineStore?
+    private var model = OverviewWorkbenchModel(lanes: [], range: OverviewTimeRange(t0Ns: 0, t1Ns: OverviewTimeRange.hourNs))
+    private var palette = Palette(scheme: .dark)
+    private var externalHoverLane: Int?
+    private var pointerHoverLane: Int?
+    private var pointingHandActive = false
+    var currentExternalHoverLane: Int? { externalHoverLane }
+
+    func setExternalHoverLane(_ index: Int?) {
+        guard externalHoverLane != index else { return }
+        externalHoverLane = index
+        layoutDynamicOverlays()
+    }
+
+    func resetCursor() {
+        if pointingHandActive {
+            pointingHandActive = false
+            NSCursor.arrow.set()
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { resetCursor() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+    private var hoveredCheckpoint: (laneIndex: Int, computerId: UInt64, checkpoint: CheckpointRow)?
+    private var shiftAnchor: TimelineNodeKey?
+    private var crosshairNs: Int64?
+    private var crosshairComputer: UInt64?
+
+    private let root = CALayer()
+    private let hoverLaneLayer = CALayer()
+    private let staticLayer = CALayer()
+    private let nowRuleLayer = CALayer()
+    private let hoverRingLayer = CAShapeLayer()
+    private let shiftAnchorLayer = CAShapeLayer()
+    private let crosshairLineLayer = CALayer()
+    private let crosshairDotLayer = CAShapeLayer()
+
+    private struct StaticKey: Equatable {
+        let model: OverviewWorkbenchModel
+        let width: Int
+        let height: Int
+        let scale: CGFloat
+        let palette: Palette
+    }
+
+    private var staticKey: StaticKey?
+    private(set) var staticRasterCount = 0
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        // Match `GrainBenchNSView`: unflipped NSView backing layer + single flip on `root`
+        // so all sublayers share top-left coordinates without double-flipping.
+        root.isGeometryFlipped = true
+        root.masksToBounds = true
+        layer?.addSublayer(root)
+
+        hoverLaneLayer.isHidden = true
+        root.addSublayer(hoverLaneLayer)
+
+        staticLayer.contentsGravity = .resize
+        staticLayer.magnificationFilter = .nearest
+        root.addSublayer(staticLayer)
+
+        root.addSublayer(nowRuleLayer)
+
+        hoverRingLayer.fillColor = nil
+        hoverRingLayer.lineWidth = 1
+        hoverRingLayer.isHidden = true
+        root.addSublayer(hoverRingLayer)
+
+        shiftAnchorLayer.fillColor = nil
+        shiftAnchorLayer.lineWidth = 1.5
+        shiftAnchorLayer.isHidden = true
+        root.addSublayer(shiftAnchorLayer)
+
+        crosshairLineLayer.isHidden = true
+        root.addSublayer(crosshairLineLayer)
+
+        crosshairDotLayer.lineWidth = 1.5
+        crosshairDotLayer.isHidden = true
+        root.addSublayer(crosshairDotLayer)
+
+        addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    private var scale: CGFloat {
+        window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+    }
+
+    func apply(
+        store: RavineStore,
+        model: OverviewWorkbenchModel,
+        externalHoverLane: Int?,
+        shiftAnchor: TimelineNodeKey?,
+        crosshairNs: Int64?,
+        crosshairComputer: UInt64?,
+        palette: Palette
+    ) {
+        self.store = store
+        self.model = model
+        self.externalHoverLane = externalHoverLane
+        self.shiftAnchor = shiftAnchor
+        self.crosshairNs = crosshairNs
+        self.crosshairComputer = crosshairComputer
+        self.palette = palette
+        rasterStaticIfNeeded()
+        layoutDynamicOverlays()
+    }
+
+    override func layout() {
+        super.layout()
+        rasterStaticIfNeeded()
+        layoutDynamicOverlays()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        rasterStaticIfNeeded()
+        layoutDynamicOverlays()
+    }
+
+    // MARK: - Static Retina CGImage raster (`ovStatic` 1:1)
+
+    private func rasterStaticIfNeeded() {
+        let W = bounds.width
+        let Hh = max(bounds.height, CGFloat(model.lanes.count) * TimelineLayout.laneHeight)
+        guard W > 10, Hh > 0 else { return }
+        let sc = scale
+        let key = StaticKey(
+            model: model,
+            width: Int(W.rounded()),
+            height: Int(Hh.rounded()),
+            scale: sc,
+            palette: palette
+        )
+        guard key != staticKey else { return }
+        staticKey = key
+        staticRasterCount += 1
+
+        let image = Self.renderStaticImage(
+            model: model,
+            store: store,
+            width: W,
+            height: Hh,
+            scale: sc,
+            palette: palette
+        )
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        root.frame = bounds
+        staticLayer.frame = CGRect(x: 0, y: 0, width: W, height: Hh)
+        staticLayer.contentsScale = sc
+        staticLayer.contents = image
+        CATransaction.commit()
+    }
+
+    static func renderStaticImage(
+        model: OverviewWorkbenchModel,
+        store: RavineStore?,
+        width W: CGFloat,
+        height Hh: CGFloat,
+        scale: CGFloat,
+        palette: Palette
+    ) -> CGImage? {
+        let pixelW = Int((W * scale).rounded(.up))
+        let pixelH = Int((Hh * scale).rounded(.up))
+        guard pixelW > 0, pixelH > 0,
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil, width: pixelW, height: pixelH, bitsPerComponent: 8, bytesPerRow: 0,
+                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              )
+        else { return nil }
+
+        // Top-left origin in points.
+        ctx.translateBy(x: 0, y: CGFloat(pixelH))
+        ctx.scaleBy(x: scale, y: -scale)
+
+        let laneH = TimelineLayout.laneHeight
+        let lanes = model.lanes
+        let range = model.range
+        let indexByComputer = Dictionary(
+            lanes.enumerated().compactMap { idx, lane in lane.computerId.map { ($0, idx) } },
+            uniquingKeysWith: { a, _ in a }
+        )
+        let laneByComputer = Dictionary(
+            lanes.compactMap { lane in lane.computerId.map { ($0, lane) } },
+            uniquingKeysWith: { a, _ in a }
+        )
+
+        // 1. Horizontal 1px lane dividers
+        ctx.setFillColor(palette.swatch(.line).cgColor)
+        for i in 1..<lanes.count {
+            ctx.fill(CGRect(x: 0, y: CGFloat(i) * laneH - 0.5, width: W, height: 1))
+        }
+
+        // 2. Fork elbows FIRST underneath lanes in line2
+        for (i, lane) in lanes.enumerated() {
+            guard let parentCid = lane.parentComputerId,
+                  let parentCpId = lane.parentCheckpointId,
+                  let pIdx = indexByComputer[parentCid],
+                  let pLane = laneByComputer[parentCid],
+                  let mk = pLane.checkpoints.first(where: { $0.id == parentCpId })
+            else { continue }
+            let fx = range.x(for: mk.createdAtNs, width: W)
+            let fy = CGFloat(pIdx) * laneH + 16.5
+            let tx = range.x(for: lane.startNs, width: W)
+            let ty = CGFloat(i) * laneH + 16.5
+            drawForkElbow(ctx: ctx, fx: fx, fy: fy, tx: tx, ty: ty, dashed: lane.isGhost, color: palette.swatch(.line2).cgColor)
+        }
+
+        let monoFont = RavineFonts.monoNSFont(size: 9.5, weight: .medium)
+        let nowX = range.x(for: range.t1Ns, width: W)
+
+        // 3. Each lane: rail, 5-stratum micro-grain, gaps, end caps, restore arcs, checkpoint stems & #N labels
+        for (i, lane) in lanes.enumerated() {
+            let y0 = CGFloat(i) * laneH
+            let ry = y0 + 16
+            let a = range.x(for: lane.startNs, width: W)
+            let b = range.x(for: lane.endNs, width: W)
+
+            if lane.isGhost {
+                ctx.saveGState()
+                ctx.setStrokeColor(palette.swatch(.ink3).cgColor)
+                ctx.setLineWidth(1)
+                ctx.setLineDash(phase: 0, lengths: [3, 3])
+                ctx.move(to: CGPoint(x: a, y: ry + 0.5))
+                ctx.addLine(to: CGPoint(x: max(a + 4, nowX), y: ry + 0.5))
+                ctx.strokePath()
+                ctx.stroke(CGRect(x: a + 0.5, y: y0 + 20.5, width: max(4, nowX - a), height: 19))
+                ctx.restoreGState()
+                continue
+            }
+
+            // Monochrome neutral rail (`ink3 @ 0.7`, 1pt tall at y0 + 16).
+            // Give a stopped/paused computer created with zero active span a short visible stub
+            // leading into its end-cap rather than collapsing into a 1px speck.
+            let railEnd: CGFloat = (lane.state == .stopped || lane.state == .paused)
+                ? max(b, min(nowX - 8, a + 10))
+                : b
+            ctx.setFillColor(palette.swatch(.ink3).opacity(0.7).cgColor)
+            ctx.fill(CGRect(x: a, y: ry, width: max(1, railEnd - a), height: 1))
+
+            // 5-stratum micro-grain below the rail
+            if let cid = lane.computerId, let store {
+                let feed = store.feed(cid)
+                let usableW = max(2, W - OverviewTimeRange.leftMargin - OverviewTimeRange.rightMargin)
+                let colCount = max(1, Int((usableW / 2).rounded()))
+                let proj = feed.grain.project(columnCount: colCount, t0: range.t0Ns, t1: range.t1Ns)
+                let dim: Double = lane.state == .stopped ? 0.45 : lane.state == .paused ? 0.6 : 0.8
+
+                // Strata 0..<4 (Model, Tool, File, Host)
+                ctx.setFillColor(palette.swatch(.ink).opacity(dim).cgColor)
+                var barRects: [CGRect] = []
+                for st in 0..<4 {
+                    let yc = y0 + 21 + CGFloat(st) * 4 + 1.5
+                    for col in 0..<colCount {
+                        let n = proj.densities[st][col]
+                        if n == 0 { continue }
+                        let h: CGFloat = n == 1 ? 1 : n <= 3 ? 2 : 3
+                        let colX = (OverviewTimeRange.leftMargin + CGFloat(col) * 2).rounded()
+                        barRects.append(CGRect(x: colX, y: yc - h / 2, width: 1, height: h))
+                    }
+                }
+                // Stratum 4 (Reports): 1×1 dots
+                do {
+                    let yc = y0 + 21 + 16 + 1.5
+                    for col in 0..<colCount where proj.densities[4][col] > 0 {
+                        let colX = (OverviewTimeRange.leftMargin + CGFloat(col) * 2).rounded()
+                        barRects.append(CGRect(x: colX, y: yc, width: 1, height: 1))
+                    }
+                }
+                if !barRects.isEmpty { ctx.fill(barRects) }
+
+                // Refused hosts: carmine `=` in stratum 3
+                var deniedRects: [CGRect] = []
+                let hostYc = y0 + 21 + 12 + 1.5
+                for col in 0..<colCount where proj.denied[col] {
+                    let colX = (OverviewTimeRange.leftMargin + CGFloat(col) * 2).rounded()
+                    deniedRects.append(CGRect(x: colX - 1, y: hostYc - 1, width: 3, height: 1))
+                    deniedRects.append(CGRect(x: colX - 1, y: hostYc + 1, width: 3, height: 1))
+                }
+                if !deniedRects.isEmpty {
+                    ctx.setFillColor(palette.swatch(.carmine).cgColor)
+                    ctx.fill(deniedRects)
+                }
+
+                // Control ticks hanging below rail (`1×3` in ink3)
+                var controlRects: [CGRect] = []
+                for col in 0..<colCount where proj.control[col] {
+                    let colX = (OverviewTimeRange.leftMargin + CGFloat(col) * 2).rounded()
+                    controlRects.append(CGRect(x: colX, y: ry + 1, width: 1, height: 3))
+                }
+                if !controlRects.isEmpty {
+                    ctx.setFillColor(palette.swatch(.ink3).cgColor)
+                    ctx.fill(controlRects)
+                }
+
+                // Gaps: vertical dashed amber line `y0 + 4 .. y0 + 44`
+                var gapRects: [CGRect] = []
+                for gapNs in feed.grain.gapTimes where gapNs >= range.t0Ns && gapNs <= range.t1Ns {
+                    let gx = range.x(for: gapNs, width: W).rounded()
+                    var gy = y0 + 4
+                    while gy < y0 + 44 {
+                        gapRects.append(CGRect(x: gx, y: gy, width: 1, height: 2))
+                        gy += 4
+                    }
+                }
+                if !gapRects.isEmpty {
+                    ctx.setFillColor(palette.swatch(.amber).cgColor)
+                    ctx.fill(gapRects)
+                }
+            }
+
+            // End caps: stopped 5×5 hollow square, paused two 1×7 bars
+            if lane.state == .stopped {
+                ctx.setStrokeColor(palette.swatch(.ink2).cgColor)
+                ctx.setLineWidth(1)
+                ctx.stroke(CGRect(x: railEnd.rounded() + 0.5, y: ry - 2.5, width: 5, height: 5))
+            } else if lane.state == .paused {
+                ctx.setFillColor(palette.swatch(.ink2).cgColor)
+                ctx.fill([
+                    CGRect(x: railEnd.rounded() + 2, y: ry - 3, width: 1, height: 7),
+                    CGRect(x: railEnd.rounded() + 5, y: ry - 3, width: 1, height: 7),
+                ])
+            }
+
+            // Amber waiting-link dot right of NOW
+            if lane.waitingLinkCount > 0 {
+                ctx.setFillColor(palette.swatch(.amber).cgColor)
+                ctx.fillEllipse(in: CGRect(x: nowX + 12 - 3, y: ry + 0.5 - 3, width: 6, height: 6))
+            }
+
+            // Dotted Bezier restore arcs curving above rail
+            if !lane.restoreArcs.isEmpty {
+                ctx.saveGState()
+                ctx.setStrokeColor(palette.swatch(.ink2).cgColor)
+                ctx.setLineWidth(1)
+                ctx.setLineDash(phase: 0, lengths: [1.5, 2])
+                for arc in lane.restoreArcs {
+                    let xa = range.x(for: arc.restoreNs, width: W)
+                    let xb = range.x(for: arc.targetNs, width: W)
+                    ctx.move(to: CGPoint(x: xa, y: ry - 1))
+                    ctx.addCurve(
+                        to: CGPoint(x: xb, y: ry - 1),
+                        control1: CGPoint(x: xa, y: y0 - 1),
+                        control2: CGPoint(x: xb, y: y0 - 1)
+                    )
+                }
+                ctx.strokePath()
+                ctx.restoreGState()
+            }
+
+            // Vertical checkpoint stems
+            for mk in lane.checkpoints {
+                let sx = range.x(for: mk.createdAtNs, width: W).rounded()
+                switch mk.trigger {
+                case .asked:
+                    ctx.setFillColor(palette.swatch(.ink).cgColor)
+                    ctx.fill(CGRect(x: sx - 1, y: y0 + 5, width: 2, height: 9))
+                case .scheduled:
+                    ctx.setFillColor(palette.swatch(.ink2).cgColor)
+                    ctx.fill(CGRect(x: sx, y: y0 + 9, width: 1, height: 5))
+                case .beforeRestore, .beforeDrop:
+                    ctx.setStrokeColor(palette.swatch(.ink2).cgColor)
+                    ctx.setLineWidth(1)
+                    ctx.strokeEllipse(in: CGRect(x: sx + 0.5 - 3, y: y0 + 10.5 - 3, width: 6, height: 6))
+                }
+            }
+
+            // Collision-thinned `#N` mono markers (asked prioritized over scheduled, newest first;
+            // tries right of the stem first, falling back to left so adjacent pairs like #1 & #2 both show).
+            let stemBlocks: [(a: CGFloat, b: CGFloat, id: UInt64)] = lane.checkpoints.map { mk in
+                let sx = range.x(for: mk.createdAtNs, width: W).rounded()
+                let isRing = mk.trigger == .beforeRestore || mk.trigger == .beforeDrop
+                return isRing ? (sx - 3, sx + 4, mk.id) : (sx - 1.5, sx + 1.5, mk.id)
+            }
+            let orderedForNumbers = lane.checkpoints.sorted { a, b in
+                let pa = a.trigger == .asked ? 0 : 1
+                let pb = b.trigger == .asked ? 0 : 1
+                if pa != pb { return pa < pb }
+                return a.createdAtNs > b.createdAtNs
+            }
+            var placed: [(CGFloat, CGFloat)] = []
+            for mk in orderedForNumbers {
+                let sx = range.x(for: mk.createdAtNs, width: W).rounded()
+                let isRing = mk.trigger == .beforeRestore || mk.trigger == .beforeDrop
+                let offset: CGFloat = isRing ? 5 : 3
+                let text = "#\(mk.id)"
+                let tw = OverviewCGText.width(text, font: monoFont)
+                let candidates = [sx + offset, sx - offset - tw]
+                guard let r0 = candidates.first(where: { left in
+                    let right = left + tw
+                    guard left >= 2, right <= W - 2 else { return false }
+                    if placed.contains(where: { left < $0.1 + 6 && right > $0.0 - 6 }) { return false }
+                    if stemBlocks.contains(where: { $0.id != mk.id && left < $0.b + 1 && right > $0.a - 1 }) { return false }
+                    return true
+                }) else { continue }
+                placed.append((r0, r0 + tw))
+                let color = mk.trigger == .asked ? palette.swatch(.ink2).cgColor : palette.swatch(.ink3).cgColor
+                OverviewCGText.draw(text, font: monoFont, color: color, x: r0, centerY: y0 + 10, in: ctx)
+            }
+        }
+
+        return ctx.makeImage()
+    }
+
+    private static func drawForkElbow(
+        ctx: CGContext, fx: CGFloat, fy: CGFloat, tx: CGFloat, ty: CGFloat, dashed: Bool, color: CGColor
+    ) {
+        let r: CGFloat = 6
+        let dir: CGFloat = ty > fy ? 1 : -1
+        let x0 = fx.rounded() + 0.5
+        ctx.saveGState()
+        ctx.setStrokeColor(color)
+        ctx.setLineWidth(1)
+        if dashed { ctx.setLineDash(phase: 0, lengths: [3, 3]) }
+        ctx.move(to: CGPoint(x: x0, y: fy))
+        ctx.addLine(to: CGPoint(x: x0, y: ty - dir * r))
+        ctx.addArc(tangent1End: CGPoint(x: x0, y: ty), tangent2End: CGPoint(x: x0 + r, y: ty), radius: r)
+        ctx.addLine(to: CGPoint(x: max(tx, x0 + r), y: ty))
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    // MARK: - 120fps Dynamic Overlays (0 static re-raster!)
+
+    private func layoutDynamicOverlays() {
+        let W = bounds.width
+        let Hh = max(bounds.height, CGFloat(model.lanes.count) * TimelineLayout.laneHeight)
+        guard W > 0, Hh > 0 else { return }
+        let sc = scale
+        let laneH = TimelineLayout.laneHeight
+        let range = model.range
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        root.frame = bounds
+
+        // 1. Hover lane fill behind static image
+        let activeHoverLane = pointerHoverLane ?? externalHoverLane
+        if let idx = activeHoverLane, idx >= 0, idx < model.lanes.count {
+            hoverLaneLayer.isHidden = false
+            hoverLaneLayer.backgroundColor = palette.swatch(.e2).cgColor
+            hoverLaneLayer.frame = CGRect(x: 0, y: CGFloat(idx) * laneH, width: W, height: laneH)
+        } else {
+            hoverLaneLayer.isHidden = true
+        }
+
+        // 2. NOW vertical hairline (`ink @ 0.35`)
+        let nx = range.x(for: range.t1Ns, width: W).rounded()
+        nowRuleLayer.backgroundColor = palette.swatch(.ink).opacity(0.35).cgColor
+        nowRuleLayer.frame = CGRect(x: nx, y: 0, width: 1, height: Hh)
+
+        // 3. Hovered checkpoint ring (`r = 5`, `ink`, 1pt)
+        if let hov = hoveredCheckpoint {
+            let mx = range.x(for: hov.checkpoint.createdAtNs, width: W)
+            let my = CGFloat(hov.laneIndex) * laneH + 10.5
+            hoverRingLayer.isHidden = false
+            hoverRingLayer.frame = bounds
+            hoverRingLayer.contentsScale = sc
+            hoverRingLayer.strokeColor = palette.swatch(.ink).cgColor
+            hoverRingLayer.path = CGPath(ellipseIn: CGRect(x: mx - 5, y: my - 5, width: 10, height: 10), transform: nil)
+        } else {
+            hoverRingLayer.isHidden = true
+        }
+
+        // 4. Shift-click anchor ring (`r = 5.5`, `clay`, 1.5pt)
+        if let anchor = shiftAnchor,
+           let laneIdx = model.lanes.firstIndex(where: { $0.computerId == anchor.lane }),
+           let mk = model.lanes[laneIdx].checkpoints.first(where: { $0.id == anchor.checkpoint }) {
+            let mx = range.x(for: mk.createdAtNs, width: W)
+            let my = CGFloat(laneIdx) * laneH + 10.5
+            shiftAnchorLayer.isHidden = false
+            shiftAnchorLayer.frame = bounds
+            shiftAnchorLayer.contentsScale = sc
+            shiftAnchorLayer.strokeColor = palette.swatch(.clay).cgColor
+            shiftAnchorLayer.path = CGPath(ellipseIn: CGRect(x: mx - 5.5, y: my - 5.5, width: 11, height: 11), transform: nil)
+        } else {
+            shiftAnchorLayer.isHidden = true
+        }
+
+        // 5. History Clay crosshair + hollow ring filled `e1`
+        if let crossNs = crosshairNs {
+            let cx = range.x(for: crossNs, width: W).rounded()
+            crosshairLineLayer.isHidden = false
+            crosshairLineLayer.backgroundColor = palette.swatch(.clay).cgColor
+            crosshairLineLayer.frame = CGRect(x: cx, y: 0, width: 1, height: Hh)
+
+            if let cid = crosshairComputer, let laneIdx = model.lanes.firstIndex(where: { $0.computerId == cid }) {
+                let cy = CGFloat(laneIdx) * laneH + 14.5
+                crosshairDotLayer.isHidden = false
+                crosshairDotLayer.frame = bounds
+                crosshairDotLayer.contentsScale = sc
+                crosshairDotLayer.fillColor = palette.swatch(.e1).cgColor
+                crosshairDotLayer.strokeColor = palette.swatch(.clay).cgColor
+                crosshairDotLayer.path = CGPath(ellipseIn: CGRect(x: cx + 0.5 - 3.5, y: cy - 3.5, width: 7, height: 7), transform: nil)
+            } else {
+                crosshairDotLayer.isHidden = true
+            }
+        } else {
+            crosshairLineLayer.isHidden = true
+            crosshairDotLayer.isHidden = true
+        }
+
+        CATransaction.commit()
+    }
+
+    // MARK: - Hit testing & direct pointer interaction
+
+    private struct HitResult {
+        let laneIndex: Int
+        let lane: OverviewWorkbenchModel.Lane
+        let checkpoint: CheckpointRow?
+    }
+
+    private func hitTest(at point: CGPoint) -> HitResult? {
+        let laneH = TimelineLayout.laneHeight
+        let idx = Int((point.y / laneH).rounded(.down))
+        guard idx >= 0, idx < model.lanes.count else { return nil }
+        let lane = model.lanes[idx]
+        let y0 = CGFloat(idx) * laneH
+        if !lane.isGhost, point.y - y0 < 18 {
+            var best: CheckpointRow?
+            var bestDist: CGFloat = 6
+            for cp in lane.checkpoints {
+                let d = abs(model.range.x(for: cp.createdAtNs, width: bounds.width) - point.x)
+                if d <= bestDist {
+                    bestDist = d
+                    best = cp
+                }
+            }
+            if let best { return HitResult(laneIndex: idx, lane: lane, checkpoint: best) }
+        }
+        return HitResult(laneIndex: idx, lane: lane, checkpoint: nil)
+    }
+
+    private func topLeftPoint(for event: NSEvent) -> CGPoint {
+        let raw = convert(event.locationInWindow, from: nil)
+        return CGPoint(x: raw.x, y: bounds.height - raw.y)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let p = topLeftPoint(for: event)
+        let hit = hitTest(at: p)
+        pointerHoverLane = hit?.laneIndex
+        if let hit, let cp = hit.checkpoint, let cid = hit.lane.computerId {
+            hoveredCheckpoint = (hit.laneIndex, cid, cp)
+        } else {
+            hoveredCheckpoint = nil
+        }
+        layoutDynamicOverlays()
+        onHoverLane?(hit?.laneIndex)
+
+        if let hit {
+            if !pointingHandActive {
+                pointingHandActive = true
+                NSCursor.pointingHand.set()
+            }
+            let tipX = max(4, min(bounds.width - 210, p.x + 12))
+            let tipY = p.y + 38 > bounds.height ? max(4, p.y - 32) : max(4, p.y + 14)
+            if let cp = hit.checkpoint {
+                let desc = cp.label.flatMap { $0.isEmpty ? nil : $0 } ?? cp.trigger.title.lowercased()
+                let meta = "· \(hit.lane.name) · \(WorkbenchFormat.clock(ns: cp.createdAtNs))"
+                onHoverTooltip?(OverviewTooltipState(checkpointNumber: cp.id, headline: desc, meta: meta, position: CGPoint(x: tipX, y: tipY)))
+            } else {
+                let tNs = model.range.timeNs(at: p.x, width: bounds.width)
+                let meta = "· \(WorkbenchFormat.clock(ns: tNs))"
+                onHoverTooltip?(OverviewTooltipState(checkpointNumber: nil, headline: hit.lane.name, meta: meta, position: CGPoint(x: tipX, y: tipY)))
+            }
+        } else {
+            resetCursor()
+            onHoverTooltip?(nil)
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        pointerHoverLane = nil
+        hoveredCheckpoint = nil
+        layoutDynamicOverlays()
+        resetCursor()
+        onHoverLane?(nil)
+        onHoverTooltip?(nil)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let p = topLeftPoint(for: event)
+        guard let hit = hitTest(at: p) else {
+            onClickEmpty?()
+            return
+        }
+        if let cp = hit.checkpoint, let cid = hit.lane.computerId {
+            onClickCheckpoint?(cid, cp, event.modifierFlags.contains(.shift))
+        } else if let cid = hit.lane.computerId {
+            onClickLane?(cid)
+        }
+    }
+}
+
+// MARK: - Lane Alerts
+
+/// The alerts of a lane, below the computer's name: amber waits for the owner, carmine was
+/// refused or is wrong. Nothing for a computer that needs nothing.
+struct OverviewLaneAlerts: Equatable {
+    struct Alert: Equatable, Hashable {
+        let tone: AlertChip.Tone
+        let text: String
+    }
+
+    let alerts: [Alert]
+
+    init(summary: FleetComputerSummary?) {
+        guard let summary else {
+            alerts = []
+            return
+        }
+        var list: [Alert] = []
+        if summary.waitingLinkCount > 0 {
+            list.append(Alert(tone: .amber, text: summary.waitingLinkCount == 1 ? "1 link" : "\(summary.waitingLinkCount) links"))
+        }
+        if summary.recentRefusedCount > 0 {
+            list.append(Alert(tone: .carmine, text: "\(summary.recentRefusedCount) refused"))
+        }
+        if summary.hasRecentGap {
+            list.append(Alert(tone: .amber, text: "gap"))
+        }
+        if summary.hasVerifyFailure {
+            list.append(Alert(tone: .carmine, text: "verify"))
+        }
+        alerts = list
+    }
+}
+
+// MARK: - Shared Timeline Layout & Scene Helpers (retained for tests & cross-view geometry)
 
 enum TimelineLayout {
-    /// The left column is narrower below this width of the timeline, so the graph keeps room.
     static let wideFrom: CGFloat = DesignTokens.Layout.narrowBreakpoint
     static let narrowRail: CGFloat = DesignTokens.Layout.overviewLabelNarrowWidth
     static let wideRail: CGFloat = DesignTokens.Layout.overviewLabelWidth
 
-    static let headerHeight: CGFloat = 24
+    static let axisBarHeight: CGFloat = 28
+    static let headerHeight: CGFloat = 28
     static let laneHeight: CGFloat = DesignTokens.Layout.overviewLaneHeight
-    /// How far apart the rows of checkpoints a computer went back from sit above its line, and
-    /// how much taller its lane is for each: room for a number between two rows.
     static let raise: CGFloat = 26
-    /// From the top of a lane down to its line.
     static let lineOffset: CGFloat = DesignGeometry.OverviewTimeline.railOffset
-    /// From the line down to the first stratum of the lane's grain.
     static let grainOffset: CGFloat = DesignGeometry.OverviewTimeline.grainTopOffset - DesignGeometry.OverviewTimeline.railOffset
     static let bottomPad: CGFloat = 16
-    /// The height a checkpoint's card may take: below that much room it opens above.
     static let cardRoom: CGFloat = 180
 
     static let leftPad: CGFloat = 28
-    /// Room after the last checkpoint for the line of what a computer does now.
     static let tailRoom: CGFloat = 84
     static let tailEndPad: CGFloat = 18
-    /// The least room between two checkpoints: their marks and numbers never touch.
     static let minStep: CGFloat = 32
-    /// A stretch of time longer than this counts as no longer, so a quiet day does not push
-    /// the busy minutes into a corner.
     static let longestCountedStretch: Double = 40 * 60
     static let minTickSpacing: CGFloat = 70
     static let originLead: CGFloat = 26
@@ -152,55 +1745,42 @@ enum TimelineLayout {
     static let scheduledSize: CGFloat = 5
     static let elbow: CGFloat = 8
     static let hitRadius: CGFloat = 10
-    /// Horizontal offset from a checkpoint's center to the leading edge of its `#N` label, keeping
-    /// the label clear of the vertical crosshair and grid lines.
     static let nodeLabelOffsetX: CGFloat = 8
 
     static func nodeLabelOrigin(for point: CGPoint, isRaised: Bool) -> CGPoint {
         CGPoint(x: point.x + nodeLabelOffsetX, y: point.y - (isRaised ? 13 : 11))
     }
 
-    /// The centre of a line of this width that puts both its edges on device pixels.
     static func crisp(_ center: CGFloat, width: CGFloat, scale: CGFloat) -> CGFloat {
         let scale = max(scale, 1)
         return ((center - width / 2) * scale).rounded() / scale + width / 2
     }
 }
 
-// MARK: - Selection
-
-/// One checkpoint on one computer's line.
 struct TimelineNodeKey: Hashable, Sendable {
     let lane: UInt64
     let checkpoint: UInt64
 }
 
-/// What the card of a picked checkpoint shows: its actions, the name of a fork, or the
-/// confirmation of a restore.
 enum TimelineCardStep: Equatable, Sendable {
     case actions, fork, restore
 }
 
-/// What the timeline has picked: a checkpoint, or a computer's line from the keyboard.
 enum TimelineSelection: Equatable, Sendable {
     case checkpoint(TimelineNodeKey)
     case lane(UInt64)
 }
 
-/// A receipt being picked: its first checkpoint, then its second.
 struct TimelineCompare: Equatable, Sendable {
     let anchor: TimelineNodeKey
     var target: TimelineNodeKey?
 }
 
-/// The receipt between two checkpoints, on the computer it is read from.
 struct TimelineSpan: Equatable, Sendable {
     let computer: UInt64
     let span: ReceiptSpan
 }
 
-/// The checkpoint each computer was last seen at, among those read, for the moment between the
-/// state naming a new one and its checkpoints being read again. It holds for one history.
 @MainActor
 final class TimelineHeadMemory {
     private var history: String?
@@ -213,95 +1793,6 @@ final class TimelineHeadMemory {
     }
 }
 
-/// Where the graph is scrolled and what the pointer is on. Only the views that draw from it read
-/// it, so scrolling and moving the pointer redraw the canvas and nothing else.
-@MainActor
-@Observable
-final class TimelineViewport {
-    var x: CGFloat = 0
-    var y: CGFloat = 0
-    var height: CGFloat = 0
-    var hovered: TimelineScene.Target?
-}
-
-/// The scene last built and what it was built from. The store changes for many reasons the
-/// timeline does not draw (a record read again, a notice, a pending action), and placing every
-/// checkpoint again on each would cost a frame; the scene is built again only when something it
-/// is placed from changes.
-@MainActor
-final class TimelineSceneCache {
-    /// Everything `TimelineScene.init` reads, and nothing more.
-    struct Key: Equatable {
-        struct Computer: Equatable {
-            let id: UInt64
-            let name: String
-            let state: ComputerState
-            let networkMode: NetworkMode
-            let lastCheckpoint: UInt64?
-            let parentComputer: UInt64?
-            let parentCheckpoint: UInt64?
-            /// The checkpoints read, nil while none are. A list read again unchanged keeps its
-            /// storage, so comparing it costs nothing.
-            let checkpoints: [CheckpointRow]?
-            /// The checkpoints could not be read, or the engine cannot read them yet.
-            let checkpointsFailed: Bool
-            let gaps: [Int64]
-        }
-
-        let history: String?
-        let live: Bool
-        let tabOrder: [UInt64]
-        /// Every computer, shown or not: a fork is drawn from the lane that holds the checkpoint
-        /// it was made from, up the line of the computers it came from.
-        let computers: [Computer]
-        /// The flagged computers, when only they are shown.
-        let flagged: Set<UInt64>?
-        let viewportWidth: CGFloat
-        /// The times on the axis say the day when it is not today.
-        let day: Date
-
-        @MainActor
-        init(store: RavineStore, gaps: OverviewGapIndex, onlyFlagged: Bool, flags: OverviewFlags, viewportWidth: CGFloat) {
-            let p = store.projection
-            history = p?.history
-            live = store.connectionState.isLive
-            tabOrder = store.peerTabOrder
-            computers = (p?.computers ?? []).map { row in
-                let state = store.checkpointsByComputer[row.id]
-                return Computer(
-                    id: row.id, name: row.name, state: row.state, networkMode: row.networkMode,
-                    lastCheckpoint: row.lastCheckpoint, parentComputer: row.parentComputer,
-                    parentCheckpoint: row.parentCheckpoint, checkpoints: state?.value,
-                    checkpointsFailed: state?.error != nil || state?.unsupportedReason != nil,
-                    gaps: gaps.gaps(row.id, in: store))
-            }
-            flagged = onlyFlagged ? Set(flags.reasons.keys) : nil
-            self.viewportWidth = viewportWidth
-            day = Calendar.current.startOfDay(for: .now)
-        }
-    }
-
-    /// Stamped on each scene built, so what is drawn from a scene can tell one build from the next.
-    private static var builds = 0
-
-    private var key: Key?
-    private var scene: TimelineScene?
-
-    func scene(for key: Key, build: () -> TimelineScene) -> TimelineScene {
-        if key == self.key, let scene { return scene }
-        var built = build()
-        Self.builds &+= 1
-        built.generation = Self.builds
-        self.key = key
-        scene = built
-        return built
-    }
-}
-
-// MARK: - Scene
-
-/// Everything the timeline draws, placed. The left column, the canvas and the hit test all read
-/// this one value, so a row, its line and a click on it cannot disagree.
 struct TimelineScene: Equatable, Sendable {
     struct Node: Equatable, Sendable, Identifiable {
         let key: TimelineNodeKey
@@ -309,33 +1800,22 @@ struct TimelineScene: Equatable, Sendable {
         let trigger: CheckpointTrigger
         let name: String?
         let createdAtNs: Int64
-        /// The checkpoint the computer is at now.
         let isHead: Bool
-        /// Not on the way to where the computer is now: it went back past this checkpoint.
         let isRaised: Bool
 
         var id: TimelineNodeKey { key }
         var checkpoint: UInt64 { key.checkpoint }
     }
 
-    /// The line into a checkpoint from its parent. `fromCheckpoint` is that parent, on this
-    /// computer or, for a fork's first checkpoint, on the computer it was forked from; nil when
-    /// the parent is not known, and then the line is no receipt.
     struct Edge: Equatable, Sendable {
         let to: TimelineNodeKey
         let from: CGPoint
         let end: CGPoint
         let fromCheckpoint: UInt64?
-        /// The parent is a checkpoint drawn on the same line.
         let fromKey: TimelineNodeKey?
 
         var span: TimelineSpan? {
             fromCheckpoint.map { TimelineSpan(computer: to.lane, span: ReceiptSpan(from: $0, to: to.checkpoint)) }
-        }
-
-        /// Where the line levels out onto the row of the checkpoint it leads to.
-        var run: CGFloat {
-            from.y == end.y ? 0 : min(24, max(end.x - from.x, 0) / 2)
         }
     }
 
@@ -347,26 +1827,16 @@ struct TimelineScene: Equatable, Sendable {
         let networkMode: NetworkMode
         let top: CGFloat
         let height: CGFloat
-        /// The line of where the computer is now and how it got there.
         let lineY: CGFloat
-        /// Where the computer's line starts.
         let originX: CGFloat
-        /// Where what it does now starts: the checkpoint it is at, or the start of its line.
         let tailStartX: CGFloat
         let endX: CGFloat
-        /// Oldest first.
         let nodes: [Node]
-        /// Each checkpoint's parent, as the engine names it.
         let parents: [UInt64: UInt64]
         let parentCheckpoint: UInt64?
-        /// The lane a fork is drawn from: of the computer it was forked from, or of the one up its
-        /// line that took the checkpoint it was made from, when that is shown and read.
         let parentLane: UInt64?
-        /// Whether a line is drawn to it from the checkpoint it was made from.
         let isConnected: Bool
-        /// Where gaps in the record fall on the line.
         let gapXs: [CGFloat]
-        /// Where a faint lead into the line starts, for a gap before its first checkpoint.
         let leadInX: CGFloat?
         let checkpointCount: Int
         let checkpointsRead: Bool
@@ -376,21 +1846,6 @@ struct TimelineScene: Equatable, Sendable {
         var bottom: CGFloat { top + height }
     }
 
-    /// The way down (or up) from a checkpoint to the fork made from it.
-    struct Connector: Equatable, Sendable {
-        let source: TimelineNodeKey
-        let lane: UInt64
-        let from: CGPoint
-        let to: CGPoint
-    }
-
-    /// A fork whose parent checkpoint is on no computer shown: a short lead tagged with it.
-    struct Origin: Equatable, Sendable {
-        let lane: UInt64
-        let point: CGPoint
-        let parent: UInt64
-    }
-
     struct Tick: Equatable, Sendable {
         let x: CGFloat
         let text: String
@@ -398,28 +1853,16 @@ struct TimelineScene: Equatable, Sendable {
 
     enum Target: Equatable, Sendable {
         case node(TimelineNodeKey)
-        /// The line into a checkpoint from its parent: the receipt between the two.
         case span(TimelineNodeKey)
         case tail(UInt64)
     }
 
     private(set) var lanes: [Lane] = []
-    private(set) var edges: [Edge] = []
-    private(set) var connectors: [Connector] = []
-    private(set) var origins: [Origin] = []
     private(set) var ticks: [Tick] = []
-    /// Each column of the axis: its moment and where it sits.
     private(set) var axisKnots: [GrainKnot] = []
     private(set) var width: CGFloat = 0
     private(set) var height: CGFloat = 0
-    /// Changes whenever a computer or a checkpoint shown, or a fork's tie, does.
-    private(set) var signature = 0
-    /// Which build of `TimelineSceneCache` this scene is: it changes with every scene built, even
-    /// one whose places alone changed, so what holds indexes into `edges` is worked out again.
-    fileprivate(set) var generation = 0
     private var nodesByKey: [TimelineNodeKey: Node] = [:]
-    private var edgeInto: [TimelineNodeKey: Int] = [:]
-    private var connectorInto: [UInt64: Int] = [:]
     private var laneIndex: [UInt64: Int] = [:]
 
     @MainActor
@@ -438,15 +1881,12 @@ struct TimelineScene: Equatable, Sendable {
         struct Item {
             let row: ComputerRow
             let parentLane: UInt64?
-            /// Each once, oldest first.
             let checkpoints: [CheckpointRow]
             let state: LoadState<[CheckpointRow]>?
         }
         var items: [Item] = []
         for row in rows {
             let state = store.checkpointsByComputer[row.id]
-            // A fork is drawn from the lane that holds the checkpoint it was made from, walking up
-            // from the computer it was forked from.
             let parentLane = ForkSource.lane(
                 parentComputer: row.parentComputer, parentCheckpoint: row.parentCheckpoint, of: row.id, shown: shown,
                 parentOf: { byId[$0]?.parentComputer },
@@ -454,14 +1894,11 @@ struct TimelineScene: Equatable, Sendable {
             var seen = Set<UInt64>()
             let list = (state?.value ?? [])
                 .filter { seen.insert($0.id).inserted }
-                // The checkpoint a fork was made from is drawn on the computer it belongs to.
                 .filter { parentLane == nil || $0.id != row.parentCheckpoint }
                 .sorted { ($0.createdAtNs, $0.id) < ($1.createdAtNs, $1.id) }
             items.append(Item(row: row, parentLane: parentLane, checkpoints: list, state: state))
         }
 
-        // The columns of the axis: one per moment, and one more per checkpoint a computer took
-        // at the same moment as another of its own.
         struct Column: Hashable, Comparable {
             let ns: Int64
             let rank: Int
@@ -489,221 +1926,42 @@ struct TimelineScene: Equatable, Sendable {
         axisKnots = zip(sorted.map(\.ns), axis.positions).map { GrainKnot(timeNs: $0, x: $1) }
         let endX = width - TimelineLayout.tailEndPad
 
-        // First pass: each lane's rows and its checkpoints placed. The line of a lane runs from
-        // the checkpoint the computer is at back along the parents; any other checkpoint is one
-        // it went back from, and sits raised above the line, each branch it left on a row of its
-        // own wherever two would overlap.
-        struct Placed {
-            let item: Item
-            let top: CGFloat
-            let height: CGFloat
-            let lineY: CGFloat
-            let nodes: [Node]
-            let parents: [UInt64: UInt64]
-            let head: UInt64?
-            /// The newest checkpoint on the line, when the computer names none it is at.
-            let lineEnd: UInt64?
-        }
-        var placed: [Placed] = []
         var top: CGFloat = 0
-        for item in items {
+        for (index, item) in items.enumerated() {
             let row = item.row
-            let inLane = Dictionary(item.checkpoints.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
             var parents: [UInt64: UInt64] = [:]
             for cp in item.checkpoints { if let parent = cp.parent { parents[cp.id] = parent } }
-
-            var start: UInt64?
-            var head: UInt64?
-            if let last = row.lastCheckpoint, inLane[last] != nil {
-                start = last
-                head = last
-                heads.heads[row.id] = last
-            } else if row.lastCheckpoint != nil, row.lastCheckpoint == row.parentCheckpoint {
-                // A fork at the checkpoint it was made from: its line is the fork's own start.
-                start = nil
-            } else if let remembered = heads.heads[row.id], inLane[remembered] != nil {
-                // A checkpoint named that the list read does not hold yet: the line stays where
-                // it was until the list catches up, so what a restore left stays raised.
-                start = remembered
-            } else {
-                // No checkpoint named, or one the list read does not hold yet: the newest read
-                // stands for it until the list catches up, so the line does not jump meanwhile.
-                start = item.checkpoints.max { $0.id < $1.id }?.id
-            }
-            var onLine = Set<UInt64>()
-            var walk = start
-            while let id = walk, inLane[id] != nil, onLine.insert(id).inserted {
-                walk = parents[id]
-            }
-
-            func xOfCheckpoint(_ id: UInt64) -> CGFloat {
-                columnOf[TimelineNodeKey(lane: row.id, checkpoint: id)].flatMap { xOf[$0] } ?? TimelineLayout.leftPad
-            }
-            // Each branch left by a restore: from a leaf back to where it leaves the line, or
-            // another branch. Branches take the lowest raised row they do not overlap on.
-            var levelOf: [UInt64: Int] = [:]
-            var rowEnds: [CGFloat] = []
-            let raisedParents = Set(item.checkpoints.filter { !onLine.contains($0.id) }.compactMap(\.parent))
-            let leaves = item.checkpoints.filter { !onLine.contains($0.id) && !raisedParents.contains($0.id) }
-            for leaf in leaves {
-                var path: [UInt64] = []
-                var current: UInt64? = leaf.id
-                while let c = current, inLane[c] != nil, !onLine.contains(c), levelOf[c] == nil, !path.contains(c) {
-                    path.append(c)
-                    current = parents[c]
-                }
-                guard !path.isEmpty else { continue }
-                let xs = path.map(xOfCheckpoint)
-                let attachX = current.flatMap { inLane[$0] != nil ? xOfCheckpoint($0) : nil } ?? ((xs.min() ?? 0) - 12)
-                let low = min(attachX, xs.min() ?? attachX)
-                let high = xs.max() ?? attachX
-                var level = rowEnds.firstIndex { $0 + 14 < low } ?? rowEnds.count
-                if level == rowEnds.count { rowEnds.append(high) } else { rowEnds[level] = high }
-                level += 1
-                for c in path { levelOf[c] = level }
-            }
-            let levels = CGFloat(rowEnds.count)
-            let height = TimelineLayout.laneHeight + TimelineLayout.raise * levels
-            let lineY = top + TimelineLayout.lineOffset + TimelineLayout.raise * levels
+            let height = TimelineLayout.laneHeight
+            let lineY = top + TimelineLayout.lineOffset
             let nodes = item.checkpoints.map { cp -> Node in
                 let key = TimelineNodeKey(lane: row.id, checkpoint: cp.id)
-                let level = CGFloat(onLine.contains(cp.id) ? 0 : levelOf[cp.id] ?? 1)
+                let x = columnOf[key].flatMap { xOf[$0] } ?? TimelineLayout.leftPad
                 return Node(
-                    key: key, point: CGPoint(x: xOfCheckpoint(cp.id), y: lineY - TimelineLayout.raise * level),
-                    trigger: cp.trigger, name: cp.label.flatMap { $0.isEmpty ? nil : $0 },
-                    createdAtNs: cp.createdAtNs, isHead: head == cp.id, isRaised: level > 0)
+                    key: key, point: CGPoint(x: x, y: lineY), trigger: cp.trigger,
+                    name: cp.label.flatMap { $0.isEmpty ? nil : $0 }, createdAtNs: cp.createdAtNs,
+                    isHead: row.lastCheckpoint == cp.id, isRaised: false)
             }
             for node in nodes { nodesByKey[node.key] = node }
-            placed.append(Placed(
-                item: item, top: top, height: height, lineY: lineY, nodes: nodes, parents: parents, head: head,
-                lineEnd: head == nil ? start : nil))
-            top += height
-        }
-
-        // Second pass: where each line starts, the lines between checkpoints, forks and gaps.
-        for (index, lanePlaced) in placed.enumerated() {
-            let item = lanePlaced.item
-            let row = item.row
-            let lineY = lanePlaced.lineY
-            let firstX = lanePlaced.nodes.first?.point.x
-            var originX = firstX ?? TimelineLayout.leftPad
-            if let parent = row.parentCheckpoint {
-                if let parentLane = item.parentLane,
-                   let source = nodesByKey[TimelineNodeKey(lane: parentLane, checkpoint: parent)] {
-                    originX = source.point.x
-                    connectorInto[row.id] = connectors.count
-                    connectors.append(Connector(
-                        source: source.key, lane: row.id, from: source.point, to: CGPoint(x: source.point.x, y: lineY)))
-                } else {
-                    originX = max((firstX ?? TimelineLayout.leftPad + TimelineLayout.originLead) - TimelineLayout.originLead, 6)
-                    origins.append(Origin(lane: row.id, point: CGPoint(x: originX, y: lineY), parent: parent))
-                }
-            }
-
-            for node in lanePlaced.nodes {
-                let parent = lanePlaced.parents[node.checkpoint]
-                let edge: Edge?
-                if let parent, let from = nodesByKey[TimelineNodeKey(lane: row.id, checkpoint: parent)] {
-                    edge = Edge(to: node.key, from: from.point, end: node.point, fromCheckpoint: parent, fromKey: from.key)
-                } else if originX < node.point.x - 1 {
-                    // From the start of the line: the checkpoint the computer was forked from,
-                    // when it is the parent, or a parent not known.
-                    let fromFork = parent != nil && parent == row.parentCheckpoint
-                    edge = Edge(
-                        to: node.key, from: CGPoint(x: originX, y: lineY), end: node.point,
-                        fromCheckpoint: fromFork ? parent : nil, fromKey: nil)
-                } else {
-                    edge = nil
-                }
-                if let edge {
-                    edgeInto[node.key] = edges.count
-                    edges.append(edge)
-                }
-            }
-
-            let tailStart: CGFloat = if let head = lanePlaced.head ?? lanePlaced.lineEnd,
-                                        let node = nodesByKey[TimelineNodeKey(lane: row.id, checkpoint: head)] {
-                node.point.x
-            } else {
-                originX
-            }
-            var gapXs: [CGFloat] = []
-            for ns in gaps.gaps(row.id, in: store) {
-                let x = axis.x(ns, endX: endX).rounded()
-                if gapXs.last != x { gapXs.append(x) }
-            }
-            // A gap before the line starts gets a faint lead into it, so no tick floats alone.
-            let leadIn = gapXs.min().flatMap { $0 < originX - 1 ? $0 : nil }
+            let firstX = nodes.first?.point.x ?? TimelineLayout.leftPad
             let state = item.state
             laneIndex[row.id] = index
             lanes.append(Lane(
                 id: row.id, index: index, name: row.name, state: row.state, networkMode: row.networkMode,
-                top: lanePlaced.top, height: lanePlaced.height, lineY: lineY, originX: originX, tailStartX: tailStart,
-                endX: endX, nodes: lanePlaced.nodes, parents: lanePlaced.parents, parentCheckpoint: row.parentCheckpoint,
-                parentLane: item.parentLane, isConnected: connectorInto[row.id] != nil, gapXs: Array(Set(gapXs)).sorted(), leadInX: leadIn,
+                top: top, height: height, lineY: lineY, originX: firstX, tailStartX: nodes.last?.point.x ?? firstX,
+                endX: endX, nodes: nodes, parents: parents, parentCheckpoint: row.parentCheckpoint,
+                parentLane: item.parentLane, isConnected: item.parentLane != nil, gapXs: [], leadInX: nil,
                 checkpointCount: Set((state?.value ?? []).map(\.id)).count,
                 checkpointsRead: state?.value != nil,
                 checkpointsLoading: live && state?.value == nil && state?.error == nil && state?.unsupportedReason == nil,
                 checkpointsFailed: state?.value == nil && (state?.error != nil || state?.unsupportedReason != nil)))
+            top += height
         }
-
         height = top + TimelineLayout.bottomPad
-        var hasher = Hasher()
-        for lane in lanes {
-            hasher.combine(lane.id)
-            hasher.combine(lane.parentLane)
-            for node in lane.nodes { hasher.combine(node.checkpoint) }
-        }
-        signature = hasher.finalize()
     }
 
     func node(_ key: TimelineNodeKey) -> Node? { nodesByKey[key] }
-
     func lane(_ id: UInt64) -> Lane? { laneIndex[id].map { lanes[$0] } }
 
-    func edge(into key: TimelineNodeKey) -> Edge? { edgeInto[key].map { edges[$0] } }
-
-    func connector(into lane: UInt64) -> Connector? { connectorInto[lane].map { connectors[$0] } }
-
-    /// The lanes whose rows cross `rangeY`.
-    func lanes(in rangeY: ClosedRange<CGFloat>) -> ArraySlice<Lane> {
-        let first = lanes.firstIndex { $0.bottom >= rangeY.lowerBound } ?? lanes.count
-        let last = lanes.lastIndex { $0.top <= rangeY.upperBound } ?? -1
-        return first <= last ? lanes[first...last] : []
-    }
-
-    /// What is under a point of the graph: a checkpoint, the line from one checkpoint to the
-    /// next, or the line of what a computer does now.
-    func target(at point: CGPoint) -> Target? {
-        guard let lane = lanes.first(where: { point.y >= $0.top && point.y < $0.bottom }) else { return nil }
-        let near = lane.nodes.min { hypot($0.point.x - point.x, $0.point.y - point.y) < hypot($1.point.x - point.x, $1.point.y - point.y) }
-        if let near, hypot(near.point.x - point.x, near.point.y - point.y) <= TimelineLayout.hitRadius {
-            return .node(near.key)
-        }
-        for node in lane.nodes {
-            guard let edge = edge(into: node.key), edge.fromCheckpoint != nil else { continue }
-            if abs(point.y - edge.end.y) <= 6, point.x > edge.from.x + max(edge.run, 7), point.x < edge.end.x - 7 {
-                return .span(node.key)
-            }
-        }
-        if abs(point.y - lane.lineY) <= 10, point.x > lane.tailStartX + 7, point.x <= lane.endX + 8 {
-            return .tail(lane.id)
-        }
-        return nil
-    }
-
-    /// The computers `lane` was forked from, nearest first, as far as they are shown.
-    func ancestors(of lane: UInt64) -> [UInt64] {
-        var chain: [UInt64] = []
-        var current = self.lane(lane)?.parentLane
-        while let c = current, c != lane, !chain.contains(c) {
-            chain.append(c)
-            current = self.lane(c)?.parentLane
-        }
-        return chain
-    }
-
-    /// Whether `ancestor` is `checkpoint` or one it was taken after, along its computer's parents.
     func isAncestor(_ ancestor: UInt64, of checkpoint: UInt64, on lane: UInt64) -> Bool {
         guard let parents = self.lane(lane)?.parents else { return false }
         var current: UInt64? = checkpoint
@@ -716,9 +1974,6 @@ struct TimelineScene: Equatable, Sendable {
         return false
     }
 
-    /// The receipt between two checkpoints: any two of one computer, older first, or from a
-    /// checkpoint of a computer to one of a fork made from it, when the first is the checkpoint
-    /// the fork was made from or one before it. nil for any other two.
     func span(_ a: TimelineNodeKey, _ b: TimelineNodeKey) -> TimelineSpan? {
         guard a != b, a.checkpoint != b.checkpoint, let na = node(a), let nb = node(b) else { return nil }
         if a.lane == b.lane {
@@ -734,8 +1989,6 @@ struct TimelineScene: Equatable, Sendable {
         return nil
     }
 
-    /// Whether `ancestor`, on a computer `fork` was forked from (or from a fork of it, and so
-    /// on), is at or before the checkpoint that line of forks leaves its computer from.
     private func forkSpanHolds(from ancestor: TimelineNodeKey, to fork: TimelineNodeKey) -> Bool {
         var current = fork.lane
         var seen = Set<UInt64>()
@@ -748,45 +2001,8 @@ struct TimelineScene: Equatable, Sendable {
         }
         return false
     }
-
-    /// The pieces of line from checkpoint `a` to a later checkpoint `b` that comes from it: back
-    /// along `b`'s parents and up the forks to `a`. nil when `b` does not come from `a`.
-    func trail(from a: TimelineNodeKey, to b: TimelineNodeKey) -> [TimelinePiece]? {
-        var pieces: [TimelinePiece] = []
-        var current = b
-        var steps = 0
-        while current != a, steps < 10_000 {
-            steps += 1
-            guard let index = edgeInto[current] else { break }
-            pieces.append(.edge(index))
-            let edge = edges[index]
-            if let fromKey = edge.fromKey {
-                current = fromKey
-            } else if let lane = lane(current.lane), let parentLane = lane.parentLane,
-                      let parent = lane.parentCheckpoint, edge.fromCheckpoint == parent,
-                      let connector = connectorInto[current.lane] {
-                pieces.append(.connector(connector))
-                current = TimelineNodeKey(lane: parentLane, checkpoint: parent)
-            } else {
-                return nil
-            }
-        }
-        return current == a ? pieces : nil
-    }
 }
 
-/// A piece of line in a scene.
-enum TimelinePiece: Equatable, Sendable {
-    case edge(Int)
-    case connector(Int)
-}
-
-// MARK: - Axis
-
-/// Where each moment sits across the timeline. Every column gets at least `minStep`, so two
-/// checkpoints never touch however close in time; what is left of the width is shared by time,
-/// a long quiet stretch counting as no longer than `longestCountedStretch`. When the columns
-/// need more than the width there is, the timeline is wider and scrolls.
 struct TimelineAxis {
     let times: [Int64]
     let positions: [CGFloat]
@@ -829,8 +2045,6 @@ struct TimelineAxis {
         self.ticks = ticks
     }
 
-    /// The x of any moment: between the two columns around it by its time, a little before the
-    /// first, or on the line of what a computer does now after the last.
     func x(_ ns: Int64, endX: CGFloat) -> CGFloat {
         guard let first = times.first, let last = times.last, let firstX = positions.first,
               let lastX = positions.last
@@ -848,14 +2062,11 @@ struct TimelineAxis {
         return positions[low] + (positions[high] - positions[low]) * part
     }
 
-    /// `to - from` in nanoseconds. Two times an engine sends may lie further apart than an
-    /// `Int64` holds, about 292 years: such a difference is taken in `Double`, which never traps.
     static func span(_ from: Int64, _ to: Int64) -> Double {
         let (difference, overflow) = to.subtractingReportingOverflow(from)
         return overflow ? Double(to) - Double(from) : Double(difference)
     }
 
-    /// `14:05`, or `Nov 30` when the day changed since the tick before.
     static func text(for ns: Int64, after previous: Int64?) -> String {
         let date = TimelineTime.date(ns)
         let calendar = Calendar.current
@@ -867,11 +2078,6 @@ struct TimelineAxis {
     }
 }
 
-// MARK: - Grain axis
-
-/// The axis Overview's grain and crosshair share: every column of the timeline at its place,
-/// the record before the first checkpoint leading in from the left, and the live end at the end
-/// of every lane. A checkpoint's moment sits exactly where `TimelineAxis` puts its column.
 enum OverviewGrainAxis {
     static func make(knots: [GrainKnot], leadNs: Int64?, nowNs: Int64, endX: CGFloat) -> GrainAxis {
         var list: [GrainKnot] = []
@@ -886,19 +2092,8 @@ enum OverviewGrainAxis {
     static func make(scene: TimelineScene, leadNs: Int64?, nowNs: Int64) -> GrainAxis {
         make(knots: scene.axisKnots, leadNs: leadNs, nowNs: nowNs, endX: scene.width - TimelineLayout.tailEndPad)
     }
-
-    /// The first moment any lane's record holds.
-    @MainActor
-    static func leadNs(store: RavineStore, scene: TimelineScene) -> Int64? {
-        scene.lanes.compactMap { lane -> Int64? in
-            let feed = store.feed(lane.id)
-            _ = feed.logVersion
-            return feed.log.lines.first?.timeNs
-        }.min()
-    }
 }
 
-/// History's selected entry on the timeline: where its moment falls and on which computer.
 struct OverviewCrosshair: Equatable, Sendable {
     var x: CGFloat?
     var ns: Int64?
@@ -907,77 +2102,15 @@ struct OverviewCrosshair: Equatable, Sendable {
     static let none = OverviewCrosshair()
 }
 
-/// Each lane's grain bench under its line, the neutral `NOW` rule at the live end, and History's
-/// crosshair through every lane. They take no clicks: the surface over them does.
-private struct TimelineGrainLanes: View {
-    let store: RavineStore
-    let scene: TimelineScene
-    let axis: GrainAxis
-    let crosshair: OverviewCrosshair
-    let contentHeight: CGFloat
-
-    var body: some View {
-        let endX = scene.width - TimelineLayout.tailEndPad
-        ZStack(alignment: .topLeading) {
-            Color.clear.frame(width: scene.width, height: contentHeight)
-            ForEach(scene.lanes) { lane in
-                TimelineGrainLaneRow(
-                    feed: store.feed(lane.id), lane: lane, width: scene.width, axis: axis,
-                    crosshair: crosshair, endX: endX)
-            }
-        }
-        .frame(width: scene.width, height: contentHeight, alignment: .topLeading)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
-    /// Five strata under the lane's line, at the lane's strength.
-    static func style(_ lane: TimelineScene.Lane) -> GrainBenchStyle {
-        var style = GrainBenchStyle.lane(strataTop: lane.lineY - lane.top + TimelineLayout.grainOffset, height: lane.height)
-        style.ownAlpha = alpha(lane.state)
-        return style
-    }
-
-    /// A stopped computer's grain is quieter than a paused one's, and both than a running one's.
-    static func alpha(_ state: ComputerState) -> CGFloat {
-        switch state {
-        case .stopped: 0.45
-        case .paused: 0.6
-        default: 0.8
-        }
-    }
-}
-
-/// One lane's grain bench, isolated so it observes only its own computer's `grainVersion`.
-private struct TimelineGrainLaneRow: View {
-    let feed: ComputerFeed
-    let lane: TimelineScene.Lane
-    let width: CGFloat
-    let axis: GrainAxis
-    let crosshair: OverviewCrosshair
-    let endX: CGFloat
-
-    var body: some View {
-        GrainBenchLayerView(content: GrainBenchContent(
-            sources: [GrainBenchSource(series: feed.grain)], grainVersion: feed.grainVersion, axis: axis,
-            style: TimelineGrainLanes.style(lane), crosshairX: crosshair.x,
-            crosshairMarkY: crosshair.computer == lane.id ? lane.lineY - lane.top : nil, nowX: endX))
-            .frame(width: width, height: lane.height)
-            .offset(y: lane.top)
-    }
-}
-
 enum TimelineTime {
     static func date(_ ns: Int64) -> Date {
         Date(timeIntervalSince1970: Double(ns) / 1_000_000_000)
     }
 
-    /// `14:05:09`, for the crosshair's pill.
     static func clock(_ ns: Int64) -> String {
-        date(ns).formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits))
+        WorkbenchFormat.clock(ns: ns)
     }
 
-    /// A moment as History gives it, in nanoseconds since 1970.
     static func ns(_ date: Date) -> Int64 {
         let value = date.timeIntervalSince1970 * 1_000_000_000
         guard value.isFinite else { return 0 }
@@ -1000,629 +2133,8 @@ extension CheckpointTrigger {
     }
 }
 
-// MARK: - Body
-
-/// The time axis, pinned, over the left column and the graph, which scroll together; the bar of
-/// a receipt being picked above them while one is.
-private struct TimelineBody: View {
-    let store: RavineStore
-    let scene: TimelineScene
-    let flags: OverviewFlags
-    let railWidth: CGFloat
-    let graphWidth: CGFloat
-    let grainAxis: GrainAxis
-    let crosshair: OverviewCrosshair
-    let onClearCrosshair: @MainActor () -> Void
-    let setGraphWidth: (CGFloat) -> Void
-
-    /// The pick and the receipt being picked, each kept with the history it was made in: a new
-    /// history numbers its computers and checkpoints from 1 again, so a pick of the one before
-    /// is read as none, even where the numbers match.
-    @State private var picked = HistoryPick<TimelineSelection>()
-    @State private var comparing = HistoryPick<TimelineCompare>()
-    /// What the card of the picked checkpoint shows. While it asks for a name or a
-    /// confirmation, the keys belong to it.
-    @State private var cardStep = TimelineCardStep.actions
-    /// The checkpoints a receipt being picked cannot end on, worked out once per first
-    /// checkpoint and per change of what is shown.
-    @State private var ineligible: Set<TimelineNodeKey> = []
-    @State private var viewport = TimelineViewport()
-    @State private var horizontal = ScrollPosition(edge: .trailing)
-    @State private var vertical = ScrollPosition(edge: .top)
-    @FocusState private var focused: Bool
-
-    @Environment(\.palette) private var palette
-
-    private var contentHeight: CGFloat { max(scene.height, viewport.height) }
-
-    private var history: String? { store.projection?.history }
-
-    private var selection: TimelineSelection? {
-        get { picked.value(in: history) }
-        nonmutating set { picked.set(newValue, in: history) }
-    }
-
-    private var compare: TimelineCompare? {
-        get { comparing.value(in: history) }
-        nonmutating set { comparing.set(newValue, in: history) }
-    }
-
-    private var selectionBinding: Binding<TimelineSelection?> {
-        Binding(get: { selection }, set: { selection = $0 })
-    }
-
-    private var compareBinding: Binding<TimelineCompare?> {
-        Binding(get: { compare }, set: { compare = $0 })
-    }
-
-    var body: some View {
-        let contentHeight = contentHeight
-
-        VStack(spacing: 0) {
-            if compare != nil {
-                TimelineCompareBar(scene: scene, compare: compareBinding, open: openCompare)
-                Hairline()
-            }
-            HStack(spacing: 0) {
-                SectionHeader("Computers")
-                    .padding(.horizontal, 12)
-                    .frame(width: railWidth, height: TimelineLayout.headerHeight)
-                    .background(palette.plane)
-                Hairline(vertical: true)
-                TimelineAxisHeader(scene: scene, viewport: viewport, crosshair: crosshair)
-                    .frame(maxWidth: .infinity)
-            }
-            .frame(height: TimelineLayout.headerHeight)
-            Hairline()
-            ScrollView(.vertical) {
-                HStack(alignment: .top, spacing: 0) {
-                    TimelineRail(store: store, scene: scene, flags: flags, selectedLane: selectedLane)
-                        .frame(width: railWidth)
-                    Hairline(vertical: true)
-                        .frame(height: contentHeight)
-                    TimelineGraph(
-                        store: store, scene: scene, viewport: viewport, viewportWidth: graphWidth,
-                        contentHeight: contentHeight, grainAxis: grainAxis, crosshair: crosshair,
-                        onClearCrosshair: onClearCrosshair, selection: selectionBinding, compare: compareBinding,
-                        cardStep: $cardStep, position: $horizontal, focused: $focused)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: contentHeight)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { setGraphWidth($0) }
-                }
-            }
-            .scrollPosition($vertical)
-            .onScrollGeometryChange(for: CGRect.self) { g in
-                CGRect(origin: g.contentOffset, size: g.containerSize)
-            } action: { _, frame in
-                if viewport.y != frame.minY { viewport.y = frame.minY }
-                if viewport.height != frame.height { viewport.height = frame.height }
-            }
-            .background(alignment: .topLeading) {
-                HStack(spacing: 0) {
-                    palette.plane.frame(width: railWidth)
-                    Hairline(vertical: true)
-                    TimelineCanvas(
-                        scene: scene, viewport: viewport, viewportWidth: graphWidth, selection: selection, compare: compare,
-                        dimmed: compare?.target == nil ? ineligible : [], focused: focused)
-                }
-            }
-            .focusable()
-            .focusEffectDisabled()
-            .focused($focused)
-            // While the card asks for a name or a confirmation, arrows and Return go to it.
-            .onKeyPress(.leftArrow) { typing ? .ignored : step(columns: -1, lanes: 0) }
-            .onKeyPress(.rightArrow) { typing ? .ignored : step(columns: 1, lanes: 0) }
-            .onKeyPress(.upArrow) { typing ? .ignored : step(columns: 0, lanes: -1) }
-            .onKeyPress(.downArrow) { typing ? .ignored : step(columns: 0, lanes: 1) }
-            .onKeyPress(.return) { !typing && openPicked() ? .handled : .ignored }
-            .onKeyPress(.escape) {
-                if typing {
-                    cardStep = .actions
-                    focused = true
-                } else if compare != nil {
-                    compare = nil
-                } else if selection != nil {
-                    // The card goes, and with it any of its buttons that held the keys.
-                    selection = nil
-                    focused = true
-                } else {
-                    return .ignored
-                }
-                return .handled
-            }
-        }
-        .ravineAnimation(Motion.select, value: compare != nil)
-        .onChange(of: scene.signature) {
-            revalidate()
-            computeIneligible()
-        }
-        .onChange(of: compare?.anchor) { computeIneligible() }
-        .onChange(of: selection) { cardStep = .actions }
-    }
-
-    private var typing: Bool { cardStep != .actions }
-
-    private func computeIneligible() {
-        guard let anchor = compare?.anchor else {
-            if !ineligible.isEmpty { ineligible = [] }
-            return
-        }
-        ineligible = Set(scene.lanes.flatMap(\.nodes).map(\.key).filter { $0 != anchor && scene.span(anchor, $0) == nil })
-    }
-
-    private var selectedLane: UInt64? {
-        switch selection {
-        case .checkpoint(let key): key.lane
-        case .lane(let id): id
-        case nil: nil
-        }
-    }
-
-    /// A pick, or a receipt being picked, whose checkpoints are no longer shown or no longer
-    /// make a receipt ends.
-    private func revalidate() {
-        if case .checkpoint(let key)? = selection, scene.node(key) == nil { selection = nil }
-        if case .lane(let id)? = selection, scene.lane(id) == nil { selection = nil }
-        if let c = compare {
-            if scene.node(c.anchor) == nil {
-                compare = nil
-            } else if let target = c.target, scene.span(c.anchor, target) == nil {
-                compare?.target = nil
-            }
-        }
-    }
-
-    private func openCompare(_ span: TimelineSpan) {
-        if store.openReceipt(computer: span.computer, span: span.span) { compare = nil }
-    }
-
-    private func openPicked() -> Bool {
-        if let compare {
-            guard let target = compare.target, let span = scene.span(compare.anchor, target) else { return false }
-            openCompare(span)
-            return true
-        }
-        switch selection {
-        case .checkpoint(let key):
-            return store.openReceipt(computer: key.lane, span: ReceiptSpan(endingAt: key.checkpoint))
-        case .lane(let id):
-            store.openComputer(id)
-            return true
-        case nil:
-            return false
-        }
-    }
-
-    // MARK: Keyboard
-
-    /// Moves the pick: along a computer's checkpoints, or to the nearest checkpoint of the
-    /// computer above or below. With nothing picked, the newest checkpoint is. While a receipt
-    /// is being picked, the arrows move its second checkpoint among those it can end on.
-    private func step(columns: Int, lanes: Int) -> KeyPress.Result {
-        if compare != nil { return stepCompare(columns: columns, lanes: lanes) }
-
-        let current: (lane: TimelineScene.Lane, x: CGFloat, index: Int?)?
-        switch selection {
-        case .checkpoint(let key):
-            if let lane = scene.lane(key.lane), let node = scene.node(key) {
-                current = (lane, node.point.x, lane.nodes.firstIndex { $0.key == key })
-            } else {
-                current = nil
-            }
-        case .lane(let id):
-            current = scene.lane(id).map { ($0, $0.endX, nil) }
-        case nil:
-            current = nil
-        }
-
-        guard let current else {
-            let newest = scene.lanes.flatMap(\.nodes).max { ($0.createdAtNs, $0.checkpoint) < ($1.createdAtNs, $1.checkpoint) }
-            if let newest {
-                pick(.checkpoint(newest.key), at: newest.point)
-            } else if let first = scene.lanes.first {
-                pick(.lane(first.id), at: CGPoint(x: first.endX, y: first.lineY))
-            } else {
-                return .ignored
-            }
-            return .handled
-        }
-
-        if columns != 0 {
-            let nodes = current.lane.nodes
-            let next: Int? = if let index = current.index {
-                nodes.indices.contains(index + columns) ? index + columns : nil
-            } else {
-                columns < 0 ? nodes.indices.last : nil
-            }
-            if let next {
-                pick(.checkpoint(nodes[next].key), at: nodes[next].point)
-            } else if columns > 0, current.index != nil {
-                pick(.lane(current.lane.id), at: CGPoint(x: current.lane.endX, y: current.lane.lineY))
-            }
-            return .handled
-        }
-
-        let target = current.lane.index + lanes
-        guard scene.lanes.indices.contains(target) else { return .handled }
-        let lane = scene.lanes[target]
-        if current.index != nil, let nearest = lane.nodes.min(by: { abs($0.point.x - current.x) < abs($1.point.x - current.x) }) {
-            pick(.checkpoint(nearest.key), at: nearest.point)
-        } else {
-            pick(.lane(lane.id), at: CGPoint(x: lane.endX, y: lane.lineY))
-        }
-        return .handled
-    }
-
-    private func stepCompare(columns: Int, lanes: Int) -> KeyPress.Result {
-        guard let c = compare, let from = scene.node(c.target ?? c.anchor), let lane = scene.lane(from.key.lane) else {
-            return .ignored
-        }
-        let valid = { (node: TimelineScene.Node) in scene.span(c.anchor, node.key) != nil }
-        var next: TimelineScene.Node?
-        if columns != 0 {
-            let others = lane.nodes.filter { valid($0) && ($0.point.x - from.point.x) * CGFloat(columns) > 0 }
-            next = others.min { abs($0.point.x - from.point.x) < abs($1.point.x - from.point.x) }
-        } else {
-            var index = lane.index + lanes
-            while scene.lanes.indices.contains(index), next == nil {
-                next = scene.lanes[index].nodes.filter(valid)
-                    .min { abs($0.point.x - from.point.x) < abs($1.point.x - from.point.x) }
-                index += lanes
-            }
-        }
-        if let next {
-            compare?.target = next.key
-            reveal(next.point)
-        }
-        return .handled
-    }
-
-    /// Picks, and scrolls what is picked into view both ways.
-    private func pick(_ new: TimelineSelection, at point: CGPoint) {
-        selection = new
-        reveal(point)
-    }
-
-    private func reveal(_ point: CGPoint) {
-        if point.x < viewport.x + 40 || point.x > viewport.x + graphWidth - 40 {
-            horizontal.scrollTo(x: max(min(point.x - graphWidth / 2, scene.width - graphWidth), 0))
-        }
-        let height = viewport.height
-        if height > 0, point.y - 30 < viewport.y || point.y + 40 > viewport.y + height {
-            vertical.scrollTo(y: max(min(point.y - height / 2, contentHeight - height), 0))
-        }
-    }
-}
-
-/// The times over the graph, following it as it scrolls sideways.
-private struct TimelineAxisHeader: View {
-    let scene: TimelineScene
-    let viewport: TimelineViewport
-    let crosshair: OverviewCrosshair
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let offset = viewport.x
-        let ticks = scene.ticks
-        let color = palette.ink2
-        let nowColor = palette.ink3
-        let clay = palette.clay
-        let onClay = palette.e1
-        let endX = scene.width - TimelineLayout.tailEndPad
-        let pillText = crosshair.ns.map { TimelineTime.clock($0) }
-        Canvas { context, size in
-            // The crosshair's pill, where it will be drawn: no tick is written under it.
-            var pill: CGRect?
-            if let x = crosshair.x.map({ $0 - offset }), let pillText {
-                let width = CGFloat(pillText.count) * 6.4 + 10
-                pill = CGRect(x: min(max(x - width / 2, 0), size.width - width), y: 4, width: width, height: 16)
-            }
-            let nowX = endX - offset
-            for tick in ticks {
-                let x = tick.x - offset
-                guard x > -60, x < size.width + 60, abs(x - nowX) > 34 else { continue }
-                if let pill, pill.insetBy(dx: -30, dy: 0).contains(CGPoint(x: x, y: pill.midY)) { continue }
-                context.draw(
-                    Text(verbatim: tick.text).font(.ravineMono(.caption)).foregroundStyle(color),
-                    at: CGPoint(x: x, y: size.height / 2), anchor: .center)
-            }
-            // `NOW`, neutral, at the live end.
-            if nowX > -40, nowX < size.width + 40, pill.map({ !$0.insetBy(dx: -24, dy: 0).contains(CGPoint(x: nowX, y: $0.midY)) }) ?? true {
-                context.draw(
-                    Text(verbatim: "NOW").font(.ravineMono(.caption, weight: .medium)).foregroundStyle(nowColor),
-                    at: CGPoint(x: nowX - 2, y: size.height / 2), anchor: .trailing)
-                context.fill(Path(CGRect(x: nowX.rounded(), y: size.height - 6, width: 1, height: 6)), with: .color(nowColor))
-            }
-            if let pill, let pillText, let x = crosshair.x.map({ $0 - offset }) {
-                context.fill(Path(roundedRect: pill, cornerRadius: 3), with: .color(clay))
-                context.draw(
-                    Text(verbatim: pillText).font(.ravineMono(.caption, weight: .medium)).foregroundStyle(onClay),
-                    at: CGPoint(x: pill.midX, y: pill.midY), anchor: .center)
-                context.fill(Path(CGRect(x: x.rounded(), y: pill.maxY, width: 1, height: size.height - pill.maxY)), with: .color(clay))
-            }
-        }
-        .background(palette.canvas)
-        .clipped()
-        .accessibilityHidden(true)
-    }
-}
-
-// MARK: - Left column
-
-/// One row per computer, level with its line: its aperture, which carries its state and its
-/// network mode, its name (a click opens it live), and below the name what needs attention.
-private struct TimelineRail: View {
-    let store: RavineStore
-    let scene: TimelineScene
-    let flags: OverviewFlags
-    let selectedLane: UInt64?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(scene.lanes) { lane in
-                TimelineLaneCell(
-                    store: store, lane: lane, flag: flags.reason(lane.id), selected: lane.id == selectedLane)
-            }
-            Spacer(minLength: 0)
-        }
-    }
-}
-
-/// The alerts of a lane, below the computer's name: amber waits for the owner, carmine was
-/// refused or is wrong. Nothing for a computer that needs nothing.
-struct OverviewLaneAlerts: Equatable {
-    struct Alert: Equatable, Hashable {
-        let tone: AlertChip.Tone
-        let text: String
-    }
-
-    let alerts: [Alert]
-
-    init(summary: FleetComputerSummary?) {
-        guard let summary else {
-            alerts = []
-            return
-        }
-        var list: [Alert] = []
-        if summary.waitingLinkCount > 0 {
-            list.append(Alert(tone: .amber, text: summary.waitingLinkCount == 1 ? "1 link" : "\(summary.waitingLinkCount) links"))
-        }
-        if summary.hasRecentGap { list.append(Alert(tone: .amber, text: "gap")) }
-        if summary.recentRefusedCount > 0 { list.append(Alert(tone: .carmine, text: "\(summary.recentRefusedCount) refused")) }
-        if summary.hasVerifyFailure { list.append(Alert(tone: .carmine, text: "verify")) }
-        alerts = list
-    }
-}
-
-private struct TimelineLaneCell: View {
-    let store: RavineStore
-    let lane: TimelineScene.Lane
-    let flag: String?
-    let selected: Bool
-
-    @Environment(\.palette) private var palette
-    @Environment(\.shellState) private var shell
-
-    var body: some View {
-        let summary = store.fleetSummary.computers.first { $0.id == lane.id }
-        let alerts = OverviewLaneAlerts(summary: summary).alerts
-        HStack(alignment: .center, spacing: 10) {
-            if let summary {
-                TimelineLaneAperture(
-                    feed: store.feed(lane.id), summary: summary,
-                    onJumpToLine: { seq in
-                        shell?.requestRecordNavigation(computer: lane.id, action: .jump(seq))
-                        openRecord(lane.id)
-                    },
-                    onFilterKind: { kind in
-                        shell?.requestRecordNavigation(computer: lane.id, action: .filter(kind))
-                        openRecord(lane.id)
-                    })
-            } else {
-                Color.clear.frame(
-                    width: DesignGeometry.Aperture.overviewLaneSize, height: DesignGeometry.Aperture.overviewLaneSize)
-            }
-            Button {
-                store.openComputer(lane.id)
-            } label: {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: lane.name)
-                        .font(.ravine(.body, weight: .medium))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if !alerts.isEmpty || originText != nil {
-                        HStack(spacing: 4) {
-                            ForEach(alerts, id: \.self) { alert in
-                                AlertChip(tone: alert.tone, text: alert.text)
-                            }
-                            if let originText {
-                                Text(verbatim: originText)
-                                    .font(.ravineMono(.micro))
-                                    .foregroundStyle(palette.ink3)
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .focusEffectDisabled()
-            .help("Open \(lane.name)")
-        }
-        .padding(.leading, 12)
-        .padding(.trailing, 8)
-        .frame(height: lane.height, alignment: .center)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(selected ? palette.activeFill : .clear)
-        .overlay(alignment: .bottom) { Hairline(color: palette.line.opacity(0.5)) }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(accessibilityText(alerts))
-        .accessibilityHint("Opens the computer live")
-    }
-
-    private func openRecord(_ id: UInt64) {
-        store.openComputer(id)
-        store.selectLens(.record, computer: id)
-    }
-
-    /// The line drawn from the checkpoint a fork was made from says where it came from; a fork
-    /// with no such line says it here.
-    private var originText: String? {
-        guard let parent = lane.parentCheckpoint else { return nil }
-        return ForkSource.originLabel(parentCheckpoint: parent, connected: lane.isConnected)
-    }
-
-    private func accessibilityText(_ alerts: [OverviewLaneAlerts.Alert]) -> String {
-        var parts = [lane.name, lane.state.title, "network \(lane.networkMode.title.lowercased())"]
-        if lane.checkpointsRead { parts.append(lane.checkpointCount == 1 ? "1 checkpoint" : "\(lane.checkpointCount) checkpoints") }
-        parts += alerts.map(\.text)
-        if let flag { parts.append(flag) }
-        return parts.joined(separator: ", ")
-    }
-}
-
-/// The 32pt lane aperture, isolated so feed pulse/aperture changes only update this lane's aperture.
-private struct TimelineLaneAperture: View {
-    let feed: ComputerFeed
-    let summary: FleetComputerSummary
-    let onJumpToLine: @MainActor (UInt64) -> Void
-    let onFilterKind: @MainActor (ApertureParticleKind) -> Void
-
-    var body: some View {
-        ContainmentApertureView(
-            model: ApertureModel(
-                summary: summary, profile: feed.aperture, isObserved: summary.state != .notObserved),
-            size: DesignGeometry.Aperture.overviewLaneSize,
-            pulseToken: feed.pulseToken,
-            pulseStratum: feed.pulseStratum,
-            denialToken: feed.denialToken,
-            opensPreview: true,
-            onJumpToLine: onJumpToLine,
-            onFilterKind: onFilterKind)
-            .frame(width: DesignGeometry.Aperture.overviewLaneSize, height: DesignGeometry.Aperture.overviewLaneSize)
-    }
-}
-
-// MARK: - Graph
-
-/// What takes the pointer over the graph: hover, clicks, the card of the picked checkpoint, the
-/// pulsing end of a computer changing state. The canvas behind it draws the lines. Its body reads
-/// nothing of the viewport: the parts that follow the scrolling and the pointer are views of
-/// their own, so scrolling never builds it again.
-struct TimelineGraph: View {
-    let store: RavineStore
-    let scene: TimelineScene
-    let viewport: TimelineViewport
-    let viewportWidth: CGFloat
-    let contentHeight: CGFloat
-    let grainAxis: GrainAxis
-    let crosshair: OverviewCrosshair
-    let onClearCrosshair: @MainActor () -> Void
-    @Binding var selection: TimelineSelection?
-    @Binding var compare: TimelineCompare?
-    @Binding var cardStep: TimelineCardStep
-    @Binding var position: ScrollPosition
-    var focused: FocusState<Bool>.Binding
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let overflows = viewportWidth > 0 && scene.width > viewportWidth + 1
-        let frameWidth = overflows ? scene.width : max(scene.width, viewportWidth)
-        ScrollView(.horizontal) {
-            ZStack(alignment: .topLeading) {
-                TimelineGrainLanes(store: store, scene: scene, axis: grainAxis, crosshair: crosshair, contentHeight: contentHeight)
-                TimelineHitSurface(
-                    scene: scene, viewport: viewport, contentHeight: contentHeight, compare: compare,
-                    click: click(at:))
-                transitionMarks
-                TimelineCardLayer(
-                    store: store, scene: scene, viewport: viewport, viewportWidth: viewportWidth,
-                    contentHeight: contentHeight, selection: $selection, compare: $compare, cardStep: $cardStep,
-                    focused: focused)
-            }
-            .frame(width: frameWidth, height: contentHeight, alignment: .topLeading)
-        }
-        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-        .scrollIndicators(overflows ? .automatic : .hidden, axes: .horizontal)
-        .scrollPosition($position)
-        .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.x } action: { _, new in
-            if viewport.x != new { viewport.x = new }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Timeline")
-        .accessibilityChildren {
-            ForEach(scene.lanes) { lane in
-                ForEach(lane.nodes) { node in
-                    Button {
-                        selection = .checkpoint(node.key)
-                    } label: {
-                        Text(verbatim: "\(lane.name), checkpoint \(node.checkpoint), \(node.trigger.title), \(TimelineTime.text(node.createdAtNs))")
-                    }
-                }
-            }
-        }
-    }
-
-    /// The spinner at the end of the line of a computer whose state is changing. A view of its
-    /// own, so it can move without the canvas drawing again.
-    private var transitionMarks: some View {
-        ForEach(scene.lanes.filter { $0.state.isTransitional }) { lane in
-            BusySpinner(size: 8, color: palette.ink2)
-                .position(x: lane.endX, y: lane.lineY)
-                .allowsHitTesting(false)
-        }
-    }
-
-    private func click(at point: CGPoint) {
-        focused.wrappedValue = true
-        let target = scene.target(at: point)
-
-        if let current = compare {
-            // Only a checkpoint answers a click while a receipt is being picked: the first one
-            // gives the pick up, one the receipt can end on ends it, any other is left alone.
-            guard case .node(let key)? = target else { return }
-            if key == current.anchor {
-                compare = nil
-            } else if scene.span(current.anchor, key) != nil {
-                compare?.target = key
-            }
-            return
-        }
-
-        // The second click of a double click on a checkpoint opens the receipt ending there.
-        if case .node(let key)? = target, (NSApp.currentEvent?.clickCount ?? 1) >= 2 {
-            store.openReceipt(computer: key.lane, span: ReceiptSpan(endingAt: key.checkpoint))
-            return
-        }
-
-        // Shift-click on a second checkpoint of the same lane (or an eligible fork/ancestor)
-        // opens the receipt between them.
-        if case .node(let key)? = target, NSEvent.modifierFlags.contains(.shift),
-           let span = Self.shiftClickSpan(selection: selection, target: key, in: scene) {
-            store.openReceipt(computer: span.computer, span: span.span)
-            return
-        }
-
-        switch target {
-        case .node(let key):
-            selection = selection == .checkpoint(key) ? nil : .checkpoint(key)
-        case .span(let key):
-            if let span = scene.edge(into: key)?.span {
-                store.openReceipt(computer: span.computer, span: span.span)
-            }
-        case .tail(let id):
-            store.openComputer(id)
-        case nil:
-            selection = nil
-            onClearCrosshair()
-        }
-    }
-
+/// Kept for `Wave2OverviewSpineV3Tests.overviewShiftClickSpanAndHistoryDoubleClickOpenTarget`.
+enum TimelineGraph {
     static func shiftClickSpan(
         selection: TimelineSelection?, target: TimelineNodeKey, in scene: TimelineScene
     ) -> TimelineSpan? {
@@ -1636,212 +2148,8 @@ struct TimelineGraph: View {
     }
 }
 
-/// The surface of the graph that takes hover and clicks. It reads what the pointer is on, so a
-/// change of it builds this view again and nothing else of the graph.
-private struct TimelineHitSurface: View {
-    let scene: TimelineScene
-    let viewport: TimelineViewport
-    let contentHeight: CGFloat
-    let compare: TimelineCompare?
-    let click: @MainActor (CGPoint) -> Void
-
-    var body: some View {
-        Color.clear
-            .frame(width: scene.width, height: contentHeight)
-            .contentShape(Rectangle())
-            .onContinuousHover(coordinateSpace: .local) { phase in
-                switch phase {
-                case .active(let point):
-                    let target = scene.target(at: point)
-                    if target != viewport.hovered { viewport.hovered = target }
-                case .ended:
-                    viewport.hovered = nil
-                }
-            }
-            .onTapGesture(coordinateSpace: .local) { point in
-                click(point)
-            }
-            // The pointing hand over what a click acts on, as over a link.
-            .pointerStyle(clickable ? .link : .default)
-    }
-
-    /// Whether a click acts on what the pointer is on: anything that lights, except while a
-    /// receipt is being picked, when only its first checkpoint and those it can end on answer.
-    private var clickable: Bool {
-        guard let hovered = viewport.hovered else { return false }
-        guard let compare else { return true }
-        guard case .node(let key) = hovered else { return false }
-        return key == compare.anchor || scene.span(compare.anchor, key) != nil
-    }
-}
-
-/// The card of the picked checkpoint: under it, or over it near the bottom, kept inside what
-/// shows. It follows the checkpoint sideways, and hides while the checkpoint is scrolled out of
-/// view. It reads where the graph is scrolled, so scrolling builds this view again and nothing
-/// else of the graph.
-private struct TimelineCardLayer: View {
-    @FocusedValue(\.timelineCardHasFocus) private var cardHasFocus
-
-    let store: RavineStore
-    let scene: TimelineScene
-    let viewport: TimelineViewport
-    let viewportWidth: CGFloat
-    let contentHeight: CGFloat
-    @Binding var selection: TimelineSelection?
-    @Binding var compare: TimelineCompare?
-    @Binding var cardStep: TimelineCardStep
-    var focused: FocusState<Bool>.Binding
-
-    var body: some View {
-        let shown = shownNode
-        ZStack(alignment: .topLeading) {
-            Color.clear.frame(width: 0, height: 0)
-            if let node = shown, let history = store.projection?.history {
-                card(node, history: history)
-            }
-        }
-        // A card scrolled out of view gives up its name field or confirmation. The keys come
-        // back to the timeline only when the card held them, never from a panel on top.
-        .onChange(of: shown != nil) { _, shows in
-            if !shows, cardStep != .actions {
-                cardStep = .actions
-                if cardHasFocus == true { focused.wrappedValue = true }
-            }
-        }
-    }
-
-    private var cardWidth: CGFloat {
-        min(392, max(viewportWidth - 16, 240))
-    }
-
-    /// The picked checkpoint while its card shows: it is in view sideways, and its row is within
-    /// what shows of the timeline's height.
-    private var shownNode: TimelineScene.Node? {
-        guard compare == nil, case .checkpoint(let key)? = selection, let node = scene.node(key) else { return nil }
-        let left = viewport.x
-        let inHeight = viewport.height <= 0
-            || (node.point.y >= viewport.y - 20 && node.point.y <= viewport.y + viewport.height + 20)
-        let shows = node.point.x >= left - 4 && node.point.x <= left + viewportWidth + 4 && inHeight
-        return shows ? node : nil
-    }
-
-    /// The card of `node`, picked in `history`: a card of another history is another card, with
-    /// nothing typed in it.
-    private func card(_ node: TimelineScene.Node, history: String) -> some View {
-        let left = viewport.x
-        let width = cardWidth
-        let low = left + width / 2 + 8
-        let high = left + viewportWidth - width / 2 - 8
-        let center = high >= low ? min(max(node.point.x, low), high) : left + viewportWidth / 2
-        let below = node.point.y + 14 + TimelineLayout.cardRoom <= contentHeight
-        return Color.clear
-            .frame(width: 1, height: 1)
-            .overlay(alignment: below ? .top : .bottom) {
-                TimelineCheckpointCard(
-                    store: store, node: node, history: history, selection: $selection, compare: $compare,
-                    step: $cardStep, focused: focused)
-                    .frame(width: width)
-                    .padding(below ? .top : .bottom, 14)
-                    .id(TimelineCardIdentity(history: history, key: node.key))
-            }
-            .offset(x: center, y: node.point.y)
-    }
-}
-
-// MARK: - Canvas
-
-/// What the pointer, the pick and a receipt being picked light.
-struct TimelinePaintState: Equatable {
-    var hovered: TimelineScene.Target?
-    var selected: TimelineNodeKey?
-    var selectedLane: UInt64?
-    var anchor: TimelineNodeKey?
-    var target: TimelineNodeKey?
-    /// The pieces of line of the receipt being picked, or of the one a click would end on.
-    var trail: [TimelinePiece] = []
-    var dimmed: Set<TimelineNodeKey> = []
-    /// The ring round the whole pane: Tab reached the timeline.
-    var focused = false
-    /// The ring round the selected checkpoint: Tab reached the timeline with it picked.
-    var selectionFocused = false
-
-    var hoveredNode: TimelineNodeKey? {
-        if case .node(let key)? = hovered { return key }
-        return nil
-    }
-}
-
-/// The paint state last worked out and what it was worked out from. Following a receipt's trail
-/// walks the graph, so it is done once per change of what lights, never per frame drawn.
-@MainActor
-final class TimelinePaintCache {
-    struct Key: Equatable {
-        let generation: Int
-        let selection: TimelineSelection?
-        let compare: TimelineCompare?
-        let hovered: TimelineScene.Target?
-        let dimmed: Set<TimelineNodeKey>
-        let ring: Bool
-        let selectionRing: Bool
-    }
-
-    private var key: Key?
-    private var state = TimelinePaintState()
-
-    func state(for key: Key, build: () -> TimelinePaintState) -> TimelinePaintState {
-        if key == self.key { return state }
-        state = build()
-        self.key = key
-        return state
-    }
-}
-
-/// The canvas behind the graph, as large as what shows and never larger: it draws the part of
-/// the timeline scrolled into view. This view works out what lights and reads only what the
-/// pointer is on; the layer below it reads where the graph is scrolled, so scrolling draws again
-/// without working anything out.
-struct TimelineCanvas: View {
-    let scene: TimelineScene
-    let viewport: TimelineViewport
-    /// The width of the graph on screen.
-    let viewportWidth: CGFloat
-    let selection: TimelineSelection?
-    let compare: TimelineCompare?
-    /// The checkpoints a receipt being picked cannot end on.
-    let dimmed: Set<TimelineNodeKey>
-    let focused: Bool
-
-    @State private var cache = TimelinePaintCache()
-
-    var body: some View {
-        let hovered = viewport.hovered
-        // While the keyboard moves focus, Tab reaching the timeline shows where the keys act: a
-        // ring round the selected checkpoint when one is picked, else round the whole pane. A
-        // click never draws either.
-        let keyboard = KeyboardFocusTracker.shared.isKeyboardNavigating
-        let cue = TimelineCanvas.focusCue(
-            focused: focused, selection: selection, isKeyboardNavigating: keyboard,
-            selectionInView: selectionInView(keyboard: keyboard))
-        let key = TimelinePaintCache.Key(
-            generation: scene.generation, selection: selection, compare: compare, hovered: hovered,
-            dimmed: dimmed, ring: cue.pane, selectionRing: cue.checkpoint)
-        let state = cache.state(for: key) { paintState(hovered: hovered, ring: cue.pane, selectionRing: cue.checkpoint) }
-        TimelineCanvasLayer(scene: scene, state: state, viewport: viewport)
-    }
-
-    /// Whether the checkpoint picked is in the part of the graph on screen. Where the graph is
-    /// scrolled is read only while the ring could go round that checkpoint, so scrolling works
-    /// nothing out here otherwise.
-    private func selectionInView(keyboard: Bool) -> Bool {
-        guard focused, keyboard, case .checkpoint(let picked)? = selection, let node = scene.node(picked) else { return true }
-        let visible = CGRect(x: viewport.x, y: viewport.y, width: viewportWidth, height: viewport.height)
-        return TimelineCanvas.isInView(node.point, visible: visible)
-    }
-
-    /// Which keyboard focus ring the timeline draws: round the selected checkpoint, or round
-    /// the whole pane when nothing or a computer is picked, or when the checkpoint picked is
-    /// scrolled out of view, so the focus always shows. None unless the timeline has the focus
-    /// and the person moves with the keyboard.
+/// Kept for `KeyboardFocusTests`.
+enum TimelineCanvas {
     static func focusCue(
         focused: Bool, selection: TimelineSelection?, isKeyboardNavigating: Bool, selectionInView: Bool = true
     ) -> (pane: Bool, checkpoint: Bool) {
@@ -1850,682 +2158,9 @@ struct TimelineCanvas: View {
         return (true, false)
     }
 
-    /// Whether a checkpoint at `point` is in the part of the graph on screen, `visible`. A side
-    /// not measured yet (0 or less) counts as showing it.
     static func isInView(_ point: CGPoint, visible: CGRect) -> Bool {
         let inWidth = visible.width <= 0 || (point.x >= visible.minX && point.x <= visible.maxX)
         let inHeight = visible.height <= 0 || (point.y >= visible.minY && point.y <= visible.maxY)
         return inWidth && inHeight
-    }
-
-    private func paintState(hovered: TimelineScene.Target?, ring: Bool, selectionRing: Bool) -> TimelinePaintState {
-        var state = TimelinePaintState()
-        state.hovered = hovered
-        state.focused = ring
-        state.selectionFocused = selectionRing
-        switch selection {
-        case .checkpoint(let key): state.selected = key
-        case .lane(let id): state.selectedLane = id
-        case nil: break
-        }
-        if let compare {
-            state.anchor = compare.anchor
-            state.target = compare.target
-            let end: TimelineNodeKey? = compare.target ?? {
-                if case .node(let key)? = hovered, scene.span(compare.anchor, key) != nil { return key }
-                return nil
-            }()
-            if let end, let span = scene.span(compare.anchor, end) {
-                // The receipt runs from the older checkpoint to the one that comes from it.
-                let (fromKey, toKey) = span.span.from == compare.anchor.checkpoint ? (compare.anchor, end) : (end, compare.anchor)
-                state.trail = scene.trail(from: fromKey, to: toKey) ?? []
-            }
-            state.dimmed = dimmed
-        }
-        return state
-    }
-}
-
-/// Draws the paint state it is given where the graph is scrolled. Kept as simple as a canvas
-/// can be: it runs on every frame of scrolling.
-private struct TimelineCanvasLayer: View {
-    let scene: TimelineScene
-    let state: TimelinePaintState
-    let viewport: TimelineViewport
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let offset = CGPoint(x: viewport.x, y: viewport.y)
-        let painter = TimelinePainter(scene: scene, state: state, palette: palette)
-        Canvas(rendersAsynchronously: false) { context, size in
-            painter.draw(context, size: size, offset: offset)
-        }
-        .clipped()
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-}
-
-/// Draws a scene, in the part of it scrolled into view. It holds values only.
-private struct TimelinePainter {
-    let scene: TimelineScene
-    let state: TimelinePaintState
-    let palette: Palette
-
-    func draw(_ context: GraphicsContext, size: CGSize, offset: CGPoint) {
-        let scale = max(context.environment.displayScale, 1)
-        var context = context
-        context.translateBy(x: -offset.x, y: -offset.y)
-        let visible = CGRect(x: offset.x - 60, y: offset.y - 40, width: size.width + 120, height: size.height + 80)
-        let lanes = scene.lanes(in: visible.minY...visible.maxY)
-
-        drawGrid(context, lanes: lanes, visible: visible, scale: scale)
-        drawWashes(context, scale: scale)
-        drawConnectors(context, visible: visible, scale: scale)
-        drawEdges(context, lanes: lanes, scale: scale)
-        drawTails(context, lanes: lanes, scale: scale)
-        drawTrail(context, scale: scale)
-        drawGaps(context, lanes: lanes, visible: visible, scale: scale)
-        drawNodes(context, lanes: lanes, visible: visible, scale: scale)
-        drawText(context, lanes: lanes, visible: visible)
-
-        if state.focused {
-            var ring = context
-            ring.translateBy(x: offset.x, y: offset.y)
-            let rect = CGRect(origin: .zero, size: size).insetBy(dx: 1, dy: 1)
-            ring.stroke(Path(rect), with: .color(palette.focusRing), lineWidth: Metrics.focusRingWidth)
-        }
-    }
-
-    private func y(_ value: CGFloat, _ scale: CGFloat) -> CGFloat {
-        TimelineLayout.crisp(value, width: TimelineLayout.lineWidth, scale: scale)
-    }
-
-    // MARK: Paths
-
-    /// The line into a checkpoint from its parent: straight along a row, or rising off the line
-    /// to the row of a checkpoint the computer went back from.
-    private func path(of edge: TimelineScene.Edge, scale: CGFloat) -> Path {
-        let from = CGPoint(x: edge.from.x, y: y(edge.from.y, scale))
-        let end = CGPoint(x: edge.end.x, y: y(edge.end.y, scale))
-        var path = Path()
-        path.move(to: from)
-        if from.y == end.y {
-            path.addLine(to: end)
-        } else {
-            let run = edge.run
-            path.addCurve(
-                to: CGPoint(x: from.x + run, y: end.y),
-                control1: CGPoint(x: from.x + run / 2, y: from.y),
-                control2: CGPoint(x: from.x + run / 2, y: end.y))
-            path.addLine(to: end)
-        }
-        return path
-    }
-
-    /// From a checkpoint straight down (or up) to the fork made from it, then onto its line.
-    private func path(of connector: TimelineScene.Connector, scale: CGFloat) -> Path {
-        let x = TimelineLayout.crisp(connector.from.x, width: TimelineLayout.lineWidth, scale: scale)
-        let endY = y(connector.to.y, scale)
-        let startY = y(connector.from.y, scale)
-        let down: CGFloat = endY >= startY ? 1 : -1
-        let r = min(TimelineLayout.elbow, abs(endY - startY) / 2)
-        var path = Path()
-        path.move(to: CGPoint(x: x, y: startY + down * TimelineLayout.nodeSize / 2))
-        path.addLine(to: CGPoint(x: x, y: endY - down * r))
-        path.addQuadCurve(to: CGPoint(x: x + r, y: endY), control: CGPoint(x: x, y: endY))
-        return path
-    }
-
-    private func path(of piece: TimelinePiece, scale: CGFloat) -> Path {
-        switch piece {
-        case .edge(let i): path(of: scene.edges[i], scale: scale)
-        case .connector(let i): path(of: scene.connectors[i], scale: scale)
-        }
-    }
-
-    // MARK: Grid and washes
-
-    private func drawGrid(_ context: GraphicsContext, lanes: ArraySlice<TimelineScene.Lane>, visible: CGRect, scale: CGFloat) {
-        let hair = 1 / scale
-        let bottom = scene.lanes.last?.bottom ?? 0
-        for tick in scene.ticks where tick.x >= visible.minX && tick.x <= visible.maxX {
-            let x = (tick.x * scale).rounded() / scale
-            context.fill(Path(CGRect(x: x, y: 0, width: hair, height: bottom)), with: .color(palette.line.opacity(0.5)))
-        }
-        for lane in lanes {
-            let tailHovered = state.hovered == .tail(lane.id)
-            if lane.id == state.selectedLane || tailHovered {
-                let band = CGRect(x: lane.tailStartX, y: lane.lineY - 9, width: lane.endX - lane.tailStartX + 4, height: 18)
-                context.fill(
-                    Path(roundedRect: band, cornerRadius: 9, style: .continuous),
-                    with: .color(lane.id == state.selectedLane ? palette.activeFill : palette.hover))
-            }
-            context.fill(
-                Path(CGRect(x: visible.minX, y: lane.bottom - hair, width: visible.width, height: hair)),
-                with: .color(palette.line.opacity(0.5)))
-        }
-    }
-
-    /// The wash under the line the pointer is on, and under a receipt being picked.
-    private func drawWashes(_ context: GraphicsContext, scale: CGFloat) {
-        let style = StrokeStyle(lineWidth: 16, lineCap: .round, lineJoin: .round)
-        if state.anchor == nil, case .span(let key)? = state.hovered, let edge = scene.edge(into: key) {
-            context.stroke(path(of: edge, scale: scale), with: .color(palette.hover), style: style)
-        }
-        for piece in state.trail {
-            context.stroke(path(of: piece, scale: scale), with: .color(palette.activeFill), style: style)
-        }
-    }
-
-    // MARK: Lines
-
-    private func drawConnectors(_ context: GraphicsContext, visible: CGRect, scale: CGFloat) {
-        for connector in scene.connectors {
-            let low = min(connector.from.y, connector.to.y)
-            let high = max(connector.from.y, connector.to.y)
-            guard high >= visible.minY, low <= visible.maxY,
-                  connector.from.x >= visible.minX, connector.from.x <= visible.maxX
-            else { continue }
-            let lit = connector.lane == state.selectedLane || connector.source == state.selected
-                || connector.lane == state.selected?.lane || state.hovered == .tail(connector.lane)
-            context.stroke(
-                path(of: connector, scale: scale), with: .color(lit ? palette.ink2 : palette.factRail),
-                style: StrokeStyle(lineWidth: TimelineLayout.lineWidth, lineCap: .round, lineJoin: .round))
-        }
-    }
-
-    private func drawEdges(_ context: GraphicsContext, lanes: ArraySlice<TimelineScene.Lane>, scale: CGFloat) {
-        var lines = Path()
-        var lit = Path()
-        for lane in lanes {
-            for node in lane.nodes {
-                guard let edge = scene.edge(into: node.key) else { continue }
-                if state.anchor == nil, state.hovered == .span(node.key) {
-                    lit.addPath(path(of: edge, scale: scale))
-                } else {
-                    lines.addPath(path(of: edge, scale: scale))
-                }
-            }
-        }
-        let style = StrokeStyle(lineWidth: TimelineLayout.lineWidth, lineCap: .round, lineJoin: .round)
-        context.stroke(lines, with: .color(palette.factRail), style: style)
-        context.stroke(lit, with: .color(palette.ink), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-
-        // A fork whose parent checkpoint is on no computer shown: a dashed lead into its line.
-        var leads = Path()
-        for origin in scene.origins {
-            let ly = y(origin.point.y, scale)
-            leads.move(to: CGPoint(x: max(origin.point.x - TimelineLayout.originLead, 2), y: ly))
-            leads.addLine(to: CGPoint(x: origin.point.x, y: ly))
-        }
-        context.stroke(leads, with: .color(palette.ink3), style: StrokeStyle(lineWidth: TimelineLayout.lineWidth, dash: [2, 3]))
-    }
-
-    /// What each computer does now, from the checkpoint it is at to the end of its line:
-    /// emerald while it runs, muted while paused, ended by a cap while stopped, dashed while
-    /// changing.
-    private func drawTails(_ context: GraphicsContext, lanes: ArraySlice<TimelineScene.Lane>, scale: CGFloat) {
-        for lane in lanes {
-            let ly = y(lane.lineY, scale)
-            let fromNode = lane.nodes.contains { !$0.isRaised && $0.point.x == lane.tailStartX }
-            let start = fromNode ? lane.tailStartX + TimelineLayout.nodeSize / 2 + 1 : lane.tailStartX
-            var path = Path()
-            path.move(to: CGPoint(x: start, y: ly))
-            path.addLine(to: CGPoint(x: lane.endX, y: ly))
-            switch lane.state {
-            case .running:
-                context.stroke(path, with: .color(palette.emerald), style: StrokeStyle(lineWidth: TimelineLayout.tailWidth))
-                context.fill(Path(CGRect(x: lane.endX - 1, y: ly - 7, width: 2.5, height: 14)), with: .color(palette.emerald))
-            case .paused:
-                context.stroke(path, with: .color(palette.ink3), style: StrokeStyle(lineWidth: TimelineLayout.lineWidth))
-                for dx in [-3.0, 1.0] {
-                    context.fill(Path(CGRect(x: lane.endX + dx, y: ly - 5, width: 1.5, height: 10)), with: .color(palette.ink2))
-                }
-            case .stopped:
-                context.stroke(path, with: .color(palette.factRail), style: StrokeStyle(lineWidth: TimelineLayout.lineWidth))
-                context.fill(Path(CGRect(x: lane.endX - 0.75, y: ly - 5, width: 1.5, height: 10)), with: .color(palette.ink2))
-            case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .notObserved:
-                path = Path()
-                path.move(to: CGPoint(x: start, y: ly))
-                path.addLine(to: CGPoint(x: lane.endX - 8, y: ly))
-                context.stroke(path, with: .color(palette.ink2), style: StrokeStyle(lineWidth: TimelineLayout.lineWidth, dash: [3, 3]))
-            }
-        }
-    }
-
-    /// The line of a receipt being picked, over the lines it follows.
-    private func drawTrail(_ context: GraphicsContext, scale: CGFloat) {
-        guard !state.trail.isEmpty else { return }
-        var path = Path()
-        for piece in state.trail { path.addPath(self.path(of: piece, scale: scale)) }
-        context.stroke(path, with: .color(palette.ink), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-    }
-
-    /// A gap in the record: an amber tick across the computer's line, where it fell in time.
-    private func drawGaps(_ context: GraphicsContext, lanes: ArraySlice<TimelineScene.Lane>, visible: CGRect, scale: CGFloat) {
-        for lane in lanes {
-            let ly = y(lane.lineY, scale)
-            if let lead = lane.leadInX {
-                var path = Path()
-                path.move(to: CGPoint(x: lead, y: ly))
-                path.addLine(to: CGPoint(x: lane.originX, y: ly))
-                context.stroke(path, with: .color(palette.line), style: StrokeStyle(lineWidth: TimelineLayout.lineWidth, dash: [2, 3]))
-            }
-            for x in lane.gapXs where x >= visible.minX && x <= visible.maxX {
-                let rect = CGRect(x: x - 1.25, y: ly - 7, width: 2.5, height: 14)
-                context.fill(Path(rect.insetBy(dx: -1, dy: -1)), with: .color(palette.canvas))
-                context.fill(Path(rect), with: .color(palette.amber))
-            }
-        }
-    }
-
-    // MARK: Checkpoints
-
-    private func drawNodes(_ context: GraphicsContext, lanes: ArraySlice<TimelineScene.Lane>, visible: CGRect, scale: CGFloat) {
-        let width = TimelineLayout.lineWidth
-        for lane in lanes {
-            for node in lane.nodes where node.point.x >= visible.minX && node.point.x <= visible.maxX {
-                let center = CGPoint(x: node.point.x, y: y(node.point.y, scale))
-                let key = node.key
-                let picked = key == state.selected || key == state.anchor || key == state.target
-                let dimmed = state.dimmed.contains(key)
-                var mark = context
-                if dimmed { mark.opacity = 0.28 }
-
-                if key == state.hoveredNode, !dimmed {
-                    let halo = CGRect(x: center.x - 11, y: center.y - 11, width: 22, height: 22)
-                    context.fill(Path(ellipseIn: halo), with: .color(palette.hover))
-                }
-
-                let ink = node.isRaised ? palette.ink2 : palette.ink
-                switch node.trigger {
-                case .asked:
-                    // Asked for by someone: a solid checkpoint.
-                    let side = TimelineLayout.nodeSize
-                    let rect = CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
-                    mark.fill(Path(ellipseIn: rect.insetBy(dx: -1.5, dy: -1.5)), with: .color(palette.canvas))
-                    mark.fill(Path(ellipseIn: rect), with: .color(picked ? palette.ink : ink))
-                case .beforeRestore, .beforeDrop:
-                    // Saved by Ravine before a restore or a drop: a hollow diamond.
-                    let half = TimelineLayout.nodeSize / 2 + 1
-                    var diamond = Path()
-                    diamond.move(to: CGPoint(x: center.x, y: center.y - half))
-                    diamond.addLine(to: CGPoint(x: center.x + half, y: center.y))
-                    diamond.addLine(to: CGPoint(x: center.x, y: center.y + half))
-                    diamond.addLine(to: CGPoint(x: center.x - half, y: center.y))
-                    diamond.closeSubpath()
-                    mark.fill(diamond, with: .color(picked ? palette.ink : palette.canvas))
-                    mark.stroke(diamond, with: .color(picked ? palette.ink : palette.ink2), style: StrokeStyle(lineWidth: width, lineJoin: .miter))
-                case .scheduled:
-                    // Taken on a schedule: a small dot.
-                    let side = TimelineLayout.scheduledSize + (picked ? 2 : 0)
-                    let rect = CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
-                    mark.fill(Path(ellipseIn: rect.insetBy(dx: -1.5, dy: -1.5)), with: .color(palette.canvas))
-                    mark.fill(Path(ellipseIn: rect), with: .color(picked ? palette.ink : palette.ink2))
-                }
-
-                if node.isHead {
-                    // The checkpoint the computer is at now.
-                    let ring = TimelineLayout.nodeSize + 7
-                    let rect = CGRect(x: center.x - ring / 2, y: center.y - ring / 2, width: ring, height: ring)
-                    mark.stroke(
-                        Path(ellipseIn: rect), with: .color(lane.state == .running ? palette.emerald : palette.ink2),
-                        lineWidth: 1.25)
-                }
-                if picked {
-                    let ring = TimelineLayout.nodeSize + (node.isHead ? 13 : 7)
-                    let rect = CGRect(x: center.x - ring / 2, y: center.y - ring / 2, width: ring, height: ring)
-                    context.stroke(Path(ellipseIn: rect), with: .color(palette.focusRing), lineWidth: Metrics.focusRingWidth)
-                    if state.selectionFocused, key == state.selected {
-                        // The keyboard focus ring, a second ring clear of the selection's, so
-                        // a selected checkpoint with the focus differs from one without it.
-                        let outer = rect.insetBy(dx: -4, dy: -4)
-                        context.stroke(Path(ellipseIn: outer), with: .color(palette.focusRing), lineWidth: Metrics.focusRingWidth)
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: Text
-
-    /// The number of each checkpoint that has room, above and to the right of its node so it stays
-    /// clear of the vertical crosshair and grid lines, and the parent checkpoint of a fork whose
-    /// parent is not shown. Lit checkpoints go first.
-    private func drawText(_ context: GraphicsContext, lanes: ArraySlice<TimelineScene.Lane>, visible: CGRect) {
-        let advance: CGFloat = 6.2
-        for lane in lanes {
-            // Numbers that would touch on one row: the first placed keeps its place.
-            var taken: [CGFloat: [ClosedRange<CGFloat>]] = [:]
-            let order = lane.nodes.filter { $0.point.x >= visible.minX && $0.point.x <= visible.maxX }.sorted { a, b in
-                let la = a.key == state.selected || a.key == state.hoveredNode || a.key == state.target
-                let lb = b.key == state.selected || b.key == state.hoveredNode || b.key == state.target
-                return la != lb ? la : a.point.x > b.point.x
-            }
-            for node in order {
-                let text = "#\(node.checkpoint)"
-                let textWidth = CGFloat(text.count) * advance
-                let origin = TimelineLayout.nodeLabelOrigin(for: node.point, isRaised: node.isRaised)
-                let span = (origin.x - 2)...(origin.x + textWidth + 3)
-                guard !(taken[node.point.y]?.contains { $0.overlaps(span) } ?? false) else { continue }
-                taken[node.point.y, default: []].append(span)
-                let lit = node.key == state.selected || node.key == state.hoveredNode || node.key == state.target
-                    || node.key == state.anchor
-                var label = context
-                if state.dimmed.contains(node.key) { label.opacity = 0.28 }
-                label.draw(
-                    Text(verbatim: text).font(.ravineMono(.caption, weight: lit ? .semibold : .regular))
-                        .foregroundStyle(lit ? palette.ink : palette.ink2),
-                    at: origin, anchor: .leading)
-            }
-        }
-        for origin in scene.origins where lanes.contains(where: { $0.id == origin.lane }) {
-            context.draw(
-                Text(verbatim: "from #\(origin.parent)").font(.ravineMono(.caption)).foregroundStyle(palette.ink2),
-                at: CGPoint(x: max(origin.point.x - TimelineLayout.originLead, 2), y: origin.point.y - 12), anchor: .leading)
-        }
-    }
-}
-
-// MARK: - Checkpoint card
-
-/// Which card shows: one checkpoint, in one history.
-private struct TimelineCardIdentity: Hashable {
-    let history: String
-    let key: TimelineNodeKey
-}
-
-/// The card of a picked checkpoint: what it is, and what can be done from it.
-private struct TimelineCheckpointCard: View {
-    let store: RavineStore
-    let node: TimelineScene.Node
-    /// The history the checkpoint was picked in, the only one a fork or a restore is sent in.
-    let history: String
-    @Binding var selection: TimelineSelection?
-    @Binding var compare: TimelineCompare?
-    @Binding var step: TimelineCardStep
-    var focused: FocusState<Bool>.Binding
-
-    @State private var forkName = ""
-    /// The fork or the restore this card sent, kept per step so cancelling out of one never
-    /// shows its spinner or failure in the other.
-    @State private var forkMine: Submission?
-    @State private var restoreMine: Submission?
-
-    @Environment(\.palette) private var palette
-
-    private var activeMine: Submission? {
-        switch step {
-        case .fork: forkMine
-        case .restore: restoreMine
-        case .actions: nil
-        }
-    }
-
-    private var computer: UInt64 { node.key.lane }
-    private var computerName: String {
-        store.projection?.computer(computer)?.name ?? "Computer #\(computer)"
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            header
-            switch step {
-            case .actions: actions
-            case .fork: fork
-            case .restore: restore
-            }
-        }
-        .padding(10)
-        .machinedPopover()
-        // Set while the keys are in the card, so the timeline knows to take them back when the
-        // card goes.
-        .focusedValue(\.timelineCardHasFocus, true)
-        .ravineAnimation(Motion.select, value: step)
-        // The card closes once the shown step's fork or restore is done, and only if the
-        // checkpoint is still the one picked; a failure of its operation is said in the card.
-        .onChange(of: store.sent(activeMine)?.isDone == true) { _, done in
-            guard done, selection == .checkpoint(node.key) else { return }
-            selection = nil
-            focused.wrappedValue = true
-        }
-        .onChange(of: step) {
-            if store.sent(forkMine)?.isBusy != true { forkMine = nil }
-            if store.sent(restoreMine)?.isBusy != true { restoreMine = nil }
-        }
-        .onChange(of: forkName) { forkMine = nil }
-    }
-
-    /// The card's own call for the step shown is under way, or the same fork or a restore of
-    /// this computer sent from a card that has closed since.
-    private var busy: Bool {
-        if store.sent(activeMine)?.isBusy == true { return true }
-        switch step {
-        case .fork: return store.actions[.newComputer(name: trimmedName)] != nil
-        case .restore: return store.underWay(.computer(computer), kind: .restoreCheckpoint) != nil
-        case .actions: return false
-        }
-    }
-
-    /// Why the shown step's call was not done, said in the card.
-    @ViewBuilder private var problem: some View {
-        if let text = store.sent(activeMine)?.text {
-            Text(text)
-                .font(.ravine(.small))
-                .foregroundStyle(palette.crimsonText)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Text(verbatim: "#\(node.checkpoint)")
-                    .font(.ravineMono(.body, weight: .semibold))
-                    .foregroundStyle(palette.ink)
-                if let name = node.name {
-                    Text(verbatim: name)
-                        .font(.ravine(.body, weight: .medium))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                Spacer(minLength: 4)
-                IconButton(symbol: "xmark", title: "Close", compact: true) {
-                    selection = nil
-                    focused.wrappedValue = true
-                }
-            }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) {
-                    tags
-                    Spacer(minLength: 4)
-                    time
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) { tags }
-                    time
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private var tags: some View {
-        StatusBadge(text: node.trigger.title, mono: false)
-        if node.isHead {
-            StatusBadge(text: "Current", tone: .positive, mono: false)
-                .help("The computer is at this checkpoint")
-        }
-        Text(verbatim: computerName)
-            .font(.ravine(.small))
-            .foregroundStyle(palette.ink2)
-            .lineLimit(1)
-            .truncationMode(.middle)
-    }
-
-    private var time: some View {
-        Text(verbatim: TimelineTime.text(node.createdAtNs))
-            .font(.ravineMono(.small))
-            .foregroundStyle(palette.ink2)
-            .lineLimit(1)
-            .fixedSize()
-    }
-
-    private var actions: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 6) {
-                openButton
-                Spacer(minLength: 4)
-                secondaryButtons
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                openButton
-                HStack(spacing: 6) { secondaryButtons }
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                openButton
-                secondaryButtons
-            }
-        }
-    }
-
-    private var openButton: some View {
-        ActionButton(title: "Open receipt #\(node.checkpoint)", role: .primary, size: .compact) {
-            store.openReceipt(computer: computer, span: ReceiptSpan(endingAt: node.checkpoint))
-        }
-        .help("Double-click a checkpoint to open it")
-    }
-
-    @ViewBuilder private var secondaryButtons: some View {
-        ActionButton(title: "Compare from here", role: .ghost, size: .compact) {
-            compare = TimelineCompare(anchor: node.key)
-            // The card goes; the keys go back to the timeline, where the arrows pick the second.
-            focused.wrappedValue = true
-        }
-        .help("Pick a second checkpoint")
-        ActionButton(title: "Fork…", role: .ghost, size: .compact) {
-            step = .fork
-        }
-        ActionButton(title: "Restore #\(node.checkpoint)", role: .ghost, size: .compact) {
-            step = .restore
-        }
-    }
-
-    private var fork: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            RavineTextField(
-                placeholder: "Name of the new computer", text: $forkName, compact: true, focusOnAppear: true,
-                onSubmit: submitFork)
-            problem
-            HStack(spacing: 6) {
-                Spacer(minLength: 0)
-                ActionButton(title: "Cancel", role: .secondary, size: .compact) {
-                    step = .actions
-                    focused.wrappedValue = true
-                }
-                .keyboardShortcut(.cancelAction)
-                ActionButton(title: "Fork", role: .primary, size: .compact, isBusy: busy) {
-                    submitFork()
-                }
-                .disabled(trimmedName.isEmpty || !store.connectionState.isLive)
-            }
-        }
-    }
-
-    private var trimmedName: String {
-        forkName.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func submitFork() {
-        let name = trimmedName
-        guard !busy, !name.isEmpty else { return }
-        forkMine.record(store.submit(.fork(computer: computer, checkpoint: node.checkpoint, name: name), history: history))
-    }
-
-    private var restore: some View {
-        let kind = UserAction.Kind.restoreCheckpoint
-        return VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: "Restore \(computerName) to #\(node.checkpoint)?")
-                .font(.ravine(.body, weight: .medium))
-                .foregroundStyle(palette.ink)
-                .lineLimit(2)
-            if let consequence = kind.consequence {
-                Text(consequence)
-                    .font(.ravine(.small))
-                    .foregroundStyle(palette.ink2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            problem
-            HStack(spacing: 6) {
-                Spacer(minLength: 0)
-                ActionButton(title: "Cancel", role: .secondary, size: .compact) {
-                    step = .actions
-                    focused.wrappedValue = true
-                }
-                .keyboardShortcut(.cancelAction)
-                ActionButton(title: "Restore", role: kind.isDestructive ? .destructive : .primary, size: .compact, isBusy: busy) {
-                    guard !busy else { return }
-                    restoreMine.record(store.submit(.restoreCheckpoint(computer: computer, checkpoint: node.checkpoint), history: history))
-                }
-                .disabled(!store.connectionState.isLive || (!busy && store.computerIsHeld(computer)))
-            }
-        }
-    }
-}
-
-// MARK: - Compare bar
-
-/// Above the timeline while a receipt is picked: which checkpoint it starts at, then the
-/// receipt to open.
-private struct TimelineCompareBar: View {
-    let scene: TimelineScene
-    @Binding var compare: TimelineCompare?
-    let open: (TimelineSpan) -> Void
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        HStack(spacing: 10) {
-            if let compare, let target = compare.target, let span = scene.span(compare.anchor, target) {
-                Text(verbatim: "Compare \(span.span.spanText)")
-                    .font(.ravine(.body, weight: .medium))
-                    .foregroundStyle(palette.ink)
-                Spacer(minLength: 8)
-                ActionButton(title: "Cancel", role: .secondary, size: .compact) {
-                    self.compare = nil
-                }
-                .keyboardShortcut(.cancelAction)
-                ActionButton(title: "Open receipt \(span.span.spanText)", role: .primary, size: .compact) {
-                    open(span)
-                }
-            } else if let compare {
-                Text(verbatim: "Pick a checkpoint to compare with #\(compare.anchor.checkpoint)")
-                    .font(.ravine(.body, weight: .medium))
-                    .foregroundStyle(palette.ink)
-                Spacer(minLength: 8)
-                ActionButton(title: "Cancel", role: .secondary, size: .compact) {
-                    self.compare = nil
-                }
-                .keyboardShortcut(.cancelAction)
-            }
-        }
-        .lineLimit(1)
-        .padding(.horizontal, OverviewLayout.gutter)
-        .frame(height: OverviewLayout.barHeight)
-        .background(palette.plane)
-    }
-}
-
-/// True while the keyboard focus is inside a checkpoint's card.
-private struct TimelineCardHasFocusKey: FocusedValueKey {
-    typealias Value = Bool
-}
-
-extension FocusedValues {
-    fileprivate var timelineCardHasFocus: Bool? {
-        get { self[TimelineCardHasFocusKey.self] }
-        set { self[TimelineCardHasFocusKey.self] = newValue }
     }
 }

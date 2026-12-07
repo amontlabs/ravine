@@ -635,6 +635,8 @@ struct RavineTextField: View {
     /// Shows a button that empties the field while it has text.
     var clearable: Bool = false
     var focusOnAppear: Bool = false
+    /// When true, Escape blurs this field without closing the enclosing dock (`index.html:3705-3707`).
+    var blurOnEscape: Bool = false
     /// Set on the text field alone, not on its Clear button.
     var accessibilityIdentifier: String?
     var onSubmit: (@MainActor () -> Void)?
@@ -663,6 +665,12 @@ struct RavineTextField: View {
                     .tint(palette.ink)
                     .focused($focused)
                     .onSubmit { onSubmit?() }
+                    .onKeyPress(.escape) {
+                        guard blurOnEscape else { return .ignored }
+                        focused = false
+                        ShellState.releaseDismissedPanelFocus()
+                        return .handled
+                    }
                     .accessibilityLabel(placeholder)
                     .accessibilityIdentifier(ifSet: accessibilityIdentifier)
             }

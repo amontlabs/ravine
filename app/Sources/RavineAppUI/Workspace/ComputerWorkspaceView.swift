@@ -21,17 +21,41 @@ enum WorkspaceMetrics {
 
 // MARK: - Workspace
 
-/// One computer's spine spans the lenses and the shared Boundary and Secrets dock.
+/// One computer's 58pt Optical Spine spans the single-bar 36pt workspace lenses and the smooth
+/// sliding Boundary / Secrets dock.
 struct ComputerWorkspaceView: View {
     let store: RavineStore
     let computerId: UInt64
     let onOpenSecrets: () -> Void
 
-    @State private var width: CGFloat = 0
+    @State private var isNarrow = false
+    @State private var isNarrowDock = false
     @State private var navigation: RecorderNavigation?
+    @State private var lensStepEvent: LensStepEvent?
     @State private var lastReceipt: ReceiptSpan?
     @State private var takeCheckpointTrigger: UUID?
+    @State private var verifyTrigger: UUID?
+    @State private var copyReceiptTrigger: UUID?
+    @State private var exportReceiptTrigger: UUID?
     @State private var focusFilterTarget: FocusFilterTarget?
+    @State private var filterFocusTrigger: UUID?
+    @State private var filterText: String = ""
+    @State private var selectedKinds: Set<RecordKindFilter>? = nil
+    @State private var foldToggleTrigger: UUID?
+    @State private var recordSelectedSpan: SelectedRecordTimeSpan?
+    @State private var lensSelectedSpan: SelectedRecordTimeSpan?
+    @State private var lensCounts = LensCounts()
+    @State private var fallbackCountCache = WorkspaceLensCountCache()
+    @State private var hasRecordCount = false
+    @State private var hasDiffCount = false
+    @State private var hasNetworkCount = false
+    @State private var hasTrafficCount = false
+    @State private var diffPathRequest: String?
+    @State private var networkHostRequest: String?
+    @State private var trafficConvRequest: String?
+    @State private var renderedDock: DockContent?
+    @State private var mountedTracerDock: DockContent?
+
     @Environment(\.palette) private var palette
     @Environment(\.shellState) private var shell
 
@@ -53,16 +77,28 @@ struct ComputerWorkspaceView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .background(palette.canvas, ignoresSafeAreaEdges: [])
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .background(palette.e1, ignoresSafeAreaEdges: [])
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            let nextNarrow = size.width > 0 && size.width < Metrics.narrowBreakpoint
+            let nextNarrowDock = size.width > 0 && size.width < Metrics.narrowDockBreakpoint
+            if isNarrow != nextNarrow { isNarrow = nextNarrow }
+            if isNarrowDock != nextNarrowDock { isNarrowDock = nextNarrowDock }
+            shell?.isNarrowDock = nextNarrowDock
+        }
         .task(id: WorkspaceReload(id: computerId, store: store)) {
             guard store.connectionState.isLive else { return }
             await store.loadCheckpoints(computer: computerId)
-            // A fork's base checkpoint bounds its first receipt.
-            guard let parent = store.projection?.computer(computerId)?.parentComputer,
-                  store.projection?.computer(parent) != nil, store.checkpointsByComputer[parent]?.value == nil
-            else { return }
-            await store.loadCheckpoints(computer: parent)
+            // Load ancestor checkpoints and records so forked timelines and receipt cuts populate cleanly.
+            let ancestors = ReceiptCut.ancestors(of: computerId, store: store)
+            for ancestor in ancestors {
+                guard !Task.isCancelled, store.connectionState.isLive else { return }
+                if store.projection?.computer(ancestor) != nil, store.checkpointsByComputer[ancestor]?.value == nil {
+                    await store.loadCheckpoints(computer: ancestor)
+                }
+                if store.recordsByComputer[ancestor]?.value == nil {
+                    await store.loadRecords(computer: ancestor)
+                }
+            }
         }
     }
 
@@ -72,55 +108,216 @@ struct ComputerWorkspaceView: View {
         let failure = store.feed(computerId).verifyFailure
         let host = DockHost.computer(computerId)
         let dock = shell?.dock(for: host)
+        let narrow = isNarrow
+        let narrowDock = isNarrowDock
+        let effectiveInspectorOpen = (shell?.isInspectorOpen(computer: computerId, lens: lens) ?? (lens != .record))
+            && !(narrowDock && dock != nil)
+        let activeSelectedSpan = lens == .record ? recordSelectedSpan : lensSelectedSpan
+        let displayCounts = resolvedLensCounts(scope: scope, lens: lens)
         let receiptKey: ReceiptKey? = if case .receipt(let span) = scope {
             WorkspaceScoping.receiptKey(computer: computerId, span: span)
         } else {
             nil
         }
+
         return VStack(spacing: 0) {
             CheckpointSpineView(
-                store: store, computer: computer, scope: scope, activeLens: lens,
+                store: store,
+                computer: computer,
+                scope: scope,
+                activeLens: lens,
+                selectedLineSpan: activeSelectedSpan,
+                boundaryOpen: dock == .boundary,
+                onToggleBoundary: { shell?.toggleBoundary(for: computerId) },
                 onJumpToLine: { navigateRecord(.jump($0)) },
-                onFilterKind: { navigateRecord(.filter($0)) },
-                takeCheckpointTrigger: takeCheckpointTrigger)
-            if let failure {
-                VerifyFailedStrip(pin: failure, store: store, computerId: computerId) { seq in
-                    store.returnToLive(computer: computerId)
-                    navigateRecord(.jump(seq))
-                }
-            }
-            if let receiptKey {
-                ReceiptNoticeBand(store: store, key: receiptKey)
-            }
+                onFilterKind: { kind in
+                    selectedKinds = [RecordKindFilter(particle: kind)]
+                    store.selectLens(.record, computer: computerId)
+                },
+                takeCheckpointTrigger: takeCheckpointTrigger,
+                verifyTrigger: verifyTrigger,
+                copyReceiptTrigger: copyReceiptTrigger,
+                exportReceiptTrigger: exportReceiptTrigger)
+
             HStack(spacing: 0) {
-                VStack(spacing: 0) {
+                // Full-height 3-column workbench layout (`listcol(lensbar + list) | 340pt insp | 360pt dock`):
+                // each lens renders its own full-height 340pt Inspector beside its top-padded list column,
+                // while one persistent WorkspaceLensBar spans ONLY the list column and narrows smoothly
+                // with `Motion.select` so LensBar, Inspector header, and Dock header align on one 36pt line.
+                ZStack(alignment: .topLeading) {
+                    ZStack {
+                        FlightRecorderView(
+                            store: store, computerId: computerId, scope: scope, isActive: lens == .record,
+                            navigation: navigation, focusFilterTrigger: focusFilterTarget?.trigger(for: .record),
+                            externalSearch: filterText, allowedKinds: selectedKinds,
+                            showsInspector: effectiveInspectorOpen, foldToggleTrigger: foldToggleTrigger,
+                            onSelectionSpanChange: { recordSelectedSpan = $0 },
+                            onRecordCountChange: {
+                                lensCounts.record = $0
+                                hasRecordCount = true
+                            },
+                            onOpenInspector: { shell?.setInspectorOpen(true, computer: computerId, lens: .record, narrowDock: narrowDock) },
+                            onCloseInspector: { shell?.setInspectorOpen(false, computer: computerId, lens: .record, narrowDock: narrowDock) },
+                            onJumpToDiff: { path in
+                                filterText = ""
+                                diffPathRequest = path
+                                shell?.setInspectorOpen(true, computer: computerId, lens: .diff, narrowDock: narrowDock)
+                                store.selectLens(.diff, computer: computerId)
+                            },
+                            onJumpToNetwork: { host in
+                                filterText = ""
+                                networkHostRequest = host
+                                shell?.setInspectorOpen(true, computer: computerId, lens: .network, narrowDock: narrowDock)
+                                store.selectLens(.network, computer: computerId)
+                            },
+                            onJumpToTraffic: { conv, _ in
+                                filterText = ""
+                                trafficConvRequest = conv
+                                shell?.setInspectorOpen(true, computer: computerId, lens: .traffic, narrowDock: narrowDock)
+                                store.selectLens(.traffic, computer: computerId)
+                            },
+                            onClearFilters: { filterText = ""; selectedKinds = nil }
+                        )
+                        .opacity(lens == .record ? 1 : 0)
+                        .allowsHitTesting(lens == .record)
+                        .disabled(lens != .record)
+                        .accessibilityHidden(lens != .record)
+
+                        switch lens {
+                        case .record:
+                            EmptyView()
+                        case .diff:
+                            DiffPaneView(
+                                store: store, computerId: computerId, scope: scope,
+                                focusFilterTrigger: focusFilterTarget?.trigger(for: .diff),
+                                externalFilter: filterText, showsInspector: effectiveInspectorOpen,
+                                selectedPathRequest: diffPathRequest,
+                                stepEvent: lensStepEvent?.lens == .diff ? lensStepEvent : nil,
+                                onCountChange: {
+                                    lensCounts.diff = $0
+                                    hasDiffCount = true
+                                },
+                                onSelectionSpanChange: { if lens == .diff { lensSelectedSpan = $0 } },
+                                onOpenInspector: { shell?.setInspectorOpen(true, computer: computerId, lens: .diff, narrowDock: narrowDock) },
+                                onCloseInspector: { shell?.setInspectorOpen(false, computer: computerId, lens: .diff, narrowDock: narrowDock) },
+                                onJumpToLine: { navigateRecord(.jump($0)) },
+                                onClearFilter: { filterText = "" }
+                            )
+                        case .network:
+                            NetworkLensView(
+                                store: store, computerId: computerId, scope: scope,
+                                openBoundary: { shell?.openBoundary(for: computerId) },
+                                focusFilterTrigger: focusFilterTarget?.trigger(for: .network),
+                                externalFilter: filterText, showsInspector: effectiveInspectorOpen,
+                                selectedHostRequest: networkHostRequest,
+                                stepEvent: lensStepEvent?.lens == .network ? lensStepEvent : nil,
+                                onCountChange: {
+                                    lensCounts.network = $0
+                                    hasNetworkCount = true
+                                },
+                                onSelectionSpanChange: { if lens == .network { lensSelectedSpan = $0 } },
+                                onOpenInspector: { shell?.setInspectorOpen(true, computer: computerId, lens: .network, narrowDock: narrowDock) },
+                                onCloseInspector: { shell?.setInspectorOpen(false, computer: computerId, lens: .network, narrowDock: narrowDock) },
+                                onJumpToLine: { navigateRecord(.jump($0)) },
+                                onClearFilter: { filterText = "" }
+                            )
+                        case .traffic:
+                            TrafficLensView(
+                                store: store, computerId: computerId, scope: scope,
+                                externalFilter: filterText, showsInspector: effectiveInspectorOpen,
+                                selectedConversationRequest: trafficConvRequest,
+                                stepEvent: lensStepEvent?.lens == .traffic ? lensStepEvent : nil,
+                                onCountChange: {
+                                    lensCounts.traffic = $0
+                                    hasTrafficCount = true
+                                },
+                                onSelectionSpanChange: { if lens == .traffic { lensSelectedSpan = $0 } },
+                                onOpenInspector: { shell?.setInspectorOpen(true, computer: computerId, lens: .traffic, narrowDock: narrowDock) },
+                                onCloseInspector: { shell?.setInspectorOpen(false, computer: computerId, lens: .traffic, narrowDock: narrowDock) },
+                                onJumpToLine: { navigateRecord(.jump($0)) },
+                                onClearFilter: { filterText = "" }
+                            )
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .environment(\.workspaceSuppressesInspector, narrowDock && dock != nil)
+
                     WorkspaceLensBar(
-                        store: store, computer: computer, lens: lens, failure: failure,
-                        boundaryOpen: dock == .boundary, toggleBoundary: { shell?.toggleBoundary(for: computerId) },
-                        onOpenSecrets: onOpenSecrets)
-                    Hairline()
-                    WorkspaceLenses(
-                        store: store, computerId: computerId, scope: scope, lens: lens, navigation: navigation,
-                        focusFilterTarget: focusFilterTarget,
-                        openBoundary: { shell?.openBoundary(for: computerId) })
-                        .environment(\.workspaceSuppressesInspector, Self.suppressesInspector(width: width, dockOpen: dock != nil))
+                        lens: lens,
+                        counts: displayCounts,
+                        failure: failure,
+                        narrow: narrow,
+                        filterText: $filterText,
+                        selectedKinds: $selectedKinds,
+                        filterFocusTrigger: filterFocusTrigger,
+                        effectiveInspectorOpen: effectiveInspectorOpen,
+                        onSelectLens: { next in store.selectLens(next, computer: computerId) },
+                        onToggleInspector: {
+                            shell?.toggleInspector(computer: computerId, lens: lens, narrowDock: narrowDock)
+                        },
+                        onFocusList: {
+                            if lens == .record {
+                                navigateRecord(.step(0))
+                            } else {
+                                lensStepEvent = LensStepEvent(lens: lens, action: .step(0))
+                            }
+                        })
+                    .padding(.trailing, effectiveInspectorOpen ? Metrics.inspectorWidth : 0)
+                    .ravineAnimation(Motion.select, value: effectiveInspectorOpen)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if let shell, let dock {
-                    DockColumn(host: host, content: dock) {
-                        switch dock {
-                        case .boundary:
-                            BoundaryDockContent(store: store, shell: shell, computer: computer)
-                        case .secrets(let returns):
-                            SecretsDockContent(store: store, shell: shell, host: host,
-                                               backToComputer: returns ? computer.name : nil)
+
+                if let shell {
+                    SlidingSidePanel(
+                        isOpen: dock != nil,
+                        width: Metrics.dockWidth,
+                        background: palette.e2,
+                        animation: Motion.dock
+                    ) {
+                        if let activeDock = dock ?? renderedDock {
+                            Group {
+                                switch activeDock {
+                                case .boundary:
+                                    BoundaryDockContent(store: store, shell: shell, computer: computer)
+                                case .secrets(let returns):
+                                    SecretsDockContent(
+                                        store: store, shell: shell, host: host,
+                                        backToComputer: returns ? computer.name : nil)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                            .accessibilityElement(children: .contain)
+                            .accessibilityIdentifier(activeDock.isSecrets ? RavineAccessibilityID.dockSecrets : RavineAccessibilityID.dockBoundary)
+                            .accessibilityLabel(activeDock.isSecrets ? "Secrets" : "Boundary")
                         }
                     }
                 }
             }
         }
         .background {
-            LensKeyMonitor(isOverlayOpen: { (shell?.overlay ?? .none) != .none }, perform: perform)
+            LensKeyMonitor(
+                isOverlayOpen: { (shell?.overlay ?? .none) != .none || shell?.pendingConfirmation != nil },
+                perform: { shortcut in perform(shortcut, narrowDock: narrowDock) })
+        }
+        .onChange(of: dock, initial: true) { _, next in
+            if let next { renderedDock = next }
+            if mountedTracerDock != next {
+                if let prev = mountedTracerDock {
+                    AppKitTracerBridge.shared.noteDockMounted(host: host, content: prev, mounted: false)
+                }
+                if let next {
+                    AppKitTracerBridge.shared.noteDockMounted(host: host, content: next, mounted: true)
+                } else {
+                    ShellState.releaseOrphanedResponder()
+                }
+                mountedTracerDock = next
+            }
+        }
+        .onDisappear {
+            if let prev = mountedTracerDock {
+                AppKitTracerBridge.shared.noteDockMounted(host: host, content: prev, mounted: false)
+                mountedTracerDock = nil
+            }
         }
         .onChange(of: shell?.pendingRecordNavigation?.id, initial: true) {
             guard let nav = shell?.consumeRecordNavigation(for: computerId) else { return }
@@ -129,14 +326,24 @@ struct ComputerWorkspaceView: View {
             case .jump(let seq):
                 navigation = RecorderNavigation(id: nav.id, action: .jump(seq))
             case .filter(let kind):
+                selectedKinds = [RecordKindFilter(particle: kind)]
                 navigation = RecorderNavigation(id: nav.id, action: .filter(kind))
             }
         }
         .onChange(of: scope, initial: true) {
             if case .receipt(let span) = scope { lastReceipt = span }
+            hasDiffCount = false
+            hasNetworkCount = false
+            hasTrafficCount = false
         }
         .onChange(of: store.epoch) { lastReceipt = nil }
-        .onChange(of: lens) { focusFilterTarget = nil }
+        .onChange(of: lens) { previous, _ in
+            focusFilterTarget = nil
+            lensSelectedSpan = nil
+            if previous == .diff { diffPathRequest = nil }
+            if previous == .network { networkHostRequest = nil }
+            if previous == .traffic { trafficConvRequest = nil }
+        }
         .task(id: WorkspaceReload(id: receiptKey, store: store)) {
             guard case .receipt(let span) = scope, let receiptKey, store.connectionState.isLive else { return }
             await store.loadReceipt(receiptKey)
@@ -151,7 +358,7 @@ struct ComputerWorkspaceView: View {
     }
 
     static func suppressesInspector(width: CGFloat, dockOpen: Bool) -> Bool {
-        width > 0 && width < DesignTokens.Layout.narrowBreakpoint && dockOpen
+        width > 0 && width < Metrics.narrowDockBreakpoint && dockOpen
     }
 
     static func receiptShortcutSpan(ownCheckpoints: [CheckpointRow], lastReceipt: ReceiptSpan?) -> ReceiptSpan? {
@@ -165,38 +372,136 @@ struct ComputerWorkspaceView: View {
             lastReceipt: lastReceipt)
     }
 
+    private func resolvedLensCounts(scope: ComputerScope, lens: ComputerLens) -> LensCounts {
+        let fallback = fallbackCountCache.counts(store: store, computerId: computerId, scope: scope)
+        var counts = lensCounts
+        if !hasRecordCount { counts.record = fallback.record }
+        if !(lens == .diff && hasDiffCount) { counts.diff = fallback.diff }
+        if !(lens == .network && hasNetworkCount) { counts.network = fallback.network }
+        if !(lens == .traffic && hasTrafficCount) { counts.traffic = fallback.traffic }
+        return counts
+    }
+
     private func navigateRecord(_ action: RecorderNavigation.Action) {
         store.selectLens(.record, computer: computerId)
         navigation = RecorderNavigation(action: action)
     }
 
-    private func perform(_ shortcut: WorkspaceShortcut) -> Bool {
+    private func perform(_ shortcut: WorkspaceShortcut, narrowDock: Bool) -> Bool {
+        let lens = store.lens(of: computerId)
         switch shortcut {
-        case .lens(let lens):
-            store.selectLens(lens, computer: computerId)
+        case .lens(let target):
+            store.selectLens(target, computer: computerId)
         case .boundary:
             guard let shell else { return false }
             shell.toggleBoundary(for: computerId)
         case .verify:
-            verifyWorkspaceRecord(store, computer: computerId)
+            verifyTrigger = UUID()
         case .receipt:
-            if !store.scope(of: computerId).isLive {
-                store.returnToLive(computer: computerId)
-            } else if let span = Self.receiptShortcutSpan(store: store, computerId: computerId, lastReceipt: lastReceipt) {
-                _ = store.openReceipt(computer: computerId, span: span)
-            }
+            toggleReceipt()
         case .takeCheckpoint:
             takeCheckpointTrigger = UUID()
         case .focusFilter:
-            let lens = store.lens(of: computerId)
-            guard lens != .traffic else { return false }
+            filterFocusTrigger = UUID()
             focusFilterTarget = FocusFilterTarget(lens: lens)
-        case .newest, .step:
-            guard store.lens(of: computerId) == .record else { return false }
-            if case .step(let direction) = shortcut { navigateRecord(.step(direction)) }
-            else { navigateRecord(.newest) }
+        case .newest:
+            if lens == .record {
+                navigateRecord(.newest)
+            } else {
+                lensStepEvent = LensStepEvent(lens: lens, action: .newest)
+            }
+        case .step(let direction):
+            if lens == .record {
+                navigateRecord(.step(direction))
+            } else {
+                lensStepEvent = LensStepEvent(lens: lens, action: .step(direction))
+            }
+        case .peer(let delta):
+            stepPeerComputer(delta)
+        case .nudge(let target, let delta):
+            nudgeReceipt(target, delta: delta)
+        case .toggleFold:
+            guard lens == .record else { return false }
+            foldToggleTrigger = UUID()
+        case .openInspector:
+            shell?.setInspectorOpen(true, computer: computerId, lens: lens, narrowDock: narrowDock)
+        case .copyReceipt:
+            guard !store.scope(of: computerId).isLive else { return false }
+            copyReceiptTrigger = UUID()
+        case .exportReceipt:
+            guard !store.scope(of: computerId).isLive else { return false }
+            exportReceiptTrigger = UUID()
         }
         return true
+    }
+
+    private func toggleReceipt() {
+        if !store.scope(of: computerId).isLive {
+            store.returnToLive(computer: computerId)
+        } else if let span = Self.receiptShortcutSpan(store: store, computerId: computerId, lastReceipt: lastReceipt) {
+            _ = store.openReceipt(computer: computerId, span: span)
+        }
+    }
+
+    private func stepPeerComputer(_ delta: Int) {
+        let peers = store.peerComputers
+        guard peers.count > 1, let idx = peers.firstIndex(where: { $0.id == computerId }) else { return }
+        let next = (idx + delta + peers.count) % peers.count
+        store.openComputer(peers[next].id)
+    }
+
+    private func nudgeReceipt(_ target: WorkspaceShortcut.NudgeTarget, delta: Int) {
+        guard case .receipt(let cur) = store.scope(of: computerId) else {
+            if delta < 0 { toggleReceipt() }
+            return
+        }
+        let ancestors = ReceiptCut.ancestors(of: computerId, store: store)
+        let chain = Array(ancestors.reversed()) + [computerId]
+        var marks: [(id: UInt64, isOwn: Bool, timeNs: Int64)] = []
+        var seen = Set<UInt64>()
+        for (idx, cid) in chain.enumerated() {
+            let isOwn = cid == computerId
+            let cps = WorkspaceScoping.sortedCheckpoints(store: store, computer: cid)
+            let kept: [CheckpointRow]
+            if isOwn {
+                kept = cps
+            } else if idx + 1 < chain.count,
+                      let forkCp = store.projection?.computer(chain[idx + 1])?.parentCheckpoint,
+                      let forkIdx = cps.firstIndex(where: { $0.id == forkCp }) {
+                kept = Array(cps.prefix(through: forkIdx))
+            } else {
+                kept = cps
+            }
+            for cp in kept where seen.insert(cp.id).inserted {
+                marks.append((cp.id, isOwn, cp.createdAtNs))
+            }
+        }
+        marks.sort { ($0.timeNs, $0.id) < ($1.timeNs, $1.id) }
+        guard let ib = marks.firstIndex(where: { $0.id == cur.to }) else { return }
+        let effectiveFrom = cur.from ?? WorkspaceScoping.previousCheckpoint(before: cur.to, store: store, computer: computerId)
+        let ia = effectiveFrom.flatMap { id in marks.firstIndex(where: { $0.id == id }) } ?? -1
+
+        switch target {
+        case .end:
+            var j = ib + delta
+            while j >= 0 && j < marks.count && !marks[j].isOwn { j += delta }
+            guard j >= 0, j < marks.count, j > ia else { return }
+            let next = effectiveFrom.map { ReceiptSpan(from: $0, to: marks[j].id) } ?? ReceiptSpan(endingAt: marks[j].id)
+            _ = store.openReceipt(computer: computerId, span: next)
+        case .start:
+            let j = ia + delta
+            guard j >= -1, j < ib else { return }
+            let next = j < 0 ? ReceiptSpan(endingAt: cur.to) : ReceiptSpan(from: marks[j].id, to: cur.to)
+            _ = store.openReceipt(computer: computerId, span: next)
+        case .both:
+            var jb = ib + delta
+            while jb >= 0 && jb < marks.count && !marks[jb].isOwn { jb += delta }
+            guard jb >= 0, jb < marks.count else { return }
+            let ja = ia < 0 ? -1 : ia + (jb - ib)
+            if ia >= 0 && (ja < 0 || ja >= jb) { return }
+            let next = ja < 0 ? ReceiptSpan(endingAt: marks[jb].id) : ReceiptSpan(from: marks[ja].id, to: marks[jb].id)
+            _ = store.openReceipt(computer: computerId, span: next)
+        }
     }
 
     private struct RecordFollow: Hashable {
@@ -225,6 +530,77 @@ struct ComputerWorkspaceView: View {
     }
 }
 
+/// Memoizes single-pass fallback lens counts by `(computerId, scope, logVersion, diffCount)`
+/// so filter keystrokes, row selections, and inspector toggles never rescan every span line.
+@MainActor
+private final class WorkspaceLensCountCache {
+    private struct Key: Equatable {
+        let computerId: UInt64
+        let scope: ComputerScope
+        let versions: [UInt64]
+        let diffRowCount: Int?
+        let unreadableCount: Int
+    }
+
+    private var cachedKey: Key?
+    private var cachedCounts = LensCounts()
+
+    func counts(store: RavineStore, computerId: UInt64, scope: ComputerScope) -> LensCounts {
+        let span = WorkspaceScoping.span(store: store, computer: computerId, scope: scope, receiptShown: false)
+        let pair: (from: UInt64, to: UInt64)? = {
+            switch scope {
+            case .receipt(let s):
+                guard let from = s.from ?? WorkspaceScoping.previousCheckpoint(before: s.to, store: store, computer: computerId) else { return nil }
+                return (from, s.to)
+            case .live:
+                let cps = WorkspaceScoping.sortedCheckpoints(store: store, computer: computerId)
+                if cps.count >= 2 { return (cps[cps.count - 2].id, cps[cps.count - 1].id) }
+                if cps.count == 1, let base = store.projection?.computer(computerId)?.parentCheckpoint { return (base, cps[0].id) }
+                return nil
+            }
+        }()
+        let diffRowCount = pair.flatMap { store.diffCache[DiffKey(computer: computerId, from: $0.from, to: $0.to)]?.value?.count }
+        let key = Key(
+            computerId: computerId,
+            scope: scope,
+            versions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window),
+            diffRowCount: diffRowCount,
+            unreadableCount: span.unreadable.count)
+        if cachedKey == key { return cachedCounts }
+
+        let lines = span.receiptLines
+        var paths = Set<String>()
+        var hosts = Set<String>()
+        var requestSideCount = 0
+        var totalModelCount = 0
+        for line in lines where line.is == .fact {
+            switch line.kind {
+            case .fileChange:
+                if diffRowCount == nil, let path = line.fields["path"]?.stringValue, !path.isEmpty {
+                    paths.insert(path)
+                }
+            case .hostReached:
+                if let host = line.fields["host"]?.stringValue, !host.isEmpty {
+                    hosts.insert(host)
+                }
+            case .modelCall:
+                totalModelCount += 1
+                if line.fields["side"]?.stringValue == "request" { requestSideCount += 1 }
+            default:
+                break
+            }
+        }
+        let next = LensCounts(
+            record: lines.count + span.unreadable.count,
+            diff: diffRowCount ?? paths.count,
+            network: hosts.count,
+            traffic: requestSideCount > 0 ? requestSideCount : totalModelCount)
+        cachedKey = key
+        cachedCounts = next
+        return next
+    }
+}
+
 /// Tags a keyboard `F` filter-focus request with the lens that was active when it fired, so a
 /// mounted background lens (`FlightRecorderView`) never steals focus later on a lens switch.
 struct FocusFilterTarget: Equatable, Sendable {
@@ -246,9 +622,17 @@ extension EnvironmentValues {
 }
 
 enum WorkspaceShortcut: Equatable {
+    enum NudgeTarget: Equatable { case start, end, both }
+
     case lens(ComputerLens)
     case boundary, verify, receipt, takeCheckpoint, focusFilter, newest
     case step(Int)
+    case peer(Int)
+    case nudge(NudgeTarget, Int)
+    case toggleFold
+    case openInspector
+    case copyReceipt
+    case exportReceipt
 }
 
 /// A local monitor whose host view ties its lifetime and event routing to this workspace.
@@ -258,10 +642,38 @@ struct LensKeyMonitor: NSViewRepresentable {
 
     static func resolve(
         keyCode: UInt16, characters: String?, modifiers: NSEvent.ModifierFlags,
-        isTextFocused: Bool = false, isOverlayOpen: Bool = false, hasPresentation: Bool = false
+        isTextFocused: Bool = false, isOverlayOpen: Bool = false, hasPresentation: Bool = false,
+        isButtonFocused: Bool = false, isTableFocused: Bool = false
     ) -> WorkspaceShortcut? {
-        guard !isTextFocused, !isOverlayOpen, !hasPresentation,
-              modifiers.intersection([.command, .control, .option]).isEmpty else { return nil }
+        guard !isOverlayOpen, !hasPresentation else { return nil }
+        let significant = modifiers.intersection([.command, .control, .option, .shift])
+        let lower = characters?.lowercased()
+
+        // ⌘⇧C copy receipt / ⌘⇧E export receipt
+        if !isTextFocused, significant == [.command, .shift] {
+            if lower == "c" { return .copyReceipt }
+            if lower == "e" { return .exportReceipt }
+        }
+
+        guard !isTextFocused, modifiers.intersection([.command, .control]).isEmpty else { return nil }
+
+        // ⌥↑ / ⌥↓ step peer computer
+        if modifiers.contains(.option), !modifiers.contains(.shift) {
+            if keyCode == 126 { return .peer(-1) }
+            if keyCode == 125 { return .peer(1) }
+        }
+
+        // ←/→ or h/l nudge receipt (Shift=end, Option=start, plain=both)
+        if keyCode == 123 || keyCode == 124 || lower == "h" || lower == "l" {
+            let delta = (keyCode == 123 || lower == "h") ? -1 : 1
+            let target: WorkspaceShortcut.NudgeTarget = modifiers.contains(.shift)
+                ? .end : (modifiers.contains(.option) ? .start : .both)
+            return .nudge(target, delta)
+        }
+
+        guard !modifiers.contains(.option) else { return nil }
+
+        // Physical 1–4 switch lens (works on AZERTY too, with or without Shift)
         switch keyCode {
         case 18: return .lens(.record)
         case 19: return .lens(.diff)
@@ -269,8 +681,18 @@ struct LensKeyMonitor: NSViewRepresentable {
         case 21: return .lens(.traffic)
         default: break
         }
+
         guard !modifiers.contains(.shift) else { return nil }
-        switch characters?.lowercased() {
+
+        if !isTableFocused && !isButtonFocused {
+            if keyCode == 125 { return .step(1) }
+            if keyCode == 126 { return .step(-1) }
+        }
+
+        if keyCode == 49, !isButtonFocused { return .toggleFold }
+        if keyCode == 36, !isButtonFocused { return .openInspector }
+
+        switch lower {
         case "b": return .boundary
         case "v": return .verify
         case "r": return .receipt
@@ -288,11 +710,17 @@ struct LensKeyMonitor: NSViewRepresentable {
     func updateNSView(_ host: Host, context: Context) {
         host.handle = { event, window in
             let responder = window.firstResponder
+            let isTable = responder is NSTableView
+            let isWindowOrContent = responder == nil || responder === window || responder === window.contentView
+            let isInteractiveFocus = responder is NSButton
+                || (KeyboardFocusTracker.shared.isKeyboardNavigating && !isTable && !isWindowOrContent)
             let shortcut = Self.resolve(
                 keyCode: event.keyCode, characters: event.charactersIgnoringModifiers, modifiers: event.modifierFlags,
                 isTextFocused: responder is NSText || responder is NSTextField,
                 isOverlayOpen: isOverlayOpen(),
-                hasPresentation: window.attachedSheet != nil || window.childWindows?.contains(where: \.isVisible) == true)
+                hasPresentation: window.attachedSheet != nil || window.childWindows?.contains(where: \.isVisible) == true,
+                isButtonFocused: isInteractiveFocus,
+                isTableFocused: isTable)
             guard let shortcut else { return false }
             return perform(shortcut)
         }
@@ -347,329 +775,287 @@ struct WorkspaceReload<ID: Hashable>: Hashable {
     }
 }
 
-/// The lens on show. The record stays in the window under the other lenses, so that coming back
-/// to it finds the table where it was left.
-private struct WorkspaceLenses: View {
-    let store: RavineStore
-    let computerId: UInt64
-    let scope: ComputerScope
-    let lens: ComputerLens
-    let navigation: RecorderNavigation?
-    let focusFilterTarget: FocusFilterTarget?
-    let openBoundary: @MainActor () -> Void
-
-    var body: some View {
-        ZStack {
-            FlightRecorderView(
-                store: store, computerId: computerId, scope: scope, isActive: lens == .record,
-                navigation: navigation, focusFilterTrigger: focusFilterTarget?.trigger(for: .record))
-                .opacity(lens == .record ? 1 : 0)
-                .allowsHitTesting(lens == .record)
-                .disabled(lens != .record)
-                .accessibilityHidden(lens != .record)
-            switch lens {
-            case .record:
-                EmptyView()
-            case .diff:
-                DiffPaneView(
-                    store: store, computerId: computerId, scope: scope,
-                    focusFilterTrigger: focusFilterTarget?.trigger(for: .diff))
-            case .network:
-                NetworkLensView(
-                    store: store, computerId: computerId, scope: scope,
-                    focusFilterTrigger: focusFilterTarget?.trigger(for: .network), onOpenSettings: { openBoundary() })
-            case .traffic:
-                TrafficLensView(store: store, computerId: computerId, scope: scope)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-// MARK: - Bar
+// MARK: - Single 36pt Workspace Lens Bar
 
 private struct WorkspaceLensBar: View {
-    let store: RavineStore
-    let computer: ComputerRow
     let lens: ComputerLens
+    let counts: LensCounts
     let failure: VerifyPin?
-    let boundaryOpen: Bool
-    let toggleBoundary: () -> Void
-    let onOpenSecrets: () -> Void
+    let narrow: Bool
+    @Binding var filterText: String
+    @Binding var selectedKinds: Set<RecordKindFilter>?
+    let filterFocusTrigger: UUID?
+    let effectiveInspectorOpen: Bool
+    let onSelectLens: @MainActor (ComputerLens) -> Void
+    let onToggleInspector: @MainActor () -> Void
+    var onFocusList: (@MainActor () -> Void)? = nil
 
+    @State private var showsKindsMenu = false
+    @State private var hoveringKinds = false
+    @State private var hoveringInspector = false
+    @FocusState private var filterFocused: Bool
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let verify = store.recordVerifyByComputer[computer.id]
-        let busy = verify?.isLoading == true
         HStack(spacing: 4) {
-            ForEach(Array(ComputerLens.allCases.enumerated()), id: \.element) { index, option in
-                Button {
-                    store.selectLens(option, computer: computer.id)
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(option.title)
-                        KeyCap(text: String(index + 1)).accessibilityHidden(true)
+            HStack(spacing: 2) {
+                ForEach(Array(ComputerLens.allCases.enumerated()), id: \.element) { index, option in
+                    LensTabButton(
+                        title: option.title,
+                        count: count(for: option),
+                        shortcutIndex: index + 1,
+                        isSelected: lens == option,
+                        showsVerifyDot: option == .record && failure != nil
+                    ) {
+                        onSelectLens(option)
                     }
                 }
-                .buttonStyle(WorkspaceLensButtonStyle(active: lens == option))
-                .accessibilityAddTraits(lens == option ? .isSelected : [])
             }
+
             Spacer(minLength: 4)
-            ViewThatFits {
-                WorkspaceBusyPill(store: store, computer: computer)
-                EmptyView()
+
+            if lens == .record {
+                kindsToolButton
             }
-            Button {
-                verifyWorkspaceRecord(store, computer: computer.id)
-            } label: {
-                HStack(spacing: 5) {
-                    if busy {
-                        BusySpinner(size: 10, color: palette.ink2)
-                    } else if failure != nil {
-                        Image(systemName: "exclamationmark.circle.fill")
-                            .foregroundStyle(palette.carmine)
-                            .accessibilityHidden(true)
-                    } else if verify?.value?.ok == true {
-                        Image(systemName: "checkmark")
-                            .foregroundStyle(palette.emeraldText)
-                            .accessibilityHidden(true)
-                    }
-                    Text("Verify")
-                    KeyCap(text: "V").accessibilityHidden(true)
-                }
-            }
-            .buttonStyle(WorkspaceLensButtonStyle(active: false))
-            .disabled(busy)
-            .help(failure != nil ? "Record verification failed" : "Verify the record")
-            .accessibilityValue(busy ? "Verifying" : failure != nil ? "Failed" : verify?.value?.ok == true ? "Intact" : "")
-            Button(action: toggleBoundary) {
-                HStack(spacing: 5) {
-                    Text("Boundary")
-                    Text(verbatim: "· \(computer.networkMode.title.lowercased())")
-                        .foregroundStyle(palette.ink3)
-                    KeyCap(text: "B").accessibilityHidden(true)
-                }
-            }
-            .buttonStyle(WorkspaceLensButtonStyle(active: boundaryOpen))
-            .help(computer.networkMode.summary)
-            .accessibilityLabel("Boundary")
-            .accessibilityValue(computer.networkMode.title)
-            .accessibilityAddTraits(boundaryOpen ? .isSelected : [])
-            ComputerActionsButton(store: store, computer: computer, onOpenSecrets: onOpenSecrets)
+
+            filterField
+
+            inspectorToggleButton
         }
-        .padding(.horizontal, WorkspaceMetrics.gutter)
-        .frame(height: WorkspaceMetrics.barHeight)
-        .background(palette.e0, ignoresSafeAreaEdges: [])
+        .padding(.horizontal, 8)
+        .frame(height: Metrics.lensbarHeight)
+        .background(palette.e1, ignoresSafeAreaEdges: [])
+        .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
     }
-}
 
-private struct WorkspaceLensButtonStyle: ButtonStyle {
-    let active: Bool
-
-    @Environment(\.palette) private var palette
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.isFocused) private var isFocused
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.ravine(.small, weight: .medium))
-            .foregroundStyle(active ? palette.ink : palette.ink2)
-            .padding(.horizontal, 6)
-            .frame(height: 25)
-            .fixedSize()
-            .contentShape(Rectangle())
-            .machined(active || configuration.isPressed ? .pressed : .button)
-            .overlay { FocusRing(visible: isFocused, radius: Metrics.Radius.control) }
-            .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
-    }
-}
-
-@MainActor
-private func verifyWorkspaceRecord(_ store: RavineStore, computer: UInt64) {
-    guard store.recordVerifyByComputer[computer]?.isLoading != true else { return }
-    Task { await store.verifyRecord(computer: computer) }
-}
-
-private struct VerifyFailedStrip: View {
-    let pin: VerifyPin
-    let store: RavineStore
-    let computerId: UInt64
-    let show: (UInt64) -> Void
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.circle.fill")
-                .foregroundStyle(palette.carmine)
-                .accessibilityHidden(true)
-            Text(pin.message)
-                .font(.ravine(.small, weight: .semibold))
-                .foregroundStyle(palette.carmine)
-                .lineLimit(1)
-                .help(pin.message)
-            Spacer(minLength: 0)
-            if let seq = pin.seq {
-                Button("Show") { show(seq) }
-                    .buttonStyle(WorkspaceLensButtonStyle(active: false))
-                    .accessibilityHint("Show line \(seq) in Record")
-            }
-            Button("Verify again") { verifyWorkspaceRecord(store, computer: computerId) }
-                .buttonStyle(WorkspaceLensButtonStyle(active: false))
-                .disabled(store.recordVerifyByComputer[computerId]?.isLoading == true)
-        }
-        .padding(.horizontal, WorkspaceMetrics.gutter)
-        .frame(height: 32)
-        .background(palette.carmineWash, ignoresSafeAreaEdges: [])
-        .overlay(alignment: .leading) {
-            Rectangle().fill(palette.carmine).frame(width: 2)
-        }
-    }
-}
-
-/// Says that the computer is held: an operation or an action of it is under way, or it is
-/// between two states. It goes when the engine's state shows the end, never before. Changes of
-/// its hosts or ports do not hold it.
-private struct WorkspaceBusyPill: View {
-    let store: RavineStore
-    let computer: ComputerRow
-
-    @Environment(\.palette) private var palette
-    @Environment(\.displayScale) private var displayScale
-
-    var body: some View {
-        if let title {
-            let shape = RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
-            HStack(spacing: 5) {
-                EngineBusyMark(connected: store.connectionState.isConnected, size: 9, color: palette.ink2)
-                Text(title)
-                    .font(.ravine(.caption, weight: .medium))
-                    .foregroundStyle(palette.ink2)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 6)
-            .frame(height: 18)
-            .background(shape.fill(palette.hover))
-            .overlay(shape.strokeBorder(palette.line, lineWidth: 1 / max(displayScale, 1)))
-            .fixedSize()
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(title)
+    private func count(for option: ComputerLens) -> Int {
+        switch option {
+        case .record: counts.record
+        case .diff: counts.diff
+        case .network: counts.network
+        case .traffic: counts.traffic
         }
     }
 
-    private var title: String? {
-        guard store.computerIsHeld(computer.id) else { return nil }
-        return store.computerBusyTitle(computer)
+    private var kindsTitle: String {
+        guard let selectedKinds else { return "Kinds" }
+        return selectedKinds.count == 1 ? "1 kind" : "\(selectedKinds.count) kinds"
     }
-}
 
-// MARK: Computer actions
-
-private struct ComputerActionsButton: View {
-    let store: RavineStore
-    let computer: ComputerRow
-    let onOpenSecrets: () -> Void
-
-    @State private var isOpen = false
-    @State private var showsFork = false
-    @State private var forkHistory: String?
-    @State private var confirming: DestructiveConfirmation?
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let history = store.projection?.history
-        let summary = store.fleetSummary.computers.first { $0.id == computer.id }
+    private var kindsToolButton: some View {
         Button {
-            isOpen.toggle()
+            showsKindsMenu.toggle()
         } label: {
-            HStack(spacing: 5) {
-                if let summary {
-                    ShellAperture(store: store, computer: summary)
-                } else {
-                    Text(computer.state.title)
-                        .font(.ravine(.small))
-                        .foregroundStyle(palette.ink2)
+            HStack(spacing: 6) {
+                Image(systemName: "square.grid.2x2")
+                    .font(.system(size: 11, weight: .regular))
+                if !narrow {
+                    Text(kindsTitle)
+                        .font(RavineFonts.font(size: 12.5, weight: .regular))
                 }
-                Image(systemName: "ellipsis")
-                    .accessibilityHidden(true)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
             }
+            .foregroundStyle(hoveringKinds || showsKindsMenu ? palette.ink : palette.ink2)
+            .padding(.horizontal, 8)
+            .frame(height: 26)
+            .background {
+                RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+                    .fill(hoveringKinds || showsKindsMenu ? palette.e2 : .clear)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous))
         }
-        .buttonStyle(WorkspaceLensButtonStyle(active: isOpen))
-        .help("Computer actions")
-        .accessibilityLabel("Computer actions")
-        .accessibilityValue(computer.state.title)
-        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
-            if let confirming {
-                ComputerActionConfirmation(store: store, name: computer.name, confirmation: confirming) {
-                    self.confirming = nil
-                } onDone: {
-                    isOpen = false
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { hoveringKinds = $0 }
+        .ravineAnimation(Motion.hover, value: hoveringKinds || showsKindsMenu)
+        .accessibilityLabel("Kinds")
+        .popover(isPresented: $showsKindsMenu, arrowEdge: .bottom) {
+            MachinedMenuSurface(minWidth: 200) {
+                MachinedMenuRow(title: "All kinds", checked: selectedKinds == nil) {
+                    selectedKinds = nil
                 }
-                .machinedPopover()
-                .presentationBackground(palette.e3)
-            } else if showsFork {
-                ComputerForkForm(
-                    store: store, computer: computer, initialCheckpoint: computer.lastCheckpoint, history: forkHistory
-                ) {
-                    showsFork = false
-                } onDone: {
-                    isOpen = false
-                }
-                .machinedPopover()
-                .presentationBackground(palette.e3)
-            } else {
-                WorkspacePopover(width: 232) {
-                    WorkspacePopoverHeader(computer.name)
-                    lifecycleRow("Start", symbol: "play.fill", enabled: computer.state == .stopped, action: .start(computer: computer.id))
-                    lifecycleRow("Stop…", symbol: "stop.fill", enabled: computer.state.canStop, action: .stop(computer: computer.id))
-                    lifecycleRow("Pause", symbol: "pause.fill", enabled: computer.state == .running, action: .pause(computer: computer.id))
-                    lifecycleRow("Resume", symbol: "playpause.fill", enabled: computer.state == .paused, action: .resume(computer: computer.id))
-                    WorkspaceMenuDivider()
-                    Button {
-                        forkHistory = history
-                        showsFork = true
-                    } label: {
-                        WorkspaceMenuRowLabel(title: "Fork from checkpoint…", symbol: "arrow.triangle.branch", busy: false)
+                MachinedMenuSeparator()
+                ForEach(RecordKindFilter.allCases) { kind in
+                    let isOn = selectedKinds == nil || selectedKinds!.contains(kind)
+                    MachinedMenuRow(title: kind.title, checked: isOn, shortcut: kind.rawValue) {
+                        toggleKind(kind)
                     }
-                    .workspaceMenuRow()
-                    Button {
-                        isOpen = false
-                        onOpenSecrets()
-                    } label: {
-                        WorkspaceMenuRowLabel(title: "Secrets…", symbol: "key", busy: false)
-                    }
-                    .workspaceMenuRow()
-                    WorkspaceMenuDivider()
-                    lifecycleRow("Drop computer…", symbol: "trash", enabled: true, action: .drop(computer: computer.id))
                 }
             }
-        }
-        .onChange(of: isOpen) { _, open in
-            if !open {
-                showsFork = false
-                forkHistory = nil
-                confirming = nil
-            }
+            .presentationBackground(palette.e3)
         }
     }
 
-    private func lifecycleRow(_ title: String, symbol: String, enabled: Bool, action: UserAction) -> some View {
-        let busy = store.underWay(.computer(computer.id), kind: action.kind) != nil
-        let history = store.projection?.history
-        return Button {
-            if action.kind.isDestructive {
-                confirming = DestructiveConfirmation(kind: action.kind, computer: computer.id, history: history)
-            } else {
-                isOpen = false
-                store.submit(action, history: history)
-            }
-        } label: {
-            WorkspaceMenuRowLabel(title: title, symbol: symbol, busy: busy)
-                .foregroundStyle(action.kind == .drop ? palette.carmine : palette.ink)
+    private func toggleKind(_ kind: RecordKindFilter) {
+        var next = selectedKinds ?? Set(RecordKindFilter.allCases)
+        if next.contains(kind) {
+            next.remove(kind)
+        } else {
+            next.insert(kind)
         }
-        .workspaceMenuRow()
-        .disabled(!enabled || store.computerIsHeld(computer.id))
+        if next.isEmpty || next.count == RecordKindFilter.allCases.count {
+            selectedKinds = nil
+        } else {
+            selectedKinds = next
+        }
+    }
+
+    private var filterField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "line.3.horizontal.decrease")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(palette.ink3)
+                .accessibilityHidden(true)
+
+            ZStack(alignment: .leading) {
+                if filterText.isEmpty {
+                    Text("Filter…")
+                        .font(RavineFonts.font(size: 12.5))
+                        .foregroundStyle(palette.ink3)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+                TextField("", text: $filterText)
+                    .textFieldStyle(.plain)
+                    .font(RavineFonts.font(size: 12.5))
+                    .foregroundStyle(palette.ink)
+                    .tint(palette.ink)
+                    .focused($filterFocused)
+                    .accessibilityLabel("Filter")
+                    .onSubmit {
+                        filterFocused = false
+                        ShellState.releaseDismissedPanelFocus()
+                        onFocusList?()
+                    }
+                    .onKeyPress(.downArrow) {
+                        filterFocused = false
+                        ShellState.releaseDismissedPanelFocus()
+                        onFocusList?()
+                        return .handled
+                    }
+                    .onKeyPress(.escape) {
+                        if showsKindsMenu {
+                            showsKindsMenu = false
+                            return .handled
+                        }
+                        filterFocused = false
+                        ShellState.releaseDismissedPanelFocus()
+                        return .handled
+                    }
+            }
+
+            if !filterText.isEmpty {
+                Button {
+                    filterText = ""
+                    filterFocused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.ink3)
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .accessibilityLabel("Clear filter")
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(width: narrow ? 140 : 180, height: 26)
+        .background {
+            MachinedBackground(fill: palette.e0, layers: palette.shadow(.recess), radius: Metrics.Radius.control)
+        }
+        .overlay {
+            if filterFocused {
+                RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+                    .strokeBorder(palette.clay, lineWidth: Metrics.focusRingWidth)
+                    .allowsHitTesting(false)
+            }
+        }
+        .contentShape(RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous))
+        .onTapGesture { filterFocused = true }
+        .onChange(of: filterFocusTrigger) { _, trigger in
+            if trigger != nil { filterFocused = true }
+        }
+    }
+
+    private var inspectorToggleButton: some View {
+        Button(action: onToggleInspector) {
+            Image(systemName: "sidebar.right")
+                .font(.system(size: 12.5, weight: .regular))
+                .foregroundStyle(effectiveInspectorOpen || hoveringInspector ? palette.ink : palette.ink2)
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+                .background {
+                    if effectiveInspectorOpen {
+                        MachinedBackground(
+                            fill: palette.e3,
+                            layers: palette.shadow(.spec) + palette.shadow(.lip),
+                            radius: Metrics.Radius.control)
+                    } else {
+                        RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+                            .fill(hoveringInspector ? palette.e2 : .clear)
+                    }
+                }
+                .contentShape(RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .help("Inspector (⌘I)")
+        .accessibilityLabel("Inspector")
+        .accessibilityAddTraits(effectiveInspectorOpen ? .isSelected : [])
+        .onHover { hoveringInspector = $0 }
+        .ravineAnimation(Motion.hover, value: hoveringInspector || effectiveInspectorOpen)
+    }
+}
+
+private struct LensTabButton: View {
+    let title: String
+    let count: Int
+    let shortcutIndex: Int
+    let isSelected: Bool
+    let showsVerifyDot: Bool
+    let action: @MainActor () -> Void
+
+    @State private var hovering = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.ravine(.body, weight: .medium))
+                    .foregroundStyle(isSelected || hovering ? palette.ink : palette.ink2)
+                Text(verbatim: WorkbenchFormat.number(count))
+                    .font(.ravineMono(.body))
+                    .foregroundStyle(palette.ink3)
+                if showsVerifyDot {
+                    Circle()
+                        .fill(palette.carmine)
+                        .frame(width: 6, height: 6)
+                        .help("Verify record failed")
+                }
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background {
+                if isSelected {
+                    MachinedBackground(
+                        fill: palette.e3,
+                        layers: palette.shadow(.spec) + palette.shadow(.lip),
+                        radius: Metrics.Radius.control)
+                } else {
+                    RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+                        .fill(hovering ? palette.e2 : .clear)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .help("\(title) (\(shortcutIndex))")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .onHover { hovering = $0 }
+        .ravineAnimation(Motion.hover, value: hovering || isSelected)
     }
 }
 
@@ -709,208 +1095,7 @@ enum RecordVerifyStatus: Equatable {
     }
 }
 
-/// Asks which checkpoint a new computer starts from, and its name. It stays open, busy, until
-/// the fork is done; a refusal, a failure or an unknown outcome is said in the sheet.
-private struct ComputerForkForm: View {
-    let store: RavineStore
-    let computer: ComputerRow
-    let initialCheckpoint: UInt64?
-    let history: String?
-    let dismiss: () -> Void
-    let onDone: () -> Void
 
-    @State private var checkpoint: UInt64?
-    @State private var name = ""
-    /// The fork this form sent, until the name is edited again.
-    @State private var mine: Submission?
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let sameHistory = store.projection?.history == history
-        let state = store.checkpointsByComputer[computer.id]
-        let checkpoints = Array(WorkspaceScoping.sortedCheckpoints(store: store, computer: computer.id).reversed())
-        let valid = checkpoint.map { id in checkpoints.contains { $0.id == id } } ?? false
-        let sent = store.sent(mine)
-        VStack(alignment: .leading, spacing: 12) {
-            Text(verbatim: "Fork \(computer.name)")
-                .font(.ravine(.title, weight: .semibold))
-                .foregroundStyle(palette.ink)
-            SectionHeader("From checkpoint")
-            if state?.value == nil {
-                if let reason = state?.unsupportedReason {
-                    WorkspaceNotice(symbol: "info.circle", text: reason)
-                } else if let error = state?.error {
-                    WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
-                    ActionButton(title: "Try again", role: .secondary, size: .compact) {
-                        Task { await store.loadCheckpoints(computer: computer.id) }
-                    }
-                } else {
-                    WorkspaceLoadingLine(text: "Reading the checkpoints")
-                }
-            } else if checkpoints.isEmpty {
-                WorkspaceNotice(symbol: "info.circle", text: "\(computer.name) has no checkpoint to fork from.")
-            } else {
-                ScrollView {
-                    VStack(spacing: 0) {
-                        ForEach(checkpoints, id: \.id) { row in
-                            Button {
-                                checkpoint = row.id
-                            } label: {
-                                WorkspaceCheckpointLine(row: row, selected: checkpoint == row.id)
-                            }
-                            .workspaceMenuRow()
-                            .accessibilityAddTraits(checkpoint == row.id ? .isSelected : [])
-                        }
-                    }
-                }
-                .frame(maxHeight: 200)
-                .disabled(sent?.isBusy == true)
-            }
-            SectionHeader("New computer")
-            RavineTextField(placeholder: "Name", text: $name, focusOnAppear: true, onSubmit: fork)
-                .disabled(sent?.isBusy == true)
-            if let text = sent?.text {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
-            } else if !sameHistory {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: UserText.otherHistory, tone: .alert)
-            } else if sent == nil, !store.connectionState.isLive {
-                WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
-            }
-            HStack(spacing: 8) {
-                Spacer()
-                ActionButton(title: "Cancel", role: .ghost) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                ActionButton(title: "Fork", role: .primary, isBusy: busy, action: fork)
-                    .disabled(!valid || trimmedName.isEmpty || !sameHistory || !store.connectionState.isLive)
-            }
-        }
-        .padding(20)
-        .frame(width: 380)
-        .onAppear { checkpoint = initialCheckpoint ?? checkpoints.first?.id }
-        .onChange(of: sent?.isDone == true) { _, done in
-            if done { onDone() }
-        }
-        .onChange(of: name) { if store.sent(mine)?.isBusy != true { mine = nil } }
-        .onChange(of: checkpoint) { if store.sent(mine)?.isBusy != true { mine = nil } }
-    }
-
-    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    /// Busy while this form's fork is under way, or a fork of the same name sent from a form
-    /// that has closed since.
-    private var busy: Bool {
-        store.sent(mine)?.isBusy == true || store.actions[.newComputer(name: trimmedName)] != nil
-    }
-
-    private func fork() {
-        guard !busy, store.projection?.history == history, let checkpoint, !trimmedName.isEmpty,
-              WorkspaceScoping.sortedCheckpoints(store: store, computer: computer.id).contains(where: { $0.id == checkpoint })
-        else { return }
-        mine.record(store.submit(
-            .fork(computer: computer.id, checkpoint: checkpoint, name: trimmedName), history: history))
-    }
-}
-
-/// Asks before a destructive change of a computer is sent, Stop or Drop, and says what it ends.
-/// It sends the change only as it was asked, in the history it was asked in, while it can still
-/// be sent. It stays open, busy, until the action is done; a refusal, a failure or an unknown
-/// outcome is said in the form, never as an outcome the app cannot know.
-private struct ComputerActionConfirmation: View {
-    let store: RavineStore
-    /// The computer's name when the form was opened.
-    let name: String
-    let confirmation: DestructiveConfirmation
-    let dismiss: () -> Void
-    let onDone: () -> Void
-
-    /// The action this form sent.
-    @State private var mine: Submission?
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let kind = confirmation.kind
-        let sent = store.sent(mine)
-        let busy = sent?.isBusy == true || store.underWay(.computer(confirmation.computer), kind: kind) != nil
-        let holds = confirmation.holds(in: store)
-        VStack(alignment: .leading, spacing: 12) {
-            Text(verbatim: "\(kind.title) \(name)?")
-                .font(.ravine(.title, weight: .semibold))
-                .foregroundStyle(palette.ink)
-                .fixedSize(horizontal: false, vertical: true)
-            if let consequence = kind.consequence {
-                Text(consequence)
-                    .font(.ravine(.body))
-                    .foregroundStyle(palette.ink2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let text = sent?.text {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
-            } else if !busy, !store.connectionState.isLive {
-                WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
-            } else if !busy, store.projection?.history != confirmation.history {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: UserText.otherHistory, tone: .alert)
-            }
-            HStack(spacing: 8) {
-                Spacer()
-                ActionButton(title: "Cancel", role: .ghost) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                ActionButton(title: kind.title, role: kind.isDestructive ? .destructive : .primary, isBusy: busy) {
-                    guard !busy, confirmation.holds(in: store) else { return }
-                    mine.record(confirmation.send(in: store))
-                }
-                .disabled(!busy && !holds)
-            }
-        }
-        .padding(20)
-        .frame(width: 360)
-        .onChange(of: sent?.isDone == true) { _, done in
-            if done { onDone() }
-        }
-    }
-}
-
-// MARK: - Receipt notices
-
-/// Shown under the spine only when a receipt failed to load, is unavailable, or omitted facts from
-/// its summary. Healthy receipts carry no extra chrome below the spine: the spine owns scope,
-/// actions, copy, export and return to live.
-private struct ReceiptNoticeBand: View {
-    let store: RavineStore
-    let key: ReceiptKey
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        if let notice = Self.notice(for: store.receiptDetailCache[key]) {
-            VStack(spacing: 0) {
-                WorkspaceNotice(symbol: notice.symbol, text: notice.text, tone: notice.tone)
-                    .padding(.horizontal, WorkspaceMetrics.gutter - 6)
-                    .background(palette.plane, ignoresSafeAreaEdges: [])
-                Hairline()
-            }
-        }
-    }
-
-    static func notice(for state: LoadState<ReceiptDetail>?) -> (symbol: String, text: String, tone: WorkspaceNotice.Tone)? {
-        if let detail = state?.value {
-            let facts = WorkspaceReceiptFacts(ReceiptPresentation(detail: detail))
-            if let leftOut = facts.leftOut {
-                let text = leftOut == 1
-                    ? "1 more fact was left out of this receipt summary. Export to read all."
-                    : "\(leftOut) more facts were left out of this receipt summary. Export to read all."
-                return ("square.and.arrow.up", text, .neutral)
-            }
-            return nil
-        }
-        if let reason = state?.unsupportedReason {
-            return ("info.circle", reason, .neutral)
-        }
-        if let error = state?.error {
-            return ("exclamationmark.triangle", WorkspaceScoping.receiptErrorText(error), .alert)
-        }
-        return nil
-    }
-}
 
 // MARK: - The span a lens shows
 

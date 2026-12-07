@@ -5,67 +5,162 @@ import SwiftUI
 /// The hosts the record says the computer reached or was refused in the span shown, from its
 /// `host_reached` facts, and nothing else, in aligned columns. The boundary itself (network
 /// mode, allowed hosts, the hosts it saw and refused, ports, secrets) is the computer's
-/// configuration, not something the record saw: `Open boundary` opens it in the right dock.
+/// configuration, not something the record saw: `Boundary` opens it in the right dock.
 struct NetworkLensView: View {
     let store: RavineStore
     let computerId: UInt64
     let scope: ComputerScope
+    var openBoundary: (@MainActor () -> Void)? = nil
     var focusFilterTrigger: UUID? = nil
-    let onOpenSettings: @MainActor () -> Void
+    var externalFilter: String? = nil
+    var showsInspector: Bool = true
+    var selectedHostRequest: String? = nil
+    var stepEvent: LensStepEvent? = nil
+    var onCountChange: (@MainActor (Int) -> Void)? = nil
+    var onSelectionSpanChange: (@MainActor (SelectedRecordTimeSpan?) -> Void)? = nil
+    var onOpenInspector: (@MainActor () -> Void)? = nil
+    var onCloseInspector: (@MainActor () -> Void)? = nil
+    var onJumpToLine: (@MainActor (UInt64) -> Void)? = nil
+    var onClearFilter: (@MainActor () -> Void)? = nil
 
     @State private var selectedHost: String?
     @State private var query = ""
-    @State private var width: CGFloat = .infinity
     @Environment(\.palette) private var palette
+    @Environment(\.shellState) private var shell
     @Environment(\.workspaceSuppressesInspector) private var suppressesInspector
 
+    private var usesExternalControls: Bool { externalFilter != nil }
+    private var effectiveQuery: String { externalFilter ?? query }
+
     var body: some View {
+        let span = WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
+        let whole = SpanWholeness(span)
+        let all = NetworkHostTally.of(span.receiptLines)
+        let shown = NetworkHostTally.filter(all, query: effectiveQuery)
+        let selected = shown.first { $0.host == selectedHost } ?? shown.first
+        let selectionSpan = computeSelectionSpan(selected)
+
         Group {
             if store.projection?.computer(computerId) != nil {
-                let span = WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
-                let whole = SpanWholeness(span)
-                let all = NetworkHostTally.of(span.receiptLines)
-                let shown = NetworkHostTally.filter(all, query: query)
-                let selected = shown.first { $0.host == selectedHost }
-                VStack(spacing: 0) {
-                    toolbar(hasHosts: !all.isEmpty)
-                    Hairline()
-                    WorkspaceSpanNotices(span: span, failure: store.feed(computerId).verifyFailure, computerId: computerId)
-                    if WorkspaceRecordState.blocks(span) {
-                        WorkspaceRecordState(store: store, computerId: computerId, span: span)
-                            .padding(WorkspaceMetrics.gutter)
-                        Spacer(minLength: 0)
-                    } else if all.isEmpty {
-                        if !whole.mayLackLines {
-                            WorkspaceNotice(
-                                symbol: "network",
-                                text: scope.isLive ? "The record holds no host reached yet." : "The record holds no host reached in this receipt.")
-                                .fixedSize()
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else {
+                HStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        if !usesExternalControls {
+                            toolbar(hasHosts: !all.isEmpty)
+                            Hairline()
+                        }
+                        WorkspaceSpanNotices(span: span, failure: store.feed(computerId).verifyFailure, computerId: computerId)
+                        if WorkspaceRecordState.blocks(span) {
+                            WorkspaceRecordState(store: store, computerId: computerId, span: span)
+                                .padding(WorkspaceMetrics.gutter)
                             Spacer(minLength: 0)
-                        }
-                    } else {
-                        HStack(spacing: 0) {
-                            NetworkHostTable(entries: shown, whole: whole, selection: selected?.host) { host in
-                                selectedHost = selectedHost == host ? nil : host
+                        } else if all.isEmpty {
+                            if !whole.mayLackLines {
+                                VStack(spacing: 8) {
+                                    Text("No host reached")
+                                        .font(.ravine(.body, weight: .medium))
+                                        .foregroundStyle(palette.ink2)
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else {
+                                Spacer(minLength: 0)
                             }
-                            .frame(maxWidth: .infinity)
-                            if !suppressesInspector, LensLayout.showsInspector(width: width), let selected {
-                                Hairline(vertical: true)
-                                NetworkHostInspector(
-                                    store: store, computerId: computerId, entry: selected, whole: whole,
-                                    onOpenBoundary: onOpenSettings, onClose: { selectedHost = nil })
-                                    .frame(width: LensLayout.inspectorWidth)
-                            }
+                        } else {
+                            NetworkHostTable(
+                                entries: shown,
+                                whole: whole,
+                                selection: selected?.host,
+                                hasFilter: !effectiveQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                onSelect: { host in
+                                    selectedHost = host
+                                    if shell?.dock(for: .computer(computerId)) == .boundary {
+                                        shell?.highlightBoundaryHost(host, for: computerId)
+                                    }
+                                },
+                                onDoubleClick: { host in
+                                    selectedHost = host
+                                    if shell?.dock(for: .computer(computerId)) == .boundary {
+                                        shell?.highlightBoundaryHost(host, for: computerId)
+                                    }
+                                    onOpenInspector?()
+                                },
+                                onClearFilter: {
+                                    query = ""
+                                    onClearFilter?()
+                                })
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
+                    }
+                    .padding(.top, usesExternalControls ? Metrics.lensbarHeight : 0)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    SlidingSidePanel(
+                        isOpen: showsInspector && !suppressesInspector,
+                        width: Metrics.inspectorWidth,
+                        background: palette.e1,
+                        animation: Motion.select
+                    ) {
+                        NetworkHostInspector(
+                            store: store,
+                            computerId: computerId,
+                            entry: selected,
+                            whole: whole,
+                            onOpenBoundary: { host in
+                                if let shell {
+                                    shell.openBoundary(for: computerId, highlightingHost: host)
+                                } else {
+                                    openBoundary?()
+                                }
+                            },
+                            onClose: {
+                                if let onCloseInspector {
+                                    onCloseInspector()
+                                } else {
+                                    selectedHost = nil
+                                }
+                            },
+                            onJumpToLine: onJumpToLine)
                     }
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(palette.e1, ignoresSafeAreaEdges: [])
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .onChange(of: all.count, initial: true) { _, count in
+            onCountChange?(count)
+        }
+        .onChange(of: selectedHostRequest, initial: true) { _, requested in
+            if let requested {
+                selectedHost = requested
+                if shell?.dock(for: .computer(computerId)) == .boundary {
+                    shell?.highlightBoundaryHost(requested, for: computerId)
+                }
+            }
+        }
+        .onChange(of: stepEvent) { _, event in
+            guard let event, !shown.isEmpty else { return }
+            let nextHost: String
+            switch event.action {
+            case .newest:
+                nextHost = shown[0].host
+            case .step(let delta):
+                let cur = selected.flatMap { sel in shown.firstIndex { $0.host == sel.host } } ?? 0
+                let next = min(max(cur + delta, 0), shown.count - 1)
+                nextHost = shown[next].host
+            }
+            selectedHost = nextHost
+            if shell?.dock(for: .computer(computerId)) == .boundary {
+                shell?.highlightBoundaryHost(nextHost, for: computerId)
+            }
+        }
+        .onChange(of: selectionSpan, initial: true) { _, nextSpan in
+            onSelectionSpanChange?(nextSpan)
+        }
+    }
+
+    private func computeSelectionSpan(_ entry: NetworkHostTally.Entry?) -> SelectedRecordTimeSpan? {
+        guard let line = entry?.lines.last else { return nil }
+        let cid: UInt64 = if case .computer(let c) = line.computer { c } else { computerId }
+        return SelectedRecordTimeSpan(computerId: cid, startNs: line.timeNs, endNs: line.timeNs)
     }
 
     private func toolbar(hasHosts: Bool) -> some View {
@@ -78,8 +173,14 @@ struct NetworkLensView: View {
                     .frame(maxWidth: 220)
             }
             Spacer(minLength: 8)
-            ActionButton(title: "Open boundary", symbol: "network", role: .secondary, size: .compact, action: onOpenSettings)
-                .help("Network mode, hosts, ports and secrets")
+            ActionButton(title: "Open boundary", symbol: "network", role: .secondary, size: .compact) {
+                if let shell {
+                    shell.openBoundary(for: computerId, highlightingHost: selectedHost)
+                } else {
+                    openBoundary?()
+                }
+            }
+            .help("Network mode, hosts, ports and secrets")
         }
         .padding(.horizontal, WorkspaceMetrics.gutter)
         .frame(height: WorkspaceMetrics.subBarHeight)
@@ -122,7 +223,7 @@ enum NetworkHostTally {
         return byHost.values.sorted { ($0.reaches, $0.refused, $1.host) > ($1.reaches, $1.refused, $0.host) }
     }
 
-    static let inspectorLineLimit = 200
+    static let inspectorLineLimit = 60
 
     /// The newest `limit` lines from `lines` (oldest first), ordered newest first.
     static func recentLines(_ lines: [RecordLine], limit: Int = inspectorLineLimit) -> [PresentedRecordLine] {
@@ -144,9 +245,9 @@ struct NetworkColumns: Equatable {
     let bytesIn: String
     let refused: String
 
-    static let reachesWidth: CGFloat = 64
-    static let bytesWidth: CGFloat = 84
-    static let refusedWidth: CGFloat = 64
+    static let reachesWidth: CGFloat = 72
+    static let bytesWidth: CGFloat = 86
+    static let refusedWidth: CGFloat = 72
 }
 
 extension NetworkColumns {
@@ -161,7 +262,10 @@ private struct NetworkHostTable: View {
     let entries: [NetworkHostTally.Entry]
     let whole: SpanWholeness
     let selection: String?
-    let select: (String) -> Void
+    let hasFilter: Bool
+    let onSelect: (String) -> Void
+    let onDoubleClick: (String) -> Void
+    let onClearFilter: @MainActor () -> Void
 
     @Environment(\.palette) private var palette
 
@@ -169,54 +273,79 @@ private struct NetworkHostTable: View {
         VStack(spacing: 0) {
             header
             Hairline()
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(entries) { entry in
-                        Button {
-                            select(entry.host)
-                        } label: {
-                            row(entry)
-                        }
-                        .buttonStyle(NetworkRowStyle(isSelected: entry.host == selection))
-                        .focusEffectDisabled()
-                        .accessibilityAddTraits(entry.host == selection ? .isSelected : [])
-                    }
-                    if entries.isEmpty {
-                        Text("No host matches")
-                            .font(.ravine(.small))
-                            .foregroundStyle(palette.ink2)
-                            .frame(maxWidth: .infinity, minHeight: DesignTokens.Layout.rowHeight)
+            if entries.isEmpty {
+                VStack(spacing: 8) {
+                    Text("No host reached")
+                        .font(.ravine(.body, weight: .medium))
+                        .foregroundStyle(palette.ink2)
+                    if hasFilter {
+                        ActionButton(title: "Clear filter", role: .secondary, size: .compact, action: onClearFilter)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(entries) { entry in
+                            NetworkHostRowView(
+                                entry: entry,
+                                whole: whole,
+                                isSelected: entry.host == selection,
+                                onSelect: { onSelect(entry.host) },
+                                onDoubleClick: { onDoubleClick(entry.host) })
+                        }
+                    }
+                }
+                .workspaceHardScrollTop()
             }
-            .workspaceHardScrollTop()
         }
     }
 
     private var header: some View {
         HStack(spacing: 0) {
+            Color.clear.frame(width: 12)
             HStack(spacing: 6) {
                 Text("Host")
-                SpanWholenessChip(whole: whole)
+                if let badge = SpanWholenessBadge.of(whole) {
+                    if badge == .gap {
+                        WorkbenchInlineTag(text: "gap", style: .miniGap)
+                            .help(SpanWholenessBadge.help(for: whole) ?? "Totals miss lines in a gap")
+                    } else {
+                        SpanWholenessChip(whole: whole)
+                    }
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Text("Reaches").frame(width: NetworkColumns.reachesWidth, alignment: .trailing)
-            Text("↑ Out").frame(width: NetworkColumns.bytesWidth, alignment: .trailing)
-            Text("↓ In").frame(width: NetworkColumns.bytesWidth, alignment: .trailing)
-            Text("Refused").frame(width: NetworkColumns.refusedWidth, alignment: .trailing)
+            Text("reaches").frame(width: NetworkColumns.reachesWidth, alignment: .trailing)
+            Text("↑ out").frame(width: NetworkColumns.bytesWidth, alignment: .trailing)
+            Text("↓ in").frame(width: NetworkColumns.bytesWidth, alignment: .trailing)
+            Text("refused").frame(width: NetworkColumns.refusedWidth, alignment: .trailing)
         }
-        .font(.ravine(.caption, weight: .medium))
+        .font(.ravine(.small))
         .foregroundStyle(palette.ink3)
-        .padding(.horizontal, WorkspaceMetrics.gutter)
-        .frame(height: 26)
+        .padding(.trailing, 14)
+        .frame(height: Metrics.lensHeaderHeight)
+        .background(palette.e1)
         .accessibilityAddTraits(.isHeader)
     }
+}
 
-    private func row(_ entry: NetworkHostTally.Entry) -> some View {
+private struct NetworkHostRowView: View {
+    let entry: NetworkHostTally.Entry
+    let whole: SpanWholeness
+    let isSelected: Bool
+    let onSelect: () -> Void
+    let onDoubleClick: () -> Void
+
+    @State private var hovering = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
         let columns = NetworkColumns(entry, whole: whole)
-        return HStack(spacing: 0) {
+        HStack(spacing: 0) {
+            Color.clear.frame(width: 12)
             Text(entry.host)
-                .font(.ravineMono(.small))
+                .font(RavineFonts.monoFont(size: 12))
                 .foregroundStyle(palette.ink)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -226,159 +355,164 @@ private struct NetworkHostTable: View {
                 .foregroundStyle(palette.ink2)
                 .frame(width: NetworkColumns.reachesWidth, alignment: .trailing)
             Text(columns.bytesOut)
-                .foregroundStyle(palette.ink)
+                .foregroundStyle(palette.ink3)
                 .frame(width: NetworkColumns.bytesWidth, alignment: .trailing)
             Text(columns.bytesIn)
-                .foregroundStyle(palette.ink)
+                .foregroundStyle(palette.ink3)
                 .frame(width: NetworkColumns.bytesWidth, alignment: .trailing)
             Text(columns.refused)
                 .foregroundStyle(entry.refused > 0 ? palette.carmine : palette.ink3)
                 .frame(width: NetworkColumns.refusedWidth, alignment: .trailing)
         }
-        .font(.ravineMono(.small))
+        .font(RavineFonts.monoFont(size: 12))
+        .padding(.trailing, 14)
+        .frame(height: DesignTokens.Layout.rowHeight)
+        .background(isSelected ? palette.e3 : (hovering ? palette.e2 : .clear))
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { onDoubleClick() }
+        .onTapGesture(count: 1) { onSelect() }
+        .onHover { hovering = $0 }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
             "\(entry.host): reached \(columns.reaches), sent \(columns.bytesOut), received \(columns.bytesIn), refused \(entry.refused == 0 ? "0" : columns.refused)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
-private struct NetworkRowStyle: ButtonStyle {
-    let isSelected: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        NetworkRowBody(configuration: configuration, isSelected: isSelected)
-    }
-}
-
-private struct NetworkRowBody: View {
-    let configuration: ButtonStyleConfiguration
-    let isSelected: Bool
-
-    @State private var hovering = false
-    @Environment(\.isFocused) private var isFocused
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        configuration.label
-            .padding(.horizontal, WorkspaceMetrics.gutter)
-            .frame(height: DesignTokens.Layout.rowHeight)
-            .background(isSelected || configuration.isPressed ? palette.activeFill : (hovering ? palette.hover : .clear))
-            .overlay { FocusRing(visible: isFocused, radius: Metrics.Radius.control).padding(3) }
-            .contentShape(Rectangle())
-            .onHover { hovering = $0 }
-    }
-}
-
-/// One host: its four totals, and its lines in the span, newest first.
+/// Sliding 340pt workbench Network Inspector (`e1` surface).
 private struct NetworkHostInspector: View {
     let store: RavineStore
     let computerId: UInt64
-    let entry: NetworkHostTally.Entry
+    let entry: NetworkHostTally.Entry?
     let whole: SpanWholeness
-    let onOpenBoundary: @MainActor () -> Void
+    let onOpenBoundary: @MainActor (String) -> Void
     let onClose: @MainActor () -> Void
+    var onJumpToLine: (@MainActor (UInt64) -> Void)?
 
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let columns = NetworkColumns(entry, whole: whole)
-        let pin = store.feed(computerId).verifyFailure
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text(entry.host)
-                    .font(.ravineMono(.body, weight: .semibold))
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
+                if let entry {
+                    Text(entry.host)
+                        .font(RavineFonts.monoFont(size: 12.5, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                } else {
+                    Text("Inspector")
+                        .font(.ravine(.body, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                }
                 Spacer(minLength: 8)
-                IconButton(symbol: "xmark", title: "Close", compact: true, action: onClose)
+                IconButton(symbol: "xmark", title: "Close inspector (⌘I)", compact: true, action: onClose)
             }
-            .padding(.horizontal, WorkspaceMetrics.gutter)
-            .frame(height: WorkspaceMetrics.subBarHeight)
-            Hairline()
+            .padding(.leading, 14)
+            .padding(.trailing, 8)
+            .frame(height: Metrics.lensbarHeight)
+            .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    Grid(horizontalSpacing: 8, verticalSpacing: 8) {
-                        GridRow {
-                            tile("Reaches", columns.reaches)
-                            tile("Refused", columns.refused, alert: entry.refused > 0)
-                        }
-                        GridRow {
-                            tile("↑ Out", columns.bytesOut)
-                            tile("↓ In", columns.bytesIn)
-                        }
-                    }
-                    HStack(spacing: 8) {
-                        SpanWholenessChip(whole: whole)
-                        Spacer(minLength: 0)
-                        ActionButton(title: "Boundary", symbol: "network", role: .ghost, size: .compact, action: onOpenBoundary)
-                    }
-                    let totalLines = entry.lines.count
-                    let recentLines = NetworkHostTally.recentLines(entry.lines)
-                    SectionHeader("Recent lines")
-                    if totalLines > NetworkHostTally.inspectorLineLimit {
-                        Text(verbatim: "Showing newest \(NetworkHostTally.inspectorLineLimit) of \(totalLines)")
-                            .font(.ravine(.caption))
+                VStack(alignment: .leading, spacing: 16) {
+                    if let entry {
+                        inspectorBody(entry)
+                    } else {
+                        Text("Nothing selected")
+                            .font(.ravine(.small))
                             .foregroundStyle(palette.ink3)
                     }
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        // Keyed by RecordLineID(scope: computer, seq: seq) via PresentedRecordLine so
-                        // cross-computer fork receipts never collide on seq.
-                        ForEach(recentLines) { presented in
-                            lineRow(presented, tampered: LensVerifyMark.isTampered(presented.line, computer: computerId, pin: pin))
-                        }
-                    }
                 }
-                .padding(WorkspaceMetrics.gutter)
+                .padding(.top, 12)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 20)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .workspaceHardScrollTop()
         }
-        .background(palette.e2, ignoresSafeAreaEdges: [])
+        .background(palette.e1, ignoresSafeAreaEdges: [])
     }
 
-    private func tile(_ title: String, _ value: String, alert: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+    @ViewBuilder
+    private func inspectorBody(_ entry: NetworkHostTally.Entry) -> some View {
+        let columns = NetworkColumns(entry, whole: whole)
+        let totalLines = entry.lines.count
+        let recentLines = NetworkHostTally.recentLines(entry.lines)
+
+        VStack(alignment: .leading, spacing: 10) {
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+                GridRow {
+                    statCell("Reaches", columns.reaches)
+                    statCell("Refused", entry.refused == 0 ? "0" : columns.refused, alert: entry.refused > 0)
+                }
+                GridRow {
+                    statCell("↑ out", columns.bytesOut)
+                    statCell("↓ in", columns.bytesIn)
+                }
+            }
+            if let badge = SpanWholenessBadge.of(whole) {
+                if badge == .gap {
+                    WorkbenchInlineTag(text: "gap", style: .miniGap)
+                        .help(SpanWholenessBadge.help(for: whole) ?? "Totals miss lines in a gap")
+                } else {
+                    SpanWholenessChip(whole: whole)
+                }
+            }
+        }
+
+        ActionButton(title: "Boundary", symbol: "shield", role: .secondary, size: .compact) {
+            onOpenBoundary(entry.host)
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("CONNECTIONS")
+                    .font(RavineFonts.font(size: 10.5, weight: .medium))
+                    .tracking(0.95)
+                    .foregroundStyle(palette.ink3)
+                Text(WorkbenchFormat.number(totalLines))
+                    .font(.ravineMono(.caption))
+                    .foregroundStyle(palette.ink3)
+                if totalLines > NetworkHostTally.inspectorLineLimit {
+                    Text(verbatim: "· last \(NetworkHostTally.inspectorLineLimit)")
+                        .font(RavineFonts.font(size: 10.5))
+                        .foregroundStyle(palette.ink3)
+                }
+            }
+            LazyVStack(alignment: .leading, spacing: 0) {
+                // Keyed by RecordLineID(scope: computer, seq: seq) via PresentedRecordLine so
+                // cross-computer fork receipts never collide on seq.
+                ForEach(recentLines) { presented in
+                    let line = presented.line
+                    let refused = line.fields["denied"]?.boolValue == true
+                    let out = line.fields["bytes_out"]?.uint64Value ?? 0
+                    let inc = line.fields["bytes_in"]?.uint64Value ?? 0
+                    let trailing = refused
+                        ? WorkbenchFormat.clock(ns: line.timeNs)
+                        : "↑ \(WorkbenchFormat.bytes(out)) ↓ \(WorkbenchFormat.bytes(inc))"
+                    WorkbenchInspectorLinkRow(
+                        seq: line.seq,
+                        text: refused ? "refused" : "reached",
+                        textColor: refused ? palette.carmine : palette.ink,
+                        trailing: trailing,
+                        action: { onJumpToLine?(line.seq) })
+                }
+            }
+        }
+    }
+
+    private func statCell(_ title: String, _ value: String, alert: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
             Text(title)
-                .font(.ravine(.caption, weight: .medium))
+                .font(RavineFonts.font(size: 11))
                 .foregroundStyle(palette.ink3)
             Text(value)
-                .font(.ravineMono(.title, weight: .medium))
+                .font(RavineFonts.monoFont(size: 14, weight: .medium))
                 .foregroundStyle(alert ? palette.carmine : palette.ink)
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .minimumScaleFactor(0.8)
         }
-        .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .machinedRecess()
-        .accessibilityElement(children: .combine)
-    }
-
-    private func lineRow(_ presented: PresentedRecordLine, tampered: Bool) -> some View {
-        let line = presented.line
-        let refused = line.fields["denied"]?.boolValue == true
-        return HStack(spacing: 8) {
-            EpistemicRail(kind: presented.kind, alert: refused, tampered: tampered)
-            Text(WorkspaceFormat.clock(line.time))
-                .font(.ravineMono(.small))
-                .foregroundStyle(palette.ink2)
-            if refused {
-                Text("refused")
-                    .font(.ravine(.small, weight: .medium))
-                    .foregroundStyle(palette.carmine)
-            } else {
-                Text(verbatim: "↑\(ByteText.of(line.fields["bytes_out"]?.uint64Value ?? 0)) ↓\(ByteText.of(line.fields["bytes_in"]?.uint64Value ?? 0))")
-                    .font(.ravineMono(.small))
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 4)
-            Text(verbatim: "seq \(line.seq)")
-                .font(.ravineMono(.small))
-                .foregroundStyle(palette.ink3)
-        }
-        .frame(height: DesignTokens.Layout.rowHeight)
         .accessibilityElement(children: .combine)
     }
 }

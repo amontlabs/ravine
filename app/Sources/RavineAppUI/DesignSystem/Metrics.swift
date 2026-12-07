@@ -34,20 +34,25 @@ enum Metrics {
         static let display = TextSize(rawValue: DesignTokens.FontSize.display)
     }
 
-    static let regularHeight: CGFloat = 28
+    static let regularHeight: CGFloat = 26
     static let compactHeight: CGFloat = 22
     /// List rows. A dotted rail tiles without a seam across rows when it is drawn with the row's
     /// phase (`EpistemicRailGeometry.dotRects(height:phase:)`).
     static let rowHeight: CGFloat = DesignTokens.Layout.rowHeight
+    static let lensHeaderHeight: CGFloat = 30
+    static let historyRowHeight: CGFloat = 30
 
     static let titlebarHeight: CGFloat = DesignTokens.Layout.titlebarHeight
     static let spineHeight: CGFloat = DesignTokens.Layout.spineHeight
+    static let spineNowWidth: CGFloat = DesignTokens.Layout.spineNowWidth
     static let lensbarHeight: CGFloat = DesignTokens.Layout.lensbarHeight
     static let overviewLaneHeight: CGFloat = DesignTokens.Layout.overviewLaneHeight
     static let dockWidth: CGFloat = DesignTokens.Layout.dockWidth
     static let inspectorWidth: CGFloat = DesignTokens.Layout.inspectorWidth
     static let minWindowWidth: CGFloat = DesignTokens.Layout.minWindowWidth
     static let narrowBreakpoint: CGFloat = DesignTokens.Layout.narrowBreakpoint
+    static let extraNarrowBreakpoint: CGFloat = DesignTokens.Layout.extraNarrowBreakpoint
+    static let narrowDockBreakpoint: CGFloat = DesignTokens.Layout.narrowDockBreakpoint
 
     static let capsTracking: CGFloat = 0.7
 

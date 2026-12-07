@@ -66,13 +66,16 @@ enum DesignTokens {
         static let overviewLaneHeight: CGFloat = 48
         static let rowHeight: CGFloat = 28
         static let dockWidth: CGFloat = 360
-        static let inspectorWidth: CGFloat = 320
+        static let inspectorWidth: CGFloat = 340
         static let spineLeftCapWidth: CGFloat = 158
         static let spineLeftCapNarrowWidth: CGFloat = 142
         static let spineRightCapMinWidth: CGFloat = 420
+        static let spineNowWidth: CGFloat = 56
         static let overviewLabelWidth: CGFloat = 216
         static let overviewLabelNarrowWidth: CGFloat = 188
-        static let narrowBreakpoint: CGFloat = 1160
+        static let narrowBreakpoint: CGFloat = 1120
+        static let extraNarrowBreakpoint: CGFloat = 1024
+        static let narrowDockBreakpoint: CGFloat = 1360
         static let minWindowWidth: CGFloat = 960
     }
 

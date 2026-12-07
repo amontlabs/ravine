@@ -66,7 +66,7 @@ struct ContainmentApertureView: NSViewRepresentable {
 
 /// Draws one aperture with `ApertureRenderer` and runs its few moments of motion.
 @MainActor
-final class ApertureNSView: NSView, NSPopoverDelegate {
+final class ApertureNSView: NSView {
     var side: CGFloat {
         didSet { if side != oldValue { invalidateIntrinsicContentSize(); needsDisplay = true } }
     }
@@ -99,7 +99,12 @@ final class ApertureNSView: NSView, NSPopoverDelegate {
     }
 
     var isInteractive = false {
-        didSet { if isInteractive != oldValue { updateTracking() } }
+        didSet {
+            if isInteractive != oldValue {
+                updateTracking()
+                window?.invalidateCursorRects(for: self)
+            }
+        }
     }
 
     var onJumpToLine: (@MainActor (UInt64) -> Void)?
@@ -109,7 +114,7 @@ final class ApertureNSView: NSView, NSPopoverDelegate {
     private(set) var model: ApertureModel?
     /// The particles of the last frame, for the pointer.
     private(set) var lastHits: [ApertureParticleHit] = []
-    private var hoveredSeq: UInt64?
+    private var hoveredHit: ApertureParticleHit?
 
     // Motion
     private var pulseToken: Int?
@@ -126,8 +131,9 @@ final class ApertureNSView: NSView, NSPopoverDelegate {
     private var tracking: NSTrackingArea?
     nonisolated(unsafe) private var openTask: Task<Void, Never>?
     nonisolated(unsafe) private var closeTask: Task<Void, Never>?
-    private var popover: NSPopover?
+    private var previewPanel: NSPanel?
     private var popoverBox: AperturePopoverBox?
+    nonisolated(unsafe) private var dismissMonitor: Any?
     private var isPinned = false
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
@@ -156,6 +162,7 @@ final class ApertureNSView: NSView, NSPopoverDelegate {
         link?.invalidate()
         openTask?.cancel()
         closeTask?.cancel()
+        if let dismissMonitor { NSEvent.removeMonitor(dismissMonitor) }
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         NotificationCenter.default.removeObserver(self)
     }
@@ -195,14 +202,15 @@ final class ApertureNSView: NSView, NSPopoverDelegate {
 
     /// The aperture in words, for VoiceOver.
     nonisolated static func spokenText(_ model: ApertureModel) -> String {
-        let state: String
-        switch model.lifecycle {
-        case .running: state = DesignCopy.StateWord.running
-        case .paused: state = DesignCopy.StateWord.paused
-        case .stopped: state = DesignCopy.StateWord.stopped
-        case .transitional: state = DesignCopy.StateWord.starting
-        case .notObserved: state = DesignCopy.StateWord.notObserved
-        }
+        let state: String = model.stateWord ?? {
+            switch model.lifecycle {
+            case .running: DesignCopy.StateWord.running
+            case .paused: DesignCopy.StateWord.paused
+            case .stopped: DesignCopy.StateWord.stopped
+            case .transitional: DesignCopy.StateWord.starting
+            case .notObserved: DesignCopy.StateWord.notObserved
+            }
+        }()
         var parts = [model.computerName, state, model.boundaryMode.word]
         if model.refusedCount > 0 { parts.append("\(model.refusedCount) refused") }
         if model.hasRecentGap { parts.append(DesignCopy.EpistemicBadge.gap.lowercased()) }
@@ -213,11 +221,8 @@ final class ApertureNSView: NSView, NSPopoverDelegate {
         stopLink()
         openTask?.cancel()
         closeTask?.cancel()
-        popover?.delegate = nil
-        popover?.close()
-        popover = nil
+        closePreview()
         popoverBox = nil
-        isPinned = false
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         observers.removeAll()
         NotificationCenter.default.removeObserver(self)
@@ -242,7 +247,7 @@ final class ApertureNSView: NSView, NSPopoverDelegate {
         ctx.translateBy(x: (bounds.width - size) / 2, y: (bounds.height - size) / 2)
         lastHits = ApertureRenderer.draw(
             in: ctx, size: size, model: model, palette: palette, isDark: palette.isDark,
-            highlightKind: highlightKind, highlightSeq: highlightSeq ?? hoveredSeq,
+            highlightKind: highlightKind, highlightSeq: highlightSeq ?? hoveredHit?.seq,
             pulseStratum: pulseStratum, pulseProgress: progress(since: pulseStart, over: DesignGeometry.Aperture.pulseSeconds, now: now),
             flashProgress: progress(since: flashStart, over: DesignGeometry.Aperture.denialFlashSeconds, now: now),
             spinnerAngle: spinnerAngle(now: now), contextIsFlipped: true)
@@ -262,16 +267,24 @@ final class ApertureNSView: NSView, NSPopoverDelegate {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         if let window {
             NotificationCenter.default.addObserver(
                 self, selector: #selector(occlusionChanged(_:)),
                 name: NSWindow.didChangeOcclusionStateNotification, object: window)
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(windowResignedKey(_:)),
+                name: NSWindow.didResignKeyNotification, object: window)
         } else {
             openTask?.cancel()
             closeTask?.cancel()
-            popover?.close()
+            closePreview()
         }
         updateMotion()
+    }
+
+    @objc private func windowResignedKey(_ note: Notification) {
+        closePreview()
     }
 
     override func viewDidUnhide() {
@@ -378,7 +391,7 @@ final class ApertureNSView: NSView, NSPopoverDelegate {
         guard opensPreview else { return }
         closeTask?.cancel()
         closeTask = nil
-        guard popover?.isShown != true else { return }
+        guard previewPanel?.isVisible != true else { return }
         openTask?.cancel()
         openTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(DesignGeometry.Aperture.hoverOpenDelaySeconds))
@@ -387,9 +400,16 @@ final class ApertureNSView: NSView, NSPopoverDelegate {
         }
     }
 
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if isInteractive {
+            addCursorRect(bounds, cursor: .crosshair)
+        }
+    }
+
     override func mouseExited(with event: NSEvent) {
-        if isInteractive, hoveredSeq != nil {
-            hoveredSeq = nil
+        if isInteractive, hoveredHit != nil {
+            hoveredHit = nil
             needsDisplay = true
             onHoverParticle?(nil)
         }
@@ -403,8 +423,8 @@ final class ApertureNSView: NSView, NSPopoverDelegate {
         guard isInteractive else { return }
         let location = convert(event.locationInWindow, from: nil)
         let hit = ApertureParticleHit.nearest(to: offsetIntoSquare(location), in: lastHits)
-        if hit?.seq != hoveredSeq {
-            hoveredSeq = hit?.seq
+        if hit != hoveredHit {
+            hoveredHit = hit
             needsDisplay = true
             onHoverParticle?(hit)
         }
@@ -425,8 +445,8 @@ final class ApertureNSView: NSView, NSPopoverDelegate {
             return
         }
         openTask?.cancel()
-        if popover?.isShown == true && isPinned {
-            popover?.close()
+        if previewPanel?.isVisible == true && isPinned {
+            closePreview()
         } else {
             showPopover(pinned: true)
         }
@@ -443,15 +463,15 @@ final class ApertureNSView: NSView, NSPopoverDelegate {
         return CGPoint(x: point.x - (bounds.width - size) / 2, y: point.y - (bounds.height - size) / 2)
     }
 
-    /// Closes a popover that is not pinned once the pointer has been out of both the aperture
-    /// and the popover for the grace period.
+    /// Closes a preview panel that is not pinned once the pointer has been out of both the
+    /// aperture and the preview for the grace period.
     fileprivate func scheduleClose() {
         guard !isPinned else { return }
         closeTask?.cancel()
         closeTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(DesignGeometry.Aperture.hoverCloseGraceSeconds))
             guard !Task.isCancelled, let self, !self.isPinned else { return }
-            self.popover?.close()
+            self.closePreview()
         }
     }
 
@@ -460,46 +480,141 @@ final class ApertureNSView: NSView, NSPopoverDelegate {
         closeTask = nil
     }
 
+    private static let previewShadowBleed: CGFloat = 18
+
+    private func closePreview() {
+        isPinned = false
+        closeTask?.cancel()
+        closeTask = nil
+        if let dismissMonitor {
+            NSEvent.removeMonitor(dismissMonitor)
+            self.dismissMonitor = nil
+        }
+        if let panel = previewPanel {
+            panel.parent?.removeChildWindow(panel)
+            panel.orderOut(nil)
+            panel.close()
+            previewPanel = nil
+        }
+    }
+
+    /// Presents the 96pt chamber preview as a borderless child `NSPanel` clamped strictly inside
+    /// the parent window's bounds (`placeMenu` in `design/workbench/index.html:3019-3027`), so it
+    /// never spills past the window's left edge or above its top edge.
     private func showPopover(pinned: Bool) {
-        guard let model, window != nil else { return }
+        guard let model, let window else { return }
         isPinned = pinned
-        let popover = self.popover ?? NSPopover()
-        popover.delegate = self
-        popover.behavior = pinned ? .transient : .applicationDefined
-        popover.animates = motionAllowed
         let box = popoverBox ?? AperturePopoverBox(model: model, palette: effectivePalette)
         box.model = model
         box.palette = effectivePalette
         popoverBox = box
-        if popover.contentViewController == nil {
-            let content = AperturePopoverContent(
-                box: box,
-                onJumpToLine: { [weak self] seq in
-                    self?.popover?.close()
-                    self?.onJumpToLine?(seq)
-                },
-                onFilterKind: { [weak self] kind in
-                    self?.popover?.close()
-                    self?.onFilterKind?(kind)
-                },
-                onPointerInside: { [weak self] inside in
-                    if inside { self?.cancelClose() } else { self?.scheduleClose() }
-                })
-            let host = NSHostingController(rootView: content)
-            host.sizingOptions = [.preferredContentSize]
-            popover.contentViewController = host
+
+        if let existing = previewPanel, existing.isVisible {
+            positionPreviewPanel(existing, in: window)
+            return
         }
-        self.popover = popover
-        if !popover.isShown {
-            let edge: NSRectEdge = convert(bounds, to: nil).minX < 180 ? .maxX : .maxY
-            popover.show(relativeTo: bounds, of: self, preferredEdge: edge)
-        }
+        closePreview()
+        isPinned = pinned
+
+        let bleed = Self.previewShadowBleed
+        let content = AperturePopoverContent(
+            box: box,
+            onJumpToLine: { [weak self] seq in
+                self?.closePreview()
+                self?.onJumpToLine?(seq)
+            },
+            onFilterKind: { [weak self] kind in
+                self?.closePreview()
+                self?.onFilterKind?(kind)
+            },
+            onPointerInside: { [weak self] inside in
+                if inside { self?.cancelClose() } else { self?.scheduleClose() }
+            })
+            .padding(bleed)
+
+        let host = NSHostingView(rootView: content)
+        let fit = host.fittingSize
+        host.frame = NSRect(origin: .zero, size: fit)
+
+        let panel = NSPanel(
+            contentRect: NSRect(origin: .zero, size: fit),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = true
+        panel.level = window.level
+        panel.contentView = host
+        panel.setAccessibilityIdentifier("ravine.aperture.preview")
+
+        positionPreviewPanel(panel, in: window)
+        window.addChildWindow(panel, ordered: .above)
+        panel.orderFront(nil)
+        previewPanel = panel
+        installDismissMonitor()
     }
 
-    func popoverDidClose(_ notification: Notification) {
-        isPinned = false
-        closeTask?.cancel()
-        closeTask = nil
+    private func positionPreviewPanel(_ panel: NSPanel, in window: NSWindow) {
+        let bleed = Self.previewShadowBleed
+        let fit = panel.contentView?.fittingSize ?? panel.frame.size
+        let cardW = max(1, fit.width - 2 * bleed)
+        let cardH = max(1, fit.height - 2 * bleed)
+
+        let anchorScreen = window.convertToScreen(convert(bounds, to: nil))
+        let winFrame = window.frame
+        let margin: CGFloat = 8
+
+        let cardLeft = min(max(anchorScreen.minX, winFrame.minX + margin), winFrame.maxX - cardW - margin)
+        let belowBottom = anchorScreen.minY - 4 - cardH
+        let cardBottom: CGFloat
+        if belowBottom >= winFrame.minY + margin {
+            cardBottom = belowBottom
+        } else {
+            let maxBottom = winFrame.maxY - cardH - margin
+            cardBottom = max(winFrame.minY + margin, min(anchorScreen.maxY + 4, maxBottom))
+        }
+        panel.setFrame(
+            NSRect(
+                x: (cardLeft - bleed).rounded(),
+                y: (cardBottom - bleed).rounded(),
+                width: fit.width,
+                height: fit.height),
+            display: true)
+    }
+
+    private func installDismissMonitor() {
+        if let dismissMonitor { NSEvent.removeMonitor(dismissMonitor) }
+        dismissMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
+            let isKeyDown = event.type == .keyDown
+            let keyCode = event.keyCode
+            let consumed = MainActor.assumeIsolated { () -> Bool in
+                guard let self, let panel = self.previewPanel, panel.isVisible else { return false }
+                if isKeyDown {
+                    if keyCode == 53 {
+                        self.closePreview()
+                        return true
+                    }
+                    return false
+                }
+                let screenPoint = NSEvent.mouseLocation
+                let cardRect = panel.frame.insetBy(dx: Self.previewShadowBleed, dy: Self.previewShadowBleed)
+                if cardRect.contains(screenPoint) {
+                    return false
+                }
+                if let window = self.window {
+                    let anchorRect = window.convertToScreen(self.convert(self.bounds, to: nil))
+                    if anchorRect.contains(screenPoint) {
+                        return false
+                    }
+                }
+                self.closePreview()
+                return false
+            }
+            return consumed ? nil : event
+        }
     }
 }
 
@@ -558,76 +673,137 @@ struct AperturePopoverContent: View {
     @State private var hoverHit: ApertureParticleHit?
 
     var body: some View {
+        let interactive = model.lifecycle == .running || model.isReceipt
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
                 ContainmentApertureView(
                     model: model, size: DesignGeometry.Aperture.popoverSize,
-                    highlightKind: hoverKind, isInteractive: !model.isReceipt,
+                    highlightKind: hoverKind, isInteractive: interactive,
                     onJumpToLine: onJumpToLine,
                     onHoverParticle: { hoverHit = $0 })
                     .frame(width: DesignGeometry.Aperture.popoverSize, height: DesignGeometry.Aperture.popoverSize)
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 0) {
                     Text(model.computerName)
                         .font(.ravine(.body, weight: .semibold))
                         .foregroundStyle(palette.ink)
                         .lineLimit(1)
-                    Text(ApertureNSView.spokenText(model).components(separatedBy: ", ").dropFirst().joined(separator: " · "))
-                        .font(.ravine(.caption))
+                        .truncationMode(.tail)
+                    Text(subtitleLine)
+                        .font(RavineFonts.monoFont(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.ink2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.top, 3)
+                    Text(windowCaption)
+                        .font(RavineFonts.font(size: 11.5))
                         .foregroundStyle(palette.ink3)
-                        .lineLimit(2)
-                    if let span = model.receiptSpanText {
-                        Text(span)
-                            .font(.ravineMono(.caption))
-                            .foregroundStyle(palette.ink3)
-                    }
+                        .lineLimit(1)
+                        .padding(.top, 2)
                 }
-            }
-            let captionText: String = if !model.isReceipt, let hit = hoverHit {
-                hit.text
-            } else if model.isReceipt {
-                "Proportional span summary"
-            } else if model.particles.isEmpty {
-                "No recent recorded lines"
-            } else {
-                "Hover a particle to inspect line"
-            }
-            Text(captionText)
-                .font(.ravineMono(.caption))
-                .foregroundStyle(!model.isReceipt && hoverHit != nil ? palette.ink2 : palette.ink3)
-                .lineLimit(1)
-                .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if interactive {
+                let captionText: String = if let hit = hoverHit {
+                    hit.text
+                } else if model.particles.isEmpty {
+                    "No recent recorded lines"
+                } else {
+                    "Hover a particle to inspect line"
+                }
+                HStack(spacing: 0) {
+                    Text(captionText)
+                        .font(hoverHit != nil ? RavineFonts.monoFont(size: 11, weight: .medium) : RavineFonts.font(size: 11))
+                        .foregroundStyle(hoverHit != nil ? palette.ink : palette.ink3)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(minHeight: 26, alignment: .leading)
+                .machinedRecess(radius: Metrics.Radius.control)
+            }
             VStack(spacing: 0) {
                 ForEach(ApertureParticleKind.allCases, id: \.self) { kind in
-                    let count = model.count(of: kind)
-                    if count > 0 { row(kind, count: count) }
+                    row(kind, count: model.count(of: kind))
                 }
             }
         }
         .padding(12)
         .frame(width: 292, alignment: .leading)
-        .background(palette.e3)
+        .machinedPopover(radius: Metrics.Radius.popover)
         .environment(\.colorScheme, palette.isDark ? .dark : .light)
         .onHover { onPointerInside($0) }
     }
 
+    private var subtitleLine: String {
+        if model.isReceipt {
+            if let span = model.receiptSpanText, !span.isEmpty {
+                return "Receipt · \(span)"
+            }
+            return "Receipt"
+        }
+        return "\(model.stateWord ?? Self.lifecycleWord(model.lifecycle)) · \(model.boundaryMode.word)"
+    }
+
+    private var windowCaption: String {
+        if model.isReceipt { return "Frozen span" }
+        return model.lifecycle == .running ? "Last 5 min" : "Inactive"
+    }
+
+    private static func lifecycleWord(_ lifecycle: ApertureLifecycle) -> String {
+        switch lifecycle {
+        case .running: DesignCopy.StateWord.running
+        case .paused: DesignCopy.StateWord.paused
+        case .stopped: DesignCopy.StateWord.stopped
+        case .transitional: DesignCopy.StateWord.starting
+        case .notObserved: DesignCopy.StateWord.notObserved
+        }
+    }
+
+    private static func rowTitle(for kind: ApertureParticleKind) -> String {
+        switch kind {
+        case .model: DesignCopy.KindLabel.modelCall
+        case .tool: DesignCopy.KindLabel.toolCall
+        case .file: DesignCopy.KindLabel.fileChange
+        case .host: DesignCopy.KindLabel.hostReached
+        case .report: "Reports"
+        case .gap: "Gaps"
+        case .unreadable: "Unreadable"
+        }
+    }
+
     private func row(_ kind: ApertureParticleKind, count: Int) -> some View {
-        Button {
+        let title = Self.rowTitle(for: kind)
+        return Button {
             onFilterKind(kind)
         } label: {
             HStack(spacing: 8) {
-                Text(kind.title)
-                    .font(.ravine(.small))
+                Text(title)
+                    .font(RavineFonts.font(size: 12.5))
                     .foregroundStyle(palette.ink)
                 Spacer(minLength: 8)
-                if kind == .host && model.refusedCount > 0 {
-                    Text("\(model.refusedCount) refused")
-                        .font(.ravineMono(.small, weight: .medium))
-                        .foregroundStyle(palette.carmine)
+                switch kind {
+                case .host:
+                    HStack(spacing: 4) {
+                        Text(WorkbenchFormat.number(count))
+                            .font(RavineFonts.monoFont(size: 12))
+                            .foregroundStyle(palette.ink2)
+                        if model.refusedCount > 0 {
+                            Text(verbatim: "(refused \(WorkbenchFormat.number(model.refusedCount)))")
+                                .font(RavineFonts.monoFont(size: 12))
+                                .foregroundStyle(palette.carmine)
+                        }
+                    }
+                case .gap:
+                    Text(count > 0 ? WorkbenchFormat.number(count) : "0")
+                        .font(RavineFonts.monoFont(size: 12))
+                        .foregroundStyle(count > 0 ? palette.amber : palette.ink2)
+                default:
+                    Text(WorkbenchFormat.number(count))
+                        .font(RavineFonts.monoFont(size: 12))
+                        .foregroundStyle(palette.ink2)
                 }
-                Text("\(count)")
-                    .font(.ravineMono(.small))
-                    .foregroundStyle(palette.ink3)
             }
             .padding(.horizontal, 8)
             .frame(height: 26)
@@ -636,10 +812,13 @@ struct AperturePopoverContent: View {
                     .fill(hoverKind == kind ? palette.e4 : .clear)
             }
             .contentShape(Rectangle())
+            .padding(.horizontal, -8)
         }
         .buttonStyle(.plain)
+        .help("Show \(title) in Record")
         .onHover { inside in
             if inside { hoverKind = kind } else if hoverKind == kind { hoverKind = nil }
         }
+        .ravineAnimation(Motion.hover, value: hoverKind == kind)
     }
 }

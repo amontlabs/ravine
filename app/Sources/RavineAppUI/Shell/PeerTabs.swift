@@ -1,5 +1,25 @@
 import RavineAppCore
+import RavineClient
 import SwiftUI
+
+extension ComputerState {
+    /// The workbench's wording for one computer state (`design/copy.json`).
+    var workbenchTitle: String {
+        switch self {
+        case .running: DesignCopy.StateWord.running
+        case .paused: DesignCopy.StateWord.paused
+        case .stopped: DesignCopy.StateWord.stopped
+        case .settingUp: DesignCopy.StateWord.settingUp
+        case .starting: DesignCopy.StateWord.starting
+        case .restoring: DesignCopy.StateWord.restoring
+        case .stopping: DesignCopy.StateWord.stopping
+        case .dropping: DesignCopy.StateWord.dropping
+        case .pausing: DesignCopy.Progress.pause + "…"
+        case .resuming: DesignCopy.Progress.resume + "…"
+        case .notObserved: DesignCopy.StateWord.notObserved
+        }
+    }
+}
 
 struct ComputerSwitcher: View {
     let store: RavineStore
@@ -10,20 +30,22 @@ struct ComputerSwitcher: View {
 
     var body: some View {
         Button { shell.toggleSwitcher() } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 7) {
                 ShellAperture(store: store, computer: computer)
                 WidthCap(max: 180) {
                     Text(computer.name)
+                        .font(.ravine(.body, weight: .semibold))
+                        .foregroundStyle(palette.ink)
                         .lineLimit(1)
-                        .truncationMode(.middle)
+                        .truncationMode(.tail)
                 }
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(palette.ink3)
             }
         }
-        .buttonStyle(ShellPillStyle(active: shell.showsSwitcher))
-        .help("Switch computer")
+        .buttonStyle(TitlebarFlatButtonStyle(active: shell.showsSwitcher, leadingPadding: 5, trailingPadding: 6))
+        .help("\(computer.name) · \(computer.state.workbenchTitle) · \(computer.networkMode.rawValue) · Switch computer")
         .accessibilityLabel("Switch computer")
         .accessibilityValue(computer.name)
         .accessibilityIdentifier(RavineAccessibilityID.topBarSwitcher)
@@ -54,7 +76,7 @@ struct ShellComputerAlerts: View {
     let computer: FleetComputerSummary
 
     var body: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: 4) {
             if computer.waitingLinkCount > 0 {
                 AlertChip(tone: .amber, text: computer.waitingLinkCount == 1 ? "1 link" : "\(computer.waitingLinkCount) links")
             }
@@ -65,26 +87,82 @@ struct ShellComputerAlerts: View {
     }
 }
 
+/// Compact mono flag badges matching `.flag.w`, `.flag.g`, `.flag.f` in `design/workbench/index.html`.
+struct SwitcherFlagBadges: View {
+    let computer: FleetComputerSummary
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if computer.waitingLinkCount > 0 {
+                Text(verbatim: "\(computer.waitingLinkCount)")
+                    .font(RavineFonts.monoFont(size: 10.5, weight: .medium))
+                    .foregroundStyle(palette.amber)
+                    .padding(.horizontal, 4)
+                    .frame(minWidth: 16, minHeight: 16)
+                    .background(RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous).fill(palette.amberWash))
+                    .help(computer.waitingLinkCount == 1 ? "1 link waiting" : "\(computer.waitingLinkCount) links waiting")
+            }
+            if computer.hasRecentGap {
+                Text("gap")
+                    .font(RavineFonts.monoFont(size: 10.5, weight: .medium))
+                    .foregroundStyle(palette.amber)
+                    .padding(.horizontal, 4)
+                    .frame(minWidth: 16, minHeight: 16)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
+                            .strokeBorder(palette.amber.opacity(0.5), lineWidth: 1)
+                    )
+                    .help("Record gap near the end")
+            }
+            if computer.hasVerifyFailure {
+                Text("!")
+                    .font(RavineFonts.monoFont(size: 10.5, weight: .medium))
+                    .foregroundStyle(palette.carmine)
+                    .padding(.horizontal, 4)
+                    .frame(minWidth: 16, minHeight: 16)
+                    .background(RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous).fill(palette.carmineWash))
+                    .help("Verify record failed")
+            }
+        }
+    }
+}
+
 // MARK: - List of every computer
 
-/// Every computer, hung under the pill that opened it, with the way to make one more at its
-/// end. A click outside or Escape closes it; the arrow keys and Return pick a row, and the list
-/// scrolls to keep the picked row in view.
+/// Every computer, hung under the breadcrumb that opened it, matching `menuHTML('switcher')`:
+/// 300pt wide machined `e3` menu, `"COMPUTERS N"` header, flagged computers sorted first, each
+/// row showing `[18pt aperture] <name> <state · mode> <mini amber/carmine flags>`, plus any
+/// in-flight setup/fork ghost rows and a New computer entry.
 struct PeerSwitcherLayer: View {
     let store: RavineStore
     let shell: ShellState
 
-    /// The row the arrow keys are on: a computer, or the row that makes one. `nil` until a row
-    /// is picked.
     @State private var cursor: SwitcherCursor?
     @FocusState private var focused: Bool
 
-    private static let width: CGFloat = 332
-    private static let rowHeight: CGFloat = 28
+    @Environment(\.palette) private var palette
+
+    private static let width: CGFloat = 300
+    private static let rowHeight: CGFloat = DesignTokens.Layout.rowHeight
     private static let visibleRows = 12
 
+    /// Sorts computers needing attention (waiting links, recent end gap, failed verify) first
+    /// while preserving relative order inside each group.
+    static func orderedPeers(_ peers: [FleetComputerSummary]) -> [FleetComputerSummary] {
+        let flagged = peers.filter(isFlagged)
+        let quiet = peers.filter { !isFlagged($0) }
+        return flagged + quiet
+    }
+
+    static func isFlagged(_ computer: FleetComputerSummary) -> Bool {
+        computer.waitingLinkCount > 0 || computer.hasRecentGap || computer.hasVerifyFailure
+    }
+
     var body: some View {
-        let peers = store.fleetSummary.computers
+        let peers = Self.orderedPeers(store.fleetSummary.computers)
+        let ghosts = pendingGhosts
         let ids = peers.map(\.id)
         let anchor = shell.switcherAnchor
 
@@ -96,13 +174,14 @@ struct PeerSwitcherLayer: View {
                     .contentShape(Rectangle())
                     .onTapGesture { shell.closeSwitcher() }
 
-                list(peers)
+                menu(peers: peers, ghosts: ghosts)
                     .frame(width: Self.width)
+                    .clipShape(RoundedRectangle(cornerRadius: Metrics.Radius.popover, style: .continuous))
                     .machinedPopover()
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier(RavineAccessibilityID.switcherList)
                     .accessibilityLabel("Computers")
-                    .offset(x: x, y: max(anchor.maxY + 6, DesignTokens.Layout.titlebarHeight + 4))
+                    .offset(x: x, y: max(anchor.maxY + 4, DesignTokens.Layout.titlebarHeight + 4))
             }
         }
         .background(alignment: .topLeading) {
@@ -132,8 +211,6 @@ struct PeerSwitcherLayer: View {
             AppKitTracerBridge.shared.noteEscape("panel.escape.switcher", fields: ["step": "close"])
             return .handled
         }
-        // A computer added or dropped while the list is open leaves the cursor on the computer
-        // it was on; when that computer is dropped, no row is picked.
         .onChange(of: ids) { _, ids in cursor = cursor?.reconciled(with: ids) }
         .onAppear {
             cursor = store.activeComputerId.flatMap { ids.contains($0) ? .computer($0) : nil }
@@ -146,23 +223,60 @@ struct PeerSwitcherLayer: View {
         }
     }
 
-    private func list(_ peers: [FleetComputerSummary]) -> some View {
-        let content = CGFloat(peers.count) * Self.rowHeight + 12
+    private struct GhostEntry: Identifiable {
+        let id: String
+        let name: String
+        let detail: String
+        let progress: String
+    }
 
-        return VStack(spacing: 0) {
-            if !peers.isEmpty {
+    private var pendingGhosts: [GhostEntry] {
+        store.actions.underWay.compactMap { action in
+            guard let intent = action.intent else { return nil }
+            switch intent {
+            case .setUpComputer(let name, _):
+                return GhostEntry(
+                    id: "setup-\(action.id.value)",
+                    name: name,
+                    detail: "new",
+                    progress: DesignCopy.Progress.setUp + "…"
+                )
+            case .forkComputer(let source, let cp, let name):
+                let sourceName = store.computerName(source) ?? "#\(source)"
+                return GhostEntry(
+                    id: "fork-\(action.id.value)",
+                    name: name,
+                    detail: "fork of \(sourceName) #\(cp)",
+                    progress: DesignCopy.Progress.fork + "…"
+                )
+            default:
+                return nil
+            }
+        }
+    }
+
+    private func menu(peers: [FleetComputerSummary], ghosts: [GhostEntry]) -> some View {
+        let totalRows = peers.count + ghosts.count
+        let contentHeight = CGFloat(totalRows) * Self.rowHeight
+
+        return MachinedMenuSurface(minWidth: Self.width) {
+            MachinedMenuSectionHeader(title: "Computers", detail: "\(peers.count)")
+
+            if totalRows > 0 {
                 ScrollViewReader { scroller in
                     ScrollView {
-                        VStack(spacing: 0) {
+                        VStack(alignment: .leading, spacing: 0) {
                             ForEach(peers, id: \.id) { computer in
                                 row(computer, highlighted: cursor == .computer(computer.id))
                                     .id(computer.id)
                             }
+                            ForEach(ghosts) { ghost in
+                                ghostRow(ghost)
+                            }
                         }
-                        .padding(6)
                     }
                     .scrollIndicators(.never)
-                    .frame(height: min(content, CGFloat(Self.visibleRows) * Self.rowHeight + 12))
+                    .frame(height: min(contentHeight, CGFloat(Self.visibleRows) * Self.rowHeight))
                     .onChange(of: cursor) { _, cursor in
                         guard case .computer(let id) = cursor else { return }
                         scroller.scrollTo(id)
@@ -171,48 +285,82 @@ struct PeerSwitcherLayer: View {
                         if case .computer(let id) = cursor { scroller.scrollTo(id) }
                     }
                 }
-                Hairline()
             }
-            ShellRow(highlighted: cursor == .newComputer) {
+
+            MachinedMenuSeparator()
+
+            ShellRow(highlighted: cursor == .newComputer, radius: Metrics.Radius.badge, horizontalPadding: 9) {
                 shell.open(.newComputer)
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 9) {
                     Image(systemName: "plus")
-                        .font(.system(size: 9, weight: .semibold))
-                        .frame(width: 8)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.ink2)
+                        .frame(width: DesignGeometry.Aperture.titlebarSize)
                         .accessibilityHidden(true)
                     Text("New computer…")
-                        .font(.ravine(.body, weight: .medium))
+                        .font(RavineFonts.font(size: 12.5, weight: .medium))
                         .lineLimit(1)
                     Spacer(minLength: 8)
-                    Keycap(text: "⌘N")
+                    Text("⌘N")
+                        .font(RavineFonts.monoFont(size: 11, weight: .regular))
+                        .foregroundStyle(palette.ink3)
                 }
                 .frame(height: Self.rowHeight)
             }
-            .padding(6)
         }
     }
 
     private func row(_ computer: FleetComputerSummary, highlighted: Bool) -> some View {
-        ShellRow(highlighted: highlighted) {
+        let isCurrent = computer.id == store.activeComputerId
+        return ShellRow(highlighted: highlighted, radius: Metrics.Radius.badge, horizontalPadding: 9) {
             open(computer.id)
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: 9) {
                 ShellAperture(store: store, computer: computer)
                 Text(computer.name)
-                    .font(.ravine(.body, weight: .medium))
+                    .font(RavineFonts.font(size: 12.5, weight: isCurrent ? .semibold : .medium))
+                    .foregroundStyle(palette.ink)
                     .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 8)
-                ShellComputerAlerts(computer: computer)
-                Image(systemName: "checkmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .opacity(computer.id == store.activeComputerId ? 1 : 0)
-                    .accessibilityHidden(true)
+                    .truncationMode(.tail)
+                Text(verbatim: "\(computer.state.workbenchTitle) · \(computer.networkMode.rawValue)")
+                    .font(RavineFonts.monoFont(size: 11.5))
+                    .foregroundStyle(palette.ink3)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                SwitcherFlagBadges(computer: computer)
             }
             .frame(height: Self.rowHeight)
         }
-        .accessibilityAddTraits(computer.id == store.activeComputerId ? .isSelected : [])
+        .accessibilityAddTraits(isCurrent ? .isSelected : [])
+    }
+
+    private func ghostRow(_ ghost: GhostEntry) -> some View {
+        HStack(spacing: 9) {
+            BusySpinner(size: 11, color: palette.ink2)
+                .frame(width: DesignGeometry.Aperture.titlebarSize)
+            Text(ghost.name)
+                .font(RavineFonts.font(size: 12.5, weight: .medium))
+                .foregroundStyle(palette.ink2)
+                .lineLimit(1)
+            Text(ghost.detail)
+                .font(RavineFonts.monoFont(size: 11.5))
+                .foregroundStyle(palette.ink3)
+                .lineLimit(1)
+            Spacer(minLength: 6)
+            Text(ghost.progress)
+                .font(RavineFonts.monoFont(size: 10.5))
+                .foregroundStyle(palette.ink3)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9)
+        .frame(height: Self.rowHeight)
+        .overlay {
+            RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
+                .strokeBorder(palette.ink3, style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                .padding(.vertical, 2)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func open(_ id: UInt64) {
