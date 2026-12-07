@@ -7,7 +7,7 @@
     </script>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#f6f5f0" />
+    <meta name="theme-color" content="#f5f5f3" />
     <meta
       name="description"
       content="Ravine runs your usual agents and tools in isolated macOS and Linux computers, sitting outside their reach as a composable base."
@@ -29,13 +29,13 @@
     <title>Ravine</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <style>
-      html { background: #f6f5f0; }
-      html[data-theme="dark"] { background: #12110e; }
+      html { background: #f5f5f3; }
+      html[data-theme="dark"] { background: #0b0c0e; }
       body { margin: 0; }
       .symbols { position: absolute; width: 0; height: 0; overflow: hidden; }
-      .brand { display: inline-flex; align-items: center; gap: 7px; font-size: 20px; font-weight: 500; }
-      .brand svg { width: 20px; height: 20px; }
-      .brand-core { fill: var(--accent, #c25327); }
+      .brand { display: inline-flex; align-items: center; gap: 7px; font-size: 18px; font-weight: 500; }
+      .brand svg { width: 19px; height: 19px; }
+      .brand-core { fill: var(--accent, #c84f22); }
       .icon { width: 17px; height: 17px; }
       .out { width: 9px; height: 9px; }
       .go { width: 13px; height: 13px; }
@@ -129,8 +129,15 @@
                   data-video-play
                   aria-label="Play Product overview, 2 minutes 40 seconds"
                 >
-                  <span class="stage-play-disc" aria-hidden="true">
-                    <svg class="stage-play-icon" viewBox="0 0 16 16"><use href="#play-mark" /></svg>
+                  <span class="stage-play-lens" aria-hidden="true">
+                    <svg class="stage-play-ring" viewBox="0 0 52 52">
+                      <circle class="ring-ticks" cx="26" cy="26" r="24.5" />
+                      <circle class="ring-bound" cx="26" cy="26" r="21.5" />
+                      <circle class="ring-arc" cx="26" cy="26" r="21.5" pathLength="100" />
+                    </svg>
+                    <span class="stage-play-disc">
+                      <svg class="stage-play-icon" viewBox="0 0 16 16"><use href="#play-mark" /></svg>
+                    </span>
                   </span>
                   <span class="stage-play-copy">
                     <span class="stage-play-title" data-video-play-title>Play product overview</span>
@@ -256,7 +263,8 @@
               </div>
             </div>
 
-            <div class="reel-tabs" role="tablist" aria-label="Ravine walkthroughs">
+            <div class="reel-tabs cal-track" role="tablist" aria-label="Ravine walkthroughs">
+              <span class="cal-bar" aria-hidden="true"></span>
               <button
                 class="reel-tab is-active"
                 type="button"
@@ -310,13 +318,29 @@
             <h2 class="band-title" id="control-title">Control outside the agent's reach</h2>
           </div>
           <div class="sides">
-            <article class="side" aria-labelledby="side-today-title">
-              <p class="side-tag">today · inside</p>
+            <article class="side is-today" aria-labelledby="side-today-title">
+              <div class="side-head">
+                <svg class="side-glyph" viewBox="0 0 22 22" aria-hidden="true">
+                  <circle class="g-dash" cx="11" cy="11" r="8.2" />
+                  <path class="g-cross" d="M11 6.5v2.2M11 13.3v2.2M6.5 11h2.2M13.3 11h2.2" />
+                  <circle class="g-guard" cx="11" cy="11" r="2" />
+                </svg>
+                <p class="side-tag">today · inside</p>
+              </div>
               <h3 class="side-title" id="side-today-title">Guesses and guards sit next to the agent</h3>
               <p class="side-text">Auto-mode classifiers <b>guess live</b> on your own machine. They block normal work and can still be <b>tricked</b>. Hooks, allowlists, logs and real keys sit in the system the agent controls, so it can <b>alter or bypass</b> them.</p>
             </article>
             <article class="side is-ravine" aria-labelledby="side-ravine-title">
-              <p class="side-tag">with ravine · outside</p>
+              <div class="side-head">
+                <svg class="side-glyph is-wide" viewBox="0 0 28 22" aria-hidden="true">
+                  <circle class="g-ring" cx="9" cy="11" r="6.8" />
+                  <circle class="g-speck" cx="7.4" cy="9.6" r="1" />
+                  <circle class="g-speck" cx="10.8" cy="12.4" r="1" />
+                  <path class="g-rail" d="M17.5 11h9M19.5 8.5v5M25.5 8.5v5" />
+                  <circle class="g-bead" cx="22.5" cy="11" r="2.2" />
+                </svg>
+                <p class="side-tag">with ravine · outside</p>
+              </div>
               <h3 class="side-title" id="side-ravine-title">Full access inside, exact control outside</h3>
               <p class="side-text">Agents get sudo and full access in isolated <a class="prim-link" href="#prim-01">computers</a>. A <a class="prim-link" href="#prim-02">record</a> of every write and call, exact <a class="prim-link" href="#prim-03">rules and real secrets</a> at the boundary, and whole-computer <a class="prim-link" href="#prim-04">checkpoints</a> stay outside, where nothing inside can reach or alter them.</p>
             </article>
@@ -329,22 +353,22 @@
           </div>
           <ol class="ledger">
             <li class="ledger-row" id="prim-01">
-              <span class="ledger-num">01</span>
+              <span class="ledger-num" aria-hidden="true"><svg class="prim-glyph" viewBox="0 0 16 16"><rect class="g-ink" x="1.75" y="2.5" width="12.5" height="8.5" rx="1.75" /><path class="g-wire" d="M8 11v2.5" /><path class="g-ink" d="M5.25 13.5h5.5" /></svg></span>
               <h3 class="ledger-name">Computers</h3>
               <p class="ledger-body">Isolated <b>macOS</b> and <b>Linux</b> virtual machines made from plain-text recipes, with <b>sudo</b> and a screen of their own. Nothing from your host is shared in unless you put it there.</p>
             </li>
             <li class="ledger-row" id="prim-02">
-              <span class="ledger-num">02</span>
+              <span class="ledger-num" aria-hidden="true"><svg class="prim-glyph" viewBox="0 0 16 16"><path class="g-wire" d="M3.25 2.5v11" /><path class="g-ink" d="M3.25 4.5h7.25M3.25 8h9.5M3.25 11.5h5.25" /></svg></span>
               <h3 class="ledger-name">Outside record</h3>
               <p class="ledger-body">Disk writes and network calls are written once outside the computer as <b>untampered facts</b>. Programs inside add unverified <b>reports</b> (like which process ran), and <b>opinions</b> interpret what happened on top.</p>
             </li>
             <li class="ledger-row" id="prim-03">
-              <span class="ledger-num">03</span>
+              <span class="ledger-num" aria-hidden="true"><svg class="prim-glyph" viewBox="0 0 16 16"><path class="g-wire" d="M2 8h2.75M11.25 8H14" /><path class="g-ink" d="M8 2v2.75M8 11.25V14" /><circle class="g-bead" cx="8" cy="8" r="1.85" /></svg></span>
               <h3 class="ledger-name">Rules &amp; secrets</h3>
               <p class="ledger-body">Exact <b>rules</b> act on facts at the boundary to <b>allow, hold or deny</b> requests. Inside, the computer only sees a <b>placeholder</b>; Ravine replaces it with the real key on the way out, only for hosts you allowed.</p>
             </li>
             <li class="ledger-row" id="prim-04">
-              <span class="ledger-num">04</span>
+              <span class="ledger-num" aria-hidden="true"><svg class="prim-glyph" viewBox="0 0 16 16"><path class="g-wire" d="M4.75 5.5v5M4.75 10.25C4.75 7.4 6.6 5.75 9.75 5.75" /><circle class="g-ink" cx="4.75" cy="12.25" r="1.75" /><circle class="g-ink" cx="4.75" cy="3.75" r="1.75" /><circle class="g-ink" cx="11.5" cy="5.75" r="1.75" /></svg></span>
               <h3 class="ledger-name">Rewind &amp; forks</h3>
               <p class="ledger-body">Whole-computer <b>checkpoints</b> cover files, packages and local databases that Git leaves out. <b>Rewind</b> in one click, or <b>fork</b> any checkpoint with only the secrets you attach.</p>
             </li>

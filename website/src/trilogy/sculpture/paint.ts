@@ -7,6 +7,15 @@ import { MONO, SANS, css, type RGB, type SculpturePalette } from './tokens';
 export const STAGE_W = 1920;
 export const STAGE_H = 1080;
 
+/**
+ * Takes the agents and boundaries of a frame when the optical chamber (threeStage.ts) draws them.
+ * Positions arrive exactly as the closed-form maths placed them.
+ */
+export interface OpticSink {
+  dot(index: number, x: number, y: number, r: number, color: RGB, alpha: number): void;
+  lens(x: number, y: number, R: number, alpha: number, flex: Flex | null, offK: number, sweep: number): void;
+}
+
 export interface TextOptions {
   size?: number;
   weight?: number;
@@ -38,6 +47,12 @@ export class Painter {
   viewScale = 1;
   /** Text that would render smaller than this many CSS pixels is not drawn (0 draws all). */
   minTextPx = 0;
+  /** The optical chamber, when it draws the agents and lenses of this frame. */
+  sink: OpticSink | null = null;
+  /** Share of each agent and of the pointer glow still drawn on this canvas: 1 alone, 0 once the chamber carries them. */
+  dots2D = 1;
+  /** How close the pointer is to the outside control, for the chamber's field glow. */
+  pointerFocus = 0;
   private readonly hasLetterSpacing: boolean;
 
   constructor(readonly ctx: CanvasRenderingContext2D) {
@@ -211,6 +226,8 @@ export class Painter {
    */
   ring(cx: number, cy: number, R: number, start: number, sweep: number, flex: Flex | null, offK = 1, hull = 0) {
     const c = this.ctx;
+    // The boundary also becomes the chamber's glass, at the alpha it is about to be stroked with.
+    if (this.sink && hull <= 0.0005) this.sink.lens(cx, cy, R, c.globalAlpha, flex, offK, sweep);
     c.beginPath();
     const full = sweep >= TAU - 1e-4;
     if (hull > 0.0005) {
@@ -247,13 +264,15 @@ export class Painter {
 
 /**
  * The outside: a fixed field of points that never moves, fading to nothing towards the edges so
- * the stage melts into the page. Drawn once per size and theme into its own canvas.
+ * the stage melts into the page. Drawn once per size, theme and fade into its own canvas.
  */
-export function buildField(target: HTMLCanvasElement, k: number, pal: SculpturePalette) {
+export function buildField(target: HTMLCanvasElement, k: number, pal: SculpturePalette, fade = 1) {
   const g = target.getContext('2d');
   if (!g) return;
   g.setTransform(1, 0, 0, 1, 0, 0);
   g.clearRect(0, 0, target.width, target.height);
+  // While the optical chamber takes the grid over, this one fades out; then it stays empty.
+  if (fade <= 0.003) return;
   g.fillStyle = css(pal.ink);
   const pitch = 30;
   const cx = STAGE_W / 2;
@@ -266,7 +285,7 @@ export function buildField(target: HTMLCanvasElement, k: number, pal: SculptureP
       const d = Math.sqrt(dx * dx + dy * dy);
       const a = 1 - seg(d, 0.36, 0.98);
       if (a <= 0.01) continue;
-      g.globalAlpha = a * a * pal.field;
+      g.globalAlpha = a * a * pal.field * fade;
       g.fillRect(Math.round(x * k - dot / 2), Math.round(y * k - dot / 2), dot, dot);
     }
   }

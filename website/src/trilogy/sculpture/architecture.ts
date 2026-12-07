@@ -758,6 +758,8 @@ export class ArchitectureSculpture implements SculptureFilm {
   private paintSwarms(P: Painter) {
     const c = P.ctx;
     const pal = P.pal;
+    const sink = P.sink;
+    const draw2D = P.dots2D > 0.003;
     for (const s of this.sw) {
       if (!s.on || s.alpha <= 0.003) continue;
       const cols: RGB[] = [s.base ?? pal.ink, pal.bad, pal.accent, pal.ok];
@@ -765,16 +767,19 @@ export class ArchitectureSculpture implements SculptureFilm {
       for (let g = 0; g < 4; g++) {
         c.beginPath();
         let any = false;
+        const a = s.alpha * (g === 0 ? pal.swarm : 1);
         for (let i = 0; i < NP; i++) {
           if (s.col[i] !== g) continue;
           const r = P.PR * sn[i] * s.size[i];
           if (r < 0.15) continue;
+          if (sink) sink.dot(i, s.x[i], s.y[i], r, cols[g], a);
+          if (!draw2D) continue;
           c.moveTo(s.x[i] + r, s.y[i]);
           c.arc(s.x[i], s.y[i], r, 0, TAU);
           any = true;
         }
         if (any) {
-          c.globalAlpha = s.alpha * (g === 0 ? pal.swarm : 1);
+          c.globalAlpha = a * P.dots2D;
           c.fillStyle = css(cols[g]);
           c.fill();
         }

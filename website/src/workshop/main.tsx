@@ -4,6 +4,7 @@ import { App } from './App';
 import { Boundary } from './Boundary';
 import { takeOver } from './takeover';
 import { chunk } from './chunks';
+import { mountChrome } from '../chrome';
 import './workshop.css';
 
 (window as Window & { __workshopData?: unknown }).__workshopData = data;
@@ -22,6 +23,7 @@ function mount() {
       </Boundary>
     </StrictMode>
   ));
+  mountChrome(document);
 }
 
 const params = new URLSearchParams(location.search);

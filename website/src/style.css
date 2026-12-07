@@ -5,11 +5,11 @@
 
 /* Hero & live trilogy stage: borderless on --paper so scenes sit directly inside the page. */
 .hero {
-  padding: 20px 0 0;
+  padding: 16px 0 0;
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 10px;
+  gap: 8px;
 }
 .hero-copy {
   padding: 0 var(--gutter);
@@ -34,9 +34,9 @@
   text-wrap: balance;
 }
 .pitch {
-  margin-top: 8px;
+  margin-top: 6px;
   max-width: none;
-  font-size: 16px;
+  font-size: 15px;
   line-height: 1.5;
   color: var(--muted);
 }
@@ -88,9 +88,8 @@
   transform: translate(-50%, 6px);
   max-width: min(88%, 720px);
   padding: 7px 16px;
-  border-radius: 4px;
-  border: 1px solid var(--line);
-  background: var(--surface);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
   color: var(--ink);
   font: 500 clamp(13px, 1.35vw, 16px) / 1.35 var(--sans);
   text-align: center;
@@ -108,30 +107,32 @@
   bottom: 46px;
 }
 
-/* Floating unobstructed Play pill in idle state (zero dark scrim over the vector artwork). */
+/* The play instrument: a frosted optical lens inside a calibrated tick ring (the same 1.9 px stroke
+   as a computer's boundary), with its telemetry beside it. Nothing covers the sculpture. */
 .stage-play {
   display: none;
 }
 .has-js .stage .stage-play {
   position: absolute;
   left: 50%;
-  bottom: 22px;
+  bottom: 20px;
   z-index: 3;
   display: inline-flex;
   align-items: center;
-  gap: 11px;
-  padding: 8px 16px 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  background: var(--surface);
+  gap: 10px;
+  padding: 5px 17px 5px 5px;
+  border-radius: 999px;
+  background: var(--frost);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  backdrop-filter: blur(14px) saturate(140%);
+  box-shadow: var(--raise);
   color: var(--ink);
-  box-shadow: var(--shadow-sm);
   text-align: left;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
   transform: translate(-50%, 6px);
-  transition: opacity 0.16s ease, visibility 0.16s ease, transform 0.16s ease, background 0.16s, border-color 0.16s, box-shadow 0.16s;
+  transition: opacity var(--slide), visibility var(--slide), transform var(--slide), box-shadow var(--slide);
 }
 .has-js .stage.is-idle .stage-play {
   opacity: 1;
@@ -140,25 +141,67 @@
   transform: translate(-50%, 0);
 }
 .has-js .stage.is-idle .stage-play:hover {
-  background: var(--surface-hover);
-  border-color: var(--wire);
+  box-shadow: var(--raise-wire);
   transform: translate(-50%, -1px);
-  box-shadow: var(--shadow-md);
+}
+.has-js .stage.is-idle .stage-play:active {
+  transform: translate(-50%, 0) scale(0.985);
+}
+.stage-play-lens {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  flex-shrink: 0;
+}
+.stage-play-ring {
+  position: absolute;
+  inset: -4px;
+  width: 50px;
+  height: 50px;
+  fill: none;
+  overflow: visible;
+  transform: rotate(-90deg);
+}
+.ring-ticks {
+  stroke: var(--wire);
+  stroke-width: 1.8;
+  stroke-dasharray: 0.65 3.6;
+}
+.ring-bound {
+  stroke: var(--ink);
+  stroke-width: 1.65;
+}
+.ring-arc {
+  stroke: var(--accent);
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-dasharray: 0 100;
+  transition: stroke-dasharray 420ms var(--ease);
+}
+.stage-play:hover .ring-arc,
+.stage-play:focus-visible .ring-arc {
+  stroke-dasharray: 24 100;
 }
 .stage-play-disc {
   display: grid;
   place-items: center;
   width: 34px;
   height: 34px;
-  border-radius: 3px;
+  border-radius: 50%;
   background: var(--ink);
   color: var(--paper);
-  flex-shrink: 0;
+  box-shadow: var(--primary-lip);
+  transition: transform var(--slide);
+}
+.stage-play:hover .stage-play-disc {
+  transform: scale(1.04);
 }
 .stage-play-icon {
-  width: 14px;
-  height: 14px;
-  margin-left: 1px;
+  width: 13px;
+  height: 13px;
+  margin-left: 1.5px;
 }
 .stage-play-copy {
   display: flex;
@@ -168,10 +211,13 @@
 .stage-play-title {
   font-size: 13.5px;
   font-weight: 500;
-  line-height: 1.25;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
 }
 .stage-play-meta {
-  font: 11.5px/1.25 var(--mono);
+  font: 11px/1.2 var(--mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
   color: var(--muted);
 }
 
@@ -196,7 +242,7 @@
   touch-action: none;
 }
 .stage-scrub:focus-visible {
-  outline: 2px solid var(--accent-ink);
+  outline: 2px solid var(--ink);
   outline-offset: -2px;
 }
 .stage-scrub-track {
@@ -307,11 +353,11 @@
   left: 0;
   transform: translateX(-50%);
   padding: 4px 9px;
-  border-radius: 3px;
-  border: 1px solid var(--line);
-  background: var(--surface);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
   color: var(--ink);
-  font: 11.5px/1.3 var(--mono);
+  font: 11px/1.3 var(--mono);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   box-shadow: var(--shadow-sm);
   opacity: 0;
@@ -351,17 +397,18 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 28px;
-  height: 28px;
+  min-width: var(--ctl-sm);
+  height: var(--ctl-sm);
   padding: 0 7px;
-  border-radius: 3px;
+  border-radius: var(--radius);
   background: transparent;
   color: var(--muted);
-  transition: background 0.14s, color 0.14s;
+  transition: background var(--slide), color var(--slide), box-shadow var(--slide);
 }
 .stage-btn:hover:not(:disabled) {
-  background: var(--surface-hover);
+  background: var(--surface-raised);
   color: var(--ink);
+  box-shadow: var(--raise);
 }
 .stage-btn:disabled {
   opacity: 0.42;
@@ -370,12 +417,13 @@
   outline-offset: 2px;
 }
 .stage-btn-text {
-  font: 500 11.5px/1 var(--mono);
+  font: 500 11px/1 var(--mono);
   letter-spacing: 0.02em;
 }
 .stage-btn.is-on {
-  color: var(--accent-ink);
-  background: var(--accent-wash);
+  color: var(--ink);
+  background: var(--surface-raised);
+  box-shadow: var(--raise);
 }
 .stage-toggle-label {
   display: none;
@@ -410,7 +458,7 @@
   display: block;
 }
 .stage-time {
-  font: 12px/1 var(--mono);
+  font: 11px/1 var(--mono);
   font-variant-numeric: tabular-nums;
   color: var(--ink);
   white-space: nowrap;
@@ -428,14 +476,14 @@
   gap: 5px;
   max-width: 100%;
   min-width: 0;
-  height: 28px;
+  height: var(--ctl-sm);
   padding: 0 7px 0 9px;
   border-left: 1px solid var(--line);
-  border-radius: 0 3px 3px 0;
+  border-radius: 0 var(--radius) var(--radius) 0;
   background: transparent;
   color: var(--muted);
-  font: 12px/1.2 var(--mono);
-  transition: background 0.14s, color 0.14s;
+  font: 11px/1.2 var(--mono);
+  transition: background var(--slide), color var(--slide);
 }
 .stage-chapter-btn:hover,
 .stage-chapter-btn[aria-expanded="true"] {
@@ -468,46 +516,57 @@
   max-width: min(320px, 86vw);
   max-height: 280px;
   overflow-y: auto;
-  padding: 5px;
-  border: 1px solid var(--line);
-  border-radius: 5px;
-  background: var(--paper);
+  padding: 4px;
+  border-radius: var(--radius);
+  background: var(--surface-raised);
   box-shadow: var(--shadow-md);
   z-index: 25;
 }
 .stage-chapter-item {
+  position: relative;
   display: flex;
   align-items: baseline;
   gap: 10px;
   width: 100%;
   padding: 7px 9px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: transparent;
-  color: var(--ink);
+  color: var(--muted);
   text-align: left;
   font-size: 13px;
   line-height: 1.35;
 }
 .stage-chapter-item:hover {
   background: var(--surface-hover);
+  color: var(--ink);
 }
 .stage-chapter-item:focus-visible {
   background: var(--surface-hover);
-  outline: 2px solid var(--accent-ink);
+  outline: 2px solid var(--ink);
   outline-offset: -2px;
 }
 .stage-chapter-item.is-current {
-  background: var(--accent-wash);
-  color: var(--accent-ink);
+  color: var(--ink);
+  font-weight: 500;
+}
+.stage-chapter-item.is-current::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--accent);
 }
 .stage-chapter-item-time {
-  font: 11.5px/1.3 var(--mono);
+  font: 11px/1.3 var(--mono);
   font-variant-numeric: tabular-nums;
   color: var(--muted);
   flex-shrink: 0;
 }
 .stage-chapter-item.is-current .stage-chapter-item-time {
-  color: var(--accent-ink);
+  color: var(--ink);
 }
 
 /* Inline transcript drawer below the tabs (zero fold height when closed) */
@@ -524,8 +583,10 @@
   border-top: 1px solid color-mix(in srgb, var(--line) 65%, var(--surface));
 }
 .stage-transcript-heading {
-  font: 12px/1.4 var(--mono);
-  color: var(--accent-ink);
+  font: 11px/1.4 var(--mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
   margin-bottom: 6px;
 }
 .stage-transcript-line {
@@ -535,30 +596,31 @@
   width: 100%;
   padding: 5px 8px;
   margin: 0 -8px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: transparent;
   text-align: left;
-  font-size: 14px;
+  font-size: 15px;
   line-height: 1.5;
   color: var(--muted);
-  transition: background 0.12s, color 0.12s;
+  transition: background var(--slide), color var(--slide);
 }
 .stage-transcript-line:hover {
   background: var(--surface-hover);
   color: var(--ink);
 }
 .stage-transcript-line.is-current {
-  background: var(--accent-wash);
+  background: var(--surface-raised);
+  box-shadow: inset 2px 0 0 var(--accent);
   color: var(--ink);
 }
 .stage-transcript-time {
-  font: 11.5px/1.5 var(--mono);
+  font: 11px/1.5 var(--mono);
   font-variant-numeric: tabular-nums;
   color: var(--muted);
   flex-shrink: 0;
 }
 .stage-transcript-line.is-current .stage-transcript-time {
-  color: var(--accent-ink);
+  color: var(--ink);
 }
 
 /* End-card overlay */
@@ -587,11 +649,11 @@
 /* Desktop exact container-query fold sizing (zero magic viewport subtractions) */
 @media (min-width: 900px) {
   .hero {
-    height: clamp(540px, calc(100dvh - var(--header-height) - 48px), 860px);
+    height: clamp(540px, calc(100dvh - var(--header-height) - 48px), 840px);
     display: grid;
     grid-template-rows: auto minmax(0, 1fr);
-    padding-top: 20px;
-    gap: 10px;
+    padding-top: 16px;
+    gap: 8px;
   }
   .hero.is-transcript-open {
     height: auto;
@@ -672,13 +734,17 @@
   display: none;
 }
 
-/* Two-film switcher bar: flush inside the frame */
+/* Two-film switcher bar: flush inside the frame, the Clay calibration bar sliding along its top edge. */
 .reel-tabs {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1px;
   border-top: 1px solid var(--line);
   background: var(--line);
+}
+.reel-tabs > .cal-bar {
+  top: -1px;
+  bottom: auto;
 }
 .reel-tab {
   position: relative;
@@ -689,10 +755,10 @@
   text-align: left;
   background: var(--paper);
   color: var(--muted);
-  transition: background 0.15s, color 0.15s;
+  transition: background var(--slide), color var(--slide);
 }
 .reel-tab:hover {
-  background: var(--surface-hover);
+  background: var(--surface-raised);
   color: var(--ink);
 }
 .reel-tab:focus-visible {
@@ -703,37 +769,31 @@
   background: var(--surface);
   color: var(--ink);
 }
-.reel-tab.is-active::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: -1px;
-  height: 2px;
-  background: var(--accent);
-}
 .reel-head {
   display: flex;
   align-items: baseline;
-  gap: 7px;
+  gap: 8px;
 }
 .reel-num {
-  font: 12px/1.3 var(--mono);
-  color: var(--accent-ink);
+  font: 11px/1.3 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
 }
 .reel-name {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 500;
   line-height: 1.3;
+  letter-spacing: -0.01em;
   color: inherit;
 }
 .reel-time {
   margin-left: auto;
-  font: 12px/1.3 var(--mono);
+  font: 11px/1.3 var(--mono);
+  font-variant-numeric: tabular-nums;
   color: var(--muted);
 }
 .reel-desc {
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.4;
   color: var(--muted);
 }
@@ -749,7 +809,7 @@
   gap: 4px;
 }
 .stage-noscript a {
-  color: var(--accent-ink);
+  color: var(--ink);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -763,7 +823,7 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 16px;
-  padding: 16px var(--gutter);
+  padding: 13px var(--gutter);
   border-bottom: 1px solid var(--line);
 }
 .band-title {
@@ -774,14 +834,15 @@
 
 .control,
 .prims {
-  --ledger-num: 32px;
-  --ledger-gap: 20px;
-  --ledger-name: 168px;
+  --ledger-num: 28px;
+  --ledger-gap: 18px;
+  --ledger-name: 164px;
   --ledger-spine-x: calc(var(--gutter) + var(--ledger-num) / 2);
-  --ledger-tint: color-mix(in srgb, var(--accent) 4%, var(--paper));
+  --ledger-tint: color-mix(in srgb, var(--ink) 3%, var(--paper));
 }
 
-/* Today and with Ravine side by side on the hairline grid. */
+/* Today and with Ravine side by side: grain inside the agent's reach, clean glass outside it, and
+   one Clay edge as the membrane between them. */
 .sides {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -791,14 +852,22 @@
   display: grid;
   grid-row: span 3;
   grid-template-rows: subgrid;
-  row-gap: 8px;
+  row-gap: 6px;
   align-content: start;
-  padding: 18px var(--gutter) 22px;
+  padding: 15px var(--gutter) 18px;
+}
+.side-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.side.is-today {
+  background: var(--grain) 0 0 / 6px 6px;
 }
 .side.is-ravine {
   position: relative;
   background: var(--surface);
-  border-left: 1px solid var(--line);
+  box-shadow: var(--specular);
 }
 /* Ravine's side: one Clay edge, drawn over the hairline. */
 .side.is-ravine::before {
@@ -810,30 +879,76 @@
   width: 2px;
   background: var(--accent);
 }
+.side-glyph {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  overflow: visible;
+}
+.side-glyph.is-wide {
+  width: 25px;
+}
+.side-glyph circle,
+.side-glyph path {
+  fill: none;
+  stroke: none;
+}
+.side-glyph .g-ring {
+  stroke: var(--ink);
+  stroke-width: 1.65;
+}
+.side-glyph .g-dash {
+  stroke: var(--wire);
+  stroke-width: 1.4;
+  stroke-dasharray: 2.5 2.3;
+  stroke-linecap: round;
+}
+.side-glyph .g-cross {
+  stroke: var(--wire);
+  stroke-width: 1.15;
+  stroke-linecap: round;
+}
+.side-glyph .g-guard {
+  fill: var(--muted);
+}
+.side-glyph .g-speck {
+  fill: var(--ink);
+}
+.side-glyph .g-rail {
+  stroke: var(--wire);
+  stroke-width: 1.25;
+  stroke-linecap: round;
+}
+.side-glyph .g-bead,
+.prim-glyph .g-bead {
+  fill: var(--accent);
+}
 .side-tag {
   font: 12px/18px var(--mono);
   color: var(--muted);
 }
-.is-ravine .side-tag {
-  color: var(--accent-ink);
-}
 .side-title {
   font-size: 17px;
   font-weight: 500;
-  line-height: 1.35;
-  letter-spacing: -0.005em;
+  line-height: 1.32;
+  letter-spacing: -0.008em;
   color: var(--ink);
 }
 .side-text {
   max-width: 64ch;
   font-size: 14px;
-  line-height: 1.6;
+  line-height: 1.56;
   color: var(--muted);
   text-wrap: pretty;
 }
 .side-text b {
   font-weight: 500;
-  color: color-mix(in srgb, var(--ink) 80%, var(--muted));
+  color: var(--ink);
+}
+/* The three ways today's guards fail: a Carmine hairline under each. */
+.is-today .side-text b {
+  text-decoration: underline 1px var(--bad);
+  text-underline-offset: 4px;
 }
 
 /* A phrase that leads to its primitive row below: ink, with a faint hairline that turns clay. */
@@ -849,7 +964,7 @@
   border-bottom-color: var(--accent);
 }
 .prim-link:focus-visible {
-  outline: 2px solid var(--accent-ink);
+  outline: 2px solid var(--ink);
   outline-offset: 3px;
   border-radius: 2px;
 }
@@ -867,7 +982,7 @@
   grid-template-columns: var(--ledger-num) var(--ledger-name) minmax(0, 1fr);
   column-gap: var(--ledger-gap);
   align-items: start;
-  padding: 16px var(--gutter) 17px;
+  padding: 14px var(--gutter) 15px;
 }
 .ledger-row {
   transition:
@@ -897,38 +1012,61 @@
   bottom: 0;
   left: calc(var(--ledger-spine-x) - 0.5px);
   width: 1px;
-  background:
-    linear-gradient(var(--wire), var(--wire)) top / 1px 12px no-repeat,
-    linear-gradient(var(--wire), var(--wire)) bottom / 1px calc(100% - 44px) no-repeat;
+  background: var(--line);
   z-index: 0;
 }
 .ledger-row:first-child::after {
-  background: linear-gradient(var(--wire), var(--wire)) bottom / 1px calc(100% - 44px) no-repeat;
+  top: 28px;
 }
 .core-row::after {
   bottom: auto;
-  height: 22px;
-  background: var(--wire);
+  height: 15px;
+  background: var(--line);
 }
 .ledger-num {
-  display: block;
-  font: 12px/22px var(--mono);
-  text-align: center;
-  color: var(--accent-ink);
-  transition: color 0.18s ease;
+  display: grid;
+  place-items: center;
+  width: var(--ledger-num);
+  height: var(--ledger-num);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--raise);
+  color: var(--ink);
+  transition: box-shadow var(--slide);
+}
+/* Each primitive's static hardware glyph: crisp 16x16 technical linework inside a machined tile. */
+.prim-glyph {
+  width: 15px;
+  height: 15px;
+  overflow: visible;
+}
+.prim-glyph circle,
+.prim-glyph path,
+.prim-glyph rect {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.prim-glyph .g-ink {
+  stroke: var(--ink);
+  stroke-width: 1.35;
+}
+.prim-glyph .g-wire {
+  stroke: color-mix(in srgb, var(--ink) 45%, transparent);
+  stroke-width: 1.35;
 }
 .ledger-name {
   font-size: 16px;
   font-weight: 500;
-  line-height: 22px;
-  letter-spacing: -0.005em;
+  line-height: var(--ledger-num);
+  letter-spacing: -0.006em;
   color: var(--ink);
 }
 .ledger-body {
   max-width: 74ch;
-  padding-top: 1px;
+  padding-top: 3px;
   font-size: 14px;
-  line-height: 1.58;
+  line-height: 1.56;
   color: var(--muted);
   text-wrap: pretty;
 }
@@ -938,7 +1076,7 @@
   white-space: nowrap;
 }
 
-/* While a link above points at a row: a Clay edge, a faint tint and the number in ink. */
+/* While a link above points at a row: a Clay edge, a faint tint and a sharper tile hairline. */
 main:has(a[href="#prim-01"]:is(:hover, :focus-visible)) #prim-01,
 main:has(a[href="#prim-02"]:is(:hover, :focus-visible)) #prim-02,
 main:has(a[href="#prim-03"]:is(:hover, :focus-visible)) #prim-03,
@@ -950,14 +1088,11 @@ main:has(a[href="#prim-01"]:is(:hover, :focus-visible)) #prim-01 .ledger-num,
 main:has(a[href="#prim-02"]:is(:hover, :focus-visible)) #prim-02 .ledger-num,
 main:has(a[href="#prim-03"]:is(:hover, :focus-visible)) #prim-03 .ledger-num,
 main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 .ledger-num {
-  color: var(--ink);
+  box-shadow: var(--raise-wire);
 }
 /* After a click the row is marked once, holds briefly, then fades back to the paper. */
 .ledger-row.is-ping {
   animation: ledger-ping 0.85s ease-out;
-}
-.ledger-row.is-ping .ledger-num {
-  animation: ledger-ping-num 0.85s ease-out;
 }
 @keyframes ledger-ping {
   0%,
@@ -970,21 +1105,12 @@ main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 .ledger-num {
     box-shadow: inset 2px 0 0 transparent;
   }
 }
-@keyframes ledger-ping-num {
-  0%,
-  30% {
-    color: var(--ink);
-  }
-  100% {
-    color: var(--accent-ink);
-  }
-}
 
 /* The core: the four primitives meet at Ravine's mark, on the surface. */
 .core-row {
-  row-gap: 6px;
-  padding-top: 18px;
-  padding-bottom: 20px;
+  row-gap: 5px;
+  padding-top: 15px;
+  padding-bottom: 16px;
   border-top: 1px solid var(--line);
   background: var(--surface);
 }
@@ -992,6 +1118,9 @@ main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 .ledger-num {
   display: grid;
   place-items: center;
   height: 26px;
+  background: transparent;
+  box-shadow: none;
+  border-radius: 0;
 }
 .core-mark {
   width: 18px;
@@ -1015,8 +1144,8 @@ main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 .ledger-num {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 14px 32px;
-  padding: 20px var(--gutter);
+  gap: 12px 32px;
+  padding: 16px var(--gutter);
 }
 .closing-body {
   margin-top: 4px;
@@ -1029,9 +1158,9 @@ main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 .ledger-num {
   display: grid;
   grid-template-columns: 240px minmax(0, 1fr);
   gap: 4px 0;
-  padding: 12px var(--gutter);
+  padding: 11px var(--gutter);
   font-size: 13.5px;
-  line-height: 1.55;
+  line-height: 1.5;
 }
 .notice-label {
   display: inline-flex;
@@ -1044,7 +1173,7 @@ main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 .ledger-num {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--warn);
+  border: 1.5px solid var(--warn);
   flex: none;
 }
 .notice-body {
@@ -1056,7 +1185,7 @@ main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 .ledger-num {
 @media (max-height: 820px) and (min-width: 900px) {
   .hero {
     padding-top: 12px;
-    gap: 8px;
+    gap: 6px;
   }
   .hero h1 {
     font-size: 34px;
@@ -1083,6 +1212,10 @@ main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 .ledger-num {
   .core-row {
     grid-template-columns: var(--ledger-num) minmax(0, 1fr);
     row-gap: 4px;
+  }
+  .ledger-row .ledger-body,
+  .core-row .ledger-body {
+    padding-top: 0;
   }
   .ledger-name,
   .ledger-row .ledger-body,
@@ -1133,13 +1266,11 @@ main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 .ledger-num {
   .reel-tabs {
     grid-template-columns: 1fr;
   }
-  .reel-tab.is-active::before {
+  .reel-tabs > .cal-bar {
     top: 0;
-    bottom: 0;
-    left: 0;
-    right: auto;
-    width: 3px;
-    height: auto;
+    width: 2px;
+    height: var(--cal-h, 0px);
+    transform: translateY(var(--cal-y, 0px));
   }
 }
 
@@ -1169,6 +1300,7 @@ main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 .ledger-num {
   .stage.is-idle .stage-toggle {
     background: var(--ink);
     color: var(--paper);
+    box-shadow: var(--primary-lip);
     padding: 0 11px;
     gap: 6px;
   }
@@ -1210,9 +1342,8 @@ main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 .ledger-num {
     align-items: center;
     justify-content: center;
     border-radius: 0;
-    border-left: 0;
-    border-right: 0;
-    border-bottom: 0;
+    border-top: 1px solid var(--line);
+    background: var(--surface);
     box-shadow: none;
     font-size: 13px;
     opacity: 0;
@@ -1294,7 +1425,9 @@ main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 .ledger-num {
   .ledger-row,
   .ledger-num,
   .prim-link,
-  .stage-bar-right {
+  .stage-bar-right,
+  .ring-arc,
+  .stage-play-disc {
     transition: none !important;
   }
   .stage.is-buffering .stage-scrub-buffer::before {

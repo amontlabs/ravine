@@ -437,3 +437,16 @@
   opacity: 0;
   pointer-events: none;
 }
+
+/* The optical chamber (sculpture/threeStage.ts) sits under the 2D canvas, which keeps every label crisp. */
+.st-optics {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+.st-optics + .st-canvas {
+  position: relative;
+}
