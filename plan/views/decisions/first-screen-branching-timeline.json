@@ -4,5 +4,6 @@
   "replaces": [
     "first-screen"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "first-screen-overview-v2"
 }

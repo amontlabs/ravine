@@ -3,5 +3,6 @@
   "answer": "The first screen is Overview: a collapsible strip of live blocking asks (disappearing when none wait) above a branching peer timeline of all computers with a linked, resizable, collapsible History pane directly below it on the same screen. Each computer lane leads with a shape-first containment aperture whose ring shows network boundary mode (`closed`, `limited`, `open`) and whose interior shows lifecycle and recent Model/Tool/File balance (or pause bars when paused, empty when stopped), without repeating `Running · limited` or `Stopped · closed` captions beside every row. Alerts that need attention (waiting links, recent refused hosts, record gaps, failed verification) sit on a second line below the computer's name; hovering any aperture reveals the plain-English state and a larger interactive particle chamber. Selecting a History row drops a crosshair onto that computer and moment on the timeline; clicking a computer opens it live; clicking a checkpoint or sweeping a span opens that computer scoped to that receipt.",
   "replaces": [
     "first-screen-branching-timeline"
-  ]
+  ],
+  "verdict": "take"
 }
