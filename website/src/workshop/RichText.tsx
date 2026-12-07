@@ -56,3 +56,20 @@ export function RichText({ text, className }: { text: string; className?: string
     </>
   );
 }
+
+/** A name from the plan with its `backticked` words set as code; nothing else in it is interpreted. */
+export function CodeName({ text }: { text: string }) {
+  const parts = text.split(/(`[^`\n]+`)/g);
+  return (
+    <>
+      {parts.map((part, i) =>
+        part.length > 2 && part.startsWith('`') && part.endsWith('`') ? <code key={i}>{part.slice(1, -1)}</code> : part,
+      )}
+    </>
+  );
+}
+
+/** The same name as plain text, for labels and tooltips. */
+export function plainName(text: string): string {
+  return text.replace(/`([^`\n]+)`/g, '$1');
+}

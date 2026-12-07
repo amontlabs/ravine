@@ -80,7 +80,9 @@ describe('the home page', () => {
 
   it('lists the four primitives in one ledger culminating in the core and extensions row', () => {
     expect(text('#prim-title')).toEqual(['The four primitives']);
-    expect(text('.ledger-row .ledger-num')).toEqual(['01', '02', '03', '04']);
+    // each primitive is marked on the spine by its own drawn glyph rather than a numeral
+    expect(doc.querySelectorAll('.ledger-row .ledger-num svg.prim-glyph')).toHaveLength(4);
+    expect(text('.ledger-row .ledger-num')).toEqual(['', '', '', '']);
     expect(text('.ledger-row .ledger-name')).toEqual(['Computers', 'Outside record', 'Rules & secrets', 'Rewind & forks']);
     const rulesText = doc.querySelector('#prim-03')?.textContent ?? '';
     expect(rulesText).not.toMatch(/spend|package age|\$25|precaution/i);
@@ -173,7 +175,7 @@ describe('the home page', () => {
     expect([content('meta[property="og:image:width"]'), content('meta[property="og:image:height"]')]).toEqual(['1200', '630']);
   });
 
-  it('never hides the page while fonts load, and preloads only the serif italic, sans and mono it shows first', () => {
+  it('never hides the page while fonts load, and preloads only the faces it shows first', () => {
     for (const page of [html, workshop]) {
       expect(page).not.toMatch(/fonts-pending|visibility:\s*hidden/);
       const preloaded = [...parse(page).querySelectorAll('link[rel="preload"][as="font"]')].map((link) => link.getAttribute('href') as string);
@@ -187,7 +189,6 @@ describe('the home page', () => {
     const faces = read('public/fonts/fonts.css');
     expect(faces).toMatch(/font-display: swap/);
     expect(faces).toMatch(/Plex Serif Fallback/);
-    // display titles are the serif italic, in ink
     expect(css).toMatch(/\.hero h1 \{\s*font: italic 400 38px\/1\.14 var\(--serif\);/);
   });
 

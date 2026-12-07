@@ -210,7 +210,7 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
               onClick={() => { setFeatSearch(''); openLens('built'); }}
             >
               <i className="ws-dot is-ink" />
-              <span><strong>{plan.builtFeatures.length} / {plan.activeFeatures.length}</strong> built</span>
+              <span><strong>{plan.builtFeatures.length}</strong><span className="ws-tel-of"> / {plan.activeFeatures.length}</span> built</span>
             </button>
             {plan.guarantees.length > 0 ? (
               <>
@@ -221,7 +221,7 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
                   onClick={() => setTab('technical')}
                 >
                   <i className="ws-dot is-ok" />
-                  <span><strong>{plan.validatedCount} / {plan.guarantees.length}</strong> verified</span>
+                  <span><strong>{plan.validatedCount}</strong><span className="ws-tel-of"> / {plan.guarantees.length}</span> verified</span>
                 </button>
               </>
             ) : null}
@@ -229,7 +229,8 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
         </div>
 
         <div className="ws-controls">
-          <div className="ws-seg" role="tablist" aria-label="Workshop views">
+          <div className="ws-seg cal-track" role="tablist" aria-label="Workshop views">
+            <span className="cal-bar" aria-hidden="true" />
             <button
               type="button"
               role="tab"

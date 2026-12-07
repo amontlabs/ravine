@@ -2,6 +2,7 @@
 // Supports `?watch=architecture` (and `?watch=overview`) for direct sharing.
 
 import './trilogy/trilogy.css';
+import { mountChrome } from './chrome';
 import { PlaybackClock } from './trilogy/clock';
 import { TrilogyEngine, activeSubtitleAt, activeTheme } from './trilogy/engine';
 import { FILM_MODULES, FILM_ORDER, FILMS, type FilmCatalogEntry } from './trilogy/registry';
@@ -1506,4 +1507,5 @@ export function mountPrimitiveLinks(doc: Document = document): () => void {
 if (typeof document !== 'undefined' && document.querySelector('[data-video-stage]')) {
   mountStage(document.body);
   mountPrimitiveLinks(document);
+  mountChrome(document);
 }

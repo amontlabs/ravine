@@ -82,7 +82,7 @@ test('without JavaScript every part shows its active entries and whole-product d
   assert.doesNotMatch(between('<div id="workshop-root" data-prerendered>', '<noscript'), /ws-noscript/);
 });
 
-test('the page never waits on fonts, and preloads only the serif italic, sans and mono faces', () => {
+test('the page never waits on fonts, and preloads the serif, sans and mono faces', () => {
   for (const face of ['serif-400-italic', 'sans-400-normal', 'mono-400-normal']) {
     assert.match(html, new RegExp(`<link rel="preload" href="/fonts/ibm-plex-${face}.woff2" as="font"`), face);
   }

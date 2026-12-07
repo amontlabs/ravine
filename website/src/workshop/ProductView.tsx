@@ -1,10 +1,12 @@
 // Product view: live interactive particle sculpture mapped 1-to-1 to the 6 high-level
 // capability areas, with status lenses, search, inline threads, and community proposals.
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { DotMeter } from './DotMeter';
 import { featureBadge, featurePip, pillarForPart, pillarHighlights, relativeTime } from './plan';
 import type { PillarGroup, Plan, ProposalKind, Row } from './plan';
 import type { FeatureLens } from './routes';
 import { SculptureMap } from './SculptureMap';
+import { CodeName } from './RichText';
 import { Thread } from './Thread';
 import type { PendingProposal, Workshop } from './useWorkshop';
 import { UpMark } from './UpMark';
@@ -129,6 +131,7 @@ export function ProductView({
             onSelectArea(next);
           }}
           onHoverArea={handleHoverArea}
+          onOpenFeature={onOpenFeature}
         />
       ) : null}
 
@@ -139,14 +142,15 @@ export function ProductView({
             <span className="ws-band-sub">{headSub}</span>
           </div>
           <div className="ws-lens-controls">
-            <div className="ws-pills" role="group" aria-label="Capability lens">
+            <div className="ws-pills cal-track" role="group" aria-label="Capability lens">
+              <span className="cal-bar" aria-hidden="true" />
               <button
                 type="button"
                 className="ws-lens-btn"
                 aria-pressed={!activePillar && !needle && lens === 'all'}
                 onClick={() => { onSearch(''); onLens('all'); }}
               >
-                All {plan.activeFeatures.length}
+                All <span className={`ws-count${plan.activeFeatures.length ? '' : ' is-zero'}`}>{plan.activeFeatures.length}</span>
               </button>
               <button
                 type="button"
@@ -154,7 +158,7 @@ export function ProductView({
                 aria-pressed={!activePillar && !needle && lens === 'built'}
                 onClick={() => { onSearch(''); onLens('built'); }}
               >
-                Built {plan.builtFeatures.length}
+                Built <span className={`ws-count${plan.builtFeatures.length ? '' : ' is-zero'}`}>{plan.builtFeatures.length}</span>
               </button>
               <button
                 type="button"
@@ -162,17 +166,21 @@ export function ProductView({
                 aria-pressed={!activePillar && !needle && lens === 'proposed'}
                 onClick={() => { onSearch(''); onLens('proposed'); }}
               >
-                Proposed {proposalCount}
+                Proposed <span className={`ws-count${proposalCount ? '' : ' is-zero'}`}>{proposalCount}</span>
               </button>
             </div>
-            <input
-              type="search"
-              className="ws-search-in"
-              placeholder="Search features…"
-              aria-label="Search features"
-              value={search}
-              onChange={(event) => onSearch(event.target.value)}
-            />
+            <label className="ws-search">
+              <input
+                type="search"
+                className="ws-search-in"
+                placeholder="Search features"
+                aria-label="Search features"
+                data-slash-focus
+                value={search}
+                onChange={(event) => onSearch(event.target.value)}
+              />
+              <kbd className="ws-keycap" aria-hidden="true">/</kbd>
+            </label>
           </div>
         </div>
 
@@ -212,6 +220,13 @@ export function ProductView({
                 </div>
                 <h3 className="ws-focus-title">{activePillar.title}</h3>
                 <p className="ws-focus-desc">{activePillar.desc}</p>
+                <div className="ws-focus-meter">
+                  <DotMeter
+                    rows={activePillar.features}
+                    label={`${activePillar.built} of ${activePillar.total} built`}
+                    onOpen={(row) => onOpenFeature(activePillar.id, row.key)}
+                  />
+                </div>
               </div>
               <div className="ws-focus-right">
                 {activePillar.guarantees > 0 ? (
@@ -260,7 +275,6 @@ export function ProductView({
           <div className="ws-pillar-grid">
             {plan.pillars.map((pil) => {
               const highlights = pillarHighlights(pil);
-              const pct = pil.built > 0 ? Math.max(8, Math.round((pil.built / pil.total) * 100)) : 0;
               const partNames = pil.parts
                 .map((id) => plan.partById.get(id)?.part.title)
                 .filter((title): title is string => Boolean(title))
@@ -268,7 +282,7 @@ export function ProductView({
               return (
                 <article
                   key={pil.id}
-                  className={`ws-pillar-cell${hoveredArea === pil.id ? ' is-hovered' : ''}`}
+                  className={`ws-pillar-cell lit-edge${hoveredArea === pil.id ? ' is-hovered' : ''}`}
                   data-area={pil.id}
                   data-part={pil.parts[0]}
                   onMouseEnter={() => handleHoverArea(pil.id, true)}
@@ -277,18 +291,22 @@ export function ProductView({
                   <div className="ws-pc-hd">
                     <span className="ws-pc-num">{pil.num}</span>
                     <h3 className="ws-pc-title">{pil.title}</h3>
-                    <span className={`ws-pc-count${pil.built > 0 ? ' is-hot' : ''}`}>
-                      {pil.built > 0 ? `${pil.built} / ${pil.total} built` : `${pil.total} planned`}
+                    <span className={`ws-counter${pil.built > 0 ? ' is-hot' : ''}`} title={`${pil.built} of ${pil.total} built`}>
+                      <b>{String(pil.built).padStart(2, '0')}</b>
+                      <span>/{pil.total}</span>
                     </span>
                   </div>
                   <p className="ws-pc-desc">{pil.desc}</p>
-                  <div className="ws-pc-bar" aria-hidden="true">
-                    <div className="ws-pc-bar-fill" style={{ width: `${pct}%` }} />
+                  <div className="ws-pc-meter">
+                    <DotMeter
+                      rows={pil.features}
+                      label={`${pil.title}: ${pil.built} of ${pil.total} built`}
+                      onOpen={(row) => onOpenFeature(pil.id, row.key)}
+                    />
                   </div>
                   <div className="ws-pc-list">
                     {highlights.map((feat) => {
                       const votes = workshop.voteCountOf(feat);
-                      const isBuilt = feat.status === 'built';
                       return (
                         <button
                           key={feat.id}
@@ -296,19 +314,26 @@ export function ProductView({
                           className="ws-feat-mini"
                           onClick={() => onOpenFeature(pil.id, feat.key)}
                         >
-                          <i className={`ws-pip ${featurePip(feat)}`} />
-                          <span className="ws-feat-mini-name">{feat.name}</span>
-                          <span className={`ws-feat-mini-tag${isBuilt ? ' is-built' : ''}`}>
-                            {isBuilt ? 'Built' : votes ? <><UpMark />{votes}</> : ''}
+                          <i className={`ws-pip ${featurePip(feat)}`} title={featureBadge(feat)} />
+                          <span className="ws-feat-mini-name"><CodeName text={feat.name} /></span>
+                          <span className="ws-feat-mini-tag">
+                            {votes ? <><UpMark />{votes}</> : ''}
                           </span>
                         </button>
                       );
                     })}
                   </div>
                   <div className="ws-pc-foot">
-                    <span>
-                      {plan.hasMap && pil.guarantees > 0 ? `${pil.validatedGuarantees} / ${pil.guarantees} verified` : partNames}
-                    </span>
+                    {plan.hasMap && pil.validatedGuarantees > 0 ? (
+                      <span className="ws-verified">
+                        <i className="ws-dot is-ok" aria-hidden="true" />
+                        {pil.validatedGuarantees} / {pil.guarantees} verified
+                      </span>
+                    ) : (
+                      <span className="ws-pc-parts">
+                        {plan.hasMap && pil.guarantees > 0 ? `0 / ${pil.guarantees} verified` : partNames}
+                      </span>
+                    )}
                     <button type="button" className="ws-link-accent" onClick={() => onSelectArea(pil.id)}>
                       Inspect {pil.total} →
                     </button>
@@ -385,7 +410,7 @@ function FeatureRowList({
             >
               <i className={`ws-pip ${isProposal ? 'open' : featurePip(row)}`} />
               <span className="ws-dline">
-                <b>{row.name}</b>
+                <b><CodeName text={row.name} /></b>
                 {isProposal && row.author
                   ? <span> — by {row.author}</span>
                   : partTitle
@@ -394,9 +419,12 @@ function FeatureRowList({
               </span>
               <span className="ws-row-end">
                 {votes ? <span className="ws-hint ws-votes"><UpMark />{votes}</span> : null}
-                <span className={`ws-tag${row.status === 'built' ? ' is-built' : isProposal ? ' is-open' : ''}`}>
-                  {isProposal ? 'Proposed' : featureBadge(row)}
-                </span>
+                {isProposal || row.status !== 'built' ? (
+                  <span className={`ws-tag${isProposal ? ' is-open' : ''}`}>
+                    {isProposal ? 'Proposed' : featureBadge(row)}
+                  </span>
+                ) : null}
+                <Chevron />
               </span>
             </button>
             {isOpen ? (
@@ -475,15 +503,21 @@ export function ProposalsList({
             >
               <i className={`ws-pip ${row.status === 'built' ? 'built' : 'open'}`} />
               <span className="ws-dline">
-                <b>{row.name}</b>
+                <b><CodeName text={row.name} /></b>
                 {row.author ? <span> — by {row.author}{row.date ? ` · ${relativeTime(row.date)}` : ''}</span> : null}
               </span>
               <span className="ws-row-end">
                 {votes ? <span className="ws-hint ws-votes"><UpMark />{votes}</span> : null}
-                {row.comments ? <span className="ws-hint">💬 {row.comments}</span> : null}
+                {row.comments ? (
+                  <span className="ws-hint ws-votes">
+                    <CommentMark />
+                    {row.comments}
+                  </span>
+                ) : null}
                 <span className={`ws-tag${row.status === 'built' ? ' is-built' : ' is-open'}`}>
                   {row.status === 'built' ? 'Built' : row.status === 'dropped' ? 'Declined' : 'Proposed'}
                 </span>
+                <Chevron />
               </span>
             </button>
             {isOpen ? (
@@ -500,5 +534,22 @@ export function ProposalsList({
         );
       })}
     </ul>
+  );
+}
+
+/** The disclosure mark at the end of an expandable row; it turns when the row opens. */
+export function Chevron() {
+  return (
+    <svg className="ws-chev" viewBox="0 0 12 12" aria-hidden="true">
+      <path d="M4.25 2.5 7.75 6l-3.5 3.5" />
+    </svg>
+  );
+}
+
+function CommentMark() {
+  return (
+    <svg className="ws-cm" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M2 2.5h8a1 1 0 0 1 1 1v4.8a1 1 0 0 1-1 1H5.5L3 11V9.3H2a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1Z" />
+    </svg>
   );
 }

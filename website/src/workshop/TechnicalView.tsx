@@ -12,7 +12,7 @@ import {
 } from './plan';
 import type { Guarantee, Plan, ProposalKind, Row } from './plan';
 import type { DecisionFilter } from './routes';
-import { ProposalsList } from './ProductView';
+import { Chevron, ProposalsList } from './ProductView';
 import { Thread } from './Thread';
 import type { Workshop } from './useWorkshop';
 import { UpMark } from './UpMark';
@@ -73,7 +73,7 @@ export function TechnicalView({
     return true;
   });
   const unvalidatedCount = plan.guarantees.length - plan.validatedCount;
-  const valPct = plan.guarantees.length ? Math.round((plan.validatedCount / plan.guarantees.length) * 100) : 0;
+  const count = (n: number) => <span className={`ws-count${n ? '' : ' is-zero'}`}>({n})</span>;
 
   const curatedOpen = openDecisionsOf(plan);
   const allOpen = allOpenDecisionsOf(plan);
@@ -114,21 +114,30 @@ export function TechnicalView({
           <div className="ws-band-head-left">
             <h2 className="ws-band-title">Guarantees</h2>
             <div className="ws-bar-mini">
-              <span>{plan.validatedCount} / {plan.guarantees.length} verified</span>
-              <span className="ws-bar-track" aria-hidden="true">
-                <span className="ws-bar-fill-g" style={{ width: `${Math.max(plan.validatedCount ? 8 : 0, valPct)}%` }} />
+              <span className="ws-counter is-ok">
+                <b>{String(plan.validatedCount).padStart(2, '0')}</b>
+                <span>/{plan.guarantees.length}</span>
+              </span>
+              <span>verified</span>
+              <span className="ws-meter" role="img" aria-label={`${plan.validatedCount} of ${plan.guarantees.length} guarantees verified`}>
+                {[...plan.guarantees]
+                  .sort((a, b) => Number(b.at.length > 0) - Number(a.at.length > 0))
+                  .map((g) => (
+                    <i key={g.id} className={`ws-mdot ${g.at.length > 0 ? 'is-ok' : 'is-plan'}`} title={g.says} />
+                  ))}
               </span>
             </div>
           </div>
-          <div className="ws-seg" role="group" aria-label="Filter guarantees">
+          <div className="ws-seg cal-track" role="group" aria-label="Filter guarantees">
+            <span className="cal-bar" aria-hidden="true" />
             <button type="button" aria-pressed={guarFilter === 'validated'} onClick={() => onGuarFilter('validated')}>
-              Validated ({plan.validatedCount})
+              Validated {count(plan.validatedCount)}
             </button>
             <button type="button" aria-pressed={guarFilter === 'unvalidated'} onClick={() => onGuarFilter('unvalidated')}>
-              Not yet ({unvalidatedCount})
+              Not yet {count(unvalidatedCount)}
             </button>
             <button type="button" aria-pressed={guarFilter === 'all'} onClick={() => onGuarFilter('all')}>
-              All ({plan.guarantees.length})
+              All {count(plan.guarantees.length)}
             </button>
           </div>
         </div>
@@ -140,12 +149,16 @@ export function TechnicalView({
               const partTitle = g.part ? plan.partById.get(g.part)?.part.title ?? g.part : 'Whole product';
               return (
                 <li key={g.id} className={`ws-lrow${ok ? '' : ' is-unval'}`}>
-                  <span className={`ws-chk ${ok ? 'is-ok' : 'is-no'}`} aria-label={ok ? 'Validated' : 'Not yet validated'}>
-                    {ok ? '✓' : '○'}
+                  <span className={`ws-chk ${ok ? 'is-ok' : 'is-no'}`} role="img" aria-label={ok ? 'Validated' : 'Not yet validated'}>
+                    {ok ? (
+                      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.4 6.6 11.4 12.6 4.6" /></svg>
+                    ) : (
+                      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="4.6" /></svg>
+                    )}
                   </span>
                   <span className="ws-ltext">{g.says}</span>
-                  <span className="ws-lmeta">
-                    <span className="ws-meth-pill">{formatCheckMethod(g.check)}</span>
+                  <span className="ws-lmethod">{formatCheckMethod(g.check)}</span>
+                  <span className="ws-levidence">
                     {ok ? (
                       <a
                         className="ws-code-pill"
@@ -183,14 +196,15 @@ export function TechnicalView({
             </span>
           </div>
           <div className="ws-lens-controls">
-            <div className="ws-pills" role="group" aria-label="Filter decisions">
+            <div className="ws-pills cal-track" role="group" aria-label="Filter decisions">
+              <span className="cal-bar" aria-hidden="true" />
               <button
                 type="button"
                 className="ws-lens-btn"
                 aria-pressed={!needle && decFilter === 'open'}
                 onClick={() => { onSearch(''); onDecFilter('open'); }}
               >
-                Open ({curatedOpen.length})
+                Open {count(curatedOpen.length)}
               </button>
               <button
                 type="button"
@@ -198,7 +212,7 @@ export function TechnicalView({
                 aria-pressed={!needle && decFilter === 'decided'}
                 onClick={() => { onSearch(''); onDecFilter('decided'); }}
               >
-                Decided ({decidedHighlights.length})
+                Decided {count(decidedHighlights.length)}
               </button>
               <button
                 type="button"
@@ -206,17 +220,21 @@ export function TechnicalView({
                 aria-pressed={!needle && decFilter === 'proposed'}
                 onClick={() => { onSearch(''); onDecFilter('proposed'); }}
               >
-                Proposed ({techProposalCount})
+                Proposed {count(techProposalCount)}
               </button>
             </div>
-            <input
-              type="search"
-              className="ws-search-in"
-              placeholder={`Search all ${activeDecisions.length}…`}
-              aria-label="Search all technical decisions"
-              value={search}
-              onChange={(event) => onSearch(event.target.value)}
-            />
+            <label className="ws-search">
+              <input
+                type="search"
+                className="ws-search-in"
+                placeholder={`Search all ${activeDecisions.length}`}
+                aria-label="Search all technical decisions"
+                data-slash-focus
+                value={search}
+                onChange={(event) => onSearch(event.target.value)}
+              />
+              <kbd className="ws-keycap" aria-hidden="true">/</kbd>
+            </label>
           </div>
         </div>
 
@@ -261,10 +279,9 @@ export function TechnicalView({
                         {row.summary ? <span> — {row.summary}</span> : null}
                       </span>
                       <span className="ws-row-end">
+                        <span className="sr-only">{isDecided ? 'Decided' : 'Open'}</span>
                         {votes ? <span className="ws-hint ws-votes"><UpMark />{votes}</span> : null}
-                        <span className={`ws-tag${isDecided ? '' : ' is-open'}`}>
-                          {isDecided ? 'Decided' : 'Open'}
-                        </span>
+                        <Chevron />
                       </span>
                     </button>
                     {isOpen ? (

@@ -8,18 +8,26 @@ import { paintMark } from '../trilogy/sculpture/mark';
 import { angDiff, DEG, TAU, clamp, eIO, eO, lerp, seg, smooth } from '../trilogy/sculpture/math';
 import { Flex } from '../trilogy/sculpture/membrane';
 import type { Ripple } from '../trilogy/sculpture/membrane';
+import { loadOptics, opticsAllowed } from '../trilogy/sculpture/optics';
+import type { Optics } from '../trilogy/sculpture/optics';
 import { Painter } from '../trilogy/sculpture/paint';
 import { evalSwarm, makeSeeds } from '../trilogy/sculpture/swarm';
 import type { SwarmSeeds } from '../trilogy/sculpture/swarm';
 import { css, mix, readPalette } from '../trilogy/sculpture/tokens';
 import type { SculpturePalette } from '../trilogy/sculpture/tokens';
-import type { PillarGroup, Plan } from './plan';
+import { DotMeter } from './DotMeter';
+import type { PillarGroup, Plan, Row } from './plan';
 import type { FeatureLens } from './routes';
 
 const MAIN_N = 240;
 const EXT_N = 44;
 const FORK_N = 28;
 const COMPACT_BP = 600;
+/** The chamber's tilt toward a focused area, and under the pointer when nothing is focused. */
+const FOCUS_TILT = (4 * Math.PI) / 180;
+const POINTER_TILT = (1.6 * Math.PI) / 180;
+/** Seconds the optical chamber takes to fade in under the 2D map. */
+const OPTICS_FADE = 0.7;
 
 const ZONE_IDS = ['compute', 'record', 'rules', 'checkpoints', 'extensions', 'surfaces', 'core'] as const;
 type ZoneId = (typeof ZONE_IDS)[number];
@@ -397,6 +405,28 @@ export interface SculptureMapProps {
   lens: FeatureLens;
   onSelectArea: (areaId: string | null) => void;
   onHoverArea: (areaId: string | null, immediate?: boolean) => void;
+  /** Opens one feature from its dot in an area's meter. */
+  onOpenFeature?: (areaId: string, rowKey: string) => void;
+}
+
+/** Where each area sits in the scene, for the chamber to lean toward it. */
+function zoneCenter(zone: ZoneId, g: SceneGeo): { x: number; y: number } {
+  switch (zone) {
+    case 'compute':
+      return g.vm;
+    case 'rules':
+      return g.rules;
+    case 'record':
+      return { x: g.spine.x, y: (g.spine.top + g.spine.bot) / 2 };
+    case 'checkpoints':
+      return g.fork;
+    case 'extensions':
+      return g.ext;
+    case 'surfaces':
+      return g.app;
+    case 'core':
+      return g.core;
+  }
 }
 
 export function SculptureMap({
@@ -406,9 +436,11 @@ export function SculptureMap({
   lens,
   onSelectArea,
   onHoverArea,
+  onOpenFeature,
 }: SculptureMapProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const opticsRef = useRef<HTMLCanvasElement | null>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const lastCaptionRef = useRef<{ num: string; title: string; built: number; total: number } | null>(null);
 
@@ -538,6 +570,40 @@ export function SculptureMap({
     let pal = readPalette(currentThemeMode());
     let rebuildField = true;
     let disposed = false;
+
+    // The optical chamber under the map: lenses for the three computers, depth for their agents and a
+    // recessed grid that leans toward the focused area. The 2D canvas keeps every label and hit test.
+    const opticsCanvas = opticsRef.current;
+    let optics: Optics | null = null;
+    let opticsBorn = 0;
+    let tiltX = 0;
+    let tiltY = 0;
+    let spotAmt = 0;
+    let spotX = DESKTOP_GEO.w / 2;
+    let spotY = DESKTOP_GEO.h / 2;
+    const dropOptics = () => {
+      const o = optics;
+      optics = null;
+      P.sink = null;
+      if (opticsCanvas) opticsCanvas.style.opacity = '0';
+      o?.dispose();
+    };
+    const startOptics = () => {
+      if (!opticsCanvas || optics || disposed || !opticsAllowed(false)) return;
+      const r = stage.getBoundingClientRect();
+      const g0 = r.width < COMPACT_BP ? COMPACT_GEO : DESKTOP_GEO;
+      void loadOptics(opticsCanvas, { w: g0.w, h: g0.h, bw: 1, bh: 1, scale: 1, offX: 0, offY: 0 }).then((o) => {
+        if (!o) return;
+        if (disposed || reducedMotion) {
+          o.dispose();
+          return;
+        }
+        optics = o;
+        o.setPalette(pal);
+        o.onLost(() => dropOptics());
+        opticsBorn = performance.now() / 1000;
+      });
+    };
     let rafId = 0;
     let lastT: number | null = null;
     let canvasHit: ZoneId | null = null;
@@ -547,6 +613,7 @@ export function SculptureMap({
     let reducedMotion = motionQuery?.matches ?? false;
 
     const layoutForWidth = (width: number): SceneGeo => (width < COMPACT_BP ? COMPACT_GEO : DESKTOP_GEO);
+    if (!reducedMotion) requestAnimationFrame(() => startOptics());
 
     const toStage = (clientX: number, clientY: number) => {
       const r = stage.getBoundingClientRect();
@@ -573,7 +640,7 @@ export function SculptureMap({
       const x0 = x - totalW / 2;
       const lblColor = mix(pal.muted, pal.ink, clamp(f));
       P.text(num, x0, y, {
-        size, weight: 500, align: 'left', color: pal.accentInk, alpha: a * lerp(0.86, 1, f),
+        size, weight: 500, align: 'left', color: mix(pal.muted, pal.ink, clamp(f)), alpha: a * lerp(0.86, 1, f),
       });
       P.text(label, x0 + numW + gap, y, {
         size, weight: 500, align: 'left', color: lblColor, alpha: a * lerp(0.86, 1, f),
@@ -811,6 +878,20 @@ export function SculptureMap({
           );
         }
 
+        // The chamber takes the field, the agents and the glass over as it fades in.
+        const live = optics;
+        const share = live ? smooth(clamp((now - opticsBorn) / OPTICS_FADE)) : 0;
+        if (opticsCanvas) opticsCanvas.style.opacity = live ? String(share) : '0';
+        P.sink = live;
+        live?.begin();
+        const agents = (xs: Float32Array, ys: Float32Array, n: number, base: number, radius: (i: number) => number, alpha: number) => {
+          if (live) for (let i = 0; i < n; i++) live.dot(base + i, xs[i], ys[i], radius(i), pal.ink, alpha);
+          const a2 = alpha * (1 - share);
+          if (a2 <= 0.003) return;
+          P.fill(pal.ink, a2);
+          for (let i = 0; i < n; i++) P.disc(xs[i], ys[i], radius(i));
+        };
+
         // Begin frame with shared Painter
         P.begin(pal, scale, viewScale);
         const HW = P.HW;
@@ -819,7 +900,11 @@ export function SculptureMap({
 
         // Stamp cached outside field and punch clean transparent moats around each vessel
         ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.drawImage(fieldCanvas, offX, offY);
+        if (share < 1) {
+          ctx.globalAlpha = 1 - share;
+          ctx.drawImage(fieldCanvas, offX, offY);
+          ctx.globalAlpha = 1;
+        }
         ctx.setTransform(scale, 0, 0, scale, offX, offY);
 
         const moats = [
@@ -838,8 +923,8 @@ export function SculptureMap({
         }
         ctx.restore();
 
-        // Quiet optical outside field glow under cursor
-        if (activePtr) {
+        // Quiet optical outside field glow under cursor (the chamber draws it on its own grid once live)
+        if (activePtr && share < 1) {
           const pitch = g.pitch;
           const rad = g.compact ? 110 : 160;
           const cx = g.w / 2;
@@ -856,7 +941,7 @@ export function SculptureMap({
               if (fade <= 0.01) continue;
               const u = 1 - dp / rad;
               const glow = u * u * activePtr.presence * fade;
-              ctx.globalAlpha = clamp(glow * (pal.mode === 'dark' ? 0.54 : 0.46));
+              ctx.globalAlpha = clamp(glow * (pal.mode === 'dark' ? 0.54 : 0.46)) * (1 - share);
               ctx.beginPath();
               ctx.arc(x, y, 1.1 + 1.35 * glow, 0, TAU);
               ctx.fill();
@@ -1128,8 +1213,7 @@ export function SculptureMap({
           P.line(g.fork.x, ck.y + 11, g.fork.x, g.fork.y - g.fork.R - 5);
           ctx.setLineDash([]);
 
-          P.fill(pal.ink, pal.swarm * 0.76 * a);
-          for (let i = 0; i < forkN; i++) P.disc(forkX[i], forkY[i], PR * 0.68);
+          agents(forkX, forkY, forkN, 600, () => PR * 0.68, pal.swarm * 0.76 * a);
           P.stroke(mix(pal.ink, pal.accent, f), (0.64 + 0.32 * f) * a, HW * (1.2 + 0.2 * f));
           P.ring(g.fork.x, g.fork.y, g.fork.R, 0, TAU, forkFlex);
           ctx.stroke();
@@ -1167,8 +1251,7 @@ export function SculptureMap({
           ctx.fill();
           ctx.stroke();
 
-          P.fill(pal.ink, pal.swarm * 0.84 * a);
-          for (let i = 0; i < extN; i++) P.disc(extX[i], extY[i], PR * 0.7 * seedsExt.sn[i]);
+          agents(extX, extY, extN, 400, (i) => PR * 0.7 * seedsExt.sn[i], pal.swarm * 0.84 * a);
           P.stroke(pal.opinion, (0.82 + 0.18 * f) * a, BW * (1 + 0.15 * f));
           P.ring(g.ext.x, g.ext.y, g.ext.R, 0, TAU, extFlex);
           ctx.stroke();
@@ -1223,8 +1306,7 @@ export function SculptureMap({
         {
           const a = zoneAlpha.compute;
           const f = zoneFocus.compute;
-          P.fill(pal.ink, pal.swarm * a);
-          for (let i = 0; i < mainN; i++) P.disc(mainX[i], mainY[i], PR * seedsMain.sn[i]);
+          agents(mainX, mainY, mainN, 0, (i) => PR * seedsMain.sn[i], pal.swarm * a);
 
           P.stroke(pal.ink, (0.9 + 0.1 * f) * a, BW * (1 + 0.16 * f));
           P.ring(vm.x, vm.y, vm.R, 0, TAU, mainFlex);
@@ -1259,6 +1341,53 @@ export function SculptureMap({
             P.circle(rg.x, rg.y, lerp(rg.r0, rg.r1, e));
           }
         }
+      }
+
+      if (optics && P.sink === optics && rect.width > 10 && rect.height > 10) {
+        const g = geoRef.current;
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const bw = Math.round(rect.width * dpr);
+        const bh = Math.round(rect.height * dpr);
+        const scale = Math.min(bw / g.w, bh / g.h);
+        const { selectedArea: sel, hoveredArea: hov } = stateRef.current;
+        const focus = isZoneId(hov) ? hov : isZoneId(sel) ? sel : null;
+        let tx = 0;
+        let ty = 0;
+        let focusTarget = 0;
+        if (focus) {
+          const c = zoneCenter(focus, g);
+          spotX = c.x;
+          spotY = c.y;
+          ty = clamp((c.x - g.w / 2) / (g.w / 2), -1, 1) * FOCUS_TILT;
+          tx = -clamp((c.y - g.h / 2) / (g.h / 2), -1, 1) * FOCUS_TILT;
+          focusTarget = 1;
+        } else if (pointer.presence > 0.002) {
+          ty = clamp((pointer.x - g.w / 2) / (g.w / 2), -1, 1) * POINTER_TILT * pointer.presence;
+          tx = -clamp((pointer.y - g.h / 2) / (g.h / 2), -1, 1) * POINTER_TILT * pointer.presence;
+        }
+        // A calm lean: about half a second to settle, never a snap.
+        const kT = 1 - Math.exp(-(1 / 60) * 5);
+        tiltX += (tx - tiltX) * kT;
+        tiltY += (ty - tiltY) * kT;
+        spotAmt += (focusTarget - spotAmt) * kT;
+        optics.setView({ w: g.w, h: g.h, bw, bh, scale, offX: (bw - g.w * scale) / 2, offY: (bh - g.h * scale) / 2 });
+        const vm = g.vm;
+        optics.render({
+          time: now,
+          depth: 1,
+          dust: 0.55,
+          field: { cx: g.w / 2, cy: g.h / 2, pitch: g.pitch, rx: g.w * 0.5, ry: g.h * 0.54, alpha: 0.92, dot: 1.4 },
+          moats: [
+            { x: vm.x, y: vm.y, r: g.collarR + (g.compact ? 12 : 18), a: 1 },
+            { x: g.ext.x, y: g.ext.y, r: g.ext.R + (g.compact ? 11 : 15), a: 1 },
+            { x: g.core.x, y: g.core.y, r: g.core.R + (g.compact ? 14 : 20), a: 1 },
+            { x: g.fork.x, y: g.fork.y, r: g.fork.R + (g.compact ? 10 : 13), a: 1 },
+          ],
+          pointer: pointer.presence > 0.002 ? { x: pointer.x, y: pointer.y, presence: pointer.presence, focus: 0 } : null,
+          tiltX,
+          tiltY,
+          spot: spotAmt > 0.002 ? { x: spotX, y: spotY, r: g.h * 0.5, amount: spotAmt * 0.85 } : null,
+        });
       }
 
       if (!reducedMotion) {
@@ -1337,6 +1466,7 @@ export function SculptureMap({
     const themeObserver = typeof MutationObserver !== 'undefined'
       ? new MutationObserver(() => {
           pal = readPalette(currentThemeMode());
+          optics?.setPalette(pal);
           rebuildField = true;
           if (reducedMotion) scheduleSingle();
         })
@@ -1345,6 +1475,8 @@ export function SculptureMap({
 
     const onMotionChange = (ev: MediaQueryListEvent) => {
       reducedMotion = ev.matches;
+      if (reducedMotion) dropOptics();
+      else startOptics();
       if (!reducedMotion && !rafId) {
         lastT = null;
         rafId = requestAnimationFrame(renderFrame);
@@ -1358,6 +1490,7 @@ export function SculptureMap({
 
     return () => {
       disposed = true;
+      dropOptics();
       requestRedrawRef.current = null;
       if (rafId) cancelAnimationFrame(rafId);
       stage.removeEventListener('pointermove', onPointerMove);
@@ -1406,6 +1539,7 @@ export function SculptureMap({
   return (
     <section className="ws-map-band joint" aria-label="Ravine interactive architecture sculpture">
       <div className="ws-map-stage" ref={stageRef}>
+        <canvas className="ws-map-optics" ref={opticsRef} aria-hidden="true" />
         <canvas
           className="ws-map-canvas"
           ref={canvasRef}
@@ -1437,9 +1571,9 @@ export function SculptureMap({
         </div>
       </div>
 
-      <div className="ws-zone-strip" role="tablist" aria-label="Ravine architecture areas">
+      <div className="ws-zone-strip cal-track" role="tablist" aria-label="Ravine architecture areas">
+        <span className="cal-bar" aria-hidden="true" />
         {plan.pillars.map((pillar, index) => {
-          const pct = pillar.built > 0 ? Math.max(10, Math.round((pillar.built / pillar.total) * 100)) : 0;
           const isSelected = selectedArea === pillar.id;
           const isHovered = hoveredArea === pillar.id && !isSelected;
           const isDim = !selectedArea && builtOnly && pillar.built === 0;
@@ -1457,21 +1591,27 @@ export function SculptureMap({
               onFocus={() => onHoverArea(pillar.id, true)}
               onBlur={() => onHoverArea(null, false)}
               onKeyDown={(e) => onTabKeyDown(index, e)}
-              onClick={() => {
+              onClick={(event) => {
+                // A dot in the meter opens its own feature; anywhere else on the tab focuses the area.
+                const dot = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-feature]') : null;
+                const key = dot?.dataset.feature;
+                if (key && onOpenFeature) {
+                  onOpenFeature(pillar.id, key);
+                  return;
+                }
                 if (isZoneId(pillar.id)) triggerZoneFeedback(pillar.id);
                 onSelectArea(isSelected ? null : pillar.id);
               }}
             >
               <span className="ws-zt-top">
                 <span className="ws-zt-num">{pillar.num}</span>
-                <span className={`ws-zt-stat${pillar.built > 0 ? ' has-built' : ''}`}>
-                  {pillar.built}/{pillar.total}
+                <span className={`ws-counter${pillar.built > 0 ? ' is-hot' : ''}`}>
+                  <b>{String(pillar.built).padStart(2, '0')}</b>
+                  <span>/{pillar.total}</span>
                 </span>
               </span>
               <span className="ws-zt-name">{pillar.short}</span>
-              <span className="ws-zt-bar" aria-hidden="true">
-                <span className="ws-zt-fill" style={{ width: `${pct}%` }} />
-              </span>
+              <DotMeter rows={pillar.features as Row[]} label={`${pillar.built} of ${pillar.total} built`} />
             </button>
           );
         })}

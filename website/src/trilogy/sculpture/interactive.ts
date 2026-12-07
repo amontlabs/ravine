@@ -307,6 +307,10 @@ export function paintPointerField(
   controlFocus = 0,
 ) {
   if (!ptr || ptr.presence <= 0.005) return;
+  // With the optical chamber, the glow is drawn on its recessed grid instead.
+  P.pointerFocus = controlFocus;
+  const share = P.sink ? P.dots2D : 1;
+  if (share <= 0.003) return;
   const pitch = 30;
   const cx = STAGE_W / 2;
   const cy = 470;
@@ -346,7 +350,7 @@ export function paintPointerField(
       const u = 1 - dp / radius;
       const glow = u * u * ptr.presence * edge * moatFade;
       const r = 1.05 + 1.35 * glow;
-      c.globalAlpha = clamp(glow * (P.pal.mode === 'dark' ? 0.55 : 0.48));
+      c.globalAlpha = clamp(glow * (P.pal.mode === 'dark' ? 0.55 : 0.48)) * share;
       c.beginPath();
       c.arc(x, y, r, 0, TAU);
       c.fill();

@@ -1615,24 +1615,29 @@ export class OverviewSculpture implements SculptureFilm {
     const c = P.ctx;
     const pal = P.pal;
     const cols: RGB[] = [pal.ink, pal.bad, pal.accent];
+    const sink = P.sink;
+    const draw2D = P.dots2D > 0.003;
     for (let g = 0; g < 3; g++) {
       for (const s of this.sw) {
         if (!s.on || s.alpha <= 0.003) continue;
         c.beginPath();
         let any = false;
         const sn = s.seeds.sn;
+        const a = s.alpha * (g === 0 ? pal.swarm : 1);
         for (let i = 0; i < NP; i++) {
           if (s.col[i] !== g) continue;
           const r = P.PR * (sn[i] + (1 - sn[i]) * s.uniform) * s.size[i];
           if (r < 0.15) continue;
           const x = s.x[i];
           const y = s.y[i];
+          if (sink) sink.dot(i, x, y, r, cols[g], a);
+          if (!draw2D) continue;
           c.moveTo(x + r, y);
           c.arc(x, y, r, 0, TAU);
           any = true;
         }
         if (any) {
-          c.globalAlpha = s.alpha * (g === 0 ? pal.swarm : 1);
+          c.globalAlpha = a * P.dots2D;
           c.fillStyle = `rgb(${cols[g][0]},${cols[g][1]},${cols[g][2]})`;
           c.fill();
         }

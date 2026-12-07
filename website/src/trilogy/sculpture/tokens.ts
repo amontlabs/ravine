@@ -51,60 +51,74 @@ const CSS_VARS: Record<ColorKey, string> = {
 // Used only where no stylesheet is attached (a detached document, a test runner).
 const FALLBACK: Record<ThemeMode, Record<ColorKey, RGB>> = {
   light: {
-    paper: [246, 245, 240],
-    surface: [252, 251, 248],
-    ink: [25, 24, 21],
-    muted: [99, 95, 85],
-    line: [221, 217, 206],
-    wire: [142, 137, 126],
-    accent: [194, 83, 39],
-    accentInk: [163, 66, 28],
-    warn: [184, 121, 8],
-    warnInk: [135, 82, 0],
-    bad: [184, 37, 58],
-    ok: [23, 128, 74],
-    opinion: [90, 79, 196],
-    opinionInk: [74, 63, 174],
+    paper: [245, 245, 243],
+    surface: [255, 255, 255],
+    ink: [17, 19, 24],
+    muted: [85, 92, 104],
+    line: [223, 226, 231],
+    wire: [136, 145, 160],
+    accent: [200, 79, 34],
+    accentInk: [171, 64, 24],
+    warn: [180, 83, 9],
+    warnInk: [146, 64, 14],
+    bad: [220, 38, 38],
+    ok: [21, 128, 61],
+    opinion: [109, 40, 217],
+    opinionInk: [91, 33, 182],
   },
   dark: {
-    paper: [18, 17, 14],
-    surface: [26, 25, 21],
-    ink: [238, 234, 224],
-    muted: [154, 148, 136],
-    line: [47, 44, 38],
-    wire: [114, 109, 98],
-    accent: [229, 120, 76],
-    accentInk: [240, 153, 115],
-    warn: [229, 168, 53],
-    warnInk: [240, 191, 108],
-    bad: [240, 98, 120],
-    ok: [61, 214, 140],
-    opinion: [169, 156, 255],
-    opinionInk: [195, 185, 255],
+    paper: [11, 12, 14],
+    surface: [18, 20, 24],
+    ink: [243, 245, 248],
+    muted: [139, 147, 162],
+    line: [33, 34, 36],
+    wire: [65, 65, 67],
+    accent: [240, 118, 71],
+    accentInk: [245, 150, 111],
+    warn: [255, 159, 10],
+    warnInk: [255, 189, 92],
+    bad: [248, 113, 113],
+    ok: [52, 211, 153],
+    opinion: [139, 124, 246],
+    opinionInk: [180, 169, 255],
   },
 };
 
-function parseColor(raw: string): RGB | null {
+/** A colour and its alpha; a translucent token (a dark-theme hairline) is later laid over the paper. */
+type RGBA = readonly [number, number, number, number];
+
+function parseColor(raw: string): RGBA | null {
   const s = raw.trim();
   if (s.startsWith('#')) {
     const h = s.slice(1);
-    if (h.length === 3) return [parseInt(h[0] + h[0], 16), parseInt(h[1] + h[1], 16), parseInt(h[2] + h[2], 16)];
+    if (h.length === 3) return [parseInt(h[0] + h[0], 16), parseInt(h[1] + h[1], 16), parseInt(h[2] + h[2], 16), 1];
     if (h.length === 6 || h.length === 8) {
       const n = parseInt(h.slice(0, 6), 16);
-      return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+      const a = h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1;
+      return [(n >> 16) & 255, (n >> 8) & 255, n & 255, a];
     }
     return null;
   }
-  const m = s.match(/rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/i);
-  return m ? [Math.round(+m[1]), Math.round(+m[2]), Math.round(+m[3])] : null;
+  const m = s.match(/rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)(?:[\s,/]+([\d.]+%?))?/i);
+  if (!m) return null;
+  const alpha = m[4] === undefined ? 1 : m[4].endsWith('%') ? parseFloat(m[4]) / 100 : parseFloat(m[4]);
+  return [Math.round(+m[1]), Math.round(+m[2]), Math.round(+m[3]), Number.isFinite(alpha) ? alpha : 1];
 }
 
 export function readPalette(mode: ThemeMode): SculpturePalette {
   const style = typeof document !== 'undefined' ? getComputedStyle(document.documentElement) : null;
   const out = { mode, field: mode === 'dark' ? 0.36 : 0.5, swarm: mode === 'dark' ? 0.9 : 0.84 } as SculpturePalette;
+  const raw = (key: ColorKey) => (style ? parseColor(style.getPropertyValue(CSS_VARS[key])) : null);
+  const paperRaw = raw('paper');
+  const paper: RGB = paperRaw ? [paperRaw[0], paperRaw[1], paperRaw[2]] : FALLBACK[mode].paper;
   for (const key of Object.keys(CSS_VARS) as ColorKey[]) {
-    const parsed = style ? parseColor(style.getPropertyValue(CSS_VARS[key])) : null;
-    (out as unknown as Record<ColorKey, RGB>)[key] = parsed ?? FALLBACK[mode][key];
+    const parsed = key === 'paper' ? paperRaw : raw(key);
+    // The canvas draws opaque colours: a translucent token becomes what it looks like on the paper.
+    (out as unknown as Record<ColorKey, RGB>)[key] = parsed
+      ? parsed[3] >= 1
+        ? [parsed[0], parsed[1], parsed[2]]
+        : mix(paper, [parsed[0], parsed[1], parsed[2]], parsed[3])
+      : FALLBACK[mode][key];
   }
   return out;
 }

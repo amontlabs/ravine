@@ -2,6 +2,7 @@ import type { StageCanvasController, StageCanvasOptions, StagePointer, ThemeMode
 import { SwarmPointerState, paintPointerField, reactSwarmToPointer } from './interactive';
 import { angDiff, clamp, eIO, eO, lerp, seg, TAU, type Pt } from './math';
 import { Flex } from './membrane';
+import { loadOptics, opticsAllowed, type Optics } from './optics';
 import { Painter, STAGE_H, STAGE_W, buildField } from './paint';
 import { NP, assignByX, type SwarmSeeds } from './swarm';
 import { MONO, SANS, css, mix, readPalette, type RGB, type SculpturePalette } from './tokens';
@@ -148,6 +149,13 @@ interface ActiveTransition {
   /** Last composited incoming chrome alpha (used when redirecting a seek-morph mid-flight). */
   lastInChromeA: number;
 }
+
+/** Seconds the optical chamber takes to fade in over the 2D agents it replaces. */
+const OPTICS_FADE = 0.7;
+/** Largest tilt of the chamber under the pointer: four degrees. */
+const OPTICS_TILT = (4 * Math.PI) / 180;
+
+const smoothstep01 = (u: number) => u * u * (3 - 2 * u);
 
 const nowSec = () => (typeof performance !== 'undefined' ? performance.now() / 1000 : Date.now() / 1000);
 
@@ -300,6 +308,9 @@ function paintSwarmDots(
 ) {
   if (alpha <= 0.003) return;
   const c = P.ctx;
+  const sink = P.sink;
+  const draw2D = P.dots2D > 0.003;
+  const col = color ?? P.pal.ink;
   c.beginPath();
   let any = false;
   for (let i = 0; i < NP; i++) {
@@ -308,12 +319,14 @@ function paintSwarmDots(
     if (r < 0.15) continue;
     const x = xs[i];
     const y = ys[i];
+    if (sink) sink.dot(i, x, y, r, col, clamp(alpha) * P.pal.swarm);
+    if (!draw2D) continue;
     c.moveTo(x + r, y);
     c.arc(x, y, r, 0, TAU);
     any = true;
   }
   if (any) {
-    c.globalAlpha = clamp(alpha) * P.pal.swarm;
+    c.globalAlpha = clamp(alpha) * P.pal.swarm * P.dots2D;
     c.fillStyle = css(color ?? P.pal.ink);
     c.fill();
   }
@@ -412,6 +425,19 @@ export function createSculptureStage(
   let disposed = false;
   let reduced = false;
   let last: { poster: boolean; t: number; motionT: number } | null = null;
+
+  // The optical chamber (threeStage.ts): fetched after the first 2D frame, drawn under this canvas.
+  const opticsCanvas = document.createElement('canvas');
+  opticsCanvas.className = 'st-optics';
+  opticsCanvas.setAttribute('aria-hidden', 'true');
+  let optics: Optics | null = null;
+  let opticsLoading = false;
+  let opticsBorn = 0;
+  let opticsDepth = 0;
+  let opticsDust = 0;
+  let opticsLast = 0;
+  let opticsFadeRaf = 0;
+  let fieldFade = 1;
 
   // Shared pointer physics carried smoothly across idle poster switches.
   const pointerState = new SwarmPointerState();
@@ -1213,11 +1239,109 @@ export function createSculptureStage(
 
   const trProgress = (tr: ActiveTransition) => (tr.dur <= 0 ? 1 : clamp((nowSec() - tr.startSec) / tr.dur));
 
-  const paint = () => {
+  const opticsView = () => ({ w: STAGE_W, h: STAGE_H, bw: canvas.width, bh: canvas.height, scale: k, offX: 0, offY: 0 });
+
+  const dropOptics = () => {
+    if (opticsFadeRaf) cancelAnimationFrame(opticsFadeRaf);
+    opticsFadeRaf = 0;
+    const o = optics;
+    optics = null;
+    painter.sink = null;
+    painter.dots2D = 1;
+    opticsCanvas.remove();
+    if (fieldFade !== 1) {
+      fieldFade = 1;
+      fieldDirty = true;
+    }
+    o?.dispose();
+  };
+
+  const enableOptics = () => {
+    if (optics || opticsLoading || disposed || reduced || !opticsAllowed(options.exportMode)) return;
+    opticsLoading = true;
+    sizeBacking();
+    void loadOptics(opticsCanvas, opticsView()).then((o) => {
+      opticsLoading = false;
+      if (!o) return;
+      if (disposed || reduced) {
+        o.dispose();
+        return;
+      }
+      optics = o;
+      o.setPalette(pal);
+      o.onLost(() => {
+        dropOptics();
+        paint();
+      });
+      opticsCanvas.style.opacity = '0';
+      container.insertBefore(opticsCanvas, canvas);
+      opticsBorn = nowSec();
+      opticsLast = opticsBorn;
+      opticsDepth = last?.poster ? 1 : 0;
+      opticsDust = opticsDepth;
+      // Repaint through the cross-fade even when the page's own loop is idle.
+      const step = () => {
+        opticsFadeRaf = 0;
+        if (!optics || disposed) return;
+        if (paint() < 1) opticsFadeRaf = requestAnimationFrame(step);
+      };
+      step();
+    });
+  };
+
+  const renderOptics = (o: Optics, share: number) => {
+    if (!last) return;
+    const now = nowSec();
+    const dt = Math.min(0.1, Math.max(0, now - opticsLast));
+    opticsLast = now;
+    const launching = transition?.kind === 'launch';
+    const target = last.poster && !launching ? 1 : 0;
+    opticsDepth += (target - opticsDepth) * (1 - Math.exp(-dt * (target > opticsDepth ? 2.2 : 5)));
+    opticsDust += (target - opticsDust) * (1 - Math.exp(-dt * (target > opticsDust ? 1.4 : 6)));
+    const pose = transition && lastMorphedPose ? lastMorphedPose : film.capturePose?.() ?? null;
+    const p = last.poster && ptr.presence > 0.002 ? ptr : null;
+    const nx = p ? clamp((p.x - STAGE_W / 2) / (STAGE_W / 2), -1, 1) : 0;
+    const ny = p ? clamp((p.y - STAGE_H / 2) / (STAGE_H / 2), -1, 1) : 0;
+    const pres = p ? p.presence : 0;
+    opticsCanvas.style.opacity = share >= 1 ? '' : String(share);
+    o.setView(opticsView());
+    o.render({
+      time: last.motionT,
+      depth: opticsDepth,
+      dust: opticsDust,
+      field: { cx: STAGE_W / 2, cy: 470, pitch: 30, rx: STAGE_W * 0.5, ry: STAGE_H * 0.54, alpha: (pose?.fieldAlpha ?? 1) * share, dot: 1.5 },
+      moats: pose?.moats ?? [],
+      pointer: p ? { x: p.x, y: p.y, presence: p.presence, focus: painter.pointerFocus } : null,
+      tiltX: -ny * OPTICS_TILT * pres,
+      tiltY: nx * OPTICS_TILT * pres,
+      spot: null,
+    });
+  };
+
+  /** Draws the current frame; returns how far the chamber has taken over (0 without it, 1 once faded in). */
+  const paint = (): number => {
+    if (!last || disposed) return 1;
+    const live = optics && !options.exportMode && !reduced ? optics : null;
+    const share = live ? smoothstep01(clamp((nowSec() - opticsBorn) / OPTICS_FADE)) : 0;
+    painter.sink = live;
+    painter.dots2D = 1 - share;
+    painter.pointerFocus = 0;
+    live?.begin();
+    paintFrame();
+    if (live) renderOptics(live, share);
+    return live ? share : 1;
+  };
+
+  const paintFrame = () => {
     if (!last || disposed) return;
     sizeBacking();
+    const fade = 1 - (optics ? smoothstep01(clamp((nowSec() - opticsBorn) / OPTICS_FADE)) : 0);
+    if (fade !== fieldFade) {
+      fieldFade = fade;
+      fieldDirty = true;
+    }
     if (fieldDirty) {
-      buildField(field, k, pal);
+      buildField(field, k, pal, fieldFade);
       fieldDirty = false;
     }
     painter.begin(pal, k, viewScale);
@@ -1267,6 +1391,9 @@ export function createSculptureStage(
             paint();
           })
       : Promise.resolve();
+
+  // Frame 0 is the 2D poster; the chamber is fetched once the page has painted it.
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => enableOptics());
 
   return {
     ready,
@@ -1515,6 +1642,7 @@ export function createSculptureStage(
     },
     setTheme(mode: ThemeMode) {
       pal = readPalette(mode);
+      optics?.setPalette(pal);
       fieldDirty = true;
       paint();
     },
@@ -1525,8 +1653,10 @@ export function createSculptureStage(
         transition = null;
         lastMorphedPose = null;
         resetPointer();
+        dropOptics();
       }
       paint();
+      if (!nextReduced) enableOptics();
     },
     setViewScale(scale: number) {
       const next = Number.isFinite(scale) && scale > 0 ? scale : 1;
@@ -1536,6 +1666,7 @@ export function createSculptureStage(
     },
     dispose() {
       disposed = true;
+      dropOptics();
       transition = null;
       lastMorphedPose = null;
       canvas.width = 0;
