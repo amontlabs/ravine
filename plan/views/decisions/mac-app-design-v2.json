@@ -10,5 +10,6 @@
   "replaces": [
     "mac-app-design"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "mac-app-design-v3"
 }
