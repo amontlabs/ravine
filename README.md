@@ -4,9 +4,9 @@
 
 Ravine runs your usual agents and tools in isolated macOS and Linux computers, sitting outside their reach as a composable base.
 
-https://github.com/user-attachments/assets/332f1f31-4163-4016-a3d4-4aacdaf499d6
+https://github.com/user-attachments/assets/0bf6ae2b-2675-490a-8985-52c551e2cca6
 
-[Website](https://ravine.amontlabs.com) · [Workshop](https://ravine.amontlabs.com/workshop) · [Product overview (2:41)](https://ravine.amontlabs.com/?watch=overview) · [Technical overview (4:21)](https://ravine.amontlabs.com/?watch=architecture)
+[Website](https://ravine.amontlabs.com) · [Workshop](https://ravine.amontlabs.com/workshop) · [Product overview (2:40)](https://ravine.amontlabs.com/?watch=overview) · [Technical overview (4:23)](https://ravine.amontlabs.com/?watch=architecture)
 
 ## Why Ravine exists
 
@@ -46,7 +46,7 @@ Ravine is open source and runs locally with no account gate. It uses standard di
 
 ## Architecture and verification
 
-https://github.com/user-attachments/assets/418f7b13-f3b1-4def-bb93-238fc55a29d6
+https://github.com/user-attachments/assets/0d387720-795c-4daf-9f7f-a6de843104e2
 
 Assume prompt injection or a hostile install script gets root inside a computer. Reading `.env` returns a placeholder instead of your key. Probing your host or local network is refused. A deploy call holds at the boundary while other work keeps going. If it wipes the project folder, you rewind to a checkpoint.
 
