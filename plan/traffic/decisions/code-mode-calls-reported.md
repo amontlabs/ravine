@@ -15,7 +15,7 @@ ran.
 |---|---|---|
 | A. Turn on Codex's report (recommended) | All four calls, with the command each ran, in `internal_chat_message_metadata_passthrough.executed_tool_calls` of the next request, and `tool_calls_complete: true` | One line in main's Codex config. It is Codex's word, a report and not a fact; an agent inside can turn it off, and a missing report is then visible. The feature is marked under development in Codex and may change |
 | B. Read the script only | Three places, two arguments unknown; a loop's count unknown | Nothing to set; `author-from-traffic` loses every change made by a command built at run time |
-| C. Run the script in a copy to see what it would call | Whatever a copy shows, which can differ from what ran (time, files, network) | A JavaScript sandbox in Skerne for each script; still a guess |
+| C. Run the script in a copy to see what it would call | Whatever a copy shows, which can differ from what ran (time, files, network) | A JavaScript sandbox in Ravine for each script; still a guess |
 
 A is recommended. Codex keeps the report only for OpenAI's own hosts (it strips it for any other
 provider), which is where the boundary reads it; it was there with an API key and with a ChatGPT

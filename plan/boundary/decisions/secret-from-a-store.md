@@ -4,7 +4,7 @@
 
 An agent's part, updated 2 December 2026 (original choice 24 November 2026). A team keeps its GitHub
 token and staging credentials in 1Password, or issues short-lived tokens through CLIs such as
-`gh auth token`, `op read`, `aws` or `gcloud`. Today each member would copy each value into Skerne's
+`gh auth token`, `op read`, `aws` or `gcloud`. Today each member would copy each value into Ravine's
 prompt and copy it again after each rotation.
 
 How the vendors do it in 2026. Docker Sandboxes (`sbx secret set github --command 'gh auth token'`,
@@ -12,7 +12,7 @@ documented in `research/2026-12-02-docker-sandboxes-comparison`) resolves a secr
 running a user-configured local command, covering every CLI credential helper and password manager
 CLI through one general mechanism. Separately, 1Password's OpenShell, Infisical's Agent Vault and
 TRM Labs' Vault broker resolve store references on the host and keep placeholders inside the agent's
-environment, matching Skerne's placeholders (`secret-placeholder-v2`).
+environment, matching Ravine's placeholders (`secret-placeholder-v2`).
 
 The options:
 
@@ -30,8 +30,8 @@ The options:
   `op://Engineering/github-bot/token` and the engine maintains one client per store (1Password,
   Vault, Doppler, Infisical). It costs four vendor integrations before covering CLIs such as
   `gh auth token` or `pass`.
-- Values copied into Skerne. It costs a copy per member and per rotation, and a revoked value that
-  still works in Skerne until someone notices.
+- Values copied into Ravine. It costs a copy per member and per rotation, and a revoked value that
+  still works in Ravine until someone notices.
 - Values put in the computer with the store's own tool (`op run`). It breaks the property that a
   secret's value never enters a computer (`secret-values-v2`).
 

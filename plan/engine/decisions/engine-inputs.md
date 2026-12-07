@@ -16,7 +16,7 @@ The answer's last sentence was added on 22 November 2026, from these lessons.
   ([source](https://github.com/evmts/guillotine/blob/dbdf61bd7902c726cdfb4cf80d60ed0e02da5663/src/bytecode/README.md?plain=1#L42))
 - **Unchecked steps are marked and proven.** Offer checked operations by default. An unchecked
   variant shows its precondition in its name or type, and every unchecked cast carries a SAFETY
-  comment naming the precondition. Guillotine marks these with an `_unsafe` suffix. Skerne can use a
+  comment naming the precondition. Guillotine marks these with an `_unsafe` suffix. Ravine can use a
   type that only the check produces, and keep the SAFETY comment for the few casts left.
   ([source](https://github.com/evmts/guillotine/blob/dbdf61bd7902c726cdfb4cf80d60ed0e02da5663/src/stack/stack.zig#L96))
 - **Unknown input ends safely.** Parse names by exact match into an enum and return nothing for an
@@ -33,7 +33,7 @@ The answer's last sentence was added on 22 November 2026, from these lessons.
 ## The alternatives, and the check (27 November 2026)
 
 An agent's part. A second agent, as judge, read this entry on its own and found it is about how
-Skerne is built, so agents may take it once the entries it needs are taken (`owners-part-on-engine`).
+Ravine is built, so agents may take it once the entries it needs are taken (`owners-part-on-engine`).
 
 - Drivers and the clock change state through callbacks. It costs replay.
 - Validation in each handler. It costs the one path that forgets it.

@@ -12,7 +12,7 @@ says a 403 is not retried.
 What was measured: with a 403 on the model request, Aider retried and Copilot CLI showed its own
 words; Claude Code retries a 403 when its sign-in calls are refused too (#367, explained in #369).
 With 400 in the provider's error format (`invalid_request_error`, or `{"error": {"code": 400}}`
-for Google), all eight programs tried stopped within 9 seconds and printed Skerne's sentence. A 403 on
+for Google), all eight programs tried stopped within 9 seconds and printed Ravine's sentence. A 403 on
 a push makes git print "Everything up-to-date" (#355).
 
 The options:
@@ -23,7 +23,7 @@ The options:
 - One status per program, as #347 proposed (451 and 402 for Claude Code). It costs a table to keep
   per program, and 402 sends Goose's users to their provider's billing.
 - A 429 with a budget code, as #351 read from the programs' code. Codex hides the body of a 429,
-  so Skerne's words are lost.
+  so Ravine's words are lost.
 - A 403 everywhere, as the earlier answer says.
 
 Recommended: 400 in the provider's format, and Git's own report for a push. #369 ran eight programs
@@ -41,9 +41,9 @@ server.
 
 The options:
 
-- In each connection's own terms (recommended). A web request Skerne reads gets the status 403, with
+- In each connection's own terms (recommended). A web request Ravine reads gets the status 403, with
   words that say held and not answered, or denied. The usual programs do not retry a 403 by
-  themselves. The `ssh` connection, which Skerne does not read, is reset. A name lookup is refused.
+  themselves. The `ssh` connection, which Ravine does not read, is reset. A name lookup is refused.
   Other traffic with no connection to reset is told the port cannot be reached, so the program stops
   waiting at once. It costs the words on the `ssh` side, since a reset looks like a network fault to
   the agent. Which status and which words each agent program reads best is still to find out.
@@ -59,7 +59,7 @@ means one ask per request, and the agent learns at once what happened.
 
 Left for when it is built, with what the message of a hold says. What is known:
 
-- Skerne can put words in a reply only while the caller still listens and where the reply has room
+- Ravine can put words in a reply only while the caller still listens and where the reply has room
   for words.
 - A raw connection can only be refused.
 
@@ -69,7 +69,7 @@ An agent's part, 24 November 2026. Measured with the same rig as `hold-limit-len
 2.1.331, Codex 0.172.0). There are two kinds of held request, and they behave differently.
 
 **A request from a command inside the computer** (curl, git, npm, pip, node, Python), refused
-with 403 and Skerne's sentence as the body:
+with 403 and Ravine's sentence as the body:
 
 - Each tool sends the request once and stops. None retries a 403. curl prints the body; git, npm,
   pip, node and Python print their own error with the status.
@@ -95,7 +95,7 @@ host) is the other kind. Here "a 403 is not retried by the usual programs" is wr
   tools, as if a gateway had refused them.
 - Codex sends 5 more times on every 4xx but 400 and 429.
 - Codex shows a plain-text body as it is. A 400 with the sentence as plain text is sent once and
-  shown cleanly: "Skerne held this request and you did not answer within 90 seconds, so it was not
+  shown cleanly: "Ravine held this request and you did not answer within 90 seconds, so it was not
   sent."
 - An error inside a stream that answered 200: Claude Code drops the stream and sends the request
   again without streaming, so the answer to that request is what it shows. Codex takes a
@@ -103,8 +103,8 @@ host) is the other kind. Here "a 403 is not retried by the usual programs" is wr
   message; with any other code it sends 5 more times.
 
 So for its own model requests, no one status works for both programs. The least bad pair: **451
-for Claude Code, 400 with a plain-text body for Codex.** Each is sent once and shows Skerne's words.
-A recipe can carry which one its program reads. Whatever Skerne answers, a request the program sends
+for Claude Code, 400 with a plain-text body for Codex.** Each is sent once and shows Ravine's words.
+A recipe can carry which one its program reads. Whatever Ravine answers, a request the program sends
 again must get the same answer at once, without a new hold or a new ask: with a 403, Codex would
 otherwise make six asks of 90 seconds each.
 
@@ -123,15 +123,15 @@ REFUSED, then with NXDOMAIN (the name does not exist), and the same seven tools 
 - With REFUSED, every tool says the lookup failed for now: "Temporary failure in name resolution",
   `EAI_AGAIN` in node, "Could not resolve host" in curl and git. The system's resolver asks twice,
   so the server got 38 queries against 19 for NXDOMAIN.
-- With NXDOMAIN, they say the name is not known. That is not true of a host Skerne refuses, and other
+- With NXDOMAIN, they say the name is not known. That is not true of a host Ravine refuses, and other
   resolvers can keep that answer for a while.
 - pip and npm try again either way: pip 6 times in 8 seconds, npm 3 times in 70 seconds.
-- Neither answer can carry Skerne's words. The agent reads a network fault, and a fault that says
+- Neither answer can carry Ravine's words. The agent reads a network fault, and a fault that says
   "temporary" invites it to try again.
 
-A proposal: when a rule refuses or holds a host, Skerne answers the lookup with the address of its
+A proposal: when a rule refuses or holds a host, Ravine answers the lookup with the address of its
 boundary, as for any other host, and refuses or holds the request itself. On HTTPS, the boundary
-already ends the encrypted connection, so the refusal comes back with Skerne's words. A lookup is
+already ends the encrypted connection, so the refusal comes back with Ravine's words. A lookup is
 refused only when the lookup itself is what a rule holds, such as a name used to carry data out.
 
 ## The same refusals for Claude Code on Amazon Bedrock (24 November 2026)
@@ -166,26 +166,26 @@ to were answered.
 
 | Refusal on the socket | What Codex showed | What Codex did next |
 |---|---|---|
-| An event `{"type": "error", "status": 400, "error": {"code", "message"}}` | The event, with Skerne's words | Stopped: one refusal, the turn failed |
-| The same event with status 403 | "Reconnecting... 2/5 (unexpected status 403 Forbidden: Skerne held this request…)" | Five tries, then "Falling back from WebSockets to HTTPS transport", and the request went out over HTTPS |
-| `response.failed` with Skerne's words | "stream disconnected before completion: Skerne held this request…" | The same five tries and fallback |
-| A close frame, code 1008, Skerne's words as the reason | "websocket closed by server before response.completed" | The same five tries and fallback; the reason was not shown |
-| The upgrade refused with 400 and Skerne's words | An empty error | Stopped; the words were lost |
+| An event `{"type": "error", "status": 400, "error": {"code", "message"}}` | The event, with Ravine's words | Stopped: one refusal, the turn failed |
+| The same event with status 403 | "Reconnecting... 2/5 (unexpected status 403 Forbidden: Ravine held this request…)" | Five tries, then "Falling back from WebSockets to HTTPS transport", and the request went out over HTTPS |
+| `response.failed` with Ravine's words | "stream disconnected before completion: Ravine held this request…" | The same five tries and fallback |
+| A close frame, code 1008, Ravine's words as the reason | "websocket closed by server before response.completed" | The same five tries and fallback; the reason was not shown |
+| The upgrade refused with 400 and Ravine's words | An empty error | Stopped; the words were lost |
 | The upgrade refused with 403 | "unexpected status 403 Forbidden: Unknown error" | Five tries and fallback; the words were lost |
 
 Codex's code says why: an `error` event that carries a status is treated as the HTTP answer of
 that status (`codex-api/src/endpoint/responses_websocket.rs`), so the rule found for plain
 requests holds on the socket too: 400 is the one status Codex shows once and does not retry.
 
-So for Codex on a socket, Skerne accepts the connection and refuses the held request with an
+So for Codex on a socket, Ravine accepts the connection and refuses the held request with an
 `error` event of status 400, carrying the reason in `error.message`. Anything else is sent again
 up to five times and then over HTTPS, where the same hold has to refuse it again: six asks for one
 request, the case `hold-limit-length` warns of, unless the retries are joined to the open ask.
 
-## Where each tool shows Skerne's words (24 November 2026)
+## Where each tool shows Ravine's words (24 November 2026)
 
 An agent's part, 24 November 2026. The note above found that git, npm and pip print their own
-error on a 403, not Skerne's sentence. A fake server refused git 2.43, npm 10.9 and pip 24.0 in four
+error on a 403, not Ravine's sentence. A fake server refused git 2.43, npm 10.9 and pip 24.0 in four
 ways, to find a refusal each one shows:
 
 | Refusal | git | npm | pip |
@@ -199,34 +199,34 @@ So one refusal can carry the sentence to all three: status 403, the sentence as 
 status line and as a `text/plain` body. Tried together: git showed the body and npm the reason. pip shows it only when
 the refused request is a file and not the index page: a refused index page reads as a package that
 does not exist, which sends an agent looking in the wrong place. For a hold on a Python package,
-Skerne answers the index and holds the file. A reason phrase does not exist in HTTP/2, so this holds
+Ravine answers the index and holds the file. A reason phrase does not exist in HTTP/2, so this holds
 where the tool speaks HTTP/1.1, as these three do.
 
-## Words on a connection Skerne does not read (24 November 2026)
+## Words on a connection Ravine does not read (24 November 2026)
 
 An agent's part, 24 November 2026. The answer resets an `ssh` connection and "costs the words".
 `refusals-that-say-so` leaves open how the answer is given on a connection that is not HTTP. Tried
-on Linux: a small server stood in for Skerne, answered one connection in the protocol's own first
+on Linux: a small server stood in for Ravine, answered one connection in the protocol's own first
 messages with a sentence, and closed. No key, certificate or password of the real host is needed
 for any of these, because each protocol lets a server refuse before it proves who it is.
 
-| Protocol | What Skerne sends | What the program shows |
+| Protocol | What Ravine sends | What the program shows |
 |---|---|---|
 | SSH | its version line, then a "disconnect" message in clear, before any key exchange | OpenSSH 9.6: `Received disconnect from …: <words>`. git (clone, ls-remote) shows that line above its own "Could not read from remote repository". Node ssh2 1.17 and asyncssh 2.24 give the words as the error. paramiko 5.1 says "Negotiation failed" and logs the words only at INFO |
 | SSH | a text line before the version line | nothing without `-v` |
 | SSH | a reset, as the answer says | "Connection reset by peer" |
 | PostgreSQL | "no TLS" to the client's TLS request, then an error | psql 16, psycopg 3.3 and Node pg 8.23 show `FATAL: <words>`. With TLS required (`sslmode=require`, as hosted databases give), the client stops at "server does not support SSL" |
-| PostgreSQL, TLS required | "yes" to TLS with Skerne's own certificate, then the error inside | `require` shows the words: it encrypts without checking the certificate. `verify-full`, and Node pg with `ssl: true`, show them only where Skerne's authority is trusted; otherwise "self-signed certificate" |
+| PostgreSQL, TLS required | "yes" to TLS with Ravine's own certificate, then the error inside | `require` shows the words: it encrypts without checking the certificate. `verify-full`, and Node pg with `ssl: true`, show them only where Ravine's authority is trusted; otherwise "self-signed certificate" |
 | MySQL | an error packet as the first packet, as MySQL does for a host it refuses | mysql2 3.24 and PyMySQL 1.2 show the words, with the code 1130 |
 | Redis | `-ERR <words>` to the first command | redis-cli 7.0 and redis-py 8.2 show the words. ioredis 6.1 shows them only when the connection stays open and every command gets the error; node-redis 6.4 shows them in its error events but reconnects forever |
 
-What I would put in the answer's place: a refused connection that Skerne does not read gets the
-refusal in its protocol's first messages where Skerne knows the protocol, and a reset only where it
+What I would put in the answer's place: a refused connection that Ravine does not read gets the
+refusal in its protocol's first messages where Ravine knows the protocol, and a reset only where it
 does not. That covers SSH, the case the answer names, with no host key: an agent whose `git push`
-over SSH is refused then reads why, instead of a network fault it retries. Skerne knows the protocol
+over SSH is refused then reads why, instead of a network fault it retries. Ravine knows the protocol
 by the port, and for PostgreSQL also by the client's first bytes. MySQL's TLS starts after the
 server's first packet, so its refusal needs no certificate. A protocol under TLS from its first
-byte, such as Redis with `rediss://`, gets the words only through Skerne's certificate, as HTTPS
+byte, such as Redis with `rediss://`, gets the words only through Ravine's certificate, as HTTPS
 does. The scripts are in the project files,
 `research/2026-11-24-holds/protocols`.
 
@@ -244,9 +244,9 @@ host over TCP, got `Alt-Svc: h3=":443"` in the reply, and loaded it five more ti
 - **An authority added on the computer is refused for QUIC.** With the test authority in Chromium's
   store, the QUIC handshake reached the test server and Chromium ended it with
   `ERR_QUIC_CERT_ROOT_NOT_KNOWN`: it accepts that authority over TCP and not over QUIC. So a
-  connection a browser makes over QUIC can never carry Skerne's certificate, which agrees with the
-  answer of `ending-the-encrypted-connection`: a host Skerne reads is reached over HTTP/3 only if
-  Skerne passes the UDP unread, which the answer does not do.
+  connection a browser makes over QUIC can never carry Ravine's certificate, which agrees with the
+  answer of `ending-the-encrypted-connection`: a host Ravine reads is reached over HTTP/3 only if
+  Ravine passes the UDP unread, which the answer does not do.
 
 Not tried: a browser profile that had already used HTTP/3 to the host, where Chromium may wait a
 little for QUIC before starting TCP; a real network delay (the test ran on one machine); Firefox.
@@ -255,8 +255,8 @@ The scripts are in the project files, `research/2026-11-24-quic`.
 ## How each agent program takes a 403 and a 429 from a model host (24 November 2026)
 
 An agent's part, 24 November 2026. A stand-in for each program's model host answered every request
-with 403, then with 429, with the body "Skerne: this computer's budget is reached. Raise it in the
-Skerne app." in the shape every provider uses for an error. Each run lasted 60 seconds, on Linux. The
+with 403, then with 429, with the body "Ravine: this computer's budget is reached. Raise it in the
+Ravine app." in the shape every provider uses for an error. Each run lasted 60 seconds, on Linux. The
 research is in `research/2026-11-24-every-agent-program`.
 
 | Program | 403 | 429 |
@@ -272,7 +272,7 @@ research is in `research/2026-11-24-every-agent-program`.
 
 So the answer's reason does not hold: a 403 is retried by Claude Code, Qwen Code, OpenCode and
 Aider, with growing waits. Only Cline and Goose stop at the first one. No status tried made every
-program stop and show Skerne's words. What the user reads has to come from Skerne's own app, and the
+program stop and show Ravine's words. What the user reads has to come from Ravine's own app, and the
 record has to expect the same refused request several times.
 
 ## A hold the programs wait for, and a refusal they show (24 November 2026)
@@ -294,7 +294,7 @@ keep-alive byte covers it for every program but Codex, which needs an event on R
 
 **When a hold ends with a refusal.** This entry says a 403 is not retried by the usual programs.
 Measured with a refusal of the model requests only: a 403 in the provider's error shape stopped
-seven of eight programs, but Aider retried it and Copilot replaced Skerne's words with its own. A 400
+seven of eight programs, but Aider retried it and Copilot replaced Ravine's words with its own. A 400
 in the provider's error shape (`invalid_request_error`) stopped all eight within 9 seconds, and each
-printed Skerne's sentence. The table is in the notes of `budget-denies-or-holds`. So I would make the
-answer 400 rather than 403, with Skerne's words in the provider's error shape.
+printed Ravine's sentence. The table is in the notes of `budget-denies-or-holds`. So I would make the
+answer 400 rather than 403, with Ravine's words in the provider's error shape.

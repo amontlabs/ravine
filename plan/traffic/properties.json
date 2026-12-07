@@ -1,7 +1,7 @@
 [
   {
     "id": "no-silent-change-to-traffic",
-    "says": "Skerne changes nothing in traffic without recording the change.",
+    "says": "Ravine changes nothing in traffic without recording the change.",
     "kind": "safety",
     "check": [
       "hostile test"

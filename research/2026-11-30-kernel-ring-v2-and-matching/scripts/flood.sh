@@ -13,7 +13,7 @@ O="$1"; K="${2:-v2-slim}"; n=fl; v="$B/vm/$n"
 mkdir -p "$O"
 vm_clone "$n"; vm_net "$n"; vm_boot "$n" "$K"
 vm_wait "$n" 300 > /dev/null || { echo "no boot"; exit 1; }
-vm_ssh "$n" 'cat > /tmp/flood.c && gcc -O2 -o /tmp/flood /tmp/flood.c && mkdir -p /dev/shm/fl' < "$R/../2026-11-30-silo-kernel-benchmark/scripts/flood.c"
+vm_ssh "$n" 'cat > /tmp/flood.c && gcc -O2 -o /tmp/flood /tmp/flood.c && mkdir -p /dev/shm/fl' < "$R/../2026-11-30-ravine-kernel-benchmark/scripts/flood.c"
 spawn() { # TAG COUNT: /bin/true TAG-i, COUNT times, then print how long it took
   vm_ssh "$n" "t0=\$(date +%s.%N); for i in \$(seq $2); do /bin/true $1-\$i x y z; done; echo spawn $1 $2 \$(echo \"\$(date +%s.%N) - \$t0\" | bc)" < /dev/null
 }

@@ -24,7 +24,7 @@ The options:
   filters, and one missing filter hands out another person's tokens.
 - One shared network, the computer known by its address. It costs the case above.
 
-Recommended: a link per computer. It is what a network stack per computer (gvproxy, or Skerne's own)
+Recommended: a link per computer. It is what a network stack per computer (gvproxy, or Ravine's own)
 gives already, so it costs nothing on a Mac and keeps the host from needing a bridge.
 
 ## A link's name reused, measured

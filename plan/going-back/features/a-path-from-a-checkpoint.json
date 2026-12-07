@@ -1,6 +1,6 @@
 {
   "name": "One path from a checkpoint",
-  "what": "You read a file or a folder as it was in a checkpoint, and put it back into the running computer. Skerne takes a checkpoint of now first, and the record says what was put back.",
+  "what": "You read a file or a folder as it was in a checkpoint, and put it back into the running computer. Ravine takes a checkpoint of now first, and the record says what was put back.",
   "needs": [
     "putting-back-a-path",
     "checkpoints-taken-on-their-own",

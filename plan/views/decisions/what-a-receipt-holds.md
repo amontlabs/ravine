@@ -37,7 +37,7 @@ The options:
   minutes of work and 22 of waiting, and a gap of 2 minutes. It costs a long page, read from the
   top; most of the time you stop after the first lines.
 - A short account. What you asked, the files changed and the spend. It costs what you need when
-  something looks wrong: which hosts it reached, which secrets it used and what Skerne missed.
+  something looks wrong: which hosts it reached, which secrets it used and what Ravine missed.
 
 Recommended: the full account, outcome first. The first lines let you judge the work in a minute,
 and the rest is there when something looks wrong.
@@ -71,7 +71,7 @@ mode they are only there when the model's script prints them (13 of 18 commands 
 item "files that changed" can name the conversation as an opinion: `author-from-traffic`.
 
 An agent's part, 25 November 2026, from `research/2026-11-25-morning-screen`. A receipt with
-numbered lines (`r1`, `r2`…) lets an opinion cite the lines it rests on, and Skerne checks that a
+numbered lines (`r1`, `r2`…) lets an opinion cite the lines it rests on, and Ravine checks that a
 cited line exists (#400). The page also adds two lines #371's receipt lacked: the handshakes a
 program refused (TLS), and, without the probe, "may still run" from an open or backgrounded tool
 call (#399).

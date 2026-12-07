@@ -4,15 +4,15 @@
 
 An agent's part, 22 November 2026. A precaution pauses main when a classifier says "not safe". An
 agent in main, with `sudo`, tries to switch that precaution off: it edits files, ends processes and
-runs the `skerne` command.
+runs the `ravine` command.
 
 The options:
 
 - Promise it (recommended). None of that changes the precaution, and tests that attack a real
-  computer from inside keep it true. It costs those tests, which must pass before Skerne says it in
+  computer from inside keep it true. It costs those tests, which must pass before Ravine says it in
   public. It also means an agent can never adjust a precaution, even to tighten it.
-- Do not promise it yet. Precautions are kept outside, and Skerne claims nothing more. It costs the
-  precaution its use against a hostile agent, which is the agent Skerne assumes.
+- Do not promise it yet. Precautions are kept outside, and Ravine claims nothing more. It costs the
+  precaution its use against a hostile agent, which is the agent Ravine assumes.
 
 Recommended: promise it. A precaution an agent could switch off would protect only against agents
 that mean well.

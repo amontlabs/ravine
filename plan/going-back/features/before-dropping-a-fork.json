@@ -1,6 +1,6 @@
 {
   "name": "What a drop would lose",
-  "what": "Before a fork is dropped, Skerne shows what is only in it, and you bring chosen files back to its parent or push its commits through Git. When nothing is only there, Skerne says, as its opinion, that the drop loses nothing. Nothing of the fork's machine state is merged into its parent.",
+  "what": "Before a fork is dropped, Ravine shows what is only in it, and you bring chosen files back to its parent or push its commits through Git. When nothing is only there, Ravine says, as its opinion, that the drop loses nothing. Nothing of the fork's machine state is merged into its parent.",
   "needs": [
     "dropping-into-the-bin",
     "only-here-list",

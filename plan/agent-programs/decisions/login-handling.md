@@ -10,6 +10,6 @@ An agent's part. This says a login does not end up in forks by accident, but a f
 and a subscription login is a file on it. Claude Code is signed in on main and you fork main for
 something risky: the agent in the fork holds the token, though `what-a-fork-is-given` says a fork
 gets no secrets. The audit proposes that `what-a-fork-is-given` says: "A login that an agent program
-keeps on the disk is copied with the disk: Skerne shows it before the fork is made."
+keeps on the disk is copied with the disk: Ravine shows it before the fork is made."
 
 The question is put to polarzero in `fork-and-sign-in`, under "The choice".

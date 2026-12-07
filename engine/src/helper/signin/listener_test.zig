@@ -1,6 +1,6 @@
 //! The one-shot callback port, live on loopback: real sockets on both addresses of `localhost`,
 //! a browser's requests as bytes, a rival program that binds the port, and a guest that is a
-//! function. Each test is named for the rule of `SiloSignInV2` it proves.
+//! function. Each test is named for the rule of `RavineSignInV2` it proves.
 
 const std = @import("std");
 const listener = @import("listener.zig");

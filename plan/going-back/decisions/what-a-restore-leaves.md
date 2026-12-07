@@ -30,4 +30,4 @@ An agent's part, 2 December 2026, from
   everything a checkpoint holds."
 - **Logins.** A checkpoint, then a renewal of an agent program's login, then a restore: the restored
   file holds a refresh token the provider already rotated, and main is signed out. Proposed: the
-  login files of the programs Skerne knows stay as they are now.
+  login files of the programs Ravine knows stay as they are now.

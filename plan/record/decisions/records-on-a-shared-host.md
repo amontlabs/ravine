@@ -12,7 +12,7 @@ The options:
 - Its owner, and whom they share it with (recommended). A main the team shares is read by everyone
   who follows it (`teams`). The record is kept in its owner's folder as their Unix user
   (`members-on-a-host`), so another person's process cannot open it. The host's administrator can,
-  and Skerne says so. It costs Ben asking Ana.
+  and Ravine says so. It costs Ben asking Ana.
 - Everyone on the host reads every record. It costs what Ana's record holds that is not Ben's to
   read.
 - Each person's own only, no sharing. It costs the incident case above.

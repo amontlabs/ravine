@@ -1,6 +1,6 @@
 {
   "name": "Held requests and asks",
-  "what": "When a rule holds a request, only that request waits, and the computer keeps running. You get an ask in the Skerne app that shows, in Skerne's words, exactly what your yes would let pass, and your yes lets it pass. A hold has a limit that Skerne keeps itself, and when it ends without your answer the request is refused as held and not answered.",
+  "what": "When a rule holds a request, only that request waits, and the computer keeps running. You get an ask in the Ravine app that shows, in Ravine's words, exactly what your yes would let pass, and your yes lets it pass. A hold has a limit that Ravine keeps itself, and when it ends without your answer the request is refused as held and not answered.",
   "needs": [
     "refusals-that-say-so",
     "asks-are-native",

@@ -3,8 +3,8 @@ import { hasSessionHint } from './api';
 import type { Me } from './api';
 import type { LiveState } from './plan';
 
-const STATE = 'skerne-workshop-state';
-const PERSON = 'skerne-workshop-me';
+const STATE = 'ravine-workshop-state';
+const PERSON = 'ravine-workshop-me';
 export const MEMORY_MS = 7 * 24 * 3600_000;
 export const memoryConfig = { on: true };
 

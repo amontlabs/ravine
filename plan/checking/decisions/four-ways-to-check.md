@@ -1,8 +1,8 @@
-# Where each way of checking fits in Skerne
+# Where each way of checking fits in Ravine
 
 The answer is worded from the last column of this table. The four ways are not the same thing.
 
-| Way | What it lets you say | Cost | Where it fits in Skerne |
+| Way | What it lets you say | Cost | Where it fits in Ravine |
 |---|---|---|---|
 | Assertion | "The engine checked this while running, and would have stopped." | Low | Everywhere in the core |
 | Simulation | "This held in every one of the random histories we ran, crashes included." | The simulator, built once | The real Zig core against fake drivers |
@@ -53,7 +53,7 @@ whoever builds it.
 - **A plain twin at narrow seams.** Where a fast path exists, keep a deliberately simple version in
   one readable file, run both on the same input, compare at every step, and report the first
   difference with both states. Not for the core, and never a second model of access (`model-tool`).
-  Where Skerne has a fast path and an obviously right one, both in Zig: the record's index answers
+  Where Ravine has a fast path and an obviously right one, both in Zig: the record's index answers
   equal a scan of the files; inputs handled in a batch give the same result one by one.
   ([source](https://github.com/evmts/guillotine/blob/dbdf61bd7902c726cdfb4cf80d60ed0e02da5663/docs/dev/ARCHITECTURE.md?plain=1#L49))
 - **An optimization is proven equal.** An optimized path gives the same results, errors and visible
@@ -62,6 +62,6 @@ whoever builds it.
   swallowed errors.
   ([source](https://github.com/evmts/guillotine/blob/dbdf61bd7902c726cdfb4cf80d60ed0e02da5663/src/opcodes/REVIEW_SUMMARY.md?plain=1#L116))
 - **Test one rule with the others off.** A test of one rule turns the other rules off first, so a
-  failure names exactly one cause. Each rule of Skerne gets a test alone; the bounded exhaustive test
+  failure names exactly one cause. Each rule of Ravine gets a test alone; the bounded exhaustive test
   covers them together.
   ([source](https://github.com/evmts/guillotine-mini/blob/edafd394bc0aa48a9691b037da36b6f36525121a/client/txpool/limits.zig#L1215))

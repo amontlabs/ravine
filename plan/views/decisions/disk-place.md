@@ -11,7 +11,7 @@ The options:
 
 - Space, who wrote it, what changed and what is only here, in one place (recommended). You purge the
   78 GB, since a rebuild brings it back, and you see the two unpushed commits before you drop
-  anything. It costs some lines that say "unattributed", and a name that is Skerne's opinion can be
+  anything. It costs some lines that say "unattributed", and a name that is Ravine's opinion can be
   wrong.
 - Space only, as a disk analyser shows it. You see the biggest folders. It costs what you need to
   know before you delete: who made it, whether a rebuild brings it back, and what would be lost.

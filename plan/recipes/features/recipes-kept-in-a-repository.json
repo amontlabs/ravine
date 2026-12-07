@@ -1,11 +1,11 @@
 {
   "name": "Recipes kept in a repository",
-  "what": "A repository can hold its own recipes, one for macOS computers and one for Linux computers, in the repository itself or in the app. A recipe's source in a repository may name rules and secrets, which are proposals until your yes, and Skerne stores the recipe it built from it. The rules in force are never read from the repository.",
+  "what": "A repository can hold its own recipes, one for macOS computers and one for Linux computers, in the repository itself or in the app. A recipe's source in a repository may name rules and secrets, which are proposals until your yes, and Ravine stores the recipe it built from it. The rules in force are never read from the repository.",
   "needs": [
     "made-from-a-recipe",
     "repository-holds-recipes",
     "recipe-source-in-repository",
-    "recipe-stored-by-skerne",
+    "recipe-stored-by-ravine",
     "no-project-folder"
   ],
   "suggest": {

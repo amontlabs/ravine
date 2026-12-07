@@ -1,5 +1,5 @@
 From fad3b177cdace6e5fd1dbe2d2e6a15024cc1891d Mon Sep 17 00:00:00 2001
-From: silo-research <noreply@anthropic.com>
+From: ravine-research <noreply@anthropic.com>
 Date: Wed, 25 Nov 2026 14:01:32 +0000
 Subject: [PATCH 03/14] gvproxy: add -no-gateway-api
 

@@ -13,13 +13,13 @@ The options:
   its network, take a checkpoint. A test can then run the deciding part through millions of made-up
   histories, crashes and lost answers included, and replay any failure exactly. It costs more code
   and a slower start, since every action becomes a question sent out and an answer that comes back
-  later. It also adds five words to Skerne's vocabulary, the ones this entry sets, and the entries
+  later. It also adds five words to Ravine's vocabulary, the ones this entry sets, and the entries
   agents agreed on are written with them.
 - One ordinary program. The code that decides also does the work, as most programs are written. It
   is quicker to write and easier to read at first. It costs the test above: a failure that depends
   on timing shows only on a real machine, by luck, and cannot be replayed.
 
-Recommended: deciding apart from doing. What Skerne promises about crashes and repeated actions can
+Recommended: deciding apart from doing. What Ravine promises about crashes and repeated actions can
 only be checked this way, and TigerBeetle and FoundationDB are built like this for the same reason.
 
 ## Notes
@@ -42,7 +42,7 @@ clock ────────────────────────�
 
 ## The three ideas behind it
 
-| Idea | Question it answers | What Skerne takes |
+| Idea | Question it answers | What Ravine takes |
 |---|---|---|
 | Data-oriented design | What is the state? | Flat tables, sizes known in advance. Not the tuning of memory layout in the core, which tracks dozens of computers. Where data flows (the helper, the recorder, the probe), layout is tuned where a measurement shows it. |
 | Event-driven design | How does state change? | Only through inputs, one at a time, each leaving a numbered event. Not a message broker: the engine is one program per device. |

@@ -1,4 +1,4 @@
 {
   "asks": "What does the first run on macOS show while it waits?",
-  "answer": "The first run puts the wait to use. While macOS downloads and installs, it asks its questions: what to bring in from your Mac, how main's network starts, and the rules your agent programs need. When the install ends, main is made with your answers and nothing is left to ask. Meanwhile it shows how much is downloaded and installed, and what each step is doing. If you quit Skerne or the Mac sleeps, the download goes on from where it stopped the next time Skerne runs."
+  "answer": "The first run puts the wait to use. While macOS downloads and installs, it asks its questions: what to bring in from your Mac, how main's network starts, and the rules your agent programs need. When the install ends, main is made with your answers and nothing is left to ask. Meanwhile it shows how much is downloaded and installed, and what each step is doing. If you quit Ravine or the Mac sleeps, the download goes on from where it stopped the next time Ravine runs."
 }

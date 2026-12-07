@@ -14,7 +14,7 @@
   },
   {
     "id": "old-records-stay-readable",
-    "says": "A newer Skerne reads the record written by any older version, and never rewrites it.",
+    "says": "A newer Ravine reads the record written by any older version, and never rewrites it.",
     "kind": "safety",
     "check": [
       "test"

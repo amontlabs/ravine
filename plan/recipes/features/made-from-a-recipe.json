@@ -1,10 +1,10 @@
 {
   "name": "A computer made from a recipe",
-  "what": "A computer starts blank, as a bare macOS or Linux machine, and its recipe says what goes in it. Skerne makes the whole working computer from the recipe: a pinned base system, then a layer built by Nix, with an ordinary distribution as the base on Linux so that what agents download runs. Skerne keeps the recipe as a property of the computer, not as a folder in one of your repositories.",
+  "what": "A computer starts blank, as a bare macOS or Linux machine, and its recipe says what goes in it. Ravine makes the whole working computer from the recipe: a pinned base system, then a layer built by Nix, with an ordinary distribution as the base on Linux so that what agents download runs. Ravine keeps the recipe as a property of the computer, not as a folder in one of your repositories.",
   "needs": [
     "blank-computer",
     "what-a-recipe-sets-up",
-    "recipe-stored-by-skerne",
+    "recipe-stored-by-ravine",
     "no-project-folder",
     "nix-under-recipes",
     "recipe-shape",

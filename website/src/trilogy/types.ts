@@ -107,7 +107,7 @@ export interface StageEngineApi {
   reveal(el: HTMLElement | SVGElement | null, lt: number, at: number, opts?: RevealOptions): number;
   beat(el: HTMLElement | SVGElement | null, lt: number, inAt: number | null, outAt: number | null, opts?: BeatOptions): number;
   svgIcon(name: string, size?: number, color?: string, sw?: number): string;
-  SKERNE_MARK(size?: number, ids?: readonly string[]): string;
+  RAVINE_MARK(size?: number, ids?: readonly string[]): string;
 }
 
 /** Update callback invoked at each frame. `motionT` continues advancing during idle ambient preview. */

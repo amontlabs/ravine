@@ -1,5 +1,5 @@
 From 1c09d27ef5d9b43a342656763f618fb3f6cd65ef Mon Sep 17 00:00:00 2001
-From: Silo research <research@silo.invalid>
+From: Ravine research <research@ravine.invalid>
 Date: Mon, 30 Nov 2026 23:24:43 +0100
 Subject: [PATCH 14/14] gvproxy: add -tcp-time-wait, the stack's TIME_WAIT for
  TCP

@@ -1,6 +1,6 @@
 {
   "asks": "Is a turn a moment for a checkpoint?",
-  "answer": "Yes, when Skerne can read a computer's model traffic. Skerne takes a checkpoint when an agent's request leaves for its model. The agent then waits for the reply and runs no tool call, so the checkpoint is the moment before the tool calls of the next turn. Skerne passes the reply on once that checkpoint is taken, so a checkpoint slower than the model delays the turn. If a checkpoint fails or passes its time limit, the reply goes on, and the record says that turn has no checkpoint. Whether checkpoints that often fit the checkpoint's speed target is to find out. When the traffic cannot be read, checkpoints come at intervals and at the other moments the engine sees.",
+  "answer": "Yes, when Ravine can read a computer's model traffic. Ravine takes a checkpoint when an agent's request leaves for its model. The agent then waits for the reply and runs no tool call, so the checkpoint is the moment before the tool calls of the next turn. Ravine passes the reply on once that checkpoint is taken, so a checkpoint slower than the model delays the turn. If a checkpoint fails or passes its time limit, the reply goes on, and the record says that turn has no checkpoint. Whether checkpoints that often fit the checkpoint's speed target is to find out. When the traffic cannot be read, checkpoints come at intervals and at the other moments the engine sees.",
   "needs": [
     "automatic-checkpoints",
     "what-traffic-gives"

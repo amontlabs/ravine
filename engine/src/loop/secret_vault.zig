@@ -344,7 +344,7 @@ pub const Vault = struct {
 // Keychain items
 // ---------------------------------------------------------------------------------------------
 
-/// What a Keychain item of Skerne's holds: a version byte, the kind, `itemDigest` of its account
+/// What a Keychain item of Ravine's holds: a version byte, the kind, `itemDigest` of its account
 /// and value, then the value.
 pub const ItemKind = enum { live, tombstone };
 const item_version: u8 = 2;
@@ -396,7 +396,7 @@ pub fn asideAccount(buf: *[keychain.account_max]u8, history: u128, v: []const u8
     };
 }
 
-/// The item `data` holds, or null when it is not one Skerne wrote.
+/// The item `data` holds, or null when it is not one Ravine wrote.
 pub fn decodeItem(data: []const u8) ?Item {
     if (data.len < item_head or data.len > item_max or data[0] != item_version) return null;
     const kind: ItemKind = switch (data[1]) {
@@ -418,7 +418,7 @@ pub fn accountOf(buf: *[keychain.account_max]u8, history: u128, id: api.SecretId
 
 pub const Account = struct { history: u128, id: api.SecretId };
 
-/// The history and secret an account names, or null when it is not one Skerne makes.
+/// The history and secret an account names, or null when it is not one Ravine makes.
 pub fn parseAccount(text: []const u8) ?Account {
     if (text.len < 1 + 32 + 3 or text[0] != 'h' or text[33] != ':' or text[34] != 's') return null;
     const history = std.fmt.parseInt(u128, text[1..33], 16) catch |err| switch (err) {
@@ -536,7 +536,7 @@ test "a value in base64 of every alphabet, padded or not, is found and redacted"
         const r = try v.redact(std.testing.allocator, text);
         defer std.testing.allocator.free(r);
         try std.testing.expect(std.mem.indexOf(u8, r, encoded) == null);
-        try std.testing.expect(std.mem.indexOf(u8, r, "skerne-secret-2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "ravine-secret-2") != null);
     }
 }
 
@@ -552,7 +552,7 @@ test "a value is kept once, found in its forms, redacted and wiped" {
     try std.testing.expect(!v.appearsIn("nothing here"));
     const r = try v.redact(std.testing.allocator, "a tok\"en-1 b");
     defer std.testing.allocator.free(r);
-    try std.testing.expectEqualStrings("a skerne-secret-4 b", r);
+    try std.testing.expectEqualStrings("a ravine-secret-4 b", r);
     v.remove(id);
     try std.testing.expect(v.value(id) == null);
     try std.testing.expectEqual(@as(usize, 0), v.count());
@@ -566,7 +566,7 @@ test "a value inside a longer one is never left in part" {
     try v.put(@fromBackingInt(2), "abcdef");
     const r = try v.redact(std.testing.allocator, "x abcdef y abc z");
     defer std.testing.allocator.free(r);
-    try std.testing.expectEqualStrings("x skerne-secret-2 y skerne-secret-1 z", r);
+    try std.testing.expectEqualStrings("x ravine-secret-2 y ravine-secret-1 z", r);
 }
 
 test "every form looked for is found and redacted whole, and a value is wiped when removed" {
@@ -588,7 +588,7 @@ test "every form looked for is found and redacted whole, and a value is wiped wh
         try std.testing.expect(v.appearsIn(text));
         const r = try v.redact(gpa, text);
         defer gpa.free(r);
-        try std.testing.expect(std.mem.indexOf(u8, r, "skerne-secret-7") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "ravine-secret-7") != null);
         try std.testing.expect(!v.appearsIn(r));
     }
     // The base64 of a value cased otherwise is another text.
@@ -626,7 +626,7 @@ test "an empty value is never looked for, and the longest value is found in ever
     try std.testing.expect(v.appearsIn(aw.written()));
     const r = try v.redact(gpa, aw.written());
     defer gpa.free(r);
-    try std.testing.expectEqualStrings("skerne-secret-2", r);
+    try std.testing.expectEqualStrings("ravine-secret-2", r);
 
     const too_long: [api.SecretValue.capacity + 1]u8 = @splat('a');
     try std.testing.expectError(error.TooLong, v.put(@fromBackingInt(3), &too_long));
@@ -657,7 +657,7 @@ test "two values in one text, one in the other's forms, are both redacted" {
     // whole, and the first secret's placeholder takes it, as on every tie.
     const r = try v.redact(gpa, "a token b dG9rZW4= c dG9rZW4 d");
     defer gpa.free(r);
-    try std.testing.expectEqualStrings("a skerne-secret-1 b skerne-secret-1 c skerne-secret-1 d", r);
+    try std.testing.expectEqualStrings("a ravine-secret-1 b ravine-secret-1 c ravine-secret-1 d", r);
 }
 
 test "a value that starts inside another's match is redacted whole, with no byte of either left" {
@@ -667,12 +667,12 @@ test "a value that starts inside another's match is redacted whole, with no byte
     const Case = struct { values: []const []const u8, text: []const u8, want: []const u8 };
     for ([_]Case{
         // The second starts inside the first and runs past its end.
-        .{ .values = &.{ "ab", "bcdefgh" }, .text = "x abcdefgh y", .want = "x skerne-secret-2 y" },
+        .{ .values = &.{ "ab", "bcdefgh" }, .text = "x abcdefgh y", .want = "x ravine-secret-2 y" },
         // A chain, each starting inside the one before: one run, named by its longest value.
-        .{ .values = &.{ "ab", "bcd", "def" }, .text = "abcdef", .want = "skerne-secret-2" },
-        .{ .values = &.{ "abcd", "cdef", "efgh" }, .text = "abcdefgh!", .want = "skerne-secret-1!" },
+        .{ .values = &.{ "ab", "bcd", "def" }, .text = "abcdef", .want = "ravine-secret-2" },
+        .{ .values = &.{ "abcd", "cdef", "efgh" }, .text = "abcdefgh!", .want = "ravine-secret-1!" },
         // A value that overlaps itself.
-        .{ .values = &.{"aa"}, .text = "aaa", .want = "skerne-secret-1" },
+        .{ .values = &.{"aa"}, .text = "aaa", .want = "ravine-secret-1" },
     }) |case| {
         for (case.values, 1..) |value, i| try v.put(@fromBackingInt(i), value);
         defer for (1..case.values.len + 1) |i| v.remove(@fromBackingInt(i));
@@ -689,19 +689,19 @@ test "every byte of every match is replaced, and no other byte" {
     var prng: std.Random.DefaultPrng = .init(1);
     const r = prng.random();
     for (0..3000) |_| {
-        // Values and a text of `a` and `b` alone: a placeholder holds neither, and the other
-        // forms of such a value start with `Y`, which the text never holds.
+        // Values and a text of `b` and `d` alone: a placeholder holds neither, and the other
+        // forms of such a value start with `Y` or `Z`, which the text never holds.
         var values: [3][4]u8 = undefined;
         var lens: [3]usize = undefined;
         for (&values, &lens, 1..) |*value, *len, i| {
             len.* = r.intRangeAtMost(usize, 1, 4);
-            for (value[0..len.*]) |*c| c.* = if (r.boolean()) 'a' else 'b';
+            for (value[0..len.*]) |*c| c.* = if (r.boolean()) 'b' else 'd';
             try v.put(@fromBackingInt(i), value[0..len.*]);
         }
         defer for (1..values.len + 1) |i| v.remove(@fromBackingInt(i));
         var text_buf: [24]u8 = undefined;
         const text = text_buf[0..r.uintAtMost(usize, text_buf.len)];
-        for (text) |*c| c.* = if (r.boolean()) 'a' else 'b';
+        for (text) |*c| c.* = if (r.boolean()) 'b' else 'd';
         var covered: [24]bool = @splat(false);
         for (values, lens) |value, len| {
             for (0..text.len) |at| {
@@ -711,7 +711,7 @@ test "every byte of every match is replaced, and no other byte" {
         const out = try v.redact(gpa, text);
         defer gpa.free(out);
         var kept: usize = 0;
-        for (out) |c| kept += @intFromBool(c == 'a' or c == 'b');
+        for (out) |c| kept += @intFromBool(c == 'b' or c == 'd');
         try std.testing.expectEqual(std.mem.count(bool, covered[0..text.len], &.{false}), kept);
     }
 }
@@ -744,7 +744,7 @@ test "an orphan is searched for, named by no secret, kept once, and never erased
     try std.testing.expectEqual(@as(usize, 0), v.count());
     const r = try v.redact(std.testing.allocator, "a of-a-lost-history b");
     defer std.testing.allocator.free(r);
-    try std.testing.expectEqualStrings("a skerne-secret-0 b", r);
+    try std.testing.expectEqualStrings("a ravine-secret-0 b", r);
     v.erase(@fromBackingInt(0));
     v.remove(@fromBackingInt(0));
     try std.testing.expectEqual(@as(usize, 1), v.searched());
@@ -759,7 +759,7 @@ test "an orphan is searched for, named by no secret, kept once, and never erased
     try std.testing.expectEqualStrings("live", v.value(@fromBackingInt(99)).?);
 }
 
-test "a Keychain item and its account read back as written, and anything else is not Skerne's" {
+test "a Keychain item and its account read back as written, and anything else is not Ravine's" {
     var buf: [item_max]u8 = undefined;
     const digest: [32]u8 = @splat(7);
     const data = encodeItem(&buf, .tombstone, &digest, "the-value");

@@ -1,0 +1,16 @@
+{
+  "name": "Recipes that ship with Ravine",
+  "what": "Ravine ships recipes, audits them and updates them often: their versions are pinned, a new version waits before it is taken, and Ravine reads what changed between two versions of a machine. A recipe fetches Claude Code from Anthropic on your Mac, and Ravine ships no copy of it. You can also write and share your own recipes.",
+  "needs": [
+    "recipes-of-pieces",
+    "ravine-ships-recipes",
+    "recipe-audit",
+    "claude-code-fetched-by-recipe",
+    "recipe-under-preinstall-rule",
+    "agent-programs-run-unmodified"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Making a computer must be convenient, and a recipe that works on the first day is most of that."
+  }
+}

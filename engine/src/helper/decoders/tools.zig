@@ -12,8 +12,8 @@
 //! the provider's tools whose every action comes back to the program to perform in the computer
 //! (a shell, a text editor, a computer driven by clicks and keys, a patch to apply): what that
 //! tool does crosses the boundary as the program's own traffic. A tool the provider runs has a
-//! kind of its own. Each format's lists below name the kinds Skerne knows; a kind on neither list
-//! is `unknown`, and is refused as the provider's would be until Skerne knows it. A kind written
+//! kind of its own. Each format's lists below name the kinds Ravine knows; a kind on neither list
+//! is `unknown`, and is refused as the provider's would be until Ravine knows it. A kind written
 //! twice in one tool, written as anything but a string, or too long to keep is `unknown` too:
 //! two readers could take different ones.
 //!
@@ -31,7 +31,7 @@ pub const Runner = enum {
     program,
     /// The provider runs it, past the computer's boundary.
     provider,
-    /// A kind Skerne does not know, or one written so that two readers could read it differently.
+    /// A kind Ravine does not know, or one written so that two readers could read it differently.
     unknown,
 };
 
@@ -50,7 +50,7 @@ pub const Count = struct {
     }
 
     /// Whether the request turns on a tool that may run past the computer's boundary: one the
-    /// provider runs, or one of a kind Skerne does not know. A limited or closed computer refuses
+    /// provider runs, or one of a kind Ravine does not know. A limited or closed computer refuses
     /// such a request before it is sent.
     pub fn pastBoundary(c: Count) bool {
         return c.provider > 0 or c.unknown > 0;

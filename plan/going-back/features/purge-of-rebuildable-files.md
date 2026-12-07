@@ -2,7 +2,7 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. Main's disk holds 60 GB. Skerne offers, biggest first:
+An agent's part, 22 November 2026. Main's disk holds 60 GB. Ravine offers, biggest first:
 `~/code/app/target`, 14 GB; `node_modules` in three repositories, 5 GB; `~/.cargo/registry`, 3 GB. A
 build or an install brings each one back. It never offers the `.env` or the database.
 

@@ -2,7 +2,7 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. A new feature lets an agent in a fork ask Skerne to copy files into
+An agent's part, 22 November 2026. A new feature lets an agent in a fork ask Ravine to copy files into
 main.
 
 The options:

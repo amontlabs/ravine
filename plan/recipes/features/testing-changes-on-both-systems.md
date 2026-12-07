@@ -3,7 +3,7 @@
 ## The choice
 
 An agent's part, 22 November 2026. An agent in main changes how your site builds its pages. Before
-it pushes, Skerne tests the change in a fresh macOS computer and a fresh Linux computer, and shows the
+it pushes, Ravine tests the change in a fresh macOS computer and a fresh Linux computer, and shows the
 two receipts side by side: macOS passed, and Linux failed on one test.
 
 The options:

@@ -3,13 +3,13 @@
 ## The choice
 
 An agent's part, 27 November 2026. Claude Code reports usage to Anthropic as it runs. Main's
-network is limited to the hosts you allowed. If the rules Skerne proposes leave the reporting host
+network is limited to the hosts you allowed. If the rules Ravine proposes leave the reporting host
 out, Claude Code's model calls reach Anthropic with none of the reports that usually come with
 them. In April 2026 a lead of Claude Code gave, as one reason for acting against other clients
 that used a subscription, that their traffic came without the usual telemetry, in pages another
-agent read on 27 November 2026. A computer of Skerne's would then look like one of those clients.
+agent read on 27 November 2026. A computer of Ravine's would then look like one of those clients.
 
-`what-skerne-sends-home` is about what Skerne itself sends. This entry is about what the vendor's
+`what-ravine-sends-home` is about what Ravine itself sends. This entry is about what the vendor's
 program sends.
 
 The options:

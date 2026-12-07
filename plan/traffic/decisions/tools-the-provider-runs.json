@@ -1,6 +1,6 @@
 {
-  "asks": "What does Skerne do with a tool that the model provider runs for the agent?",
-  "answer": "Some tools run at the model provider, not in the computer: a web search, a page fetched by URL, or a remote MCP server the provider connects to itself. They reach the internet from the provider, past the computer's network boundary. In MVP, a limited or closed computer's request that turns on a provider-run tool (or an unknown tool kind) is refused at the boundary before it is sent, and the agent program receives a clear error saying why; after MVP, explicit rules can allow named provider tools. In an open computer, the request is sent and recorded as run at the provider (never falsely recorded as denied). On traffic Skerne does not read, it cannot see these tools and says so.",
+  "asks": "What does Ravine do with a tool that the model provider runs for the agent?",
+  "answer": "Some tools run at the model provider, not in the computer: a web search, a page fetched by URL, or a remote MCP server the provider connects to itself. They reach the internet from the provider, past the computer's network boundary. In MVP, a limited or closed computer's request that turns on a provider-run tool (or an unknown tool kind) is refused at the boundary before it is sent, and the agent program receives a clear error saying why; after MVP, explicit rules can allow named provider tools. In an open computer, the request is sent and recorded as run at the provider (never falsely recorded as denied). On traffic Ravine does not read, it cannot see these tools and says so.",
   "needs": [
     "network-modes-v2",
     "ending-the-encrypted-connection-v2"

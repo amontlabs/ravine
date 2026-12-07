@@ -43,7 +43,7 @@ pub const slot_formats_read = [_]u16{2};
 // The saved state
 // ---------------------------------------------------------------------------------------------
 
-pub const state_magic = "SKRNSTAT".*;
+pub const state_magic = "RAVNSTAT".*;
 pub const state_header_size = 128;
 pub const state_size_max = state_header_size + api.maxEncodedSize(State);
 

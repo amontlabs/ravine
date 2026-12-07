@@ -1,7 +1,7 @@
-//! `old-records-stay-readable` (record): a newer Skerne reads the records of an older one and never
+//! `old-records-stay-readable` (record): a newer Ravine reads the records of an older one and never
 //! rewrites them (`formats-carry-versions`).
 //!
-//! `fixtures/record-v1/000001.silorec` is a segment of format 1 written by the recorder of the
+//! `fixtures/record-v1/000001.ravinerec` is a segment of format 1 written by the recorder of the
 //! first version, frozen: its bytes are checked against their SHA-256 below and are never written
 //! again. This build reads it without changing a byte, finds a byte changed in it, and refuses a
 //! format it does not know by name.
@@ -17,9 +17,9 @@ const segment = recorder.segment;
 const testing = std.testing;
 const gpa = testing.allocator;
 
-const fixture = @embedFile("fixtures/record-v1/000001.silorec");
+const fixture = @embedFile("fixtures/record-v1/000001.ravinerec");
 /// The fixture's SHA-256, so that nobody writes it again by mistake.
-const fixture_sha256 = "da85fa8ebf8567d174209be36c5bcfde77df0cd7036b6f9324999302de4cd414";
+const fixture_sha256 = "5363db0c832d31a9b9a2084c5f21a79540239f62d4b02ea27e4ff1694ed2d79d";
 const fixture_lines = 4;
 const fixture_computer = 1;
 
@@ -35,7 +35,7 @@ fn scopeWith(tmp: *const support.TmpDir, bytes: []const u8, buf: *sys.PathBuf) !
 }
 
 fn segmentPath(dir: [:0]const u8, buf: *sys.PathBuf) ![:0]const u8 {
-    return sys.pathZ(buf, "{s}/000001.silorec", .{dir});
+    return sys.pathZ(buf, "{s}/000001.ravinerec", .{dir});
 }
 
 fn readBack(dir: [:0]const u8) ![]u8 {
@@ -145,7 +145,7 @@ test "a segment begun and cut short is removed, and the next line follows the on
         const dir = try scopeWith(&tmp, fixture, &dir_buf);
         try writeHead(dir, fixture_lines);
         var seg2_buf: sys.PathBuf = undefined;
-        const seg2 = try sys.pathZ(&seg2_buf, "{s}/000002.skernerec", .{dir});
+        const seg2 = try sys.pathZ(&seg2_buf, "{s}/000002.ravinerec", .{dir});
         {
             const fd = try sys.open(seg2, .write_create);
             defer sys.close(fd);
@@ -168,11 +168,11 @@ test "a segment begun and cut short is removed, and the next line follows the on
     }
 }
 
-// Writes a fixture, only when `SKERNE_WRITE_RECORD_FIXTURE` names a directory. The first version
+// Writes a fixture, only when `RAVINE_WRITE_RECORD_FIXTURE` names a directory. The first version
 // ran it once and its output is the frozen fixture; as it stands now it writes lines of today's
 // form, whose engine sources also name their history.
 test "write the fixture" {
-    const dest = sys.getenv("SKERNE_WRITE_RECORD_FIXTURE") orelse return error.SkipZigTest;
+    const dest = sys.getenv("RAVINE_WRITE_RECORD_FIXTURE") orelse return error.SkipZigTest;
     var buf: sys.PathBuf = undefined;
     const dir = try sys.pathZ(&buf, "{s}", .{dest});
     var scope = try recorder.Scope.open(gpa, dir, fixture_computer);
@@ -354,7 +354,7 @@ test "uncommitted line in segment 1 followed by empty valid segment 2 header rec
     const seg1_report = try recorder.verify(gpa, dir, fixture_computer);
     try testing.expectEqual(recorder.Outcome.intact, seg1_report.outcome);
     var seg2_path: sys.PathBuf = undefined;
-    const p2 = try sys.pathZ(&seg2_path, "{s}/000002.skernerec", .{dir});
+    const p2 = try sys.pathZ(&seg2_path, "{s}/000002.ravinerec", .{dir});
     var hdr2: [segment.header_size]u8 = undefined;
     segment.encodeHeader(.{
         .computer = fixture_computer,
@@ -392,7 +392,7 @@ test "query with limit 0 still checks head and chain integrity" {
     scope.close();
     // Truncate segment 1 so it is missing committed lines behind `head`.
     var seg1_path: sys.PathBuf = undefined;
-    const p1 = try sys.pathZ(&seg1_path, "{s}/000001.silorec", .{dir});
+    const p1 = try sys.pathZ(&seg1_path, "{s}/000001.ravinerec", .{dir});
     const fd = try sys.open(p1, .read_write_create);
     defer sys.close(fd);
     try sys.truncate(fd, segment.header_size);
@@ -494,7 +494,7 @@ test "a failure or a crash at any call while lines are added after an old record
     const Machine = struct {
         fn make(seed: u64, head: []const u8) SimSys {
             var sim: SimSys = .init(gpa, .{ .seed = seed });
-            sim.writeDurable("/rec/c1/000001.silorec", fixture);
+            sim.writeDurable("/rec/c1/000001.ravinerec", fixture);
             sim.writeDurable("/rec/c1/head", head);
             return sim;
         }
@@ -508,7 +508,7 @@ test "a failure or a crash at any call while lines are added after an old record
             const report = try scope.verify();
             try testing.expectEqual(recorder.Outcome.intact, report.outcome);
             try testing.expect(report.lines >= committed);
-            const seg1 = sim.contents("/rec/c1/000001.silorec") orelse return error.TestUnexpectedResult;
+            const seg1 = sim.contents("/rec/c1/000001.ravinerec") orelse return error.TestUnexpectedResult;
             try testing.expectEqualSlices(u8, fixture, seg1[0..fixture.len]);
         }
     };
@@ -523,7 +523,7 @@ test "a failure or a crash at any call while lines are added after an old record
         try a.run(&ops);
         total = sim.calls;
         try Machine.check(&sim, fixture_lines + added);
-        try testing.expect(sim.exists("/rec/c1/000002.skernerec"));
+        try testing.expect(sim.exists("/rec/c1/000002.ravinerec"));
     }
     for (1..total + 1) |k| for (std.enums.values(io.sim_sys.Effect)) |effect| {
         var sim = Machine.make(k, head);

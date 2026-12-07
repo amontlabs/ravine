@@ -6,7 +6,7 @@ import type { LiveIssue, LiveState } from './plan';
 export const KEEP_MS = 6 * 60_000;
 export const KEEP_FIELDS_MS = 24 * 3600_000;
 export const NEWER_MS = 60_000;
-const KEY = 'skerne-workshop-writes-2';
+const KEY = 'ravine-workshop-writes-2';
 
 export interface Write {
   n: number;

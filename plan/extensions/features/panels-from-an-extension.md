@@ -3,14 +3,14 @@
 ## The choice
 
 An agent's part, 22 November 2026. An extension called Spend by repository shows a panel in the app
-with this week's spend per repository: amontlabs/site 14 dollars, skerne 31 dollars. A click on a row
+with this week's spend per repository: amontlabs/site 14 dollars, ravine 31 dollars. A click on a row
 wakes it, and it shows that repository's conversations.
 
 The options:
 
-- Build it (recommended). An extension can show what it found in a view of its own. Skerne's app draws
+- Build it (recommended). An extension can show what it found in a view of its own. Ravine's app draws
   it from the extension's data, so no code of the extension runs in the app. It costs a set of
-  building blocks, such as lists, tables and buttons, that Skerne keeps stable for the people who
+  building blocks, such as lists, tables and buttons, that Ravine keeps stable for the people who
   write extensions, and one more place for you to look.
 - Leave it out. An extension can only alert you, ask you a question or give opinions on lines of the
   record. It costs summaries like spend per repository, which have nowhere to go but an alert.

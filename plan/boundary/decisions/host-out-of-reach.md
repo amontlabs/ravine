@@ -21,7 +21,7 @@ The options:
   computers can reach on their behalf.
 
 Recommended: only the boundary. A computer reaches the network through its boundary, as
-everywhere else in Skerne.
+everywhere else in Ravine.
 
 ## The firewall, measured
 

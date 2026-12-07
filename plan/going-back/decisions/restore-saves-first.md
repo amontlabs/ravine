@@ -7,7 +7,7 @@ you remember that a second agent had finished a fix at 15:55 that you wanted.
 
 The options:
 
-- Save first (recommended). Skerne took a checkpoint at 16:00, before the restore, so you fork from it
+- Save first (recommended). Ravine took a checkpoint at 16:00, before the restore, so you fork from it
   and bring the fix back. It costs the disk of that one checkpoint until thinning removes it, and a
   moment before each restore.
 - Restore at once. The state at 16:00 is gone, unless a checkpoint happened to be taken just before.

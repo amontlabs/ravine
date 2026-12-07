@@ -1,6 +1,6 @@
 //! The helper of a Linux computer on a Mac (`computers-linux-main-on-a-mac`, Cluster A
-//! `SiloHelper`; `open-limited-or-closed` and `secrets-held-outside`, Cluster B `SiloBoundary`;
-//! `sign-in-from-a-computer`, `SiloSignInV2`): one process per computer, a launchd job, that holds
+//! `RavineHelper`; `open-limited-or-closed` and `secrets-held-outside`, Cluster B `RavineBoundary`;
+//! `sign-in-from-a-computer`, `RavineSignInV2`): one process per computer, a launchd job, that holds
 //! the computer's lock for as long as it lives, runs its virtual machine and its gvproxy, decides
 //! each connection by the policy it applies, and reads what the computer's kernel and console
 //! write.

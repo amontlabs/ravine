@@ -33,7 +33,7 @@ The options:
   secrets. By default nothing waits, and the connection line wakes the extension from a queue with a
   limit (`what-wakes-an-extension`). When you accept a precaution on a computer resting on an
   extension with a protective tool for inbound responses on those hosts or channels, the helper
-  holds matching responses at the boundary before delivering them, bounded by Skerne's own wait limit
+  holds matching responses at the boundary before delivering them, bounded by Ravine's own wait limit
   (`classifier-wait-limit`). Its precaution takes only protective actions
   (`precaution-grants-nothing`, `no-tool-grants-or-destroys`, `what-a-precaution-may-do`). On the
   waiting response the extension answers let it go on, deny it, or hold it for you, and the
@@ -71,14 +71,14 @@ installed extension reads.
 
 An agent's part, 3 December 2026.
 
-- **Secrets in replies.** Skerne replaces configured secrets and exchanged tokens with their
+- **Secrets in replies.** Ravine replaces configured secrets and exchanged tokens with their
   placeholders before handing the response to an extension in either mode
-  (`secret-value-never-inside`, `what-skerne-changes-in-traffic`). The extension never sees a real
+  (`secret-value-never-inside`, `what-ravine-changes-in-traffic`). The extension never sees a real
   secret value.
 - **Timeouts, oversized bodies and unreadable framing.** Under a synchronous precaution, a hostile
-  server or a program inside can try to bypass inspection by stalling the extension past Skerne's wait
-  limit, returning a body larger than Skerne's buffer limit or sending ambiguous framing. None of
-  those lets the response pass silently unchecked. Skerne ends the wait at its own limit
+  server or a program inside can try to bypass inspection by stalling the extension past Ravine's wait
+  limit, returning a body larger than Ravine's buffer limit or sending ambiguous framing. None of
+  those lets the response pass silently unchecked. Ravine ends the wait at its own limit
   (`classifier-wait-limit`) and holds the response for you or denies it as the precaution says
   (matching `forwarded-byte-for-byte` and the December 2026 audit notes on `classifier-wait-limit`
   and `extension-that-does-not-answer`).
@@ -87,7 +87,7 @@ An agent's part, 3 December 2026.
   precaution on one host does not end encryption on or delay traffic from other hosts. As in
   `request-content-to-an-extension`, a program that pins its own certificate fails on read hosts.
 - **No silent edits and no over-powering an opinion.** An extension checking a waiting response
-  cannot rewrite its body (`what-skerne-changes-in-traffic`), cannot allow a response that a boundary
+  cannot rewrite its body (`what-ravine-changes-in-traffic`), cannot allow a response that a boundary
   rule on facts denies (`deny-beats-hold-beats-allow`), and cannot grant access, destroy anything or
   stop the computer (`precaution-grants-nothing`, `no-tool-grants-or-destroys`). When it denies a
   response, the program inside gets a refusal that says so (`refusal-says-so`,

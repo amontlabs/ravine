@@ -62,7 +62,7 @@ export class GitHub {
       if (wait > 0) await this.sleep(wait);
     }
     /** @type {Record<string, string>} */
-    const headers = { accept: 'application/vnd.github+json', 'x-github-api-version': API_VERSION, 'user-agent': 'skerne-workshop' };
+    const headers = { accept: 'application/vnd.github+json', 'x-github-api-version': API_VERSION, 'user-agent': 'ravine-workshop' };
     if (auth) headers.authorization = auth;
     if (body !== undefined) headers['content-type'] = 'application/json';
     let response;

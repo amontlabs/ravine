@@ -6,13 +6,13 @@ An agent's part, 27 November 2026. The transaction guard holds a transaction bec
 simulation shows 2 ETH leaving your account for an address you never used. `what-an-ask-shows`
 writes an ask from facts: the computer, the host, the secret. What the simulation found is what
 you need in order to answer, and it has no place in the ask. An opinion takes its value from a
-list Skerne fixes (`who-fixes-the-values`), and a balance is in no list. `opinion-is-a-value` lets
+list Ravine fixes (`who-fixes-the-values`), and a balance is in no list. `opinion-is-a-value` lets
 an opinion carry an explanation in words, which the app shows as untrusted text.
 
 The options:
 
 - The ask shows the explanation, as the extension's words (recommended). The value of the opinion
-  stays in Skerne's list. The ask keeps Skerne's facts and the extension's words apart, as it does for
+  stays in Ravine's list. The ask keeps Ravine's facts and the extension's words apart, as it does for
   what the agent says. It costs text from someone else's code in front of you at the moment you
   decide.
 - The value only. The ask says "held by transaction-guard". It costs the reason, and you open a

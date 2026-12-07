@@ -8,7 +8,7 @@ most 20 dollars a month of usage billed beyond your Max plan.
 The options:
 
 - Build it (recommended). A loop at night can spend no more than 5 dollars an hour, and usage beyond
-  your plan has its own cap. It costs one more kind of budget to understand. How Skerne tells usage
+  your plan has its own cap. It costs one more kind of budget to understand. How Ravine tells usage
   billed beyond a plan from usage inside it is still to find out.
 - Leave it out. Only the total budget limits a runaway. It costs the early catch: the runaway spends
   all of the total first.
@@ -19,7 +19,7 @@ an API key.
 ## Notes
 
 From the list of smaller features polarzero put on the roadmap on 21 November 2026. polarzero's
-words on the list are in `what-ships-with-skerne`.
+words on the list are in `what-ships-with-ravine`.
 
 ## An agent's notes
 
@@ -29,7 +29,7 @@ words on the list are in `what-ships-with-skerne`.
   on what is spent. It may be a plain rule on a count and not a budget.
 - A budget on a computer or on a conversation is a rule (`budget-rule-or-precaution`, taken). A rate
   over the same traffic is seen at the same place, so it is exact too.
-- How Skerne tells a request covered by a plan from one billed outside it is to find out.
+- How Ravine tells a request covered by a plan from one billed outside it is to find out.
 - An extension that adds rules could ship this.
 
 ## Where a plan's use shows in the traffic (24 November 2026)
@@ -49,8 +49,8 @@ subscription's reply: the programs read these headers, so the providers send the
   `x-codex-credits-balance`, `x-codex-credits-unlimited` and `x-codex-rate-limit-reached-type`.
   Over its WebSocket the same comes as a `rate_limits` event.
 
-So the two things this feature leaves "to find out" are in traffic Skerne already reads: a plan's
+So the two things this feature leaves "to find out" are in traffic Ravine already reads: a plan's
 limits and how much of them is used, per window, and whether a request was paid beyond the plan.
-Skerne reads them from the reply and needs no account of its own. What stays to check is on a real
+Ravine reads them from the reply and needs no account of its own. What stays to check is on a real
 subscription: that the headers come on every reply and mean what the programs take them to mean.
 It answers the same question for `spend-split-and-forecast`.

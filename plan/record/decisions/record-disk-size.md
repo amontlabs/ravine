@@ -10,7 +10,7 @@ The options:
 
 - Measure first (recommended). Several days of real work in main, and one run made to flood the
   record, give the bytes per day of each kind of line, with message text and recordings counted
-  apart. The default size limit, and the share at which Skerne warns you, are set from those numbers
+  apart. The default size limit, and the share at which Ravine warns you, are set from those numbers
   and come to you then. It costs a record with no default limit until the measures exist.
 - A default from the estimates now. The limit is set today from the rough figures. It costs a guess
   on your disk: recordings swing the figures most, so the limit can remove recordings and message

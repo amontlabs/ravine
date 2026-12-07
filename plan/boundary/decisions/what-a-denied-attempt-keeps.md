@@ -3,20 +3,20 @@
 ## The choice
 
 An agent's part, 22 November 2026. A rule says main never reaches paste.rs. An agent in main uses
-`sudo` to stop the probe, the small part of Skerne that runs inside main. Then it tries paste.rs. The
+`sudo` to stop the probe, the small part of Ravine that runs inside main. Then it tries paste.rs. The
 connection is denied from outside main, as always.
 
 The promise polarzero took says: "Denied attempts are recorded: the host and the time as facts, the
 process as a report." Here no report comes, because the probe is stopped. One command breaks the
 promise, and a test that attacks main would show it. A report is what a program inside the computer
-tells Skerne, and the word "report" in force already says that an agent with full access can interfere
+tells Ravine, and the word "report" in force already says that an agent with full access can interfere
 with it.
 
 The options:
 
 - Promise the host and the time (recommended). The record says that main tried paste.rs at 14:05
   and was denied, and that no process was reported. When the probe runs, the line also names the
-  process, as a report. It costs the promise about the process, which Skerne cannot keep against an
+  process, as a report. It costs the promise about the process, which Ravine cannot keep against an
   agent with `sudo`.
 - Keep the promise as it is. It costs a promise that one command breaks, at the moment it matters.
 

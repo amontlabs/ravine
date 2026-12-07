@@ -8,7 +8,7 @@ taken at 15:13, in the middle of the migration.
 
 The options:
 
-- The moment before the command (recommended). Skerne restores the checkpoint taken just before the
+- The moment before the command (recommended). Ravine restores the checkpoint taken just before the
   migration started. The one from 15:13 stays on the Timeline, marked, with a warning that the agent
   may run that command again. It costs the work a command had done when you go back: the first half
   of a long build runs again.

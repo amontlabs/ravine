@@ -9,7 +9,7 @@ Mac.
 The options:
 
 - From your Mac, after your yes (recommended). The agent asks. You see which computer, which app and
-  which device. On your yes, the built app comes out through a channel, and Skerne installs it with
+  which device. On your yes, the built app comes out through a channel, and Ravine installs it with
   `xcrun devicectl device install app` on your Mac. The agent is told whether it worked. It costs
   the debugger: attaching to the app on the phone happens on your Mac, not in the computer.
 - The device attached to the computer. macOS 27 adds USB devices for virtual machines, but on the

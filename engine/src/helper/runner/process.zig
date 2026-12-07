@@ -1,4 +1,4 @@
-//! What `skerne-helper` needs of its own process, whichever way it runs: where its program is, which
+//! What `ravine-helper` needs of its own process, whichever way it runs: where its program is, which
 //! libkrun it opens, a pipe that SIGTERM and SIGINT write to, and a pseudo-terminal for the
 //! guest's console.
 
@@ -50,7 +50,7 @@ pub fn dirOf(path: []const u8) []const u8 {
 }
 
 /// Where libkrun is, in the order the helper looks: the path given with `--libkrun`, else
-/// `$SKERNE_LIBKRUN` when set and not empty, else `libkrun.dylib` beside the program when there is
+/// `$RAVINE_LIBKRUN` when set and not empty, else `libkrun.dylib` beside the program when there is
 /// one, else `@executable_path/../Frameworks/libkrun.dylib`, which `dlopen` reads from the app
 /// bundle's layout.
 pub fn libkrunPath(buf: *sys.PathBuf, given: ?[]const u8, env: ?[]const u8, exe: ?[]const u8) error{NameTooLong}![:0]const u8 {
@@ -137,10 +137,10 @@ const testing = std.testing;
 
 test "libkrun is the path given, else the environment's, else beside the program, else in the bundle" {
     var buf: sys.PathBuf = undefined;
-    try testing.expectEqualStrings("/a/libkrun.dylib", try libkrunPath(&buf, "/a/libkrun.dylib", "/e/k.dylib", "/x/skerne-helper"));
-    try testing.expectEqualStrings("/e/k.dylib", try libkrunPath(&buf, null, "/e/k.dylib", "/x/skerne-helper"));
+    try testing.expectEqualStrings("/a/libkrun.dylib", try libkrunPath(&buf, "/a/libkrun.dylib", "/e/k.dylib", "/x/ravine-helper"));
+    try testing.expectEqualStrings("/e/k.dylib", try libkrunPath(&buf, null, "/e/k.dylib", "/x/ravine-helper"));
     // A variable set to nothing counts as not set.
-    try testing.expectEqualStrings("@executable_path/../Frameworks/libkrun.dylib", try libkrunPath(&buf, null, "", "/nowhere-at-all/skerne-helper"));
+    try testing.expectEqualStrings("@executable_path/../Frameworks/libkrun.dylib", try libkrunPath(&buf, null, "", "/nowhere-at-all/ravine-helper"));
     try testing.expectEqualStrings("@executable_path/../Frameworks/libkrun.dylib", try libkrunPath(&buf, null, null, null));
     // A real file beside the program is taken.
     const dir = try @import("helper_daemon").lock.TestDir.make();
@@ -153,18 +153,18 @@ test "libkrun is the path given, else the environment's, else beside the program
         error.WriteFailed => {},
     };
     var exe_buf: sys.PathBuf = undefined;
-    const exe = try sys.pathZ(&exe_buf, "{s}/skerne-helper", .{dir.path()});
+    const exe = try sys.pathZ(&exe_buf, "{s}/ravine-helper", .{dir.path()});
     try testing.expectEqualStrings(lib, try libkrunPath(&buf, null, null, exe));
 }
 
 test "an asset is given, else from the environment, else beside the program" {
     var buf: sys.PathBuf = undefined;
-    try testing.expectEqualStrings("/k/Image", try assetPath(&buf, "/k/Image", "/e/Image", "/x/skerne-helper", "../Resources/Image"));
-    try testing.expectEqualStrings("/e/Image", try assetPath(&buf, null, "/e/Image", "/x/skerne-helper", "../Resources/Image"));
-    try testing.expectEqualStrings("/x/../Resources/Image", try assetPath(&buf, null, "", "/x/skerne-helper", "../Resources/Image"));
+    try testing.expectEqualStrings("/k/Image", try assetPath(&buf, "/k/Image", "/e/Image", "/x/ravine-helper", "../Resources/Image"));
+    try testing.expectEqualStrings("/e/Image", try assetPath(&buf, null, "/e/Image", "/x/ravine-helper", "../Resources/Image"));
+    try testing.expectEqualStrings("/x/../Resources/Image", try assetPath(&buf, null, "", "/x/ravine-helper", "../Resources/Image"));
     try testing.expectError(error.NotFound, assetPath(&buf, null, null, null, "gvproxy"));
-    try testing.expectEqualStrings("/", dirOf("/skerne-helper"));
-    try testing.expectEqualStrings(".", dirOf("skerne-helper"));
+    try testing.expectEqualStrings("/", dirOf("/ravine-helper"));
+    try testing.expectEqualStrings(".", dirOf("ravine-helper"));
 }
 
 test "this program's own path names a file that exists" {

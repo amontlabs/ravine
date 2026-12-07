@@ -10,7 +10,7 @@ export interface SculpturePalette {
   muted: RGB;
   line: RGB;
   wire: RGB;
-  /** Signal Vermilion: Skerne and its outside control. Never a hairline: strokes of at least 1.9 px, or filled shapes. */
+  /** Clay: Ravine and its outside control. Never a hairline: strokes of at least 1.9 px, or filled shapes. */
   accent: RGB;
   accentInk: RGB;
   /** Amber: what waits for you, a hold, a gap, a host seen for the first time. */
@@ -51,15 +51,15 @@ const CSS_VARS: Record<ColorKey, string> = {
 // Used only where no stylesheet is attached (a detached document, a test runner).
 const FALLBACK: Record<ThemeMode, Record<ColorKey, RGB>> = {
   light: {
-    paper: [247, 247, 244],
-    surface: [252, 252, 250],
-    ink: [26, 28, 30],
-    muted: [92, 96, 102],
-    line: [223, 224, 219],
-    wire: [134, 138, 142],
-    accent: [209, 73, 34],
-    accentInk: [176, 58, 24],
-    warn: [192, 122, 12],
+    paper: [246, 245, 240],
+    surface: [252, 251, 248],
+    ink: [25, 24, 21],
+    muted: [99, 95, 85],
+    line: [221, 217, 206],
+    wire: [142, 137, 126],
+    accent: [194, 83, 39],
+    accentInk: [163, 66, 28],
+    warn: [184, 121, 8],
     warnInk: [135, 82, 0],
     bad: [184, 37, 58],
     ok: [23, 128, 74],
@@ -67,15 +67,15 @@ const FALLBACK: Record<ThemeMode, Record<ColorKey, RGB>> = {
     opinionInk: [74, 63, 174],
   },
   dark: {
-    paper: [17, 17, 15],
-    surface: [24, 24, 22],
-    ink: [238, 236, 231],
-    muted: [154, 156, 158],
-    line: [43, 44, 42],
-    wire: [104, 107, 109],
-    accent: [237, 100, 59],
-    accentInk: [244, 134, 100],
-    warn: [227, 160, 58],
+    paper: [18, 17, 14],
+    surface: [26, 25, 21],
+    ink: [238, 234, 224],
+    muted: [154, 148, 136],
+    line: [47, 44, 38],
+    wire: [114, 109, 98],
+    accent: [229, 120, 76],
+    accentInk: [240, 153, 115],
+    warn: [229, 168, 53],
     warnInk: [240, 191, 108],
     bad: [240, 98, 120],
     ok: [61, 214, 140],

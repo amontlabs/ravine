@@ -6,7 +6,7 @@ import { SNAPSHOT } from '../server/snapshot.mjs';
 import { BUDGET, createWorkshop } from '../server/workshop.mjs';
 import { count, entryNumber, FAILED, issueOf, ORIGIN, SESSION, setup, withBudget } from './workshop-test-support.mjs';
 
-const LIST = /^\/repos\/amontlabs\/skerne\/issues$/;
+const LIST = /^\/repos\/amontlabs\/ravine\/issues$/;
 // One per refresh: the first page of the entries list, which every refresh reads first.
 const lists = (t) => t.fake.state.requests.filter((r) => r.method === 'GET' && LIST.test(r.path) && r.kind === 'installation' && r.query.includes('workshop%3Aentry') && /[?&]page=1$/.test(r.query)).length;
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -408,7 +408,7 @@ test('a suggestion attempt counts only when the issue was created', async () => 
   try {
     const c = t.client();
     await c.signIn('visitor-fake');
-    t.fake.state.hook = (r) => (r.method === 'POST' && r.path === '/repos/amontlabs/skerne/issues' ? { status: 500 } : null);
+    t.fake.state.hook = (r) => (r.method === 'POST' && r.path === '/repos/amontlabs/ravine/issues' ? { status: 500 } : null);
     for (let i = 0; i < 5; i += 1) assert.equal((await c.call('POST', 'suggest', { body: { title: `Fails ${i}`, text: 'x' } })).status, 502);
     t.fake.state.hook = null;
     const statuses = [];

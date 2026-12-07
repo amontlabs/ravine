@@ -1,5 +1,5 @@
 From c889e3752c9b4e0f328e900216742c3f80dda008 Mon Sep 17 00:00:00 2001
-From: Silo research <research@silo.invalid>
+From: Ravine research <research@ravine.invalid>
 Date: Mon, 30 Nov 2026 23:06:00 +0100
 Subject: [PATCH 11/15] virtio/vsock: keep the reaper's deadline for a removal
  deferred in the same tick

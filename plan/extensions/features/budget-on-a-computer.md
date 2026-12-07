@@ -8,10 +8,10 @@ and the agent can go no further.
 
 The options:
 
-- Build it (recommended). You set a budget on a computer or on one conversation, and Skerne enforces
+- Build it (recommended). You set a budget on a computer or on one conversation, and Ravine enforces
   it where the agent cannot reach. It costs an agent cut short in the middle of its work until you
   raise the budget, and an end slightly over the budget, by the calls already under way. It counts
-  only the providers Skerne reads.
+  only the providers Ravine reads.
 - Leave it out. Your only limit is the provider's own, on your whole account. It costs a limit per
   computer or per conversation, so one runaway agent can spend a month's worth in a night.
 

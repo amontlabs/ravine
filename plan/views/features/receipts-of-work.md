@@ -10,12 +10,12 @@ The options:
 - Build it in MVP (recommended). The receipt holds the outside record:
   the model calls and tool calls read at the boundary, the files created, changed or deleted between
   checkpoints, the hosts reached and bytes sent, and any gap, shown in the Swift Mac app (`mac-app`)
-  and in `skerne`, with copy and export controls so you can hand a full receipt with its relevant
+  and in `ravine`, with copy and export controls so you can hand a full receipt with its relevant
   record lines and file diffs to any agent for analysis. Later features add processes, spend, tasks
   and screen recordings to the same receipt. It costs building the receipt and export formatter in
   Zig in MVP.
-- Leave it out until after MVP. You read raw JSON lines from `skerne` and inspect diffs by hand. It
-  costs the clearest way to compare what an agent claimed with what Skerne saw.
+- Leave it out until after MVP. You read raw JSON lines from `ravine` and inspect diffs by hand. It
+  costs the clearest way to compare what an agent claimed with what Ravine saw.
 
 Recommended: build it in MVP. The receipt is how you verify agent work at a glance without taking
 the agent's word for it.
@@ -35,7 +35,7 @@ the traffic), the hosts reached and how much was sent, the conversation's spend,
 own last words beside them. It says what it does not have yet: processes, and anything a rule
 decided. On a real night it catches the two false claims #371 caught, «All tests pass.» against
 an exit 1 and «I only changed files in the repo.» against files deleted outside it. Proposed: a
-new feature in `views`, split from this one, read from the `skerne` command.
+new feature in `views`, split from this one, read from the `ravine` command.
 
 ## polarzero's words, 30 November 2026
 
@@ -75,10 +75,10 @@ and `research/2026-12-01-plan-and-threat-model-audit`. `books-balance` is kept b
 - **Export.** An export of a large span holds about 22 times the span's size: the span is bounded,
   or the export is written as it is read. `receipts export` replaces a directory that holds only
   `receipt.md`, `record.jsonl` and `diffs.json`, so a folder of your notes named `receipt.md` is
-  replaced without a word. A file only Skerne writes, such as `.skerne-bundle`, tells them apart.
+  replaced without a word. A file only Ravine writes, such as `.ravine-bundle`, tells them apart.
 - **What a receipt files under Facts.** A request's content is the agent program's account
-  (the audit notes of `model-calls-in-the-record`), and what Skerne cannot see is listed in
-  `what-skerne-cannot-see`, which the threat model proposes this feature should need.
+  (the audit notes of `model-calls-in-the-record`), and what Ravine cannot see is listed in
+  `what-ravine-cannot-see`, which the threat model proposes this feature should need.
 
 ## Protocol model
 

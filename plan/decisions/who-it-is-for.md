@@ -1,4 +1,4 @@
-# Who Skerne is for first
+# Who Ravine is for first
 
 Decided on 15 November 2026. The design record's 1.2 repeats it, marked Decided.
 

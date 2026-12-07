@@ -1,4 +1,4 @@
-# How Skerne makes the error for a denied tool call exist
+# How Ravine makes the error for a denied tool call exist
 
 ## The choice
 
@@ -8,7 +8,7 @@ and the extension answers deny.
 
 The options:
 
-- The probe makes the call fail (recommended). Skerne passes the reply on unchanged once the probe
+- The probe makes the call fail (recommended). Ravine passes the reply on unchanged once the probe
   inside main is ready. Claude Code tries to run the command, and it fails. Claude Code then sends
   the model its own call with the error, as it does for any command that fails. Nothing in the
   traffic changes, then or when the conversation is resumed. Claude Code's window shows the
@@ -18,16 +18,16 @@ The options:
   - Until Claude Code sends the error, its other new commands fail too, such as a second call in
     the same reply or a subagent's command. They come back as errors, and the model runs them
     again.
-  - The error is Claude Code's own, such as "Permission denied". It does not say that Skerne denied
+  - The error is Claude Code's own, such as "Permission denied". It does not say that Ravine denied
     the call, or why.
   - The denied command's text reaches main. A script that an earlier call left running could read
     it in Claude Code's transcript and run it.
-- A harmless stand-in, the proposal of 22 November. Skerne swaps the call's command for one that only
-  says Skerne denied it. On every later request of the conversation, Skerne puts the model's own call
+- A harmless stand-in, the proposal of 22 November. Ravine swaps the call's command for one that only
+  says Ravine denied it. On every later request of the conversation, Ravine puts the model's own call
   back, with the denial as its result. It costs a change to a reply and to every later request,
   which Anthropic's terms may forbid on a Max plan. It also costs a stand-in for each tool of each
   program, and Claude Code's window shows the stand-in, not the model's call.
-- Skerne answers the model itself, polarzero's idea of 20 November. Skerne keeps the reply from Claude
+- Ravine answers the model itself, polarzero's idea of 20 November. Ravine keeps the reply from Claude
   Code, sends Anthropic the conversation with the call and the denial, and passes on the next
   reply. It costs one more model request for each denial, paid on your plan. That request carries
   your Max sign-in though Claude Code did not send it, and Anthropic's terms forbid a developer "to
@@ -47,18 +47,18 @@ An agent's part, 23 November 2026.
   boundary (`where-limits-are-set`). Read this way, a precaution is not a limit, so it may rest on
   the probe.
 - polarzero's reading, 23 November 2026: a denial of a tool call comes from an extension, not from
-  the core of Skerne.
+  the core of Ravine.
 
 ## To find out
 
-- On a Linux computer, the kernel comes from outside the computer's disk. Skerne can build the part
+- On a Linux computer, the kernel comes from outside the computer's disk. Ravine can build the part
   of the probe that makes a call fail into that kernel, and make the kernel refuse changes. An
   agent with `sudo` then needs a flaw in the kernel to remove it, not one command. What the probe
   says stays a report (`processes-from-inside-linux`).
 - On a macOS computer, which main is first, the kernel is Apple's and is on the computer's own
   disk. The means there would be Apple's Endpoint Security, which can refuse a process start or a
   file open. What an agent with `sudo` can do to it is not tested.
-- Where an agent program has hooks, a hook could ask Skerne and refuse the call with Skerne's reason,
+- Where an agent program has hooks, a hook could ask Ravine and refuse the call with Ravine's reason,
   before the program tries to run it. The hook would decide nothing (`no-hook-for-a-denial`). If
   the agent removes it, the probe still makes the call fail, with the program's own error.
 - Read on 23 November 2026, in an agent's own Claude Code session: Claude Code 2.1.330 runs each
@@ -70,7 +70,7 @@ An agent's part, 23 November 2026.
 polarzero: do exactly what an agent program's automatic mode does, and "simply return the denial
 as the tool output", back to the provider.
 
-Read as a mechanism: Skerne does not pass the reply to the agent program. It sends the provider the
+Read as a mechanism: Ravine does not pass the reply to the agent program. It sends the provider the
 conversation with the model's call and a result that says denied, as the agent program would, and
 passes the model's next reply to the agent program.
 
@@ -80,9 +80,9 @@ An agent's notes on it:
   an error.
 - The agent program never receives the denied call, so it cannot run it.
 - The agent program keeps the conversation, and its copy holds neither the call nor the denial.
-  From its next request on, the model sees only what it wrote afterwards, unless Skerne adds the two
+  From its next request on, the model sees only what it wrote afterwards, unless Ravine adds the two
   entries back to each later request.
-- Skerne sends a request the agent program did not send, with the program's sign-in in it. To read
+- Ravine sends a request the agent program did not send, with the program's sign-in in it. To read
   against the terms, with `terms-on-changing-a-reply` and `anthropic-reads-intermediate`, and
   against "It does not imitate the agent program" of `forwarded-byte-for-byte`.
 - Not tested.
@@ -90,11 +90,11 @@ An agent's notes on it:
 ## polarzero's answer (21 November 2026)
 
 polarzero holds that returning the denial to the provider as the tool's result works as it does in
-an agent program, and sees one real issue: Skerne sending a request of its own. It is decided later,
+an agent program, and sees one real issue: Ravine sending a request of its own. It is decided later,
 in the Workshop.
 
 An agent's note, not shared by polarzero: the provider keeps no conversation, so the agent
-program's later requests carry neither the call nor the denial unless Skerne adds them. To test when
+program's later requests carry neither the call nor the denial unless Ravine adds them. To test when
 this is built.
 
 ## A probe on Linux, tried (24 November 2026)
@@ -107,7 +107,7 @@ itself, on Linux. Three ways were tried.
   reading or for writing. So the probe had to refuse every open outside a list of folders, reads
   included. That broke more than the denied call: Codex reads its certificate file again when it
   builds the connection for its next request, was refused, and logged "failed to build HTTP client
-  with custom CA". Through a real boundary, that next request would have lacked Skerne's certificate.
+  with custom CA". Through a real boundary, that next request would have lacked Ravine's certificate.
 - **seccomp user notification** (`SECCOMP_RET_USER_NOTIF`). It worked, and it sees the flags of
   each open, so it refuses writes and lets reads through. The filter is set when the agent program
   starts, every process the program starts inherits it, and no process can remove it, root
@@ -121,14 +121,14 @@ itself, on Linux. Three ways were tried.
 - **A BPF program on the kernel's security hooks** (`lsm/file_open`, `lsm/bprm_check_security`). It
   would see both the real path and the mode of each open, and cost nothing when unarmed. The kernel
   had it built in, but the container refused to load the program, so it was not tried. In a Linux
-  computer Skerne builds the kernel, so it can be turned on there.
+  computer Ravine builds the kernel, so it can be turned on there.
 
 Two findings for whoever builds the probe:
 
 - **Arming and disarming each need an answer from the probe.** In the run, the fake provider
   passed on the next reply right after it wrote "disarm". In two runs, the probe read "disarm" only
   after that reply had been passed on. Had the reply asked for a command, it would have failed
-  though nobody denied it. Skerne has to wait for the probe to say it is disarmed before it passes
+  though nobody denied it. Ravine has to wait for the probe to say it is disarmed before it passes
   on the next reply, as it waits for the probe to say it is armed.
 - **The window ends on the result, as planned.** Both programs sent the result in their very next
   request, so the window lasted well under a second in every run.

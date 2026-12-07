@@ -36,9 +36,9 @@ pub const Is = enum { fact, report };
 pub const Source = union(enum) {
     /// An event of the engine, by its number in its history: a fact.
     engine_event: struct { seq: u64, history: u128 },
-    /// Something Skerne sees from outside the computer: a fact.
+    /// Something Ravine sees from outside the computer: a fact.
     outside_fact: Outside,
-    /// Something a program inside the computer told Skerne: a report, never a fact.
+    /// Something a program inside the computer told Ravine: a report, never a fact.
     inside_report: Inside,
 
     /// Who sees from outside the computer.
@@ -134,8 +134,6 @@ pub const Scope = struct {
     /// The open segment, or -1 when none is open: before the first line, or after `closeFd`.
     fd: sys.Fd = -1,
     segment: u32 = 0,
-    /// True when the active tail segment on disk carries the legacy `.silorec` extension.
-    segment_legacy: bool = false,
     /// The segment that holds the last written line (may precede `segment` if a new empty segment
     /// header was written right before a crash).
     head_segment: u32 = 0,
@@ -218,29 +216,17 @@ pub const Scope = struct {
         self.fd = -1;
     }
 
-    fn segmentPathFor(self: *const Scope, buf: *sys.PathBuf, n: u32, legacy: bool) error{NameTooLong}![:0]const u8 {
-        var name_buf: [32]u8 = undefined;
-        return sys.pathZ(buf, "{s}/{s}", .{ self.dirZ(), segment.segmentNameFor(&name_buf, n, legacy) });
-    }
-
     fn segmentPath(self: *const Scope, buf: *sys.PathBuf, n: u32) error{NameTooLong}![:0]const u8 {
-        return self.segmentPathFor(buf, n, false);
+        var name_buf: [32]u8 = undefined;
+        return sys.pathZ(buf, "{s}/{s}", .{ self.dirZ(), segment.segmentName(&name_buf, n) });
     }
 
     fn openReadSegment(self: *const Scope, n: u32) error{ ReadFailed, NameTooLong }!sys.Fd {
         var pbuf: sys.PathBuf = undefined;
-        if (self.ops.open(try self.segmentPathFor(&pbuf, n, false), .read)) |fd| {
-            return fd;
-        } else |err| switch (err) {
-            error.NotFound => {
-                return self.ops.open(try self.segmentPathFor(&pbuf, n, true), .read) catch |err2| switch (err2) {
-                    error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
-                    error.NameTooLong => return error.NameTooLong,
-                };
-            },
-            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+        return self.ops.open(try self.segmentPath(&pbuf, n), .read) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
             error.NameTooLong => return error.NameTooLong,
-        }
+        };
     }
 
     fn recover(self: *Scope) OpenError!void {
@@ -250,7 +236,7 @@ pub const Scope = struct {
             error.Damaged, error.NameTooLong => return error.Damaged,
             error.ReadFailed => return error.ReadFailed,
         };
-        const segments = listSegmentEntries(self.gpa, ops, self.dirZ()) catch |err| switch (err) {
+        const segments = listSegments(self.gpa, ops, self.dirZ()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // The directory was made before: gone now, it cannot be read.
             error.NotFound, error.ReadFailed => return error.ReadFailed,
@@ -260,8 +246,8 @@ pub const Scope = struct {
             if (head_file != null) return error.Damaged;
             return;
         }
-        for (segments, 1..) |entry, expected| {
-            if (entry.num != expected) return error.Damaged;
+        for (segments, 1..) |n, expected| {
+            if (n != expected) return error.Damaged;
         }
         const committed: u64 = if (head_file) |h| h.seq else 0;
         var chain: Chain = .{ .computer = self.computer };
@@ -271,16 +257,13 @@ pub const Scope = struct {
         // Where the segment read last ends: a segment begun after it and never finished is
         // removed, and the next line goes on at this end, never over its header.
         var prev_end: u64 = 0;
-        var prev_legacy: bool = false;
         var last_line_segment: u32 = 0;
-        var last_line_legacy: bool = false;
         // The segment that holds the line the head names, 0 when there is no head.
         var committed_segment: u32 = 0;
-        for (segments, 0..) |entry, i| {
-            const n = entry.num;
+        for (segments, 0..) |n, i| {
             const is_last = i + 1 == segments.len;
             var pbuf: sys.PathBuf = undefined;
-            const p = try self.segmentPathFor(&pbuf, n, entry.legacy);
+            const p = try self.segmentPath(&pbuf, n);
             const bytes = ops.readFileAlloc(self.gpa, p, std.math.maxInt(u32)) catch |err| switch (err) {
                 error.NotFound, error.AccessDenied, error.OpenFailed, error.ReadFailed, error.TooLarge, error.AlreadyExists => return error.ReadFailed,
                 error.NameTooLong => return error.NameTooLong,
@@ -296,7 +279,6 @@ pub const Scope = struct {
                 var dbuf: sys.PathBuf = undefined;
                 try ops.flushDir(try sys.pathZ(&dbuf, "{s}", .{self.dirZ()}));
                 self.segment = n - 1;
-                self.segment_legacy = prev_legacy;
                 self.size = prev_end;
                 break;
             }
@@ -324,7 +306,6 @@ pub const Scope = struct {
                         self.noteLine(n, l.offset, segment.frame_header_size + l.bytes.len, prev, read.head.seq, read.time_ns, read.kind);
                         good_end = l.offset + segment.frame_header_size + l.bytes.len;
                         last_line_segment = n;
-                        last_line_legacy = entry.legacy;
                         if (chain.lines == committed) committed_segment = n;
                     },
                     .end => break :walk null,
@@ -347,9 +328,7 @@ pub const Scope = struct {
                 try ops.flush(fd);
             }
             prev_end = good_end;
-            prev_legacy = entry.legacy;
             self.segment = n;
-            self.segment_legacy = entry.legacy;
             self.size = good_end;
         }
         // The head names a line the segments must hold, with the same hash.
@@ -374,14 +353,14 @@ pub const Scope = struct {
         // line of it. Segments before it were flushed whole, with their entries, before the next
         // one was begun.
         if (self.segment > 0 and (chain.lines > committed or self.segment > committed_segment)) {
-            try self.rewriteSegment(self.segment, self.segment_legacy);
+            try self.rewriteSegment(self.segment);
         }
         // Lines kept past the head were never acknowledged: they are flushed and named in the
         // head before anything is served from them.
         if (chain.lines > committed) {
             if (self.head_segment > 0 and self.head_segment != self.segment) {
                 var hbuf: sys.PathBuf = undefined;
-                const hfd = ops.open(try self.segmentPathFor(&hbuf, self.head_segment, last_line_legacy), .read_write_create) catch |err| switch (err) {
+                const hfd = ops.open(try self.segmentPath(&hbuf, self.head_segment), .read_write_create) catch |err| switch (err) {
                     error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
                 };
                 defer ops.close(hfd);
@@ -398,10 +377,10 @@ pub const Scope = struct {
 
     /// Writes segment `n` again, its bytes up to `size`, beside it, flushed, renamed over it, and
     /// the scope's directory flushed.
-    fn rewriteSegment(self: *Scope, n: u32, legacy: bool) OpenError!void {
+    fn rewriteSegment(self: *Scope, n: u32) OpenError!void {
         const ops = self.ops;
         var pbuf: sys.PathBuf = undefined;
-        const p = try self.segmentPathFor(&pbuf, n, legacy);
+        const p = try self.segmentPath(&pbuf, n);
         const bytes = ops.readFileAlloc(self.gpa, p, std.math.maxInt(u32)) catch |err| switch (err) {
             error.NotFound, error.AccessDenied, error.OpenFailed, error.ReadFailed, error.TooLarge, error.AlreadyExists => return error.ReadFailed,
             error.NameTooLong => return error.NameTooLong,
@@ -410,7 +389,7 @@ pub const Scope = struct {
         defer self.gpa.free(bytes);
         if (bytes.len < self.size) return error.ReadFailed;
         var name_buf: [32]u8 = undefined;
-        ops.writeFileAtomic(self.dirZ(), segment.segmentNameFor(&name_buf, n, legacy), bytes[0..@intCast(self.size)]) catch |err| switch (err) {
+        ops.writeFileAtomic(self.dirZ(), segment.segmentName(&name_buf, n), bytes[0..@intCast(self.size)]) catch |err| switch (err) {
             error.WriteFailed => return error.WriteFailed,
             error.NameTooLong => return error.NameTooLong,
         };
@@ -419,7 +398,7 @@ pub const Scope = struct {
     fn openSegment(self: *Scope) error{ WriteFailed, NameTooLong }!void {
         if (self.fd >= 0 or self.segment == 0) return;
         var pbuf: sys.PathBuf = undefined;
-        self.fd = self.ops.open(try self.segmentPathFor(&pbuf, self.segment, self.segment_legacy), .read_write_create) catch |err| switch (err) {
+        self.fd = self.ops.open(try self.segmentPath(&pbuf, self.segment), .read_write_create) catch |err| switch (err) {
             error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return error.WriteFailed,
         };
     }
@@ -448,7 +427,6 @@ pub const Scope = struct {
         try ops.flushDir(self.dirZ());
         self.fd = fd;
         self.segment = n;
-        self.segment_legacy = false;
         self.size = segment.header_size;
     }
 
@@ -982,40 +960,22 @@ pub fn scopeName(buf: *[24]u8, computer: u64) []const u8 {
     };
 }
 
-const SegmentEntry = struct {
-    num: u32,
-    legacy: bool,
-
-    fn lessThan(_: void, a: SegmentEntry, b: SegmentEntry) bool {
-        if (a.num != b.num) return a.num < b.num;
-        return !a.legacy and b.legacy;
-    }
-};
-
-fn listSegmentEntries(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8) error{ OutOfMemory, ReadFailed, NotFound }![]SegmentEntry {
+/// The segment numbers in `dir`, sorted. A directory that is not there is `NotFound`, one that
+/// cannot be read `ReadFailed`, and only a directory with no segment in it has none.
+pub fn listSegments(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8) error{ OutOfMemory, ReadFailed, NotFound }![]u32 {
     const names = ops.listDir(gpa, dir) catch |err| switch (err) {
         error.NotFound => return error.NotFound,
         error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.ReadFailed,
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer sys.freeNames(gpa, names);
-    var out: std.ArrayList(SegmentEntry) = .empty;
+    var out: std.ArrayList(u32) = .empty;
     errdefer out.deinit(gpa);
     for (names) |n| {
-        if (segment.segmentNumber(n)) |num| try out.append(gpa, .{ .num = num, .legacy = segment.isLegacySegmentName(n) });
+        if (segment.segmentNumber(n)) |num| try out.append(gpa, num);
     }
-    std.mem.sort(SegmentEntry, out.items, {}, SegmentEntry.lessThan);
+    std.mem.sort(u32, out.items, {}, std.sort.asc(u32));
     return out.toOwnedSlice(gpa);
-}
-
-/// The segment numbers in `dir`, sorted. A directory that is not there is `NotFound`, one that
-/// cannot be read `ReadFailed`, and only a directory with no segment in it has none.
-pub fn listSegments(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8) error{ OutOfMemory, ReadFailed, NotFound }![]u32 {
-    const entries = try listSegmentEntries(gpa, ops, dir);
-    defer gpa.free(entries);
-    const out = try gpa.alloc(u32, entries.len);
-    for (entries, 0..) |e, i| out[i] = e.num;
-    return out;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1058,7 +1018,7 @@ pub fn verify(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64) ReadErro
 /// `verify`, on the machine `ops`.
 pub fn verifyWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, computer: u64) ReadError!Report {
     var report: Report = .{ .outcome = .intact, .segments = 0, .lines = 0, .head = null, .bad_segment = null, .bad_offset = null };
-    const segments = listSegmentEntries(gpa, ops, dir) catch |err| switch (err) {
+    const segments = listSegments(gpa, ops, dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ReadFailed => return error.ReadFailed,
         error.NotFound => {
@@ -1087,11 +1047,10 @@ pub fn verifyWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const
             return r.*;
         }
     }.at;
-    for (segments, 1..) |entry, expected| {
-        const n = entry.num;
+    for (segments, 1..) |n, expected| {
         report.segments += 1;
         if (n != expected) return fail(&report, .damaged, n, 0);
-        const bytes = try readSegment(gpa, ops, dir, entry);
+        const bytes = try readSegment(gpa, ops, dir, n);
         defer gpa.free(bytes);
         if (bytes.len < segment.header_size) return fail(&report, if (n == segments.len) .torn_tail else .damaged, n, 0);
         chain.header(n, bytes) catch |err| switch (err) {
@@ -1131,10 +1090,10 @@ pub fn verifyWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const
     return report;
 }
 
-fn readSegment(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, entry: SegmentEntry) ReadError![]u8 {
+fn readSegment(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, n: u32) ReadError![]u8 {
     var name_buf: [32]u8 = undefined;
     var path_buf: sys.PathBuf = undefined;
-    const p = try sys.pathZ(&path_buf, "{s}/{s}", .{ dir, segment.segmentNameFor(&name_buf, entry.num, entry.legacy) });
+    const p = try sys.pathZ(&path_buf, "{s}/{s}", .{ dir, segment.segmentName(&name_buf, n) });
     return ops.readFileAlloc(gpa, p, std.math.maxInt(u32)) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.ReadFailed, error.TooLarge, error.AlreadyExists => return error.ReadFailed,
         error.NameTooLong => return error.NameTooLong,
@@ -1160,7 +1119,7 @@ pub const Query = struct {
 };
 
 /// The kinds of line a query can ask for, by bit (`api.RecordKind`): what a computer did, seen
-/// from outside, what Skerne did, and what a program inside reported.
+/// from outside, what Ravine did, and what a program inside reported.
 pub const KindIndex = enum(u6) { model_call = 0, tool_call = 1, file_change = 2, host_reached = 3, control = 4, gap = 5, report = 6 };
 
 pub fn kindIndex(is_report: bool, kind: []const u8) KindIndex {
@@ -1196,7 +1155,7 @@ pub fn queryWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const 
     var last: ?Head = null;
     // Lines past the page are still read, to check the chain and the head to its end.
     var page_full = if (q.limit) |lim| lim == 0 else false;
-    const segments = listSegmentEntries(gpa, ops, dir) catch |err| switch (err) {
+    const segments = listSegments(gpa, ops, dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ReadFailed => return error.ReadFailed,
         error.NotFound => return error.Damaged,
@@ -1208,10 +1167,9 @@ pub fn queryWithSys(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const 
     var page: Page = .{ .lines = 0, .next_seq = null };
     var last_seq: u64 = 0;
     var used: usize = 0;
-    for (segments, 1..) |entry, expected| {
-        const n = entry.num;
+    for (segments, 1..) |n, expected| {
         if (n != expected) return error.Damaged;
-        const bytes = try readSegment(gpa, ops, dir, entry);
+        const bytes = try readSegment(gpa, ops, dir, n);
         defer gpa.free(bytes);
         // A segment being begun has no header yet, and no line.
         if (bytes.len < segment.header_size and n == segments.len) break;
@@ -1845,7 +1803,7 @@ test "zeros past the head are a tail cut short, and zeros at or before it are da
     defer sim.deinit();
     sim.mkdirDurable("/rec");
     const ops = sim.ops();
-    const seg = "/rec/c1/000001.skernerec";
+    const seg = "/rec/c1/000001.ravinerec";
     {
         var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
         defer scope.close();
@@ -2031,7 +1989,7 @@ test "a block whose bytes changed or were cut is refused to its readers, and so 
     var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
     defer scope.close();
     try writePadded(&scope, 1, 3000, prng.random(), null);
-    const seg = "/rec/c1/000001.skernerec";
+    const seg = "/rec/c1/000001.ravinerec";
     const good = try gpa.dupe(u8, sim.contents(seg).?);
     defer gpa.free(good);
     const page = struct {
@@ -2081,7 +2039,7 @@ test "a block whose bytes changed or were cut is refused to its readers, and so 
         var again: std.Random.DefaultPrng = .init(9);
         try writePadded(&forged, 1, 3000, again.random(), 1500);
     }
-    sim.writeDurable(seg, sim.contents("/forged/c1/000001.skernerec").?);
+    sim.writeDurable(seg, sim.contents("/forged/c1/000001.ravinerec").?);
     sim.writeDurable("/rec/c1/head", sim.contents("/forged/c1/head").?);
     try testing.expectEqual(Outcome.intact, (try verifyWithSys(gpa, &ops, "/rec/c1", 1)).outcome);
     var whole: std.ArrayList(u8) = .empty;
@@ -2190,7 +2148,7 @@ test "a byte changed in one block refuses the reads of that block alone: the blo
     try writePadded(&scope, 1, 3000, prng.random(), null);
     const blocks = scope.blocks.items;
     try testing.expect(blocks.len >= 5);
-    const seg = "/rec/c1/000001.skernerec";
+    const seg = "/rec/c1/000001.ravinerec";
     const good = try gpa.dupe(u8, sim.contents(seg).?);
     defer gpa.free(good);
     const Count = struct {

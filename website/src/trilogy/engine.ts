@@ -173,11 +173,11 @@ const ICONS: Record<string, string> = {
 const svgIcon = (name: string, size = 20, color = 'currentColor', sw = 1.85) =>
   `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;display:block" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 
-// The Fault Interlock (5A): two interlocking halves across a stepped NW->SE boundary.
-const SKERNE_MARK = (size = 48, ids: readonly string[] = []) => `
+// The Overhang r (R1): architectural lowercase `r` hood enclosing an isolated core in Clay.
+const RAVINE_MARK = (size = 48, ids: readonly string[] = []) => `
   <svg width="${size}" height="${size}" viewBox="8 8 48 48" aria-hidden="true">
-    <path ${ids[0] ? `id="${ids[0]}"` : ''} d="M11 16C11 13.24 13.24 11 16 11H48C50.76 11 53 13.24 53 16V35H39.24L27.24 23H11V16Z" fill="currentColor" />
-    <path ${ids[1] ? `id="${ids[1]}"` : ''} d="M11 29H24.76L36.76 41H53V48C53 50.76 50.76 53 48 53H16C13.24 53 11 50.76 11 48V29Z" fill="var(--accent)" />
+    <path ${ids[0] ? `id="${ids[0]}"` : ''} d="M11.2 29.2C11.2 16.8 19.6 10.4 32 10.4H50.8C51.8 10.4 52.4 11 52.4 12V20.4C52.4 21.4 51.8 22 50.8 22H33.2C26.4 22 22.8 25.2 22.8 31.6V52C22.8 53 22.2 53.6 21.2 53.6H12.8C11.8 53.6 11.2 53 11.2 52V29.2Z" fill="currentColor" />
+    <path ${ids[1] ? `id="${ids[1]}"` : ''} d="M30 35.2C30 31.6 32.4 29.2 36 29.2H50.8C51.8 29.2 52.4 29.8 52.4 30.8V52C52.4 53 51.8 53.6 50.8 53.6H31.6C30.6 53.6 30 53 30 52V35.2Z" fill="var(--accent)" />
   </svg>`;
 
 interface BuiltScene {
@@ -301,7 +301,7 @@ export class TrilogyEngine {
       reveal: (el, lt, at, opts) => this.reveal(el, lt, at, opts),
       beat: (el, lt, inAt, outAt, opts) => this.beat(el, lt, inAt, outAt, opts),
       svgIcon,
-      SKERNE_MARK,
+      RAVINE_MARK,
     };
   }
 

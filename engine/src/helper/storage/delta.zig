@@ -1,5 +1,5 @@
 //! The delta store: copy-before-write checkpoints of `disk.raw` on libkrun's write hook
-//! (`checkpoint-per-system-v2`, the trial `SiloCheckpoints`).
+//! (`checkpoint-per-system-v2`, the trial `RavineCheckpoints`).
 //!
 //! A checkpoint's moment swaps the open delta between two hook calls. After it, the first change
 //! to each block copies the bytes the block held at the moment into the open delta, data then

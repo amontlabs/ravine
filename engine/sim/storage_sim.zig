@@ -1,6 +1,6 @@
 //! The storage's simulator (`zig build storage-sim`): the helper's delta store, restores, forks
-//! and thinning on a simulated machine, against the rules of the trial `SiloCheckpoints` and the
-//! login rules of `SiloLoginIsolation` (`checkpoints-taken-on-their-own`, "Protocol model").
+//! and thinning on a simulated machine, against the rules of the trial `RavineCheckpoints` and the
+//! login rules of `RavineLoginIsolation` (`checkpoints-taken-on-their-own`, "Protocol model").
 //!
 //! A guest runs ext4 with a journal on the disk: it writes files, renews a login token into a
 //! new block and frees the old one, quotes the token in a transcript, discards and zeroes blocks,
@@ -41,7 +41,7 @@ const Kind = storage.delta.Kind;
 
 const bs = image.block_size;
 const disk_blocks = 48;
-const token = "SKERNETOK-";
+const token = "RAVINETOK-";
 const tokens = [_][]const u8{token};
 const login_ino = image.first_ino;
 const transcript_ino = image.first_ino + 1;

@@ -1,6 +1,6 @@
 {
   "name": "Merges and deploys held for your yes",
-  "what": "A set of rules you can switch on holds each merge into a default branch and each deploy for your answer. If the hold's limit passes first, it is refused as held and not answered. You can answer in Skerne's phone app.",
+  "what": "A set of rules you can switch on holds each merge into a default branch and each deploy for your answer. If the hold's limit passes first, it is refused as held and not answered. You can answer in Ravine's phone app.",
   "needs": [
     "worst-case-and-rule-sets",
     "held-requests-and-asks",
@@ -8,6 +8,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "A merge into the default branch and a deploy are the two actions people most want a say in, and a set that ships with Skerne saves writing those rules."
+    "why": "A merge into the default branch and a deploy are the two actions people most want a say in, and a set that ships with Ravine saves writing those rules."
   }
 }

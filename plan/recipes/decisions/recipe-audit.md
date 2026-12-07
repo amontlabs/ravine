@@ -2,14 +2,14 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. A new release of Claude Code comes out on a Monday. Skerne's
-recipes take it on Thursday, after Skerne has read what it changes in the computers they make.
+An agent's part, 22 November 2026. A new release of Claude Code comes out on a Monday. Ravine's
+recipes take it on Thursday, after Ravine has read what it changes in the computers they make.
 
 The options:
 
-- Pinned, with a wait of three days (recommended). Every version in Skerne's recipes is fixed, and a
+- Pinned, with a wait of three days (recommended). Every version in Ravine's recipes is fixed, and a
   release that is poisoned and pulled within three days never reaches you. A fix for a known
-  security hole skips the wait. It costs new versions three days late, and Skerne's own reading of
+  security hole skips the wait. It costs new versions three days late, and Ravine's own reading of
   every update.
 - The newest at each make. A computer gets the newest versions on the day it is made. It costs the
   exact rebuild, since two computers made a day apart differ, and a poisoned release reaches you the
@@ -53,8 +53,8 @@ builds it.
 ## Audit notes (December 2026)
 
 An agent's part, 2 December 2026, from
-`research/2026-12-02-wave4e-counter-and-recipes-security-audit`. You clone an open-source project whose repository holds a recipe, and an agent asks Skerne to
-test a change: its pieces and packages are built with nothing shown. Proposed, added: "A recipe Skerne
+`research/2026-12-02-wave4e-counter-and-recipes-security-audit`. You clone an open-source project whose repository holds a recipe, and an agent asks Ravine to
+test a change: its pieces and packages are built with nothing shown. Proposed, added: "A recipe Ravine
 did not ship and has not built before is shown, with what each part runs when it is installed, and
 built only with your yes; a change to it is shown as a difference." And: "A security fix skips the
 wait only when an advisory from someone other than the publisher names it."

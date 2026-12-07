@@ -14,7 +14,7 @@ after its file is removed, until it is unloaded or the user logs out (to measure
 The options:
 
 - Offer a restart (recommended). After a put-back that touches a place where things are started
-  later, Skerne says "a program started from these paths may still be running; restart main to end
+  later, Ravine says "a program started from these paths may still be running; restart main to end
   every process? [y/N]". A restart keeps the disk and the record, and ends every process, the
   agents' too. It costs the agents' running work, which is why it asks.
 - Say nothing. It costs a put-back that looks done and is undone again within seconds, by a

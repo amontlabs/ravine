@@ -1,7 +1,7 @@
 # gvproxy
 
 gvproxy is the network of a Linux computer on a Mac: one gvproxy per computer, holding the
-computer's virtual network, its DNS server and the connections it opens on the Mac. Skerne runs
+computer's virtual network, its DNS server and the connections it opens on the Mac. Ravine runs
 [gvisor-tap-vsock](https://github.com/containers/gvisor-tap-vsock) with the patches here.
 
 ## Base
@@ -28,7 +28,7 @@ leaves the patched tree in `DIR` for a build: `go build ./cmd/gvproxy`.
 | 0007 | `-outbound-deny`: addresses, CIDRs, `private`, `host`, `host-networks`, `all` |
 | 0008 | An embedder may open the Mac side of TCP connections itself |
 | 0009 | `-outbound-handoff`: every TCP connection goes to a unix socket after a PROXY v2 header; UDP and ICMP are dropped |
-| 0010 | `-sealed` and `-closed`, the two shorthands Skerne uses |
+| 0010 | `-sealed` and `-closed`, the two shorthands Ravine uses |
 | 0011 | `-listen-vfkit fd://N`: the link is a datagram socket the parent hands over |
 | 0012 | The link socket is connected to the VMM's address once known |
 | 0013 | 8 MiB buffers on the stream and hand-off sockets |
@@ -60,12 +60,12 @@ running gvproxy on a real socketpair.
   table would send by another interface is also refused before its socket is opened. Binding does
   not change what the Mac delivers to itself (`127.0.0.1`, its own addresses): the deny list
   covers those.
-- **Skerne's resolver only.** It refuses to start without `-dns-upstream`: a resolver the embedder
+- **Ravine's resolver only.** It refuses to start without `-dns-upstream`: a resolver the embedder
   names, or `none`. The Mac's resolver would send `.local` names to the local network, a VPN's
   domains to the VPN's resolver and PTR queries to the router.
 - **No IPv4 fragments.** The stack reassembles fragments, and a SYN cut after 8 bytes of its TCP
   header is dialled while a reader of single frames sees no connection. Every IPv4 fragment is
-  dropped before the stack. At the MTU Skerne sets (65,520) a computer needs none.
+  dropped before the stack. At the MTU Ravine sets (65,520) a computer needs none.
 - **Link from a descriptor only.** `-listen-vfkit unixgram://PATH` is refused: gvproxy would take
   the first process to send to the path as the computer's link.
 
@@ -99,7 +99,7 @@ Mac among them. The hand-off listener sizes its own end of each connection.
 
 The route lookup and socket binding of `-sealed` as a standalone Go package: the series'
 `pkg/outbound/egress_darwin.go` and `egress_other.go` under the package name `egress`
-(`verify-patches.sh` checks they match). Skerne's boundary, which dials the handed-off TCP
+(`verify-patches.sh` checks they match). Ravine's boundary, which dials the handed-off TCP
 connections, binds its sockets with the same `BindToDefault`.
 
 ```

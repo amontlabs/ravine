@@ -71,7 +71,7 @@ pub const ToolCall = struct {
 pub const ToolDeclared = struct {
     /// Its place among the tools the request turns on.
     index: u32,
-    /// Who runs it. `unknown` is a kind Skerne does not know.
+    /// Who runs it. `unknown` is a kind Ravine does not know.
     runs: tools.Runner,
     /// The provider's word for its kind: a `type`, or a key in Google's format. Empty for a tool
     /// the program defines by its name and input alone.

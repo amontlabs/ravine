@@ -5,7 +5,7 @@
 //!
 //! The program runs by its path, with its arguments as an array: no shell reads them. Its input
 //! is `/dev/null` and its error output is thrown away, so that nothing it says can reach the
-//! connection `skerne proxy` is part of. Its output is read to a buffer of a size given, and a
+//! connection `ravine proxy` is part of. Its output is read to a buffer of a size given, and a
 //! program that says more, or takes longer than `wait_ms`, is stopped and refused.
 
 const std = @import("std");
@@ -158,9 +158,9 @@ test "a program that fails, says too much, or cannot be run is refused" {
 
 test "no shell reads an argument: a command in it is only text" {
     var out: [16384]u8 = undefined;
-    const got = try run(testing.allocator, &out, "/usr/bin/ssh", &.{ "-F", "/dev/null", "-o", "SetEnv=A=$(id);|&`touch/tmp/skerne-ssh-injected`", "main" });
-    try testing.expect(std.mem.indexOf(u8, got, "setenv A=$(id);|&`touch/tmp/skerne-ssh-injected`") != null);
-    try testing.expect(std.c.access("/tmp/skerne-ssh-injected", 0) != 0);
+    const got = try run(testing.allocator, &out, "/usr/bin/ssh", &.{ "-F", "/dev/null", "-o", "SetEnv=A=$(id);|&`touch/tmp/ravine-ssh-injected`", "main" });
+    try testing.expect(std.mem.indexOf(u8, got, "setenv A=$(id);|&`touch/tmp/ravine-ssh-injected`") != null);
+    try testing.expect(std.c.access("/tmp/ravine-ssh-injected", 0) != 0);
 }
 
 test "too many arguments, or too many bytes of them, are refused before anything runs" {

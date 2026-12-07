@@ -3,10 +3,10 @@ import type { Painter } from './paint';
 import type { RGB } from './tokens';
 
 // =====================================================================================
-// The Fault Interlock (5A), Skerne's mark: a machined rounded square cleaved along a
-// stepped NW->SE boundary into two interlocking halves — upper half in ink, lower half
-// in Signal Vermilion. Coordinates are in the mark's own 64-unit box centred on (32, 32),
-// spanning 8..56 (half-width 24 units) so stage proportions stay constant across films.
+// The Overhang r (R1), Ravine's mark: an architectural lowercase `r` hood in ink
+// enclosing a concentric isolated core in Clay across a uniform negative-space channel.
+// Coordinates live in the mark's own 64-unit box centred on (32, 32), spanning 8..56
+// (half-width 24 units) so stage proportions stay constant across films.
 // =====================================================================================
 
 export const MARK_HALF = 24;
@@ -15,48 +15,56 @@ export const MARK_CORE = 8;
 
 type Poly = readonly (readonly [number, number])[];
 
-// Exact 5A Fault Interlock mapped from [11..53] (span 42, r=5) onto [8..56] (span 48, r=40/7).
-const R_CORNER = 40 / 7;
-const S = 48 / 42;
-const mapX = (x: number) => 32 + (x - 32) * S;
-const mapY = (y: number) => 32 + (y - 32) * S;
+// Exact R1 Overhang r mapped from [5.6..26.2] x [5.2..26.8] (height 21.6, centre 15.9, 16.0)
+// cleanly onto the 48-unit span [8..56] centred on (32, 32).
+const S = 48 / 21.6;
+const mapX = (x: number) => 32 + (x - 15.9) * S;
+const mapY = (y: number) => 32 + (y - 16.0) * S;
 
-function cornerArc(cx: number, cy: number, a0: number, a1: number, steps = 8): [number, number][] {
+function cubicCurve(
+  p0: [number, number],
+  p1: [number, number],
+  p2: [number, number],
+  p3: [number, number],
+  steps = 12,
+  skipFirst = false,
+): [number, number][] {
   const pts: [number, number][] = [];
-  for (let i = 0; i <= steps; i++) {
-    const a = lerp(a0, a1, i / steps);
-    pts.push([cx + Math.cos(a) * R_CORNER, cy + Math.sin(a) * R_CORNER]);
+  for (let i = skipFirst ? 1 : 0; i <= steps; i++) {
+    const t = i / steps;
+    const m = 1 - t;
+    const x = m * m * m * p0[0] + 3 * m * m * t * p1[0] + 3 * m * t * t * p2[0] + t * t * t * p3[0];
+    const y = m * m * m * p0[1] + 3 * m * m * t * p1[1] + 3 * m * t * t * p2[1] + t * t * t * p3[1];
+    pts.push([mapX(x), mapY(y)]);
   }
   return pts;
 }
 
-// Upper slab: top-left arc -> top-right arc -> right edge -> shear step NW -> left edge.
+// Outer `r` hood (immovable outside boundary).
 export const MARK_UPPER: Poly = [
-  ...cornerArc(8 + R_CORNER, 8 + R_CORNER, Math.PI, Math.PI * 1.5),
-  ...cornerArc(56 - R_CORNER, 8 + R_CORNER, Math.PI * 1.5, TAU),
-  [56, mapY(35)],
-  [mapX(39.24), mapY(35)],
-  [mapX(27.24), mapY(23)],
-  [8, mapY(23)],
+  ...cubicCurve([5.6, 14.6], [5.6, 8.4], [9.8, 5.2], [16.0, 5.2], 14, false),
+  ...cubicCurve([25.4, 5.2], [25.9, 5.2], [26.2, 5.5], [26.2, 6.0], 4, false),
+  ...cubicCurve([26.2, 10.2], [26.2, 10.7], [25.9, 11.0], [25.4, 11.0], 4, false),
+  ...cubicCurve([16.6, 11.0], [13.2, 11.0], [11.4, 12.6], [11.4, 15.8], 10, false),
+  ...cubicCurve([11.4, 26.0], [11.4, 26.5], [11.1, 26.8], [10.6, 26.8], 4, false),
+  ...cubicCurve([6.4, 26.8], [5.9, 26.8], [5.6, 26.5], [5.6, 26.0], 4, false),
 ];
 
-// Lower slab: left edge -> shear step SE -> right edge -> bottom-right arc -> bottom-left arc.
+// Inner isolated core (Clay).
 export const MARK_LOWER: Poly = [
-  [8, mapY(29)],
-  [mapX(24.76), mapY(29)],
-  [mapX(36.76), mapY(41)],
-  [56, mapY(41)],
-  ...cornerArc(56 - R_CORNER, 56 - R_CORNER, 0, Math.PI * 0.5),
-  ...cornerArc(8 + R_CORNER, 56 - R_CORNER, Math.PI * 0.5, Math.PI),
+  ...cubicCurve([15.0, 17.6], [15.0, 15.8], [16.2, 14.6], [18.0, 14.6], 10, false),
+  ...cubicCurve([25.4, 14.6], [25.9, 14.6], [26.2, 14.9], [26.2, 15.4], 4, false),
+  ...cubicCurve([26.2, 26.0], [26.2, 26.5], [25.9, 26.8], [25.4, 26.8], 4, false),
+  ...cubicCurve([15.8, 26.8], [15.3, 26.8], [15.0, 26.5], [15.0, 26.0], 4, false),
 ];
 
-/** Rounded-square outer hull of the mark, centred on the origin (span -24..24). */
+/** Outer silhouette hull of the R1 mark, centred on the origin (span ~-23..23 x -24..24). */
 const HULL: Poly = [
-  ...cornerArc(24 - R_CORNER, 24 - R_CORNER, 0, Math.PI * 0.5, 10),
-  ...cornerArc(-24 + R_CORNER, 24 - R_CORNER, Math.PI * 0.5, Math.PI, 10),
-  ...cornerArc(-24 + R_CORNER, -24 + R_CORNER, Math.PI, Math.PI * 1.5, 10),
-  ...cornerArc(24 - R_CORNER, -24 + R_CORNER, Math.PI * 1.5, TAU, 10),
-];
+  ...cubicCurve([5.6, 14.6], [5.6, 8.4], [9.8, 5.2], [16.0, 5.2], 16, false),
+  ...cubicCurve([25.4, 5.2], [25.9, 5.2], [26.2, 5.5], [26.2, 6.0], 4, false),
+  ...cubicCurve([26.2, 26.0], [26.2, 26.5], [25.9, 26.8], [25.4, 26.8], 4, false),
+  ...cubicCurve([6.4, 26.8], [5.9, 26.8], [5.6, 26.5], [5.6, 26.0], 4, false),
+].map(([x, y]) => [x - 32, y - 32] as const);
 
 const HULL_STEPS = 720;
 const HULL_R = new Float32Array(HULL_STEPS + 1);
@@ -79,7 +87,7 @@ for (let k = 0; k <= HULL_STEPS; k++) {
   HULL_R[k] = best;
 }
 
-/** Distance from the centre to the rounded-square hull along angle a, as a share of the half-width (1 on the axes). */
+/** Distance from the centre to the R1 outer hull along angle a, as a share of the half-width. */
 export function hullK(a: number) {
   const u = ((((a % TAU) + TAU) % TAU) / TAU) * HULL_STEPS;
   const k = Math.floor(u);
@@ -96,7 +104,7 @@ const inPoly = (x: number, y: number, P: Poly) => {
   return c;
 };
 
-/** n points spread evenly over one slab, in units relative to the mark's centre. */
+/** n points spread evenly over one part of the mark, in units relative to the mark's centre. */
 function fillPoly(P: Poly, n: number): [number, number][] {
   const grid = (d: number) => {
     const out: [number, number][] = [];
@@ -119,20 +127,20 @@ function fillPoly(P: Poly, n: number): [number, number][] {
 const targetCache = new Map<number, { upper: [number, number][]; lower: [number, number][] }>();
 
 /**
- * Where each agent lands when a swarm folds into the mark. The upper half of the crowd takes the
- * upper slab and the lower half takes the lower slab, sorted left-to-right so paths stay calm.
- * x and y are the agents' positions at the moment the fold starts; the result is in mark units.
+ * Where each agent lands when a swarm folds into the mark. Roughly 60% take the outer `r` hood
+ * and 40% take the isolated inner core (matching their area ratio so density stays even).
  */
 export function markSlots(x: Float32Array, y: Float32Array, n: number) {
   let cache = targetCache.get(n);
   if (!cache) {
-    const half = Math.floor(n / 2);
-    cache = { upper: fillPoly(MARK_UPPER, half), lower: fillPoly(MARK_LOWER, n - half) };
+    const outerCount = Math.round(n * 0.6);
+    cache = { upper: fillPoly(MARK_UPPER, outerCount), lower: fillPoly(MARK_LOWER, n - outerCount) };
     targetCache.set(n, cache);
   }
   const tx = new Float32Array(x.length);
   const ty = new Float32Array(x.length);
-  const idx = Array.from({ length: n }, (_, i) => i).sort((a, b) => y[a] - y[b]);
+  // Agents closer to upper-left take the outer `r` hood; lower-right take the inner core.
+  const idx = Array.from({ length: n }, (_, i) => i).sort((a, b) => (x[a] + y[a]) - (x[b] + y[b]));
   const halves = [idx.slice(0, cache.upper.length), idx.slice(cache.upper.length)];
   [cache.upper, cache.lower].forEach((T, h) => {
     const pts = halves[h].sort((a, b) => x[a] - x[b]);
@@ -163,7 +171,7 @@ function paintPoly(P: Painter, cx: number, cy: number, s: number, poly: Poly, co
 
 /**
  * The outside control bead: a filled disc of radius r during the film, dissolving smoothly into the
- * Signal Vermilion lower slab as morph reaches 1 during the closing fold.
+ * Clay inner core as morph reaches 1 during the closing fold.
  */
 export function paintControlBead(P: Painter, x: number, y: number, r: number, morph: number, color: RGB, alpha: number) {
   const a = alpha * (1 - morph);
@@ -176,7 +184,7 @@ export function paintControlBead(P: Painter, x: number, y: number, r: number, mo
   c.globalAlpha = 1;
 }
 
-/** The full Fault Interlock mark: upper slab in ink, lower slab in Signal Vermilion. r is half-width in pixels. */
+/** The full Overhang r mark: outer hood in ink, inner core in Clay. r is half-width in pixels. */
 export function paintMark(P: Painter, cx: number, cy: number, r: number, ink: RGB, accent: RGB, alpha: number) {
   const s = r / MARK_HALF;
   paintPoly(P, cx, cy, s, MARK_UPPER, ink, alpha);

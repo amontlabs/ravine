@@ -16,10 +16,10 @@ The options:
 - Your places, under your credential (recommended). The boundary reads each request that writes on
   seven upload hosts: github.com, api.github.com, uploads.github.com, gist.github.com, ghcr.io,
   storage.googleapis.com, www.googleapis.com, and each bucket's own host. An upload passes only to a
-  place in the accounts you named, and only under a Skerne placeholder or a credential the host says
+  place in the accounts you named, and only under a Ravine placeholder or a credential the host says
   is yours. All four sends above are refused. Measured on real `git`, `gh`, `docker`, `gcloud` and
   `gsutil` uploads: 19 of 19 uploads to someone else stopped, none of your 5. It costs reading those
-  hosts, each a place where a program can refuse Skerne's certificate; a write Skerne cannot place is
+  hosts, each a place where a program can refuse Ravine's certificate; a write Ravine cannot place is
   held; and you name your accounts once.
 - Your places, whatever the credential. The same reading, without asking the host whose credential
   it is. It stops 15 of 19, and lets through the issue in your public repository, which is
@@ -41,7 +41,7 @@ refused by the place and carried nothing a credential rule could refuse.
 It challenges `ending-the-encrypted-connection` ("Every other connection passes encrypted and
 unread") for these seven hosts, as #350 did for github.com.
 
-Where you name your accounts is open. Skerne can propose the list from the secrets you give, by
+Where you name your accounts is open. Ravine can propose the list from the secrets you give, by
 asking each host whose credential it is and which buckets it reaches, for you to confirm in the
 first run.
 

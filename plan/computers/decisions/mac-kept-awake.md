@@ -10,7 +10,7 @@ The options:
 
 - Hold the Mac awake while a computer runs on power, and say what it cannot do (recommended). A
   power assertion keeps the Mac from idle sleep. A closed lid still sleeps unless an external
-  display is attached, so Skerne says so. Each sleep and wake is in the record. It costs power at
+  display is attached, so Ravine says so. Each sleep and wake is in the record. It costs power at
   night.
 - Leave it to you. It costs every first night of someone who did not change their energy settings.
 - Hold it awake on battery too. It costs a drained battery.

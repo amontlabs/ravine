@@ -7,7 +7,7 @@ export const STATE_MAX_AGE = 10 * 60;
 export const HINT_COOKIE = 'workshop-hint';
 
 function keyFor(secret, purpose) {
-  return Buffer.from(hkdfSync('sha256', secret, Buffer.alloc(0), `skerne-workshop ${purpose} v1`, 32));
+  return Buffer.from(hkdfSync('sha256', secret, Buffer.alloc(0), `ravine-workshop ${purpose} v1`, 32));
 }
 
 export function seal(secret, purpose, value) {

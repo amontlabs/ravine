@@ -10,7 +10,7 @@ O="$1"; shift; mkdir -p "$O"
 for k in "$@"; do
   n="c-$k"; vm_clone "$n"; vm_net "$n"; vm_boot "$n" "$k"
   vm_wait "$n" 300 > /dev/null || { echo "$k: no boot"; continue; }
-  vm_ssh "$n" 'bash -s' < "$R/../2026-11-30-silo-kernel-benchmark/scripts/guest-compat.sh" > "$O/compat-$k.txt" 2>&1
+  vm_ssh "$n" 'bash -s' < "$R/../2026-11-30-ravine-kernel-benchmark/scripts/guest-compat.sh" > "$O/compat-$k.txt" 2>&1
   vm_ssh "$n" 'sudo dmesg' < /dev/null > "$O/dmesg-$k.txt" 2>&1
   vm_ctl "$n" ring > "$O/ring-$k.json" 2>/dev/null
   vm_stop "$n"; rm -rf "$B/vm/$n"

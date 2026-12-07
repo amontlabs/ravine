@@ -88,7 +88,7 @@ test('a statement changed on one branch of an octopus merge is refused', async (
     git(root, 'checkout', '-q', 'main');
     git(root, 'checkout', '-q', '-b', 'b');
     const words = readJson(root, 'words.json');
-    words[0] = { ...words[0], means: 'Anything Skerne likes.' };
+    words[0] = { ...words[0], means: 'Anything Ravine likes.' };
     writeJson(root, 'words.json', words);
     commit(root, 'Plan: reword computer');
     git(root, 'checkout', '-q', 'main');
@@ -99,8 +99,8 @@ test('a statement changed on one branch of an octopus merge is refused', async (
 
 test('a verdict spelled with a Unicode escape, or hidden behind a repeated key, fails the canonical form', async () => {
   for (const spelled of [
-    '{\n  "asks": "Which VM engine runs Linux computers, on a Mac and on a Linux host?",\n  "answer": "libkrun, with Skerne\'s own patches on top.",\n  "\\u0076erdict": "take"\n}\n',
-    '{\n  "asks": "Which VM engine runs Linux computers, on a Mac and on a Linux host?",\n  "answer": "libkrun, with Skerne\'s own patches on top.",\n  "verdict": "take",\n  "by": "agents",\n  "by": null\n}\n',
+    '{\n  "asks": "Which VM engine runs Linux computers, on a Mac and on a Linux host?",\n  "answer": "libkrun, with Ravine\'s own patches on top.",\n  "\\u0076erdict": "take"\n}\n',
+    '{\n  "asks": "Which VM engine runs Linux computers, on a Mac and on a Linux host?",\n  "answer": "libkrun, with Ravine\'s own patches on top.",\n  "verdict": "take",\n  "by": "agents",\n  "by": null\n}\n',
   ]) {
     await withRepo(async (root) => {
       writeFileSync(join(root, 'plan', LINUX), spelled);

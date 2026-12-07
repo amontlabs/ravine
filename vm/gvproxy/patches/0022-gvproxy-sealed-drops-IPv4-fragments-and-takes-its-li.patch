@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Silo <silo@localhost>
+From: Ravine <ravine@localhost>
 Date: Wed, 2 Dec 2026 19:48:52 +0100
 Subject: [PATCH 22/22] gvproxy: -sealed drops IPv4 fragments and takes its
  link only as fd://N
@@ -10,7 +10,7 @@ dialled, while a reader of single frames (a relay writing connection
 facts, the guest kernel's egress report) finds no TCP header and records
 nothing. -sealed and -closed now drop every IPv4 fragment at the switch,
 before the stack or another guest sees it. A computer needs none at the
-MTU Silo sets. Connection facts taken at the hand-off are taken after
+MTU Ravine sets. Connection facts taken at the hand-off are taken after
 reassembly in any mode; a test shows the hand-off asked with the
 reassembled SYN's source port.
 
@@ -136,7 +136,7 @@ index 00000000..d7a4b6ee
 +}
 +
 +// The stack reassembles a SYN cut into fragments, with no minimum size for the first one, before
-+// the TCP forwarder sees it. So the hand-off, which Silo's boundary receives, is asked to dial
++// the TCP forwarder sees it. So the hand-off, which Ravine's boundary receives, is asked to dial
 +// the reassembled connection with its real source port: connection facts taken there are taken
 +// after reassembly, whatever a reader of single frames saw. Overlapping fragments are refused.
 +func TestHandoffSeesReassembledSYN(t *testing.T) {

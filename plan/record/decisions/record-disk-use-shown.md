@@ -12,4 +12,4 @@ The options:
 - In the settings, beside its limit. Disk shows computers only. It costs a second place to look when
   disk is short.
 
-Recommended: in Disk. When disk is short you want everything Skerne takes in one place.
+Recommended: in Disk. When disk is short you want everything Ravine takes in one place.

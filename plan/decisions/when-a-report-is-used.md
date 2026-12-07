@@ -1,6 +1,6 @@
 # Facts before reports
 
-polarzero said this on 20 November 2026, about how Skerne knows which process wrote a file: as many
+polarzero said this on 20 November 2026, about how Ravine knows which process wrote a file: as many
 facts as possible, which cannot be tampered with, and as few reports as possible, used only for
 what can be known only from inside the computer.
 

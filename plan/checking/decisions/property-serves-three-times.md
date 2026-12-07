@@ -4,7 +4,7 @@
 
 An agent's part, 22 November 2026. A promise reads: "A restore changes only what is inside the
 computer. The record, what was spent, the rules and precautions, and what was granted or taken back
-stay as they are." The site shows that sentence. Skerne's tests replay a million made-up histories
+stay as they are." The site shows that sentence. Ravine's tests replay a million made-up histories
 against it, and a test that attacks a real computer tries to make a restore bring back a secret you
 took back.
 

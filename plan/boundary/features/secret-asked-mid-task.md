@@ -3,8 +3,8 @@
 ## The choice
 
 An agent's part, 22 November 2026. An agent deploying your site finds it has no Cloudflare token. It
-runs the `skerne` command to ask for one by name. You get an ask that shows the name and the hosts the
-secret would be sent to. You type the value in Skerne, and the agent gets a placeholder.
+runs the `ravine` command to ask for one by name. You get an ask that shows the name and the hosts the
+secret would be sent to. You type the value in Ravine, and the agent gets a placeholder.
 
 The options:
 
@@ -12,7 +12,7 @@ The options:
   computer. It costs a new thing agents can ask you: one can ask again and again, and one can
   propose hosts of its own choosing, so the ask has to show the hosts plainly and you have to read
   them.
-- Leave it out. You notice the agent is stuck, open Skerne and add the secret yourself. It costs
+- Leave it out. You notice the agent is stuck, open Ravine and add the secret yourself. It costs
   waiting, and the risk that you paste the value into the chat because that is quicker.
 
 Recommended: build it. You suggested it, it is a small step once secrets are held outside and asks
@@ -20,14 +20,14 @@ exist, and it removes the main reason a secret ends up in a conversation.
 
 ## polarzero's words (21 November 2026)
 
-> Stuff such as asking a secret for instance could just be a skerne tool shouldn't be?
+> Stuff such as asking a secret for instance could just be a ravine tool shouldn't be?
 
-So the agent asks with a tool of the `skerne` command inside the computer, and the answer comes from
-you in Skerne's prompt. The `skerne` command so far only reads (`skerne-command-reads-the-app`); this adds
+So the agent asks with a tool of the `ravine` command inside the computer, and the answer comes from
+you in Ravine's prompt. The `ravine` command so far only reads (`ravine-command-reads-the-app`); this adds
 asks to it.
 
 From the list of smaller features polarzero put on the roadmap on 21 November 2026. polarzero's
-words on the list are in `what-ships-with-skerne`.
+words on the list are in `what-ships-with-ravine`.
 
 ## An agent's notes
 
@@ -38,5 +38,5 @@ words on the list are in `what-ships-with-skerne`.
   those hosts (`what-an-ask-shows`). The agent proposes them and you decide.
 - Bad paths to design: you do not answer, and the agent is told so. You type a wrong value. An agent
   asks again and again (`full-access-inside`: nothing prompts per command inside).
-- No tool of an extension grants (`what-an-extension-never-does`). So this is part of Skerne and not
+- No tool of an extension grants (`what-an-extension-never-does`). So this is part of Ravine and not
   an extension.

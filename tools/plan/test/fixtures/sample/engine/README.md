@@ -4,8 +4,8 @@ What runs the computers, and what it is built with.
 
 ## For
 
-To run each computer on a VM engine that Skerne controls, so that everything that crosses its
-boundary passes through Skerne.
+To run each computer on a VM engine that Ravine controls, so that everything that crosses its
+boundary passes through Ravine.
 
 ## Why it is so
 

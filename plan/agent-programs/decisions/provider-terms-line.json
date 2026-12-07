@@ -1,4 +1,4 @@
 {
-  "asks": "Does Skerne refuse to build what helps get around a provider's terms?",
-  "answer": "Yes. Skerne builds nothing whose purpose is to get around a provider's terms, such as rotating accounts to escape a usage limit or sharing one subscription between people. Where Skerne is not sure what the terms allow, it asks the provider before building, as `anthropic-reads-intermediate` does. What you do with your own accounts inside your computers is yours: Skerne neither checks it nor prevents it."
+  "asks": "Does Ravine refuse to build what helps get around a provider's terms?",
+  "answer": "Yes. Ravine builds nothing whose purpose is to get around a provider's terms, such as rotating accounts to escape a usage limit or sharing one subscription between people. Where Ravine is not sure what the terms allow, it asks the provider before building, as `anthropic-reads-intermediate` does. What you do with your own accounts inside your computers is yours: Ravine neither checks it nor prevents it."
 }

@@ -1,7 +1,7 @@
-//! The C interface of the client (`engine-client`, `mvp-api`), as `include/skerne_client.h`
+//! The C interface of the client (`engine-client`, `mvp-api`), as `include/ravine_client.h`
 //! declares it: handles are ids checked on every call, never pointers; every buffer handed out
-//! is an owned copy, registered here and freed once with `skerne_buf_free`; every call returns its
-//! own status. The root of `libskerne_client`.
+//! is an owned copy, registered here and freed once with `ravine_buf_free`; every call returns its
+//! own status. The root of `libravine_client`.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -15,10 +15,10 @@ const Client = client_mod.Client;
 const ReadClient = client_mod.ReadClient;
 const Follower = client_mod.Follower;
 
-pub const SkerneStr = extern struct { ptr: ?[*]const u8, len: usize };
-pub const SkerneBuf = extern struct { ptr: ?[*]u8, len: usize };
-pub const SkerneStatus = extern struct { code: i32, message: SkerneBuf };
-pub const SkerneAccepted = extern struct {
+pub const RavineStr = extern struct { ptr: ?[*]const u8, len: usize };
+pub const RavineBuf = extern struct { ptr: ?[*]u8, len: usize };
+pub const RavineStatus = extern struct { code: i32, message: RavineBuf };
+pub const RavineAccepted = extern struct {
     op: u64,
     computer: u64,
     secret: u64,
@@ -28,19 +28,19 @@ pub const SkerneAccepted = extern struct {
     host_port: u16,
     /// For `secrets.add` and `secrets.attach`: what the engine holds of the secret, as
     /// `{"v":3,...}`, owned by the caller; `{NULL, 0}` for the other calls.
-    details_json: SkerneBuf,
+    details_json: RavineBuf,
 };
-pub const SkerneClient = u64;
-pub const SkerneOptI64 = extern struct { present: bool, value: i64 };
-pub const SkerneOptU32 = extern struct { present: bool, value: u32 };
-pub const SkerneOptU64 = extern struct { present: bool, value: u64 };
-pub const SkerneFollow = extern struct {
+pub const RavineClient = u64;
+pub const RavineOptI64 = extern struct { present: bool, value: i64 };
+pub const RavineOptU32 = extern struct { present: bool, value: u32 };
+pub const RavineOptU64 = extern struct { present: bool, value: u64 };
+pub const RavineFollow = extern struct {
     kind: i32,
     history_hi: u64,
     history_lo: u64,
     seq: u64,
     events: u32,
-    events_json: SkerneBuf,
+    events_json: RavineBuf,
 };
 
 /// The client's own failures, after the engine's (`api.ErrorCode`), which keep their numbers.
@@ -58,7 +58,7 @@ pub const Code = enum(i32) {
     socket_path_too_long = 1010,
     /// The engine was rebuilt with another history than the one the handle opened on. The
     /// handle stays open and fails every call but a follow or a snapshot: the caller closes it
-    /// with `skerne_client_close` and opens a new one, which works in the new history.
+    /// with `ravine_client_close` and opens a new one, which works in the new history.
     history_changed = 1011,
 };
 
@@ -73,13 +73,13 @@ const Entry = struct {
     /// Guards `follower` being set, `shown` and `owes_resync`; never held while waiting for the
     /// engine.
     follow_mutex: sys.Mutex = .{},
-    /// Lets one `skerne_engine_follow` at a time use the follower: wait on its connection, connect
+    /// Lets one `ravine_engine_follow` at a time use the follower: wait on its connection, connect
     /// it again and apply what came, all without `follow_mutex`.
     wait_mutex: sys.Mutex = .{},
     data: []u8,
     client: *Client,
     follower: ?*Follower = null,
-    /// What `skerne_engine_snapshot` hands out: the state the follower showed when the last follow
+    /// What `ravine_engine_snapshot` hands out: the state the follower showed when the last follow
     /// ended, or when it was made, taken by the core's follower as every state a client shows
     /// is. Set with `follower`.
     shown: ?*engine.core.projection.Follower = null,
@@ -99,7 +99,7 @@ const Connecting = struct {
 const Global = struct {
     mutex: sys.Mutex = .{},
     initialized: bool = false,
-    /// `skerne_client_deinit` is under way: no handle is opened or used.
+    /// `ravine_client_deinit` is under way: no handle is opened or used.
     shutting_down: bool = false,
     gpa: std.mem.Allocator = undefined,
     /// Handles are never issued twice, across every `init` and `deinit`.
@@ -116,13 +116,13 @@ const Global = struct {
 var g: Global = .{};
 var allocator_override: ?std.mem.Allocator = null;
 
-/// Makes the next `skerne_client_init` use `a`, for tests that check every byte is freed.
+/// Makes the next `ravine_client_init` use `a`, for tests that check every byte is freed.
 pub fn useAllocator(a: ?std.mem.Allocator) void {
     allocator_override = a;
 }
 
 /// How many calls hold the handle `h` now, for tests: 0 for a handle the table does not hold.
-pub fn callsIn(h: SkerneClient) u32 {
+pub fn callsIn(h: RavineClient) u32 {
     g.mutex.lock();
     defer g.mutex.unlock();
     const e = g.handles.get(h) orelse return 0;
@@ -140,20 +140,20 @@ pub fn liveBuffers() usize {
 // Statuses and buffers
 // ---------------------------------------------------------------------------------------------
 
-const empty_buf: SkerneBuf = .{ .ptr = null, .len = 0 };
+const empty_buf: RavineBuf = .{ .ptr = null, .len = 0 };
 
-fn ok() SkerneStatus {
+fn ok() RavineStatus {
     return .{ .code = 0, .message = empty_buf };
 }
 
 /// Copies `bytes` into a buffer the caller owns.
-fn newBuf(bytes: []const u8) error{OutOfMemory}!SkerneBuf {
+fn newBuf(bytes: []const u8) error{OutOfMemory}!RavineBuf {
     g.mutex.lock();
     defer g.mutex.unlock();
     return newBufLocked(bytes);
 }
 
-fn newBufLocked(bytes: []const u8) error{OutOfMemory}!SkerneBuf {
+fn newBufLocked(bytes: []const u8) error{OutOfMemory}!RavineBuf {
     // A stopping library frees every buffer it holds before a call it woke returns: a buffer
     // made then would reach its caller freed. The call's status goes without a message.
     if (!g.initialized or g.shutting_down) return error.OutOfMemory;
@@ -166,35 +166,35 @@ fn newBufLocked(bytes: []const u8) error{OutOfMemory}!SkerneBuf {
 }
 
 /// Hands `owned`, allocated with the library's allocator, to the caller.
-fn adoptBuf(owned: []u8) error{OutOfMemory}!SkerneBuf {
+fn adoptBuf(owned: []u8) error{OutOfMemory}!RavineBuf {
     defer g.gpa.free(owned);
     return newBuf(owned);
 }
 
 /// The status of a failure of the library itself, with no message: for a moment when a message
 /// cannot be made, the library's lock being held or the library stopped.
-fn bare(code: Code) SkerneStatus {
+fn bare(code: Code) RavineStatus {
     return .{ .code = @backingInt(code), .message = empty_buf };
 }
 
 const out_of_memory = "out_of_memory";
 
-fn noMemory() SkerneStatus {
+fn noMemory() RavineStatus {
     return failCode(.out_of_memory, out_of_memory);
 }
 
-fn fail(code: i32, text: []const u8) SkerneStatus {
+fn fail(code: i32, text: []const u8) RavineStatus {
     const message = newBuf(text) catch |err| switch (err) {
         error.OutOfMemory => empty_buf,
     };
     return .{ .code = code, .message = message };
 }
 
-fn failCode(code: Code, text: []const u8) SkerneStatus {
+fn failCode(code: Code, text: []const u8) RavineStatus {
     return fail(@backingInt(code), text);
 }
 
-fn refused(code: api.ErrorCode) SkerneStatus {
+fn refused(code: api.ErrorCode) RavineStatus {
     return fail(@intCast(@backingInt(code)), @tagName(code));
 }
 
@@ -202,7 +202,7 @@ fn refused(code: api.ErrorCode) SkerneStatus {
 const CallError = client_mod.Error || error{HandleClosed};
 
 /// The status of each failure. One the engine also names keeps the engine's number.
-fn fromError(err: CallError) SkerneStatus {
+fn fromError(err: CallError) RavineStatus {
     return switch (err) {
         error.EngineUnreachable => refused(.engine_unreachable),
         error.VersionUnsupported => refused(.version_unsupported),
@@ -226,12 +226,12 @@ fn lockCall(e: *Entry) error{HandleClosed}!void {
     }
 }
 
-fn invalidArg(text: []const u8) SkerneStatus {
+fn invalidArg(text: []const u8) RavineStatus {
     return failCode(.invalid_argument, text);
 }
 
 /// The text of a borrowed string, or null when it points nowhere but says it has bytes.
-fn strOf(s: SkerneStr) ?[]const u8 {
+fn strOf(s: RavineStr) ?[]const u8 {
     const p = s.ptr orelse return if (s.len == 0) "" else null;
     return p[0..s.len];
 }
@@ -240,7 +240,7 @@ fn strOf(s: SkerneStr) ?[]const u8 {
 // Handles
 // ---------------------------------------------------------------------------------------------
 
-fn acquire(h: u64, status: *SkerneStatus) ?*Entry {
+fn acquire(h: u64, status: *RavineStatus) ?*Entry {
     g.mutex.lock();
     defer g.mutex.unlock();
     if (!g.initialized or g.shutting_down) {
@@ -257,7 +257,7 @@ fn acquire(h: u64, status: *SkerneStatus) ?*Entry {
 
 /// The status for a handle the table does not hold: one the library closed, or one it never
 /// issued. Called with `g.mutex` held.
-fn unknownHandleLocked(h: u64) SkerneStatus {
+fn unknownHandleLocked(h: u64) RavineStatus {
     const code: Code = if (h != 0 and h < g.next_handle) .handle_closed else .invalid_handle;
     const message = newBufLocked(@tagName(code)) catch |err| switch (err) {
         error.OutOfMemory => empty_buf,
@@ -313,7 +313,7 @@ fn destroyEntry(e: *Entry) void {
 // Start, stop, buffers and handles
 // ---------------------------------------------------------------------------------------------
 
-pub export fn skerne_client_init() SkerneStatus {
+pub export fn ravine_client_init() RavineStatus {
     g.mutex.lock();
     defer g.mutex.unlock();
     if (g.initialized) return .{ .code = @backingInt(Code.already_initialized), .message = empty_buf };
@@ -327,7 +327,7 @@ pub export fn skerne_client_init() SkerneStatus {
     return ok();
 }
 
-pub export fn skerne_client_deinit() SkerneStatus {
+pub export fn ravine_client_deinit() RavineStatus {
     g.mutex.lock();
     defer g.mutex.unlock();
     if (!g.initialized or g.shutting_down) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
@@ -358,7 +358,7 @@ pub export fn skerne_client_deinit() SkerneStatus {
     return ok();
 }
 
-pub export fn skerne_buf_free(buf: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_buf_free(buf: ?*RavineBuf) RavineStatus {
     const b = buf orelse return invalidArg("buf is NULL");
     const p = b.ptr orelse {
         if (b.len == 0) return ok();
@@ -386,7 +386,7 @@ pub export fn skerne_buf_free(buf: ?*SkerneBuf) SkerneStatus {
     return ok();
 }
 
-pub export fn skerne_client_open(data_dir: SkerneStr, out: ?*SkerneClient) SkerneStatus {
+pub export fn ravine_client_open(data_dir: RavineStr, out: ?*RavineClient) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = 0;
     const data = strOf(data_dir) orelse return invalidArg("data_dir");
@@ -434,7 +434,7 @@ pub export fn skerne_client_open(data_dir: SkerneStr, out: ?*SkerneClient) Skern
     return ok();
 }
 
-pub export fn skerne_client_close(h: SkerneClient) SkerneStatus {
+pub export fn ravine_client_close(h: RavineClient) RavineStatus {
     g.mutex.lock();
     defer g.mutex.unlock();
     if (!g.initialized or g.shutting_down) return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
@@ -455,7 +455,7 @@ fn optId(raw: anytype) u64 {
     return if (raw) |id| @backingInt(id) else 0;
 }
 
-/// What an accepted call returned, as the fields of `SkerneAccepted`: each absent unless the call
+/// What an accepted call returned, as the fields of `RavineAccepted`: each absent unless the call
 /// names it. `details_json` is this, written out, for the calls about a secret.
 const Details = struct {
     op: ?api.OperationId = null,
@@ -493,7 +493,7 @@ fn aboutSecret(a: *const api.Accepted) bool {
     };
 }
 
-fn acceptedOf(d: *const Details) SkerneAccepted {
+fn acceptedOf(d: *const Details) RavineAccepted {
     return .{
         .op = optId(d.op),
         .computer = optId(d.computer),
@@ -509,14 +509,14 @@ fn acceptedOf(d: *const Details) SkerneAccepted {
 /// Clears `out` before a call checks what it was given: a call refused before it reaches the
 /// engine leaves it as `mutate` leaves every other failed call, with no field filled and no
 /// buffer handed out.
-fn clearAccepted(out: ?*SkerneAccepted) void {
-    if (out) |o| o.* = std.mem.zeroes(SkerneAccepted);
+fn clearAccepted(out: ?*RavineAccepted) void {
+    if (out) |o| o.* = std.mem.zeroes(RavineAccepted);
 }
 
-fn mutate(h: SkerneClient, out: ?*SkerneAccepted, c: *const api.MutationCall) SkerneStatus {
+fn mutate(h: RavineClient, out: ?*RavineAccepted, c: *const api.MutationCall) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
-    o.* = std.mem.zeroes(SkerneAccepted);
-    var st: SkerneStatus = undefined;
+    o.* = std.mem.zeroes(RavineAccepted);
+    var st: RavineStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     defer release(e);
     lockCall(e) catch |err| return fromError(err);
@@ -537,7 +537,7 @@ fn mutate(h: SkerneClient, out: ?*SkerneAccepted, c: *const api.MutationCall) Sk
     }
 }
 
-fn jsonBuf(comptime T: type, v: *const T) error{OutOfMemory}!SkerneBuf {
+fn jsonBuf(comptime T: type, v: *const T) error{OutOfMemory}!RavineBuf {
     var aw: std.Io.Writer.Allocating = .init(g.gpa);
     defer aw.deinit();
     var jw: json.Stringify = .{ .writer = &aw.writer };
@@ -549,7 +549,7 @@ fn jsonBuf(comptime T: type, v: *const T) error{OutOfMemory}!SkerneBuf {
 }
 
 /// Hands `v` to the caller as JSON.
-fn handOut(o: *SkerneBuf, comptime T: type, v: *const T) SkerneStatus {
+fn handOut(o: *RavineBuf, comptime T: type, v: *const T) RavineStatus {
     o.* = jsonBuf(T, v) catch |err| switch (err) {
         error.OutOfMemory => return noMemory(),
     };
@@ -557,7 +557,7 @@ fn handOut(o: *SkerneBuf, comptime T: type, v: *const T) SkerneStatus {
 }
 
 /// Hands `text` to the caller as it is.
-fn handOutText(o: *SkerneBuf, text: []const u8) SkerneStatus {
+fn handOutText(o: *RavineBuf, text: []const u8) RavineStatus {
     o.* = newBuf(text) catch |err| switch (err) {
         error.OutOfMemory => return noMemory(),
     };
@@ -565,10 +565,10 @@ fn handOutText(o: *SkerneBuf, text: []const u8) SkerneStatus {
 }
 
 /// A read answered with one reply, handed out as the JSON of the reply's value.
-fn readJson(h: SkerneClient, out: ?*SkerneBuf, c: *const api.ReadCall) SkerneStatus {
+fn readJson(h: RavineClient, out: ?*RavineBuf, c: *const api.ReadCall) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
-    var st: SkerneStatus = undefined;
+    var st: RavineStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     defer release(e);
     lockCall(e) catch |err| return fromError(err);
@@ -585,13 +585,13 @@ fn readJson(h: SkerneClient, out: ?*SkerneBuf, c: *const api.ReadCall) SkerneSta
 }
 
 /// Hands the value of the reply `r`, of case `tag`, to the caller as JSON.
-fn replyOut(o: *SkerneBuf, r: *api.ReadReply, comptime tag: std.meta.Tag(api.ReadReply)) SkerneStatus {
+fn replyOut(o: *RavineBuf, r: *api.ReadReply, comptime tag: std.meta.Tag(api.ReadReply)) RavineStatus {
     return handOut(o, @FieldType(api.ReadReply, @tagName(tag)), api.caseOf(api.ReadReply, @tagName(tag), r));
 }
 
 /// Writes every page of a paged read as `{"v":3,"rows":[...]}`. Returns the status to hand
 /// back when the engine or the protocol stops the read, null once every page is written.
-fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply)) json.Error!?SkerneStatus {
+fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply)) json.Error!?RavineStatus {
     const P = client_mod.Pages(tag);
     try jw.beginObject();
     try jw.objectField("v");
@@ -610,10 +610,10 @@ fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, first: api.ReadCall, co
 }
 
 /// A paged read, every page of it, handed out as `{"v":3,"rows":[...]}`.
-fn readAllRows(h: SkerneClient, out: ?*SkerneBuf, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply)) SkerneStatus {
+fn readAllRows(h: RavineClient, out: ?*RavineBuf, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply)) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
-    var st: SkerneStatus = undefined;
+    var st: RavineStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     defer release(e);
     lockCall(e) catch |err| return fromError(err);
@@ -629,7 +629,7 @@ fn readAllRows(h: SkerneClient, out: ?*SkerneBuf, first: api.ReadCall, comptime 
     return handOutText(o, aw.written());
 }
 
-fn nameOf(s: SkerneStr) ?api.ComputerName {
+fn nameOf(s: RavineStr) ?api.ComputerName {
     return api.ComputerName.init(strOf(s) orelse return null) catch |err| switch (err) {
         error.TooLong => null,
     };
@@ -641,7 +641,7 @@ fn modeOf(raw: i32) ?api.NetworkMode {
 
 // engine ---------------------------------------------------------------------------------------
 
-pub export fn skerne_engine_status(h: SkerneClient, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_engine_status(h: RavineClient, out: ?*RavineBuf) RavineStatus {
     const c: api.ReadCall = .{ .engine = .status };
     return readJson(h, out, &c);
 }
@@ -712,13 +712,13 @@ fn followerOf(e: *Entry) (client_mod.Error || error{HandleClosed})!struct { f: *
 }
 
 /// The whole state the client holds, at the history and number its follower is at: what
-/// `skerne_engine_follow` then hands out is every event after it. It is always a state the engine
+/// `ravine_engine_follow` then hands out is every event after it. It is always a state the engine
 /// had: the follower never shows part of an input, even after one it could not apply. Once the
 /// follower is made, it waits for no engine: a follow that connects again holds it up for nothing.
-pub export fn skerne_engine_snapshot(h: SkerneClient, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_engine_snapshot(h: RavineClient, out: ?*RavineBuf) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
-    var st: SkerneStatus = undefined;
+    var st: RavineStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     defer release(e);
     if (@atomicLoad(bool, &e.closed, .acquire)) return failCode(.handle_closed, "handle_closed");
@@ -735,12 +735,12 @@ pub export fn skerne_engine_snapshot(h: SkerneClient, out: ?*SkerneBuf) SkerneSt
     return ok();
 }
 
-pub export fn skerne_engine_follow(h: SkerneClient, timeout_ms: i32, out: ?*SkerneFollow) SkerneStatus {
+pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*RavineFollow) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = .{ .kind = follow_none, .history_hi = 0, .history_lo = 0, .seq = 0, .events = 0, .events_json = empty_buf };
     // -1 waits for ever; a time below it is none a wait can have.
     if (timeout_ms < -1) return invalidArg("timeout_ms is below -1");
-    var st: SkerneStatus = undefined;
+    var st: RavineStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     defer release(e);
     e.wait_mutex.lock();
@@ -781,7 +781,7 @@ pub export fn skerne_engine_follow(h: SkerneClient, timeout_ms: i32, out: ?*Sker
     o.history_lo = @truncate(history);
     o.seq = @backingInt(f.view().seq);
     // A follower just made, or events the caller was not handed, mean the caller does not hold
-    // this state: it reads it again with `skerne_engine_snapshot`.
+    // this state: it reads it again with `ravine_engine_snapshot`.
     if (got.made or e.owes_resync) {
         o.kind = follow_resync;
         e.owes_resync = true;
@@ -828,7 +828,7 @@ fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Erro
 
 // computers ------------------------------------------------------------------------------------
 
-pub export fn skerne_computers_setup(h: SkerneClient, name: SkerneStr, mode: i32, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_computers_setup(h: RavineClient, name: RavineStr, mode: i32, out: ?*RavineAccepted) RavineStatus {
     clearAccepted(out);
     const n = nameOf(name) orelse return refused(.invalid_input);
     const m = modeOf(mode) orelse return refused(.invalid_input);
@@ -836,87 +836,87 @@ pub export fn skerne_computers_setup(h: SkerneClient, name: SkerneStr, mode: i32
     return mutate(h, out, &c);
 }
 
-pub export fn skerne_computers_list(h: SkerneClient, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_computers_list(h: RavineClient, out: ?*RavineBuf) RavineStatus {
     const c: api.ReadCall = .{ .computers = .list };
     return readJson(h, out, &c);
 }
 
-pub export fn skerne_computers_get(h: SkerneClient, computer: u64, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_computers_get(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
     const c: api.ReadCall = .{ .computers = .{ .get = .{ .computer = idOf(api.ComputerId, computer) } } };
     return readJson(h, out, &c);
 }
 
-fn computerCall(h: SkerneClient, out: ?*SkerneAccepted, comptime action: std.meta.Tag(api.ComputersMutation), computer: u64) SkerneStatus {
+fn computerCall(h: RavineClient, out: ?*RavineAccepted, comptime action: std.meta.Tag(api.ComputersMutation), computer: u64) RavineStatus {
     const c: api.MutationCall = .{ .computers = @unionInit(api.ComputersMutation, @tagName(action), .{ .computer = idOf(api.ComputerId, computer) }) };
     return mutate(h, out, &c);
 }
 
-pub export fn skerne_computers_start(h: SkerneClient, computer: u64, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_computers_start(h: RavineClient, computer: u64, out: ?*RavineAccepted) RavineStatus {
     return computerCall(h, out, .start, computer);
 }
-pub export fn skerne_computers_stop(h: SkerneClient, computer: u64, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_computers_stop(h: RavineClient, computer: u64, out: ?*RavineAccepted) RavineStatus {
     return computerCall(h, out, .stop, computer);
 }
-pub export fn skerne_computers_pause(h: SkerneClient, computer: u64, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_computers_pause(h: RavineClient, computer: u64, out: ?*RavineAccepted) RavineStatus {
     return computerCall(h, out, .pause, computer);
 }
-pub export fn skerne_computers_resume(h: SkerneClient, computer: u64, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_computers_resume(h: RavineClient, computer: u64, out: ?*RavineAccepted) RavineStatus {
     return computerCall(h, out, .@"resume", computer);
 }
-pub export fn skerne_computers_drop(h: SkerneClient, computer: u64, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_computers_drop(h: RavineClient, computer: u64, out: ?*RavineAccepted) RavineStatus {
     return computerCall(h, out, .drop, computer);
 }
 
-pub export fn skerne_computers_ssh_info(h: SkerneClient, computer: u64, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_computers_ssh_info(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
     const c: api.ReadCall = .{ .computers = .{ .ssh_info = .{ .computer = idOf(api.ComputerId, computer) } } };
     return readJson(h, out, &c);
 }
 
 // network --------------------------------------------------------------------------------------
 
-pub export fn skerne_network_set_mode(h: SkerneClient, computer: u64, mode: i32, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_network_set_mode(h: RavineClient, computer: u64, mode: i32, out: ?*RavineAccepted) RavineStatus {
     clearAccepted(out);
     const m = modeOf(mode) orelse return refused(.invalid_input);
     const c: api.MutationCall = .{ .network = .{ .set_mode = .{ .computer = idOf(api.ComputerId, computer), .mode = m } } };
     return mutate(h, out, &c);
 }
 
-fn hostOf(s: SkerneStr) ?api.Host {
+fn hostOf(s: RavineStr) ?api.Host {
     return api.Host.init(strOf(s) orelse return null) catch |err| switch (err) {
         error.TooLong => null,
     };
 }
 
-pub export fn skerne_network_allow_host(h: SkerneClient, computer: u64, host: SkerneStr, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_network_allow_host(h: RavineClient, computer: u64, host: RavineStr, out: ?*RavineAccepted) RavineStatus {
     clearAccepted(out);
     const hv = hostOf(host) orelse return refused(.invalid_host);
     const c: api.MutationCall = .{ .network = .{ .allow_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
     return mutate(h, out, &c);
 }
 
-pub export fn skerne_network_revoke_host(h: SkerneClient, computer: u64, host: SkerneStr, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_network_revoke_host(h: RavineClient, computer: u64, host: RavineStr, out: ?*RavineAccepted) RavineStatus {
     clearAccepted(out);
     const hv = hostOf(host) orelse return refused(.invalid_host);
     const c: api.MutationCall = .{ .network = .{ .revoke_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
     return mutate(h, out, &c);
 }
 
-pub export fn skerne_network_list_hosts(h: SkerneClient, computer: u64, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_network_list_hosts(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
     const c: api.ReadCall = .{ .network = .{ .list_hosts = .{ .computer = idOf(api.ComputerId, computer) } } };
     return readJson(h, out, &c);
 }
 
 // secrets --------------------------------------------------------------------------------------
 
-pub export fn skerne_secrets_add(
-    h: SkerneClient,
-    name: SkerneStr,
-    allowed_hosts: ?[*]const SkerneStr,
+pub export fn ravine_secrets_add(
+    h: RavineClient,
+    name: RavineStr,
+    allowed_hosts: ?[*]const RavineStr,
     allowed_hosts_len: usize,
     value: ?[*]u8,
     value_len: usize,
-    out: ?*SkerneAccepted,
-) SkerneStatus {
+    out: ?*RavineAccepted,
+) RavineStatus {
     clearAccepted(out);
     // The caller's copy of the value is wiped, whatever happens: as soon as it
     // has been copied into the call, or on any early return before that.
@@ -953,11 +953,11 @@ pub export fn skerne_secrets_add(
     return mutate(h, out, &c);
 }
 
-pub export fn skerne_secrets_list(h: SkerneClient, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_secrets_list(h: RavineClient, out: ?*RavineBuf) RavineStatus {
     return readAllRows(h, out, .{ .secrets = .{ .list = .{ .after = null } } }, .secrets_list);
 }
 
-pub export fn skerne_secrets_attach(h: SkerneClient, secret: u64, computer: u64, env_var: SkerneStr, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_secrets_attach(h: RavineClient, secret: u64, computer: u64, env_var: RavineStr, out: ?*RavineAccepted) RavineStatus {
     clearAccepted(out);
     const ev = api.EnvVar.init(strOf(env_var) orelse return invalidArg("env_var")) catch |err| switch (err) {
         error.TooLong => return refused(.invalid_input),
@@ -966,19 +966,19 @@ pub export fn skerne_secrets_attach(h: SkerneClient, secret: u64, computer: u64,
     return mutate(h, out, &c);
 }
 
-pub export fn skerne_secrets_detach(h: SkerneClient, secret: u64, computer: u64, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_secrets_detach(h: RavineClient, secret: u64, computer: u64, out: ?*RavineAccepted) RavineStatus {
     const c: api.MutationCall = .{ .secrets = .{ .detach = .{ .secret = idOf(api.SecretId, secret), .computer = idOf(api.ComputerId, computer) } } };
     return mutate(h, out, &c);
 }
 
-pub export fn skerne_secrets_delete(h: SkerneClient, secret: u64, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_secrets_delete(h: RavineClient, secret: u64, out: ?*RavineAccepted) RavineStatus {
     const c: api.MutationCall = .{ .secrets = .{ .delete = .{ .secret = idOf(api.SecretId, secret) } } };
     return mutate(h, out, &c);
 }
 
 // checkpoints ----------------------------------------------------------------------------------
 
-pub export fn skerne_checkpoints_create(h: SkerneClient, computer: u64, label: SkerneStr, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_checkpoints_create(h: RavineClient, computer: u64, label: RavineStr, out: ?*RavineAccepted) RavineStatus {
     clearAccepted(out);
     const l: ?api.Label = if (label.ptr == null and label.len == 0) null else api.Label.init(strOf(label) orelse return invalidArg("label")) catch |err| switch (err) {
         error.TooLong => return refused(.invalid_input),
@@ -987,58 +987,58 @@ pub export fn skerne_checkpoints_create(h: SkerneClient, computer: u64, label: S
     return mutate(h, out, &c);
 }
 
-pub export fn skerne_checkpoints_list(h: SkerneClient, computer: u64, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_checkpoints_list(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
     return readAllRows(h, out, .{ .checkpoints = .{ .list = .{ .computer = idOf(api.ComputerId, computer), .after = null } } }, .checkpoints_list);
 }
 
-pub export fn skerne_checkpoints_restore(h: SkerneClient, computer: u64, checkpoint: u64, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_checkpoints_restore(h: RavineClient, computer: u64, checkpoint: u64, out: ?*RavineAccepted) RavineStatus {
     const c: api.MutationCall = .{ .checkpoints = .{ .restore = .{ .computer = idOf(api.ComputerId, computer), .checkpoint = idOf(api.CheckpointId, checkpoint) } } };
     return mutate(h, out, &c);
 }
 
-pub export fn skerne_checkpoints_fork(h: SkerneClient, computer: u64, checkpoint: u64, name: SkerneStr, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_checkpoints_fork(h: RavineClient, computer: u64, checkpoint: u64, name: RavineStr, out: ?*RavineAccepted) RavineStatus {
     clearAccepted(out);
     const n = nameOf(name) orelse return refused(.invalid_input);
     const c: api.MutationCall = .{ .checkpoints = .{ .fork = .{ .computer = idOf(api.ComputerId, computer), .checkpoint = idOf(api.CheckpointId, checkpoint), .name = n } } };
     return mutate(h, out, &c);
 }
 
-pub export fn skerne_checkpoints_diff(h: SkerneClient, computer: u64, from: u64, to: u64, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_checkpoints_diff(h: RavineClient, computer: u64, from: u64, to: u64, out: ?*RavineBuf) RavineStatus {
     return readAllRows(h, out, .{ .checkpoints = .{ .diff = .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to), .after = null } } }, .checkpoints_diff);
 }
 
 // links ----------------------------------------------------------------------------------------
 
-pub export fn skerne_links_list_pending(h: SkerneClient, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_links_list_pending(h: RavineClient, out: ?*RavineBuf) RavineStatus {
     return readAllRows(h, out, .{ .links = .{ .list_pending = .{ .after = null } } }, .links_list_pending);
 }
 
-pub export fn skerne_links_approve(h: SkerneClient, link: u64, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_links_approve(h: RavineClient, link: u64, out: ?*RavineAccepted) RavineStatus {
     const c: api.MutationCall = .{ .links = .{ .approve = .{ .link = idOf(api.LinkId, link) } } };
     return mutate(h, out, &c);
 }
 
-pub export fn skerne_links_deny(h: SkerneClient, link: u64, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_links_deny(h: RavineClient, link: u64, out: ?*RavineAccepted) RavineStatus {
     const c: api.MutationCall = .{ .links = .{ .deny = .{ .link = idOf(api.LinkId, link) } } };
     return mutate(h, out, &c);
 }
 
 // ports ----------------------------------------------------------------------------------------
 
-pub export fn skerne_ports_list(h: SkerneClient, computer: u64, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_ports_list(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
     const filter: ?api.ComputerId = if (computer == 0) null else idOf(api.ComputerId, computer);
     const c: api.ReadCall = .{ .ports = .{ .list = .{ .computer = filter } } };
     return readJson(h, out, &c);
 }
 
-pub export fn skerne_ports_open(h: SkerneClient, computer: u64, guest_port: u16, kind: i32, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_ports_open(h: RavineClient, computer: u64, guest_port: u16, kind: i32, out: ?*RavineAccepted) RavineStatus {
     clearAccepted(out);
     const k = std.enums.fromInt(api.PortKind, kind) orelse return refused(.invalid_input);
     const c: api.MutationCall = .{ .ports = .{ .open = .{ .computer = idOf(api.ComputerId, computer), .guest_port = guest_port, .kind = k } } };
     return mutate(h, out, &c);
 }
 
-pub export fn skerne_ports_close(h: SkerneClient, port: u64, out: ?*SkerneAccepted) SkerneStatus {
+pub export fn ravine_ports_close(h: RavineClient, port: u64, out: ?*RavineAccepted) RavineStatus {
     const c: api.MutationCall = .{ .ports = .{ .close = .{ .port = idOf(api.PortId, port) } } };
     return mutate(h, out, &c);
 }
@@ -1050,7 +1050,7 @@ fn recordOf(computer: u64) ?api.ComputerId {
     return if (computer == 0) null else idOf(api.ComputerId, computer);
 }
 
-fn optI64(v: SkerneOptI64) ?i64 {
+fn optI64(v: RavineOptI64) ?i64 {
     return if (v.present) v.value else null;
 }
 
@@ -1058,10 +1058,10 @@ fn optI64(v: SkerneOptI64) ?i64 {
 /// like any other: it answers with no line, and still names a computer it does not hold or a
 /// record that does not read. `after_seq` starts the pages after that line, so a reader that
 /// holds a record up to one line reads only the lines past it, whatever their times say.
-pub export fn skerne_record_query(h: SkerneClient, computer: u64, since_ns: SkerneOptI64, until_ns: SkerneOptI64, kinds: SkerneOptU64, is: i32, limit: SkerneOptU32, after_seq: SkerneOptU64, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_record_query(h: RavineClient, computer: u64, since_ns: RavineOptI64, until_ns: RavineOptI64, kinds: RavineOptU64, is: i32, limit: RavineOptU32, after_seq: RavineOptU64, out: ?*RavineBuf) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
-    var st: SkerneStatus = undefined;
+    var st: RavineStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     defer release(e);
     const which = std.enums.fromInt(api.RecordIs, is) orelse return refused(.invalid_input);
@@ -1081,7 +1081,7 @@ pub export fn skerne_record_query(h: SkerneClient, computer: u64, since_ns: Sker
     return handOutText(o, text.items);
 }
 
-fn recordQueryOf(computer: u64, since_ns: SkerneOptI64, until_ns: SkerneOptI64, kinds: SkerneOptU64, which: api.RecordIs, limit: SkerneOptU32, after_seq: SkerneOptU64) api.RecordQuery {
+fn recordQueryOf(computer: u64, since_ns: RavineOptI64, until_ns: RavineOptI64, kinds: RavineOptU64, which: api.RecordIs, limit: RavineOptU32, after_seq: RavineOptU64) api.RecordQuery {
     return .{
         .computer = recordOf(computer),
         .since_ns = optI64(since_ns),
@@ -1093,19 +1093,19 @@ fn recordQueryOf(computer: u64, since_ns: SkerneOptI64, until_ns: SkerneOptI64, 
     };
 }
 
-/// What `skerne_record_query_pages` hands each page to: the page's lines, borrowed for the call
+/// What `ravine_record_query_pages` hands each page to: the page's lines, borrowed for the call
 /// only, and the caller's `ctx`.
-pub const SkerneRecordPageFn = *const fn (lines: [*c]const u8, len: usize, ctx: ?*anyopaque) callconv(.c) void;
+pub const RavineRecordPageFn = *const fn (lines: [*c]const u8, len: usize, ctx: ?*anyopaque) callconv(.c) void;
 
-/// `skerne_record_query`, page by page: each page of lines the engine answers is handed to
+/// `ravine_record_query`, page by page: each page of lines the engine answers is handed to
 /// `on_page` as it comes, and dropped before the next is read, so a caller that keeps only what
 /// it needs holds one page at a time, never the whole record. A page that holds no line is not
 /// handed out. A failure after some pages ends the read with its status: the pages handed out
 /// before it are part of no whole answer. `on_page` runs while the call holds the handle: it
 /// must not call the library with the same handle.
-pub export fn skerne_record_query_pages(h: SkerneClient, computer: u64, since_ns: SkerneOptI64, until_ns: SkerneOptI64, kinds: SkerneOptU64, is: i32, limit: SkerneOptU32, after_seq: SkerneOptU64, on_page: ?SkerneRecordPageFn, ctx: ?*anyopaque) SkerneStatus {
+pub export fn ravine_record_query_pages(h: RavineClient, computer: u64, since_ns: RavineOptI64, until_ns: RavineOptI64, kinds: RavineOptU64, is: i32, limit: RavineOptU32, after_seq: RavineOptU64, on_page: ?RavineRecordPageFn, ctx: ?*anyopaque) RavineStatus {
     const call_page = on_page orelse return invalidArg("on_page is NULL");
-    var st: SkerneStatus = undefined;
+    var st: RavineStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     defer release(e);
     const which = std.enums.fromInt(api.RecordIs, is) orelse return refused(.invalid_input);
@@ -1120,44 +1120,44 @@ pub export fn skerne_record_query_pages(h: SkerneClient, computer: u64, since_ns
     return ok();
 }
 
-pub export fn skerne_record_head(h: SkerneClient, computer: u64, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_record_head(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
     const c: api.ReadCall = .{ .record = .{ .head = .{ .computer = recordOf(computer) } } };
     return readJson(h, out, &c);
 }
 
-pub export fn skerne_record_verify(h: SkerneClient, computer: u64, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_record_verify(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
     const c: api.ReadCall = .{ .record = .{ .verify = .{ .computer = recordOf(computer) } } };
     return readJson(h, out, &c);
 }
 
 // receipts -------------------------------------------------------------------------------------
 
-pub export fn skerne_receipts_list(h: SkerneClient, computer: u64, since_ns: SkerneOptI64, until_ns: SkerneOptI64, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_receipts_list(h: RavineClient, computer: u64, since_ns: RavineOptI64, until_ns: RavineOptI64, out: ?*RavineBuf) RavineStatus {
     return readAllRows(h, out, .{ .receipts = .{ .list = .{ .computer = idOf(api.ComputerId, computer), .since_ns = optI64(since_ns), .until_ns = optI64(until_ns), .after = null } } }, .receipts_list);
 }
 
-pub export fn skerne_receipts_get(h: SkerneClient, receipt: u64, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_receipts_get(h: RavineClient, receipt: u64, out: ?*RavineBuf) RavineStatus {
     const c: api.ReadCall = .{ .receipts = .{ .get = .{ .by_id = idOf(api.ReceiptId, receipt) } } };
     return readJson(h, out, &c);
 }
 
-pub export fn skerne_receipts_get_between(h: SkerneClient, computer: u64, from: u64, to: u64, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_receipts_get_between(h: RavineClient, computer: u64, from: u64, to: u64, out: ?*RavineBuf) RavineStatus {
     const c: api.ReadCall = .{ .receipts = .{ .get = .{ .between = .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to) } } } };
     return readJson(h, out, &c);
 }
 
 /// The receipt as the engine renders it: its text in `out`, or, given `dest_path`, written there
 /// by the engine and `out` naming where.
-pub export fn skerne_receipts_export(h: SkerneClient, receipt: u64, format: i32, include_record: bool, include_diffs: bool, dest_path: SkerneStr, out: ?*SkerneBuf) SkerneStatus {
+pub export fn ravine_receipts_export(h: RavineClient, receipt: u64, format: i32, include_record: bool, include_diffs: bool, dest_path: RavineStr, out: ?*RavineBuf) RavineStatus {
     return exportReceipt(h, .{ .by_id = idOf(api.ReceiptId, receipt) }, format, include_record, include_diffs, dest_path, out);
 }
 
-/// `skerne_receipts_export` of the span `skerne_receipts_get_between` reads.
-pub export fn skerne_receipts_export_between(h: SkerneClient, computer: u64, from: u64, to: u64, format: i32, include_record: bool, include_diffs: bool, dest_path: SkerneStr, out: ?*SkerneBuf) SkerneStatus {
+/// `ravine_receipts_export` of the span `ravine_receipts_get_between` reads.
+pub export fn ravine_receipts_export_between(h: RavineClient, computer: u64, from: u64, to: u64, format: i32, include_record: bool, include_diffs: bool, dest_path: RavineStr, out: ?*RavineBuf) RavineStatus {
     return exportReceipt(h, .{ .between = .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to) } }, format, include_record, include_diffs, dest_path, out);
 }
 
-fn exportReceipt(h: SkerneClient, target: api.ReceiptGet, format: i32, include_record: bool, include_diffs: bool, dest_path: SkerneStr, out: ?*SkerneBuf) SkerneStatus {
+fn exportReceipt(h: RavineClient, target: api.ReceiptGet, format: i32, include_record: bool, include_diffs: bool, dest_path: RavineStr, out: ?*RavineBuf) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
     const f = std.enums.fromInt(api.ExportFormat, format) orelse return refused(.invalid_input);
@@ -1169,7 +1169,7 @@ fn exportReceipt(h: SkerneClient, target: api.ReceiptGet, format: i32, include_r
         .bundle => if (dest_text == null) return invalidArg("a bundle needs dest_path"),
         .markdown, .jsonl => {},
     }
-    var st: SkerneStatus = undefined;
+    var st: RavineStatus = undefined;
     const e = acquire(h, &st) orelse return st;
     defer release(e);
     lockCall(e) catch |err| return fromError(err);
@@ -1217,11 +1217,11 @@ test "every failure caught and every case read in this file is named" {
 
 fn beginForTest() !void {
     useAllocator(testing.allocator);
-    try testing.expectEqual(@as(i32, 0), skerne_client_init().code);
+    try testing.expectEqual(@as(i32, 0), ravine_client_init().code);
 }
 
 fn endForTest() !void {
-    try testing.expectEqual(@as(i32, 0), skerne_client_deinit().code);
+    try testing.expectEqual(@as(i32, 0), ravine_client_deinit().code);
     useAllocator(null);
 }
 
@@ -1242,12 +1242,12 @@ test "every failure of the client has its own code" {
     try testing.expectEqual(@typeInfo(CallError).error_set.error_names.?.len, cases.len);
     for (cases) |case| {
         var st = fromError(case.err);
-        defer _ = skerne_buf_free(&st.message);
+        defer _ = ravine_buf_free(&st.message);
         if (st.code != case.code) {
             std.debug.print("{s} is reported as code {d}, not {d}\n", .{ @errorName(case.err), st.code, case.code });
             return error.TestUnexpectedResult;
         }
-        // Its message is its name, as the header's `SKERNE_` name spells it.
+        // Its message is its name, as the header's `RAVINE_` name spells it.
         try testing.expect(st.message.len > 0);
     }
     try endForTest();
@@ -1261,9 +1261,9 @@ test "an accepted reply fills the fields its call names, and no other" {
     }.of;
     var hosts: api.SecretHosts = .{};
     try hosts.append(try api.Host.init("api.github.com"));
-    const Case = struct { accepted: api.Accepted, c: SkerneAccepted, about_secret: bool };
-    const none: SkerneAccepted = .{ .op = 0, .computer = 0, .secret = 0, .checkpoint = 0, .link = 0, .port = 0, .host_port = 0, .details_json = empty_buf };
-    var with: SkerneAccepted = none;
+    const Case = struct { accepted: api.Accepted, c: RavineAccepted, about_secret: bool };
+    const none: RavineAccepted = .{ .op = 0, .computer = 0, .secret = 0, .checkpoint = 0, .link = 0, .port = 0, .host_port = 0, .details_json = empty_buf };
+    var with: RavineAccepted = none;
     const cases = [_]Case{
         .{ .accepted = .unchanged, .c = none, .about_secret = false },
         .{ .accepted = .{ .op = id(api.OperationId, 7) }, .c = blk: {
@@ -1339,20 +1339,20 @@ test "an accepted reply fills the fields its call names, and no other" {
         "{\"v\":3,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"secret_name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
         buf.ptr.?[0..buf.len],
     );
-    try testing.expectEqual(@as(i32, 0), skerne_buf_free(&buf).code);
+    try testing.expectEqual(@as(i32, 0), ravine_buf_free(&buf).code);
     try endForTest();
 }
 
 test "a buffer freed with another length stays whole, and is freed once named right" {
     try beginForTest();
     var buf = try newBuf("abc");
-    var wrong: SkerneBuf = .{ .ptr = buf.ptr, .len = 2 };
-    var st = skerne_buf_free(&wrong);
+    var wrong: RavineBuf = .{ .ptr = buf.ptr, .len = 2 };
+    var st = ravine_buf_free(&wrong);
     try testing.expectEqual(@as(i32, @backingInt(Code.invalid_buffer)), st.code);
-    try testing.expectEqual(@as(i32, 0), skerne_buf_free(&st.message).code);
+    try testing.expectEqual(@as(i32, 0), ravine_buf_free(&st.message).code);
     try testing.expectEqual(@as(usize, 1), liveBuffers());
     try testing.expectEqualStrings("abc", buf.ptr.?[0..buf.len]);
-    try testing.expectEqual(@as(i32, 0), skerne_buf_free(&buf).code);
+    try testing.expectEqual(@as(i32, 0), ravine_buf_free(&buf).code);
     try testing.expectEqual(@as(usize, 0), liveBuffers());
     try endForTest();
 }

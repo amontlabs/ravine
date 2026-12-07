@@ -2,7 +2,7 @@
 
 ## Report a vulnerability
 
-Report privately through [GitHub private vulnerability reporting](https://github.com/amontlabs/skerne/security/advisories/new). Do not open a public issue, pull request or discussion for a vulnerability.
+Report privately through [GitHub private vulnerability reporting](https://github.com/amontlabs/ravine/security/advisories/new). Do not open a public issue, pull request or discussion for a vulnerability.
 
 Include what you can of:
 
@@ -11,4 +11,4 @@ Include what you can of:
 - steps or a script that reproduce it;
 - whether you plan to disclose it, and when.
 
-You should get an acknowledgement within 7 days. Skerne is maintained by one person, so a fix can take longer; you will hear how it is going, and you will be credited in the advisory unless you ask not to be.
+You should get an acknowledgement within 7 days. Ravine is maintained by one person, so a fix can take longer; you will hear how it is going, and you will be credited in the advisory unless you ask not to be.

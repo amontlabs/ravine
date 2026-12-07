@@ -5,7 +5,7 @@
 An agent's part, 25 November 2026, from the challenge of #355 (page 5) to `store-messages-once`, which
 polarzero took.
 
-The case: you paste a database password into a chat, `hunter22`. Skerne keeps the value out of the
+The case: you paste a database password into a chat, `hunter22`. Ravine keeps the value out of the
 stored text and puts a marker in its place (#355's `credential-found-in-text`). The record still
 names the message by a plain hash of its text. Anyone who holds the record and the rest of the
 message tries every short password until the hash matches, offline, in minutes.
@@ -31,7 +31,7 @@ Two drafts propose a replacement for the taken `store-messages-once`, for differ
 - #376 (this entry): name each message by a keyed hash whose key stays on the Mac, so a hash in the record cannot be used to test guesses.
 - #386: "a short list of hashes" is not short. On a modelled night the full lists take 49.6 MB, against 5.5 MB when each request names the request it extends and lists only the messages it added.
 
-They do not conflict. Recommended: one replacement that holds both. "Skerne stores each retained message once, named by a keyed hash whose key stays on your Mac. A request names the request it extends and lists the messages it added; when the program changed an earlier message, it lists all of them."
+They do not conflict. Recommended: one replacement that holds both. "Ravine stores each retained message once, named by a keyed hash whose key stays on your Mac. A request names the request it extends and lists the messages it added; when the program changed an earlier message, it lists all of them."
 
 ## Settled in the consolidation (27 November 2026)
 

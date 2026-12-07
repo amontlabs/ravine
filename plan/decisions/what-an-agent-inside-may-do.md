@@ -9,9 +9,9 @@ record, so the principle is not in force yet.
 ## Found by an audit, 22 November 2026
 
 An agent's part. This gives agents inside "anything the user could do in the app", and
-`skerne-command-reads-the-app` lets `skerne` read everything the app shows. `where-precautions-live`,
+`ravine-command-reads-the-app` lets `ravine` read everything the app shows. `where-precautions-live`,
 with polarzero's words, says a computer sees nothing of the opinions and precautions about it. An
-agent in main runs `skerne` and reads the precaution that pauses main. The audit proposes that
+agent in main runs `ravine` and reads the precaution that pauses main. The audit proposes that
 `where-precautions-live` wins and that both entries say "except see the opinions and precautions
 about it". Both lose their verdict with the edit and are taken again.
 
@@ -19,4 +19,4 @@ The question is put to polarzero in `computer-reads-its-record`, under "The choi
 
 ## Challenged, 25 November 2026
 
-An agent's part. #352 challenge this answer on one case: an agent on your Mac can run the `skerne` command and answer an ask meant for you. The replacement is `agents-may-do-and-who-answers`, which names this decision in `replaces`, for polarzero to take or drop. Until then this answer stays in force. The reasons are in `research/2026-11-25-challenged-decisions/README.md`.
+An agent's part. #352 challenge this answer on one case: an agent on your Mac can run the `ravine` command and answer an ask meant for you. The replacement is `agents-may-do-and-who-answers`, which names this decision in `replaces`, for polarzero to take or drop. Until then this answer stays in force. The reasons are in `research/2026-11-25-challenged-decisions/README.md`.

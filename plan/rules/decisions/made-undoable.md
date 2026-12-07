@@ -1,4 +1,4 @@
-# May Skerne make a destructive call undoable before it lets the call pass
+# May Ravine make a destructive call undoable before it lets the call pass
 
 ## The choice
 
@@ -9,15 +9,15 @@ ends, and the request is refused. In the morning the agent asks again.
 The options:
 
 - Yes, made undoable, on your yes or a rule (recommended). The ask offers a third answer: yes,
-  made undoable. For RDS, Skerne sends the delete with a final snapshot instead. For a Git force
-  push, Skerne first writes a backup ref at the old commit, then lets the push pass. A rule can
+  made undoable. For RDS, Ravine sends the delete with a final snapshot instead. For a Git force
+  push, Ravine first writes a backup ref at the old commit, then lets the push pass. A rule can
   choose this answer by itself for an operation you name. It works for a few dozen operations,
   not all. It costs money at the provider (a
   snapshot is billed), a change to what reaches the host, which the record and the agent are
   told about, and a copy that may fail or take minutes, so not every operation can have it.
-- No. Skerne only allows, holds or denies. The ask names the provider's own undo, if it has one.
+- No. Ravine only allows, holds or denies. The ask names the provider's own undo, if it has one.
   It costs the cases where a yes loses data that one more parameter would have kept.
-- Only the provider's own switches, never a call of Skerne's. Skerne may change a parameter, such as
+- Only the provider's own switches, never a call of Ravine's. Ravine may change a parameter, such as
   the final snapshot, but makes no call of its own. It costs the Git, Neon and DNS cases, where
   the provider has no parameter but one cheap call first keeps everything.
 
@@ -33,8 +33,8 @@ operations where the provider or one cheap call makes that possible.
   the copy of a customer's records. So it is granting, triggered by you or a rule. A change that
   can only make the provider refuse more, such as PostgREST's `Prefer: max-affected`, is
   protective.
-- `what-skerne-changes-in-traffic`, answered, says Skerne changes model traffic only by swapping a
-  secret. This entry is about the traffic to other hosts, but it is a second change Skerne makes to
+- `what-ravine-changes-in-traffic`, answered, says Ravine changes model traffic only by swapping a
+  secret. This entry is about the traffic to other hosts, but it is a second change Ravine makes to
   a request, and `no-silent-change-to-traffic` applies: the original and what was sent are both
   facts.
 
@@ -44,11 +44,11 @@ operations where the provider or one cheap call makes that possible.
   the final snapshots of RDS, Aurora, ElastiCache and Redshift; the waiting windows of Secrets
   Manager and KMS; Cloud SQL's final backup; Atlas `retainBackups`; Railway `projectDelete` sent as
   `projectScheduleDelete`, which returns the same type; Gmail and Drive deletes sent as moves to
-  the trash. On AWS it needs Skerne to sign the request (`research/2026-11-24-gap-fixes/`).
+  the trash. On AWS it needs Ravine to sign the request (`research/2026-11-24-gap-fixes/`).
 - A change can break the agent's next step. A secret deleted with a waiting window keeps its name
   for 30 days, so a delete followed by a create of the same name fails. An RDS delete with a final
   snapshot stays in `deleting` until the snapshot is done. The refusal or the record says so.
-- A call of Skerne's own first works with one call for a GitHub backup ref, a Cloudflare D1
+- A call of Ravine's own first works with one call for a GitHub backup ref, a Cloudflare D1
   bookmark, a Cloudflare DNS export, EC2 `DeleteOnTermination=false` and a Fly volume snapshot.
   On Neon, a backup branch under the branch to delete makes the delete fail.
 
@@ -56,5 +56,5 @@ operations where the provider or one cheap call makes that possible.
   survives the delete: `research/2026-11-24-destructive-calls/details/undo-paths.md`.
 - A copy that dies with what it copies is no undo: Railway's volume backups, RDS automated
   backups, Fly snapshots when an app is destroyed, Netlify DB snapshots.
-- Copies that take minutes, such as an RDS or EBS snapshot made by Skerne, do not fit in a hold.
+- Copies that take minutes, such as an RDS or EBS snapshot made by Ravine, do not fit in a hold.
   A parameter that makes the provider take the copy, such as the final snapshot, does.

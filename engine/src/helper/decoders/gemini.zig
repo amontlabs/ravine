@@ -390,7 +390,7 @@ pub fn Request(comptime Sink: type) type {
             }.f;
             if (walk.startsWith(K, p, &.{.tools})) return self.toolValue(w, v, p, nested);
             // Cached content holds what a request cached before, tools among them, which this
-            // request does not write: any value of it is a tool Skerne cannot read.
+            // request does not write: any value of it is a tool Ravine cannot read.
             if (is(p, &.{.cachedContent}) or is(p, &.{.cached_content})) {
                 if (v.carries()) self.declare(.unknown, "cachedContent");
                 return;

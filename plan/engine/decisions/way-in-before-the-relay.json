@@ -1,6 +1,6 @@
 {
-  "asks": "How does the first run reach a new macOS computer before Skerne's relay is in it?",
-  "answer": "The first start, with Apple's provisioning, is on the network card that leads only to Skerne. Main gets no address from Skerne and gives itself a link-local one. Skerne's end of that card opens one TCP connection to main's SSH port, and nothing else from main reaches anything. Over it, Skerne installs its relay, which carries SSH and the proxy over vsock, and turns on the proxy settings. Then Skerne reaches main only through the relay, before any installer or agent program runs.",
+  "asks": "How does the first run reach a new macOS computer before Ravine's relay is in it?",
+  "answer": "The first start, with Apple's provisioning, is on the network card that leads only to Ravine. Main gets no address from Ravine and gives itself a link-local one. Ravine's end of that card opens one TCP connection to main's SSH port, and nothing else from main reaches anything. Over it, Ravine installs its relay, which carries SSH and the proxy over vsock, and turns on the proxy settings. Then Ravine reaches main only through the relay, before any installer or agent program runs.",
   "needs": [
     "network-stack"
   ]

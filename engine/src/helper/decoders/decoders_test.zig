@@ -249,7 +249,7 @@ test "the tools a request turns on, and who runs them, in every format" {
     const Case = struct { Format, []const u8, tools.Count };
     const cases = [_]Case{
         // Anthropic: a tool with no type is the program's; a type the provider runs, a type
-        // Skerne does not know, and a type written so two readers could read it differently.
+        // Ravine does not know, and a type written so two readers could read it differently.
         .{ .anthropic_messages, withTools(.anthropic_messages, "{\"name\":\"bash\",\"input_schema\":{\"type\":\"object\"}}"), .{ .program = 1 } },
         .{ .anthropic_messages, withTools(.anthropic_messages, "{\"type\":\"custom\",\"name\":\"x\"},{\"type\":\"bash_20250124\",\"name\":\"bash\"}"), .{ .program = 2 } },
         .{ .anthropic_messages, withTools(.anthropic_messages, "{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}"), .{ .provider = 1 } },

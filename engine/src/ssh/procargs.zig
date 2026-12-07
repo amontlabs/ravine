@@ -1,4 +1,4 @@
-//! The program and the arguments of the process that started `skerne proxy`: ssh runs its
+//! The program and the arguments of the process that started `ravine proxy`: ssh runs its
 //! `ProxyCommand` as a child, and `guard.zig` reads the ssh command line to know what that
 //! connection would forward. On macOS the system gives them as `KERN_PROCARGS2`, a buffer of
 //! the process's `argc` (an `int`), the path it was executed as and its zero bytes of padding,

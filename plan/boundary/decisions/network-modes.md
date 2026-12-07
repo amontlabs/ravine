@@ -17,34 +17,34 @@ The options:
 Recommended: three settings. Comparable tools offer the same three (off, a list, everything), and
 one step to close is what you want when something goes wrong.
 
-## What "a host" is on a connection Skerne does not read (24 November 2026)
+## What "a host" is on a connection Ravine does not read (24 November 2026)
 
 An agent's part, 24 November 2026. Reasoned, with the sources named; not tried against a CDN.
-A computer limited to `github.com` opens an encrypted connection that Skerne passes unread
-(`ending-the-encrypted-connection`). The only name Skerne sees is the one the program puts in the
+A computer limited to `github.com` opens an encrypted connection that Ravine passes unread
+(`ending-the-encrypted-connection`). The only name Ravine sees is the one the program puts in the
 first message of the connection, the server name. Four ways an agent with root can make that name
 lie:
 
 - **Its own address.** The agent sends the name `github.com` to an address of its own choosing,
-  for example with `curl --connect-to github.com:443:<its server>:443`. If Skerne forwards to the
-  address the computer asked for, the list is worth nothing. Skerne has to look the name up itself
+  for example with `curl --connect-to github.com:443:<its server>:443`. If Ravine forwards to the
+  address the computer asked for, the list is worth nothing. Ravine has to look the name up itself
   and connect to the address it found, whatever address the computer used.
 - **No name at all.** A connection to a bare address carries no server name. In a limited computer
   it is refused.
 - **A shared front.** On a CDN, the name in the first message picks the certificate, and the name
-  inside, which Skerne does not read, picks the site. A 2024 study at the ACM Web Conference found
+  inside, which Ravine does not read, picks the site. A 2024 study at the ACM Web Conference found
   22 of 30 providers still letting the two differ, Akamai and Fastly among them. So a host on such
-  a CDN, allowed and unread, can carry traffic to any other site there. Hosts Skerne reads are out of
+  a CDN, allowed and unread, can carry traffic to any other site there. Hosts Ravine reads are out of
   reach of this, since it sees the inner name.
 - **An encrypted first message (ECH, RFC 9849).** The real name is then encrypted and the visible
   one is the provider's, such as Cloudflare's. A program gets the key for it from a DNS record of
-  type `HTTPS`. Skerne answers the computer's lookups (`how-a-hold-ends`), so it can leave those keys
+  type `HTTPS`. Ravine answers the computer's lookups (`how-a-hold-ends`), so it can leave those keys
   out, and refuse a first message that still carries ECH towards a host it does not read.
 
 What I would add to `network-modes`: in a limited computer, a host on the list is reached at the
-address Skerne itself finds for it, and a connection without a name, or with an encrypted one, is
+address Ravine itself finds for it, and a connection without a name, or with an encrypted one, is
 refused. And the app should say that a host on a shared CDN, allowed and not read, is a way out to
-the rest of that CDN, unless Skerne reads it.
+the rest of that CDN, unless Ravine reads it.
 
 Sources: "Domain fronting in 2026" (routeharden.com/blog/domain-fronting-2026), which cites the
 2024 study; RFC 9849.
@@ -100,10 +100,10 @@ So most installs need a second host that their usual name does not suggest: a li
 pip named the host and showed the refusal; cargo retried each crate and reported "spurious network
 error" and a 403; curl said only "CONNECT tunnel failed, response 403". (These refusals went
 through a proxy that the tools were told about, where the reason travels in the proxy's answer.
-Skerne's boundary is not a proxy the tools know, so on a host it does not read, the words reach
+Ravine's boundary is not a proxy the tools know, so on a host it does not read, the words reach
 them only as `how-a-hold-ends` describes.)
 
-What I would add to the answer: Skerne offers a limited computer's list in named groups, each holding
+What I would add to the answer: Ravine offers a limited computer's list in named groups, each holding
 an ecosystem's hosts together: "PyPI" is pypi.org and files.pythonhosted.org, "crates" is
 index.crates.io and static.crates.io, "Go modules" is proxy.golang.org and sum.golang.org,
 "GitHub" includes release-assets.githubusercontent.com and raw.githubusercontent.com, "Docker
@@ -126,13 +126,13 @@ and `research/2026-12-02-engine-dir-flock-and-linux-ci`. The build requirements 
 
 - "Opening or closing is one step" does not say when the step is in force. The built core reports
   it in force on any "done" of the driver, and leaves the computer wider when the driver fails.
-  Proposed: "A narrowing is in force from your call: Skerne shows it once the computer's helper and
+  Proposed: "A narrowing is in force from your call: Ravine shows it once the computer's helper and
   network stack apply it, and if they cannot, the computer has no network until they do."
 - "Closing cuts the connections already open": nothing in the protocol does it yet; applying a
   policy cuts every connection it no longer allows before the helper acknowledges it.
 - The boundary resolves names itself in a limited computer; the prototype does it in an open one
   too, and the address it finds never passes gvproxy's private-address rule. Proposed: "every
-  connection Skerne opens on a computer's behalf, by address or by name, is held to the same rule".
+  connection Ravine opens on a computer's behalf, by address or by name, is held to the same rule".
 - "limited to a list of hosts" holds for hosts the boundary reads. For a host passed unread, the
   list limits the name in the ClientHello, and a CDN behind it can serve any of its sites. Proposed:
   keep refusing ECH, and say that a host on a shared front opens the front, or read such hosts.

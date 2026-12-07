@@ -2,8 +2,8 @@
 // the server unconfigured; `problem` names the variable, never its value.
 import { createPrivateKey } from 'node:crypto';
 
-export const DEFAULT_REPO = 'amontlabs/skerne';
-export const DEFAULT_ORIGIN = 'https://skerne.dev';
+export const DEFAULT_REPO = 'amontlabs/ravine';
+export const DEFAULT_ORIGIN = 'https://ravine.amontlabs.com';
 
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SECRET_PATTERN = /^[A-Za-z0-9+/]{43}=$/;

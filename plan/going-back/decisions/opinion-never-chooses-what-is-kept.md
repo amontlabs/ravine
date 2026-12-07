@@ -2,6 +2,6 @@
 
 Leaving out of long history what a rebuild brings back rests on an opinion. If the opinion is
 wrong, that history is gone, it cannot be computed again, and a restore does not bring back the
-whole computer. The answer is a case of the law between what Skerne knows and what it does.
+whole computer. The answer is a case of the law between what Ravine knows and what it does.
 
 What stays possible is the open decision `rule-that-names-paths`.

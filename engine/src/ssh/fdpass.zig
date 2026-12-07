@@ -1,7 +1,7 @@
 //! A descriptor sent over a Unix socket (`SCM_RIGHTS`). ssh runs its proxy with `ProxyUseFdpass
 //! yes` in two directions of this: the proxy sends ssh the connected socket, one byte of data
 //! with the descriptor, and ssh uses it as the connection; and the helper of a computer sends
-//! `skerne proxy` the descriptor of its connection to the computer's SSH server the same way.
+//! `ravine proxy` the descriptor of its connection to the computer's SSH server the same way.
 //! `io.fdpass` does the passing; this names its failures as the proxy sees them.
 
 const std = @import("std");

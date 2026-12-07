@@ -19,7 +19,7 @@ pub const path_len_max = @typeInfo(@FieldType(c.sockaddr.un, "path")).array.len 
 pub const helper_path_max = 103;
 
 /// The socket of the helper of computer `computer`: `{data_dir}/h/<16 lowercase hex>.sock`, the
-/// one place the engine, `skerne proxy` and the helper agree on. A path longer than a Unix socket
+/// one place the engine, `ravine proxy` and the helper agree on. A path longer than a Unix socket
 /// takes on macOS is refused, never cut, and so is a directory with a NUL byte, which would end
 /// the path early.
 pub fn helperSocketPath(buf: *[path_len_max + 1]u8, data_dir: []const u8, computer: u64) error{ PathTooLong, BadPath }![:0]const u8 {
@@ -515,7 +515,7 @@ const TestListener = struct {
         var l: TestListener = .{ .fd = -1, .path_buf = undefined, .path_len = 0 };
         var rnd: [8]u8 = undefined;
         try sys.randomBytes(&rnd);
-        const p = try sys.pathZ(&l.path_buf, "/tmp/skerne-sock-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+        const p = try sys.pathZ(&l.path_buf, "/tmp/ravine-sock-{x}", .{std.mem.readInt(u64, &rnd, .little)});
         l.path_len = p.len;
         l.fd = try listen(p);
         try sys.setNonBlocking(l.fd);
@@ -707,8 +707,8 @@ test "a wait on many descriptors finds the ready ones, and one that is not open 
 
 test "a helper socket is {data}/h/<hex16>.sock, and a path a Unix socket cannot take is refused" {
     var buf: [path_len_max + 1]u8 = undefined;
-    const p = try helperSocketPath(&buf, "/Users/u/Library/Skerne", 0xabc);
-    try std.testing.expectEqualStrings("/Users/u/Library/Skerne/h/0000000000000abc.sock", p);
+    const p = try helperSocketPath(&buf, "/Users/u/Library/Ravine", 0xabc);
+    try std.testing.expectEqualStrings("/Users/u/Library/Ravine/h/0000000000000abc.sock", p);
     try std.testing.expectEqual(@as(u8, 0), p.ptr[p.len]);
     const big = try helperSocketPath(&buf, "/d", std.math.maxInt(u64));
     try std.testing.expectEqualStrings("/d/h/ffffffffffffffff.sock", big);

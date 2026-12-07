@@ -1,24 +1,24 @@
 # The Mac app
 
-This folder holds `Skerne.app`, the Mac app, and the scripts that build it, run it with tracing on
+This folder holds `Ravine.app`, the Mac app, and the scripts that build it, run it with tracing on
 and let an agent drive it.
 
 ## What is here
 
 | Where | Holds |
 |---|---|
-| `Sources/CSkerneClient` | The C interface to the engine's client library, `libskerne_client.a` |
-| `Sources/SkerneClient` | The Swift client that talks to the engine through that library |
-| `Sources/SkerneAppCore` | The store, the view models and `AppTracer` |
-| `Sources/SkerneAppUI` | The SwiftUI and AppKit views, `AppKitTracerBridge` and the accessibility identifiers |
-| `Sources/SkerneApp` | The `@main` entry point, which only starts the app |
-| `Scripts/build-engine-lib.sh` | Builds the engine's library and `skerne-engine` into `app/.zig-out` |
-| `Scripts/bundle-app.sh` | Builds `app/.build/Skerne.app` |
-| `Scripts/launch-traced.sh` | Starts `Skerne.app` with tracing on and data of its own |
-| `Tests/SkerneClientTests` | Tests of the Swift client |
-| `Tests/SkerneAppTests` | Tests of the store and the view models |
-| `Tests/SkerneE2ETests` | Tests that run the app's client against a real engine program |
-| `Tests/SkerneTestSupport` | Helpers the test targets share |
+| `Sources/CRavineClient` | The C interface to the engine's client library, `libravine_client.a` |
+| `Sources/RavineClient` | The Swift client that talks to the engine through that library |
+| `Sources/RavineAppCore` | The store, the view models and `AppTracer` |
+| `Sources/RavineAppUI` | The SwiftUI and AppKit views, `AppKitTracerBridge` and the accessibility identifiers |
+| `Sources/RavineApp` | The `@main` entry point, which only starts the app |
+| `Scripts/build-engine-lib.sh` | Builds the engine's library and `ravine-engine` into `app/.zig-out` |
+| `Scripts/bundle-app.sh` | Builds `app/.build/Ravine.app` |
+| `Scripts/launch-traced.sh` | Starts `Ravine.app` with tracing on and data of its own |
+| `Tests/RavineClientTests` | Tests of the Swift client |
+| `Tests/RavineAppTests` | Tests of the store and the view models |
+| `Tests/RavineE2ETests` | Tests that run the app's client against a real engine program |
+| `Tests/RavineTestSupport` | Helpers the test targets share |
 
 ## Build and test
 
@@ -26,8 +26,8 @@ and let an agent drive it.
 app/Scripts/bundle-app.sh debug
 ```
 
-This builds `app/.build/Skerne.app`. It is signed ad hoc, and its bundle identifier is
-`com.amontlabs.skerne`.
+This builds `app/.build/Ravine.app`. It is signed ad hoc, and its bundle identifier is
+`com.amontlabs.ravine`.
 
 On a fresh checkout, `swift test` needs the engine's library first:
 
@@ -35,7 +35,7 @@ On a fresh checkout, `swift test` needs the engine's library first:
 app/Scripts/build-engine-lib.sh
 ```
 
-`SkerneE2ETests` also needs the mock engine, `skerne-e2e-engine`:
+`RavineE2ETests` also needs the mock engine, `ravine-e2e-engine`:
 
 ```sh
 (cd engine && zig build e2e-engine --prefix ../app/.zig-out)
@@ -45,7 +45,7 @@ Then:
 
 ```sh
 (cd app && swift test)
-(cd app && swift test --filter SkerneAppTests)
+(cd app && swift test --filter RavineAppTests)
 ```
 
 The second command runs one test target.
@@ -53,14 +53,14 @@ The second command runs one test target.
 ## Tracing
 
 `AppTracer` records what the app does with its input, focus, panels and store. It is off, and
-does no work, until `SKERNE_TRACE` turns it on. `SKERNE_TRACE` takes one of these values:
+does no work, until `RAVINE_TRACE` turns it on. `RAVINE_TRACE` takes one of these values:
 
 | Value | What it does |
 |---|---|
 | `debug`, `1`, `true`, `on` or `yes` | Keeps a ring buffer of recent events, runs the invariant checks and prints to standard error |
 | `full` or `all` | Does the same and also writes every event to the trace file as one JSON line |
 | `off`, `0`, `false`, `no` or `disabled` | Turns tracing off |
-| A comma-separated list of categories | Traces only those: `input`, `hitTest`, `focus`, `panel`, `store`, `invariants`. For example, `SKERNE_TRACE=focus,panel` |
+| A comma-separated list of categories | Traces only those: `input`, `hitTest`, `focus`, `panel`, `store`, `invariants`. For example, `RAVINE_TRACE=focus,panel` |
 
 Any other value turns tracing off.
 
@@ -68,20 +68,20 @@ These variables set where and how much it writes:
 
 | Variable | What it sets | Default |
 |---|---|---|
-| `SKERNE_TRACE_FILE` | The file for the JSON lines and the state dumps. Setting it alone does not turn tracing on | none |
-| `SKERNE_TRACE_MAX_EVENTS` | The most events written, to the file and to standard error together. `0` or `none` removes the limit | `100000` |
-| `SKERNE_TRACE_MAX_BYTES` | The most bytes written, to the file and to standard error together. `0` or `none` removes the limit | `67108864` (64 MiB) |
-| `SKERNE_TRACE_RING` | How many recent events the ring buffer keeps, from `1` to `4096` | `64` |
+| `RAVINE_TRACE_FILE` | The file for the JSON lines and the state dumps. Setting it alone does not turn tracing on | none |
+| `RAVINE_TRACE_MAX_EVENTS` | The most events written, to the file and to standard error together. `0` or `none` removes the limit | `100000` |
+| `RAVINE_TRACE_MAX_BYTES` | The most bytes written, to the file and to standard error together. `0` or `none` removes the limit | `67108864` (64 MiB) |
+| `RAVINE_TRACE_RING` | How many recent events the ring buffer keeps, from `1` to `4096` | `64` |
 
-The app opens `SKERNE_TRACE_FILE` to append, with mode `0600`, and makes its missing folders with
+The app opens `RAVINE_TRACE_FILE` to append, with mode `0600`, and makes its missing folders with
 mode `0700`. It refuses a link, symbolic or hard, a named pipe, a file another user owns and a
 file that the group or other users can read. A refused file is reported as `writeFailed` in the
 trace, and the app keeps running.
 
 `kill -USR1 <pid>` writes the app's current state, and the app keeps running. This works only
-while `SKERNE_TRACE` turns tracing on. With tracing off, the app does not handle `SIGUSR1`, and the
-signal ends the app as it does any macOS program. The state goes to `SKERNE_TRACE_FILE`, or to
-standard error when `SKERNE_TRACE_FILE` is not set, as with `SKERNE_TRACE=debug`. The app writes at
+while `RAVINE_TRACE` turns tracing on. With tracing off, the app does not handle `SIGUSR1`, and the
+signal ends the app as it does any macOS program. The state goes to `RAVINE_TRACE_FILE`, or to
+standard error when `RAVINE_TRACE_FILE` is not set, as with `RAVINE_TRACE=debug`. The app writes at
 most one dump a second: a signal that comes sooner is dropped. The dump holds the main window and
 its first responder, a summary of its view tree, the shell's panels and the frames of the top
 bar's controls, the store, and the ring buffer.
@@ -118,25 +118,25 @@ with what is typed.
 app/Scripts/launch-traced.sh --build --engine mock --trace full
 ```
 
-This builds the app and `skerne-e2e-engine`, starts the engine with a mock driver, then starts the
-app with `SKERNE_TRACE=full`. Both use a new data folder, so the owner's computers are never
+This builds the app and `ravine-e2e-engine`, starts the engine with a mock driver, then starts the
+app with `RAVINE_TRACE=full`. Both use a new data folder, so the owner's computers are never
 touched. The script makes that folder under `$ATELIER_TMP` when its path is short enough and
 outside the owner's data, else under `/private/tmp`. It prints one `key=value` a line:
 
 ```text
 app_pid=28320
 engine_pid=28315
-bundle_id=com.amontlabs.skerne
-app_bundle=/path/to/repo/app/.build/Skerne.app
-run_dir=/private/tmp/skerne-traced-UDZWeN
-data_dir=/private/tmp/skerne-traced-UDZWeN/d
+bundle_id=com.amontlabs.ravine
+app_bundle=/path/to/repo/app/.build/Ravine.app
+run_dir=/private/tmp/ravine-traced-UDZWeN
+data_dir=/private/tmp/ravine-traced-UDZWeN/d
 trace_mode=full
-trace_file=/private/tmp/skerne-traced-UDZWeN/trace.jsonl
-app_log=/private/tmp/skerne-traced-UDZWeN/app.log
-engine_log=/private/tmp/skerne-traced-UDZWeN/engine.log
+trace_file=/private/tmp/ravine-traced-UDZWeN/trace.jsonl
+app_log=/private/tmp/ravine-traced-UDZWeN/app.log
+engine_log=/private/tmp/ravine-traced-UDZWeN/engine.log
 dump_cmd=kill -USR1 28320
 stop_cmd=kill 28320 28315
-cleanup_cmd=rm -rf /private/tmp/skerne-traced-UDZWeN
+cleanup_cmd=rm -rf /private/tmp/ravine-traced-UDZWeN
 ```
 
 The app and the engine keep running after the script exits. Run `stop_cmd` to stop them. Then
@@ -144,12 +144,12 @@ run `cleanup_cmd`, which removes `run_dir` and nothing else. With `--wait`, the 
 until the app exits, stops the engine and exits with the app's status. It keeps `run_dir`, so
 the trace can still be read.
 
-The script starts `Skerne.app/Contents/MacOS/Skerne` itself, not through `open`, so the app keeps
+The script starts `Ravine.app/Contents/MacOS/Ravine` itself, not through `open`, so the app keeps
 the environment and the pid the script gives it. Run it from a shell that may start desktop
 apps, such as an agent's shell in the `gui` role or the owner's terminal. A restricted shell
 cannot start it.
 
-`--engine local` starts the real `skerne-engine` instead. With `--engine none`, the default, the
+`--engine local` starts the real `ravine-engine` instead. With `--engine none`, the default, the
 app connects to an engine already running on its data folder, or waits for one. `--data <dir>`
 names the data folder. Its path must be short, whatever `--engine` is: `<dir>/run/engine.sock`
 fits in 103 bytes. An accented letter counts as two bytes. `--data` may not name the owner's
@@ -157,8 +157,8 @@ data or a folder in it, with any engine, nor a symbolic link to a folder that do
 nor a folder whose `run` or `run/engine.sock` is a symbolic link. `--trace-file` may not name a
 file in the owner's data, even with `--live-data`.
 
-`--live-data` uses the owner's own data: `$SKERNE_DATA` when it is set, else
-`~/Library/Application Support/Skerne`. It is the only way to the owner's data. Pass it only when
+`--live-data` uses the owner's own data: `$RAVINE_DATA` when it is set, else
+`~/Library/Application Support/Ravine`. It is the only way to the owner's data. Pass it only when
 the owner asks. The script refuses `--engine mock` with `--live-data`.
 
 The script finds the owner's data as the disk does, even before the folder exists: through a
@@ -166,33 +166,33 @@ link, a name in another case or another Unicode form, or `/System/Volumes/Data`.
 folder under the home the system knows for the user as well as the one under `$HOME`, which may
 name another folder.
 
-`--trace` takes the values of `SKERNE_TRACE` above, and the script refuses any other word. With
+`--trace` takes the values of `RAVINE_TRACE` above, and the script refuses any other word. With
 `--trace off`, the script prints no `dump_cmd`: `SIGUSR1` ends an app that does not trace.
 
 `app/Scripts/launch-traced.sh --help` lists every option.
 
 ## Driving the app with LCU
 
-Agents drive `Skerne.app` through LCU (`~/.local/share/lcu/current/bin/lcu`). They do it in the
+Agents drive `Ravine.app` through LCU (`~/.local/share/lcu/current/bin/lcu`). They do it in the
 `gui` role, from `atelier agents`.
 
-LCU controls an app only once the owner allows it. Once `app/.build/Skerne.app` is built, the owner
+LCU controls an app only once the owner allows it. Once `app/.build/Ravine.app` is built, the owner
 allows it once by passing the bundle path:
 
 ```sh
-~/.local/share/lcu/current/bin/lcu apps allow app/.build/Skerne.app
+~/.local/share/lcu/current/bin/lcu apps allow app/.build/Ravine.app
 ```
 
-Pass the `.app` path rather than `com.amontlabs.skerne`: LCU treats any argument ending in `.app` as a
-bundle path, so `com.amontlabs.skerne` fails unless a folder with that name exists. The command reads
-`com.amontlabs.skerne` from `Contents/Info.plist` and asks for Touch ID or the login password.
-`~/.local/share/lcu/current/bin/lcu apps revoke com.amontlabs.skerne` takes the permission back.
+Pass the `.app` path rather than `com.amontlabs.ravine`: LCU treats any argument ending in `.app` as a
+bundle path, so `com.amontlabs.ravine` fails unless a folder with that name exists. The command reads
+`com.amontlabs.ravine` from `Contents/Info.plist` and asks for Touch ID or the login password.
+`~/.local/share/lcu/current/bin/lcu apps revoke com.amontlabs.ravine` takes the permission back.
 
 An agent always starts the app with `launch-traced.sh`, on its own data folder, or works on
 throwaway `e2e-*` computers. It never drives the owner's own computers unless the owner asks.
 
 To connect from LCU, pass the `app_bundle` path that `launch-traced.sh` printed
-(`cua.getApp(app_bundle)`). Several worktrees can hold a built `Skerne.app` with `com.amontlabs.skerne`,
+(`cua.getApp(app_bundle)`). Several worktrees can hold a built `Ravine.app` with `com.amontlabs.ravine`,
 making the bundle identifier ambiguous. Before calling `cua.getApp(app_bundle)`, check that
 `app_pid` (and `engine_pid`, if printed) is still running. Otherwise LCU starts an untraced copy
 against the default data folder.
@@ -201,33 +201,33 @@ LCU finds the app's controls by their accessibility identifiers:
 
 | Identifier | Control |
 |---|---|
-| `skerne.topBar` | The top bar |
-| `skerne.topBar.overview` | The top bar's overview button |
-| `skerne.topBar.newComputer` | The top bar's new computer button |
-| `skerne.topBar.secrets` | The top bar's secrets button |
-| `skerne.topBar.jumpTo` | The top bar's jump to button |
-| `skerne.topBar.connection` | The top bar's connection status |
-| `skerne.topBar.others` | The top bar's button for the other computers |
-| `skerne.topBar.switcher` | The top bar's computer switcher button |
-| `skerne.topBar.tab.<id>` | The top bar's tab of the computer `<id>` |
-| `skerne.panel.secrets` | The secrets panel |
-| `skerne.panel.secrets.add` | The secrets panel's add button |
-| `skerne.panel.secrets.close` | The secrets panel's close button |
-| `skerne.panel.secrets.nameField` | The new secret's name field |
-| `skerne.panel.secrets.valueField` | The new secret's value field |
-| `skerne.panel.secrets.hostsField` | The new secret's hosts field |
-| `skerne.panel.secrets.cancelAdd` | The button that cancels adding a secret |
-| `skerne.panel.secrets.submitAdd` | The button that adds the secret |
-| `skerne.panel.newComputer` | The new computer panel |
-| `skerne.panel.newComputer.close` | The new computer panel's close button |
-| `skerne.panel.newComputer.nameField` | The new computer's name field |
-| `skerne.panel.newComputer.cancel` | The new computer panel's cancel button |
-| `skerne.panel.newComputer.create` | The new computer panel's create button |
-| `skerne.panel.jumpTo` | The jump to panel |
-| `skerne.panel.jumpTo.field` | The jump to panel's search field |
-| `skerne.switcher.list` | The list of the computer switcher |
-| `skerne.toast.overlay` | The layer that shows toasts |
-| `skerne.menuBar.deck` | The deck in the menu bar |
+| `ravine.topBar` | The top bar |
+| `ravine.topBar.overview` | The top bar's overview button |
+| `ravine.topBar.newComputer` | The top bar's new computer button |
+| `ravine.topBar.secrets` | The top bar's secrets button |
+| `ravine.topBar.jumpTo` | The top bar's jump to button |
+| `ravine.topBar.connection` | The top bar's connection status |
+| `ravine.topBar.others` | The top bar's button for the other computers |
+| `ravine.topBar.switcher` | The top bar's computer switcher button |
+| `ravine.topBar.tab.<id>` | The top bar's tab of the computer `<id>` |
+| `ravine.panel.secrets` | The secrets panel |
+| `ravine.panel.secrets.add` | The secrets panel's add button |
+| `ravine.panel.secrets.close` | The secrets panel's close button |
+| `ravine.panel.secrets.nameField` | The new secret's name field |
+| `ravine.panel.secrets.valueField` | The new secret's value field |
+| `ravine.panel.secrets.hostsField` | The new secret's hosts field |
+| `ravine.panel.secrets.cancelAdd` | The button that cancels adding a secret |
+| `ravine.panel.secrets.submitAdd` | The button that adds the secret |
+| `ravine.panel.newComputer` | The new computer panel |
+| `ravine.panel.newComputer.close` | The new computer panel's close button |
+| `ravine.panel.newComputer.nameField` | The new computer's name field |
+| `ravine.panel.newComputer.cancel` | The new computer panel's cancel button |
+| `ravine.panel.newComputer.create` | The new computer panel's create button |
+| `ravine.panel.jumpTo` | The jump to panel |
+| `ravine.panel.jumpTo.field` | The jump to panel's search field |
+| `ravine.switcher.list` | The list of the computer switcher |
+| `ravine.toast.overlay` | The layer that shows toasts |
+| `ravine.menuBar.deck` | The deck in the menu bar |
 
 The backdrop behind an open panel has no identifier: it is hidden from accessibility.
 
@@ -245,7 +245,7 @@ not get the same events from it. So a bug of this kind is reproduced only in the
 Do not link `app/.build/debug/*.o` into a throwaway `swiftc` script to reproduce such a bug. Do
 not send it events with `NSApp.sendEvent` either.
 
-Stop and ask the owner when LCU is missing or not allowed for `Skerne.app`. Do the same when the
+Stop and ask the owner when LCU is missing or not allowed for `Ravine.app`. Do the same when the
 bug does not show after two or three tries in the real app. Give the owner the command to run on
 their screen:
 

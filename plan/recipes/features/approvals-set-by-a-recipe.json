@@ -1,6 +1,6 @@
 {
   "name": "Computer use with no approval by hand",
-  "what": "A computer made from a recipe asks for no approval by hand for what the recipe installs, such as the permissions computer use needs. On macOS, Skerne grants those permissions itself, as a step that Nix cannot describe.",
+  "what": "A computer made from a recipe asks for no approval by hand for what the recipe installs, such as the permissions computer use needs. On macOS, Ravine grants those permissions itself, as a step that Nix cannot describe.",
   "needs": [
     "made-from-a-recipe",
     "recipes-of-pieces",

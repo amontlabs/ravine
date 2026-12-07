@@ -27,7 +27,7 @@ worth saying, and a repository made public cannot be made private again for whoe
 
 - The outcomes of about 400 operations, with sources, are in the catalogues of
   `research/2026-11-24-destructive-calls/details/` (paas, data, clouds, saas).
-- What a provider says it can bring back is a report of the provider, not a fact Skerne saw, so the
+- What a provider says it can bring back is a report of the provider, not a fact Ravine saw, so the
   ask shows it as the provider's word (`facts-before-reports`).
 - The calls that turn a protection off include RDS `ModifyDBInstance` with
   `DeletionProtection=false`, S3 `PutBucketVersioning` suspended, Atlas termination protection
@@ -39,7 +39,7 @@ worth saying, and a repository made public cannot be made private again for whoe
   deleted, a Netlify password removed, an npm publish, a public Docker Hub repository, a Drive file
   shared with anyone who has the link.
 - npm has its own hold for a publish: staged publishing keeps a version hidden until a maintainer
-  approves it with a second factor. A token that may only stage, held by Skerne, makes every publish
+  approves it with a second factor. A token that may only stage, held by Ravine, makes every publish
   wait for that approval.
 - On the five APIs measured on 25 November 2026 (Railway, Fly.io, Vercel, Supabase, Cloudflare),
   102 of the 341 documented writes that should be held are exposed, and about half of them give
@@ -77,6 +77,6 @@ worth saying, and a repository made public cannot be made private again for whoe
     also lets an agent remove polarzero from the organization.
   - A revocation is held, as both prototypes hold every outage today.
   - A revocation passes unless it removes the user's own access. That needs to know which account
-    on the provider is the user's, which Skerne could learn from the credential it holds.
+    on the provider is the user's, which Ravine could learn from the credential it holds.
   If taken, the answer would add: "A call that only removes access someone had passes; when what
   used it stops, it is an outage."

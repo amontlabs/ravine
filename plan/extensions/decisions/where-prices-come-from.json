@@ -1,14 +1,14 @@
 {
-  "asks": "Where do Skerne's model prices come from, and how are they kept current?",
-  "answer": "Skerne prices model calls from its own price table, which it publishes as releases. Each release is built from the providers' own price pages, compared with an independent source, and published once a person or agent has settled every price the two give differently. Each version of Skerne ships with the table of its day. Once a day the app fetches the one public file `what-skerne-sends-home` allows, which names the latest table, and takes that table only if Skerne signed it, its version is above the last one taken and it is the exact file named; otherwise it keeps the table it has. The key of the daily release signs every table. A table that lowers any price to less than half of what the app holds must also be signed by Skerne's root key, which is kept offline; until it is, the app goes on counting the higher price. A price with a date of effect is in the table before that day, and a release that drops it withdraws it. You can add your own prices beside the table, or a table signed with a key you add, such as your team's, and yours win over it. With the fetch turned off, prices come from the version of Skerne you run and from yours. The app says when it has not confirmed its table since the table's check-by day.",
+  "asks": "Where do Ravine's model prices come from, and how are they kept current?",
+  "answer": "Ravine prices model calls from its own price table, which it publishes as releases. Each release is built from the providers' own price pages, compared with an independent source, and published once a person or agent has settled every price the two give differently. Each version of Ravine ships with the table of its day. Once a day the app fetches the one public file `what-ravine-sends-home` allows, which names the latest table, and takes that table only if Ravine signed it, its version is above the last one taken and it is the exact file named; otherwise it keeps the table it has. The key of the daily release signs every table. A table that lowers any price to less than half of what the app holds must also be signed by Ravine's root key, which is kept offline; until it is, the app goes on counting the higher price. A price with a date of effect is in the table before that day, and a release that drops it withdraws it. You can add your own prices beside the table, or a table signed with a key you add, such as your team's, and yours win over it. With the fetch turned off, prices come from the version of Ravine you run and from yours. The app says when it has not confirmed its table since the table's check-by day.",
   "needs": [
-    "what-skerne-sends-home"
+    "what-ravine-sends-home"
   ],
   "sets": [
     {
       "in": "extensions/properties",
       "id": "prices-signed-or-yours",
-      "says": "Skerne counts spend only from prices in a table Skerne signed, or from prices you wrote yourself.",
+      "says": "Ravine counts spend only from prices in a table Ravine signed, or from prices you wrote yourself.",
       "kind": "safety",
       "check": [
         "hostile test"

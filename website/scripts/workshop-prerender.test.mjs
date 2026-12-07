@@ -27,7 +27,7 @@ async function idsIn(dir, kinds) {
 }
 const escape = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-const dir = await mkdtemp(join(tmpdir(), 'skerne-prerender-'));
+const dir = await mkdtemp(join(tmpdir(), 'ravine-prerender-'));
 const dist = join(dir, 'dist');
 test.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -45,7 +45,7 @@ test('the built page holds the Workshop header, views switch, propose button, an
   assert.match(root, />Product<\/button>/);
   assert.match(root, />Technical<\/button>/);
   assert.match(root, /\+ Propose<\/button>/);
-  // The sample plan lacks Skerne's 13 parts, so it skips the Skerne sculpture canvas and renders fallback cells.
+  // The sample plan lacks Ravine's 13 parts, so it skips the Ravine sculpture canvas and renders fallback cells.
   assert.doesNotMatch(root, /ws-map-stage/);
   assert.match(root, /ws-pillar-grid/);
   for (const part of parts) {
@@ -90,15 +90,15 @@ test('the page never waits on fonts, and preloads only the serif italic, sans an
   assert.doesNotMatch(html, /DOMContentLoaded/);
 });
 
-test('prepare-vercel takes the new build output and writes legacy-host redirects', async () => {
+test('prepare-vercel takes the new build output and writes canonical-host redirect', async () => {
   const outputDir = join(dir, '.vercel', 'output');
   const { config } = await prepareVercel({ siteDir: website, distDir: dist, outputDir });
   const served = await readFile(join(outputDir, 'static', 'workshop', 'index.html'), 'utf8');
   assert.equal(served, html);
-  for (const host of ['silo.amontlabs.com', 'silo.polarzero.xyz', 'www.skerne.dev']) {
+  for (const host of ['www.ravine.amontlabs.com']) {
     const rule = config.routes.find((r) => r.status === 308 && r.has?.some((h) => h.type === 'host' && h.value === host));
     assert.ok(rule, `308 redirect for ${host}`);
-    assert.equal(rule.headers.Location, 'https://skerne.dev/$1');
+    assert.equal(rule.headers.Location, 'https://ravine.amontlabs.com/$1');
   }
 });
 

@@ -1,5 +1,5 @@
 From f8b4200ebdb40b6828362e4f85b4b54f73b0541d Mon Sep 17 00:00:00 2001
-From: Silo research <research@silo.invalid>
+From: Ravine research <research@ravine.invalid>
 Date: Mon, 30 Nov 2026 23:17:22 +0100
 Subject: [PATCH 14/15] virtio/vsock: listen on a host unix port with the
  system's largest backlog

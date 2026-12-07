@@ -91,7 +91,7 @@ where you see two.
 
 What I would put in its place: a conversation belongs to one computer. The tests by content and
 by session apply only to requests from the same computer, and a fork starts its own conversations,
-each with a link to the one it was copied from. Skerne knows which computer sent each request
+each with a link to the one it was copied from. Ravine knows which computer sent each request
 without asking the program, so this costs nothing to read. Whether a budget set on the parent's
 conversation should also cover the fork's is the owner's to decide.
 
@@ -112,7 +112,7 @@ whose model asked for a subagent, then for `claude -p 'Say hi.'` from the shell.
   alone, its spend falls outside the parent's budget. An agent that hits its budget can go on
   this way, by accident or not: running `claude -p` or `codex exec` from a command is common.
 
-What I would add to the answer: Skerne knows more than the traffic. It sees which process opened
+What I would add to the answer: Ravine knows more than the traffic. It sees which process opened
 each connection (`processes-in-the-record`), and the nested program runs under a command that the
 parent conversation's program started. So a conversation whose program was started, at any depth,
 by a command of another conversation's program counts toward that conversation's budget, and the
@@ -135,8 +135,8 @@ still to run" for compaction. Both programs were made to compact against a fake 
   same `session-id` and `thread-id`, and its `x-codex-window-id` went from `<thread>:0` to
   `<thread>:1`. So Codex names each new window of a conversation itself.
 
-So the join by session holds through a compaction for both, and Codex's window number tells Skerne
-where one window ends. The text of a Codex compaction is encrypted, so Skerne cannot show what the
+So the join by session holds through a compaction for both, and Codex's window number tells Ravine
+where one window ends. The text of a Codex compaction is encrypted, so Ravine cannot show what the
 summary kept. The scripts are in the project files, `research/2026-11-24-around-a-budget`.
 
 An agent's part, 24 November 2026, from the prototype in `research/2026-11-24-morning-review`. The test of real traffic this
@@ -175,7 +175,7 @@ of a fork, and a fork that then became main, against a stand-in provider.
   on each fork: Claude Code's session id and `device_id` (kept in `~/.claude.json`), Codex's
   `session-id`, `thread-id`, `prompt_cache_key` and `installation_id` (kept in
   `~/.codex/installation_id`), also with a new machine id. So "a conversation belongs to one
-  computer" rests on the computer alone, which Skerne knows without asking the program.
+  computer" rests on the computer alone, which Ravine knows without asking the program.
 - **Where a fork's conversation comes from.** In every case the fork's first request continued,
   by content, the last request its disk's source had sent before the fork. What the answer could
   add: a fork's request that starts a new conversation is looked up among the requests that the
@@ -186,7 +186,7 @@ of a fork, and a fork that then became main, against a stand-in provider.
   the fork's first request was 99% cache reads of main's cache. An estimate that starts a fork's
   conversation with no cache priced it 7 to 9 times too high.
 - **A fork that becomes main** (`fork-replacing-main`): main's next request continues main's
-  old conversation by content, at the turn before the fork, unless Skerne treats main's disk as
+  old conversation by content, at the turn before the fork, unless Ravine treats main's disk as
   the fork's from then on. It must: the conversations of main after the replacement are the
   fork's, linked as above.
 - **The program's own fork inside one computer.** `claude --resume <id> --fork-session` and

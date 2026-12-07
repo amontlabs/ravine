@@ -13,7 +13,7 @@ Given by `engine-language`.
 - **macOS computers are driven from Swift**, on the engine side and never in the app
   (`macos-vm-driver`).
 - **The core does not wait for a classifier** (`core-never-waits`).
-- How the engine is cut into parts, and which processes Skerne runs, are not settled yet:
+- How the engine is cut into parts, and which processes Ravine runs, are not settled yet:
   `engine-shape`, `processes`. Neither is the virtual machine monitor that runs Linux computers
   (`linux-vm-engine`).
 

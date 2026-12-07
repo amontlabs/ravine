@@ -6,21 +6,21 @@
 //! - two clients follow a live engine in lockstep, through a resync;
 //! - a call sent again after the engine stopped mid-call is carried out once;
 //! - a receipt exports the same way from the C interface as the engine renders it;
-//! - `skerne_secrets_add` wipes the caller's copy of the value, and leaves no 8 bytes of it in a
+//! - `ravine_secrets_add` wipes the caller's copy of the value, and leaves no 8 bytes of it in a
 //!   row on the caller's stack;
 //! - a call sent again after a drop never ends in a refusal it may not deserve, and a number that
 //!   left is never used for another call;
 //! - a follow given a time below -1 is an invalid argument, and a close ends a call that waits for
 //!   an engine that is gone at once;
 //! - a handle is pinned to the history it opened on: after a rebuild its calls and reads fail
-//!   with `SKERNE_HISTORY_CHANGED`, or `SKERNE_OUTCOME_UNKNOWN` for a call written before it, while a
+//!   with `RAVINE_HISTORY_CHANGED`, or `RAVINE_OUTCOME_UNKNOWN` for a call written before it, while a
 //!   follow resyncs into the new history;
-//! - a call queued behind a close returns `SKERNE_HANDLE_CLOSED` without reaching the engine, and
+//! - a call queued behind a close returns `RAVINE_HANDLE_CLOSED` without reaching the engine, and
 //!   a call whose request the engine reads, or whose reply it writes, after its handle was
-//!   closed returns `SKERNE_OUTCOME_UNKNOWN`, never an acceptance;
+//!   closed returns `RAVINE_OUTCOME_UNKNOWN`, never an acceptance;
 //! - a call an engine took whole has an unknown outcome whatever the engine then at its socket
 //!   says, a snapshot never waits behind a follow that connects again, and a call woken by
-//!   `skerne_client_deinit` returns a status whose message is still there to read.
+//!   `ravine_client_deinit` returns a status whose message is still there to read.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -28,9 +28,9 @@ const engine = @import("engine");
 const io = @import("io");
 const loop = @import("loop");
 const drivers = @import("drivers");
-const skerne = @import("skerne_client");
+const ravine = @import("ravine_client");
 const client_mod = @import("client");
-const h = @import("skerne_client_h");
+const h = @import("ravine_client_h");
 const support = @import("support");
 
 const api = engine.api;
@@ -38,16 +38,16 @@ const sys = io.sys;
 const testing = std.testing;
 const gpa = testing.allocator;
 
-fn str(s: []const u8) skerne.SkerneStr {
+fn str(s: []const u8) ravine.RavineStr {
     return .{ .ptr = s.ptr, .len = s.len };
 }
 
-const no_str: skerne.SkerneStr = .{ .ptr = null, .len = 0 };
+const no_str: ravine.RavineStr = .{ .ptr = null, .len = 0 };
 
-/// Fails unless `st` is SKERNE_OK; frees its message either way.
-fn expectOk(st: skerne.SkerneStatus) !void {
+/// Fails unless `st` is RAVINE_OK; frees its message either way.
+fn expectOk(st: ravine.RavineStatus) !void {
     var s = st;
-    defer _ = skerne.skerne_buf_free(&s.message);
+    defer _ = ravine.ravine_buf_free(&s.message);
     if (s.code != 0) {
         const msg = if (s.message.ptr) |p| p[0..s.message.len] else "";
         std.debug.print("status {d}: {s}\n", .{ s.code, msg });
@@ -55,31 +55,31 @@ fn expectOk(st: skerne.SkerneStatus) !void {
     }
 }
 
-fn expectCode(code: i32, st: skerne.SkerneStatus) !void {
+fn expectCode(code: i32, st: ravine.RavineStatus) !void {
     var s = st;
-    defer _ = skerne.skerne_buf_free(&s.message);
+    defer _ = ravine.ravine_buf_free(&s.message);
     try testing.expectEqual(code, s.code);
 }
 
-fn bufText(b: *const skerne.SkerneBuf) []const u8 {
+fn bufText(b: *const ravine.RavineBuf) []const u8 {
     return if (b.ptr) |p| p[0..b.len] else "";
 }
 
 fn begin() !void {
-    skerne.useAllocator(gpa);
-    try expectOk(skerne.skerne_client_init());
+    ravine.useAllocator(gpa);
+    try expectOk(ravine.ravine_client_init());
 }
 
 fn end() !void {
-    try expectOk(skerne.skerne_client_deinit());
-    skerne.useAllocator(null);
+    try expectOk(ravine.ravine_client_deinit());
+    ravine.useAllocator(null);
 }
 
 /// Stops the library at the end of a test, failing loudly if a handle or a buffer was left open.
 fn endChecked() void {
-    const st = skerne.skerne_client_deinit();
-    skerne.useAllocator(null);
-    if (st.code != 0) std.debug.panic("skerne_client_deinit: {d}: a handle or a buffer was left open", .{st.code});
+    const st = ravine.ravine_client_deinit();
+    ravine.useAllocator(null);
+    if (st.code != 0) std.debug.panic("ravine_client_deinit: {d}: a handle or a buffer was left open", .{st.code});
 }
 
 fn upper(comptime s: []const u8) []const u8 {
@@ -94,41 +94,41 @@ fn upper(comptime s: []const u8) []const u8 {
 
 test "the header's numbers and layouts are the library's" {
     inline for (@typeInfo(api.ErrorCode).@"enum".field_names) |name| {
-        try testing.expectEqual(@as(i64, @backingInt(@field(api.ErrorCode, name))), @as(i64, @field(h, "SKERNE_" ++ upper(name))));
+        try testing.expectEqual(@as(i64, @backingInt(@field(api.ErrorCode, name))), @as(i64, @field(h, "RAVINE_" ++ upper(name))));
     }
-    inline for (@typeInfo(skerne.Code).@"enum".field_names) |name| {
-        try testing.expectEqual(@as(i64, @backingInt(@field(skerne.Code, name))), @as(i64, @field(h, "SKERNE_" ++ upper(name))));
+    inline for (@typeInfo(ravine.Code).@"enum".field_names) |name| {
+        try testing.expectEqual(@as(i64, @backingInt(@field(ravine.Code, name))), @as(i64, @field(h, "RAVINE_" ++ upper(name))));
     }
-    inline for (.{ .{ skerne.SkerneStr, h.SkerneStr }, .{ skerne.SkerneBuf, h.SkerneBuf }, .{ skerne.SkerneStatus, h.SkerneStatus }, .{ skerne.SkerneAccepted, h.SkerneAccepted }, .{ skerne.SkerneOptI64, h.SkerneOptI64 }, .{ skerne.SkerneOptU32, h.SkerneOptU32 }, .{ skerne.SkerneOptU64, h.SkerneOptU64 }, .{ skerne.SkerneFollow, h.SkerneFollow } }) |pair| {
+    inline for (.{ .{ ravine.RavineStr, h.RavineStr }, .{ ravine.RavineBuf, h.RavineBuf }, .{ ravine.RavineStatus, h.RavineStatus }, .{ ravine.RavineAccepted, h.RavineAccepted }, .{ ravine.RavineOptI64, h.RavineOptI64 }, .{ ravine.RavineOptU32, h.RavineOptU32 }, .{ ravine.RavineOptU64, h.RavineOptU64 }, .{ ravine.RavineFollow, h.RavineFollow } }) |pair| {
         try testing.expectEqual(@sizeOf(pair[1]), @sizeOf(pair[0]));
         inline for (@typeInfo(pair[0]).@"struct".field_names) |f| {
             try testing.expectEqual(@offsetOf(pair[1], f), @offsetOf(pair[0], f));
         }
     }
-    try testing.expectEqual(@as(i64, @backingInt(api.NetworkMode.closed)), @as(i64, h.SKERNE_NETWORK_CLOSED));
-    try testing.expectEqual(@as(i64, @backingInt(api.PortKind.forward)), @as(i64, h.SKERNE_PORT_FORWARD));
-    try testing.expectEqual(@as(i64, @backingInt(api.ExportFormat.bundle)), @as(i64, h.SKERNE_EXPORT_BUNDLE));
-    try testing.expectEqual(@as(i64, skerne.follow_resync), @as(i64, h.SKERNE_FOLLOW_RESYNC));
-    try testing.expectEqual(@as(i64, api.version), @as(i64, h.SKERNE_PROTOCOL_VERSION));
+    try testing.expectEqual(@as(i64, @backingInt(api.NetworkMode.closed)), @as(i64, h.RAVINE_NETWORK_CLOSED));
+    try testing.expectEqual(@as(i64, @backingInt(api.PortKind.forward)), @as(i64, h.RAVINE_PORT_FORWARD));
+    try testing.expectEqual(@as(i64, @backingInt(api.ExportFormat.bundle)), @as(i64, h.RAVINE_EXPORT_BUNDLE));
+    try testing.expectEqual(@as(i64, ravine.follow_resync), @as(i64, h.RAVINE_FOLLOW_RESYNC));
+    try testing.expectEqual(@as(i64, api.version), @as(i64, h.RAVINE_PROTOCOL_VERSION));
 }
 
 test "W4A: every word and bit the header names has the protocol's number" {
     inline for (@typeInfo(api.NetworkMode).@"enum".field_names) |name| {
-        try testing.expectEqual(@as(i64, @backingInt(@field(api.NetworkMode, name))), @as(i64, @field(h, "SKERNE_NETWORK_" ++ upper(name))));
+        try testing.expectEqual(@as(i64, @backingInt(@field(api.NetworkMode, name))), @as(i64, @field(h, "RAVINE_NETWORK_" ++ upper(name))));
     }
-    try testing.expectEqual(@as(i64, @backingInt(api.PortKind.oneshot_callback)), @as(i64, h.SKERNE_PORT_ONESHOT_CALLBACK));
-    try testing.expectEqual(@as(i64, @backingInt(api.PortKind.forward)), @as(i64, h.SKERNE_PORT_FORWARD));
+    try testing.expectEqual(@as(i64, @backingInt(api.PortKind.oneshot_callback)), @as(i64, h.RAVINE_PORT_ONESHOT_CALLBACK));
+    try testing.expectEqual(@as(i64, @backingInt(api.PortKind.forward)), @as(i64, h.RAVINE_PORT_FORWARD));
     inline for (@typeInfo(api.ExportFormat).@"enum".field_names) |name| {
-        try testing.expectEqual(@as(i64, @backingInt(@field(api.ExportFormat, name))), @as(i64, @field(h, "SKERNE_EXPORT_" ++ upper(name))));
+        try testing.expectEqual(@as(i64, @backingInt(@field(api.ExportFormat, name))), @as(i64, @field(h, "RAVINE_EXPORT_" ++ upper(name))));
     }
     inline for (@typeInfo(api.RecordIs).@"enum".field_names) |name| {
-        try testing.expectEqual(@as(i64, @backingInt(@field(api.RecordIs, name))), @as(i64, @field(h, "SKERNE_RECORD_" ++ upper(name))));
+        try testing.expectEqual(@as(i64, @backingInt(@field(api.RecordIs, name))), @as(i64, @field(h, "RAVINE_RECORD_" ++ upper(name))));
     }
     inline for (@typeInfo(api.RecordKind).@"enum".field_names) |name| {
-        try testing.expectEqual(@as(u64, 1) << @backingInt(@field(api.RecordKind, name)), @as(u64, @field(h, "SKERNE_RECORD_KIND_" ++ upper(name))));
+        try testing.expectEqual(@as(u64, 1) << @backingInt(@field(api.RecordKind, name)), @as(u64, @field(h, "RAVINE_RECORD_KIND_" ++ upper(name))));
     }
-    try testing.expectEqual(@as(i64, skerne.follow_none), @as(i64, h.SKERNE_FOLLOW_NONE));
-    try testing.expectEqual(@as(i64, skerne.follow_events), @as(i64, h.SKERNE_FOLLOW_EVENTS));
+    try testing.expectEqual(@as(i64, ravine.follow_none), @as(i64, h.RAVINE_FOLLOW_NONE));
+    try testing.expectEqual(@as(i64, ravine.follow_events), @as(i64, h.RAVINE_FOLLOW_EVENTS));
     // Every word has its number in the header, and no number two words.
     try testing.expectEqual(3, @typeInfo(api.NetworkMode).@"enum".field_names.len);
     try testing.expectEqual(2, @typeInfo(api.PortKind).@"enum".field_names.len);
@@ -146,86 +146,86 @@ test "W4A-C1: a mutating call refused before it reaches the engine leaves its ou
     defer endChecked();
     // Each refusal the library makes itself, from what the call was given, on a handle that
     // does not even exist: what `out` held before is left as it was.
-    const Case = struct { what: []const u8, call: *const fn (out: *skerne.SkerneAccepted) skerne.SkerneStatus };
+    const Case = struct { what: []const u8, call: *const fn (out: *ravine.RavineAccepted) ravine.RavineStatus };
     const cases = [_]Case{
         .{ .what = "setup, a name too long", .call = struct {
-            fn f(out: *skerne.SkerneAccepted) skerne.SkerneStatus {
-                return skerne.skerne_computers_setup(1, str(&c1_name_too_long), @backingInt(api.NetworkMode.open), out);
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
+                return ravine.ravine_computers_setup(1, str(&c1_name_too_long), @backingInt(api.NetworkMode.open), out);
             }
         }.f },
         .{ .what = "setup, no such network mode", .call = struct {
-            fn f(out: *skerne.SkerneAccepted) skerne.SkerneStatus {
-                return skerne.skerne_computers_setup(1, str("main"), 9, out);
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
+                return ravine.ravine_computers_setup(1, str("main"), 9, out);
             }
         }.f },
         .{ .what = "set_mode, no such network mode", .call = struct {
-            fn f(out: *skerne.SkerneAccepted) skerne.SkerneStatus {
-                return skerne.skerne_network_set_mode(1, 1, 0, out);
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
+                return ravine.ravine_network_set_mode(1, 1, 0, out);
             }
         }.f },
         .{ .what = "allow_host, a host too long", .call = struct {
-            fn f(out: *skerne.SkerneAccepted) skerne.SkerneStatus {
-                return skerne.skerne_network_allow_host(1, 1, str(&c1_host_too_long), out);
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
+                return ravine.ravine_network_allow_host(1, 1, str(&c1_host_too_long), out);
             }
         }.f },
         .{ .what = "revoke_host, a host too long", .call = struct {
-            fn f(out: *skerne.SkerneAccepted) skerne.SkerneStatus {
-                return skerne.skerne_network_revoke_host(1, 1, str(&c1_host_too_long), out);
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
+                return ravine.ravine_network_revoke_host(1, 1, str(&c1_host_too_long), out);
             }
         }.f },
         .{ .what = "secrets_add, a name too long", .call = struct {
-            fn f(out: *skerne.SkerneAccepted) skerne.SkerneStatus {
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
                 var v = "value".*;
-                const one_host = [_]skerne.SkerneStr{str("api.example.com")};
-                return skerne.skerne_secrets_add(1, str(&c1_secret_name_too_long), &one_host, one_host.len, &v, v.len, out);
+                const one_host = [_]ravine.RavineStr{str("api.example.com")};
+                return ravine.ravine_secrets_add(1, str(&c1_secret_name_too_long), &one_host, one_host.len, &v, v.len, out);
             }
         }.f },
         .{ .what = "secrets_add, more hosts than a secret holds", .call = struct {
-            fn f(out: *skerne.SkerneAccepted) skerne.SkerneStatus {
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
                 var v = "value".*;
-                const too_many_hosts: [api.secret_hosts_max + 1]skerne.SkerneStr = @splat(str("api.example.com"));
-                return skerne.skerne_secrets_add(1, str("token"), &too_many_hosts, too_many_hosts.len, &v, v.len, out);
+                const too_many_hosts: [api.secret_hosts_max + 1]ravine.RavineStr = @splat(str("api.example.com"));
+                return ravine.ravine_secrets_add(1, str("token"), &too_many_hosts, too_many_hosts.len, &v, v.len, out);
             }
         }.f },
         .{ .what = "secrets_add, a value too long", .call = struct {
-            fn f(out: *skerne.SkerneAccepted) skerne.SkerneStatus {
-                const one_host = [_]skerne.SkerneStr{str("api.example.com")};
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
+                const one_host = [_]ravine.RavineStr{str("api.example.com")};
                 var value_too_long: [api.SecretValue.capacity + 1]u8 = @splat('v');
-                return skerne.skerne_secrets_add(1, str("token"), &one_host, one_host.len, &value_too_long, value_too_long.len, out);
+                return ravine.ravine_secrets_add(1, str("token"), &one_host, one_host.len, &value_too_long, value_too_long.len, out);
             }
         }.f },
         .{ .what = "secrets_attach, an env var too long", .call = struct {
-            fn f(out: *skerne.SkerneAccepted) skerne.SkerneStatus {
-                return skerne.skerne_secrets_attach(1, 1, 1, str(&c1_env_too_long), out);
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
+                return ravine.ravine_secrets_attach(1, 1, 1, str(&c1_env_too_long), out);
             }
         }.f },
         .{ .what = "checkpoints_create, a label too long", .call = struct {
-            fn f(out: *skerne.SkerneAccepted) skerne.SkerneStatus {
-                return skerne.skerne_checkpoints_create(1, 1, str(&c1_label_too_long), out);
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
+                return ravine.ravine_checkpoints_create(1, 1, str(&c1_label_too_long), out);
             }
         }.f },
         .{ .what = "checkpoints_fork, a name too long", .call = struct {
-            fn f(out: *skerne.SkerneAccepted) skerne.SkerneStatus {
-                return skerne.skerne_checkpoints_fork(1, 1, 1, str(&c1_name_too_long), out);
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
+                return ravine.ravine_checkpoints_fork(1, 1, 1, str(&c1_name_too_long), out);
             }
         }.f },
         .{ .what = "ports_open, no such kind", .call = struct {
-            fn f(out: *skerne.SkerneAccepted) skerne.SkerneStatus {
-                return skerne.skerne_ports_open(1, 1, 8080, 7, out);
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
+                return ravine.ravine_ports_open(1, 1, 8080, 7, out);
             }
         }.f },
     };
     var failures: usize = 0;
     for (cases) |case| {
         // What a caller's `out` holds from before: a stack slot, or the answer to its last call.
-        var out: skerne.SkerneAccepted = undefined;
+        var out: ravine.RavineAccepted = undefined;
         @memset(std.mem.asBytes(&out), 0xaa);
         var st = case.call(&out);
-        defer _ = skerne.skerne_buf_free(&st.message);
+        defer _ = ravine.ravine_buf_free(&st.message);
         try testing.expect(st.code != 0);
         // A failed call fills no field, and hands out no buffer, as `mutate` leaves every call
         // the engine refuses.
-        if (!std.meta.eql(out, std.mem.zeroes(skerne.SkerneAccepted))) {
+        if (!std.meta.eql(out, std.mem.zeroes(ravine.RavineAccepted))) {
             std.debug.print("{s}: status {d}, out left as it was (op {x}, details_json.ptr {?*})\n", .{ case.what, st.code, out.op, out.details_json.ptr });
             failures += 1;
         }
@@ -234,18 +234,18 @@ test "W4A-C1: a mutating call refused before it reaches the engine leaves its ou
 }
 
 test "every handle is checked on every call, and every buffer is freed once" {
-    const not_init: i32 = @backingInt(skerne.Code.not_initialized);
-    try expectCode(@backingInt(skerne.Code.invalid_argument), skerne.skerne_engine_status(1, null));
-    var stray: skerne.SkerneBuf = .{ .ptr = null, .len = 0 };
-    try expectCode(not_init, skerne.skerne_engine_status(1, &stray));
+    const not_init: i32 = @backingInt(ravine.Code.not_initialized);
+    try expectCode(@backingInt(ravine.Code.invalid_argument), ravine.ravine_engine_status(1, null));
+    var stray: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectCode(not_init, ravine.ravine_engine_status(1, &stray));
     try begin();
-    try expectCode(@backingInt(skerne.Code.already_initialized), skerne.skerne_client_init());
+    try expectCode(@backingInt(ravine.Code.already_initialized), ravine.ravine_client_init());
 
     var tmp = try support.TmpDir.make("c-handles");
     defer tmp.remove();
-    var handle: skerne.SkerneClient = 0;
+    var handle: ravine.RavineClient = 0;
     // No engine runs there yet.
-    try expectCode(@backingInt(api.ErrorCode.engine_unreachable), skerne.skerne_client_open(str(tmp.path()), &handle));
+    try expectCode(@backingInt(api.ErrorCode.engine_unreachable), ravine.ravine_client_open(str(tmp.path()), &handle));
     try testing.expectEqual(@as(u64, 0), handle);
 
     var mock: drivers.MockDriver = .{};
@@ -253,51 +253,51 @@ test "every handle is checked on every call, and every buffer is freed once" {
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
 
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &handle));
-    var out: skerne.SkerneBuf = .{ .ptr = null, .len = 0 };
-    try expectOk(skerne.skerne_engine_status(handle, &out));
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &handle));
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_engine_status(handle, &out));
     try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"version\":3") != null);
 
     // A copy of a buffer freed already is refused, and so is the same struct freed twice.
     const copy = out;
-    try expectOk(skerne.skerne_buf_free(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
     try testing.expect(out.ptr == null);
-    try expectOk(skerne.skerne_buf_free(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
     var copy2 = copy;
-    try expectCode(@backingInt(skerne.Code.invalid_buffer), skerne.skerne_buf_free(&copy2));
+    try expectCode(@backingInt(ravine.Code.invalid_buffer), ravine.ravine_buf_free(&copy2));
     var bogus_bytes: [4]u8 = .{ 1, 2, 3, 4 };
-    var bogus: skerne.SkerneBuf = .{ .ptr = &bogus_bytes, .len = 4 };
-    try expectCode(@backingInt(skerne.Code.invalid_buffer), skerne.skerne_buf_free(&bogus));
-    try expectCode(@backingInt(skerne.Code.invalid_argument), skerne.skerne_buf_free(null));
+    var bogus: ravine.RavineBuf = .{ .ptr = &bogus_bytes, .len = 4 };
+    try expectCode(@backingInt(ravine.Code.invalid_buffer), ravine.ravine_buf_free(&bogus));
+    try expectCode(@backingInt(ravine.Code.invalid_argument), ravine.ravine_buf_free(null));
 
     // Handles the library never issued, and one it closed.
-    var acc: skerne.SkerneAccepted = undefined;
-    try expectCode(@backingInt(skerne.Code.invalid_handle), skerne.skerne_computers_start(0, 1, &acc));
-    try expectCode(@backingInt(skerne.Code.invalid_handle), skerne.skerne_computers_start(handle + 100, 1, &acc));
-    try expectCode(@backingInt(skerne.Code.invalid_argument), skerne.skerne_computers_start(handle, 1, null));
-    try expectCode(@backingInt(api.ErrorCode.unknown_computer), skerne.skerne_computers_start(handle, 1, &acc));
-    try expectOk(skerne.skerne_client_close(handle));
-    try expectCode(@backingInt(skerne.Code.handle_closed), skerne.skerne_computers_start(handle, 1, &acc));
-    try expectCode(@backingInt(skerne.Code.handle_closed), skerne.skerne_client_close(handle));
+    var acc: ravine.RavineAccepted = undefined;
+    try expectCode(@backingInt(ravine.Code.invalid_handle), ravine.ravine_computers_start(0, 1, &acc));
+    try expectCode(@backingInt(ravine.Code.invalid_handle), ravine.ravine_computers_start(handle + 100, 1, &acc));
+    try expectCode(@backingInt(ravine.Code.invalid_argument), ravine.ravine_computers_start(handle, 1, null));
+    try expectCode(@backingInt(api.ErrorCode.unknown_computer), ravine.ravine_computers_start(handle, 1, &acc));
+    try expectOk(ravine.ravine_client_close(handle));
+    try expectCode(@backingInt(ravine.Code.handle_closed), ravine.ravine_computers_start(handle, 1, &acc));
+    try expectCode(@backingInt(ravine.Code.handle_closed), ravine.ravine_client_close(handle));
 
     // A stop with a handle and a buffer still open frees them and says so.
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &handle));
-    try expectOk(skerne.skerne_computers_list(handle, &out));
-    try testing.expectEqual(@as(usize, 1), skerne.liveBuffers());
-    try expectCode(@backingInt(skerne.Code.left_open), skerne.skerne_client_deinit());
-    try expectCode(not_init, skerne.skerne_client_close(handle));
-    skerne.useAllocator(null);
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &handle));
+    try expectOk(ravine.ravine_computers_list(handle, &out));
+    try testing.expectEqual(@as(usize, 1), ravine.liveBuffers());
+    try expectCode(@backingInt(ravine.Code.left_open), ravine.ravine_client_deinit());
+    try expectCode(not_init, ravine.ravine_client_close(handle));
+    ravine.useAllocator(null);
     stopped = true;
     try r.stop(gpa);
 }
 
 /// Follows until the client's state is at event `seq` of `history`.
-fn followTo(handle: skerne.SkerneClient, history: u128, seq: u64) !skerne.SkerneFollow {
-    var f: skerne.SkerneFollow = undefined;
+fn followTo(handle: ravine.RavineClient, history: u128, seq: u64) !ravine.RavineFollow {
+    var f: ravine.RavineFollow = undefined;
     var tries: u32 = 0;
     while (true) : (tries += 1) {
-        try expectOk(skerne.skerne_engine_follow(handle, 50, &f));
-        try expectOk(skerne.skerne_buf_free(&f.events_json));
+        try expectOk(ravine.ravine_engine_follow(handle, 50, &f));
+        try expectOk(ravine.ravine_buf_free(&f.events_json));
         const same_history = f.history_hi == @as(u64, @intCast(history >> 64)) and f.history_lo == @as(u64, @truncate(history));
         if (same_history and f.seq > seq) {
             std.debug.print("a client is at {d}, past the engine's {d}\n", .{ f.seq, seq });
@@ -308,16 +308,16 @@ fn followTo(handle: skerne.SkerneClient, history: u128, seq: u64) !skerne.Skerne
     }
 }
 
-fn snapshotOf(handle: skerne.SkerneClient) ![]u8 {
-    var out: skerne.SkerneBuf = .{ .ptr = null, .len = 0 };
-    try expectOk(skerne.skerne_engine_snapshot(handle, &out));
-    defer _ = skerne.skerne_buf_free(&out);
+fn snapshotOf(handle: ravine.RavineClient) ![]u8 {
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_engine_snapshot(handle, &out));
+    defer _ = ravine.ravine_buf_free(&out);
     return gpa.dupe(u8, bufText(&out));
 }
 
 /// Waits for the engine to be idle, then for both clients to reach its last event, and holds
 /// their states against each other.
-fn expectLockstep(a: skerne.SkerneClient, b: skerne.SkerneClient, e: *loop.Engine, data: []const u8) !void {
+fn expectLockstep(a: ravine.RavineClient, b: ravine.RavineClient, e: *loop.Engine, data: []const u8) !void {
     try support.waitIdle(data);
     const last = e.state().ring.last;
     const history: u128 = @backingInt(e.state().history);
@@ -342,36 +342,36 @@ test "two clients follow a live engine in lockstep, through a resync" {
     var running = true;
     errdefer if (running) r.stop(gpa) catch {};
 
-    var a: skerne.SkerneClient = 0;
-    var b: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    defer _ = skerne.skerne_client_close(a);
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &b));
-    defer _ = skerne.skerne_client_close(b);
-    var f: skerne.SkerneFollow = undefined;
-    try expectOk(skerne.skerne_engine_follow(b, 0, &f));
-    try testing.expectEqual(skerne.follow_resync, f.kind);
-    try expectOk(skerne.skerne_buf_free(&f.events_json));
+    var a: ravine.RavineClient = 0;
+    var b: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &b));
+    defer _ = ravine.ravine_client_close(b);
+    var f: ravine.RavineFollow = undefined;
+    try expectOk(ravine.ravine_engine_follow(b, 0, &f));
+    try testing.expectEqual(ravine.follow_resync, f.kind);
+    try expectOk(ravine.ravine_buf_free(&f.events_json));
 
-    var acc: skerne.SkerneAccepted = undefined;
-    try expectOk(skerne.skerne_computers_setup(a, str("main"), h.SKERNE_NETWORK_LIMITED, &acc));
+    var acc: ravine.RavineAccepted = undefined;
+    try expectOk(ravine.ravine_computers_setup(a, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
     const main = acc.computer;
     try testing.expect(main != 0);
     try expectLockstep(a, b, r.engine, tmp.path());
-    try expectOk(skerne.skerne_network_allow_host(b, main, str("pypi.org"), &acc));
-    try expectOk(skerne.skerne_network_allow_host(a, main, str("api.github.com"), &acc));
-    try expectCode(@backingInt(api.ErrorCode.invalid_host), skerne.skerne_network_allow_host(a, main, str("127.0.0.1"), &acc));
-    try expectCode(@backingInt(api.ErrorCode.invalid_input), skerne.skerne_computers_setup(b, str("main"), h.SKERNE_NETWORK_OPEN, &acc));
+    try expectOk(ravine.ravine_network_allow_host(b, main, str("pypi.org"), &acc));
+    try expectOk(ravine.ravine_network_allow_host(a, main, str("api.github.com"), &acc));
+    try expectCode(@backingInt(api.ErrorCode.invalid_host), ravine.ravine_network_allow_host(a, main, str("127.0.0.1"), &acc));
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), ravine.ravine_computers_setup(b, str("main"), h.RAVINE_NETWORK_OPEN, &acc));
     try expectLockstep(a, b, r.engine, tmp.path());
 
     // B's events carry the change A made, numbered.
-    try expectOk(skerne.skerne_network_set_mode(a, main, h.SKERNE_NETWORK_CLOSED, &acc));
+    try expectOk(ravine.ravine_network_set_mode(a, main, h.RAVINE_NETWORK_CLOSED, &acc));
     var tries: u32 = 0;
     var saw_mode = false;
     while (!saw_mode and tries < 200) : (tries += 1) {
-        try expectOk(skerne.skerne_engine_follow(b, 50, &f));
+        try expectOk(ravine.ravine_engine_follow(b, 50, &f));
         if (std.mem.indexOf(u8, bufText(&f.events_json), "\"kind\":\"network_mode\"") != null) saw_mode = true;
-        try expectOk(skerne.skerne_buf_free(&f.events_json));
+        try expectOk(ravine.ravine_buf_free(&f.events_json));
     }
     if (!saw_mode) std.debug.print("no network_mode event\n", .{});
     try testing.expect(saw_mode);
@@ -392,22 +392,22 @@ test "two clients follow a live engine in lockstep, through a resync" {
     var resynced = false;
     tries = 0;
     while (!resynced and tries < 200) : (tries += 1) {
-        try expectOk(skerne.skerne_engine_follow(b, 50, &f));
-        if (f.kind == skerne.follow_resync) resynced = true;
-        try expectOk(skerne.skerne_buf_free(&f.events_json));
+        try expectOk(ravine.ravine_engine_follow(b, 50, &f));
+        if (f.kind == ravine.follow_resync) resynced = true;
+        try expectOk(ravine.ravine_buf_free(&f.events_json));
     }
     if (!resynced) std.debug.print("no resync\n", .{});
     try testing.expect(resynced);
     const history: u128 = @backingInt(r.engine.state().history);
     try testing.expectEqual(@as(u64, @truncate(history)), f.history_lo);
     // A is pinned to the old history. Its next call cannot be written on the old connection,
-    // finds the engine rebuilt, and fails with SKERNE_HISTORY_CHANGED; so does every call after
+    // finds the engine rebuilt, and fails with RAVINE_HISTORY_CHANGED; so does every call after
     // it. A handle opened again works in the new history.
-    try expectCode(@backingInt(skerne.Code.history_changed), skerne.skerne_computers_setup(a, str("main"), h.SKERNE_NETWORK_OPEN, &acc));
-    try expectCode(@backingInt(skerne.Code.history_changed), skerne.skerne_computers_setup(a, str("main"), h.SKERNE_NETWORK_OPEN, &acc));
-    try expectOk(skerne.skerne_client_close(a));
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    try expectOk(skerne.skerne_computers_setup(a, str("main"), h.SKERNE_NETWORK_OPEN, &acc));
+    try expectCode(@backingInt(ravine.Code.history_changed), ravine.ravine_computers_setup(a, str("main"), h.RAVINE_NETWORK_OPEN, &acc));
+    try expectCode(@backingInt(ravine.Code.history_changed), ravine.ravine_computers_setup(a, str("main"), h.RAVINE_NETWORK_OPEN, &acc));
+    try expectOk(ravine.ravine_client_close(a));
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    try expectOk(ravine.ravine_computers_setup(a, str("main"), h.RAVINE_NETWORK_OPEN, &acc));
     try expectLockstep(a, b, r.engine, tmp.path());
     running = false;
     try r.stop(gpa);
@@ -422,14 +422,14 @@ fn rebuild(r: **support.Running, mock: *drivers.MockDriver, data: [:0]const u8) 
 }
 
 /// Follows until a follow says `RESYNC` in `history`.
-fn followResyncInto(handle: skerne.SkerneClient, history: u128) !void {
-    var f: skerne.SkerneFollow = undefined;
+fn followResyncInto(handle: ravine.RavineClient, history: u128) !void {
+    var f: ravine.RavineFollow = undefined;
     var tries: u32 = 0;
     while (tries < 200) : (tries += 1) {
-        try expectOk(skerne.skerne_engine_follow(handle, 50, &f));
-        try expectOk(skerne.skerne_buf_free(&f.events_json));
+        try expectOk(ravine.ravine_engine_follow(handle, 50, &f));
+        try expectOk(ravine.ravine_buf_free(&f.events_json));
         const in_history = f.history_hi == @as(u64, @intCast(history >> 64)) and f.history_lo == @as(u64, @truncate(history));
-        if (f.kind == skerne.follow_resync and in_history) return;
+        if (f.kind == ravine.follow_resync and in_history) return;
     }
     std.debug.print("no resync into the new history\n", .{});
     return error.TestUnexpectedResult;
@@ -449,22 +449,22 @@ fn pinnedThroughRebuild() !void {
     var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
     var running = true;
     errdefer if (running) r.stop(gpa) catch {};
-    const history_changed: i32 = @backingInt(skerne.Code.history_changed);
-    const none: skerne.SkerneOptI64 = .{ .present = false, .value = 0 };
+    const history_changed: i32 = @backingInt(ravine.Code.history_changed);
+    const none: ravine.RavineOptI64 = .{ .present = false, .value = 0 };
 
-    var mutator: skerne.SkerneClient = 0;
-    var reader: skerne.SkerneClient = 0;
-    var follower: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &mutator));
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &reader));
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &follower));
-    var acc: skerne.SkerneAccepted = undefined;
-    var out: skerne.SkerneBuf = .{ .ptr = null, .len = 0 };
-    try expectOk(skerne.skerne_computers_setup(mutator, str("main"), h.SKERNE_NETWORK_LIMITED, &acc));
+    var mutator: ravine.RavineClient = 0;
+    var reader: ravine.RavineClient = 0;
+    var follower: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &mutator));
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &reader));
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &follower));
+    var acc: ravine.RavineAccepted = undefined;
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_computers_setup(mutator, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
     try testing.expectEqual(@as(u64, 1), acc.computer);
     try support.waitIdle(tmp.path());
-    try expectOk(skerne.skerne_computers_list(reader, &out));
-    try expectOk(skerne.skerne_buf_free(&out));
+    try expectOk(ravine.ravine_computers_list(reader, &out));
+    try expectOk(ravine.ravine_buf_free(&out));
     const old_history: u128 = @backingInt(r.engine.state().history);
     _ = try followTo(follower, old_history, r.engine.state().ring.last);
 
@@ -475,17 +475,17 @@ fn pinnedThroughRebuild() !void {
     // The mutation cannot be written on the old connection, and finds the engine rebuilt. It and
     // every call and read after it fail, even the second mutation, whose computer id 1 and
     // session id 1 name rows of the new history.
-    try expectCode(history_changed, skerne.skerne_computers_setup(mutator, str("main"), h.SKERNE_NETWORK_OPEN, &acc));
-    try expectCode(history_changed, skerne.skerne_computers_start(mutator, 1, &acc));
-    try expectCode(history_changed, skerne.skerne_engine_status(mutator, &out));
+    try expectCode(history_changed, ravine.ravine_computers_setup(mutator, str("main"), h.RAVINE_NETWORK_OPEN, &acc));
+    try expectCode(history_changed, ravine.ravine_computers_start(mutator, 1, &acc));
+    try expectCode(history_changed, ravine.ravine_engine_status(mutator, &out));
     // A read first: it fails, and so do the mutations after it.
-    try expectCode(history_changed, skerne.skerne_engine_status(reader, &out));
-    try expectCode(history_changed, skerne.skerne_computers_list(reader, &out));
-    try expectCode(history_changed, skerne.skerne_secrets_list(reader, &out));
-    try expectCode(history_changed, skerne.skerne_record_query(reader, 0, none, none, .{ .present = false, .value = 0 }, h.SKERNE_RECORD_ALL, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
-    try expectCode(history_changed, skerne.skerne_receipts_export(reader, 1, h.SKERNE_EXPORT_MARKDOWN, false, false, no_str, &out));
-    try expectCode(history_changed, skerne.skerne_computers_setup(reader, str("main"), h.SKERNE_NETWORK_OPEN, &acc));
-    try testing.expectEqual(@as(usize, 0), skerne.liveBuffers());
+    try expectCode(history_changed, ravine.ravine_engine_status(reader, &out));
+    try expectCode(history_changed, ravine.ravine_computers_list(reader, &out));
+    try expectCode(history_changed, ravine.ravine_secrets_list(reader, &out));
+    try expectCode(history_changed, ravine.ravine_record_query(reader, 0, none, none, .{ .present = false, .value = 0 }, h.RAVINE_RECORD_ALL, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
+    try expectCode(history_changed, ravine.ravine_receipts_export(reader, 1, h.RAVINE_EXPORT_MARKDOWN, false, false, no_str, &out));
+    try expectCode(history_changed, ravine.ravine_computers_setup(reader, str("main"), h.RAVINE_NETWORK_OPEN, &acc));
+    try testing.expectEqual(@as(usize, 0), ravine.liveBuffers());
     // The follow is not pinned: it says the engine was rebuilt, with the new history.
     try followResyncInto(follower, new_history);
 
@@ -494,13 +494,13 @@ fn pinnedThroughRebuild() !void {
     try testing.expectEqual(@as(usize, 0), r.engine.state().computers.len);
 
     // Closed and opened again, a handle works in the new history.
-    try expectOk(skerne.skerne_client_close(mutator));
-    try expectOk(skerne.skerne_client_close(reader));
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &mutator));
-    try expectOk(skerne.skerne_computers_setup(mutator, str("main"), h.SKERNE_NETWORK_OPEN, &acc));
+    try expectOk(ravine.ravine_client_close(mutator));
+    try expectOk(ravine.ravine_client_close(reader));
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &mutator));
+    try expectOk(ravine.ravine_computers_setup(mutator, str("main"), h.RAVINE_NETWORK_OPEN, &acc));
     try testing.expectEqual(@as(u64, 1), acc.computer);
-    try expectOk(skerne.skerne_client_close(mutator));
-    try expectOk(skerne.skerne_client_close(follower));
+    try expectOk(ravine.ravine_client_close(mutator));
+    try expectOk(ravine.ravine_client_close(follower));
     running = false;
     try r.stop(gpa);
 }
@@ -527,7 +527,7 @@ test "a rebuild seen by a handle fits the stack an app's thread has" {
     }
 }
 
-test "a call written before the engine was rebuilt has an unknown outcome, and the next fails with SKERNE_HISTORY_CHANGED" {
+test "a call written before the engine was rebuilt has an unknown outcome, and the next fails with RAVINE_HISTORY_CHANGED" {
     try begin();
     defer endChecked();
     var tmp = try support.TmpDir.make("c-mid-rebuild");
@@ -536,9 +536,9 @@ test "a call written before the engine was rebuilt has an unknown outcome, and t
     // The engine stops right after it flushes the setup, the second input after the register,
     // before its reply leaves.
     var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .crash_after_flushes = 2 });
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    defer _ = skerne.skerne_client_close(a);
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
     var pending: Pending = .{ .handle = a };
     const t = try std.Thread.spawn(.{}, Pending.run, .{&pending});
     try r.waitCrash(gpa);
@@ -551,8 +551,8 @@ test "a call written before the engine was rebuilt has an unknown outcome, and t
     t.join();
     // Carried out in the old history, or not: unknown. The next call fails at once.
     try expectCode(@backingInt(api.ErrorCode.outcome_unknown), pending.status);
-    var acc: skerne.SkerneAccepted = undefined;
-    try expectCode(@backingInt(skerne.Code.history_changed), skerne.skerne_computers_setup(a, str("main"), h.SKERNE_NETWORK_LIMITED, &acc));
+    var acc: ravine.RavineAccepted = undefined;
+    try expectCode(@backingInt(ravine.Code.history_changed), ravine.ravine_computers_setup(a, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
     // Neither reached the new history.
     try testing.expectEqual(@as(usize, 0), r.engine.state().sessions.len);
     try testing.expectEqual(@as(usize, 0), r.engine.state().computers.len);
@@ -561,19 +561,19 @@ test "a call written before the engine was rebuilt has an unknown outcome, and t
 }
 
 const Queued = struct {
-    handle: skerne.SkerneClient,
-    status: skerne.SkerneStatus = undefined,
+    handle: ravine.RavineClient,
+    status: ravine.RavineStatus = undefined,
     done: std.atomic.Value(bool) = .init(false),
 
     fn setup(self: *Queued) void {
-        var acc: skerne.SkerneAccepted = undefined;
-        self.status = skerne.skerne_computers_setup(self.handle, str("main"), h.SKERNE_NETWORK_LIMITED, &acc);
+        var acc: ravine.RavineAccepted = undefined;
+        self.status = ravine.ravine_computers_setup(self.handle, str("main"), h.RAVINE_NETWORK_LIMITED, &acc);
         self.finish();
     }
 
     fn start(self: *Queued) void {
-        var acc: skerne.SkerneAccepted = undefined;
-        self.status = skerne.skerne_computers_start(self.handle, 1, &acc);
+        var acc: ravine.RavineAccepted = undefined;
+        self.status = ravine.ravine_computers_start(self.handle, 1, &acc);
         self.finish();
     }
 
@@ -592,15 +592,15 @@ const Queued = struct {
     }
 };
 
-test "a call queued behind a close returns SKERNE_HANDLE_CLOSED without reaching the engine" {
+test "a call queued behind a close returns RAVINE_HANDLE_CLOSED without reaching the engine" {
     try begin();
     defer endChecked();
     var tmp = try support.TmpDir.make("c-queued");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
     // In the engine's place, a socket that takes connections and never answers.
     try r.stop(gpa);
     var sock_buf: sys.PathBuf = undefined;
@@ -616,12 +616,12 @@ test "a call queued behind a close returns SKERNE_HANDLE_CLOSED without reaching
     var second: Queued = .{ .handle = a };
     const t2 = try std.Thread.spawn(.{}, Queued.start, .{&second});
     var tries: u32 = 0;
-    while (skerne.callsIn(a) < 2) : (tries += 1) {
+    while (ravine.callsIn(a) < 2) : (tries += 1) {
         if (tries > 5000) return error.Timeout;
         sys.sleepMs(1);
     }
     try testing.expect(!first.done.load(.acquire));
-    try expectOk(skerne.skerne_client_close(a));
+    try expectOk(ravine.ravine_client_close(a));
     // The first gives up at once, though its retries had seconds left.
     const prompt = first.returnedWithin(1000);
     t1.join();
@@ -629,9 +629,9 @@ test "a call queued behind a close returns SKERNE_HANDLE_CLOSED without reaching
     if (!prompt) std.debug.print("the first call went on retrying after the close\n", .{});
     try testing.expect(prompt);
     try testing.expect(first.status.code != 0);
-    try expectOk(skerne.skerne_buf_free(&first.status.message));
+    try expectOk(ravine.ravine_buf_free(&first.status.message));
     // The second never reached the client: closed, not unreachable, and nothing connected for it.
-    try expectCode(@backingInt(skerne.Code.handle_closed), second.status);
+    try expectCode(@backingInt(ravine.Code.handle_closed), second.status);
     try testing.expect(!try io.socket.pollReadable(listen_fd, 0));
 }
 
@@ -725,8 +725,8 @@ fn heldCallClosed(read_late: bool) !void {
         engine_at.released.store(true, .release);
         engine_at.thread.join();
     };
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
     var call: Queued = .{ .handle = a };
     var caller: ?std.Thread = null;
     var spawned = false;
@@ -735,14 +735,14 @@ fn heldCallClosed(read_late: bool) !void {
     // Every way out closes the handle, which wakes the call, lets the engine go, joins both
     // threads and frees the call's status, before anything they point to goes.
     defer {
-        if (!closed) _ = skerne.skerne_client_close(a);
+        if (!closed) _ = ravine.ravine_client_close(a);
         if (!joined) {
             engine_at.released.store(true, .release);
             engine_at.thread.join();
             joined = true;
         }
         if (caller) |th| th.join();
-        if (spawned and !status_freed) _ = skerne.skerne_buf_free(&call.status.message);
+        if (spawned and !status_freed) _ = ravine.ravine_buf_free(&call.status.message);
     }
     caller = try std.Thread.spawn(.{}, Queued.start, .{&call});
     spawned = true;
@@ -752,7 +752,7 @@ fn heldCallClosed(read_late: bool) !void {
         sys.sleepMs(1);
     }
     try testing.expect(!call.done.load(.acquire));
-    try expectOk(skerne.skerne_client_close(a));
+    try expectOk(ravine.ravine_client_close(a));
     closed = true;
     engine_at.released.store(true, .release);
     engine_at.thread.join();
@@ -761,31 +761,31 @@ fn heldCallClosed(read_late: bool) !void {
     caller = null;
     try testing.expect(engine_at.replied.load(.acquire));
     if (call.status.code != @backingInt(api.ErrorCode.outcome_unknown)) {
-        std.debug.print("a call closed while the engine held it ended with {d} ({s}), not SKERNE_OUTCOME_UNKNOWN\n", .{ call.status.code, bufText(&call.status.message) });
+        std.debug.print("a call closed while the engine held it ended with {d} ({s}), not RAVINE_OUTCOME_UNKNOWN\n", .{ call.status.code, bufText(&call.status.message) });
         return error.TestUnexpectedResult;
     }
     status_freed = true;
-    try expectOk(skerne.skerne_buf_free(&call.status.message));
-    try testing.expectEqual(@as(usize, 0), skerne.liveBuffers());
+    try expectOk(ravine.ravine_buf_free(&call.status.message));
+    try testing.expectEqual(@as(usize, 0), ravine.liveBuffers());
     // The closed handle connected nowhere again.
     try testing.expect(!try io.socket.pollReadable(engine_at.listen_fd, 0));
 }
 
-test "a call whose request the engine reads after its handle was closed returns SKERNE_OUTCOME_UNKNOWN, never an acceptance" {
+test "a call whose request the engine reads after its handle was closed returns RAVINE_OUTCOME_UNKNOWN, never an acceptance" {
     try heldCallClosed(true);
 }
 
-test "a call whose acceptance the engine writes after its handle was closed returns SKERNE_OUTCOME_UNKNOWN, never an acceptance" {
+test "a call whose acceptance the engine writes after its handle was closed returns RAVINE_OUTCOME_UNKNOWN, never an acceptance" {
     try heldCallClosed(false);
 }
 
 const Pending = struct {
-    handle: skerne.SkerneClient,
-    status: skerne.SkerneStatus = undefined,
-    accepted: skerne.SkerneAccepted = undefined,
+    handle: ravine.RavineClient,
+    status: ravine.RavineStatus = undefined,
+    accepted: ravine.RavineAccepted = undefined,
 
     fn run(self: *Pending) void {
-        self.status = skerne.skerne_computers_setup(self.handle, str("main"), h.SKERNE_NETWORK_LIMITED, &self.accepted);
+        self.status = ravine.ravine_computers_setup(self.handle, str("main"), h.RAVINE_NETWORK_LIMITED, &self.accepted);
     }
 };
 
@@ -798,9 +798,9 @@ test "a call sent again after the engine stopped mid-call is carried out once" {
     // The engine stops right after it flushes the setup, the second input after the register,
     // before its reply leaves.
     var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .crash_after_flushes = 2 });
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    defer _ = skerne.skerne_client_close(a);
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
 
     var pending: Pending = .{ .handle = a };
     const t = try std.Thread.spawn(.{}, Pending.run, .{&pending});
@@ -818,8 +818,8 @@ test "a call sent again after the engine stopped mid-call is carried out once" {
     try testing.expectEqual(@as(u16, 1), st.computers.len);
     try testing.expectEqual(api.ComputerState.stopped, st.computers.items[0].state);
     try testing.expectEqual(@as(u64, 2), st.next.computer);
-    var acc: skerne.SkerneAccepted = undefined;
-    try expectCode(@backingInt(api.ErrorCode.invalid_input), skerne.skerne_computers_setup(a, str("main"), h.SKERNE_NETWORK_LIMITED, &acc));
+    var acc: ravine.RavineAccepted = undefined;
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), ravine.ravine_computers_setup(a, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
     stopped = true;
     try r.stop(gpa);
 }
@@ -830,7 +830,7 @@ extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 fn expectNothingStaged(dir: [:0]const u8) !void {
     const names = try sys.listDir(gpa, dir);
     defer sys.freeNames(gpa, names);
-    for (names) |n| try testing.expect(!std.mem.startsWith(u8, n, ".skerne-export-"));
+    for (names) |n| try testing.expect(!std.mem.startsWith(u8, n, ".ravine-export-"));
 }
 
 test "a receipt exports from the C interface as the engine renders it" {
@@ -842,56 +842,56 @@ test "a receipt exports from the C interface as the engine renders it" {
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    defer _ = skerne.skerne_client_close(a);
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
 
-    var acc: skerne.SkerneAccepted = undefined;
-    try expectOk(skerne.skerne_computers_setup(a, str("main"), h.SKERNE_NETWORK_LIMITED, &acc));
+    var acc: ravine.RavineAccepted = undefined;
+    try expectOk(ravine.ravine_computers_setup(a, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
     const main = acc.computer;
     try support.waitIdle(tmp.path());
-    try expectOk(skerne.skerne_checkpoints_create(a, main, str("before"), &acc));
+    try expectOk(ravine.ravine_checkpoints_create(a, main, str("before"), &acc));
     const first = acc.checkpoint;
     try support.waitIdle(tmp.path());
-    try expectOk(skerne.skerne_network_allow_host(a, main, str("pypi.org"), &acc));
+    try expectOk(ravine.ravine_network_allow_host(a, main, str("pypi.org"), &acc));
     try support.waitIdle(tmp.path());
-    try expectOk(skerne.skerne_checkpoints_create(a, main, no_str, &acc));
+    try expectOk(ravine.ravine_checkpoints_create(a, main, no_str, &acc));
     const second = acc.checkpoint;
     try support.waitIdle(tmp.path());
 
-    var out: skerne.SkerneBuf = .{ .ptr = null, .len = 0 };
-    try expectOk(skerne.skerne_checkpoints_list(a, main, &out));
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_checkpoints_list(a, main, &out));
     try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"label\":\"before\"") != null);
-    try expectOk(skerne.skerne_buf_free(&out));
-    try expectOk(skerne.skerne_receipts_list(a, main, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectOk(ravine.ravine_receipts_list(a, main, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
     try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"to\":2") != null);
-    try expectOk(skerne.skerne_buf_free(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
 
-    try expectOk(skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_MARKDOWN, false, false, no_str, &out));
+    try expectOk(ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_MARKDOWN, false, false, no_str, &out));
     const md = try gpa.dupe(u8, bufText(&out));
     defer gpa.free(md);
-    try expectOk(skerne.skerne_buf_free(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
     try testing.expect(std.mem.startsWith(u8, md, "# Receipt 2\n"));
     try testing.expect(std.mem.indexOf(u8, md, "host_allowed") != null);
     try testing.expect(std.mem.indexOf(u8, md, "## Reports (unverified)") != null);
     // The same receipt exports to the same bytes.
-    try expectOk(skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_MARKDOWN, false, false, no_str, &out));
+    try expectOk(ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_MARKDOWN, false, false, no_str, &out));
     try testing.expectEqualStrings(md, bufText(&out));
-    try expectOk(skerne.skerne_buf_free(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
 
-    try expectOk(skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_JSONL, true, true, no_str, &out));
+    try expectOk(ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_JSONL, true, true, no_str, &out));
     try testing.expect(std.mem.startsWith(u8, bufText(&out), "{\"v\":2,\"kind\":\"receipt\",\"receipt\":2,"));
-    try expectOk(skerne.skerne_buf_free(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
 
     // The engine writes exports outside its own data.
     var out_dir = try support.TmpDir.make("c-receipt-out");
     defer out_dir.remove();
     var inside_buf: sys.PathBuf = undefined;
-    try expectCode(@backingInt(api.ErrorCode.not_allowed), skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_BUNDLE, true, true, str(try tmp.sub(&inside_buf, "export")), &out));
-    try expectCode(@backingInt(api.ErrorCode.invalid_input), skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_MARKDOWN, false, false, str("relative/receipt.md"), &out));
+    try expectCode(@backingInt(api.ErrorCode.not_allowed), ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_BUNDLE, true, true, str(try tmp.sub(&inside_buf, "export")), &out));
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_MARKDOWN, false, false, str("relative/receipt.md"), &out));
     // A directory that holds the data is refused: a bundle put there would move the data.
     const parent = std.fs.path.dirname(tmp.path()).?;
-    try expectCode(@backingInt(api.ErrorCode.not_allowed), skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_BUNDLE, false, false, str(parent), &out));
+    try expectCode(@backingInt(api.ErrorCode.not_allowed), ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_BUNDLE, false, false, str(parent), &out));
     // On a volume that ignores case, the data directory written in other case is still it.
     const base = std.fs.path.basename(tmp.path());
     var upper_name: [96]u8 = undefined;
@@ -903,25 +903,25 @@ test "a receipt exports from the C interface as the engine renders it" {
     };
     if (ignores_case) {
         var upper_buf: sys.PathBuf = undefined;
-        try expectCode(@backingInt(api.ErrorCode.not_allowed), skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_BUNDLE, false, false, str(try sys.pathZ(&upper_buf, "{s}/export", .{upper_dir})), &out));
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_BUNDLE, false, false, str(try sys.pathZ(&upper_buf, "{s}/export", .{upper_dir})), &out));
     }
     var dest_buf: sys.PathBuf = undefined;
     const dest = try out_dir.sub(&dest_buf, "export");
-    try expectCode(@backingInt(skerne.Code.invalid_argument), skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_BUNDLE, false, false, no_str, &out));
-    try expectOk(skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_BUNDLE, true, true, str(dest), &out));
+    try expectCode(@backingInt(ravine.Code.invalid_argument), ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_BUNDLE, false, false, no_str, &out));
+    try expectOk(ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_BUNDLE, true, true, str(dest), &out));
     try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"kind\":\"written\"") != null);
-    try expectOk(skerne.skerne_buf_free(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
     // A second export of the bundle takes the place of the first in one step.
-    try expectOk(skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_BUNDLE, false, true, str(dest), &out));
-    try expectOk(skerne.skerne_buf_free(&out));
+    try expectOk(ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_BUNDLE, false, true, str(dest), &out));
+    try expectOk(ravine.ravine_buf_free(&out));
     var gone_buf: sys.PathBuf = undefined;
     try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&gone_buf, "{s}/record.jsonl", .{dest})));
     var diffs_buf: sys.PathBuf = undefined;
     const diffs = try sys.readFileAlloc(gpa, try sys.pathZ(&diffs_buf, "{s}/diffs.json", .{dest}), 1 << 20);
     defer gpa.free(diffs);
     try testing.expect(std.mem.startsWith(u8, diffs, "{\"v\":2,\"diffs\":["));
-    try expectOk(skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_BUNDLE, true, true, str(dest), &out));
-    try expectOk(skerne.skerne_buf_free(&out));
+    try expectOk(ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_BUNDLE, true, true, str(dest), &out));
+    try expectOk(ravine.ravine_buf_free(&out));
     var file_buf: sys.PathBuf = undefined;
     const md_file = try sys.readFileAlloc(gpa, try sys.pathZ(&file_buf, "{s}/receipt.md", .{dest}), 1 << 20);
     defer gpa.free(md_file);
@@ -954,8 +954,8 @@ test "a receipt exports from the C interface as the engine renders it" {
             .directory => try sys.mkdirExclusive(entry),
             .link => try testing.expectEqual(@as(c_int, 0), std.c.symlink("record.jsonl", entry.ptr)),
         }
-        try expectCode(@backingInt(api.ErrorCode.not_allowed), skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_BUNDLE, true, true, str(held), &out));
-        try expectCode(@backingInt(api.ErrorCode.not_allowed), skerne.skerne_receipts_export_between(a, main, first, second, h.SKERNE_EXPORT_BUNDLE, true, true, str(held), &out));
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_BUNDLE, true, true, str(held), &out));
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), ravine.ravine_receipts_export_between(a, main, first, second, h.RAVINE_EXPORT_BUNDLE, true, true, str(held), &out));
         const names = try sys.listDir(gpa, held);
         defer sys.freeNames(gpa, names);
         try testing.expectEqual(@as(usize, 2), names.len);
@@ -982,7 +982,7 @@ test "a receipt exports from the C interface as the engine renders it" {
         const only = try out_dir.sub(&only_buf, "only-record");
         try sys.mkdirExclusive(only);
         try sys.writeFileAtomic(only, "record.jsonl", "mine\n");
-        try expectCode(@backingInt(api.ErrorCode.not_allowed), skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_BUNDLE, true, true, str(only), &out));
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_BUNDLE, true, true, str(only), &out));
         const mine = try sys.readFileAlloc(gpa, try sys.pathZ(&file_buf, "{s}/record.jsonl", .{only}), 1 << 10);
         defer gpa.free(mine);
         try testing.expectEqualStrings("mine\n", mine);
@@ -999,7 +999,7 @@ test "a receipt exports from the C interface as the engine renders it" {
         defer sys.chmod(shut, 0o700) catch |err| switch (err) {
             error.WriteFailed => @panic("the test directory cannot be given back its mode"),
         };
-        try expectCode(@backingInt(api.ErrorCode.not_allowed), skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_BUNDLE, false, false, str(shut), &out));
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_BUNDLE, false, false, str(shut), &out));
     }
     {
         var fifo_dir_buf: sys.PathBuf = undefined;
@@ -1008,7 +1008,7 @@ test "a receipt exports from the C interface as the engine renders it" {
         var fifo_buf: sys.PathBuf = undefined;
         const fifo = try sys.pathZ(&fifo_buf, "{s}/receipt.md", .{fifo_dir});
         try testing.expectEqual(@as(c_int, 0), mkfifo(fifo.ptr, 0o600));
-        try expectCode(@backingInt(api.ErrorCode.not_allowed), skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_BUNDLE, false, false, str(fifo_dir), &out));
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_BUNDLE, false, false, str(fifo_dir), &out));
         try testing.expectEqual(sys.Info.Kind.other, (try sys.stat(fifo)).kind);
     }
     try expectNothingStaged(out_dir.path());
@@ -1019,11 +1019,11 @@ test "a receipt exports from the C interface as the engine renders it" {
         const empty = try out_dir.sub(&empty_buf, try std.fmt.bufPrint(&name_buf, "empty-{d}", .{i}));
         try sys.mkdirExclusive(empty);
         if (i == 0) {
-            try expectOk(skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_BUNDLE, false, false, str(empty), &out));
+            try expectOk(ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_BUNDLE, false, false, str(empty), &out));
         } else {
-            try expectOk(skerne.skerne_receipts_export_between(a, main, first, second, h.SKERNE_EXPORT_BUNDLE, false, false, str(empty), &out));
+            try expectOk(ravine.ravine_receipts_export_between(a, main, first, second, h.RAVINE_EXPORT_BUNDLE, false, false, str(empty), &out));
         }
-        try expectOk(skerne.skerne_buf_free(&out));
+        try expectOk(ravine.ravine_buf_free(&out));
         _ = try sys.stat(try sys.pathZ(&file_buf, "{s}/receipt.md", .{empty}));
     }
     try expectNothingStaged(out_dir.path());
@@ -1031,7 +1031,7 @@ test "a receipt exports from the C interface as the engine renders it" {
     try sys.writeFileAtomic(out_dir.path(), "plain", "mine\n");
     var plain_buf: sys.PathBuf = undefined;
     const plain = try out_dir.sub(&plain_buf, "plain");
-    try expectCode(@backingInt(api.ErrorCode.invalid_input), skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_BUNDLE, false, false, str(plain), &out));
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_BUNDLE, false, false, str(plain), &out));
     {
         const mine = try sys.readFileAlloc(gpa, plain, 1 << 10);
         defer gpa.free(mine);
@@ -1040,19 +1040,19 @@ test "a receipt exports from the C interface as the engine renders it" {
     var link_buf: sys.PathBuf = undefined;
     const link = try out_dir.sub(&link_buf, "link");
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(dest.ptr, link.ptr));
-    try expectCode(@backingInt(api.ErrorCode.not_allowed), skerne.skerne_receipts_export(a, second, h.SKERNE_EXPORT_BUNDLE, false, false, str(link), &out));
+    try expectCode(@backingInt(api.ErrorCode.not_allowed), ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_BUNDLE, false, false, str(link), &out));
     try testing.expectEqual(sys.Info.Kind.symlink, (try sys.stat(link)).kind);
     // The bundle the link points to keeps every file of its last export.
     for ([_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" }) |name| {
         try testing.expectEqual(sys.Info.Kind.file, (try sys.stat(try sys.pathZ(&file_buf, "{s}/{s}", .{ dest, name }))).kind);
     }
     try expectNothingStaged(out_dir.path());
-    try expectCode(@backingInt(api.ErrorCode.unknown_receipt), skerne.skerne_receipts_export(a, 99, h.SKERNE_EXPORT_MARKDOWN, false, false, no_str, &out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_receipt), ravine.ravine_receipts_export(a, 99, h.RAVINE_EXPORT_MARKDOWN, false, false, no_str, &out));
     stopped = true;
     try r.stop(gpa);
 }
 
-test "skerne_secrets_add wipes the caller's copy of the value" {
+test "ravine_secrets_add wipes the caller's copy of the value" {
     try begin();
     defer endChecked();
     var tmp = try support.TmpDir.make("c-secret");
@@ -1061,27 +1061,27 @@ test "skerne_secrets_add wipes the caller's copy of the value" {
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    defer _ = skerne.skerne_client_close(a);
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
 
     var value = "ghp_0123456789abcdef".*;
-    const hosts = [_]skerne.SkerneStr{str("api.github.com")};
-    var acc: skerne.SkerneAccepted = undefined;
-    try expectOk(skerne.skerne_secrets_add(a, str("github"), &hosts, hosts.len, &value, value.len, &acc));
+    const hosts = [_]ravine.RavineStr{str("api.github.com")};
+    var acc: ravine.RavineAccepted = undefined;
+    try expectOk(ravine.ravine_secrets_add(a, str("github"), &hosts, hosts.len, &value, value.len, &acc));
     try testing.expect(acc.secret != 0);
     try testing.expect(std.mem.indexOf(u8, bufText(&acc.details_json), "\"secret_name\":\"github\"") != null);
-    try expectOk(skerne.skerne_buf_free(&acc.details_json));
+    try expectOk(ravine.ravine_buf_free(&acc.details_json));
     for (value) |byte| try testing.expectEqual(@as(u8, 0), byte);
 
     // A refused add wipes it too.
     var again = "ghp_other".*;
-    try expectCode(@backingInt(api.ErrorCode.duplicate_secret_name), skerne.skerne_secrets_add(a, str("github"), &hosts, hosts.len, &again, again.len, &acc));
+    try expectCode(@backingInt(api.ErrorCode.duplicate_secret_name), ravine.ravine_secrets_add(a, str("github"), &hosts, hosts.len, &again, again.len, &acc));
     for (again) |byte| try testing.expectEqual(@as(u8, 0), byte);
 
-    var out: skerne.SkerneBuf = .{ .ptr = null, .len = 0 };
-    try expectOk(skerne.skerne_secrets_list(a, &out));
-    defer _ = skerne.skerne_buf_free(&out);
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_secrets_list(a, &out));
+    defer _ = ravine.ravine_buf_free(&out);
     try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"github\"") != null);
     try testing.expect(std.mem.indexOf(u8, bufText(&out), "ghp_") == null);
     stopped = true;
@@ -1142,13 +1142,13 @@ const piece_len = 8;
 /// value counts as much as a whole copy. A copy the call's own later frames wrote over is not
 /// seen.
 fn addThenScan(s: *SecretScan, top: usize) !void {
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(s.data), &a));
-    defer _ = skerne.skerne_client_close(a);
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(s.data), &a));
+    defer _ = ravine.ravine_client_close(a);
     var value = scanned_value.*;
-    const hosts = [_]skerne.SkerneStr{str(s.host)};
-    var acc: skerne.SkerneAccepted = undefined;
-    const st = lib("skerne_secrets_add")(a, str(s.name), &hosts, hosts.len, &value, value.len, &acc);
+    const hosts = [_]ravine.RavineStr{str(s.host)};
+    var acc: ravine.RavineAccepted = undefined;
+    const st = lib("ravine_secrets_add")(a, str(s.name), &hosts, hosts.len, &value, value.len, &acc);
     switch (s.plant) {
         .none => {},
         .whole => leaveCopy(scanned_value),
@@ -1168,10 +1168,10 @@ fn addThenScan(s: *SecretScan, top: usize) !void {
     }
     if (s.code != 0) return expectCode(s.code, st);
     try expectOk(st);
-    try expectOk(skerne.skerne_buf_free(&acc.details_json));
+    try expectOk(ravine.ravine_buf_free(&acc.details_json));
 }
 
-test "skerne_secrets_add leaves no 8 bytes of the value in a row on the caller's stack" {
+test "ravine_secrets_add leaves no 8 bytes of the value in a row on the caller's stack" {
     try begin();
     defer endChecked();
     var tmp = try support.TmpDir.make("c-secret-stack");
@@ -1293,12 +1293,12 @@ test "a follow after a snapshot hands out the next event, never one past it" {
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    defer _ = skerne.skerne_client_close(a);
-    var b: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &b));
-    defer _ = skerne.skerne_client_close(b);
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    var b: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &b));
+    defer _ = ravine.ravine_client_close(b);
 
     var round: usize = 0;
     while (round < 5) : (round += 1) {
@@ -1306,21 +1306,21 @@ test "a follow after a snapshot hands out the next event, never one past it" {
         defer gpa.free(snap);
         const n = try seqOf(snap);
         // Another client changes the state after the snapshot.
-        var acc: skerne.SkerneAccepted = undefined;
+        var acc: ravine.RavineAccepted = undefined;
         if (round == 0) {
-            try expectOk(skerne.skerne_computers_setup(b, str("main"), h.SKERNE_NETWORK_LIMITED, &acc));
+            try expectOk(ravine.ravine_computers_setup(b, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
         } else {
             // A host not yet allowed, so that the call changes the state.
             const hosts = [_][]const u8{ "", "pypi.org", "crates.io", "8.8.8.8", "registry.npmjs.org" };
-            try expectOk(skerne.skerne_network_allow_host(b, 1, str(hosts[round]), &acc));
+            try expectOk(ravine.ravine_network_allow_host(b, 1, str(hosts[round]), &acc));
         }
-        var f: skerne.SkerneFollow = undefined;
+        var f: ravine.RavineFollow = undefined;
         var tries: u32 = 0;
         while (true) : (tries += 1) {
-            try expectOk(skerne.skerne_engine_follow(a, 100, &f));
-            defer _ = skerne.skerne_buf_free(&f.events_json);
-            if (f.kind == skerne.follow_resync) break;
-            if (f.kind == skerne.follow_events) {
+            try expectOk(ravine.ravine_engine_follow(a, 100, &f));
+            defer _ = ravine.ravine_buf_free(&f.events_json);
+            if (f.kind == ravine.follow_resync) break;
+            if (f.kind == ravine.follow_events) {
                 // The first event handed out is the one right after the snapshot.
                 const parsed = try std.json.parseFromSlice(std.json.Value, gpa, bufText(&f.events_json), .{});
                 defer parsed.deinit();
@@ -1340,14 +1340,14 @@ test "a follow after a snapshot hands out the next event, never one past it" {
 }
 
 const BlockedFollow = struct {
-    handle: skerne.SkerneClient,
-    status: skerne.SkerneStatus = undefined,
+    handle: ravine.RavineClient,
+    status: ravine.RavineStatus = undefined,
     done: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *BlockedFollow) void {
-        var f: skerne.SkerneFollow = undefined;
-        self.status = skerne.skerne_engine_follow(self.handle, -1, &f);
-        _ = skerne.skerne_buf_free(&f.events_json);
+        var f: ravine.RavineFollow = undefined;
+        self.status = ravine.ravine_engine_follow(self.handle, -1, &f);
+        _ = ravine.ravine_buf_free(&f.events_json);
         self.done.store(true, .release);
     }
 };
@@ -1360,8 +1360,8 @@ test "a close or a stop wakes a call waiting on another thread" {
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
     const snap = try snapshotOf(a);
     gpa.free(snap);
 
@@ -1371,33 +1371,33 @@ test "a close or a stop wakes a call waiting on another thread" {
     sys.sleepMs(100);
     if (blocked.done.load(.acquire)) std.debug.print("follow returned at once: {d}\n", .{blocked.status.code});
     try testing.expect(!blocked.done.load(.acquire));
-    try expectOk(skerne.skerne_client_close(a));
+    try expectOk(ravine.ravine_client_close(a));
     t.join();
     try testing.expect(blocked.status.code != 0);
-    _ = skerne.skerne_buf_free(&blocked.status.message);
-    try expectCode(@backingInt(skerne.Code.handle_closed), skerne.skerne_client_close(a));
+    _ = ravine.ravine_buf_free(&blocked.status.message);
+    try expectCode(@backingInt(ravine.Code.handle_closed), ravine.ravine_client_close(a));
 
     // The same with the whole library stopped under it: the stop waits for the call.
-    var c: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &c));
+    var c: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &c));
     try testing.expect(c > a);
     const snap2 = try snapshotOf(c);
     gpa.free(snap2);
     var blocked2: BlockedFollow = .{ .handle = c };
     const t2 = try std.Thread.spawn(.{}, BlockedFollow.run, .{&blocked2});
     sys.sleepMs(100);
-    try expectCode(@backingInt(skerne.Code.left_open), skerne.skerne_client_deinit());
+    try expectCode(@backingInt(ravine.Code.left_open), ravine.ravine_client_deinit());
     t2.join();
     try testing.expect(blocked2.done.load(.acquire));
-    skerne.useAllocator(null);
+    ravine.useAllocator(null);
 
     // A handle is never issued twice, across a stop and a start.
     try begin();
-    var d: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &d));
+    var d: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &d));
     try testing.expect(d > c);
-    try expectCode(@backingInt(skerne.Code.handle_closed), skerne.skerne_client_close(c));
-    try expectOk(skerne.skerne_client_close(d));
+    try expectCode(@backingInt(ravine.Code.handle_closed), ravine.ravine_client_close(c));
+    try expectOk(ravine.ravine_client_close(d));
     try end();
     stopped = true;
     try r.stop(gpa);
@@ -1412,37 +1412,37 @@ test "the record's kinds and limits, and the details of a secret" {
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    defer _ = skerne.skerne_client_close(a);
-    var acc: skerne.SkerneAccepted = undefined;
-    try expectOk(skerne.skerne_computers_setup(a, str("main"), h.SKERNE_NETWORK_LIMITED, &acc));
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    var acc: ravine.RavineAccepted = undefined;
+    try expectOk(ravine.ravine_computers_setup(a, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
     try support.waitIdle(tmp.path());
 
     var value = "tok_details".*;
-    const hosts = [_]skerne.SkerneStr{str("api.github.com")};
-    try expectOk(skerne.skerne_secrets_add(a, str("gh"), &hosts, hosts.len, &value, value.len, &acc));
-    try expectOk(skerne.skerne_buf_free(&acc.details_json));
+    const hosts = [_]ravine.RavineStr{str("api.github.com")};
+    try expectOk(ravine.ravine_secrets_add(a, str("gh"), &hosts, hosts.len, &value, value.len, &acc));
+    try expectOk(ravine.ravine_buf_free(&acc.details_json));
     const secret = acc.secret;
-    try expectOk(skerne.skerne_secrets_attach(a, secret, 1, str("GH_TOKEN"), &acc));
-    try testing.expect(std.mem.indexOf(u8, bufText(&acc.details_json), "skerne-secret-") != null);
-    try expectOk(skerne.skerne_buf_free(&acc.details_json));
+    try expectOk(ravine.ravine_secrets_attach(a, secret, 1, str("GH_TOKEN"), &acc));
+    try testing.expect(std.mem.indexOf(u8, bufText(&acc.details_json), "ravine-secret-") != null);
+    try expectOk(ravine.ravine_buf_free(&acc.details_json));
     try support.waitIdle(tmp.path());
 
-    const none: skerne.SkerneOptI64 = .{ .present = false, .value = 0 };
-    var out: skerne.SkerneBuf = .{ .ptr = null, .len = 0 };
-    try expectOk(skerne.skerne_record_query(a, 1, none, none, .{ .present = false, .value = 0 }, h.SKERNE_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out));
+    const none: ravine.RavineOptI64 = .{ .present = false, .value = 0 };
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_record_query(a, 1, none, none, .{ .present = false, .value = 0 }, h.RAVINE_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out));
     try testing.expectEqual(@as(usize, 0), out.len);
-    try expectOk(skerne.skerne_buf_free(&out));
-    try expectOk(skerne.skerne_record_query(a, 1, none, none, .{ .present = true, .value = h.SKERNE_RECORD_KIND_CONTROL }, h.SKERNE_RECORD_FACT, .{ .present = true, .value = 2 }, .{ .present = false, .value = 0 }, &out));
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectOk(ravine.ravine_record_query(a, 1, none, none, .{ .present = true, .value = h.RAVINE_RECORD_KIND_CONTROL }, h.RAVINE_RECORD_FACT, .{ .present = true, .value = 2 }, .{ .present = false, .value = 0 }, &out));
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, bufText(&out), "\n"));
-    try expectOk(skerne.skerne_buf_free(&out));
-    try expectOk(skerne.skerne_record_query(a, 1, none, none, .{ .present = true, .value = h.SKERNE_RECORD_KIND_REPORT }, h.SKERNE_RECORD_ALL, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectOk(ravine.ravine_record_query(a, 1, none, none, .{ .present = true, .value = h.RAVINE_RECORD_KIND_REPORT }, h.RAVINE_RECORD_ALL, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
     try testing.expectEqual(@as(usize, 0), out.len);
-    try expectOk(skerne.skerne_buf_free(&out));
-    try expectCode(@backingInt(api.ErrorCode.unknown_computer), skerne.skerne_ports_list(a, 99, &out));
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_computer), ravine.ravine_ports_list(a, 99, &out));
     // The handle is checked before anything else, even for a query of no line.
-    try expectCode(@backingInt(skerne.Code.invalid_handle), skerne.skerne_record_query(a + 100, 1, none, none, .{ .present = false, .value = 0 }, h.SKERNE_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out));
+    try expectCode(@backingInt(ravine.Code.invalid_handle), ravine.ravine_record_query(a + 100, 1, none, none, .{ .present = false, .value = 0 }, h.RAVINE_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out));
     stopped = true;
     try r.stop(gpa);
 }
@@ -1456,13 +1456,13 @@ test "a query of no line still names an unknown computer" {
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    defer _ = skerne.skerne_client_close(a);
-    const none: skerne.SkerneOptI64 = .{ .present = false, .value = 0 };
-    var out: skerne.SkerneBuf = .{ .ptr = null, .len = 0 };
-    defer _ = skerne.skerne_buf_free(&out);
-    try expectCode(@backingInt(api.ErrorCode.unknown_computer), skerne.skerne_record_query(a, 99, none, none, .{ .present = false, .value = 0 }, h.SKERNE_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out));
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    const none: ravine.RavineOptI64 = .{ .present = false, .value = 0 };
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    defer _ = ravine.ravine_buf_free(&out);
+    try expectCode(@backingInt(api.ErrorCode.unknown_computer), ravine.ravine_record_query(a, 99, none, none, .{ .present = false, .value = 0 }, h.RAVINE_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out));
     stopped = true;
     try r.stop(gpa);
 }
@@ -1519,21 +1519,21 @@ test "a record query after a line hands out the lines past it, whatever the wall
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &ops });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    defer _ = skerne.skerne_client_close(a);
-    var acc: skerne.SkerneAccepted = undefined;
-    try expectOk(skerne.skerne_computers_setup(a, str("main"), h.SKERNE_NETWORK_LIMITED, &acc));
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    var acc: ravine.RavineAccepted = undefined;
+    try expectOk(ravine.ravine_computers_setup(a, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
     try support.waitIdle(tmp.path());
 
-    const none: skerne.SkerneOptI64 = .{ .present = false, .value = 0 };
-    const all_kinds: skerne.SkerneOptU64 = .{ .present = false, .value = 0 };
-    const no_limit: skerne.SkerneOptU32 = .{ .present = false, .value = 0 };
-    const from_start: skerne.SkerneOptU64 = .{ .present = false, .value = 0 };
-    var out: skerne.SkerneBuf = .{ .ptr = null, .len = 0 };
-    defer _ = skerne.skerne_buf_free(&out);
+    const none: ravine.RavineOptI64 = .{ .present = false, .value = 0 };
+    const all_kinds: ravine.RavineOptU64 = .{ .present = false, .value = 0 };
+    const no_limit: ravine.RavineOptU32 = .{ .present = false, .value = 0 };
+    const from_start: ravine.RavineOptU64 = .{ .present = false, .value = 0 };
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    defer _ = ravine.ravine_buf_free(&out);
 
-    const held = try takeText(skerne.skerne_record_query(a, 1, none, none, all_kinds, h.SKERNE_RECORD_ALL, no_limit, from_start, &out), &out);
+    const held = try takeText(ravine.ravine_record_query(a, 1, none, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, from_start, &out), &out);
     defer gpa.free(held);
     const held_lines = try seqTimes(held);
     defer gpa.free(held_lines);
@@ -1542,12 +1542,12 @@ test "a record query after a line hands out the lines past it, whatever the wall
 
     // The wall clock steps back an hour; the lines written next are older than the last one held.
     stepped_wall_ns.store(t0 - 3_600 * std.time.ns_per_s, .release);
-    try expectOk(skerne.skerne_network_allow_host(a, 1, str("pypi.org"), &acc));
+    try expectOk(ravine.ravine_network_allow_host(a, 1, str("pypi.org"), &acc));
     try support.waitIdle(tmp.path());
-    try expectOk(skerne.skerne_network_revoke_host(a, 1, str("pypi.org"), &acc));
+    try expectOk(ravine.ravine_network_revoke_host(a, 1, str("pypi.org"), &acc));
     try support.waitIdle(tmp.path());
 
-    const whole = try takeText(skerne.skerne_record_query(a, 1, none, none, all_kinds, h.SKERNE_RECORD_ALL, no_limit, from_start, &out), &out);
+    const whole = try takeText(ravine.ravine_record_query(a, 1, none, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, from_start, &out), &out);
     defer gpa.free(whole);
     const whole_lines = try seqTimes(whole);
     defer gpa.free(whole_lines);
@@ -1556,7 +1556,7 @@ test "a record query after a line hands out the lines past it, whatever the wall
 
     // From the last line's time, the new lines are not there: their times are before it.
     {
-        const since = try takeText(skerne.skerne_record_query(a, 1, .{ .present = true, .value = last_held.time_ns }, none, all_kinds, h.SKERNE_RECORD_ALL, no_limit, from_start, &out), &out);
+        const since = try takeText(ravine.ravine_record_query(a, 1, .{ .present = true, .value = last_held.time_ns }, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, from_start, &out), &out);
         defer gpa.free(since);
         const since_lines = try seqTimes(since);
         defer gpa.free(since_lines);
@@ -1564,7 +1564,7 @@ test "a record query after a line hands out the lines past it, whatever the wall
     }
     // After the last line's seq, they all are, in order, though older than the line before them.
     {
-        const after = try takeText(skerne.skerne_record_query(a, 1, none, none, all_kinds, h.SKERNE_RECORD_ALL, no_limit, .{ .present = true, .value = last_held.seq }, &out), &out);
+        const after = try takeText(ravine.ravine_record_query(a, 1, none, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, .{ .present = true, .value = last_held.seq }, &out), &out);
         defer gpa.free(after);
         try testing.expectEqualStrings(try linesAfter(whole, last_held.seq), after);
         const after_lines = try seqTimes(after);
@@ -1577,19 +1577,19 @@ test "a record query after a line hands out the lines past it, whatever the wall
     }
     // After 0 is the whole record.
     {
-        const after = try takeText(skerne.skerne_record_query(a, 1, none, none, all_kinds, h.SKERNE_RECORD_ALL, no_limit, .{ .present = true, .value = 0 }, &out), &out);
+        const after = try takeText(ravine.ravine_record_query(a, 1, none, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, .{ .present = true, .value = 0 }, &out), &out);
         defer gpa.free(after);
         try testing.expectEqualStrings(whole, after);
     }
     // After the head, or past it, is no line, and no failure.
     inline for (.{ 0, 1, 1000 }) |past| {
-        const after = try takeText(skerne.skerne_record_query(a, 1, none, none, all_kinds, h.SKERNE_RECORD_ALL, no_limit, .{ .present = true, .value = head + past }, &out), &out);
+        const after = try takeText(ravine.ravine_record_query(a, 1, none, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, .{ .present = true, .value = head + past }, &out), &out);
         defer gpa.free(after);
         try testing.expectEqualStrings("", after);
     }
     // With a limit, the first lines past it.
     {
-        const after = try takeText(skerne.skerne_record_query(a, 1, none, none, all_kinds, h.SKERNE_RECORD_ALL, .{ .present = true, .value = 1 }, .{ .present = true, .value = last_held.seq }, &out), &out);
+        const after = try takeText(ravine.ravine_record_query(a, 1, none, none, all_kinds, h.RAVINE_RECORD_ALL, .{ .present = true, .value = 1 }, .{ .present = true, .value = last_held.seq }, &out), &out);
         defer gpa.free(after);
         const after_lines = try seqTimes(after);
         defer gpa.free(after_lines);
@@ -1598,14 +1598,14 @@ test "a record query after a line hands out the lines past it, whatever the wall
     }
     // With limit 0 and after_seq: no line, and no failure.
     {
-        const after = try takeText(skerne.skerne_record_query(a, 1, none, none, all_kinds, h.SKERNE_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = true, .value = last_held.seq }, &out), &out);
+        const after = try takeText(ravine.ravine_record_query(a, 1, none, none, all_kinds, h.RAVINE_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = true, .value = last_held.seq }, &out), &out);
         defer gpa.free(after);
         try testing.expectEqualStrings("", after);
     }
     // With a time too: only the lines that pass both filters.
     {
         try testing.expect(held_lines.len >= 2);
-        const after = try takeText(skerne.skerne_record_query(a, 1, .{ .present = true, .value = t0 }, none, all_kinds, h.SKERNE_RECORD_ALL, no_limit, .{ .present = true, .value = held_lines[0].seq }, &out), &out);
+        const after = try takeText(ravine.ravine_record_query(a, 1, .{ .present = true, .value = t0 }, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, .{ .present = true, .value = held_lines[0].seq }, &out), &out);
         defer gpa.free(after);
         try testing.expectEqualStrings(try linesAfter(held, held_lines[0].seq), after);
     }
@@ -1615,17 +1615,17 @@ test "a record query after a line hands out the lines past it, whatever the wall
     while (true) : (opened += 1) {
         try testing.expect(opened < 5_000);
         if (opened % 50 == 0) {
-            const text = try takeText(skerne.skerne_record_query(a, 1, none, none, all_kinds, h.SKERNE_RECORD_ALL, no_limit, from_start, &out), &out);
+            const text = try takeText(ravine.ravine_record_query(a, 1, none, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, from_start, &out), &out);
             defer gpa.free(text);
             if (text.len > 3 * @as(usize, api.RecordText.capacity)) break;
         }
-        try expectOk(skerne.skerne_network_allow_host(a, 1, str("pypi.org"), &acc));
+        try expectOk(ravine.ravine_network_allow_host(a, 1, str("pypi.org"), &acc));
         try support.waitIdle(tmp.path());
-        try expectOk(skerne.skerne_network_revoke_host(a, 1, str("pypi.org"), &acc));
+        try expectOk(ravine.ravine_network_revoke_host(a, 1, str("pypi.org"), &acc));
         try support.waitIdle(tmp.path());
     }
     try support.waitIdle(tmp.path());
-    const long = try takeText(skerne.skerne_record_query(a, 1, none, none, all_kinds, h.SKERNE_RECORD_ALL, no_limit, from_start, &out), &out);
+    const long = try takeText(ravine.ravine_record_query(a, 1, none, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, from_start, &out), &out);
     defer gpa.free(long);
     const long_lines = try seqTimes(long);
     defer gpa.free(long_lines);
@@ -1636,7 +1636,7 @@ test "a record query after a line hands out the lines past it, whatever the wall
     {
         var pages: Pages = .{};
         defer pages.deinit();
-        try expectOk(skerne.skerne_record_query_pages(a, 1, none, none, all_kinds, h.SKERNE_RECORD_ALL, no_limit, from_start, Pages.on, &pages));
+        try expectOk(ravine.ravine_record_query_pages(a, 1, none, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, from_start, Pages.on, &pages));
         try testing.expect(pages.count > 1);
         try testing.expect(pages.each_ends_a_line);
         try testing.expectEqualStrings(long, pages.text.items);
@@ -1644,18 +1644,18 @@ test "a record query after a line hands out the lines past it, whatever the wall
     {
         var pages: Pages = .{};
         defer pages.deinit();
-        try expectOk(skerne.skerne_record_query_pages(a, 1, none, none, all_kinds, h.SKERNE_RECORD_ALL, no_limit, .{ .present = true, .value = middle }, Pages.on, &pages));
+        try expectOk(ravine.ravine_record_query_pages(a, 1, none, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, .{ .present = true, .value = middle }, Pages.on, &pages));
         try testing.expectEqualStrings(rest, pages.text.items);
     }
     {
-        const after = try takeText(skerne.skerne_record_query(a, 1, none, none, all_kinds, h.SKERNE_RECORD_ALL, no_limit, .{ .present = true, .value = middle }, &out), &out);
+        const after = try takeText(ravine.ravine_record_query(a, 1, none, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, .{ .present = true, .value = middle }, &out), &out);
         defer gpa.free(after);
         try testing.expectEqualStrings(rest, after);
     }
     {
         const rest_lines = std.mem.count(u8, rest, "\n");
         const limit: u32 = @intCast(rest_lines - 1);
-        const after = try takeText(skerne.skerne_record_query(a, 1, none, none, all_kinds, h.SKERNE_RECORD_ALL, .{ .present = true, .value = limit }, .{ .present = true, .value = middle }, &out), &out);
+        const after = try takeText(ravine.ravine_record_query(a, 1, none, none, all_kinds, h.RAVINE_RECORD_ALL, .{ .present = true, .value = limit }, .{ .present = true, .value = middle }, &out), &out);
         defer gpa.free(after);
         const last_start = std.mem.lastIndexOfScalar(u8, rest[0 .. rest.len - 1], '\n').? + 1;
         try testing.expectEqualStrings(rest[0..last_start], after);
@@ -1675,28 +1675,28 @@ test "a snapshot after an input that failed is the last whole state, and the nex
     };
     const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{ &broken, &.{} });
     defer fake.stop();
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    defer _ = skerne.skerne_client_close(a);
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
 
     const whole = try snapshotOf(a);
     defer gpa.free(whole);
     try testing.expectEqual(@as(u64, 0), try seqOf(whole));
     // The input that cannot be applied arrives: the follow fails, by name.
-    var f: skerne.SkerneFollow = undefined;
-    var st = skerne.skerne_engine_follow(a, 2000, &f);
-    _ = skerne.skerne_buf_free(&f.events_json);
-    try testing.expectEqual(@as(i32, @backingInt(skerne.Code.protocol_violation)), st.code);
-    _ = skerne.skerne_buf_free(&st.message);
+    var f: ravine.RavineFollow = undefined;
+    var st = ravine.ravine_engine_follow(a, 2000, &f);
+    _ = ravine.ravine_buf_free(&f.events_json);
+    try testing.expectEqual(@as(i32, @backingInt(ravine.Code.protocol_violation)), st.code);
+    _ = ravine.ravine_buf_free(&st.message);
 
     const after = try snapshotOf(a);
     defer gpa.free(after);
     if (!std.mem.eql(u8, whole, after)) std.debug.print("the snapshot after the input that failed is at event {d}: {s}\n", .{ try seqOf(after), after });
     try testing.expectEqualStrings(whole, after);
     // The caller holds a state the client can no longer follow from: the next follow says so.
-    try expectOk(skerne.skerne_engine_follow(a, 2000, &f));
-    _ = skerne.skerne_buf_free(&f.events_json);
-    try testing.expectEqual(skerne.follow_resync, f.kind);
+    try expectOk(ravine.ravine_engine_follow(a, 2000, &f));
+    _ = ravine.ravine_buf_free(&f.events_json);
+    try testing.expectEqual(ravine.follow_resync, f.kind);
 }
 
 test "the C interface is the app's: its calls and its follows say so" {
@@ -1706,12 +1706,12 @@ test "the C interface is the app's: its calls and its follows say so" {
     defer tmp.remove();
     const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{&.{}});
     defer fake.stop();
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    defer _ = skerne.skerne_client_close(a);
-    var f: skerne.SkerneFollow = undefined;
-    try expectOk(skerne.skerne_engine_follow(a, 2000, &f));
-    _ = skerne.skerne_buf_free(&f.events_json);
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    var f: ravine.RavineFollow = undefined;
+    try expectOk(ravine.ravine_engine_follow(a, 2000, &f));
+    _ = ravine.ravine_buf_free(&f.events_json);
     var roles_buf: [16]api.ClientRole = undefined;
     const roles = fake.rolesSeen(&roles_buf);
     // One hello for the calls, one for the follower.
@@ -1726,21 +1726,21 @@ test "AUDIT-C: a follow that waits less than -1 ms is an invalid argument, and t
     defer tmp.remove();
     const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{&.{}});
     defer fake.stop();
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    defer _ = skerne.skerne_client_close(a);
-    var f: skerne.SkerneFollow = undefined;
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    var f: ravine.RavineFollow = undefined;
     // The first follow makes the follower; the waits come after it.
-    try expectOk(skerne.skerne_engine_follow(a, 0, &f));
-    try expectOk(skerne.skerne_buf_free(&f.events_json));
+    try expectOk(ravine.ravine_engine_follow(a, 0, &f));
+    try expectOk(ravine.ravine_buf_free(&f.events_json));
     for ([_]i32{ -2, -1000, std.math.minInt(i32) }) |timeout_ms| {
-        try expectCode(@backingInt(skerne.Code.invalid_argument), skerne.skerne_engine_follow(a, timeout_ms, &f));
-        try testing.expectEqual(skerne.follow_none, f.kind);
+        try expectCode(@backingInt(ravine.Code.invalid_argument), ravine.ravine_engine_follow(a, timeout_ms, &f));
+        try testing.expectEqual(ravine.follow_none, f.kind);
         try testing.expect(f.events_json.ptr == null);
     }
     // The handle still follows.
-    try expectOk(skerne.skerne_engine_follow(a, 0, &f));
-    try expectOk(skerne.skerne_buf_free(&f.events_json));
+    try expectOk(ravine.ravine_engine_follow(a, 0, &f));
+    try expectOk(ravine.ravine_buf_free(&f.events_json));
 }
 
 test "AUDIT-M: a call sent again after a drop and answered session_evicted or number_too_low has an unknown outcome" {
@@ -1755,13 +1755,13 @@ test "AUDIT-M: a call sent again after a drop and answered session_evicted or nu
         // sent again the engine no longer knows the session, or took a later number since: it
         // cannot give the first reply.
         fake.answerRequests(&.{ .close, .{ .reply = .{ .refused = code } } });
-        var a: skerne.SkerneClient = 0;
-        try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-        defer _ = skerne.skerne_client_close(a);
-        var acc: skerne.SkerneAccepted = undefined;
-        try expectCode(@backingInt(api.ErrorCode.outcome_unknown), skerne.skerne_computers_setup(a, str("main"), h.SKERNE_NETWORK_LIMITED, &acc));
+        var a: ravine.RavineClient = 0;
+        try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+        defer _ = ravine.ravine_client_close(a);
+        var acc: ravine.RavineAccepted = undefined;
+        try expectCode(@backingInt(api.ErrorCode.outcome_unknown), ravine.ravine_computers_setup(a, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
         // The number is never used for another call: the next goes in a session of its own.
-        try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), skerne.skerne_computers_setup(a, str("other"), h.SKERNE_NETWORK_LIMITED, &acc));
+        try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), ravine.ravine_computers_setup(a, str("other"), h.RAVINE_NETWORK_LIMITED, &acc));
         var seen_buf: [16][2]u64 = undefined;
         const seen = fake.requestsSeen(&seen_buf);
         try testing.expectEqual(@as(usize, 3), seen.len);
@@ -1779,12 +1779,12 @@ test "AUDIT-N: a call whose reply does not read leaves its number to no other ca
     defer fake.stop();
     // The engine took the call, and its reply does not read: the call may have been carried out.
     fake.answerRequests(&.{.garbage});
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    defer _ = skerne.skerne_client_close(a);
-    var acc: skerne.SkerneAccepted = undefined;
-    try expectCode(@backingInt(skerne.Code.protocol_violation), skerne.skerne_computers_setup(a, str("main"), h.SKERNE_NETWORK_LIMITED, &acc));
-    try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), skerne.skerne_network_allow_host(a, 1, str("pypi.org"), &acc));
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    var acc: ravine.RavineAccepted = undefined;
+    try expectCode(@backingInt(ravine.Code.protocol_violation), ravine.ravine_computers_setup(a, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
+    try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), ravine.ravine_network_allow_host(a, 1, str("pypi.org"), &acc));
     var seen_buf: [16][2]u64 = undefined;
     const seen = fake.requestsSeen(&seen_buf);
     try testing.expectEqual(@as(usize, 2), seen.len);
@@ -1837,15 +1837,15 @@ test "a call after an unknown outcome opens its session on a new connection when
     // The first send is carried out and the connection drops before its reply. Sent again, the
     // call finds its session evicted: its outcome is unknown, and its connection stays open.
     fake.answerRequests(&.{ .close, .{ .reply = .{ .refused = .session_evicted } } });
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    defer _ = skerne.skerne_client_close(a);
-    var acc: skerne.SkerneAccepted = undefined;
-    try expectCode(@backingInt(api.ErrorCode.outcome_unknown), skerne.skerne_computers_setup(a, str("main"), h.SKERNE_NETWORK_LIMITED, &acc));
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    var acc: ravine.RavineAccepted = undefined;
+    try expectCode(@backingInt(api.ErrorCode.outcome_unknown), ravine.ravine_computers_setup(a, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
     // The engine closes that connection, idle since.
     fake.closeConnections();
     // Every call after it is answered: the first opens a session of its own on a new connection.
-    for (0..3) |_| try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), skerne.skerne_computers_setup(a, str("other"), h.SKERNE_NETWORK_LIMITED, &acc));
+    for (0..3) |_| try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), ravine.ravine_computers_setup(a, str("other"), h.RAVINE_NETWORK_LIMITED, &acc));
     var seen_buf: [16][2]u64 = undefined;
     const seen = fake.requestsSeen(&seen_buf);
     try testing.expectEqual(@as(usize, 5), seen.len);
@@ -1865,9 +1865,9 @@ test "a call whose session was evicted and whose connection was closed while idl
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .idle_timeout_ms = 300 });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    defer _ = skerne.skerne_client_close(a);
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
     // As many clients as the engine keeps sessions, each opening one: the handle's session, used
     // longest ago, is evicted.
     for (0..engine.core.limits.sessions) |_| {
@@ -1878,8 +1878,8 @@ test "a call whose session was evicted and whose connection was closed while idl
     try support.waitFor(10_000, r.engine, closedIdle);
     // The call fails to leave on that connection, leaves on a new one, finds its session
     // evicted, and is carried out in a session of its own.
-    var acc: skerne.SkerneAccepted = undefined;
-    try expectOk(skerne.skerne_computers_setup(a, str("main"), h.SKERNE_NETWORK_LIMITED, &acc));
+    var acc: ravine.RavineAccepted = undefined;
+    try expectOk(ravine.ravine_computers_setup(a, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
     try testing.expectEqual(@as(u64, 1), acc.computer);
     try support.waitIdle(tmp.path());
     try testing.expectEqual(@as(u16, 1), r.engine.state().computers.len);
@@ -1889,13 +1889,13 @@ test "a call whose session was evicted and whose connection was closed while idl
 
 /// A read on a handle whose engine is gone, which the client tries again and again.
 const RetryingRead = struct {
-    handle: skerne.SkerneClient,
-    status: skerne.SkerneStatus = undefined,
+    handle: ravine.RavineClient,
+    status: ravine.RavineStatus = undefined,
 
     fn run(self: *RetryingRead) void {
-        var out: skerne.SkerneBuf = .{ .ptr = null, .len = 0 };
-        self.status = skerne.skerne_engine_status(self.handle, &out);
-        _ = skerne.skerne_buf_free(&out);
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        self.status = ravine.ravine_engine_status(self.handle, &out);
+        _ = ravine.ravine_buf_free(&out);
     }
 };
 
@@ -1905,10 +1905,10 @@ test "AUDIT-D: a close and a stop of the library end a call that waits for an en
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    var b: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &b));
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    var b: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &b));
     try r.stop(gpa);
 
     // The engine is gone: each read connects again, and again, for retries × retry_delay_ms.
@@ -1916,20 +1916,20 @@ test "AUDIT-D: a close and a stop of the library end a call that waits for an en
     const ta = try std.Thread.spawn(.{}, RetryingRead.run, .{&on_a});
     sys.sleepMs(250);
     var t0 = try sys.tryAwakeNs();
-    try expectOk(skerne.skerne_client_close(a));
+    try expectOk(ravine.ravine_client_close(a));
     ta.join();
     const close_ms = (try sys.tryAwakeNs() - t0) / std.time.ns_per_ms;
     try testing.expect(on_a.status.code != 0);
-    _ = skerne.skerne_buf_free(&on_a.status.message);
+    _ = ravine.ravine_buf_free(&on_a.status.message);
 
     var on_b: RetryingRead = .{ .handle = b };
     const tb = try std.Thread.spawn(.{}, RetryingRead.run, .{&on_b});
     sys.sleepMs(250);
     t0 = try sys.tryAwakeNs();
-    try expectCode(@backingInt(skerne.Code.left_open), skerne.skerne_client_deinit());
+    try expectCode(@backingInt(ravine.Code.left_open), ravine.ravine_client_deinit());
     const deinit_ms = (try sys.tryAwakeNs() - t0) / std.time.ns_per_ms;
     tb.join();
-    skerne.useAllocator(null);
+    ravine.useAllocator(null);
     try testing.expect(on_b.status.code != 0);
     if (close_ms >= 1000 or deinit_ms >= 1000) {
         std.debug.print("a close took {d} ms to end its call, a stop {d} ms\n", .{ close_ms, deinit_ms });
@@ -2011,17 +2011,17 @@ test "W2B-2: a call an engine took whole before a newer one replaced it has an u
     }
     engine_at.thread = try std.Thread.spawn(.{}, ReplacedEngine.serve, .{&engine_at});
     defer engine_at.thread.join();
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    defer _ = skerne.skerne_client_close(a);
-    var acc: skerne.SkerneAccepted = undefined;
-    var st = skerne.skerne_computers_start(a, 1, &acc);
-    defer _ = skerne.skerne_buf_free(&st.message);
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    var acc: ravine.RavineAccepted = undefined;
+    var st = ravine.ravine_computers_start(a, 1, &acc);
+    defer _ = ravine.ravine_buf_free(&st.message);
     try testing.expect(engine_at.took_call.load(.acquire));
     // The engine that went away read the call whole: it may have carried it out. What the
     // engine now at the socket speaks says nothing of that.
     if (st.code != @backingInt(api.ErrorCode.outcome_unknown)) {
-        std.debug.print("a call the engine took whole ended with {d} ({s}), not SKERNE_OUTCOME_UNKNOWN\n", .{ st.code, bufText(&st.message) });
+        std.debug.print("a call the engine took whole ended with {d} ({s}), not RAVINE_OUTCOME_UNKNOWN\n", .{ st.code, bufText(&st.message) });
         return error.TestUnexpectedResult;
     }
 }
@@ -2029,13 +2029,13 @@ test "W2B-2: a call an engine took whole before a newer one replaced it has an u
 /// A snapshot on a thread of its own, as the app's interface asks for one while another thread
 /// follows.
 const SnapshotCall = struct {
-    handle: skerne.SkerneClient,
-    status: skerne.SkerneStatus = undefined,
-    out: skerne.SkerneBuf = .{ .ptr = null, .len = 0 },
+    handle: ravine.RavineClient,
+    status: ravine.RavineStatus = undefined,
+    out: ravine.RavineBuf = .{ .ptr = null, .len = 0 },
     done: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *SnapshotCall) void {
-        self.status = skerne.skerne_engine_snapshot(self.handle, &self.out);
+        self.status = ravine.ravine_engine_snapshot(self.handle, &self.out);
         self.done.store(true, .release);
     }
 };
@@ -2048,11 +2048,11 @@ test "W2B-3: a snapshot never waits behind a follow that connects again to an en
     const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{});
     var fake_stopped = false;
     defer if (!fake_stopped) fake.stop();
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
     var a_open = true;
     defer if (a_open) {
-        _ = skerne.skerne_client_close(a);
+        _ = ravine.ravine_client_close(a);
     };
     // The follower is made, and the caller holds its state.
     const first = try snapshotOf(a);
@@ -2066,9 +2066,9 @@ test "W2B-3: a snapshot never waits behind a follow that connects again to an en
     const wedged = try io.socket.listen(try loop.datadir.socketPathOf(&pbuf, tmp.path()));
     defer sys.close(wedged);
     // A follow sees its connection closed; the next connects again, and waits for a welcome.
-    var f: skerne.SkerneFollow = undefined;
-    try expectOk(skerne.skerne_engine_follow(a, 0, &f));
-    _ = skerne.skerne_buf_free(&f.events_json);
+    var f: ravine.RavineFollow = undefined;
+    try expectOk(ravine.ravine_engine_follow(a, 0, &f));
+    _ = ravine.ravine_buf_free(&f.events_json);
     var reconnecting: BlockedFollow = .{ .handle = a };
     const tf = try std.Thread.spawn(.{}, BlockedFollow.run, .{&reconnecting});
     sys.sleepMs(300);
@@ -2080,20 +2080,20 @@ test "W2B-3: a snapshot never waits behind a follow that connects again to an en
     while (!snap.done.load(.acquire) and waited < 1000) : (waited += 10) sys.sleepMs(10);
     const held = !snap.done.load(.acquire);
     // A close wakes the follow, and with it anything waiting behind it.
-    try expectOk(skerne.skerne_client_close(a));
+    try expectOk(ravine.ravine_client_close(a));
     a_open = false;
     tf.join();
     ts.join();
-    _ = skerne.skerne_buf_free(&reconnecting.status.message);
-    _ = skerne.skerne_buf_free(&snap.status.message);
-    _ = skerne.skerne_buf_free(&snap.out);
+    _ = ravine.ravine_buf_free(&reconnecting.status.message);
+    _ = ravine.ravine_buf_free(&snap.status.message);
+    _ = ravine.ravine_buf_free(&snap.out);
     if (held) {
         std.debug.print("a snapshot still waited after {d} ms, behind a follow that connects again\n", .{waited});
         return error.TestUnexpectedResult;
     }
 }
 
-test "W2B-5: a call woken by skerne_client_deinit returns a status whose message is still there to read" {
+test "W2B-5: a call woken by ravine_client_deinit returns a status whose message is still there to read" {
     try begin();
     var tmp = try support.TmpDir.make("c-stop-message");
     defer tmp.remove();
@@ -2101,16 +2101,16 @@ test "W2B-5: a call woken by skerne_client_deinit returns a status whose message
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
-    var c: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &c));
+    var c: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &c));
     const snap = try snapshotOf(c);
     gpa.free(snap);
     var blocked: BlockedFollow = .{ .handle = c };
     const t = try std.Thread.spawn(.{}, BlockedFollow.run, .{&blocked});
     sys.sleepMs(100);
-    try expectCode(@backingInt(skerne.Code.left_open), skerne.skerne_client_deinit());
+    try expectCode(@backingInt(ravine.Code.left_open), ravine.ravine_client_deinit());
     t.join();
-    skerne.useAllocator(null);
+    ravine.useAllocator(null);
     stopped = true;
     try r.stop(gpa);
     // The woken call returned after the stop: its status is its caller's, who reads its message
@@ -2132,18 +2132,18 @@ test "W2B-5: a call woken by skerne_client_deinit returns a status whose message
 
 /// Every function the library exports, as the header declares them.
 const exported = [_][]const u8{
-    "skerne_client_init",         "skerne_client_deinit",           "skerne_buf_free",           "skerne_client_open",
-    "skerne_client_close",        "skerne_engine_status",           "skerne_engine_snapshot",    "skerne_engine_follow",
-    "skerne_computers_setup",     "skerne_computers_list",          "skerne_computers_get",      "skerne_computers_start",
-    "skerne_computers_stop",      "skerne_computers_pause",         "skerne_computers_resume",   "skerne_computers_drop",
-    "skerne_computers_ssh_info",  "skerne_network_set_mode",        "skerne_network_allow_host", "skerne_network_revoke_host",
-    "skerne_network_list_hosts",  "skerne_secrets_add",             "skerne_secrets_list",       "skerne_secrets_attach",
-    "skerne_secrets_detach",      "skerne_secrets_delete",          "skerne_checkpoints_create", "skerne_checkpoints_list",
-    "skerne_checkpoints_restore", "skerne_checkpoints_fork",        "skerne_checkpoints_diff",   "skerne_links_list_pending",
-    "skerne_links_approve",       "skerne_links_deny",              "skerne_ports_list",         "skerne_ports_open",
-    "skerne_ports_close",         "skerne_record_query",            "skerne_record_query_pages", "skerne_record_head",
-    "skerne_record_verify",       "skerne_receipts_list",           "skerne_receipts_get",       "skerne_receipts_get_between",
-    "skerne_receipts_export",     "skerne_receipts_export_between",
+    "ravine_client_init",         "ravine_client_deinit",           "ravine_buf_free",           "ravine_client_open",
+    "ravine_client_close",        "ravine_engine_status",           "ravine_engine_snapshot",    "ravine_engine_follow",
+    "ravine_computers_setup",     "ravine_computers_list",          "ravine_computers_get",      "ravine_computers_start",
+    "ravine_computers_stop",      "ravine_computers_pause",         "ravine_computers_resume",   "ravine_computers_drop",
+    "ravine_computers_ssh_info",  "ravine_network_set_mode",        "ravine_network_allow_host", "ravine_network_revoke_host",
+    "ravine_network_list_hosts",  "ravine_secrets_add",             "ravine_secrets_list",       "ravine_secrets_attach",
+    "ravine_secrets_detach",      "ravine_secrets_delete",          "ravine_checkpoints_create", "ravine_checkpoints_list",
+    "ravine_checkpoints_restore", "ravine_checkpoints_fork",        "ravine_checkpoints_diff",   "ravine_links_list_pending",
+    "ravine_links_approve",       "ravine_links_deny",              "ravine_ports_list",         "ravine_ports_open",
+    "ravine_ports_close",         "ravine_record_query",            "ravine_record_query_pages", "ravine_record_head",
+    "ravine_record_verify",       "ravine_receipts_list",           "ravine_receipts_get",       "ravine_receipts_get_between",
+    "ravine_receipts_export",     "ravine_receipts_export_between",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2157,15 +2157,15 @@ test "the library exports the functions the header declares, and no other" {
     comptime {
         @setEvalBranchQuota(100_000);
         var count: usize = 0;
-        for (@typeInfo(skerne).@"struct".decl_names) |name| {
-            if (!std.mem.startsWith(u8, name, "skerne_")) continue;
+        for (@typeInfo(ravine).@"struct".decl_names) |name| {
+            if (!std.mem.startsWith(u8, name, "ravine_")) continue;
             count += 1;
             if (!isExported(name)) @compileError("an exported function no test calls: " ++ name);
             if (!@hasDecl(h, name)) @compileError("an exported function the header does not declare: " ++ name);
         }
         if (count != exported.len) @compileError("the tests name a function the library does not export");
         for (@typeInfo(h).@"struct".decl_names) |name| {
-            if (std.mem.startsWith(u8, name, "skerne_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
+            if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
     try testing.expectEqual(@as(usize, 46), exported.len);
@@ -2203,7 +2203,7 @@ fn sameToC(comptime Z: type, comptime C: type) bool {
             },
             else => false,
         },
-        // A callback the caller passes, such as `SkerneRecordPageFn`.
+        // A callback the caller passes, such as `RavineRecordPageFn`.
         .@"fn" => |zf| switch (@typeInfo(C)) {
             .@"fn" => |cf| blk: {
                 if (zf.param_types.len != cf.param_types.len or zf.attrs.varargs or cf.attrs.varargs) break :blk false;
@@ -2223,7 +2223,7 @@ test "every function the library exports has the type the header declares" {
     comptime {
         @setEvalBranchQuota(1_000_000);
         for (exported) |name| {
-            const z = @typeInfo(@TypeOf(@field(skerne, name))).@"fn";
+            const z = @typeInfo(@TypeOf(@field(ravine, name))).@"fn";
             const c = @typeInfo(@TypeOf(@field(h, name))).@"fn";
             if (z.param_types.len != c.param_types.len) @compileError(name ++ " takes another number of arguments than the header says");
             if (z.attrs.varargs or c.attrs.varargs) @compileError(name ++ " takes a variable number of arguments");
@@ -2235,33 +2235,33 @@ test "every function the library exports has the type the header declares" {
         }
     }
     // The comparison itself tells types apart.
-    try testing.expect(comptime sameToC(skerne.SkerneStatus, h.SkerneStatus));
-    try testing.expect(comptime !sameToC(skerne.SkerneOptU32, h.SkerneOptU64));
+    try testing.expect(comptime sameToC(ravine.RavineStatus, h.RavineStatus));
+    try testing.expect(comptime !sameToC(ravine.RavineOptU32, h.RavineOptU64));
     try testing.expect(comptime !sameToC(i32, u32));
-    try testing.expect(comptime !sameToC(*skerne.SkerneBuf, [*c]const h.SkerneBuf));
-    try testing.expect(comptime !sameToC(skerne.SkerneOptI64, h.SkerneOptU64));
-    try testing.expect(comptime sameToC(skerne.SkerneRecordPageFn, h.SkerneRecordPageFn));
-    try testing.expect(comptime !sameToC(*const fn ([*c]const u8, u32, ?*anyopaque) callconv(.c) void, h.SkerneRecordPageFn));
+    try testing.expect(comptime !sameToC(*ravine.RavineBuf, [*c]const h.RavineBuf));
+    try testing.expect(comptime !sameToC(ravine.RavineOptI64, h.RavineOptU64));
+    try testing.expect(comptime sameToC(ravine.RavineRecordPageFn, h.RavineRecordPageFn));
+    try testing.expect(comptime !sameToC(*const fn ([*c]const u8, u32, ?*anyopaque) callconv(.c) void, h.RavineRecordPageFn));
 }
 
 /// Which exported functions the test below called.
 var called: [exported.len]bool = @splat(false);
 
 /// The exported function `name`, noted as called.
-fn lib(comptime name: []const u8) *const @TypeOf(@field(skerne, name)) {
+fn lib(comptime name: []const u8) *const @TypeOf(@field(ravine, name)) {
     const index = comptime for (exported, 0..) |known, i| {
         if (std.mem.eql(u8, known, name)) break i;
     } else @compileError("not an exported function: " ++ name);
     called[index] = true;
     // Read back through a volatile pointer, so each call goes to the exported function as the
     // app's do, never inlined into the test, whose stack it then runs on.
-    var entry: *const @TypeOf(@field(skerne, name)) = &@field(skerne, name);
-    const through: *volatile *const @TypeOf(@field(skerne, name)) = &entry;
+    var entry: *const @TypeOf(@field(ravine, name)) = &@field(ravine, name);
+    const through: *volatile *const @TypeOf(@field(ravine, name)) = &entry;
     return through.*;
 }
 
-/// Frees `out` through the library and fails unless the call that filled it was SKERNE_OK.
-/// What `skerne_record_query_pages` handed out: every page's lines, put together.
+/// Frees `out` through the library and fails unless the call that filled it was RAVINE_OK.
+/// What `ravine_record_query_pages` handed out: every page's lines, put together.
 const Pages = struct {
     text: std.ArrayList(u8) = .empty,
     count: usize = 0,
@@ -2279,7 +2279,7 @@ const Pages = struct {
     }
 };
 
-test "skerne_record_query_pages refuses no callback, and a refused query hands out no page" {
+test "ravine_record_query_pages refuses no callback, and a refused query hands out no page" {
     try begin();
     defer endChecked();
     var tmp = try support.TmpDir.make("c-pages");
@@ -2288,34 +2288,34 @@ test "skerne_record_query_pages refuses no callback, and a refused query hands o
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    defer _ = skerne.skerne_client_close(a);
-    const none: skerne.SkerneOptI64 = .{ .present = false, .value = 0 };
-    const all_kinds: skerne.SkerneOptU64 = .{ .present = false, .value = 0 };
-    const no_limit: skerne.SkerneOptU32 = .{ .present = false, .value = 0 };
-    const from_start: skerne.SkerneOptU64 = .{ .present = false, .value = 0 };
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    const none: ravine.RavineOptI64 = .{ .present = false, .value = 0 };
+    const all_kinds: ravine.RavineOptU64 = .{ .present = false, .value = 0 };
+    const no_limit: ravine.RavineOptU32 = .{ .present = false, .value = 0 };
+    const from_start: ravine.RavineOptU64 = .{ .present = false, .value = 0 };
     var pages: Pages = .{};
     defer pages.deinit();
-    try expectCode(@backingInt(skerne.Code.invalid_argument), skerne.skerne_record_query_pages(a, 0, none, none, all_kinds, h.SKERNE_RECORD_ALL, no_limit, from_start, null, &pages));
-    try expectCode(@backingInt(api.ErrorCode.unknown_computer), skerne.skerne_record_query_pages(a, 99, none, none, all_kinds, h.SKERNE_RECORD_ALL, no_limit, from_start, Pages.on, &pages));
-    try expectCode(@backingInt(skerne.Code.invalid_handle), skerne.skerne_record_query_pages(a + 100, 0, none, none, all_kinds, h.SKERNE_RECORD_ALL, no_limit, from_start, Pages.on, &pages));
-    try expectCode(@backingInt(api.ErrorCode.invalid_input), skerne.skerne_record_query_pages(a, 0, none, none, all_kinds, 99, no_limit, from_start, Pages.on, &pages));
+    try expectCode(@backingInt(ravine.Code.invalid_argument), ravine.ravine_record_query_pages(a, 0, none, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, from_start, null, &pages));
+    try expectCode(@backingInt(api.ErrorCode.unknown_computer), ravine.ravine_record_query_pages(a, 99, none, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, from_start, Pages.on, &pages));
+    try expectCode(@backingInt(ravine.Code.invalid_handle), ravine.ravine_record_query_pages(a + 100, 0, none, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, from_start, Pages.on, &pages));
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), ravine.ravine_record_query_pages(a, 0, none, none, all_kinds, 99, no_limit, from_start, Pages.on, &pages));
     try testing.expectEqual(@as(usize, 0), pages.count);
     // The engine's own record, read whole: one page, a line per event.
-    try expectOk(skerne.skerne_record_query_pages(a, 0, none, none, all_kinds, h.SKERNE_RECORD_ALL, no_limit, from_start, Pages.on, &pages));
+    try expectOk(ravine.ravine_record_query_pages(a, 0, none, none, all_kinds, h.RAVINE_RECORD_ALL, no_limit, from_start, Pages.on, &pages));
     try testing.expect(pages.count >= 1 and pages.each_ends_a_line);
     // A limit of 0 is no line, and no page is handed out.
     const before = pages.count;
-    try expectOk(skerne.skerne_record_query_pages(a, 0, none, none, all_kinds, h.SKERNE_RECORD_ALL, .{ .present = true, .value = 0 }, from_start, Pages.on, &pages));
+    try expectOk(ravine.ravine_record_query_pages(a, 0, none, none, all_kinds, h.RAVINE_RECORD_ALL, .{ .present = true, .value = 0 }, from_start, Pages.on, &pages));
     try testing.expectEqual(before, pages.count);
     stopped = true;
     try r.stop(gpa);
 }
 
-fn takeText(st: skerne.SkerneStatus, out: *skerne.SkerneBuf) ![]u8 {
+fn takeText(st: ravine.RavineStatus, out: *ravine.RavineBuf) ![]u8 {
     try expectOk(st);
-    defer _ = lib("skerne_buf_free")(out);
+    defer _ = lib("ravine_buf_free")(out);
     return gpa.dupe(u8, bufText(out));
 }
 
@@ -2334,11 +2334,11 @@ fn expectLacks(text: []const u8, needle: []const u8) !void {
 }
 
 /// Waits until the engine lists `count` pending links.
-fn pendingLinks(a: skerne.SkerneClient, count: usize) ![]u8 {
+fn pendingLinks(a: ravine.RavineClient, count: usize) ![]u8 {
     var tries: u32 = 0;
     while (true) : (tries += 1) {
-        var out: skerne.SkerneBuf = .{ .ptr = null, .len = 0 };
-        const text = try takeText(lib("skerne_links_list_pending")(a, &out), &out);
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        const text = try takeText(lib("ravine_links_list_pending")(a, &out), &out);
         if (std.mem.count(u8, text, "\"requested_awake_ns\"") == count) return text;
         gpa.free(text);
         if (tries > 400) return error.Timeout;
@@ -2391,8 +2391,8 @@ test "every exported function runs on a thread with the stack an app's thread ha
 fn everyFunction() !void {
     // Each run shows on its own that it called every function.
     called = @splat(false);
-    skerne.useAllocator(gpa);
-    try expectOk(lib("skerne_client_init")());
+    ravine.useAllocator(gpa);
+    try expectOk(lib("ravine_client_init")());
     var stopped = false;
     defer if (!stopped) endChecked();
     var tmp = try support.TmpDir.make("c-all");
@@ -2404,39 +2404,39 @@ fn everyFunction() !void {
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
     var engine_stopped = false;
     errdefer if (!engine_stopped) r.stop(gpa) catch {};
-    var a: skerne.SkerneClient = 0;
-    try expectOk(lib("skerne_client_open")(str(tmp.path()), &a));
+    var a: ravine.RavineClient = 0;
+    try expectOk(lib("ravine_client_open")(str(tmp.path()), &a));
     var open = true;
     defer if (open) {
-        _ = skerne.skerne_client_close(a);
+        _ = ravine.ravine_client_close(a);
     };
     const data = tmp.path();
     const unknown_computer: i32 = @backingInt(api.ErrorCode.unknown_computer);
-    const none: skerne.SkerneOptI64 = .{ .present = false, .value = 0 };
-    var out: skerne.SkerneBuf = .{ .ptr = null, .len = 0 };
-    var acc: skerne.SkerneAccepted = undefined;
+    const none: ravine.RavineOptI64 = .{ .present = false, .value = 0 };
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    var acc: ravine.RavineAccepted = undefined;
 
     // engine
     {
-        const status = try takeText(lib("skerne_engine_status")(a, &out), &out);
+        const status = try takeText(lib("ravine_engine_status")(a, &out), &out);
         defer gpa.free(status);
         try expectHolds(status, "\"v\":3,\"version\":3,");
         try expectHolds(status, "\"computers_count\":0");
     }
 
     // computers
-    try expectOk(lib("skerne_computers_setup")(a, str("main"), h.SKERNE_NETWORK_LIMITED, &acc));
+    try expectOk(lib("ravine_computers_setup")(a, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
     const main = acc.computer;
     try testing.expect(main != 0 and acc.op != 0);
     try testing.expectEqual(@as(u64, 0), acc.secret | acc.checkpoint | acc.link | acc.port);
     try support.waitIdle(data);
     {
-        const list = try takeText(lib("skerne_computers_list")(a, &out), &out);
+        const list = try takeText(lib("ravine_computers_list")(a, &out), &out);
         defer gpa.free(list);
         try expectHolds(list, "\"name\":\"main\",\"state\":\"stopped\"");
         try expectHolds(list, "\"parent_computer\":null,\"parent_checkpoint\":null");
     }
-    try expectCode(@backingInt(api.ErrorCode.invalid_state), lib("skerne_computers_pause")(a, main, &acc));
+    try expectCode(@backingInt(api.ErrorCode.invalid_state), lib("ravine_computers_pause")(a, main, &acc));
     const steps = .{
         .{ .name = "start", .state = "running" },
         .{ .name = "pause", .state = "paused" },
@@ -2444,100 +2444,100 @@ fn everyFunction() !void {
         .{ .name = "stop", .state = "stopped" },
     };
     inline for (steps) |step| {
-        try expectOk(lib("skerne_computers_" ++ step.name)(a, main, &acc));
+        try expectOk(lib("ravine_computers_" ++ step.name)(a, main, &acc));
         try testing.expect(acc.op != 0);
         try support.waitIdle(data);
-        const got = try takeText(lib("skerne_computers_get")(a, main, &out), &out);
+        const got = try takeText(lib("ravine_computers_get")(a, main, &out), &out);
         defer gpa.free(got);
         try expectHolds(got, "\"id\":1,\"name\":\"main\"");
         try expectHolds(got, "\"state\":\"" ++ step.state ++ "\"");
     }
-    try expectCode(unknown_computer, lib("skerne_computers_get")(a, 99, &out));
-    try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), lib("skerne_computers_ssh_info")(a, main, &out));
-    try expectCode(unknown_computer, lib("skerne_computers_ssh_info")(a, 99, &out));
+    try expectCode(unknown_computer, lib("ravine_computers_get")(a, 99, &out));
+    try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), lib("ravine_computers_ssh_info")(a, main, &out));
+    try expectCode(unknown_computer, lib("ravine_computers_ssh_info")(a, 99, &out));
 
     // network
-    try expectOk(lib("skerne_network_set_mode")(a, main, h.SKERNE_NETWORK_CLOSED, &acc));
+    try expectOk(lib("ravine_network_set_mode")(a, main, h.RAVINE_NETWORK_CLOSED, &acc));
     try support.waitIdle(data);
-    try expectOk(lib("skerne_network_allow_host")(a, main, str("pypi.org"), &acc));
+    try expectOk(lib("ravine_network_allow_host")(a, main, str("pypi.org"), &acc));
     try testing.expect(acc.op != 0);
     try support.waitIdle(data);
     // A host already allowed: accepted, and nothing is started.
-    try expectOk(lib("skerne_network_allow_host")(a, main, str("pypi.org"), &acc));
+    try expectOk(lib("ravine_network_allow_host")(a, main, str("pypi.org"), &acc));
     try testing.expectEqual(@as(u64, 0), acc.op);
     {
-        const hosts = try takeText(lib("skerne_network_list_hosts")(a, main, &out), &out);
+        const hosts = try takeText(lib("ravine_network_list_hosts")(a, main, &out), &out);
         defer gpa.free(hosts);
         try expectHolds(hosts, "\"allowed\":[\"pypi.org\"]");
     }
-    try expectOk(lib("skerne_network_revoke_host")(a, main, str("pypi.org"), &acc));
+    try expectOk(lib("ravine_network_revoke_host")(a, main, str("pypi.org"), &acc));
     try support.waitIdle(data);
     {
-        const hosts = try takeText(lib("skerne_network_list_hosts")(a, main, &out), &out);
+        const hosts = try takeText(lib("ravine_network_list_hosts")(a, main, &out), &out);
         defer gpa.free(hosts);
         try expectHolds(hosts, "\"allowed\":[]");
-        const got = try takeText(lib("skerne_computers_get")(a, main, &out), &out);
+        const got = try takeText(lib("ravine_computers_get")(a, main, &out), &out);
         defer gpa.free(got);
         try expectHolds(got, "\"network_mode\":\"closed\"");
     }
-    try expectCode(unknown_computer, lib("skerne_network_list_hosts")(a, 99, &out));
-    try expectCode(@backingInt(api.ErrorCode.invalid_host), lib("skerne_network_revoke_host")(a, main, str("localhost"), &acc));
+    try expectCode(unknown_computer, lib("ravine_network_list_hosts")(a, 99, &out));
+    try expectCode(@backingInt(api.ErrorCode.invalid_host), lib("ravine_network_revoke_host")(a, main, str("localhost"), &acc));
 
     // secrets
     var value = "tok_0123456789".*;
-    const secret_hosts = [_]skerne.SkerneStr{str("api.github.com")};
-    try expectOk(lib("skerne_secrets_add")(a, str("github"), &secret_hosts, secret_hosts.len, &value, value.len, &acc));
+    const secret_hosts = [_]ravine.RavineStr{str("api.github.com")};
+    try expectOk(lib("ravine_secrets_add")(a, str("github"), &secret_hosts, secret_hosts.len, &value, value.len, &acc));
     const secret = acc.secret;
     try testing.expect(secret != 0 and acc.op == 0);
     try expectHolds(bufText(&acc.details_json), "\"secret_name\":\"github\",\"allowed_hosts\":[\"api.github.com\"]");
-    try expectOk(lib("skerne_buf_free")(&acc.details_json));
-    try expectOk(lib("skerne_secrets_attach")(a, secret, main, str("GITHUB_TOKEN"), &acc));
+    try expectOk(lib("ravine_buf_free")(&acc.details_json));
+    try expectOk(lib("ravine_secrets_attach")(a, secret, main, str("GITHUB_TOKEN"), &acc));
     try testing.expect(acc.op != 0 and acc.secret == secret and acc.computer == main);
-    try expectHolds(bufText(&acc.details_json), "\"placeholder\":\"skerne-secret-1\"");
-    try expectOk(lib("skerne_buf_free")(&acc.details_json));
+    try expectHolds(bufText(&acc.details_json), "\"placeholder\":\"ravine-secret-1\"");
+    try expectOk(lib("ravine_buf_free")(&acc.details_json));
     try support.waitIdle(data);
     {
-        const list = try takeText(lib("skerne_secrets_list")(a, &out), &out);
+        const list = try takeText(lib("ravine_secrets_list")(a, &out), &out);
         defer gpa.free(list);
         try expectHolds(list, "\"name\":\"github\"");
         try expectHolds(list, "\"attached_computers\":[1]");
         try expectLacks(list, "tok_");
     }
-    try expectOk(lib("skerne_secrets_detach")(a, secret, main, &acc));
+    try expectOk(lib("ravine_secrets_detach")(a, secret, main, &acc));
     try support.waitIdle(data);
     {
-        const list = try takeText(lib("skerne_secrets_list")(a, &out), &out);
+        const list = try takeText(lib("ravine_secrets_list")(a, &out), &out);
         defer gpa.free(list);
         try expectHolds(list, "\"attached_computers\":[]");
     }
     // Nothing is attached any more: a second detach has nothing to take away.
-    try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("skerne_secrets_detach")(a, secret, main, &acc));
-    try expectOk(lib("skerne_secrets_delete")(a, secret, &acc));
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("ravine_secrets_detach")(a, secret, main, &acc));
+    try expectOk(lib("ravine_secrets_delete")(a, secret, &acc));
     try support.waitIdle(data);
     {
-        const list = try takeText(lib("skerne_secrets_list")(a, &out), &out);
+        const list = try takeText(lib("ravine_secrets_list")(a, &out), &out);
         defer gpa.free(list);
         try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", list);
     }
-    try expectCode(@backingInt(api.ErrorCode.unknown_secret), lib("skerne_secrets_delete")(a, secret, &acc));
+    try expectCode(@backingInt(api.ErrorCode.unknown_secret), lib("ravine_secrets_delete")(a, secret, &acc));
 
     // checkpoints
-    try expectOk(lib("skerne_checkpoints_create")(a, main, str("first"), &acc));
+    try expectOk(lib("ravine_checkpoints_create")(a, main, str("first"), &acc));
     const cp1 = acc.checkpoint;
     try testing.expect(cp1 != 0 and acc.op != 0);
     try support.waitIdle(data);
-    try expectOk(lib("skerne_checkpoints_create")(a, main, no_str, &acc));
+    try expectOk(lib("ravine_checkpoints_create")(a, main, no_str, &acc));
     const cp2 = acc.checkpoint;
     try support.waitIdle(data);
-    try expectOk(lib("skerne_checkpoints_restore")(a, main, cp1, &acc));
+    try expectOk(lib("ravine_checkpoints_restore")(a, main, cp1, &acc));
     try testing.expect(acc.op != 0);
     try support.waitIdle(data);
-    try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("skerne_checkpoints_restore")(a, main, 99, &acc));
-    try expectOk(lib("skerne_checkpoints_create")(a, main, no_str, &acc));
+    try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("ravine_checkpoints_restore")(a, main, 99, &acc));
+    try expectOk(lib("ravine_checkpoints_create")(a, main, no_str, &acc));
     const cp3 = acc.checkpoint;
     try support.waitIdle(data);
     {
-        const list = try takeText(lib("skerne_checkpoints_list")(a, main, &out), &out);
+        const list = try takeText(lib("ravine_checkpoints_list")(a, main, &out), &out);
         defer gpa.free(list);
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, list, .{});
         defer parsed.deinit();
@@ -2552,35 +2552,35 @@ fn everyFunction() !void {
         try testing.expectEqual(@as(i64, @intCast(cp3)), rows[3].object.get("id").?.integer);
         try testing.expectEqual(@as(i64, @intCast(cp1)), rows[3].object.get("parent").?.integer);
     }
-    try expectOk(lib("skerne_checkpoints_fork")(a, main, cp2, str("fork"), &acc));
+    try expectOk(lib("ravine_checkpoints_fork")(a, main, cp2, str("fork"), &acc));
     const fork = acc.computer;
     try testing.expect(fork != 0 and fork != main and acc.op != 0);
     try support.waitIdle(data);
-    try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("skerne_checkpoints_fork")(a, main, cp2, str("fork"), &acc));
-    try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), lib("skerne_checkpoints_diff")(a, main, cp1, cp2, &out));
-    try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("skerne_checkpoints_diff")(a, main, cp1, 99, &out));
-    try expectCode(unknown_computer, lib("skerne_checkpoints_diff")(a, 99, cp1, cp2, &out));
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("ravine_checkpoints_fork")(a, main, cp2, str("fork"), &acc));
+    try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), lib("ravine_checkpoints_diff")(a, main, cp1, cp2, &out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("ravine_checkpoints_diff")(a, main, cp1, 99, &out));
+    try expectCode(unknown_computer, lib("ravine_checkpoints_diff")(a, 99, cp1, cp2, &out));
     {
-        const got = try takeText(lib("skerne_computers_get")(a, fork, &out), &out);
+        const got = try takeText(lib("ravine_computers_get")(a, fork, &out), &out);
         defer gpa.free(got);
         try expectHolds(got, "\"name\":\"fork\",\"state\":\"stopped\",\"network_mode\":\"closed\"");
         var needle_buf: [64]u8 = undefined;
         try expectHolds(got, try std.fmt.bufPrint(&needle_buf, "\"parent_computer\":{d},\"parent_checkpoint\":{d}", .{ main, cp2 }));
     }
     // A fork of the fork, whose receipts run back through the fork once it is dropped.
-    try expectOk(lib("skerne_checkpoints_create")(a, fork, no_str, &acc));
+    try expectOk(lib("ravine_checkpoints_create")(a, fork, no_str, &acc));
     const cp4 = acc.checkpoint;
     try support.waitIdle(data);
-    try expectOk(lib("skerne_checkpoints_fork")(a, fork, cp4, str("grand"), &acc));
+    try expectOk(lib("ravine_checkpoints_fork")(a, fork, cp4, str("grand"), &acc));
     const grand = acc.computer;
     try support.waitIdle(data);
-    try expectOk(lib("skerne_checkpoints_create")(a, grand, no_str, &acc));
+    try expectOk(lib("ravine_checkpoints_create")(a, grand, no_str, &acc));
     const cp5 = acc.checkpoint;
     try support.waitIdle(data);
 
     // links: only a computer that runs and is not closed asks.
-    try expectOk(lib("skerne_network_set_mode")(a, main, h.SKERNE_NETWORK_LIMITED, &acc));
-    try expectOk(lib("skerne_computers_start")(a, main, &acc));
+    try expectOk(lib("ravine_network_set_mode")(a, main, h.RAVINE_NETWORK_LIMITED, &acc));
+    try expectOk(lib("ravine_computers_start")(a, main, &acc));
     try support.waitIdle(data);
     for ([_][]const u8{ "https://example.com/auth", "https://example.com/auth", "https://example.com/auth?redirect_uri=http://localhost:50946/cb" }) |url| {
         try mock.observe(.{ .link_requested = .{ .computer = @fromBackingInt(main), .helper_gen = 2, .url = try api.Url.init(url) } });
@@ -2591,137 +2591,137 @@ fn everyFunction() !void {
     const link1 = try idOf(links, 0);
     const link2 = try idOf(links, 1);
     const link3 = try idOf(links, 2);
-    try expectOk(lib("skerne_links_approve")(a, link1, &acc));
+    try expectOk(lib("ravine_links_approve")(a, link1, &acc));
     try testing.expect(acc.link == link1 and acc.op != 0 and acc.port == 0);
-    try expectOk(lib("skerne_links_deny")(a, link2, &acc));
+    try expectOk(lib("ravine_links_deny")(a, link2, &acc));
     try testing.expect(acc.link == link2 and acc.op == 0);
     // A link with a callback: the port of its `redirect_uri`, on your Mac as in the computer.
-    try expectOk(lib("skerne_links_approve")(a, link3, &acc));
+    try expectOk(lib("ravine_links_approve")(a, link3, &acc));
     try testing.expect(acc.link == link3 and acc.port != 0);
     try testing.expectEqual(@as(u16, 50946), acc.host_port);
     const callback_port = acc.port;
     try support.waitIdle(data);
     gpa.free(try pendingLinks(a, 0));
-    try expectCode(@backingInt(api.ErrorCode.unknown_link), lib("skerne_links_approve")(a, link1, &acc));
-    try expectCode(@backingInt(api.ErrorCode.unknown_link), lib("skerne_links_deny")(a, link2, &acc));
+    try expectCode(@backingInt(api.ErrorCode.unknown_link), lib("ravine_links_approve")(a, link1, &acc));
+    try expectCode(@backingInt(api.ErrorCode.unknown_link), lib("ravine_links_deny")(a, link2, &acc));
 
     // ports
-    try expectOk(lib("skerne_ports_open")(a, main, 8080, h.SKERNE_PORT_ONESHOT_CALLBACK, &acc));
+    try expectOk(lib("ravine_ports_open")(a, main, 8080, h.RAVINE_PORT_ONESHOT_CALLBACK, &acc));
     const port = acc.port;
     try testing.expect(port != 0 and acc.op != 0);
     try testing.expectEqual(engine.core.limits.host_port_first, acc.host_port);
     try support.waitIdle(data);
-    try expectCode(@backingInt(api.ErrorCode.port_busy), lib("skerne_ports_open")(a, main, 8080, h.SKERNE_PORT_ONESHOT_CALLBACK, &acc));
-    try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), lib("skerne_ports_open")(a, main, 8081, h.SKERNE_PORT_FORWARD, &acc));
+    try expectCode(@backingInt(api.ErrorCode.port_busy), lib("ravine_ports_open")(a, main, 8080, h.RAVINE_PORT_ONESHOT_CALLBACK, &acc));
+    try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), lib("ravine_ports_open")(a, main, 8081, h.RAVINE_PORT_FORWARD, &acc));
     {
-        const of_main = try takeText(lib("skerne_ports_list")(a, main, &out), &out);
+        const of_main = try takeText(lib("ravine_ports_list")(a, main, &out), &out);
         defer gpa.free(of_main);
         try expectHolds(of_main, "\"guest_port\":8080,\"host_port\":49152,\"kind\":\"oneshot_callback\",\"state\":\"open\"");
         try expectHolds(of_main, "\"guest_port\":50946,\"host_port\":50946");
-        const of_fork = try takeText(lib("skerne_ports_list")(a, fork, &out), &out);
+        const of_fork = try takeText(lib("ravine_ports_list")(a, fork, &out), &out);
         defer gpa.free(of_fork);
         try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", of_fork);
-        const of_all = try takeText(lib("skerne_ports_list")(a, 0, &out), &out);
+        const of_all = try takeText(lib("ravine_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
         try testing.expectEqualStrings(of_main, of_all);
     }
-    try expectOk(lib("skerne_ports_close")(a, port, &acc));
+    try expectOk(lib("ravine_ports_close")(a, port, &acc));
     try testing.expect(acc.op != 0);
-    try expectOk(lib("skerne_ports_close")(a, callback_port, &acc));
+    try expectOk(lib("ravine_ports_close")(a, callback_port, &acc));
     try support.waitIdle(data);
     {
-        const of_all = try takeText(lib("skerne_ports_list")(a, 0, &out), &out);
+        const of_all = try takeText(lib("ravine_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
         try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", of_all);
     }
-    try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("skerne_ports_close")(a, port, &acc));
+    try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("ravine_ports_close")(a, port, &acc));
 
     // A computer is dropped once nothing is under way on it, whatever it was made from.
-    try expectOk(lib("skerne_computers_drop")(a, fork, &acc));
+    try expectOk(lib("ravine_computers_drop")(a, fork, &acc));
     try testing.expect(acc.op != 0);
     try support.waitIdle(data);
     {
-        const list = try takeText(lib("skerne_computers_list")(a, &out), &out);
+        const list = try takeText(lib("ravine_computers_list")(a, &out), &out);
         defer gpa.free(list);
         try expectLacks(list, "\"name\":\"fork\"");
         try expectHolds(list, "\"name\":\"main\"");
     }
-    try expectCode(unknown_computer, lib("skerne_computers_drop")(a, fork, &acc));
+    try expectCode(unknown_computer, lib("ravine_computers_drop")(a, fork, &acc));
 
     // record
     {
-        const lines = try takeText(lib("skerne_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, h.SKERNE_RECORD_ALL, .{ .present = true, .value = 5 }, .{ .present = false, .value = 0 }, &out), &out);
+        const lines = try takeText(lib("ravine_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, h.RAVINE_RECORD_ALL, .{ .present = true, .value = 5 }, .{ .present = false, .value = 0 }, &out), &out);
         defer gpa.free(lines);
         try testing.expectEqual(@as(usize, 5), std.mem.count(u8, lines, "\n"));
         // Record lines keep the version of the record, whatever the protocol's.
         try testing.expect(std.mem.startsWith(u8, lines, "{\"v\":1,\"seq\":1,"));
         try expectHolds(lines, "\"kind\":\"computer_added\"");
-        const checkpoints = try takeText(lib("skerne_record_query")(a, main, none, none, .{ .present = true, .value = h.SKERNE_RECORD_KIND_CONTROL }, h.SKERNE_RECORD_FACT, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
+        const checkpoints = try takeText(lib("ravine_record_query")(a, main, none, none, .{ .present = true, .value = h.RAVINE_RECORD_KIND_CONTROL }, h.RAVINE_RECORD_FACT, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
         defer gpa.free(checkpoints);
         // A checkpoint's line names the checkpoint its computer was at before.
         try expectHolds(checkpoints, "\"kind\":\"computer_checkpoint\"");
         try expectHolds(checkpoints, "\"checkpoint\":4,\"parent\":1,\"taken\":true");
         // A query of no line, or of an unknown computer, is the engine's to answer.
-        const no_line = try takeText(lib("skerne_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, h.SKERNE_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
+        const no_line = try takeText(lib("ravine_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, h.RAVINE_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
         defer gpa.free(no_line);
         try testing.expectEqualStrings("", no_line);
-        try expectCode(unknown_computer, lib("skerne_record_query")(a, 99, none, none, .{ .present = false, .value = 0 }, h.SKERNE_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out));
-        try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("skerne_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, 99, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
+        try expectCode(unknown_computer, lib("ravine_record_query")(a, 99, none, none, .{ .present = false, .value = 0 }, h.RAVINE_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out));
+        try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("ravine_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, 99, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
         // Page by page, the same lines.
         var pages: Pages = .{};
         defer pages.deinit();
-        try expectOk(lib("skerne_record_query_pages")(a, main, none, none, .{ .present = false, .value = 0 }, h.SKERNE_RECORD_ALL, .{ .present = true, .value = 5 }, .{ .present = false, .value = 0 }, Pages.on, &pages));
+        try expectOk(lib("ravine_record_query_pages")(a, main, none, none, .{ .present = false, .value = 0 }, h.RAVINE_RECORD_ALL, .{ .present = true, .value = 5 }, .{ .present = false, .value = 0 }, Pages.on, &pages));
         try testing.expectEqualStrings(lines, pages.text.items);
     }
     {
-        const head = try takeText(lib("skerne_record_head")(a, main, &out), &out);
+        const head = try takeText(lib("ravine_record_head")(a, main, &out), &out);
         defer gpa.free(head);
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, head, .{});
         defer parsed.deinit();
         try testing.expect(parsed.value.object.get("seq").?.integer > 10);
         try testing.expectEqual(@as(usize, 64), parsed.value.object.get("hash").?.string.len);
         try testing.expect(parsed.value.object.get("time_ns").?.integer > 0);
-        const verified = try takeText(lib("skerne_record_verify")(a, main, &out), &out);
+        const verified = try takeText(lib("ravine_record_verify")(a, main, &out), &out);
         defer gpa.free(verified);
         try expectHolds(verified, "\"ok\":true,\"checked_lines\":");
         try expectHolds(verified, "\"first_bad_seq\":null");
     }
-    try expectCode(unknown_computer, lib("skerne_record_head")(a, 99, &out));
-    try expectCode(unknown_computer, lib("skerne_record_verify")(a, 99, &out));
+    try expectCode(unknown_computer, lib("ravine_record_head")(a, 99, &out));
+    try expectCode(unknown_computer, lib("ravine_record_verify")(a, 99, &out));
     // Computer 0: the engine's own record, which holds the events of every computer.
     {
-        const lines = try takeText(lib("skerne_record_query")(a, 0, none, none, .{ .present = false, .value = 0 }, h.SKERNE_RECORD_ALL, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
+        const lines = try takeText(lib("ravine_record_query")(a, 0, none, none, .{ .present = false, .value = 0 }, h.RAVINE_RECORD_ALL, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
         defer gpa.free(lines);
         try expectHolds(lines, "\"computer\":\"engine\"");
         try expectHolds(lines, "\"kind\":\"computer_dropped\"");
         try expectLacks(lines, "\"computer\":\"c1\"");
-        const head = try takeText(lib("skerne_record_head")(a, 0, &out), &out);
+        const head = try takeText(lib("ravine_record_head")(a, 0, &out), &out);
         defer gpa.free(head);
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, head, .{});
         defer parsed.deinit();
         try testing.expect(parsed.value.object.get("seq").?.integer >= @as(i64, @intCast(std.mem.count(u8, lines, "\n"))));
-        const verified = try takeText(lib("skerne_record_verify")(a, 0, &out), &out);
+        const verified = try takeText(lib("ravine_record_verify")(a, 0, &out), &out);
         defer gpa.free(verified);
         try expectHolds(verified, "\"ok\":true,\"checked_lines\":");
     }
 
     // receipts: each is named by the checkpoint that ends it, the restore's save among them.
     {
-        const list = try takeText(lib("skerne_receipts_list")(a, main, none, none, &out), &out);
+        const list = try takeText(lib("ravine_receipts_list")(a, main, none, none, &out), &out);
         defer gpa.free(list);
         try testing.expectEqual(@as(usize, 4), std.mem.count(u8, list, "\"title\""));
         try expectHolds(list, "\"title\":\"Until checkpoint 1, first\"");
-        const got = try takeText(lib("skerne_receipts_get")(a, cp2, &out), &out);
+        const got = try takeText(lib("ravine_receipts_get")(a, cp2, &out), &out);
         defer gpa.free(got);
         try expectHolds(got, "\"summary\":{\"id\":2,\"computer\":1,\"from\":1,\"to\":2,");
         try expectLacks(got, "unverified");
         // Every fact fits: none is left out, and none is made up to say so.
         try expectHolds(got, "],\"omitted_facts\":0}");
         try expectLacks(got, "more facts");
-        const between = try takeText(lib("skerne_receipts_get_between")(a, main, cp1, cp3, &out), &out);
+        const between = try takeText(lib("ravine_receipts_get_between")(a, main, cp1, cp3, &out), &out);
         defer gpa.free(between);
         try expectHolds(between, "\"from\":1,\"to\":4,");
-        const md = try takeText(lib("skerne_receipts_export")(a, cp2, h.SKERNE_EXPORT_MARKDOWN, false, false, no_str, &out), &out);
+        const md = try takeText(lib("ravine_receipts_export")(a, cp2, h.RAVINE_EXPORT_MARKDOWN, false, false, no_str, &out), &out);
         defer gpa.free(md);
         try testing.expect(std.mem.startsWith(u8, md, "# Receipt 2\n"));
         // Written to a file by the engine, the answer names where.
@@ -2729,7 +2729,7 @@ fn everyFunction() !void {
         defer export_dir.remove();
         var dest_buf: sys.PathBuf = undefined;
         const dest = try export_dir.sub(&dest_buf, "receipt.md");
-        const written = try takeText(lib("skerne_receipts_export")(a, cp2, h.SKERNE_EXPORT_MARKDOWN, false, false, str(dest), &out), &out);
+        const written = try takeText(lib("ravine_receipts_export")(a, cp2, h.RAVINE_EXPORT_MARKDOWN, false, false, str(dest), &out), &out);
         defer gpa.free(written);
         try expectHolds(written, "\"kind\":\"written\",\"data\":\"");
         try expectHolds(written, dest);
@@ -2737,18 +2737,18 @@ fn everyFunction() !void {
         defer gpa.free(file);
         try testing.expectEqualStrings(md, file);
     }
-    try expectCode(@backingInt(api.ErrorCode.unknown_receipt), lib("skerne_receipts_get")(a, 99, &out));
-    try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("skerne_receipts_get_between")(a, main, 98, 99, &out));
-    try expectCode(unknown_computer, lib("skerne_receipts_get_between")(a, 99, cp1, cp2, &out));
-    try expectCode(unknown_computer, lib("skerne_receipts_list")(a, 99, none, none, &out));
-    try expectCode(@backingInt(api.ErrorCode.unknown_receipt), lib("skerne_receipts_export")(a, 99, h.SKERNE_EXPORT_JSONL, true, false, no_str, &out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_receipt), lib("ravine_receipts_get")(a, 99, &out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("ravine_receipts_get_between")(a, main, 98, 99, &out));
+    try expectCode(unknown_computer, lib("ravine_receipts_get_between")(a, 99, cp1, cp2, &out));
+    try expectCode(unknown_computer, lib("ravine_receipts_list")(a, 99, none, none, &out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_receipt), lib("ravine_receipts_export")(a, 99, h.RAVINE_EXPORT_JSONL, true, false, no_str, &out));
     // From a checkpoint of `main` to one of `grand`, through `fork`, dropped since.
     {
-        const across = try takeText(lib("skerne_receipts_get_between")(a, grand, cp1, cp5, &out), &out);
+        const across = try takeText(lib("ravine_receipts_get_between")(a, grand, cp1, cp5, &out), &out);
         defer gpa.free(across);
         var needle_buf: [64]u8 = undefined;
         try expectHolds(across, try std.fmt.bufPrint(&needle_buf, "\"computer\":{d},\"from\":{d},\"to\":{d},", .{ grand, cp1, cp5 }));
-        const md = try takeText(lib("skerne_receipts_export_between")(a, grand, cp1, cp5, h.SKERNE_EXPORT_MARKDOWN, true, false, no_str, &out), &out);
+        const md = try takeText(lib("ravine_receipts_export_between")(a, grand, cp1, cp5, h.RAVINE_EXPORT_MARKDOWN, true, false, no_str, &out), &out);
         defer gpa.free(md);
         var title_buf: [32]u8 = undefined;
         try testing.expect(std.mem.startsWith(u8, md, try std.fmt.bufPrint(&title_buf, "# Receipt {d}\n", .{cp5})));
@@ -2758,48 +2758,48 @@ fn everyFunction() !void {
         const at_fork = std.mem.indexOf(u8, md, "\"computer\":\"c2\"").?;
         const at_grand = std.mem.indexOf(u8, md, "\"computer\":\"c3\"").?;
         try testing.expect(at_main < at_fork and at_fork < at_grand);
-        const one = try takeText(lib("skerne_receipts_export_between")(a, main, cp1, cp3, h.SKERNE_EXPORT_JSONL, false, false, no_str, &out), &out);
+        const one = try takeText(lib("ravine_receipts_export_between")(a, main, cp1, cp3, h.RAVINE_EXPORT_JSONL, false, false, no_str, &out), &out);
         defer gpa.free(one);
         var head_buf: [64]u8 = undefined;
         try testing.expect(std.mem.startsWith(u8, one, try std.fmt.bufPrint(&head_buf, "{{\"v\":2,\"kind\":\"receipt\",\"receipt\":{d},", .{cp3})));
     }
     // Taken of `main` after the fork, which the fork never had.
-    try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("skerne_receipts_get_between")(a, grand, cp3, cp5, &out));
-    try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("skerne_receipts_export_between")(a, grand, cp3, cp5, h.SKERNE_EXPORT_MARKDOWN, false, false, no_str, &out));
-    try expectCode(unknown_computer, lib("skerne_receipts_export_between")(a, 99, cp1, cp5, h.SKERNE_EXPORT_MARKDOWN, false, false, no_str, &out));
-    try expectCode(@backingInt(skerne.Code.invalid_argument), lib("skerne_receipts_export_between")(a, grand, cp1, cp5, h.SKERNE_EXPORT_BUNDLE, false, false, no_str, &out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("ravine_receipts_get_between")(a, grand, cp3, cp5, &out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("ravine_receipts_export_between")(a, grand, cp3, cp5, h.RAVINE_EXPORT_MARKDOWN, false, false, no_str, &out));
+    try expectCode(unknown_computer, lib("ravine_receipts_export_between")(a, 99, cp1, cp5, h.RAVINE_EXPORT_MARKDOWN, false, false, no_str, &out));
+    try expectCode(@backingInt(ravine.Code.invalid_argument), lib("ravine_receipts_export_between")(a, grand, cp1, cp5, h.RAVINE_EXPORT_BUNDLE, false, false, no_str, &out));
 
     // The whole state, then the next change as events after it.
-    const snap = try takeText(lib("skerne_engine_snapshot")(a, &out), &out);
+    const snap = try takeText(lib("ravine_engine_snapshot")(a, &out), &out);
     defer gpa.free(snap);
     const at = try seqOf(snap);
     try testing.expectEqual(r.engine.state().ring.last, at);
     try expectHolds(snap, "\"computers\":[{\"id\":1,\"name\":\"main\"");
     try expectHolds(snap, "\"operations\":[]");
-    try expectOk(lib("skerne_network_allow_host")(a, main, str("crates.io"), &acc));
+    try expectOk(lib("ravine_network_allow_host")(a, main, str("crates.io"), &acc));
     try support.waitIdle(data);
-    var follow: skerne.SkerneFollow = undefined;
+    var follow: ravine.RavineFollow = undefined;
     var events: std.ArrayList(u8) = .empty;
     defer events.deinit(gpa);
     var tries: u32 = 0;
     while (std.mem.indexOf(u8, events.items, "\"kind\":\"host_allowed\"") == null) : (tries += 1) {
         if (tries > 200) return error.Timeout;
-        try expectOk(lib("skerne_engine_follow")(a, 50, &follow));
-        defer _ = lib("skerne_buf_free")(&follow.events_json);
+        try expectOk(lib("ravine_engine_follow")(a, 50, &follow));
+        defer _ = lib("ravine_buf_free")(&follow.events_json);
         // The caller holds the snapshot: it is handed events, never told to start again.
-        try testing.expect(follow.kind != skerne.follow_resync);
+        try testing.expect(follow.kind != ravine.follow_resync);
         try events.appendSlice(gpa, bufText(&follow.events_json));
     }
     var first_buf: [32]u8 = undefined;
     try expectHolds(events.items, try std.fmt.bufPrint(&first_buf, "{{\"seq\":{d},", .{at + 1}));
     try expectHolds(events.items, "\"host\":\"crates.io\"");
 
-    try expectOk(lib("skerne_client_close")(a));
+    try expectOk(lib("ravine_client_close")(a));
     open = false;
-    try expectCode(@backingInt(skerne.Code.handle_closed), lib("skerne_engine_status")(a, &out));
+    try expectCode(@backingInt(ravine.Code.handle_closed), lib("ravine_engine_status")(a, &out));
     stopped = true;
-    try expectOk(lib("skerne_client_deinit")());
-    skerne.useAllocator(null);
+    try expectOk(lib("ravine_client_deinit")());
+    ravine.useAllocator(null);
 
     for (exported, called) |name, was_called| {
         if (!was_called) {
@@ -2814,20 +2814,20 @@ fn everyFunction() !void {
 /// A snapshot or a follow on its own thread: the first call of a handle, which makes its
 /// follower.
 const Connecting = struct {
-    handle: skerne.SkerneClient,
+    handle: ravine.RavineClient,
     follow: bool,
-    status: skerne.SkerneStatus = undefined,
+    status: ravine.RavineStatus = undefined,
     returned_ns: u64 = 0,
 
     fn run(self: *Connecting) void {
         if (self.follow) {
-            var f: skerne.SkerneFollow = undefined;
-            self.status = skerne.skerne_engine_follow(self.handle, -1, &f);
-            _ = skerne.skerne_buf_free(&f.events_json);
+            var f: ravine.RavineFollow = undefined;
+            self.status = ravine.ravine_engine_follow(self.handle, -1, &f);
+            _ = ravine.ravine_buf_free(&f.events_json);
         } else {
-            var out: skerne.SkerneBuf = .{ .ptr = null, .len = 0 };
-            self.status = skerne.skerne_engine_snapshot(self.handle, &out);
-            _ = skerne.skerne_buf_free(&out);
+            var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+            self.status = ravine.ravine_engine_snapshot(self.handle, &out);
+            _ = ravine.ravine_buf_free(&out);
         }
         self.returned_ns = sys.tryAwakeNs() catch |err| switch (err) {
             error.ClockFailed => std.math.maxInt(u64),
@@ -2850,10 +2850,10 @@ test "W3-2: a close wakes a snapshot, and a stop a follow, whose follower is sti
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
     const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
-    var a: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &a));
-    var b: skerne.SkerneClient = 0;
-    try expectOk(skerne.skerne_client_open(str(tmp.path()), &b));
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    var b: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &b));
     // In the engine's place, a socket that takes connections and never answers.
     try r.stop(gpa);
     var sock_buf: sys.PathBuf = undefined;
@@ -2867,10 +2867,10 @@ test "W3-2: a close wakes a snapshot, and a stop a follow, whose follower is sti
     const conn1 = try helloFrom(listen_fd);
     defer sys.close(conn1);
     const closed_at = try sys.tryAwakeNs();
-    try expectOk(skerne.skerne_client_close(a));
+    try expectOk(ravine.ravine_client_close(a));
     t1.join();
     const close_ms = (snap.returned_ns -| closed_at) / std.time.ns_per_ms;
-    try expectCode(@backingInt(skerne.Code.handle_closed), snap.status);
+    try expectCode(@backingInt(ravine.Code.handle_closed), snap.status);
 
     // The handle's first follow makes its follower too. A stop of the whole library wakes it,
     // and waits for it to return.
@@ -2879,10 +2879,10 @@ test "W3-2: a close wakes a snapshot, and a stop a follow, whose follower is sti
     const conn2 = try helloFrom(listen_fd);
     defer sys.close(conn2);
     const stopped_at = try sys.tryAwakeNs();
-    try expectCode(@backingInt(skerne.Code.left_open), skerne.skerne_client_deinit());
+    try expectCode(@backingInt(ravine.Code.left_open), ravine.ravine_client_deinit());
     const stop_ms = ((try sys.tryAwakeNs()) -| stopped_at) / std.time.ns_per_ms;
     t2.join();
-    skerne.useAllocator(null);
+    ravine.useAllocator(null);
     try testing.expect(fol.status.code != 0);
 
     if (close_ms >= 1000 or stop_ms >= 1000) {

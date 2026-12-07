@@ -14,9 +14,9 @@ The options:
   to build and keep. When the build outruns the record, the record gets a gap that says so, and the
   engine is not slowed.
 - Leave it out. Everything goes through one queue, which is simpler. It costs waiting: a large build
-  or a slow classifier delays every ask to Skerne, for every computer.
+  or a slow classifier delays every ask to Ravine, for every computer.
 
-Recommended: build it. Large builds are what agents do all day, and Skerne should not get slow because
+Recommended: build it. Large builds are what agents do all day, and Ravine should not get slow because
 of them.
 
 ## Notes
@@ -38,7 +38,7 @@ branches, not yet on `main`.
   whole record still hold it for about 11 s. A read costs what it hands out, not what the record
   holds, and the loop shares its time between connections by work done.
 - **A full engine.** With nearly every connection busy, the engine closes a busy connection to admit
-  a new one, which loses work already sent (`skerne-command`'s audit notes). Refusing the newcomer
+  a new one, which loses work already sent (`ravine-command`'s audit notes). Refusing the newcomer
   loses nothing; its cost is that 64 connections that stay busy keep callers out for up to 10
   minutes. polarzero's to rule.
 - **Memory.** One failed allocation while an input's record line is written stops the engine

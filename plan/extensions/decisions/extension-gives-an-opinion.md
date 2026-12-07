@@ -9,7 +9,7 @@ precaution act on it.
 The options:
 
 - Through a tool, kept beside the record (recommended). You grant the extension a tool that gives
-  an opinion about lines of the record it reads, with a value from a list Skerne fixes. The app shows
+  an opinion about lines of the record it reads, with a value from a list Ravine fixes. The app shows
   it on those lines as Leftovers' opinion, and a precaution you set can act on it. A value outside
   the list is refused. It is a tool that shows, like an alert or a panel, so it costs one more line to
   read when you import an extension.
@@ -37,20 +37,20 @@ Everything below is an agent's proposal. polarzero has not ruled on it.
 `what-makes-a-classifier`, proposed, says a classifier is an extension that gives a value from a
 fixed list. `extension-tools`, taken, says an extension uses only tools, and that a tool reads,
 shows or protects. Only one tool takes an answer today: the one that protects a computer's
-requests, where Skerne asks and the extension answers "let it go on", "deny" or "hold". Nothing says
-how any other value becomes an opinion that Skerne keeps, such as the kind of a request or how a path
+requests, where Ravine asks and the extension answers "let it go on", "deny" or "hold". Nothing says
+how any other value becomes an opinion that Ravine keeps, such as the kind of a request or how a path
 would come back (`how-a-path-comes-back`).
 
-## The proposal: every opinion is an answer to a question Skerne defines
+## The proposal: every opinion is an answer to a question Ravine defines
 
 The tool that protects requests already works this way. The proposal makes it the general case.
 
-- A tool that takes a judgement is a question. Skerne defines what it is about (a request, a path, a
+- A tool that takes a judgement is a question. Ravine defines what it is about (a request, a path, a
   call, a run) and the list of answers.
 - The extension answers by using the tool, about lines of the record it read.
-- That it answered, and about which lines, is a fact: Skerne saw it at a tool Skerne defined
+- That it answered, and about which lines, is a fact: Ravine saw it at a tool Ravine defined
   (`extension-tool-use-is-a-fact`).
-- What the extension answered is an opinion, never written into a fact. Skerne keeps the latest one beside the record, with the
+- What the extension answered is an opinion, never written into a fact. Ravine keeps the latest one beside the record, with the
   extension, its version and the lines it is about.
 
 The same split already holds for the user: that you answered a question is in the record, and
@@ -80,7 +80,7 @@ only a precaution may act on it, and no answer ever allows anything.
 - Which of the three kinds the new tool is: it shows. Its answer goes into the app, on the lines
   it is about, and a wrong one costs attention. The tool that protects is the case where granting
   the tool also sets a precaution, so a wrong answer costs time.
-- `who-fixes-the-values`: Skerne does, tool by tool, since the list belongs to the question.
+- `who-fixes-the-values`: Ravine does, tool by tool, since the list belongs to the question.
 - When an extension changes version, the answers of the older version stop counting and it is
   asked again. Nothing is converted (`opinions-computed-again`). The facts that it answered stay.
 
@@ -88,7 +88,7 @@ only a precaution may act on it, and no answer ever allows anything.
 
 | What happens | Outcome |
 |---|---|
-| The answer is not in the question's list | Skerne refuses it. That it was refused is a fact. |
+| The answer is not in the question's list | Ravine refuses it. That it was refused is a fact. |
 | It is about lines the extension was not granted to read | Refused, the same way. |
 | The extension does not answer | No opinion. For a request that waits, the wait's limit ends it (`classifier-wait-limit`). |
 | Two extensions answer the same question about the same lines | Both are kept, each with whose it is. Nothing picks one: a precaution names the extension it rests on. |
@@ -98,15 +98,15 @@ only a precaution may act on it, and no answer ever allows anything.
 
 | Option | Why not |
 |---|---|
-| The extension writes any value or text beside the record | Skerne cannot show, sort or act on a value it does not know, and a wrong shape could be written down. |
-| Only the tool that protects gives an opinion; other extensions alert or draw a panel | What an extension finds could not be shown in Skerne's own places, checked against the user's answers (`scoring-a-classifier`) or read by a precaution. Skerne's own classifiers could not be extensions (`shipped-extensions-use-the-manifest`). |
+| The extension writes any value or text beside the record | Ravine cannot show, sort or act on a value it does not know, and a wrong shape could be written down. |
+| Only the tool that protects gives an opinion; other extensions alert or draw a panel | What an extension finds could not be shown in Ravine's own places, checked against the user's answers (`scoring-a-classifier`) or read by a precaution. Ravine's own classifiers could not be extensions (`shipped-extensions-use-the-manifest`). |
 | A fourth kind of tool beside reads, shows and protects | The kinds say what a tool costs the user. An answer costs attention, as what is shown does, or time when a precaution acts on it, as what protects does. |
 
 The decision `tools-of-an-extension` proposed that fourth kind all the same. On 22 November 2026
 polarzero called it a smell: an opinion is what an extension says, shows or protects on, and not one
 more thing it may do. This entry no longer needs that one.
 
-A pattern that an extension adds and Skerne applies by itself, as a rule is data, would cover what a
+A pattern that an extension adds and Ravine applies by itself, as a rule is data, would cover what a
 pattern can say without running any code. It could come beside this. It does not cover a model or
 an agent, so it does not answer the question alone.
 
@@ -126,5 +126,5 @@ an agent, so it does not answer the question alone.
 - Whether one use of the tool answers about many lines.
 - An answer that is another line of the record and not a word from a list: which run a process
   belongs to (`the-chain`). The question would say that its answers are the runs of that computer.
-- An amount, such as heat. An agent's reading: Skerne counts it from other opinions, and no
+- An amount, such as heat. An agent's reading: Ravine counts it from other opinions, and no
   extension gives it.

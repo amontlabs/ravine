@@ -7,7 +7,7 @@
 //!
 //! A block is not written with `ClearAllForwardings yes`: a local forward (`-L`), which an editor
 //! or T3 Code needs, carries nothing of the Mac into the computer, and no option clears only
-//! the forwards that do. `skerne proxy` refuses those instead.
+//! the forwards that do. `ravine proxy` refuses those instead.
 
 const std = @import("std");
 const io = @import("io");
@@ -27,7 +27,7 @@ pub const Entry = struct {
     identity_file: []const u8,
     /// The computer's own `known_hosts` file.
     known_hosts_file: []const u8,
-    /// The computer's id, which `skerne proxy` is given.
+    /// The computer's id, which `ravine proxy` is given.
     computer: u64,
 };
 
@@ -52,7 +52,7 @@ pub const RenderError = error{
 };
 
 const header =
-    \\# Written by Skerne. Skerne rewrites this file whenever a computer is made, changed or removed:
+    \\# Written by Ravine. Ravine rewrites this file whenever a computer is made, changed or removed:
     \\# a change made here is lost. Your own settings go in your SSH config, after the include.
     \\
 ;
@@ -85,8 +85,8 @@ const fixed_options = [_][]const u8{
 
 /// What every block is written with.
 pub const Options = struct {
-    /// The path of the `skerne` program the entries run as their proxy.
-    skerne: []const u8,
+    /// The path of the `ravine` program the entries run as their proxy.
+    ravine: []const u8,
     /// The data directory the proxy is given with `--data`, when the engine does not run in the
     /// default one.
     data_dir: ?[]const u8 = null,
@@ -94,7 +94,7 @@ pub const Options = struct {
 
 /// Writes the blocks of `entries` into `out`, and returns what was written.
 pub fn render(out: []u8, opts: Options, entries: []const Entry) RenderError![]const u8 {
-    if (!names.validPath(opts.skerne)) return error.BadPath;
+    if (!names.validPath(opts.ravine)) return error.BadPath;
     if (opts.data_dir) |d| if (!names.validPath(d)) return error.BadPath;
     if (entries.len > entries_max) return error.TooManyEntries;
     for (entries, 0..) |e, i| {
@@ -118,11 +118,11 @@ fn write(w: *Writer, opts: Options, entries: []const Entry) Writer.Error!void {
     for (entries) |e| {
         try w.print("\nHost {s}\n", .{e.alias});
         try w.print("  User {s}\n", .{e.user});
-        try w.print("  HostKeyAlias skerne-{d}\n", .{e.computer});
+        try w.print("  HostKeyAlias ravine-{d}\n", .{e.computer});
         try w.print("  IdentityFile \"{s}\"\n", .{e.identity_file});
         try w.print("  UserKnownHostsFile \"{s}\"\n", .{e.known_hosts_file});
         for (fixed_options) |line| try w.print("  {s}\n", .{line});
-        try w.print("  ProxyCommand \"{s}\" proxy {d}", .{ opts.skerne, e.computer });
+        try w.print("  ProxyCommand \"{s}\" proxy {d}", .{ opts.ravine, e.computer });
         if (opts.data_dir) |d| try w.print(" --data \"{s}\"", .{d});
         try w.writeAll("\n  ProxyUseFdpass yes\n");
         try w.writeAll("  ServerAliveInterval 30\n  ServerAliveCountMax 3\n");
@@ -159,20 +159,20 @@ pub fn writeManaged(gpa: std.mem.Allocator, dir: [:0]const u8, name: []const u8,
 const testing = std.testing;
 const testdir = @import("testdir.zig");
 
-const sample_skerne: Options = .{ .skerne = "/usr/local/bin/skerne" };
+const sample_ravine: Options = .{ .ravine = "/usr/local/bin/ravine" };
 fn sample(alias: []const u8, id: u64) Entry {
     return .{
         .alias = alias,
         .user = "polarzero",
-        .identity_file = "/Users/me/Library/Application Support/Skerne/computers/1/ssh/id_ed25519",
-        .known_hosts_file = "/Users/me/Library/Application Support/Skerne/computers/1/ssh/known_hosts",
+        .identity_file = "/Users/me/Library/Application Support/Ravine/computers/1/ssh/id_ed25519",
+        .known_hosts_file = "/Users/me/Library/Application Support/Ravine/computers/1/ssh/known_hosts",
         .computer = id,
     };
 }
 
 test "a block holds every option of the defence, the proxy and its descriptor passing" {
     var buf: [4096]u8 = undefined;
-    const text = try render(&buf, sample_skerne, &.{sample("main", 1)});
+    const text = try render(&buf, sample_ravine, &.{sample("main", 1)});
     for (fixed_options) |line| {
         var want: [96]u8 = undefined;
         try testing.expect(std.mem.indexOf(u8, text, try std.fmt.bufPrint(&want, "  {s}\n", .{line})) != null);
@@ -180,10 +180,10 @@ test "a block holds every option of the defence, the proxy and its descriptor pa
     for ([_][]const u8{
         "\nHost main\n",
         "  User polarzero\n",
-        "  HostKeyAlias skerne-1\n",
-        "  ProxyCommand \"/usr/local/bin/skerne\" proxy 1\n",
+        "  HostKeyAlias ravine-1\n",
+        "  ProxyCommand \"/usr/local/bin/ravine\" proxy 1\n",
         "  ProxyUseFdpass yes\n",
-        "  IdentityFile \"/Users/me/Library/Application Support/Skerne/computers/1/ssh/id_ed25519\"\n",
+        "  IdentityFile \"/Users/me/Library/Application Support/Ravine/computers/1/ssh/id_ed25519\"\n",
     }) |line| try testing.expect(std.mem.indexOf(u8, text, line) != null);
     // The escape command line, through which a forward could be added in a session, is off; an
     // ssh that has no such option ignores it, and the proxy refuses it for that.
@@ -201,14 +201,14 @@ test "a block holds every option of the defence, the proxy and its descriptor pa
 
 test "several blocks are written in order, and an empty list writes only the header" {
     var buf: [8192]u8 = undefined;
-    const text = try render(&buf, sample_skerne, &.{ sample("main", 1), sample("try-bun", 2) });
+    const text = try render(&buf, sample_ravine, &.{ sample("main", 1), sample("try-bun", 2) });
     const a = std.mem.indexOf(u8, text, "Host main\n").?;
     const b = std.mem.indexOf(u8, text, "Host try-bun\n").?;
     try testing.expect(a < b);
     try testing.expect(std.mem.indexOf(u8, text, "proxy 2\n") != null);
-    const none = try render(&buf, sample_skerne, &.{});
+    const none = try render(&buf, sample_ravine, &.{});
     try testing.expect(std.mem.indexOf(u8, none, "Host") == null);
-    try testing.expect(std.mem.startsWith(u8, none, "# Written by Skerne"));
+    try testing.expect(std.mem.startsWith(u8, none, "# Written by Ravine"));
 }
 
 test "a hostile name never reaches the file" {
@@ -227,33 +227,33 @@ test "a hostile name never reaches the file" {
         "",
     };
     for (hostile) |alias| {
-        try testing.expectError(error.BadAlias, render(&buf, sample_skerne, &.{sample(alias, 1)}));
+        try testing.expectError(error.BadAlias, render(&buf, sample_ravine, &.{sample(alias, 1)}));
     }
     var e = sample("main", 1);
     e.user = "root\nHost *";
-    try testing.expectError(error.BadUser, render(&buf, sample_skerne, &.{e}));
+    try testing.expectError(error.BadUser, render(&buf, sample_ravine, &.{e}));
     e = sample("main", 1);
     e.identity_file = "/x\"\n  ProxyCommand evil";
-    try testing.expectError(error.BadPath, render(&buf, sample_skerne, &.{e}));
+    try testing.expectError(error.BadPath, render(&buf, sample_ravine, &.{e}));
     e = sample("main", 1);
     e.known_hosts_file = "/a/%h/known";
-    try testing.expectError(error.BadPath, render(&buf, sample_skerne, &.{e}));
-    try testing.expectError(error.BadPath, render(&buf, .{ .skerne = "/bin/skerne $(id)" }, &.{sample("main", 1)}));
-    try testing.expectError(error.BadPath, render(&buf, .{ .skerne = "skerne" }, &.{sample("main", 1)}));
-    try testing.expectError(error.BadPath, render(&buf, .{ .skerne = "/bin/skerne", .data_dir = "/d\" --x \"" }, &.{sample("main", 1)}));
-    try testing.expectError(error.BadPath, render(&buf, .{ .skerne = "/bin/skerne", .data_dir = "relative" }, &.{sample("main", 1)}));
-    try testing.expectError(error.BadComputer, render(&buf, sample_skerne, &.{sample("main", 0)}));
-    try testing.expectError(error.DuplicateAlias, render(&buf, sample_skerne, &.{ sample("main", 1), sample("main", 2) }));
-    try testing.expectError(error.BadAlias, render(&buf, sample_skerne, &.{sample("Main", 1)}));
-    try testing.expectError(error.BadAlias, render(&buf, sample_skerne, &.{sample("localhost", 1)}));
+    try testing.expectError(error.BadPath, render(&buf, sample_ravine, &.{e}));
+    try testing.expectError(error.BadPath, render(&buf, .{ .ravine = "/bin/ravine $(id)" }, &.{sample("main", 1)}));
+    try testing.expectError(error.BadPath, render(&buf, .{ .ravine = "ravine" }, &.{sample("main", 1)}));
+    try testing.expectError(error.BadPath, render(&buf, .{ .ravine = "/bin/ravine", .data_dir = "/d\" --x \"" }, &.{sample("main", 1)}));
+    try testing.expectError(error.BadPath, render(&buf, .{ .ravine = "/bin/ravine", .data_dir = "relative" }, &.{sample("main", 1)}));
+    try testing.expectError(error.BadComputer, render(&buf, sample_ravine, &.{sample("main", 0)}));
+    try testing.expectError(error.DuplicateAlias, render(&buf, sample_ravine, &.{ sample("main", 1), sample("main", 2) }));
+    try testing.expectError(error.BadAlias, render(&buf, sample_ravine, &.{sample("Main", 1)}));
+    try testing.expectError(error.BadAlias, render(&buf, sample_ravine, &.{sample("localhost", 1)}));
 }
 
 test "a list of entries too long, or a buffer too small, is refused" {
     var buf: [4096]u8 = undefined;
-    try testing.expectError(error.TooLarge, render(buf[0..64], sample_skerne, &.{sample("main", 1)}));
+    try testing.expectError(error.TooLarge, render(buf[0..64], sample_ravine, &.{sample("main", 1)}));
     var many: [entries_max + 1]Entry = undefined;
     for (&many) |*m| m.* = sample("main", 1);
-    try testing.expectError(error.TooManyEntries, render(&buf, sample_skerne, &many));
+    try testing.expectError(error.TooManyEntries, render(&buf, sample_ravine, &many));
 }
 
 test "the entries file is written whole, private, and replaced by a rename" {
@@ -262,9 +262,9 @@ test "the entries file is written whole, private, and replaced by a rename" {
     var dir_buf: sys.PathBuf = undefined;
     const dir = try sys.pathZ(&dir_buf, "{s}/ssh", .{td.path()});
     var buf: [4096]u8 = undefined;
-    try writeManaged(testing.allocator, dir, "skerne.conf", &buf, sample_skerne, &.{sample("main", 1)}, null);
+    try writeManaged(testing.allocator, dir, "ravine.conf", &buf, sample_ravine, &.{sample("main", 1)}, null);
     var file_buf: sys.PathBuf = undefined;
-    const file = try sys.pathZ(&file_buf, "{s}/skerne.conf", .{dir});
+    const file = try sys.pathZ(&file_buf, "{s}/ravine.conf", .{dir});
     const info = try sys.stat(file);
     try testing.expectEqual(@as(u32, 0o600), info.mode & 0o777);
     const dinfo = try sys.stat(dir);
@@ -274,7 +274,7 @@ test "the entries file is written whole, private, and replaced by a rename" {
     try testing.expect(std.mem.indexOf(u8, first, "Host main\n") != null);
 
     // A second write replaces it whole, and leaves no other file in the directory.
-    try writeManaged(testing.allocator, dir, "skerne.conf", &buf, sample_skerne, &.{sample("try-bun", 2)}, null);
+    try writeManaged(testing.allocator, dir, "ravine.conf", &buf, sample_ravine, &.{sample("try-bun", 2)}, null);
     const second = try sys.readFileAlloc(testing.allocator, file, 1 << 16);
     defer testing.allocator.free(second);
     try testing.expect(std.mem.indexOf(u8, second, "Host main\n") == null);
@@ -284,22 +284,22 @@ test "the entries file is written whole, private, and replaced by a rename" {
     try testing.expectEqual(@as(usize, 1), left.len);
 
     // A refused entry leaves the file as it was.
-    try testing.expectError(error.BadAlias, writeManaged(testing.allocator, dir, "skerne.conf", &buf, sample_skerne, &.{sample("a b", 3)}, null));
+    try testing.expectError(error.BadAlias, writeManaged(testing.allocator, dir, "ravine.conf", &buf, sample_ravine, &.{sample("a b", 3)}, null));
     const third = try sys.readFileAlloc(testing.allocator, file, 1 << 16);
     defer testing.allocator.free(third);
     try testing.expectEqualStrings(second, third);
-    try testing.expectError(error.BadPath, writeManaged(testing.allocator, dir, "../x", &buf, sample_skerne, &.{}, null));
+    try testing.expectError(error.BadPath, writeManaged(testing.allocator, dir, "../x", &buf, sample_ravine, &.{}, null));
     try sys.unlink(file);
     try sys.rmdir(dir);
 }
 
 test "the proxy is given the data directory when the engine runs in another, and the connection is kept alive" {
     var buf: [4096]u8 = undefined;
-    const text = try render(&buf, .{ .skerne = "/usr/local/bin/skerne", .data_dir = "/Users/me/Library/Application Support/Skerne" }, &.{sample("main", 1)});
-    try testing.expect(std.mem.indexOf(u8, text, "  ProxyCommand \"/usr/local/bin/skerne\" proxy 1 --data \"/Users/me/Library/Application Support/Skerne\"\n") != null);
+    const text = try render(&buf, .{ .ravine = "/usr/local/bin/ravine", .data_dir = "/Users/me/Library/Application Support/Ravine" }, &.{sample("main", 1)});
+    try testing.expect(std.mem.indexOf(u8, text, "  ProxyCommand \"/usr/local/bin/ravine\" proxy 1 --data \"/Users/me/Library/Application Support/Ravine\"\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "  ServerAliveInterval 30\n  ServerAliveCountMax 3\n") != null);
     // Without one, the proxy finds the default, and the line ends at its id.
-    const plain_text = try render(&buf, sample_skerne, &.{sample("main", 1)});
+    const plain_text = try render(&buf, sample_ravine, &.{sample("main", 1)});
     try testing.expect(std.mem.indexOf(u8, plain_text, "proxy 1\n") != null);
     try testing.expect(std.mem.indexOf(u8, plain_text, "--data") == null);
 }
@@ -308,7 +308,7 @@ test "the entries are not written over a Host line of the user's settings that n
     var td = try testdir.make();
     defer td.remove();
     var dir_buf: sys.PathBuf = undefined;
-    const dir = try sys.pathZ(&dir_buf, "{s}/Skerne", .{td.path()});
+    const dir = try sys.pathZ(&dir_buf, "{s}/Ravine", .{td.path()});
     var cfg_buf: sys.PathBuf = undefined;
     const cfg = try sys.pathZ(&cfg_buf, "{s}/config", .{td.path()});
     {
@@ -317,12 +317,12 @@ test "the entries are not written over a Host line of the user's settings that n
         try sys.writeAll(fd, "Host prod\n  HostName prod.example.com\n");
     }
     var buf: [4096]u8 = undefined;
-    try testing.expectError(error.AliasCollision, writeManaged(testing.allocator, dir, "skerne.conf", &buf, sample_skerne, &.{ sample("main", 1), sample("prod", 2) }, cfg));
+    try testing.expectError(error.AliasCollision, writeManaged(testing.allocator, dir, "ravine.conf", &buf, sample_ravine, &.{ sample("main", 1), sample("prod", 2) }, cfg));
     // Nothing was written, not even the directory.
     try testing.expectError(error.NotFound, sys.stat(dir));
-    try writeManaged(testing.allocator, dir, "skerne.conf", &buf, sample_skerne, &.{ sample("main", 1), sample("try-bun", 2) }, cfg);
+    try writeManaged(testing.allocator, dir, "ravine.conf", &buf, sample_ravine, &.{ sample("main", 1), sample("try-bun", 2) }, cfg);
     var file_buf: sys.PathBuf = undefined;
-    const file = try sys.pathZ(&file_buf, "{s}/skerne.conf", .{dir});
+    const file = try sys.pathZ(&file_buf, "{s}/ravine.conf", .{dir});
     _ = try sys.stat(file);
 }
 
@@ -330,7 +330,7 @@ test "the entries are written when the user's settings are a link, and the names
     var td = try testdir.make();
     defer td.remove();
     var dir_buf: sys.PathBuf = undefined;
-    const dir = try sys.pathZ(&dir_buf, "{s}/Skerne", .{td.path()});
+    const dir = try sys.pathZ(&dir_buf, "{s}/Ravine", .{td.path()});
     var target_buf: sys.PathBuf = undefined;
     const target = try sys.pathZ(&target_buf, "{s}/dotfiles-ssh-config", .{td.path()});
     var cfg_buf: sys.PathBuf = undefined;
@@ -343,11 +343,11 @@ test "the entries are written when the user's settings are a link, and the names
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(target.ptr, cfg.ptr));
     var buf: [4096]u8 = undefined;
     // A computer named as a host behind the link is a collision.
-    try testing.expectError(error.AliasCollision, writeManaged(testing.allocator, dir, "skerne.conf", &buf, sample_skerne, &.{sample("prod", 2)}, cfg));
+    try testing.expectError(error.AliasCollision, writeManaged(testing.allocator, dir, "ravine.conf", &buf, sample_ravine, &.{sample("prod", 2)}, cfg));
     try testing.expectError(error.NotFound, sys.stat(dir));
     // Otherwise the entries are written, and the link stays what it was.
-    try writeManaged(testing.allocator, dir, "skerne.conf", &buf, sample_skerne, &.{sample("main", 1)}, cfg);
+    try writeManaged(testing.allocator, dir, "ravine.conf", &buf, sample_ravine, &.{sample("main", 1)}, cfg);
     try testing.expectEqual(sys.Info.Kind.symlink, (try sys.stat(cfg)).kind);
     var file_buf: sys.PathBuf = undefined;
-    _ = try sys.stat(try sys.pathZ(&file_buf, "{s}/skerne.conf", .{dir}));
+    _ = try sys.stat(try sys.pathZ(&file_buf, "{s}/ravine.conf", .{dir}));
 }

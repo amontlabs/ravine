@@ -1,6 +1,6 @@
 # The plan
 
-What Skerne is, what always holds in it, what is still to decide and what gets built. The Workshop
+What Ravine is, what always holds in it, what is still to decide and what gets built. The Workshop
 shows it, and the owner rules on it there or in a conversation.
 
 ## Two halves
@@ -20,8 +20,8 @@ named in the `adds` of exactly one taken decision or feature.
 | Kind | One is | File |
 |---|---|---|
 | Word | the one name of a concept, and what it means | `words.json` |
-| Principle | one sentence that every addition to Skerne must respect, and the question it asks | `principles.json` |
-| Property | one sentence that always holds in Skerne, and how it is checked | `properties.json` at the root, `<part>/properties.json` in a part |
+| Principle | one sentence that every addition to Ravine must respect, and the question it asks | `principles.json` |
+| Property | one sentence that always holds in Ravine, and how it is checked | `properties.json` at the root, `<part>/properties.json` in a part |
 
 A word's id is the word itself, with a hyphen for each space. An id is unique in the whole plan:
 no word, principle, property, decision or feature shares one.
@@ -30,8 +30,8 @@ no word, principle, property, decision or feature shares one.
 
 | Kind | One is | File |
 |---|---|---|
-| Decision | one choice about Skerne: the question, and its answer once there is one | `decisions/<id>.json` at the root, `<part>/decisions/<id>.json` in a part |
-| Feature | one thing Skerne does, to build | `<part>/features/<id>.json` |
+| Decision | one choice about Ravine: the question, and its answer once there is one | `decisions/<id>.json` at the root, `<part>/decisions/<id>.json` in a part |
+| Feature | one thing Ravine does, to build | `<part>/features/<id>.json` |
 
 The file name is the id. The notes hold the research, the options and what was found.
 
@@ -78,7 +78,7 @@ An entry names another by its id. The check refuses an id that does not exist.
 | `needs` | a decision, a feature | decisions, features | What must be done first: a decision is done when taken, a feature when built |
 | `adds` | a taken decision or feature | statements | The statements it brought into the lists |
 | `keeps` | a feature | properties | What it must not break |
-| `at` | a property | files | Its checks, once they exist. Skerne promises in public only a property whose checks pass |
+| `at` | a property | files | Its checks, once they exist. Ravine promises in public only a property whose checks pass |
 
 ## Parts
 

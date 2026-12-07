@@ -6,7 +6,7 @@ An agent's part, 25 November 2026, from the challenge of #351 (recommendation 23
 `where-precautions-live`, which polarzero took.
 
 The case: in the morning an agent in main asks the record "what did the other run change last
-night", through `skerne` (`app-as-text`). Which run changed a file is always an opinion (`the-chain`).
+night", through `ravine` (`app-as-text`). Which run changed a file is always an opinion (`the-chain`).
 Under the earlier answer a computer sees no opinion about itself, so the agent gets file changes
 with no run attached, and has to guess. That guess is what `app-as-text` exists to prevent.
 
@@ -16,7 +16,7 @@ it. The descriptive opinions trigger nothing.
 
 The options:
 
-- A computer sees the descriptive opinions that ship with Skerne about its own record, and nothing of
+- A computer sees the descriptive opinions that ship with Ravine about its own record, and nothing of
   precautions (recommended). It costs one line between two kinds of opinion: one that describes
   the record, and one a precaution reads. A shipped opinion that a precaution also reads is seen
   only as its description, never as what it triggered.

@@ -1,6 +1,6 @@
 {
   "name": "A Linux computer beside main",
-  "what": "Beside a macOS main, Skerne makes a Linux computer from a recipe, never as a copy of main, and your code reaches it as a commit. On a Mac it runs arm64 Linux from one Ubuntu image, downloaded once.",
+  "what": "Beside a macOS main, Ravine makes a Linux computer from a recipe, never as a copy of main, and your code reaches it as a commit. On a Mac it runs arm64 Linux from one Ubuntu image, downloaded once.",
   "needs": [
     "computers-main-on-a-mac",
     "linux-beside-a-macos-main",

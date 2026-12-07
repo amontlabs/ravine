@@ -21,7 +21,7 @@ The options:
 - Count it as "shows". The opinion appears in the app, like an alert. It costs the kind its meaning:
   what an extension shows wastes your attention at worst, while an opinion can trigger a precaution
   that pauses a computer.
-- Keep three kinds. Only Skerne's own classifiers give opinions. It costs every judgement Skerne did not
+- Keep three kinds. Only Ravine's own classifiers give opinions. It costs every judgement Ravine did not
   think of: an extension could only alert you, and no precaution could act on what it found.
 
 Recommended: a fourth kind. polarzero asked for a list like the scopes of a GitHub token, and an opinion
@@ -47,7 +47,7 @@ with the fourth row:
 "This is pretty weird and seems like a smell that we're not framing it correctly. I mean an
 extension can provide an output that is an opinion. It can also show and what it shows could very
 well be an opinion. Protecting it might do based on an opinion. It can use the tools that are at its
-disposal, to interact with skerne, and it can very well use these tools based on opinions, that's also
+disposal, to interact with ravine, and it can very well use these tools based on opinions, that's also
 why we only provide tools to extensions that can only take non-destructive actions. So I'm not sure
 you're thinking the right way when you want to add that fourth thing which seems unrelated."
 

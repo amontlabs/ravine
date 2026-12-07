@@ -1,5 +1,5 @@
 #!/bin/bash
-# Applies Skerne's gvproxy series to its base in a temporary clone and, with --test, builds
+# Applies Ravine's gvproxy series to its base in a temporary clone and, with --test, builds
 # gvproxy for macOS and Linux and runs the tests of every package the series touches, then the
 # standalone egress package. The clone is removed on exit.
 #
@@ -25,10 +25,10 @@ if [ -n "$keep" ]; then
   [ ! -e "$keep" ] || { echo "$keep exists" >&2; exit 1; }
   W="$keep"
 else
-  W="$(mktemp -d "${TMPDIR:-/tmp}/skerne-gvproxy.XXXXXX")"
+  W="$(mktemp -d "${TMPDIR:-/tmp}/ravine-gvproxy.XXXXXX")"
   trap 'rm -rf "$W"' EXIT
 fi
-git() { command git -c user.name=Skerne -c user.email=skerne@localhost -c commit.gpgsign=false "$@"; }
+git() { command git -c user.name=Ravine -c user.email=ravine@localhost -c commit.gpgsign=false "$@"; }
 
 git clone -q "$REPO" "$W"
 cd "$W"

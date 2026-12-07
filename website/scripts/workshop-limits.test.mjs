@@ -4,8 +4,8 @@ import { BUDGET, DEADLINE } from '../server/workshop.mjs';
 import { createWorkshop } from '../server/workshop.mjs';
 import { count, entryNumber, issueOf, ORIGIN, SESSION, setup, withBudget } from './workshop-test-support.mjs';
 
-const LIST = /^\/repos\/amontlabs\/skerne\/issues$/;
-const COMMENTS = /^\/repos\/amontlabs\/skerne\/issues\/comments$/;
+const LIST = /^\/repos\/amontlabs\/ravine\/issues$/;
+const COMMENTS = /^\/repos\/amontlabs\/ravine\/issues\/comments$/;
 
 // A workshop on the same fake with other options (a short deadline).
 function variant(t, options) {

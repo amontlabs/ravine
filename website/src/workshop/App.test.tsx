@@ -13,7 +13,7 @@ const REAL_DATA = readBuildData(REPOSITORY);
 
 function liveState(): LiveState {
   return {
-    repo: 'amontlabs/skerne',
+    repo: 'amontlabs/ravine',
     fetchedAt: new Date().toISOString(),
     threads: {
       'engine-program-and-clients': 101,
@@ -22,12 +22,12 @@ function liveState(): LiveState {
     issues: {
       101: {
         kind: 'entry', entry: 'engine-program-and-clients', title: 'Engine program and clients',
-        state: 'open', reason: null, up: 6, comments: 1, author: 'skerne-workshop[bot]', bot: true,
+        state: 'open', reason: null, up: 6, comments: 1, author: 'ravine-workshop[bot]', bot: true,
         createdAt: '2026-11-01T10:00:00Z', closedAt: null,
       },
       102: {
         kind: 'entry', entry: 'linux-vm-engine', title: 'Linux VM engine',
-        state: 'open', reason: null, up: 4, comments: 0, author: 'skerne-workshop[bot]', bot: true,
+        state: 'open', reason: null, up: 4, comments: 0, author: 'ravine-workshop[bot]', bot: true,
         createdAt: '2026-11-02T10:00:00Z', closedAt: null,
       },
       201: {
@@ -58,7 +58,7 @@ beforeEach(() => {
     number: n,
     title: `Issue ${n}`,
     body: n === 201 ? 'Trigger a fork from Slack.' : '',
-    url: `https://github.com/amontlabs/skerne/issues/${n}`,
+    url: `https://github.com/amontlabs/ravine/issues/${n}`,
     up: 6,
     comments: n === 101 ? [{ id: 501, author: 'bob', avatar: '', bot: false, createdAt: '2026-11-15T10:00:00Z', text: 'Great foundation.', up: 2 }] : [],
   }));

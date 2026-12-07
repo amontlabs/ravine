@@ -1,8 +1,8 @@
 # Where prices come from
 
-Spend and budgets are counted at Skerne's price for each model (`what-traffic-gives`,
+Spend and budgets are counted at Ravine's price for each model (`what-traffic-gives`,
 `how-spend-is-shown`, `spend-per-conversation`). No decision said where those prices come from,
-how a new price reaches the app, or what happens when Skerne's table is wrong. This entry asks it.
+how a new price reaches the app, or what happens when Ravine's table is wrong. This entry asks it.
 What happens to a call to a model that is in no table is for `what-a-budget-promises`.
 
 ## The choice
@@ -23,14 +23,14 @@ by a median of 2.5 times.
 
 The options:
 
-- Skerne's own table, signed and fetched (recommended). A tool reads Anthropic's, OpenAI's and
+- Ravine's own table, signed and fetched (recommended). A tool reads Anthropic's, OpenAI's and
   Google's price pages, which each give a markdown copy at a stable address, and builds the next
   release. It compares every row with OpenRouter's catalogue, which resells the same models at the
   provider's price, and stops on any difference until it is settled. The release is signed with
-  Skerne's key, and the app takes it only if the signature holds and its version is above the last
-  one taken. It costs a pipeline Skerne runs every day, a signing key to keep, and the app reaching
-  one Skerne address for the table.
-- A table inside each Skerne release only. Nothing is fetched. It costs a wait for an app update for
+  Ravine's key, and the app takes it only if the signature holds and its version is above the last
+  one taken. It costs a pipeline Ravine runs every day, a signing key to keep, and the app reaching
+  one Ravine address for the table.
+- A table inside each Ravine release only. Nothing is fetched. It costs a wait for an app update for
   every new model and every price change, and a budgeted computer cannot use a model released
   since.
 - A public table, fetched as it is (LiteLLM's or Pydantic's `genai-prices`). Nothing to maintain.
@@ -41,7 +41,7 @@ The options:
   administrator's key and gives totals by the day, too late to hold a budget. It costs every
   provider but OpenRouter.
 
-Recommended: Skerne's own table, signed and fetched. A budget needs the price before the call, and
+Recommended: Ravine's own table, signed and fetched. A budget needs the price before the call, and
 only this option gives it the day a price changes without trusting a file that anyone can edit.
 
 ## What the research built and measured
@@ -94,15 +94,15 @@ prices, is taken. It is now written aside, flushed and renamed over the old one.
 An agent's part, 25 November 2026, from `research/2026-11-25-price-channel`. The answer above now
 holds what follows; before, it had one key and a fetch of its own.
 
-**One request home.** The table is named by the same daily file as the latest version of Skerne
-(`what-skerne-sends-home`), and that file's request carries nothing about the Mac that sends it. The
+**One request home.** The table is named by the same daily file as the latest version of Ravine
+(`what-ravine-sends-home`), and that file's request carries nothing about the Mac that sends it. The
 table is 2.3 KB gzipped, so the app fetches a whole table when its version changes, never a
 difference, which would name the version a Mac holds.
 
 **Two keys.** With one key, whoever takes the key of the daily release can lower any price, and
 every budget lets more through from the next fetch. A test shows it: a table signed by that key
 with Opus 5.5's output at a hundredth of its price was taken. So the app takes a cut to less than
-half of a price it holds only from a table also signed by Skerne's root key, which is kept offline
+half of a price it holds only from a table also signed by Ravine's root key, which is kept offline
 (a hardware key polarzero holds) and also signs the list of daily keys and their end dates. A
 raise, a new model, a promotion at half price and a withdrawn increase need only the daily key.
 Replayed on the providers' 14 price changes since 2024, 4 cuts were deeper than half (o3's 80% cut,
@@ -128,7 +128,7 @@ checks as fetched ones.
 
 **Yours.** Your own prices beside the table win, as before. A team can sign its own table with a
 key each member adds, and it counts as yours. The fetch can be turned off; prices then come from
-the version of Skerne you run and from yours.
+the version of Ravine you run and from yours.
 
 **Not built:** the boundary in Zig still checks one key (#396's `prices.zig`); the two-key rule and
 the index are in Python in the research. How the app shows the table's state is not designed.

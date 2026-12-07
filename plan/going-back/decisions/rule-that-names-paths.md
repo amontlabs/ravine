@@ -1,4 +1,4 @@
-# Whether Skerne offers a rule that names the paths to leave out of checkpoints
+# Whether Ravine offers a rule that names the paths to leave out of checkpoints
 
 ## The choice
 
@@ -9,7 +9,7 @@ minutes.
 
 The options:
 
-- A rule you set (recommended). You name the folders, or accept the rule Skerne proposes, and
+- A rule you set (recommended). You name the folders, or accept the rule Ravine proposes, and
   checkpoints taken from then on leave them out. After a restore those folders are empty and a build
   fills them. It costs that rebuild after each restore, and it is offered only if a way to build it
   is found.
@@ -26,7 +26,7 @@ A rule that names the paths as its own data could, the way a rule names package 
 
 Put forward, and not answered:
 
-- Skerne can propose that rule from its opinions, and it changes nothing until you accept it.
+- Ravine can propose that rule from its opinions, and it changes nothing until you accept it.
 - Such a checkpoint says what it left out (`partial-checkpoint-says-so`).
 
 ## A way to build it
@@ -49,5 +49,5 @@ npm has no setting for `node_modules`. Compression with dedup covers it instead:
 `npm install` stored about 1% of its size. With the settings and zstd, the 512 GB Mac reaches the
 30 days of the age rule at 2 GiB an hour.
 
-Recommended if offered: the rule names tools, not paths, and Skerne applies each tool's setting
+Recommended if offered: the rule names tools, not paths, and Ravine applies each tool's setting
 through a second disk. A path no tool setting reaches stays in checkpoints.

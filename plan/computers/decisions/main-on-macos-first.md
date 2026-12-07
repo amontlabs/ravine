@@ -1,9 +1,9 @@
-# Which guest system Skerne builds first
+# Which guest system Ravine builds first
 
 ## The choice
 
-An agent's part, 30 November 2026. You install Skerne on your Mac and create your first computer.
-Skerne builds either Linux computers first or macOS computers first.
+An agent's part, 30 November 2026. You install Ravine on your Mac and create your first computer.
+Ravine builds either Linux computers first or macOS computers first.
 
 The options:
 
@@ -51,7 +51,7 @@ reasons that did not exist on 22 November:
   `small-computer-for-an-extension` proposes that it be a small Linux one. If so, the Linux driver
   is built in the first build whichever system main runs.
 - The macOS main waits on macOS 27 on polarzero's Mac and on the Mac tests, none of which has run.
-- How Skerne learns which process did what in a macOS computer is still to find out
+- How Ravine learns which process did what in a macOS computer is still to find out
   (`processes-from-inside-macos`).
 - Nothing has booted on either system. The prototypes ran in Linux containers.
 
@@ -70,7 +70,7 @@ polarzero said this, 18 November 2026. polarzero expects much more interest this
 
 1. The visible thing people already do is give their agent a Mac of its own.
 2. A macOS computer is what Linux sandboxes in the cloud cannot offer.
-3. Agents that build Mac or iOS software need macOS. That includes the agents that build Skerne's
+3. Agents that build Mac or iOS software need macOS. That includes the agents that build Ravine's
    own app.
 4. Under this design a fork is occasional. The limit of two macOS computers per Mac does not rule
    it out.
@@ -91,7 +91,7 @@ From earlier work on macOS computers. Not yet a decision.
 - Apple forbids shipping a pre-installed macOS image. Each Mac downloads and installs its own, so
   the first run takes longer than with a Linux image (`first-run-time-macos`).
 - A macOS computer needs a second virtual machine monitor, Apple's Virtualization framework, driven
-  from Swift on the engine side. That is decided, in `engine`. Its network goes through Skerne's
+  from Swift on the engine side. That is decided, in `engine`. Its network goes through Ravine's
   boundary, never Apple's NAT, as `engine` puts forward.
 - A macOS computer is larger than a Linux one, in disk and in memory.
 
@@ -108,18 +108,18 @@ how the code reaches it.
 
 ## Who needs it most, 24 November 2026
 
-An agent's part, from research on who would use Skerne first. It adds a reason and changes neither
+An agent's part, from research on who would use Ravine first. It adds a reason and changes neither
 the answer nor the recommendation.
 
 - A Linux computer per agent, with network rules and secrets kept outside, is already free on a
   Mac. Agents that build Mac and iOS software cannot use one: Linux has no Xcode and no iOS
   simulator. For these developers the alternatives are a second Mac or a Mac rented by the hour or
-  the month. Main on macOS is where Skerne has no free substitute.
+  the month. Main on macOS is where Ravine has no free substitute.
 - A developer shipped a small app on 20 November 2026 to watch agents inside macOS virtual
   machines, because "I couldn't see what the agents were doing in there". That is the record, asked
   for by someone who already runs agents in a macOS computer.
 - Several agents in one macOS computer clash over the iOS simulator. `simulators-for-parallel-agents`
-  asks what Skerne does about it.
+  asks what Ravine does about it.
 
 ## The limit, from Apple
 
@@ -133,7 +133,7 @@ Details: `research/2026-11-24-mac-and-ios-developers/README.md`.
 
 An agent's part, 24 November 2026, from [the comparison of first builds](../../../research/2026-11-24-first-build-and-the-record/README.md). A Linux main on the Mac in the first build was
 weighed, because more of the record has already run on Linux (#347, #367, #371) and a Linux
-computer can give processes from a probe with a kernel of Skerne's own. It is not recommended: it
+computer can give processes from a probe with a kernel of Ravine's own. It is not recommended: it
 lands beside free Linux microVM products on the Mac, it gives up Xcode and macOS apps in main, and
 the macOS main would still have to be built later, which writes the computer, its checkpoints and
 its file comparison twice. It stays the fallback if the Mac kit (#359) shows that macOS 27's
@@ -161,7 +161,7 @@ Agent, 30 November 2026, from
 ([KidoDarwin](https://github.com/kido-sh/darwin)) in around a second from a ~40 MB image on both
 Apple Silicon and ARM64 Linux, avoiding Apple's two-VM limit and >10 GB restore download because
 `xnu-loader` boots XNU as a Linux-shaped kernel image under `VZLinuxBootLoader` and
-`VZGenericPlatformConfiguration` (or Linux KVM). It does not replace a real macOS computer in Skerne.
+`VZGenericPlatformConfiguration` (or Linux KVM). It does not replace a real macOS computer in Ravine.
 It has no Xcode, no `CoreSimulator`, no GUI or AppKit/UIKit/WindowServer
 (`agents-drive-the-screen`), no Rosetta, missing proprietary Apple frameworks, and an unaudited,
 LLM-modified guest `corecrypto` that its own docs warn not to rely on. A macOS main still requires

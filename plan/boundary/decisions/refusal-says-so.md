@@ -1,18 +1,18 @@
-# What comes back to a computer when Skerne refuses a request
+# What comes back to a computer when Ravine refuses a request
 
 ## The choice
 
 An agent's part, 22 November 2026. A program in main connects to a host that no rule allows, and
-Skerne refuses the connection. polarzero agreed on 20 November that what comes back says so. What is left
+Ravine refuses the connection. polarzero agreed on 20 November that what comes back says so. What is left
 is the word for it, and its meaning.
 
 The options:
 
-- Refusal (recommended). "What comes back to a computer when Skerne refuses a request: denied, or not
+- Refusal (recommended). "What comes back to a computer when Ravine refuses a request: denied, or not
   answered." One word covers both endings: a rule or you said no, or a hold ended without your
   answer. It costs one more word to learn.
 - No word of its own. Each sentence says "denied" or "not answered". It costs a name for the two
-  together, which the reason Skerne gives with them and the settings of agent programs both need.
+  together, which the reason Ravine gives with them and the settings of agent programs both need.
 
 Recommended: refusal. The plan already needs one name for what comes back in both cases, and
 refusal is the plain word for it.

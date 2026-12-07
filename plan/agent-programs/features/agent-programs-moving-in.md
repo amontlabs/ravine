@@ -9,10 +9,10 @@ in to each program again in main.
 
 The options:
 
-- Build it (recommended). Your setup comes into main on the first run. It costs Skerne knowing where
-  each program keeps its settings and skills. A program Skerne does not know is not found, and an app
+- Build it (recommended). Your setup comes into main on the first run. It costs Ravine knowing where
+  each program keeps its settings and skills. A program Ravine does not know is not found, and an app
   a recipe cannot install, such as one installed by hand, you install yourself.
 - Leave it out. Main starts without your setup, and you copy each setting, skill and repository
   yourself. It costs that work before your agents work in main as they did on your Mac.
 
-Recommended: build it. Keeping your agent programs and habits is what this part of Skerne is for.
+Recommended: build it. Keeping your agent programs and habits is what this part of Ravine is for.

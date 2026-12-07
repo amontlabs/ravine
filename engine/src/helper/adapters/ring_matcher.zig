@@ -2,12 +2,12 @@
 //! `matching-reports-to-facts-v2`, `file-changes-from-outside-v2`).
 //!
 //! Reports come from the report rings (`helper_daemon.ring_drain`), one `Record` at a time, each
-//! decoded field by field as Skerne's kernel writes it (`vm/kernel/patches/0001` to `0007`):
+//! decoded field by field as Ravine's kernel writes it (`vm/kernel/patches/0001` to `0007`):
 //!
 //!   kind          report pser    what the matcher is told
-//!   fork          tid (creator)  child = pser, thread = SILO_F_THREAD
+//!   fork          tid (creator)  child = pser, thread = RAVINE_F_THREAD
 //!   exec          pser           argv = the record's text, cut after its last whole argument
-//!   exit          pser           a process's exit; a thread's (SILO_F_THREAD) is no exit of it
+//!   exit          pser           a process's exit; a thread's (RAVINE_F_THREAD) is no exit of it
 //!   create, link, unlink, rename_over
 //!                 pser           name: file (dev, ino, gen), tid, entry (aux = directory, text)
 //!   rename        pser           name: entry (aux, new name), old (old directory, old name), from
@@ -25,7 +25,7 @@
 //!                                gen = sport | dport << 16; isn = tid
 //!   udp_send      pser           flow as tcp_syn's, IPv4 only
 //!   egress        pser (0)       proto = aux32 (6, 17), flow as tcp_syn's, isn = tid, UDP's
-//!                                original sport = aux >> 32 when SILO_F_UDP
+//!                                original sport = aux >> 32 when RAVINE_F_UDP
 //!   connect       pser           proto by dev (SOCK_STREAM, SOCK_DGRAM); aux32 = family << 16 |
 //!                                port; v4 ino = daddr, v6 ino and aux = daddr
 //!   ptrace, memwrite
@@ -779,7 +779,7 @@ fn isEmpty(stop: ring_drain.Stop) bool {
 
 /// setattr's size is cut at 2^48 - 1: that value says only "this or more".
 const size_limit: u64 = (1 << 48) - 1;
-/// blkwrite's ways (`enum skerne_blk_op`): write, discard, secure erase, zero-out, punch.
+/// blkwrite's ways (`enum ravine_blk_op`): write, discard, secure erase, zero-out, punch.
 const blk_ways = 4;
 const ip_tcp = 6;
 const ip_udp = 17;

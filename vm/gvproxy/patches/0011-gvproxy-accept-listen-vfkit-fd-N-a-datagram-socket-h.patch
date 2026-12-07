@@ -1,5 +1,5 @@
 From f775edd280bcf703f9b2ff0915e9df46a816b57f Mon Sep 17 00:00:00 2001
-From: Silo research <research@silo.invalid>
+From: Ravine research <research@ravine.invalid>
 Date: Mon, 30 Nov 2026 23:20:45 +0100
 Subject: [PATCH 11/14] gvproxy: accept -listen-vfkit fd://N, a datagram socket
  handed by the parent
@@ -94,7 +94,7 @@ index 00000000..ebdcd286
 +
 +// vfkitConnFromFD returns the datagram socket an fd://N vfkit address names: a socket already
 +// connected to the computer's network card and inherited from the process that owns the link
-+// (Silo's helper). That process keeps its own copy, so the link outlives this gvproxy, and the
++// (Ravine's helper). That process keeps its own copy, so the link outlives this gvproxy, and the
 +// next gvproxy is handed the same socket.
 +func vfkitConnFromFD(addr string) (net.Conn, error) {
 +	n, err := strconv.Atoi(strings.TrimPrefix(addr, "fd://"))

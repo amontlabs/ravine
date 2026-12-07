@@ -1,4 +1,4 @@
-/* Skerne Workshop: flush hairline architectural bands inside .page-shell, sharing every token
+/* Ravine Workshop: flush hairline architectural bands inside .page-shell, sharing every token
    (--paper, --surface, --ink, --muted, --line, --wire, --accent, --warn, --bad, --ok, --opinion,
    --serif, --sans, --mono, --gutter) and .joint frame intersections from site.css. */
 :root {

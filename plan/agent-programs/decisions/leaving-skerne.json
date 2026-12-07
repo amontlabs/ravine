@@ -1,7 +1,0 @@
-{
-  "asks": "What does a user who leaves Skerne take?",
-  "answer": "A user who leaves takes each computer as a standard disk image, each recipe and rule as text, and the record as the lines of JSON that the `skerne` command prints. None of it needs Skerne to be read. A Linux computer's image starts in any virtual machine app that reads a raw disk. Whether a macOS computer's image starts in another app built on Apple's framework, such as UTM or Tart, is to find out.",
-  "needs": [
-    "record-queried-with-ordinary-tools"
-  ]
-}

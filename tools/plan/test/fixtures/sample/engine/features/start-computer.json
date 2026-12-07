@@ -9,7 +9,7 @@
     "precaution-grants-nothing"
   ],
   "surfaces": {
-    "cli": "skerne start"
+    "cli": "ravine start"
   },
   "verdict": "take"
 }

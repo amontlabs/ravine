@@ -17,7 +17,7 @@ const std = @import("std");
 const lease = @import("lease.zig");
 
 /// Every helper's label starts with this; the computer's id follows as 16 hex digits.
-pub const label_prefix = "com.amontlabs.skerne.helper.";
+pub const label_prefix = "com.amontlabs.ravine.helper.";
 pub const label_len = label_prefix.len + 16;
 
 /// The label of computer `id`'s helper job.
@@ -177,9 +177,9 @@ const testing = std.testing;
 test "a helper's plist runs at load, is never kept alive, and keeps its process group" {
     var buf: [4096]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try plist(&w, .{ .computer = 0xabc, .argv = &.{ "/Applications/Skerne.app/Contents/MacOS/skerne-helper", "--computer", "a&b<c>" }, .log_path = "/x/helper.log" });
+    try plist(&w, .{ .computer = 0xabc, .argv = &.{ "/Applications/Ravine.app/Contents/MacOS/ravine-helper", "--computer", "a&b<c>" }, .log_path = "/x/helper.log" });
     const p = w.buffered();
-    try testing.expect(std.mem.indexOf(u8, p, "<key>Label</key>\n\t<string>com.amontlabs.skerne.helper.0000000000000abc</string>") != null);
+    try testing.expect(std.mem.indexOf(u8, p, "<key>Label</key>\n\t<string>com.amontlabs.ravine.helper.0000000000000abc</string>") != null);
     try testing.expect(std.mem.indexOf(u8, p, "<key>RunAtLoad</key>\n\t<true/>") != null);
     try testing.expect(std.mem.indexOf(u8, p, "<key>KeepAlive</key>\n\t<false/>") != null);
     try testing.expect(std.mem.indexOf(u8, p, "<key>AbandonProcessGroup</key>\n\t<false/>") != null);
@@ -193,11 +193,11 @@ test "a helper's plist runs at load, is never kept alive, and keeps its process 
 test "a label names one computer, and reads back only as a helper's" {
     var buf: [label_len]u8 = undefined;
     const l = label(&buf, 0xdead_beef_0000_0001);
-    try testing.expectEqualStrings("com.amontlabs.skerne.helper.deadbeef00000001", l);
+    try testing.expectEqualStrings("com.amontlabs.ravine.helper.deadbeef00000001", l);
     try testing.expectEqual(@as(?u64, 0xdead_beef_0000_0001), idOfLabel(l));
-    try testing.expectEqual(@as(?u64, null), idOfLabel("com.amontlabs.skerne.engine"));
-    try testing.expectEqual(@as(?u64, null), idOfLabel("com.amontlabs.skerne.helper.DEADBEEF00000001"));
-    try testing.expectEqual(@as(?u64, null), idOfLabel("com.amontlabs.skerne.helper.0000000000000000"));
+    try testing.expectEqual(@as(?u64, null), idOfLabel("com.amontlabs.ravine.engine"));
+    try testing.expectEqual(@as(?u64, null), idOfLabel("com.amontlabs.ravine.helper.DEADBEEF00000001"));
+    try testing.expectEqual(@as(?u64, null), idOfLabel("com.amontlabs.ravine.helper.0000000000000000"));
     var other: [label_len]u8 = undefined;
     try testing.expect(!std.mem.eql(u8, l, label(&other, 0xdead_beef_0000_0002)));
 }
@@ -208,7 +208,7 @@ test "launchctl is asked by label, and a kill names the job, never a pid" {
     const kill = try argvOf(.kill, 501, 7, "", &buf, &argv);
     try testing.expectEqual(@as(usize, 4), kill.len);
     try testing.expectEqualStrings("SIGKILL", kill[2]);
-    try testing.expectEqualStrings("gui/501/com.amontlabs.skerne.helper.0000000000000007", kill[3]);
+    try testing.expectEqualStrings("gui/501/com.amontlabs.ravine.helper.0000000000000007", kill[3]);
     var buf2: [64]u8 = undefined;
     var argv2: [5][]const u8 = undefined;
     const boot = try argvOf(.bootstrap, 501, 7, "/p.plist", &buf2, &argv2);
@@ -226,5 +226,5 @@ test "text that is not UTF-8 is refused before it reaches a plist" {
     var w2: std.Io.Writer = .fixed(&buf);
     try testing.expectError(error.BadText, plist(&w2, .{ .computer = 1, .argv = &.{"/a"}, .log_path = "\xc0\xaf" }));
     var w3: std.Io.Writer = .fixed(&buf);
-    try plist(&w3, .{ .computer = 1, .argv = &.{"/Users/é/skerne-helper"}, .log_path = "l" });
+    try plist(&w3, .{ .computer = 1, .argv = &.{"/Users/é/ravine-helper"}, .log_path = "l" });
 }

@@ -2,8 +2,8 @@
 
 ## The choice
 
-An agent's part, 24 November 2026. In the morning `skerne changes 02:40 03:10` shows that Codex deleted
-`~/work/app/src`. You run `skerne put-back 02:40 ~/work/app/src`, and the folder is back while Claude
+An agent's part, 24 November 2026. In the morning `ravine changes 02:40 03:10` shows that Codex deleted
+`~/work/app/src`. You run `ravine put-back 02:40 ~/work/app/src`, and the folder is back while Claude
 Code goes on in `~/work/site`.
 
 The options:

@@ -357,7 +357,7 @@ run_tlc() {
   java_bin=$(find_java) || exit $?
   jar_path=$(find_jar) || exit $?
   tmp_base=${ATELIER_TMP:-/tmp}
-  WORKDIR=$(mktemp -d "${tmp_base}/skerne-tlc.XXXXXX") || die "cannot create temp dir under $tmp_base"
+  WORKDIR=$(mktemp -d "${tmp_base}/ravine-tlc.XXXXXX") || die "cannot create temp dir under $tmp_base"
 
   local tlc_args=()
   if [ "$has_help" -eq 0 ]; then
@@ -403,7 +403,7 @@ selfcheck() {
   # CDPATH is cleared so `cd` prints nothing and only `pwd` gives the directory.
   self=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0") || die "cannot resolve the path of $0"
   tmp_base=${ATELIER_TMP:-/tmp}
-  WORKDIR=$(mktemp -d "${tmp_base}/skerne-tlc-selfcheck.XXXXXX") || die "cannot create temp dir"
+  WORKDIR=$(mktemp -d "${tmp_base}/ravine-tlc-selfcheck.XXXXXX") || die "cannot create temp dir"
   local workdir="$WORKDIR"
 
   # 1. Clean spec: all actions live, safety + temporal liveness pass.
@@ -685,7 +685,7 @@ EOF
   # vars are cleared before starting Java, and valid TLC_JAVA_OPTS actually reach the JVM.
   TLC_JAVA_OPTS="-Dtlc2.TLC.stopAfter=1" refused_up_front java-opts-d 'takes only JVM heap/stack size flags' "$workdir/Clean.tla"
   TLC_JAVA_OPTS="-XX:VMOptionsFile=$workdir/opts" refused_up_front java-opts-xx 'takes only JVM heap/stack size flags' "$workdir/Clean.tla"
-  JDK_JAVA_OPTIONS="-XX:+NonExistentSkerneTestFlag" JAVA_TOOL_OPTIONS="-XX:+NonExistentSkerneTestFlag" _JAVA_OPTIONS="-XX:+NonExistentSkerneTestFlag" \
+  JDK_JAVA_OPTIONS="-XX:+NonExistentRavineTestFlag" JAVA_TOOL_OPTIONS="-XX:+NonExistentRavineTestFlag" _JAVA_OPTIONS="-XX:+NonExistentRavineTestFlag" \
     "$self" "$workdir/Clean.tla" >/dev/null 2>&1 \
     || die "selfcheck: ambient JVM option variables were not cleared before starting Java"
   if TLC_JAVA_OPTS="-Xmx1k" "$self" --fault-run "$workdir/Clean.tla" >"$workdir/xmx1k.out" 2>"$workdir/xmx1k.err"; then

@@ -157,14 +157,14 @@ test "the real runner: exit codes, a missing program, a program that hangs" {
     var exec: opener.Exec = .{ .timeout_ms = 5000 };
     try runReal(&exec, "/usr/bin/true", &.{});
     try testing.expectError(error.Failed, runReal(&exec, "/usr/bin/false", &.{}));
-    try testing.expectError(error.Failed, runReal(&exec, "/usr/bin/does-not-exist-skerne", &.{ "--", link }));
+    try testing.expectError(error.Failed, runReal(&exec, "/usr/bin/does-not-exist-ravine", &.{ "--", link }));
     var hung: opener.Exec = .{ .timeout_ms = 150 };
     try testing.expectError(error.TimedOut, runReal(&hung, "/bin/sleep", &.{"30"}));
 }
 
 test "the real runner passes every argument as it is, with no shell" {
     var exec: opener.Exec = .{ .timeout_ms = 5000 };
-    const hostile = "https://example.com/?a=$(touch /tmp/skerne-x);b=`id`&c='\"|;&&x";
+    const hostile = "https://example.com/?a=$(touch /tmp/ravine-x);b=`id`&c='\"|;&&x";
     // The shell started here is the program under test's check: it sees each argument whole.
     try runReal(&exec, "/bin/sh", &.{ "-c", "[ \"$0\" = \"$1\" ] && [ \"$2\" = '--' ]", hostile, hostile, "--" });
     try testing.expectError(error.Failed, runReal(&exec, "/bin/sh", &.{ "-c", "[ \"$0\" = \"$1\" ]", hostile, "other" }));

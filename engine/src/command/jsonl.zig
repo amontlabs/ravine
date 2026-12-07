@@ -1,4 +1,4 @@
-//! What `skerne --json` prints (`skerne-command`, `record-queried-with-ordinary-tools`): one JSON
+//! What `ravine --json` prints (`ravine-command`, `record-queried-with-ordinary-tools`): one JSON
 //! object per line, each with `"v":3` first, the form's version (`json.form_version`), written by
 //! the engine's one JSON encoder as the C interface writes the same values. A line of the record
 //! is printed as the record stores it, with the record's own `"v":1`. `jq` and `grep` read it a

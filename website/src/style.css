@@ -1,5 +1,5 @@
 /* Home page, inside the site's hairline frame: the hero and its walkthrough stage; today and with
-   Skerne on one split canvas; the four primitives on one canvas under their tabs; the core and its
+   Ravine on one split canvas; the four primitives on one canvas under their tabs; the core and its
    extensions; then the closing row and the notice.
    Uses only the shared theme tokens from site.css so light and dark stay consistent. */
 
@@ -781,7 +781,7 @@
   --ledger-tint: color-mix(in srgb, var(--accent) 4%, var(--paper));
 }
 
-/* Today and with Skerne side by side on the hairline grid. */
+/* Today and with Ravine side by side on the hairline grid. */
 .sides {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -795,13 +795,13 @@
   align-content: start;
   padding: 18px var(--gutter) 22px;
 }
-.side.is-skerne {
+.side.is-ravine {
   position: relative;
   background: var(--surface);
   border-left: 1px solid var(--line);
 }
-/* Skerne's side: one Signal Vermilion edge, drawn over the hairline. */
-.side.is-skerne::before {
+/* Ravine's side: one Clay edge, drawn over the hairline. */
+.side.is-ravine::before {
   content: "";
   position: absolute;
   top: 0;
@@ -814,7 +814,7 @@
   font: 12px/18px var(--mono);
   color: var(--muted);
 }
-.is-skerne .side-tag {
+.is-ravine .side-tag {
   color: var(--accent-ink);
 }
 .side-title {
@@ -836,7 +836,7 @@
   color: color-mix(in srgb, var(--ink) 80%, var(--muted));
 }
 
-/* A phrase that leads to its primitive row below: ink, with a faint hairline that turns vermilion. */
+/* A phrase that leads to its primitive row below: ink, with a faint hairline that turns clay. */
 .prim-link {
   font-weight: 500;
   color: var(--ink);
@@ -854,7 +854,7 @@
   border-radius: 2px;
 }
 
-/* The four primitives and the core: one spine down the number column into Skerne's mark. */
+/* The four primitives and the core: one spine down the number column into Ravine's mark. */
 .ledger {
   margin: 0;
   padding: 0;
@@ -938,7 +938,7 @@
   white-space: nowrap;
 }
 
-/* While a link above points at a row: a Signal Vermilion edge, a faint tint and the number in ink. */
+/* While a link above points at a row: a Clay edge, a faint tint and the number in ink. */
 main:has(a[href="#prim-01"]:is(:hover, :focus-visible)) #prim-01,
 main:has(a[href="#prim-02"]:is(:hover, :focus-visible)) #prim-02,
 main:has(a[href="#prim-03"]:is(:hover, :focus-visible)) #prim-03,
@@ -980,7 +980,7 @@ main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 .ledger-num {
   }
 }
 
-/* The core: the four primitives meet at Skerne's mark, on the surface. */
+/* The core: the four primitives meet at Ravine's mark, on the surface. */
 .core-row {
   row-gap: 6px;
   padding-top: 18px;
@@ -1101,11 +1101,11 @@ main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 .ledger-num {
     flex-direction: column;
     gap: 8px;
   }
-  .side.is-skerne {
+  .side.is-ravine {
     border-left: 0;
     border-top: 1px solid var(--line);
   }
-  .side.is-skerne::before {
+  .side.is-ravine::before {
     top: -1px;
     bottom: 0;
     left: 0;

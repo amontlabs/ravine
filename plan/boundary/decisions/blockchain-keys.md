@@ -22,9 +22,9 @@ The options:
 
 - A wallet computer (recommended). Signing is granting. Here the rule you set on the channel
   grants it, and no extension does (`no-tool-grants-or-destroys`): the wallet computer has no tool
-  and reads nothing of main. Its recipe can ship with Skerne (`recipes-shipped-with-skerne`). It costs
+  and reads nothing of main. Its recipe can ship with Ravine (`recipes-shipped-with-ravine`). It costs
   one more running computer, and a wallet program to write.
-- The boundary signs transactions itself. It costs code for one kind of chain inside Skerne's core:
+- The boundary signs transactions itself. It costs code for one kind of chain inside Ravine's core:
   transaction types, the curve, nonces, fees.
 - The key stays in main. It costs the comparison and the hold.
 

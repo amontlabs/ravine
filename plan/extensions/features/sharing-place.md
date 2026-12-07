@@ -3,15 +3,15 @@
 ## The choice
 
 An agent's part, 22 November 2026. You wrote rules that let a computer reach the npm registry and
-its mirrors, and an extension that watches for runaway builds. Another Skerne user wants both. Today
+its mirrors, and an extension that watches for runaway builds. Another Ravine user wants both. Today
 you would send them a link to a Git repository. With a place to share, they find both by name and
 import them from there.
 
 The options:
 
-- Build it (recommended). It can start as a list on Skerne's site of Git repositories that hold
+- Build it (recommended). It can start as a list on Ravine's site of Git repositories that hold
   recipes, rules and extensions, each imported by its address. It costs someone looking at what is
-  listed, since a listing lends it Skerne's name.
+  listed, since a listing lends it Ravine's name.
 - Leave it out. People share through Git hosts and links. It costs finding things: each user writes
   again what someone else already wrote.
 

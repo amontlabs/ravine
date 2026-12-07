@@ -1,5 +1,5 @@
 //! The bridge from the report rings and the journal's observer to the matcher, on slots written
-//! byte for byte as Skerne's kernel writes `struct skerne_rec` and `struct skerne_piece`
+//! byte for byte as Ravine's kernel writes `struct ravine_rec` and `struct ravine_piece`
 //! (`vm/kernel/patches/0001` to `0007`) and read by the real `ring_drain.Reader`.
 
 const std = @import("std");
@@ -18,7 +18,7 @@ const file = 1;
 /// The root disk's block devices: the filesystem's (7) and the whole disk's.
 const root_devs = [_]u32{ 7, 0x0fe0_0001 };
 
-/// One record as the kernel fills `struct skerne_rec`, before it is put in a slot.
+/// One record as the kernel fills `struct ravine_rec`, before it is put in a slot.
 const Rec = struct {
     kind: u16,
     flags: u16 = 0,
@@ -39,7 +39,7 @@ fn kind(k: ring_drain.Kind) u16 {
     return @backingInt(k);
 }
 
-/// The region of Skerne's kernel, with a ring of 64 slots for processes and 128 for files, and the
+/// The region of Ravine's kernel, with a ring of 64 slots for processes and 128 for files, and the
 /// kernel's side of it: reservations, slots, pieces and the head word.
 const Kernel = struct {
     buf: []align(8) u8,
@@ -76,7 +76,7 @@ const Kernel = struct {
         return ring_drain.ring_ctl_off + ring * ring_drain.ring_ctl_size + ring_drain.head_off;
     }
 
-    /// Reserves a record and its pieces, writes them, and commits them, as `skerne_emit_text`.
+    /// Reserves a record and its pieces, writes them, and commits them, as `ravine_emit_text`.
     fn emit(k: *Kernel, ring: usize, r: Rec) void {
         // The host's generation, as `bumpGeneration` left it in the head word.
         k.generation = @intCast(rd(u64, k.buf, headAt(ring)) >> 56);
@@ -505,7 +505,7 @@ test "arguments past what the matcher keeps are cut after the last whole one, an
     }
     r.k.emit(proc, .{ .kind = kind(.exec), .flags = ring_drain.f_trunc, .pser = 9, .aux = at | (5000 << 32), .text = args[0..at] });
     // The kernel's own cut, mid-argument, and an exec whose arguments could not be read.
-    r.k.emit(proc, .{ .kind = kind(.exec), .flags = ring_drain.f_trunc, .pser = 9, .text = "/skerne-run\x00--token\x00abc" });
+    r.k.emit(proc, .{ .kind = kind(.exec), .flags = ring_drain.f_trunc, .pser = 9, .text = "/ravine-run\x00--token\x00abc" });
     r.k.emit(proc, .{ .kind = kind(.exec), .flags = ring_drain.f_fault, .pser = 9 });
     r.drain();
     const reps = r.reports();
@@ -515,7 +515,7 @@ test "arguments past what the matcher keeps are cut after the last whole one, an
     try testing.expectEqual(@as(usize, (types.limits.text / 11) * 11), argv.len);
     try testing.expectEqualStrings(args[0..argv.len], argv);
     try testing.expectEqual(@as(u8, 0), argv[argv.len - 1]);
-    try testing.expectEqualStrings("/skerne-run\x00--token\x00", reps[1].body.exec.argv.slice());
+    try testing.expectEqualStrings("/ravine-run\x00--token\x00", reps[1].body.exec.argv.slice());
     try testing.expectEqual(@as(usize, 0), reps[2].body.exec.argv.slice().len);
     try testing.expectEqual(@as(u64, 2), r.b.stats.argv_cut);
     try testing.expectEqual(@as(usize, 0), r.gaps().len);
@@ -919,7 +919,7 @@ test "a restore numbers the reports left in the ring below the mark of the facts
     // Run A's process starts and writes a file; its reports are still in the ring when the
     // computer pauses, and the disk's fact of the write is held by the bridge.
     r.k.emit(proc, .{ .kind = kind(.fork), .pser = 100, .tid = 1 });
-    r.k.emit(proc, .{ .kind = kind(.exec), .pser = 100, .text = "/usr/local/bin/skerne-run\x00--token\x00" ++ value ++ "\x00A\x00sh\x00" });
+    r.k.emit(proc, .{ .kind = kind(.exec), .pser = 100, .text = "/usr/local/bin/ravine-run\x00--token\x00" ++ value ++ "\x00A\x00sh\x00" });
     r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
     r.b.onDiskEvent(ev(5, fileFact(.write, 11, 30)));
     r.b.onDiskEvent(.{ .commit = 5 });

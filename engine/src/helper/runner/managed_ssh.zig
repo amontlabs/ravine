@@ -5,7 +5,7 @@
 //! Before the first connection is handed over, the helper connects to the guest's SSH itself and
 //! runs the start of an SSH-2 key exchange (RFC 4253, with `curve25519-sha256` of RFC 8731 and
 //! `ssh-ed25519` of RFC 8709) as far as the server's `SSH_MSG_KEX_ECDH_REPLY`, whose first field
-//! is the server's host key. That key is written as `skerne-<computer> ssh-ed25519 <base64>`, the
+//! is the server's host key. That key is written as `ravine-<computer> ssh-ed25519 <base64>`, the
 //! alias the managed entry names as `HostKeyAlias`, and the connection is dropped. Everything the
 //! guest sends is bounded: `peek_timeout_ms` in all, `packet_max` bytes a packet, a few lines
 //! before its version and a few messages passed over. When anything fails nothing is written,
@@ -35,7 +35,7 @@ const msg_kexinit = 20;
 const msg_kex_ecdh_init = 30;
 const msg_kex_ecdh_reply = 31;
 
-const client_version = "SSH-2.0-SkernePin";
+const client_version = "SSH-2.0-RavinePin";
 
 /// An `ssh-ed25519` public key blob: its type and its 32 bytes, each as an SSH string.
 pub const key_prefix = "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20";
@@ -77,13 +77,13 @@ pub fn ensureKnownHosts(dir: [:0]const u8, computer: u64, sock: [:0]const u8) vo
 
 const b64_len = std.base64.standard.Encoder.calcSize(key_len);
 /// The longest line `knownHostsLine` writes: the largest computer number, 20 digits.
-pub const line_max_len = "skerne-".len + 20 + " ssh-ed25519 ".len + b64_len + 1;
+pub const line_max_len = "ravine-".len + 20 + " ssh-ed25519 ".len + b64_len + 1;
 
-/// `skerne-<computer> ssh-ed25519 <base64 of key>` and its end of line; null when `out` is short.
+/// `ravine-<computer> ssh-ed25519 <base64 of key>` and its end of line; null when `out` is short.
 pub fn knownHostsLine(out: []u8, computer: u64, key: *const Key) ?[]const u8 {
     var b64: [b64_len]u8 = undefined;
     const enc = std.base64.standard.Encoder.encode(&b64, key);
-    return std.fmt.bufPrint(out, "skerne-{d} ssh-ed25519 {s}\n", .{ computer, enc }) catch null;
+    return std.fmt.bufPrint(out, "ravine-{d} ssh-ed25519 {s}\n", .{ computer, enc }) catch null;
 }
 
 /// Connects to the SSH server at `sock` and reads its `ssh-ed25519` host key into `out`, within
@@ -477,7 +477,7 @@ fn pinWith(p: *Pinned, script: Script) !void {
     if (try p.dir.knownHosts(&p.buf)) |t| p.len = t.len;
 }
 
-test "the host key of the guest's SSH is pinned for skerne-<computer>, private to the user" {
+test "the host key of the guest's SSH is pinned for ravine-<computer>, private to the user" {
     var r: Pinned = undefined;
     try pinWith(&r, .{});
     defer r.dir.remove();
@@ -485,7 +485,7 @@ test "the host key of the guest's SSH is pinned for skerne-<computer>, private t
     try testing.expectEqualStrings(knownHostsLine(&want, 42, &test_key).?, r.text() orelse return error.TestUnexpectedResult);
     var widest: [line_max_len]u8 = undefined;
     try testing.expect(knownHostsLine(&widest, std.math.maxInt(u64), &test_key) != null);
-    try testing.expect(std.mem.startsWith(u8, r.text().?, "skerne-42 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI"));
+    try testing.expect(std.mem.startsWith(u8, r.text().?, "ravine-42 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI"));
 }
 
 test "a server that offers no ed25519 key, sends another type, a malformed or an oversized packet, has nothing pinned" {
@@ -522,12 +522,12 @@ test "a known_hosts already there is never replaced, and no connection is made f
     defer d.remove();
     var b: sys.PathBuf = undefined;
     try sys.mkdirPrivate(try sys.pathZ(&b, "{s}/ssh", .{d.path}));
-    try sys.writeFileAtomic(try sys.pathZ(&b, "{s}/ssh", .{d.path}), "known_hosts", "skerne-42 ssh-ed25519 KEPT\n");
+    try sys.writeFileAtomic(try sys.pathZ(&b, "{s}/ssh", .{d.path}), "known_hosts", "ravine-42 ssh-ed25519 KEPT\n");
     // No server listens: a connection would fail, and nothing changes either way.
     var sb: sys.PathBuf = undefined;
     ensureKnownHosts(d.path, 42, try sys.pathZ(&sb, "{s}/ssh.sock", .{d.path}));
     var out: [256]u8 = undefined;
-    try testing.expectEqualStrings("skerne-42 ssh-ed25519 KEPT\n", (try d.knownHosts(&out)).?);
+    try testing.expectEqualStrings("ravine-42 ssh-ed25519 KEPT\n", (try d.knownHosts(&out)).?);
 }
 
 test "a server that stalls after its version is left at the peek's time in all, and nothing is pinned" {
@@ -543,9 +543,9 @@ test "a server that stalls after its version is left at the peek's time in all, 
 
 test "a known_hosts another pin writes while the exchange runs is kept, never replaced" {
     var r: Pinned = undefined;
-    try pinWith(&r, .{ .pinned_meanwhile = "skerne-42 ssh-ed25519 FIRST\n" });
+    try pinWith(&r, .{ .pinned_meanwhile = "ravine-42 ssh-ed25519 FIRST\n" });
     defer r.dir.remove();
-    try testing.expectEqualStrings("skerne-42 ssh-ed25519 FIRST\n", r.text() orelse return error.TestUnexpectedResult);
+    try testing.expectEqualStrings("ravine-42 ssh-ed25519 FIRST\n", r.text() orelse return error.TestUnexpectedResult);
 }
 
 test "a listener whose queue is full holds the peek no longer than its time in all" {

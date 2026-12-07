@@ -2,8 +2,8 @@
 // certificate made elsewhere, a client side that checks the host against one file of roots, and
 // what went wrong when a handshake fails. One implementation, tlsglue.c, compiles against
 // OpenSSL 3 and 4, BoringSSL and LibreSSL.
-#ifndef SKERNE_TLSGLUE_H
-#define SKERNE_TLSGLUE_H
+#ifndef RAVINE_TLSGLUE_H
+#define RAVINE_TLSGLUE_H
 
 #include <stddef.h>
 #include <stdint.h>

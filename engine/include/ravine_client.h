@@ -1,0 +1,333 @@
+/*
+ * ravine_client.h: the C interface of Ravine's engine client, protocol v3.
+ *
+ * The app links libravine_client and calls these functions; the engine runs as its own program
+ * and the client speaks to it on its Unix socket.
+ *
+ * Rules every caller keeps:
+ *
+ * - Call ravine_client_init once before anything else, and ravine_client_deinit once at the end.
+ * - Every function returns a RavineStatus. code is RAVINE_OK on success; otherwise it names the
+ *   failure, and message holds a short text the caller frees with ravine_buf_free. The status of
+ *   one call never changes the status of another: there is no global error.
+ * - A RavineClient is a handle: an id the library checks on every call. A handle it never issued
+ *   is refused with RAVINE_INVALID_HANDLE, one already closed with RAVINE_HANDLE_CLOSED.
+ * - Text passed in is a RavineStr: borrowed, read during the call only, not ended by a zero byte.
+ * - Every RavineBuf the library fills is owned by the caller and freed with ravine_buf_free, once.
+ *   Freeing sets it to { NULL, 0 }; a buffer the library did not issue, or one freed already, is
+ *   refused with RAVINE_INVALID_BUFFER.
+ * - Ids are never 0: 0 in an id field of an output means "absent".
+ * - One handle may be used from several threads. Calls on it are carried out one at a time,
+ *   except ravine_engine_follow, which runs beside the other calls on its own connection and
+ *   never holds up ravine_engine_snapshot while it waits.
+ * - ravine_client_close and ravine_client_deinit may be called while another thread is in a call:
+ *   that call is woken and returns a failure, and the handle is freed when it has returned.
+ *   A call still waiting for its turn on the handle returns RAVINE_HANDLE_CLOSED without reaching
+ *   the engine. ravine_client_deinit returns once every such call has. A call it woke returns its
+ *   failure with no message: the library frees every buffer it holds as it stops. A handle is
+ *   never issued twice, even across ravine_client_deinit and ravine_client_init.
+ * - A handle's calls and reads are pinned to the history of the engine it opened on. Once the
+ *   engine is rebuilt with a new history, none of them is carried out or answered in it: a call
+ *   already written to the engine fails with RAVINE_OUTCOME_UNKNOWN, and every other call and
+ *   read, then and after, with RAVINE_HISTORY_CHANGED. ravine_engine_follow and ravine_engine_snapshot
+ *   are not pinned: they follow the engine into the new history, and the follow says
+ *   RAVINE_FOLLOW_RESYNC with it, so the caller sees the rebuild. The handle stays open until the
+ *   caller closes it with ravine_client_close; a new handle works in the new history.
+ * - A call is sent again, with the same number, when the connection drops before its reply, and
+ *   once more in a new session when the engine had evicted its session before reading it. It
+ *   fails with RAVINE_OUTCOME_UNKNOWN when it may or may not have been carried out: the connection
+ *   dropped every time, or the engine, when the call was sent again after a drop, had evicted
+ *   its session or taken a later number of it, or what then answered at its socket was another
+ *   version, another user or broke the protocol. The next call then goes in a new session.
+ * - Answers are UTF-8 JSON objects whose first field is "v", the version of their form. A list
+ *   is {"v":3,"rows":[...]}, every page of it: the library pages through the engine's answer.
+ *   ravine_record_query answers with the stored record lines, one per line, each with its "v":
+ *   the version of the record, 1, which records keep so that old ones stay readable.
+ */
+
+#ifndef RAVINE_CLIENT_H
+#define RAVINE_CLIENT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RAVINE_PROTOCOL_VERSION 3
+
+/* Named failures. 1 to 34 are the engine's own, with the numbers of protocol v2. 13 and 18 name
+   nothing, so no number ever names two failures. */
+typedef enum RavineErrorCode {
+    RAVINE_OK = 0,
+    RAVINE_ENGINE_UNREACHABLE = 1,
+    RAVINE_VERSION_UNSUPPORTED = 2,
+    RAVINE_UNAUTHENTICATED = 3,
+    RAVINE_INVALID_INPUT = 4,
+    RAVINE_SESSION_EVICTED = 5,
+    RAVINE_NUMBER_TOO_LOW = 6,
+    RAVINE_CONTENT_DIFFERS = 7,
+    RAVINE_SOURCE_FULL = 8,
+    RAVINE_TABLE_FULL = 9,
+    RAVINE_RECORD_BEHIND = 10,
+    RAVINE_OUTCOME_UNKNOWN = 11,
+    RAVINE_NOT_ALLOWED = 12,
+    RAVINE_DISK_TOO_SMALL = 14,
+    RAVINE_UNKNOWN_COMPUTER = 15,
+    RAVINE_INVALID_STATE = 16,
+    RAVINE_OPERATION_UNDER_WAY = 17,
+    RAVINE_COMPUTER_RUNNING = 19,
+    RAVINE_INVALID_HOST = 20,
+    RAVINE_DUPLICATE_SECRET_NAME = 21,
+    RAVINE_EMPTY_HOSTS = 22,
+    RAVINE_UNKNOWN_SECRET = 23,
+    RAVINE_UNKNOWN_CHECKPOINT = 24,
+    RAVINE_UNKNOWN_LINK = 25,
+    RAVINE_PORT_BUSY = 26,
+    RAVINE_EXPIRED = 27,
+    RAVINE_UNKNOWN_PORT = 28,
+    RAVINE_NOT_SUPPORTED_IN_MVP = 29,
+    RAVINE_UNKNOWN_RECEIPT = 30,
+    RAVINE_WRITE_FAILED = 31,
+    RAVINE_STATE_DAMAGED = 32,
+    RAVINE_LOG_DAMAGED = 33,
+    RAVINE_DRIVER_FAILED = 34,
+
+    /* The client's own. */
+    RAVINE_INVALID_HANDLE = 1001,
+    RAVINE_HANDLE_CLOSED = 1002,
+    RAVINE_INVALID_ARGUMENT = 1003,
+    RAVINE_OUT_OF_MEMORY = 1004,
+    RAVINE_NOT_INITIALIZED = 1005,
+    RAVINE_ALREADY_INITIALIZED = 1006,
+    /* ravine_client_deinit found handles or buffers still open; it closed and freed them. */
+    RAVINE_LEFT_OPEN = 1007,
+    RAVINE_PROTOCOL_VIOLATION = 1008,
+    RAVINE_INVALID_BUFFER = 1009,
+    RAVINE_SOCKET_PATH_TOO_LONG = 1010,
+    /* The engine was rebuilt with another history than the one the handle opened on: the
+       caller closes the handle and opens a new one. */
+    RAVINE_HISTORY_CHANGED = 1011
+} RavineErrorCode;
+
+/* Borrowed text: read during the call only. */
+typedef struct RavineStr {
+    const char *ptr;
+    size_t len;
+} RavineStr;
+
+/* Owned bytes: the caller frees them with ravine_buf_free. */
+typedef struct RavineBuf {
+    uint8_t *ptr;
+    size_t len;
+} RavineBuf;
+
+typedef struct RavineStatus {
+    int32_t code; /* a RavineErrorCode */
+    RavineBuf message;
+} RavineStatus;
+
+typedef uint64_t RavineClient;
+
+typedef enum RavineNetworkMode {
+    RAVINE_NETWORK_OPEN = 1,
+    RAVINE_NETWORK_LIMITED = 2,
+    RAVINE_NETWORK_CLOSED = 3
+} RavineNetworkMode;
+
+typedef enum RavinePortKind {
+    RAVINE_PORT_ONESHOT_CALLBACK = 1,
+    RAVINE_PORT_FORWARD = 2
+} RavinePortKind;
+
+typedef enum RavineExportFormat {
+    RAVINE_EXPORT_MARKDOWN = 1,
+    RAVINE_EXPORT_JSONL = 2,
+    RAVINE_EXPORT_BUNDLE = 3
+} RavineExportFormat;
+
+/* What an accepted mutating call returns. A field the call does not fill is 0. */
+typedef struct RavineAccepted {
+    uint64_t op;
+    uint64_t computer;
+    uint64_t secret;
+    uint64_t checkpoint;
+    uint64_t link;
+    uint64_t port;
+    uint16_t host_port;
+    /* For ravine_secrets_add and ravine_secrets_attach: what the engine holds of the secret (its
+     * name, its hosts, the placeholder a computer sees), as {"v":3,...}. Owned by the caller,
+     * who frees it with ravine_buf_free. {NULL, 0} for every other call. */
+    RavineBuf details_json;
+} RavineAccepted;
+
+/* An optional number: present is false when there is none. */
+typedef struct RavineOptI64 {
+    bool present;
+    int64_t value;
+} RavineOptI64;
+
+typedef struct RavineOptU32 {
+    bool present;
+    uint32_t value;
+} RavineOptU32;
+
+typedef struct RavineOptU64 {
+    bool present;
+    uint64_t value;
+} RavineOptU64;
+
+/* Which record lines a query returns. */
+typedef enum RavineRecordIs {
+    RAVINE_RECORD_ALL = 1,
+    RAVINE_RECORD_FACT = 2,
+    RAVINE_RECORD_REPORT = 3
+} RavineRecordIs;
+
+/* Bits of the kinds of record lines, for ravine_record_query's kinds. */
+#define RAVINE_RECORD_KIND_MODEL_CALL (1ull << 0)
+#define RAVINE_RECORD_KIND_TOOL_CALL (1ull << 1)
+#define RAVINE_RECORD_KIND_FILE_CHANGE (1ull << 2)
+#define RAVINE_RECORD_KIND_HOST_REACHED (1ull << 3)
+#define RAVINE_RECORD_KIND_CONTROL (1ull << 4)
+#define RAVINE_RECORD_KIND_GAP (1ull << 5)
+#define RAVINE_RECORD_KIND_REPORT (1ull << 6)
+
+typedef enum RavineFollowKind {
+    /* Nothing new before the time ran out. */
+    RAVINE_FOLLOW_NONE = 0,
+    /* Whole inputs' events were applied; events_json lists them. */
+    RAVINE_FOLLOW_EVENTS = 1,
+    /* The client started again from the whole state; read it with ravine_engine_snapshot. */
+    RAVINE_FOLLOW_RESYNC = 2
+} RavineFollowKind;
+
+typedef struct RavineFollow {
+    int32_t kind; /* a RavineFollowKind */
+    /* The history and the event number the client's state is now at. */
+    uint64_t history_hi;
+    uint64_t history_lo;
+    uint64_t seq;
+    uint32_t events;
+    RavineBuf events_json;
+} RavineFollow;
+
+/* Start and stop. */
+RavineStatus ravine_client_init(void);
+RavineStatus ravine_client_deinit(void);
+/* Frees a buffer the library filled, and sets it to { NULL, 0 }. */
+RavineStatus ravine_buf_free(RavineBuf *buf);
+
+/* Connects to the engine whose data directory is data_dir, and opens a session. */
+RavineStatus ravine_client_open(RavineStr data_dir, RavineClient *out);
+RavineStatus ravine_client_close(RavineClient client);
+
+/* engine */
+RavineStatus ravine_engine_status(RavineClient client, RavineBuf *out_json);
+/* The whole state the client holds, as {"v":3,"history":...,"seq":...,...}. ravine_engine_follow
+ * then hands out every event after it, in order, or RAVINE_FOLLOW_RESYNC. */
+RavineStatus ravine_engine_snapshot(RavineClient client, RavineBuf *out_json);
+/* Waits up to timeout_ms (-1: no limit; below -1: RAVINE_INVALID_ARGUMENT) for the engine's next
+ * events, and applies them. events_json is {"v":3,"events":[...]}. RAVINE_FOLLOW_RESYNC means the
+ * client's state is not the one last handed out (the first follow before any snapshot, a rebuilt
+ * engine, events that could not be handed out): read it again with ravine_engine_snapshot. */
+RavineStatus ravine_engine_follow(RavineClient client, int32_t timeout_ms, RavineFollow *out);
+
+/* computers */
+RavineStatus ravine_computers_setup(RavineClient client, RavineStr name, int32_t network_mode, RavineAccepted *out);
+RavineStatus ravine_computers_list(RavineClient client, RavineBuf *out_json);
+RavineStatus ravine_computers_get(RavineClient client, uint64_t computer, RavineBuf *out_json);
+RavineStatus ravine_computers_start(RavineClient client, uint64_t computer, RavineAccepted *out);
+RavineStatus ravine_computers_stop(RavineClient client, uint64_t computer, RavineAccepted *out);
+RavineStatus ravine_computers_pause(RavineClient client, uint64_t computer, RavineAccepted *out);
+RavineStatus ravine_computers_resume(RavineClient client, uint64_t computer, RavineAccepted *out);
+RavineStatus ravine_computers_drop(RavineClient client, uint64_t computer, RavineAccepted *out);
+RavineStatus ravine_computers_ssh_info(RavineClient client, uint64_t computer, RavineBuf *out_json);
+
+/* network */
+RavineStatus ravine_network_set_mode(RavineClient client, uint64_t computer, int32_t mode, RavineAccepted *out);
+RavineStatus ravine_network_allow_host(RavineClient client, uint64_t computer, RavineStr host, RavineAccepted *out);
+RavineStatus ravine_network_revoke_host(RavineClient client, uint64_t computer, RavineStr host, RavineAccepted *out);
+RavineStatus ravine_network_list_hosts(RavineClient client, uint64_t computer, RavineBuf *out_json);
+
+/* secrets. ravine_secrets_add wipes value_len bytes at value before it returns, whatever the
+ * outcome: the caller's copy of the secret is gone once the call is made. */
+RavineStatus ravine_secrets_add(RavineClient client, RavineStr name, const RavineStr *allowed_hosts, size_t allowed_hosts_len,
+                            uint8_t *value, size_t value_len, RavineAccepted *out);
+RavineStatus ravine_secrets_list(RavineClient client, RavineBuf *out_json);
+RavineStatus ravine_secrets_attach(RavineClient client, uint64_t secret, uint64_t computer, RavineStr env_var, RavineAccepted *out);
+RavineStatus ravine_secrets_detach(RavineClient client, uint64_t secret, uint64_t computer, RavineAccepted *out);
+RavineStatus ravine_secrets_delete(RavineClient client, uint64_t secret, RavineAccepted *out);
+
+/* checkpoints. A label of length 0 with a NULL ptr is no label. */
+RavineStatus ravine_checkpoints_create(RavineClient client, uint64_t computer, RavineStr label, RavineAccepted *out);
+RavineStatus ravine_checkpoints_list(RavineClient client, uint64_t computer, RavineBuf *out_json);
+RavineStatus ravine_checkpoints_restore(RavineClient client, uint64_t computer, uint64_t checkpoint, RavineAccepted *out);
+RavineStatus ravine_checkpoints_fork(RavineClient client, uint64_t computer, uint64_t checkpoint, RavineStr name, RavineAccepted *out);
+RavineStatus ravine_checkpoints_diff(RavineClient client, uint64_t computer, uint64_t from, uint64_t to, RavineBuf *out_json);
+
+/* links */
+RavineStatus ravine_links_list_pending(RavineClient client, RavineBuf *out_json);
+RavineStatus ravine_links_approve(RavineClient client, uint64_t link, RavineAccepted *out);
+RavineStatus ravine_links_deny(RavineClient client, uint64_t link, RavineAccepted *out);
+
+/* ports. computer 0 lists the ports of every computer. */
+RavineStatus ravine_ports_list(RavineClient client, uint64_t computer, RavineBuf *out_json);
+RavineStatus ravine_ports_open(RavineClient client, uint64_t computer, uint16_t guest_port, int32_t kind, RavineAccepted *out);
+RavineStatus ravine_ports_close(RavineClient client, uint64_t port, RavineAccepted *out);
+
+/* record. computer 0 reads the engine's own record, which holds every event. */
+/* Every matching line, page after page, as stored, one per line. kinds not present is every
+ * kind; is is a RavineRecordIs; a limit of 0 is no line. after_seq present is only the lines whose
+ * seq is past it: a reader that holds the lines up to one seq reads the rest with it, whatever
+ * the times of the lines, since the wall clock can step back while seq never does. */
+RavineStatus ravine_record_query(RavineClient client, uint64_t computer, RavineOptI64 since_ns, RavineOptI64 until_ns, RavineOptU64 kinds,
+                             int32_t is, RavineOptU32 limit, RavineOptU64 after_seq, RavineBuf *out_jsonl);
+/* ravine_record_query, page by page: on_page gets the lines of each page that holds any, as
+ * stored, one per line, each ending in a newline, as the engine answers them, so the caller holds
+ * one page at a time and never the whole record. (lines, len) is the library's, and only for the
+ * call: copy what is kept. on_page runs while the call holds the handle and must not call the
+ * library with the same client. A failure after some pages returns its status: the pages handed
+ * out before it belong to no whole answer, and the caller drops them. on_page NULL is
+ * RAVINE_INVALID_ARGUMENT, and no page is read. */
+typedef void (*RavineRecordPageFn)(const char *lines, size_t len, void *ctx);
+RavineStatus ravine_record_query_pages(RavineClient client, uint64_t computer, RavineOptI64 since_ns, RavineOptI64 until_ns,
+                                   RavineOptU64 kinds, int32_t is, RavineOptU32 limit, RavineOptU64 after_seq,
+                                   RavineRecordPageFn on_page, void *ctx);
+RavineStatus ravine_record_head(RavineClient client, uint64_t computer, RavineBuf *out_json);
+RavineStatus ravine_record_verify(RavineClient client, uint64_t computer, RavineBuf *out_json);
+
+/* receipts. A receipt is named by the checkpoint that ends it.
+ *
+ * ravine_receipts_get_between and ravine_receipts_export_between: the span from checkpoint from to
+ * checkpoint to, taken of computer. from is taken of computer before to, or of a computer that
+ * computer descends from by forks, at any depth, at or before the checkpoint the fork on the way
+ * down was made from; that computer may have been dropped since. Any other from, such as one of
+ * a sibling or one taken of an ancestor after the fork, is refused with RAVINE_UNKNOWN_CHECKPOINT.
+ *
+ * ravine_receipts_export and ravine_receipts_export_between: with an empty dest_path, out holds the
+ * exported Markdown or JSON lines. With dest_path, the engine writes the export there and out is
+ * {"v":3,"kind":"written","data":"<dest_path>"}: a file for Markdown and JSON lines, a directory
+ * for a bundle, which needs dest_path and holds receipt.md, record.jsonl with include_record, and
+ * diffs.json ({"v":2,"diffs":[...]}) with include_diffs. A bundle is made beside dest_path and
+ * put in place in one step. A directory already at dest_path is replaced only when it is empty
+ * or holds an earlier bundle: receipt.md, perhaps record.jsonl and diffs.json, each a regular
+ * file, and nothing else. Any other directory is left as it is and the call is refused with
+ * RAVINE_NOT_ALLOWED. dest_path is absolute, passes through no symbolic link, names no "." or
+ * "..", and is not inside the engine's data directory. An export written to a file is not sent
+ * again after the connection drops: the call fails with RAVINE_OUTCOME_UNKNOWN. */
+RavineStatus ravine_receipts_list(RavineClient client, uint64_t computer, RavineOptI64 since_ns, RavineOptI64 until_ns, RavineBuf *out_json);
+RavineStatus ravine_receipts_get(RavineClient client, uint64_t receipt, RavineBuf *out_json);
+RavineStatus ravine_receipts_get_between(RavineClient client, uint64_t computer, uint64_t from, uint64_t to, RavineBuf *out_json);
+RavineStatus ravine_receipts_export(RavineClient client, uint64_t receipt, int32_t format, bool include_record, bool include_diffs,
+                                RavineStr dest_path, RavineBuf *out);
+RavineStatus ravine_receipts_export_between(RavineClient client, uint64_t computer, uint64_t from, uint64_t to, int32_t format,
+                                        bool include_record, bool include_diffs, RavineStr dest_path, RavineBuf *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RAVINE_CLIENT_H */

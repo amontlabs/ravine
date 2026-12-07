@@ -1,6 +1,6 @@
 {
   "name": "An extension that protects",
-  "what": "Installing an extension with a tool that protects a computer sets a precaution on that computer, which rests on the extension: it may deny or hold the computer's requests, or pause the computer. While a request of that computer waits at the boundary, Skerne asks the extension, which answers: let it go on, deny it, or hold it for you, and letting it go on leaves the request to the rules. If it does not answer in time, Skerne ends the wait as its manifest says, and an extension without such a tool never makes a request wait.",
+  "what": "Installing an extension with a tool that protects a computer sets a precaution on that computer, which rests on the extension: it may deny or hold the computer's requests, or pause the computer. While a request of that computer waits at the boundary, Ravine asks the extension, which answers: let it go on, deny it, or hold it for you, and letting it go on leaves the request to the rules. If it does not answer in time, Ravine ends the wait as its manifest says, and an extension without such a tool never makes a request wait.",
   "needs": [
     "importing-an-extension",
     "extension-may-protect",

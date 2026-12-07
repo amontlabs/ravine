@@ -3,17 +3,17 @@
 ## The choice
 
 An agent's part, 22 November 2026. You use Claude Code on your Max plan in main. Your sign-in passes
-through Skerne with each request, and Skerne keeps it nowhere. Anthropic's terms forbid a developer to
+through Ravine with each request, and Ravine keeps it nowhere. Anthropic's terms forbid a developer to
 "intermediate" a subscription's sign-in, and no text defines the word.
 
 The options:
 
-- Go on, and ask (recommended). Skerne reads the traffic as a company's proxy does, which Anthropic's
-  own pages describe for a subscription's sign-in. Skerne asks Anthropic in writing before anyone else
-  uses it. If Anthropic says no, Skerne then reads Anthropic traffic only where it holds your API key
+- Go on, and ask (recommended). Ravine reads the traffic as a company's proxy does, which Anthropic's
+  own pages describe for a subscription's sign-in. Ravine asks Anthropic in writing before anyone else
+  uses it. If Anthropic says no, Ravine then reads Anthropic traffic only where it holds your API key
   itself. It costs a risk on your own account in the meantime, since Anthropic says it may act
   without notice.
-- Wait for Anthropic's answer. Skerne reads no subscription traffic to Anthropic until Anthropic says
+- Wait for Anthropic's answer. Ravine reads no subscription traffic to Anthropic until Anthropic says
   yes. It costs spend, budgets and tool calls for Claude Code on a plan until then, and the answer
   may never come.
 
@@ -36,11 +36,11 @@ requests through consumer subscriptions, or misrepresent the product or client b
 policy names Claude Code among the apps it covers. The quotes and the other terms read are in
 `terms-on-changing-a-reply`.
 
-Skerne's boundary carries the user's own Claude Code requests, from a computer the user owns, with
+Ravine's boundary carries the user's own Claude Code requests, from a computer the user owns, with
 the real client named and nothing resold. Whether Anthropic counts that as an authorized proxy, the
 text does not say. What changes for the answer: the question to Anthropic should name this clause
 and not only "intermediate", since it is the one that names proxies and consumer subscriptions.
-The fallback the answer gives, reading Anthropic traffic only where Skerne holds an API key, stays
+The fallback the answer gives, reading Anthropic traffic only where Ravine holds an API key, stays
 clear of the clause: the Consumer Terms exempt API keys from their rule on automated access, and
 the Commercial Terms that govern a key say nothing of proxies.
 
@@ -49,13 +49,13 @@ the Commercial Terms that govern a key say nothing of proxies.
 
 An agent's part, from `research/2026-11-25-key-or-plan/`. The answer's fallback reads Anthropic
 traffic "only in computers whose API key it holds as a secret". Option A of #373 leaves
-`secrets-held-outside` out of the first build, so in that build Skerne holds no key and the fallback
+`secrets-held-outside` out of the first build, so in that build Ravine holds no key and the fallback
 names no computer. `claude-key-or-plan` is the replacement: each computer is set for Claude with an
 API key or with a plan, and one set for a plan passes Anthropic traffic on unread. It was built
 into #374's boundary and run with real Claude Code. If polarzero takes it, the fallback sentence of
 this answer would read:
 
-> If Anthropic answers that this intermediates, Skerne reads Anthropic traffic only in computers set
+> If Anthropic answers that this intermediates, Ravine reads Anthropic traffic only in computers set
 > for Claude with an API key, as `claude-key-or-plan` says.
 
 That edit is not made here, since #373's `decisions.md` proposes its own edit to the same answer;

@@ -1,13 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-labelledby="title">
-  <title id="title">Skerne</title>
+  <title id="title">Ravine</title>
   <style>
-    .a { fill: #181816; }
-    .b { fill: #d14922; }
+    .a { fill: #191815; }
+    .b { fill: #c25327; }
     @media (prefers-color-scheme: dark) {
-      .a { fill: #ecebe6; }
-      .b { fill: #ed643b; }
+      .a { fill: #eeeae0; }
+      .b { fill: #e5784c; }
     }
   </style>
-  <path class="a" d="M11 16C11 13.24 13.24 11 16 11H48C50.76 11 53 13.24 53 16V35H39.24L27.24 23H11V16Z"/>
-  <path class="b" d="M11 29H24.76L36.76 41H53V48C53 50.76 50.76 53 48 53H16C13.24 53 11 50.76 11 48V29Z"/>
+  <path class="a" d="M11.2 29.2C11.2 16.8 19.6 10.4 32 10.4H50.8C51.8 10.4 52.4 11 52.4 12V20.4C52.4 21.4 51.8 22 50.8 22H33.2C26.4 22 22.8 25.2 22.8 31.6V52C22.8 53 22.2 53.6 21.2 53.6H12.8C11.8 53.6 11.2 53 11.2 52V29.2Z"/>
+  <path class="b" d="M30 35.2C30 31.6 32.4 29.2 36 29.2H50.8C51.8 29.2 52.4 29.8 52.4 30.8V52C52.4 53 51.8 53.6 50.8 53.6H31.6C30.6 53.6 30 53 30 52V35.2Z"/>
 </svg>

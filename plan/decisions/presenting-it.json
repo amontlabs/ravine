@@ -1,6 +1,6 @@
 {
-  "asks": "How is Skerne presented?",
-  "answer": "Lead with the structural contrast between probabilistic controls inside an agent's environment and deterministic primitives outside it, paired with the headline \"Computers for agents, built on deterministic primitives.\" Show concrete pictures and receipts from real runs, along with what Skerne replaces: the Mac bought for the agent, the spare laptop, worktrees and ad-hoc wrappers. People understand by seeing it, then by examples, then by documentation. It must be easy to try alone with no account gate. Open source is part of the trust: what sits between a person and their agent has to be readable.",
+  "asks": "How is Ravine presented?",
+  "answer": "Lead with the structural contrast between probabilistic controls inside an agent's environment and deterministic primitives outside it, paired with the headline \"Computers for agents, built on deterministic primitives.\" Show concrete pictures and receipts from real runs, along with what Ravine replaces: the Mac bought for the agent, the spare laptop, worktrees and ad-hoc wrappers. People understand by seeing it, then by examples, then by documentation. It must be easy to try alone with no account gate. Open source is part of the trust: what sits between a person and their agent has to be readable.",
   "needs": [
     "first-run-failure"
   ]

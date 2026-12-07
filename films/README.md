@@ -279,7 +279,7 @@ time, Sources, Sound on/off, and the voice when there is more than one. Below th
 parts listed in step 2, then a "Copy my answers" button. It puts every answer on the clipboard as
 plain text: each scene's clarity and why, the answer to the test, each entry not decided by its
 id, the story and the pick with its note. Answers are kept in the browser's
-localStorage under `skerne-walkthrough:<film id>`, the answers on entries under `entries` by id, and
+localStorage under `ravine-walkthrough:<film id>`, the answers on entries under `entries` by id, and
 so are the voice and Sound on/off. `player/page.js` builds the parts.
 
 Query parameters, from the kit and the voice layer: `?scene=N` (the held frame of scene N,

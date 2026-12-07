@@ -9,12 +9,12 @@ The options:
 
 - Build it (recommended). For memory, the computer that holds the most pauses first, main last, and
   you are alerted. For disk, you are alerted early, and every computer pauses before the disk is
-  full. Skerne removes nothing by itself, and you resume. It costs the agents' time while they are
+  full. Ravine removes nothing by itself, and you resume. It costs the agents' time while they are
   paused.
 - Leave it out. It costs your Mac: it slows down for everything, and a computer can fill the disk in
   the middle of a write.
 
-Recommended: build it. The meters are facts Skerne reads from outside, so it can act on them exactly.
+Recommended: build it. The meters are facts Ravine reads from outside, so it can act on them exactly.
 
 ## Audit notes (December 2026)
 

@@ -4,7 +4,7 @@
 
 An agent's part, 24 November 2026. Two people of a team reach the computers on one host. One of
 them takes back a secret at 14:02. Every control fact says who did it: "you, a rule, a precaution,
-an extension or Skerne" (`who-made-each-change`). On that host "you" is two people.
+an extension or Ravine" (`who-made-each-change`). On that host "you" is two people.
 
 The options:
 

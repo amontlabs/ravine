@@ -9,12 +9,12 @@ The options:
 
 - Blank (recommended). What a computer holds beyond its system comes only from a recipe you can
   read, and a task that must run on a clean machine gets exactly that. It costs a step, since an
-  agent can do little in it until you pick a recipe, which Skerne offers when you make a computer.
-- A default set. With no recipe, Skerne puts in a set of its choosing, such as Claude Code, git and
+  agent can do little in it until you pick a recipe, which Ravine offers when you make a computer.
+- A default set. With no recipe, Ravine puts in a set of its choosing, such as Claude Code, git and
   Node. It costs the clean machine: a computer you wanted bare is not, and what it holds changes
-  when Skerne changes the set.
+  when Ravine changes the set.
 
-Recommended: blank. In Skerne's shape, fresh computers serve tasks that must run on a clean machine,
+Recommended: blank. In Ravine's shape, fresh computers serve tasks that must run on a clean machine,
 and only a blank one is clean.
 
 ## Notes

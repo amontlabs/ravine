@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs once, as root, inside the base computer after cloud-init's first boot. It leaves a disk
 # every computer can start from: a network setup that does not depend on the MAC address (a fork
-# gets a new one), new SSH host keys for a fork (a skerne.fork= token on the kernel's command line
+# gets a new one), new SSH host keys for a fork (a ravine.fork= token on the kernel's command line
 # that the disk has not seen yet), only the ed25519 host key, background timers off, and
 # cloud-init off for every later boot. It also installs what a sign-in and a computer's own
 # certificate authority need: the BROWSER command that hands a link to the Mac, the forwarder that
@@ -9,34 +9,34 @@
 # that trusts the CA the Mac offers. Run it again on a prepared disk and it changes nothing.
 set -euo pipefail
 rm -f /etc/netplan/*.yaml
-printf 'network:\n  version: 2\n  ethernets:\n    all:\n      match: {name: "en*"}\n      dhcp4: true\n' > /etc/netplan/60-skerne.yaml
-chmod 600 /etc/netplan/60-skerne.yaml
+printf 'network:\n  version: 2\n  ethernets:\n    all:\n      match: {name: "en*"}\n      dhcp4: true\n' > /etc/netplan/60-ravine.yaml
+chmod 600 /etc/netplan/60-ravine.yaml
 
-cat > /usr/local/sbin/skerne-fork-identity <<'S'
+cat > /usr/local/sbin/ravine-fork-identity <<'S'
 #!/bin/sh
-f=$(sed -n 's/.*skerne\.fork=\([0-9a-f]*\).*/\1/p' /proc/cmdline)
+f=$(sed -n 's/.*ravine\.fork=\([0-9a-f]*\).*/\1/p' /proc/cmdline)
 [ -n "$f" ] || exit 0
-[ "$(cat /var/lib/skerne-fork 2>/dev/null)" = "$f" ] && exit 0
+[ "$(cat /var/lib/ravine-fork 2>/dev/null)" = "$f" ] && exit 0
 rm -f /etc/ssh/ssh_host_*
 ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key
-echo "$f" > /var/lib/skerne-fork
+echo "$f" > /var/lib/ravine-fork
 S
-chmod 755 /usr/local/sbin/skerne-fork-identity
-cat > /etc/systemd/system/skerne-fork-identity.service <<'U'
+chmod 755 /usr/local/sbin/ravine-fork-identity
+cat > /etc/systemd/system/ravine-fork-identity.service <<'U'
 [Unit]
 Description=New SSH host keys for a fork
 DefaultDependencies=no
 After=local-fs.target
 Before=sysinit.target ssh.service sshd-vsock.socket
-ConditionKernelCommandLine=skerne.fork
+ConditionKernelCommandLine=ravine.fork
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/skerne-fork-identity
+ExecStart=/usr/local/sbin/ravine-fork-identity
 [Install]
 WantedBy=sysinit.target
 U
-systemctl enable skerne-fork-identity.service > /dev/null 2>&1
-printf 'HostKey /etc/ssh/ssh_host_ed25519_key\n' > /etc/ssh/sshd_config.d/10-skerne.conf
+systemctl enable ravine-fork-identity.service > /dev/null 2>&1
+printf 'HostKey /etc/ssh/ssh_host_ed25519_key\n' > /etc/ssh/sshd_config.d/10-ravine.conf
 
 # Nothing in the image mounts or looks for the partitions the cloud image had.
 systemctl mask udisks2.service > /dev/null 2>&1 || true
@@ -51,7 +51,7 @@ touch /etc/cloud/cloud-init.disabled
 
 # `BROWSER` for a program that signs in. One link in, one SILK frame to the Mac's port 2201; the
 # checks are those of engine/src/helper/signin/url.zig (checkOuter), which the Mac applies again.
-cat > /usr/local/bin/skerne-browser <<'S'
+cat > /usr/local/bin/ravine-browser <<'S'
 #!/usr/bin/python3 -I
 import socket
 import struct
@@ -270,13 +270,13 @@ def main(argv):
 if __name__ == "__main__":
     sys.exit(main(sys.argv))
 S
-chmod 755 /usr/local/bin/skerne-browser
+chmod 755 /usr/local/bin/ravine-browser
 
 # Passes a sign-in callback to the program waiting on the computer's loopback. The Mac's frame is
 # SILC, the port in two bytes (1024 or more), then the browser's request, then its end; the reply
 # goes back as it comes. At most four at once, each with 15 s in all, a request of at most 64 KiB
 # and a reply of at most 1 MiB. Only loopback is ever connected to.
-cat > /usr/local/sbin/skerne-callback <<'S'
+cat > /usr/local/sbin/ravine-callback <<'S'
 #!/usr/bin/python3 -I
 import socket
 import struct
@@ -419,13 +419,13 @@ def main():
 if __name__ == "__main__":
     sys.exit(main())
 S
-chmod 755 /usr/local/sbin/skerne-callback
-cat > /etc/systemd/system/skerne-callback.service <<'U'
+chmod 755 /usr/local/sbin/ravine-callback
+cat > /etc/systemd/system/ravine-callback.service <<'U'
 [Unit]
 Description=Sign-in callbacks from the Mac to this computer's loopback
 After=network.target
 [Service]
-ExecStart=/usr/local/sbin/skerne-callback
+ExecStart=/usr/local/sbin/ravine-callback
 Restart=always
 RestartSec=1
 User=nobody
@@ -442,7 +442,7 @@ U
 # Trusts the certificate authority of this computer, which the Mac offers on its vsock port 2203
 # at every boot (a fork has its own). A Mac that offers none, or no Mac at all, leaves the boot as
 # it was. Only one PEM certificate is taken; nothing that names a private key is.
-cat > /usr/local/sbin/skerne-ca-install <<'S'
+cat > /usr/local/sbin/ravine-ca-install <<'S'
 #!/usr/bin/python3 -I
 import os
 import re
@@ -456,8 +456,8 @@ PORT = 2203
 TIMEOUT = 5
 TOTAL = 10
 MAX = 8192
-CERT = "/usr/local/share/ca-certificates/skerne-ca.crt"
-LINK = "/etc/ssl/certs/skerne-ca.pem"
+CERT = "/usr/local/share/ca-certificates/ravine-ca.crt"
+LINK = "/etc/ssl/certs/ravine-ca.pem"
 PEM = re.compile(
     rb"-----BEGIN CERTIFICATE-----\n(?:[A-Za-z0-9+/]+={0,2}\n)+-----END CERTIFICATE-----\n?"
 )
@@ -506,7 +506,7 @@ def valid(pem):
 
 
 def write_atomic(path, data):
-    tmp = os.path.join(os.path.dirname(path), ".skerne-ca.tmp")
+    tmp = os.path.join(os.path.dirname(path), ".ravine-ca.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     try:
         with os.fdopen(fd, "wb") as f:
@@ -527,12 +527,12 @@ def main():
     try:
         pem = fetch()
     except (OSError, AttributeError) as e:
-        print("skerne-ca-install: no CA offered (%s)" % e, file=sys.stderr)
+        print("ravine-ca-install: no CA offered (%s)" % e, file=sys.stderr)
         return 0
     if not pem:
         return 0
     if not valid(pem):
-        print("skerne-ca-install: not a single PEM certificate, nothing installed", file=sys.stderr)
+        print("ravine-ca-install: not a single PEM certificate, nothing installed", file=sys.stderr)
         return 1
     if not pem.endswith(b"\n"):
         pem += b"\n"
@@ -550,8 +550,8 @@ def main():
 if __name__ == "__main__":
     sys.exit(main())
 S
-chmod 755 /usr/local/sbin/skerne-ca-install
-cat > /etc/systemd/system/skerne-ca-install.service <<'U'
+chmod 755 /usr/local/sbin/ravine-ca-install
+cat > /etc/systemd/system/ravine-ca-install.service <<'U'
 [Unit]
 Description=Trust this computer's certificate authority
 DefaultDependencies=no
@@ -562,7 +562,7 @@ Conflicts=shutdown.target
 Type=oneshot
 RemainAfterExit=yes
 TimeoutStartSec=15
-ExecStart=/usr/local/sbin/skerne-ca-install
+ExecStart=/usr/local/sbin/ravine-ca-install
 NoNewPrivileges=yes
 [Install]
 WantedBy=sysinit.target
@@ -570,26 +570,26 @@ U
 
 # The environment of every login and every program started over SSH: the BROWSER command, and the
 # system's certificate bundle (which holds the computer's CA once installed) for Node.js, Python
-# and curl. /etc/environment is edited line by line; /etc/profile.d/skerne.sh is written whole.
+# and curl. /etc/environment is edited line by line; /etc/profile.d/ravine.sh is written whole.
 set_env() {
-  { grep -v "^$1=" /etc/environment 2> /dev/null || true; echo "$1=$2"; } > /etc/environment.skerne
-  chmod 644 /etc/environment.skerne
-  mv /etc/environment.skerne /etc/environment
+  { grep -v "^$1=" /etc/environment 2> /dev/null || true; echo "$1=$2"; } > /etc/environment.ravine
+  chmod 644 /etc/environment.ravine
+  mv /etc/environment.ravine /etc/environment
 }
 bundle=/etc/ssl/certs/ca-certificates.crt
-set_env BROWSER /usr/local/bin/skerne-browser
+set_env BROWSER /usr/local/bin/ravine-browser
 set_env NODE_EXTRA_CA_CERTS "$bundle"
 set_env SSL_CERT_FILE "$bundle"
 set_env REQUESTS_CA_BUNDLE "$bundle"
-cat > /etc/profile.d/skerne.sh <<P
-export BROWSER=/usr/local/bin/skerne-browser
+cat > /etc/profile.d/ravine.sh <<P
+export BROWSER=/usr/local/bin/ravine-browser
 export NODE_EXTRA_CA_CERTS=$bundle
 export SSL_CERT_FILE=$bundle
 export REQUESTS_CA_BUNDLE=$bundle
 P
-chmod 644 /etc/profile.d/skerne.sh
+chmod 644 /etc/profile.d/ravine.sh
 
 systemctl daemon-reload
-systemctl enable skerne-callback.service skerne-ca-install.service > /dev/null 2>&1
-systemctl is-enabled sshd-vsock.socket skerne-fork-identity.service skerne-callback.service skerne-ca-install.service
+systemctl enable ravine-callback.service ravine-ca-install.service > /dev/null 2>&1
+systemctl is-enabled sshd-vsock.socket ravine-fork-identity.service ravine-callback.service ravine-ca-install.service
 echo setup-done

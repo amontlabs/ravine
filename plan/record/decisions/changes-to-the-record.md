@@ -12,7 +12,7 @@ The options:
   and a line says you did. It costs the sentence "the record is never removed", which becomes "never
   by a computer".
 - Nobody, ever. The record of every computer you ever had stays on your Mac. It costs disk that only
-  grows, and the only way to remove a conversation you regret is to delete Skerne's files by hand,
+  grows, and the only way to remove a conversation you regret is to delete Ravine's files by hand,
   which leaves no trace.
 
 Recommended: only you, once the computer is gone. The promise that matters is that an agent cannot

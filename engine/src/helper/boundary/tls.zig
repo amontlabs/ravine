@@ -89,7 +89,7 @@ pub fn alertName(description: c_int) []const u8 {
 pub fn whyComputerSide(f: *const Fail) []const u8 {
     if (f.alert_received >= 0) {
         return switch (f.alert_received) {
-            // The program read Skerne's certificate and said no.
+            // The program read Ravine's certificate and said no.
             42, 43, 44, 45, 46, 48 => "certificate-refused",
             70, 71, 40 => "no-common-tls",
             121 => "encrypted-name-required",

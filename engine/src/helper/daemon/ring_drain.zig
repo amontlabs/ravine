@@ -1,5 +1,5 @@
-//! The helper's reader of the computer's report rings: the region Skerne's kernel writes in place
-//! (`vm/kernel/patches/0001` to `0008`, format version 3, magic "SILORNG3"), read by the host
+//! The helper's reader of the computer's report rings: the region Ravine's kernel writes in place
+//! (`vm/kernel/patches/0001` to `0008`, format version 3, magic "RAVNRNG3"), read by the host
 //! with no exit to it per report.
 //!
 //! Layout of the region, little endian:
@@ -18,7 +18,7 @@
 //! record with text is followed, in the same reservation, by its pieces (kind 31): flags bits 8
 //! to 15 of the record say how many, each piece's flags hold its index and how many of its 48
 //! bytes are text. A record's `drops` field holds, in bits 0 to 23, exactly how many records of
-//! its ring were dropped just before it (`SILO_F_DROPS_MORE`, 0x80, when that count reached its
+//! its ring were dropped just before it (`RAVINE_F_DROPS_MORE`, 0x80, when that count reached its
 //! limit) and, in bits 24 to 31, the host's generation its reservation saw. The host changes the
 //! generation in both heads while no vCPU runs, when it restores or forks the computer.
 //!
@@ -56,7 +56,7 @@
 
 const std = @import("std");
 
-pub const magic: u64 = 0x33474e524f4c4953; // "SILORNG3"
+pub const magic: u64 = 0x33474e524e564152; // "RAVNRNG3"
 pub const version: u32 = 3;
 pub const rec_size = 64;
 pub const rings = 2;
@@ -653,7 +653,7 @@ pub const Reader = struct {
     ///   before, not handed on yet: those before a record read are said by that record, as a
     ///   drain says them;
     /// - the drops the kernel counted in its head for a next record that will not come
-    ///   (`SILO_F_DROPS_MORE` when they reached their limit);
+    ///   (`RAVINE_F_DROPS_MORE` when they reached their limit);
     /// - a ring's worth when the head is further on than the ring holds, a forgery.
     ///
     /// The tail stays before every slot passed over: a restore the matcher refuses leaves the old
@@ -850,7 +850,7 @@ test "a region's layout is checked once, and one out of place is refused" {
     wr(u64, &bad, 64, std.math.maxInt(u64) - 63);
     try testing.expectError(error.BadRing, Layout.parse(&bad));
     bad = buf;
-    wr(u64, &bad, 0, 0x32474e524f4c4953);
+    wr(u64, &bad, 0, 0x32474e524e564152);
     try testing.expectError(error.BadMagic, Layout.parse(&bad));
     try testing.expectError(error.TooSmall, Layout.parse(buf[0..100]));
 }

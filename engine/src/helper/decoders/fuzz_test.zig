@@ -574,7 +574,7 @@ test "who runs each tool, on random lists of tools in every spelling, against a 
 // Planted: the targets catch a reader that is broken
 // ---------------------------------------------------------------------------------------------
 
-test "planted: a reader that takes a kind Skerne does not know for the program's is caught" {
+test "planted: a reader that takes a kind Ravine does not know for the program's is caught" {
     const lenient = struct {
         fn count(format: Format, request: []const u8, rnd: std.Random) anyerror!tools.Count {
             var c = try countByDecoder(format, request, rnd);

@@ -25,7 +25,7 @@ gathers a burst is the best one, and a yes still covers only the requests you sa
 ## A second question in it
 
 May a yes cover requests not sent yet, when the ask names each one? Before `aws s3 rm` deletes, it
-lists the bucket, and Skerne reads the provider's answer. An ask could say "these 500 objects" and
+lists the bucket, and Ravine reads the provider's answer. An ask could say "these 500 objects" and
 let pass a delete of each one named, and nothing else. It takes the bucket from 50 asks to 1. It
 costs a yes for requests that have not happened, which `what-an-ask-shows` does not allow today: an
 ask shows a request that waits. Not recommended yet; it is written here so it can be decided.
@@ -39,13 +39,13 @@ ask shows a request that waits. Not recommended yet; it is written here so it ca
 - Joining retries is needed for a yes to be right: without it, the AWS CLI's copy sent after its
   own 60 s timeout was listed twice, and one yes sent each of 30 deletes to AWS twice.
 - Terraform has no timeout of its own on a held request: it waited 400 s and never retried a 403.
-  On a refusal it finished every delete that did not depend on the refused one, printed Skerne's
+  On a refusal it finished every delete that did not depend on the refused one, printed Ravine's
   sentence and exited with 17 of 23 resources gone.
 - The order of the asks can hide what matters. `terraform destroy` turned S3 versioning off and
   deleted files in the first ask; the database, with `DeleteAutomatedBackups=true`, came in the
   second. The first ask can show what is likely to follow, marked as the agent's claim: the
   agent's tool call `terraform destroy` and the plan Terraform printed ("23 to destroy") are in the
-  model traffic Skerne reads (`opinion-on-an-ask`).
+  model traffic Ravine reads (`opinion-on-an-ask`).
 - Measured on 24 November 2026: `aws` and `supabase` send a held delete again after their own 60 s
   timeout, 3 and 6 times. `aws` keeps the same `amz-sdk-invocation-id` header; `supabase` sends
   nothing that ties the copies together. `research/2026-11-24-destructive-calls/details/cli-capture.md`.

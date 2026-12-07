@@ -11,9 +11,9 @@ The options:
 
 - Left out unless you say (recommended). A fork starts without the sign-in, as it starts without
   secrets. You, or a rule you set, can let it carry one. It costs you a sign-in in each fork that
-  needs one, and Skerne has to know where each agent program keeps its sign-in. For a program Skerne
-  does not know, the fork may carry it, and Skerne tells you before it makes the fork.
-- Copied, and shown first. The sign-in is copied with the disk, and Skerne tells you before the fork
+  needs one, and Ravine has to know where each agent program keeps its sign-in. For a program Ravine
+  does not know, the fork may carry it, and Ravine tells you before it makes the fork.
+- Copied, and shown first. The sign-in is copied with the disk, and Ravine tells you before the fork
   is made. It costs the promise polarzero took, that a login does not end up in a fork by accident, which
   becomes "never without you seeing it".
 - Left open for now. Nothing is decided until logins are designed as a whole. It costs a promise
@@ -28,7 +28,7 @@ named this one as the stronger.
 
 ## Where each program keeps its sign-in (24 November 2026)
 
-An agent's part, 24 November 2026. The answer needs Skerne to know where each agent program keeps its
+An agent's part, 24 November 2026. The answer needs Ravine to know where each agent program keeps its
 sign-in. This reads the shipped code of six programs on Linux. No program was signed in or run, so
 nothing here says what a provider does when two copies use the same sign-in.
 
@@ -48,10 +48,10 @@ What this changes:
 - **One file can hold the program's sign-in and your sign-ins to other services.** Claude Code
   keeps the Claude login and the tokens of every MCP server you connected (say Linear and GitHub)
   in one file. Leaving the file out of a fork leaves all of them out; keeping it keeps the Claude
-  login. Skerne cannot honour "left out unless you say" for the Claude login alone without editing
-  inside the file, which ties Skerne to its format. opencode is the same for API keys of every
+  login. Ravine cannot honour "left out unless you say" for the Claude login alone without editing
+  inside the file, which ties Ravine to its format. opencode is the same for API keys of every
   provider. The answer should say which of the two the fork gets: everything in the file left out
-  (recommended, since a token for Linear or GitHub is a secret by any other name), or Skerne edits
+  (recommended, since a token for Linear or GitHub is a secret by any other name), or Ravine edits
   the file.
 - **The device key.** Claude Code keeps a private key in `~/.claude/.device-keys.json` that registers
   the machine with the account (it is used to bind the device and to re-enrol it). A fork that
@@ -64,7 +64,7 @@ What this changes:
   failure. `fork-identity` already gives a fork a new machine identifier and name; this is one
   more reason it must be done before anything in the fork starts.
 - **Every program has a variable that moves its files.** A rule that sets `CODEX_HOME` or
-  `CLAUDE_CONFIG_DIR` to a place Skerne keeps out of copies would work for these programs without
+  `CLAUDE_CONFIG_DIR` to a place Ravine keeps out of copies would work for these programs without
   knowing their file names, but each program's default still has to be known for a user who sets
   nothing.
 
@@ -94,7 +94,7 @@ held the same expired sign-in, and each ran `claude mcp list` in turn, the fork 
   real refresh token and kept each new one. Main and the fork both stayed connected through four
   renewals.
 
-What this changes: when you let a fork carry a sign-in, the answer's own way out, Skerne should not
+What this changes: when you let a fork carry a sign-in, the answer's own way out, Ravine should not
 copy the file. It should give the fork the same placeholders and keep one real sign-in outside
 for both. One sign-in then renews in one place, so neither computer signs the other out, and
 leaving the fork stops its use at once without touching main.
@@ -117,7 +117,7 @@ An agent's part, 24 November 2026, from the research in `research/2026-11-24-age
   `ollama.com` with it: `Authorization: <public key>:<signature>`, over the method, the path and
   a time. After `ollama signin`, that key is the account's sign-in for cloud models. A fork copies
   it. A placeholder cannot stand in for it, since each request is signed afresh: kept out of the
-  computer, it would have to be held by Skerne, which signs each request, as the research on AWS
+  computer, it would have to be held by Ravine, which signs each request, as the research on AWS
   signatures did.
 - **Kiro CLI** keeps the sign-in of `kiro-cli login` in `~/.local/share/kiro-cli/data.sqlite3`,
   and its sessions in `~/.kiro/`. `KIRO_API_KEY` is the other way in.

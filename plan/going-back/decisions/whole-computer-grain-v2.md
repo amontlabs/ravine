@@ -17,7 +17,7 @@ rewound. Even in the earlier stand-in-provider check (`conversation-resumes-in-a
 `thread-id` and `prompt_cache_key`.
 
 `whole-computer-grain` promised that a restore or a fork "returns the disk and the conversations to
-the same moment." From Skerne's position outside the virtual machine (`one-position`), Skerne's core
+the same moment." From Ravine's position outside the virtual machine (`one-position`), Ravine's core
 controls the virtual disk and knows nothing about individual agent programs (`mechanism-or-use`), so
 it cannot enforce conversation rewind when state lives off-disk or depends on vendor-side session
 identifiers.
@@ -25,28 +25,28 @@ identifiers.
 The options:
 
 - Promise whole-disk consistency only, and later memory, strictly agnostic to agent programs
-  (recommended). Skerne's core guarantees a consistent disk at one moment across restores and forks,
+  (recommended). Ravine's core guarantees a consistent disk at one moment across restores and forks,
   and will extend that machine-level guarantee to memory once `checkpoints-with-memory` is built.
   Conversation files kept purely on that disk rewind naturally as part of the disk. Remote or synced
   conversation state and agent-program-specific session-id rewriting or conversation forking belong
-  in optional adapters or extensions rather than in Skerne's core. It costs a narrower promise. An
-  agent program that syncs sessions remotely does not rewind or branch cleanly from Skerne's core
+  in optional adapters or extensions rather than in Ravine's core. It costs a narrower promise. An
+  agent program that syncs sessions remotely does not rewind or branch cleanly from Ravine's core
   alone, so it needs an optional adapter or extension, or a fresh conversation after a restore or
   fork.
-- Keep `whole-computer-grain` and make Skerne's core rewrite agent-program session state on restore
-  and fork. Skerne's core would inspect each agent program's on-disk session files or traffic to mint
+- Keep `whole-computer-grain` and make Ravine's core rewrite agent-program session state on restore
+  and fork. Ravine's core would inspect each agent program's on-disk session files or traffic to mint
   new session ids, truncate synced history or call vendor APIs to fork remote conversations. It
-  costs coupling Skerne's core to undocumented internal formats and vendor protocols that break across
+  costs coupling Ravine's core to undocumented internal formats and vendor protocols that break across
   agent-program updates, working against `mechanism-or-use` and `documented-surfaces`. It also fails
-  for any vendor without a server-side rewind or fork API, and for any agent program Skerne does not
+  for any vendor without a server-side rewind or fork API, and for any agent program Ravine does not
   know.
-- Keep `whole-computer-grain` as written without building core session rewriting. Skerne continues to
+- Keep `whole-computer-grain` as written without building core session rewriting. Ravine continues to
   promise that restores and forks return both the disk and the conversations to the same moment,
   while rewinding only the disk. It costs a promise that breaks mid-task whenever an agent program
   syncs sessions remotely or keys server-side state on the copied `session_id`.
 
 Recommended: promise whole-disk consistency only, and later memory, strictly agnostic to agent
-programs. Skerne's core should promise only what its position outside the virtual machine can
+programs. Ravine's core should promise only what its position outside the virtual machine can
 actually enforce, and leave agent-program-specific conversation handling to optional adapters or
 extensions.
 

@@ -1,6 +1,6 @@
 {
   "name": "Your agent programs in a computer",
-  "what": "Any agent program runs in a computer unmodified, including one Skerne does not offer to install. Skerne works with a program only through its documented surfaces, and disguises nothing. The programs Skerne offers, and what it knows of each (such as where it keeps its login and its sessions, where it reads instructions and skills, how it takes a conversation up again), are data.",
+  "what": "Any agent program runs in a computer unmodified, including one Ravine does not offer to install. Ravine works with a program only through its documented surfaces, and disguises nothing. The programs Ravine offers, and what it knows of each (such as where it keeps its login and its sessions, where it reads instructions and skills, how it takes a conversation up again), are data.",
   "needs": [
     "unmodified-agent-programs",
     "documented-surfaces",

@@ -2,7 +2,7 @@
 
 ## The choice
 
-When a visitor opens `skerne.dev/workshop`, the earlier three-view layout (`Map`, `Features`, `Technical`) repeated the architecture across an SVG map, six feature pillars, and four prose cards on Technical, and grouped unrelated parts together (`Record & rewind`, `Rules & extensions`).
+When a visitor opens `ravine.amontlabs.com/workshop`, the earlier three-view layout (`Map`, `Features`, `Technical`) repeated the architecture across an SVG map, six feature pillars, and four prose cards on Technical, and grouped unrelated parts together (`Record & rewind`, `Rules & extensions`).
 
 Options:
 - **Keep three views (`Map`, `Features`, `Technical`).** Leaves duplicate entry points for the same capabilities and keeps a separate SVG diagram that clashes with the home page's particle sculpture.

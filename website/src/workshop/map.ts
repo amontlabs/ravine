@@ -1,6 +1,6 @@
-// The 13 plan parts that populate Skerne's interactive 7-area architecture sculpture.
+// The 13 plan parts that populate Ravine's interactive 7-area architecture sculpture.
 
-export const SKERNE_MAP_PARTS = [
+export const RAVINE_MAP_PARTS = [
   'views',
   'engine',
   'extensions',
@@ -16,10 +16,10 @@ export const SKERNE_MAP_PARTS = [
   'checking',
 ] as const;
 
-export type SkerneMapPartId = (typeof SKERNE_MAP_PARTS)[number];
+export type RavineMapPartId = (typeof RAVINE_MAP_PARTS)[number];
 
-/** True when a plan contains every part represented on Skerne's architecture sculpture. */
-export function hasSkerneMap(partIds: readonly string[]): boolean {
+/** True when a plan contains every part represented on Ravine's architecture sculpture. */
+export function hasRavineMap(partIds: readonly string[]): boolean {
   const set = new Set(partIds);
-  return SKERNE_MAP_PARTS.every((id) => set.has(id));
+  return RAVINE_MAP_PARTS.every((id) => set.has(id));
 }

@@ -24,7 +24,7 @@ case "$1" in
     shift
     vm_ssh kb 'mkdir -p kit k && rm -rf kit/*' < /dev/null
     tar -C "$R/kernel" -cf - . | vm_ssh kb 'tar -C kit -xf -'
-    vm_ssh kb 'cat > kit/silo.config' < "$R/../2026-11-30-silo-kernel-benchmark/kernel/silo.config"
+    vm_ssh kb 'cat > kit/silo.config' < "$R/../2026-11-30-ravine-kernel-benchmark/kernel/silo.config"
     vm_ssh kb '[ -f k/linux-6.12.119.tar.xz ]' < /dev/null || vm_ssh kb 'cat > k/linux-6.12.119.tar.xz' < "$B/src/linux-6.12.119.tar.xz"
     vm_ssh kb "bash kit/build.sh \$HOME/k \$HOME/kit $*" < /dev/null
     mkdir -p "$B/kern"

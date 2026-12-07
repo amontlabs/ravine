@@ -8,9 +8,9 @@ want to watch it in a window on your Mac, as you would a macOS computer.
 The options:
 
 - The computer's own screen, in a native window (recommended). The virtual machine hands each frame
-  of its screen to Skerne, and the app draws it. It needs a desktop in the computer and nothing else
+  of its screen to Ravine, and the app draws it. It needs a desktop in the computer and nothing else
   running there, and it uses no network. It costs building: the window, a cursor that moves without
-  lag and a resolution that follows the window are Skerne's to write, with patches that are not in
+  lag and a resolution that follows the window are Ravine's to write, with patches that are not in
   libkrun yet. Sound and GPU drawing are left out at first.
 - A remote-desktop server inside the computer. A VNC or RDP server runs in the fork and a viewer
   shows it. It works with tools that exist today. It costs a program inside that an agent with full
@@ -24,7 +24,7 @@ to stay consistent. How well it works is to find out by a trial before the Linux
 To find out. A macOS computer's screen is native.
 
 - A Linux computer needs a desktop in the computer. libkrun hands over each frame; the window is
-  Skerne's to draw.
-- The Mac window, a hardware cursor and resizing are Skerne's to build. steamac, an open-source
+  Ravine's to draw.
+- The Mac window, a hardware cursor and resizing are Ravine's to build. steamac, an open-source
   project running SteamOS on libkrun on a Mac, carries patches for most of it. Facts as of
   19 November 2026, from [the research in the notes of `linux-vm-engine`](linux-vm-engine.md).

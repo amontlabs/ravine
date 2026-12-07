@@ -1,6 +1,6 @@
 {
   "asks": "What becomes of a package installed by hand?",
-  "answer": "A package installed by hand and absent from the computer's recipe is \"only here\". Skerne offers to add it to the recipe.",
+  "answer": "A package installed by hand and absent from the computer's recipe is \"only here\". Ravine offers to add it to the recipe.",
   "needs": [
     "what-would-bring-it-back"
   ],

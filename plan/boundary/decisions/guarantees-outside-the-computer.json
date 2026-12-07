@@ -1,5 +1,5 @@
 {
-  "asks": "Where is what Skerne guarantees done?",
-  "answer": "Every property of kind safety or liveness is kept by parts of Skerne that run outside the computer. None of it rests on a prompt, on the agent program's own checks, or on the probe, which runs inside and gives only reports. A property whose check passes only when the inside cooperates is not kept: each one that a program inside the computer could break is checked by a hostile test, with a program that has root inside the computer.",
+  "asks": "Where is what Ravine guarantees done?",
+  "answer": "Every property of kind safety or liveness is kept by parts of Ravine that run outside the computer. None of it rests on a prompt, on the agent program's own checks, or on the probe, which runs inside and gives only reports. A property whose check passes only when the inside cooperates is not kept: each one that a program inside the computer could break is checked by a hostile test, with a program that has root inside the computer.",
   "verdict": "take"
 }

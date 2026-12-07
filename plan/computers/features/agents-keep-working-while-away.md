@@ -3,7 +3,7 @@
 ## The choice
 
 An agent's part, 24 November 2026. You start Claude Code and Codex in main at 23:00 and close the
-terminal. At 07:00 you run `ssh main.keep` and find both still at work, or `skerne` tells you the Mac
+terminal. At 07:00 you run `ssh main.keep` and find both still at work, or `ravine` tells you the Mac
 slept from 01:12 to 06:40 because its lid was closed.
 
 The options:

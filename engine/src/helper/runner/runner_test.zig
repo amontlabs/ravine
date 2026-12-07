@@ -1,7 +1,7 @@
 //! The managed helper and the prep boot against a stand-in libkrun (`krun.Lib.fromTable`): every
 //! object it hands out is counted and freed, its machine runs until the helper asks it to stop,
 //! and its disk's write hook is driven as the guest's writes would drive libkrun's. The helper's
-//! control socket is reached as the engine, a monitor and `skerne proxy` reach it.
+//! control socket is reached as the engine, a monitor and `ravine proxy` reach it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -342,12 +342,12 @@ const Fake = struct {
         .krun_vmm_builder_payload = builder_payload,
         .krun_vmm_builder_devices = builder_devices,
         .krun_vmm_builder_shutdown_support = builder_shutdown,
-        .krun_vmm_builder_silo_ring = builder_ring,
+        .krun_vmm_builder_ravine_ring = builder_ring,
         .krun_vmm_builder_build = builder_build,
         .krun_vmm_builder_destroy = destroy,
         .krun_vmm_handle = vmm_handle,
-        .krun_vmm_silo_ring_address = ring_addr,
-        .krun_vmm_silo_ring_size = ring_len,
+        .krun_vmm_ravine_ring_address = ring_addr,
+        .krun_vmm_ravine_ring_size = ring_len,
         .krun_vmm_run = vmm_run,
         .krun_vmm_destroy = destroy,
         .krun_vmm_handle_pause_wait = pause_wait,
@@ -709,7 +709,7 @@ test "a managed helper boots its machine as the engine starts it, answers status
     try lib.close();
 }
 
-test "connect hands skerne proxy a connection to the guest's SSH, and refuses every other port" {
+test "connect hands ravine proxy a connection to the guest's SSH, and refuses every other port" {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     var run: Running = undefined;
@@ -803,7 +803,7 @@ test "a secret attached reaches the boundary with its placeholder, and is wiped 
     {
         const cfg = &run.r.net.shared.?.policies.current.cfg;
         try testing.expectEqual(@as(usize, 1), cfg.secrets.len);
-        try testing.expectEqualStrings("skerne-secret-0000000000000005", cfg.secrets[0].placeholder);
+        try testing.expectEqualStrings("ravine-secret-0000000000000005", cfg.secrets[0].placeholder);
         try testing.expectEqualStrings(value, cfg.secrets[0].value);
         try testing.expectEqualStrings("anthropic", cfg.secrets[0].name);
         try testing.expectEqual(@as(usize, 6), cfg.secrets[0].places.len);
@@ -813,7 +813,7 @@ test "a secret attached reaches the boundary with its placeholder, and is wiped 
     try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 6, .hosts = &.{"api.openai.com"}, .value = "sk-proj-also-not-real", .placeholder = "sk-proj-PLACEHOLDER" } }));
     try testing.expectEqual(@as(usize, 2), run.r.net.shared.?.policies.current.cfg.secrets.len);
     // A placeholder that holds another is refused, and its value is not kept.
-    try expectErr(.refused, try ask(run.r, .{ .attach_secret = .{ .id = 7, .hosts = &.{"example.com"}, .value = "v7-value", .placeholder = "skerne-secret-0000000000000005-x" } }));
+    try expectErr(.refused, try ask(run.r, .{ .attach_secret = .{ .id = 7, .hosts = &.{"example.com"}, .value = "v7-value", .placeholder = "ravine-secret-0000000000000005-x" } }));
     try testing.expect(!run.r.vault.holds(7));
     try testing.expectEqual(@as(usize, 2), run.r.net.shared.?.policies.current.cfg.secrets.len);
 
@@ -900,14 +900,14 @@ test "a checkpoint keeps the disk as it was, and a fork of it gets that disk, sc
     try run.stop();
 }
 
-test "a fork's token puts skerne.fork on its kernel line" {
+test "a fork's token puts ravine.fork on its kernel line" {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
     try sys.writeFileAtomic(w.dir(), "fork.token", "00ff00ff00ff00ff\n");
     var run: Running = undefined;
     try run.start(&w, 1);
     defer run.end();
-    try testing.expectEqualStrings(krun.default_cmdline ++ " skerne.fork=00ff00ff00ff00ff", Fake.cmdline_buf[0..Fake.cmdline_len]);
+    try testing.expectEqualStrings(krun.default_cmdline ++ " ravine.fork=00ff00ff00ff00ff", Fake.cmdline_buf[0..Fake.cmdline_len]);
     try run.stop();
 }
 
@@ -1138,7 +1138,7 @@ test "a detach the boundary failed is no detach: its retry applies again, and on
         if (fault == error.Failed) {
             // The boundary still holds the value: so does the helper, for the retry.
             try testing.expectEqualStrings("value-five-0123456789", heldValue(run.r, 5).?);
-            try testing.expectEqualStrings("value-five-0123456789", boundaryValue(run.r, "skerne-secret-0000000000000005").?);
+            try testing.expectEqualStrings("value-five-0123456789", boundaryValue(run.r, "ravine-secret-0000000000000005").?);
         } else {
             // In force at the boundary but not acknowledged: the helper keeps it until a retry
             // succeeds.
@@ -1148,7 +1148,7 @@ test "a detach the boundary failed is no detach: its retry applies again, and on
     }
     try expectOk(try ask(run.r, .{ .detach_secret = .{ .id = 5 } }));
     try testing.expect(heldValue(run.r, 5) == null);
-    try testing.expect(boundaryValue(run.r, "skerne-secret-0000000000000005") == null);
+    try testing.expect(boundaryValue(run.r, "ravine-secret-0000000000000005") == null);
     try run.stop();
 }
 
@@ -1181,10 +1181,10 @@ test "a new value for a secret the boundary refused leaves the old one held, at 
     run.r.net.test_faults = 1;
     try expectErr(.failed, try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "second-value-0123456789" } }));
     try testing.expectEqualStrings("first-value-0123456789", heldValue(run.r, 5).?);
-    try testing.expectEqualStrings("first-value-0123456789", boundaryValue(run.r, "skerne-secret-0000000000000005").?);
+    try testing.expectEqualStrings("first-value-0123456789", boundaryValue(run.r, "ravine-secret-0000000000000005").?);
     try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "second-value-0123456789" } }));
     try testing.expectEqualStrings("second-value-0123456789", heldValue(run.r, 5).?);
-    try testing.expectEqualStrings("second-value-0123456789", boundaryValue(run.r, "skerne-secret-0000000000000005").?);
+    try testing.expectEqualStrings("second-value-0123456789", boundaryValue(run.r, "ravine-secret-0000000000000005").?);
     try run.stop();
 }
 
@@ -1284,10 +1284,10 @@ test "a secret whose attach timed out is held at the boundary, and a detach of i
     try expectErr(.failed, try ask(run.r, .{ .attach_secret = .{ .id = 8, .hosts = &.{"api.anthropic.com"}, .value = "value-eight-0123456789" } }));
     // In force at the boundary, not acknowledged: the helper never took it.
     try testing.expect(heldValue(run.r, 8) == null);
-    try testing.expectEqualStrings("value-eight-0123456789", boundaryValue(run.r, "skerne-secret-0000000000000008").?);
+    try testing.expectEqualStrings("value-eight-0123456789", boundaryValue(run.r, "ravine-secret-0000000000000008").?);
     // The engine detaches it: the boundary lets go of the value before the answer.
     try expectOk(try ask(run.r, .{ .detach_secret = .{ .id = 8 } }));
-    try testing.expect(boundaryValue(run.r, "skerne-secret-0000000000000008") == null);
+    try testing.expect(boundaryValue(run.r, "ravine-secret-0000000000000008") == null);
     // Once it is out, a detach again has nothing to do.
     try expectOk(try ask(run.r, .{ .wipe_secret = .{ .id = 8 } }));
     try run.stop();

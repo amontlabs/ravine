@@ -1269,7 +1269,7 @@ test "a flush, a lock and an atomic write" {
     var dir_buf: PathBuf = undefined;
     var bytes: [8]u8 = undefined;
     try randomBytes(&bytes);
-    const dir = try pathZ(&dir_buf, "/tmp/skerne-sys-{x}", .{std.mem.readInt(u64, &bytes, .little)});
+    const dir = try pathZ(&dir_buf, "/tmp/ravine-sys-{x}", .{std.mem.readInt(u64, &bytes, .little)});
     try mkdirPrivate(dir);
     defer _ = c.rmdir(dir.ptr);
     try writeFileAtomic(dir, "f", "hello");
@@ -1297,7 +1297,7 @@ test "a directory that cannot be read is neither missing nor empty" {
     var dir_buf: PathBuf = undefined;
     var bytes: [8]u8 = undefined;
     try randomBytes(&bytes);
-    const dir = try pathZ(&dir_buf, "/tmp/skerne-list-{x}", .{std.mem.readInt(u64, &bytes, .little)});
+    const dir = try pathZ(&dir_buf, "/tmp/ravine-list-{x}", .{std.mem.readInt(u64, &bytes, .little)});
     try mkdirPrivate(dir);
     defer _ = c.rmdir(dir.ptr);
     const empty = try listDir(std.testing.allocator, dir);
@@ -1321,7 +1321,7 @@ test "a directory read for named files stops at the first other entry and follow
     var dir_buf: PathBuf = undefined;
     var bytes: [8]u8 = undefined;
     try randomBytes(&bytes);
-    const dir = try pathZ(&dir_buf, "/tmp/skerne-among-{x}", .{std.mem.readInt(u64, &bytes, .little)});
+    const dir = try pathZ(&dir_buf, "/tmp/ravine-among-{x}", .{std.mem.readInt(u64, &bytes, .little)});
     try mkdirPrivate(dir);
     defer {
         if (listDir(gpa, dir)) |left| {
@@ -1393,7 +1393,7 @@ test "a file, a directory and a link read the same through a path and through a 
     var dir_buf: PathBuf = undefined;
     var bytes: [8]u8 = undefined;
     try randomBytes(&bytes);
-    const dir = try pathZ(&dir_buf, "/tmp/skerne-stat-{x}", .{std.mem.readInt(u64, &bytes, .little)});
+    const dir = try pathZ(&dir_buf, "/tmp/ravine-stat-{x}", .{std.mem.readInt(u64, &bytes, .little)});
     try mkdirPrivate(dir);
     defer _ = c.rmdir(dir.ptr);
     try writeFileAtomic(dir, "f", "hello");
@@ -1450,7 +1450,7 @@ test "a directory is locked once, through any descriptor of it, and released whe
     var dir_buf: PathBuf = undefined;
     var bytes: [8]u8 = undefined;
     try randomBytes(&bytes);
-    const dir = try pathZ(&dir_buf, "/tmp/skerne-dirlock-{x}", .{std.mem.readInt(u64, &bytes, .little)});
+    const dir = try pathZ(&dir_buf, "/tmp/ravine-dirlock-{x}", .{std.mem.readInt(u64, &bytes, .little)});
     try mkdirPrivate(dir);
     defer _ = c.rmdir(dir.ptr);
     const a = try openDir(dir);
@@ -1507,7 +1507,7 @@ test "a file written only when none is there never replaces one, and leaves no n
     var dir_buf: PathBuf = undefined;
     var bytes: [8]u8 = undefined;
     try randomBytes(&bytes);
-    const dir = try pathZ(&dir_buf, "/tmp/skerne-sys-{x}", .{std.mem.readInt(u64, &bytes, .little)});
+    const dir = try pathZ(&dir_buf, "/tmp/ravine-sys-{x}", .{std.mem.readInt(u64, &bytes, .little)});
     try mkdirPrivate(dir);
     defer _ = c.rmdir(dir.ptr);
     var f_buf: PathBuf = undefined;

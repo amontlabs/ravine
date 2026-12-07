@@ -4,7 +4,7 @@
 
 An agent's part, 30 November 2026. You have `dev-box` running, `fix-auth` forked from `dev-box` #39,
 `try-bun` forked from `dev-box` #40, and `dev-box` was restored past a bad migration whose
-pre-restore checkpoint still sits in history. You open Skerne to answer anything actively blocked
+pre-restore checkpoint still sits in history. You open Ravine to answer anything actively blocked
 waiting on you, see where every computer stands, or review and revert a recent change.
 
 The options:

@@ -1,28 +1,28 @@
 ## The choice
 
-An agent's part, 22 November 2026. You install Skerne and start Claude Code in main. Its first call to
-its model provider is refused, because no rule allows that host. This entry said that Skerne works
+An agent's part, 22 November 2026. You install Ravine and start Claude Code in main. Its first call to
+its model provider is refused, because no rule allows that host. This entry said that Ravine works
 with no setting touched, and a promise in force says that no rule means deny.
 
 The options:
 
-- Skerne proposes, you say yes (recommended). The first run shows the few rules your agent program
+- Ravine proposes, you say yes (recommended). The first run shows the few rules your agent program
   needs, such as its model provider, and switches them on with one yes. It costs you that click, and
-  Skerne can no longer say it works with no setting touched. It still says no account, no sign-up and
+  Ravine can no longer say it works with no setting touched. It still says no account, no sign-up and
   no key.
-- Those rules ship switched on. Skerne works with nothing touched. It costs the closed fresh install,
+- Those rules ship switched on. Ravine works with nothing touched. It costs the closed fresh install,
   since something is allowed out before you said anything.
 - Nothing until you write rules. A fresh install stays fully closed. It costs you writing the first
   rules yourself before any agent works.
 
-Recommended: Skerne proposes, you say yes. One yes keeps a fresh install closed until you say so, and
+Recommended: Ravine proposes, you say yes. One yes keeps a fresh install closed until you say so, and
 it costs you a single click.
 
 ## Found by an audit, 22 November 2026
 
-An agent's part. This says Skerne works with no setting touched, but no rule means deny
+An agent's part. This says Ravine works with no setting touched, but no rule means deny
 (`deny-beats-hold-beats-allow`, in force). On the first run the agent program in main calls its
-model provider, no rule allows the host, and no agent works. The audit proposes: "Skerne needs no
+model provider, no rule allows the host, and no agent works. The audit proposes: "Ravine needs no
 account, no sign-up and no key. The first run proposes the rules main needs to reach the provider of
 the agent program you chose, and they are switched on with your yes."
 `proposed-rule-changes-nothing` already covers the yes.

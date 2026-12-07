@@ -3,9 +3,9 @@
 ## The choice
 
 An agent's part, 27 November 2026. polarzero wants extensions at the boundary to be "super easy"
-to write, and gave one to ship with Skerne: "simulate crypto transactions with guillotine/tevm and
+to write, and gave one to ship with Ravine: "simulate crypto transactions with guillotine/tevm and
 hold outbound request for your review if you're getting rekt". A program in main sends
-`eth_sendRawTransaction` to `mainnet.infura.io`. `what-wakes-an-extension` says Skerne asks the
+`eth_sendRawTransaction` to `mainnet.infura.io`. `what-wakes-an-extension` says Ravine asks the
 extension about a request that waits. No entry says what the extension is handed, and without the
 body it cannot know which transaction is leaving.
 
@@ -19,7 +19,7 @@ The options:
 
 - The body when a rule of the manifest asks to read the host (recommended). The manifest shows the
   hosts before you install it, as it shows every rule. `ending-the-encrypted-connection` already
-  reads "a host a rule asks to read". It costs Skerne's certificate on one more host, and a program
+  reads "a host a rule asks to read". It costs Ravine's certificate on one more host, and a program
   that pins its own certificate fails there.
 - Never the body. The extension sees the host and the sizes. It costs the transaction guard, and
   every extension that needs to know what a request does.

@@ -21,7 +21,7 @@ agents on a macOS screen first, and both are worth having without it.
 ## Notes
 
 From the list of smaller features polarzero put on the roadmap on 21 November 2026. polarzero's
-words on the list are in `what-ships-with-skerne`.
+words on the list are in `what-ships-with-ravine`.
 
 The need: the code and the agent are on Linux, and what must be tried runs only on macOS.
 
@@ -34,4 +34,4 @@ The need: the code and the agent are on Linux, and what must be tried runs only 
 - Apple allows two macOS computers running on one Mac. With a macOS main, the screen is main's or
   that of one macOS fork, and the agents in main may be using main's screen (`when-a-fork-is-made`).
 - How the iOS simulator is reached without the whole screen is to find out.
-- It is a channel, so it is part of Skerne and not an extension.
+- It is a channel, so it is part of Ravine and not an extension.

@@ -1,6 +1,6 @@
 {
   "asks": "What makes an extension a classifier?",
-  "answer": "An extension that answers from a fixed list is a classifier. So is a pattern or a small function of Skerne's own that runs inside Skerne and gives its opinion from such a list. A classifier reads the record and the opinions you gave. \"Classifier\" is not the name for all extensions.",
+  "answer": "An extension that answers from a fixed list is a classifier. So is a pattern or a small function of Ravine's own that runs inside Ravine and gives its opinion from such a list. A classifier reads the record and the opinions you gave. \"Classifier\" is not the name for all extensions.",
   "needs": [
     "extension-manifest",
     "built-in-classifiers-run-inside"
@@ -12,7 +12,7 @@
     {
       "in": "words",
       "word": "classifier",
-      "means": "A pattern or a function inside Skerne, or an extension, that gives its opinion as a value from a fixed list.",
+      "means": "A pattern or a function inside Ravine, or an extension, that gives its opinion as a value from a fixed list.",
       "not": [
         "judge",
         "labeler"

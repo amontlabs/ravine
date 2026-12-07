@@ -1,6 +1,6 @@
 {
   "name": "An alert on a run stuck too long",
-  "what": "You set how long a run may stay stuck. Skerne alerts you when a run passes that time.",
+  "what": "You set how long a run may stay stuck. Ravine alerts you when a run passes that time.",
   "needs": [
     "how-each-run-is-going",
     "precautions-you-set",
@@ -8,6 +8,6 @@
   ],
   "suggest": {
     "verdict": "drop",
-    "why": "It is one precaution among those you set, on an opinion Skerne already gives, so it belongs in that feature as a ready-made example and not as a feature of its own."
+    "why": "It is one precaution among those you set, on an opinion Ravine already gives, so it belongs in that feature as a ready-made example and not as a feature of its own."
   }
 }

@@ -22,7 +22,7 @@ How far behind main falls is the length of the sleep, to the millisecond in the 
 The options:
 
 - The helper sets main's clock, when the Mac wakes and every minute (recommended). The helper
-  already has a way into main with Skerne's key and `sudo` (#370, step 2). On a wake it runs
+  already has a way into main with Ravine's key and `sudo` (#370, step 2). On a wake it runs
   `sudo date` there. Every minute it reads main's clock and sets it when it is more than a second
   off. It costs one command in main a minute, and a clock that jumps forward once after each
   sleep. An agent with `sudo` in main can still change main's clock; the helper puts it back
@@ -49,4 +49,4 @@ every 5 minutes, and on a wake. #382 lists it as gap 5. The note of the integrat
 
 The wake is seen on the Mac by `NSWorkspace.didWakeNotification`, or by the growth of
 `mach_continuous_time` over `mach_absolute_time`, the pair #370 already reads to write a sleep in
-the record. A step of main's clock is a control fact with author `skerne`.
+the record. A step of main's clock is a control fact with author `ravine`.

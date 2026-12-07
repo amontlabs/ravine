@@ -23,13 +23,13 @@ An agent's part, 24 November 2026. The error at the budget's limit answers the p
 request to its model. How Claude Code 2.1.331 and Codex 0.172.0 take each status is measured in
 `how-a-hold-ends`, in the boundary part. In short:
 
-- Claude Code sends a 402 once and shows "API Error: 402" with Skerne's words. 402 means payment
+- Claude Code sends a 402 once and shows "API Error: 402" with Ravine's words. 402 means payment
   required, which is what a budget at its limit is. It tries a 429 or a 5xx again and again, and
   shows a 403 as a failed sign-in.
 - Codex sends a 402 six times, then shows it. It sends a 400 with a plain-text body once and shows
   the words as they are. A `response.failed` with the code `insufficient_quota` is also sent once,
   but Codex then shows its own words, "Quota exceeded. Check your plan and billing details.", which
-  point you to OpenAI's billing instead of Skerne's budget.
+  point you to OpenAI's billing instead of Ravine's budget.
 
 So the error is 402 for Claude Code and 400 with plain text for Codex. Each retry the program
 makes anyway must get the same error at once.
@@ -38,7 +38,7 @@ makes anyway must get the same error at once.
 
 An agent's part, 24 November 2026. Measured on eight agent programs; the table is in the notes of
 `how-a-hold-ends`. With a 403 that says the budget is reached, Cline, Goose, Gemini CLI, Codex and
-Aider showed Skerne's sentence. Claude Code, Qwen Code and OpenCode retried for the whole minute and
+Aider showed Ravine's sentence. Claude Code, Qwen Code and OpenCode retried for the whole minute and
 showed nothing. So the error the program gets is not enough to tell you: the alert in the app is
 what says the budget is reached, and the record holds each retry as a refused request.
 
@@ -47,8 +47,8 @@ what says the budget is reached, and the record holds each retry as a refused re
 An agent's part, 24 November 2026, from the research in `research/2026-11-24-agent-programs-follow-ups`. This refines the section above.
 
 A stand-in refused every model request, and only those, with one status in the provider's own error
-shape and the sentence "Skerne: this computer's budget is reached. Raise it in the Skerne app." Calls
-that are not model requests failed as they would without Skerne. Eight programs, 45 seconds each, on
+shape and the sentence "Ravine: this computer's budget is reached. Raise it in the Ravine app." Calls
+that are not model requests failed as they would without Ravine. Eight programs, 45 seconds each, on
 Linux.
 
 - **400 was the only status every program stopped on and showed.** With
@@ -65,7 +65,7 @@ Linux.
   stand-in that refused every request to the host, its sign-in and settings calls included. The
   likely cause of the difference is that, not the status.
 
-So a refused metered request could answer 400 with Skerne's sentence in the provider's error shape,
+So a refused metered request could answer 400 with Ravine's sentence in the provider's error shape,
 and the user would read it in the program, as well as in the app. A 400 says "your request is
 wrong", which is not true of a budget, and a program may one day react to it by changing the
 request. That is the cost. The alert in the app stays what tells you for sure.
@@ -73,9 +73,9 @@ request. That is the cost. The alert in the app stays what tells you for sure.
 ## The refusal under a real budget (24 November 2026)
 
 An agent's part, 24 November 2026, from `research/2026-11-24-spend-budgets`. The sections above used a stand-in that refused
-every model request. Here Skerne's boundary prototype counted real calls and refused at the limit,
-with 400 in each provider's shape and the sentence "Skerne: this computer's budget of $3.00 is
-reached ($4.44 spent). Raise it in the Skerne app to go on."
+every model request. Here Ravine's boundary prototype counted real calls and refused at the limit,
+with 400 in each provider's shape and the sentence "Ravine: this computer's budget of $3.00 is
+reached ($4.44 spent). Raise it in the Ravine app to go on."
 
 - Claude Code, Codex and Gemini CLI each stopped on the first refusal it got, and printed the
   sentence. Claude Code's subagents that were refused failed, and the main agent stopped at its

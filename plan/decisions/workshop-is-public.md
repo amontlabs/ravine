@@ -19,7 +19,7 @@ verdicts stay yours.
 
 Decided on 16 November 2026, in these words:
 
-> The Workshop is a public page of skerne.dev that shows the plan as a map of the
+> The Workshop is a public page of ravine.amontlabs.com that shows the plan as a map of the
 > product's parts. polarzero decides there; anyone signed in with GitHub can comment, vote and
 > suggest features. Visitors see the plan; the decisions are shown to polarzero only.
 

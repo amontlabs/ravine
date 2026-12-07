@@ -1,5 +1,5 @@
 From 32d9ca2dfdab5b1b4359613f6b843094d202ae74 Mon Sep 17 00:00:00 2001
-From: silo-research <noreply@anthropic.com>
+From: ravine-research <noreply@anthropic.com>
 Date: Wed, 25 Nov 2026 14:01:04 +0000
 Subject: [PATCH 02/14] forwarder: do not forward pings to link-local addresses
 

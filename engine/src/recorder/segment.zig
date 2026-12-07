@@ -1,12 +1,10 @@
 //! The record's file format, version 1 (`record-file-format`, `formats-carry-versions`).
 //!
-//! A scope's record is a run of segments `000001.skernerec`, `000002.skernerec`, ... (legacy
-//! `000001.silorec` segments remain readable without rewriting). Each starts with a header of
-//! 128 bytes:
+//! A scope's record is a run of segments `000001.ravinerec`, `000002.ravinerec`, ... Each starts
+//! with a header of 128 bytes:
 //!
 //! ```
-//!   0  magic "SKRNREC\0"        8  format u16 = 1        10  compression u8 = 0   11  reserved [5]
-//!      (or legacy "SILOREC\0")
+//!   0  magic "RAVNREC\0"        8  format u16 = 1        10  compression u8 = 0   11  reserved [5]
 //!  16  computer u64            24  segment u32           28  reserved [4]
 //!  32  first_seq u64           40  prev [32]             72  reserved [24]
 //!  96  SHA-256 of bytes 0..96
@@ -22,9 +20,7 @@ const std = @import("std");
 const api = @import("engine").api;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-pub const magic = "SKRNREC\x00".*;
-/// Frozen v1 magic still accepted when reading older segments (`old-records-stay-readable`).
-pub const legacy_magic = "SILOREC\x00".*;
+pub const magic = "RAVNREC\x00".*;
 pub const header_size = 128;
 pub const format_version: u16 = 1;
 pub const formats_read = [_]u16{1};
@@ -61,7 +57,7 @@ pub fn decodeHeader(bytes: *const [header_size]u8) HeaderError!Header {
     var sum: [32]u8 = undefined;
     Sha256.hash(bytes[0..96], &sum, .{});
     if (!std.mem.eql(u8, &sum, bytes[96..128])) return error.Damaged;
-    if (!std.mem.eql(u8, bytes[0..8], &magic) and !std.mem.eql(u8, bytes[0..8], &legacy_magic)) return error.Damaged;
+    if (!std.mem.eql(u8, bytes[0..8], &magic)) return error.Damaged;
     const format = std.mem.readInt(u16, bytes[8..10], .little);
     if (std.mem.indexOfScalar(u16, &formats_read, format) == null) return error.VersionUnsupported;
     if (bytes[10] != compression_none) return error.VersionUnsupported;
@@ -77,33 +73,15 @@ pub fn decodeHeader(bytes: *const [header_size]u8) HeaderError!Header {
 }
 
 pub fn segmentName(buf: *[32]u8, segment: u32) []const u8 {
-    return std.fmt.bufPrint(buf, "{d:0>6}.skernerec", .{segment}) catch |err| switch (err) {
+    return std.fmt.bufPrint(buf, "{d:0>6}.ravinerec", .{segment}) catch |err| switch (err) {
         error.NoSpaceLeft => buf[0..0],
     };
 }
 
-pub fn legacySegmentName(buf: *[32]u8, segment: u32) []const u8 {
-    return std.fmt.bufPrint(buf, "{d:0>6}.silorec", .{segment}) catch |err| switch (err) {
-        error.NoSpaceLeft => buf[0..0],
-    };
-}
-
-pub fn segmentNameFor(buf: *[32]u8, segment: u32, legacy: bool) []const u8 {
-    return if (legacy) legacySegmentName(buf, segment) else segmentName(buf, segment);
-}
-
-pub fn isLegacySegmentName(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, ".silorec");
-}
-
-/// The number of a segment's file name (`.skernerec` or legacy `.silorec`), or null for any other name.
+/// The number of a segment's file name (`.ravinerec`), or null for any other name.
 pub fn segmentNumber(name: []const u8) ?u32 {
-    const ext: []const u8 = if (std.mem.endsWith(u8, name, ".skernerec"))
-        ".skernerec"
-    else if (std.mem.endsWith(u8, name, ".silorec"))
-        ".silorec"
-    else
-        return null;
+    const ext = ".ravinerec";
+    if (!std.mem.endsWith(u8, name, ext)) return null;
     const digits = name[0 .. name.len - ext.len];
     if (digits.len != 6) return null;
     const n = std.fmt.parseInt(u32, digits, 10) catch |err| switch (err) {
@@ -212,8 +190,7 @@ test "a header round-trips and refuses a newer format" {
     var damaged = h;
     damaged[20] ^= 1;
     try std.testing.expectError(error.Damaged, decodeHeader(&damaged));
-    try std.testing.expectEqual(@as(?u32, 12), segmentNumber("000012.skernerec"));
-    try std.testing.expectEqual(@as(?u32, 12), segmentNumber("000012.silorec"));
+    try std.testing.expectEqual(@as(?u32, 12), segmentNumber("000012.ravinerec"));
     try std.testing.expectEqual(@as(?u32, null), segmentNumber("head"));
 }
 

@@ -7,7 +7,7 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "Without it, an OAuth sign-in inside a headless Linux computer never finishes cleanly, and Skerne never touches or stores the subscription credential."
+    "why": "Without it, an OAuth sign-in inside a headless Linux computer never finishes cleanly, and Ravine never touches or stores the subscription credential."
   },
   "verdict": "take",
   "started": "2026-12-03",

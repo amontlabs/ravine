@@ -1,5 +1,5 @@
 From 95964e6ae7a4c1e3236d43d3c9f1ee72886d3345 Mon Sep 17 00:00:00 2001
-From: Silo research <research@silo.invalid>
+From: Ravine research <research@ravine.invalid>
 Date: Mon, 30 Nov 2026 23:33:49 +0100
 Subject: [PATCH 07/15] vmm: read a raw external kernel and its initrd straight
  into guest memory

@@ -1,5 +1,5 @@
 From c41967007591078a5d437fb0ba00a5813a48b5d5 Mon Sep 17 00:00:00 2001
-From: Silo research <research@silo.invalid>
+From: Ravine research <research@ravine.invalid>
 Date: Mon, 30 Nov 2026 23:21:28 +0100
 Subject: [PATCH 12/14] transport: connect the vfkit socket to the VMM's
  address once it is known

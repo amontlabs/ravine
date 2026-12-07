@@ -47,9 +47,9 @@ Where the ledger runs, for leases:
 - On a branch of the team's repository. A push that is not a fast-forward is refused, so a push is
   a compare-and-swap: 12 Macs took $30 in 32 grants and never more. No server runs. An ask took
   0.7 s to 2.6 s against a local repository; a hosted one was not measured.
-- A service Skerne runs for the team. It is the one place a member's spend would leave the Mac for
+- A service Ravine runs for the team. It is the one place a member's spend would leave the Mac for
   someone other than the team, so it would be the team's choice to turn on, beside
-  `what-skerne-sends-home`.
+  `what-ravine-sends-home`.
 
 Recommended: leases from one ledger, with a recall, run where the team has a place for it. They
 keep the budget as exact as one boundary, need the ledger only every dozen calls, and ride out a

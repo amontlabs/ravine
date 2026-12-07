@@ -1,9 +1,9 @@
-# Which processes make up Skerne
+# Which processes make up Ravine
 
 ## The choice
 
 An agent's part, 28 November 2026 (revised from 22 November 2026). Main and two forks are running.
-The part of Skerne that runs one of the forks hits a bug and crashes.
+The part of Ravine that runs one of the forks hits a bug and crashes.
 
 The options:
 
@@ -34,7 +34,7 @@ while keeping MVP free of unnecessary daemon-to-daemon plumbing.
 | **Helper**, one per computer | The virtual machine and its boundary: the network stack, plain secret placeholders, TLS termination, disk and one-shot callbacks | That computer stops. Nothing else does. |
 | **App**, command | Views and CLI over the shared client API | Nothing stops. |
 | **Extension's computer** (after MVP) | Its own work | Its answers and alerts stop. |
-| **Probe**, inside each computer (after MVP) | Nothing Skerne relies on | Reports stop, and the recorder writes that the probe fell silent. Facts are not affected. |
+| **Probe**, inside each computer (after MVP) | Nothing Ravine relies on | Reports stop, and the recorder writes that the probe fell silent. Facts are not affected. |
 
 - Whether the recorder is split into its own process later is left to `recorder-process` in
   `after-mvp`, and that the boundary lives in the helper is in `which-process-holds-the-boundary`.

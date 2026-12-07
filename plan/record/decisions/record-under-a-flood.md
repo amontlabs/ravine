@@ -30,7 +30,7 @@ whoever builds it.
 
 - **Keys an agent controls never shape the structure.** Keys that an untrusted caller supplies
   cannot choose a structure's depth or its collisions. Budget the entries and the work per source,
-  and use an index whose cost stays bounded whatever the keys. Skerne indexes what agents name: file
+  and use an index whose cost stays bounded whatever the keys. Ravine indexes what agents name: file
   paths, hosts, process names. An agent can create millions of nested paths or colliding names to
   slow the recorder or the helper. Each source has a budget of entries, and the index stays fast
   whatever names an agent picks.

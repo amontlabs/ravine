@@ -3,16 +3,16 @@
 ## The choice
 
 An agent's part, 23 November 2026. To deny `rm -rf ~/projects/site` in Claude Code on your Max
-plan, Skerne no longer changes the reply or any later request: the probe makes the command fail
+plan, Ravine no longer changes the reply or any later request: the probe makes the command fail
 inside main (`denied-tool-call-mechanism`). The one change left in model traffic is a secret
 swapped in for its placeholder, on traffic that signs in with an API key
-(`what-skerne-changes-in-traffic`).
+(`what-ravine-changes-in-traffic`).
 
 The options:
 
-- Drop this entry (recommended). It asks about a change Skerne no longer makes. Whether Skerne may
+- Drop this entry (recommended). It asks about a change Ravine no longer makes. Whether Ravine may
   read a subscription's traffic at all stays in `anthropic-reads-intermediate`. It costs nothing
-  Skerne does today.
+  Ravine does today.
 - Keep it, and read the terms anyway. It costs a reading for a change nobody proposes.
 
 Recommended: drop it, with `plan drop`.
@@ -73,12 +73,12 @@ What this changes for a denied tool call, read against the cases of the answer:
   "bypass or interfere with capabilities, restrictions, or guardrails" and OpenAI's "Interfere with
   or disrupt our Services". A denial removes a capability on the user's own computer at the user's
   request, and bypasses none of the vendor's guardrails; that reading is mine, not the vendor's.
-- **Skerne's boundary on a Claude subscription.** The Usage Policy's bullet on proxies bears on
-  every Claude subscription through Skerne, not only on denied calls; it is weighed in
+- **Ravine's boundary on a Claude subscription.** The Usage Policy's bullet on proxies bears on
+  every Claude subscription through Ravine, not only on denied calls; it is weighed in
   `anthropic-reads-intermediate`, where that question already lives. It weighs most on a request
-  Skerne would send itself.
+  Ravine would send itself.
 - **Codex with a ChatGPT sign-in.** If the Sign in with ChatGPT Terms apply, a computer of the
-  user's that Skerne runs fits "a remote runtime only that user controls" only while one user owns
+  user's that Ravine runs fits "a remote runtime only that user controls" only while one user owns
   it. A computer shared by a team, with one person's sign-in, is the case they forbid.
 
 Nothing read forbids withholding a tool call in so many words, for either vendor. So I would keep

@@ -4,15 +4,15 @@
 
 An agent's part, 25 November 2026, from the challenge of #348.
 
-The case: the first build has no app. `skerne` is its only surface, and it lists what changed in main
+The case: the first build has no app. `ravine` is its only surface, and it lists what changed in main
 last night. This feature needs `now-in-the-app`, so under the earlier text the command line waits for
 the app's Now place to be built first.
 
 The options:
 
 - Drop the need on `now-in-the-app`, and let a view reach the command line first (recommended). It is
-  what `skerne-command-reads-the-app`, which polarzero took, already allows, and what #348's
-  `skerne-command` builds. It costs a view whose text format is set before the app shows it.
+  what `ravine-command-reads-the-app`, which polarzero took, already allows, and what #348's
+  `ravine-command` builds. It costs a view whose text format is set before the app shows it.
 - Keep the need, as the earlier text says. It costs the first build its only surface.
 
 Recommended: let a view reach the command line first.
@@ -22,7 +22,7 @@ Recommended: let a view reach the command line first.
 The choice as it stood before 25 November 2026. The answer it recommended is now an option of the choice above.
 
 An agent's part, 22 November 2026. An agent in main wants to know what its last run changed before
-it carries on. It uses Skerne's command and reads that run's receipt.
+it carries on. It uses Ravine's command and reads that run's receipt.
 
 The options:
 
@@ -39,7 +39,7 @@ agents then read what happened instead of guessing it.
 
 An agent's doubt, from drafting this feature on 21 November 2026.
 
-"Everything the app shows can be read with `skerne`" may be a condition on each place, built with it, and not one feature built last.
+"Everything the app shows can be read with `ravine`" may be a condition on each place, built with it, and not one feature built last.
 
 ## polarzero's words (21 November 2026)
 
@@ -50,7 +50,7 @@ Asked about gathering what happened in a computer to hand it to an agent:
 
 ## What the plan already says, from an agent
 
-- `skerne-command-reads-the-app`, taken, is this feature: an agent reads the record with the `skerne`
+- `ravine-command-reads-the-app`, taken, is this feature: an agent reads the record with the `ravine`
   command.
 - `what-an-agent-inside-may-do`, taken, gives agents inside a computer every tool, scoped by where
   they are.

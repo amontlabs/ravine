@@ -8,9 +8,9 @@ tests pass." The receipt of the same run shows that `npm test` ended with 3 fail
 The options:
 
 - Beside the receipt, marked as the agent's (recommended). You read the agent's account next to
-  Skerne's, and see at once where they disagree. It costs room on the screen, and a text you have to
+  Ravine's, and see at once where they disagree. It costs room on the screen, and a text you have to
   read knowing it can be false.
-- Left out. The receipt holds only what Skerne saw or was told. It costs the agent's reasons, which
+- Left out. The receipt holds only what Ravine saw or was told. It costs the agent's reasons, which
   the record cannot give: why it chose one fix over another, or what it left for later.
 
 Recommended: beside the receipt, marked. The agent's reasons are often the fastest way to the why,

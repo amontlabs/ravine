@@ -1,11 +1,11 @@
 //! The parts of a fork's scrub that read ext4's files (`scrub.zig`):
 //!
 //! - main's private SSH host keys (`/etc/ssh/ssh_host_*_key`) and the login files of the agents
-//!   Skerne knows, under `/root` and every `/home/*`, are removed as ext4 removes a file: their
+//!   Ravine knows, under `/root` and every `/home/*`, are removed as ext4 removes a file: their
 //!   blocks punched, their name dropped, one link fewer, no size, and the inode on the orphan
 //!   list, every checksum written again. The fork's kernel deletes them at mount, or empties a
 //!   file another hard link still names. The fork makes its own host keys and signs in on its
-//!   own (`fork-identity`, `SiloLoginIsolation`'s `RemoveFile`);
+//!   own (`fork-identity`, `RavineLoginIsolation`'s `RemoveFile`);
 //! - the files on the orphan list or in the orphan file, open after their last name went, have
 //!   their blocks punched;
 //!   a file being truncated has those past its end punched. The list stays: the fork's kernel
@@ -50,7 +50,7 @@ pub const Error = io_mod.Error || ext4.Error || error{
     Checksum,
 };
 
-/// The login files of the agents Skerne knows, under a home.
+/// The login files of the agents Ravine knows, under a home.
 const login_files = [_][]const []const u8{
     &.{ ".codex", "auth.json" },
     &.{ ".claude", ".credentials.json" },

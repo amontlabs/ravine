@@ -13,7 +13,7 @@ SNAPSHOT.writeGap = 50;
 SNAPSHOT.writeWait = 200;
 SNAPSHOT.ageWait = 200;
 
-export const ORIGIN = 'https://skerne.test';
+export const ORIGIN = 'https://ravine.test';
 export const START = Date.parse('2026-11-16T12:00:00Z');
 export const SESSION = '__Host-workshop-session';
 export const FAILED = '/workshop?signin=failed';
@@ -33,7 +33,7 @@ export const PLAN_ENTRIES = [
 // out does. No limit of the workshop's runs on such a call, and no clock of any kind, so a busy machine can neither
 // cut it early nor leave it uncut; every other call keeps the workshop's own limit.
 // `env` changes the variables the workshop reads; a variable set to undefined is removed. `map` is the map's layout a
-// verdict's plan is checked against, Skerne's by default.
+// verdict's plan is checked against, Ravine's by default.
 export async function setup({ configured = true, seed = true, cuttable, entries = PLAN_ENTRIES, env: changes = {}, map } = {}) {
   const clock = { t: START };
   const now = () => clock.t;

@@ -307,7 +307,7 @@ the host clock is later than the first, which on this Mac it may not be.
 | 0002 | the write hook, called before each change to the disk | `2026-11-25-write-log` | the Zig helper |
 | 0003 | the hook gets each change's kind and, on request, its bytes | `2026-11-29-jbd2-benchmark` | journal payloads, below |
 | 0004 | `pause_wait` and `resume_wait` | `2026-11-30-apfs-checkpoints-durability`, plus a test match it forgot | the Zig helper |
-| 0005 | the `silo,ring` shared region, named in the device tree | `2026-11-30-silo-kernel-benchmark` | the guest's device tree |
+| 0005 | the `silo,ring` shared region, named in the device tree | `2026-11-30-ravine-kernel-benchmark` | the guest's device tree |
 | 0006 | the ring and the waiting pause and resume in the C interface; header regenerated | new | the Zig helper |
 | 0007 | a raw kernel and the initrd read straight into guest memory | new | footprint, below |
 | 0008 | the write hook may drop a discard (`2` in C) | new | unit tests, `fstrim` in a guest |

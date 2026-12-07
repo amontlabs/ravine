@@ -1,4 +1,4 @@
-# T3 Code as a client of Skerne
+# T3 Code as a client of Ravine
 
 ## The choice
 
@@ -8,19 +8,19 @@ threads of an agent in any of them.
 
 The options:
 
-- Build it, later (recommended). T3 Code talks to Skerne as Skerne's own app does. It costs a client to
-  keep in step with Skerne. If the work lives in Skerne's own fork of T3 Code, it also costs a chat
-  window that Skerne then maintains, which the plan proposes Skerne does not build; done in T3 Code
+- Build it, later (recommended). T3 Code talks to Ravine as Ravine's own app does. It costs a client to
+  keep in step with Ravine. If the work lives in Ravine's own fork of T3 Code, it also costs a chat
+  window that Ravine then maintains, which the plan proposes Ravine does not build; done in T3 Code
   itself, with its maintainers, it does not.
 - Leave it out. T3 Code connects to each computer over SSH, like any app. It costs you going to
-  Skerne's window to see the work across computers.
+  Ravine's window to see the work across computers.
 
 Recommended: build it later, in T3 Code itself where its maintainers accept it. You want it, and an
 app that already holds your agents' threads is where a view across computers helps most.
 
 ## polarzero's words (21 November 2026)
 
-polarzero said T3 Code is not a competitor and should become a first-class client of Skerne, through
+polarzero said T3 Code is not a competitor and should become a first-class client of Ravine, through
 an integration built later:
 
 > build some integration with T3 Code in a fork. That's for later tho
@@ -45,7 +45,7 @@ On sharing one subscription or account across computers:
 Can one subscription or account be used from every computer with no work from the user?
 
 - polarzero's idea is a proxy.
-- `logins` proposes the opposite for a subscription: "Skerne holds no login of a
+- `logins` proposes the opposite for a subscription: "Ravine holds no login of a
   subscription, for any provider."
 - The notes of `logins` say why. Anthropic's terms, read on 18 November 2026, forbid a developer to
   collect, store or pass on the credentials of a Claude subscription. An API key held as a secret is
@@ -56,7 +56,7 @@ Can one subscription or account be used from every computer with no work from th
 
 ## To weigh against other entries
 
-- `what-skerne-does-not-build`, which has no verdict, proposes that Skerne "builds no chat window". An
-  integration kept in Skerne's own fork of T3 Code makes Skerne maintain part of one.
+- `what-ravine-does-not-build`, which has no verdict, proposes that Ravine "builds no chat window". An
+  integration kept in Ravine's own fork of T3 Code makes Ravine maintain part of one.
 - `mac-agent-not-the-main-path`, taken, is not touched: T3 Code on the Mac is where you talk, and
   the agents run inside computers.

@@ -11,7 +11,7 @@ whoever builds it.
   command line refuse a bad setting at start with a message naming it.
   ([source](https://github.com/evmts/guillotine-mini/blob/edafd394bc0aa48a9691b037da36b6f36525121a/build.zig.md?plain=1#L426))
 - **A setting that does nothing is removed.** Every setting changes behaviour or is removed. A
-  timeout that is exposed is enforced. A field in a recipe or a manifest that Skerne ignores reads as
+  timeout that is exposed is enforced. A field in a recipe or a manifest that Ravine ignores reads as
   a promise.
   ([source](https://github.com/evmts/guillotine/blob/dbdf61bd7902c726cdfb4cf80d60ed0e02da5663/src/provider/REVIEW_SUMMARY.md?plain=1#L50))
 - **The safe choice is the default.** The default of every setting is the safe one, and anything

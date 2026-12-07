@@ -12,11 +12,11 @@ was honest.
 
 The options:
 
-- Signed by the Skerne that made it (recommended). Each Skerne has its own key, kept in the Mac's
-  Keychain. The receipt carries a signature over its content, and `skerne` checks it. It costs
+- Signed by the Ravine that made it (recommended). Each Ravine has its own key, kept in the Mac's
+  Keychain. The receipt carries a signature over its content, and `ravine` checks it. It costs
   managing one key per Mac, and the honesty of saying what it does not prove: the member controls
-  their Mac and could run a modified Skerne.
+  their Mac and could run a modified Ravine.
 - Unsigned. It costs any use of a receipt as evidence.
 - Signed by a service of Amont Labs. It costs a server, and sending each receipt home.
 
-Recommended: signed by the Skerne that made it, with the limit written on the receipt.
+Recommended: signed by the Ravine that made it, with the limit written on the receipt.

@@ -14,6 +14,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "Builds that change tens of thousands of files are everyday work for agents, and they must not slow every ask to Skerne."
+    "why": "Builds that change tens of thousands of files are everyday work for agents, and they must not slow every ask to Ravine."
   }
 }

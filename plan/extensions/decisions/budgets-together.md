@@ -12,7 +12,7 @@ The options:
   first.
 - The narrower one wins. A conversation with its own budget is no longer bound by the computer's. It
   costs the computer's limit, which that conversation can spend past.
-- Only one can be set. Skerne refuses a second budget on the same thing, which is simpler. It costs
+- Only one can be set. Ravine refuses a second budget on the same thing, which is simpler. It costs
   the limit for one conversation inside a limited computer.
 
 Recommended: both, first reached stops. Every limit you set should hold, whatever other limit

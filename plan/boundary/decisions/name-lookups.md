@@ -10,18 +10,18 @@ already knows, with `github.com` in its handshake.
 
 The options:
 
-- Skerne answers every lookup, and a limited computer reaches only what Skerne resolved
-  (recommended). Skerne answers each lookup itself, even one sent to `8.8.8.8`. For a name that is
+- Ravine answers every lookup, and a limited computer reaches only what Ravine resolved
+  (recommended). Ravine answers each lookup itself, even one sent to `8.8.8.8`. For a name that is
   not on the list, it answers "no such name" and asks no other server, so the name never leaves
-  the computer. A connection is allowed only to an address Skerne gave for a listed host, and only
-  when the handshake names that host. Skerne leaves out of its answers the keys that a program would
+  the computer. A connection is allowed only to an address Ravine gave for a listed host, and only
+  when the handshake names that host. Ravine leaves out of its answers the keys that a program would
   use to hide the name in the handshake, so the check can always be made. It costs a small
   resolver in the boundary. A program that looks up names over HTTPS, at a host that is not on the
   list, cannot look them up in a limited computer. Two hosts that share one address, one listed and
   one not, are told apart only by the handshake. A program that names a listed host in the
-  handshake and another one inside the encrypted request reaches that other host, unless Skerne
+  handshake and another one inside the encrypted request reaches that other host, unless Ravine
   reads that host's traffic.
-- Check only the name in the handshake. Lookups go to any server, and Skerne allows a connection
+- Check only the name in the handshake. Lookups go to any server, and Ravine allows a connection
   when its handshake names a listed host. It costs the leak above, and a limited computer can still
   send data out through names. A connection with no name, made straight to an address, has nothing
   to check.
@@ -29,9 +29,9 @@ The options:
   It costs every host behind a content delivery network, whose addresses change and are shared
   with thousands of other sites.
 
-Recommended: Skerne answers every lookup. A limited computer should not be able to send data
+Recommended: Ravine answers every lookup. A limited computer should not be able to send data
 through a channel the list does not show, and the cost is one small piece of the boundary that
-Skerne builds anyway.
+Ravine builds anyway.
 
 ## Notes
 
@@ -48,7 +48,7 @@ Agents' research of 24 November 2026, from the products' own documentation.
 - Fly's Sprites works the way recommended here: "Raw IP connections are blocked unless the IP was
   resolved from an allowed domain".
 - The keys that hide the name are those of Encrypted Client Hello, which a program finds in a
-  lookup's answer. Without them in Skerne's answers, a program sends the name in the clear.
+  lookup's answer. Without them in Ravine's answers, a program sends the name in the clear.
 - In an open computer, the lookups are still worth having: the first lookup of a name is the
   earliest sign of a host seen for the first time (`first-seen-host`).
 - Cloud metadata and your device stay out of reach whatever a lookup returns
@@ -62,15 +62,15 @@ An agent's part, 2–3 December 2026, from `research/2026-12-01-boundary-wave3-h
 Four cases the answer does not settle:
 
 - **A proxy in fake-IP mode.** Surge, ClashX and similar tools answer every lookup on the Mac with
-  an address in `198.18.0.0/15`. If Skerne asks the Mac's resolver, the private-address rule refuses
+  an address in `198.18.0.0/15`. If Ravine asks the Mac's resolver, the private-address rule refuses
   every name for these users; if it asks an upstream of its own, their proxy is bypassed. Which
-  upstream Skerne asks is polarzero's to rule.
+  upstream Ravine asks is polarzero's to rule.
 - **The Mac's resolver reaches the local network.** A reverse lookup of a home address, sent to the
   network stack's resolver, was answered by the home router. Proposed: "DNS, when enabled, is
-  answered by Skerne's resolver, which answers public names only", and the sealed network stack cannot
+  answered by Ravine's resolver, which answers public names only", and the sealed network stack cannot
   start without it.
-- **The address Skerne finds itself.** The boundary resolves names itself, and that address never
-  passes the network stack's rule. Proposed: "Every connection Skerne opens on a computer's behalf, by
+- **The address Ravine finds itself.** The boundary resolves names itself, and that address never
+  passes the network stack's rule. Proposed: "Every connection Ravine opens on a computer's behalf, by
   address or by name, is held to the same rule."
 - **How long a resolved address stays valid.** The boundary sets a resolved address's expiry to
   `max(TTL, 60 s) + 60 s` (`engine/src/helper/boundary/dns.zig`). Upstream TTLs are capped at
@@ -78,5 +78,5 @@ Four cases the answer does not settle:
   expiry. In a limited computer, for a host without a configured address, a program that holds an
   address past expiry or eviction has its next connection to that address refused until it looks the
   name up again. For example, a long-lived worker or a runtime with a fixed address cache hits this
-  refusal. How long Skerne keeps a resolved address, and whether to match or extend the DNS TTL, is
+  refusal. How long Ravine keeps a resolved address, and whether to match or extend the DNS TTL, is
   polarzero's to rule.

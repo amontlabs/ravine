@@ -92,7 +92,7 @@ pub const Options = struct {
     /// real one, or a simulated one for a test. Sockets are always the real machine's.
     ops: *const sys.Sys = &sys.real,
     /// Where the values of secrets are kept across restarts (`secret-values-v2`): the Mac's
-    /// Keychain, which only `skerne-engine` gives, or, when null, a Keychain in the engine's memory
+    /// Keychain, which only `ravine-engine` gives, or, when null, a Keychain in the engine's memory
     /// that lives as long as it does. So no test ever reaches the Keychain of the Mac it runs on.
     keychain: ?*const io.keychain.Keychain = null,
 };
@@ -2192,18 +2192,18 @@ pub const Engine = struct {
     }
 };
 
-/// The files a bundle may hold. Every bundle holds the first two: `.skerne-bundle`, a file only
-/// Skerne writes, which tells a bundle apart from a directory of the user's that holds files of the
+/// The files a bundle may hold. Every bundle holds the first two: `.ravine-bundle`, a file only
+/// Ravine writes, which tells a bundle apart from a directory of the user's that holds files of the
 /// same names, and `receipt.md`.
 const bundle_files = [_][]const u8{ bundle_marker, "receipt.md", "record.jsonl", "diffs.json" };
-pub const bundle_marker = ".skerne-bundle";
+pub const bundle_marker = ".ravine-bundle";
 /// What the marker holds: what wrote the bundle, and the version of its form.
-pub const bundle_marker_text = "skerne receipt bundle 1\n";
+pub const bundle_marker_text = "ravine receipt bundle 1\n";
 
 /// Whether a bundle may take the place of the directory `dir`: it is empty, or it holds an
-/// earlier bundle, `.skerne-bundle` holding what Skerne writes in it, `receipt.md` and perhaps the
+/// earlier bundle, `.ravine-bundle` holding what Ravine writes in it, `receipt.md` and perhaps the
 /// other files a bundle holds, each a regular file and nothing else. A directory of the user's that holds `receipt.md`,
-/// `record.jsonl` or `diffs.json` and no marker never may: it is not Skerne's to replace. Nor may a
+/// `record.jsonl` or `diffs.json` and no marker never may: it is not Ravine's to replace. Nor may a
 /// directory reached through a link, or that cannot be read. The read stops at the first entry
 /// that is not a bundle's, so a large directory costs little.
 fn takesABundle(ops: *const sys.Sys, dir: [:0]const u8) bool {
@@ -2213,7 +2213,7 @@ fn takesABundle(ops: *const sys.Sys, dir: [:0]const u8) bool {
     } orelse return false;
     if (held == 0) return true;
     if (held & 0b11 != 0b11) return false;
-    // The marker holds what Skerne writes in it: a file of the user's that bears its name is no
+    // The marker holds what Ravine writes in it: a file of the user's that bears its name is no
     // marker.
     var buf: sys.PathBuf = undefined;
     const path = sys.pathZ(&buf, "{s}/{s}", .{ dir, bundle_marker }) catch return false;
@@ -2260,7 +2260,7 @@ pub fn writeBundle(ops: *const sys.Sys, dest: []const u8, b: *const receipts.Bun
 pub fn writeBundleWith(ops: *const sys.Sys, dest: []const u8, files: anytype) !void {
     const parent = std.fs.path.dirname(dest).?;
     var name_buf: [96]u8 = undefined;
-    const staging_name = ops.uniqueName(&name_buf, ".skerne-export-") catch |err| switch (err) {
+    const staging_name = ops.uniqueName(&name_buf, ".ravine-export-") catch |err| switch (err) {
         error.EntropyFailed => return error.WriteFailed,
         error.NameTooLong => return error.NameTooLong,
     };

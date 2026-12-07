@@ -23,5 +23,5 @@ away from your host machine.
 ## One example
 
 Three agents work in a daily computer across two repositories, and a risky try runs in a fork taken
-from one of its checkpoints. The Mac runs low on memory: the meter is a fact, so what Skerne does is
+from one of its checkpoints. The Mac runs low on memory: the meter is a fact, so what Ravine does is
 a rule.

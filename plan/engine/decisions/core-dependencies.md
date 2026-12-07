@@ -31,7 +31,7 @@ whoever builds it.
 - **A narrow interface to the outside.** Reach the outside through a narrow interface. Use a table
   of functions where the backend changes at run time and a comptime parameter where there is one,
   and generate the type-erasing wrapper at compile time so implementers never write the cast.
-  Drivers sit behind such interfaces. Skerne owns its few drivers, so a driver missing an operation
+  Drivers sit behind such interfaces. Ravine owns its few drivers, so a driver missing an operation
   fails to compile.
   ([source](https://github.com/evmts/guillotine-mini/blob/edafd394bc0aa48a9691b037da36b6f36525121a/prd/GUILLOTINE_CLIENT_PLAN.md?plain=1#L187))
 - **Ask what a driver can do.** Expose whether a backend supports a capability natively instead of
@@ -42,7 +42,7 @@ whoever builds it.
 ## The alternatives, and the check (27 November 2026)
 
 An agent's part. A second agent, as judge, read this entry on its own and found it is about how
-Skerne is built, so agents may take it once the entries it needs are taken (`owners-part-on-engine`).
+Ravine is built, so agents may take it once the entries it needs are taken (`owners-part-on-engine`).
 
 - Pinned, vetted libraries allowed in the core. It costs the check that the core imports nothing, and an audit of each library for determinism.
 - Drivers called straight from the core, with no fake. It costs the simulator.

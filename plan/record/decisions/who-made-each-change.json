@@ -1,11 +1,11 @@
 {
   "asks": "Does the record say who made each change?",
-  "answer": "For a computer's rules, secrets, channels and state, always. Every control fact says who did it: you, a rule, a precaution, an extension or Skerne. For files, when it is known. A file change with no known author is shown as \"unattributed\".",
+  "answer": "For a computer's rules, secrets, channels and state, always. Every control fact says who did it: you, a rule, a precaution, an extension or Ravine. For files, when it is known. A file change with no known author is shown as \"unattributed\".",
   "sets": [
     {
       "in": "record/properties",
       "id": "every-control-fact-has-its-author",
-      "says": "Every control fact says who did it: you, a rule, a precaution, an extension or Skerne.",
+      "says": "Every control fact says who did it: you, a rule, a precaution, an extension or Ravine.",
       "kind": "safety",
       "check": [
         "simulator"
