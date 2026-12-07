@@ -123,3 +123,71 @@ struct ReceiptExport: Equatable {
         phase = .idle
     }
 }
+
+// MARK: - Totals over a span
+
+/// Whether a total over a span holds every line of it. A span with a gap, lines before the ones
+/// the app holds, lines the app cannot read, or facts the receipt read left out may lack lines,
+/// and a total over it is only a lower bound: written `≥3`, never `3`. A zero stays a plain zero.
+///
+/// The text the receipt strip copies and exports is the engine's own bytes, written whole by the
+/// engine with its gaps; the app never rewrites a count in it. This is for the counts the app
+/// itself adds up from the lines it holds.
+struct SpanWholeness: Equatable {
+    var gapCount: Int = 0
+    var isCut: Bool = false
+    var unreadableCount: Int = 0
+    var receiptLeftOut: Int?
+
+    init(gapCount: Int = 0, isCut: Bool = false, unreadableCount: Int = 0, receiptLeftOut: Int? = nil) {
+        self.gapCount = gapCount
+        self.isCut = isCut
+        self.unreadableCount = unreadableCount
+        self.receiptLeftOut = receiptLeftOut
+    }
+
+    init(_ span: WorkspaceSpan) {
+        self.init(
+            gapCount: span.gapCount, isCut: span.isCut, unreadableCount: span.unreadable.count,
+            receiptLeftOut: span.receiptLeftOut)
+    }
+
+    /// The span may hold lines its totals do not count.
+    var mayLackLines: Bool { gapCount > 0 || isCut || unreadableCount > 0 || receiptLeftOut != nil }
+
+    /// `≥` before a total that may be short, else nothing.
+    func prefix(_ isZero: Bool) -> String { mayLackLines && !isZero ? "≥" : "" }
+
+    /// `12`, or `≥12` when the span may lack lines.
+    func count(_ n: Int) -> String { prefix(n == 0) + "\(n)" }
+
+    /// `1.2 KB`, or `≥1.2 KB` when the span may lack lines.
+    func bytes(_ n: UInt64) -> String { prefix(n == 0) + ByteText.of(n) }
+
+    /// `3 calls`, `1 call`, or `≥3 calls` when the span may lack lines.
+    func count(_ n: Int, one: String, many: String) -> String { "\(count(n)) \(n == 1 ? one : many)" }
+}
+
+/// Byte sizes as the lenses write them, in steps of 1000 as Finder counts: `0 B`, `420 B`,
+/// `1.2 KB`, `48 KB`, `3.4 MB`.
+enum ByteText {
+    static func of(_ n: UInt64) -> String {
+        guard n >= 1000 else { return "\(n) B" }
+        let units = ["KB", "MB", "GB", "TB", "PB", "EB"]
+        var value = Double(n) / 1000
+        var unit = 0
+        while value >= 999.95, unit < units.count - 1 {
+            value /= 1000
+            unit += 1
+        }
+        let digits = value < 99.95 ? String(format: "%.1f", value) : String(format: "%.0f", value)
+        let trimmed = digits.hasSuffix(".0") ? String(digits.dropLast(2)) : digits
+        return "\(trimmed) \(units[unit])"
+    }
+
+    /// The change from `before` to `after`: `+1.2 KB`, `−420 B`, or `0 B` when it is none.
+    static func delta(from before: UInt64, to after: UInt64) -> String {
+        if after == before { return "0 B" }
+        return after > before ? "+" + of(after - before) : "−" + of(before - after)
+    }
+}

@@ -458,7 +458,7 @@ import Testing
         let second = [Self.recordLine(1, text: decomposed), Self.recordLine(2)]
         try #require(!RecorderModel.sameBytes(first[0].raw, second[0].raw), "the line was read again with other bytes")
         let one = try #require(await RecorderModel.build(lines: first, key: Self.key(first), version: 1))
-        let two = try #require(await RecorderModel.build(lines: second, key: Self.key(second, version: 2), version: 2, reusing: one.built))
+        let two = try #require(await RecorderModel.build(lines: second, key: Self.key(second, version: 2), version: 2, reusing: one))
         #expect(RecorderModel.sameBytes(two.rows[0].line.raw, second[0].raw), "the row shows the bytes read last")
         #expect(!RecorderModel.isAppend(old: one.rows, new: two.rows), "a row with other bytes is not an append")
     }
@@ -470,17 +470,17 @@ import Testing
         #expect(one.built.count == 2)
 
         let more = first + [Self.recordLine(3, text: "c")]
-        let two = try #require(await RecorderModel.build(lines: more, key: Self.key(more), version: 2, reusing: one.built))
+        let two = try #require(await RecorderModel.build(lines: more, key: Self.key(more), version: 2, reusing: one))
         #expect(two.rows.map(\.summary) == more.map(WorkspaceRecordText.summary))
         #expect(RecorderModel.isAppend(old: one.rows, new: two.rows))
 
         let changed = [Self.recordLine(1), Self.recordLine(2, text: "z"), Self.recordLine(3, text: "c")]
-        let three = try #require(await RecorderModel.build(lines: changed, key: Self.key(changed), version: 3, reusing: two.built))
+        let three = try #require(await RecorderModel.build(lines: changed, key: Self.key(changed), version: 3, reusing: two))
         #expect(three.rows[1].summary == WorkspaceRecordText.summary(changed[1]), "a changed line is worked out again")
         #expect(!RecorderModel.isAppend(old: Array(two.rows.prefix(2)), new: three.rows), "a changed row is not an append")
 
         // Lines a search hides keep their rows for the next build.
-        let searched = try #require(await RecorderModel.build(lines: changed, key: Self.key(changed, search: "z.example"), version: 4, reusing: three.built))
+        let searched = try #require(await RecorderModel.build(lines: changed, key: Self.key(changed, search: "z.example"), version: 4, reusing: three))
         #expect(searched.rows.count == 1)
         #expect(searched.built.count == 3)
     }

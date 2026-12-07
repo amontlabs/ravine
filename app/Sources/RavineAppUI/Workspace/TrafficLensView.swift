@@ -3,56 +3,71 @@ import RavineClient
 import SwiftUI
 
 /// The model calls and tool calls the record holds for the span shown, grouped by conversation
-/// when the lines name one. Every name, status and number shown is a field of the line itself.
-/// When Ravine missed part of the span, the list says it may be incomplete.
+/// when the lines name one, newest first: the conversation with the newest call on top, and the
+/// newest call on top of each. Every name, status and number shown is a field of the line itself.
+/// When Ravine may have missed part of the span, every count is written `≥`.
 struct TrafficLensView: View {
     let store: RavineStore
     let computerId: UInt64
     let scope: ComputerScope
 
     @State private var selection: RecordLineID?
+    @State private var width: CGFloat = .infinity
     @Environment(\.palette) private var palette
+    @Environment(\.workspaceSuppressesInspector) private var suppressesInspector
 
     var body: some View {
         let span = WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
+        let whole = SpanWholeness(span)
         let calls = span.receiptLines
             .filter { $0.kind == .modelCall || $0.kind == .toolCall }
             .map(PresentedRecordLine.init)
+        let groups = TrafficGroup.build(calls)
         let picked = calls.first { $0.id == selection }
-        // Until a call is picked the newest shows as picked from the first frame, so the list
-        // opens on it.
-        let selected = picked ?? calls.last
+        // Until a call is picked the newest shows as picked from the first frame.
+        let selected = picked ?? TrafficGroup.newest(groups)
+        let pin = store.feed(computerId).verifyFailure
         VStack(spacing: 0) {
             WorkspaceSpanNotices(span: span)
             Group {
                 if WorkspaceRecordState.blocks(span) {
                     centered(WorkspaceRecordState(store: store, computerId: computerId, span: span))
                 } else if calls.isEmpty {
-                    if span.gapCount == 0 && !span.isCut && span.receiptLeftOut == nil {
+                    if !whole.mayLackLines {
                         centered(WorkspaceNotice(symbol: "bubble.left.and.bubble.right", text: emptyText))
                     } else {
                         centered(WorkspaceNotice(symbol: "bubble.left.and.bubble.right", text: "The record held in memory has no traffic for this span."))
                     }
                 } else {
                     HStack(spacing: 0) {
-                        TrafficList(groups: TrafficGroup.build(calls), selection: selected?.id) { selection = $0 }
-                            .frame(width: 420)
-                        Hairline(vertical: true)
-                        if let selected {
+                        VStack(spacing: 0) {
+                            TrafficTotals(calls: calls.count, groups: groups.count, whole: whole)
+                            Hairline()
+                            TrafficList(
+                                groups: groups, selection: selected?.id, whole: whole,
+                                tampered: { LensVerifyMark.isTampered($0.line, computer: computerId, pin: pin) }
+                            ) { selection = $0 }
+                        }
+                        .frame(maxWidth: .infinity)
+                        if !suppressesInspector, LensLayout.showsInspector(width: width), let selected {
+                            Hairline(vertical: true)
                             TrafficInspector(
-                                row: selected, from: WorkspaceScoping.otherComputer(selected.line, shown: computerId, store: store))
-                        } else {
-                            Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+                                row: selected, from: WorkspaceScoping.otherComputer(selected.line, shown: computerId, store: store),
+                                conversation: groups.first { group in group.rows.contains { $0.id == selected.id } },
+                                tampered: LensVerifyMark.isTampered(selected.line, computer: computerId, pin: pin)
+                            ) { selection = $0 }
+                            .frame(width: LensLayout.inspectorWidth)
                         }
                     }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(palette.canvas)
+        .background(palette.e1)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         // The newest call is then kept as the pick, so new calls do not move the selection.
-        .task(id: picked == nil ? calls.last?.id : nil) {
-            if picked == nil, let last = calls.last?.id { selection = last }
+        .task(id: picked == nil ? selected?.id : nil) {
+            if picked == nil, let newest = selected?.id { selection = newest }
         }
     }
 
@@ -68,32 +83,37 @@ struct TrafficLensView: View {
 // MARK: - Grouping
 
 /// The calls of one conversation, as the lines name it, or the calls that name none.
-private struct TrafficGroup: Identifiable {
+struct TrafficGroup: Identifiable {
     static let conversationKeys = ["conversation_id", "conversation", "thread_id", "session_id"]
 
     let id: String
     let conversation: String?
+    /// Newest first.
     let rows: [PresentedRecordLine]
 
+    /// `calls` come oldest first, as the span holds them. The groups come back with the one
+    /// whose newest call is the newest first, and the calls of each newest first.
     static func build(_ calls: [PresentedRecordLine]) -> [TrafficGroup] {
-        var order: [String] = []
-        var byKey: [String: (String?, [PresentedRecordLine])] = [:]
-        for row in calls {
+        var byKey: [String: (conversation: String?, rows: [PresentedRecordLine], newest: Int)] = [:]
+        for (index, row) in calls.enumerated() {
             let conversation = conversationKeys.lazy.compactMap { row.line.fields[$0].map(WorkspaceRecordText.scalar) }.first
             let key = conversation.map { "c:\($0)" } ?? "-"
-            if byKey[key] == nil {
-                order.append(key)
-                byKey[key] = (conversation, [])
-            }
-            byKey[key]?.1.append(row)
+            var entry = byKey[key] ?? (conversation, [], index)
+            entry.rows.append(row)
+            entry.newest = index
+            byKey[key] = entry
         }
-        return order.compactMap { key in
-            byKey[key].map { TrafficGroup(id: key, conversation: $0.0, rows: $0.1) }
-        }
+        return byKey
+            .sorted { $0.value.newest > $1.value.newest }
+            .map { TrafficGroup(id: $0.key, conversation: $0.value.conversation, rows: $0.value.rows.reversed()) }
+    }
+
+    /// The newest call of all: the first of the first group.
+    static func newest(_ groups: [TrafficGroup]) -> PresentedRecordLine? {
+        groups.first?.rows.first
     }
 }
 
-/// What a call line says of itself, from its own fields.
 private enum TrafficText {
     static func title(_ line: RecordLine) -> String {
         let keys = line.kind == .modelCall ? ["model", "provider", "name"] : ["tool", "name", "command"]
@@ -124,41 +144,68 @@ private enum TrafficText {
 
 // MARK: - List
 
+/// How many calls and conversations the span holds, with `≥` and a gap mark when it may lack
+/// lines.
+private struct TrafficTotals: View {
+    let calls: Int
+    let groups: Int
+    let whole: SpanWholeness
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(whole.count(calls, one: "call", many: "calls"))
+                .font(.ravineMono(.small, weight: .medium))
+                .foregroundStyle(palette.ink)
+            Text(whole.count(groups, one: "conversation", many: "conversations"))
+                .font(.ravineMono(.small))
+                .foregroundStyle(palette.ink2)
+            Spacer(minLength: 6)
+            if whole.mayLackLines {
+                AlertChip(tone: .amber, text: "gap")
+                    .help("Totals miss lines in a gap")
+            }
+        }
+        .padding(.horizontal, WorkspaceMetrics.gutter)
+        .frame(height: DesignTokens.Layout.rowHeight)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 private struct TrafficList: View {
     let groups: [TrafficGroup]
     let selection: RecordLineID?
+    let whole: SpanWholeness
+    let tampered: (PresentedRecordLine) -> Bool
     let select: (RecordLineID) -> Void
 
     @Environment(\.palette) private var palette
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                    ForEach(groups) { group in
-                        Section {
-                            ForEach(group.rows) { row in
-                                Button {
-                                    select(row.id)
-                                } label: {
-                                    TrafficRow(row: row)
-                                }
-                                .buttonStyle(TrafficRowStyle(isSelected: row.id == selection))
-                                .focusEffectDisabled()
-                                .accessibilityAddTraits(row.id == selection ? .isSelected : [])
-                                .id(row.id)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                ForEach(groups) { group in
+                    Section {
+                        ForEach(group.rows) { row in
+                            Button {
+                                select(row.id)
+                            } label: {
+                                TrafficRow(row: row, tampered: tampered(row))
                             }
-                        } header: {
-                            header(group)
+                            .buttonStyle(TrafficRowStyle(isSelected: row.id == selection))
+                            .focusEffectDisabled()
+                            .accessibilityAddTraits(row.id == selection ? .isSelected : [])
+                            .id(row.id)
                         }
+                    } header: {
+                        header(group)
                     }
                 }
             }
-            .workspaceHardScrollTop()
-            .onAppear {
-                if let selection { proxy.scrollTo(selection, anchor: .bottom) }
-            }
         }
+        .defaultScrollAnchor(.top)
+        .workspaceHardScrollTop()
     }
 
     private func header(_ group: TrafficGroup) -> some View {
@@ -179,14 +226,17 @@ private struct TrafficList: View {
                     .foregroundStyle(palette.ink2)
             }
             Spacer(minLength: 6)
-            Text(group.rows.count == 1 ? "1 call" : "\(group.rows.count) calls")
-                .font(.ravine(.caption))
-                .monospacedDigit()
+            Text(whole.count(group.rows.count, one: "call", many: "calls"))
+                .font(.ravineMono(.small))
                 .foregroundStyle(palette.ink2)
+            if whole.mayLackLines {
+                AlertChip(tone: .amber, text: "gap")
+                    .help("Totals miss lines in a gap")
+            }
         }
         .padding(.horizontal, WorkspaceMetrics.gutter)
         .frame(height: 26)
-        .background(palette.plane)
+        .background(palette.e2)
         .overlay(alignment: .bottom) { Hairline() }
         .accessibilityAddTraits(.isHeader)
     }
@@ -194,6 +244,7 @@ private struct TrafficList: View {
 
 private struct TrafficRow: View {
     let row: PresentedRecordLine
+    var tampered = false
 
     @Environment(\.palette) private var palette
 
@@ -201,13 +252,13 @@ private struct TrafficRow: View {
         let spec = row.visual
         let alert = row.kind != .opinion && WorkspaceRecordText.isAlert(row.line)
         HStack(spacing: 8) {
-            EpistemicRail(kind: row.kind, alert: alert)
+            EpistemicRail(kind: row.kind, alert: alert, tampered: tampered)
             Text(RecordLineTag.of(row.line))
                 .font(.ravine(.caption, weight: .medium))
                 .foregroundStyle(palette.ink2)
                 .frame(width: 36, alignment: .leading)
             Text(TrafficText.title(row.line))
-                .font(spec.usesItalicText ? .ravineMono(.body).italic() : .ravineMono(.body))
+                .font(.ravineMono(.small, italic: spec.usesItalicText))
                 .foregroundStyle(row.kind == .report ? palette.ink2 : palette.ink)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -232,7 +283,7 @@ private struct TrafficRow: View {
                 .fixedSize()
         }
         .padding(.horizontal, WorkspaceMetrics.gutter)
-        .frame(height: Metrics.rowHeight)
+        .frame(height: DesignTokens.Layout.rowHeight)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(spec.accessibilityText("\(RecordLineTag.of(row.line)), \(TrafficText.title(row.line))"))
     }
@@ -266,11 +317,16 @@ private struct TrafficRowBody: View {
 // MARK: - Inspector
 
 /// One call in full: its rail and kind, the computer whose record holds it when that is another
-/// than the one open, every scalar field it carries, and the line as stored.
+/// than the one open, every scalar field it carries, the other calls of its conversation newest
+/// first, and the line as stored.
 private struct TrafficInspector: View {
     let row: PresentedRecordLine
     /// The computer the line is of, when it is not the one open.
     let from: String?
+    /// The group the call is in.
+    let conversation: TrafficGroup?
+    var tampered = false
+    let select: (RecordLineID) -> Void
 
     /// The line last copied, while "Copied" shows. Each copy is a new round, so copying again
     /// starts the wait over.
@@ -288,24 +344,16 @@ private struct TrafficInspector: View {
         let alert = row.kind != .opinion && WorkspaceRecordText.isAlert(row.line)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                EpistemicRail(kind: row.kind, alert: alert)
+                EpistemicRail(kind: row.kind, alert: alert, tampered: tampered)
                     .frame(height: 20)
                 Text(TrafficText.title(row.line))
-                    .font(spec.usesItalicText ? .ravineMono(.body, weight: .semibold).italic() : .ravineMono(.body, weight: .semibold))
+                    .font(.ravineMono(.body, weight: .semibold, italic: spec.usesItalicText))
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
-                Text(spec.accessibilityPrefix)
-                    .font(.ravine(.small))
-                    .foregroundStyle(palette.ink2)
+                    .truncationMode(.middle)
                 WorkspaceKindBadge(spec: spec)
-                if let from {
-                    Text(from)
-                        .font(.ravine(.small, weight: .medium))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-                }
                 Spacer(minLength: 8)
-                ActionButton(title: isCopied ? "Copied" : "Copy line", symbol: isCopied ? "checkmark" : "doc.on.doc", role: .ghost, size: .compact) {
+                IconButton(symbol: isCopied ? "checkmark" : "doc.on.doc", title: isCopied ? "Copied" : "Copy line", compact: true) {
                     WorkspacePasteboard.copy(row.line.raw)
                     copied = CopyMark(line: row.id, round: (copied?.round ?? 0) &+ 1)
                 }
@@ -315,7 +363,26 @@ private struct TrafficInspector: View {
             Hairline()
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    if let from {
+                        Text(from)
+                            .font(.ravine(.small, weight: .medium))
+                            .foregroundStyle(palette.ink2)
+                    }
                     WorkspaceFactGrid(rows: fieldRows)
+                    if let conversation, conversation.rows.count > 1 {
+                        SectionHeader(conversation.conversation == nil ? "Calls naming no conversation" : "In this conversation")
+                        VStack(spacing: 0) {
+                            ForEach(conversation.rows) { other in
+                                Button {
+                                    select(other.id)
+                                } label: {
+                                    sublistRow(other)
+                                }
+                                .buttonStyle(TrafficRowStyle(isSelected: other.id == row.id))
+                                .focusEffectDisabled()
+                            }
+                        }
+                    }
                     SectionHeader("Line as recorded")
                     WorkspaceRecordedJSON(line: row.line)
                         .textSelection(.enabled)
@@ -325,12 +392,35 @@ private struct TrafficInspector: View {
             }
             .workspaceHardScrollTop()
         }
+        .background(palette.e2)
         .accessibilityElement(children: .contain)
         .task(id: copied) {
             guard copied != nil else { return }
             do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
             copied = nil
         }
+    }
+
+    private func sublistRow(_ other: PresentedRecordLine) -> some View {
+        HStack(spacing: 6) {
+            Text(RecordLineTag.of(other.line))
+                .font(.ravine(.caption, weight: .medium))
+                .foregroundStyle(palette.ink2)
+                .frame(width: 32, alignment: .leading)
+            Text(TrafficText.title(other.line))
+                .font(.ravineMono(.small, italic: other.visual.usesItalicText))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            Text(WorkspaceFormat.clock(other.line.time))
+                .font(.ravineMono(.small))
+                .foregroundStyle(palette.ink3)
+                .fixedSize()
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 24)
+        .accessibilityElement(children: .combine)
     }
 
     /// The line's number, time and source, then each field whose value is a single value.

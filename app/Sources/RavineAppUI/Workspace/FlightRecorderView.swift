@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import RavineAppCore
 import RavineClient
 import SwiftUI
@@ -27,7 +28,7 @@ struct WorkspaceKindBadge: View {
 
 /// The pills that narrow the record. Each line is in exactly one besides All.
 enum RecordPill: String, Hashable, Identifiable, CaseIterable, Sendable {
-    case all, model, tool, files, network, control, reports, gaps
+    case all, model, tool, files, network, control, reports, gaps, unreadable
 
     var id: String { rawValue }
 
@@ -41,6 +42,19 @@ enum RecordPill: String, Hashable, Identifiable, CaseIterable, Sendable {
         case .control: "Control"
         case .reports: "Reports"
         case .gaps: "Gaps"
+        case .unreadable: "Unreadable"
+        }
+    }
+
+    init(particle: ApertureParticleKind) {
+        switch particle {
+        case .model: self = .model
+        case .tool: self = .tool
+        case .file: self = .files
+        case .host: self = .network
+        case .report: self = .reports
+        case .gap: self = .gaps
+        case .unreadable: self = .unreadable
         }
     }
 
@@ -191,23 +205,35 @@ enum WorkspaceRecordText {
 /// named by the record it is of. Lines are an AppKit table, which
 /// stays smooth over the 10,000 lines the store keeps. Pills and search are worked out off the
 /// main actor, the search after a short pause in typing.
+struct RecorderNavigation: Equatable {
+    enum Action: Equatable {
+        case jump(UInt64)
+        case filter(ApertureParticleKind)
+        case newest
+        case step(Int)
+    }
+
+    let id = UUID()
+    let action: Action
+}
+
 struct FlightRecorderView: View {
     let store: RavineStore
     let computerId: UInt64
     let scope: ComputerScope
     var isActive: Bool = true
+    var navigation: RecorderNavigation?
 
     @State private var pill: RecordPill = .all
     @State private var search = ""
     @State private var selection: RecordLineID?
     @State private var model = RecorderModel.empty
-    /// The height the person gave the inspector by dragging its edge; 0 until they do, when it
-    /// starts at half the room.
-    @AppStorage("ravine.recordInspectorHeight") private var storedHeight: Double = 0
-    /// The height while the edge is being dragged.
-    @State private var dragHeight: CGFloat?
+    @State private var pendingNavigation: RecorderNavigation?
+    @State private var reveal: UUID?
+    @State private var unreadableReveal: RecordLineID?
     @Environment(\.palette) private var palette
     @Environment(\.shellEscape) private var shellEscape
+    @Environment(\.workspaceSuppressesInspector) private var suppressesInspector
 
     var body: some View {
         let span = WorkspaceScoping.span(store: store, computer: computerId, scope: scope)
@@ -217,71 +243,115 @@ struct FlightRecorderView: View {
             shown: span.receiptLines.count,
             versions: WorkspaceScoping.recordVersions(store: store, computer: computerId, window: span.window), epoch: store.epoch,
             window: span.window, pill: pill, search: search.trimmingCharacters(in: .whitespaces))
+        let failure = store.feed(computerId).verifyFailure
         let isCurrent = model.key == key
-        VStack(spacing: 0) {
-            RecorderSubBar(store: store, computerId: computerId, pill: $pill, search: $search, counts: model.counts, state: span.state)
-            Hairline()
-            if log != nil, let error = span.state?.error {
-                RecordStaleBand(error: error, isReading: span.state?.isLoading == true, canRetry: span.isConnected) {
-                    Task { await store.loadRecords(computer: computerId, full: true) }
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                RecorderSubBar(
+                    store: store, computerId: computerId, pill: $pill, search: $search, counts: model.counts,
+                    unreadableCount: span.unreadable.count, state: span.state)
+                Hairline()
+                if log != nil, let error = span.state?.error {
+                    RecordStaleBand(error: error, isReading: span.state?.isLoading == true, canRetry: span.isConnected) {
+                        Task { await store.loadRecords(computer: computerId, full: true) }
+                    }
                 }
+                WorkspaceSpanNotices(span: span, unreadableReveal: unreadableReveal, failure: failure, computerId: computerId)
+                ZStack {
+                    LatestFirstTable(
+                        model: model, selection: $selection, reveal: reveal, palette: palette,
+                        failedFrom: failure?.seq, computerId: computerId, isActive: isActive, onEscape: escape)
+                    placeholder(span: span, isCurrent: isCurrent)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            WorkspaceSpanNotices(span: span)
-            GeometryReader { geo in
-                let available = geo.size.height
-                VStack(spacing: 0) {
-                    ZStack {
-                        RecorderTable(
-                            rows: model.rows, version: model.version, context: model.key?.context, selection: $selection,
-                            palette: palette, isActive: isActive, onEscape: shellEscape)
-                        placeholder(span: span, isCurrent: isCurrent)
-                    }
-                    if let selection, let row = model.row(selection) {
-                        let height = inspectorHeight(available: available)
-                        InspectorSplitter(height: height) { wanted in
-                            // A drag that outlives its line moves nothing.
-                            guard self.selection == selection else { return }
-                            dragHeight = RecorderLayout.clamp(wanted, available: available)
-                        } onEnd: {
-                            guard self.selection == selection else { return }
-                            if let dragHeight { storedHeight = Double(dragHeight) }
-                            dragHeight = nil
-                        }
-                        // The edge is a new one for each line, so a drag started on one line
-                        // ends with it: another line never takes that drag's height.
-                        .id(selection)
-                        // A drag cut short, by the line leaving the table, keeps no height.
-                        .onDisappear { dragHeight = nil }
-                        RecordInspector(row: row.row, from: WorkspaceScoping.otherComputer(row.line, shown: computerId, store: store))
-                            .frame(height: height)
-                    }
-                }
+            if !suppressesInspector, let selection, let row = model.row(selection) {
+                Hairline(vertical: true)
+                RecordInspector(
+                    row: row.row, from: WorkspaceScoping.otherComputer(row.line, shown: computerId, store: store),
+                    isTampered: row.isTampered(failedFrom: failure?.seq, computerId: computerId),
+                    onClose: { self.selection = nil })
+                    .frame(width: DesignTokens.Layout.inspectorWidth)
             }
         }
         .background(palette.canvas)
-        // Clear a selected line first, then any search filter; with neither active, hand Escape to
-        // the shell so it can close an overlay or return from a receipt to Live.
-        .onExitCommand {
-            if selection != nil {
+        .onExitCommand(perform: escape)
+        .onChange(of: navigation, initial: true) {
+            guard let navigation else { return }
+            if case .filter(let kind) = navigation.action {
+                pendingNavigation = nil
                 selection = nil
-            } else if !search.isEmpty {
                 search = ""
+                pill = RecordPill(particle: kind)
             } else {
-                shellEscape()
+                pendingNavigation = navigation
             }
         }
-        // A drag of the inspector's edge belongs to the line it was opened for.
-        .onChange(of: selection) { dragHeight = nil }
+        .onChange(of: key) {
+            if model.key?.window != key.window || model.key?.epoch != key.epoch { unreadableReveal = nil }
+        }
+        .onChange(of: NavigationReadiness(
+            request: pendingNavigation?.id, current: isCurrent, blocked: WorkspaceRecordState.blocks(span),
+            active: isActive, version: model.version
+        ), initial: true) {
+            guard isActive, isCurrent, let pendingNavigation else { return }
+            navigate(pendingNavigation, span: span)
+        }
         .task(id: key) {
             await refilter(key, lines: span.receiptLines, typed: key.search != model.key?.search && !key.search.isEmpty)
         }
     }
 
-    /// The inspector's height in `available` points: the one being dragged, else the one kept,
-    /// else half the room, always leaving the table and the inspector their minimum.
-    private func inspectorHeight(available: CGFloat) -> CGFloat {
-        let wanted = dragHeight ?? (storedHeight > 0 ? CGFloat(storedHeight) : (available * 0.5).rounded(.down))
-        return RecorderLayout.clamp(wanted, available: available)
+    private struct NavigationReadiness: Equatable {
+        let request: UUID?
+        let current: Bool
+        let blocked: Bool
+        let active: Bool
+        let version: Int
+    }
+
+    private func escape() {
+        if selection != nil {
+            selection = nil
+        } else if !search.isEmpty {
+            search = ""
+        } else {
+            shellEscape()
+        }
+    }
+
+    private func navigate(_ request: RecorderNavigation, span: WorkspaceSpan) {
+        let target: Int?
+        switch request.action {
+        case .jump(let seq):
+            if let row = model.displayRow(seq: seq, preferredScope: .computer(computerId)) {
+                target = row
+            } else if pill != .all || !search.isEmpty {
+                pill = .all
+                search = ""
+                return
+            } else if let line = span.unreadable.first(where: { $0.line.seq == seq }) {
+                unreadableReveal = RecordLineID(scope: line.scope, seq: seq)
+                selection = nil
+                pendingNavigation = nil
+                return
+            } else {
+                // A first read may still bring the requested line into the window.
+                if WorkspaceRecordState.blocks(span) { return }
+                target = nil
+            }
+        case .newest:
+            target = model.rows.isEmpty ? nil : 0
+        case .step(let direction):
+            let proposed = selection.flatMap(model.displayRow).map { $0 + direction } ?? 0
+            target = model.rows.isEmpty ? nil : min(max(0, proposed), model.rows.count - 1)
+        case .filter:
+            target = nil
+        }
+        pendingNavigation = nil
+        guard let target else { return }
+        selection = model.row(atDisplay: target).id
+        reveal = request.id
     }
 
     /// Works out the rows for `key` off the main actor. A new search waits for typing to pause;
@@ -291,7 +361,7 @@ struct FlightRecorderView: View {
             try? await Task.sleep(for: .milliseconds(120))
             if Task.isCancelled { return }
         }
-        guard let next = await RecorderModel.build(lines: lines, key: key, version: model.version + 1, reusing: model.built) else { return }
+        guard let next = await RecorderModel.build(lines: lines, key: key, version: model.version + 1, reusing: model) else { return }
         if Task.isCancelled { return }
         model = next
     }
@@ -304,6 +374,8 @@ struct FlightRecorderView: View {
                     WorkspaceRecordState(store: store, computerId: computerId, span: span)
                 } else if !isCurrent {
                     WorkspaceLoadingLine(text: search.isEmpty ? "Reading the record" : "Searching")
+                } else if pill == .unreadable, !span.unreadable.isEmpty {
+                    Color.clear
                 } else if model.totalInWindow == 0 {
                     WorkspaceNotice(symbol: "list.bullet", text: emptyText(span))
                 } else {
@@ -321,67 +393,6 @@ struct FlightRecorderView: View {
         if span.isCut { return "The lines of this span are older than those held in memory." }
         if span.gapCount > 0 { return "No line was recorded in this span, and Ravine missed part of it." }
         return scope.isLive ? "No lines in this computer's record yet." : "No lines of the record fall in this receipt."
-    }
-}
-
-private enum RecorderLayout {
-    static let minInspector: CGFloat = 160
-    static let minTable: CGFloat = 120
-    static let splitterHeight: CGFloat = 8
-
-    static func clamp(_ height: CGFloat, available: CGFloat) -> CGFloat {
-        let most = max(minInspector, available - splitterHeight - minTable)
-        return min(max(height, minInspector), most)
-    }
-}
-
-/// The edge between the table and the inspector: a hairline in an 8pt target that is dragged up
-/// or down.
-private struct InspectorSplitter: View {
-    /// The inspector's height now.
-    let height: CGFloat
-    let onChange: (CGFloat) -> Void
-    let onEnd: () -> Void
-
-    @State private var start: CGFloat?
-    @State private var hovering = false
-    @State private var dragging = false
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let lit = hovering || dragging
-        ZStack {
-            VStack(spacing: 0) {
-                palette.canvas
-                palette.plane
-            }
-            Rectangle()
-                .fill(lit ? palette.ink3 : palette.lineStrong)
-                .frame(height: lit ? 2 : 1)
-        }
-        .frame(height: RecorderLayout.splitterHeight)
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
-        .gesture(
-            DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                .onChanged { value in
-                    let base = start ?? height
-                    start = base
-                    dragging = true
-                    onChange(base - value.translation.height)
-                }
-                .onEnded { _ in
-                    start = nil
-                    dragging = false
-                    onEnd()
-                })
-        .pointerStyle(.rowResize)
-        .onDisappear {
-            hovering = false
-            dragging = false
-        }
-        .help("Drag to resize")
-        .accessibilityLabel("Resize the inspector")
     }
 }
 
@@ -417,50 +428,33 @@ struct RecorderContext: Hashable, Sendable {
 }
 
 struct RecorderModel: Sendable {
-    /// What a table row shows, worked out once off the main actor so that scrolling only sets
-    /// strings on recycled cells.
+    /// The table formats only rows it draws. Building a snapshot chooses their order and
+    /// keeps the original bytes available for the inspector.
     struct DisplayRow: Sendable, Identifiable {
         let row: PresentedRecordLine
-        let clock: String
-        let tag: String
-        let summary: String
-        let isAlert: Bool
-        let seqText: String
-        let badgeText: String?
-        let truncatesMiddle: Bool
-        let railStyle: RailStyle
-        let railTip: String
-        let accessibilityLabel: String
 
         var id: RecordLineID { row.id }
         var kind: EpistemicKind { row.kind }
         var line: RecordLine { row.line }
+        var clock: String { RecorderModel.clock(ns: line.timeNs) }
+        var tag: String { RecordLineTag.of(line) }
+        var summary: String { WorkspaceRecordText.summary(line) }
+        var isAlert: Bool { kind != .opinion && WorkspaceRecordText.isAlert(line) }
+        var seqText: String { String(line.seq) }
+        var truncatesMiddle: Bool { line.kind == .fileChange }
 
-        nonisolated init(_ row: PresentedRecordLine) {
-            let line = row.line
-            let spec = row.visual
-            let tag = RecordLineTag.of(line)
-            let summary = WorkspaceRecordText.summary(line)
-            self.row = row
-            clock = RecorderModel.clock(ns: line.timeNs)
-            self.tag = tag
-            self.summary = summary
-            isAlert = row.kind != .opinion && WorkspaceRecordText.isAlert(line)
-            seqText = String(line.seq)
-            badgeText = spec.badgeText
-            // A path is cut in the middle, which keeps the file name.
-            truncatesMiddle = line.kind == .fileChange
-            railStyle = spec.railStyle
-            railTip = spec.accessibilityPrefix
-            accessibilityLabel = spec.accessibilityText("\(tag), \(summary)")
+        func isTampered(failedFrom: UInt64?, computerId: UInt64) -> Bool {
+            id.scope == .computer(computerId) && RecordIntegrity.isTampered(seq: id.seq, failedFrom: failedFrom)
         }
+
+        nonisolated init(_ row: PresentedRecordLine) { self.row = row }
     }
 
     /// Oldest first: by `seq` within each record, the records of the computers above this one
     /// first.
     let rows: [DisplayRow]
-    /// The index of each row, by its line.
-    let index: [RecordLineID: Int]
+    private let index: LatestFirstRecordIndex
+    private(set) var revision: LatestFirstRevision
     let counts: [RecordPill: Int]
     /// Lines in the window before any pill or search.
     let totalInWindow: Int
@@ -471,10 +465,24 @@ struct RecorderModel: Sendable {
     /// here instead of working it out again.
     let built: [RecordLineID: DisplayRow]
 
-    static let empty = RecorderModel(rows: [], index: [:], counts: [:], totalInWindow: 0, version: 0, key: nil, built: [:])
+    static let empty = RecorderModel(
+        rows: [], index: LatestFirstRecordIndex(lines: []), revision: LatestFirstRevision(generation: 0, end: 0),
+        counts: [:], totalInWindow: 0, version: 0, key: nil, built: [:])
 
     func row(_ id: RecordLineID) -> DisplayRow? {
-        index[id].map { rows[$0] }
+        displayRow(id).map { row(atDisplay: $0) }
+    }
+
+    func row(atDisplay row: Int) -> DisplayRow {
+        rows[LatestFirstIndex.storageIndex(forDisplayRow: row, count: rows.count, base: 0)]
+    }
+
+    func displayRow(_ id: RecordLineID) -> Int? {
+        index.displayRow(id, in: rows.lazy.map(\.line))
+    }
+
+    func displayRow(seq: UInt64, preferredScope: RecordScope) -> Int? {
+        index.displayRow(seq: seq, preferredScope: preferredScope, in: rows.lazy.map(\.line))
     }
 
     /// `14:02:11.204` in the Mac's time zone, like `WorkspaceFormat.clock`, which belongs to the
@@ -484,10 +492,20 @@ struct RecorderModel: Sendable {
         // Rounded down, also before 1970.
         let totalMs = ns >= 0 ? ns / 1_000_000 : -((-ns + 999_999) / 1_000_000)
         let ms = Int(((totalMs % 1000) + 1000) % 1000)
-        let wholeSeconds = (totalMs - Int64(ms)) / 1000
-        let parts = Calendar.current.dateComponents(
-            [.hour, .minute, .second], from: Date(timeIntervalSince1970: TimeInterval(wholeSeconds)))
-        return String(format: "%02ld:%02ld:%02ld.%03ld", parts.hour ?? 0, parts.minute ?? 0, parts.second ?? 0, ms)
+        var t = time_t((totalMs - Int64(ms)) / 1000)
+        var broken = tm()
+        localtime_r(&t, &broken)
+        let h = Int(broken.tm_hour)
+        let m = Int(broken.tm_min)
+        let s = Int(broken.tm_sec)
+        let zero: UInt8 = 48
+        let bytes: [UInt8] = [
+            zero &+ UInt8(h / 10), zero &+ UInt8(h % 10), 58,
+            zero &+ UInt8(m / 10), zero &+ UInt8(m % 10), 58,
+            zero &+ UInt8(s / 10), zero &+ UInt8(s % 10), 46,
+            zero &+ UInt8(ms / 100), zero &+ UInt8((ms / 10) % 10), zero &+ UInt8(ms % 10),
+        ]
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     /// Whether `new` is `old` with rows added at the end: every row of `old` in its place, with
@@ -504,11 +522,25 @@ struct RecorderModel: Sendable {
         RecordLog.sameBytes(lhs, rhs)
     }
 
-    /// Where a line goes among `rows`: its own index, else that of the first later line of
-    /// its record, else the last row.
-    static func place(_ id: RecordLineID, in rows: [DisplayRow]) -> Int {
-        if let i = rows.firstIndex(where: { $0.line.computer == id.scope && $0.line.seq >= id.seq }) { return i }
-        return max(rows.count - 1, 0)
+    /// A snapshot can share its revision with the preceding one only if the rows that
+    /// survived eviction still have the same identities and bytes.
+    private func revision(after previous: RecorderModel, index: LatestFirstRecordIndex, version: Int) -> LatestFirstRevision {
+        guard key?.context == previous.key?.context, let first = rows.first,
+              let oldDisplay = previous.displayRow(first.id), let last = previous.rows.last,
+              let newDisplay = index.displayRow(last.id, in: rows.lazy.map(\.line)),
+              oldDisplay + 1 == rows.count - newDisplay
+        else { return LatestFirstRevision(generation: version, end: rows.count) }
+
+        let oldStart = previous.rows.count - 1 - oldDisplay
+        let overlap = oldDisplay + 1
+        let unchanged = (0..<overlap).allSatisfy { offset in
+            let old = previous.rows[oldStart + offset]
+            let new = rows[offset]
+            return old.id == new.id && Self.sameBytes(old.line.raw, new.line.raw)
+        }
+        return unchanged
+            ? LatestFirstRevision(generation: previous.revision.generation, end: previous.revision.end + newDisplay)
+            : LatestFirstRevision(generation: version, end: rows.count)
     }
 
     /// The rows of `lines` (already those of the window) for a pill and a search. Off the main
@@ -519,17 +551,18 @@ struct RecorderModel: Sendable {
     /// 10,000 works out one row.
     @concurrent
     nonisolated static func build(
-        lines: [RecordLine], key: RecorderKey, version: Int, reusing previous: [RecordLineID: DisplayRow] = [:]
+        lines: [RecordLine], key: RecorderKey, version: Int, reusing previous: RecorderModel = .empty
     ) async -> RecorderModel? {
         let query = key.search
         var counts: [RecordPill: Int] = [:]
         var rows: [DisplayRow] = []
         var built: [RecordLineID: DisplayRow] = [:]
         built.reserveCapacity(lines.count)
+        if query.isEmpty, key.pill == .all { rows.reserveCapacity(lines.count) }
         for (index, line) in lines.enumerated() {
             if index & 255 == 0, Task.isCancelled { return nil }
             let id = RecordLineID(scope: line.computer, seq: line.seq)
-            let kept = previous[id].flatMap { sameBytes($0.line.raw, line.raw) ? $0 : nil }
+            let kept = previous.built[id].flatMap { sameBytes($0.line.raw, line.raw) ? $0 : nil }
             if !query.isEmpty, !line.raw.localizedStandardContains(query) {
                 if let kept { built[id] = kept }
                 continue
@@ -541,9 +574,12 @@ struct RecorderModel: Sendable {
             counts[.all, default: 0] += 1
             if key.pill == .all || key.pill == group { rows.append(display) }
         }
-        let index = Dictionary(rows.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
-        return RecorderModel(
-            rows: rows, index: index, counts: counts, totalInWindow: lines.count, version: version, key: key, built: built)
+        let index = LatestFirstRecordIndex(lines: rows.lazy.map(\.line))
+        var model = RecorderModel(
+            rows: rows, index: index, revision: LatestFirstRevision(generation: version, end: rows.count),
+            counts: counts, totalInWindow: lines.count, version: version, key: key, built: built)
+        model.revision = model.revision(after: previous, index: index, version: version)
+        return model
     }
 }
 
@@ -599,6 +635,7 @@ private struct RecorderSubBar: View {
     @Binding var pill: RecordPill
     @Binding var search: String
     let counts: [RecordPill: Int]
+    let unreadableCount: Int
     let state: LoadState<RecordLog>?
 
     @Environment(\.palette) private var palette
@@ -621,7 +658,6 @@ private struct RecorderSubBar: View {
             }
             RavineTextField(placeholder: "Search", text: $search, compact: true, symbol: "magnifyingglass", clearable: true)
                 .frame(width: 168)
-            VerifyReadout(store: store, computerId: computerId)
             IconButton(symbol: "arrow.clockwise", title: "Read the whole record again", compact: true) {
                 Task { await store.loadRecords(computer: computerId, full: true) }
             }
@@ -633,38 +669,14 @@ private struct RecorderSubBar: View {
 
     private func pills(withCounts: Bool) -> some View {
         HStack(spacing: 4) {
-            ForEach(RecordPill.allCases) { option in
-                FilterPill(title: option.title, count: withCounts ? (counts[option] ?? 0) : nil, isSelected: pill == option) {
+            ForEach(RecordPill.allCases.filter { $0 != .unreadable || unreadableCount > 0 || pill == .unreadable }) { option in
+                let count = option == .unreadable ? unreadableCount : counts[option] ?? 0
+                FilterPill(title: option.title, count: withCounts ? count : nil, isSelected: pill == option) {
                     pill = option
                 }
             }
         }
         .fixedSize()
-    }
-}
-
-/// Says so only when the record's chain of hashes failed its check or could not be checked; an
-/// intact or unchecked record leaves the bar quiet.
-private struct VerifyReadout: View {
-    let store: RavineStore
-    let computerId: UInt64
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        switch RecordVerifyStatus.of(store.recordVerifyByComputer[computerId], head: nil) {
-        case .failed(let text, let help):
-            StatusBadge(text: text, tone: .alert)
-                .help(help)
-        case .unreadable(let message, let help):
-            Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(palette.crimsonText)
-                .help(help)
-                .accessibilityLabel(message)
-        case .intact, .unsupported, nil:
-            EmptyView()
-        }
     }
 }
 
@@ -674,8 +686,9 @@ private struct VerifyReadout: View {
 /// holds it when that is another than the one open, and the line as stored.
 private struct RecordInspector: View {
     let row: PresentedRecordLine
-    /// The computer the line is of, when it is not the one open.
     let from: String?
+    let isTampered: Bool
+    let onClose: @MainActor @Sendable () -> Void
 
     @State private var copied = false
     @Environment(\.palette) private var palette
@@ -683,66 +696,90 @@ private struct RecordInspector: View {
     var body: some View {
         let spec = row.visual
         let alert = row.kind != .opinion && WorkspaceRecordText.isAlert(row.line)
-        let cache = InspectorRenderCache.of(row, palette: palette)
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                EpistemicRail(kind: row.kind, alert: alert)
+            HStack(spacing: 6) {
+                EpistemicRail(kind: row.kind, alert: alert, tampered: isTampered)
                     .frame(height: 20)
-                Text(spec.accessibilityPrefix)
-                    .font(.ravine(.small, weight: .semibold))
+                Text(RecordLineTag.of(row.line))
+                    .font(.ravine(.body, weight: .semibold, italic: spec.usesItalicText))
                     .foregroundStyle(palette.ink)
                 WorkspaceKindBadge(spec: spec)
-                Text(verbatim: "seq \(row.line.seq)")
-                    .font(.ravineMono(.small))
-                    .foregroundStyle(palette.ink2)
-                if let from {
-                    Text(from)
-                        .font(.ravine(.small, weight: .medium))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-                }
-                Text(row.line.timeString)
-                    .font(.ravineMono(.small))
-                    .foregroundStyle(palette.ink2)
-                    .lineLimit(1)
-                Text(WorkspaceRecordText.source(row.line))
-                    .font(.ravine(.small))
-                    .foregroundStyle(palette.ink2)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 8)
-                ActionButton(title: copied ? "Copied" : "Copy line", symbol: copied ? "checkmark" : "doc.on.doc", role: .ghost, size: .compact) {
-                    WorkspacePasteboard.copy(row.line.raw)
-                    copied = true
-                }
+                Spacer(minLength: 0)
+                IconButton(symbol: "xmark", title: "Close inspector", compact: true, action: onClose)
             }
-            .padding(.horizontal, WorkspaceMetrics.gutter)
-            .frame(height: 32)
+            .padding(.horizontal, 12)
+            .frame(height: 36)
             Hairline()
-            GeometryReader { geo in
-                ScrollView([.vertical, .horizontal]) {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(0..<cache.lines.count, id: \.self) { index in
-                            Text(cache.highlighted(index))
-                                .font(.ravineMono(.body))
-                                .fixedSize()
-                                .frame(minHeight: 18, alignment: .leading)
-                        }
+            if isTampered {
+                Label(DesignCopy.EpistemicBadge.verifyFailed, systemImage: "exclamationmark.circle.fill")
+                    .font(.ravine(.small, weight: .semibold))
+                    .foregroundStyle(palette.carmine)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(palette.carmineWash)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(WorkspaceRecordText.summary(row.line))
+                        .font(.ravine(.body, italic: spec.usesItalicText))
+                        .textSelection(.enabled)
+                    WorkspaceFactGrid(rows: facts)
+                    if !row.line.fields.isEmpty {
+                        WorkspaceFactGrid(rows: row.line.fields.sorted { $0.key < $1.key }.map { key, value in
+                            (key, WorkspaceRecordText.scalar(value))
+                        })
                     }
-                    // A lazy stack is as wide as the lines it has laid out, which may not
-                    // include the widest: it is given the width of the widest line, so every
-                    // line scrolls into view.
-                    .frame(minWidth: cache.contentWidth, alignment: .leading)
-                    .padding(12)
-                    .textSelection(.enabled)
-                    .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .topLeading)
+                    DisclosureGroup("Raw JSON") {
+                        rawJSON(italic: spec.usesItalicText)
+                    }
+                    ActionButton(
+                        title: copied ? "Copied" : "Copy JSON", symbol: copied ? "checkmark" : "doc.on.doc",
+                        role: .secondary, size: .compact
+                    ) {
+                        WorkspacePasteboard.copy(row.line.raw)
+                        copied = true
+                    }
                 }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .background(palette.plane)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(spec.accessibilityText("line \(row.line.seq)"))
         .onChange(of: row.id) { copied = false }
+    }
+
+    private var facts: [(String, String)] {
+        var result = [
+            ("Seq", String(row.line.seq)),
+            ("Time", row.line.timeString),
+            ("Source", WorkspaceRecordText.source(row.line)),
+        ]
+        if let from { result.append(("Computer", from)) }
+        return result
+    }
+
+    private func rawJSON(italic: Bool) -> some View {
+        let cache = InspectorRenderCache.of(row, palette: palette)
+        return ScrollView(.horizontal) {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(cache.lines.indices, id: \.self) { index in
+                    Text(cache.highlighted(index))
+                        .font(.ravineMono(.body, italic: italic))
+                        .fixedSize()
+                        .frame(minHeight: 18, alignment: .leading)
+                }
+            }
+            .frame(minWidth: cache.contentWidth, alignment: .leading)
+            .textSelection(.enabled)
+        }
+    }
+}
+
+enum RecordIntegrity {
+    static func isTampered(seq: UInt64, failedFrom: UInt64?) -> Bool {
+        failedFrom.map { seq >= $0 } ?? false
     }
 }
 
@@ -791,275 +828,6 @@ private final class InspectorRenderCache {
 }
 
 // MARK: - Table
-
-private struct RecorderTable: NSViewRepresentable {
-    let rows: [RecorderModel.DisplayRow]
-    /// Changes whenever `rows` do: the table compares this, not the rows.
-    let version: Int
-    /// What the rows were chosen by: rows added at the end are inserted only under the same one.
-    let context: RecorderContext?
-    @Binding var selection: RecordLineID?
-    let palette: Palette
-    let isActive: Bool
-    let onEscape: @MainActor @Sendable () -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(selection: $selection)
-    }
-
-    func makeNSView(context: Context) -> NSScrollView {
-        let table = RecorderTableView()
-        table.onEscape = onEscape
-        table.style = .plain
-        table.headerView = nil
-        table.rowSizeStyle = .custom
-        table.rowHeight = Metrics.rowHeight
-        table.usesAutomaticRowHeights = false
-        table.intercellSpacing = .zero
-        table.gridStyleMask = []
-        table.usesAlternatingRowBackgroundColors = false
-        table.selectionHighlightStyle = .regular
-        table.allowsMultipleSelection = false
-        table.allowsEmptySelection = true
-        table.allowsColumnReordering = false
-        table.allowsColumnResizing = false
-        table.allowsColumnSelection = false
-        table.allowsTypeSelect = false
-        table.focusRingType = .none
-        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-        table.setAccessibilityLabel("Record")
-
-        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("record"))
-        column.resizingMask = .autoresizingMask
-        table.addTableColumn(column)
-
-        let scroll = NSScrollView()
-        scroll.documentView = table
-        scroll.hasVerticalScroller = true
-        scroll.hasHorizontalScroller = false
-        scroll.autohidesScrollers = true
-        scroll.borderType = .noBorder
-        scroll.drawsBackground = true
-        scroll.automaticallyAdjustsContentInsets = false
-        scroll.horizontalScrollElasticity = .none
-        scroll.scrollerStyle = .overlay
-        table.sizeLastColumnToFit()
-
-        context.coordinator.attach(table: table, scroll: scroll)
-        return scroll
-    }
-
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
-        context.coordinator.selection = $selection
-        (scroll.documentView as? RecorderTableView)?.onEscape = onEscape
-        context.coordinator.update(
-            rows: rows, version: version, context: self.context, selected: selection, palette: palette, isActive: isActive)
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-        var selection: Binding<RecordLineID?>
-        private var rows: [RecorderModel.DisplayRow] = []
-        private var version = -1
-        private var context: RecorderContext?
-        private var palette: Palette?
-        private var lastSelected: RecordLineID?
-        /// The index of each row on show, by its line.
-        private var rowIndex: [RecordLineID: Int] = [:]
-        /// A line was just selected: it is brought into view once the inspector has taken its
-        /// room under the table.
-        private var revealSelection = false
-        /// True while the coordinator itself changes the table, so the selection it sets is not
-        /// written back.
-        private var isSyncing = false
-        private weak var table: RecorderTableView?
-        private weak var scroll: NSScrollView?
-
-        init(selection: Binding<RecordLineID?>) {
-            self.selection = selection
-        }
-
-        fileprivate func attach(table: RecorderTableView, scroll: NSScrollView) {
-            self.table = table
-            self.scroll = scroll
-            table.dataSource = self
-            table.delegate = self
-            table.observeScrolling(of: scroll)
-            scroll.postsFrameChangedNotifications = true
-            NotificationCenter.default.addObserver(
-                self, selector: #selector(scrollFrameChanged), name: NSView.frameDidChangeNotification, object: scroll)
-        }
-
-        func update(
-            rows incoming: [RecorderModel.DisplayRow], version: Int, context: RecorderContext?, selected: RecordLineID?,
-            palette: Palette, isActive: Bool
-        ) {
-            guard let table else { return }
-            isSyncing = true
-            defer { isSyncing = false }
-            if palette != self.palette {
-                self.palette = palette
-                applyPalette(palette)
-            }
-            table.isInteractive = isActive
-            if version != self.version {
-                self.version = version
-                let sameContext = context != nil && context == self.context
-                self.context = context
-                apply(incoming, sameContext: sameContext)
-            }
-            syncSelection(selected)
-            if selected != lastSelected {
-                lastSelected = selected
-                if selected != nil {
-                    revealSelection = true
-                    // When the inspector is already open the table keeps its size: bring the
-                    // line into view after this update.
-                    Task { @MainActor [weak self] in self?.reveal() }
-                }
-            }
-        }
-
-        @objc private func scrollFrameChanged() {
-            reveal()
-        }
-
-        private func reveal() {
-            guard revealSelection, let table, table.selectedRow >= 0 else { return }
-            revealSelection = false
-            table.scrollRowToVisible(table.selectedRow)
-        }
-
-        // MARK: Rows
-
-        /// Shows `incoming`. Lines added at the end are inserted, and the table follows them
-        /// only when it was already at its end. Any other change keeps the line at the top of
-        /// the view where it was.
-        private func apply(_ incoming: [RecorderModel.DisplayRow], sameContext: Bool) {
-            guard let table else { return }
-            let old = rows
-            let atEnd = isAtEnd()
-            table.clearHover()
-            rowIndex = Dictionary(incoming.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
-            if sameContext, RecorderModel.isAppend(old: old, new: incoming) {
-                rows = incoming
-                table.insertRows(at: IndexSet(integersIn: old.count..<incoming.count), withAnimation: [])
-                if atEnd { scrollToEnd() }
-            } else if old.isEmpty {
-                rows = incoming
-                table.reloadData()
-                scrollToEnd()
-            } else {
-                let anchor = topAnchor()
-                rows = incoming
-                table.reloadData()
-                if atEnd {
-                    scrollToEnd()
-                } else if let anchor {
-                    restore(anchor)
-                }
-            }
-            table.refreshHover()
-        }
-
-        private func isAtEnd() -> Bool {
-            guard let table, let scroll else { return true }
-            return scroll.contentView.bounds.maxY >= table.frame.height - Metrics.rowHeight / 2
-        }
-
-        private func scrollToEnd() {
-            guard let table, !rows.isEmpty else { return }
-            table.scrollRowToVisible(rows.count - 1)
-        }
-
-        /// The line at the top of the view, and how far into it the view starts.
-        private func topAnchor() -> (line: RecordLineID, offset: CGFloat)? {
-            guard let table, let scroll else { return nil }
-            let top = scroll.contentView.bounds.minY
-            let row = table.row(at: NSPoint(x: 0, y: top))
-            guard rows.indices.contains(row) else { return nil }
-            return (rows[row].id, top - table.rect(ofRow: row).minY)
-        }
-
-        private func restore(_ anchor: (line: RecordLineID, offset: CGFloat)) {
-            guard let table, let scroll, !rows.isEmpty else { return }
-            let index = rowIndex[anchor.line] ?? RecorderModel.place(anchor.line, in: rows)
-            let offset = rows[index].id == anchor.line ? anchor.offset : 0
-            let clip = scroll.contentView
-            let maxY = max(0, table.frame.height - clip.bounds.height)
-            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: min(max(0, table.rect(ofRow: index).minY + offset), maxY)))
-            scroll.reflectScrolledClipView(clip)
-        }
-
-        private func configure(_ cell: RecorderCellView, at row: Int) {
-            guard let palette else { return }
-            cell.configure(rows[row], palette: palette)
-        }
-
-        private func applyPalette(_ palette: Palette) {
-            guard let table, let scroll else { return }
-            scroll.backgroundColor = palette.nsCanvas
-            table.focusColor = palette.nsFocusRing
-            // The scroller is drawn by the system, so it follows the appearance.
-            scroll.appearance = NSAppearance(named: palette.isDark ? .darkAqua : .aqua)
-            table.backgroundColor = palette.nsCanvas
-            table.enumerateAvailableRowViews { rowView, row in
-                (rowView as? RecorderRowView)?.palette = palette
-                if rows.indices.contains(row), let cell = rowView.view(atColumn: 0) as? RecorderCellView {
-                    configure(cell, at: row)
-                }
-            }
-        }
-
-        // MARK: Selection
-
-        private var selectedLine: RecordLineID? {
-            guard let table, rows.indices.contains(table.selectedRow) else { return nil }
-            return rows[table.selectedRow].id
-        }
-
-        private func syncSelection(_ wanted: RecordLineID?) {
-            guard let table, wanted != selectedLine else { return }
-            guard let wanted else {
-                table.deselectAll(nil)
-                return
-            }
-            if let index = rowIndex[wanted] {
-                table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
-            } else {
-                table.deselectAll(nil)
-                // The filter took the selected line away; cleared after this update.
-                let binding = selection
-                Task { @MainActor in binding.wrappedValue = nil }
-            }
-        }
-
-        func numberOfRows(in tableView: NSTableView) -> Int {
-            rows.count
-        }
-
-        func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-            guard rows.indices.contains(row) else { return nil }
-            let cell = tableView.makeView(withIdentifier: RecorderCellView.reuseIdentifier, owner: nil) as? RecorderCellView ?? RecorderCellView()
-            configure(cell, at: row)
-            return cell
-        }
-
-        func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-            let rowView = tableView.makeView(withIdentifier: RecorderRowView.reuseIdentifier, owner: nil) as? RecorderRowView ?? RecorderRowView()
-            if let palette { rowView.palette = palette }
-            rowView.isGap = rows.indices.contains(row) && rows[row].kind == .gap
-            rowView.isHovered = (tableView as? RecorderTableView)?.hoveredRow == row
-            return rowView
-        }
-
-        func tableViewSelectionDidChange(_ notification: Notification) {
-            guard !isSyncing else { return }
-            let line = selectedLine
-            if selection.wrappedValue != line { selection.wrappedValue = line }
-        }
-    }
-}
 
 /// Adds what an AppKit table lacks: a hovered row, Esc to clear the selection, a click that
 /// selects even when it also brings the window forward, and a redraw of the selected row when
@@ -1255,7 +1023,7 @@ final class RecorderTableView: NSTableView {
 
 /// Draws a gap's amber wash, the hover and the selection across the whole row. The selection is
 /// full only while the table has the focus in the key window.
-private final class RecorderRowView: NSTableRowView {
+final class RecorderRowView: NSTableRowView {
     static let reuseIdentifier = NSUserInterfaceItemIdentifier("RecorderRow")
 
     var palette = Palette(scheme: .dark) {
@@ -1317,232 +1085,170 @@ private final class RecorderRowView: NSTableRowView {
     override func drawSeparator(in dirtyRect: NSRect) {}
 }
 
-@MainActor
-private enum RecorderFont {
-    static let time = NSFont.ravineMono(.small)
-    static let tag = NSFont.ravine(.caption, weight: .medium)
-    static let fact = NSFont.ravineMono(.body)
-    /// A report is set in italics: Ravine was told it and did not see it.
-    static let report = NSFontManager.shared.convert(NSFont.ravineMono(.body), toHaveTrait: .italicFontMask)
-    static let reportIsItalic = report.fontDescriptor.symbolicTraits.contains(.italic)
-    static let gap = NSFont.ravine(.body)
-    static let seq = NSFont.ravineMono(.small)
-    static let badge = NSFont.ravine(.caption, weight: .medium)
-}
+/// One virtual row. Core Text keeps the glyphs independent of appearance and selection.
+final class FlightRecorderRowView: NSView {
+    static let reuseIdentifier = NSUserInterfaceItemIdentifier("FlightRecorderRow")
+    private static let timeFont = NSFont.ravineMono(.small)
+    private static let tagFont = NSFont.ravine(.caption, weight: .medium)
+    private static let summaryFont = NSFont.ravineMono(.body)
+    private static let reportFont = NSFont.ravineMono(.body, italic: true)
+    private static let gapFont = NSFont.ravine(.body)
+    private static let ellipsis = line("…", font: summaryFont)
+    private static let reportEllipsis = line("…", font: reportFont)
+    private static let gapEllipsis = line("…", font: gapFont)
+    private static let tagEllipsis = line("…", font: tagFont)
 
-/// One line of the record: rail, time, kind, what it says, its badge and its number.
-private final class RecorderCellView: NSView {
-    static let reuseIdentifier = NSUserInterfaceItemIdentifier("RecorderCell")
+    private struct TextLines {
+        let time: CTLine
+        let tag: CTLine
+        let summary: CTLine
+        let seq: CTLine
+        let badge: CTLine?
+    }
 
-    private static let timeWidth: CGFloat = 96
-    private static let tagWidth: CGFloat = 52
-    private static let seqWidth: CGFloat = 56
-    private static let gap: CGFloat = 8
-
-    /// Shared by every cell: the truncation of the line's text, set once.
-    private static let tailParagraphStyle = makeParagraphStyle(.byTruncatingTail)
-    private static let middleParagraphStyle = makeParagraphStyle(.byTruncatingMiddle)
-
-    private let rail = RecorderRailView()
-    private let timeField = RecorderCellView.makeField(RecorderFont.time)
-    private let tagField = RecorderCellView.makeField(RecorderFont.tag)
-    private let eventField = RecorderCellView.makeField(RecorderFont.fact)
-    private let badge = RecorderBadgeView()
-    private let seqField = RecorderCellView.makeField(RecorderFont.seq, alignment: .right)
-    /// The badge's width the last layout used; a recycled cell lays out again only when it changes.
-    private var laidOutBadgeWidth: CGFloat = -1
+    private var item: RecorderModel.DisplayRow?
+    private var text: TextLines?
+    private var palette = Palette(scheme: .dark)
+    private var phase: CGFloat = 0
+    private var isTampered = false
 
     override var isFlipped: Bool { true }
-
-    /// A click on the line, its fields included, selects it on the first click: every part of
-    /// the cell takes the first click, and its fields neither edit nor select, so the click
-    /// goes on to the table. Each part stays hit, so the rail's and the text's tooltips show.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var wantsUpdateLayer: Bool { false }
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
+    override init(frame: NSRect) {
+        super.init(frame: frame)
         identifier = Self.reuseIdentifier
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
-        for view in [rail, timeField, tagField, eventField, badge, seqField] { addSubview(view) }
+        setAccessibilityElement(true)
+        setAccessibilityRole(.cell)
     }
 
     @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        nil
-    }
+    required init?(coder: NSCoder) { nil }
 
-    private static func makeParagraphStyle(_ mode: NSLineBreakMode) -> NSParagraphStyle {
-        let style = NSMutableParagraphStyle()
-        style.lineBreakMode = mode
-        return style
-    }
-
-    private static func makeField(_ font: NSFont, alignment: NSTextAlignment = .left) -> NSTextField {
-        let field = RecorderTextField(labelWithString: "")
-        field.font = font
-        field.alignment = alignment
-        field.lineBreakMode = .byTruncatingTail
-        field.maximumNumberOfLines = 1
-        field.cell?.usesSingleLineMode = true
-        field.allowsDefaultTighteningForTruncation = false
-        field.setAccessibilityElement(false)
-        return field
-    }
-
-    func configure(_ item: RecorderModel.DisplayRow, palette: Palette) {
-        let kind = item.kind
-        rail.set(
-            style: item.railStyle, color: palette.railSwatch(kind, alert: item.isAlert).nsColor,
-            stemOpacity: EpistemicRailGeometry.stemOpacity(highContrast: palette.highContrast), tip: item.railTip)
-
-        timeField.stringValue = item.clock
-        timeField.textColor = palette.nsInk2
-        tagField.stringValue = item.tag
-        tagField.textColor = palette.nsInk2
-
-        var attributes: [NSAttributedString.Key: Any] = [
-            .paragraphStyle: item.truncatesMiddle ? Self.middleParagraphStyle : Self.tailParagraphStyle
-        ]
-        switch kind {
-        case .fact:
-            attributes[.font] = RecorderFont.fact
-            attributes[.foregroundColor] = palette.nsInk
-        case .report:
-            attributes[.font] = RecorderFont.report
-            attributes[.foregroundColor] = palette.nsInk2
-            if !RecorderFont.reportIsItalic { attributes[.obliqueness] = 0.18 }
-        case .opinion:
-            attributes[.font] = RecorderFont.fact
-            attributes[.foregroundColor] = palette.nsOpinionText
-        case .gap:
-            attributes[.font] = RecorderFont.gap
-            attributes[.foregroundColor] = palette.nsInk
-        case .unreadable:
-            attributes[.font] = RecorderFont.fact
-            attributes[.foregroundColor] = palette.nsInk3
+    func configure(_ item: RecorderModel.DisplayRow, palette: Palette, phase: CGFloat, isTampered: Bool) {
+        let newText = self.item.map { $0.id != item.id || !RecorderModel.sameBytes($0.line.raw, item.line.raw) } ?? true
+        if newText {
+            self.item = item
+            text = nil
         }
-        eventField.attributedStringValue = NSAttributedString(string: item.summary, attributes: attributes)
-        eventField.toolTip = item.summary.count > 80 ? item.summary : nil
-
-        badge.set(text: item.badgeText, kind: kind, palette: palette)
-        seqField.stringValue = item.seqText
-        seqField.textColor = palette.nsInk3
-
-        setAccessibilityElement(true)
-        setAccessibilityRole(.cell)
-        setAccessibilityLabel(item.accessibilityLabel)
-
-        // The layout depends on the row only through the badge.
-        let badgeWidth = badge.isHidden ? 0 : badge.preferredWidth
-        if badgeWidth != laidOutBadgeWidth {
-            laidOutBadgeWidth = badgeWidth
-            needsLayout = true
+        guard newText || self.palette != palette || self.phase != phase || self.isTampered != isTampered else { return }
+        if newText || self.isTampered != isTampered {
+            let prefix = isTampered ? "\(DesignCopy.EpistemicBadge.verifyFailed), " : ""
+            toolTip = prefix + item.row.visual.accessibilityPrefix
+            setAccessibilityLabel(prefix + item.row.visual.accessibilityText("\(item.tag), \(item.summary)"))
         }
+        self.palette = palette
+        self.phase = phase
+        self.isTampered = isTampered
+        needsDisplay = true
     }
 
-    override func layout() {
-        super.layout()
-        let height = bounds.height
+    override func draw(_ dirtyRect: NSRect) {
+        guard let item, let context = NSGraphicsContext.current?.cgContext else { return }
         let gutter = WorkspaceMetrics.gutter
-        rail.frame = NSRect(x: gutter, y: 0, width: EpistemicRailGeometry.width, height: height)
-        var x = gutter + EpistemicRailGeometry.width + 4
-        place(timeField, x: x, width: Self.timeWidth)
-        x += Self.timeWidth + Self.gap
-        place(tagField, x: x, width: Self.tagWidth)
-        x += Self.tagWidth + Self.gap
-        var right = bounds.width - gutter
-        place(seqField, x: right - Self.seqWidth, width: Self.seqWidth)
-        right -= Self.seqWidth + Self.gap
-        laidOutBadgeWidth = badge.isHidden ? 0 : badge.preferredWidth
-        if !badge.isHidden {
-            let width = laidOutBadgeWidth
-            badge.frame = NSRect(x: right - width, y: ((height - 16) / 2).rounded(), width: width, height: 16)
-            right -= width + Self.gap
+        let rail = CGRect(x: gutter, y: 0, width: EpistemicRailGeometry.width, height: bounds.height)
+        let swatch = palette.railSwatch(item.kind, alert: item.isAlert, tampered: isTampered)
+        EpistemicRailGeometry.draw(
+            item.row.visual.railStyle, color: swatch.nsColor, stemOpacity: EpistemicRailGeometry.stemOpacity(highContrast: palette.highContrast),
+            in: rail, phase: phase, tampered: isTampered)
+
+        let text = text ?? makeText(for: item)
+        self.text = text
+        var x = rail.maxX + 4
+        var right = bounds.maxX - gutter
+        let spacing: CGFloat = 8
+        Self.draw(text.time, in: CGRect(x: x, y: 0, width: 61, height: bounds.height), color: palette.nsInk2, context: context)
+        x += 61 + spacing
+        Self.draw(text.tag, in: CGRect(x: x, y: 0, width: 74, height: bounds.height), color: palette.nsInk2,
+                  token: Self.tagEllipsis, context: context)
+        x += 74 + spacing
+
+        let seqWidth = ceil(Self.width(text.seq))
+        right -= seqWidth
+        Self.draw(text.seq, in: CGRect(x: right, y: 0, width: seqWidth, height: bounds.height), color: palette.nsInk3, context: context)
+        right -= spacing
+        if let badge = text.badge {
+            let badgeWidth = ceil(Self.width(badge)) + 10
+            if right - badgeWidth >= x + 24 {
+                right -= badgeWidth
+                drawBadge(badge, at: right, width: badgeWidth, kind: item.kind, context: context)
+                right -= spacing
+            }
         }
-        place(eventField, x: x, width: max(0, right - x))
+
+        let color: NSColor
+        let token: CTLine
+        switch item.kind {
+        case .fact: (color, token) = (palette.nsInk, Self.ellipsis)
+        case .report: (color, token) = (palette.nsInk2, Self.reportEllipsis)
+        case .opinion: (color, token) = (palette.nsOpinionText, Self.ellipsis)
+        case .gap: (color, token) = (palette.nsInk, Self.gapEllipsis)
+        case .unreadable: (color, token) = (palette.nsInk3, Self.ellipsis)
+        }
+        Self.draw(text.summary, in: CGRect(x: x, y: 0, width: max(0, right - x), height: bounds.height), color: color,
+                  token: token, truncation: item.truncatesMiddle ? .middle : .end, context: context)
     }
 
-    private func place(_ field: NSTextField, x: CGFloat, width: CGFloat) {
-        let fieldHeight = ceil(field.intrinsicContentSize.height)
-        field.frame = NSRect(x: x, y: ((bounds.height - fieldHeight) / 2).rounded(), width: width, height: fieldHeight)
-    }
-}
-
-/// A text field of a row, which neither edits nor selects. It takes the first click, so a click
-/// on it selects the row even when the click also brings the window forward.
-private final class RecorderTextField: NSTextField {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
-
-/// The rail of one row, drawn from `EpistemicRailGeometry`.
-private final class RecorderRailView: NSView {
-    private var style: RailStyle?
-    private var color: NSColor = .clear
-    private var stemOpacity: Double = 0
-
-    override var isFlipped: Bool { true }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    func set(style: RailStyle, color: NSColor, stemOpacity: Double, tip: String) {
-        guard style != self.style || color != self.color || stemOpacity != self.stemOpacity else { return }
-        self.style = style
-        self.color = color
-        self.stemOpacity = stemOpacity
-        toolTip = tip
-        needsDisplay = true
+    private func makeText(for item: RecorderModel.DisplayRow) -> TextLines {
+        let font = item.kind == .report ? Self.reportFont : item.kind == .gap ? Self.gapFont : Self.summaryFont
+        return TextLines(
+            time: Self.line(String(item.clock.prefix(8)), font: Self.timeFont),
+            tag: Self.line(item.tag, font: Self.tagFont),
+            summary: Self.line(item.summary, font: font),
+            seq: Self.line(item.seqText, font: Self.timeFont),
+            badge: item.row.visual.badgeText.map { Self.line($0, font: Self.tagFont) })
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let style else { return }
-        EpistemicRailGeometry.draw(style, color: color, stemOpacity: stemOpacity, in: bounds)
-    }
-}
-
-/// The badge of a row that is not a fact, drawn like `StatusBadge`.
-private final class RecorderBadgeView: NSView {
-    private var text = NSAttributedString()
-    private var fill: NSColor = .clear
-    private var stroke: NSColor = .clear
-
-    var preferredWidth: CGFloat { ceil(text.size().width) + 10 }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    func set(text: String?, kind: EpistemicKind, palette: Palette) {
-        isHidden = text == nil
-        guard let text else { return }
+    private func drawBadge(_ text: CTLine, at x: CGFloat, width: CGFloat, kind: EpistemicKind, context: CGContext) {
+        let rect = CGRect(x: x, y: (bounds.height - 16) / 2, width: width, height: 16)
+        let radius = Metrics.Radius.badge
+        let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
         let foreground: NSColor
+        let fill: NSColor
         switch kind {
-        case .opinion:
-            foreground = palette.nsOpinionText
-            fill = palette.nsOpinionWash
-            stroke = .clear
-        case .gap:
-            foreground = palette.nsAmberText
-            fill = palette.nsAmberWash
-            stroke = .clear
-        case .fact, .report, .unreadable:
-            foreground = palette.nsInk2
-            fill = palette.nsHover
-            stroke = palette.nsLine
+        case .opinion: (foreground, fill) = (palette.nsOpinionText, palette.nsOpinionWash)
+        case .gap: (foreground, fill) = (palette.nsAmberText, palette.nsAmberWash)
+        default: (foreground, fill) = (palette.nsInk2, palette.nsHover)
         }
-        self.text = NSAttributedString(string: text, attributes: [.font: RecorderFont.badge, .foregroundColor: foreground])
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let scale = window?.backingScaleFactor ?? 2
-        let inset = 0.5 / scale
-        let path = NSBezierPath(
-            roundedRect: bounds.insetBy(dx: inset, dy: inset), xRadius: Metrics.Radius.badge, yRadius: Metrics.Radius.badge)
         fill.setFill()
         path.fill()
-        stroke.setStroke()
-        path.lineWidth = 1 / scale
-        path.stroke()
-        let size = text.size()
-        text.draw(at: NSPoint(x: ((bounds.width - size.width) / 2).rounded(), y: ((bounds.height - size.height) / 2).rounded()))
+        Self.draw(text, in: rect.insetBy(dx: 5, dy: 0), color: foreground, context: context)
+    }
+
+    private static func line(_ value: String, font: NSFont) -> CTLine {
+        let text = NSAttributedString(string: value, attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true,
+        ])
+        return CTLineCreateWithAttributedString(text)
+    }
+
+    private static func width(_ line: CTLine) -> CGFloat {
+        CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+    }
+
+    private static func draw(
+        _ text: CTLine, in rect: CGRect, color: NSColor, token: CTLine? = nil,
+        truncation: CTLineTruncationType = .end, context: CGContext
+    ) {
+        guard rect.width > 0 else { return }
+        let line = if let token, width(text) > rect.width {
+            CTLineCreateTruncatedLine(text, rect.width, truncation, token) ?? text
+        } else { text }
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        CTLineGetTypographicBounds(line, &ascent, &descent, nil)
+        context.saveGState()
+        context.clip(to: rect)
+        context.translateBy(x: rect.minX, y: (rect.midY + (ascent - descent) / 2).rounded())
+        context.scaleBy(x: 1, y: -1)
+        context.textMatrix = .identity
+        context.textPosition = .zero
+        context.setFillColor(color.cgColor)
+        CTLineDraw(line, context)
+        context.restoreGState()
     }
 }

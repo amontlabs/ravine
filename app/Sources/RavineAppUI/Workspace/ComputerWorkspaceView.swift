@@ -22,48 +22,23 @@ enum WorkspaceMetrics {
 
 // MARK: - Workspace
 
-/// One computer: a 36pt bar with the lenses, the checkpoints and the computer's controls, then
-/// the lens on show. Every lens shows the stretch of time the computer is open on: live, or a
-/// receipt, which a strip under the bar names.
+/// One computer's spine spans the lenses and the shared Boundary and Secrets dock.
 struct ComputerWorkspaceView: View {
     let store: RavineStore
     let computerId: UInt64
     let onOpenSecrets: () -> Void
 
-    /// The computer the settings sheet is open for, which the bar, the computer's menu and the
-    /// Network lens all open: the sheet shows that computer only.
-    @State private var settingsFor: ComputerSettingsTarget?
+    @State private var width: CGFloat = 0
+    @State private var navigation: RecorderNavigation?
+    @State private var lastReceipt: ReceiptSpan?
     @Environment(\.palette) private var palette
+    @Environment(\.shellState) private var shell
 
     var body: some View {
         Group {
             if let computer = store.projection?.computer(computerId) {
-                let scope = store.scope(of: computerId)
-                VStack(spacing: 0) {
-                    WorkspaceBar(
-                        store: store, computer: computer, scope: scope, showsSettings: settingsFor != nil,
-                        onOpenSettings: openSettings, onOpenSecrets: onOpenSecrets)
-                    Hairline(color: palette.lineStrong)
-                    if case .receipt(let span) = scope {
-                        ReceiptStrip(store: store, computer: computer, span: span)
-                    }
-                    WorkspaceLenses(
-                        store: store, computerId: computerId, scope: scope, lens: store.lens(of: computerId),
-                        onOpenSettings: openSettings)
-                }
-                // Each computer gets its own filters, selection and pickers.
-                .id(computerId)
-                .task(id: RecordFollow(
-                    computer: computerId, isLive: scope.isLive, connected: store.connectionState.isLive,
-                    epoch: store.epoch, stopped: computer.state == .stopped
-                )) {
-                    await followRecord(live: scope.isLive && computer.state != .stopped)
-                }
-                .sheet(item: $settingsFor) { target in
-                    if let shown = store.projection?.computer(target.computerId) {
-                        ComputerSettingsSheet(store: store, computer: shown) { settingsFor = nil }
-                    }
-                }
+                workspace(computer)
+                    .id(computerId)
             } else {
                 VStack(spacing: 6) {
                     Image(systemName: "desktopcomputer")
@@ -78,12 +53,11 @@ struct ComputerWorkspaceView: View {
             }
         }
         .background(palette.canvas)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .task(id: WorkspaceReload(id: computerId, store: store)) {
             guard store.connectionState.isLive else { return }
-            // Hosts are read by the Network lens, which shows them.
             await store.loadCheckpoints(computer: computerId)
-            // A fork's base checkpoint bounds its first receipt: it is one of the checkpoints of
-            // the computer the fork was made from, while that computer is there.
+            // A fork's base checkpoint bounds its first receipt.
             guard let parent = store.projection?.computer(computerId)?.parentComputer,
                   store.projection?.computer(parent) != nil, store.checkpointsByComputer[parent]?.value == nil
             else { return }
@@ -91,8 +65,99 @@ struct ComputerWorkspaceView: View {
         }
     }
 
-    private func openSettings() {
-        settingsFor = ComputerSettingsTarget(computerId: computerId)
+    private func workspace(_ computer: ComputerRow) -> some View {
+        let scope = store.scope(of: computerId)
+        let lens = store.lens(of: computerId)
+        let failure = store.feed(computerId).verifyFailure
+        let host = DockHost.computer(computerId)
+        let dock = shell?.dock(for: host)
+        return VStack(spacing: 0) {
+            CheckpointSpineView(
+                store: store, computer: computer, scope: scope, activeLens: lens,
+                onJumpToLine: { navigateRecord(.jump($0)) },
+                onFilterKind: { navigateRecord(.filter($0)) })
+            if let failure {
+                VerifyFailedStrip(pin: failure, store: store, computerId: computerId) { seq in
+                    store.returnToLive(computer: computerId)
+                    navigateRecord(.jump(seq))
+                }
+            }
+            if case .receipt(let span) = scope {
+                ReceiptStrip(store: store, computer: computer, span: span)
+            }
+            HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    WorkspaceLensBar(
+                        store: store, computer: computer, lens: lens, failure: failure,
+                        boundaryOpen: dock == .boundary, toggleBoundary: { shell?.toggleBoundary(for: computerId) },
+                        onOpenSecrets: onOpenSecrets)
+                    Hairline()
+                    WorkspaceLenses(
+                        store: store, computerId: computerId, scope: scope, lens: lens, navigation: navigation,
+                        openBoundary: { shell?.openBoundary(for: computerId) })
+                        .environment(\.workspaceSuppressesInspector, Self.suppressesInspector(width: width, dockOpen: dock != nil))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if let shell, let dock {
+                    DockColumn(host: host, content: dock) {
+                        switch dock {
+                        case .boundary:
+                            BoundaryDockContent(store: store, shell: shell, computer: computer)
+                        case .secrets(let returns):
+                            SecretsDockContent(store: store, shell: shell, host: host,
+                                               backToComputer: returns ? computer.name : nil)
+                        }
+                    }
+                }
+            }
+        }
+        .background {
+            LensKeyMonitor(isOverlayOpen: { (shell?.overlay ?? .none) != .none }, perform: perform)
+        }
+        .onChange(of: scope, initial: true) {
+            if case .receipt(let span) = scope { lastReceipt = span }
+        }
+        .onChange(of: store.epoch) { lastReceipt = nil }
+        .task(id: RecordFollow(
+            computer: computerId, isLive: scope.isLive, connected: store.connectionState.isLive,
+            epoch: store.epoch, stopped: computer.state == .stopped
+        )) {
+            await followRecord(live: scope.isLive && computer.state != .stopped)
+        }
+    }
+
+    static func suppressesInspector(width: CGFloat, dockOpen: Bool) -> Bool {
+        width > 0 && width < DesignTokens.Layout.narrowBreakpoint && dockOpen
+    }
+
+    private func navigateRecord(_ action: RecorderNavigation.Action) {
+        store.selectLens(.record, computer: computerId)
+        navigation = RecorderNavigation(action: action)
+    }
+
+    private func perform(_ shortcut: WorkspaceShortcut) -> Bool {
+        switch shortcut {
+        case .lens(let lens):
+            store.selectLens(lens, computer: computerId)
+        case .boundary:
+            guard let shell else { return false }
+            shell.toggleBoundary(for: computerId)
+        case .verify:
+            verifyWorkspaceRecord(store, computer: computerId)
+        case .receipt:
+            if !store.scope(of: computerId).isLive {
+                store.returnToLive(computer: computerId)
+            } else if let span = lastReceipt {
+                _ = store.openReceipt(computer: computerId, span: span)
+            } else if let head = store.projection?.computer(computerId)?.lastCheckpoint {
+                _ = store.openReceipt(computer: computerId, span: ReceiptSpan(endingAt: head))
+            }
+        case .newest, .step:
+            guard store.lens(of: computerId) == .record else { return false }
+            if case .step(let direction) = shortcut { navigateRecord(.step(direction)) }
+            else { navigateRecord(.newest) }
+        }
+        return true
     }
 
     private struct RecordFollow: Hashable {
@@ -116,10 +181,89 @@ struct ComputerWorkspaceView: View {
     }
 }
 
-/// The computer a settings sheet was opened for.
-struct ComputerSettingsTarget: Identifiable, Hashable {
-    let computerId: UInt64
-    var id: UInt64 { computerId }
+extension EnvironmentValues {
+    @Entry var workspaceSuppressesInspector: Bool = false
+}
+
+enum WorkspaceShortcut: Equatable {
+    case lens(ComputerLens)
+    case boundary, verify, receipt, newest
+    case step(Int)
+}
+
+/// A local monitor whose host view ties its lifetime and event routing to this workspace.
+struct LensKeyMonitor: NSViewRepresentable {
+    let isOverlayOpen: @MainActor () -> Bool
+    let perform: @MainActor (WorkspaceShortcut) -> Bool
+
+    static func resolve(
+        keyCode: UInt16, characters: String?, modifiers: NSEvent.ModifierFlags,
+        isTextFocused: Bool = false, isOverlayOpen: Bool = false, hasPresentation: Bool = false
+    ) -> WorkspaceShortcut? {
+        guard !isTextFocused, !isOverlayOpen, !hasPresentation,
+              modifiers.intersection([.command, .control, .option]).isEmpty else { return nil }
+        switch keyCode {
+        case 18: return .lens(.record)
+        case 19: return .lens(.diff)
+        case 20: return .lens(.network)
+        case 21: return .lens(.traffic)
+        default: break
+        }
+        guard !modifiers.contains(.shift) else { return nil }
+        switch characters?.lowercased() {
+        case "b": return .boundary
+        case "v": return .verify
+        case "r": return .receipt
+        case "g": return .newest
+        case "j": return .step(1)
+        case "k": return .step(-1)
+        default: return nil
+        }
+    }
+
+    func makeNSView(context: Context) -> Host { Host(frame: .zero) }
+
+    func updateNSView(_ host: Host, context: Context) {
+        host.handle = { event, window in
+            let responder = window.firstResponder
+            let shortcut = Self.resolve(
+                keyCode: event.keyCode, characters: event.charactersIgnoringModifiers, modifiers: event.modifierFlags,
+                isTextFocused: responder is NSText || responder is NSTextField,
+                isOverlayOpen: isOverlayOpen(),
+                hasPresentation: window.attachedSheet != nil || window.childWindows?.contains(where: \.isVisible) == true)
+            guard let shortcut else { return false }
+            return perform(shortcut)
+        }
+    }
+
+    static func dismantleNSView(_ host: Host, coordinator: ()) {
+        host.removeMonitor()
+    }
+
+    final class Host: NSView {
+        fileprivate var handle: ((NSEvent, NSWindow) -> Bool)?
+        private var monitor: Any?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeMonitor()
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, let window = self.window, window.isKeyWindow, event.window === window,
+                      self.handle?(event, window) == true else { return event }
+                return nil
+            }
+        }
+
+        fileprivate func removeMonitor() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+    }
 }
 
 /// What a one-shot read is keyed on: the thing read, and the connection it is read on. A read
@@ -144,11 +288,13 @@ private struct WorkspaceLenses: View {
     let computerId: UInt64
     let scope: ComputerScope
     let lens: ComputerLens
-    let onOpenSettings: @MainActor () -> Void
+    let navigation: RecorderNavigation?
+    let openBoundary: @MainActor () -> Void
 
     var body: some View {
         ZStack {
-            FlightRecorderView(store: store, computerId: computerId, scope: scope, isActive: lens == .record)
+            FlightRecorderView(
+                store: store, computerId: computerId, scope: scope, isActive: lens == .record, navigation: navigation)
                 .opacity(lens == .record ? 1 : 0)
                 .allowsHitTesting(lens == .record)
                 .disabled(lens != .record)
@@ -159,7 +305,7 @@ private struct WorkspaceLenses: View {
             case .diff:
                 DiffPaneView(store: store, computerId: computerId, scope: scope)
             case .network:
-                NetworkLensView(store: store, computerId: computerId, scope: scope, onOpenSettings: onOpenSettings)
+                NetworkLensView(store: store, computerId: computerId, scope: scope, onOpenSettings: { openBoundary() })
             case .traffic:
                 TrafficLensView(store: store, computerId: computerId, scope: scope)
             }
@@ -170,52 +316,141 @@ private struct WorkspaceLenses: View {
 
 // MARK: - Bar
 
-private struct LensOption: Hashable, Identifiable {
-    let lens: ComputerLens
-    var id: String { lens.rawValue }
-}
-
-private struct WorkspaceBar: View {
+private struct WorkspaceLensBar: View {
     let store: RavineStore
     let computer: ComputerRow
-    let scope: ComputerScope
-    let showsSettings: Bool
-    let onOpenSettings: @MainActor () -> Void
+    let lens: ComputerLens
+    let failure: VerifyPin?
+    let boundaryOpen: Bool
+    let toggleBoundary: () -> Void
     let onOpenSecrets: () -> Void
 
     @Environment(\.palette) private var palette
 
     var body: some View {
-        HStack(spacing: 12) {
-            SlidingControl(
-                options: ComputerLens.allCases.map(LensOption.init(lens:)),
-                selection: Binding(
-                    get: { LensOption(lens: store.lens(of: computer.id)) },
-                    set: { store.selectLens($0.lens, computer: computer.id) }),
-                title: { $0.lens.title },
-                compact: true
-            )
-            .layoutPriority(2)
-            .accessibilityLabel("Lens")
-
-            // The spine gives way first when the bar is narrow, and draws only inside its frame.
-            CheckpointSpineView(store: store, computer: computer, scope: scope)
-                .frame(minWidth: 0, maxWidth: .infinity)
-                .clipped()
-
-            HStack(spacing: 4) {
-                WorkspaceBusyPill(store: store, computer: computer)
-                NetworkModeMenu(store: store, computer: computer, onOpenSettings: onOpenSettings)
-                IconButton(symbol: "slider.horizontal.3", title: "Computer settings", compact: true, isOn: showsSettings, action: onOpenSettings)
-                SshButton(store: store, computer: computer)
-                ComputerActionsButton(store: store, computer: computer, onOpenSettings: onOpenSettings, onOpenSecrets: onOpenSecrets)
+        let verify = store.recordVerifyByComputer[computer.id]
+        let busy = verify?.isLoading == true
+        HStack(spacing: 4) {
+            ForEach(Array(ComputerLens.allCases.enumerated()), id: \.element) { index, option in
+                Button {
+                    store.selectLens(option, computer: computer.id)
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(option == .diff ? "Files" : option.title)
+                        KeyCap(text: String(index + 1)).accessibilityHidden(true)
+                    }
+                }
+                .buttonStyle(WorkspaceLensButtonStyle(active: lens == option))
+                .accessibilityAddTraits(lens == option ? .isSelected : [])
             }
-            .fixedSize()
-            .layoutPriority(2)
+            Spacer(minLength: 4)
+            ViewThatFits {
+                WorkspaceBusyPill(store: store, computer: computer)
+                EmptyView()
+            }
+            Button {
+                verifyWorkspaceRecord(store, computer: computer.id)
+            } label: {
+                HStack(spacing: 5) {
+                    if busy {
+                        BusySpinner(size: 10, color: palette.ink2)
+                    } else if failure != nil {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .foregroundStyle(palette.carmine)
+                            .accessibilityHidden(true)
+                    } else if verify?.value?.ok == true {
+                        Image(systemName: "checkmark")
+                            .foregroundStyle(palette.emeraldText)
+                            .accessibilityHidden(true)
+                    }
+                    Text("Verify")
+                    KeyCap(text: "V").accessibilityHidden(true)
+                }
+            }
+            .buttonStyle(WorkspaceLensButtonStyle(active: false))
+            .disabled(busy)
+            .help(failure != nil ? "Record verification failed" : "Verify the record")
+            .accessibilityValue(busy ? "Verifying" : failure != nil ? "Failed" : verify?.value?.ok == true ? "Intact" : "")
+            Button(action: toggleBoundary) {
+                HStack(spacing: 5) {
+                    NetworkModeBadge(mode: computer.networkMode, compact: true)
+                    Text("Boundary")
+                    KeyCap(text: "B").accessibilityHidden(true)
+                }
+            }
+            .buttonStyle(WorkspaceLensButtonStyle(active: boundaryOpen))
+            .accessibilityLabel("Boundary")
+            .accessibilityValue(computer.networkMode.title)
+            .accessibilityAddTraits(boundaryOpen ? .isSelected : [])
+            ComputerActionsButton(store: store, computer: computer, onOpenSecrets: onOpenSecrets)
         }
         .padding(.horizontal, WorkspaceMetrics.gutter)
         .frame(height: WorkspaceMetrics.barHeight)
-        .background(palette.plane)
+        .background(palette.e0)
+    }
+}
+
+private struct WorkspaceLensButtonStyle: ButtonStyle {
+    let active: Bool
+
+    @Environment(\.palette) private var palette
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var isFocused
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.ravine(.small, weight: .medium))
+            .foregroundStyle(active ? palette.ink : palette.ink2)
+            .padding(.horizontal, 6)
+            .frame(height: 25)
+            .fixedSize()
+            .contentShape(Rectangle())
+            .machined(active || configuration.isPressed ? .pressed : .button)
+            .overlay { FocusRing(visible: isFocused, radius: Metrics.Radius.control) }
+            .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
+    }
+}
+
+@MainActor
+private func verifyWorkspaceRecord(_ store: RavineStore, computer: UInt64) {
+    guard store.recordVerifyByComputer[computer]?.isLoading != true else { return }
+    Task { await store.verifyRecord(computer: computer) }
+}
+
+private struct VerifyFailedStrip: View {
+    let pin: VerifyPin
+    let store: RavineStore
+    let computerId: UInt64
+    let show: (UInt64) -> Void
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .foregroundStyle(palette.carmine)
+                .accessibilityHidden(true)
+            Text(pin.message)
+                .font(.ravine(.small, weight: .semibold))
+                .foregroundStyle(palette.carmine)
+                .lineLimit(1)
+                .help(pin.message)
+            Spacer(minLength: 0)
+            if let seq = pin.seq {
+                Button("Show") { show(seq) }
+                    .buttonStyle(WorkspaceLensButtonStyle(active: false))
+                    .accessibilityHint("Show line \(seq) in Record")
+            }
+            Button("Verify again") { verifyWorkspaceRecord(store, computer: computerId) }
+                .buttonStyle(WorkspaceLensButtonStyle(active: false))
+                .disabled(store.recordVerifyByComputer[computerId]?.isLoading == true)
+        }
+        .padding(.horizontal, WorkspaceMetrics.gutter)
+        .frame(height: 32)
+        .background(palette.carmineWash)
+        .overlay(alignment: .leading) {
+            Rectangle().fill(palette.carmine).frame(width: 2)
+        }
     }
 }
 
@@ -255,173 +490,16 @@ private struct WorkspaceBusyPill: View {
     }
 }
 
-// MARK: Network mode
-
-/// The computer's network mode, and a menu to change it. The badge shows the engine's mode; a
-/// change shows only once the engine made it.
-private struct NetworkModeMenu: View {
-    let store: RavineStore
-    let computer: ComputerRow
-    let onOpenSettings: @MainActor () -> Void
-
-    @State private var isOpen = false
-    @Environment(\.palette) private var palette
-
-    private var isBusy: Bool {
-        store.actions[.networkMode(computer: computer.id)] != nil
-    }
-
-    var body: some View {
-        // The history the menu is drawn in: a pick that reaches the store after the engine was
-        // rebuilt is not sent in the new history.
-        let history = store.projection?.history
-        Button {
-            isOpen.toggle()
-        } label: {
-            HStack(spacing: 4) {
-                NetworkModeBadge(mode: computer.networkMode, compact: true)
-                if isBusy {
-                    BusySpinner(size: 9, color: palette.ink2)
-                } else {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(palette.ink2)
-                        .accessibilityHidden(true)
-                }
-            }
-        }
-        .buttonStyle(ActionButtonStyle(role: .ghost, compact: true))
-        .focusEffectDisabled()
-        .help(computer.networkMode.summary)
-        .accessibilityLabel("Network mode")
-        .accessibilityValue(computer.networkMode.title)
-        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
-            WorkspacePopover(width: 248) {
-                WorkspacePopoverHeader("Network")
-                ForEach(NetworkMode.allCases, id: \.self) { mode in
-                    Button {
-                        isOpen = false
-                        guard mode != computer.networkMode else { return }
-                        guard !isBusy else { return }
-                        store.submit(.setNetworkMode(computer: computer.id, mode: mode), history: history)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: mode.symbol)
-                                .frame(width: 14)
-                                .accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(mode.title)
-                                Text(mode.summary)
-                                    .font(.ravine(.caption))
-                                    .foregroundStyle(palette.ink2)
-                            }
-                            Spacer(minLength: 8)
-                            if mode == computer.networkMode {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                    }
-                    .workspaceMenuRow(height: 38)
-                    .accessibilityAddTraits(mode == computer.networkMode ? .isSelected : [])
-                    .disabled(isBusy)
-                }
-                WorkspaceMenuDivider()
-                Button {
-                    isOpen = false
-                    onOpenSettings()
-                } label: {
-                    WorkspaceMenuRowLabel(title: "All network settings…", symbol: "slider.horizontal.3", busy: false)
-                }
-                .workspaceMenuRow()
-            }
-        }
-    }
-}
-
-// MARK: SSH
-
-private struct SshButton: View {
-    let store: RavineStore
-    let computer: ComputerRow
-
-    @State private var isOpen = false
-
-    var body: some View {
-        IconButton(symbol: "terminal", title: "SSH", compact: true, isOn: isOpen) {
-            isOpen.toggle()
-        }
-        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
-            SshPopover(store: store, computer: computer)
-        }
-    }
-}
-
-private struct SshPopover: View {
-    let store: RavineStore
-    let computer: ComputerRow
-
-    @State private var copied = false
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let state = store.sshInfoByComputer[computer.id]
-        WorkspacePopover(width: 320) {
-            WorkspacePopoverHeader("SSH into \(computer.name)")
-            if let info = state?.value {
-                HStack(spacing: 6) {
-                    Text(info.sshCommand)
-                        .font(.ravineMono(.body))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                    Spacer(minLength: 4)
-                    ActionButton(title: copied ? "Copied" : "Copy", symbol: copied ? "checkmark" : "doc.on.doc", role: .secondary, size: .compact) {
-                        WorkspacePasteboard.copy(info.sshCommand)
-                        copied = true
-                    }
-                }
-                .padding(.horizontal, 6)
-                WorkspaceFactGrid(rows: [
-                    ("Alias", info.sshAlias),
-                    ("User", info.user),
-                    ("SSH config", info.configInstalled ? "Installed" : "Not installed"),
-                ])
-                .padding(.horizontal, 6)
-            } else if let reason = state?.unsupportedReason {
-                WorkspaceNotice(symbol: "info.circle", text: reason)
-            } else if let error = state?.error {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: error.userMessage, tone: .alert)
-                ActionButton(title: "Try again", role: .secondary, size: .compact) {
-                    Task { await store.loadSshInfo(computer: computer.id) }
-                }
-                .padding(.horizontal, 6)
-            } else if !store.connectionState.isLive {
-                WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
-            } else {
-                WorkspaceLoadingLine(text: "Reading SSH details")
-            }
-        }
-        .task(id: WorkspaceReload(id: computer.id, store: store)) {
-            guard store.connectionState.isLive else { return }
-            await store.loadSshInfo(computer: computer.id)
-        }
-    }
-}
-
 // MARK: Computer actions
 
 private struct ComputerActionsButton: View {
     let store: RavineStore
     let computer: ComputerRow
-    let onOpenSettings: @MainActor () -> Void
     let onOpenSecrets: () -> Void
 
     @State private var isOpen = false
     @State private var showsFork = false
-    /// The Stop or the Drop asked for, waiting for its confirmation in a sheet.
+    @State private var forkHistory: String?
     @State private var confirming: DestructiveConfirmation?
     @Environment(\.palette) private var palette
 
@@ -432,89 +510,84 @@ private struct ComputerActionsButton: View {
             HStack(spacing: 6) {
                 ComputerStatusMark(state: computer.state)
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 11, weight: .semibold))
                     .accessibilityHidden(true)
             }
         }
-        .buttonStyle(ActionButtonStyle(role: .ghost, compact: true, isOn: isOpen))
-        .focusEffectDisabled()
-        .help("\(computer.state.title). Computer actions")
+        .buttonStyle(WorkspaceLensButtonStyle(active: isOpen))
+        .help("Computer actions")
         .accessibilityLabel("Computer actions")
         .accessibilityValue(computer.state.title)
         .popover(isPresented: $isOpen, arrowEdge: .bottom) {
-            WorkspacePopover(width: 232) {
-                WorkspacePopoverHeader(computer.name)
-                lifecycleRow("Start", symbol: "play.fill", enabled: computer.state == .stopped, action: .start(computer: computer.id))
-                // Stop ends what runs in the computer: it asks first.
-                lifecycleRow("Stop…", symbol: "stop.fill", enabled: computer.state.canStop, action: .stop(computer: computer.id)) {
-                    ask(.stop)
-                }
-                lifecycleRow("Pause", symbol: "pause.fill", enabled: computer.state == .running, action: .pause(computer: computer.id))
-                lifecycleRow("Resume", symbol: "playpause.fill", enabled: computer.state == .paused, action: .resume(computer: computer.id))
-                WorkspaceMenuDivider()
-                menuRow("Fork from checkpoint…", symbol: "arrow.triangle.branch") {
+            if let confirming {
+                ComputerActionConfirmation(store: store, name: computer.name, confirmation: confirming) {
+                    self.confirming = nil
+                } onDone: {
                     isOpen = false
-                    showsFork = true
                 }
-                menuRow("Settings…", symbol: "slider.horizontal.3") {
+                .machinedPopover()
+                .presentationBackground(palette.e3)
+            } else if showsFork {
+                ComputerForkForm(
+                    store: store, computer: computer, initialCheckpoint: computer.lastCheckpoint, history: forkHistory
+                ) {
+                    showsFork = false
+                } onDone: {
                     isOpen = false
-                    onOpenSettings()
                 }
-                menuRow("Secrets…", symbol: "key") {
-                    isOpen = false
-                    onOpenSecrets()
-                }
-                WorkspaceMenuDivider()
-                VerifyRecordRow(store: store, computerId: computer.id)
-                WorkspaceMenuDivider()
-                menuRow("Drop computer…", symbol: "trash", destructive: true) {
-                    isOpen = false
-                    ask(.drop)
+                .machinedPopover()
+                .presentationBackground(palette.e3)
+            } else {
+                WorkspacePopover(width: 232) {
+                    WorkspacePopoverHeader(computer.name)
+                    lifecycleRow("Start", symbol: "play.fill", enabled: computer.state == .stopped, action: .start(computer: computer.id))
+                    lifecycleRow("Stop…", symbol: "stop.fill", enabled: computer.state.canStop, action: .stop(computer: computer.id))
+                    lifecycleRow("Pause", symbol: "pause.fill", enabled: computer.state == .running, action: .pause(computer: computer.id))
+                    lifecycleRow("Resume", symbol: "playpause.fill", enabled: computer.state == .paused, action: .resume(computer: computer.id))
+                    WorkspaceMenuDivider()
+                    Button {
+                        forkHistory = store.projection?.history
+                        showsFork = true
+                    } label: {
+                        WorkspaceMenuRowLabel(title: "Fork from checkpoint…", symbol: "arrow.triangle.branch", busy: false)
+                    }
+                    .workspaceMenuRow()
+                    Button {
+                        isOpen = false
+                        onOpenSecrets()
+                    } label: {
+                        WorkspaceMenuRowLabel(title: "Secrets…", symbol: "key", busy: false)
+                    }
+                    .workspaceMenuRow()
+                    WorkspaceMenuDivider()
+                    lifecycleRow("Drop computer…", symbol: "trash", enabled: true, action: .drop(computer: computer.id))
                 }
             }
         }
-        .sheet(isPresented: $showsFork) {
-            ForkSheet(store: store, computer: computer, initialCheckpoint: computer.lastCheckpoint) { showsFork = false }
-        }
-        .sheet(item: $confirming) { asked in
-            ConfirmComputerActionSheet(store: store, name: computer.name, confirmation: asked) { confirming = nil }
+        .onChange(of: isOpen) { _, open in
+            if !open {
+                showsFork = false
+                forkHistory = nil
+                confirming = nil
+            }
         }
     }
 
-    /// Asks to confirm `kind` on this computer, as the menu shows it now: in this history only.
-    private func ask(_ kind: UserAction.Kind) {
-        confirming = DestructiveConfirmation(kind: kind, computer: computer.id, history: store.projection?.history)
-    }
-
-    /// A change of the computer's state. A destructive one runs `confirm`, which asks before
-    /// anything is sent; any other is sent at once.
-    private func lifecycleRow(
-        _ title: String, symbol: String, enabled: Bool, action: UserAction, confirm: (() -> Void)? = nil
-    ) -> some View {
+    private func lifecycleRow(_ title: String, symbol: String, enabled: Bool, action: UserAction) -> some View {
         let busy = store.underWay(.computer(computer.id), kind: action.kind) != nil
-        // The history the menu is drawn in: a click that reaches the store after the engine was
-        // rebuilt is not sent in the new history.
         let history = store.projection?.history
         return Button {
-            isOpen = false
-            if let confirm {
-                confirm()
+            if action.kind.isDestructive {
+                confirming = DestructiveConfirmation(kind: action.kind, computer: computer.id, history: history)
             } else {
+                isOpen = false
                 store.submit(action, history: history)
             }
         } label: {
             WorkspaceMenuRowLabel(title: title, symbol: symbol, busy: busy)
+                .foregroundStyle(action.kind == .drop ? palette.carmine : palette.ink)
         }
         .workspaceMenuRow()
         .disabled(!enabled || store.computerIsHeld(computer.id))
-    }
-
-    private func menuRow(_ title: String, symbol: String, destructive: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            WorkspaceMenuRowLabel(title: title, symbol: symbol, busy: false)
-                .foregroundStyle(destructive ? palette.crimsonText : palette.ink)
-        }
-        .workspaceMenuRow()
     }
 }
 
@@ -554,92 +627,25 @@ enum RecordVerifyStatus: Equatable {
     }
 }
 
-/// Checks the record's chain of hashes and reads its head, and says what the engine answered
-/// under the row. The menu stays open while it checks. The head hash is in the tooltip, not on
-/// screen.
-private struct VerifyRecordRow: View {
-    let store: RavineStore
-    let computerId: UInt64
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let verify = store.recordVerifyByComputer[computerId]
-        let head = store.recordHeadByComputer[computerId]
-        let busy = verify?.isLoading == true || head?.isLoading == true
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                Task {
-                    async let checked = store.verifyRecord(computer: computerId)
-                    async let read = store.loadRecordHead(computer: computerId)
-                    _ = await (checked, read)
-                }
-            } label: {
-                WorkspaceMenuRowLabel(title: "Verify record", symbol: "checkmark.seal", busy: busy)
-            }
-            .workspaceMenuRow()
-            .disabled(busy)
-            if !busy {
-                status(verify: verify, head: head?.value)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func status(verify: LoadState<RecordVerify>?, head: RecordHead?) -> some View {
-        switch RecordVerifyStatus.of(verify, head: head) {
-        case .intact(let text, let help):
-            line(symbol: "checkmark.circle.fill", color: palette.emeraldText, textColor: palette.ink2, text: text, help: help)
-        case .failed(let text, let help):
-            line(symbol: "xmark.octagon.fill", color: palette.crimsonText, textColor: palette.crimsonText, text: text, help: help)
-        case .unsupported(let text, let help):
-            line(symbol: "info.circle", color: palette.ink2, textColor: palette.ink2, text: text, help: help)
-        case .unreadable(let text, let help):
-            line(symbol: "exclamationmark.triangle", color: palette.crimsonText, textColor: palette.crimsonText, text: text, help: help)
-        case nil:
-            EmptyView()
-        }
-    }
-
-    /// One line under the row, its text lined up with the row's title.
-    private func line(symbol: String, color: Color, textColor: Color, text: String, help: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 5) {
-            Image(systemName: symbol)
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(color)
-                .accessibilityHidden(true)
-            Text(text)
-                .font(.ravine(.small))
-                .monospacedDigit()
-                .foregroundStyle(textColor)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.leading, 28)
-        .padding(.trailing, 6)
-        .padding(.bottom, 4)
-        .help(help)
-        .accessibilityElement(children: .combine)
-    }
-}
-
 /// Asks which checkpoint a new computer starts from, and its name. It stays open, busy, until
 /// the fork is done; a refusal, a failure or an unknown outcome is said in the sheet.
-private struct ForkSheet: View {
+private struct ComputerForkForm: View {
     let store: RavineStore
     let computer: ComputerRow
     let initialCheckpoint: UInt64?
+    let history: String?
     let dismiss: () -> Void
+    let onDone: () -> Void
 
     @State private var checkpoint: UInt64?
     @State private var name = ""
-    /// The fork this sheet sent, until the name is edited again.
+    /// The fork this form sent, until the name is edited again.
     @State private var mine: Submission?
     @Environment(\.palette) private var palette
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
+        let sameHistory = store.projection?.history == history
         let state = store.checkpointsByComputer[computer.id]
-        let headerColor: Color? = WorkspaceGlass.isOn(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) ? palette.ink2 : nil
         let checkpoints = Array(WorkspaceScoping.sortedCheckpoints(store: store, computer: computer.id).reversed())
         let valid = checkpoint.map { id in checkpoints.contains { $0.id == id } } ?? false
         let sent = store.sent(mine)
@@ -647,7 +653,7 @@ private struct ForkSheet: View {
             Text(verbatim: "Fork \(computer.name)")
                 .font(.ravine(.title, weight: .semibold))
                 .foregroundStyle(palette.ink)
-            SectionHeader("From checkpoint", color: headerColor)
+            SectionHeader("From checkpoint")
             if state?.value == nil {
                 if let reason = state?.unsupportedReason {
                     WorkspaceNotice(symbol: "info.circle", text: reason)
@@ -678,11 +684,13 @@ private struct ForkSheet: View {
                 .frame(maxHeight: 200)
                 .disabled(sent?.isBusy == true)
             }
-            SectionHeader("New computer", color: headerColor)
+            SectionHeader("New computer")
             RavineTextField(placeholder: "Name", text: $name, focusOnAppear: true, onSubmit: fork)
                 .disabled(sent?.isBusy == true)
             if let text = sent?.text {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
+            } else if !sameHistory {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: UserText.otherHistory, tone: .alert)
             } else if sent == nil, !store.connectionState.isLive {
                 WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
             }
@@ -691,15 +699,14 @@ private struct ForkSheet: View {
                 ActionButton(title: "Cancel", role: .ghost) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 ActionButton(title: "Fork", role: .primary, isBusy: busy, action: fork)
-                    .disabled(!valid || trimmedName.isEmpty || !store.connectionState.isLive)
+                    .disabled(!valid || trimmedName.isEmpty || !sameHistory || !store.connectionState.isLive)
             }
         }
         .padding(20)
         .frame(width: 380)
-        .workspaceSheetSurface()
         .onAppear { checkpoint = initialCheckpoint ?? checkpoints.first?.id }
         .onChange(of: sent?.isDone == true) { _, done in
-            if done { dismiss() }
+            if done { onDone() }
         }
         .onChange(of: name) { if store.sent(mine)?.isBusy != true { mine = nil } }
         .onChange(of: checkpoint) { if store.sent(mine)?.isBusy != true { mine = nil } }
@@ -707,33 +714,34 @@ private struct ForkSheet: View {
 
     private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    /// Busy while this sheet's fork is under way, or a fork of the same name sent from a sheet
+    /// Busy while this form's fork is under way, or a fork of the same name sent from a form
     /// that has closed since.
     private var busy: Bool {
         store.sent(mine)?.isBusy == true || store.actions[.newComputer(name: trimmedName)] != nil
     }
 
     private func fork() {
-        guard !busy, let checkpoint, !trimmedName.isEmpty,
+        guard !busy, store.projection?.history == history, let checkpoint, !trimmedName.isEmpty,
               WorkspaceScoping.sortedCheckpoints(store: store, computer: computer.id).contains(where: { $0.id == checkpoint })
         else { return }
         mine.record(store.submit(
-            .fork(computer: computer.id, checkpoint: checkpoint, name: trimmedName), history: store.projection?.history))
+            .fork(computer: computer.id, checkpoint: checkpoint, name: trimmedName), history: history))
     }
 }
 
 /// Asks before a destructive change of a computer is sent, Stop or Drop, and says what it ends.
 /// It sends the change only as it was asked, in the history it was asked in, while it can still
 /// be sent. It stays open, busy, until the action is done; a refusal, a failure or an unknown
-/// outcome is said in the sheet, never as an outcome the app cannot know.
-private struct ConfirmComputerActionSheet: View {
+/// outcome is said in the form, never as an outcome the app cannot know.
+private struct ComputerActionConfirmation: View {
     let store: RavineStore
-    /// The computer's name when the sheet was opened.
+    /// The computer's name when the form was opened.
     let name: String
     let confirmation: DestructiveConfirmation
     let dismiss: () -> Void
+    let onDone: () -> Void
 
-    /// The action this sheet sent.
+    /// The action this form sent.
     @State private var mine: Submission?
     @Environment(\.palette) private var palette
 
@@ -773,9 +781,8 @@ private struct ConfirmComputerActionSheet: View {
         }
         .padding(20)
         .frame(width: 360)
-        .workspaceSheetSurface()
         .onChange(of: sent?.isDone == true) { _, done in
-            if done { dismiss() }
+            if done { onDone() }
         }
     }
 }
@@ -1168,7 +1175,7 @@ private struct ReceiptFactRow: View {
                 .foregroundStyle(palette.ink2)
                 .frame(width: 44, alignment: .leading)
             Text(fact.text)
-                .font(spec.usesItalicText ? .ravineMono(.body).italic() : .ravineMono(.body))
+                .font(spec.usesItalicText ? .ravineMono(.body, italic: true) : .ravineMono(.body))
                 .foregroundStyle(palette.ink)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -1591,6 +1598,9 @@ enum WorkspaceScoping {
 /// Says what may be missing from a span: a gap Ravine recorded, or lines older than those held.
 struct WorkspaceSpanNotices: View {
     let span: WorkspaceSpan
+    var unreadableReveal: RecordLineID?
+    var failure: VerifyPin?
+    var computerId: UInt64?
 
     @Environment(\.palette) private var palette
 
@@ -1598,7 +1608,8 @@ struct WorkspaceSpanNotices: View {
         if span.gapCount > 0 || span.isCut || !span.unreadable.isEmpty {
             VStack(spacing: 0) {
                 if !span.unreadable.isEmpty {
-                    UnreadableLinesNotice(lines: span.unreadable)
+                    UnreadableLinesNotice(
+                        lines: span.unreadable, reveal: unreadableReveal, failedFrom: failure?.seq, computerId: computerId)
                 }
                 if span.gapCount > 0 {
                     HStack(spacing: 8) {
@@ -1642,6 +1653,9 @@ struct WorkspaceSpanNotices: View {
 /// opened, each one's number and its bytes, escaped.
 struct UnreadableLinesNotice: View {
     let lines: [PresentedUnreadableLine]
+    var reveal: RecordLineID?
+    var failedFrom: UInt64?
+    var computerId: UInt64?
 
     @State private var isOpen = false
     @Environment(\.palette) private var palette
@@ -1675,26 +1689,50 @@ struct UnreadableLinesNotice: View {
             .accessibilityLabel(spec.accessibilityText(summary))
             .accessibilityHint(isOpen ? "Hides the lines" : "Shows each line as stored")
             if isOpen {
-                ForEach(lines) { line in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(line.place)
-                            .font(.ravine(.small))
-                            .foregroundStyle(palette.ink2)
-                        Text(line.text)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(palette.ink)
-                            .lineLimit(6)
-                            .textSelection(.enabled)
+                ScrollViewReader { reader in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(lines.reversed()) { line in
+                                unreadableRow(line, spec: spec)
+                                    .id(line.id)
+                            }
+                        }
                     }
-                    .padding(.leading, EpistemicRailGeometry.width + 8)
-                    .padding(.vertical, 4)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel(spec.accessibilityText("\(line.place), \(line.spokenText)"))
+                    .frame(maxHeight: 160)
+                    .onChange(of: reveal, initial: true) {
+                        guard let reveal, let line = lines.first(where: { $0.scope == reveal.scope && $0.line.seq == reveal.seq })
+                        else { return }
+                        reader.scrollTo(line.id)
+                    }
                 }
             }
         }
         .padding(.horizontal, WorkspaceMetrics.gutter)
         .background(palette.plane)
+        .onChange(of: reveal, initial: true) {
+            if reveal != nil { isOpen = true }
+        }
+    }
+
+    private func unreadableRow(_ line: PresentedUnreadableLine, spec: EpistemicVisualSpec) -> some View {
+        let tampered = computerId.map { line.scope == .computer($0) } == true &&
+            line.line.seq.map { RecordIntegrity.isTampered(seq: $0, failedFrom: failedFrom) } == true
+        return HStack(spacing: 8) {
+            EpistemicRail(kind: .unreadable, tampered: tampered)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(line.place)
+                    .font(.ravine(.small))
+                    .foregroundStyle(tampered ? palette.carmine : palette.ink2)
+                Text(line.text)
+                    .font(.ravineMono(.small))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(6)
+                    .textSelection(.enabled)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(spec.accessibilityText("\(line.place), \(line.spokenText)"))
     }
 
     private var summary: String {
@@ -1779,9 +1817,7 @@ enum WorkspaceFormat {
 
     static func day(ns: Int64) -> String { dayFormatter.string(from: date(ns: ns)) }
 
-    static func bytes(_ n: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(clamping: n), countStyle: .file)
-    }
+    static func bytes(_ n: UInt64) -> String { ByteText.of(n) }
 
     /// `#12 · before restore · 4 Dec 14:02`, with the checkpoint's name when it has one.
     static func checkpointLine(_ row: CheckpointRow) -> String {
@@ -1795,36 +1831,19 @@ enum WorkspaceFormat {
 
 // MARK: - Controls of the workspace
 
-/// A popover of the workspace: a column of rows. On macOS 26 it sits on the system's Liquid
-/// Glass, which keeps the arrow and the body one piece; with Reduce Transparency, and before
-/// macOS 26, on the app's elevated surface.
+/// An opaque raised surface for the workspace's menus.
 struct WorkspacePopover<Content: View>: View {
     var width: CGFloat = WorkspaceMetrics.popoverWidth
     @ViewBuilder var content: Content
 
     @Environment(\.palette) private var palette
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        let column = VStack(alignment: .leading, spacing: 2) {
-            content
-        }
-        // Wide enough that nothing inside meets the popover's rounded corners.
-        .padding(8)
-        .frame(width: width, alignment: .leading)
-        if WorkspaceGlass.isOn(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) {
-            column.environment(\.workspaceOnGlass, true)
-        } else {
-            column.presentationBackground(palette.elevated)
-        }
-    }
-}
-
-/// Whether workspace popovers and sheets sit on Liquid Glass: on macOS 26, unless the Mac asks
-/// for less transparency or more contrast.
-enum WorkspaceGlass {
-    static func isOn(reduceTransparency: Bool, highContrast: Bool) -> Bool {
-        RavineGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: highContrast)
+        VStack(alignment: .leading, spacing: 2) { content }
+            .padding(8)
+            .frame(width: width, alignment: .leading)
+            .machinedPopover()
+            .presentationBackground(palette.e3)
     }
 }
 
@@ -1835,8 +1854,7 @@ extension EnvironmentValues {
 }
 
 extension View {
-    /// The surface of a workspace sheet: the system's on macOS 26, the app's elevated surface
-    /// with Reduce Transparency and before macOS 26.
+    /// The same raised surface used by the workspace menus.
     func workspaceSheetSurface() -> some View {
         modifier(WorkspaceSheetSurface())
     }
@@ -1855,15 +1873,9 @@ extension View {
 
 private struct WorkspaceSheetSurface: ViewModifier {
     @Environment(\.palette) private var palette
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        if WorkspaceGlass.isOn(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) {
-            content.environment(\.workspaceOnGlass, true)
-        } else {
-            content.background(palette.elevated)
-        }
+        content.presentationBackground(palette.e3)
     }
 }
 

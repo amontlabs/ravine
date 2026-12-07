@@ -148,12 +148,11 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
             case .overview:
                 overviewStage
             case .computer(let id):
-                if let computer = store.projection?.computer(id) {
+                if store.projection?.computer(id) != nil {
                     HStack(spacing: 0) {
                         workspace(id) {
                             shell.openDock(.secrets(returnToBoundary: true), for: .computer(id))
                         }
-                        computerDock(computer)
                     }
                     .id(id)
                 } else {
