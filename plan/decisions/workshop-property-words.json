@@ -3,5 +3,6 @@
   "answer": "The plan tool keeps its internal states (open, answered, taken, ready, building, built, replaced, dropped). On the public Workshop, features show as Built, Building, or Planned without release target badges such as v0.1; properties show as Properties with status Checked (linked to their check file) or Not yet; and decisions show as Decided or Open.",
   "replaces": [
     "workshop-status-words"
-  ]
+  ],
+  "verdict": "take"
 }

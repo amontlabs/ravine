@@ -4,5 +4,6 @@
   "replaces": [
     "workshop-state-words"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "workshop-property-words"
 }
