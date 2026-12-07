@@ -1,0 +1,4 @@
+module CRavineClient {
+    header "cravine_client.h"
+    export *
+}

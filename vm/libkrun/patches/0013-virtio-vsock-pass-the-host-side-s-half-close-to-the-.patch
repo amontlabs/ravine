@@ -1,5 +1,5 @@
 From c1b99730fa59f46347e12617d48fcac2419d6683 Mon Sep 17 00:00:00 2001
-From: Silo research <research@silo.invalid>
+From: Ravine research <research@ravine.invalid>
 Date: Mon, 30 Nov 2026 23:17:10 +0100
 Subject: [PATCH 13/15] virtio/vsock: pass the host side's half-close to the
  guest, end it at once

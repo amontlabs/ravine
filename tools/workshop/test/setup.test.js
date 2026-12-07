@@ -45,11 +45,11 @@ test('setup registers the App from a manifest, stores the credentials and writes
   assert.match(action, new RegExp(`^${fake.url}/organizations/amontlabs/settings/apps/new\\?state=[0-9a-f]{32}$`));
 
   assert.deepEqual(manifest, {
-    name: 'Skerne Workshop',
-    url: 'https://skerne.dev/workshop',
+    name: 'Ravine Workshop',
+    url: 'https://ravine.amontlabs.com/workshop',
     description: manifest.description,
     redirect_url: `${new URL(local).origin}/callback`,
-    callback_urls: ['https://skerne.dev/api/workshop/callback'],
+    callback_urls: ['https://ravine.amontlabs.com/api/workshop/callback'],
     public: true,
     default_permissions: { issues: 'write', metadata: 'read' },
     default_events: [],
@@ -75,10 +75,10 @@ test('setup registers the App from a manifest, stores the credentials and writes
   ]);
   assert.equal(env.WORKSHOP_PRIVATE_KEY, fake.createdApp.pem);
   assert.equal(Buffer.from(env.WORKSHOP_SESSION_SECRET, 'base64').length, 32);
-  assert.equal(env.WORKSHOP_REPO, 'amontlabs/skerne');
-  assert.equal(env.WORKSHOP_SITE_ORIGIN, 'https://skerne.dev');
+  assert.equal(env.WORKSHOP_REPO, 'amontlabs/ravine');
+  assert.equal(env.WORKSHOP_SITE_ORIGIN, 'https://ravine.amontlabs.com');
 
-  assert.match(result.stdout, new RegExp(`${fake.url}/apps/skerne-workshop/installations/new`));
+  assert.match(result.stdout, new RegExp(`${fake.url}/apps/ravine-workshop/installations/new`));
   assert.match(page, /installations\/new/);
   const secrets = [...secretsOf(fake), env.WORKSHOP_SESSION_SECRET, env.WORKSHOP_CLIENT_SECRET];
   assertNoSecrets(result.stdout + result.stderr + page, secrets);
@@ -99,7 +99,7 @@ test('setup refuses to overwrite existing credentials without --replace, and rep
   const replaced = await driveSetup({ fake, box, keychain, args: ['--replace', '--json'] });
   assert.equal(replaced.result.code, 0, replaced.result.stderr);
   assert.notEqual(keychain.store.get('WORKSHOP_CLIENT_SECRET'), 'old-secret');
-  assert.equal(JSON.parse(replaced.result.stdout).app, 'skerne-workshop');
+  assert.equal(JSON.parse(replaced.result.stdout).app, 'ravine-workshop');
 
   const again = await driveSetup({ fake, box, keychain: fakeKeychain() });
   assert.equal(again.result.code, 1, 'an existing vercel.env also counts');
@@ -209,7 +209,7 @@ for (const okStores of [0, 2]) {
     const flaky = flakyKeychain(okStores);
     const first = await driveSetup({ fake, box, keychain: flaky });
     assert.equal(first.result.code, 1);
-    assert.match(first.result.stderr, /the App skerne-workshop exists on GitHub and its credentials are in .*vercel\.env.*run `workshop store`/);
+    assert.match(first.result.stderr, /the App ravine-workshop exists on GitHub and its credentials are in .*vercel\.env.*run `workshop store`/);
     assert.equal(flaky.keychain.store.size, okStores);
     const envPath = vercelEnvPath(box.home);
     assert.equal(statSync(envPath).mode & 0o777, 0o600);
@@ -333,10 +333,10 @@ test('doctor: sources only, the App public and installed, its permissions, the l
   assert.match(ok.stdout, /^Entries with several issues: 0$/m);
 
   // Two issues name one entry: the lowest number is its thread, and the other is a problem.
-  const first = fake.addIssue({ title: 'Fork', body: 'Feature.\n\n<!-- skerne-entry: fork -->', labels: ['workshop:entry'], user: fake.bot });
-  fake.addIssue({ title: 'Other', body: 'Feature.\n\n<!-- skerne-entry: other -->', labels: ['workshop:entry'], user: fake.bot });
-  const second = fake.addIssue({ title: 'Fork', body: 'Feature.\n\n<!-- silo-entry: fork -->', labels: ['workshop:entry'], user: fake.bot });
-  fake.addIssue({ title: 'Fork, unlabelled', body: 'Feature.\n\n<!-- skerne-entry: fork -->', labels: [], user: fake.bot });
+  const first = fake.addIssue({ title: 'Fork', body: 'Feature.\n\n<!-- ravine-entry: fork -->', labels: ['workshop:entry'], user: fake.bot });
+  fake.addIssue({ title: 'Other', body: 'Feature.\n\n<!-- ravine-entry: other -->', labels: ['workshop:entry'], user: fake.bot });
+  const second = fake.addIssue({ title: 'Fork', body: 'Feature.\n\n<!-- ravine-entry: fork -->', labels: ['workshop:entry'], user: fake.bot });
+  fake.addIssue({ title: 'Fork, unlabelled', body: 'Feature.\n\n<!-- ravine-entry: fork -->', labels: [], user: fake.bot });
   const twice = await run(['doctor', '--json'], { fake, box });
   assert.equal(twice.code, 1);
   const found = JSON.parse(twice.stdout);

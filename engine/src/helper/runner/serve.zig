@@ -1,5 +1,5 @@
 //! The helper's control socket served to every connection at once: the engine's commands, the
-//! monitors that wait for what the helper sends unasked, and `skerne proxy`'s `connect`.
+//! monitors that wait for what the helper sends unasked, and `ravine proxy`'s `connect`.
 //!
 //! Each connection is served by `control.Session` on a thread of its own, at most `conns_max` at
 //! once; one past that is closed as soon as it is taken. A connection becomes a monitor once the

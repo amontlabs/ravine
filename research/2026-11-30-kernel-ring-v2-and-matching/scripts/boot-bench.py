@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Cold boot, measured from the host in milliseconds, interleaved by round: the kernel
-benchmark's boot-bench.py (2026-11-30-silo-kernel-benchmark/scripts/), with this folder's
+benchmark's boot-bench.py (2026-11-30-ravine-kernel-benchmark/scripts/), with this folder's
 scratch folder, launcher and kernels.
 
     boot-bench.py ROUNDS OUT KERNEL...     (kernels: names in $B/kern, as scripts/vm.sh boots them)

@@ -2,7 +2,7 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. Skerne's engine crashes while main and two forks are running, then
+An agent's part, 22 November 2026. Ravine's engine crashes while main and two forks are running, then
 starts again. The three computers kept running while it was away.
 
 The options:

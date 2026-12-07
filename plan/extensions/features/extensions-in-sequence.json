@@ -1,6 +1,6 @@
 {
   "name": "Extensions in sequence",
-  "what": "Extensions woken in sequence, cheap first: an extension woken by a classifier's opinion, whether that classifier runs inside Skerne or is another extension.",
+  "what": "Extensions woken in sequence, cheap first: an extension woken by a classifier's opinion, whether that classifier runs inside Ravine or is another extension.",
   "needs": [
     "importing-an-extension",
     "extension-gives-an-opinion",

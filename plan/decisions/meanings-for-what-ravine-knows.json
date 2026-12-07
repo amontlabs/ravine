@@ -1,0 +1,17 @@
+{
+  "asks": "What does this word for what Ravine knows mean: record?",
+  "needs": [
+    "words-for-what-ravine-knows"
+  ],
+  "sets": [
+    {
+      "in": "words",
+      "word": "record",
+      "means": "Everything Ravine has written down about a computer: its facts and its reports, in the order they came, never changed afterwards. Engineers call this an append-only log. Opinions are about it and are kept apart."
+    }
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "The word is agreed; this meaning comes from the word list of the old design document, which carries no mark."
+  }
+}

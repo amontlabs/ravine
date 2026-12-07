@@ -20,12 +20,12 @@ const testing = std.testing;
 const gpa = testing.allocator;
 
 /// The prototype's benchmark compressors: 1 gzip, 2 zlib, 4 zstd, 5 brotli.
-extern fn skerne_bench_compress(kind: c_int, in: [*]const u8, in_len: usize, out: [*]u8, out_cap: usize, flush_every: usize) usize;
+extern fn ravine_bench_compress(kind: c_int, in: [*]const u8, in_len: usize, out: [*]u8, out_cap: usize, flush_every: usize) usize;
 
 fn compress(kind: c_int, plain: []const u8, flush_every: usize) ![]u8 {
     const out = try gpa.alloc(u8, plain.len + plain.len / 2 + 4096);
     defer gpa.free(out);
-    const n = skerne_bench_compress(kind, plain.ptr, plain.len, out.ptr, out.len, flush_every);
+    const n = ravine_bench_compress(kind, plain.ptr, plain.len, out.ptr, out.len, flush_every);
     if (n == 0) return error.CompressFailed;
     return gpa.dupe(u8, out[0..n]);
 }
@@ -354,7 +354,7 @@ test "secret-never-written-down: the record's last search runs over the escaped 
     defer set.deinit(gpa);
 
     var path_buf: [96]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/skerne-wave3d-record-{d}.jsonl", .{std.c.getpid()}, 0);
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/ravine-wave3d-record-{d}.jsonl", .{std.c.getpid()}, 0);
     defer _ = std.c.unlink(path.ptr);
     var r = try record.Record.open(gpa, path, "c1");
     defer _ = std.c.close(r.fd);

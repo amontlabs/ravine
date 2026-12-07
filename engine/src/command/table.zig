@@ -1,4 +1,4 @@
-//! Every group, action, argument and flag of the `skerne` command, in one table (`skerne-command`,
+//! Every group, action, argument and flag of the `ravine` command, in one table (`ravine-command`,
 //! `mvp-api-v2`). The parser reads the command line against it, `--help` prints it, and `--llms`
 //! and `--schema` describe it as JSON, so none of them can say what the others do not. Its
 //! groups and actions are the protocol's: each call of `api.MutationCall` and `api.ReadCall` is
@@ -360,7 +360,7 @@ pub const specs = [_]Spec{
     .{
         .action = .secrets_add,
         .kind = "granting (host-only)",
-        .about = "Adds a secret, which Skerne sends only to the hosts given. You type its value at a prompt that does not show it, or it is read from standard input or a file descriptor: never from an argument, which other programs can read. One newline at the end of what is read is not part of the value. The value is never printed.",
+        .about = "Adds a secret, which Ravine sends only to the hosts given. You type its value at a prompt that does not show it, or it is read from standard input or a file descriptor: never from an argument, which other programs can read. One newline at the end of what is read is not part of the value. The value is never printed.",
         .params = &.{
             textArg("name", api.SecretName.capacity, .secret_name, "The secret's name, which agents see: letters, digits, _, - and ."),
             .{ .name = "host", .value = .{ .text = api.Host.capacity }, .flag = true, .required = true, .most = api.secret_hosts_max, .rule = .host, .about = "A host the value may be sent to." },
@@ -376,7 +376,7 @@ pub const specs = [_]Spec{
     .{
         .action = .secrets_attach,
         .kind = "granting",
-        .about = "Attaches a secret to a computer, under an environment variable. The computer sees a placeholder there, never the value: Skerne puts the value in place of the placeholder on the way to the secret's hosts.",
+        .about = "Attaches a secret to a computer, under an environment variable. The computer sees a placeholder there, never the value: Ravine puts the value in place of the placeholder on the way to the secret's hosts.",
         .params = &.{
             arg("secret", .{ .id = .secret }, "The secret's id."),
             computer,
@@ -474,12 +474,12 @@ pub const specs = [_]Spec{
     .{
         .action = .record_query,
         .kind = "read",
-        .about = "Prints a computer's record, or the engine's own, oldest line first. A fact is what Skerne saw from outside the computer; a report is what a program inside told Skerne, and is unverified; a gap is what the record is missing.",
+        .about = "Prints a computer's record, or the engine's own, oldest line first. A fact is what Ravine saw from outside the computer; a report is what a program inside told Ravine, and is unverified; a gap is what the record is missing.",
         .params = &.{
             record_computer,
             flag("since", .time, "Only lines written at this time or after."),
             flag("until", .time, "Only lines written before this time."),
-            list("kind", .{ .choice = words(api.RecordKind) }, false, @typeInfo(api.RecordKind).@"enum".field_names.len, "Only lines of the kinds given. model_call, tool_call, file_change, host_reached and gap are facts of that kind, control is what Skerne itself did, and report is every report."),
+            list("kind", .{ .choice = words(api.RecordKind) }, false, @typeInfo(api.RecordKind).@"enum".field_names.len, "Only lines of the kinds given. model_call, tool_call, file_change, host_reached and gap are facts of that kind, control is what Ravine itself did, and report is every report."),
             flagOr("is", .{ .choice = words(api.RecordIs) }, "all", "Only facts, only reports, or both."),
             flag("limit", .{ .number = .{ .min = 0, .max = std.math.maxInt(u32) } }, "At most this many lines."),
             flag("after", .{ .number = .{ .min = 0, .max = std.math.maxInt(u64) } }, "Only lines numbered after this one."),
@@ -503,7 +503,7 @@ pub const specs = [_]Spec{
     .{
         .action = .receipts_get,
         .kind = "read",
-        .about = "Prints a receipt: the facts Skerne saw from outside the computer, and the gaps, what its record is missing. Name it by its id, or by a computer and two checkpoints, the first of which may be of a computer it was forked from.",
+        .about = "Prints a receipt: the facts Ravine saw from outside the computer, and the gaps, what its record is missing. Name it by its id, or by a computer and two checkpoints, the first of which may be of a computer it was forked from.",
         .params = &receipt_target,
         .forms = receipt_forms,
         .shape = .one,
@@ -528,11 +528,11 @@ pub const specs = [_]Spec{
 
 /// The flags every command takes.
 pub const global_params = [_]Param{
-    flag("data", .path, "The engine's data directory. Without it: $SKERNE_DATA, else ~/Library/Application Support/Skerne on a Mac, and $XDG_DATA_HOME/skerne or ~/.local/share/skerne on Linux."),
+    flag("data", .path, "The engine's data directory. Without it: $RAVINE_DATA, else ~/Library/Application Support/Ravine on a Mac, and $XDG_DATA_HOME/ravine or ~/.local/share/ravine on Linux."),
     on("json", "Prints one JSON object per line, each with \"v\":3. A line of the record keeps the record's own \"v\":1. An error goes to standard error as one such line."),
-    on("help", "Prints how to use skerne, a group or an action. -h is the same."),
-    on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":3,\"program\":\"skerne\",\"version\":...,\"protocol\":3}."),
-    on("llms", "Prints, as one JSON object, every group, action, argument, flag, output and exit code: for a program that drives skerne."),
+    on("help", "Prints how to use ravine, a group or an action. -h is the same."),
+    on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":3,\"program\":\"ravine\",\"version\":...,\"protocol\":3}."),
+    on("llms", "Prints, as one JSON object, every group, action, argument, flag, output and exit code: for a program that drives ravine."),
     on("schema", "Prints the JSON Schema of the arguments of every action, one per line; after a group, of its actions; after an action, of that one."),
 };
 
@@ -572,7 +572,7 @@ pub fn groupAbout(group: api.Group) []const u8 {
         .checkpoints => "Checkpoints of a computer's disk: take them, list them, restore one, fork from one, compare two.",
         .links => "URLs a program inside a computer asked to open in your Mac's browser.",
         .ports => "A computer's ports, opened on your Mac.",
-        .record => "A computer's record, or the engine's own: the facts Skerne saw and the reports programs inside told it, as JSON lines.",
+        .record => "A computer's record, or the engine's own: the facts Ravine saw and the reports programs inside told it, as JSON lines.",
         .receipts => "What happened in a computer between two checkpoints, across forks, and its export.",
     };
 }
@@ -637,7 +637,7 @@ pub const ErrorLine = struct {
     message: []const u8,
 };
 
-/// The exit codes, from `mvp-api-v2` and `skerne-command`.
+/// The exit codes, from `mvp-api-v2` and `ravine-command`.
 pub const Exit = enum(u8) {
     done = 0,
     refused = 1,

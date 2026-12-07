@@ -2,7 +2,7 @@
 
 ## The choice
 
-An agent's part, 28 November 2026. The Zig engine, the Swift Mac app and the `skerne` command all need
+An agent's part, 28 November 2026. The Zig engine, the Swift Mac app and the `ravine` command all need
 to stay in step as each MVP feature is built, without duplicating logic in Swift or rewriting the
 wire protocol after the app and command line exist.
 
@@ -10,13 +10,13 @@ The options:
 
 - Settle one versioned Zig API contract up front (recommended). Define every operation, read,
   numbered event, error code and export format once in Zig (`v = 1`), and derive the host Unix
-  socket protocol, the C interface for the Swift Mac app and the `skerne` command from it. It costs
+  socket protocol, the C interface for the Swift Mac app and the `ravine` command from it. It costs
   writing and reviewing the contract before feature code starts.
 - Add calls piecemeal as each feature is built. Each feature appends ad-hoc messages and C
   functions. It costs breaking the Swift client and JSON output between features, and risks putting
   receipt assembly or export formatting inside Swift.
 
-Recommended: settle one versioned Zig API contract up front. The Swift app stays views-only, `skerne`
+Recommended: settle one versioned Zig API contract up front. The Swift app stays views-only, `ravine`
 and the app always agree byte for byte on receipts and exports, and every feature builds against a
 known contract.
 
@@ -24,31 +24,31 @@ known contract.
 
 - **Host Unix socket (`run/engine.sock`):** Only local processes running as your macOS user may
   connect (`getpeereid` checked before reading a byte). Every frame carries a 64-byte header
-  (`magic` `SKERNE`, `version` `u16`, `kind` `u16`, `body_size` `u32` capped at 64 KiB, `body_crc`
+  (`magic` `RAVINE`, `version` `u16`, `kind` `u16`, `body_size` `u32` capped at 64 KiB, `body_crc`
   `u32` CRC-32C, `session` `u64`, `number` `u64`, 32 reserved zero bytes) and a body. Any malformed
   frame closes the connection before reaching the core.
 - **No computer socket in MVP:** Computers cannot reach `run/engine.sock`. The `computer` caller
   scope exists in the protocol types so scoped tools inside computers can be added after MVP
   without changing the wire layout.
-- **C interface (`libskerne_client` / `skerne_client.h`):**
-  - `skerne_client_init` and `skerne_client_deinit` exist from version 1.
+- **C interface (`libravine_client` / `ravine_client.h`):**
+  - `ravine_client_init` and `ravine_client_deinit` exist from version 1.
   - Handles are opaque numeric ids checked on every call (`invalid_handle`, `handle_closed`).
-  - Owned buffers are freed through `skerne_buf_free` on the Zig side; results returned to Swift are
+  - Owned buffers are freed through `ravine_buf_free` on the Zig side; results returned to Swift are
     owned copies.
   - Every function returns a status struct `{ code, message }` rather than a global error slot.
-  - Swift stays reactive with zero logic by calling `skerne_engine_snapshot` (full state at
-    `history_id` and `event_seq = N`) and then `skerne_engine_follow` from `(history_id, N)`. If `N`
+  - Swift stays reactive with zero logic by calling `ravine_engine_snapshot` (full state at
+    `history_id` and `event_seq = N`) and then `ravine_engine_follow` from `(history_id, N)`. If `N`
     left the engine's ring or `history_id` changed, the stream delivers `resync` and Swift takes a
     fresh snapshot.
-- **Command line (`skerne <group> <action> [--json]`):** Links the same Zig client. Default output is
+- **Command line (`ravine <group> <action> [--json]`):** Links the same Zig client. Default output is
   plain text for a person; `--json` prints one versioned JSON object per line (`"v":1`). Exit codes
   are `0` done, `1` refused with named error, `2` wrong arguments, `3` engine unreachable.
 
 ## Operations
 
 Names follow `one-name-per-concept` and `mechanism-not-use`: the same group and action name is used
-in Zig, in the C interface (`skerne_<group>_<action>`), in the Swift app and in
-`skerne <group> <action>`, named by mechanism rather than by one use.
+in Zig, in the C interface (`ravine_<group>_<action>`), in the Swift app and in
+`ravine <group> <action>`, named by mechanism rather than by one use.
 
 | Group | Action | Kind | Inputs -> Output | Main refusals |
 |---|---|---|---|---|
@@ -104,11 +104,11 @@ in Zig, in the C interface (`skerne_<group>_<action>`), in the Swift app and in
   `State`, the engine log, any `Event`, the record, a receipt or an export. `secrets.list` returns
   only names, allowed hosts and attached computer ids.
 - **Receipt and export format (`receipts.export`):** Built in Zig so the Swift app's Copy and
-  Export buttons and `skerne receipts export` produce identical output. Every export carries `"v":1`,
+  Export buttons and `ravine receipts export` produce identical output. Every export carries `"v":1`,
   the computer id and checkpoint/time bounds, outside facts (model calls, tool calls read from
   traffic, file changes between checkpoints, hosts reached and bytes sent, any gaps or missing
   sources), and the agent's own summary in a separate block marked `unverified` so any agent you
-  hand the export to can tell Skerne's facts from the agent's claims.
+  hand the export to can tell Ravine's facts from the agent's claims.
 
 ## polarzero's words, 28 November 2026
 

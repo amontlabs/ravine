@@ -1,5 +1,5 @@
 From 5905a44c0d1ee265c15a8235639fa2360c5c2e37 Mon Sep 17 00:00:00 2001
-From: Silo research <research@silo.invalid>
+From: Ravine research <research@ravine.invalid>
 Date: Mon, 30 Nov 2026 23:29:32 +0100
 Subject: [PATCH 10/15] virtio/net: size a unixgram socket the caller hands
  over as one libkrun opens

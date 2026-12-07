@@ -6,7 +6,7 @@ An agent's part, 2 December 2026 (ruling taken under polarzero's delegation afte
 
 `network-modes-v2` refused the ECH extension (`0xfe0d`) unconditionally in limited mode. Chromium/Playwright sends a GREASE `0xfe0d` extension even without an ECH configuration, which would needlessly break TLS-terminated (`.read`) hosts.
 
-- On **passed-through (`.pass`)** connections in limited mode, Skerne relies on the outer SNI to enforce the host allowlist, so `0xfe0d` remains refused.
-- On **TLS-terminated (`.read`)** connections, Skerne terminates TLS itself and inspects the decrypted request directly; a genuine ECH client aborts itself with `ech_required`, while GREASE ECH proceeds cleanly.
+- On **passed-through (`.pass`)** connections in limited mode, Ravine relies on the outer SNI to enforce the host allowlist, so `0xfe0d` remains refused.
+- On **TLS-terminated (`.read`)** connections, Ravine terminates TLS itself and inspects the decrypted request directly; a genuine ECH client aborts itself with `ech_required`, while GREASE ECH proceeds cleanly.
 
 Every other rule of `network-modes-v2` is unchanged.

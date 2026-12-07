@@ -20,7 +20,7 @@ The options:
   idle disk).
 - A list that extensions add to. The record also holds kinds that each extension invents. It costs
   every view, rule and receipt having to cope with kinds it does not know, and a record that no
-  longer holds only what Skerne saw or was told.
+  longer holds only what Ravine saw or was told.
 
 Recommended: ten kinds, fixed. Every line in the record is a fact or a report of a known kind, and
 a read grant names kinds cleanly while automatically carrying the source's gaps, silences and marks.
@@ -32,7 +32,7 @@ not by its kind.
 
 | Kind | A line of this kind says | Sources |
 |---|---|---|
-| control | What Skerne did, or you did through Skerne, to a computer, its rules, its secrets or its record (such as removing bulky content, cutting a torn tail at start, or removing a dropped computer's record), and who did it. A computer paused or resumed, or the Mac slept or woke. An ask, its answer or its end. A question put to you and answered. An alert. A classifier opinion recorded as acted on, a precaution acting, an extension granted a tool. A call that was refused, with its named error. An answer to an ask and a grant also say what Skerne did and what came of it. | engine, recorder |
+| control | What Ravine did, or you did through Ravine, to a computer, its rules, its secrets or its record (such as removing bulky content, cutting a torn tail at start, or removing a dropped computer's record), and who did it. A computer paused or resumed, or the Mac slept or woke. An ask, its answer or its end. A question put to you and answered. An alert. A classifier opinion recorded as acted on, a precaution acting, an extension granted a tool. A call that was refused, with its named error. An answer to an ask and a grant also say what Ravine did and what came of it. | engine, recorder |
 | process | A process started (command, creator, user), ran (sampled processor and memory per run), or exited (code and totals). A process changed cgroup or attached to another (`ptrace`). | kernel (Linux) / probe (macOS) |
 | file | Something the computer stores changed: created, deleted, renamed, linked, attributes changed (mode, owner, link target) or content written, by disk, inode and generation (`file-changes-from-outside`). Or blocks written that no file owns (raw disk writes). | disk, kernel / probe |
 | connection | A connection at the boundary: addresses, ports, bytes each way, allowed/denied/held and what decided it (rule or precaution with version, your answer, hold limit, or no rule), opened traffic details, secret used by name. Or which process's socket sent it and whether it reached the boundary's network device. | network, kernel / probe |
@@ -85,14 +85,14 @@ whoever builds it.
 
 An agent's part, 24 November 2026, from the prototype in `research/2026-11-24-morning-review`. Facts, reports and opinions in three files per
 computer, each line carrying the hash of the line before, held for a night of 3,000 lines. One
-thing to keep: more than one writer. The engine and `skerne putback` (a control fact, by you) wrote
+thing to keep: more than one writer. The engine and `ravine putback` (a control fact, by you) wrote
 the same file, and the next check named the broken line. Each writer has to take the file's lock
 and count again when another wrote since.
 
 ## One writer
 
 An agent's part, 25 November 2026, from [the record's format](../../../research/2026-11-25-record-format/format.md). #371's
-prototype broke its chain with two writers, the engine and `skerne putback`. In the format, the
+prototype broke its chain with two writers, the engine and `ravine putback`. In the format, the
 recorder is the only writer: a put-back is an engine operation, so its control fact reaches the
 recorder as an engine event, like every other. No lock and no second count are needed. The format
 holds the fixed kinds and its verifier refuses any other.

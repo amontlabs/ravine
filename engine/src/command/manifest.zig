@@ -1,11 +1,11 @@
-//! `skerne --llms` and `skerne --schema`: the whole command described as JSON, for a program that
-//! drives it (`skerne-command`). Both are written from the table the parser reads and from the
+//! `ravine --llms` and `ravine --schema`: the whole command described as JSON, for a program that
+//! drives it (`ravine-command`). Both are written from the table the parser reads and from the
 //! protocol's own types, which the JSON encoder writes, so what they say cannot drift from what
 //! the command takes and prints.
 //!
 //! `--schema` prints a JSON Schema (draft 2020-12) of each action's arguments and flags: an
 //! object whose properties are the parameters, an argument marked with its place
-//! (`x-skerne-argument`) and a flag with how it is written (`x-skerne-flag`). `--llms` prints one
+//! (`x-ravine-argument`) and a flag with how it is written (`x-ravine-flag`). `--llms` prints one
 //! object that holds every group and action with that schema, the schema of each line it
 //! prints with `--json`, the refusals it can meet, the flags of every command, every error's
 //! name and exit code, and the exit codes.
@@ -46,7 +46,7 @@ fn hexString(jw: *Stringify, digits: usize) Error!void {
     try jw.endObject();
 }
 
-/// The RFC 3339 text `skerne --json` prints beside a time in nanoseconds (`jsonl.timeTextField`),
+/// The RFC 3339 text `ravine --json` prints beside a time in nanoseconds (`jsonl.timeTextField`),
 /// or null beside a time that is not there.
 fn timeTextSchema(jw: *Stringify, nullable: bool) Error!void {
     try jw.beginObject();
@@ -372,7 +372,7 @@ fn writeRecordLineSchema(jw: *Stringify) Error!void {
     try jw.objectField("type");
     try jw.write("object");
     try jw.objectField("description");
-    try jw.write("A line of the record, as the recorder writes it. is says whether it is a fact, which Skerne saw from outside the computer, or a report, which a program inside told Skerne and which is unverified; a fact of the kind gap is what the record is missing. The fields after kind depend on the kind.");
+    try jw.write("A line of the record, as the recorder writes it. is says whether it is a fact, which Ravine saw from outside the computer, or a report, which a program inside told Ravine and which is unverified; a fact of the kind gap is what the record is missing. The fields after kind depend on the kind.");
     try jw.objectField("properties");
     try jw.beginObject();
     try writeVersion(jw, record_line_version);
@@ -495,7 +495,7 @@ fn writeParamSchema(jw: *Stringify, p: *const Param, argument_place: usize) Erro
         try jw.write(d);
     }
     if (p.flag) {
-        try jw.objectField("x-skerne-flag");
+        try jw.objectField("x-ravine-flag");
         var name_buf: [64]u8 = undefined;
         var nw: Writer = .fixed(&name_buf);
         help.writeParamName(&nw, p) catch |err| switch (err) {
@@ -503,7 +503,7 @@ fn writeParamSchema(jw: *Stringify, p: *const Param, argument_place: usize) Erro
         };
         try jw.write(nw.buffered());
     } else {
-        try jw.objectField("x-skerne-argument");
+        try jw.objectField("x-ravine-argument");
         try jw.write(argument_place);
     }
     try jw.endObject();
@@ -519,7 +519,7 @@ pub fn writeInputSchema(jw: *Stringify, action: Action, own: bool) Error!void {
         try jw.write("https://json-schema.org/draft/2020-12/schema");
         try jw.objectField("title");
         var title_buf: [64]u8 = undefined;
-        try jw.write(std.fmt.bufPrint(&title_buf, "skerne {s} {s}", .{ @tagName(table.groupOf(action)), table.nameOf(action) }) catch |err| switch (err) {
+        try jw.write(std.fmt.bufPrint(&title_buf, "ravine {s} {s}", .{ @tagName(table.groupOf(action)), table.nameOf(action) }) catch |err| switch (err) {
             error.NoSpaceLeft => return error.WriteFailed,
         });
         try jw.objectField("description");
@@ -732,21 +732,21 @@ pub fn writeManifest(w: *Writer) Error!void {
     try jw.objectField("v");
     try jw.write(json.form_version);
     try jw.objectField("program");
-    try jw.write("skerne");
+    try jw.write("ravine");
     try jw.objectField("version");
     try jw.write(version);
     try jw.objectField("protocol");
     try jw.write(api.version);
     try jw.objectField("about");
-    try jw.write("skerne calls Skerne's engine on this Mac, through the same API as the Mac app: plain text for a person, and with --json one JSON object per line, each with \"v\":3. A line of the record keeps the record's own \"v\":1.");
+    try jw.write("ravine calls Ravine's engine on this Mac, through the same API as the Mac app: plain text for a person, and with --json one JSON object per line, each with \"v\":3. A line of the record keeps the record's own \"v\":1.");
     try jw.objectField("usage");
-    try jw.write("skerne <group> <action> [arguments] [flags]");
+    try jw.write("ravine <group> <action> [arguments] [flags]");
     try jw.objectField("conventions");
     try jw.beginArray();
     for ([_][]const u8{
         "Groups, actions, flags and the words of a choice are written with _ as the engine's API names them; - is read as _.",
         "A flag is written --name value or --name=value, before or after the arguments. After --, every word is an argument.",
-        "An argument's place is its x-skerne-argument in the action's input schema; a flag is written as its x-skerne-flag. A flag of type array is given once for each value.",
+        "An argument's place is its x-ravine-argument in the action's input schema; a flag is written as its x-ravine-flag. A flag of type array is given once for each value.",
         "With --json, an error goes to standard error as one line: {\"v\":3,\"error\":name,\"exit\":code,\"message\":text}.",
         "A read opens no session of the engine's: any number of reads takes none from the app or another caller.",
         "A secret's value is never an argument: secrets add reads it at a prompt that does not show it, or from --value-stdin or --value-fd, and never prints it.",

@@ -1,5 +1,5 @@
 {
-  "asks": "Which guest system does Skerne build first?",
+  "asks": "Which guest system does Ravine build first?",
   "answer": "Linux computers first, designed to the highest bar for speed, isolation and reliability. macOS computers come next, designed with the same care for the extra constraints of Apple's platform.",
   "verdict": "take"
 }

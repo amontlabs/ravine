@@ -1,8 +1,8 @@
-//! `skerne-engine`: Skerne's engine as a program of its own (`engine-own-program`). It runs the core,
+//! `ravine-engine`: Ravine's engine as a program of its own (`engine-own-program`). It runs the core,
 //! the server of its clients and the recorder, in one process, until it is told to stop.
 //!
 //! ```
-//! skerne-engine [--data <dir>] [--keychain-in-memory]
+//! ravine-engine [--data <dir>] [--keychain-in-memory]
 //!             [--driver local|helper] [--helper <path>] [--base-disk <path>]
 //!             [--libkrun <path>] [--gvproxy <path>] [--kernel <path>] [--launchd]
 //! ```
@@ -13,14 +13,14 @@
 //!
 //! `--driver` names what carries effects out: `local`, when it is not given, completes the
 //! effects that change only the engine's own metadata and fails the others; `helper` runs every
-//! computer under its own `skerne-helper` (`--helper`, required with it), each set up from the disk
+//! computer under its own `ravine-helper` (`--helper`, required with it), each set up from the disk
 //! `--base-disk` (required with it), with the libkrun, gvproxy and kernel the helper is given.
 //! Helpers are started by the engine itself unless `--launchd` makes each a launchd job. The
 //! helper flags are refused with the local driver. Every flag that takes a value refuses another
 //! flag in its place.
 //!
-//! The data directory is `--data`, else `$SKERNE_DATA`, else `~/Library/Application Support/Skerne`
-//! on a Mac and `$XDG_DATA_HOME/skerne` or `~/.local/share/skerne` on Linux; a variable set to nothing
+//! The data directory is `--data`, else `$RAVINE_DATA`, else `~/Library/Application Support/Ravine`
+//! on a Mac and `$XDG_DATA_HOME/ravine` or `~/.local/share/ravine` on Linux; a variable set to nothing
 //! counts as not set (`io/default_data.zig`). SIGTERM and SIGINT stop
 //! it cleanly. It exits 0 after a clean stop, and otherwise prints the named failure and exits 1.
 
@@ -136,21 +136,21 @@ fn parseArgs(it: anytype) Args {
     return .{ .run = run };
 }
 
-const usage = "usage: skerne-engine [--data <dir>] [--keychain-in-memory] [--driver local|helper] [--helper <path>] [--base-disk <path>] [--libkrun <path>] [--gvproxy <path>] [--kernel <path>] [--launchd]";
+const usage = "usage: ravine-engine [--data <dir>] [--keychain-in-memory] [--driver local|helper] [--helper <path>] [--base-disk <path>] [--libkrun <path>] [--gvproxy <path>] [--kernel <path>] [--launchd]";
 
-/// The `skerne` program beside `skerne-engine`, for the SSH entries' proxy: beside the program as the
+/// The `ravine` program beside `ravine-engine`, for the SSH entries' proxy: beside the program as the
 /// system names it, whatever path it was started by, else beside `argv0` when that names it by an
 /// absolute path; null when neither does.
-fn skerneBeside(buf: *sys.PathBuf, argv0: []const u8) ?[]const u8 {
+fn ravineBeside(buf: *sys.PathBuf, argv0: []const u8) ?[]const u8 {
     var exe_buf: sys.PathBuf = undefined;
     const exe = selfPath(&exe_buf) orelse argv0;
-    return skerneBesideOf(buf, exe);
+    return ravineBesideOf(buf, exe);
 }
 
-fn skerneBesideOf(buf: *sys.PathBuf, exe: []const u8) ?[]const u8 {
+fn ravineBesideOf(buf: *sys.PathBuf, exe: []const u8) ?[]const u8 {
     const dir = std.fs.path.dirname(exe) orelse return null;
     if (!std.fs.path.isAbsolute(dir)) return null;
-    const p = sys.pathZ(buf, "{s}/skerne", .{dir}) catch return null;
+    const p = sys.pathZ(buf, "{s}/ravine", .{dir}) catch return null;
     return p;
 }
 
@@ -180,11 +180,11 @@ fn hardenProcess() error{ OpenFailed, LimitFailed }!void {
 pub fn main(init: std.process.Init.Minimal) u8 {
     hardenProcess() catch |err| switch (err) {
         error.OpenFailed => {
-            say("skerne-engine: standard input, output and error could not be opened", .{});
+            say("ravine-engine: standard input, output and error could not be opened", .{});
             return 1;
         },
         error.LimitFailed => {
-            say("skerne-engine: core dumps could not be turned off", .{});
+            say("ravine-engine: core dumps could not be turned off", .{});
             return 1;
         },
     };
@@ -193,27 +193,27 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const run = switch (parseArgs(&it)) {
         .run => |r| r,
         .data_without_dir => {
-            say("skerne-engine: --data needs a directory", .{});
+            say("ravine-engine: --data needs a directory", .{});
             return 2;
         },
         .missing_value => |flag| {
-            say("skerne-engine: {s} needs a value", .{flag});
+            say("ravine-engine: {s} needs a value", .{flag});
             return 2;
         },
         .bad_driver => |name| {
-            say("skerne-engine: no driver {s}: --driver local or --driver helper", .{name});
+            say("ravine-engine: no driver {s}: --driver local or --driver helper", .{name});
             return 2;
         },
         .helper_needs => |flag| {
-            say("skerne-engine: --driver helper needs {s}", .{flag});
+            say("ravine-engine: --driver helper needs {s}", .{flag});
             return 2;
         },
         .helper_only => |flag| {
-            say("skerne-engine: {s} is for --driver helper", .{flag});
+            say("ravine-engine: {s} is for --driver helper", .{flag});
             return 2;
         },
         .unknown => |arg| {
-            say("skerne-engine: unknown argument {s}\n" ++ usage, .{arg});
+            say("ravine-engine: unknown argument {s}\n" ++ usage, .{arg});
             return 2;
         },
     };
@@ -221,19 +221,19 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var data_buf: sys.PathBuf = undefined;
     const found = if (given) |d| d else default_data.defaultData(&data_buf, default_data.Env.process, sys.is_darwin) catch |err| switch (err) {
         error.NameTooLong => {
-            say("skerne-engine: the default data directory's path is too long: give --data", .{});
+            say("ravine-engine: the default data directory's path is too long: give --data", .{});
             return 2;
         },
     };
     const dir = found orelse {
-        say("skerne-engine: no data directory: give --data or set HOME", .{});
+        say("ravine-engine: no data directory: give --data or set HOME", .{});
         return 2;
     };
 
     var local: drivers.LocalDriver = .{};
     const gpa = std.heap.c_allocator;
-    var skerne_buf: sys.PathBuf = undefined;
-    // The user's own SSH settings, read to tell whether they include Skerne's entries.
+    var ravine_buf: sys.PathBuf = undefined;
+    // The user's own SSH settings, read to tell whether they include Ravine's entries.
     var user_ssh_buf: sys.PathBuf = undefined;
     const user_ssh: ?[]const u8 = if (default_data.Env.process.get("HOME")) |home| sys.pathZ(&user_ssh_buf, "{s}/.ssh/config", .{home}) catch |err| switch (err) {
         error.NameTooLong => null,
@@ -248,11 +248,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             .gvproxy_path = run.gvproxy orelse "",
             .kernel_path = run.kernel orelse "",
             .launch_mode = if (run.launchd) .launchd else .direct,
-            .skerne_bin = skerneBeside(&skerne_buf, argv0) orelse "/usr/local/bin/skerne",
+            .ravine_bin = ravineBeside(&ravine_buf, argv0) orelse "/usr/local/bin/ravine",
             .user_ssh_config = user_ssh,
         }) catch |err| switch (err) {
             error.OutOfMemory => {
-                say("skerne-engine: out_of_memory", .{});
+                say("ravine-engine: out_of_memory", .{});
                 return 1;
             },
         },
@@ -263,7 +263,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // In memory: null, the engine's own Keychain in its memory.
     const kc: ?*const io.keychain.Keychain = if (run.keychain_in_memory) null else &io.keychain.system;
     const engine = loop.Engine.start(gpa, .{ .data = dir, .driver = chosen, .keychain = kc }) catch |err| {
-        say("skerne-engine: {s}", .{failureName(err)});
+        say("ravine-engine: {s}", .{failureName(err)});
         return 1;
     };
     running = engine;
@@ -277,14 +277,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     act.handler = .{ .handler = std.posix.SIG.IGN };
     std.posix.sigaction(.PIPE, &act, null);
 
-    say("skerne-engine: running, data at {s}", .{dir});
+    say("ravine-engine: running, data at {s}", .{dir});
     const result = engine.run();
     running = null;
     if (result) |_| {
         engine.deinit(.clean);
         return 0;
     } else |err| {
-        say("skerne-engine: {s}", .{failureName(err)});
+        say("ravine-engine: {s}", .{failureName(err)});
         engine.deinit(.crash);
         return 1;
     }
@@ -375,13 +375,13 @@ test "the driver: local when not given, the helper with its paths, and launchd o
     try testing.expectEqualDeep(Args{ .run = .{ .data = "/d", .keychain_in_memory = true } }, parsed(&.{ "--data", "/d", "--keychain-in-memory" }));
     try testing.expectEqualDeep(Args{ .run = .{
         .driver = .helper,
-        .helper = "/b/skerne-helper",
+        .helper = "/b/ravine-helper",
         .base_disk = "/b/base.raw",
         .libkrun = "/b/libkrun.dylib",
         .gvproxy = "/b/gvproxy",
         .kernel = "/b/kernel",
         .data = "/d",
-    } }, parsed(&.{ "--driver", "helper", "--helper", "/b/skerne-helper", "--base-disk", "/b/base.raw", "--libkrun", "/b/libkrun.dylib", "--gvproxy", "/b/gvproxy", "--kernel", "/b/kernel", "--data", "/d" }));
+    } }, parsed(&.{ "--driver", "helper", "--helper", "/b/ravine-helper", "--base-disk", "/b/base.raw", "--libkrun", "/b/libkrun.dylib", "--gvproxy", "/b/gvproxy", "--kernel", "/b/kernel", "--data", "/d" }));
     // Started by the engine unless launchd is asked for.
     const direct = parsed(&.{ "--driver", "helper", "--helper", "/h", "--base-disk", "/b" });
     try testing.expect(!direct.run.launchd);
@@ -415,18 +415,18 @@ test "the driver's flags: a value missing, a flag in a value's place, a driver u
     try testing.expectEqualDeep(Args{ .unknown = "--helpers" }, parsed(&.{"--helpers"}));
 }
 
-test "the skerne program is looked for beside the engine as the system names it, or its absolute argv0" {
+test "the ravine program is looked for beside the engine as the system names it, or its absolute argv0" {
     var buf: sys.PathBuf = undefined;
-    try testing.expectEqualStrings("/a/bin/skerne", skerneBesideOf(&buf, "/a/bin/skerne-engine").?);
-    try testing.expect(skerneBesideOf(&buf, "skerne-engine") == null);
-    try testing.expect(skerneBesideOf(&buf, "bin/skerne-engine") == null);
+    try testing.expectEqualStrings("/a/bin/ravine", ravineBesideOf(&buf, "/a/bin/ravine-engine").?);
+    try testing.expect(ravineBesideOf(&buf, "ravine-engine") == null);
+    try testing.expect(ravineBesideOf(&buf, "bin/ravine-engine") == null);
     // Started through `$PATH`, by its name alone: the program's own path still names its folder.
     var exe_buf: sys.PathBuf = undefined;
     const exe = selfPath(&exe_buf).?;
     try testing.expect(std.fs.path.isAbsolute(exe));
     var want_buf: sys.PathBuf = undefined;
-    const want = try sys.pathZ(&want_buf, "{s}/skerne", .{std.fs.path.dirname(exe).?});
-    try testing.expectEqualStrings(want, skerneBeside(&buf, "skerne-engine").?);
+    const want = try sys.pathZ(&want_buf, "{s}/ravine", .{std.fs.path.dirname(exe).?});
+    try testing.expectEqualStrings(want, ravineBeside(&buf, "ravine-engine").?);
 }
 
 test "the engine's process can write no core file, nor raise its limit to write one" {
@@ -465,7 +465,7 @@ test "a file the engine opens never takes descriptor 0, 1 or 2, though it starte
     var bytes: [8]u8 = undefined;
     try sys.randomBytes(&bytes);
     var dir_buf: sys.PathBuf = undefined;
-    const dir = try sys.pathZ(&dir_buf, "/tmp/skerne-fds-{x}", .{std.mem.readInt(u64, &bytes, .little)});
+    const dir = try sys.pathZ(&dir_buf, "/tmp/ravine-fds-{x}", .{std.mem.readInt(u64, &bytes, .little)});
     try sys.mkdirPrivate(dir);
     defer sys.rmdir(dir) catch |err| switch (err) {
         error.WriteFailed => @panic("the test directory cannot be removed"),

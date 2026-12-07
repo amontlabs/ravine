@@ -2,7 +2,7 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. Your Mac has 16 GB. Main runs low on memory, Skerne pauses it and
+An agent's part, 22 November 2026. Your Mac has 16 GB. Main runs low on memory, Ravine pauses it and
 alerts you. Three runs were alive in main.
 
 The options:
@@ -19,7 +19,7 @@ processor anyway, so it costs little and saves you the hunt.
 ## Notes
 
 From the list of smaller features polarzero put on the roadmap on 21 November 2026. polarzero's
-words on the list are in `what-ships-with-skerne`.
+words on the list are in `what-ships-with-ravine`.
 
 ## An agent's notes
 

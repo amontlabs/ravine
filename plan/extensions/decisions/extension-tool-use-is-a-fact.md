@@ -6,11 +6,11 @@
   had no line to point at. With this decision it points at "disk watch read /work on main".
 - polarzero, the same day: "I agree with this btw, since this crosses the boundary. I feel like by
   design this would have been caught anyway like no reason it doesn't get caught, except that
-  since it's a skerne tool call we can confidently know what it means and improve the Ux for it as
+  since it's a ravine tool call we can confidently know what it means and improve the Ux for it as
   in display it with more knowledgable information". What follows "except" is put forward in
   `what-the-record-keeps-of-a-tool-use`.
 - An agent: it is a fact by the meaning of the word. The use goes from the extension's computer to
-  Skerne, so Skerne saw it itself, from outside that computer.
+  Ravine, so Ravine saw it itself, from outside that computer.
 - An agent: the entries say "use of a tool". `tool call` is the word for what a model's reply
   asked for.
 - An agent: `file-reads` in the part `record` still holds. It leaves out what the programs of a

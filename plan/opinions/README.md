@@ -5,7 +5,7 @@ What a classifier, or you, think about the record.
 ## For
 
 To say what happened in a computer (which run did it, what can be rebuilt, what looks wrong)
-without letting a judgement pass for what Skerne saw.
+without letting a judgement pass for what Ravine saw.
 
 ## Why it is so
 

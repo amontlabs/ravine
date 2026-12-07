@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turns Ubuntu's arm64 cloud image into a whole-disk ext4 root filesystem for Skerne, from outside,
+"""Turns Ubuntu's arm64 cloud image into a whole-disk ext4 root filesystem for Ravine, from outside,
 with no mount and no tool beyond Python's standard library.
 
   diskprep.py qcow2raw IN.qcow2 OUT.raw   the qcow2 image as a raw disk (GPT, partitions)
@@ -7,7 +7,7 @@ with no mount and no tool beyond Python's standard library.
   diskprep.py fstab ROOTFS.raw            comments out every /etc/fstab line but the root's
   diskprep.py check ROOTFS.raw            refuses anything but ext4 on the whole disk
 
-Skerne's root filesystem sits on the whole of /dev/vda, with no partition table. The kernel's
+Ravine's root filesystem sits on the whole of /dev/vda, with no partition table. The kernel's
 CONFIG_BLK_DEV_WRITE_MOUNTED=n then refuses every write open of the disk while it is mounted, and a
 loop device over it can only read. With root in a partition, the same option leaves /dev/vda and a
 loop device over it writable, and root in the computer could write the journal behind the kernel.
@@ -231,7 +231,7 @@ def fstab(img):
     """Comments out, in place and at the same length, every /etc/fstab entry but the root's.
 
     The cloud image mounts /boot and /boot/efi from partitions that a whole-disk root does not
-    have, and a missing mount drops systemd into emergency mode. Skerne boots its own kernel from
+    have, and a missing mount drops systemd into emergency mode. Ravine boots its own kernel from
     the Mac, so neither is needed. File data is outside ext4's metadata checksums, so changing its
     bytes without changing its size leaves the filesystem consistent."""
     fs = Ext4(img, write=True)

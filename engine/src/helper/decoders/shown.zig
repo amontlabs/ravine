@@ -5,7 +5,7 @@
 //! (every default-ignorable character, bidi controls, variation selectors and tags among them,
 //! the line and paragraph separators) are written escaped. The list of those characters is the
 //! one of `io/printable.zig`, which this module cannot import: it imports nothing. The escapes
-//! are Skerne's own and not those of `printable.writeEscaped` byte for byte: a character is
+//! are Ravine's own and not those of `printable.writeEscaped` byte for byte: a character is
 //! `\uXXXX` (`\u{X}` past U+FFFF), a byte that is not UTF-8 is `\xNN`, and the backslash is
 //! `\\`, so that an escape in the output is always the writer's.
 //!

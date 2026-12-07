@@ -1,5 +1,5 @@
 {
-  "asks": "Is Skerne a folder in a repository?",
-  "answer": "A `.skerne` folder in a repository on the Mac, with a flow that starts from a project folder, is not what Skerne is.",
+  "asks": "Is Ravine a folder in a repository?",
+  "answer": "A `.ravine` folder in a repository on the Mac, with a flow that starts from a project folder, is not what Ravine is.",
   "verdict": "take"
 }

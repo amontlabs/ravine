@@ -28,7 +28,7 @@ An agent's part. This says a recipe may name the rules its computer comes with, 
 `recipe-source-in-repository` says rules are never a file in a repository. A repository holds the
 recipe of its test computer and names `registry.npmjs.org`; an agent in main adds `paste.rs`, and
 `tasks-test-your-changes` switches the rule on. The audit proposes that the source may name rules
-and secrets as proposals, which Skerne switches on only with your yes, and that the rules in force are
+and secrets as proposals, which Ravine switches on only with your yes, and that the rules in force are
 kept by the engine and never read from the repository.
 
 The question is put to polarzero in `recipe-source-in-repository`, under "The choice".

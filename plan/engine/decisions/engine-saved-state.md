@@ -17,7 +17,7 @@ else in the specs moves.
 ## The alternatives, and the check (27 November 2026)
 
 An agent's part. A second agent, as judge, read this entry on its own and found it is about how
-Skerne is built, so agents may take it once the entries it needs are taken (`owners-part-on-engine`).
+Ravine is built, so agents may take it once the entries it needs are taken (`owners-part-on-engine`).
 
 - The whole state saved after each input. It costs a full write and flush per input.
 - SQLite or LMDB. It costs a dependency and the file of fixed size made in advance.

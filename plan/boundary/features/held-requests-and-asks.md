@@ -4,7 +4,7 @@
 
 An agent's part, 22 November 2026. A rule on main holds every push to github.com. An agent pushes
 three commits to the main branch of your site. Only the push waits, the agent's other work goes on,
-and you get an ask in Skerne that shows the repository, the branch and the three commits.
+and you get an ask in Ravine that shows the repository, the branch and the three commits.
 
 The options:
 

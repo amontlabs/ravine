@@ -25,13 +25,13 @@ image service with a key you gave it, and spends 30 dollars there.
 
 The options:
 
-- On models (recommended). The budget counts what main's model calls cost, which Skerne reads from the
+- On models (recommended). The budget counts what main's model calls cost, which Ravine reads from the
   traffic itself. The 30 dollars of the image service are not counted. It costs you a separate limit
   for any other paid service, set at that service.
-- On everything a computer spends, as the word reads now. It costs a promise Skerne cannot keep, since
+- On everything a computer spends, as the word reads now. It costs a promise Ravine cannot keep, since
   it sees the price of a model call but not the price of most other paid requests.
 
-Recommended: on models. A budget should say exactly what it counts, and model calls are what Skerne
+Recommended: on models. A budget should say exactly what it counts, and model calls are what Ravine
 can count exactly.
 
 ## Notes

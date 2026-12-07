@@ -1,4 +1,4 @@
-# When several ways can do the same thing, which one Skerne uses
+# When several ways can do the same thing, which one Ravine uses
 
 ## The choice
 
@@ -24,14 +24,14 @@ In an agent's words.
 
 - Whenever a design reaches for a precaution, or for an extension, first ask whether a rule can do
   it, and whether there is a simpler design.
-- This is not "rules only". Skerne goes from the most secure and most reliable way to the less
+- This is not "rules only". Ravine goes from the most secure and most reliable way to the less
   reliable ones, and at each step asks whether the thing can be done in a better way.
 - Classifying tool calls to stop a push to GitHub, or to handle secrets, would be bad design: a
   network rule and a secret swapped in at the boundary do it exactly.
 
 ## Notes
 
-- `facts-before-reports`, which is in force, is this principle applied to what Skerne knows. It
+- `facts-before-reports`, which is in force, is this principle applied to what Ravine knows. It
   stays, because it answers a narrower question exactly.
 - `rules-are-the-promise`, still to decide, says what a rule and a precaution are worth. This
   principle says which one a design reaches for first.

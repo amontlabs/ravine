@@ -17,16 +17,16 @@ them. The profile installed by device management is the part that holds.
 The options:
 
 - Through the Mac's management only (recommended). The company's device management installs a
-  configuration profile that names the rule set. Skerne marks the set as managed and the member cannot
-  switch it off. Skerne builds no management of its own. It costs a company without device
+  configuration profile that names the rule set. Ravine marks the set as managed and the member cannot
+  switch it off. Ravine builds no management of its own. It costs a company without device
   management the ability to enforce, and a team of five rarely has device management.
-- Through a team key in Skerne. A lead signs a set, and every Skerne that trusts the lead's key applies
+- Through a team key in Ravine. A lead signs a set, and every Ravine that trusts the lead's key applies
   it without a member's yes. It costs a second management system beside the Mac's, and a member who
   owns their Mac can remove the key anyway.
 - Never. Every set is the member's choice. It costs the companies that must show an auditor a
   control that holds.
 
 Recommended: through the Mac's management only. It is where companies already enforce settings on
-a Mac, and on a Mac the member owns, nothing Skerne builds would hold either.
+a Mac, and on a Mac the member owns, nothing Ravine builds would hold either.
 
 What the member sees of a managed set is `managed-and-shown`.

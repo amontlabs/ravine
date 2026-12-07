@@ -1,7 +1,7 @@
 # Silo's report ring v2, a slim kernel, and reports matched to facts, built and attacked on this Mac
 
 An agent's work, 30 November and 1 December 2026, for polarzero. The 30 November kernel benchmark
-(`2026-11-30-silo-kernel-benchmark`) built Silo's Linux 6.12 kernel with a report ring and
+(`2026-11-30-ravine-kernel-benchmark`) built Silo's Linux 6.12 kernel with a report ring and
 measured it. Since then `processes-from-inside-linux`, `sources-number-their-lines` and
 `matching-reports-to-facts` were taken. They ask the ring for more than it gave: a count of its
 own for process records, the command line, the creator of each process, cgroup moves, syncs, and
@@ -566,7 +566,7 @@ On a Mac with Rust, Go, Python 3, zstd and the Command Line Tools, from this fol
 B=/tmp/silo-r3-kernel; mkdir -p $B/{img,src,bin,key,kern,vm}
 git clone https://github.com/libkrun/libkrun $B/src/libkrun && git -C $B/src/libkrun checkout 715c1c98
 git -C $B/src/libkrun am $PWD/../2026-11-25-write-log/libkrun/*.patch \
-  $PWD/../2026-11-29-jbd2-benchmark/libkrun/0003-*.patch $PWD/../2026-11-30-silo-kernel-benchmark/libkrun/0004-*.patch
+  $PWD/../2026-11-29-jbd2-benchmark/libkrun/0003-*.patch $PWD/../2026-11-30-ravine-kernel-benchmark/libkrun/0004-*.patch
 ln -s $B/src/libkrun launcher/libkrun-src
 (cd launcher && cargo build --release) && codesign -s - --entitlements ../2026-11-29-jbd2-benchmark/scripts/hypervisor.entitlements -f launcher/target/release/silo-boot
 GOBIN=$B/bin go install github.com/containers/gvisor-tap-vsock/cmd/gvproxy@v0.9.0

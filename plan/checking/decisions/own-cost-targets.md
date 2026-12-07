@@ -1,23 +1,23 @@
-# Which costs of Skerne's own processes have a target
+# Which costs of Ravine's own processes have a target
 
 ## The choice
 
 An agent's part, 22 November 2026. Claude Code in main makes 200 model calls in an hour, and each
-one passes through Skerne, which reads it. Skerne's own programs on your Mac use memory and processor
+one passes through Ravine, which reads it. Ravine's own programs on your Mac use memory and processor
 all the while, even when every computer is idle.
 
 The options:
 
-- Targets that hold (recommended). Each program Skerne adds gets a target for its memory, processor,
+- Targets that hold (recommended). Each program Ravine adds gets a target for its memory, processor,
   disk writes and the wait it adds, written before it is built and measured on a named machine. A
   change that misses a target does not go in. When a target cannot be met without you seeing less or
-  waiting longer, you choose. It costs slower work on Skerne, and features that wait until they meet
+  waiting longer, you choose. It costs slower work on Ravine, and features that wait until they meet
   their target or are redesigned.
 - Targets as a guide. The same targets are measured and shown, and a change that misses one goes in
   with a note, to be tuned later. It costs weight that grows a few milliseconds at a time: each
   model call and each idle hour cost a little more, and nobody chose it.
 
-Recommended: targets that hold. polarzero asked on 21 November that anything of Skerne's be as light as
+Recommended: targets that hold. polarzero asked on 21 November that anything of Ravine's be as light as
 possible, and a target holds the weight down only if missing it stops the change.
 
 ## Notes
@@ -26,7 +26,7 @@ Agent, 22 November 2026, from Guillotine and guillotine-mini (evmts), two Zig co
 maintainer.
 
 - `speed-budgets` covers fork, start, checkpoint and an idle computer's memory. This covers the
-  processes Skerne adds on top, as `skerne-is-light` asks.
+  processes Ravine adds on top, as `ravine-is-light` asks.
 
 ## From Guillotine
 

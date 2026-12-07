@@ -16,7 +16,7 @@ The options:
 
 - Promise "outside the computer" (recommended). The sentence keeps what you rely on: the rule is
   applied where the agent cannot reach, and each decision is in the record with the version of the
-  rule. Which of Skerne's programs applies it is left to the agents, and can change without changing
+  rule. Which of Ravine's programs applies it is left to the agents, and can change without changing
   the promise. It costs nothing you see.
 - Keep "by the engine". Every rule is then applied inside the engine. It costs the separate program
   for each computer: a crash of the engine stops the new connections of every computer at once.
@@ -27,7 +27,7 @@ program applies the rule.
 ## Notes
 
 `rules-out-of-reach` says "A rule is enforced by the engine, outside the computer" too, and follows
-this answer. `guarantees-outside-the-computer` already says "parts of Skerne that run outside the
+this answer. `guarantees-outside-the-computer` already says "parts of Ravine that run outside the
 computer".
 
 ## polarzero's words (22 November 2026)

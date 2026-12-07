@@ -1,6 +1,6 @@
 {
   "asks": "Can a reviewer tell that a receipt someone shared was not edited?",
-  "answer": "Yes. A shared receipt carries a signature made by the Skerne that wrote it, with a key that never leaves that Mac. The signature shows that the receipt was not changed after Skerne made it, and which Skerne made it. It does not show that the Skerne itself was unmodified, and the receipt says so.",
+  "answer": "Yes. A shared receipt carries a signature made by the Ravine that wrote it, with a key that never leaves that Mac. The signature shows that the receipt was not changed after Ravine made it, and which Ravine made it. It does not show that the Ravine itself was unmodified, and the receipt says so.",
   "needs": [
     "receipt-on-a-pull-request"
   ]

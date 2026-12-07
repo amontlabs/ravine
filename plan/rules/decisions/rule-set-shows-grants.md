@@ -1,4 +1,4 @@
-# What does Skerne show before a set of rules is switched on
+# What does Ravine show before a set of rules is switched on
 
 ## The choice
 
@@ -7,7 +7,7 @@ github.com. The set also allows registry.npmjs.org.
 
 The options:
 
-- Show what is new (recommended). Skerne shows one line: main could then send anything it can read to
+- Show what is new (recommended). Ravine shows one line: main could then send anything it can read to
   registry.npmjs.org. A switch that grants nothing new shows nothing. It costs one look, only when
   something opens.
 - Show the whole set every time. You see all its rules before each switch. It costs attention: the

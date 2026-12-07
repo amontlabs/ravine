@@ -9,9 +9,9 @@ and for nothing else.
 The options:
 
 - A comparison, not the headline (recommended). The words stay Git's, and the comparison is used
-  where going back is explained. It costs the shortest pitch Skerne has.
-- Still the framing. The headline says it. It costs a promise of merging, which Skerne does not build first, and
-  it hides the record, which is the centre of Skerne.
+  where going back is explained. It costs the shortest pitch Ravine has.
+- Still the framing. The headline says it. It costs a promise of merging, which Ravine does not build first, and
+  it hides the record, which is the centre of Ravine.
 
 Recommended: a comparison, not the headline. A framing should point at the centre of the product,
 and this one points at one third of it.

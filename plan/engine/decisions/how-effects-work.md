@@ -32,15 +32,15 @@ whoever builds it.
 
 The answer's last sentence was added on 22 November 2026, from these lessons.
 
-- **Ids are never reused.** An id Skerne allocates comes from a counter that only grows. When the ids
+- **Ids are never reused.** An id Ravine allocates comes from a counter that only grows. When the ids
   run out, allocation fails with a named error; an id is never handed out twice, and one rolled back
-  is never reissued. For the ids Skerne allocates, such as effect ids and checkpoint ids. Call ids are
+  is never reissued. For the ids Ravine allocates, such as effect ids and checkpoint ids. Call ids are
   chosen by the caller (`call-ids`).
   ([source](https://github.com/evmts/guillotine/blob/dbdf61bd7902c726cdfb4cf80d60ed0e02da5663/src/storage/journal.zig#L63))
 - **A reply matches its effect, once.** Every request that suspends has exactly one kind of reply,
   handled by a `switch` with no `else`. A reply is matched to the pending request before it is used,
   and is accepted once. Mini resumes with any reply, unmatched, and its resume test is disabled. In
-  Skerne a result or a timeout completes its pending effect once, matched by id, kind and the
+  Ravine a result or a timeout completes its pending effect once, matched by id, kind and the
   computer's restore count. A result that matches nothing, or comes after its timeout, completes
   nothing: what it reports is taken as an observation, like a virtual machine that dies by itself
   (`engine-reconciles`).

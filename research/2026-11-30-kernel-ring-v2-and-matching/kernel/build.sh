@@ -2,7 +2,7 @@
 # Builds Silo's arm64 kernels on an arm64 Linux machine (here a throwaway Ubuntu 26.04 computer on
 # libkrun, scripts/kb.sh): Linux 6.12.119 checked against kernel.org's SHA-256, with
 # 0001-security-silo-report-ring-v2.patch, the arm64 defconfig and fragments merged over it:
-#   base-full  silo.config (2026-11-30-silo-kernel-benchmark's fragment), the ring compiled out
+#   base-full  silo.config (2026-11-30-ravine-kernel-benchmark's fragment), the ring compiled out
 #   v2-full    silo.config + silo-lsm.config
 #   base-slim  silo.config + slim.config
 #   v2-slim    silo.config + slim.config + silo-lsm.config

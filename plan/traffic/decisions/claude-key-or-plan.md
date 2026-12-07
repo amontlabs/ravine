@@ -3,14 +3,14 @@
 ## The choice
 
 An agent's part, 25 November 2026. You use Claude Code on your Max plan in main. A friend you give
-Skerne to runs Claude Code with an API key in a fresh computer. Anthropic has said that a proxy may
+Ravine to runs Claude Code with an API key in a fresh computer. Anthropic has said that a proxy may
 not read a plan's traffic, or has not answered yet. Both programs talk to api.anthropic.com, and the
 boundary decides whether to read a connection when it opens, before the request that would show
 which sign-in it carries (`subscription-and-key-alike`). So something has to say, before the
 connection, which computers are read.
 
 `anthropic-reads-intermediate` answers this with "computers whose API key it holds as a secret".
-Option A of #373 leaves `secrets-held-outside` out of the first build, so in that build Skerne holds
+Option A of #373 leaves `secrets-held-outside` out of the first build, so in that build Ravine holds
 no key, and that answer has nothing to go by. This entry is what replaces it.
 
 The options:
@@ -21,7 +21,7 @@ The options:
   computer, asked once for main and inherited by forks, and, in a computer set for a plan, the
   turns, tool calls, spend and plan's share of Claude Code. Built and measured below: about 60
   lines in the boundary.
-- **Hold the API key outside the computer, as the current answer says.** Skerne reads Anthropic
+- **Hold the API key outside the computer, as the current answer says.** Ravine reads Anthropic
   traffic only from computers whose key it holds. It needs no setting, and it brings
   `secrets-held-outside` into the first build, with `open-limited-or-closed` and the rule engine:
   the 18 decisions and 3 features #373 left out.
@@ -47,7 +47,7 @@ the secret store, and it states a fact the user knows, how they signed in, not a
   meanwhile, so polarzero's computers set for a plan are read. Whether computers of anyone else set
   for a plan are read before an answer is a separate choice for polarzero; this setting serves
   either way.
-- **Yes, if Skerne names itself in each request.** Computers set for a plan are read, with one header
+- **Yes, if Ravine names itself in each request.** Computers set for a plan are read, with one header
   added, which `forwarded-byte-for-byte` forbids today, so that is a new decision. This setting does
   not change.
 - **Other providers.** Codex with a ChatGPT sign-in talks to chatgpt.com and with a key to
@@ -58,26 +58,26 @@ the secret store, and it states a fact the user knows, how they signed in, not a
 
 An agent's part, from `research/2026-11-25-key-or-plan/`. The setting was added to #374's boundary
 and five real Claude Codes (2.1.332) ran a task at once against #374's stand-in provider, one per
-computer. Computers set for a plan trusted only the provider's own authority, not Skerne's, so
-Claude Code could work there only if Skerne did not end the connection.
+computer. Computers set for a plan trusted only the provider's own authority, not Ravine's, so
+Claude Code could work there only if Ravine did not end the connection.
 
 | Computer set for | Claude Code signed in with | Result |
 |---|---|---|
 | an API key | an API key | read: 12 calls recorded with spend |
-| an API key | a plan | refused at once, in 0.6 s; Claude Code printed Skerne's sentence and exited 1 |
+| an API key | a plan | refused at once, in 0.6 s; Claude Code printed Ravine's sentence and exited 1 |
 | a plan | a plan | worked; 14 connections recorded by host and size, no call read |
 | a plan | an API key | worked; passed unread too: the setting, not the request, decides |
 | no setting (today) | a plan | read: 12 calls recorded |
 
-No token or key reached the record. The stand-in served 48 calls; Skerne read 24.
+No token or key reached the record. The stand-in served 48 calls; Ravine read 24.
 
 Three things the trial showed:
 
 - **Anthropic sees Claude Code's own connection in a computer set for a plan.** The boundary passes
-  the program's own TLS handshake on, so the fingerprint is Claude Code's, not Skerne's
-  (`provider-sees-skernes-connection`).
+  the program's own TLS handshake on, so the fingerprint is Claude Code's, not Ravine's
+  (`provider-sees-ravines-connection`).
 - **A key set wrongly is not caught.** In a computer set for a plan, an API key's spend passes
-  uncounted, and Skerne cannot know. The app should say, on a computer set for a plan, that a key
+  uncounted, and Ravine cannot know. The app should say, on a computer set for a plan, that a key
   there is not counted.
 - **Claude Code's own calls with the plan's sign-in are refused too** in a computer set for a key:
   `GET /api/claude_code/settings` and `/api/claude_code/policy_limits`, before the first model call.

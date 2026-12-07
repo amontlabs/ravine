@@ -1,4 +1,4 @@
-//! The `skerne` command (`skerne-command`) against a live engine on a thread of the test, through
+//! The `ravine` command (`ravine-command`) against a live engine on a thread of the test, through
 //! the client the app links, under `std.testing.allocator`, which fails a test that leaks a byte:
 //!
 //! - every action of the nine groups, with `--json` and as text, each JSON line held to the
@@ -8,7 +8,7 @@
 //!   line on standard error;
 //! - `secrets add` reads the value at a terminal with its echo off, from standard input or from
 //!   a descriptor, and the value is in no output, no argument and no file of the engine;
-//! - `receipts export` prints the bytes `libskerne_client` hands the app;
+//! - `receipts export` prints the bytes `libravine_client` hands the app;
 //! - `engine follow` prints the whole state, each event, and a `resync` and the whole state
 //!   again when the engine comes back;
 //! - `--llms` and `--schema` describe every action, and a command line made from an action's
@@ -24,8 +24,8 @@ const io = @import("io");
 const drivers = @import("drivers");
 const support = @import("support");
 const command = @import("command");
-const skerne = @import("skerne_client");
-const skerne_bin = @import("skerne_bin");
+const ravine = @import("ravine_client");
+const ravine_bin = @import("ravine_bin");
 const client_mod = @import("client");
 
 const api = engine.api;
@@ -98,7 +98,7 @@ fn runIn(data: []const u8, args: []const []const u8, opts: InOpts) !Ran {
     return runArgs(full.items, opts);
 }
 
-/// Runs the program `skerne` this build made, as a process, with `stdin` on its standard input.
+/// Runs the program `ravine` this build made, as a process, with `stdin` on its standard input.
 fn runProgram(args: []const []const u8, stdin: ?[]const u8) !Ran {
     return runProgramWith(args, if (stdin) |bytes| .{ .bytes = bytes } else .none);
 }
@@ -109,7 +109,7 @@ fn runProgramWith(args: []const []const u8, how: Stdin) !Ran {
     const tio = testing.io;
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
-    try argv.append(gpa, skerne_bin.path);
+    try argv.append(gpa, ravine_bin.path);
     try argv.appendSlice(gpa, args);
     const stdin: ?[]const u8 = switch (how) {
         .bytes => |b| b,
@@ -335,7 +335,7 @@ const Manifest = struct {
             if (line.len == 0) continue;
             const v = try std.json.parseFromSliceLeaky(Value, arena_state.allocator(), line, .{});
             if (violation(schema, v)) |why| {
-                std.debug.print("skerne {s} {s}: {s}\n{s}\n", .{ group, name, why, line });
+                std.debug.print("ravine {s} {s}: {s}\n{s}\n", .{ group, name, why, line });
                 return error.TestUnexpectedResult;
             }
         }
@@ -416,7 +416,7 @@ const Live = struct {
             try ran.expectCode(1);
             try testing.expectEqualStrings("", ran.out);
             try expectHolds(ran.err, @tagName(code));
-            try testing.expect(std.mem.startsWith(u8, ran.err, "skerne: "));
+            try testing.expect(std.mem.startsWith(u8, ran.err, "ravine: "));
         }
         try full.append(gpa, "--json");
         const ran = try runIn(self.data, full.items, .{});
@@ -509,7 +509,7 @@ fn num(buf: []u8, n: anytype) []const u8 {
 // The JSON lines, as the C interface writes the same values
 // ---------------------------------------------------------------------------------------------
 
-test "W4A-J1: skerne --json writes a path, an export's text and an error as libskerne_client writes text" {
+test "W4A-J1: ravine --json writes a path, an export's text and an error as libravine_client writes text" {
     // Paths an export can be written to: a byte that is no UTF-8, as a Linux file system takes
     // in a name; a C1 control, the terminal's CSI; a bidi control; a line separator.
     const paths = [_][]const u8{ "/data/r\xff.md", "/data/\xc2\x9b2J.md", "/data/\u{202e}dm.exe", "/data/a\u{2028}b.md" };
@@ -518,7 +518,7 @@ test "W4A-J1: skerne --json writes a path, an export's text and an error as libs
         var got: std.Io.Writer.Allocating = .init(gpa);
         defer got.deinit();
         try command.jsonl.exportWritten(&got.writer, path);
-        // What `skerne_receipts_export` hands the app for the same answer of the engine.
+        // What `ravine_receipts_export` hands the app for the same answer of the engine.
         const written: api.ExportResult = .{ .written = try api.Path.init(path) };
         var want: std.Io.Writer.Allocating = .init(gpa);
         defer want.deinit();
@@ -526,7 +526,7 @@ test "W4A-J1: skerne --json writes a path, an export's text and an error as libs
         try io.json.writeVersioned(&jw, api.ExportResult, &written);
         try want.writer.writeAll("\n");
         if (!std.mem.eql(u8, want.written(), got.written())) {
-            std.debug.print("exportWritten({f}):\n  skerne --json: {f}  the C interface: {f}", .{ std.ascii.hexEscape(path, .lower), std.ascii.hexEscape(got.written(), .lower), std.ascii.hexEscape(want.written(), .lower) });
+            std.debug.print("exportWritten({f}):\n  ravine --json: {f}  the C interface: {f}", .{ std.ascii.hexEscape(path, .lower), std.ascii.hexEscape(got.written(), .lower), std.ascii.hexEscape(want.written(), .lower) });
             failures += 1;
         }
     }
@@ -629,7 +629,7 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try testing.expectEqualStrings("github", str(dataOf(added), "name"));
     const secret = num(&b2, int(dataOf(added), "secret"));
     const attached = try live.one("secrets", "attach", &.{ secret, m, "GITHUB_TOKEN" });
-    try testing.expectEqualStrings("skerne-secret-1", str(dataOf(attached), "placeholder"));
+    try testing.expectEqualStrings("ravine-secret-1", str(dataOf(attached), "placeholder"));
     try support.waitIdle(d);
     const secrets = try live.lines("secrets", "list", &.{});
     try testing.expectEqual(@as(usize, 1), secrets.len);
@@ -812,7 +812,7 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     const between = try live.one("receipts", "get", &.{ "--computer", m, "--from", num(&b2, cp1), "--to", num(&b3, cp3) });
     try testing.expectEqual(cp3, int(between.get("summary").?.object, "to"));
     const receipt_text = try live.text("receipts", "get", &.{num(&b2, cp2)});
-    try expectHolds(receipt_text, "Facts, which Skerne saw from outside the computer:");
+    try expectHolds(receipt_text, "Facts, which Ravine saw from outside the computer:");
     try expectHolds(receipt_text, "Gaps, what the record is missing:");
     try expectLacks(receipt_text, "unverified");
     try expectLacks(receipt_text, "Not shown");
@@ -846,7 +846,7 @@ test "the program ends with 0, 1, 2 or 3, and says why on standard error" {
         const ran = try runProgram(&.{"--version"}, null);
         defer ran.deinit();
         try ran.expectCode(0);
-        try testing.expectEqualStrings(std.fmt.comptimePrint("skerne 0.0.0, protocol {d}\n", .{api.version}), ran.out);
+        try testing.expectEqualStrings(std.fmt.comptimePrint("ravine 0.0.0, protocol {d}\n", .{api.version}), ran.out);
     }
     // Wrong command lines: 2, before any engine is asked.
     for ([_][]const []const u8{
@@ -861,7 +861,7 @@ test "the program ends with 0, 1, 2 or 3, and says why on standard error" {
         defer ran.deinit();
         try ran.expectCode(2);
         try testing.expectEqualStrings("", ran.out);
-        try testing.expect(std.mem.startsWith(u8, ran.err, "skerne: "));
+        try testing.expect(std.mem.startsWith(u8, ran.err, "ravine: "));
     }
     // No engine answers: 3, and as a JSON line with --json.
     {
@@ -947,7 +947,7 @@ test "the program ends with 0, 1, 2 or 3, and says why on standard error" {
         try ran.expectCode(0);
         const parsed = try std.json.parseFromSlice(Value, gpa, ran.out, .{});
         defer parsed.deinit();
-        try testing.expectEqualStrings("skerne", parsed.value.object.get("program").?.string);
+        try testing.expectEqualStrings("ravine", parsed.value.object.get("program").?.string);
     }
     {
         const ran = try runProgram(&.{ "--schema", "computers", "setup" }, null);
@@ -956,7 +956,7 @@ test "the program ends with 0, 1, 2 or 3, and says why on standard error" {
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, ran.out, "\n"));
         const parsed = try std.json.parseFromSlice(Value, gpa, ran.out, .{});
         defer parsed.deinit();
-        try testing.expectEqualStrings("skerne computers setup", parsed.value.object.get("title").?.string);
+        try testing.expectEqualStrings("ravine computers setup", parsed.value.object.get("title").?.string);
     }
     stopped = true;
     try r.stop(gpa);
@@ -980,7 +980,7 @@ test "secrets add reads the value from standard input, prints it nowhere and lea
         const ran = try runProgram(&args, value ++ "\n");
         defer ran.deinit();
         try ran.expectCode(0);
-        try expectHolds(ran.out, "Added secret 1, github, which Skerne sends only to api.github.com.");
+        try expectHolds(ran.out, "Added secret 1, github, which Ravine sends only to api.github.com.");
         try expectLacks(ran.out, "CMDVALUE");
         try expectLacks(ran.err, "CMDVALUE");
     }
@@ -1131,23 +1131,23 @@ test "a value typed at the prompt is not shown, and the terminal's echo comes ba
 }
 
 // ---------------------------------------------------------------------------------------------
-// Receipts: the bytes of libskerne_client
+// Receipts: the bytes of libravine_client
 // ---------------------------------------------------------------------------------------------
 
-fn cStr(s: []const u8) skerne.SkerneStr {
+fn cStr(s: []const u8) ravine.RavineStr {
     return .{ .ptr = s.ptr, .len = s.len };
 }
 
-fn cExport(h: skerne.SkerneClient, receipt: u64, format: api.ExportFormat, record: bool, diffs: bool, dest: []const u8) ![]u8 {
-    var out: skerne.SkerneBuf = .{ .ptr = null, .len = 0 };
-    var st = skerne.skerne_receipts_export(h, receipt, @backingInt(format), record, diffs, cStr(dest), &out);
-    defer _ = skerne.skerne_buf_free(&st.message);
+fn cExport(h: ravine.RavineClient, receipt: u64, format: api.ExportFormat, record: bool, diffs: bool, dest: []const u8) ![]u8 {
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    var st = ravine.ravine_receipts_export(h, receipt, @backingInt(format), record, diffs, cStr(dest), &out);
+    defer _ = ravine.ravine_buf_free(&st.message);
     try testing.expectEqual(@as(i32, 0), st.code);
-    defer _ = skerne.skerne_buf_free(&out);
+    defer _ = ravine.ravine_buf_free(&out);
     return gpa.dupe(u8, if (out.ptr) |p| p[0..out.len] else "");
 }
 
-test "receipts export prints the bytes libskerne_client hands the app" {
+test "receipts export prints the bytes libravine_client hands the app" {
     var tmp = try support.TmpDir.make("cmd-receipt");
     defer tmp.remove();
     var out_dir = try support.TmpDir.make("cmd-receipt-out");
@@ -1169,15 +1169,15 @@ test "receipts export prints the bytes libskerne_client hands the app" {
         try support.waitIdle(d);
     }
 
-    skerne.useAllocator(gpa);
-    try testing.expectEqual(@as(i32, 0), skerne.skerne_client_init().code);
+    ravine.useAllocator(gpa);
+    try testing.expectEqual(@as(i32, 0), ravine.ravine_client_init().code);
     defer {
-        _ = skerne.skerne_client_deinit();
-        skerne.useAllocator(null);
+        _ = ravine.ravine_client_deinit();
+        ravine.useAllocator(null);
     }
-    var h: skerne.SkerneClient = 0;
-    try testing.expectEqual(@as(i32, 0), skerne.skerne_client_open(cStr(d), &h).code);
-    defer _ = skerne.skerne_client_close(h);
+    var h: ravine.RavineClient = 0;
+    try testing.expectEqual(@as(i32, 0), ravine.ravine_client_open(cStr(d), &h).code);
+    defer _ = ravine.ravine_client_close(h);
 
     for ([_]api.ExportFormat{ .markdown, .jsonl }) |format| {
         for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ false, true }, .{ true, true } }) |with| {
@@ -1204,13 +1204,13 @@ test "receipts export prints the bytes libskerne_client hands the app" {
             try testing.expectEqualStrings(want, parsed.value.object.get("data").?.string);
         }
     }
-    // A span between two checkpoints, as libskerne_client exports it too.
+    // A span between two checkpoints, as libravine_client exports it too.
     for ([_]api.ExportFormat{ .markdown, .jsonl }) |format| {
-        var out: skerne.SkerneBuf = .{ .ptr = null, .len = 0 };
-        var st = skerne.skerne_receipts_export_between(h, 1, 1, 2, @backingInt(format), true, false, cStr(""), &out);
-        defer _ = skerne.skerne_buf_free(&st.message);
+        var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        var st = ravine.ravine_receipts_export_between(h, 1, 1, 2, @backingInt(format), true, false, cStr(""), &out);
+        defer _ = ravine.ravine_buf_free(&st.message);
         try testing.expectEqual(@as(i32, 0), st.code);
-        defer _ = skerne.skerne_buf_free(&out);
+        defer _ = ravine.ravine_buf_free(&out);
         const ran = try runIn(d, &.{ "receipts", "export", "--computer", "1", "--from", "1", "--to", "2", "--format", @tagName(format), "--include-record" }, .{});
         defer ran.deinit();
         try ran.expectCode(0);
@@ -1424,7 +1424,7 @@ test "a command line made from each action's schema reads, and one without a req
     for (std.enums.values(table.Action)) |action| {
         const s = table.specOf(action);
         var title_buf: [64]u8 = undefined;
-        try expectHolds(schemas.out, try std.fmt.bufPrint(&title_buf, "\"title\":\"skerne {s} {s}\"", .{ @tagName(table.groupOf(action)), table.nameOf(action) }));
+        try expectHolds(schemas.out, try std.fmt.bufPrint(&title_buf, "\"title\":\"ravine {s} {s}\"", .{ @tagName(table.groupOf(action)), table.nameOf(action) }));
         const forms: []const ?[]const []const u8 = if (s.forms.len == 0) &.{null} else blk: {
             const list = try a.alloc(?[]const []const u8, s.forms.len);
             for (s.forms, list) |f, *l| l.* = f;
@@ -1844,7 +1844,7 @@ test "a destination is taken from the current directory, through a link, with ./
     var rnd: [4]u8 = undefined;
     try sys.randomBytes(&rnd);
     var tmp_name_buf: [64]u8 = undefined;
-    const tmp_file = try std.fmt.bufPrint(&tmp_name_buf, "/tmp/skerne-dest-{x}.md", .{std.mem.readInt(u32, &rnd, .little)});
+    const tmp_file = try std.fmt.bufPrint(&tmp_name_buf, "/tmp/ravine-dest-{x}.md", .{std.mem.readInt(u32, &rnd, .little)});
     {
         const ran = try runIn(e.tmp.path(), &.{ "receipts", "export", "2", "--dest-path", tmp_file }, .{});
         defer ran.deinit();
@@ -1990,7 +1990,7 @@ test "reports and gaps, read live, are marked, wrapped and escaped; a damaged re
         defer sys.freeNames(gpa, names);
         var segment: ?[]const u8 = null;
         for (names) |n| {
-            if (std.mem.endsWith(u8, n, ".skernerec")) segment = n;
+            if (std.mem.endsWith(u8, n, ".ravinerec")) segment = n;
         }
         var seg_buf: sys.PathBuf = undefined;
         const seg = try sys.pathZ(&seg_buf, "{s}/{s}", .{ dir, segment.? });
@@ -2094,9 +2094,9 @@ fn isigIsOff(fd: sys.Fd) bool {
     return !t.lflag.ISIG;
 }
 
-/// A `skerne` process run with a pty as its controlling terminal, as an interactive shell runs it:
+/// A `ravine` process run with a pty as its controlling terminal, as an interactive shell runs it:
 /// a session-leader holder owns the terminal and stays alive until `kill()` so macOS does not
-/// revoke the pty when `skerne` exits before the test checks what was left on it.
+/// revoke the pty when `ravine` exits before the test checks what was left on it.
 const CttyChild = struct {
     leader: std.c.pid_t,
     status_fd: sys.Fd,
@@ -2533,7 +2533,7 @@ test "a signal at the prompt puts the echo back and leaves nothing typed for the
         defer pty.close();
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
-        try argv.appendSlice(gpa, &.{ skerne_bin.path, "--data", e.tmp.path(), "secrets", "add", "cut", "--host", "api.github.com" });
+        try argv.appendSlice(gpa, &.{ ravine_bin.path, "--data", e.tmp.path(), "secrets", "add", "cut", "--host", "api.github.com" });
         var child = try std.process.spawn(testing.io, .{
             .argv = argv.items,
             .stdin = .{ .file = .{ .handle = pty.terminal, .flags = .{ .nonblocking = false } } },
@@ -2553,7 +2553,7 @@ test "a signal at the prompt puts the echo back and leaves nothing typed for the
     }
 }
 
-test "a control byte pasted at the prompt does not end or stop skerne, and leaves nothing for the shell" {
+test "a control byte pasted at the prompt does not end or stop ravine, and leaves nothing for the shell" {
     var e: WithReceipts = .{ .tmp = undefined };
     try e.start("cmd-prompt-ctrl");
     defer e.stop();
@@ -2567,7 +2567,7 @@ test "a control byte pasted at the prompt does not end or stop skerne, and leave
     }) |case| {
         const pty = try Pty.open();
         defer pty.close();
-        var child = try CttyChild.spawn(&pty, &.{ skerne_bin.path, "--data", e.tmp.path(), "secrets", "add", "pasted", "--host", "api.github.com" }, null, null);
+        var child = try CttyChild.spawn(&pty, &.{ ravine_bin.path, "--data", e.tmp.path(), "secrets", "add", "pasted", "--host", "api.github.com" }, null, null);
         defer child.kill();
         try pty.waitEchoOff();
         try testing.expect(isigIsOff(pty.terminal));
@@ -2585,7 +2585,7 @@ test "a control byte pasted at the prompt does not end or stop skerne, and leave
     {
         const pty = try Pty.open();
         defer pty.close();
-        var child = try CttyChild.spawn(&pty, &.{ skerne_bin.path, "--data", e.tmp.path(), "secrets", "add", "ctrlz", "--host", "api.github.com" }, null, null);
+        var child = try CttyChild.spawn(&pty, &.{ ravine_bin.path, "--data", e.tmp.path(), "secrets", "add", "ctrlz", "--host", "api.github.com" }, null, null);
         defer child.kill();
         try pty.waitEchoOff();
         try sys.writeAll(pty.master, "\x1a");
@@ -2601,7 +2601,7 @@ test "a control byte pasted at the prompt does not end or stop skerne, and leave
     {
         const pty = try Pty.open();
         defer pty.close();
-        var child = try CttyChild.spawn(&pty, &.{ skerne_bin.path, "--data", e.tmp.path(), "secrets", "add", "ctrlc", "--host", "api.github.com" }, null, null);
+        var child = try CttyChild.spawn(&pty, &.{ ravine_bin.path, "--data", e.tmp.path(), "secrets", "add", "ctrlc", "--host", "api.github.com" }, null, null);
         defer child.kill();
         try pty.waitEchoOff();
         try sys.writeAll(pty.master, "ghp_PARTIAL\x03");
@@ -2613,7 +2613,7 @@ test "a control byte pasted at the prompt does not end or stop skerne, and leave
     }
 }
 
-test "a closed output pipe ends skerne with 141 and restores a prompt's terminal" {
+test "a closed output pipe ends ravine with 141 and restores a prompt's terminal" {
     // Piping long output into a reader that closes early ends silently with 141, nothing on stderr.
     {
         var out_pipe: [2]sys.Fd = undefined;
@@ -2624,7 +2624,7 @@ test "a closed output pipe ends skerne with 141 and restores a prompt's terminal
         try testing.expectEqual(@as(c_int, 0), std.c.pipe(&err_pipe));
         defer sys.close(err_pipe[0]);
         var child = try std.process.spawn(testing.io, .{
-            .argv = &.{ skerne_bin.path, "--schema" },
+            .argv = &.{ ravine_bin.path, "--schema" },
             .stdin = .ignore,
             .stdout = .{ .file = .{ .handle = out_pipe[1], .flags = .{ .nonblocking = false } } },
             .stderr = .{ .file = .{ .handle = err_pipe[1], .flags = .{ .nonblocking = false } } },
@@ -2649,7 +2649,7 @@ test "a closed output pipe ends skerne with 141 and restores a prompt's terminal
         sys.close(err_pipe[0]);
         defer sys.close(err_pipe[1]);
         var child = try std.process.spawn(testing.io, .{
-            .argv = &.{ skerne_bin.path, "--data", e.tmp.path(), "secrets", "add", "broken", "--host", "api.github.com" },
+            .argv = &.{ ravine_bin.path, "--data", e.tmp.path(), "secrets", "add", "broken", "--host", "api.github.com" },
             .stdin = .{ .file = .{ .handle = pty.terminal, .flags = .{ .nonblocking = false } } },
             .stdout = .ignore,
             .stderr = .{ .file = .{ .handle = err_pipe[1], .flags = .{ .nonblocking = false } } },
@@ -2669,7 +2669,7 @@ test "a signal stops engine follow at once, with 0, after it printed the state" 
     defer e.stop();
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
-    try argv.appendSlice(gpa, &.{ skerne_bin.path, "--data", e.tmp.path(), "engine", "follow" });
+    try argv.appendSlice(gpa, &.{ ravine_bin.path, "--data", e.tmp.path(), "engine", "follow" });
     var child = try std.process.spawn(testing.io, .{ .argv = argv.items, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore });
     defer child.kill(testing.io);
     // As text, it prints where it starts, the whole state, then waits for events.
@@ -2716,7 +2716,7 @@ test "CLI-AUDIT-1: a signal stops engine follow while nothing reads what it prin
     // Its standard output is a pipe this test never reads: the command fills it, then waits in
     // its write.
     var child = try std.process.spawn(testing.io, .{
-        .argv = &.{ skerne_bin.path, "--data", tmp.path(), "engine", "follow", "--json" },
+        .argv = &.{ ravine_bin.path, "--data", tmp.path(), "engine", "follow", "--json" },
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -2752,7 +2752,7 @@ test "CLI-AUDIT-2: a call the engine was gone for before it could be written was
     const c = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 2, .retry_delay_ms = 5 });
     defer c.close();
     // The engine goes away while the client holds its session and has sent no call: as while
-    // `skerne secrets add` waits for the value to be typed.
+    // `ravine secrets add` waits for the value to be typed.
     fake.stop();
     stopped = true;
     const start: api.MutationCall = .{ .computers = .{ .start = .{ .computer = @fromBackingInt(1) } } };
@@ -2810,7 +2810,7 @@ test "W2B-1: a signal that stops engine follow while it prints leaves no line cu
     const fake = try support.FakeEngine.start(gpa, tmp.path(), @fromBackingInt(0xfa4e), &.{records});
     defer fake.stop();
     var child = try std.process.spawn(testing.io, .{
-        .argv = &.{ skerne_bin.path, "--data", tmp.path(), "engine", "follow", "--json" },
+        .argv = &.{ ravine_bin.path, "--data", tmp.path(), "engine", "follow", "--json" },
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .ignore,

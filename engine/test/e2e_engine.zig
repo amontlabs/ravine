@@ -1,15 +1,15 @@
-//! `skerne-e2e-engine`: the engine's loop with a mock driver, for the Mac app's end-to-end tests.
+//! `ravine-e2e-engine`: the engine's loop with a mock driver, for the Mac app's end-to-end tests.
 //! It runs the real `loop.Engine` on the real socket of a data directory, so a client speaks
-//! protocol v1 to it as to `skerne-engine`; only the driver is `drivers.MockDriver`, which completes
+//! protocol v1 to it as to `ravine-engine`; only the driver is `drivers.MockDriver`, which completes
 //! every effect. It is built by `zig build e2e-engine` alone and never ships.
 //!
 //! ```
-//! skerne-e2e-engine --data <dir> [--exit-on-eof]
+//! ravine-e2e-engine --data <dir> [--exit-on-eof]
 //! ```
 //!
-//! `--data` is required: the harness never falls back to `$SKERNE_DATA` or a directory under
+//! `--data` is required: the harness never falls back to `$RAVINE_DATA` or a directory under
 //! `$HOME`, so a test can never reach the owner's data. SIGTERM and SIGINT stop it cleanly. It
-//! prints `skerne-e2e-engine: ready <dir>` on stderr once its socket listens. With `--exit-on-eof`
+//! prints `ravine-e2e-engine: ready <dir>` on stderr once its socket listens. With `--exit-on-eof`
 //! the end of standard input stops it too, so a test runner that dies leaves no harness behind;
 //! without it, the engine keeps running at the end of standard input until a signal.
 //!
@@ -746,7 +746,7 @@ fn say(comptime fmt: []const u8, args: anytype) void {
     };
 }
 
-const usage = "usage: skerne-e2e-engine --data <dir> [--exit-on-eof]";
+const usage = "usage: ravine-e2e-engine --data <dir> [--exit-on-eof]";
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     var it = init.args.iterate();
@@ -754,15 +754,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const run = switch (parseArgs(&it)) {
         .run => |r| r,
         .missing_data => {
-            say("skerne-e2e-engine: --data is required\n" ++ usage, .{});
+            say("ravine-e2e-engine: --data is required\n" ++ usage, .{});
             return 2;
         },
         .data_without_dir => {
-            say("skerne-e2e-engine: --data needs a directory\n" ++ usage, .{});
+            say("ravine-e2e-engine: --data needs a directory\n" ++ usage, .{});
             return 2;
         },
         .unknown => |arg| {
-            say("skerne-e2e-engine: unknown argument {s}\n" ++ usage, .{arg});
+            say("ravine-e2e-engine: unknown argument {s}\n" ++ usage, .{arg});
             return 2;
         },
     };
@@ -770,7 +770,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var mock: drivers.MockDriver = .{};
     const gpa = std.heap.c_allocator;
     const h = Harness.start(gpa, run.data, &mock) catch |err| {
-        say("skerne-e2e-engine: {s}", .{@errorName(err)});
+        say("ravine-e2e-engine: {s}", .{@errorName(err)});
         return 1;
     };
     signal_harness = h;
@@ -792,7 +792,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const spawned = std.Thread.spawn(.{}, Harness.control, .{ h, std.c.STDIN_FILENO, std.c.STDOUT_FILENO, run.exit_on_eof });
     std.posix.sigprocmask(std.posix.SIG.SETMASK, &old_mask, null);
     const reader = spawned catch |err| {
-        say("skerne-e2e-engine: {s}", .{@errorName(err)});
+        say("ravine-e2e-engine: {s}", .{@errorName(err)});
         releaseStopSignals();
         h.close(.clean);
         return 1;
@@ -801,14 +801,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // it. The harness is never freed for the same reason: the reader may still hold it.
     reader.detach();
 
-    say("skerne-e2e-engine: ready {s}", .{run.data});
+    say("ravine-e2e-engine: ready {s}", .{run.data});
     const result = h.serve();
     releaseStopSignals();
     if (result) |_| {
         h.close(.clean);
         return 0;
     } else |err| {
-        say("skerne-e2e-engine: {s}", .{@errorName(err)});
+        say("ravine-e2e-engine: {s}", .{@errorName(err)});
         h.close(.crash);
         return 1;
     }
@@ -843,7 +843,7 @@ test "the arguments: --data is required, --exit-on-eof is taken, nothing else is
     try testing.expectEqualDeep(Args{ .run = .{ .data = "/e" } }, parsedArgs(&.{ "--data", "/d", "--data", "/e" }));
     try testing.expectEqualDeep(Args{ .run = .{ .data = "/d", .exit_on_eof = true } }, parsedArgs(&.{ "--data", "/d", "--exit-on-eof" }));
     try testing.expectEqualDeep(Args{ .run = .{ .data = "/d", .exit_on_eof = true } }, parsedArgs(&.{ "--exit-on-eof", "--data", "/d" }));
-    // No default directory, ever: not $SKERNE_DATA, not one under $HOME.
+    // No default directory, ever: not $RAVINE_DATA, not one under $HOME.
     try testing.expectEqualDeep(Args.missing_data, parsedArgs(&.{}));
     try testing.expectEqualDeep(Args.missing_data, parsedArgs(&.{"--exit-on-eof"}));
     try testing.expectEqualDeep(Args.data_without_dir, parsedArgs(&.{"--data"}));

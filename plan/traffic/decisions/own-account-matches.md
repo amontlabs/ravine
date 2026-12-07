@@ -3,14 +3,14 @@
 ## The choice
 
 An agent's part, 22 November 2026. You turn on the check against Claude Code's own account for main.
-On 19 November, behind an ordinary inspecting proxy standing in for Skerne, Claude Code 2.1.327
+On 19 November, behind an ordinary inspecting proxy standing in for Ravine, Claude Code 2.1.327
 matched on every request: the same request id, model and token counts. Codex has not been compared
 yet.
 
 The options:
 
 - Only where a run matched (recommended). For each program and version, a run of real work through
-  Skerne compares the program's account with what Skerne saw, request by request. The check is offered
+  Ravine compares the program's account with what Ravine saw, request by request. The check is offered
   only when every request matched, and the app says which programs have no such check. It costs the
   check for Codex and any other program until it is compared, and for a new version until it is
   compared again.
@@ -20,7 +20,7 @@ The options:
   something.
 
 Recommended: only where a run matched. A mismatch is meant to be a rare sign that something went
-around the agent program, and it means that only for a program whose account agrees with Skerne when
+around the agent program, and it means that only for a program whose account agrees with Ravine when
 nothing is wrong.
 
 ## Notes

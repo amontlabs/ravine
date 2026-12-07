@@ -1,4 +1,4 @@
-## Skerne
+## Ravine
 One session works on one entry of the plan, a decision or a feature, from discussion to done.
 
 Start with `git pull` and `plan`, then `plan show <id>` for the entry at hand: it prints the entry, what it links to and what binds it.

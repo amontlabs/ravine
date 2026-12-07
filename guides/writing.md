@@ -21,9 +21,9 @@ The formulations below are shaped to sound good instead of saying the thing. Do 
 | A command used as a slogan | "Set up main once." |
 | A number followed by a call to act | "13 of 110 features are planned. Have a say in the rest." |
 | A last line meant to be quoted | "A computer is the same wherever it runs." |
-| Fragments and pauses for effect | "Not out yet. First up: one computer…", "Follow us building Skerne, live." |
-| An opening that defines the thing instead of saying what the reader gets | "The Skerne Workshop is the public plan of Skerne." |
-| One fact said twice | "The App is installed only on amontlabs/skerne […] and it works only there." |
+| Fragments and pauses for effect | "Not out yet. First up: one computer…", "Follow us building Ravine, live." |
+| An opening that defines the thing instead of saying what the reader gets | "The Ravine Workshop is the public plan of Ravine." |
+| One fact said twice | "The App is installed only on amontlabs/ravine […] and it works only there." |
 
 A list is fine when its items are the content: the diff covers code, packages, settings, files
 and databases.
@@ -70,7 +70,7 @@ enough: a sentence stacked with technical words reads as badly as a slogan.
 
 - **"Operating system for agents."**
 - **"Sandbox."** A tired word, and people cannot tell sandbox products apart.
-- **"Safe", "secure", "proven".** Skerne enforces the rules the user sets and shows what they allow.
+- **"Safe", "secure", "proven".** Ravine enforces the rules the user sets and shows what they allow.
   Say "enforced", "what the rules allow", "checked by a simulator against these failures".
 - **"Observability", "dashboard", "monitoring".** People ask for less to look at, not more.
 - **Fear.** Safety is not what this audience asks for. Full access without worry is.

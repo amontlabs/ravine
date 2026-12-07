@@ -2,7 +2,7 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. You install Skerne on your Mac. With no account and no key, the
+An agent's part, 22 November 2026. You install Ravine on your Mac. With no account and no key, the
 first run checks your disk and network, starts the download of macOS, and asks its questions while
 it waits: which agent programs to set up, and whether to switch on the rule that lets Claude Code
 reach Anthropic.
@@ -18,9 +18,9 @@ The options:
 Recommended: build it. Every agent needs at least one rule before it can reach its provider, so a
 first run that sets nothing up leaves you with agents that cannot work.
 
-## What each program asks on its first start, with a key from Skerne (24 November 2026)
+## What each program asks on its first start, with a key from Ravine (24 November 2026)
 
-An agent's part, 24 November 2026. When Skerne gives a fresh computer a placeholder key, each agent
+An agent's part, 24 November 2026. When Ravine gives a fresh computer a placeholder key, each agent
 program still asks its own first questions. Tried with Claude Code 2.1.331 and Codex 0.172.0 in a
 fresh home folder, pressing Enter on each screen as a hurried person would.
 
@@ -37,7 +37,7 @@ fresh home folder, pressing Enter on each screen as a hurried person would.
   chosen beforehand, and Enter opened a browser sign-in. After `codex login --with-api-key`, given
   the placeholder, it went straight to its prompt, and the placeholder sat in its `auth.json`.
 
-What this changes for the answer: "Main is ready to work when the install ends" holds only if Skerne
+What this changes for the answer: "Main is ready to work when the install ends" holds only if Ravine
 gives each program its key the way the program takes it without a question: `apiKeyHelper` for
 Claude Code, `codex login --with-api-key` for Codex. Both belong in the program's piece
 (`recipe-pieces`). Claude Code's three remaining questions are asked once per computer, in the

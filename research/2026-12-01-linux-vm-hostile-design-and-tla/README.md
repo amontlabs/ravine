@@ -867,7 +867,7 @@ guest memory, or open the file once and check and load from that descriptor.
 
 The kernel studies already show that root cannot load a module, replace the kernel, read
 `/dev/mem` or `/proc/kcore`, lower lockdown, or stop a report through BPF, tracefs or perf
-(`2026-11-30-silo-kernel-benchmark`, `2026-11-30-kernel-ring-v2-and-matching`). What remains:
+(`2026-11-30-ravine-kernel-benchmark`, `2026-11-30-kernel-ring-v2-and-matching`). What remains:
 
 **F10. Root can write to the mounted disk (High).** Neither `silo.config` nor `slim.config` sets
 `CONFIG_BLK_DEV_WRITE_MOUNTED=n` (Linux 6.8 and later). With it left on, root opens `/dev/vda1`

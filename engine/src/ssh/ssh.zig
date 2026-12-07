@@ -1,6 +1,6 @@
 //! How a Mac reaches a computer over SSH (`agent-programs-reach-every-computer`,
 //! `computer-reached-over-ssh`): the managed entries file the user's ssh includes, the one
-//! `Include` line Skerne adds to the user's settings with their yes, and `skerne proxy`, the
+//! `Include` line Ravine adds to the user's settings with their yes, and `ravine proxy`, the
 //! `ProxyCommand` of every entry, which checks each connection before it hands it over. The root
 //! of the `ssh` module.
 
@@ -26,13 +26,13 @@ test "ssh reads the entries through the include line, in a path with a space, an
     const support = try sys.pathZ(&support_buf, "{s}/Application Support", .{td.path()});
     try sys.mkdirPrivate(support);
     var dir_buf: sys.PathBuf = undefined;
-    const managed_dir = try sys.pathZ(&dir_buf, "{s}/Skerne", .{support});
+    const managed_dir = try sys.pathZ(&dir_buf, "{s}/Ravine", .{support});
     var text: [8192]u8 = undefined;
-    try config.writeManaged(std.testing.allocator, managed_dir, "ssh.conf", &text, .{ .skerne = "/usr/local/bin/skerne" }, &.{.{
+    try config.writeManaged(std.testing.allocator, managed_dir, "ssh.conf", &text, .{ .ravine = "/usr/local/bin/ravine" }, &.{.{
         .alias = "main",
-        .user = "skerne",
-        .identity_file = "/Users/me/Application Support/Skerne/computers/1/ssh/id_ed25519",
-        .known_hosts_file = "/Users/me/Application Support/Skerne/computers/1/ssh/known_hosts",
+        .user = "ravine",
+        .identity_file = "/Users/me/Application Support/Ravine/computers/1/ssh/id_ed25519",
+        .known_hosts_file = "/Users/me/Application Support/Ravine/computers/1/ssh/known_hosts",
         .computer = 1,
     }}, null);
     var include_buf: sys.PathBuf = undefined;
@@ -53,7 +53,7 @@ test "ssh reads the entries through the include line, in a path with a space, an
 
     var out: [32768]u8 = undefined;
     const got = try effective.run(std.testing.allocator, &out, "/usr/bin/ssh", &.{ "-F", config_path, "main" });
-    for ([_][]const u8{ "\nuser skerne\n", "\nforwardagent no\n", "\npasswordauthentication no\n", "\nproxycommand \"/usr/local/bin/skerne\" proxy 1\n", "\nproxyusefdpass yes\n" }) |want| {
+    for ([_][]const u8{ "\nuser ravine\n", "\nforwardagent no\n", "\npasswordauthentication no\n", "\nproxycommand \"/usr/local/bin/ravine\" proxy 1\n", "\nproxyusefdpass yes\n" }) |want| {
         try std.testing.expect(std.mem.indexOf(u8, got, want) != null);
     }
     switch (guard.judge(got, .{})) {
@@ -63,7 +63,7 @@ test "ssh reads the entries through the include line, in a path with a space, an
     // After an uninstall the entry is gone: ssh treats `main` as a plain host.
     try std.testing.expect(try include.uninstall(std.testing.allocator, ssh_dir, "config", include_path));
     const after = try effective.run(std.testing.allocator, &out, "/usr/bin/ssh", &.{ "-F", config_path, "main" });
-    try std.testing.expect(std.mem.indexOf(u8, after, "skerne proxy") == null);
+    try std.testing.expect(std.mem.indexOf(u8, after, "ravine proxy") == null);
 }
 
 test {

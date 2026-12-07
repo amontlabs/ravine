@@ -1,8 +1,8 @@
 {
   "name": "What the app shows, as text",
-  "what": "Everything the app shows can be read with the `skerne` command, as plain text that a program can parse, and each view from the day it is built, on the command line or in the app, whichever comes first. On your Mac that is all of it. Inside a computer it is only what that computer may read. An agent can then answer \"what did that run do\" from the record and not by guessing.",
+  "what": "Everything the app shows can be read with the `ravine` command, as plain text that a program can parse, and each view from the day it is built, on the command line or in the app, whichever comes first. On your Mac that is all of it. Inside a computer it is only what that computer may read. An agent can then answer \"what did that run do\" from the record and not by guessing.",
   "needs": [
-    "skerne-command-reads-the-app",
+    "ravine-command-reads-the-app",
     "computer-reads-its-record",
     "where-precautions-live",
     "engine-program-and-clients"

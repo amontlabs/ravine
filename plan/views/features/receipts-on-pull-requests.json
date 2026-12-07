@@ -1,6 +1,6 @@
 {
   "name": "Receipts on pull requests",
-  "what": "The receipts of the runs behind a pull request, printed for its description at the level the member picks, and signed by the Skerne that made them.",
+  "what": "The receipts of the runs behind a pull request, printed for its description at the level the member picks, and signed by the Ravine that made them.",
   "needs": [
     "receipt-on-a-pull-request",
     "shared-receipt-signed"

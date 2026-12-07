@@ -7,14 +7,14 @@ agent's work moves to a fork, try-bun, and the desktop app stays connected to ma
 
 The options:
 
-- Skerne's window shows all the work (recommended). The desktop app stays where you talk to one agent
-  in one computer. Skerne's window lists the work of every computer, whichever agent program did it,
+- Ravine's window shows all the work (recommended). The desktop app stays where you talk to one agent
+  in one computer. Ravine's window lists the work of every computer, whichever agent program did it,
   and one action opens the fork. It costs you a switch of window when work moves.
-- Skerne makes the agent app follow. Skerne adds the fork to the desktop app and opens the conversation
+- Ravine makes the agent app follow. Ravine adds the fork to the desktop app and opens the conversation
   there. It costs relying on what the apps do not document: no app documents a way for another
   program to add a machine, so each update of the app can break it.
 
-Recommended: Skerne's window shows all the work. No product today moves a conversation's window from
+Recommended: Ravine's window shows all the work. No product today moves a conversation's window from
 one machine to another, and the tools people praise for following many agents show the work, not the
 machines.
 

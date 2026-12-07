@@ -3,7 +3,7 @@
 ## The choice
 
 An agent's part, 24 November 2026. A lead wants to see on the first of the month what each of 12
-developers spent on agents, by provider. Skerne runs no server and sends nothing home by default.
+developers spent on agents, by provider. Ravine runs no server and sends nothing home by default.
 The spend is in each developer's record, on each developer's Mac.
 
 The options:

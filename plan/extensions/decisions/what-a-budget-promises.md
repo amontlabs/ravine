@@ -17,13 +17,13 @@ The options:
   cut midway. It costs ending over 50 by what those three calls spend.
 - Cut at the limit. The three calls are cut the moment the budget is reached. It costs paying for
   half answers, which the agent loses.
-- Stop before the limit. Skerne stops new calls early enough that the running ones cannot pass the
+- Stop before the limit. Ravine stops new calls early enough that the running ones cannot pass the
   budget, so you never go over. It costs an agent that stops before the amount you set.
 
 Recommended: running calls finish. A cut answer is paid for and useless, and the overshoot is at
 most the calls already running.
 
-A second case: Claude Code in main switches to a model released yesterday, and Skerne has no price for
+A second case: Claude Code in main switches to a model released yesterday, and Ravine has no price for
 it yet, so the budget of 50 dollars cannot count its calls.
 
 The options:
@@ -109,13 +109,13 @@ under way once what is counted, reasoning included by time, reaches the budget. 
 | Cut at the budget | $3.02, $3.03, $2.99 | 1% | $0.52 to $0.92 a run |
 | Hold the typical output, and cut at the budget | $2.75, $2.78, $2.80 | 7% under | none |
 
-When a call was cut, Claude Code retried it within 40 ms, got the 400 refusal, and printed Skerne's
+When a call was cut, Claude Code retried it within 40 ms, got the 400 refusal, and printed Ravine's
 sentence. A cut is paid for: here a sixth to a third of the budget went on answers nobody used.
 
 One case the typical hold does not cover: a single call that reasons far longer than the model's
 usual. With $0.68 left of $1, a call that reasoned 60,000 tokens was admitted under the typical
 hold and ended the budget at $1.52. With the cut as well, it was stopped at $1.00, and the
-program got an error event in the provider's own shape: "Skerne: this computer's budget of $1.00
+program got an error event in the provider's own shape: "Ravine: this computer's budget of $1.00
 was reached while this answer was being written ($1.00 spent), so it was stopped."
 
 So a fourth option for the choice above: hold the typical output, and cut only what passes the
@@ -171,11 +171,11 @@ and paid $1.40 to $1.90 a run for cut answers. Under leases, where each Mac cuts
 ## A model with no price, a third option (25 November 2026)
 
 An agent's part, 25 November 2026, from `research/2026-11-25-model-prices`. The second case above
-asks what a budget does with a model Skerne has no price for. Two options were given: deny its
+asks what a budget does with a model Ravine has no price for. Two options were given: deny its
 calls, or let them pass uncounted. The research measured a third.
 
 - Count it at a bound. The call leaves, and is counted at the dearest price any model of the same
-  provider and tier has in Skerne's table, times a margin of 2. The app shows the call as counted at
+  provider and tier has in Ravine's table, times a margin of 2. The app shows the call as counted at
   a bound until the model's price arrives. It costs a budget that runs out early while that lasts.
 
 What was measured. Under a budget of $1, five calls to a model that was in no table were admitted
@@ -190,20 +190,20 @@ margin of 2 covered all of them. Pricing a new model like the previous model of 
 have counted too little for 19 of 55, by up to 8 times.
 
 Why it matters now. Agent programs change their default model when they update, often on the day
-the model is released. With "deny", every budgeted computer stops on that day until Skerne's table
+the model is released. With "deny", every budgeted computer stops on that day until Ravine's table
 has the price. LiteLLM's table had a price for a new model of these providers on the day it was
 listed for half of them, and within 3 days for 9 in 10 (`where-prices-come-from` proposes a table
-of Skerne's own).
+of Ravine's own).
 
 Recommended: count it at a bound. A budget still holds, since the bound is above what the provider
 charges, and a new model does not stop work. This would replace the sentence of the answer on a
-model Skerne has no price for. The answer is left as it is for polarzero to choose.
+model Ravine has no price for. The answer is left as it is for polarzero to choose.
 
 ## Where the drafts disagreed, second pass (integration)
 
 An agent's part, 25 November 2026, written while merging #390 and #392 to #396 onto #391 (`research/2026-11-25-integration-2/`).
 
-The answer says a call to a model Skerne has no price for does not leave while a budget covers it (from #373 and #374). #396 measured a third option: count it at twice the dearest price of the same provider and tier. A budget still held, and a new model did not stop every budgeted computer on the day it was released. Recommended: #396's option, with `where-prices-come-from` deciding where the table comes from.
+The answer says a call to a model Ravine has no price for does not leave while a budget covers it (from #373 and #374). #396 measured a third option: count it at twice the dearest price of the same provider and tier. A budget still held, and a new model did not stop every budgeted computer on the day it was released. Recommended: #396's option, with `where-prices-come-from` deciding where the table comes from.
 
 ## A budget across a restart
 
@@ -241,11 +241,11 @@ key alike. The same run with the WebSocket refused was counted and stopped at th
 A patch admits each `response.create` against the budgets before a byte of it leaves, settles it
 on the reply's count, and refuses with an `error` event of status 400 (the one Codex shows once,
 `how-a-hold-ends`). Then the warm-up was counted, the budget was reached, the next call was
-refused, Codex stopped with Skerne's sentence, and the tool never ran. A refused message sent with
+refused, Codex stopped with Ravine's sentence, and the tool never ran. A refused message sent with
 a shared compression context ends the socket, since the host could not read the next ones. A
 budget reached in the middle of a reply on the socket is not cut: `mid_stream` "cut" covers plain
 requests only.
 
 ## Settled in the consolidation (27 November 2026)
 
-Settled, 27 November 2026, in the consolidation, choosing what keeps the core smallest. The answer now holds each call's typical output before it leaves (#385's measure, which brought the overshoot from about 35% to under the budget in every run), and lets calls under way finish. It does not take #385's cut of a call that passes the budget anyway: cutting a reply would be a fourth change to traffic, which `what-skerne-changes-in-traffic` does not allow. A model with no price still does not leave under a budget; #396's bound at twice the dearest price stays an option for the budget, with `where-prices-come-from`.
+Settled, 27 November 2026, in the consolidation, choosing what keeps the core smallest. The answer now holds each call's typical output before it leaves (#385's measure, which brought the overshoot from about 35% to under the budget in every run), and lets calls under way finish. It does not take #385's cut of a call that passes the budget anyway: cutting a reply would be a fourth change to traffic, which `what-ravine-changes-in-traffic` does not allow. A model with no price still does not leave under a budget; #396's bound at twice the dearest price stays an option for the budget, with `where-prices-come-from`.

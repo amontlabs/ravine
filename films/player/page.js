@@ -9,7 +9,7 @@
    captions are known (window.__spec). */
 (() => {
   const C = window.FILM, $ = s => document.querySelector(s);
-  const KEY = "skerne-walkthrough:" + C.id;
+  const KEY = "ravine-walkthrough:" + C.id;
   const open = e => e.status === "not decided";
   const captions = (window.__spec && window.__spec.captions) || [];
 

@@ -1,6 +1,6 @@
 {
   "asks": "Does a fork carry the sign-in of an agent program?",
-  "answer": "No. A fork never carries a rotating subscription login (such as Claude Code or Codex OAuth tokens): whichever computer renewed second would trigger provider reuse detection and sign both computers out. Before a fork boots, Skerne removes known login files, replays the fork disk's ext4 journal, punches every freed block (`F_PUNCHHOLE`, keeping ext4 `inline_data` and `data=journal` off so neither active nor rotated refresh tokens or parent SSH host keys survive on disk), and scrubs accidental copies of known token formats from transcripts. Only boundary-held credentials (`secret-placeholder-v2`) may be attached to a fork; for subscriptions, the fork signs in on its own via `sign-in-from-a-computer`.",
+  "answer": "No. A fork never carries a rotating subscription login (such as Claude Code or Codex OAuth tokens): whichever computer renewed second would trigger provider reuse detection and sign both computers out. Before a fork boots, Ravine removes known login files, replays the fork disk's ext4 journal, punches every freed block (`F_PUNCHHOLE`, keeping ext4 `inline_data` and `data=journal` off so neither active nor rotated refresh tokens or parent SSH host keys survive on disk), and scrubs accidental copies of known token formats from transcripts. Only boundary-held credentials (`secret-placeholder-v2`) may be attached to a fork; for subscriptions, the fork signs in on its own via `sign-in-from-a-computer`.",
   "needs": [
     "login-handling"
   ]

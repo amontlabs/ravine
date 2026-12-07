@@ -1,5 +1,5 @@
 From cc08eb423182e6e130de4ace95dde0d281f58a19 Mon Sep 17 00:00:00 2001
-From: silo-research <noreply@anthropic.com>
+From: ravine-research <noreply@anthropic.com>
 Date: Wed, 25 Nov 2026 14:00:20 +0000
 Subject: [PATCH 01/14] gvproxy: pass -ec2-metadata-access to the virtual
  network

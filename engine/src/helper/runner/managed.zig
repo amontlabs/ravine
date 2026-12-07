@@ -1,5 +1,5 @@
-//! A computer's helper as the engine starts it, `skerne-helper run` (`computers-linux-main-on-a-mac`,
-//! Cluster A `SiloHelper`). One process per computer and generation:
+//! A computer's helper as the engine starts it, `ravine-helper run` (`computers-linux-main-on-a-mac`,
+//! Cluster A `RavineHelper`). One process per computer and generation:
 //!
 //! 1. **Claim.** It waits for the computer's lock, reading the lease while it waits, and claims
 //!    its generation in `booted` (`helper_daemon.waitForLock`). A lease that no longer names it,
@@ -8,17 +8,17 @@
 //!    observer when the disk holds ext4, the matcher, the write hook over the store
 //!    (`block_hook`), and the bridge of the report rings and the observer into the matcher
 //!    (`ring_matcher`).
-//! 3. **Network.** The boundary with the lease's policy, Skerne's resolver on loopback, the
+//! 3. **Network.** The boundary with the lease's policy, Ravine's resolver on loopback, the
 //!    hand-off socket, and gvproxy under its guard (`managed_net.zig`). Without gvproxy, the
 //!    computer has no network device at all.
-//! 4. **Machine.** The kernel and its command line (` skerne.fork=<token>` when the folder holds a
+//! 4. **Machine.** The kernel and its command line (` ravine.fork=<token>` when the folder holds a
 //!    fork's token, so a fork makes its own SSH host keys), the root disk with the write hook,
 //!    the report ring, the network link, vsock (SSH on 22, the `BROWSER` links on 2201, the
 //!    callbacks on 2202, the boundary's authority on 2203), hvc0 on a pty read into
 //!    `console.log`, a balloon, a random number device and the stop device.
 //! 5. **Control.** `{data}/h/<hex16>.sock`, served to every connection at once (`serve.zig`).
 //!
-//! From the start, the lines of the boundary, the disk tap and Skerne's kernel go to the engine's
+//! From the start, the lines of the boundary, the disk tap and Ravine's kernel go to the engine's
 //! recorder on `{data}/run/record.sock`, and the matcher's opinions to
 //! `{computer}/opinions.jsonl` (`managed_record.zig`).
 //!
@@ -62,7 +62,7 @@ pub const Net = net_mod.Net;
 pub const ring_bytes: usize = 2 * 1024 * 1024;
 /// The guest's root disk as its kernel names it (`new_encode_dev`): virtio-blk's major is given
 /// out at boot, 253 or 254, minor 0. The first is the device the disk source names its facts by;
-/// the bridge names a file report on either by it. Linux 6.12 on Skerne's image gives 253.
+/// the bridge names a file report on either by it. Linux 6.12 on Ravine's image gives 253.
 pub const root_devs = [_]u32{ 253 << 8, 254 << 8 };
 /// The slots of each ring one drain reads, and the drains one call makes while each fills it.
 const drain_slots = 1024;
@@ -375,7 +375,7 @@ pub const Runner = struct {
         o.catchUp(m);
     }
 
-    /// The command line: Skerne's, with the fork's token when the folder holds one.
+    /// The command line: Ravine's, with the fork's token when the folder holds one.
     fn cmdline(r: *Runner, buf: []u8) ![]const u8 {
         var tb: sys.PathBuf = undefined;
         const token_path = try r.pathIn(&tb, "fork.token");
@@ -393,7 +393,7 @@ pub const Runner = struct {
             '0'...'9', 'a'...'f' => {},
             else => return error.BadForkToken,
         };
-        return std.fmt.bufPrint(buf, "{s} skerne.fork={s}", .{ krun.default_cmdline, t });
+        return std.fmt.bufPrint(buf, "{s} ravine.fork={s}", .{ krun.default_cmdline, t });
     }
 
     fn buildMachine(r: *Runner) !void {
@@ -949,7 +949,7 @@ pub const Runner = struct {
             // One width for every id: no placeholder is part of another.
             var hex: [16]u8 = undefined;
             lease.hex16(&hex, a.id);
-            const ph = std.fmt.bufPrint(&s.placeholder_buf, "skerne-secret-{s}", .{hex}) catch return failed;
+            const ph = std.fmt.bufPrint(&s.placeholder_buf, "ravine-secret-{s}", .{hex}) catch return failed;
             s.placeholder_len = ph.len;
         }
         var list: [lease.secrets_max]net_mod.Secret = undefined;
@@ -1142,7 +1142,7 @@ pub fn macOf(computer: u64) [6]u8 {
     return mac;
 }
 
-/// How `skerne-helper run` ended.
+/// How `ravine-helper run` ended.
 pub const Outcome = enum {
     /// The lease did not name it: nothing booted.
     not_named,
@@ -1150,7 +1150,7 @@ pub const Outcome = enum {
     failed,
 };
 
-/// `skerne-helper run`: claims, starts and runs computer `opts.computer` on `lib`.
+/// `ravine-helper run`: claims, starts and runs computer `opts.computer` on `lib`.
 pub fn main(gpa: std.mem.Allocator, lib: *krun.Lib, opts: Options) !Outcome {
     const r = try Runner.create(gpa, lib, opts);
     defer r.deinit();

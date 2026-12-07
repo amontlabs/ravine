@@ -2,15 +2,15 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. You use Claude Code on your Max plan in main. Skerne reads what
+An agent's part, 22 November 2026. You use Claude Code on your Max plan in main. Ravine reads what
 passes between Claude Code and Anthropic: each turn, each tool call, and what it cost.
 
 The options:
 
-- Build it (recommended). You sign in inside main as usual, and Skerne reads the traffic the way a
-  company's proxy does. It costs a certificate of Skerne's that each computer trusts, and a program
+- Build it (recommended). You sign in inside main as usual, and Ravine reads the traffic the way a
+  company's proxy does. It costs a certificate of Ravine's that each computer trusts, and a program
   that refuses it cannot reach its model. Two questions on Anthropic's terms are still open: what it
-  means by "intermediate", and whether Skerne's recipes fall under its rule for products that run
+  means by "intermediate", and whether Ravine's recipes fall under its rule for products that run
   Claude Code.
 - Leave it out. The record holds only hosts and sizes for model traffic, with no turns, tool calls
   or spend. It costs budgets and denied tool calls, which cannot exist without it, and what an agent

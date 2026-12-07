@@ -1,5 +1,5 @@
 From 03082c773c6827a47d8f35387ba0c1b290cb5a9b Mon Sep 17 00:00:00 2001
-From: silo-research <noreply@anthropic.com>
+From: ravine-research <noreply@anthropic.com>
 Date: Wed, 25 Nov 2026 14:03:20 +0000
 Subject: [PATCH 05/14] gvproxy: add -dns-upstream
 

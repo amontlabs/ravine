@@ -2,7 +2,7 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. You choose main and its forks, from 23:00 to 07:00. At 23:00 Skerne
+An agent's part, 22 November 2026. You choose main and its forks, from 23:00 to 07:00. At 23:00 Ravine
 pauses them, your Mac goes quiet and nothing is spent overnight. At 07:00 they resume where they
 were.
 
@@ -21,7 +21,7 @@ else waits for it.
 ## Notes
 
 From the list of smaller features polarzero put on the roadmap on 21 November 2026. polarzero's
-words on the list are in `what-ships-with-skerne`.
+words on the list are in `what-ships-with-ravine`.
 
 polarzero's list had this in one line with the alert on a run that is stuck. An agent split them:
 this one is a rule on a fact, and `stuck-run-alert` is a precaution on an opinion.

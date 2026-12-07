@@ -1,10 +1,10 @@
 # Rules and precautions
 
-What Skerne does by itself: a rule on a fact, a precaution on a report or an opinion.
+What Ravine does by itself: a rule on a fact, a precaution on a report or an opinion.
 
 ## For
 
-To let Skerne act on what it knows while you are away, without letting something that can be
+To let Ravine act on what it knows while you are away, without letting something that can be
 wrong grant anything or destroy anything.
 
 ## Why it is so

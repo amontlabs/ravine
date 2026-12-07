@@ -17,7 +17,7 @@ The options:
   deciding a word again each time a list or a rule it carries changes, and the same thing is then
   said in two places that can drift apart.
 
-Recommended: one sentence that says what the thing is. A word is used everywhere in Skerne, so its
+Recommended: one sentence that says what the thing is. A word is used everywhere in Ravine, so its
 meaning should be the part that changes least.
 
 ## Notes

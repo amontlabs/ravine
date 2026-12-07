@@ -6,7 +6,7 @@ maintainer.
 - Guillotine's `get_balance` turns a failed database read into a balance of 0
   ([evm.zig](https://github.com/evmts/guillotine/blob/dbdf61bd7902c726cdfb4cf80d60ed0e02da5663/src/evm.zig#L1603)).
   Its callers cannot tell a real zero from a failure.
-- In Skerne, a probe that cannot read a file returns a failure, which becomes a gap line, never
+- In Ravine, a probe that cannot read a file returns a failure, which becomes a gap line, never
   "no change" (`losses-show`).
 - In Zig, such a read returns `Error!?T`: the error union carries the failure, the optional carries
   "nothing".

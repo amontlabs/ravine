@@ -4,23 +4,23 @@
 
 An agent's part, 24 November 2026. A team of eight decides that no agent may reach the production
 database host, and that `crates.io` and `registry.npmjs.org` are allowed everywhere. Each of the
-eight runs Skerne on their own Mac. Today each would have to set those rules by hand, and they drift.
+eight runs Ravine on their own Mac. Today each would have to set those rules by hand, and they drift.
 
 How teams share agent settings today: they commit them to a repository. Claude Code's
 `.claude/settings.json` holds a team's allow and deny rules beside the code, and a personal file
-that Git ignores holds each person's own additions. Skerne already has the pieces for the same thing:
+that Git ignores holds each person's own additions. Ravine already has the pieces for the same thing:
 rules are data (`rules-are-data`), a named set is switched on in one step (`rule-sets`), and a
 recipe's rules read from a repository are proposals until your yes (`recipe-source-in-repository`).
 
 The options:
 
 - A rule set kept in a repository, switched on with each member's yes (recommended). The set is a
-  text file the team reviews like code. Each Skerne shows what it would grant before it is on, and
+  text file the team reviews like code. Each Ravine shows what it would grant before it is on, and
   shows each change again. It costs one yes per member per change, and a member can decline.
-- A rule set Skerne fetches and applies by itself. Changes reach everyone at once. It costs the rule
+- A rule set Ravine fetches and applies by itself. Changes reach everyone at once. It costs the rule
   that nothing granting happens without a fact or you (`grant-needs-a-fact-or-you`): a change in a
   repository could allow a host on every Mac with nobody's yes.
-- A team server that pushes rules. It costs a server Skerne does not run, and it sends the team's
+- A team server that pushes rules. It costs a server Ravine does not run, and it sends the team's
   rules through a place that is not the team's own.
 
 Recommended: a rule set kept in a repository, switched on with each member's yes. A team that

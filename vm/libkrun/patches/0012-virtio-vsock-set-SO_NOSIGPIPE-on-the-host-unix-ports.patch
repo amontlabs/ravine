@@ -1,5 +1,5 @@
 From 9d3b63d4e01af148a6a37a704e2e73f8a8cd4c1a Mon Sep 17 00:00:00 2001
-From: Silo research <research@silo.invalid>
+From: Ravine research <research@ravine.invalid>
 Date: Mon, 30 Nov 2026 23:12:43 +0100
 Subject: [PATCH 12/15] virtio/vsock: set SO_NOSIGPIPE on the host unix ports
  libkrun listens on

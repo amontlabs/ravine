@@ -1,6 +1,6 @@
 {
   "asks": "Does the limit of two macOS computers bind tasks?",
-  "answer": "Yes. Apple allows two macOS computers running at once on one Mac, main included, and a task's macOS computer counts as one. When both places are taken, the macOS part of a task waits until a macOS computer stops, and Skerne shows which computers hold the places. The Linux part does not wait. Skerne never stops a computer to make room: you stop one, or cancel the task. The receipt shows how long the task waited.",
+  "answer": "Yes. Apple allows two macOS computers running at once on one Mac, main included, and a task's macOS computer counts as one. When both places are taken, the macOS part of a task waits until a macOS computer stops, and Ravine shows which computers hold the places. The Linux part does not wait. Ravine never stops a computer to make room: you stop one, or cancel the task. The receipt shows how long the task waited.",
   "needs": [
     "tasks-test-your-changes",
     "main-on-macos-first"

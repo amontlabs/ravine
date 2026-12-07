@@ -1,5 +1,5 @@
 {
-  "asks": "What does Skerne do when a computer reaches a host for the first time?",
+  "asks": "What does Ravine do when a computer reaches a host for the first time?",
   "answer": "A host seen for the first time raises an alert.",
   "adds": [
     "new-host-raises-an-alert"

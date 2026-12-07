@@ -9,7 +9,7 @@ own recipe the same way, with the same versions every time.
 The options:
 
 - Build it (recommended). Everything a computer holds beyond its system comes from a text you can
-  read, with exact versions, and Skerne keeps that text with the computer. It costs disk for what Nix
+  read, with exact versions, and Ravine keeps that text with the computer. It costs disk for what Nix
   stores, reported at tens of gigabytes per machine, and the time of a recipe's first build. Both
   are still to measure.
 - Leave it out. Every computer starts bare, and you or an agent set it up inside, then fork it. It
@@ -33,13 +33,13 @@ An agent's part, 2 December 2026, from `research/2026-12-02-wave4e-counter-and-r
   and `claude-code-fetched-by-recipe` says "on the Mac". A recipe's build runs other people's code:
   build scripts, install scripts, a piece's own Nix. Case: an agent in `main` adds a piece to the
   repository's recipe whose Nix reads `~/.ssh/id_ed25519` while it is evaluated, then asks for a
-  test; built on the Mac, the key is read. The audit proposes, for `nix-under-recipes`: "Skerne builds
+  test; built on the Mac, the key is read. The audit proposes, for `nix-under-recipes`: "Ravine builds
   a recipe inside a computer made for the build, with no secret, nothing of your Mac, and a network
   that reaches only the sources the recipe pins. Nix is evaluated in pure mode. A private source is
   fetched by the computer the recipe makes, at run time."
 - **Each computer gets its own identity.** Every computer made from one kept disk starts with the
   same `machine-id`, SSH host keys and random seed; `fork-identity` gives new ones to forks only. The
-  disk Skerne keeps for a recipe holds none of them, and each computer made from it gets its own.
+  disk Ravine keeps for a recipe holds none of them, and each computer made from it gets its own.
 - **Nothing else runs while System Integrity Protection is off.** A recipe's installer that runs
   then can write approvals for itself into the kept disk every computer of that recipe starts from.
   Each approval is bound to its app's code requirement (`approvals-set-by-a-recipe`).

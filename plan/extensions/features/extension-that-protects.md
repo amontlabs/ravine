@@ -3,7 +3,7 @@
 ## The choice
 
 An agent's part, 22 November 2026. Push check is installed on main with the right to hold its
-pushes. An agent pushes to the main branch of amontlabs/site. The push waits, Skerne asks Push check,
+pushes. An agent pushes to the main branch of amontlabs/site. The push waits, Ravine asks Push check,
 and it answers "hold": you get an ask that shows its opinion. Had it answered "let it go on", your
 rules would have decided. Had it not answered in time, the push would have been denied or left to
 your rules, as you chose when installing it.

@@ -9,9 +9,9 @@ sets up a proxy of its own.
 The options:
 
 - Promise it (recommended). None of that changes the rule, and tests that attack a real computer
-  from inside keep it true. It costs those tests, which must pass before Skerne says it in public. An
+  from inside keep it true. It costs those tests, which must pass before Ravine says it in public. An
   agent that needs another host asks you.
-- Do not promise it yet. Rules are applied outside the computer, and Skerne claims nothing more. It
+- Do not promise it yet. Rules are applied outside the computer, and Ravine claims nothing more. It
   costs the sentence the rest rests on: "a hostile agent can do what the rules allow and nothing
   else".
 

@@ -13,7 +13,7 @@ The options:
   changes "one named entry per computer" in `reaching-a-computer`.
 - Say nothing, and let people use tmux or `nohup` themselves. It costs the first night of everyone
   who does not.
-- Skerne starts agents itself, as tasks. It costs the first build: tasks need recipes and receipts.
+- Ravine starts agents itself, as tasks. It costs the first build: tasks need recipes and receipts.
 
 Recommended: a second SSH entry that opens tmux. It is what people who run agents overnight already
 do by hand.

@@ -9,7 +9,7 @@ until `try-bun` #46. You want to inspect what actually happened between `main` #
 The options:
 
 - Core checkpoint-span account made from the record and diffs, open to extensions (recommended).
-  Skerne's core computes the receipt deterministically for any `(from, to)` checkpoint pair on a
+  Ravine's core computes the receipt deterministically for any `(from, to)` checkpoint pair on a
   computer, or from an ancestor checkpoint on a base computer to a checkpoint on a fork in its
   lineage. It holds facts (diffs, model traffic, hosts, dropped packets, gaps) kept strictly apart
   from unverified inside reports, and in the app it scopes `Record`, `Diff`,
@@ -21,7 +21,7 @@ The options:
   core facts.
 
 Recommended: core checkpoint-span account, extended by audit extensions. It stays grounded in what
-Skerne reliably captures and makes every checkpoint span — including ancestor-to-fork spans — directly
+Ravine reliably captures and makes every checkpoint span — including ancestor-to-fork spans — directly
 inspectable, exportable and auditable.
 
 ## polarzero's words, 30 November 2026

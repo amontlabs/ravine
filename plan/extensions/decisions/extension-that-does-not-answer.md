@@ -9,7 +9,7 @@ the extension's author.
 The options:
 
 - Author's default, you can change (recommended). The extension says whether the request is refused
-  or left to your rules. You see it when you install the extension, and you can change it in Skerne.
+  or left to your rules. You see it when you install the extension, and you can change it in Ravine.
   It costs one more setting on each extension that guards requests.
 - The author decides. What the extension's manifest says holds, as shown when you installed it. It
   costs your say, since you have no setting.

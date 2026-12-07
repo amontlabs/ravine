@@ -1033,7 +1033,7 @@ const MReply = struct {
     process: u64 = 0,
 };
 
-/// The source, as `SiloRecordCounts` models it.
+/// The source, as `RavineRecordCounts` models it.
 const Src = struct {
     alive: bool = true,
     connected: bool = true,
@@ -1089,7 +1089,7 @@ const World = struct {
         return h.final();
     }
 
-    /// The safety properties of `SiloRecordCounts`, on the log as it stands.
+    /// The safety properties of `RavineRecordCounts`, on the log as it stands.
     fn check(w: *const World, before: ?*const World) !void {
         const log = &w.log;
         // LogAppendOnly: what was durable stays, as it was.
@@ -1503,7 +1503,7 @@ fn recoveredOfModel(e: ModelLog.MEntry) Recovered {
     };
 }
 
-test "SiloRecordCounts, bounded and exhaustive: every path of a source and the recorder over a lossy link, with faults, crashes and a break, keeps every property at every step" {
+test "RavineRecordCounts, bounded and exhaustive: every path of a source and the recorder over a lossy link, with faults, crashes and a break, keeps every property at every step" {
     const x = try testing.allocator.create(Explorer);
     defer testing.allocator.destroy(x);
     x.* = .{};
@@ -1517,7 +1517,7 @@ test "SiloRecordCounts, bounded and exhaustive: every path of a source and the r
     try testing.expect(x.depth_max > 20);
 }
 
-test "SiloRecordCounts: the exhaustive test catches each fault planted in the recorder" {
+test "RavineRecordCounts: the exhaustive test catches each fault planted in the recorder" {
     want_quiet = true;
     defer want_quiet = false;
     for (std.enums.values(Planted)) |planted| {
@@ -1777,7 +1777,7 @@ test "counts on a scope: a source's text passes through the filter, and a name t
     const Hide = struct {
         fn filter(_: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
             if (std.mem.indexOf(u8, text, "hunter2") == null) return null;
-            return try std.mem.replaceOwned(u8, gpa, text, "hunter2", "skerne-secret-1");
+            return try std.mem.replaceOwned(u8, gpa, text, "hunter2", "ravine-secret-1");
         }
     };
     var log: ScopeLog = .{ .scope = &scope, .filter = .{ .ctx = &scope, .filter_fn = Hide.filter, .gpa = testing.allocator } };
@@ -1796,7 +1796,7 @@ test "counts on a scope: a source's text passes through the filter, and a name t
     defer out.deinit(testing.allocator);
     _ = try recorder.queryWithSys(testing.allocator, &ops, "/rec/c1", 1, .{}, &out);
     try testing.expect(std.mem.indexOf(u8, out.items, "hunter2") == null);
-    try testing.expect(std.mem.indexOf(u8, out.items, "\"host\":\"skerne-secret-1.example\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"host\":\"ravine-secret-1.example\"") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "\"bytes\":3") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\"") != null);
 }
@@ -1890,7 +1890,7 @@ test "counts on a scope: a field whose name holds a secret's value is refused, a
     const Hide = struct {
         fn filter(_: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
             if (std.mem.indexOf(u8, text, "hunter2") == null) return null;
-            return try std.mem.replaceOwned(u8, gpa, text, "hunter2", "skerne-secret-1");
+            return try std.mem.replaceOwned(u8, gpa, text, "hunter2", "ravine-secret-1");
         }
     };
     try b.open(.{ .ctx = &b.scope, .filter_fn = Hide.filter, .gpa = testing.allocator });
@@ -1898,7 +1898,7 @@ test "counts on a scope: a field whose name holds a secret's value is refused, a
     const origin: Origin = .{ .outside_fact = .boundary };
     try b.c.hello(origin, 1, 1, null, 0);
     // Once filtered, the two names would be the same.
-    try b.c.line(origin, 1, 1, "tool_call", "{\"Bearer hunter2\":1,\"Bearer skerne-secret-1\":2}", 1);
+    try b.c.line(origin, 1, 1, "tool_call", "{\"Bearer hunter2\":1,\"Bearer ravine-secret-1\":2}", 1);
     try b.c.line(origin, 1, 2, "tool_call", "{\"a\":{\"x hunter2\":1}}", 1);
     _ = try b.flush();
     try testing.expectEqual(@as(u64, 1), b.c.violations);
@@ -1914,7 +1914,7 @@ test "counts on a scope: a number past 2^63 is a number, too many values are ref
     const Grow = struct {
         fn filter(_: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
             if (std.mem.indexOf(u8, text, "ab") == null) return null;
-            return try std.mem.replaceOwned(u8, gpa, text, "ab", "skerne-secret-9");
+            return try std.mem.replaceOwned(u8, gpa, text, "ab", "ravine-secret-9");
         }
     };
     try b.open(.{ .ctx = &b.scope, .filter_fn = Grow.filter, .gpa = testing.allocator });

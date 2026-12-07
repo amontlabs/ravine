@@ -34,6 +34,6 @@ An agent's part, 2 December 2026, from `research/2026-12-01-sys-simsys-driver-wa
 audit sit at the edge it does not model: the descriptors a process starts with, a second process, a
 signal, the kind of file at a path. One made the engine refuse its own data after one failed write,
 and no simulator could show it, because the simulated system hands out descriptors from 3. Proposed,
-added: a check that runs the built `skerne-engine` as a process under hostile launches, with standard
+added: a check that runs the built `ravine-engine` as a process under hostile launches, with standard
 descriptors closed, a second engine with the lock file removed, a FIFO in place of each file, and
 SIGTERM at each step of start.

@@ -2,12 +2,12 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. Skerne could not watch main for two minutes during a build. The
+An agent's part, 22 November 2026. Ravine could not watch main for two minutes during a build. The
 timeline can show those two minutes as quiet, or as not seen.
 
 The options:
 
-- A principle (recommended). Every addition says what it shows when Skerne does not know. The timeline
+- A principle (recommended). Every addition says what it shows when Ravine does not know. The timeline
   shows the two minutes as not seen, so views are less tidy. It costs one more question that every
   addition has to answer.
 - A decision only. The sentence still binds, as it does today. It costs the question: a new view can

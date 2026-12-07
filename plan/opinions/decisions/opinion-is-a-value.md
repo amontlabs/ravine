@@ -20,11 +20,11 @@ The options:
   as "this upload was approved".
 
 Recommended: a value from a short list. A precaution then reads one word you can predict, and text
-an agent can shape never makes Skerne act.
+an agent can shape never makes Ravine act.
 
 ## Notes
 
-Not said yet: whether Skerne fixes the list or each extension declares its own. That is
+Not said yet: whether Ravine fixes the list or each extension declares its own. That is
 `who-fixes-the-values`.
 
 An agent's note, of 21 November 2026. The plan calls three shapes an opinion today:

@@ -19,7 +19,7 @@ deps() { step website-deps npm_deps "$WEBSITE"; }
 typecheck() { step website-typecheck npm --prefix "$WEBSITE" run typecheck; }
 
 # run_step_bg NAME LOG COMMAND...: runs one check in its own process group in the background,
-# capturing its output in LOG and recording its PID/PGID in SKERNE_LAST_BG_PID.
+# capturing its output in LOG and recording its PID/PGID in RAVINE_LAST_BG_PID.
 # Resets parent cleanup traps in the worker subshell so only the main shell tears down shared state.
 run_step_bg() {
   local name=$1 log=$2
@@ -27,11 +27,11 @@ run_step_bg() {
   set -m
   (
     trap - EXIT INT TERM
-    SKERNE_BG_PIDS=()
-    SKERNE_TEMP_DIRS=()
-    SKERNE_RAMDISK_DEV=
-    SKERNE_RAMDISK_CONTAINER=
-    SKERNE_RAMDISK_MNT=
+    RAVINE_BG_PIDS=()
+    RAVINE_TEMP_DIRS=()
+    RAVINE_RAMDISK_DEV=
+    RAVINE_RAMDISK_CONTAINER=
+    RAVINE_RAMDISK_MNT=
     local started=$SECONDS
     echo "== $name: $*"
     if "$@"; then
@@ -41,7 +41,7 @@ run_step_bg() {
       exit 1
     fi
   ) </dev/null >"$log" 2>&1 &
-  SKERNE_LAST_BG_PID=$!
+  RAVINE_LAST_BG_PID=$!
   set +m
 }
 
@@ -52,18 +52,18 @@ tests() {
   setup_ramdisk
   local dir names pids logs i pid
   names=(tests-verdict website-tests plan-tests workshop-tests)
-  dir=$(mktemp -d "${TMPDIR:-/tmp}/skerne-tests-par.XXXXXX") || { failed+=(tests); return 1; }
-  SKERNE_TEMP_DIRS+=("$dir")
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-tests-par.XXXXXX") || { failed+=(tests); return 1; }
+  RAVINE_TEMP_DIRS+=("$dir")
   logs=("$dir/0.log" "$dir/1.log" "$dir/2.log" "$dir/3.log")
   pids=()
   run_step_bg tests-verdict "${logs[0]}" node_tests_selfcheck
-  pid=$SKERNE_LAST_BG_PID; pids+=("$pid"); SKERNE_BG_PIDS+=("$pid")
+  pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
   run_step_bg website-tests "${logs[1]}" node_suite 2 "$WEBSITE" -- --maxWorkers=2
-  pid=$SKERNE_LAST_BG_PID; pids+=("$pid"); SKERNE_BG_PIDS+=("$pid")
+  pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
   run_step_bg plan-tests "${logs[2]}" node_suite 1 "$ROOT/tools/plan"
-  pid=$SKERNE_LAST_BG_PID; pids+=("$pid"); SKERNE_BG_PIDS+=("$pid")
+  pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
   run_step_bg workshop-tests "${logs[3]}" node_suite 1 "$ROOT/tools/workshop"
-  pid=$SKERNE_LAST_BG_PID; pids+=("$pid"); SKERNE_BG_PIDS+=("$pid")
+  pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
   for i in 0 1 2 3; do
     if wait "${pids[$i]}"; then
       cat "${logs[$i]}"
@@ -72,7 +72,7 @@ tests() {
       failed+=("${names[$i]}")
     fi
   done
-  SKERNE_BG_PIDS=()
+  RAVINE_BG_PIDS=()
   rm -rf "$dir"
 }
 
@@ -144,7 +144,7 @@ node_tests_verdict() {
 node_tests_selfcheck() {
   (
     local dir dir_q status=0 head="import { test } from 'node:test';"
-    dir=$(mktemp -d "${TMPDIR:-/tmp}/skerne-node-selfcheck.XXXXXX") || exit 1
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-node-selfcheck.XXXXXX") || exit 1
     dir_q=$(printf '%q' "$dir")
     trap "rm -rf $dir_q" EXIT
     trap "rm -rf $dir_q; exit 143" TERM
@@ -196,7 +196,7 @@ node_suite() {
   (
     local runs=$1 dir=$2 log log_q status
     shift 2
-    log=$(mktemp "${TMPDIR:-/tmp}/skerne-node-tests.XXXXXX") || exit 1
+    log=$(mktemp "${TMPDIR:-/tmp}/ravine-node-tests.XXXXXX") || exit 1
     log_q=$(printf '%q' "$log")
     trap "rm -f $log_q" EXIT
     trap "rm -f $log_q; exit 143" TERM
@@ -236,39 +236,39 @@ zig_engine() {
   # the C interface built for debugging (whose frames are the largest, and must fit the stack of a
   # thread an app starts).
   zig_tests_selfcheck || return 1
-  log_dir=$(mktemp -d "${TMPDIR:-/tmp}/skerne-engine-par.XXXXXX") || return 1
-  SKERNE_TEMP_DIRS+=("$log_dir")
-  (cd "$ENGINE" && cc -std=c11 -Wall -Wextra -Werror -fsyntax-only include/skerne_client.h) || { rm -rf "$log_dir"; return 1; }
+  log_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-engine-par.XXXXXX") || return 1
+  RAVINE_TEMP_DIRS+=("$log_dir")
+  (cd "$ENGINE" && cc -std=c11 -Wall -Wextra -Werror -fsyntax-only include/ravine_client.h) || { rm -rf "$log_dir"; return 1; }
   (cd "$ENGINE" && "$zig" build) || { rm -rf "$log_dir"; return 1; }
   (cd "$ENGINE" && "$zig" build check-source) || { rm -rf "$log_dir"; return 1; }
 
   set -m
   (
     trap - EXIT INT TERM
-    SKERNE_BG_PIDS=()
-    SKERNE_TEMP_DIRS=()
-    SKERNE_RAMDISK_DEV=
-    SKERNE_RAMDISK_CONTAINER=
-    SKERNE_RAMDISK_MNT=
+    RAVINE_BG_PIDS=()
+    RAVINE_TEMP_DIRS=()
+    RAVINE_RAMDISK_DEV=
+    RAVINE_RAMDISK_CONTAINER=
+    RAVINE_RAMDISK_MNT=
     cd "$ENGINE" && zig_tests "$zig"
   ) </dev/null >"$log_dir/prod.log" 2>&1 &
   p1=$!
-  SKERNE_BG_PIDS=("$p1")
+  RAVINE_BG_PIDS=("$p1")
   (
     trap - EXIT INT TERM
-    SKERNE_BG_PIDS=()
-    SKERNE_TEMP_DIRS=()
-    SKERNE_RAMDISK_DEV=
-    SKERNE_RAMDISK_CONTAINER=
-    SKERNE_RAMDISK_MNT=
+    RAVINE_BG_PIDS=()
+    RAVINE_TEMP_DIRS=()
+    RAVINE_RAMDISK_DEV=
+    RAVINE_RAMDISK_CONTAINER=
+    RAVINE_RAMDISK_MNT=
     cd "$ENGINE" && "$zig" build sims
   ) </dev/null >"$log_dir/sims.log" 2>&1 &
   p2=$!
-  SKERNE_BG_PIDS+=("$p2")
+  RAVINE_BG_PIDS+=("$p2")
   set +m
   wait "$p1"; s1=$?
   wait "$p2"; s2=$?
-  SKERNE_BG_PIDS=()
+  RAVINE_BG_PIDS=()
   if [ "$s1" -ne 0 ]; then cat "$log_dir/prod.log" >&2; else cat "$log_dir/prod.log"; fi
   if [ "$s2" -ne 0 ]; then cat "$log_dir/sims.log" >&2; else cat "$log_dir/sims.log"; fi
   if [ "$s1" -ne 0 ] || [ "$s2" -ne 0 ]; then
@@ -279,30 +279,30 @@ zig_engine() {
   set -m
   (
     trap - EXIT INT TERM
-    SKERNE_BG_PIDS=()
-    SKERNE_TEMP_DIRS=()
-    SKERNE_RAMDISK_DEV=
-    SKERNE_RAMDISK_CONTAINER=
-    SKERNE_RAMDISK_MNT=
+    RAVINE_BG_PIDS=()
+    RAVINE_TEMP_DIRS=()
+    RAVINE_RAMDISK_DEV=
+    RAVINE_RAMDISK_CONTAINER=
+    RAVINE_RAMDISK_MNT=
     cd "$ENGINE" && zig_tests "$zig" -Dlimits_profile=tiny
   ) </dev/null >"$log_dir/tiny.log" 2>&1 &
   p1=$!
-  SKERNE_BG_PIDS=("$p1")
+  RAVINE_BG_PIDS=("$p1")
   (
     trap - EXIT INT TERM
-    SKERNE_BG_PIDS=()
-    SKERNE_TEMP_DIRS=()
-    SKERNE_RAMDISK_DEV=
-    SKERNE_RAMDISK_CONTAINER=
-    SKERNE_RAMDISK_MNT=
+    RAVINE_BG_PIDS=()
+    RAVINE_TEMP_DIRS=()
+    RAVINE_RAMDISK_DEV=
+    RAVINE_RAMDISK_CONTAINER=
+    RAVINE_RAMDISK_MNT=
     cd "$ENGINE" && "$zig" build test-c-api -Doptimize=debug
   ) </dev/null >"$log_dir/capi.log" 2>&1 &
   p2=$!
-  SKERNE_BG_PIDS+=("$p2")
+  RAVINE_BG_PIDS+=("$p2")
   set +m
   wait "$p1"; s1=$?
   wait "$p2"; s2=$?
-  SKERNE_BG_PIDS=()
+  RAVINE_BG_PIDS=()
   if [ "$s1" -ne 0 ]; then cat "$log_dir/tiny.log" >&2; else cat "$log_dir/tiny.log"; fi
   if [ "$s2" -ne 0 ]; then cat "$log_dir/capi.log" >&2; else cat "$log_dir/capi.log"; fi
   rm -rf "$log_dir"
@@ -359,7 +359,7 @@ tests_verdict() {
 zig_tests_selfcheck() {
   (
     local dir dir_q log fake_build status=0 prod_n tiny_n
-    dir=$(mktemp -d "${TMPDIR:-/tmp}/skerne-engine-selfcheck.XXXXXX") || exit 1
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-engine-selfcheck.XXXXXX") || exit 1
     dir_q=$(printf '%q' "$dir")
     trap "rm -rf $dir_q" EXIT
     trap "rm -rf $dir_q; exit 143" TERM
@@ -423,7 +423,7 @@ zig_tests() {
       esac
     done
     expected=$(tested_roots "$profile") || exit 1
-    log=$(mktemp "${TMPDIR:-/tmp}/skerne-engine-tests.XXXXXX") || exit 1
+    log=$(mktemp "${TMPDIR:-/tmp}/ravine-engine-tests.XXXXXX") || exit 1
     log_q=$(printf '%q' "$log")
     trap "rm -f $log_q" EXIT
     trap "rm -f $log_q; exit 143" TERM
@@ -480,7 +480,7 @@ swift_tests_verdict() {
 # summary is a line a test printed. The lines are those swift test prints.
 swift_tests_selfcheck() {
   local log status=0
-  log=$(mktemp "${TMPDIR:-/tmp}/skerne-app-selfcheck.XXXXXX") || return 1
+  log=$(mktemp "${TMPDIR:-/tmp}/ravine-app-selfcheck.XXXXXX") || return 1
   swift_run() {
     printf '\t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds\n'
     printf '◇ Test run started.\n'
@@ -532,7 +532,7 @@ swift_tests_selfcheck() {
 swift_tests() {
   (
     local log log_q status
-    log=$(mktemp "${TMPDIR:-/tmp}/skerne-app-tests.XXXXXX") || exit 1
+    log=$(mktemp "${TMPDIR:-/tmp}/ravine-app-tests.XXXXXX") || exit 1
     log_q=$(printf '%q' "$log")
     trap "rm -f $log_q" EXIT
     trap "rm -f $log_q; exit 143" TERM
@@ -572,8 +572,8 @@ mac_app() {
   (cd "$ENGINE" && "$zig" build e2e-engine --prefix "$app/.zig-out") || return 1
   (cd "$app" && swift build --build-tests -Xswiftc -warnings-as-errors) || return 1
   swift_tests "$app" || return 1
-  SKERNE_SKIP_ENGINE_LIB=1 ZIG=$zig "$app/Scripts/bundle-app.sh" debug || return 1
-  codesign --verify "$app/.build/Skerne.app"
+  RAVINE_SKIP_ENGINE_LIB=1 ZIG=$zig "$app/Scripts/bundle-app.sh" debug || return 1
+  codesign --verify "$app/.build/Ravine.app"
 }
 
 app() { step app mac_app; }

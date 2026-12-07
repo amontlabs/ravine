@@ -1,5 +1,5 @@
 {
-  "asks": "Which part of Skerne is the slow part?",
+  "asks": "Which part of Ravine is the slow part?",
   "answer": "The core will never be the slow part. Starting virtual machines, copying disks and the network are.",
   "verdict": "take"
 }

@@ -1,4 +1,4 @@
 {
-  "asks": "How does Skerne integrate with an agent program?",
-  "answer": "Skerne works with an agent program only through what its vendor documents for others to use: its command-line options, settings, hooks, environment variables and the files its documentation names. Skerne does not patch a program, read its private files, or rely on behaviour the vendor does not document. Where the documentation says nothing, Skerne does without, and the feature that would need it says so for that program."
+  "asks": "How does Ravine integrate with an agent program?",
+  "answer": "Ravine works with an agent program only through what its vendor documents for others to use: its command-line options, settings, hooks, environment variables and the files its documentation names. Ravine does not patch a program, read its private files, or rely on behaviour the vendor does not document. Where the documentation says nothing, Ravine does without, and the feature that would need it says so for that program."
 }

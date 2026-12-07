@@ -1,8 +1,8 @@
-# Which properties does Skerne promise in public
+# Which properties does Ravine promise in public
 
 ## The choice
 
-An agent's part, 22 November 2026. The page of promises for Skerne 0.4 has 14 candidates. "A restore
+An agent's part, 22 November 2026. The page of promises for Ravine 0.4 has 14 candidates. "A restore
 changes only what is inside the computer" passes its checks. The promise that every way out of a
 computer is shown has no test on a real computer yet.
 

@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Silo <silo@localhost>
+From: Ravine <ravine@localhost>
 Date: Thu, 3 Dec 2026 10:24:26 +0100
 Subject: [PATCH 23/23] gvproxy: give fd:// vfkit links non-nil addresses
 

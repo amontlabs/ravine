@@ -1,5 +1,5 @@
 From 129aca4975a834fc93bef9b2495b1b17ccf6bc99 Mon Sep 17 00:00:00 2001
-From: silo-research <noreply@anthropic.com>
+From: ravine-research <noreply@anthropic.com>
 Date: Wed, 25 Nov 2026 14:02:02 +0000
 Subject: [PATCH 04/14] gvproxy: add -no-host-loopback
 

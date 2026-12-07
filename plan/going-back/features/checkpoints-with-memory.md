@@ -11,7 +11,7 @@ The options:
   Xcode, the app under test and the server are where they were at 15:38, as when a Mac wakes from
   sleep. It costs disk: each such checkpoint stores the computer's memory, several GB, so only a few
   can keep it. On a Mac, Apple refuses a saved memory state after some updates of macOS, and a fork
-  can never use one. On Linux it waits for the virtual machine library Skerne runs on.
+  can never use one. On Linux it waits for the virtual machine library Ravine runs on.
 - Leave it out. Every restore and every fork starts the computer again. It costs what lived only in
   memory: where the test had got to, the open apps, and any program's unsaved work. The agents'
   conversations still come back, since they are on the disk.
@@ -40,7 +40,7 @@ guest has to set it right itself. Restore main to 15:38 on Tuesday from Friday, 
 is corrected every program sees Tuesday: a login token that expired on Wednesday looks valid until
 the provider refuses it, TLS checks run against the wrong date, and a build compares file times that
 are three days off. Correcting it is a jump, which Firecracker warns "may cause issues within the
-guest". Proposed: Skerne sets the guest's clock to the present as the first thing after a restore,
+guest". Proposed: Ravine sets the guest's clock to the present as the first thing after a restore,
 before the agents run, and the record notes the jump.
 
 **Randomness.** A memory state holds the state of every random number generator in it. Restore it
@@ -53,13 +53,13 @@ hand out the same next ids, up to 128 of them, and `recognising-a-conversation` 
 both sides of a fork send the same session ids. Math.random in every JavaScript program keeps the
 same sequence for as long as it runs.
 
-What follows for Skerne:
+What follows for Ravine:
 
-- The virtual machine library must offer VMGenID, or Skerne must reseed the kernel's generator in
+- The virtual machine library must offer VMGenID, or Ravine must reseed the kernel's generator in
   the guest before anything runs (Firecracker gives the code). Whether libkrun's snapshot work and
   Apple's Virtualization framework signal a new generation is to find out; Apple's pages on saving
   and restoring a machine state could not be read here.
-- No reseeding reaches a running program's own pool. For forks of a running computer, either Skerne
+- No reseeding reaches a running program's own pool. For forks of a running computer, either Ravine
   accepts that the two copies may repeat ids and keys made from such a pool, and says so, or the
   agent programs are restarted in the fork. The second costs the running reply, which is most of
   the point of keeping memory. A restore, where only one copy runs, repeats numbers already used

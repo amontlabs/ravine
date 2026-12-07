@@ -1,4 +1,4 @@
-# What Skerne does when disk runs low
+# What Ravine does when disk runs low
 
 ## The choice
 
@@ -11,7 +11,7 @@ The options:
   Disk on what takes the space. Under 5 GB every computer pauses, so the build stops before your
   disk is full. You empty the bin or remove checkpoints, then resume. It costs the agents' time
   until you act.
-- Remove what Skerne kept on its own first, as macOS does with Time Machine's local snapshots. The
+- Remove what Ravine kept on its own first, as macOS does with Time Machine's local snapshots. The
   oldest checkpoints taken on their own, and the bin, go before anything pauses. It costs a way back
   you may have wanted, removed without a word from you.
 - Alert only. It costs a full disk: the build fails in the middle of a write, and your Mac itself
@@ -45,7 +45,7 @@ An agent's part, 25 November 2026, from `research/2026-11-25-checkpoint-retentio
 `thinning-checkpoints` as #376 writes it sets a limit on checkpoints as a share of the free space.
 When the Mac fills with other files, that limit shrinks and thinning removes the oldest
 checkpoints: in the simulation, a 40 GiB download on a 512 GB Mac removed one day of checkpoints.
-This entry recommends against Skerne removing what it kept on its own when the disk runs low, so the
+This entry recommends against Ravine removing what it kept on its own when the disk runs low, so the
 two entries need one reading. Recommended: thinning by its limit is a rule on facts that runs long
 before this entry's first level and keeps agents working; this entry covers what thinning may not
 free, which is the live disks, the bin, and the checkpoints the limit never removes (the save before
@@ -53,18 +53,18 @@ a restore, one an open alert points to, one not yet compared, and those taken by
 simulated nights with that limit, free space never fell under 50 GiB, so neither level of this
 entry was reached; without a limit, the free space ran out within days at 2 GiB written an hour.
 
-## Skerne's part of the disk (26 November 2026)
+## Ravine's part of the disk (26 November 2026)
 
 An agent's part, 26 November 2026, from `research/2026-11-25-disk-budget/`: a simulation on Linux of 30 nights on a 512 GB
 and a 1 TB Mac, with checkpoints, the record, recordings, the bin and a reserve file on the same
 volume. Loads are inputs, not measurements.
 
-- **One part for everything Skerne keeps.** Checkpoints, the record, the bin and a reserve count
+- **One part for everything Ravine keeps.** Checkpoints, the record, the bin and a reserve count
   under one limit, half of what is free to them with 50 GiB kept free, shown as one number in
   Disk. Over it, automatic checkpoints older than 24 hours go first, then the oldest computer in
   the bin. The record's content goes only by its own limit. This entry's levels apply to what is
   left.
-- **A challenge to "Skerne removes nothing by itself", on the heavy case.** On a 512 GB Mac with 8
+- **A challenge to "Ravine removes nothing by itself", on the heavy case.** On a 512 GB Mac with 8
   agents writing 5 GiB an hour and four forks a day, the last 24 hours of checkpoints and 7 days
   of the bin alone pass the free space. With nothing removed past old checkpoints, every computer
   was paused for 238 hours in 30 nights, 168 of them with agents at work, and the disk was full for
@@ -72,9 +72,9 @@ volume. Loads are inputs, not measurements.
   no pause, free space never under 9 GiB. Proposed in place of the second option: remove old
   automatic checkpoints, then the oldest of the bin, then pause.
 - **One reserve.** #365's reserve file and `record-full-after-bulk`'s room kept aside can be one
-  file of 4 GiB: when the volume fills from any app, Skerne deletes it, pauses, and records the gap
+  file of 4 GiB: when the volume fills from any app, Ravine deletes it, pauses, and records the gap
   and the alert into the space it freed. Free space under the pause level can be taken by another
-  app; only the reserve is space Skerne knows is there.
+  app; only the reserve is space Ravine knows is there.
 
 ## Audit notes (December 2026)
 

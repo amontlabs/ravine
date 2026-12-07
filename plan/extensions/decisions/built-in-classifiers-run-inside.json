@@ -1,6 +1,6 @@
 {
-  "asks": "Do the small classifiers that ship with Skerne run inside it, or each in a computer of its own?",
-  "answer": "A classifier that ships with Skerne and is only a pattern or a small function of Skerne's own runs inside Skerne, and is not an extension. Everything else that ships with Skerne uses the same manifest as what people add, so whatever it executes runs in a computer of its own.",
+  "asks": "Do the small classifiers that ship with Ravine run inside it, or each in a computer of its own?",
+  "answer": "A classifier that ships with Ravine and is only a pattern or a small function of Ravine's own runs inside Ravine, and is not an extension. Everything else that ships with Ravine uses the same manifest as what people add, so whatever it executes runs in a computer of its own.",
   "needs": [
     "extension-manifest"
   ],

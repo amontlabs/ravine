@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Silo <silo@localhost>
+From: Ravine <ravine@localhost>
 Date: Wed, 2 Dec 2026 20:53:59 +0100
 Subject: [PATCH 23/23] vmm: bound a pause and a resume on macOS as on Linux
 

@@ -1,4 +1,4 @@
-//! Every way a `skerne` command ends without doing what it was asked, each with its name, its exit
+//! Every way a `ravine` command ends without doing what it was asked, each with its name, its exit
 //! code and a sentence that says what happened. A name is the protocol's when the protocol has
 //! one: the engine's refusals keep theirs, and so do the client's failures the protocol names.
 
@@ -24,7 +24,7 @@ pub const Failure = union(enum) {
     history_changed,
     socket_path_too_long,
     out_of_memory,
-    /// No `--data`, no `$SKERNE_DATA`, no `$HOME`, and on Linux no `$XDG_DATA_HOME`.
+    /// No `--data`, no `$RAVINE_DATA`, no `$HOME`, and on Linux no `$XDG_DATA_HOME`.
     no_data_dir,
     /// The default data directory's path is longer than a path holds.
     data_dir_too_long,
@@ -143,7 +143,7 @@ pub fn aboutCode(code: api.ErrorCode) []const u8 {
 pub fn about(f: Failure) []const u8 {
     return switch (f) {
         .refused => |code| aboutCode(code),
-        .engine_unreachable => "No engine answers on the data directory's socket. Start skerne-engine, or give --data.",
+        .engine_unreachable => "No engine answers on the data directory's socket. Start ravine-engine, or give --data.",
         .version_unsupported => "The engine speaks no protocol version this command speaks.",
         .unauthenticated => "The socket's other end is not an engine of your user: nothing was sent to it.",
         .outcome_unknown => "The call was sent and the engine went away before it answered: it may or may not have been carried out. Look before you send it again.",
@@ -151,7 +151,7 @@ pub fn about(f: Failure) []const u8 {
         .history_changed => "The engine was rebuilt with a new history while the command ran: nothing was read or carried out there. Run the command again.",
         .socket_path_too_long => "The data directory's path is too long for its socket.",
         .out_of_memory => "The command ran out of memory.",
-        .no_data_dir => "No data directory: give --data, or set SKERNE_DATA or HOME, or XDG_DATA_HOME on Linux.",
+        .no_data_dir => "No data directory: give --data, or set RAVINE_DATA or HOME, or XDG_DATA_HOME on Linux.",
         .data_dir_too_long => "The default data directory's path is too long: give --data.",
         .usage => "The command line is wrong.",
         .secret_value_empty => "The secret's value is empty.",

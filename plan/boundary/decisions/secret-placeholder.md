@@ -39,10 +39,10 @@ them inside the computer.
 
 The options:
 
-- A placeholder, swapped on the way out (recommended). The computer holds a stand-in, and Skerne puts
+- A placeholder, swapped on the way out (recommended). The computer holds a stand-in, and Ravine puts
   the real value in only on the way to the hosts you allowed. It costs the kinds of secret that are
   not sent as they are: AWS keys, SSH keys and database passwords stay ordinary files the agent can
-  read, until a way is found for each. Skerne also opens the encrypted traffic to those hosts.
+  read, until a way is found for each. Ravine also opens the encrypted traffic to those hosts.
 - The real value inside, as everywhere else. The computer gets the real value in its environment,
   and everything works. It costs the secret: an agent can read it and send it to any host it
   reaches.
@@ -85,7 +85,7 @@ Read against the answer, two things go wrong:
   then no longer leaves as the program wrote it, against `secret-and-prompt-cache`.
 
 What the agent would put in its place, for polarzero to weigh: a secret names where it goes in a
-request, such as the `Authorization` or `x-api-key` header for the hosts allowed. Skerne swaps it
+request, such as the `Authorization` or `x-api-key` header for the hosts allowed. Ravine swaps it
 there and nowhere else. A placeholder seen anywhere else, in a body or towards another host, is
 forwarded as it is, and the record keeps it as a fact. Nothing is denied for it, since what leaves
 is only the placeholder. A program that sends its key somewhere else (a query string, a body) is
@@ -140,7 +140,7 @@ Tried the same day with boto3 1.44.10 against the same stand-in, now over TLS as
 - Presigned links, both SigV4 and the older SigV2 that boto3 still makes by default, passed when
   the boundary signed the query again. That holds only for a link used from inside. A link handed
   out, say in a pull request comment so a reviewer can see a screenshot, carries the
-  placeholder's signature and is refused by AWS. Skerne should say so when the secret is set up.
+  placeholder's signature and is refused by AWS. Ravine should say so when the secret is set up.
 - Signed chunks were still not tried, since boto3 never sent them. Nor did the AWS SDK for
   JavaScript 3.1176, tried the same way: a body given as a buffer, and each 5 MB part of a
   multipart upload, went with the body's hash in `x-amz-content-sha256`; a stream went as
@@ -160,7 +160,7 @@ An agent's part, 24 November 2026. An SSH key cannot be swapped in or signed aga
 because SSH encrypts the whole exchange end to end. But it can stay outside the computer all the
 same, the way SSH itself allows: the key lives in an SSH agent outside, and the computer gets only
 a socket to that agent, `SSH_AUTH_SOCK`. OpenSSH (8.9 and later) can also bind such a key to the
-hosts it may be used for, which is the same limit Skerne puts on a secret.
+hosts it may be used for, which is the same limit Ravine puts on a secret.
 
 Tried with OpenSSH 9.6, with two SSH servers on this machine, A and B, each with its own host key,
 and both accepting the same user key:
@@ -180,10 +180,10 @@ and both accepting the same user key:
   (`git commit -S` with `gpg.format=ssh`, shown as "Verified" on GitHub). With the key limited to
   github.com, the signature that `git commit -S` asks for was refused ("agent refused operation"),
   since it goes to no host; the same key without a limit signed. OpenSSH's own agent offers no limit
-  between the two. Skerne's agent, which sees what it is asked to sign, can: a commit signature
-  names its purpose (`git`) in the signed data, so Skerne can allow it, record it, or ask, beside
+  between the two. Ravine's agent, which sees what it is asked to sign, can: a commit signature
+  names its purpose (`git`) in the signed data, so Ravine can allow it, record it, or ask, beside
   the host limit for logging in. Otherwise the commits of an agent go unsigned. Tried the same day, OpenSSH 9.6.
-- **Skerne's own agent, sketched, does both.** A 150-line agent in Python held the key, took
+- **Ravine's own agent, sketched, does both.** A 150-line agent in Python held the key, took
   OpenSSH's `session-bind@openssh.com` message and checked the host's signature on it, then
   signed a login only for a session bound to an allowed host key, and a signature only for the
   namespaces allowed. With host A and the namespace `git` allowed: `ssh` and a `git clone` and
@@ -192,7 +192,7 @@ and both accepting the same user key:
   namespace `file` was refused. Each answer went to the agent's log, which is what the record
   would keep. The sketch knows only ed25519 keys.
 
-What I would put in the answer's place for SSH keys: Skerne holds the key in an agent outside the
+What I would put in the answer's place for SSH keys: Ravine holds the key in an agent outside the
 computer, limited to the hosts you allowed, and gives the computer the agent's socket. Every
 signature it makes is a fact for the record: which key, for which host. A program that does not
 use OpenSSH cannot use such a key, and that is a refusal, not a leak.
@@ -215,7 +215,7 @@ knows only the real key:
 
 So holding a key outside covers the secrets it buys too. The same goes for AWS STS
 (`AssumeRole` answers with a temporary secret key), an OAuth refresh token, and a GitHub App's
-installation tokens. A secret declared in Skerne then has two parts: what the computer holds, and
+installation tokens. A secret declared in Ravine then has two parts: what the computer holds, and
 what the boundary does with the replies that mint new secrets from it. The scripts are in the
 project's files, under `research/2026-11-24-gcp/`.
 
@@ -224,7 +224,7 @@ project's files, under `research/2026-11-24-gcp/`.
 An agent's part, 24 November 2026. A remote MCP server, such as Linear's or Sentry's, is signed in
 to with OAuth. Claude Code 2.1.331 keeps the tokens in `.credentials.json`, under `mcpOAuth`,
 inside the computer: an agent that reads the file holds your Linear account. These are your
-tokens for a service, not the agent program's own login, which `logins` keeps Skerne out of.
+tokens for a service, not the agent program's own login, which `logins` keeps Ravine out of.
 
 A fake MCP server with OAuth showed how Claude Code renews them. When the access token has expired
 it sends `grant_type=refresh_token&refresh_token=<token>&resource=<server>&client_id=<id>` to the
@@ -245,7 +245,7 @@ body, and its reply mints new ones. Two things follow for the answer:
   field is fixed by OAuth (RFC 6749), so it is one more place a secret can name, not a search of
   bodies.
 - A first sign-in made inside the computer, through the server's own page, ends with the same
-  reply. Skerne could keep any MCP server's tokens out of the computer with no step of yours, by
+  reply. Ravine could keep any MCP server's tokens out of the computer with no step of yours, by
   reading the token endpoint that the server's own metadata names. Not tried: the first sign-in
   needs a browser.
 
@@ -253,7 +253,7 @@ The scripts are in the project files, `research/2026-11-24-mcp-oauth`.
 
 ## A placeholder in a password: Basic authentication (24 November 2026)
 
-An agent's part, 24 November 2026. The answer above has Skerne swap a placeholder in a header it
+An agent's part, 24 November 2026. The answer above has Ravine swap a placeholder in a header it
 names. Package managers and git often send a token as the password of Basic authentication, which
 is `user:password` in base64. A fake server logged what each client sent, with a placeholder as
 the token:
@@ -271,7 +271,7 @@ the length of the user name before it. A swap that looks for the placeholder's t
 `Authorization` header misses git, pip, uv and npm with `_auth`, and the request goes out with the
 placeholder and fails. GitHub over HTTPS is the case of most agents' first push.
 
-What I would add to the answer: in an `Authorization: Basic` header, Skerne decodes the value, swaps
+What I would add to the answer: in an `Authorization: Basic` header, Ravine decodes the value, swaps
 the placeholder in the password and encodes it again. A placeholder can also be looked for in
 base64 without decoding: all of it but a character or two at each end encodes to one of three
 strings, one per offset, which a search of the request finds as cheaply as the text itself. (Checked
@@ -306,21 +306,21 @@ re-signing"; named claims of a JWT can be masked and the token rebuilt around th
 requires the proxy to end TLS; and "On macOS and Windows `mask` degrades to `deny`" for files.
 
 Codex refuses presigned links with a masked key, SigV4a, AWS signed streams and "declared
-trailers". Skerne's trials above passed two of those: presigned links, and boto3 1.44's default
+trailers". Ravine's trials above passed two of those: presigned links, and boto3 1.44's default
 upload, which declares a trailer (`STREAMING-UNSIGNED-PAYLOAD-TRAILER`) and so fails under Codex's
 proxy; re-signing the headers let it through. SigV4a and signed streams were not tried. Neither the reply of a token request nor SSH is covered.
 
-What this changes for Skerne:
+What this changes for Ravine:
 
 - **The design is not in question.** Both vendors reached the same shape: a stand-in, a swap at
-  a proxy that ends TLS, host binding, signing again for AWS, failing closed. Skerne can borrow its
+  a proxy that ends TLS, host binding, signing again for AWS, failing closed. Ravine can borrow its
   limits (exact markers, no escaping, a size cap on held bodies) rather than invent them.
 - **Where the real value lives is the difference.** Codex's proxy runs on the same machine as the
   agent, and its secrets are files or variables there; "file-backed credentials require filesystem
   permissions that prevent child access". With the sandbox off, the way polarzero's first build
   runs agents, Codex says it plainly: "Credential masking is inactive because the network proxy is
   disabled. Commands will receive unmasked credentials." Claude Code's
-  masking too exists only inside its sandbox. Skerne's boundary is outside the computer, so it holds
+  masking too exists only inside its sandbox. Ravine's boundary is outside the computer, so it holds
   with every check off and for every program.
 - **Tried: Claude Code's sandbox with every check off.** Claude Code 2.1.331 on Linux, its sandbox
   on, `GITHUB_TOKEN` and a file set to `deny`, run with `--dangerously-skip-permissions`, as
@@ -330,22 +330,22 @@ What this changes for Skerne:
   file. Its own instructions to the model say to retry this way after a failure that looks like
   the sandbox's. With `allowUnsandboxedCommands: false` the second command stayed in the sandbox
   and got nothing. So the vendor's protection holds with every check off only when that one
-  setting is off too, and it is on by default; Skerne's holds whatever the program is told.
+  setting is off too, and it is on by default; Ravine's holds whatever the program is told.
 - **A stand-in shaped like the real token** is worth taking: some tools check a token's prefix or
   length before they send it. The answer above does not say what a placeholder looks like.
 - **Two proxies in a row work.** Tried with Codex 0.172.0 on Linux, its sandbox, network proxy
   and masking on (`features.network_proxy`, `features.credential_masking`, a permissions profile
   that extends `:workspace` and allows `api.github.com`), and a stand-in for `api.github.com`
-  whose certificate came from a test authority in the system store, as Skerne's would. A command
+  whose certificate came from a test authority in the system store, as Ravine's would. A command
   ran `curl https://api.github.com/user` with `$GITHUB_TOKEN`:
   - With a real token in Codex's environment, the command saw `ghp_masked…`, and the stand-in got
     the real token: Codex's proxy trusted the system store's authority for its own upstream
-    connection, so it works inside a computer that trusts Skerne.
-  - With Skerne's placeholder shaped like a GitHub token (`ghp_` and 40 characters), Codex masked it
-    in turn, and swapped it back on the way out: the stand-in got Skerne's placeholder, which the
+    connection, so it works inside a computer that trusts Ravine.
+  - With Ravine's placeholder shaped like a GitHub token (`ghp_` and 40 characters), Codex masked it
+    in turn, and swapped it back on the way out: the stand-in got Ravine's placeholder, which the
     boundary would then swap for the real token. With a placeholder of another shape, Codex left
-    it alone and it went out as it was. Either way the request reaches Skerne with Skerne's
-    placeholder, so Skerne's swap does not depend on what the program does inside.
+    it alone and it went out as it was. Either way the request reaches Ravine with Ravine's
+    placeholder, so Ravine's swap does not depend on what the program does inside.
   - Codex's masking is off unless its sandbox profile is set up this way: with `-s
     workspace-write` alone, it warned "Credential masking is inactive because the network proxy is
     disabled" and the command saw the token. The scripts are in the project files,
@@ -353,11 +353,11 @@ What this changes for Skerne:
   - Claude Code 2.1.331's sandbox did the same, with `GITHUB_TOKEN` set to `mask` with
     `injectHosts: ["api.github.com"]` and `network.tlsTerminate` on, run with
     `--dangerously-skip-permissions`: the command saw `fake_value_…`, the stand-in got the real
-    token, and with Skerne's placeholder in the environment the stand-in got Skerne's placeholder. It
+    token, and with Ravine's placeholder in the environment the stand-in got Ravine's placeholder. It
     masks whatever value it is told to, whatever its shape.
   - Claude Code's masking fails open on a mistake in its settings. With `tlsTerminate: true`
     instead of an object, the rest right, the command saw the real token and nothing in the run
-    said why; so did two tries with the credentials written as an object instead of a list. A secret Skerne holds outside cannot be given away
+    said why; so did two tries with the credentials written as an object instead of a list. A secret Ravine holds outside cannot be given away
     by a wrong line in a program's settings.
 
 ## A database password, held outside (24 November 2026)
@@ -375,21 +375,21 @@ databases, so the password itself never crosses the connection and no swap can w
   The placeholder sent straight to the server was refused.
 - **It needs no certificate the computer trusts in the usual case.** psql connected with
   `sslmode=disable` and with `require`, the mode hosted databases print in their connection
-  strings, which encrypts without checking the certificate. `verify-full` needs Skerne's authority,
+  strings, which encrypts without checking the certificate. `verify-full` needs Ravine's authority,
   as HTTPS does.
 - **It costs channel binding.** A client that demands it (`channel_binding=require`) was refused,
-  because PgBouncer 1.22 does not offer it to its clients. Skerne's own end of the protocol would
+  because PgBouncer 1.22 does not offer it to its clients. Ravine's own end of the protocol would
   have to offer it to keep such a client working.
-- **It is a proxy of a whole protocol, not a swap.** Skerne keeps one connection to the server for
+- **It is a proxy of a whole protocol, not a swap.** Ravine keeps one connection to the server for
   each connection from the computer, and must answer the start-up, the cancel requests and the
   errors itself. PgBouncer does all of it, in session mode, so it could serve as the part that
-  ends PostgreSQL, or show what Skerne's own needs to do.
+  ends PostgreSQL, or show what Ravine's own needs to do.
 - **Redis needs only a swap.** Its password travels as it is, in the `AUTH` command (or `HELLO`).
   A stand-in that swapped the placeholder in the command stream worked for redis-cli 7.0,
   redis-py 8.2, ioredis 6.1 and node-redis 6.4, in both versions of the protocol. The swap has to
   fix the length written before the value, since the protocol counts bytes, unless the placeholder
   has the real value's length (the shaped placeholder above). Under TLS (`rediss://`, as hosted
-  Redis gives) Skerne ends TLS first, as for HTTPS.
+  Redis gives) Ravine ends TLS first, as for HTTPS.
 
 - **MySQL is ended the same way, in 200 lines.** MySQL 8.0's default sign-in
   (`caching_sha2_password`) also proves the password by a challenge. A stand-in written for the
@@ -401,7 +401,7 @@ databases, so the password itself never crosses the connection and no swap can w
   the stand-in's, or a cancel (`KILL QUERY <id>`, what the CLI sends on Ctrl-C) stops someone
   else's query. Given the real number, a cancel through the stand-in stopped the right query. A
   client that requires TLS (`--ssl-mode=REQUIRED`) refused the stand-in, which offered none; as
-  for PostgreSQL, Skerne would offer TLS with its own certificate there.
+  for PostgreSQL, Ravine would offer TLS with its own certificate there.
 
 What I would add to the answer: PostgreSQL and MySQL passwords can be held outside by a boundary
 that ends the protocol, and Redis passwords by a swap, which takes the common databases off the
@@ -434,10 +434,10 @@ What this shows:
   each request as AWS does, so it needs signing again at the boundary. Sentry's key is public by
   design, so its copy in a compressed body matters less, but it shows that a placeholder can travel
   in a body the swap does not decode.
-- **Stripe's Python SDK refused Skerne's certificate.** It ships its own list of authorities and
+- **Stripe's Python SDK refused Ravine's certificate.** It ships its own list of authorities and
   reads no variable; only code that sets `stripe.ca_bundle_path` makes it trust another. With
   that set, its key went in plain in `Authorization`. Stripe is among the APIs agents call most,
-  so this is the clearest case of a program that fails on a host Skerne reads
+  so this is the clearest case of a program that fails on a host Ravine reads
   (`ending-the-encrypted-connection`).
 
 The scripts are in the project files, `research/2026-11-24-where-secrets-travel`.
@@ -450,20 +450,20 @@ kubeconfig, which holds both the way to sign in and the cluster's own authority.
 - **A kubeconfig pins the cluster's authority.** The Python `kubernetes` client 37.0 refused a
   stand-in API server whose certificate the system store trusted, because the kubeconfig named
   another authority, as every cluster's does. With the kubeconfig naming the stand-in's authority,
-  it connected. So Skerne cannot read or hold a cluster's API calls, nor swap a token in them, unless
-  the computer's kubeconfig names Skerne's authority. Skerne can arrange that when the kubeconfig is
-  brought in as a secret: the computer gets a copy with Skerne's authority and placeholders, and
-  Skerne checks the real cluster against the real authority. kubectl was not tried; downloading it
+  it connected. So Ravine cannot read or hold a cluster's API calls, nor swap a token in them, unless
+  the computer's kubeconfig names Ravine's authority. Ravine can arrange that when the kubeconfig is
+  brought in as a secret: the computer gets a copy with Ravine's authority and placeholders, and
+  Ravine checks the real cluster against the real authority. kubectl was not tried; downloading it
   was not allowed on the test machine.
 - **An EKS token can be signed again.** The token `aws eks get-token` makes is a presigned AWS
   request to STS, wrapped in base64, that also signs the cluster's name. It crosses the boundary
   as a bearer token to the cluster, not as a request to AWS. Made with a placeholder key, unwrapped,
   signed again with the real key and wrapped again, it was byte for byte the token the real key
-  makes at the same second. So the AWS re-signing above extends to EKS, once Skerne knows the shape.
+  makes at the same second. So the AWS re-signing above extends to EKS, once Ravine knows the shape.
 - **A client certificate in a kubeconfig** (kind, k3s and some managed clusters) proves the key in
   the TLS handshake, so it cannot be swapped; the boundary presents the real one itself. Tried with
   a stand-in API server that required a client certificate from its own authority: the computer's
-  kubeconfig held a self-made placeholder certificate and key, and Skerne's authority for the
+  kubeconfig held a self-made placeholder certificate and key, and Ravine's authority for the
   server. A boundary stand-in ended the computer's TLS, accepted only the placeholder certificate,
   and opened its own TLS to the cluster with the real certificate. The Python `kubernetes` client
   37.0 listed the namespaces, and the server saw the real user; the placeholder sent straight to
@@ -473,8 +473,8 @@ kubeconfig, which holds both the way to sign in and the cluster's own authority.
   3.13 as the boundary's own client, the strict check noted in
   `ending-the-encrypted-connection`.
 
-What I would add to the answer: a secret can be a whole file Skerne rewrites for the computer (a
-kubeconfig with placeholders and Skerne's authority), not only a value. The scripts are in the
+What I would add to the answer: a secret can be a whole file Ravine rewrites for the computer (a
+kubeconfig with placeholders and Ravine's authority), not only a value. The scripts are in the
 project files, `research/2026-11-24-kubernetes`.
 
 ## A placeholder stored as another service's secret (24 November 2026)
@@ -496,7 +496,7 @@ OPENAI_API_KEY` (gh 2.89) against a stand-in for GitHub's API:
   (`PUT …/actions/secrets/OPENAI_API_KEY`).
 
 What I would add to the answer: a request that stores a secret in another service is a moment to
-tell you, or to ask. Skerne can recognise the known ones by their address, and name the secret.
+tell you, or to ask. Ravine can recognise the known ones by their address, and name the secret.
 Asked, it could store the real value itself: for GitHub it would seal the real value with the
 public key it saw in the reply before. That puts your key in a second place, which is your call,
 not the agent's. The script is in the project files, `research/2026-11-24-secret-stored-elsewhere`.
@@ -530,7 +530,7 @@ Two products for agents read in this research bind a secret more narrowly. One i
 on a request that matches a method and a path, such as `POST /v1/messages`, and answers anything
 else on that host with a refusal. Another can also pin the model a request names. `secret-limits` already
 limits a secret to requests that only read. Binding to a path goes one step further. It
-needs the request to be read, which Skerne already does on a host that gets a secret
+needs the request to be read, which Ravine already does on a host that gets a secret
 (`ending-the-encrypted-connection`). What is to find out is the cost: how a person writes such a
 binding without breaking the agent program, and which programs call more paths than they need.
 
@@ -552,7 +552,7 @@ holding only its placeholder. The answer's sentence "No proxy is configured insi
 is swapped in by the boundary, whichever way the computer's requests reach it."
 
 The same run needed one placeholder per secret and per computer. #377 gives every computer the same
-one, `placeholder-not-a-key`. With that, Skerne cannot tell which computer's placeholder arrived, and
+one, `placeholder-not-a-key`. With that, Ravine cannot tell which computer's placeholder arrived, and
 #374's check that a key was given to this computer passes any computer's. The placeholder must also
 keep the shape programs read: Claude Code tells a key (`sk-ant-api03-…`) from a sign-in
 (`sk-ant-oat01-…`) by it, and Azure's tokens must be JWTs.
@@ -577,10 +577,10 @@ your own. Both go to `api.anthropic.com`, and a request carrying `placeholder-no
 which one it means. The boundary of #395 sent the first key and recorded both as used. #395's own
 test settings gave both computers the same Azure placeholder, and a request from one computer with
 the other's placeholder reached Azure with the real token. Now the boundary refuses to start when two
-placeholders are equal, or when one contains another or a value. It also refuses a placeholder Skerne
+placeholders are equal, or when one contains another or a value. It also refuses a placeholder Ravine
 gave another computer on every host it reads. Before, only #374's check on model hosts refused it.
 
-Skerne makes each placeholder when a secret is added to a computer. It keeps the value's known prefix
+Ravine makes each placeholder when a secret is added to a computer. It keeps the value's known prefix
 (`sk-ant-api03-`), its length and the kind of each character, and replaces the rest at random, with
 at least 96 random bits. A JWT keeps its header and claims and gets a new signature, since programs
 decode Azure's tokens (#379). #395 wrote that Claude Code tells a key from a sign-in by its
@@ -597,7 +597,7 @@ An agent's part, 2 December 2026, from `research/2026-12-01-boundary-secrets-lin
 `research/2026-12-01-boundary-oauth-tla-counter-audit` and
 `research/2026-12-01-plan-and-threat-model-audit`.
 
-- The built placeholder is `skerne-secret-<id>`, the same in every computer (`protocol/api.zig`),
+- The built placeholder is `ravine-secret-<id>`, the same in every computer (`protocol/api.zig`),
   while the answer says each secret has its own placeholder in each computer. With one per
   computer, a fork breaks: its disk holds the parent's placeholder in every `.env`,
   `~/.config/gh/hosts.yml` or MCP config, and once the secret is attached to the fork its helper

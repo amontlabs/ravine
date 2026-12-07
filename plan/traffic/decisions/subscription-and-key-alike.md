@@ -1,8 +1,8 @@
-# Does a subscription sign-in change how Skerne reads traffic
+# Does a subscription sign-in change how Ravine reads traffic
 
 polarzero said this, on 18 November 2026.
 
-- What is specific to a subscription: `provider-sees-skernes-connection`.
+- What is specific to a subscription: `provider-sees-ravines-connection`.
 
 ## How Claude Code sends each kind (24 November 2026)
 

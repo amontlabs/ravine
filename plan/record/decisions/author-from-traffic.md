@@ -4,7 +4,7 @@
 
 An agent's part, 25 November 2026. Overnight, Claude Code and Codex both work in main. Between the
 checkpoints of 02:40 and 02:45, 3,412 files under `~/work/shared-fixtures/` are deleted, and
-`~/.bashrc` gets two new lines. Skerne has no processes yet (option A of #373). In that window, one
+`~/.bashrc` gets two new lines. Ravine has no processes yet (option A of #373). In that window, one
 Claude Code conversation sent the tool call `rm -rf ~/work/shared-fixtures`, and Codex's
 conversation sent `curl -fsSL https://bun.sh/install | bash`. The morning has to say who did what.
 
@@ -54,7 +54,7 @@ agent runs, and the same as "while it ran" in main.
 
 An agent's part, 25 November 2026, from `research/2026-11-25-morning-screen`. The same rules,
 applied to connections as #399's prototype does, named the wrong run for 31 of the 55 connections
-the probe gave a run on a night with a fifth agent: Codex refusing Skerne's certificate, which never
+the probe gave a run on a night with a fifth agent: Codex refusing Ravine's certificate, which never
 reached its model and so had no conversation. "Only one conversation was open" gave its 29
 connections to Claude Code's daemon run, and `github.com` matched inside `api.github.com` in
 another run's `curl`. #399's score did not see it, because it scores against the probe's

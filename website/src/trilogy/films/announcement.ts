@@ -2,7 +2,7 @@ import { createAnnouncementStage } from '../sculpture/announcement';
 import type { FilmModule, SceneMeta, StageEngineApi, SubtitleCue, TimelineData } from '../types';
 
 export const ANNOUNCEMENT_TIMELINE: TimelineData = {
-  title: 'Skerne · Announcement',
+  title: 'Ravine · Announcement',
   scenes: [
     {
       index: 0,
@@ -16,10 +16,10 @@ export const ANNOUNCEMENT_TIMELINE: TimelineData = {
           index: 0,
           text: 'People approve 95% of agent prompts, then turn them off. Instructions get silently ignored. Auto-mode gets tricked, and same-machine hooks break.',
           start: 0.15,
-          end: 10.63,
+          end: 10.87,
           localStart: 0.15,
-          localEnd: 10.63,
-          duration: 10.48,
+          localEnd: 10.87,
+          duration: 10.72,
         },
         {
           index: 1,
@@ -37,12 +37,12 @@ export const ANNOUNCEMENT_TIMELINE: TimelineData = {
       id: 'flip',
       title: 'Control moves outside',
       start: 17.46,
-      end: 30.98,
-      duration: 13.52,
+      end: 31.06,
+      duration: 13.6,
       lines: [
         {
           index: 0,
-          text: 'Skerne moves control outside.',
+          text: 'Ravine moves control outside.',
           start: 17.64,
           end: 19.76,
           localStart: 0.18,
@@ -51,12 +51,12 @@ export const ANNOUNCEMENT_TIMELINE: TimelineData = {
         },
         {
           index: 1,
-          text: 'Your usual agents get isolated macOS or Linux computers with sudo and their own screen. Nothing they run can reach your machine, your local network, or turn Skerne off.',
+          text: 'Your usual agents get isolated macOS or Linux computers with sudo and their own screen. Nothing they run can reach your machine, your local network, or turn Ravine off.',
           start: 19.96,
-          end: 30.6,
+          end: 30.68,
           localStart: 2.5,
-          localEnd: 13.14,
-          duration: 10.64,
+          localEnd: 13.22,
+          duration: 10.72,
         },
       ],
     },
@@ -64,27 +64,27 @@ export const ANNOUNCEMENT_TIMELINE: TimelineData = {
       index: 2,
       id: 'edge',
       title: 'Keys, boundary and outside record',
-      start: 30.98,
-      end: 47.38,
-      duration: 16.4,
+      start: 31.06,
+      end: 47.7,
+      duration: 16.64,
       lines: [
         {
           index: 0,
           text: 'Real keys never enter. Agents see only placeholders, swapped outside strictly for allowed services.',
-          start: 31.16,
-          end: 38.08,
+          start: 31.24,
+          end: 38.28,
           localStart: 0.18,
-          localEnd: 7.1,
-          duration: 6.92,
+          localEnd: 7.22,
+          duration: 7.04,
         },
         {
           index: 1,
           text: 'Rules and extensions act on traffic going out or coming back. Disk changes and network calls land in an outside record nothing inside can edit.',
-          start: 38.28,
-          end: 47,
-          localStart: 7.3,
-          localEnd: 16.02,
-          duration: 8.72,
+          start: 38.44,
+          end: 47.32,
+          localStart: 7.38,
+          localEnd: 16.26,
+          duration: 8.88,
         },
       ],
     },
@@ -92,61 +92,61 @@ export const ANNOUNCEMENT_TIMELINE: TimelineData = {
       index: 3,
       id: 'scale',
       title: 'Rewind, forks and primitives',
-      start: 47.38,
-      end: 59.26,
-      duration: 11.88,
+      start: 47.7,
+      end: 59.42,
+      duration: 11.72,
       lines: [
         {
           index: 0,
           text: 'One click rewinds the whole computer or forks parallel runs.',
-          start: 47.56,
-          end: 51.84,
+          start: 47.88,
+          end: 52.08,
           localStart: 0.18,
-          localEnd: 4.46,
-          duration: 4.28,
+          localEnd: 4.38,
+          duration: 4.2,
         },
         {
           index: 1,
           text: 'Isolated extensions run on deterministic primitives, where only your rules or you can allow access.',
-          start: 52.04,
-          end: 58.92,
-          localStart: 4.66,
-          localEnd: 11.54,
-          duration: 6.88,
+          start: 52.28,
+          end: 59.08,
+          localStart: 4.58,
+          localEnd: 11.38,
+          duration: 6.8,
         },
       ],
     },
     {
       index: 4,
       id: 'close',
-      title: 'Skerne',
-      start: 59.26,
-      end: 62.76,
+      title: 'Ravine',
+      start: 59.42,
+      end: 62.92,
       duration: 3.5,
       lines: [],
     },
   ],
-  totalDuration: 62.76,
-  audioDuration: 63.21,
+  totalDuration: 62.92,
+  audioDuration: 63.37,
 };
 
 export const ANNOUNCEMENT_SUBTITLES: SubtitleCue[] = [
   {
     index: 1,
     start: 0.15,
-    end: 4.75,
+    end: 4.79,
     text: 'People approve 95% of agent prompts, then turn them off.',
   },
   {
     index: 2,
-    start: 4.95,
-    end: 7.23,
+    start: 5.03,
+    end: 7.31,
     text: 'Instructions get silently ignored.',
   },
   {
     index: 3,
-    start: 7.43,
-    end: 10.63,
+    start: 7.51,
+    end: 10.87,
     text: 'Auto-mode gets tricked, and same-machine hooks break.',
   },
   {
@@ -165,66 +165,66 @@ export const ANNOUNCEMENT_SUBTITLES: SubtitleCue[] = [
     index: 6,
     start: 17.64,
     end: 19.76,
-    text: 'Skerne moves control outside.',
+    text: 'Ravine moves control outside.',
   },
   {
     index: 7,
     start: 19.96,
-    end: 23,
+    end: 23.08,
     text: 'Your usual agents get isolated macOS or Linux',
   },
   {
     index: 8,
-    start: 23.16,
-    end: 25.64,
+    start: 23.24,
+    end: 25.76,
     text: 'computers with sudo and their own screen.',
   },
   {
     index: 9,
-    start: 25.88,
-    end: 30.6,
-    text: 'Nothing they run can reach your machine, your local network, or turn Skerne off.',
+    start: 26.04,
+    end: 30.68,
+    text: 'Nothing they run can reach your machine, your local network, or turn Ravine off.',
   },
   {
     index: 10,
-    start: 31.16,
-    end: 33.04,
+    start: 31.24,
+    end: 33,
     text: 'Real keys never enter.',
   },
   {
     index: 11,
-    start: 33.24,
-    end: 38.08,
+    start: 33.32,
+    end: 38.28,
     text: 'Agents see only placeholders, swapped outside strictly for allowed services.',
   },
   {
     index: 12,
-    start: 38.28,
-    end: 42.08,
+    start: 38.44,
+    end: 42.12,
     text: 'Rules and extensions act on traffic going out or coming back.',
   },
   {
     index: 13,
-    start: 42.28,
-    end: 47,
+    start: 42.44,
+    end: 47.32,
     text: 'Disk changes and network calls land in an outside record nothing inside can edit.',
   },
   {
     index: 14,
-    start: 47.56,
-    end: 51.84,
+    start: 47.88,
+    end: 52.08,
     text: 'One click rewinds the whole computer or forks parallel runs.',
   },
   {
     index: 15,
-    start: 52.04,
-    end: 55.4,
+    start: 52.28,
+    end: 55.56,
     text: 'Isolated extensions run on deterministic primitives,',
   },
   {
     index: 16,
-    start: 55.52,
-    end: 58.92,
+    start: 55.68,
+    end: 59.08,
     text: 'where only your rules or you can allow access.',
   },
 ];
@@ -234,7 +234,7 @@ function makeFallbackScene(host: HTMLElement, meta: SceneMeta, E: StageEngineApi
   host.innerHTML = `
     <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;padding:120px;text-align:center;">
       <div class="st-mono" style="font-size:20px;letter-spacing:0.12em;text-transform:uppercase;color:var(--st-muted);">${meta.title}</div>
-      <div style="max-width:1180px;font-family:var(--sans);font-size:38px;line-height:1.35;color:var(--st-ink);">${meta.lines.map((l) => l.text).join(' ') || 'Skerne · Free and open source'}</div>
+      <div style="max-width:1180px;font-family:var(--sans);font-size:38px;line-height:1.35;color:var(--st-ink);">${meta.lines.map((l) => l.text).join(' ') || 'Ravine · Free and open source'}</div>
     </div>
   `;
   return () => {
@@ -254,8 +254,8 @@ export const announcementFilm: FilmModule = {
   poster(host: HTMLElement, E: StageEngineApi) {
     host.innerHTML = `
       <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;">
-        ${E.SKERNE_MARK(76)}
-        <div class="st-mono" style="font-size:22px;letter-spacing:0.08em;text-transform:uppercase;color:var(--st-muted);">Skerne · Announcement</div>
+        ${E.RAVINE_MARK(76)}
+        <div class="st-mono" style="font-size:22px;letter-spacing:0.08em;text-transform:uppercase;color:var(--st-muted);">Ravine · Announcement</div>
       </div>
     `;
   },

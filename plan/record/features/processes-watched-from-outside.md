@@ -3,8 +3,8 @@
 ## The choice
 
 An agent's part, 22 November 2026. Today the list of commands that ran in main is told by a part of
-Skerne inside main, and an agent with full access can interfere with it. Watching from outside would
-make that list something Skerne saw itself, which a rule could then read.
+Ravine inside main, and an agent with full access can interfere with it. Watching from outside would
+make that list something Ravine saw itself, which a rule could then read.
 
 The options:
 

@@ -12,6 +12,6 @@ The options:
   runs and accepts a person's key, as SSH does. It costs a user without such a network a step
   before reaching main from outside home.
 - A relay run by Amont Labs. It costs a server, and every byte between the user and main through it,
-  against `what-skerne-sends-home`.
+  against `what-ravine-sends-home`.
 
 Recommended: the user's own private network.

@@ -14,7 +14,7 @@ The options:
 - A total only. It costs the whole 50 dollars before anything ends the loop, and no way to say "at
   most 5 dollars an hour, 50 in all".
 
-Recommended: a total and a rate. A rate catches a runaway early, and Skerne knows when each call
+Recommended: a total and a rate. A rate catches a runaway early, and Ravine knows when each call
 happens as exactly as what it costs.
 
 ## Notes

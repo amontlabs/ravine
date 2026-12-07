@@ -1,19 +1,19 @@
-# Skerne website
+# Ravine website
 
-The public site at [skerne.dev](https://skerne.dev), built with Vite. It has two pages:
+The public site at [ravine.amontlabs.com](https://ravine.amontlabs.com), built with Vite. It has two pages:
 
-- **Home** (`index.html`, `src/style.css`, `src/home.ts`, `src/trilogy/`): inside the site's hairline frame (`.page-shell`, `.joint` rows, shared with the Workshop), the headline and pitch above the walkthrough stage (`Product overview` 2:41, `Technical overview` 4:21); then today vs. with Skerne side by side with inline links to the four primitives (`Computers`, `Outside record`, `Rules & secrets`, `Rewind & forks`) joined by one spine into `Small composable core, isolated extensions`; then the closing link to the Workshop and the development notice above a flush closing footer. Nothing on the home page is read from the plan.
+- **Home** (`index.html`, `src/style.css`, `src/home.ts`, `src/trilogy/`): inside the site's hairline frame (`.page-shell`, `.joint` rows, shared with the Workshop), the headline and pitch above the walkthrough stage (`Product overview` 2:40, `Technical overview` 4:23); then today vs. with Ravine side by side with inline links to the four primitives (`Computers`, `Outside record`, `Rules & secrets`, `Rewind & forks`) joined by one spine into `Small composable core, isolated extensions`; then the closing link to the Workshop and the development notice above a flush closing footer. Nothing on the home page is read from the plan.
   - The hero walkthroughs render as live Light/Dark geometric sculpture canvases synced to stereo audio in `public/audio/`, shareable via `?watch=overview` and `?watch=architecture`. A standalone 1:03 `announcement` cut lives alongside them for offline export. Regenerate narration audio and exact timings from `scripts/trilogy-scripts.json` via `ELEVENLABS_API_KEY=... npm --prefix website run build-audio -- overview --sync-ts`, and export standalone 1080p MP4s with `npm --prefix website run export-video -- <overview|architecture|announcement>`.
   - After changing the home page, with the dev server running, run `npm --prefix website run home-check` (`npm test` does not run it). It checks that the hero stage (`[data-video-stage]`) fits above the fold across Firefox, Chromium, and WebKit.
-- **Workshop** (`workshop/index.html`, `src/workshop/`), at [skerne.dev/workshop](https://skerne.dev/workshop): public showcase of Skerne's architecture, capabilities, technical guarantees, and community proposals across two views:
+- **Workshop** (`workshop/index.html`, `src/workshop/`), at [ravine.amontlabs.com/workshop](https://ravine.amontlabs.com/workshop): public showcase of Ravine's architecture, capabilities, technical guarantees, and community proposals across two views:
   1. **Product**: live interactive particle sculpture (`SculptureMap.tsx`, reusing the home page's `src/trilogy/sculpture/` engine, with a `1440×620` desktop layout and a `680×620` compact mobile layout) paired with an attached 7-area rail (`01 Computers`, `02 Record`, `03 Rules & secrets`, `04 Checkpoints & forks`, `05 Extensions`, `06 App & CLI`, `07 Engine & checks`); below it sits the searchable Capabilities grid (`All`, `Built`, `Proposed`) with focused area drill-down and community feature proposals (`workshop:suggestion`).
   2. **Technical**: the Guarantees ledger (`Validated` / `Not yet` / `All`) linking directly to verification files on GitHub, and searchable Decisions & technical proposals (`Open`, `Decided`, `Proposed` via `workshop:technical`).
   Anyone signed in with GitHub can upvote, comment on any feature, decision, or proposal, and submit feature or technical proposals via `+ Propose`. Decisions are taken by the owner outside the browser (`plan take` / `plan drop`); the Workshop never commits to the repository.
 - **Films** (`/films/<id>/`, made by `scripts/films.mjs`): standalone film player pages. See [Films](#films).
 
-Shared files: `src/site.css` (tokens, the frame, header, footer, buttons, theme switch), `public/theme.js` (first-paint light/dark/System theme), `public/fonts/` (self-hosted IBM Plex Serif Italic, Sans, and Mono, with local fallback faces sized to Plex's metrics so the swap moves nothing), and `public/favicon.svg` (the Fault Interlock mark).
+Shared files: `src/site.css` (tokens, the frame, header, footer, buttons, theme switch), `public/theme.js` (first-paint light/dark/System theme), `public/fonts/` (self-hosted IBM Plex Serif Italic, Sans, and Mono, with local fallback faces sized to Plex's metrics so the swap moves nothing), and `public/favicon.svg` (the Overhang r mark).
 
-Colours carry one meaning each, in both themes: Signal Vermilion (`--accent`) is Skerne and its outside control (the mark's lower slab, the playhead, the selection edge, the control's bead) and is never drawn thinner than 1.9 px; amber (`--warn`) waits for you (a hold, a gap, a host seen for the first time); carmine (`--bad`) is wrong or denied; emerald (`--ok`) is running, passed or validated; indigo (`--opinion`) is an opinion or an extension. Primary buttons are ink.
+Colours carry one meaning each, in both themes: Clay (`--accent`) is Ravine and its outside control (the mark's lower slab, the playhead, the selection edge, the control's bead) and is never drawn thinner than 1.9 px; amber (`--warn`) waits for you (a hold, a gap, a host seen for the first time); carmine (`--bad`) is wrong or denied; emerald (`--ok`) is running, passed or validated; indigo (`--opinion`) is an opinion or an extension. Primary buttons are ink.
 
 ## Run locally
 
@@ -58,8 +58,8 @@ Shareable URL hashes (`routes.ts`):
 
 ## Storage & API
 
-GitHub issues of `amontlabs/skerne` are the Workshop's only storage:
-- `workshop:entry` — thread opened by the bot on the first comment or 👍 for a plan entry, carrying `<!-- skerne-entry: <id> -->`.
+GitHub issues of `amontlabs/ravine` are the Workshop's only storage:
+- `workshop:entry` — thread opened by the bot on the first comment or 👍 for a plan entry, carrying `<!-- ravine-entry: <id> -->`.
 - `workshop:suggestion` — feature proposal opened by a signed-in visitor.
 - `workshop:technical` — technical proposal opened by a signed-in visitor.
 
@@ -110,12 +110,12 @@ npm --prefix website run build:vercel   # static site + API function in .vercel/
 
 ## The GitHub App
 
-Create a public GitHub App ("Skerne Workshop") with callback `https://skerne.dev/api/workshop/callback`, expiring user authorization tokens enabled, webhooks inactive, and repository permissions:
+Create a public GitHub App ("Ravine Workshop") with callback `https://ravine.amontlabs.com/api/workshop/callback`, expiring user authorization tokens enabled, webhooks inactive, and repository permissions:
 - **Issues**: Read and write
 - **Metadata**: Read-only
 - Nothing else (`Contents` write is not needed).
 
-Install it only on `amontlabs/skerne`. Ensure the repository has labels `workshop:entry`, `workshop:suggestion`, and `workshop:technical` (`workshop doctor` in [`tools/workshop`](../tools/workshop/README.md) checks credentials, permissions, and all three labels).
+Install it only on `amontlabs/ravine`. Ensure the repository has labels `workshop:entry`, `workshop:suggestion`, and `workshop:technical` (`workshop doctor` in [`tools/workshop`](../tools/workshop/README.md) checks credentials, permissions, and all three labels).
 
 ## Environment variables
 
@@ -128,8 +128,8 @@ Set in Vercel (**Production** only, marked Sensitive):
 | `WORKSHOP_CLIENT_SECRET` | App client secret. |
 | `WORKSHOP_PRIVATE_KEY` | App PEM private key (`\n` escapes allowed). |
 | `WORKSHOP_SESSION_SECRET` | 32 random bytes in standard base64 (`openssl rand -base64 32`). |
-| `WORKSHOP_REPO` | Optional, default `amontlabs/skerne`. |
-| `WORKSHOP_SITE_ORIGIN` | Optional, default `https://skerne.dev`. |
+| `WORKSHOP_REPO` | Optional, default `amontlabs/ravine`. |
+| `WORKSHOP_SITE_ORIGIN` | Optional, default `https://ravine.amontlabs.com`. |
 
 ## Security properties
 

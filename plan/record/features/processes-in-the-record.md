@@ -8,7 +8,7 @@ know which command it is, what started it, and how it ended.
 The options:
 
 - Build it (recommended). The commands a Linux computer ran—plus live file mutations (including
-  `tmpfs` and short-lived files) and socket events—are in the record from Skerne's built-in kernel
+  `tmpfs` and short-lived files) and socket events—are in the record from Ravine's built-in kernel
   ring (`processes-from-inside-linux`), each with parent, sampled processor and memory use, exit
   status and exact keys to join outside facts. They remain reports (unverified, never read by
   rules), and macOS computers get Endpoint Security reports after MVP (`processes-from-inside-macos`,
@@ -21,7 +21,7 @@ happened.
 
 ## An agent's notes (21 November 2026)
 
-From polarzero's list of smaller features, where most are extensions (`what-ships-with-skerne`).
+From polarzero's list of smaller features, where most are extensions (`what-ships-with-ravine`).
 
 - For `stopping-a-run`, `memory-and-cpu-per-run` and `stuck-run-alert`, the record needs, per run,
   the tree of processes it started and the memory and CPU each used over time. The command and

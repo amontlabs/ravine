@@ -60,4 +60,4 @@ awk '
     }
     exit failed
   }
-' "$here/skerne-arm64.config" "$1"
+' "$here/ravine-arm64.config" "$1"

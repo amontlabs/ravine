@@ -1,6 +1,6 @@
 # The plan
 
-The plan is the design of Skerne, kept as small files: its vocabulary, what must always be true of
+The plan is the design of Ravine, kept as small files: its vocabulary, what must always be true of
 it, the questions about it, and the features to build. The Workshop shows these files on the
 site. The owner says yes or no to each question and each feature in a conversation, where the
 agent writes the answer with `plan take` or `plan drop`.
@@ -12,7 +12,7 @@ is next, and `plan show <id>` prints one item with everything that applies to it
 
 ```
 plan/
-  PRODUCT.md            what Skerne is for, and what is true of every part of it
+  PRODUCT.md            what Ravine is for, and what is true of every part of it
   words.json            the words
   principles.json       the principles
   properties.json       the properties of the whole product
@@ -33,8 +33,8 @@ plan/
 | File | One item is | Example |
 |---|---|---|
 | `words.json` | a word: the one name of a concept, and what it means | `main` means "One long-lived computer where your agents work." |
-| `principles.json` | a principle: a sentence that every addition to Skerne must respect, and the question it asks about an addition | `less-sure-less-power` says "The less sure the trigger, the less it may do." It asks "What triggers it: you, a fact, or something less sure?" |
-| `properties.json` | a property: a sentence that is always true of Skerne, and how that is checked | `rule-reads-only-facts` says "A rule reads only facts." A simulator checks it. |
+| `principles.json` | a principle: a sentence that every addition to Ravine must respect, and the question it asks about an addition | `less-sure-less-power` says "The less sure the trigger, the less it may do." It asks "What triggers it: you, a fact, or something less sure?" |
+| `properties.json` | a property: a sentence that is always true of Ravine, and how that is checked | `rule-reads-only-facts` says "A rule reads only facts." A simulator checks it. |
 
 A list holds only what the owner said yes to, and all of it is in force. Nothing in a list is a
 draft.
@@ -45,15 +45,15 @@ The tool and the rest of this page call an item of a list a **statement**.
 
 | Kind | One is | Example |
 |---|---|---|
-| Decision | one question about Skerne, and its answer once it has one | `main-and-its-agents` asks "Where do the user's agents work?" |
-| Feature | one thing Skerne does, to build | `linux-desktop`: "A desktop in Linux computers." |
+| Decision | one question about Ravine, and its answer once it has one | `main-and-its-agents` asks "Where do the user's agents work?" |
+| Feature | one thing Ravine does, to build | `linux-desktop`: "A desktop in Linux computers." |
 
 Each decision and each feature is one file, named by its id. The tool and the rest of this page
 call either one an **entry**. An entry may have notes beside it, in `<id>.md`. They are plain
 prose: where the entry comes from, the options, what was found, and the owner's own words. Each
 part of the notes says whether it is the owner's or an agent's. A part that does not say is an
 agent's. The Workshop shows the notes to every visitor, so they name the owner by GitHub name,
-polarzero, and never write "the owner". "You" in them is the user of Skerne, never the owner.
+polarzero, and never write "the owner". "You" in them is the user of Ravine, never the owner.
 
 The notes of an entry the owner has yet to decide start with a section `## The choice`. It gives
 one real case, the options with what each costs, and the option recommended. The recommended
@@ -118,7 +118,7 @@ verdict sets it. The word then has the meaning that decision gives it.
 | `drop` | `plan drop <id>` | No to what the entry showed. A no does not say what should be true instead. The entry stays in its file, and the tool skips it. |
 
 - A verdict is written only by these two commands, and only when the owner said so. The one exception is an
-  entry about how Skerne is built: agents decide those, as `owners-part-on-engine` says, and write
+  entry about how Ravine is built: agents decide those, as `owners-part-on-engine` says, and write
   the verdict with `plan take <id> --by agents` or `plan drop <id> --by agents`. The entry then
   holds `"by": "agents"` beside its verdict, and the commit is named `Agents: take <id>` or
   `Agents: drop <id>`. Only agents use `--by agents`, and only for such an entry.
@@ -282,7 +282,7 @@ These keys hold ids of other items, or paths. The check refuses an id that does 
 | `adds` | a taken decision or feature | statements | The statements in force that its take wrote into the lists. |
 | `keeps` | a feature | properties | The properties it must not break. |
 | `from` | a property | one principle | The principle the property follows from. The check notes a property that has none. |
-| `at` | a property | paths of files | The files of its checks, once they exist. Skerne promises a property in public only when its checks pass. |
+| `at` | a property | paths of files | The files of its checks, once they exist. Ravine promises a property in public only when its checks pass. |
 
 ### States
 

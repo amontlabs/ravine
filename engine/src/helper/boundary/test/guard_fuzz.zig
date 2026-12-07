@@ -21,7 +21,7 @@ const decode = proto.decode;
 const match = proto.match;
 const zstd_blocks = @import("../zstd_blocks.zig");
 
-extern fn skerne_bench_compress(kind: c_int, in: [*]const u8, in_len: usize, out: [*]u8, out_cap: usize, flush_every: usize) usize;
+extern fn ravine_bench_compress(kind: c_int, in: [*]const u8, in_len: usize, out: [*]u8, out_cap: usize, flush_every: usize) usize;
 
 const gpa = std.testing.allocator;
 
@@ -127,7 +127,7 @@ fn fuzz(runs: u64, seed: u64, fixed: bool) ![codings.len]Tally {
         const coding = codings[ci];
         const flush: usize = if (r.boolean()) 0 else 64 + r.uintLessThan(usize, 20_000);
         try coded_buf.resize(gpa, body.items.len + body.items.len / 2 + 4096);
-        const coded_len = skerne_bench_compress(coding.kind, body.items.ptr, body.items.len, coded_buf.items.ptr, coded_buf.items.len, flush);
+        const coded_len = ravine_bench_compress(coding.kind, body.items.ptr, body.items.len, coded_buf.items.ptr, coded_buf.items.len, flush);
         if (coded_len == 0) continue;
         const coded = coded_buf.items[0..coded_len];
         const piece: usize = switch (r.uintLessThan(u8, 3)) {

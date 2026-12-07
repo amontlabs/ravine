@@ -170,7 +170,7 @@ func TestBindingAvoidsATunnelRoute(t *testing.T) {
 	}
 }
 
-// The Control function on a real net.Dialer, as gvproxy's forwarders and Skerne's boundary would
+// The Control function on a real net.Dialer, as gvproxy's forwarders and Ravine's boundary would
 // use it, to an address this Mac routes through a tunnel.
 func TestDialerBindsToTheDefaultRoute(t *testing.T) {
 	dst := tunnelRouted(t)

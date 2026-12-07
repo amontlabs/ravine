@@ -15,7 +15,7 @@
 //! taken out of, a tick, then stopped and opened again; the client, its read client and its C
 //! interface opened with no engine; a client's call, read of the whole state and read against a
 //! live engine, after which the same client must carry on as if nothing had failed; and the
-//! `skerne` command against a live engine: its reads of the status, the whole state, rows, pages,
+//! `ravine` command against a live engine: its reads of the status, the whole state, rows, pages,
 //! the record of a computer and the engine's own, a receipt and its exports, and a mutating call,
 //! each with nothing leaked, its JSON lines whole, the engine's events moved by what it carried
 //! out alone, never an unknown outcome, and the command run again unfailed after. The server's
@@ -34,7 +34,7 @@ const recorder = @import("recorder");
 const receipts = @import("receipts");
 const loop = @import("loop");
 const client_mod = @import("client");
-const skerne = @import("skerne_client");
+const ravine = @import("ravine_client");
 const drivers = @import("drivers");
 const support = @import("support");
 const command = @import("command");
@@ -431,7 +431,7 @@ test "the runtime: a start, every input that allocates, a stop and a start again
 
 fn clientWithNoEngine(gpa: std.mem.Allocator) !void {
     var tmp_buf: sys.PathBuf = undefined;
-    const data = try sys.pathZ(&tmp_buf, "/tmp/skerne-oom-none-{d}", .{std.c.getpid()});
+    const data = try sys.pathZ(&tmp_buf, "/tmp/ravine-oom-none-{d}", .{std.c.getpid()});
     const c = client_mod.Client.open(gpa, data, .{ .retries = 0, .io_timeout_ms = 100 }) catch |err| switch (err) {
         error.EngineUnreachable => null,
         error.OutOfMemory => return error.OutOfMemory,
@@ -456,28 +456,28 @@ test "a client that finds no engine, every allocation failed" {
 
 /// The status of a call, as the allocation that failed in it shows: `out_of_memory`, or a failure
 /// with no message, whose message is the one allocation it could not make.
-fn statusOf(st: skerne.SkerneStatus) !void {
+fn statusOf(st: ravine.RavineStatus) !void {
     var s = st;
-    defer _ = skerne.skerne_buf_free(&s.message);
-    if (s.code == @backingInt(skerne.Code.out_of_memory)) return error.OutOfMemory;
+    defer _ = ravine.ravine_buf_free(&s.message);
+    if (s.code == @backingInt(ravine.Code.out_of_memory)) return error.OutOfMemory;
     if (s.code != 0 and s.message.ptr == null) return error.OutOfMemory;
 }
 
 fn cInterfaceWithNoEngine(gpa: std.mem.Allocator) !void {
-    skerne.useAllocator(gpa);
-    defer skerne.useAllocator(null);
-    try statusOf(skerne.skerne_client_init());
+    ravine.useAllocator(gpa);
+    defer ravine.useAllocator(null);
+    try statusOf(ravine.ravine_client_init());
     defer {
-        const st = skerne.skerne_client_deinit();
-        if (st.code != 0) std.debug.panic("skerne_client_deinit: {d}: a handle or a buffer was left open", .{st.code});
+        const st = ravine.ravine_client_deinit();
+        if (st.code != 0) std.debug.panic("ravine_client_deinit: {d}: a handle or a buffer was left open", .{st.code});
     }
     var tmp_buf: sys.PathBuf = undefined;
-    const data = try sys.pathZ(&tmp_buf, "/tmp/skerne-oom-none-{d}", .{std.c.getpid()});
-    var handle: skerne.SkerneClient = 0;
+    const data = try sys.pathZ(&tmp_buf, "/tmp/ravine-oom-none-{d}", .{std.c.getpid()});
+    var handle: ravine.RavineClient = 0;
     // No engine: the open fails by name, its message a buffer the caller frees.
-    const st = skerne.skerne_client_open(.{ .ptr = data.ptr, .len = data.len }, &handle);
+    const st = ravine.ravine_client_open(.{ .ptr = data.ptr, .len = data.len }, &handle);
     try statusOf(st);
-    try testing.expectEqual(@as(skerne.SkerneClient, 0), handle);
+    try testing.expectEqual(@as(ravine.RavineClient, 0), handle);
 }
 
 test "the C interface's open with no engine, every allocation failed" {
@@ -657,7 +657,7 @@ test "the command against a live engine, every allocation failed, then carrying 
         try full.appendSlice(gpa, case.args);
         var k: usize = 0;
         while (true) : (k += 1) {
-            errdefer std.debug.print("skerne {s} {s}, allocation {d} failed\n", .{ case.args[0], case.args[1], k });
+            errdefer std.debug.print("ravine {s} {s}, allocation {d} failed\n", .{ case.args[0], case.args[1], k });
             var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = k });
             var out: std.Io.Writer.Allocating = .init(gpa);
             defer out.deinit();

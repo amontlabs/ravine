@@ -1,4 +1,4 @@
 {
-  "asks": "How does the user get from a run in Skerne's window to its conversation?",
-  "answer": "From a run in Skerne's window, one action opens your terminal app on the Mac, connected over SSH to the run's computer, in the run's folder, and takes the run's conversation up again with the program's own command. When Skerne cannot tell which conversation the run belongs to, the terminal opens in the computer and the folder, and says so. How to open a run that is still going, without starting the same conversation a second time, is to find out."
+  "asks": "How does the user get from a run in Ravine's window to its conversation?",
+  "answer": "From a run in Ravine's window, one action opens your terminal app on the Mac, connected over SSH to the run's computer, in the run's folder, and takes the run's conversation up again with the program's own command. When Ravine cannot tell which conversation the run belongs to, the terminal opens in the computer and the folder, and says so. How to open a run that is still going, without starting the same conversation a second time, is to find out."
 }

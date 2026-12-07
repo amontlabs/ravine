@@ -1,6 +1,6 @@
 {
   "name": "When memory or disk runs low",
-  "what": "When your Mac or a computer runs low on memory or disk, what Skerne does is a rule, because the meters are facts. When memory runs low, Skerne pauses and alerts you.",
+  "what": "When your Mac or a computer runs low on memory or disk, what Ravine does is a rule, because the meters are facts. When memory runs low, Ravine pauses and alerts you.",
   "needs": [
     "computers-stopped-and-paused",
     "low-memory-or-disk",
@@ -10,6 +10,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "A Mac short of memory or disk slows or breaks everything on it, your own apps included, and Skerne knows which computer to pause."
+    "why": "A Mac short of memory or disk slows or breaks everything on it, your own apps included, and Ravine knows which computer to pause."
   }
 }

@@ -15,7 +15,7 @@ The options:
 - "Sent only with requests that read", as `secret-limits` defines them, and limited to named places
   such as repositories (recommended). #355 classified every GitHub REST operation and GraphQL
   mutation, and #353 and #351 agree that a read is decided by the operation, not the method. It
-  costs a description of each host's API, which ships with Skerne as data.
+  costs a description of each host's API, which ships with Ravine as data.
 - Only GET, as the earlier text says. It costs every GraphQL read and every Git fetch.
 
 Recommended: requests that read, and named places. It matches the decision the feature needs, and

@@ -3,7 +3,7 @@
 //! `delta.zig` keeps checkpoints as copy-before-write deltas of `disk.raw`; `restore.zig`,
 //! `fork.zig` and `thin.zig` restore, fork and drop them; `observer.zig` reads ext4's journal off
 //! the write hook and says what changed as `matcher.FileFact`s. `storage-sim`
-//! (`engine/sim/storage_sim.zig`) checks the rules of the trial `SiloCheckpoints` on them.
+//! (`engine/sim/storage_sim.zig`) checks the rules of the trial `RavineCheckpoints` on them.
 
 const std = @import("std");
 

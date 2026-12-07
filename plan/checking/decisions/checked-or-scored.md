@@ -1,6 +1,6 @@
 # How something is checked when its right answer is an opinion
 
-The record goes on: "The law in 5.1 limits what can act on a classifier's opinion. Skerne checks
+The record goes on: "The law in 5.1 limits what can act on a classifier's opinion. Ravine checks
 that limit and scores the opinion separately: what can grant or destroy is checked hardest, and
 opinions were made unable to grant or destroy anything so that they do not need proof." The law
 is in the part `rules`.

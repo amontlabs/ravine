@@ -1,5 +1,5 @@
 From 1bf6f9d2d7f8ea09866f3411987599551396d35d Mon Sep 17 00:00:00 2001
-From: Silo research <research@silo.invalid>
+From: Ravine research <research@ravine.invalid>
 Date: Mon, 30 Nov 2026 23:23:48 +0100
 Subject: [PATCH 13/14] gvproxy: give the stream and hand-off sockets 8 MiB
  buffers

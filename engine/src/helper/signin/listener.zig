@@ -1,4 +1,4 @@
-//! The one-shot callback port on the Mac (`sign-in-from-a-computer`, `SiloSignInV2`).
+//! The one-shot callback port on the Mac (`sign-in-from-a-computer`, `RavineSignInV2`).
 //!
 //! A program in a computer waits for its provider's answer on a port of its own `localhost`. The
 //! provider sends the browser, on the Mac, to `localhost`. This listener holds that port on the

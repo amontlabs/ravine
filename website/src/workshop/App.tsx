@@ -1,4 +1,4 @@
-// Skerne Workshop: interactive architecture sculpture, high-level capabilities,
+// Ravine Workshop: interactive architecture sculpture, high-level capabilities,
 // technical guarantees & decisions, and community proposals backed by GitHub issues.
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -26,7 +26,7 @@ export interface AppProps {
   accountSlot?: Element | null | false;
 }
 
-const ACCOUNT_WIDTH = 'skerne-workshop-account-width';
+const ACCOUNT_WIDTH = 'ravine-workshop-account-width';
 const noNotes = () => Promise.resolve({});
 
 export function Account({
@@ -183,7 +183,7 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
     }
   };
 
-  const repoUrl = repoAddress(workshop.live.state?.repo ?? 'amontlabs/skerne');
+  const repoUrl = repoAddress(workshop.live.state?.repo ?? 'amontlabs/ravine');
 
   const account = (
     <Account
@@ -333,9 +333,9 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
       <div className="ws-bottom">
         <div className="ws-video-links">
           <span>Watch:</span>
-          <a href="/?watch=overview">Product overview (2:41) ↗</a>
+          <a href="/?watch=overview">Product overview (2:40) ↗</a>
           <span aria-hidden="true">·</span>
-          <a href="/?watch=architecture">Technical overview (4:21) ↗</a>
+          <a href="/?watch=architecture">Technical overview (4:23) ↗</a>
         </div>
         <a href={`${repoUrl}/tree/main/plan`} target="_blank" rel="noopener noreferrer">
           Full plan &amp; vocabulary on GitHub ↗

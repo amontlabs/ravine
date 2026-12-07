@@ -1,4 +1,4 @@
-# What Skerne does when memory runs low
+# What Ravine does when memory runs low
 
 ## The choice
 

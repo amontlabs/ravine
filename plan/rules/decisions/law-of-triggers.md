@@ -1,4 +1,4 @@
-# What a report or an opinion may lead Skerne to do
+# What a report or an opinion may lead Ravine to do
 
 The principle `less-sure-less-power` is the law these sentences apply.
 
@@ -10,7 +10,7 @@ The principle `less-sure-less-power` is the law these sentences apply.
 | A fact | a rule you set | anything the rule says |
 | A report or an opinion | a precaution you set | only protective actions |
 
-## The two ways Skerne acts
+## The two ways Ravine acts
 
 | Word | Triggered by | May do |
 |---|---|---|

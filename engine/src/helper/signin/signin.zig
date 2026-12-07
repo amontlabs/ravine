@@ -1,5 +1,5 @@
 //! A sign-in started in a computer, finished in the browser on the Mac
-//! (`sign-in-from-a-computer`, `SiloSignInV2`).
+//! (`sign-in-from-a-computer`, `RavineSignInV2`).
 //!
 //! - `url`: reads the link a computer asks to open, and its `redirect_uri` and `state`, strictly.
 //! - `listener`: the one-shot callback port on the Mac, bound on every address `localhost`

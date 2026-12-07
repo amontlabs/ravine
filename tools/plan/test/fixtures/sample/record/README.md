@@ -1,6 +1,6 @@
 # The record
 
-What Skerne writes down about a computer, and what it may do with it.
+What Ravine writes down about a computer, and what it may do with it.
 
 ## For
 

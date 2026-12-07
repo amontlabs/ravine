@@ -7,8 +7,8 @@ committed, while Claude Code works through the night in `~/work/site`. Forks do 
 
 The options:
 
-- Read and put back a path you name (recommended). `skerne look 02:40 ~/work/app/src` shows the
-  folder as it was; `skerne put-back 02:40 ~/work/app/src` copies it into main after a checkpoint of
+- Read and put back a path you name (recommended). `ravine look 02:40 ~/work/app/src` shows the
+  folder as it was; `ravine put-back 02:40 ~/work/app/src` copies it into main after a checkpoint of
   now. Claude Code's night is untouched. It costs a destructive action (`kinds-of-other-actions`
   lists "put back paths"), made undoable by the checkpoint before it.
 - Restore the whole computer. It costs every other agent's work since 02:40.
@@ -16,7 +16,7 @@ The options:
   not leave through Git, since it was never committed.
 
 Recommended: read and put back a path you name. It is the smallest way back, and it only reads
-checkpoints Skerne already keeps.
+checkpoints Ravine already keeps.
 
 ## Notes
 
@@ -24,7 +24,7 @@ Agent, 24 November 2026. From draft #354 (gap 6).
 
 `fork-from-the-moment` (taken) says that on a shared main you do not rewind, you fork from the
 moment. `one-run-grain` and `putting-back-a-runs-paths` (both taken) already allow putting back
-paths for one run, where the run is Skerne's opinion. This entry is the plainer case, with paths you
+paths for one run, where the run is Ravine's opinion. This entry is the plainer case, with paths you
 name and no opinion, so it rests on those two. If polarzero reads `fork-from-the-moment` as
 forbidding it, the way is a decision that replaces `fork-from-the-moment` with both sentences.
 
@@ -46,7 +46,7 @@ deletions, on #399's night, and tested.
   checkpoint saved before the put-back. It is not kept. The write comes after that save, so no
   checkpoint holds it. A test shows it.
 - Two changes close the gap. The confirm is bound to what the preview showed: if a shown path
-  changes before the swap, Skerne stops, keeps its save, and shows you again. A checkpoint taken
+  changes before the swap, Ravine stops, keeps its save, and shows you again. A checkpoint taken
   just after the swap, while the staging folder still holds what was replaced, covers the last
   instant between that check and the swap.
 - The swap should be one exchange of names (`RENAME_SWAP` on macOS, as #370's restore already
@@ -57,7 +57,7 @@ deletions, on #399's night, and tested.
   would undo the other agent's work. It is the same list `putting-back-a-runs-paths` shows.
 
 Proposed for the answer, after "so nothing is lost": "If a path changes after you saw what it
-replaces, Skerne stops and shows you again." Without the check, "nothing is lost" is not true.
+replaces, Ravine stops and shows you again." Without the check, "nothing is lost" is not true.
 
 ## Settled in the consolidation (27 November 2026)
 

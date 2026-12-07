@@ -1,4 +1,0 @@
-module CSkerneClient {
-    header "cskerne_client.h"
-    export *
-}

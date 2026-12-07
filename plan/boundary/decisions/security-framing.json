@@ -1,5 +1,5 @@
 {
-  "asks": "What does Skerne assume about the agent?",
-  "answer": "The agent is considered hostile. Rules exist to make an attack predictable: a hostile agent can do what the rules allow and nothing else. No destination is special. The user sets the rules for GitHub as for everything else. Skerne is as secure as the rules the user sets, and it makes a secure setup as easy as the rest.",
+  "asks": "What does Ravine assume about the agent?",
+  "answer": "The agent is considered hostile. Rules exist to make an attack predictable: a hostile agent can do what the rules allow and nothing else. No destination is special. The user sets the rules for GitHub as for everything else. Ravine is as secure as the rules the user sets, and it makes a secure setup as easy as the rest.",
   "verdict": "take"
 }

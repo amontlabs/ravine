@@ -8,7 +8,7 @@
       if (/(?:^|;\s*)workshop-hint=1(?:;|$)/.test(document.cookie)) {
         document.documentElement.classList.add('ws-session');
         try {
-          const width = Number(localStorage.getItem('skerne-workshop-account-width'));
+          const width = Number(localStorage.getItem('ravine-workshop-account-width'));
           if (width >= 60 && width <= 200) document.documentElement.style.setProperty('--ws-account-w', `${width}px`);
         } catch { /* Storage is optional. */ }
       }
@@ -30,26 +30,26 @@
     </script>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#f7f7f4" />
-    <meta name="description" content="Explore Skerne's architecture map, full product capabilities, validated guarantees, and open technical decisions. Propose features and ideas." />
-    <meta property="og:title" content="Workshop — Skerne" />
-    <meta property="og:description" content="Explore Skerne's architecture map, full product capabilities, validated guarantees, and open technical decisions. Propose features and ideas." />
+    <meta name="theme-color" content="#f6f5f0" />
+    <meta name="description" content="Explore Ravine's architecture map, full product capabilities, validated guarantees, and open technical decisions. Propose features and ideas." />
+    <meta property="og:title" content="Workshop — Ravine" />
+    <meta property="og:description" content="Explore Ravine's architecture map, full product capabilities, validated guarantees, and open technical decisions. Propose features and ideas." />
     <meta property="og:type" content="website" />
-    <meta property="og:url" content="https://skerne.dev/workshop" />
-    <link rel="canonical" href="https://skerne.dev/workshop" />
-    <title>Workshop — Skerne</title>
+    <meta property="og:url" content="https://ravine.amontlabs.com/workshop" />
+    <link rel="canonical" href="https://ravine.amontlabs.com/workshop" />
+    <title>Workshop — Ravine</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <!-- First-paint sizing also applies before external styles arrive. -->
     <style>
-      html { background: #f7f7f4; }
-      html[data-theme="dark"] { background: #11110f; }
+      html { background: #f6f5f0; }
+      html[data-theme="dark"] { background: #12110e; }
       .out { width: 9px; height: 9px; margin-left: 5px; fill: none; stroke: currentColor; stroke-width: 1.2; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
       .site-header nav a { display: inline-flex; align-items: center; }
       body { margin: 0; }
       .symbols { position: absolute; width: 0; height: 0; overflow: hidden; }
       .brand { display: inline-flex; align-items: center; gap: 7px; font-size: 20px; font-weight: 500; }
       .brand svg { width: 20px; height: 20px; }
-      .brand-core { fill: var(--accent, #d14922); }
+      .brand-core { fill: var(--accent, #c25327); }
       .icon { width: 17px; height: 17px; }
       .skip-link { position: fixed; top: -80px; left: 20px; z-index: 20; }
       .skip-link:focus { top: 10px; }
@@ -68,9 +68,9 @@
   <body>
     <svg class="symbols" width="0" height="0" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
       <defs>
-        <symbol id="skerne" viewBox="8 8 48 48">
-          <path d="M11 16C11 13.24 13.24 11 16 11H48C50.76 11 53 13.24 53 16V35H39.24L27.24 23H11V16Z" fill="currentColor" />
-          <path class="brand-core" d="M11 29H24.76L36.76 41H53V48C53 50.76 50.76 53 48 53H16C13.24 53 11 50.76 11 48V29Z" />
+        <symbol id="ravine" viewBox="8 8 48 48">
+          <path d="M11.2 29.2C11.2 16.8 19.6 10.4 32 10.4H50.8C51.8 10.4 52.4 11 52.4 12V20.4C52.4 21.4 51.8 22 50.8 22H33.2C26.4 22 22.8 25.2 22.8 31.6V52C22.8 53 22.2 53.6 21.2 53.6H12.8C11.8 53.6 11.2 53 11.2 52V29.2Z" fill="currentColor" />
+          <path class="brand-core" d="M30 35.2C30 31.6 32.4 29.2 36 29.2H50.8C51.8 29.2 52.4 29.8 52.4 30.8V52C52.4 53 51.8 53.6 50.8 53.6H31.6C30.6 53.6 30 53 30 52V35.2Z" />
         </symbol>
         <symbol id="out" viewBox="0 0 9 9"><path d="M2 7 7.5 1.5M3.2 1.5h4.3v4.3" /></symbol>
         <symbol id="github-icon" viewBox="0 0 24 24">
@@ -84,13 +84,13 @@
     <a class="skip-link" href="#main">Skip to content</a>
     <div class="page-shell workshop-shell">
       <header class="site-header joint">
-        <a class="brand" href="/" aria-label="Skerne home"
-          ><svg width="20" height="20" aria-hidden="true"><use href="#skerne" /></svg
-          ><span>Skerne</span></a
+        <a class="brand" href="/" aria-label="Ravine home"
+          ><svg width="20" height="20" aria-hidden="true"><use href="#ravine" /></svg
+          ><span>Ravine</span></a
         >
         <nav aria-label="Main navigation">
           <a href="/workshop" aria-current="page">Workshop</a>
-          <a class="source-nav" href="https://github.com/amontlabs/skerne">GitHub<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
+          <a class="source-nav" href="https://github.com/amontlabs/ravine">GitHub<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
         </nav>
         <div class="header-actions">
           <div class="theme-switch" data-theme-picker>
@@ -114,11 +114,11 @@
         <p class="footer-meta">
           <a href="https://amontlabs.com">Amont Labs<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
           <span aria-hidden="true">·</span>
-          <a href="https://github.com/amontlabs/skerne/blob/main/LICENSE">MIT License<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
+          <a href="https://github.com/amontlabs/ravine/blob/main/LICENSE">MIT License<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
         </p>
         <nav aria-label="Footer navigation">
-          <a href="https://github.com/amontlabs/skerne/security/advisories/new">Security<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
-          <a href="https://github.com/amontlabs/skerne/issues">Report an issue<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
+          <a href="https://github.com/amontlabs/ravine/security/advisories/new">Security<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
+          <a href="https://github.com/amontlabs/ravine/issues">Report an issue<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
         </nav>
       </footer>
     </div>

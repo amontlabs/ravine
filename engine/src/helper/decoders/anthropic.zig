@@ -335,7 +335,7 @@ pub fn Request(comptime Sink: type) type {
         }
 
         /// A tool: an object, read to its end. Anything else in `tools` is no tool a reader
-        /// agrees on, and is told as one of a kind Skerne does not know.
+        /// agrees on, and is told as one of a kind Ravine does not know.
         fn toolValue(self: *Self, w: *W, v: walk.Value, p: []const K) void {
             const is = struct {
                 fn f(path: []const K, comptime want: []const K) bool {

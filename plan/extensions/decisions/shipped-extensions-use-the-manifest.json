@@ -1,12 +1,12 @@
 {
-  "asks": "Does what ships with Skerne use the same manifest?",
-  "answer": "What ships with Skerne uses the same manifest as what people add.",
+  "asks": "Does what ships with Ravine use the same manifest?",
+  "answer": "What ships with Ravine uses the same manifest as what people add.",
   "needs": [
     "extension-manifest"
   ],
   "suggest": {
     "verdict": "take",
-    "why": "polarzero said yes, definitely, on 21 November 2026. Skerne's own extensions then get the same limits."
+    "why": "polarzero said yes, definitely, on 21 November 2026. Ravine's own extensions then get the same limits."
   },
   "verdict": "take"
 }

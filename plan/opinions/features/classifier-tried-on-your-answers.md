@@ -2,7 +2,7 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. Skerne 0.9 brings version 1.3 of the classifier that says how a
+An agent's part, 22 November 2026. Ravine 0.9 brings version 1.3 of the classifier that says how a
 path would come back. Before it takes over, it runs on main's record. It agrees with 37 of your 40
 answers, where 1.2 agreed with 39, so 1.2 stays and the app tells you.
 

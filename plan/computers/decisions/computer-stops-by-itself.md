@@ -1,14 +1,14 @@
-# What Skerne does when a computer stops by itself
+# What Ravine does when a computer stops by itself
 
 ## The choice
 
 An agent's part, 22 November 2026. At 3:00 main stops by itself while three agents work in it. The
-part of Skerne that runs main hit a bug, or an agent ran `sudo reboot`.
+part of Ravine that runs main hit a bug, or an agent ran `sudo reboot`.
 
 The options:
 
 - Start it again and alert you, up to three quick failures (recommended). Main is back in seconds,
-  and in the morning an alert lists the three runs that ended. Skerne does not restart the agents
+  and in the morning an alert lists the three runs that ended. Ravine does not restart the agents
   themselves, since one restarted without its context could redo half a task. It costs you resuming
   each agent's conversation by hand, and the work they had not saved is lost. A computer that fails
   three times within ten minutes of each start stays stopped.

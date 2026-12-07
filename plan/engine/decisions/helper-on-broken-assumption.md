@@ -1,9 +1,9 @@
-# When the part of Skerne that runs one computer finds a bug in itself, what does it do
+# When the part of Ravine that runs one computer finds a bug in itself, what does it do
 
 ## The choice
 
-An agent's part, 22 November 2026. An agent is in the middle of a task in a fork. The part of Skerne
-that runs that fork, its helper, finds its own state impossible, which means a bug in Skerne.
+An agent's part, 22 November 2026. An agent is in the middle of a task in a fork. The part of Ravine
+that runs that fork, its helper, finds its own state impossible, which means a bug in Ravine.
 
 The options:
 

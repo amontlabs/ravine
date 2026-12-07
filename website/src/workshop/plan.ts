@@ -67,7 +67,7 @@ export interface BuildData {
   entries: Entry[];
   properties: Guarantee[];
   principles: Principle[];
-  /** True when the plan holds all 13 parts of the Skerne architecture map. */
+  /** True when the plan holds all 13 parts of the Ravine architecture map. */
   hasMap: boolean;
 }
 
@@ -231,9 +231,9 @@ export const PILLAR_DEFS: readonly PillarDef[] = [
     num: '06',
     short: 'App & CLI',
     title: 'App & CLI',
-    desc: 'Native Swift Mac app, scriptable skerne CLI, and unopinionated receipts for every run and pull request.',
+    desc: 'Native Swift Mac app, scriptable ravine CLI, and unopinionated receipts for every run and pull request.',
     parts: ['views'],
-    highlights: ['mac-app', 'skerne-command', 'receipts-of-work', 'receipts-on-pull-requests'],
+    highlights: ['mac-app', 'ravine-command', 'receipts-of-work', 'receipts-on-pull-requests'],
   },
   {
     id: 'core',
@@ -266,7 +266,7 @@ export const DECISION_META: Readonly<Record<string, { head: string; sum: string;
   },
   'ask-reaches-you': {
     head: 'Where held asks can be answered',
-    sum: 'Chat apps can notify and link back; only Skerne apps can approve a held ask',
+    sum: 'Chat apps can notify and link back; only Ravine apps can approve a held ask',
     featured: 'open',
   },
   'asks-for-a-burst': {
@@ -291,7 +291,7 @@ export const DECISION_META: Readonly<Record<string, { head: string; sum: string;
   },
   'agents-making-computers': {
     head: 'Agents spawning forks or fresh computers',
-    sum: 'Requested via skerne CLI inside the VM, capped to the parent’s rules, secrets, and budget',
+    sum: 'Requested via ravine CLI inside the VM, capped to the parent’s rules, secrets, and budget',
     featured: 'open',
   },
   'agent-summary-checked': {
@@ -314,20 +314,20 @@ export const DECISION_META: Readonly<Record<string, { head: string; sum: string;
     sum: 'Per-VM helpers keep computers running under active rules while the engine is down',
     featured: 'open',
   },
-  'what-skerne-cannot-see': {
+  'what-ravine-cannot-see': {
     head: 'Limits of outside observation',
     sum: 'Names every blind spot explicitly and separates outside facts, inside reports, and opinions',
     featured: 'open',
   },
 
   // Settled early decisions (keep curated headlines for search & deep links)
-  'linux-vm-engine': { head: 'Linux VM engine', sum: 'libkrun with Skerne patches on Mac & Linux', featured: 'open' },
+  'linux-vm-engine': { head: 'Linux VM engine', sum: 'libkrun with Ravine patches on Mac & Linux', featured: 'open' },
   'ending-the-encrypted-connection': { head: 'Model traffic inspection', sum: 'Selective TLS termination at the boundary' },
   'secret-and-prompt-cache': { head: 'Secret wire swap & prompt cache', sum: 'Byte-preserving substitution keeps provider caches warm' },
-  'network-stack': { head: 'Boundary network stack', sum: 'One Skerne-owned stack across Linux and macOS VMs' },
+  'network-stack': { head: 'Boundary network stack', sum: 'One Ravine-owned stack across Linux and macOS VMs' },
   'which-process-holds-the-boundary': { head: 'Per-VM helper boundary', sum: 'Helper holds VM + boundary so rules survive engine restarts' },
   'fork-shares-disk-blocks': { head: 'Copy-on-write fork storage', sum: 'Forks share parent disk blocks via APFS CoW' },
-  'processes-from-inside-linux': { head: 'In-kernel Linux observer', sum: 'Small observer built into Skerne’s Linux kernel for process reports' },
+  'processes-from-inside-linux': { head: 'In-kernel Linux observer', sum: 'Small observer built into Ravine’s Linux kernel for process reports' },
   'matching-reports-to-facts': { head: 'Exact-key report matching', sum: 'Match inside reports to outside facts by exact keys, never timestamps' },
   'guarantees-outside-the-computer': { head: 'Outside guarantee boundary', sum: 'Every safety and liveness property enforced outside the VM' },
   'computer-reached-over-ssh': { head: 'Named SSH computer access', sum: 'Reach every VM over SSH from any terminal, editor, or agent app' },
@@ -344,7 +344,7 @@ export const DECISION_META: Readonly<Record<string, { head: string; sum: string;
   'protocol-model-before-code': { head: 'Throwaway TLA+ before code', sum: 'TLC check on concurrent protocols; permanent checks in Zig' },
   'protocol-model-before-code-v2': { head: 'Upfront TLA+ archived in research', sum: 'TLC check before code, specs kept under research/; permanent checks in Zig', featured: 'decided' },
   'file-changes-from-outside': { head: 'Outside file diffs', sum: 'Compare virtual disks between checkpoints from outside', featured: 'decided' },
-  'record-queried-with-ordinary-tools': { head: 'JSON-lines record export', sum: 'Read-only JSONL stream via skerne for grep, jq, and SIEMs', featured: 'decided' },
+  'record-queried-with-ordinary-tools': { head: 'JSON-lines record export', sum: 'Read-only JSONL stream via ravine for grep, jq, and SIEMs', featured: 'decided' },
   'security-framing': { head: 'Hostile-agent threat model', sum: 'Assume prompt injection inside; zero prompts, hard outside limits', featured: 'decided' },
   'law-of-triggers': { head: 'Less sure, less power', sum: 'Opinions and inside reports trigger protective precautions only', featured: 'decided' },
   'extension-manifest': { head: 'Isolated extension VMs', sum: 'Every extension runs in its own VM from a manifest', featured: 'decided' },
@@ -509,7 +509,7 @@ export function buildPlan(data: BuildData, live: LiveState | null, closedKeys: R
   });
   const partById = new Map(parts.map((p) => [p.part.id, p]));
 
-  // Build 6 visual pillars for Skerne's plan, or fall back to one pillar per part for fixture plans.
+  // Build 6 visual pillars for Ravine's plan, or fall back to one pillar per part for fixture plans.
   const matchedPillarParts = new Set<string>();
   const curatedPillars: PillarGroup[] = PILLAR_DEFS
     .map((def) => {

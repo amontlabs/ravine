@@ -14,7 +14,7 @@ The options:
   runs inside main.
 - Yes: a rule with a pattern on the text, as proposed on 22 November. It costs one of two things.
   Either the rule is enforced inside main, by the probe, against `where-a-rule-is-enforced`. Or
-  Skerne changes the reply and every later request, which Anthropic's terms may forbid on a Max
+  Ravine changes the reply and every later request, which Anthropic's terms may forbid on a Max
   plan. Either way, `git push -f` still gets past a pattern on `git push --force`.
 
 Recommended: no. A rule is exact, and a denial carried out inside main is not. What a rule can see

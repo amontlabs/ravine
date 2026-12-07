@@ -119,14 +119,14 @@ test "an alias is a computer's name, lowercase, and never an option, a pattern o
 }
 
 test "a user is a login name" {
-    for ([_][]const u8{ "polarzero", "skerne", "_x", "a.b-c_d", "U1" }) |ok| try testing.expect(validUser(ok));
+    for ([_][]const u8{ "polarzero", "ravine", "_x", "a.b-c_d", "U1" }) |ok| try testing.expect(validUser(ok));
     for ([_][]const u8{ "", "-x", "1a", "a b", "a\nb", "a@b", "a%u", "a*", "a'b", &@as([33]u8, @splat('a')) }) |s| try testing.expect(!validUser(s));
 }
 
 test "a path is absolute and holds no expansion, quote, line end or wildcard" {
     const ok = [_][]const u8{
-        "/usr/local/bin/skerne",
-        "/Users/me/Library/Application Support/Skerne/computers/1/ssh/id_ed25519",
+        "/usr/local/bin/ravine",
+        "/Users/me/Library/Application Support/Ravine/computers/1/ssh/id_ed25519",
         "/a",
         "/a.b/c-d/e_f/g+h/i@j/k,l",
     };
@@ -173,6 +173,6 @@ test "a path is absolute and holds no expansion, quote, line end or wildcard" {
 }
 
 test "a file name has no separator" {
-    try testing.expect(validFileName("skerne.conf"));
+    try testing.expect(validFileName("ravine.conf"));
     for ([_][]const u8{ "", ".", "..", "a/b", "a b", "a\n", "a*" }) |s| try testing.expect(!validFileName(s));
 }

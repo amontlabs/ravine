@@ -1,6 +1,6 @@
 {
-  "asks": "What must you set up before Skerne works?",
-  "answer": "Skerne needs no account, no sign-up and no key. On a fresh install nothing is allowed out. The first run asks how main's network starts (`safe-fresh-install`). Where that does not already let your agent programs through, it proposes the rules they need, such as the one to reach their model provider, and switches them on with your yes.",
+  "asks": "What must you set up before Ravine works?",
+  "answer": "Ravine needs no account, no sign-up and no key. On a fresh install nothing is allowed out. The first run asks how main's network starts (`safe-fresh-install`). Where that does not already let your agent programs through, it proposes the rules they need, such as the one to reach their model provider, and switches them on with your yes.",
   "needs": [
     "safe-fresh-install"
   ]

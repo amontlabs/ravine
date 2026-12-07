@@ -1,6 +1,6 @@
-//! The user's SSH settings of a test, as they are with Skerne: a file that includes the managed
+//! The user's SSH settings of a test, as they are with Ravine: a file that includes the managed
 //! entries file on its first line, and then whatever the user's own settings hold. The entries
-//! are written by `config.render`, so a test judges the entry Skerne writes, not a copy of it.
+//! are written by `config.render`, so a test judges the entry Ravine writes, not a copy of it.
 
 const std = @import("std");
 const io = @import("io");
@@ -13,9 +13,9 @@ const sys = io.sys;
 pub fn entry(computer: u64) config.Entry {
     return .{
         .alias = "main",
-        .user = "skerne",
-        .identity_file = "/Users/me/Library/Application Support/Skerne/computers/1/ssh/id_ed25519",
-        .known_hosts_file = "/Users/me/Library/Application Support/Skerne/computers/1/ssh/known_hosts",
+        .user = "ravine",
+        .identity_file = "/Users/me/Library/Application Support/Ravine/computers/1/ssh/id_ed25519",
+        .known_hosts_file = "/Users/me/Library/Application Support/Ravine/computers/1/ssh/known_hosts",
         .computer = computer,
     };
 }
@@ -29,7 +29,7 @@ pub fn write(td: *testdir.TestDir, buf: *sys.PathBuf, computer: u64, after: []co
     {
         const fd = try sys.open(managed, .write_create);
         defer sys.close(fd);
-        try sys.writeAll(fd, try config.render(&text, .{ .skerne = "/usr/local/bin/skerne" }, &.{entry(computer)}));
+        try sys.writeAll(fd, try config.render(&text, .{ .ravine = "/usr/local/bin/ravine" }, &.{entry(computer)}));
     }
     const cfg = try sys.pathZ(buf, "{s}/config", .{td.path()});
     const fd = try sys.open(cfg, .write_create);

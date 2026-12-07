@@ -1,5 +1,5 @@
 {
-  "name": "skerne-workshop-tool",
+  "name": "ravine-workshop-tool",
   "version": "0.0.0",
   "private": true,
   "description": "The Workshop's GitHub side: the App, its credentials, and the model of labels, markers and history comments.",

@@ -2,13 +2,13 @@
 
 ## The choice
 
-An agent's part, 30 November 2026. You use Skerne on your Mac. You might keep one long-lived
+An agent's part, 30 November 2026. You use Ravine on your Mac. You might keep one long-lived
 computer for daily work, or spin up separate computers for different clients, experiments or
 recipes, and fork any of them from a checkpoint whenever you want to branch off.
 
 The options:
 
-- All computers are peers (recommended). Skerne has no privileged `main` role. You create a computer
+- All computers are peers (recommended). Ravine has no privileged `main` role. You create a computer
   from a base image or recipe whenever you want and name it whatever you like (including "main",
   if you want). Forking any computer from a checkpoint creates another computer that stays linked
   to its source checkpoint so you can compare them, keep work from it, replace the source, or drop

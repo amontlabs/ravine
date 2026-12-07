@@ -1,24 +1,24 @@
 # Enforcing and recording
 
 The record names no check for this sentence: `simulator` is put forward here. The answer keeps
-`no-silent-change-to-traffic`, in the part `traffic`: Skerne makes a change to traffic only when it
+`no-silent-change-to-traffic`, in the part `traffic`: Ravine makes a change to traffic only when it
 can record it.
 
 ## The choice
 
-An agent's part, 22 November 2026. The part of Skerne that writes the record is down during a heavy
+An agent's part, 22 November 2026. The part of Ravine that writes the record is down during a heavy
 build, and a rule refuses a tool call. Three promises in force say that each such decision, refusal
 and change to traffic is recorded.
 
 The options:
 
-- Nothing unrecorded (recommended). Skerne keeps room for its own decisions. When that room is full, a
+- Nothing unrecorded (recommended). Ravine keeps room for its own decisions. When that room is full, a
   request that needs a new decision is blocked until the record catches up, and so is a model's
-  reply that Skerne has to change. It costs agents blocked while the record is down.
+  reply that Ravine has to change. It costs agents blocked while the record is down.
 - Carry on, record a gap. Rules keep applying and work goes on. The record shows only that there was
   a gap. It costs the three promises, since some refusals appear nowhere.
 
-A model's reply that Skerne has to change waits the same way. Say Claude Code in main gets a reply
+A model's reply that Ravine has to change waits the same way. Say Claude Code in main gets a reply
 that asks for `git push --force origin main`, which a rule denies: the reply stays at the boundary
 until the record has room, then the denial is made and the reply goes on. It could instead fail at
 once, with an error to Claude Code. That costs a second reply paid each time, even when the record
@@ -46,10 +46,10 @@ whoever builds it.
 ## Found by an audit, 22 November 2026
 
 An agent's part. This would set "Enforcing does not depend on recording", with a gap recorded when
-the buffer is full. In force, Skerne changes nothing in traffic without recording it
+the buffer is full. In force, Ravine changes nothing in traffic without recording it
 (`denied-tool-call`) and each decision is recorded (`how-a-rule-is-enforced`). The recorder is down,
 the buffer is full, and a rule denies a tool call: the denial goes ahead and only a gap is recorded.
-The audit proposes that this entry says "except where Skerne changes traffic: there the change is
+The audit proposes that this entry says "except where Ravine changes traffic: there the change is
 recorded or it is not made." The answer says so.
 
 ## Notes
@@ -62,15 +62,15 @@ the chain held. Lookups made while the recorder was down filled their buffer, an
 one gap of 40 lines.
 
 The answer lets a request wait until the program gives up. Here a request waited 3 s and was then
-refused with "this request needs a decision Skerne cannot record now". Without a limit, the program
+refused with "this request needs a decision Ravine cannot record now". Without a limit, the program
 sees nothing until its own timeout, and Claude Code retried for about three minutes in #378's test.
-For polarzero: a limit after which Skerne refuses with its sentence, so the program can say why it
+For polarzero: a limit after which Ravine refuses with its sentence, so the program can say why it
 stopped.
 
 An agent's part, 26 November 2026 (`research/2026-11-25-boundary-end-to-end/heavy-night.md`). The
 same boundary on a heavy night, 128 agents and subagents on two computers, with the default room of
 4,096 decisions. A stopped recorder went unnoticed for 127 s while the room filled. After that,
-with a wait of 3 s, 491 requests were refused with Skerne's sentence and the agents kept working
+with a wait of 3 s, 491 requests were refused with Ravine's sentence and the agents kept working
 (706 operations tried). With no limit, nothing was refused and the agents sat waiting: 73 s past
 full, half the waits were over a minute and only 209 operations were tried. With 30 s, the same
 as no limit until 30 s, then refusals. Every waiting line was written once when the recorder came

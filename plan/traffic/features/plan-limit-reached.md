@@ -3,13 +3,13 @@
 ## The choice
 
 An agent's part, 22 November 2026. At 14:20 Claude Code in main reaches your Max plan's 5-hour
-limit, which Anthropic says resets at 17:00. Skerne takes a checkpoint, alerts you, and alerts you
+limit, which Anthropic says resets at 17:00. Ravine takes a checkpoint, alerts you, and alerts you
 again at 17:00 that main's agents can go on.
 
 The options:
 
 - Build it (recommended). It costs one more alert, and nothing more than the first alert when the
-  provider gives no reset time. Skerne starts nothing again by itself.
+  provider gives no reset time. Ravine starts nothing again by itself.
 - Leave it out. Claude Code shows the limit and the reset time in its own window. It costs you
   checking each program yourself to know when to come back.
 
@@ -19,7 +19,7 @@ eye on the clock.
 ## Notes
 
 From the list of smaller features polarzero put on the roadmap on 21 November 2026. polarzero's
-words on the list are in `what-ships-with-skerne`.
+words on the list are in `what-ships-with-ravine`.
 
 The need: a run that reaches the limit of a plan waits until the limit resets, and people want to
 know when to come back to it.
@@ -28,7 +28,7 @@ know when to come back to it.
 
 - The provider's answer is read at the boundary (`model-traffic-read`), so it is a fact and this is
   a rule. A checkpoint and an alert are both protective.
-- Skerne does not start the run again at the reset time. `what-skerne-does-not-build` proposes no
+- Ravine does not start the run again at the reset time. `what-ravine-does-not-build` proposes no
   orchestration.
 - `checkpoints-taken-on-their-own` takes checkpoints at moments the engine sees. This may be one
   more such moment and not an action of its own.
@@ -50,5 +50,5 @@ source of 25 November and Gemini CLI 0.71.1:
   `ErrorInfo` reason `QUOTA_EXHAUSTED` and `RetryInfo` with the delay.
 
 A computer whose Claude traffic passes unread (#393's `claude-key-or-plan`) sends none of this to
-Skerne, so the feature cannot fire there. Claude Code's own report (`program-reports-its-own-spend`)
+Ravine, so the feature cannot fire there. Claude Code's own report (`program-reports-its-own-spend`)
 carries the status 429 but no reset time.

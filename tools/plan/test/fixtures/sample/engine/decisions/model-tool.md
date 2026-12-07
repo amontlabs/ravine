@@ -16,5 +16,5 @@ Java 25 and Node 26 are on the owner's Mac.
 
 ## Not done
 
-No tool has been run on a model of Skerne. A trial settles this: the same small model written for
+No tool has been run on a model of Ravine. A trial settles this: the same small model written for
 each candidate, and the one a person reads most easily wins.

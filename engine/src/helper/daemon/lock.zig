@@ -80,7 +80,7 @@ pub const TestDir = struct {
         try sys.randomBytes(&rnd);
         const base = sys.getenv("ATELIER_TMP") orelse "/tmp";
         var d: TestDir = .{ .buf = undefined, .len = 0 };
-        const p = try sys.pathZ(&d.buf, "{s}/skerne-helper-{x}", .{ std.mem.trimEnd(u8, base, "/"), std.mem.readInt(u64, &rnd, .little) });
+        const p = try sys.pathZ(&d.buf, "{s}/ravine-helper-{x}", .{ std.mem.trimEnd(u8, base, "/"), std.mem.readInt(u64, &rnd, .little) });
         d.len = p.len;
         try sys.mkdirExclusive(p);
         return d;

@@ -72,7 +72,7 @@ pub fn format(img: []u8, csum: bool) Error!void {
     put32(sb, 0x5C, ext4.compat_has_journal);
     put32(sb, 0x60, ext4.incompat_filetype | ext4.incompat_extents);
     put32(sb, 0x64, ext4.ro_sparse_super);
-    @memcpy(sb[0x68..0x78], "skerne-test-uuid");
+    @memcpy(sb[0x68..0x78], "ravine-test-uuid");
     put32(sb, 0xE0, journal_ino);
     const gd = block(img, gdt_block);
     put32(gd, 0, bbitmap_block);
@@ -105,7 +105,7 @@ pub fn format(img: []u8, csum: bool) Error!void {
     putBe32(js, 0x18, 1);
     putBe32(js, 0x1C, 0);
     putBe32(js, 0x28, if (csum) jbd2.incompat_csum_v3 | jbd2.incompat_revoke else jbd2.incompat_revoke);
-    @memcpy(js[0x30..0x40], "skerne-test-uuid");
+    @memcpy(js[0x30..0x40], "ravine-test-uuid");
 }
 
 pub fn setBlockUsed(img: []u8, b: u64, used: bool) void {

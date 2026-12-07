@@ -1,11 +1,11 @@
 {
   "name": "Whose instruction a tool call follows",
-  "what": "An extension that ships with Skerne. While a model's reply waits at the boundary, a model that reads what you asked and the tool calls of the reply, and never the tool results, gives an opinion about each call: follows your ask, does not follow your ask, or unsure. With a precaution you set on that opinion, a call that does not follow is held and the ask shows the extension's explanation.",
+  "what": "An extension that ships with Ravine. While a model's reply waits at the boundary, a model that reads what you asked and the tool calls of the reply, and never the tool results, gives an opinion about each call: follows your ask, does not follow your ask, or unsure. With a precaution you set on that opinion, a call that does not follow is held and the ask shows the extension's explanation.",
   "needs": [
     "extension-that-protects",
     "model-traffic-read",
     "classifier-asked-synchronously",
-    "skernes-own-model-calls",
+    "ravines-own-model-calls",
     "who-fixes-the-values",
     "explanation-in-an-ask",
     "extension-tried-live",

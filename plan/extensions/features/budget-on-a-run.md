@@ -10,7 +10,7 @@ The options:
 - Leave it out (recommended). You run the refactor in a fork with its own budget of 10 dollars, or
   put the budget on its conversation. Both are exact. It costs moving a task you want limited on its
   own out of main, or a limit that does not cover the subagents it starts.
-- Build it. You set 10 dollars on the refactor's run in main. It costs a limit that rests on Skerne's
+- Build it. You set 10 dollars on the refactor's run in main. It costs a limit that rests on Ravine's
   guess of which run each model call belongs to. When the guess is wrong, the wrong work is paused
   or refused, and pausing main pauses Codex too.
 

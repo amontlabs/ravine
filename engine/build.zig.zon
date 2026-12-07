@@ -1,7 +1,7 @@
 .{
-    .name = .skerne_engine,
+    .name = .ravine_engine,
     .version = "0.0.0",
-    .fingerprint = 0x2e827880a0e580a,
+    .fingerprint = 0xdd13ceb9cdad3b53,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{

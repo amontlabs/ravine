@@ -16,7 +16,7 @@ vm_boot "$n" "$K" --tap 1 --relay 1
 t="$(vm_wait "$n" 180)" || { echo "no ssh"; tail -20 "$v/out/console.log"; exit 1; }
 echo "ssh after $t s"
 vm_ssh "$n" 'cat > gs.py' < "$R/scripts/guest-scenarios.py"
-vm_ssh "$n" 'mkdir -p bin && cat > /tmp/flood.c && gcc -O2 -o bin/flood /tmp/flood.c' < "$R/../2026-11-30-silo-kernel-benchmark/scripts/flood.c"
+vm_ssh "$n" 'mkdir -p bin && cat > /tmp/flood.c && gcc -O2 -o bin/flood /tmp/flood.c' < "$R/../2026-11-30-ravine-kernel-benchmark/scripts/flood.c"
 G="sudo python3 /home/silo/gs.py"
 A="sudo /usr/local/bin/silo-run A python3 /home/silo/gs.py"
 ph() { # NAME COMMAND: one phase between two labels

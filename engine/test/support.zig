@@ -34,7 +34,7 @@ pub const TmpDir = struct {
         var real_buf: [sys.path_max]u8 = undefined;
         const base = try sys.realpath(try sys.pathZ(&given_buf, "{s}", .{given}), &real_buf);
         var d: TmpDir = .{ .buf = undefined, .len = 0 };
-        const p = try sys.pathZ(&d.buf, "{s}/skerne-{s}-{x}", .{ std.mem.trimEnd(u8, base, "/"), name, std.mem.readInt(u32, &rnd, .little) });
+        const p = try sys.pathZ(&d.buf, "{s}/ravine-{s}-{x}", .{ std.mem.trimEnd(u8, base, "/"), name, std.mem.readInt(u32, &rnd, .little) });
         d.len = p.len;
         try sys.mkdirPrivate(p);
         return d;

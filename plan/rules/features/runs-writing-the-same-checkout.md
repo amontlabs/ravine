@@ -3,7 +3,7 @@
 ## The choice
 
 An agent's part, 22 November 2026. Two runs in main both edit `src/app.ts` in the checkout of your
-site within the same ten minutes. Skerne alerts you and offers to make a fork.
+site within the same ten minutes. Ravine alerts you and offers to make a fork.
 
 The options:
 
@@ -14,13 +14,13 @@ The options:
 - Leave it out. The map of who is writing what shows the same thing when you look at it. It costs
   the moment: you find out later.
 
-Recommended: build it, in the stage "later", and for the same files only. Skerne alerts and offers,
+Recommended: build it, in the stage "later", and for the same files only. Ravine alerts and offers,
 and it moves no run and gives no work to anyone.
 
 ## Notes
 
 From the list of smaller features polarzero put on the roadmap on 21 November 2026. polarzero's
-words on the list are in `what-ships-with-skerne`.
+words on the list are in `what-ships-with-ravine`.
 
 A checkout is the working copy of a repository in one folder.
 
@@ -28,7 +28,7 @@ A checkout is the working copy of a repository in one folder.
 
 - Which run wrote a path is an opinion (`which-run-did-it`). So this is a precaution, and it alerts.
   Making a fork is granting, so only you do it: the alert offers it.
-- `hot-files`, taken, says Skerne ships the map of who writes what and "does not build the part that
+- `hot-files`, taken, says Ravine ships the map of who writes what and "does not build the part that
   splits work between agents". The offer makes a fork. It moves no run into the fork and gives no
   work to anyone. A feature that moved a run would go against `hot-files`.
 - `several-agents-in-main`, taken, makes several agents in one main the normal case. To settle:

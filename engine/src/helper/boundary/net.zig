@@ -173,7 +173,7 @@ fn isPublicV4(ip: u32) bool {
 
 /// The same rule for an IPv6 address, in network byte order. An address that carries an IPv4 one
 /// (mapped, NAT64, 6to4) is refused whatever it carries: NAT64 (`64:ff9b::/96`) and 6to4
-/// (`2002::/16`) reach through a translator Skerne does not check, and a mapped address is the
+/// (`2002::/16`) reach through a translator Ravine does not check, and a mapped address is the
 /// IPv4 one, held to its rule.
 pub fn isPublic6(a: [16]u8) bool {
     const hi = std.mem.readInt(u128, &a, .big);
@@ -497,7 +497,7 @@ pub fn listenUnix(path: []const u8) UnixListenError!UnixListener {
     var rnd: [4]u8 = undefined;
     entropy(&rnd);
     var temp_buf: [unix_path_max + 1]u8 = undefined;
-    const temp = std.fmt.bufPrint(&temp_buf, "{s}.skerne-{x:0>8}", .{ path[0..dir_end], std.mem.readInt(u32, &rnd, .little) }) catch return error.PathTooLong;
+    const temp = std.fmt.bufPrint(&temp_buf, "{s}.ravine-{x:0>8}", .{ path[0..dir_end], std.mem.readInt(u32, &rnd, .little) }) catch return error.PathTooLong;
     if (temp.len > unix_path_max) return error.PathTooLong;
     var temp_sa = unixAddress(temp);
     const temp_z: [*:0]const u8 = @ptrCast(&temp_sa.path);
@@ -547,7 +547,7 @@ fn publish(sa: *const c.sockaddr.un, path_z: [*:0]const u8, temp_z: [*:0]const u
             else => return error.ListenFailed,
         }
         try checkFree(sa, path_z);
-        // A socket no server answers on; under the directory's lock no other starter of Skerne's
+        // A socket no server answers on; under the directory's lock no other starter of Ravine's
         // removes or replaces it meanwhile.
         if (c.unlink(path_z) != 0) switch (c.errno(-1)) {
             .NOENT => {},
@@ -951,7 +951,7 @@ test "a Unix listener does not block: accept with nothing to take fails at once"
     const dir = if (c.getenv("TMPDIR")) |d| std.mem.trimEnd(u8, std.mem.span(d), "/") else "/tmp";
     var rnd: [4]u8 = undefined;
     entropy(&rnd);
-    const path = try std.fmt.bufPrint(&buf, "{s}/skerne-nb-{x}.sock", .{ dir, std.mem.readInt(u32, &rnd, .little) });
+    const path = try std.fmt.bufPrint(&buf, "{s}/ravine-nb-{x}.sock", .{ dir, std.mem.readInt(u32, &rnd, .little) });
     const l = try listenUnix(path);
     defer l.close(path);
     try std.testing.expect(c.fcntl(l.fd, c.F.GETFL) & @as(c_int, @bitCast(c.O{ .NONBLOCK = true })) != 0);

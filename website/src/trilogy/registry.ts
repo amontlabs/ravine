@@ -18,20 +18,20 @@ export const FILMS: Record<FilmId, FilmCatalogEntry> = {
   overview: {
     id: 'overview',
     title: 'Product overview',
-    duration: '2:41',
-    durationSpoken: '2 minutes 41 seconds',
+    duration: '2:40',
+    durationSpoken: '2 minutes 40 seconds',
     playLabel: 'Play product overview',
-    audioSrc: '/audio/skerne-overview.m4a',
+    audioSrc: '/audio/ravine-overview.m4a',
     nextId: 'architecture',
-    nextLabel: 'Watch technical overview (4:21)',
+    nextLabel: 'Watch technical overview (4:23)',
   },
   architecture: {
     id: 'architecture',
     title: 'Technical overview',
-    duration: '4:21',
-    durationSpoken: '4 minutes 21 seconds',
+    duration: '4:23',
+    durationSpoken: '4 minutes 23 seconds',
     playLabel: 'Play technical overview',
-    audioSrc: '/audio/skerne-architecture.m4a',
+    audioSrc: '/audio/ravine-architecture.m4a',
   },
 };
 

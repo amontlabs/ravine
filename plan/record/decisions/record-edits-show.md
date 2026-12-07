@@ -20,7 +20,7 @@ The options:
   chooses, such as the company's log tool. It costs a few bytes per line, and the bulky content
   stored by hash (`bulky-content-once`) is already covered by its hash.
 - Nothing. It costs the record as evidence for anyone but its owner.
-- The whole record sent off the Mac as it is written. It costs everything `what-skerne-sends-home`
+- The whole record sent off the Mac as it is written. It costs everything `what-ravine-sends-home`
   keeps on the Mac.
 
 Recommended: a hash chain. This is ground work: the record's files carry it from their first

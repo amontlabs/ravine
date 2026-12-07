@@ -7,7 +7,7 @@ An agent's part, 22 November 2026. Over a week, agents in main write "docker is 
 
 The options:
 
-- Build it. Agents write what they lacked through Skerne, and the app lists it for each computer,
+- Build it. Agents write what they lacked through Ravine, and the app lists it for each computer,
   marked as the agents' own words. It costs a new kind of line in the record, written by agents, and
   agents have to be told to write it.
 - Leave it out (recommended). Most of what a computer lacked is already in the record: commands not

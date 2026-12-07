@@ -11,7 +11,7 @@ The options:
 - A list that grows with the features (recommended). Seven channels today. Each says what it lets
   through, in which direction and what is at the other end. A feature that makes something new cross
   the edge of a computer adds its channel, and you see it in the list. It costs a longer list to
-  read as Skerne grows.
+  read as Ravine grows.
 - Seven channels, fixed. The list is the one written today. It costs every later feature that fits
   none of them: it is either not built, or it crosses the edge of a computer without showing in the
   list.
@@ -55,7 +55,7 @@ An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-mode
   the eighth channel, with its own rule: only `https` to a public host; the ask shows the host and
   the decoded query, with its length; a closed computer opens no link; a callback port is opened
   only for a `redirect_uri` to loopback in the link itself.
-- **The `skerne` command inside a computer**, by which an agent makes forks and fresh computers, is a
+- **The `ravine` command inside a computer**, by which an agent makes forks and fresh computers, is a
   way between computers (notes of `agents-making-computers`).
 - **Outside MCP servers (`mcp-channel`).** Added on 2 December 2026 from
   `research/2026-12-02-docker-sandboxes-comparison` (inspired by Docker Sandboxes' `sbx mcp`

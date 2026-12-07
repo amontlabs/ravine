@@ -1,11 +1,11 @@
-//! `skerne-helper`: the helper of a Linux computer on a Mac (`computers-linux-main-on-a-mac`,
-//! Cluster A `SiloHelper`), as a program. It runs one of three ways:
+//! `ravine-helper`: the helper of a Linux computer on a Mac (`computers-linux-main-on-a-mac`,
+//! Cluster A `RavineHelper`), as a program. It runs one of three ways:
 //!
 //! ```
-//! skerne-helper --gvproxy-guard <gvproxy> <gvproxy's arguments...>
-//! skerne-helper --kernel <path> --cmdline <str> --disk <path> [--seed <iso>] --ssh-sock <path>
+//! ravine-helper --gvproxy-guard <gvproxy> <gvproxy's arguments...>
+//! ravine-helper --kernel <path> --cmdline <str> --disk <path> [--seed <iso>] --ssh-sock <path>
 //!             --ctl-sock <path> [--cpus <n>] [--mem <mib>] [--libkrun <path>]
-//! skerne-helper run --computer <hex16> --data <dir> --generation <n> [--libkrun <path>]
+//! ravine-helper run --computer <hex16> --data <dir> --generation <n> [--libkrun <path>]
 //!             [--gvproxy <path>] [--kernel <path>] [--lifeline <fd>] [--cpus <n>] [--mem <mib>]
 //! ```
 //!
@@ -15,10 +15,10 @@
 //!   answering `shutdown`, as `vm/image/prep-base.sh` runs it.
 //! - `run` (`helper_runner.managed`): a computer's helper as the engine starts it.
 //!
-//! libkrun is `--libkrun`, else `$SKERNE_LIBKRUN`, else `libkrun.dylib` beside the program, else
+//! libkrun is `--libkrun`, else `$RAVINE_LIBKRUN`, else `libkrun.dylib` beside the program, else
 //! `@executable_path/../Frameworks/libkrun.dylib`. For `run`, the kernel is `--kernel`, else
-//! `$SKERNE_KERNEL`, else `../Resources/Image` from the program's directory, and gvproxy is
-//! `--gvproxy`, else `$SKERNE_GVPROXY`, else `gvproxy` beside the program.
+//! `$RAVINE_KERNEL`, else `../Resources/Image` from the program's directory, and gvproxy is
+//! `--gvproxy`, else `$RAVINE_GVPROXY`, else `gvproxy` beside the program.
 //!
 //! It exits 0 after a clean stop, 1 on a failure it names, and 2 on arguments it does not take.
 //! A value never starts with `--`: `--disk --seed` is a missing disk, never a disk named
@@ -36,7 +36,7 @@ const process = runner.process;
 
 fn say(comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, "skerne-helper: " ++ fmt ++ "\n", args) catch |err| switch (err) {
+    const text = std.fmt.bufPrint(&buf, "ravine-helper: " ++ fmt ++ "\n", args) catch |err| switch (err) {
         error.NoSpaceLeft => return,
     };
     sys.writeAll(std.c.STDERR_FILENO, text) catch |err| switch (err) {
@@ -233,9 +233,9 @@ fn hardenProcess() error{ OpenFailed, LimitFailed }!void {
 }
 
 const usage =
-    \\usage: skerne-helper --kernel <path> --cmdline <str> --disk <path> [--seed <iso>] --ssh-sock <path> --ctl-sock <path> [--cpus <n>] [--mem <mib>] [--libkrun <path>]
-    \\       skerne-helper run --computer <hex16> --data <dir> --generation <n> [--libkrun <path>] [--gvproxy <path>] [--kernel <path>] [--lifeline <fd>] [--cpus <n>] [--mem <mib>]
-    \\       skerne-helper --gvproxy-guard <gvproxy> <arguments...>
+    \\usage: ravine-helper --kernel <path> --cmdline <str> --disk <path> [--seed <iso>] --ssh-sock <path> --ctl-sock <path> [--cpus <n>] [--mem <mib>] [--libkrun <path>]
+    \\       ravine-helper run --computer <hex16> --data <dir> --generation <n> [--libkrun <path>] [--gvproxy <path>] [--kernel <path>] [--lifeline <fd>] [--cpus <n>] [--mem <mib>]
+    \\       ravine-helper --gvproxy-guard <gvproxy> <arguments...>
 ;
 
 fn sayProblem(p: Problem) void {
@@ -298,7 +298,7 @@ fn openLibkrun(given: ?[]const u8, lib: *krun.Lib) bool {
     var exe_buf: sys.PathBuf = undefined;
     const exe: ?[]const u8 = process.selfExePath(&exe_buf) catch null;
     var buf: sys.PathBuf = undefined;
-    const path = process.libkrunPath(&buf, given, sys.getenv("SKERNE_LIBKRUN"), exe) catch |err| switch (err) {
+    const path = process.libkrunPath(&buf, given, sys.getenv("RAVINE_LIBKRUN"), exe) catch |err| switch (err) {
         error.NameTooLong => {
             say("the path of libkrun is too long", .{});
             return false;
@@ -311,7 +311,7 @@ fn openLibkrun(given: ?[]const u8, lib: *krun.Lib) bool {
             return false;
         },
         error.MissingSymbol => {
-            say("libkrun at {s} has no {s}: not Skerne's libkrun", .{ path, diag.step });
+            say("libkrun at {s} has no {s}: not Ravine's libkrun", .{ path, diag.step });
             return false;
         },
     };
@@ -368,12 +368,12 @@ fn runManaged(r: RunArgs) u8 {
         return 1;
     };
     var kernel_buf: sys.PathBuf = undefined;
-    const kernel = process.assetPath(&kernel_buf, r.kernel, sys.getenv("SKERNE_KERNEL"), exe, "../Resources/Image") catch {
+    const kernel = process.assetPath(&kernel_buf, r.kernel, sys.getenv("RAVINE_KERNEL"), exe, "../Resources/Image") catch {
         say("the kernel's path is too long: give --kernel", .{});
         return 2;
     };
     var gv_buf: sys.PathBuf = undefined;
-    const gv = process.assetPath(&gv_buf, r.gvproxy, sys.getenv("SKERNE_GVPROXY"), exe, "gvproxy") catch {
+    const gv = process.assetPath(&gv_buf, r.gvproxy, sys.getenv("RAVINE_GVPROXY"), exe, "gvproxy") catch {
         say("gvproxy's path is too long: give --gvproxy", .{});
         return 2;
     };

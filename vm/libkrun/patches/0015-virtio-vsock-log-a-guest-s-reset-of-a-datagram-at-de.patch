@@ -1,5 +1,5 @@
 From 4281ef5b2fddc929918d35647569e777822d9569 Mon Sep 17 00:00:00 2001
-From: Silo research <research@silo.invalid>
+From: Ravine research <research@ravine.invalid>
 Date: Mon, 30 Nov 2026 23:39:18 +0100
 Subject: [PATCH 15/15] virtio/vsock: log a guest's reset of a datagram at
  debug level

@@ -1,5 +1,5 @@
 From d5858404b5538fae35b03ea273328dbd47215d37 Mon Sep 17 00:00:00 2001
-From: Silo research <research@silo.invalid>
+From: Ravine research <research@ravine.invalid>
 Date: Mon, 30 Nov 2026 23:27:01 +0100
 Subject: [PATCH 09/15] virtio/net: drop an empty frame on the unixstream
  backend instead of panicking

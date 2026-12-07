@@ -1,0 +1,15 @@
+{
+  "name": "Leaving Ravine",
+  "what": "When you leave Ravine, you take each computer as a standard disk image, each recipe and rule as text, and the record as the lines of JSON that the `ravine` command prints.",
+  "needs": [
+    "leaving-ravine",
+    "computers-main-on-a-mac",
+    "made-from-a-recipe",
+    "allow-hold-or-deny",
+    "record-of-a-computer"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "A tool you can leave is easier to trust with full access to your work, and your setup and rules should not be locked in."
+  }
+}

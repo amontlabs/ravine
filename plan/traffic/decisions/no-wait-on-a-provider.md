@@ -31,10 +31,10 @@ Recommended: you choose, and nothing waits.
 - Messages to Anthropic, OpenAI and Google are drafted and none was sent. They are held until
   polarzero chooses to send them.
 - A gateway you name changes who answers for the reading: a company that already runs a gateway for
-  Claude Code under its own agreement keeps it, and Skerne's boundary forwards to it. It does not
-  change what Skerne does on your Mac.
+  Claude Code under its own agreement keeps it, and Ravine's boundary forwards to it. It does not
+  change what Ravine does on your Mac.
 - Sending model calls on to a gateway has not been tried. Claude Code documents the setting for it
   (`ANTHROPIC_BASE_URL`), another agent read on 27 November 2026.
 - What a provider does over days of real use is recorded as facts
-  (`provider-sees-skernes-connection`).
+  (`provider-sees-ravines-connection`).
 - A Google sign-in stays unread (`google-sign-in-unread`).

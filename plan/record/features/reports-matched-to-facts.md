@@ -11,7 +11,7 @@ The options:
   "matched". A matched report is still unverified. It costs one more mark on screen, and one thing
   to learn: matched does not mean seen.
 - Leave it out. Each report stands alone. It costs the one signal that what the inside says and what
-  Skerne saw disagree.
+  Ravine saw disagree.
 
 Recommended: build it. The comparison is cheap once both the file changes and the processes are in
 the record.
@@ -55,7 +55,7 @@ below it gave the expected verdict on all 12 synthetic runs. Before its port int
   run had `connect()`ed to are put down to that run. The kernel reports a UDP socket's first send
   with its source port, as it does a TCP SYN; that report is not written yet.
 - **A run starts only with a value the helper put in its launch.** Today any exec that names
-  `skerne-run` starts one. A reused serial is refused.
+  `ravine-run` starts one. A reused serial is refused.
 - **Docker.** overlayfs copy-up writes a file's data with no write report. Without a rule for the
   file's creator, every such fact is `unattributed: no report`, and the benchmark check of
   `matching-reports-to-facts` fails on Docker.

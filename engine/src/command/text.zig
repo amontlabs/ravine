@@ -1,4 +1,4 @@
-//! What `skerne` prints for a person (`skerne-command`, `never-shown-as-a-fact`): one value as a
+//! What `ravine` prints for a person (`ravine-command`, `never-shown-as-a-fact`): one value as a
 //! list of its fields, rows as a table whose columns are the fields `--json` names, a record
 //! line marked as a fact, a report, which is unverified, or a gap, and what the engine accepted
 //! as a sentence.
@@ -265,12 +265,12 @@ pub fn Table(comptime Row: type) type {
 pub fn writeAccepted(w: *Writer, a: *const api.Accepted) Error!void {
     switch (a.*) {
         .unchanged => try w.writeAll("Nothing was started: it already is so.\n"),
-        .op => |op| try w.print("Started operation {d}. skerne engine follow shows when it ends.\n", .{@backingInt(op)}),
+        .op => |op| try w.print("Started operation {d}. ravine engine follow shows when it ends.\n", .{@backingInt(op)}),
         .computer => |x| try w.print("Started operation {d}: computer {d} is being made.\n", .{ @backingInt(x.op), @backingInt(x.computer) }),
         .secret => |*x| {
             try w.print("Added secret {d}, ", .{@backingInt(x.secret)});
             try writeEscaped(w, x.name.slice());
-            try w.writeAll(", which Skerne sends only to ");
+            try w.writeAll(", which Ravine sends only to ");
             try writeValue(w, api.SecretHosts, &x.allowed_hosts, "allowed_hosts");
             try w.writeAll(".\n");
         },
@@ -291,7 +291,7 @@ pub fn writeAccepted(w: *Writer, a: *const api.Accepted) Error!void {
 // The record and receipts: facts, reports and gaps never look alike
 // ---------------------------------------------------------------------------------------------
 
-/// How a line of the record is marked: what Skerne saw, what a program inside told it, or what
+/// How a line of the record is marked: what Ravine saw, what a program inside told it, or what
 /// the record is missing.
 pub const Mark = enum {
     fact,
@@ -448,7 +448,7 @@ fn writeFactSection(w: *Writer, r: *const api.Receipt, gaps: bool, width: usize)
     if (shown == 0) try w.writeAll(if (r.omitted_facts > 0) "  none among those listed\n" else "  none\n");
 }
 
-/// Writes a receipt: what it spans, then its facts, which Skerne saw from outside the computer,
+/// Writes a receipt: what it spans, then its facts, which Ravine saw from outside the computer,
 /// and apart from them its gaps, what the record is missing, every row at most `width` columns.
 /// When the receipt lists only part of its facts, a note after both says how many it does not
 /// list, and the command that exports them all, the receipt named as `target` names it.
@@ -463,7 +463,7 @@ pub fn writeReceipt(w: *Writer, r: *const api.Receipt, target: *const api.Receip
     try writeTime(w, s.started_ns);
     try w.writeAll("\nended    ");
     try writeTime(w, s.ended_ns);
-    try w.writeAll("\n\nFacts, which Skerne saw from outside the computer:\n");
+    try w.writeAll("\n\nFacts, which Ravine saw from outside the computer:\n");
     try writeFactSection(w, r, false, width);
     try w.writeAll("\nGaps, what the record is missing:\n");
     try writeFactSection(w, r, true, width);
@@ -474,8 +474,8 @@ pub fn writeReceipt(w: *Writer, r: *const api.Receipt, target: *const api.Receip
         omitted, if (omitted == 1) "fact" else "facts", listed, listed + omitted,
     });
     switch (target.*) {
-        .by_id => |id| try w.print("  skerne receipts export {d}\n", .{@backingInt(id)}),
-        .between => |b| try w.print("  skerne receipts export --computer {d} --from {d} --to {d}\n", .{ @backingInt(b.computer), @backingInt(b.from), @backingInt(b.to) }),
+        .by_id => |id| try w.print("  ravine receipts export {d}\n", .{@backingInt(id)}),
+        .between => |b| try w.print("  ravine receipts export --computer {d} --from {d} --to {d}\n", .{ @backingInt(b.computer), @backingInt(b.from), @backingInt(b.to) }),
     }
 }
 
@@ -522,7 +522,7 @@ test "a fact, a report and a gap are marked apart, and a line that does not read
         .{ .line = "{\"v\":1,\"seq\":3,\"prev\":\"00\",\"time\":\"2026-11-30T09:00:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"host_reached\",\"host\":\"pypi.org\"}", .starts = "fact                #3  2026-11-30T09:00:00.000000000Z  host_reached  host \"pypi.org\"\n" },
         .{ .line = "{\"v\":1,\"seq\":4,\"prev\":\"00\",\"time\":\"2026-11-30T09:00:01.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"probe\"},\"is\":\"report\",\"kind\":\"tool_call\",\"tool\":\"bash\"}", .starts = "report, unverified  #4  2026-11-30T09:00:01.000000000Z  tool_call  tool \"bash\"\n" },
         .{ .line = "{\"v\":1,\"seq\":5,\"prev\":\"00\",\"time\":\"2026-11-30T09:00:02.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"gap\",\"lost\":2}", .starts = "gap                 #5  2026-11-30T09:00:02.000000000Z  gap  lost 2\n" },
-        // A report of the kind `gap` is a report: what a program said, not what Skerne saw.
+        // A report of the kind `gap` is a report: what a program said, not what Ravine saw.
         .{ .line = "{\"seq\":6,\"time\":\"t\",\"is\":\"report\",\"kind\":\"gap\"}", .starts = "report, unverified  #6  t  gap\n" },
         // A line that says neither, or says nothing, or does not read.
         .{ .line = "{\"seq\":7,\"time\":\"t\",\"is\":\"maybe\",\"kind\":\"x\"}", .starts = "report, unverified  #7" },
@@ -566,7 +566,7 @@ test "a receipt keeps its facts and its gaps apart" {
     }, 0);
     const out = try render(writeReceipt, .{ &r, &by_id, 100 });
     defer testing.allocator.free(out);
-    const facts = sectionOf(out, "Facts, which Skerne saw from outside the computer:");
+    const facts = sectionOf(out, "Facts, which Ravine saw from outside the computer:");
     const gaps = sectionOf(out, "Gaps, what the record is missing:");
     try testing.expect(std.mem.indexOf(u8, out, "Facts").? < std.mem.indexOf(u8, out, "Gaps").?);
     try testing.expect(std.mem.indexOf(u8, facts, "  host_reached  pypi.org\n") != null);
@@ -593,7 +593,7 @@ test "the facts a receipt does not list are said apart from its gaps, with the e
     try testing.expect(std.mem.endsWith(u8, out,
         \\
         \\Not shown: 147 more facts. This receipt lists 1 of 148; the export holds them all:
-        \\  skerne receipts export 7
+        \\  ravine receipts export 7
         \\
     ));
     // One more fact, of a receipt named as a span: the export is named as the span too.
@@ -605,7 +605,7 @@ test "the facts a receipt does not list are said apart from its gaps, with the e
     try testing.expect(std.mem.endsWith(u8, out_one,
         \\
         \\Not shown: 1 more fact. This receipt lists 0 of 1; the export holds them all:
-        \\  skerne receipts export --computer 3 --from 4 --to 9
+        \\  ravine receipts export --computer 3 --from 4 --to 9
         \\
     ));
 }
@@ -628,7 +628,7 @@ test "a value of the protocol as a person reads it" {
         .name = try api.ComputerName.init("dev"),
         .state = .running,
         .network_mode = .limited,
-        .ssh_alias = try api.SshAlias.init("skerne-dev"),
+        .ssh_alias = try api.SshAlias.init("ravine-dev"),
         .last_checkpoint = @fromBackingInt(4),
         .parent_computer = null,
         .parent_checkpoint = null,

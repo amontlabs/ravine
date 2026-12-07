@@ -1,7 +1,7 @@
 # tools/workshop
 
 The Workshop's GitHub side: the GitHub App that signs people in and holds the conversation as
-issues of `amontlabs/skerne`, its credentials, and the model of the labels and markers on those
+issues of `amontlabs/ravine`, its credentials, and the model of the labels and markers on those
 issues. Node 26, no dependency. `npm test` runs the tests, which use a fake
 GitHub (`test/fake-github.js`) and a fake Keychain, never the real GitHub or the real Keychain.
 
@@ -33,16 +33,16 @@ others.
 ## The App
 
 `workshop setup` opens a page on `127.0.0.1` (it answers no other Host) that posts the manifest to
-GitHub: "Skerne Workshop", public, Issues write and Metadata read, no webhook, sign-in callback
+GitHub: "Ravine Workshop", public, Issues write and Metadata read, no webhook, sign-in callback
 `<site>/api/workshop/callback`. The owner clicks "Create GitHub App", then "Install" on
-`amontlabs/skerne` only. The command writes the environment variables Vercel needs to
-`~/.local/state/skerne-workshop/vercel.env` (0600) first, then the App id, client id, client secret
-and private key to the Keychain (service `skerne-workshop`, through `security -i` on stdin). It never
+`amontlabs/ravine` only. The command writes the environment variables Vercel needs to
+`~/.local/state/ravine-workshop/vercel.env` (0600) first, then the App id, client id, client secret
+and private key to the Keychain (service `ravine-workshop`, through `security -i` on stdin). It never
 registers a second App by accident; `--replace` registers a new one. The App never requests
 `Contents: write` and never commits to the repository.
 
 Credentials are looked up in the environment, then the Keychain (a locked one stops the command),
-then `~/.config/skerne-workshop/credentials.json` (0600 or refused). `WORKSHOP_GITHUB_API` and
+then `~/.config/ravine-workshop/credentials.json` (0600 or refused). `WORKSHOP_GITHUB_API` and
 `WORKSHOP_REPO` override the API and the repository. No credential, token or key is ever printed
 or logged.
 
@@ -51,7 +51,7 @@ or logged.
 Three labels: `workshop:suggestion` on a person's feature proposal, `workshop:technical` on a
 person's technical proposal, and `workshop:entry` on an entry's thread, the issue the bot opens at
 the first comment or 👍 on one entry of the plan. Label names read from GitHub are compared
-ignoring capitalisation. An entry's issue ends with `<!-- skerne-entry: <id> -->` (legacy `<!-- silo-entry: <id> -->` is also read). When several
+ignoring capitalisation. An entry's issue ends with `<!-- ravine-entry: <id> -->`. When several
 issues name one entry, the lowest number is its thread (`issuesByEntry` in `model/markers.js`).
 
 ## Modules

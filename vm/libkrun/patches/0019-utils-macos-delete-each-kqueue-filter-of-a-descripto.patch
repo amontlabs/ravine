@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Silo <silo@localhost>
+From: Ravine <ravine@localhost>
 Date: Wed, 2 Dec 2026 20:01:36 +0100
 Subject: [PATCH 19/22] utils/macos: delete each kqueue filter of a descriptor
  on its own

@@ -2,7 +2,7 @@
 //!
 //! ```
 //! <data>/                  held with flock by the one running engine
-//! <data>/LAYOUT            "skerne-data 1\n"
+//! <data>/LAYOUT            "ravine-data 1\n"
 //! <data>/engine/state.a    the saved state, two copies written in turn
 //! <data>/engine/state.b
 //! <data>/engine/log        the inputs since the last save, one slot each
@@ -33,8 +33,8 @@ const std = @import("std");
 const io = @import("io");
 const sys = io.sys;
 
-pub const layout_text = "skerne-data 1\n";
-pub const layout_prefix = "skerne-data ";
+pub const layout_text = "ravine-data 1\n";
+pub const layout_prefix = "ravine-data ";
 
 pub const StartError = error{
     InsecurePermissions,
@@ -321,15 +321,15 @@ test "a data directory is made private, locked, and opened again" {
     defer sim.deinit();
     sim.mkdirDurable("/home");
     const ops = sim.ops();
-    var dir = try openWithSys(&ops, "/home/skerne/");
-    try testing.expectEqualStrings("/home/skerne", dir.path());
-    try testing.expectEqualStrings(layout_text, sim.contents("/home/skerne/LAYOUT").?);
+    var dir = try openWithSys(&ops, "/home/ravine/");
+    try testing.expectEqualStrings("/home/ravine", dir.path());
+    try testing.expectEqualStrings(layout_text, sim.contents("/home/ravine/LAYOUT").?);
     // One engine at a time.
-    try testing.expectError(error.EngineAlreadyRunning, openWithSys(&ops, "/home/skerne"));
+    try testing.expectError(error.EngineAlreadyRunning, openWithSys(&ops, "/home/ravine"));
     const key = try loadSealKey(&dir);
     try testing.expectEqualSlices(u8, &key, &try loadSealKey(&dir));
     dir.release();
-    var again = try openWithSys(&ops, "/home/skerne");
+    var again = try openWithSys(&ops, "/home/ravine");
     again.release();
     try sim.expectNoLeaks();
 }
@@ -343,15 +343,15 @@ test "W4C-2: a second engine is refused whatever is removed or moved inside the 
         defer sim.deinit();
         sim.mkdirDurable("/home");
         const ops = sim.ops();
-        var first = try openWithSys(&ops, "/home/skerne");
+        var first = try openWithSys(&ops, "/home/ravine");
         defer first.release();
         switch (change) {
-            .remove_lock_file => if (sim.exists("/home/skerne/engine/lock")) sim.removeDurable("/home/skerne/engine/lock"),
-            .remove_run => sim.removeDurable("/home/skerne/run"),
-            .remove_engine_dir => sim.removeDurable("/home/skerne/engine"),
-            .move_engine_dir => sim.moveDurable("/home/skerne/engine", "/home/skerne/engine.old"),
+            .remove_lock_file => if (sim.exists("/home/ravine/engine/lock")) sim.removeDurable("/home/ravine/engine/lock"),
+            .remove_run => sim.removeDurable("/home/ravine/run"),
+            .remove_engine_dir => sim.removeDurable("/home/ravine/engine"),
+            .move_engine_dir => sim.moveDurable("/home/ravine/engine", "/home/ravine/engine.old"),
         }
-        if (openWithSys(&ops, "/home/skerne")) |taken| {
+        if (openWithSys(&ops, "/home/ravine")) |taken| {
             var second = taken;
             second.release();
             std.debug.print("{t}: a second engine took the data directory\n", .{change});
@@ -364,55 +364,55 @@ test "W4C-2: a second engine is refused whatever is removed or moved inside the 
 test "a directory or file that another user owns or may use stops the start" {
     const Case = struct { path: []const u8, mode: ?u32 = null, uid: ?u32 = null };
     const cases = [_]Case{
-        .{ .path = "/home/skerne", .mode = 0o755 },
-        .{ .path = "/home/skerne", .uid = 0 },
-        .{ .path = "/home/skerne/engine", .mode = 0o750 },
-        .{ .path = "/home/skerne/record", .uid = 0 },
-        .{ .path = "/home/skerne/LAYOUT", .mode = 0o640 },
+        .{ .path = "/home/ravine", .mode = 0o755 },
+        .{ .path = "/home/ravine", .uid = 0 },
+        .{ .path = "/home/ravine/engine", .mode = 0o750 },
+        .{ .path = "/home/ravine/record", .uid = 0 },
+        .{ .path = "/home/ravine/LAYOUT", .mode = 0o640 },
     };
     for (cases) |case| {
         var sim: SimSys = .init(testing.allocator, .{});
         defer sim.deinit();
         sim.mkdirDurable("/home");
         const ops = sim.ops();
-        var dir = try openWithSys(&ops, "/home/skerne");
+        var dir = try openWithSys(&ops, "/home/ravine");
         dir.release();
         if (case.mode) |m| sim.chmod(case.path, m);
         if (case.uid) |u| sim.chown(case.path, u);
-        try testing.expectError(error.InsecurePermissions, openWithSys(&ops, "/home/skerne"));
+        try testing.expectError(error.InsecurePermissions, openWithSys(&ops, "/home/ravine"));
         try sim.expectNoLeaks();
     }
     // A file where a directory goes.
     var sim: SimSys = .init(testing.allocator, .{});
     defer sim.deinit();
-    sim.writeDurable("/home/skerne/engine", "");
+    sim.writeDurable("/home/ravine/engine", "");
     const ops = sim.ops();
-    try testing.expectError(error.InsecurePermissions, openWithSys(&ops, "/home/skerne"));
+    try testing.expectError(error.InsecurePermissions, openWithSys(&ops, "/home/ravine"));
     // A seal key another user may read.
-    sim.removeDurable("/home/skerne/engine");
-    var dir = try openWithSys(&ops, "/home/skerne");
+    sim.removeDurable("/home/ravine/engine");
+    var dir = try openWithSys(&ops, "/home/ravine");
     defer dir.release();
     _ = try loadSealKey(&dir);
-    sim.chmod("/home/skerne/engine/seal.key", 0o644);
+    sim.chmod("/home/ravine/engine/seal.key", 0o644);
     try testing.expectError(error.InsecurePermissions, loadSealKey(&dir));
-    sim.chmod("/home/skerne/engine/seal.key", 0o600);
-    sim.writeDurable("/home/skerne/engine/seal.key", "short");
+    sim.chmod("/home/ravine/engine/seal.key", 0o600);
+    sim.writeDurable("/home/ravine/engine/seal.key", "short");
     try testing.expectError(error.StateDamaged, loadSealKey(&dir));
 }
 
 test "a layout of another version is refused by name, and one that does not read is damage" {
     for ([_]struct { text: []const u8, err: StartError }{
-        .{ .text = "skerne-data 2\n", .err = error.VersionUnsupported },
+        .{ .text = "ravine-data 2\n", .err = error.VersionUnsupported },
         .{ .text = "something else\n", .err = error.StateDamaged },
         .{ .text = "", .err = error.StateDamaged },
     }) |case| {
         var sim: SimSys = .init(testing.allocator, .{});
         defer sim.deinit();
-        sim.mkdirDurable("/home/skerne");
-        sim.writeDurable("/home/skerne/LAYOUT", case.text);
+        sim.mkdirDurable("/home/ravine");
+        sim.writeDurable("/home/ravine/LAYOUT", case.text);
         const ops = sim.ops();
-        try testing.expectError(case.err, openWithSys(&ops, "/home/skerne"));
-        try testing.expectEqualStrings(case.text, sim.contents("/home/skerne/LAYOUT").?);
+        try testing.expectError(case.err, openWithSys(&ops, "/home/ravine"));
+        try testing.expectEqualStrings(case.text, sim.contents("/home/ravine/LAYOUT").?);
         try sim.expectNoLeaks();
     }
 }
@@ -422,21 +422,21 @@ test "a seal key made and flushed survives a crash, with the directories that ho
     defer sim.deinit();
     sim.mkdirDurable("/home");
     const ops = sim.ops();
-    var dir = try openWithSys(&ops, "/home/skerne");
+    var dir = try openWithSys(&ops, "/home/ravine");
     const key = try loadSealKey(&dir);
     sim.crash();
     dir.release();
     sim.restart();
-    var again = try openWithSys(&ops, "/home/skerne");
+    var again = try openWithSys(&ops, "/home/ravine");
     defer again.release();
-    const kept = sim.contents("/home/skerne/engine/seal.key") orelse return error.TestUnexpectedResult;
+    const kept = sim.contents("/home/ravine/engine/seal.key") orelse return error.TestUnexpectedResult;
     try testing.expectEqualSlices(u8, &key, kept);
 }
 
 test "a failure or a crash at any call of the start never leaves a directory that does not open" {
     const Run = struct {
         fn run(ops: *const sys.Sys) StartError![seal_key_size]u8 {
-            var dir = try openWithSys(ops, "/home/skerne");
+            var dir = try openWithSys(ops, "/home/ravine");
             defer dir.release();
             return loadSealKey(&dir);
         }
@@ -466,11 +466,11 @@ test "a failure or a crash at any call of the start never leaves a directory tha
             try testing.expectEqual(@as(usize, 0), sim.openFds());
             sim.restart();
             // The start runs again to its end, and a key once written stays the key.
-            const before = if (sim.contents("/home/skerne/engine/seal.key")) |b| try testing.allocator.dupe(u8, b) else null;
+            const before = if (sim.contents("/home/ravine/engine/seal.key")) |b| try testing.allocator.dupe(u8, b) else null;
             defer if (before) |b| testing.allocator.free(b);
             const key = try Run.run(&ops);
             if (before) |b| if (b.len == seal_key_size) try testing.expectEqualSlices(u8, b, &key);
-            try testing.expectEqualStrings(layout_text, sim.contents("/home/skerne/LAYOUT").?);
+            try testing.expectEqualStrings(layout_text, sim.contents("/home/ravine/LAYOUT").?);
             try testing.expectEqual(@as(usize, 0), sim.openFds());
         }
     }
@@ -483,7 +483,7 @@ test "a start after a failed call makes what it finds durable before it hands ou
     // key after a crash.
     const Run = struct {
         fn run(ops: *const sys.Sys) StartError![seal_key_size]u8 {
-            var dir = try openWithSys(ops, "/home/skerne");
+            var dir = try openWithSys(ops, "/home/ravine");
             defer dir.release();
             return loadSealKey(&dir);
         }

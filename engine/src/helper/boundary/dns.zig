@@ -1,19 +1,19 @@
-//! Skerne's resolver (`name-lookups`): every lookup a computer makes is answered here, on this
+//! Ravine's resolver (`name-lookups`): every lookup a computer makes is answered here, on this
 //! Mac's loopback, where the network stack sends it (`-dns-upstream`).
 //!
 //! - A closed computer looks nothing up: `REFUSED`, and nothing is sent anywhere.
 //! - A limited computer looks up only the hosts on its lists. Any other name, a name inside
 //!   (`.local`, a single label) and a reverse lookup is answered "no such name" here, and asked of
 //!   no other server, so the name never leaves the Mac: it cannot carry data out.
-//! - An open computer's lookups go to Skerne's upstream resolver, but for names inside and reverse
-//!   lookups of addresses inside, answered "no such name" here: Skerne's resolver answers public
+//! - An open computer's lookups go to Ravine's upstream resolver, but for names inside and reverse
+//!   lookups of addresses inside, answered "no such name" here: Ravine's resolver answers public
 //!   names only, and the local network is never asked.
 //!
 //! Every answer that comes back is rewritten: `HTTPS` and `SVCB` records are left out, so no
 //! program finds the keys that would hide its host's name in the handshake (Encrypted Client
 //! Hello), and every address no connection may reach is left out (`device-out-of-reach`). Each
 //! address kept is remembered with the name it answered (`ResolvedCache`): a limited computer's
-//! connection is allowed only to an address Skerne gave for the host its handshake names.
+//! connection is allowed only to an address Ravine gave for the host its handshake names.
 //!
 //! The boundary's own lookups, of the hosts it connects to, go the same way (`resolveHost`).
 //! Every socket to the upstream resolver is bound to the default route (`egress.zig`).
@@ -58,12 +58,12 @@ const flag_ra: u16 = 0x0080;
 
 /// The largest message, over TCP.
 pub const message_max = 65535;
-/// What Skerne tells the upstream resolver it takes over UDP (the DNS flag day's size).
+/// What Ravine tells the upstream resolver it takes over UDP (the DNS flag day's size).
 const edns_size: u16 = 1232;
-/// The longest TTL an answer keeps: what the computer caches is never longer than what Skerne does.
+/// The longest TTL an answer keeps: what the computer caches is never longer than what Ravine does.
 const ttl_max: u32 = 3600;
 
-/// Where Skerne's upstream resolver is, and how it is reached.
+/// Where Ravine's upstream resolver is, and how it is reached.
 pub const Upstream = struct {
     /// A public resolver, reached by the default route. Which one the Mac's users should get is
     /// still to rule (`name-lookups`, audit notes: a proxy in fake-IP mode).
@@ -83,7 +83,7 @@ pub const Upstream = struct {
     }
 };
 
-/// What Skerne said to one lookup, for the record.
+/// What Ravine said to one lookup, for the record.
 pub const Outcome = enum { refused, not_found, empty, forwarded, failed, malformed };
 
 /// What the resolver tells whoever keeps the record.
@@ -190,7 +190,7 @@ fn wireOf(text: []const u8, out: *[255]u8) ?[]const u8 {
     return out[0 .. n + 1];
 }
 
-/// Whether `name` is a reverse lookup Skerne answers itself: any whose address is one no
+/// Whether `name` is a reverse lookup Ravine answers itself: any whose address is one no
 /// connection reaches, and any that names no single address. A reverse lookup of a home
 /// address, sent on, is answered by the home router (`name-lookups`, audit notes).
 pub fn isPrivateReverse(name: []const u8) bool {
@@ -337,7 +337,7 @@ pub fn parseQuery(msg: []const u8) ?Query {
     return q;
 }
 
-/// Writes an answer Skerne gives itself, with no record: `rcode`, and the question as asked.
+/// Writes an answer Ravine gives itself, with no record: `rcode`, and the question as asked.
 fn local(q: *const Query, rcode: u4, out: []u8) []const u8 {
     var flags: u16 = flag_qr | flag_ra | @as(u16, q.opcode) << 11 | rcode;
     if (q.rd) flags |= flag_rd;
@@ -360,7 +360,7 @@ fn local(q: *const Query, rcode: u4, out: []u8) []const u8 {
     return out[0..n];
 }
 
-/// An OPT record with no option: Skerne passes none of the computer's on, and none back.
+/// An OPT record with no option: Ravine passes none of the computer's on, and none back.
 fn writeOpt(out: []u8) usize {
     out[0] = 0;
     writeU16(out, 1, type_opt);
@@ -370,7 +370,7 @@ fn writeOpt(out: []u8) usize {
     return 11;
 }
 
-/// The query Skerne asks upstream: its own id, recursion desired, the question as the computer
+/// The query Ravine asks upstream: its own id, recursion desired, the question as the computer
 /// asked it, and an OPT record of its own.
 fn upstreamQuery(id: u16, question: []const u8, out: []u8) []const u8 {
     writeU16(out, 0, id);
@@ -403,7 +403,7 @@ pub const RewriteError = error{ Malformed, Mismatch, TooLong };
 /// - the answer section keeps only the records of the name asked and the names it is an alias
 ///   of (CNAME), with no `HTTPS` or `SVCB` record and no address no connection reaches;
 /// - the authority section keeps only its SOA, for the time a "no such name" is remembered;
-/// - the additional section keeps nothing but Skerne's own OPT record, if the computer sent one.
+/// - the additional section keeps nothing but Ravine's own OPT record, if the computer sent one.
 /// Every name is written uncompressed, and every TTL at most `ttl_max`.
 pub fn rewrite(q: *const Query, upstream_id: u16, msg: []const u8, out: []u8) RewriteError!Rewritten {
     if (msg.len < 12) return error.Malformed;
@@ -478,7 +478,7 @@ pub fn rewrite(q: *const Query, upstream_id: u16, msg: []const u8, out: []u8) Re
                         r.denied += 1;
                         continue;
                     }
-                    // No more addresses than Skerne remembers: each one the computer gets, it may
+                    // No more addresses than Ravine remembers: each one the computer gets, it may
                     // connect to.
                     if (r.found_len == r.found.len) continue;
                     r.found[r.found_len] = .{ .address = a, .ttl = ttl };
@@ -587,10 +587,10 @@ const Writer = struct {
     }
 };
 
-// ---- What Skerne resolved ----------------------------------------------------------------------
+// ---- What Ravine resolved ----------------------------------------------------------------------
 
-/// The addresses Skerne's answers gave, each with the name it answered, for as long as a computer
-/// may still connect to it: a limited computer reaches only an address Skerne gave for the host
+/// The addresses Ravine's answers gave, each with the name it answered, for as long as a computer
+/// may still connect to it: a limited computer reaches only an address Ravine gave for the host
 /// its handshake names. Bounded: past its size an entry that has ended makes room, else the one
 /// given longest ago, never one just given. Times are on the monotonic clock.
 pub const ResolvedCache = struct {
@@ -661,7 +661,7 @@ pub const ResolvedCache = struct {
         e.expires_ms = expires;
     }
 
-    /// Whether Skerne gave `a` as an address of `host`, and it may still be connected to.
+    /// Whether Ravine gave `a` as an address of `host`, and it may still be connected to.
     pub fn allows(self: *ResolvedCache, a: net.Address, host: []const u8) bool {
         const ip = key(a);
         const now = net.monotonicMs();
@@ -899,10 +899,10 @@ pub const Resolver = struct {
     }
 };
 
-/// Looks `host` up for a connection the boundary opens itself, through Skerne's upstream resolver,
+/// Looks `host` up for a connection the boundary opens itself, through Ravine's upstream resolver,
 /// IPv4 then IPv6, and returns the first address a connection may reach. A name written as an
 /// address, a name inside and a reverse name are never asked. Nothing is remembered: what a
-/// computer may connect to is only what Skerne answered it (`ResolvedCache`). `no_answer` when the
+/// computer may connect to is only what Ravine answered it (`ResolvedCache`). `no_answer` when the
 /// resolver could not be reached, apart from a name that has no address.
 pub fn resolveHost(up: Upstream, host: []const u8, port: u16) net.Resolved {
     if (!isHostNameText(host) or looksLikeAddress(host) or policy.namesInside(host) or isPrivateReverse(host)) return .not_found;
@@ -968,7 +968,7 @@ fn bindLoopbackPair() !Pair {
     return error.ListenFailed;
 }
 
-/// Skerne's resolver on `127.0.0.1`, over UDP and TCP on one port: the address the network stack
+/// Ravine's resolver on `127.0.0.1`, over UDP and TCP on one port: the address the network stack
 /// is given as its `-dns-upstream`.
 pub const Server = struct {
     resolver: *Resolver,
@@ -1543,7 +1543,7 @@ test "a limited computer's names not on its lists never leave the Mac" {
     try testing.expectEqualStrings("github.com", mock.askedFor(0));
     try testing.expectEqual(rcode_noerror, a.rcode);
     try testing.expectEqual(@as(u16, 1), a.an);
-    try testing.expectEqual(@as(u16, 1), a.ar); // Skerne's own OPT, nothing else.
+    try testing.expectEqual(@as(u16, 1), a.ar); // Ravine's own OPT, nothing else.
     try testing.expect(!a.has(type_https) and !a.has(type_svcb));
     try testing.expectEqual(net.ipv4(93, 184, 216, 34), a.addresses[0].ip);
     try testing.expect(cache.allows(.{ .ip = net.ipv4(93, 184, 216, 34), .port = 443 }, "github.com"));
@@ -1675,7 +1675,7 @@ test "the boundary's own lookups: addresses in other notations are never asked, 
     }
 }
 
-test "reverse names Skerne answers itself" {
+test "reverse names Ravine answers itself" {
     for ([_][]const u8{ "1.1.168.192.in-addr.arpa", "5.0.0.10.in-addr.arpa", "1.0.0.127.in-addr.arpa", "in-addr.arpa", "10.in-addr.arpa", "x.1.1.1.in-addr.arpa", "1.1.1.1.1.in-addr.arpa", "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.e.f.ip6.arpa", "0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.d.f.ip6.arpa", "ip6.arpa", "f.ip6.arpa" }) |n| {
         try testing.expect(isPrivateReverse(n));
     }
@@ -1830,7 +1830,7 @@ test "an answer cut for UDP pins none of the addresses it did not carry" {
     for (0..40) |i| try testing.expect(!cache.allows(.{ .ip = net.ipv4(93, 184, 217, @intCast(i + 1)), .port = 0 }, "many.example.com"));
 }
 
-test "every address an answer gives the computer is one Skerne remembers" {
+test "every address an answer gives the computer is one Ravine remembers" {
     var mock: MockUpstream = .{};
     try mock.start();
     defer mock.stop();

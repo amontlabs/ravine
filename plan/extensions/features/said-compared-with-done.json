@@ -1,6 +1,6 @@
 {
   "name": "Shipped Audit extension on receipts",
-  "what": "An extension that ships with Skerne and adds a promptable Audit lens to any receipt or computer time window. Using read-only tools over Skerne's differentiated facts, unverified reports, diffs, network records and model transcript, it ships built-in audits — comparing what the agent claimed against the record (two-reading anti-injection check), checking intent and subagent prompt drift (tool-result-blind), surfacing silent unmentioned edits and sealed-reasoning spikes, and reviewing boundary/persistence risks — and lets you prompt custom audits on any span. Every finding is recorded as an extension opinion citing verified core lines, using a key you give it or a local model in its own computer.",
+  "what": "An extension that ships with Ravine and adds a promptable Audit lens to any receipt or computer time window. Using read-only tools over Ravine's differentiated facts, unverified reports, diffs, network records and model transcript, it ships built-in audits — comparing what the agent claimed against the record (two-reading anti-injection check), checking intent and subagent prompt drift (tool-result-blind), surfacing silent unmentioned edits and sealed-reasoning spikes, and reviewing boundary/persistence risks — and lets you prompt custom audits on any span. Every finding is recorded as an extension opinion citing verified core lines, using a key you give it or a local model in its own computer.",
   "needs": [
     "importing-an-extension",
     "what-wakes-an-extension",
@@ -8,13 +8,13 @@
     "model-calls-in-the-record",
     "agent-summary-checked",
     "summary-reader-model",
-    "skernes-own-model-calls",
+    "ravines-own-model-calls",
     "extension-gives-an-opinion",
     "opinions-beside-the-record",
     "first-extensions-that-ship"
   ],
   "suggest": {
     "verdict": "take",
-    "why": "Skerne's core already captures the unopinionated facts, reports, diffs and model transcript; shipping a promptable multi-aspect Audit extension puts that ground truth to work without putting opinions in the core."
+    "why": "Ravine's core already captures the unopinionated facts, reports, diffs and model transcript; shipping a promptable multi-aspect Audit extension puts that ground truth to work without putting opinions in the core."
   }
 }

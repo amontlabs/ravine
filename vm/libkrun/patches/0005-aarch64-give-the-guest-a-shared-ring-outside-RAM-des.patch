@@ -1,12 +1,12 @@
 From e2c1448b847a87df07c0bb59210366f3bec8e916 Mon Sep 17 00:00:00 2001
-From: Silo benchmark agent <agents@silo.invalid>
+From: Ravine benchmark agent <agents@ravine.invalid>
 Date: Mon, 30 Nov 2026 12:03:18 +0100
 Subject: [PATCH 05/15] aarch64: give the guest a shared ring outside RAM,
  described in the device tree
 
-VmmBuilder::silo_ring(bytes) adds a region of guest memory after RAM, among the shared memory
-regions, and a "silo,ring" device tree node with its address and size. The guest kernel maps it
-and writes fixed-size reports into it; the host reads them in place through Vmm::silo_ring(),
+VmmBuilder::ravine_ring(bytes) adds a region of guest memory after RAM, among the shared memory
+regions, and a "ravine,ring" device tree node with its address and size. The guest kernel maps it
+and writes fixed-size reports into it; the host reads them in place through Vmm::ravine_ring(),
 which returns the region's address in this process and its length. Nothing in the region is
 trusted by the VMM: the guest writes it at any time.
 
@@ -30,7 +30,7 @@ index 1cbc6f25..09475b81 100644
          firmware_addr: FIRMWARE_START,
          #[cfg(target_os = "macos")]
          ipa_size: 0,
-+        silo_ring: None,
++        ravine_ring: None,
      };
      let regions = if let Some(firmware_size) = firmware_size {
          vec![
@@ -43,9 +43,9 @@ index bfa00955..2b2ccea2 100644
      #[cfg(target_os = "macos")]
      pub ipa_size: u32,
 +    /// The guest address and size of the shared ring the guest kernel writes reports into, if
-+    /// any. It lies outside guest RAM and is described to the guest by a `silo,ring` node.
++    /// any. It lies outside guest RAM and is described to the guest by a `ravine,ring` node.
 +    #[cfg(target_arch = "aarch64")]
-+    pub silo_ring: Option<(u64, u64)>,
++    pub ravine_ring: Option<(u64, u64)>,
  }
  
  /// Module for aarch64 related functionality.
@@ -57,8 +57,8 @@ index da96e895..845ab999 100644
      create_clock_node(&mut fdt)?;
      create_psci_node(&mut fdt)?;
      create_devices_node(&mut fdt, device_info)?;
-+    if let Some((addr, size)) = arch_memory_info.silo_ring {
-+        create_silo_ring_node(&mut fdt, addr, size)?;
++    if let Some((addr, size)) = arch_memory_info.ravine_ring {
++        create_ravine_ring_node(&mut fdt, addr, size)?;
 +    }
  
      // End Header node.
@@ -68,9 +68,9 @@ index da96e895..845ab999 100644
  }
  
 +// The shared ring the guest kernel writes reports into. It is not RAM: the guest maps it itself.
-+fn create_silo_ring_node(fdt: &mut FdtWriter, addr: u64, size: u64) -> Result<()> {
-+    let node = fdt.begin_node(&format!("silo-ring@{addr:x}"))?;
-+    fdt.property_string("compatible", "silo,ring")?;
++fn create_ravine_ring_node(fdt: &mut FdtWriter, addr: u64, size: u64) -> Result<()> {
++    let node = fdt.begin_node(&format!("ravine-ring@{addr:x}"))?;
++    fdt.property_string("compatible", "ravine,ring")?;
 +    fdt.property("reg", &generate_prop64(&[addr, size]))?;
 +    fdt.end_node(node)?;
 +    Ok(())
@@ -87,7 +87,7 @@ index 55e9487f..24dc2d51 100644
      acpi: bool,
      smbios_oem_strings: Vec<String>,
      shutdown_support: bool,
-+    silo_ring_size: Option<usize>,
++    ravine_ring_size: Option<usize>,
  }
  
  #[cfg_attr(feature = "ffi", ffier::export(invariant('a)))]
@@ -96,10 +96,10 @@ index 55e9487f..24dc2d51 100644
      }
  
 +    /// Give the guest a shared ring of `bytes` (a multiple of the page size) outside its RAM,
-+    /// described by a `silo,ring` device tree node. The guest kernel writes reports into it and
-+    /// the host reads them in place through [`Vmm::silo_ring`]; no exit per report. aarch64 only.
-+    pub fn silo_ring(mut self, bytes: usize) -> Self {
-+        self.silo_ring_size = Some(bytes);
++    /// described by a `ravine,ring` device tree node. The guest kernel writes reports into it and
++    /// the host reads them in place through [`Vmm::ravine_ring`]; no exit per report. aarch64 only.
++    pub fn ravine_ring(mut self, bytes: usize) -> Self {
++        self.ravine_ring_size = Some(bytes);
 +        self
 +    }
 +
@@ -110,17 +110,17 @@ index 55e9487f..24dc2d51 100644
          }
      }
  
-+    /// The host address and length of the ring set with [`VmmBuilder::silo_ring`], mapped in
++    /// The host address and length of the ring set with [`VmmBuilder::ravine_ring`], mapped in
 +    /// this process for as long as the VM runs. The guest writes it at any time: read it with
 +    /// atomic loads and check every value before use.
 +    #[cfg_attr(feature = "ffi", ffier(skip))]
-+    pub fn silo_ring(&self) -> Option<(usize, usize)> {
++    pub fn ravine_ring(&self) -> Option<(usize, usize)> {
 +        match &self.inner {
 +            #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 +            VmmInner::Vmm { vmm, .. } => {
 +                use vm_memory::GuestMemoryBackend;
 +                let vmm = vmm.lock().unwrap();
-+                let (gpa, len) = vmm.arch_memory_info.silo_ring?;
++                let (gpa, len) = vmm.arch_memory_info.ravine_ring?;
 +                let host = vmm
 +                    .guest_memory
 +                    .get_host_address(vm_memory::GuestAddress(gpa))
@@ -139,7 +139,7 @@ index 55e9487f..24dc2d51 100644
      #[cfg(not(target_os = "linux"))]
      let _ = builder_cfg.transparent_huge_pages;
      vm_resources.acpi_enabled = builder_cfg.acpi;
-+    vm_resources.silo_ring_size = builder_cfg.silo_ring_size;
++    vm_resources.ravine_ring_size = builder_cfg.ravine_ring_size;
      if !builder_cfg.smbios_oem_strings.is_empty() {
          vm_resources.smbios_oem_strings = Some(builder_cfg.smbios_oem_strings);
      }
@@ -151,7 +151,7 @@ index 4281281b..8794a811 100644
          vm_resources.firmware_config.as_ref(),
          &fs_shm_sizes,
          gpu_shm_size,
-+        vm_resources.silo_ring_size,
++        vm_resources.ravine_ring_size,
          use_vhost_user,
          &payload,
          #[cfg(target_os = "macos")]
@@ -159,7 +159,7 @@ index 4281281b..8794a811 100644
      firmware_config: Option<&crate::vmm::vmm_config::firmware::FirmwareConfig>,
      fs_shm_sizes: &[Option<usize>],
      gpu_shm_size: Option<usize>,
-+    silo_ring_size: Option<usize>,
++    ravine_ring_size: Option<usize>,
      use_vhost_user: bool,
      payload: &Payload,
      #[cfg(target_os = "macos")] ram_in_blocks: bool,
@@ -167,13 +167,13 @@ index 4281281b..8794a811 100644
      #[cfg(not(feature = "gpu"))]
      let _ = gpu_shm_size;
  
-+    if let Some(size) = silo_ring_size {
++    if let Some(size) = ravine_ring_size {
 +        let _region = shm_manager
 +            .create_ring_region(size)
 +            .map_err(StartMicrovmError::ShmCreate)?;
 +        #[cfg(target_arch = "aarch64")]
 +        {
-+            arch_mem_info.silo_ring = Some((_region.guest_addr.raw_value(), _region.size as u64));
++            arch_mem_info.ravine_ring = Some((_region.guest_addr.raw_value(), _region.size as u64));
 +        }
 +    }
 +
@@ -203,13 +203,13 @@ index 4281281b..8794a811 100644
  
 +    #[test]
 +    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-+    fn test_create_guest_memory_places_the_silo_ring_after_ram() {
++    fn test_create_guest_memory_places_the_ravine_ring_after_ram() {
 +        const MIB: u64 = 1 << 20;
 +        let ring = 4 * MIB as usize + 32 * 1024;
 +        let (guest_memory, info, shm, _) =
 +            create_guest_memory(64, None, None, &[], None, Some(ring), false, &Payload::Empty, false)
 +                .unwrap();
-+        let (gpa, len) = info.silo_ring.unwrap();
++        let (gpa, len) = info.ravine_ring.unwrap();
 +        assert_eq!(len as usize, ring);
 +        assert!(gpa >= info.ram_last_addr, "the ring is not RAM");
 +        assert_eq!(shm.regions().len(), 1);
@@ -218,7 +218,7 @@ index 4281281b..8794a811 100644
 +        assert_eq!(last as usize - first as usize, ring - 1, "one contiguous mapping");
 +        let (_, info, _, _) =
 +            create_guest_memory(64, None, None, &[], None, None, false, &Payload::Empty, false).unwrap();
-+        assert!(info.silo_ring.is_none());
++        assert!(info.ravine_ring.is_none());
 +    }
 +
      #[test]
@@ -296,7 +296,7 @@ index 049e67cc..1573dc30 100644
      /// SMBIOS OEM Strings
      pub smbios_oem_strings: Option<Vec<String>>,
 +    /// Size of the shared report ring outside guest RAM, if any.
-+    pub silo_ring_size: Option<usize>,
++    pub ravine_ring_size: Option<usize>,
      /// Whether to enable nested virtualization.
      pub nested_enabled: bool,
      /// The process exit code when the guest resets instead of powering off.
@@ -304,7 +304,7 @@ index 049e67cc..1573dc30 100644
              kernel_bundle: Default::default(),
              external_kernel: None,
              smbios_oem_strings: None,
-+            silo_ring_size: None,
++            ravine_ring_size: None,
              nested_enabled: false,
              reset_exit_code: None,
              invariant_tsc: false,

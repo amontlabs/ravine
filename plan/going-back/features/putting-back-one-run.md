@@ -4,14 +4,14 @@
 
 An agent's part, 22 November 2026. Three agents work in main. Agent B, sent to fix the CSS, also
 rewrote `config/database.yml` and two scripts in `scripts/`. You put back B's run. The two scripts,
-which nobody touched since, go back in one step. Agent A edited `database.yml` afterwards, so Skerne
-shows it to you instead. In `~/code/site`, Skerne says which two commits came from B, and you revert
+which nobody touched since, go back in one step. Agent A edited `database.yml` afterwards, so Ravine
+shows it to you instead. In `~/code/site`, Ravine says which two commits came from B, and you revert
 them with Git.
 
 The options:
 
 - Build it (recommended). One run's work is undone without touching the others'. It costs certainty:
-  which files a run changed is Skerne's opinion, and a file it changed through another program, such
+  which files a run changed is Ravine's opinion, and a file it changed through another program, such
   as a server it asked to write, can be missed.
 - Leave it out. To undo one agent, you restore main and every agent goes back, or you fork from
   before and carry the others' work over. It costs the others' work, or the time to carry it.
@@ -32,5 +32,5 @@ edited later. Three things for whoever builds it:
 - The files are written inside the computer, over SSH or a shared folder, since the computer's own
   kernel has its disk mounted. Each goes to a temporary name and is renamed, so no program reads
   half a file.
-- An agent that writes a path between Skerne's check and Skerne's write loses that write. Pausing the
+- An agent that writes a path between Ravine's check and Ravine's write loses that write. Pausing the
   computer for the put-back, 0.7 s here for 20,000 files, closes that window.

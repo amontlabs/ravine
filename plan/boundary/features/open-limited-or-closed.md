@@ -12,7 +12,7 @@ The options:
   local network or your VPN. It costs you a list of hosts to keep for work that needs the network.
   It also costs the work that needs a server on your Mac or a service behind your VPN, which does
   not run in a computer.
-- Leave it out. A computer has the network your Mac has. It costs every other limit Skerne sets at the
+- Leave it out. A computer has the network your Mac has. It costs every other limit Ravine sets at the
   edge of a computer, since secrets, the hosts in the record and the age of packages all need it.
 
 Recommended: build it. Full access inside a computer is only acceptable when what leaves it is
@@ -41,10 +41,10 @@ An agent's part, 2 December 2026, from `research/2026-12-01-boundary-secrets-lin
   guest opens a connection to it before the helper applies the change, you are told it is revoked,
   and the next request on that connection reaches it (12 steps).
 
-**Every connection Skerne opens is held to the private-address rule.** The prototype resolved the
+**Every connection Ravine opens is held to the private-address rule.** The prototype resolved the
 name a program gave and connected wherever it pointed, so an open computer reached the Mac's
 loopback and the networks the Mac reaches, on port 443. The address is checked after the lookup,
-for every connection Skerne opens on a computer's behalf, by address or by name, on the `CONNECT` way
+for every connection Ravine opens on a computer's behalf, by address or by name, on the `CONNECT` way
 and for IPv6. `validHost` checks text only: it cannot see `127.0.0.1.nip.io`. Also refused in every
 mode: `64:ff9b::/96`, `198.18.0.0/15`, `192.0.0.170` and 6to4 addresses. Traffic leaves only
 through the default route's interface (`computers-linux-main-on-a-mac`'s audit notes).
@@ -64,7 +64,7 @@ asked for, which gvproxy already checked, and records the name as the program ga
   which a search domain completes into a local name. `network.allow_host 1.2.3.4` is accepted,
   though a limited computer refuses bare addresses.
 - Proxy tools such as Surge and ClashX answer every lookup on the Mac with an address in
-  `198.18.0.0/15`. If Skerne asks the Mac's resolver, those users lose the network; if it asks its
+  `198.18.0.0/15`. If Ravine asks the Mac's resolver, those users lose the network; if it asks its
   own upstream, the user's proxy is bypassed (`name-lookups`).
 
 ## Protocol model
@@ -72,7 +72,7 @@ asked for, which gvproxy already checked, and records the name as the program ga
 An agent's part, 2 December 2026, on polarzero's M4 Max (16 cores, 64 GB, macOS 26.5), with
 `tools/tla/tlc -workers 4` (TLC 2.19, `tla2tools.jar` 1.7.4, OpenJDK 25.0.1 from Homebrew), deadlock
 checking on, no `-deadlock`, `-simulate`, `-dfid` or `--allow-dead-actions` on the final run. Other
-agents' TLC runs shared the cores (load 20 to 40). The spec is Wave 2D's `SkerneBoundary`
+agents' TLC runs shared the cores (load 20 to 40). The spec is Wave 2D's `RavineBoundary`
 (`research/2026-12-01-boundary-secrets-links-tla-and-audit/`) with three things added: the narrowing
 deadline, the gvproxy restart from the lease, and a positive forwarding property. No `.tla` or
 `.cfg` file is in the repository.

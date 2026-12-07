@@ -59,8 +59,8 @@ and a cap on it, but not a share per computer or conversation.
 Agent, 25 November 2026, from `research/2026-11-25-techniques-from-two-tools/`. An open-source
 gateway once summed a cost found in a task's log, where the agent's own output was copied too. A
 forged line claiming $999,999 refused every task until it aged out. A cost an agent prints is the
-agent's claim: Skerne shows it with the agent as its author, if at all, and never adds it to what
-Skerne counted.
+agent's claim: Ravine shows it with the agent as its author, if at all, and never adds it to what
+Ravine counted.
 
 ## Prices that depend on where and how the call runs (25 November 2026)
 
@@ -79,7 +79,7 @@ An agent's part, 25 November 2026, from `research/2026-11-25-model-prices`.
 ## A plan's share, provider by provider (25 November 2026)
 
 An agent's part, from `research/2026-11-25-plan-windows`. What the app can show for one computer
-on a plan, by what Skerne sees:
+on a plan, by what Ravine sees:
 
 - Anthropic, traffic read: the account's figures from every reply; the computer's own share only
   as #355's estimate.
@@ -88,7 +88,7 @@ on a plan, by what Skerne sees:
 - OpenAI, ChatGPT sign-in: the account's figures from every reply. A figure per conversation exists
   only behind a separate call with the user's sign-in (`thread_usage/query_v2`).
 - Google, Google sign-in: the plan counts model requests per day, so the computer's own share is a
-  count Skerne makes itself, exactly. The account's remainder is in what Gemini CLI fetches every 30
+  count Ravine makes itself, exactly. The account's remainder is in what Gemini CLI fetches every 30
   seconds or more.
 
 So "18 percent used" in the example is the account's, and a computer's share can be shown as a
@@ -97,14 +97,14 @@ fact only for Google.
 ## Spend a program reports about itself (25 November 2026)
 
 An agent's part, from `research/2026-11-25-spend-report`, for a computer whose model traffic
-passes unread and whose program reports its own spend (`program-reports-its-own-spend`). Skerne
+passes unread and whose program reports its own spend (`program-reports-its-own-spend`). Ravine
 compares each reported call with the connection it saw, so the figure comes with the report's
 state:
 
-- Whole: "$4.12 today, as Claude Code reports it. Its 212 calls match the connections Skerne saw."
+- Whole: "$4.12 today, as Claude Code reports it. Its 212 calls match the connections Ravine saw."
 - Silent: "$2.80 as Claude Code reported it until 02:14. Since then, 96 connections to Anthropic
-  with no report; Skerne estimates them at $1.90 from their sizes."
-- Contradicted: "Claude Code reported $0.48. The connections Skerne saw were larger than that: Skerne
+  with no report; Ravine estimates them at $1.90 from their sizes."
+- Contradicted: "Claude Code reported $0.48. The connections Ravine saw were larger than that: Ravine
   estimates $4.34." The calls that disagree are listed with their sizes.
 
 The estimate is shown apart from the report and never as a fact. A lower bound from sizes alone is

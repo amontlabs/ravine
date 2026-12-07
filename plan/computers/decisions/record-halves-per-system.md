@@ -1,15 +1,15 @@
-# Is what Skerne sees of a computer the same on macOS and Linux
+# Is what Ravine sees of a computer the same on macOS and Linux
 
 ## The choice
 
 An agent's part, 22 November 2026. Main is a Linux computer, and a macOS computer beside it builds
 your iPhone app. Both records show every connection, model call, spend and checkpoint in the same
-way, since Skerne sees those from outside. Which process changed /work/app/Info.plist is told by a
+way, since Ravine sees those from outside. Which process changed /work/app/Info.plist is told by a
 program inside each computer, and on macOS nobody knows yet whether that works without a click.
 
 The options:
 
-- The same from outside, the rest per system (recommended). Skerne says plainly that what it sees from
+- The same from outside, the rest per system (recommended). Ravine says plainly that what it sees from
   outside is the same on both systems, and that what comes from inside can differ. It costs a record
   of a macOS computer that may show less for a time. Which files changed on a macOS computer is also
   not tried yet.

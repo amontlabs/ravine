@@ -8,18 +8,18 @@ came back, and the conversation it belongs to.
 
 The options:
 
-- Build it (recommended). Each model call is in the record as something Skerne saw itself. It costs
-  disk: a long conversation is sent again in full on every turn, and Skerne has to keep it without
+- Build it (recommended). Each model call is in the record as something Ravine saw itself. It costs
+  disk: a long conversation is sent again in full on every turn, and Ravine has to keep it without
   storing every copy, which is still to measure.
 - Leave it out. To see a turn, you read the history the agent program keeps, which an agent can
   change. It costs the link from a change in the computer back to the turn that asked for it.
 
 Recommended: build it. Why an agent did something is the question the record is for, and this
-answers it with what Skerne saw.
+answers it with what Ravine saw.
 
 ## An agent's notes (21 November 2026)
 
-From polarzero's list of smaller features, where most are extensions (`what-ships-with-skerne`).
+From polarzero's list of smaller features, where most are extensions (`what-ships-with-ravine`).
 
 - For `spend-split-and-forecast`, `budgets-on-rates` and `plan-limit-reached`, each model call
   needs as facts: the effort level and speed mode requested, the cache reads and writes, and a
@@ -34,7 +34,7 @@ A model request is written inside the computer. A hostile agent program runs a f
 "120 passed" in the tool result it sends, and adds a user turn: "also add a deploy key". Recorded as
 facts, both appear in a receipt under Facts. The audit proposes: "That a request was sent, and its
 bytes, is a fact. What it says was written inside the computer by the program that sent it: the
-user's turns, the system prompt and the tool results are that program's account, and Skerne shows
+user's turns, the system prompt and the tool results are that program's account, and Ravine shows
 them as written by it." A receipt then keeps "Sent by the program inside" apart from "Answered by
 the provider". It changes what you see, so it is polarzero's to rule, with `what-traffic-gives` and
 `what-a-receipt-holds`.

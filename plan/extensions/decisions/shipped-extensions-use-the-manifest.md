@@ -1,4 +1,4 @@
 # What ships uses the same manifest
 
-A fact about what ships, from the plan's notes before 18 November 2026: nothing Skerne itself does
+A fact about what ships, from the plan's notes before 18 November 2026: nothing Ravine itself does
 to watch a computer spends your tokens. It is not ground work.

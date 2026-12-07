@@ -1,4 +1,4 @@
-//! `skerne proxy <computer>`: the `ProxyCommand` of every managed SSH entry. ssh starts it for each
+//! `ravine proxy <computer>`: the `ProxyCommand` of every managed SSH entry. ssh starts it for each
 //! connection to a computer, and it does three things, in this order:
 //!
 //! 1. It checks who started it, and what for (`guard.zig`): the parent must be `ssh`, and the
@@ -8,7 +8,7 @@
 //! 2. It asks the computer's helper for a connection to the computer's SSH server (`reach.zig`).
 //! 3. It hands the connection to ssh. With `ProxyUseFdpass yes` ssh gave it a socket as its
 //!    standard output, and the connection is passed over that, as one descriptor, after which
-//!    `skerne proxy` has nothing more to do and ends. Without it, `skerne proxy` relays bytes between
+//!    `ravine proxy` has nothing more to do and ends. Without it, `ravine proxy` relays bytes between
 //!    its standard input and output and the connection until either side ends.
 //!
 //! It keeps no state: one check for each connection.
@@ -99,7 +99,7 @@ fn copyInto(dst: []u8, src: []const u8) usize {
 /// A sentence for a failure, as ssh shows it on the terminal.
 pub fn describe(w: *Writer, f: Failure) Writer.Error!void {
     switch (f) {
-        .not_ssh => try w.writeAll("skerne proxy is started by ssh, as the ProxyCommand of a Skerne entry; it is not run by hand."),
+        .not_ssh => try w.writeAll("ravine proxy is started by ssh, as the ProxyCommand of a Ravine entry; it is not run by hand."),
         .parent_unreadable => try w.writeAll("the arguments of the ssh that started this proxy could not be read, so the connection is not allowed."),
         .check_failed => try w.writeAll("ssh could not say which settings this connection uses, so the connection is not allowed."),
         .refused => |*h| {
@@ -691,7 +691,7 @@ test "a parent that is not ssh, or has no readable settings, is refused before a
     defer sys.close(computer[1]);
     var fixed: FixedReach = .{ .fd = computer[0] };
     const not_ssh = [_]Parent{
-        .{ .exe_path = "/bin/zsh", .args = &.{ "zsh", "-c", "skerne proxy 1" } },
+        .{ .exe_path = "/bin/zsh", .args = &.{ "zsh", "-c", "ravine proxy 1" } },
         .{ .exe_path = "/usr/bin/ssh", .args = &.{ "evil", "main" } },
         .{ .exe_path = "/tmp/ssh-wrapper", .args = &.{ "ssh", "main" } },
         .{ .exe_path = "/usr/bin/ssh", .args = &.{} },
@@ -876,7 +876,7 @@ const good_settings =
     \\gssapidelegatecredentials no
     \\identityagent none
     \\enableescapecommandline no
-    \\proxycommand "/usr/local/bin/skerne" proxy 1
+    \\proxycommand "/usr/local/bin/ravine" proxy 1
     \\
 ;
 

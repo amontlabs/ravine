@@ -1,5 +1,5 @@
-// Live interactive Skerne architecture sculpture built from the home page's shared
-// particle, membrane, pointer-physics, and Fault Interlock primitives (src/trilogy/sculpture/).
+// Live interactive Ravine architecture sculpture built from the home page's shared
+// particle, membrane, pointer-physics, and Overhang r primitives (src/trilogy/sculpture/).
 import { useEffect, useRef } from 'react';
 import type { KeyboardEvent } from 'react';
 import type { StagePointer, ThemeMode } from '../trilogy/types';
@@ -1404,7 +1404,7 @@ export function SculptureMap({
   };
 
   return (
-    <section className="ws-map-band joint" aria-label="Skerne interactive architecture sculpture">
+    <section className="ws-map-band joint" aria-label="Ravine interactive architecture sculpture">
       <div className="ws-map-stage" ref={stageRef}>
         <canvas
           className="ws-map-canvas"
@@ -1437,7 +1437,7 @@ export function SculptureMap({
         </div>
       </div>
 
-      <div className="ws-zone-strip" role="tablist" aria-label="Skerne architecture areas">
+      <div className="ws-zone-strip" role="tablist" aria-label="Ravine architecture areas">
         {plan.pillars.map((pillar, index) => {
           const pct = pillar.built > 0 ? Math.max(10, Math.round((pillar.built / pillar.total) * 100)) : 0;
           const isSelected = selectedArea === pillar.id;

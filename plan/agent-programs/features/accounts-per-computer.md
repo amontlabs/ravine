@@ -10,7 +10,7 @@ The options:
 - Leave it out (recommended). You sign in with the account you want inside each computer. An API key
   is a secret, and a rule already gives each computer the key you choose. It costs you choosing the
   account yourself in each computer.
-- Build it. Skerne assigns an account to each computer and puts its login there. It costs Skerne holding
+- Build it. Ravine assigns an account to each computer and puts its login there. It costs Ravine holding
   your logins, which Anthropic's terms, as read on 18 November 2026, forbid for a Claude
   subscription.
 
@@ -20,7 +20,7 @@ polarzero put it on 21 November, and secrets already do this for API keys.
 ## polarzero's words (21 November 2026)
 
 polarzero did not recognise this entry. polarzero said that what people do with their subscriptions
-and accounts inside their computers is theirs, and not Skerne's job. The same position is in the notes
+and accounts inside their computers is theirs, and not Ravine's job. The same position is in the notes
 of `logins`, from 18 November 2026.
 
 polarzero also said that using one subscription or account across computers "should be easy indeed.

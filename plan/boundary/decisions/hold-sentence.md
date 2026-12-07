@@ -11,7 +11,7 @@ your yes lets nothing pass, the agent tries again, and you are asked a second ti
 The options:
 
 - The ask outlives its hold, and a late yes lets the next exact copy through once (recommended).
-  "Exact" includes a hash of the body, or the client's own request id. It costs Skerne keeping the
+  "Exact" includes a hash of the body, or the client's own request id. It costs Ravine keeping the
   ask and a hash of the request until you answer, and one more sentence in what the agent reads.
 - The same, with a looser match on method and path only (#350). It costs the case #355 found: a yes
   to a charge of 40.00 let a charge of 9,900.00 through, since both were a POST to the same path.

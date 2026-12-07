@@ -1,5 +1,5 @@
 //! The engine's protocol, version 2: the one definition of every message, call, reply, event and
-//! named failure between the engine and its clients (`mvp-api`). The C interface and the `skerne`
+//! named failure between the engine and its clients (`mvp-api`). The C interface and the `ravine`
 //! command are derived from it.
 //!
 //! Everything here is encoded by one codec (`encode`, `decodeInto`): little-endian integers,
@@ -37,7 +37,7 @@ pub const versions_read = [_]u16{3};
 // Framing
 // ---------------------------------------------------------------------------------------------
 
-pub const magic = "SKRN".*;
+pub const magic = "RAVN".*;
 pub const header_size = 64;
 pub const body_size_max = 65536;
 
@@ -554,7 +554,7 @@ pub const RecordKind = enum(u6) {
     gap = 5,
     report = 6,
 };
-/// Whether a query returns facts Skerne saw, reports from inside the computer, or both.
+/// Whether a query returns facts Ravine saw, reports from inside the computer, or both.
 pub const RecordIs = enum(u8) { all = 1, fact = 2, report = 3 };
 pub const RecordQuery = struct {
     /// The computer whose record is read, or the engine's own record when null.
@@ -733,7 +733,7 @@ pub const Reply = union(enum(u8)) {
 /// secret itself.
 pub fn placeholder(secret: SecretId) Placeholder {
     var out: Placeholder = .{};
-    const written = std.fmt.bufPrint(&out.bytes, "skerne-secret-{d}", .{@backingInt(secret)}) catch |err| switch (err) {
+    const written = std.fmt.bufPrint(&out.bytes, "ravine-secret-{d}", .{@backingInt(secret)}) catch |err| switch (err) {
         // 40 bytes hold the prefix and any u64.
         error.NoSpaceLeft => return out,
     };
@@ -978,7 +978,7 @@ pub const ReceiptSummary = struct {
 pub const ReceiptList = struct { rows: List(ReceiptSummary, 128), next: ?ReceiptId };
 pub const FactKind = enum(u8) { model_call = 1, tool_call = 2, file_change = 3, host_reached = 4, gap = 5 };
 pub const Fact = struct { kind: FactKind, text: FactText };
-/// A receipt: the facts Skerne saw, oldest first, as many as `facts` holds.
+/// A receipt: the facts Ravine saw, oldest first, as many as `facts` holds.
 pub const Receipt = struct {
     summary: ReceiptSummary,
     facts: List(Fact, 64),

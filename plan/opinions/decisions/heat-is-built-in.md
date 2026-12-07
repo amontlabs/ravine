@@ -6,8 +6,8 @@ An agent's part, 22 November 2026. Claude Code, Codex and a second Claude Code a
 /work/site/package-lock.json in main today, and the map of hot files shows it as written by three
 runs.
 
-This is already settled by `hot-files`, which polarzero took: Skerne ships the map of which paths several
-runs touch. The number on that map is counted from Skerne's opinions on which run wrote each path, so
+This is already settled by `hot-files`, which polarzero took: Ravine ships the map of which paths several
+runs touch. The number on that map is counted from Ravine's opinions on which run wrote each path, so
 it is as sure as they are. You ruled on an earlier wording of this entry, so only you can close it.
 
 The options:
@@ -24,5 +24,5 @@ you already answered.
 
 The eighth item of the list of built-in classifiers. The record's list is
 Proposed; the line's own mark is "Agreed: the map only, see 5.7" (record l.666, l.682). What
-polarzero agreed is the map, not that Skerne ships a classifier for heat. The map, "Skerne ships that map"
+polarzero agreed is the map, not that Ravine ships a classifier for heat. The map, "Ravine ships that map"
 (record l.972–973), is the taken decision `hot-files`, in the part `views`.

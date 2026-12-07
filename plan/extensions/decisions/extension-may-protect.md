@@ -27,5 +27,5 @@ answer still says a classifier is whatever gives an opinion.
 
 "If you're saying that an extension can use rules that are protective, then yes, if I understand
 correctly, but maybe I'm confusing stuff." What is meant here is tools, not rules: the extension's
-computer asks Skerne to deny, hold or pause. The verdict waits for polarzero's word on that reading.
+computer asks Ravine to deny, hold or pause. The verdict waits for polarzero's word on that reading.
 polarzero agreed to that reading the same day.

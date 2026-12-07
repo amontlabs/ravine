@@ -10,7 +10,7 @@ import { css, mix, type RGB } from './tokens';
 
 // =====================================================================================
 // Announcement cut: one continuous sculpture for the launch post. Every element is a
-// closed-form function of the film time t in [0, 63.21], so playback, scrubbing in either
+// closed-form function of the film time t in [0, 62.92], so playback, scrubbing in either
 // direction and frame-by-frame export all show exactly the same picture. Each beat is keyed
 // to the narration's timestamps. Focal geometry stays inside x 200..1720 and y 110..910, so
 // the scrub bar and captions of a feed player never cover it.
@@ -88,7 +88,7 @@ const EXT: readonly Geo[] = [
 /** The small isolated computer a returning reply is checked in, outside the boundary. */
 const CHK: Geo = { x: 905, y: 205, R: 68 };
 const MC: Pt = { x: 960, y: 425 };
-/** Pixels per unit of the mark the film closes on (the Fault Interlock, 48 units across). */
+/** Pixels per unit of the mark the film closes on (the Overhang r, 48 units across). */
 const MARK_S = 5.4;
 const MARK_R = MARK_HALF * MARK_S;
 const POSTER: Geo = { x: 740, y: 470, R: 270 };
@@ -351,7 +351,7 @@ interface Amber {
   y: number;
   r: number;
   a: number;
-  /** 1 while it is still the real key inside the computer (amber), 0 once it is Skerne's control (Signal Vermilion). */
+  /** 1 while it is still the real key inside the computer (amber), 0 once it is Ravine's control (Clay). */
   warm: number;
   /** 0 a disc, 1 the diamond core of the mark. */
   morph: number;
@@ -650,7 +650,7 @@ export class AnnouncementSculpture implements SculptureFilm {
     am.morph = 0;
     this.echoForm = 0;
 
-    // The calm outside field arrives with Skerne, when control moves outside.
+    // The calm outside field arrives with Ravine, when control moves outside.
     this.field = eIO(seg(t, 17.5, 18.6)) * (1 - seg(t, 57.28, 58.38));
 
     // ----- swarms: base positions -----
@@ -740,7 +740,7 @@ export class AnnouncementSculpture implements SculptureFilm {
     const am = this.amber;
     if (t < KEY_T) return;
     am.a = 1;
-    // The real key inside the computer is amber; pushed outside, it becomes Skerne's control.
+    // The real key inside the computer is amber; pushed outside, it becomes Ravine's control.
     am.warm = 1 - seg(t, PUSH0, SEATED);
     if (t < SURGE_U0) {
       const f = this.frameA(t);
@@ -1567,7 +1567,7 @@ export class AnnouncementSculpture implements SculptureFilm {
     // full power inside, no reach outside
     if (t >= T_TYPE && t < 30.4) {
       const g = this.geoA(t);
-      const cmd = '$ sudo pkill skerne';
+      const cmd = '$ sudo pkill ravine';
       P.typeText(cmd, g.x - P.measure(cmd, CMD) / 2, g.y - g.R + 88, T_TYPE, 20, t, { size: CMD, alpha: 1 - seg(t, 29.95, 30.35) });
     }
   }
@@ -1752,14 +1752,14 @@ export class AnnouncementSculpture implements SculptureFilm {
       for (const tt of [33.53, 33.93]) this.ripple(P, p.x, p.y, t, tt, 0.5, 11, 28, pal.ink, 0.6 * tokA);
       // inside, the agents only ever see the reference
       const inA = seg(t, 31.88, 32.28) * (1 - seg(t, 34.33, 34.58)) * tokA;
-      this.label(P, 'skerne_ref_9f2a', p.x - 32, p.y, { align: 'right', color: pal.muted, alpha: inA });
+      this.label(P, 'ravine_ref_9f2a', p.x - 32, p.y, { align: 'right', color: pal.muted, alpha: inA });
       // past the gate, outside, the reference is swapped for the key, and back on the way in
       const anchor = polar(g, RA[0], g.R + 34);
       const ax = anchor.x + 22;
       const ay = anchor.y + 32;
       const outA = seg(t, 34.48, 34.73) * (1 - seg(t, 37.83, 38.18)) * out;
-      if (t < 37.58) P.flipText('skerne_ref_9f2a', 'sk_live_••94a', ax, ay, 35.23, t, { alpha: outA, size: LBL, from: pal.muted, to: pal.accentInk });
-      else P.flipText('sk_live_••94a', 'skerne_ref_9f2a', ax, ay, 37.58, t, { alpha: outA, size: LBL, from: pal.accentInk, to: pal.muted });
+      if (t < 37.58) P.flipText('ravine_ref_9f2a', 'sk_live_••94a', ax, ay, 35.23, t, { alpha: outA, size: LBL, from: pal.muted, to: pal.accentInk });
+      else P.flipText('sk_live_••94a', 'ravine_ref_9f2a', ax, ay, 37.58, t, { alpha: outA, size: LBL, from: pal.accentInk, to: pal.muted });
     }
     // the vault and its impulse into the gate
     const va = seg(t, 33.78, 34.18) * (1 - seg(t, 37.88, 38.38)) * out;
@@ -2072,10 +2072,10 @@ export class AnnouncementSculpture implements SculptureFilm {
     if (t < 59.58) return;
     const pal = P.pal;
     const base = MC.y + MARK_R + 10;
-    P.text('Skerne', MC.x, base + 82, { align: 'center', face: 'sans', size: 64, weight: 600, ls: -0.01, alpha: eO(seg(t, 59.63, 60.33)), halo: false });
+    P.text('Ravine', MC.x, base + 82, { align: 'center', face: 'sans', size: 64, weight: 600, ls: -0.01, alpha: eO(seg(t, 59.63, 60.33)), halo: false });
     P.text('Free and open source', MC.x, base + 142, { align: 'center', size: 24, color: pal.muted, alpha: eO(seg(t, 59.98, 60.68)), halo: false });
     if (this.options.exportMode) {
-      P.text('skerne.dev', MC.x, base + 186, { align: 'center', size: 24, color: pal.accentInk, alpha: eO(seg(t, 60.33, 61.03)), halo: false });
+      P.text('ravine.amontlabs.com', MC.x, base + 186, { align: 'center', size: 24, color: pal.accentInk, alpha: eO(seg(t, 60.33, 61.03)), halo: false });
     }
   }
 

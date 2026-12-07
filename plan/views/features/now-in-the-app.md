@@ -8,7 +8,7 @@ minutes. A fork runs a fourth agent.
 
 The options:
 
-- Build it (recommended). One line per run, with its state as Skerne's opinion and what it spent, and
+- Build it (recommended). One line per run, with its state as Ravine's opinion and what it spent, and
   subagents under their run. It costs a place that keeps up with every run of every computer, and a
   state that is sometimes wrong.
 - Leave it out. You learn how runs are doing from each agent's own app, one at a time. It costs the

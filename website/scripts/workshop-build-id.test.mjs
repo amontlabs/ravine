@@ -12,7 +12,7 @@ import { buildSite, workshopOf } from './workshop-builds.mjs';
 const website = fileURLToPath(new URL('..', import.meta.url));
 const sample = join(website, '..', 'tools', 'plan', 'test', 'fixtures', 'sample');
 
-const dir = await mkdtemp(join(tmpdir(), 'skerne-build-id-'));
+const dir = await mkdtemp(join(tmpdir(), 'ravine-build-id-'));
 test.after(() => rm(dir, { recursive: true, force: true }));
 const changed = join(dir, 'plan');
 await cp(sample, changed, { recursive: true });

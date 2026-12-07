@@ -2,14 +2,14 @@
 
 ## The choice
 
-An agent's part, 28 November 2026. You want to get from zero product code to a daily-driver Skerne on
+An agent's part, 28 November 2026. You want to get from zero product code to a daily-driver Ravine on
 your Mac, one feature at a time, without blocking on the entire long-term platform first.
 
 The options:
 
-- Tight MVP first (recommended). Build the Zig engine and `skerne` command, a Linux main on your Mac
+- Tight MVP first (recommended). Build the Zig engine and `ravine` command, a Linux main on your Mac
   with SSH and browser sign-in, the outside network boundary and record, APFS disk checkpoints with
-  restore and forks, outside file diffs, model traffic at the boundary, and receipts in `skerne` and a
+  restore and forks, outside file diffs, model traffic at the boundary, and receipts in `ravine` and a
   small Swift Mac app. A macOS main, extensions, classifiers, precautions, recipes and budgets come
   in the stage after MVP. It costs deferring macOS-native builds and the extension runtime until
   after the first daily-driver release works.

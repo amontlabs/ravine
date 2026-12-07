@@ -3,7 +3,7 @@
 ## The choice
 
 An agent's part, 22 November 2026. You change the sync code of your Mac app in main, without
-committing, and ask Skerne to test it. Skerne makes a fresh macOS computer and a fresh Linux computer
+committing, and ask Ravine to test it. Ravine makes a fresh macOS computer and a fresh Linux computer
 from the repository's recipes and runs `cargo test` in each. macOS passes, and Linux fails on one
 test.
 

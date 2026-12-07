@@ -30,7 +30,7 @@ done
 out="$build/out"
 mkdir "$out"
 make -C "$source" O="$out" ARCH=arm64 defconfig
-(cd "$out" && "$source/scripts/kconfig/merge_config.sh" -m .config "$here/skerne-arm64.config")
+(cd "$out" && "$source/scripts/kconfig/merge_config.sh" -m .config "$here/ravine-arm64.config")
 make -C "$source" O="$out" ARCH=arm64 olddefconfig
 "$here/check-config.sh" "$out/.config"
 make -C "$source" O="$out" ARCH=arm64 -j"${JOBS:-$(nproc)}" Image

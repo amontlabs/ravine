@@ -373,12 +373,12 @@ test "a source whose process ends without its final number leaves a gap of unkno
     try testing.expectEqual(@as(usize, 1), linesWith(try b.record(arena, main), &.{"\"mark\":\"count_open\""}));
 }
 
-/// A driver's SSH for the test: every name an alias, through Skerne's entries file.
+/// A driver's SSH for the test: every name an alias, through Ravine's entries file.
 fn testSshInfo(_: *anyopaque, _: engine.core.ids.ComputerId, name: []const u8) ?api.SshInfo {
     var cmd: [64]u8 = undefined;
     return .{
         .ssh_alias = api.SshAlias.init(name) catch return null,
-        .user = api.SshUser.init("skerne") catch return null,
+        .user = api.SshUser.init("ravine") catch return null,
         .config_installed = false,
         .ssh_command = api.SshCommand.init(std.fmt.bufPrint(&cmd, "ssh -F entries {s}", .{name}) catch return null) catch return null,
     };

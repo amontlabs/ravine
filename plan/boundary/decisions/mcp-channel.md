@@ -10,7 +10,7 @@ inspect or bypass any in-guest MCP wrapper.
 
 Borrowed from Docker Sandboxes (`sbx mcp add`, `sbx mcp auth` and per-tool `@requireApproval`
 gates), where an outside MCP gateway holds MCP server credentials on the host and mediates tool
-calls across the sandbox edge. Skerne already parses remote HTTP MCP calls in
+calls across the sandbox edge. Ravine already parses remote HTTP MCP calls in
 `operation-of-a-request`, and imports existing MCP settings in `first-run-offers-to-bring-in`, but
 had no dedicated boundary channel for hosting or mediating MCP servers outside the computer.
 
@@ -21,7 +21,7 @@ The options:
   `extension-code-in-its-own-computer`, or as a user-approved host service where needed). Inside
   `main`, agent programs connect to a local MCP endpoint served by the boundary over vsock. Secrets
   never enter `main`, every tool call and reply metadata are recorded as facts outside `main`, and
-  Skerne's rules, precautions and held asks govern individual servers and tools before execution. It
+  Ravine's rules, precautions and held asks govern individual servers and tools before execution. It
   adds a ninth entry to `channel-list` and a new protocol bridge at the boundary.
 - Keep MCP servers inside `main`. Remote HTTP MCP servers continue to rely on placeholder swaps
   and `operation-of-a-request`. Local stdio MCP servers either hold raw credentials inside `main`

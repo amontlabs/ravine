@@ -65,8 +65,8 @@ const polar = (g: Pt, a: number, d: number): Pt => ({ x: g.x + Math.cos(a) * d, 
 const CY = 470;
 const SMALL = 20;
 const AMBER_R = 7;
-/** A little past the end of the narration audio (261.29 s), so the closing mark holds steady. */
-const END = 264;
+/** A little past the end of the narration audio (262.97 s), so the closing mark holds steady. */
+const END = 265;
 
 // ---------- the three processes: where each comes to rest in each part of the film ----------
 // The VM (the computer with root inside), the helper that owns it (a rigid collar around it,
@@ -79,7 +79,7 @@ const V4: Geo = { x: 300, y: CY, R: 155 };
 const V5: Geo = { x: 890, y: CY, R: 215 };
 const V6: Geo = { x: 1320, y: 295, R: 30 };
 const MC: Pt = { x: 960, y: 425 };
-/** Pixels per unit of the mark the film closes on (the Fault Interlock, 48 units across). */
+/** Pixels per unit of the mark the film closes on (the Overhang r, 48 units across). */
 const MARK_S = 5.4;
 const MARK_R = MARK_HALF * MARK_S;
 const VC: Geo = { x: MC.x, y: MC.y, R: MARK_R };
@@ -99,15 +99,15 @@ const Z6: Geo = { x: 680, y: CY, R: 118 };
 const EC: Geo = { x: MC.x, y: MC.y, R: MARK_CORE * MARK_S };
 
 // The fold into the mark follows the last spoken word and finishes just before the silent close at
-// 256.84: the VM's boundary straightens into the rounded-square hull of the Fault Interlock,
-// the helper's collar dissolves, and the engine fuses into the Signal Vermilion lower slab.
-const GLIDE0 = 255.68;
-const GLIDE1 = 256.48;
+// 258.52: the VM's boundary straightens into the rounded-square hull of the Overhang r,
+// the helper's collar dissolves, and the engine fuses into the Clay lower slab.
+const GLIDE0 = 257.36;
+const GLIDE1 = 258.16;
 const FOLD = 0.5;
-const OPEN0 = 256.18;
-const OPEN1 = 256.68;
-const STROKE0 = 256.33;
-const STROKE1 = 256.78;
+const OPEN0 = 257.86;
+const OPEN1 = 258.36;
+const STROKE0 = 258.01;
+const STROKE1 = 258.46;
 
 const T_S1: readonly [number, number] = [20.6, 22.77];
 const T_S2: readonly [number, number] = [53.6, 55.55];
@@ -305,9 +305,9 @@ const ATTACKS = [
 const T403 = 250.58;
 /** Cells of the small disk behind the third gate, spaced so their checkpoint labels never touch. */
 const DISK_X = (k: number) => 1560 + k * 36;
-const T_ENOSPC = 252.38;
-const T_HOLD = 254.28;
-const T_DENY = 255.38;
+const T_ENOSPC = 253.68;
+const T_HOLD = 255.78;
+const T_DENY = 257.06;
 
 // ---------- the idle poster ----------
 const PV: Geo = { x: 680, y: 468, R: 245 };
@@ -891,7 +891,7 @@ export class ArchitectureSculpture implements SculptureFilm {
     const dbl = this.engineDouble(t);
     const start = -Math.PI / 2 - st.sweep / 2;
     if (t >= GLIDE0 + FOLD) {
-      // the engine ring dissolves as the Fault Interlock fuses in Signal Vermilion
+      // the engine ring dissolves as the Overhang r fuses in Clay
       const fill = eIO(seg(t, STROKE0, STROKE1));
       if (fill < 1) {
         P.stroke(pal.ink, 0.86 * (1 - fill), P.HW * 1.2);
@@ -1055,7 +1055,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       // what comes back: a reference, nothing to leak
       const ru = seg(t, 6.72, 7.17);
       if (ru > 0 && ru < 1) this.bead(P, lerp(ENV_P.x, s.x, eIO(ru)), lerp(ENV_P.y, s.y, eIO(ru)), 3.6, crimson, a1);
-      this.lbl(P, 'skerne_ref_9f2a', ENV_P.x - 14, ENV_P.y - 28, a1 * seg(t, 7.07, 7.47), { align: 'right', color: pal.ink });
+      this.lbl(P, 'ravine_ref_9f2a', ENV_P.x - 14, ENV_P.y - 28, a1 * seg(t, 7.07, 7.47), { align: 'right', color: pal.ink });
       const va = a1 * seg(t, 6.28, 6.77);
       if (va > 0) {
         const rim = polar(g, ang, H0.R + 8);
@@ -1458,7 +1458,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       }
     }
 
-    // selective TLS: a prism on the lanes Skerne reads, an unread sleeve beside them
+    // selective TLS: a prism on the lanes Ravine reads, an unread sleeve beside them
     const fa = win(t, 76.1, 77.27, 95.95, 96.5);
     if (fa > 0) {
       const dl = eIO(seg(t, 76.25, 77.42));
@@ -1491,7 +1491,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       P.stroke(pal.ink, 0.85 * fa, P.HW * 1.1);
       this.diamond(P, PRISM.x, PRISM.y, PRISM.R, PRISM.R, eIO(seg(t, 76.83, 78.01)));
       this.lbl(P, 'TLS', PRISM.x, PRISM.y - PRISM.R - 22, fa * seg(t, 77.42, 78.01), { align: 'center', color: pal.ink });
-      // Skerne's own trust store vouches for it
+      // Ravine's own trust store vouches for it
       P.check(PRISM.x + 32, PRISM.y - PRISM.R - 24, 14, pal.ok, fa, eO(seg(t, 83.4, 84.0)));
     }
 
@@ -1556,8 +1556,8 @@ export class ArchitectureSculpture implements SculptureFilm {
       this.ripple(P, SWAP_X, y, t, 89.84, 0.6, 6, 26, pal.accent, sa);
       const tx = SWAP_X + 26;
       const ta = sa * seg(t, 89.39, 89.79);
-      P.flipText('skerne_ref_9f2a', 'sk_live_••94a', tx, y - 28, 89.9, t, { alpha: ta, size: SMALL, from: pal.ink, to: pal.accentInk });
-      this.lbl(P, 'skerne_ref_9f2a', tx, y + 28, ta, { color: pal.ink });
+      P.flipText('ravine_ref_9f2a', 'sk_live_••94a', tx, y - 28, 89.9, t, { alpha: ta, size: SMALL, from: pal.ink, to: pal.accentInk });
+      this.lbl(P, 'ravine_ref_9f2a', tx, y + 28, ta, { color: pal.ink });
       P.stroke(pal.wire, 0.5 * ta, P.HW);
       c.setLineDash([2, 4]);
       P.line(SWAP_X + 12, y + 14, tx - 6, y + 28);
@@ -2131,7 +2131,7 @@ export class ArchitectureSculpture implements SculptureFilm {
         const y = v > 0 ? lerp(g1.y, GH5.y, eIO(v)) : lerp(g0.y, g1.y, eIO(u));
         this.bead(P, x, y, 4, t > 202.3 ? pal.accent : pal.ink, ga * (1 - seg(t, 203.69, 204.0)));
         this.ripple(P, g1.x, g1.y, t, 202.3, 0.6, 6, 26, pal.accent, ga);
-        P.flipText('skerne_ref_9f2a', 'sk_live_••94a', 1150, 612, 202.35, t, { alpha: ga, size: SMALL, from: pal.ink, to: pal.accentInk });
+        P.flipText('ravine_ref_9f2a', 'sk_live_••94a', 1150, 612, 202.35, t, { alpha: ga, size: SMALL, from: pal.ink, to: pal.accentInk });
       }
     }
 
@@ -2371,13 +2371,13 @@ export class ArchitectureSculpture implements SculptureFilm {
 
   // ---------- 7 · close ----------
   private frontClose(P: Painter, t: number) {
-    if (t < 256.78) return;
+    if (t < 258.46) return;
     const pal = P.pal;
     const base = MC.y + MARK_R + 10;
-    P.text('Skerne', MC.x, base + 82, { align: 'center', face: 'sans', size: 64, weight: 600, ls: -0.01, alpha: eO(seg(t, 256.88, 257.58)), halo: false });
-    P.text('Free and open source', MC.x, base + 142, { align: 'center', size: 24, color: pal.muted, alpha: eO(seg(t, 257.28, 257.98)), halo: false });
+    P.text('Ravine', MC.x, base + 82, { align: 'center', face: 'sans', size: 64, weight: 600, ls: -0.01, alpha: eO(seg(t, 258.56, 259.26)), halo: false });
+    P.text('Free and open source', MC.x, base + 142, { align: 'center', size: 24, color: pal.muted, alpha: eO(seg(t, 258.96, 259.66)), halo: false });
     if (this.options.exportMode) {
-      P.text('skerne.dev', MC.x, base + 186, { align: 'center', size: 24, color: pal.accentInk, alpha: eO(seg(t, 257.68, 258.38)), halo: false });
+      P.text('ravine.amontlabs.com', MC.x, base + 186, { align: 'center', size: 24, color: pal.accentInk, alpha: eO(seg(t, 259.36, 260.06)), halo: false });
     }
   }
 
@@ -2706,7 +2706,7 @@ export class ArchitectureSculpture implements SculptureFilm {
     P.circle(zX, PZ.y, zR);
     P.stroke(pal.ink, 0.6 * p, P.HW);
     P.circle(zX, PZ.y, Math.max(4, zR - 8));
-    // its own detent: a Signal Vermilion bead seated on a precision rail inside
+    // its own detent: a Clay bead seated on a precision rail inside
     P.stroke(pal.ink, 0.5 * p, P.HW);
     P.line(zX - 30 * p, PZ.y, zX + 30 * p, PZ.y);
     this.detent(P, zX, PZ.y, Math.PI / 2, 13 * p, 0.7 * p);

@@ -2,17 +2,17 @@
 
 ## The choice
 
-An agent's part, 22 November 2026. Your repository skerne-site holds two recipes in a file at its
-root, one for macOS computers and one for Linux computers. An agent in main asks Skerne to test its
-changes, and Skerne makes both computers from those two recipes.
+An agent's part, 22 November 2026. Your repository ravine-site holds two recipes in a file at its
+root, one for macOS computers and one for Linux computers. An agent in main asks Ravine to test its
+changes, and Ravine makes both computers from those two recipes.
 
 The options:
 
-- Its own recipes, in the repository or in Skerne (recommended). A change that needs a new package
+- Its own recipes, in the repository or in Ravine (recommended). A change that needs a new package
   carries the recipe change in the same commit, and whoever clones the repository gets the recipes
   too. It costs a file that agents in main can edit. What it names outside the computer, such as
   hosts and secrets, still waits for your yes.
-- Recipes only in Skerne. You attach recipes to a repository in Skerne, and the repository holds
+- Recipes only in Ravine. You attach recipes to a repository in Ravine, and the repository holds
   nothing. It costs keeping them in step with the code by hand, and a clone of the repository comes
   without them.
 
@@ -23,5 +23,5 @@ the file names is never switched on without your yes.
 
 polarzero said this on 18 November 2026.
 
-It has to be squared with `recipe-stored-by-skerne` and `no-project-folder`. The way put forward is
+It has to be squared with `recipe-stored-by-ravine` and `no-project-folder`. The way put forward is
 `recipe-source-in-repository`.

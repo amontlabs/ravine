@@ -35,7 +35,7 @@ export function Thread({
   showPlanLink?: boolean;
 }) {
   const [notesOpen, setNotesOpen] = useState(false);
-  const repo = workshop.live.state?.repo ?? 'amontlabs/skerne';
+  const repo = workshop.live.state?.repo ?? 'amontlabs/ravine';
   const detail = row.issue !== null ? workshop.details[row.issue] : undefined;
   const sending = workshop.sending[row.key] ?? [];
   const comments: Comment[] = [

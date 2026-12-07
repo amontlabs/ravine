@@ -1,5 +1,5 @@
 const std = @import("std");
-/// The package: its version is the one `skerne --version` and `skerne --llms` give.
+/// The package: its version is the one `ravine --version` and `ravine --llms` give.
 const package = @import("build.zig.zon");
 
 /// A module of the engine: the name it is imported by, its root, the modules it imports, and
@@ -17,10 +17,10 @@ const Mod = struct {
     /// Whether `zig build test -Dlimits_profile=tiny` runs this module's tests. Modules that never
     /// touch `core/limits.zig` compile and run the same code under both profiles.
     tiny: bool = true,
-    /// Whether it imports the C header as C reads it, as `skerne_client_h`.
+    /// Whether it imports the C header as C reads it, as `ravine_client_h`.
     header: bool = false,
-    /// Whether it imports the path of the `skerne` program this build makes, as `skerne_bin`.
-    skerne_bin: bool = false,
+    /// Whether it imports the path of the `ravine` program this build makes, as `ravine_bin`.
+    ravine_bin: bool = false,
     /// Whether it links the boundary's C: its TLS and decoders' glue, and the libraries under them.
     native: bool = false,
     /// A step of its own that runs its tests, and what the step says.
@@ -32,7 +32,7 @@ const modules = [_]Mod{
     // The core and the protocol: no libc, no system.
     .{ .name = "engine", .root = "src/engine.zig", .imports = &.{}, .libc = false },
     .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"}, .tiny = false },
-    // How a Mac reaches a computer over SSH: the managed entries, the include line, and the check `skerne proxy` makes.
+    // How a Mac reaches a computer over SSH: the managed entries, the include line, and the check `ravine proxy` makes.
     .{ .name = "ssh", .root = "src/ssh/ssh.zig", .imports = &.{"io"}, .tiny = false, .step = "test-ssh", .about = "SSH access: the entries file, the include line, the proxy's check of ssh -G, descriptor passing and the relay" },
     // The sign-in's helper side (`sign-in-from-a-computer`): link reading, the one-shot callback port on the Mac, the opener and the guest's `BROWSER` command. It reaches the system and imports no other module.
     .{ .name = "signin", .root = "src/helper/signin/signin.zig", .imports = &.{}, .tiny = false, .step = "test-signin", .about = "The sign-in's strict link reading, its one-shot loopback callback port, its opener and the guest's BROWSER command, live on loopback" },
@@ -48,9 +48,9 @@ const modules = [_]Mod{
     .{ .name = "receipts", .root = "src/receipts/export.zig", .imports = &.{"io"}, .tiny = false },
     .{ .name = "loop", .root = "src/loop/server.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts" }, .step = "test-loop", .about = "The engine's loop: its server, the store, the record and its server, the vault, and its reads" },
     .{ .name = "client", .root = "src/client/client.zig", .imports = &.{ "engine", "io" } },
-    .{ .name = "skerne_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client" } },
+    .{ .name = "ravine_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client" } },
     .{ .name = "main_engine", .root = "src/main_engine.zig", .imports = &.{ "io", "loop", "drivers" } },
-    // `skerne`, the command, on the client.
+    // `ravine`, the command, on the client.
     .{ .name = "command", .root = "src/command/command.zig", .imports = &.{ "engine", "io", "client", "ssh" } },
     // The helper's decoders of model calls: no libc, no system, no other module.
     .{ .name = "decoders", .root = "src/helper/decoders/decoders.zig", .imports = &.{}, .libc = false, .tiny = false, .step = "test-decoders", .about = "The decoders of model calls: their facts, the program's account, the tools the provider runs, and their fuzz targets" },
@@ -65,11 +65,11 @@ const modules = [_]Mod{
     // the journal's observer fed to the matcher, and the write hook over the delta store. It
     // links no C of its own: the boundary's comes with its module.
     .{ .name = "helper_adapters", .root = "src/helper/adapters/adapters.zig", .imports = &.{ "decoders", "boundary", "helper_daemon", "matcher", "storage", "io" }, .tiny = false, .step = "test-helper-adapters", .about = "The helper's adapters: decoders for the boundary, report rings and the observer into the matcher, and the write hook over the delta store" },
-    // `skerne-helper`'s runs: the prep boot, a computer's managed helper, the control socket served
+    // `ravine-helper`'s runs: the prep boot, a computer's managed helper, the control socket served
     // to every connection, and the process's own path, libkrun, signals and pty.
-    .{ .name = "helper_runner", .root = "src/helper/runner.zig", .imports = &.{ "io", "helper_daemon", "helper_adapters", "boundary", "decoders", "storage", "matcher", "signin" }, .tiny = false, .step = "test-helper-runner", .about = "skerne-helper's runs: the prep boot, the managed helper against a stand-in libkrun, its control socket, boundary, storage and gvproxy" },
-    // `skerne-helper`, the helper's program: its command line and its three ways of running.
-    .{ .name = "main_helper", .root = "src/main_helper.zig", .imports = &.{ "io", "helper_daemon", "helper_runner" }, .tiny = false, .step = "test-main-helper", .about = "skerne-helper's command line: the guard, the prep boot and run" },
+    .{ .name = "helper_runner", .root = "src/helper/runner.zig", .imports = &.{ "io", "helper_daemon", "helper_adapters", "boundary", "decoders", "storage", "matcher", "signin" }, .tiny = false, .step = "test-helper-runner", .about = "ravine-helper's runs: the prep boot, the managed helper against a stand-in libkrun, its control socket, boundary, storage and gvproxy" },
+    // `ravine-helper`, the helper's program: its command line and its three ways of running.
+    .{ .name = "main_helper", .root = "src/main_helper.zig", .imports = &.{ "io", "helper_daemon", "helper_runner" }, .tiny = false, .step = "test-main-helper", .about = "ravine-helper's command line: the guard, the prep boot and run" },
     .{ .name = "storage_sim", .root = "sim/storage_sim.zig", .imports = &.{"storage"}, .tiny = false, .step = "test-storage-sim", .about = "The storage's simulator's fixed seeds and planted faults" },
     .{ .name = "loop_sim", .root = "sim/loop_sim.zig", .imports = &.{ "engine", "io", "recorder", "receipts", "loop" }, .step = "test-loop-sim", .about = "The loop's simulator's fixed seeds and planted faults" },
     .{ .name = "helper_sim", .root = "sim/helper_sim.zig", .imports = &.{"helper_daemon"}, .tiny = false, .step = "test-helper-sim", .about = "The helper world's simulator: fixed seeds, every action fired, every planted fault caught" },
@@ -83,7 +83,7 @@ const modules = [_]Mod{
     .{ .name = "test_oom", .root = "test/oom_test.zig", .imports = &suite_imports, .step = "test-oom", .about = "Every allocation of every entry point that allocates, failed" },
     .{ .name = "test_server_oom", .root = "test/server_oom_test.zig", .imports = &suite_imports, .step = "test-server-oom", .about = "The server on its socket: every allocation of every step it takes, failed" },
     .{ .name = "test_fuzz", .root = "test/fuzz_test.zig", .imports = &suite_imports, .step = "test-fuzz", .about = "Every parser on its corpus, its limits and its round trips; with --fuzz, fuzzed" },
-    .{ .name = "test_command", .root = "test/command_test.zig", .imports = &suite_imports, .skerne_bin = true, .step = "test-command", .about = "The skerne command against a live engine: every group, its JSON lines, its exit codes and its secrets" },
+    .{ .name = "test_command", .root = "test/command_test.zig", .imports = &suite_imports, .ravine_bin = true, .step = "test-command", .about = "The ravine command against a live engine: every group, its JSON lines, its exit codes and its secrets" },
     .{ .name = "test_persistence", .root = "test/persistence_test.zig", .imports = &suite_imports, .step = "test-persistence", .about = "Secrets, the record and the data directory in the cases the simulators do not generate" },
     .{ .name = "test_record_stream", .root = "test/record_stream_test.zig", .imports = &(suite_imports ++ [_][]const u8{ "helper_runner", "helper_daemon", "storage", "matcher" }), .step = "test-record-stream", .about = "A helper's lines sent over record.sock to a live engine, and read back through its reads" },
     .{ .name = "e2e_engine", .root = "test/e2e_engine.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "loop", "client", "support" }, .step = "test-e2e-engine", .about = "The test-only E2E engine harness: its command line, its commands and its lifecycle" },
@@ -92,7 +92,7 @@ const modules = [_]Mod{
 };
 
 /// What the suites of `test/` import: every module of the engine.
-const suite_imports = [_][]const u8{ "engine", "io", "drivers", "recorder", "receipts", "loop", "client", "skerne_client", "command", "support" };
+const suite_imports = [_][]const u8{ "engine", "io", "drivers", "recorder", "receipts", "loop", "client", "ravine_client", "command", "support" };
 
 const LimitsProfile = enum { prod, tiny };
 
@@ -124,7 +124,7 @@ pub fn build(b: *std.Build) void {
     paths.addOptionPathDirectory("planted_dir", b.path("check/planted"));
     // The C header as C reads it, so a test can hold its numbers and layouts against the library's.
     const header_mod = b.addTranslateC(.{
-        .root_source_file = b.path("include/skerne_client.h"),
+        .root_source_file = b.path("include/ravine_client.h"),
         .target = target,
         .optimize = optimize,
     }).createModule();
@@ -155,12 +155,12 @@ pub fn build(b: *std.Build) void {
     runner_guard.addOptionPath("gvguard_path", gvguard_exe.getEmittedBin());
     moduleOf(made, "helper_runner").addOptions("runner_guard", runner_guard);
 
-    // `skerne`, the command, and its path for the suite that runs it as a program.
-    const skerne_exe = b.addExecutable(.{ .name = "skerne", .root_module = moduleOf(made, "command") });
-    const skerne_bin = b.addOptions();
-    skerne_bin.addOptionPath("path", skerne_exe.getEmittedBin());
+    // `ravine`, the command, and its path for the suite that runs it as a program.
+    const ravine_exe = b.addExecutable(.{ .name = "ravine", .root_module = moduleOf(made, "command") });
+    const ravine_bin = b.addOptions();
+    ravine_bin.addOptionPath("path", ravine_exe.getEmittedBin());
     for (modules, made) |m, mod| {
-        if (m.skerne_bin) mod.addOptions("skerne_bin", skerne_bin);
+        if (m.ravine_bin) mod.addOptions("ravine_bin", ravine_bin);
     }
 
     // Tests: every module the table says runs its tests, each also a step of its own when it
@@ -266,25 +266,25 @@ pub fn build(b: *std.Build) void {
     sims_step.dependOn(&run_storage_sim.step);
     sims_step.dependOn(&run_helper_sim.step);
 
-    // `skerne-engine`, the engine's program.
-    const engine_exe = b.addExecutable(.{ .name = "skerne-engine", .root_module = moduleOf(made, "main_engine") });
+    // `ravine-engine`, the engine's program.
+    const engine_exe = b.addExecutable(.{ .name = "ravine-engine", .root_module = moduleOf(made, "main_engine") });
     b.installArtifact(engine_exe);
 
-    // `skerne-helper`, the helper of a computer, and gvproxy's guard as `--gvproxy-guard`.
-    const helper_exe = b.addExecutable(.{ .name = "skerne-helper", .root_module = moduleOf(made, "main_helper") });
+    // `ravine-helper`, the helper of a computer, and gvproxy's guard as `--gvproxy-guard`.
+    const helper_exe = b.addExecutable(.{ .name = "ravine-helper", .root_module = moduleOf(made, "main_helper") });
     b.installArtifact(helper_exe);
 
-    // `skerne`, the command.
-    b.installArtifact(skerne_exe);
+    // `ravine`, the command.
+    b.installArtifact(ravine_exe);
 
-    // `libskerne_client`, the client's C interface, and its header.
-    const lib = b.addLibrary(.{ .linkage = .static, .name = "skerne_client", .root_module = moduleOf(made, "skerne_client") });
-    lib.installHeader(b.path("include/skerne_client.h"), "skerne_client.h");
+    // `libravine_client`, the client's C interface, and its header.
+    const lib = b.addLibrary(.{ .linkage = .static, .name = "ravine_client", .root_module = moduleOf(made, "ravine_client") });
+    lib.installHeader(b.path("include/ravine_client.h"), "ravine_client.h");
     b.installArtifact(lib);
 
-    // `skerne-e2e-engine`, the engine with a mock driver for the Mac app's end-to-end tests. Only
+    // `ravine-e2e-engine`, the engine with a mock driver for the Mac app's end-to-end tests. Only
     // its own step installs it: it is not a product, and `zig build` never installs it.
-    const e2e_exe = b.addExecutable(.{ .name = "skerne-e2e-engine", .root_module = moduleOf(made, "e2e_engine") });
+    const e2e_exe = b.addExecutable(.{ .name = "ravine-e2e-engine", .root_module = moduleOf(made, "e2e_engine") });
     const install_e2e = b.addInstallArtifact(e2e_exe, .{});
     // `zig build test` compiles it, its `main` among it, and installs nothing.
     test_step.dependOn(&e2e_exe.step);
@@ -331,7 +331,7 @@ fn makeModules(
             } else std.process.fatal("module {s} imports {s}, which the table does not list before it", .{ m.name, name });
             mod.addImport(name, made[index]);
         }
-        if (m.header) mod.addImport("skerne_client_h", header);
+        if (m.header) mod.addImport("ravine_client_h", header);
         if (m.native) linkBoundary(b, mod, target, native, false);
         if (std.mem.eql(u8, m.name, "source_check")) mod.addOptions("paths", paths);
         if (std.mem.eql(u8, m.name, "command")) {

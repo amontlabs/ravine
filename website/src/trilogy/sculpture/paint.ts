@@ -199,7 +199,7 @@ export class Painter {
     c.lineCap = 'butt';
   }
 
-  /** The mark drawn small: the seal on a receipt. Upper half in the given colour, lower half in Signal Vermilion. */
+  /** The mark drawn small: the seal on a receipt. Upper half in the given colour, lower half in Clay. */
   seal(x: number, y: number, r: number, color: RGB, _lw: number, alpha: number) {
     if (alpha <= 0.004) return;
     paintMark(this, x, y, r, color, this.pal.accent, alpha);

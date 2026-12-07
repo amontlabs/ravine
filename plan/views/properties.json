@@ -7,8 +7,8 @@
       "test"
     ],
     "at": [
-      "app/Tests/SkerneAppTests/EpistemicTests.swift",
-      "app/Tests/SkerneE2ETests/MockEngineTests.swift"
+      "app/Tests/RavineAppTests/EpistemicTests.swift",
+      "app/Tests/RavineE2ETests/MockEngineTests.swift"
     ]
   }
 ]

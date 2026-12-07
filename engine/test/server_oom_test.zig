@@ -26,7 +26,7 @@
 //!   before the step, measured once the step's read was answered with memory: the index of a
 //!   record a read makes is kept for good (`loop/receipt_index.zig`); once stopped, none.
 //!
-//! `SKERNE_OOM_TALLY=1` prints how many allocations each step made, and what each failure did.
+//! `RAVINE_OOM_TALLY=1` prints how many allocations each step made, and what each failure did.
 
 const std = @import("std");
 const engine = @import("engine");
@@ -1350,8 +1350,8 @@ test "the server on its socket, every allocation of every step failed, alone and
     try steps.appendSlice(tgpa, &.{ .hello, .full_house, .register, .{ .call = .setup }, .{ .call = .secret }, .{ .call = .mode }, .driver_result });
     for (read_calls) |r| try steps.append(tgpa, .{ .read = r });
     try steps.appendSlice(tgpa, &.{ .follow_all, .fan_out, .gone_before_answer, .half_closed, .not_reading });
-    // `SKERNE_OOM_STEPS=text` runs only the steps whose name holds the text.
-    const only = sys.getenv("SKERNE_OOM_STEPS");
+    // `RAVINE_OOM_STEPS=text` runs only the steps whose name holds the text.
+    const only = sys.getenv("RAVINE_OOM_STEPS");
     for (steps.items) |step| {
         var name_buf: [64]u8 = undefined;
         if (only) |text| if (std.mem.indexOf(u8, stepName(&name_buf, step), text) == null) continue;
@@ -1359,7 +1359,7 @@ test "the server on its socket, every allocation of every step failed, alone and
     }
     try rig.stop();
 
-    if (sys.getenv("SKERNE_OOM_TALLY") != null) {
+    if (sys.getenv("RAVINE_OOM_TALLY") != null) {
         for (rig.tallies.items) |t| std.debug.print("{s:<34} {t:<8} {d:>4} allocations, {d} stops, {d} connections closed\n", .{ t.step, t.mode, t.allocations, t.stops, t.closed });
     }
     if (rig.findings.items.len > 0) return error.TestUnexpectedResult;

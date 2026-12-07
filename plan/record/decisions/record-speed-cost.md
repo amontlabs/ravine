@@ -31,7 +31,7 @@ To find out, on a build and on a parallel test suite. How speed is measured is i
 
 An agent's part, 24 November 2026. This measures the sources inside a Linux computer, the probe's
 process events and fanotify's file events, and not the engine's sources from outside. It ran in
-a cloud container (4 processors, Linux 6.18, ext4), not in a Skerne computer. The scripts are in
+a cloud container (4 processors, Linux 6.18, ext4), not in a Ravine computer. The scripts are in
 the project's files, under `research/2026-11-24-record-cost/`.
 
 The recorders, written the way a recorder would run them:
@@ -72,5 +72,5 @@ medians:
 
 So, on Linux, the probe's process events sit far under the 5 % of `record-overhead-limit`, and
 file events per process stay under it on a build and a test suite but reach it on a large
-install. What still has to be measured is the same in a Skerne computer, with the engine's sources
+install. What still has to be measured is the same in a Ravine computer, with the engine's sources
 from outside, on machines quiet enough to resolve a few percent, and on macOS.

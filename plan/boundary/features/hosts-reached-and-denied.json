@@ -1,6 +1,6 @@
 {
   "name": "Hosts reached and denied, in the record",
-  "what": "A host a computer reaches for the first time raises an alert. When a connection is denied, the record keeps the host and the time as facts and the process as a report. For an allowed host, the record shows how much was sent, and for the model traffic Skerne reads, what was sent.",
+  "what": "A host a computer reaches for the first time raises an alert. When a connection is denied, the record keeps the host and the time as facts and the process as a report. For an allowed host, the record shows how much was sent, and for the model traffic Ravine reads, what was sent.",
   "needs": [
     "open-limited-or-closed",
     "first-seen-host",

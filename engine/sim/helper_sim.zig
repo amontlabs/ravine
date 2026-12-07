@@ -1,6 +1,6 @@
 //! `helper-sim`: the deterministic simulator of the world of helper processes
-//! (`computers-linux-main-on-a-mac` Cluster A `SiloHelper`; `open-limited-or-closed` and
-//! `secrets-held-outside` Cluster B `SiloBoundary`; `sign-in-from-a-computer` `SiloSignInV2`).
+//! (`computers-linux-main-on-a-mac` Cluster A `RavineHelper`; `open-limited-or-closed` and
+//! `secrets-held-outside` Cluster B `RavineBoundary`; `sign-in-from-a-computer` `RavineSignInV2`).
 //!
 //! The world holds two computers, each with its lease file (the bytes `lease.encode` writes and
 //! `lease.decode` reads), its lock, its launchd job, its helper processes, their gvproxy,

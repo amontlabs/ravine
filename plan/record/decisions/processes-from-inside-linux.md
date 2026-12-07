@@ -8,7 +8,7 @@ processes as root.
 
 The options:
 
-- Built-in Skerne kernel observer over a device-tree shared-memory ring (recommended). Skerne already
+- Built-in Ravine kernel observer over a device-tree shared-memory ring (recommended). Ravine already
   compiles and ships its own Linux 6.12 kernel (`linux-vm-engine`). Verified on polarzero's Mac on
   30 November 2026: +0.02% overhead on Git build (under 1% target), −1.42% median on `npm ci`,
   −0.55% combined across five workloads (against 4.6% for the old userspace probe), 0 drops across
@@ -20,9 +20,9 @@ The options:
   CPU on `npm ci` (nearly hitting the 5% `record-overhead-limit`), misses `mmap` writes, and can be
   stopped or spoofed by root (even accidentally).
 
-Recommended: built-in Skerne kernel observer over a device-tree shared-memory ring, staying strictly
+Recommended: built-in Ravine kernel observer over a device-tree shared-memory ring, staying strictly
 a **report** (`source: "kernel:<computer>"`, never a `fact`), because `root` with `CAP_SYS_ADMIN`,
-`bpf()` and `nf_tables` can still reach kernel bugs and macOS computers cannot run a Skerne-compiled
+`bpf()` and `nf_tables` can still reach kernel bugs and macOS computers cannot run a Ravine-compiled
 kernel.
 
 ## polarzero's direction (29 November 2026)
@@ -34,7 +34,7 @@ into MVP so live process and in-memory file reports ship beside the outside disk
 ## Measured on this Mac (30 November 2026)
 
 An agent's part, 30 November 2026, from
-[the Linux kernel benchmark](../../../research/2026-11-30-silo-kernel-benchmark/README.md)
+[the Linux kernel benchmark](../../../research/2026-11-30-ravine-kernel-benchmark/README.md)
 on polarzero's M4 Max (reproducible Linux 6.12.119 arm64 kernel with no initrd on libkrun).
 
 - **Overhead (8 paired rounds, 24 runs per workload, `lsm` vs `base`):**
@@ -59,11 +59,11 @@ on polarzero's M4 Max (reproducible Linux 6.12.119 arm64 kernel with no initrd o
 
 ## Kernel implementation details for builders
 
-Updated 30 November 2026 to match the verified prototype (`kernel/silo.config`,
-`kernel/0001-security-silo-report-ring.patch`, `kernel/variant-coalesce-more.patch`,
+Updated 30 November 2026 to match the verified prototype (`kernel/ravine.config`,
+`kernel/0001-security-ravine-report-ring.patch`, `kernel/variant-coalesce-more.patch`,
 `libkrun/0004`):
 
-- **Kernel build:** Skerne's Linux 6.12 LTS kernel (`kernel/silo.config`) built with
+- **Kernel build:** Ravine's Linux 6.12 LTS kernel (`kernel/ravine.config`) built with
   `CONFIG_MODULES=n`, `kexec` off, `/dev/mem` and `/dev/port` off,
   `LOCK_DOWN_KERNEL_FORCE_INTEGRITY`, `RAID6_PQ_BENCHMARK=n`, `MD_AUTODETECT=n`, and Docker/systemd
   dependencies built in (`CONFIG_CGROUP_BPF`, overlayfs, namespaces, bridge, veth, nftables,
@@ -72,7 +72,7 @@ Updated 30 November 2026 to match the verified prototype (`kernel/silo.config`,
   `PROC_EVENTS`) once built without them — they are no longer needed and shrink attack surface and
   build time.
 - **Transport (changed from virtio ring):** A dedicated shared-memory region outside guest RAM,
-  named in the device tree (`compatible = "silo,ring"`), mapped via `memremap(MEMREMAP_WB)` at
+  named in the device tree (`compatible = "ravine,ring"`), mapped via `memremap(MEMREMAP_WB)` at
   `core_initcall` with the node marked populated so no platform or virtio device appears in sysfs
   for root to unbind. Zero VM exits or interrupts per report; host drains locklessly every 1 ms
   (4 MiB = 65,536 slots of 64 bytes), validating geometry and bounds from host-owned config rather
@@ -145,9 +145,9 @@ cost of the process connector and of fanotify's FID mode alone was not measured.
 ## In a first build with a Linux main
 
 An agent's part, 25 November 2026, from [option B's specs](../../../research/2026-11-25-linux-main/README.md). Its step 7 builds the probe as this answer says, on a
-kernel of Skerne's own configuration (eBPF on tracepoints, BTF, the process connector; no modules,
+kernel of Ravine's own configuration (eBPF on tracepoints, BTF, the process connector; no modules,
 no kexec, no `/dev/mem`). Under polarzero's direction of 20 November, it proposes one sentence
-more: "Before the probe is relied on, a report of each exec and exit made by Skerne's own kernel
+more: "Before the probe is relied on, a report of each exec and exit made by Ravine's own kernel
 through a call to the helper is measured against the same target; it cannot be stopped by root
 inside without a kernel exploit, and where it meets the target it replaces the probe for starts and
 exits." The case: an agent with root stops the probe, then deletes a folder; the record has a

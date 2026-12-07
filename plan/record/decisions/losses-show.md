@@ -1,4 +1,4 @@
-# When Skerne misses something
+# When Ravine misses something
 
 ## The choice
 
@@ -13,7 +13,7 @@ The options:
 - Said only in the record. The gap is there for whoever looks for it, and the receipt reads as if it
   were whole. It costs your trust in every receipt once you find one that was not.
 
-Recommended: said wherever the run is shown. Skerne never fills a hole, and a hole you are not shown
+Recommended: said wherever the run is shown. Ravine never fills a hole, and a hole you are not shown
 is one you fill yourself.
 
 A silence is not a loss. Pause and Mac sleep are recorded as `control` facts and pause the silence

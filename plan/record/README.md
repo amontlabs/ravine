@@ -1,6 +1,6 @@
 # The record
 
-What Skerne writes down about a computer: facts and reports, written once.
+What Ravine writes down about a computer: facts and reports, written once.
 
 ## For
 
@@ -11,9 +11,9 @@ can be purged. polarzero called this the core.
 
 ## Why it is so
 
-- **Two ways into the record, kept apart by how Skerne knows** (`words-for-what-skerne-knows`,
+- **Two ways into the record, kept apart by how Ravine knows** (`words-for-what-ravine-knows`,
   `what-the-record-holds`, `what-a-report-carries`). What a program inside says can be interfered
-  with by the agent, so it is never taken for what Skerne saw from outside. Opinions are computed on
+  with by the agent, so it is never taken for what Ravine saw from outside. Opinions are computed on
   top, in the part `opinions`.
 - **The books balance** (`books-balance`, `what-runs-wrote`), because "best effort" compounds
   (`holes`).

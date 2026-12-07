@@ -64,7 +64,7 @@ export function TechnicalView({
 }) {
   const [showAllOpen, setShowAllOpen] = useState(false);
 
-  const repo = workshop.live.state?.repo ?? 'amontlabs/skerne';
+  const repo = workshop.live.state?.repo ?? 'amontlabs/ravine';
   const repoUrl = repoAddress(repo);
 
   const visibleGuarantees: Guarantee[] = plan.guarantees.filter((g) => {

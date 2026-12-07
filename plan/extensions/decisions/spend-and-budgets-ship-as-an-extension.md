@@ -10,17 +10,17 @@ every user gets.
 
 The options:
 
-- An extension that ships with Skerne (recommended). The core keeps what only it can do: reading
+- An extension that ships with Ravine (recommended). The core keeps what only it can do: reading
   model traffic at the boundary and recording each call as facts. Dollars and budgets are added by
   an extension, through the manifest every extension uses (`shipped-extensions-use-the-manifest`).
   A budget stays a rule, as `budget-rule-or-precaution` says: the extension adds the rule and the
-  boundary enforces it. It makes `what-skerne-sends-home` simpler, since the fetch of the price table
+  boundary enforces it. It makes `what-ravine-sends-home` simpler, since the fetch of the price table
   belongs to the extension. It costs a manifest that can carry rules on model calls and a price
   table, which no entry describes yet.
 - Part of the core, as the entries are filed today. It costs every user a price table and its
   fetch, and it puts in the core a feature that takes a position on how you work.
 
-Recommended: an extension that ships with Skerne.
+Recommended: an extension that ships with Ravine.
 
 ## polarzero's words
 

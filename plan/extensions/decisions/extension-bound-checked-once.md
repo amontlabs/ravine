@@ -1,7 +1,7 @@
 # The bound is checked once
 
 The second of the three kinds of knowledge of `grant-shows-its-paths`: that this bound is true of
-Skerne. This is where formal methods fit, and the test that runs the real core on every sequence of a few calls.
+Ravine. This is where formal methods fit, and the test that runs the real core on every sequence of a few calls.
 
 The row "An extension" of the table "Where each kind of checking goes", whole. The table named it "An added classifier" before extensions replaced it:
 

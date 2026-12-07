@@ -1,4 +1,4 @@
-# What kind of Mac app is Skerne, and how should it look and feel
+# What kind of Mac app is Ravine, and how should it look and feel
 
 ## What changed from `mac-app-design`
 

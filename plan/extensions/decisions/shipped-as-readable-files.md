@@ -1,23 +1,23 @@
-# How the extensions that ship with Skerne are shipped
+# How the extensions that ship with Ravine are shipped
 
 ## The choice
 
-An agent's part, 22 November 2026. Skerne ships Push check, which holds pushes it finds risky. Before
-installing it you open it in Skerne. Its list of what it reads and may hold, its rules, how its
+An agent's part, 22 November 2026. Ravine ships Push check, which holds pushes it finds risky. Before
+installing it you open it in Ravine. Its list of what it reads and may hold, its rules, how its
 computer is made and the code that computer runs are all plain files you can read, as they would be
 for an extension someone else wrote.
 
 The options:
 
-- Readable files (recommended). Anyone can check what Skerne's own extensions do, and start from one
+- Readable files (recommended). Anyone can check what Ravine's own extensions do, and start from one
   to write their own. It costs keeping how they decide in the open: an agent can read how Push check
   decides and try to stay under it, so what it finds stays an opinion, and the limits that must hold
   are rules.
 - Shipped ready-built. You see what each one may read and do, but not its code. It costs your trust:
-  you take Skerne's word for what they do, and nobody can start from them.
+  you take Ravine's word for what they do, and nobody can start from them.
 
-Recommended: readable files. Skerne's own extensions are then held to the standard of anyone else's,
-and Skerne does not rely on a check that works only while nobody can read it.
+Recommended: readable files. Ravine's own extensions are then held to the standard of anyone else's,
+and Ravine does not rely on a check that works only while nobody can read it.
 
 ## From Uphill
 

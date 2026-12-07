@@ -12,10 +12,10 @@ The options:
   order you wrote the rules in never matters. It costs the first hours with a computer: no rule
   means deny, so it reaches nothing until you allow hosts or open its network.
 - Leave it out. A computer's network is on or off and nothing finer. It costs holds, asks, limits on
-  secrets and every rule Skerne could propose, which all need it.
+  secrets and every rule Ravine could propose, which all need it.
 
 Recommended: build it. A hostile agent can then do what the rules allow and nothing else, which is
-what Skerne says about itself.
+what Ravine says about itself.
 
 ## Notes
 

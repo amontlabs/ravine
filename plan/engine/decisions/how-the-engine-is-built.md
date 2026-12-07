@@ -12,7 +12,7 @@ The options:
   trust. Each coding rule is a check that refuses the code, never a line of instructions to agents.
   The sentence of each property is written by a person. It costs your own time on code you may not
   be able to assess alone, and nothing to try in the app until the checks exist.
-- Features first, checks after. You see Skerne working sooner. It costs the pattern: the first files
+- Features first, checks after. You see Ravine working sooner. It costs the pattern: the first files
   are copied before anything checks them, and a property is claimed before a test holds it.
 - Agents read the first files. A second agent reviews the pattern, and you read nothing. It costs
   the one outside look the pattern gets, since an agent tends to accept what another agent wrote in

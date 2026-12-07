@@ -7,8 +7,8 @@ share settings.
 
 The options:
 
-- A principle (recommended). The proposal is first said with what exists: computers, what Skerne
-  knows, what Skerne does. If it cannot be, it has to argue for the new noun. It costs an awkward
+- A principle (recommended). The proposal is first said with what exists: computers, what Ravine
+  knows, what Ravine does. If it cannot be, it has to argue for the new noun. It costs an awkward
   description now and then, where a new noun would be shorter.
 - No principle. A noun is added when a feature wants one. It costs a product that takes longer to
   learn with every feature.
@@ -20,6 +20,6 @@ cheap to ask.
 
 Question 2 of the design record's section 12, marked Notes. In full: "Everything is a computer or is
 defined through one (a checkpoint is a computer at a moment, a fork is a copy, a recipe is how to
-make one, a task is a command in one with an end). Or it is something Skerne knows (a fact, a
-report, an opinion, with the classifier that gives it), or something Skerne does (a rule, a
+make one, a task is a command in one with an end). Or it is something Ravine knows (a fact, a
+report, an opinion, with the classifier that gives it), or something Ravine does (a rule, a
 precaution). A receipt, an alert and the timeline are made from those."

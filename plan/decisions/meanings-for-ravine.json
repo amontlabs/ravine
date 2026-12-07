@@ -1,0 +1,17 @@
+{
+  "asks": "What does the word \"Ravine\" mean?",
+  "needs": [
+    "words-for-ravine"
+  ],
+  "sets": [
+    {
+      "in": "words",
+      "word": "Ravine",
+      "means": "The product as a whole: the engine, the app, the `ravine` command, and the parts of it that run beside and inside each computer."
+    }
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "The word is agreed; this meaning comes from the word list of the old design document, which carries no mark."
+  }
+}

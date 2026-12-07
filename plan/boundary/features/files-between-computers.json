@@ -1,6 +1,6 @@
 {
   "name": "Files sent between computers",
-  "what": "An agent sends a file from its computer to another computer with a tool of Skerne. The file crosses only where a rule you set allows it: from one named computer to another, one way or both ways, or between the computers of a group.",
+  "what": "An agent sends a file from its computer to another computer with a tool of Ravine. The file crosses only where a rule you set allows it: from one named computer to another, one way or both ways, or between the computers of a group.",
   "needs": [
     "files-through-a-channel",
     "channel-list",

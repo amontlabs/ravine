@@ -7,7 +7,7 @@ It needs to read main's record. It does not need the network, your secrets or yo
 
 The options:
 
-- A principle (recommended). A computer, an extension or a part of Skerne gets only what it gave a
+- A principle (recommended). A computer, an extension or a part of Ravine gets only what it gave a
   reason for. The extension reads main's record and nothing else. It costs one more question that
   every addition has to answer. Something that needs more later has to come back and ask you.
 - No principle. Each feature chooses what it starts with. It costs defaults that grow one

@@ -9,14 +9,14 @@ test('decline drops a suggestion, closed with GitHub\'s own reason "not planned"
   const box = sandbox(t);
   const suggestion = fake.addIssue({ title: 'Idea', labels: ['workshop:suggestion'], user: { login: 'visitor', type: 'User' } });
   const technical = fake.addIssue({ title: 'OTel export', labels: ['workshop:technical'], user: { login: 'visitor', type: 'User' } });
-  const entry = fake.addIssue({ title: 'Fork', body: 'Copies.\n\n<!-- skerne-entry: fork -->', labels: ['workshop:entry'], user: fake.bot });
+  const entry = fake.addIssue({ title: 'Fork', body: 'Copies.\n\n<!-- ravine-entry: fork -->', labels: ['workshop:entry'], user: fake.bot });
   const plain = fake.addIssue({ title: 'Bug', labels: [], user: { login: 'visitor', type: 'User' } });
 
-  const result = await run(['decline', `#${suggestion.number}`, '--why', 'Out of scope for Skerne.'], { fake, box });
+  const result = await run(['decline', `#${suggestion.number}`, '--why', 'Out of scope for Ravine.'], { fake, box });
   assert.equal(result.code, 0, result.stderr);
   assert.equal(result.stdout, `Dropped #${suggestion.number}: closed with GitHub's own reason "not planned".\n`);
   assert.deepEqual([suggestion.state, suggestion.state_reason], ['closed', 'not_planned']);
-  assert.deepEqual(fake.commentsOn(suggestion.number).map((c) => [c.user.login, c.body]), [[fake.bot.login, 'Out of scope for Skerne.']]);
+  assert.deepEqual(fake.commentsOn(suggestion.number).map((c) => [c.user.login, c.body]), [[fake.bot.login, 'Out of scope for Ravine.']]);
 
   const techResult = await run(['decline', `#${technical.number}`, '--why', 'Better as an extension.'], { fake, box });
   assert.equal(techResult.code, 0, techResult.stderr);

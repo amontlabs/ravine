@@ -10,7 +10,7 @@ The options:
 - Build it (recommended). Several people follow one main. It costs who may do what: each person
   needs their own access and their own say over pausing, granting and stopping, and the record must
   say who did each.
-- Leave it out. Skerne stays for one person. It costs the developer in a company, whose work is shared
+- Leave it out. Ravine stays for one person. It costs the developer in a company, whose work is shared
   with a team.
 
 Recommended: build it, in its later stage. You already decided that team features come later, on the
@@ -49,6 +49,6 @@ can be decided one by one:
 - The network: `computer-known-by-its-link` (on a shared bridge, a computer that took a stopped
   computer's address got its owner's cloud token), `host-out-of-reach`.
 - Secrets and records: `secrets-on-a-shared-host`, `records-on-a-shared-host`. The host's
-  administrator can read both, and Skerne says so.
+  administrator can read both, and Ravine says so.
 - Spend: `pooled-budget-ledger`, exact on one host.
 - Size: `team-host-size`, 128 GB, 16 cores and 4 TB for five.

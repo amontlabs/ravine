@@ -1,6 +1,6 @@
 #!/bin/bash
 # Makes OUT/disk.raw, the prepared base disk every computer starts from as an APFS clone: the
-# whole-disk ext4 of fetch-image.sh, grown to SIZE, booted once with Skerne's kernel so cloud-init
+# whole-disk ext4 of fetch-image.sh, grown to SIZE, booted once with Ravine's kernel so cloud-init
 # creates the user and grows the filesystem, then set up and stopped in order through the helper.
 # Beside it: OUT/id_ed25519, the key the user signs in with, and OUT/ssh_host_ed25519_key.pub,
 # the guest's host key, which a computer set up from the disk is pinned to.
@@ -8,7 +8,7 @@
 #   prep-base.sh IMGDIR OUT
 #
 # Environment:
-#   KERNEL   Skerne's arm64 Image (vm/kernel/build.sh); no initrd
+#   KERNEL   Ravine's arm64 Image (vm/kernel/build.sh); no initrd
 #   HELPER   a helper with the CLI of research/2026-11-30-vsock-soak-and-patches/helper
 #            (--kernel --cmdline --disk --seed --ssh-sock --ctl-sock), linked with vm/libkrun
 #   SIZE     the disk's size, default 8G
@@ -22,7 +22,7 @@ IMGDIR="$(cd "$1" && pwd)"
 mkdir -p "$2"
 OUT="$(cd "$2" && pwd)"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-: "${KERNEL:?KERNEL must name the Skerne arm64 Image}"
+: "${KERNEL:?KERNEL must name the Ravine arm64 Image}"
 : "${HELPER:?HELPER must name the helper binary}"
 SIZE="${SIZE:-8G}"
 CMDLINE="root=/dev/vda rw rootfstype=ext4 rootwait console=hvc0 lockdown=integrity"
@@ -39,7 +39,7 @@ cleanup() {
 trap cleanup EXIT
 
 KEY="$OUT/id_ed25519"
-[ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N '' -C skerne-base -f "$KEY"
+[ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N '' -C ravine-base -f "$KEY"
 
 cp -c "$IMGDIR/rootfs.raw" "$W/disk.raw" 2>/dev/null || cp "$IMGDIR/rootfs.raw" "$W/disk.raw"
 truncate -s "$SIZE" "$W/disk.raw"
@@ -48,7 +48,7 @@ mkdir "$W/seed"
 cat > "$W/seed/user-data" <<EOT
 #cloud-config
 users:
-  - name: skerne
+  - name: ravine
     shell: /bin/bash
     lock_passwd: true
     sudo: "ALL=(ALL) NOPASSWD:ALL"
@@ -72,7 +72,7 @@ write_files:
 runcmd:
   - [systemctl, enable, --now, sshd-vsock.socket]
 EOT
-printf 'instance-id: skerne-base-%s\nlocal-hostname: skerne\n' "$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')" > "$W/seed/meta-data"
+printf 'instance-id: ravine-base-%s\nlocal-hostname: ravine\n' "$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')" > "$W/seed/meta-data"
 hdiutil makehybrid -quiet -o "$W/seed.iso" -iso -joliet -default-volume-name cidata "$W/seed"
 
 "$HELPER" --kernel "$KERNEL" --cmdline "$CMDLINE" --disk "$W/disk.raw" --seed "$W/seed.iso" \
@@ -82,7 +82,7 @@ pid=$!
 guest() {
   ssh -F /dev/null -q -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o ProxyCommand="nc -U $W/ssh.sock" \
-    skerne@skerne "$@"
+    ravine@ravine "$@"
 }
 
 t0=$(date +%s)

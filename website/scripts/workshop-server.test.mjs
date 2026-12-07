@@ -181,7 +181,7 @@ test('a 401 on the installation token is a 502 and drops the token; a 401 on the
   try {
     const c = t.client();
     await c.signIn('visitor-fake');
-    t.fake.state.hook = (r) => (r.kind === 'installation' && r.path === '/repos/amontlabs/skerne/issues' ? { status: 401 } : null);
+    t.fake.state.hook = (r) => (r.kind === 'installation' && r.path === '/repos/amontlabs/ravine/issues' ? { status: 401 } : null);
     assert.equal((await t.client().call('GET', 'state')).status, 502, 'the installation token is refused: no state');
     const tokens = count(t.fake, 'POST', /access_tokens$/);
     assert.ok(c.jar.has(SESSION), 'still signed in');
@@ -243,10 +243,10 @@ test('a signed-in person spends the installation token only on labelling a sugge
     await visitor.call('POST', 'suggest', { body: { title: 'T', text: 'x' } });
     await owner.call('GET', 'me');
     await t.workshop.idle();
-    const refreshes = /^\/repos\/amontlabs\/skerne\/issues(\/comments)?$/;
+    const refreshes = /^\/repos\/amontlabs\/ravine\/issues(\/comments)?$/;
     const installation = t.fake.state.requests.slice(before).filter((r) => r.kind === 'installation' && !(r.method === 'GET' && refreshes.test(r.path)));
     assert.deepEqual(installation.map((r) => r.path.replace(/\/\d+\//, '/N/')).sort(), [
-      '/repos/amontlabs/skerne/issues/N/labels',
+      '/repos/amontlabs/ravine/issues/N/labels',
     ].sort());
   } finally { await t.close(); }
 });
@@ -559,8 +559,8 @@ test('configuration: a weak secret or any invalid value answers 503 not_configur
     ['WORKSHOP_REPO', 'not a repo'],
     ['WORKSHOP_REPO', 'a/b/c'],
     ['WORKSHOP_SITE_ORIGIN', 'not a url'],
-    ['WORKSHOP_SITE_ORIGIN', 'https://skerne.test/path'],
-    ['WORKSHOP_SITE_ORIGIN', 'ftp://skerne.test'],
+    ['WORKSHOP_SITE_ORIGIN', 'https://ravine.test/path'],
+    ['WORKSHOP_SITE_ORIGIN', 'ftp://ravine.test'],
     ['WORKSHOP_PRIVATE_KEY', '-----BEGIN RSA PRIVATE KEY-----\nnope\n-----END RSA PRIVATE KEY-----'],
     ['WORKSHOP_PRIVATE_KEY', generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ type: 'pkcs8', format: 'pem' })],
     ['WORKSHOP_APP_ID', 'one'],
@@ -629,7 +629,7 @@ test('model: writes only reach Workshop issues, never change an entry, and an en
     await owner.signIn('owner-fake');
     const visitor = t.client();
     await visitor.signIn('visitor-fake');
-    const built = t.fake.addIssue({ title: 'Built', body: 'x\n<!-- skerne-entry: built-one -->', labels: ['workshop:entry'], state: 'closed', reason: 'completed' }).number;
+    const built = t.fake.addIssue({ title: 'Built', body: 'x\n<!-- ravine-entry: built-one -->', labels: ['workshop:entry'], state: 'closed', reason: 'completed' }).number;
     const retired = [4, 5];
     const outside = [7, 8].map((n) => JSON.stringify(issueOf(t.fake, n)));
     const retiredBefore = retired.map((n) => JSON.stringify(issueOf(t.fake, n)));
@@ -738,7 +738,7 @@ function fakeResponse() {
 const FIXTURE_FEATURES = [
   ['engine-service', 'The engine runs on its own', 'A background engine owns every computer.'],
   ['calls-and-events', 'Every call and event defined once', 'Each call is written down once.'],
-  ['vm-runtime', 'The VM runtime, packaged', 'Skerne ships the program that runs each computer.'],
+  ['vm-runtime', 'The VM runtime, packaged', 'Ravine ships the program that runs each computer.'],
   ['fixture-only', 'Only in the fixture', 'Proves the fixture is read.'],
 ];
 
@@ -764,7 +764,7 @@ async function writePlan(dir) {
 async function fixtureSite(page = 'workshop/index.html', { plan = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'workshop-site-'));
   await mkdir(join(dir, 'dist', 'workshop'), { recursive: true });
-  await writeFile(join(dir, 'dist', 'index.html'), '<!doctype html><title>Skerne</title>');
+  await writeFile(join(dir, 'dist', 'index.html'), '<!doctype html><title>Ravine</title>');
   if (page) await writeFile(join(dir, 'dist', page), '<!doctype html><title>Workshop</title>');
   if (plan) await writePlan(join(dir, 'plan'));
   return dir;
@@ -779,9 +779,7 @@ test('Build Output layout: static site, one Node.js function at every endpoint, 
     await prepareVercel({ siteDir: website, distDir: join(site, 'dist'), outputDir });
     const config = JSON.parse(await readFile(join(outputDir, 'config.json'), 'utf8'));
     assert.deepEqual(config, { version: 3, routes: [
-      { src: '^/(.*)$', has: [{ type: 'host', value: 'silo.amontlabs.com' }], status: 308, headers: { Location: 'https://skerne.dev/$1' } },
-      { src: '^/(.*)$', has: [{ type: 'host', value: 'silo.polarzero.xyz' }], status: 308, headers: { Location: 'https://skerne.dev/$1' } },
-      { src: '^/(.*)$', has: [{ type: 'host', value: 'www.skerne.dev' }], status: 308, headers: { Location: 'https://skerne.dev/$1' } },
+      { src: '^/(.*)$', has: [{ type: 'host', value: 'www.ravine.amontlabs.com' }], status: 308, headers: { Location: 'https://ravine.amontlabs.com/$1' } },
       { src: '^/(?!films/).*$', caseSensitive: true, headers: { 'Content-Security-Policy': "frame-ancestors 'none'", 'X-Frame-Options': 'DENY' }, continue: true },
       { src: '^/films/.*$', caseSensitive: true, headers: { 'Content-Security-Policy': "frame-ancestors 'self'", 'X-Frame-Options': 'SAMEORIGIN' }, continue: true },
       { src: '^/workshop/?$', dest: '/workshop/index.html' },
@@ -1082,20 +1080,20 @@ test('an issue with two Workshop kind labels is not a Workshop issue', async () 
 
 
 test('the entry marker line is removed from a body', async () => {
-  assert.deepEqual(readBody('Text.\n<!-- skerne-entry: engine-service -->'), { entry: 'engine-service', text: 'Text.' });
+  assert.deepEqual(readBody('Text.\n<!-- ravine-entry: engine-service -->'), { entry: 'engine-service', text: 'Text.' });
   assert.deepEqual(readBody('Only text.'), { entry: null, text: 'Only text.' });
-  assert.deepEqual(readBody('Text.\n<!-- skerne-entry: Bad Id! -->').entry, null);
-  assert.equal(readBody('<!-- skerne-entry: UPPER -->').entry, null, 'an id must match the model pattern');
-  for (const body of ['Text.\n<!-- skerne-entry: engine-service -->', '<!-- skerne-entry: a -->\nText.', 'Text.\n  <!--skerne-entry:  a  -->', `${'x'.repeat(CUTS.body + 10)}\n<!-- skerne-entry: engine-service -->`, 'Text.\r\n<!-- skerne-entry: engine-service -->\r\n']) {
+  assert.deepEqual(readBody('Text.\n<!-- ravine-entry: Bad Id! -->').entry, null);
+  assert.equal(readBody('<!-- ravine-entry: UPPER -->').entry, null, 'an id must match the model pattern');
+  for (const body of ['Text.\n<!-- ravine-entry: engine-service -->', '<!-- ravine-entry: a -->\nText.', 'Text.\n  <!--ravine-entry:  a  -->', `${'x'.repeat(CUTS.body + 10)}\n<!-- ravine-entry: engine-service -->`, 'Text.\r\n<!-- ravine-entry: engine-service -->\r\n']) {
     assert.equal(readBody(body).entry, readEntryMarker(body), 'the server reads the entry marker as the model does');
     assert.equal(readBody(body).text, cut(withoutMarkers(body), CUTS.body), 'and removes the markers as the model does, then cuts');
   }
-  const long = readBody(`${'x'.repeat(CUTS.body + 10)}\n<!-- skerne-entry: engine-service -->`);
+  const long = readBody(`${'x'.repeat(CUTS.body + 10)}\n<!-- ravine-entry: engine-service -->`);
   assert.deepEqual([long.entry, long.text.length], ['engine-service', CUTS.body], 'a marker past the cut is still read');
   const t = await setup();
   try {
     const issue = issueOf(t.fake, 1);
-    issue.body = 'A body.\n<!-- skerne-entry: engine-service -->';
+    issue.body = 'A body.\n<!-- ravine-entry: engine-service -->';
     t.clock.t += 61_000;
     const c = t.client();
     await settle(t, c);
@@ -1126,9 +1124,9 @@ test('a comment a person writes through the Workshop is not the bot\'s, though G
 test('a comment of the Workshop App is an ordinary comment: marked as the bot\'s, with no change and no count of history lines', async () => {
   const t = await setup();
   try {
-    t.fake.addUser('skerne-workshop[bot]', { type: 'Bot' });
+    t.fake.addUser('ravine-workshop[bot]', { type: 'Bot' });
     t.fake.addComment(1, null, 'Updated in bbbbbbb: what, verdict', START + 1000);
-    t.fake.addComment(1, 'skerne-workshop[bot]', 'Updated in ccccccc: notes', START + 2000);
+    t.fake.addComment(1, 'ravine-workshop[bot]', 'Updated in ccccccc: notes', START + 2000);
     t.fake.addComment(1, 'visitor-fake', 'A person.', START + 3000);
     t.fake.addComment(6, null, 'On a suggestion, not listed.', START + 4000);
     const c = t.client();
@@ -1322,10 +1320,10 @@ test('the local server lets only a file it really serves from dist/films/ be fra
       // Encoded forms that lead to a film's file get the film's headers.
       ['/films/tiny%2Findex.html', 200, LOOSE, '<!doctype html><title>Tiny</title>'],
       ['/%66ilms/tiny/', 200, LOOSE, '<!doctype html><title>Tiny</title>'],
-      ['/', 200, STRICT, '<!doctype html><title>Skerne</title>'],
+      ['/', 200, STRICT, '<!doctype html><title>Ravine</title>'],
       ['/workshop/', 200, STRICT, '<!doctype html><title>Workshop</title>'],
       // The home page, reached through /films/: what is served decides, not the address.
-      ['/films/..%2findex.html', 200, STRICT, '<!doctype html><title>Skerne</title>'],
+      ['/films/..%2findex.html', 200, STRICT, '<!doctype html><title>Ravine</title>'],
       ['/films/..%2F..%2Fpackage.json', 404, STRICT, 'Not found'],
       ['/films/missing/', 404, STRICT, 'Not found'],
       ['/films/%E0%A4%A/', 404, STRICT, 'Not found'],
@@ -1423,7 +1421,7 @@ test('vote and comment answer the new count, from the issue read before the writ
     assert.deepEqual(repeated.json, { ok: true, id: posted.json.id, comments: count + 1 }, 'a comment found already posted is the count as read');
     assert.equal(issue(3).comments.length, count + 1);
 
-    t.fake.state.hook = (r) => (r.kind === 'user' && r.method === 'GET' && r.path === '/repos/amontlabs/skerne/issues/3'
+    t.fake.state.hook = (r) => (r.kind === 'user' && r.method === 'GET' && r.path === '/repos/amontlabs/ravine/issues/3'
       ? { status: 200, body: { number: 3, title: 'x', labels: [{ name: 'workshop:entry' }], state: 'open', user: { login: 'x' } } }
       : null);
     assert.deepEqual((await c.call('POST', 'vote', { body: { n: 3, on: true } })).json, { ok: true }, 'no count read, no field');

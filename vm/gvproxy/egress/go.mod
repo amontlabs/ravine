@@ -1,3 +1,3 @@
-module skerne/vm/gvproxy/egress
+module ravine/vm/gvproxy/egress
 
 go 1.25

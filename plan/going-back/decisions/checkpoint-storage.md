@@ -43,14 +43,14 @@ An agent's part, 24 November 2026, from the prototype in `research/2026-11-24-ch
   image shares blocks with a checkpoint, overwriting one of its blocks takes new space. On a full XFS
   volume, the computer's overwrites failed with "No space left on device"; deleting a 200 MB reserve
   file let them go on. Apple's `clonefile(2)` says the same of APFS. The answer could add a floor of
-  free space: below it, Skerne takes no checkpoint, thins the oldest and alerts, and the reserve file
+  free space: below it, Ravine takes no checkpoint, thins the oldest and alerts, and the reserve file
   is what the computer writes into meanwhile. What Apple's framework does when the host refuses a
   write (an error inside the computer, or the computer stopped) is a test for the Mac.
 
 ## An external disk
 
 An agent's part, 25 November 2026, from `research/2026-11-25-checkpoint-disk-use/`. "Cannot move to an external drive without a full
-copy" holds for clones. When checkpoints are files Skerne writes (#365's `delta`, or old blocks
+copy" holds for clones. When checkpoints are files Ravine writes (#365's `delta`, or old blocks
 copied before the write), the oldest move as files. In #389's simulation, 500 GiB on an external
 disk gives a 512 GB Mac the full 30 days at 2 GiB an hour, and 16 to 17 days at 5 GiB an hour or
 without TRIM. With zstd as well, 30 days in every case simulated.

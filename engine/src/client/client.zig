@@ -1,5 +1,5 @@
 //! The client of the engine (`engine-client`), in Zig: the app links it through its C interface
-//! and the `skerne` command uses it as it is. It speaks protocol 2 on the engine's socket.
+//! and the `ravine` command uses it as it is. It speaks protocol 2 on the engine's socket.
 //!
 //! A mutating call carries its session and the next number. When the connection drops before the
 //! reply, the client connects again and sends the same call with the same number: the engine,
@@ -185,7 +185,7 @@ fn dataSocketPath(buf: *sys.PathBuf, data: []const u8) Error![]const u8 {
 
 /// The reading half of a client: a connection to the engine, pinned to the history it opened on,
 /// that reads and never opens a session. A read takes none of the sessions the engine holds, so
-/// it evicts no caller's session and leaves no event in the engine's record. The `skerne` command
+/// it evicts no caller's session and leaves no event in the engine's record. The `ravine` command
 /// reads through one; a `Client` holds one for its own reads and the connection of its calls.
 pub const ReadClient = struct {
     gpa: std.mem.Allocator,
@@ -917,7 +917,7 @@ fn cursorOf(comptime tag: std.meta.Tag(api.ReadReply), c: *api.ReadCall) *?NextO
 /// Every page of a read answered a page at a time, in order: `secrets.list`, `checkpoints.list`,
 /// `checkpoints.diff`, `links.list_pending` and `receipts.list`, from the first. Each page's
 /// `next` goes into the read of the page after, and must be a step past the one before. The C
-/// interface and the `skerne` command both read pages through it, so they hand out the same rows.
+/// interface and the `ravine` command both read pages through it, so they hand out the same rows.
 pub fn Pages(comptime tag: std.meta.Tag(api.ReadReply)) type {
     return struct {
         const Self = @This();
@@ -1287,7 +1287,7 @@ const HelloListener = struct {
     fn start(self: *HelloListener) !std.Thread {
         var rnd: [4]u8 = undefined;
         try sys.randomBytes(&rnd);
-        const dir = try sys.pathZ(&self.dir, "{s}/skerne-client-{x}", .{ testTmpBase(), std.mem.readInt(u32, &rnd, .little) });
+        const dir = try sys.pathZ(&self.dir, "{s}/ravine-client-{x}", .{ testTmpBase(), std.mem.readInt(u32, &rnd, .little) });
         self.dir_len = dir.len;
         try sys.mkdirPrivate(dir);
         var buf: sys.PathBuf = undefined;
@@ -1579,7 +1579,7 @@ const RebuiltEngine = struct {
 
         var rnd: [4]u8 = undefined;
         try sys.randomBytes(&rnd);
-        const dir = try sys.pathZ(&self.dir, "{s}/skerne-pin-{x}", .{ testTmpBase(), std.mem.readInt(u32, &rnd, .little) });
+        const dir = try sys.pathZ(&self.dir, "{s}/ravine-pin-{x}", .{ testTmpBase(), std.mem.readInt(u32, &rnd, .little) });
         self.dir_len = dir.len;
         try sys.mkdirPrivate(dir);
         var buf: sys.PathBuf = undefined;

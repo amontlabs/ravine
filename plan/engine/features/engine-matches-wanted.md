@@ -7,11 +7,11 @@ One of the forks had also died by itself an hour before.
 
 The options:
 
-- Build it (recommended). In the morning Skerne shows each computer as it really is, acts until the
+- Build it (recommended). In the morning Ravine shows each computer as it really is, acts until the
   ones you asked to be running are running, and says what it is waiting for when it cannot. It never
   shows a computer as stopped while it may still run. It costs in-between states in the app, such as
   starting, waiting or unknown, and each needs its wording.
-- Leave it out. Skerne shows what it last saved. It costs you a check of every computer by hand after
+- Leave it out. Ravine shows what it last saved. It costs you a check of every computer by hand after
   each restart or crash, and main on your Mac cannot be built, since it needs this.
 
 Recommended: build it. A long-lived main has to survive the restarts of a Mac.
@@ -23,6 +23,6 @@ entry, for
 whoever builds it.
 
 - **A kill that fails is escalated.** When stopping a process fails, record that it may still be
-  running and escalate, instead of only warning. Skerne never shows a computer as stopped while its
+  running and escalate, instead of only warning. Ravine never shows a computer as stopped while its
   virtual machine may still run.
   ([source](https://github.com/evmts/guillotine-mini/blob/edafd394bc0aa48a9691b037da36b6f36525121a/test_runner.zig.md?plain=1#L459))

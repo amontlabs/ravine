@@ -1,26 +1,26 @@
 /* Shared by the home page and the Workshop: tokens, the frame and its diamonds, the header, buttons and icons. */
 :root {
   color-scheme: light;
-  /* Warm mineral stone paper and carbon ink. */
-  --paper: #f7f7f4;
-  --surface: #fcfcfa;
+  /* Warm limestone paper and carbon ink. */
+  --paper: #f6f5f0;
+  --surface: #fcfbf8;
   --surface-hover: #fff;
-  --media: #eeefeb;
-  --ink: #181816;
-  --muted: #5e5d58;
-  --line: #dcdcd6;
-  --wire: #8c8a83;
-  /* Signal Vermilion: Skerne's mark and outside control accent. */
-  --accent: #d14922;
-  --accent-ink: #b03a18;
-  --accent-hover: #b83d1b;
-  --accent-wash: #fcedea;
-  --on-accent: #fff;
+  --media: #ece8de;
+  --ink: #191815;
+  --muted: #635f55;
+  --line: #ddd9ce;
+  --wire: #8e897e;
+  /* Clay: Ravine's mark and outside control accent. */
+  --accent: #c25327;
+  --accent-ink: #a3421c;
+  --accent-hover: #ad471e;
+  --accent-wash: #fbf0ea;
+  --on-accent: #fcfbf8;
   /* Amber: waits for you, held, a gap, a host seen for the first time. */
   --warn: #b87908;
   --warn-ink: #875200;
   --warn-wash: #fbf1df;
-  /* Carmine: wrong, denied, a contradiction (shifted cooler away from Signal Vermilion). */
+  /* Carmine: wrong, denied, a contradiction (shifted cooler away from Clay). */
   --bad: #b8253a;
   --bad-ink: #9a1c2f;
   --bad-wash: #fbe8eb;
@@ -60,19 +60,19 @@
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --paper: #11110f;
-  --surface: #181815;
-  --surface-hover: #20201c;
-  --media: #151513;
-  --ink: #ecebe6;
-  --muted: #99978f;
-  --line: #2b2a26;
-  --wire: #6c6a62;
-  --accent: #ed643b;
-  --accent-ink: #f48664;
-  --accent-hover: #f2754e;
-  --accent-wash: #2d1912;
-  --on-accent: #180c08;
+  --paper: #12110e;
+  --surface: #1a1915;
+  --surface-hover: #22201b;
+  --media: #161511;
+  --ink: #eeeae0;
+  --muted: #9a9488;
+  --line: #2f2c26;
+  --wire: #726d62;
+  --accent: #e5784c;
+  --accent-ink: #f09973;
+  --accent-hover: #ec8860;
+  --accent-wash: #2d1c14;
+  --on-accent: #190e08;
   --warn: #e5a835;
   --warn-ink: #f0bf6c;
   --warn-wash: #2c2314;

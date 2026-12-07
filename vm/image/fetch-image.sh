@@ -1,7 +1,7 @@
 #!/bin/bash
 # Downloads Ubuntu 26.04's arm64 cloud image into DIR, checks it against Ubuntu's SHA256SUMS, and
 # leaves DIR/rootfs.raw: the image's root filesystem alone, ext4 on the whole disk with no
-# partition table, its /etc/fstab mounting only /. Skerne boots it as /dev/vda with its own kernel,
+# partition table, its /etc/fstab mounting only /. Ravine boots it as /dev/vda with its own kernel,
 # no initrd, so Ubuntu's kernel and initrd are not fetched.
 #
 #   fetch-image.sh DIR

@@ -14,7 +14,7 @@ The options:
   contradict is marked as a mismatch. A hostile test lists each way an agent can move its work to
   another run, and a trial looks for a way to make that impossible in Linux computers. It costs
   certainty: an agent working against you can make its work look like another run's.
-- Only per computer. Skerne says which computer did something, which it sees from outside, and nothing
+- Only per computer. Ravine says which computer did something, which it sees from outside, and nothing
   about the runs inside one computer. It costs the view of which agent wrote what in a main shared
   by several agents.
 

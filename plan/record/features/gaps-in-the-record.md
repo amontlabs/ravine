@@ -12,4 +12,4 @@ The options:
 - Leave it out. The receipt lists what arrived and looks whole. It costs every receipt its worth,
   since you cannot tell a complete one from one that lost a tenth.
 
-Recommended: build it. Skerne never fills a hole, and this is what shows the hole.
+Recommended: build it. Ravine never fills a hole, and this is what shows the hole.

@@ -494,7 +494,7 @@ export function createWorkshop({
   function threadBody(entry) {
     const what = entry.kind === 'decision' ? 'Decision' : 'Feature';
     const place = entry.kind === 'decision' ? 'technical' : (entry.part ?? 'features');
-    return `${what} of the Skerne plan: ${config.origin}/workshop#${place}/${entry.id}\n\n${entryMarker(entry.id)}`;
+    return `${what} of the Ravine plan: ${config.origin}/workshop#${place}/${entry.id}\n\n${entryMarker(entry.id)}`;
   }
 
   // An App call that repairs what an opening left (a label, a duplicate issue): charged to the `open`
