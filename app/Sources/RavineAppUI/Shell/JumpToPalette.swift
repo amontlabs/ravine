@@ -6,14 +6,22 @@ import SwiftUI
 private struct JumpItem: Identifiable {
     enum Trailing {
         case none
-        case computer(ComputerState, NetworkMode)
         case shortcut(String)
+    }
+
+    enum Section: String {
+        case navigation = "Navigation"
+        case computers = "Computers"
+        case checkpoints = "Checkpoints"
+        case actions = "Actions"
     }
 
     /// Stays the same from one render to the next, so the list keeps its rows and the picked
     /// row stays picked while the engine's state changes under it.
     let id: String
     let title: String
+    var section: Section = .actions
+    var computer: FleetComputerSummary?
     var detail: String?
     let symbol: String
     var trailing: Trailing = .none
@@ -45,8 +53,9 @@ struct JumpToPalette: View {
 
     @Environment(\.palette) private var palette
 
-    private static let width: CGFloat = 600
-    private static let rowHeight: CGFloat = 36
+    private static let width: CGFloat = 540
+    private static let rowHeight: CGFloat = 32
+    private static let sectionHeight: CGFloat = 24
     private static let visibleRows = 9
     private static let listPadding: CGFloat = 6
 
@@ -56,7 +65,7 @@ struct JumpToPalette: View {
 
         FloatingPanelLayer(
             width: Self.width, onDismiss: close, accessibilityIdentifier: RavineAccessibilityID.panelJumpTo,
-            accessibilityTitle: "Jump to"
+            accessibilityTitle: "Jump to", topInset: 72
         ) {
             VStack(spacing: 0) {
                 field(items, picked: picked)
@@ -89,10 +98,10 @@ struct JumpToPalette: View {
         .onExitCommand { escape() }
     }
 
-    /// The picked row's id: the one asked for while it is listed, else the first row's.
+    /// An implicit selection never asks for a destructive action.
     private static func picked(in items: [JumpItem], id: String?) -> String? {
         if let id, items.contains(where: { $0.id == id }) { return id }
-        return items.first?.id
+        return items.first { $0.confirm == nil }?.id
     }
 
     // MARK: Parts
@@ -185,14 +194,22 @@ struct JumpToPalette: View {
                 .padding(.horizontal, 16)
                 .frame(minHeight: Self.rowHeight + 2 * Self.listPadding)
         } else {
+            let grouped = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let headers = grouped ? Set(items.map(\.section)).count : 0
             ScrollViewReader { scroller in
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(items) { item in
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                            if grouped && (index == 0 || items[index - 1].section != item.section) {
+                                SectionHeader(item.section.rawValue)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 8)
+                                    .frame(height: Self.sectionHeight)
+                            }
                             ShellRow(highlighted: item.id == picked) {
                                 pick(item)
                             } label: {
-                                JumpRow(item: item)
+                                JumpRow(store: store, item: item)
                                     .frame(height: Self.rowHeight)
                             }
                             .id(item.id)
@@ -204,7 +221,8 @@ struct JumpToPalette: View {
                     .padding(Self.listPadding)
                 }
                 .scrollIndicators(.never)
-                .frame(height: CGFloat(min(items.count, Self.visibleRows)) * Self.rowHeight + 2 * Self.listPadding)
+                .frame(height: min(CGFloat(items.count) * Self.rowHeight + CGFloat(headers) * Self.sectionHeight,
+                                   CGFloat(Self.visibleRows) * Self.rowHeight) + 2 * Self.listPadding)
                 .onChange(of: picked) { _, id in
                     if let id { scroller.scrollTo(id) }
                 }
@@ -285,45 +303,53 @@ struct JumpToPalette: View {
 
     // MARK: What it offers
 
-    /// Every item, in the order the list shows them with nothing typed: the modes of Overview,
-    /// the actions on the computer the window shows, every computer, the panels and the
-    /// connection. Typing also reaches every checkpoint read.
     private func items() -> [JumpItem] {
         let store = store
         let shell = shell
-        var out: [JumpItem] = []
-
-        for mode in OverviewMode.allCases {
-            out.append(JumpItem(
-                id: "overview-\(mode.rawValue)", title: "Overview: \(mode.title)",
-                symbol: mode == .timeline ? "point.3.connected.trianglepath.dotted" : "clock.arrow.circlepath"
-            ) {
+        let host = shell.currentDockHost(for: store)
+        var out: [JumpItem] = [
+            JumpItem(id: "overview", title: "Overview", section: .navigation, symbol: "square.grid.2x2",
+                     trailing: .shortcut("⌘1")) {
                 shell.close(.jumpTo)
-                store.showOverview(mode)
+                store.showOverview()
+            },
+            JumpItem(id: "dock-secrets", title: "Secrets", section: .navigation, symbol: "key.horizontal",
+                     trailing: .shortcut("⌘5")) {
+                shell.close(.jumpTo)
+                shell.showSecrets(for: host)
+            },
+        ]
+
+        if let id = store.activeComputerId {
+            out.append(JumpItem(id: "dock-boundary", title: "Boundary", section: .navigation, symbol: "network") {
+                shell.close(.jumpTo)
+                shell.openBoundary(for: id)
             })
+            for (lens, symbol) in [(ComputerLens.record, "list.bullet"), (.diff, "plus.forwardslash.minus"),
+                                   (.network, "network"), (.traffic, "arrow.left.arrow.right")] {
+                out.append(JumpItem(id: "lens-\(lens.rawValue)", title: lens.title, section: .navigation,
+                                    symbol: symbol) {
+                    shell.close(.jumpTo)
+                    store.selectLens(lens, computer: id)
+                })
+            }
         }
 
-        if let id = store.activeComputerId, let computer = store.projection?.computer(id) {
-            out += actions(on: computer)
-        }
-
-        for computer in store.peerComputers {
-            out.append(JumpItem(
-                id: "computer-\(computer.id)", title: computer.name, detail: "Computer",
-                symbol: "desktopcomputer",
-                trailing: .computer(computer.state, computer.networkMode)
-            ) {
+        for computer in store.fleetSummary.computers {
+            out.append(JumpItem(id: "computer-\(computer.id)", title: computer.name, section: .computers,
+                                computer: computer, symbol: "desktopcomputer") {
                 shell.close(.jumpTo)
                 store.openComputer(computer.id)
             })
         }
 
-        for computer in store.peerComputers {
+        for computer in store.fleetSummary.computers {
             for checkpoint in store.checkpointsByComputer[computer.id]?.value ?? [] {
                 let name = checkpoint.label.map { " \($0)" } ?? ""
                 out.append(JumpItem(
                     id: "checkpoint-\(computer.id)-\(checkpoint.id)", title: "#\(checkpoint.id)\(name)",
-                    detail: "Receipt on \(computer.name)", symbol: "smallcircle.filled.circle", searchOnly: true
+                    section: .checkpoints, detail: "Receipt on \(computer.name)",
+                    symbol: "smallcircle.filled.circle", searchOnly: true
                 ) {
                     shell.close(.jumpTo)
                     store.openReceipt(computer: computer.id, span: ReceiptSpan(endingAt: checkpoint.id))
@@ -331,12 +357,16 @@ struct JumpToPalette: View {
             }
         }
 
-        out.append(JumpItem(id: "panel-secrets", title: "Secrets", symbol: "key.horizontal", trailing: .shortcut("⌘5")) {
-            shell.open(.secrets)
-        })
         out.append(JumpItem(id: "panel-new", title: "New computer", symbol: "plus", trailing: .shortcut("⌘N")) {
             shell.open(.newComputer)
         })
+        if let id = store.activeComputerId, let computer = store.projection?.computer(id), store.connectionState.isLive {
+            out.append(JumpItem(id: "verify", title: "Verify record", detail: computer.name, symbol: "checkmark.shield") {
+                shell.close(.jumpTo)
+                Task { await store.verifyRecord(computer: id) }
+            })
+            out += actions(on: computer)
+        }
         if !store.connectionState.isLive {
             out.append(JumpItem(id: "reconnect", title: "Reconnect now", symbol: "arrow.clockwise", trailing: .shortcut("⌘R")) {
                 shell.close(.jumpTo)
@@ -346,41 +376,40 @@ struct JumpToPalette: View {
         return out
     }
 
-    /// What can be done to `computer` in the state the engine shows it in, and nothing else:
-    /// none while the engine is not connected, and none while the computer is held.
     private func actions(on computer: ComputerRow) -> [JumpItem] {
-        guard store.connectionState.isLive, !store.computerIsHeld(computer.id) else { return [] }
+        guard !store.computerIsHeld(computer.id) else { return [] }
         let store = store
         let shell = shell
         let id = computer.id
-        // The history the palette lists these in: an action picked after the engine was rebuilt
-        // is not sent in the new one.
         let history = store.projection?.history
         var out: [JumpItem] = []
 
-        func add(_ key: String, _ symbol: String, _ action: UserAction) {
+        func add(_ title: String, _ symbol: String, _ action: UserAction, searchOnly: Bool = false) {
             let confirm = action.kind.isDestructive
                 ? DestructiveConfirmation(kind: action.kind, computer: id, history: history) : nil
             out.append(JumpItem(
-                id: "action-\(key)-\(id)", title: action.kind.title, detail: computer.name, symbol: symbol, confirm: confirm
+                id: "action-\(action.kind.rawValue)-\(id)", title: title, detail: computer.name,
+                symbol: symbol, searchOnly: searchOnly, confirm: confirm
             ) {
                 shell.close(.jumpTo)
                 store.submit(action, history: history)
             })
         }
 
-        add("checkpoint", "plus.circle", .createCheckpoint(computer: id))
+        if computer.state == .running || computer.state == .paused {
+            add("New checkpoint", "plus.circle", .createCheckpoint(computer: id))
+        }
         switch computer.state {
         case .stopped:
-            add("start", "play", .start(computer: id))
+            add("Start", "play", .start(computer: id), searchOnly: true)
         case .running:
-            add("pause", "pause", .pause(computer: id))
+            add("Pause", "pause", .pause(computer: id), searchOnly: true)
         case .paused:
-            add("resume", "play", .resume(computer: id))
+            add("Resume", "play", .resume(computer: id), searchOnly: true)
         case .notObserved, .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring:
             break
         }
-        if computer.state.canStop { add("stop", "stop", .stop(computer: id)) }
+        if computer.state.canStop { add("Stop", "stop", .stop(computer: id), searchOnly: true) }
         return out
     }
 
@@ -410,7 +439,7 @@ struct JumpToPalette: View {
 
     private func move(_ step: Int, in items: [JumpItem], from id: String?) {
         guard !items.isEmpty else { return }
-        let index = items.firstIndex { $0.id == id } ?? 0
+        let index = items.firstIndex { $0.id == id } ?? (step > 0 ? -1 : items.count)
         pickedId = items[min(max(index + step, 0), items.count - 1)].id
     }
 
@@ -445,24 +474,29 @@ struct JumpToPalette: View {
     private func loadCheckpoints() {
         guard store.connectionState.isLive else { return }
         let store = store
-        for computer in store.peerComputers where store.checkpointsByComputer[computer.id] == nil {
+        for computer in store.fleetSummary.computers where store.checkpointsByComputer[computer.id] == nil {
             Task { await store.loadCheckpoints(computer: computer.id) }
         }
     }
 }
 
 private struct JumpRow: View {
+    let store: RavineStore
     let item: JumpItem
 
     @Environment(\.palette) private var palette
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: item.symbol)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(palette.ink2)
-                .frame(width: 16)
-                .accessibilityHidden(true)
+            if let computer = item.computer {
+                ShellAperture(store: store, computer: computer)
+            } else {
+                Image(systemName: item.symbol)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.ink2)
+                    .frame(width: 18)
+                    .accessibilityHidden(true)
+            }
             Text(item.title)
                 .font(.ravine(.body, weight: .medium))
                 .foregroundStyle(palette.ink)
@@ -475,12 +509,12 @@ private struct JumpRow: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
+            if let computer = item.computer {
+                ShellComputerAlerts(computer: computer)
+            }
             switch item.trailing {
             case .none:
                 EmptyView()
-            case .computer(let state, let mode):
-                ComputerStatusMark(state: state, showsTitle: true)
-                NetworkModeBadge(mode: mode, compact: true)
             case .shortcut(let keys):
                 Keycap(text: keys)
             }

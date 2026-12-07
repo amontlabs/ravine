@@ -17,34 +17,13 @@ enum Clipboard {
 struct ToastOverlay: View {
     let store: RavineStore
 
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.palette) private var palette
-    @Namespace private var toastGlassNamespace
-
     var body: some View {
         let items = store.toasts.items
 
-        Group {
-            if #available(macOS 26, *), RavineGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) {
-                // One container, so the notices' glass is drawn together and each one comes
-                // and goes as glass.
-                GlassEffectContainer(spacing: 8) {
-                    VStack(alignment: .trailing, spacing: 8) {
-                        ForEach(items) { item in
-                            ToastCard(store: store, item: item)
-                                .glassEffectID(item.id, in: toastGlassNamespace)
-                                .glassEffectTransition(.materialize)
-                                .transition(.opacity.combined(with: .offset(y: 6)))
-                        }
-                    }
-                }
-            } else {
-                VStack(alignment: .trailing, spacing: 8) {
-                    ForEach(items) { item in
-                        ToastCard(store: store, item: item)
-                            .transition(.opacity.combined(with: .offset(y: 6)))
-                    }
-                }
+        VStack(alignment: .trailing, spacing: 8) {
+            ForEach(items) { item in
+                ToastCard(store: store, item: item)
+                    .transition(.opacity.combined(with: .offset(y: 6)))
             }
         }
         .padding(16)
@@ -99,7 +78,7 @@ private struct ToastCard: View {
         .padding(.trailing, 6)
         .padding(.vertical, 8)
         .frame(width: Self.width)
-        .ravineFloatingPanel(.toast)
+        .machinedPopover()
         .accessibilityElement(children: .contain)
         .onHover { hovering = $0 }
         // The wait starts again each time the pointer leaves.
@@ -117,17 +96,7 @@ private struct ToastCard: View {
         }
     }
 
-    @ViewBuilder
     private func detailRow(_ detail: ToastItem.CopyableDetail) -> some View {
-        if #available(macOS 26, *) {
-            // Concentric with the card, never rounder than a control.
-            detailRow(detail, shape: ConcentricRectangle(corners: .concentric(minimum: .fixed(Metrics.Radius.control)), isUniform: true))
-        } else {
-            detailRow(detail, shape: RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous))
-        }
-    }
-
-    private func detailRow<S: Shape>(_ detail: ToastItem.CopyableDetail, shape: S) -> some View {
         HStack(spacing: 6) {
             Text(detail.text)
                 .font(.ravineMono(.small))
@@ -146,7 +115,7 @@ private struct ToastCard: View {
         .padding(.leading, 8)
         .padding(.trailing, 3)
         .frame(height: Metrics.regularHeight)
-        .background(shape.fill(palette.hover))
+        .machinedRecess()
     }
 
     private var symbol: String {

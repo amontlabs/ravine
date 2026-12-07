@@ -1,0 +1,254 @@
+import AppKit
+import RavineAppCore
+import SwiftUI
+
+/// The floating panels of the window. One shows at a time.
+enum ShellPanel: Hashable, Sendable {
+    case newComputer
+    case jumpTo
+}
+
+/// What floats over the stage: nothing, the list of every computer, or one panel. One value
+/// holds it, so a panel and the list can never show together.
+enum ShellOverlay: Equatable, Sendable {
+    case none
+    /// The list of every computer, hung under the computer breadcrumb.
+    case switcher
+    case panel(ShellPanel)
+}
+
+enum DockHost: Hashable, Sendable {
+    case overview
+    case computer(UInt64)
+}
+
+enum DockContent: Hashable, Sendable {
+    case boundary
+    case secrets(returnToBoundary: Bool)
+
+    var isSecrets: Bool {
+        if case .secrets = self { return true }
+        return false
+    }
+}
+
+/// The floating overlay and each stage's dock have independent lifetimes.
+@MainActor @Observable
+final class ShellState {
+    private(set) var overlay: ShellOverlay = .none
+    private(set) var docks: [DockHost: DockContent] = [:]
+    /// Where the computer breadcrumb is, in the shell's coordinate space.
+    var switcherAnchor: CGRect = .zero
+
+    /// The panel that shows, if one does.
+    var panel: ShellPanel? {
+        if case .panel(let panel) = overlay { return panel }
+        return nil
+    }
+
+    /// Whether the list of every computer shows.
+    var showsSwitcher: Bool { overlay == .switcher }
+
+    /// Shows `panel`, in place of whatever showed.
+    func open(_ panel: ShellPanel) {
+        set(.panel(panel), "shell.open")
+    }
+
+    /// Shows `panel`, or closes it when it is the one that shows.
+    func toggle(_ panel: ShellPanel) {
+        set(self.panel == panel ? .none : .panel(panel), "shell.toggle")
+    }
+
+    /// Shows the list of every computer, in place of whatever showed.
+    func openSwitcher() {
+        set(.switcher, "shell.openSwitcher")
+    }
+
+    /// Shows the list of every computer, or closes it when it shows.
+    func toggleSwitcher() {
+        set(showsSwitcher ? .none : .switcher, "shell.toggleSwitcher")
+    }
+
+    /// Closes whatever shows: a panel or the list.
+    func close() {
+        set(.none, "shell.close")
+    }
+
+    /// Closes `panel` if it is the one that shows, and nothing else: a panel that closes itself
+    /// late never closes another that opened since.
+    func close(_ panel: ShellPanel) {
+        guard self.panel == panel else { return }
+        set(.none, "shell.closePanel")
+    }
+
+    /// Closes the list of every computer if it shows, and nothing else.
+    func closeSwitcher() {
+        guard showsSwitcher else { return }
+        set(.none, "shell.closeSwitcher")
+    }
+
+    func dock(for host: DockHost) -> DockContent? { docks[host] }
+
+    func openDock(_ content: DockContent, for host: DockHost) {
+        setDock(content, for: host)
+    }
+
+    func toggleDock(_ content: DockContent, for host: DockHost) {
+        if content.isSecrets {
+            if dock(for: host)?.isSecrets == true {
+                returnFromSecrets(for: host)
+            } else {
+                openDock(content, for: host)
+            }
+        } else {
+            setDock(dock(for: host) == content ? nil : content, for: host)
+        }
+    }
+
+    func closeDock(for host: DockHost) {
+        setDock(nil, for: host)
+    }
+
+    func toggleSecrets(for host: DockHost, returnToBoundary: Bool = false) {
+        toggleDock(.secrets(returnToBoundary: returnToBoundary || dock(for: host) == .boundary), for: host)
+    }
+
+    func returnFromSecrets(for host: DockHost) {
+        guard case .secrets(let returns)? = dock(for: host) else { return }
+        setDock(returns ? .boundary : nil, for: host)
+    }
+
+    func openBoundary(for computerId: UInt64) {
+        openDock(.boundary, for: .computer(computerId))
+    }
+
+    func toggleBoundary(for computerId: UInt64) {
+        toggleDock(.boundary, for: .computer(computerId))
+    }
+
+    func currentDockHost(for store: RavineStore) -> DockHost {
+        store.activeComputerId.map(DockHost.computer) ?? .overview
+    }
+
+    func showSecrets(for host: DockHost) {
+        let current = dock(for: host)
+        if current?.isSecrets == true { return }
+        openDock(.secrets(returnToBoundary: current == .boundary), for: host)
+    }
+
+    func retainComputerDocks(in ids: Set<UInt64>) {
+        for host in docks.keys {
+            if case .computer(let id) = host, !ids.contains(id) {
+                setDock(nil, for: host, preservingLiveResponder: true)
+            }
+        }
+    }
+
+    func unwindEscape(in store: RavineStore) {
+        let host = currentDockHost(for: store)
+        let before = overlay
+        let dockBefore = dock(for: host)
+        if before != .none {
+            close()
+        } else if dockBefore != nil {
+            closeDock(for: host)
+        } else if case .computer(let id) = host, !store.scope(of: id).isLive {
+            store.returnToLive(computer: id)
+        }
+        AppKitTracerBridge.shared.noteEscape("panel.escape", fields: [
+            "before": before.traceName, "after": overlay.traceName,
+            "dockBefore": dockBefore?.traceName ?? "none", "dockAfter": dock(for: host)?.traceName ?? "none",
+        ])
+    }
+
+    private func setDock(_ content: DockContent?, for host: DockHost, preservingLiveResponder: Bool = false) {
+        let before = docks[host]
+        let next: DockContent?
+        switch (host, content) {
+        case (.overview, .boundary?): return
+        case (.overview, .secrets?): next = .secrets(returnToBoundary: false)
+        default: next = content
+        }
+        guard before != next else { return }
+        docks[host] = next
+        if next == nil || (before?.isSecrets == true && next?.isSecrets != true) {
+            Self.releaseDismissedPanelFocus(preservingLiveResponder: preservingLiveResponder || overlay != .none)
+        }
+        AppKitTracerBridge.shared.noteDockChanged(host: host, before: before, after: next)
+    }
+
+    private func set(_ next: ShellOverlay, _ name: String) {
+        let before = overlay
+        overlay = next
+        if case .panel(let was) = before, next != .panel(was) { Self.releaseDismissedPanelFocus() }
+        AppKitTracerBridge.shared.noteShellChanged(name, before: before, shell: self)
+    }
+
+    /// Moves focus off a dismissing field editor. An overlay or another stage can already
+    /// hold focus when a dock closes, in which case only an orphaned responder is released.
+    static func releaseDismissedPanelFocus(
+        in window: NSWindow? = RavineMainWindow.current, preservingLiveResponder: Bool = false
+    ) {
+        guard let window, let responder = window.firstResponder as? NSView,
+              responder !== window.contentView
+        else { return }
+        let inWindowText = responder.window === window && (responder is NSTextView || responder is NSTextField)
+        let isLive = Self.responderStatus(responder, in: window, requireVisibleChild: window.isVisible).isLive
+        guard !isLive || (inWindowText && !preservingLiveResponder) else { return }
+        if !window.makeFirstResponder(window.contentView) {
+            window.makeFirstResponder(nil)
+        }
+    }
+
+    /// The outgoing view may finish disappearing after another already took focus.
+    static func releaseOrphanedResponder(in window: NSWindow? = RavineMainWindow.current) {
+        releaseDismissedPanelFocus(in: window, preservingLiveResponder: true)
+    }
+
+    /// Where `firstResponder` lives relative to `window`.
+    struct ResponderStatus {
+        let isLive: Bool
+        let isChildWindow: Bool
+        let allChildWindowsVisible: Bool
+    }
+
+    /// Checks whether `view` is visible and belongs to `window` or a chain of attached child
+    /// windows (such as an open `NSPopover`'s `_NSPopoverWindow`, whose focused view macOS exposes
+    /// on the parent window's `firstResponder`). Sheets attach via `sheetParent`, not `parent`, so
+    /// they are excluded. When `requireVisibleChild` is true (i.e. `window` itself is shown; a
+    /// miniaturised window hides its children too), every child window on the chain to `window`
+    /// must be visible.
+    static func responderStatus(_ view: NSView, in window: NSWindow, requireVisibleChild: Bool) -> ResponderStatus {
+        guard let responderWindow = view.window else {
+            return ResponderStatus(isLive: false, isChildWindow: false, allChildWindowsVisible: false)
+        }
+        let hidden = view.isHiddenOrHasHiddenAncestor
+        if responderWindow === window {
+            return ResponderStatus(isLive: !hidden, isChildWindow: false, allChildWindowsVisible: true)
+        }
+        var current: NSWindow? = responderWindow
+        var allVisible = true
+        var hops = 0
+        while let w = current, hops < 32 {
+            if w === window {
+                let live = !hidden && (!requireVisibleChild || allVisible)
+                return ResponderStatus(isLive: live, isChildWindow: true, allChildWindowsVisible: allVisible)
+            }
+            if !w.isVisible { allVisible = false }
+            current = w.parent
+            hops += 1
+        }
+        return ResponderStatus(isLive: false, isChildWindow: false, allChildWindowsVisible: false)
+    }
+}
+
+private struct ShellStateKey: EnvironmentKey {
+    static let defaultValue: ShellState? = nil
+}
+
+extension EnvironmentValues {
+    var shellState: ShellState? {
+        get { self[ShellStateKey.self] }
+        set { self[ShellStateKey.self] = newValue }
+    }
+}

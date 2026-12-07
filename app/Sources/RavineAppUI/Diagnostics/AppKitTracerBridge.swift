@@ -28,6 +28,7 @@ final class AppKitTracerBridge {
     static let topBarControlIDs: Set<String> = [
         RavineAccessibilityID.topBarNewComputer, RavineAccessibilityID.topBarSecrets, RavineAccessibilityID.topBarJumpTo,
         RavineAccessibilityID.topBarOverview, RavineAccessibilityID.topBarConnection,
+        RavineAccessibilityID.topBarSshCopy, RavineAccessibilityID.topBarSwitcher, RavineAccessibilityID.topBarWaiting,
     ]
     /// The most views a state dump lists.
     static let dumpedViewNodes = 80
@@ -52,6 +53,16 @@ final class AppKitTracerBridge {
     /// How many views of each panel are on screen. A panel closed and opened again quickly has
     /// two for a moment: the one fading out and the new one.
     private(set) var mountedPanelCounts: [ShellPanel: Int] = [:]
+    struct DockMount: Hashable {
+        let host: DockHost
+        let content: DockContent
+
+        var traceName: String { "\(host.traceName):\(content.traceName)" }
+    }
+
+    private var dockMountCounts: [DockMount: Int] = [:]
+    var mountedDocks: Set<DockMount> { Set(dockMountCounts.keys) }
+
     /// How many views of the computer switcher are on screen, counted as the panels are.
     private(set) var switcherMountCount = 0
     /// The backdrops on screen, by the identifier of their panel.
@@ -142,6 +153,7 @@ final class AppKitTracerBridge {
         store = nil
         primaryWindow = nil
         mountedPanelCounts = [:]
+        dockMountCounts = [:]
         switcherMountCount = 0
         mountedBackdrops = [:]
         topBarControls = [:]
@@ -327,6 +339,31 @@ final class AppKitTracerBridge {
         mountedPanelCounts[panel] = count == 0 ? nil : count
         tracer.record(category: .panel, name: mounted ? "panel.appear" : "panel.disappear", fields: [
             "panel": panel.traceName, "mountedPanels": mountedPanels.sorted().joined(separator: ","),
+        ])
+        scheduleSettle()
+    }
+
+    func noteDockChanged(host: DockHost, before: DockContent?, after: DockContent?) {
+        guard let tracer else { return }
+        tracer.record(category: .panel, name: "dock.change", fields: [
+            "host": host.traceName, "before": before?.traceName ?? "none", "after": after?.traceName ?? "none",
+        ])
+        scheduleSettle()
+    }
+
+    func noteDockHostChanged(_ host: DockHost?) {
+        guard let tracer else { return }
+        tracer.record(category: .panel, name: "dock.host", fields: ["host": host?.traceName ?? "none"])
+        scheduleSettle()
+    }
+
+    func noteDockMounted(host: DockHost, content: DockContent, mounted: Bool) {
+        guard let tracer else { return }
+        let mount = DockMount(host: host, content: content)
+        let count = max((dockMountCounts[mount] ?? 0) + (mounted ? 1 : -1), 0)
+        dockMountCounts[mount] = count == 0 ? nil : count
+        tracer.record(category: .panel, name: mounted ? "dock.appear" : "dock.disappear", fields: [
+            "host": host.traceName, "content": content.traceName,
         ])
         scheduleSettle()
     }
@@ -601,6 +638,17 @@ final class AppKitTracerBridge {
                 fields: ["trigger": trigger, "panel": shell.panel?.traceName ?? "none",
                          "mountedPanels": mountedPanels.sorted().joined(separator: ","),
                          "showsSwitcher": String(shell.showsSwitcher), "switcherMounted": String(switcherMounted)])
+
+            let host = store == nil ? .overview : store?.visibleDockHost
+            let expectedDock = host.flatMap { host in
+                shell.dock(for: host).map { DockMount(host: host, content: $0) }
+            }
+            let expectedCounts = expectedDock.map { [$0: 1] } ?? [:]
+            tracer.assert(
+                dockMountCounts == expectedCounts,
+                "dockLifecycleMismatch: the mounted dock differs from the current stage's dock",
+                fields: ["trigger": trigger, "invariant": "dockLifecycleMismatch",
+                         "expectedDock": expectedDock?.traceName ?? "none", "mountedDocks": mountedDockNames])
         }
     }
 
@@ -898,9 +946,14 @@ final class AppKitTracerBridge {
         return state
     }
 
+    private var mountedDockNames: String {
+        mountedDocks.map(\.traceName).sorted().joined(separator: ",")
+    }
+
     private func shellState() -> [String: String] {
         var state: [String: String] = [
             "mountedPanels": mountedPanels.sorted().joined(separator: ","),
+            "mountedDocks": mountedDockNames,
             "switcherMounted": String(switcherMounted),
             "mountedBackdrops": String(mountedBackdrops.values.reduce(0, +)),
             "topBarControls": String(topBarControls.count),
@@ -914,6 +967,8 @@ final class AppKitTracerBridge {
         if let shell {
             state["panel"] = shell.panel?.traceName ?? "none"
             state["showsSwitcher"] = String(shell.showsSwitcher)
+            state["openDocks"] = shell.docks.map { DockMount(host: $0.key, content: $0.value).traceName }
+                .sorted().joined(separator: ",")
         }
         if let store { state["activeComputer"] = store.activeComputerId.map(String.init) ?? "none" }
         return state
@@ -945,7 +1000,6 @@ extension ShellPanel {
     var traceName: String {
         switch self {
         case .newComputer: "newComputer"
-        case .secrets: "secrets"
         case .jumpTo: "jumpTo"
         }
     }
@@ -954,8 +1008,25 @@ extension ShellPanel {
     var accessibilityIdentifier: String {
         switch self {
         case .newComputer: RavineAccessibilityID.panelNewComputer
-        case .secrets: RavineAccessibilityID.panelSecrets
         case .jumpTo: RavineAccessibilityID.panelJumpTo
+        }
+    }
+}
+
+extension DockHost {
+    var traceName: String {
+        switch self {
+        case .overview: "overview"
+        case .computer(let id): "computer.\(id)"
+        }
+    }
+}
+
+extension DockContent {
+    var traceName: String {
+        switch self {
+        case .boundary: "boundary"
+        case .secrets(let returns): returns ? "secrets.backToBoundary" : "secrets"
         }
     }
 }

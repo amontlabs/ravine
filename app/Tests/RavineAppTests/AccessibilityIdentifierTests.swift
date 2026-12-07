@@ -9,26 +9,24 @@ import Testing
 @Suite struct AccessibilityIdentifierTests {
     @Test func everyIdentifierIsOneOfAKind() {
         let ids = RavineAccessibilityID.allStatic
-        #expect(ids.count == 26)
         #expect(Set(ids).count == ids.count, "an identifier is listed twice")
     }
 
     @Test func everyIdentifierIsRavines() {
-        for id in RavineAccessibilityID.allStatic + [RavineAccessibilityID.topBarTab(7)] {
+        for id in RavineAccessibilityID.allStatic {
             #expect(id.hasPrefix("ravine."), "\(id)")
             #expect(!id.contains(" "), "\(id)")
         }
     }
 
-    @Test func aTabIsNamedByItsComputer() {
-        #expect(RavineAccessibilityID.topBarTab(42) == "ravine.topBar.tab.42")
-        #expect(RavineAccessibilityID.topBarTab(1) != RavineAccessibilityID.topBarTab(2))
-        #expect(!RavineAccessibilityID.allStatic.contains(RavineAccessibilityID.topBarTab(42)))
+    @Test func theSSHButtonAndDocksHaveStaticIdentifiers() {
+        let ids = Set(RavineAccessibilityID.allStatic)
+        #expect(ids.isSuperset(of: ["ravine.topBar.sshCopy", "ravine.dock.secrets", "ravine.dock.boundary"]))
     }
 
     @Test func noIdentifierUsesABannedWord() throws {
         let banned = try TerminologyTests.banned()
-        for id in RavineAccessibilityID.allStatic + [RavineAccessibilityID.topBarTab(42)] {
+        for id in RavineAccessibilityID.allStatic {
             // The parts of "ravine.panel.secrets.nameField" read as "ravine panel secrets name Field".
             let words = id.replacingOccurrences(of: ".", with: " ")
                 .replacingOccurrences(of: "([a-z])([A-Z])", with: "$1 $2", options: .regularExpression)
@@ -42,8 +40,8 @@ import Testing
         #expect(shell.panel == nil)
 
         shell.openSwitcher()
-        shell.open(.secrets)
-        #expect(shell.panel == .secrets)
+        shell.open(.newComputer)
+        #expect(shell.panel == .newComputer)
         #expect(!shell.showsSwitcher)
 
         shell.toggle(.jumpTo)

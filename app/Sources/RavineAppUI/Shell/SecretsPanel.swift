@@ -11,28 +11,23 @@ import SwiftUI
 // opened again shows the same. The list changes only when the engine's state does
 // (`app-shows-only-real-states`). Why the last action on a key was not done is said beside it.
 
-/// Secrets, as a panel over the window: each secret with the hosts it may be sent to and the
-/// computers it is attached to, a way to attach, detach and delete it, and a form to add one.
-struct SecretsPanel: View {
+/// Secrets and their attachments on the current stage.
+struct SecretsDockContent: View {
     let store: RavineStore
-    /// Closes this panel, and no other that opened since.
-    let onClose: @MainActor () -> Void
+    let shell: ShellState
+    let host: DockHost
+    var backToComputer: String?
 
     @State private var secretHandle = SecretInputHandle()
     /// The add form or one delete's confirmation, never both.
     @State private var mode = SecretsInlineMode.none
+    @State private var addHistory: String?
     @State private var newName = ""
     @State private var hostDraft = ""
     @State private var hosts: [String] = []
     /// The add the form sent, until the form is edited, cancelled or closed.
     @State private var mine: Submission?
-    @State private var listHeight: CGFloat = 0
-    @FocusState private var panelFocused: Bool
-
     @Environment(\.palette) private var palette
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    private static let width: CGFloat = 640
 
     private var trimmedName: String {
         newName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -55,57 +50,29 @@ struct SecretsPanel: View {
     }
 
     var body: some View {
-        FloatingPanelLayer(
-            width: Self.width, onDismiss: close, accessibilityIdentifier: RavineAccessibilityID.panelSecrets,
-            accessibilityTitle: "Secrets"
-        ) {
-            VStack(alignment: .leading, spacing: 0) {
-                PanelHeader(
-                    title: "Secrets", closesOnEscape: mode == .none,
-                    closeAccessibilityIdentifier: RavineAccessibilityID.panelSecretsClose, onClose: close
-                ) {
-                    IconButton(symbol: "plus", title: "Add secret", isOn: mode.isAdding) {
-                        if mode.isAdding { cancelAdd() } else { startAdd() }
-                    }
-                    .disabled(store.projection == nil)
-                    .accessibilityIdentifier(RavineAccessibilityID.panelSecretsAdd)
-                }
-                Hairline()
+        VStack(spacing: 0) {
+            header
+            Hairline()
+            ScrollView {
                 if mode.isAdding {
                     addForm
                     Hairline()
                 }
                 content
             }
-            .background(alignment: .topLeading) {
-                KeyFocusSink(focus: $panelFocused)
-            }
-            .onKeyPress(.escape) {
-                handleEscape()
-                return .handled
-            }
         }
-        .onExitCommand { handleEscape() }
-        .onAppear {
-            panelFocused = true
-            secretHandle.onSubmit = { addSecret() }
-            AppKitTracerBridge.shared.notePanelMounted(.secrets, mounted: true)
-        }
+        .onAppear { secretHandle.onSubmit = { addSecret() } }
         .onDisappear {
             mine = nil
             secretHandle.onSubmit = nil
             secretHandle.clear()
-            ShellState.releaseOrphanedResponder()
-            AppKitTracerBridge.shared.notePanelMounted(.secrets, mounted: false)
-        }
-        .onChange(of: panelFocused) { _, focused in
-            AppTracer.shared.record(category: .focus, name: "focus.secretsPanel", fields: ["focused": String(focused)])
         }
         .onChange(of: store.projection?.secrets) { _, _ in
             mode.keepOnly(secrets: Set(store.projection?.secrets.map(\.id) ?? []))
         }
         .onChange(of: store.projection?.history) { _, _ in
             mode.historyChanged()
+            if mode.isAdding { cancelAdd() }
         }
         // Done once the state shown holds the secret: the form closes. Anything else leaves it
         // open with the name and hosts typed, and says why; the value left its field when it
@@ -123,55 +90,81 @@ struct SecretsPanel: View {
 
     // MARK: Parts
 
-    @ViewBuilder
-    private var content: some View {
-        let secrets = store.projection?.secrets ?? []
-
-        if store.projection == nil {
-            // Before the engine's first state nothing is known, not even that there is none.
-            HStack(spacing: 8) {
-                BusySpinner(size: 11, color: palette.ink2)
-                Text(store.connectionState.userMessage)
-                    .font(.ravine(.body))
-                    .foregroundStyle(palette.ink2)
-                    .lineLimit(2)
-            }
-            .padding(.horizontal, 16)
-            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-        } else if secrets.isEmpty {
-            if !mode.isAdding { emptyState }
-        } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(secrets.enumerated()), id: \.element.id) { index, secret in
-                        if index > 0 { Hairline().padding(.horizontal, 16) }
-                        SecretRowView(
-                            store: store, secret: secret, isConfirmingDelete: mode.confirmingDelete == secret.id,
-                            onToggleDelete: { toggleDelete(secret.id) }, onCancelDelete: { mode.cancelDelete(of: secret.id) })
+    private var header: some View {
+        HStack(spacing: 8) {
+            if let backToComputer {
+                Button {
+                    shell.returnFromSecrets(for: host)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                        Text(backToComputer)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                 }
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.size.height
-                } action: { height in
-                    listHeight = height
-                }
+                .buttonStyle(ShellPillStyle())
+                .help("Back to Boundary")
+                .accessibilityLabel("Back to \(backToComputer) Boundary")
             }
-            .scrollIndicators(.automatic)
-            // As tall as the list, and shorter when the panel has no more room.
-            .frame(maxHeight: listHeight)
+            Text("Secrets")
+                .font(.ravine(.title, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            ActionButton(title: "Add", symbol: "plus", size: .compact) {
+                if mode.isAdding { cancelAdd() } else { startAdd() }
+            }
+            .disabled(store.projection == nil)
+            .accessibilityIdentifier(RavineAccessibilityID.panelSecretsAdd)
+            IconButton(symbol: "xmark", title: "Close", compact: true) {
+                shell.closeDock(for: host)
+            }
+            .accessibilityIdentifier(RavineAccessibilityID.panelSecretsClose)
         }
+        .padding(.horizontal, 12)
+        .frame(height: 44)
     }
 
-    private var emptyState: some View {
-        HStack(spacing: 12) {
-            Text("No secrets yet.")
-                .font(.ravine(.body))
-                .foregroundStyle(palette.ink2)
-            Spacer(minLength: 8)
-            ActionButton(title: "Add secret", symbol: "plus", size: .compact) { startAdd() }
+    private var content: some View {
+        let projection = store.projection
+        let secrets = projection?.secrets ?? []
+        let pending = store.actions.underWay.compactMap { action in
+            SecretDockPendingRow(action: action, secretName: { id in secrets.first { $0.id == id }?.name },
+                                computerName: store.computerName)
         }
-        .padding(.horizontal, 16)
-        .frame(height: 56)
+
+        return LazyVStack(alignment: .leading, spacing: 0) {
+            if projection == nil {
+                HStack(spacing: 8) {
+                    BusySpinner(size: 11, color: palette.ink2)
+                    Text(store.connectionState.userMessage)
+                        .font(.ravine(.body))
+                        .foregroundStyle(palette.ink2)
+                }
+                .padding(12)
+            } else if secrets.isEmpty, pending.isEmpty, !mode.isAdding {
+                Text("No secrets yet.")
+                    .font(.ravine(.body))
+                    .foregroundStyle(palette.ink2)
+                    .padding(12)
+            }
+            ForEach(secrets, id: \.id) { secret in
+                SecretRowView(
+                    store: store, secret: secret, isConfirmingDelete: mode.confirmingDelete == secret.id,
+                    onToggleDelete: { toggleDelete(secret.id) }, onCancelDelete: { mode.cancelDelete(of: secret.id) })
+                Hairline().padding(.horizontal, 12)
+            }
+            if !pending.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(pending) { row in
+                        GhostPendingRow(progress: row.progress, subject: row.subject)
+                    }
+                }
+                .padding(12)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var addForm: some View {
@@ -195,12 +188,18 @@ struct SecretsPanel: View {
                         placeholder: "api.github.com", text: $hostDraft, monospaced: true,
                         accessibilityIdentifier: RavineAccessibilityID.panelSecretsHostsField, onSubmit: commitHostDraft)
                     .onChange(of: hostDraft) { _, draft in
-                        if draft.contains(where: { $0 == "," || $0 == "\n" || $0 == " " }) { commitHostDraft() }
+                        if draft.contains(where: { $0 == "," || $0.isWhitespace }) { commitHostDraft() }
                     }
-                    if !hosts.isEmpty {
+                    let draftHosts = Self.splitHosts(hostDraft)
+                    var seen = Set<String>()
+                    let preview = (hosts + draftHosts).filter { seen.insert($0).inserted }
+                    if !preview.isEmpty {
                         FlowLayout(spacing: 4) {
-                            ForEach(hosts, id: \.self) { host in
-                                HostChip(host: host) { hosts.removeAll { $0 == host } }
+                            ForEach(preview, id: \.self) { host in
+                                MachinedHostChip(host: host, onRemove: {
+                                    hosts.removeAll { $0 == host }
+                                    hostDraft = draftHosts.filter { $0 != host }.joined(separator: ", ")
+                                }, removeTitle: "Remove \(host)")
                             }
                         }
                     }
@@ -224,9 +223,8 @@ struct SecretsPanel: View {
                 }
                 Spacer(minLength: 0)
                 ActionButton(title: "Cancel", size: .compact) { cancelAdd() }
-                    .keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier(RavineAccessibilityID.panelSecretsCancelAdd)
-                ActionButton(title: "Add secret", role: .primary, size: .compact, isBusy: addBusy) {
+                ActionButton(title: "Save", role: .primary, size: .compact, isBusy: addBusy) {
                     addSecret()
                 }
                 .disabled(!canAdd && !addBusy)
@@ -234,19 +232,12 @@ struct SecretsPanel: View {
             }
         }
         .padding(16)
-        // Over the panel's glass a light tint sets the form apart; an opaque plane would block it out.
-        .background(formOnGlass ? palette.hover : palette.plane)
-    }
-
-    private var formOnGlass: Bool {
-        RavineGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast)
+        .background(palette.e1)
     }
 
     private func field<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            // `ink3` holds its contrast only on an opaque surface; over the panel's glass the
-            // headers take `ink2`.
-            SectionHeader(title, color: formOnGlass ? palette.ink2 : nil)
+            SectionHeader(title)
             content()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -254,20 +245,10 @@ struct SecretsPanel: View {
 
     // MARK: Actions
 
-    /// Escape closes what is open, a delete waiting for its confirmation or the add form, then
-    /// the panel.
-    private func handleEscape() {
-        let step = mode.escape()
-        switch step {
-        case .cancelDelete: break
-        case .cancelAdd: clearAddForm()
-        case .close: close()
-        }
-        AppKitTracerBridge.shared.noteEscape("panel.escape.secrets", fields: ["step": step.rawValue])
-    }
-
     /// Opens the add form, which closes a delete's confirmation.
     private func startAdd() {
+        guard let history = store.projection?.history else { return }
+        addHistory = history
         mode = .adding
         AppTracer.shared.record(category: .panel, name: "panel.secrets.startAdd")
     }
@@ -289,24 +270,18 @@ struct SecretsPanel: View {
     /// follows it, and a new form with the same name is busy until it ends.
     private func clearAddForm() {
         mine = nil
+        addHistory = nil
         secretHandle.clear()
         newName = ""
         hostDraft = ""
         hosts = []
-        panelFocused = true
         AppTracer.shared.record(category: .panel, name: "panel.secrets.cancelAdd")
-    }
-
-    private func close() {
-        secretHandle.clear()
-        onClose()
     }
 
     /// Hosts are typed one after the other, split by commas, spaces or new lines.
     static func splitHosts(_ text: String) -> [String] {
-        text.split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == " " })
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .filter { !$0.isEmpty }
+        text.split(whereSeparator: { $0 == "," || $0.isWhitespace })
+            .map { $0.lowercased() }
     }
 
     private func commitHostDraft() {
@@ -321,10 +296,11 @@ struct SecretsPanel: View {
         let name = trimmedName
         // Every check that can fail is made before the value leaves the field, the store's own
         // among them: a value is taken only to be sent.
-        guard store.blocked(.newSecret(name: name)) == nil, !sendingOwn, !name.isEmpty, !hosts.isEmpty,
+        guard let addHistory, store.projection?.history == addHistory,
+              store.blocked(.newSecret(name: name)) == nil, !sendingOwn, !name.isEmpty, !hosts.isEmpty,
               !secretHandle.isEmpty, let value = secretHandle.takeSecretBytesAndClear()
         else { return }
-        mine.record(store.submit(.addSecret(name: name, allowedHosts: hosts, value: value), history: store.projection?.history))
+        mine.record(store.submit(.addSecret(name: name, allowedHosts: hosts, value: value), history: addHistory))
     }
 }
 
@@ -456,7 +432,7 @@ private struct SecretRowView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 8)
-                PlaceholderButton(placeholder: "ravine-secret-\(secret.id)")
+                ShellCopyPill(text: "ravine-secret-\(secret.id)", symbol: "doc.on.doc", title: "Copy placeholder")
                 IconButton(symbol: "trash", title: "Delete secret", compact: true, isOn: isConfirmingDelete) {
                     onToggleDelete()
                 }
@@ -470,7 +446,7 @@ private struct SecretRowView: View {
                     .fixedSize()
                 FlowLayout(spacing: 4) {
                     ForEach(secret.hosts, id: \.self) { host in
-                        StatusBadge(text: host)
+                        MachinedHostChip(host: host)
                     }
                 }
             }
@@ -483,7 +459,7 @@ private struct SecretRowView: View {
                 }
             }
 
-            if !free.isEmpty {
+            if !free.isEmpty, !isConfirmingDelete {
                 attachRow(free, history: history)
             }
 
@@ -502,6 +478,10 @@ private struct SecretRowView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .ravineAnimation(Motion.select, value: isConfirmingDelete)
+        .onChange(of: history) {
+            attachTo.set(nil, in: history)
+            envVar = ""
+        }
         .onChange(of: free.map(\.id)) { _, ids in
             // The picked computer is no longer free: the engine's state now shows it attached.
             if let picked = attachTo.value(in: history), !ids.contains(picked) {
@@ -546,26 +526,17 @@ private struct SecretRowView: View {
         let env = envVar.trimmingCharacters(in: .whitespacesAndNewlines)
         let picked = attachTo.value(in: history)
 
-        return HStack(alignment: .center, spacing: 8) {
-            Text("Attach to")
-                .font(.ravine(.small))
-                .foregroundStyle(palette.ink2)
-                .fixedSize()
-            // The computers wrap onto more lines rather than hide past the edge.
-            FlowLayout(spacing: 4) {
-                ForEach(free, id: \.id) { computer in
-                    FilterPill(title: computer.name, isSelected: picked == computer.id, truncates: true) {
-                        attachTo.set(picked == computer.id ? nil : computer.id, in: history)
-                    }
-                    .help(computer.name)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        return HStack(spacing: 6) {
+            MachinedMenuPicker(
+                selection: Binding(get: { picked }, set: { attachTo.set($0, in: history) }),
+                items: free.map { .init(value: $0.id, title: $0.name) },
+                placeholder: "Computer", compact: true, maxWidth: 132, accessibilityTitle: "Attach to computer"
+            )
             .disabled(attachBusy)
-            RavineTextField(placeholder: "GITHUB_TOKEN", text: $envVar, compact: true, monospaced: true) {
+            RavineTextField(placeholder: "ENV_VAR", text: $envVar, compact: true, monospaced: true) {
                 attach(history: history)
             }
-            .frame(width: 150)
+            .frame(minWidth: 72)
             .disabled(attachBusy)
             ActionButton(title: "Attach", size: .compact, isBusy: attachBusy) { attach(history: history) }
                 .disabled(!attachBusy && (picked == nil || env.isEmpty || !live))
@@ -584,7 +555,6 @@ private struct SecretRowView: View {
                 .lineLimit(2)
             Spacer(minLength: 8)
             ActionButton(title: "Cancel", size: .compact) { onCancelDelete() }
-                .keyboardShortcut(isConfirmingDelete ? .cancelAction : nil)
                 .disabled(deleteBusy)
             ActionButton(
                 title: "Delete", role: kind.isDestructive ? .destructive : .primary, size: .compact, isBusy: deleteBusy
@@ -617,75 +587,35 @@ private struct SecretRowView: View {
     }
 }
 
-// MARK: - Small parts
+// MARK: - Pending secret changes
 
-/// A secret's placeholder, which a click copies: what a computer sees in the value's place.
-private struct PlaceholderButton: View {
-    let placeholder: String
+struct SecretDockPendingRow: Equatable, Identifiable {
+    let id: ActionID
+    let progress: String
+    let subject: String
 
-    @State private var copied = false
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        Button {
-            Clipboard.copy(placeholder)
-            copied = true
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 9, weight: .medium))
-                    .frame(width: 10)
-                    .accessibilityHidden(true)
-                Text(placeholder)
-                    .font(.ravineMono(.small))
-            }
+    init?(
+        action: ActionUnderWay, secretName: (UInt64) -> String?, computerName: (UInt64) -> String?
+    ) {
+        id = action.id
+        switch action.intent {
+        case .addSecret(let name, _):
+            progress = action.isUnknown ? "Outcome unknown" : DesignCopy.Progress.addSecret
+            subject = name
+        case .deleteSecret(let secret):
+            progress = action.isUnknown ? "Outcome unknown" : DesignCopy.Progress.deleteSecret
+            subject = secretName(secret) ?? "#\(secret)"
+        case .attachSecret(let secret, let envVar):
+            guard case .attachment(_, let computer) = action.key else { return nil }
+            progress = action.isUnknown ? "Outcome unknown" : DesignCopy.Progress.attach
+            subject = "\(secretName(secret) ?? "#\(secret)") · \(computerName(computer) ?? "#\(computer)") · \(envVar)"
+        case .detachSecret(let secret):
+            guard case .attachment(_, let computer) = action.key else { return nil }
+            progress = action.isUnknown ? "Outcome unknown" : DesignCopy.Progress.detach
+            subject = "\(secretName(secret) ?? "#\(secret)") · \(computerName(computer) ?? "#\(computer)")"
+        default:
+            return nil
         }
-        .buttonStyle(ActionButtonStyle(role: .secondary, compact: true))
-        .focusEffectDisabled()
-        .help("Copy placeholder")
-        .accessibilityLabel("Copy placeholder \(placeholder)")
-        .accessibilityValue(copied ? "Copied" : "")
-        .task(id: copied) {
-            guard copied else { return }
-            try? await Task.sleep(for: .seconds(1.5))
-            copied = false
-        }
-    }
-}
-
-/// A host of the add form, with a button that takes it out.
-private struct HostChip: View {
-    let host: String
-    let onRemove: @MainActor () -> Void
-
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
-        HStack(spacing: 2) {
-            Text(host)
-                .font(.ravineMono(.small))
-                .foregroundStyle(palette.ink)
-                .lineLimit(1)
-            Button {
-                onRemove()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(palette.ink2)
-                    .frame(width: 14, height: 14)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Remove \(host)")
-            .accessibilityLabel("Remove \(host)")
-        }
-        .padding(.leading, 6)
-        .padding(.trailing, 2)
-        .frame(height: 20)
-        .background(shape.fill(palette.hover))
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 1 / max(displayScale, 1)))
     }
 }
 

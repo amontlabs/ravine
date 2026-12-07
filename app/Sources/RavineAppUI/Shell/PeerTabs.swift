@@ -1,202 +1,34 @@
 import RavineAppCore
-import RavineClient
 import SwiftUI
 
-// MARK: - Peer tabs
-
-/// The computers in the top bar, in the widest of three forms that fits: every computer as a
-/// tab that can be dragged to reorder, then the open one beside a count of the others, then one
-/// pill. The last two open the list of every computer, so no tab is ever cut.
-struct PeerTabStrip: View {
+struct ComputerSwitcher: View {
     let store: RavineStore
     let shell: ShellState
+    let computer: FleetComputerSummary
 
-    @State private var tabFrames: [UInt64: CGRect] = [:]
-    /// The tab being dragged. A gesture state, so a drag that ends or is cancelled in any way
-    /// lets go of it.
-    @GestureState private var draggedId: UInt64?
-    /// Where the drag under way started, and the tab's frame then.
-    @State private var dragOrigin: DragOrigin?
-    @State private var dragTranslation: CGFloat = 0
-
-    private struct DragOrigin: Equatable {
-        let id: UInt64
-        let startLocation: CGPoint
-        let minX: CGFloat
-        let width: CGFloat
-    }
-
-    nonisolated private static let space = "ravine.tabs"
+    @Environment(\.palette) private var palette
 
     var body: some View {
-        let peers = store.peerComputers
-        let active = store.activeComputerId
-
-        Group {
-            if let front = peers.first(where: { $0.id == active }) ?? peers.first {
-                ViewThatFits(in: .horizontal) {
-                    everyTab(peers, active: active)
-                    HStack(spacing: 2) {
-                        tab(front, active: active, draggable: false)
-                        if peers.count > 1 {
-                            othersPill(
-                                peers.count - 1,
-                                waiting: peers.contains { $0.id != front.id && !store.pendingLinks(computer: $0.id).isEmpty })
-                        }
-                    }
-                    switcherPill(front, active: active)
-                }
-            }
-        }
-        .onChange(of: store.peerTabOrder) { _, order in
-            let present = Set(order)
-            tabFrames = tabFrames.filter { present.contains($0.key) }
-            if let origin = dragOrigin, !present.contains(origin.id) { dragOrigin = nil }
-        }
-    }
-
-    private func everyTab(_ peers: [ComputerRow], active: UInt64?) -> some View {
-        HStack(spacing: 2) {
-            ForEach(peers, id: \.id) { computer in
-                tab(computer, active: active, draggable: peers.count > 1)
-            }
-        }
-        .coordinateSpace(name: Self.space)
-        // The list hangs from a pill this form does not have.
-        .onAppear { shell.closeSwitcher() }
-    }
-
-    private func tab(_ computer: ComputerRow, active: UInt64?, draggable: Bool) -> some View {
-        let id = computer.id
-        let isDragging = draggable && draggedId == id
-
-        return Button {
-            guard draggedId == nil else { return }
-            shell.closeSwitcher()
-            store.openComputer(id)
-        } label: {
-            PeerTabLabel(computer: computer, waiting: !store.pendingLinks(computer: id).isEmpty)
-        }
-        .buttonStyle(TopBarPillStyle(active: id == active, lifted: isDragging))
-        .focusEffectDisabled()
-        .onGeometryChange(for: CGRect.self) { proxy in
-            proxy.frame(in: .named(Self.space))
-        } action: { frame in
-            if draggable { tabFrames[id] = frame }
-        }
-        // A tab that can be dragged shows the open hand, and the closed one while it moves.
-        .pointerStyle(draggable ? (isDragging ? PointerStyle.grabActive : PointerStyle.grabIdle) : PointerStyle.default)
-        .offset(x: isDragging ? dragOffset(for: id) : 0)
-        .zIndex(isDragging ? 10 : 0)
-        .highPriorityGesture(
-            DragGesture(minimumDistance: 5, coordinateSpace: .named(Self.space))
-                .updating($draggedId) { _, state, _ in
-                    state = id
-                }
-                .onChanged { value in
-                    dragChanged(id, value: value)
-                }
-                .onEnded { _ in
-                    withAnimation(Motion.select) {
-                        dragOrigin = nil
-                        dragTranslation = 0
-                    }
-                },
-            including: draggable ? .all : .subviews
-        )
-        .help("\(computer.name): \(computer.state.title)")
-        .accessibilityLabel(computer.name)
-        .accessibilityValue(computer.state.title)
-        .accessibilityAddTraits(id == active ? .isSelected : [])
-        .accessibilityIdentifier(RavineAccessibilityID.topBarTab(id))
-    }
-
-    /// The offset that keeps the dragged tab under the pointer, held within the strip.
-    private func dragOffset(for id: UInt64) -> CGFloat {
-        guard let origin = dragOrigin, origin.id == id else { return 0 }
-        let current = tabFrames[id]?.minX ?? origin.minX
-        let wanted = origin.minX + dragTranslation
-        let lowest = (tabFrames.values.map(\.minX).min() ?? 0) - 6
-        let highest = (tabFrames.values.map(\.maxX).max() ?? wanted + origin.width) - origin.width + 6
-        return max(lowest, min(wanted, highest)) - current
-    }
-
-    /// Moves the dragged tab past a neighbor once its middle crosses the neighbor's.
-    private func dragChanged(_ id: UInt64, value: DragGesture.Value) {
-        // A new drag starts somewhere else: what an earlier one left behind is not reused.
-        if dragOrigin?.id != id || dragOrigin?.startLocation != value.startLocation {
-            let frame = tabFrames[id] ?? .zero
-            dragOrigin = DragOrigin(id: id, startLocation: value.startLocation, minX: frame.minX, width: frame.width)
-        }
-        guard let origin = dragOrigin else { return }
-        dragTranslation = value.translation.width
-
-        let order = store.peerTabOrder
-        guard let index = order.firstIndex(of: id) else { return }
-        let middle = origin.minX + dragTranslation + origin.width / 2
-
-        if index > 0, let left = tabFrames[order[index - 1]], middle < left.midX - 2 {
-            withAnimation(Motion.select) {
-                store.movePeerTab(id: id, before: order[index - 1])
-            }
-            return
-        }
-        if index + 1 < order.count, let right = tabFrames[order[index + 1]], middle > right.midX + 2 {
-            let after = index + 2 < order.count ? order[index + 2] : nil
-            withAnimation(Motion.select) {
-                store.movePeerTab(id: id, before: after)
-            }
-        }
-    }
-
-    private func othersPill(_ count: Int, waiting: Bool) -> some View {
-        Button {
-            shell.toggleSwitcher()
-        } label: {
+        Button { shell.toggleSwitcher() } label: {
             HStack(spacing: 6) {
-                Text("+\(count)")
-                    .monospacedDigit()
-                if waiting { WaitingDot() }
-            }
-        }
-        .buttonStyle(TopBarPillStyle(active: shell.showsSwitcher))
-        .focusEffectDisabled()
-        .modifier(SwitcherAnchor(shell: shell))
-        .help("All computers")
-        .accessibilityLabel("All computers")
-        .accessibilityValue("\(count) more")
-        .accessibilityIdentifier(RavineAccessibilityID.topBarOthers)
-    }
-
-    private func switcherPill(_ front: ComputerRow, active: UInt64?) -> some View {
-        Button {
-            shell.toggleSwitcher()
-        } label: {
-            HStack(spacing: 6) {
-                PeerTabLabel(
-                    computer: front, waiting: !store.pendingLinks(computer: front.id).isEmpty,
-                    minNameWidth: 0, maxNameWidth: 120)
+                ShellAperture(store: store, computer: computer)
+                WidthCap(max: 180) {
+                    Text(computer.name)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
-                    .accessibilityHidden(true)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(palette.ink3)
             }
         }
-        .buttonStyle(TopBarPillStyle(active: front.id == active || shell.showsSwitcher))
-        .focusEffectDisabled()
-        .modifier(SwitcherAnchor(shell: shell))
+        .buttonStyle(ShellPillStyle(active: shell.showsSwitcher))
         .help("Switch computer")
         .accessibilityLabel("Switch computer")
-        .accessibilityValue(front.name)
+        .accessibilityValue(computer.name)
         .accessibilityIdentifier(RavineAccessibilityID.topBarSwitcher)
-    }
-}
-
-/// Reports where the pill that opens the list of computers is.
-private struct SwitcherAnchor: ViewModifier {
-    let shell: ShellState
-
-    func body(content: Content) -> some View {
-        content.onGeometryChange(for: CGRect.self) { proxy in
+        .tracedTopBarFrame(RavineAccessibilityID.topBarSwitcher)
+        .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .named(ShellSpace.name))
         } action: { frame in
             shell.switcherAnchor = frame
@@ -204,38 +36,30 @@ private struct SwitcherAnchor: ViewModifier {
     }
 }
 
-/// A computer in a tab: its state mark, its name, and an amber dot while a link waits for the
-/// owner on it. A long name is cut in its middle at the widest a tab's name may be.
-private struct PeerTabLabel: View {
-    let computer: ComputerRow
-    let waiting: Bool
-    var minNameWidth: CGFloat = 48
-    var maxNameWidth: CGFloat = 160
+struct ShellAperture: View {
+    let store: RavineStore
+    let computer: FleetComputerSummary
 
     var body: some View {
-        HStack(spacing: 6) {
-            ComputerStatusMark(state: computer.state)
-            WidthCap(min: minNameWidth, max: maxNameWidth) {
-                Text(computer.name)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            if waiting { WaitingDot() }
-        }
+        ContainmentApertureView(
+            model: ApertureModel(summary: computer, profile: store.feed(computer.id).aperture,
+                                 isObserved: computer.state != .notObserved),
+            size: DesignGeometry.Aperture.titlebarSize
+        )
+        .allowsHitTesting(false)
     }
 }
 
-/// An amber dot: something on this computer waits for the owner.
-struct WaitingDot: View {
-    @Environment(\.palette) private var palette
+struct ShellComputerAlerts: View {
+    let computer: FleetComputerSummary
 
     var body: some View {
-        Circle()
-            .fill(palette.amber)
-            .frame(width: 6, height: 6)
-            .help("A link waits for you")
-            .accessibilityElement()
-            .accessibilityLabel("A link waits for you")
+        HStack(spacing: 3) {
+            if computer.waitingLinkCount > 0 { AlertChip(tone: .amber, text: "\(computer.waitingLinkCount) link") }
+            if computer.recentRefusedCount > 0 { AlertChip(tone: .carmine, text: "\(computer.recentRefusedCount) refused") }
+            if computer.hasRecentGap { AlertChip(tone: .amber, text: "gap") }
+            if computer.hasVerifyFailure { AlertChip(tone: .carmine, text: "verify") }
+        }
     }
 }
 
@@ -253,12 +77,12 @@ struct PeerSwitcherLayer: View {
     @State private var cursor: SwitcherCursor?
     @FocusState private var focused: Bool
 
-    private static let width: CGFloat = 260
+    private static let width: CGFloat = 332
     private static let rowHeight: CGFloat = 28
     private static let visibleRows = 12
 
     var body: some View {
-        let peers = store.peerComputers
+        let peers = store.fleetSummary.computers
         let ids = peers.map(\.id)
         let anchor = shell.switcherAnchor
 
@@ -272,11 +96,11 @@ struct PeerSwitcherLayer: View {
 
                 list(peers)
                     .frame(width: Self.width)
-                    .ravineFloatingPanel()
+                    .machinedPopover()
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier(RavineAccessibilityID.switcherList)
                     .accessibilityLabel("Computers")
-                    .offset(x: x, y: anchor.maxY + 6)
+                    .offset(x: x, y: max(anchor.maxY + 6, DesignTokens.Layout.titlebarHeight + 4))
             }
         }
         .background(alignment: .topLeading) {
@@ -314,10 +138,13 @@ struct PeerSwitcherLayer: View {
             focused = true
             AppKitTracerBridge.shared.noteSwitcherMounted(true)
         }
-        .onDisappear { AppKitTracerBridge.shared.noteSwitcherMounted(false) }
+        .onDisappear {
+            ShellState.releaseOrphanedResponder()
+            AppKitTracerBridge.shared.noteSwitcherMounted(false)
+        }
     }
 
-    private func list(_ peers: [ComputerRow]) -> some View {
+    private func list(_ peers: [FleetComputerSummary]) -> some View {
         let content = CGFloat(peers.count) * Self.rowHeight + 12
 
         return VStack(spacing: 0) {
@@ -364,19 +191,18 @@ struct PeerSwitcherLayer: View {
         }
     }
 
-    private func row(_ computer: ComputerRow, highlighted: Bool) -> some View {
+    private func row(_ computer: FleetComputerSummary, highlighted: Bool) -> some View {
         ShellRow(highlighted: highlighted) {
             open(computer.id)
         } label: {
             HStack(spacing: 8) {
-                ComputerStatusMark(state: computer.state)
+                ShellAperture(store: store, computer: computer)
                 Text(computer.name)
                     .font(.ravine(.body, weight: .medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                if !store.pendingLinks(computer: computer.id).isEmpty { WaitingDot() }
                 Spacer(minLength: 8)
-                NetworkModeBadge(mode: computer.networkMode, compact: true)
+                ShellComputerAlerts(computer: computer)
                 Image(systemName: "checkmark")
                     .font(.system(size: 10, weight: .semibold))
                     .opacity(computer.id == store.activeComputerId ? 1 : 0)

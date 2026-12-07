@@ -3,152 +3,7 @@ import RavineAppCore
 import RavineClient
 import SwiftUI
 
-// MARK: - Shell state
-
-/// The floating panels of the window. One shows at a time.
-enum ShellPanel: Hashable, Sendable {
-    case newComputer
-    case secrets
-    case jumpTo
-}
-
-/// What floats over the stage: nothing, the list of every computer, or one panel. One value
-/// holds it, so a panel and the list can never show together.
-enum ShellOverlay: Equatable, Sendable {
-    case none
-    /// The list of every computer, hung under the top bar's overflow pill.
-    case switcher
-    case panel(ShellPanel)
-}
-
-/// What the window shows over its stage. The menu commands, the menu bar panel and the window
-/// share one, so each can open a panel. Every change goes through one of its methods, each
-/// traced.
-@MainActor @Observable
-final class ShellState {
-    private(set) var overlay: ShellOverlay = .none
-    /// Where the overflow pill is, in the shell's coordinate space.
-    var switcherAnchor: CGRect = .zero
-
-    /// The panel that shows, if one does.
-    var panel: ShellPanel? {
-        if case .panel(let panel) = overlay { return panel }
-        return nil
-    }
-
-    /// Whether the list of every computer shows.
-    var showsSwitcher: Bool { overlay == .switcher }
-
-    /// Shows `panel`, in place of whatever showed.
-    func open(_ panel: ShellPanel) {
-        set(.panel(panel), "shell.open")
-    }
-
-    /// Shows `panel`, or closes it when it is the one that shows.
-    func toggle(_ panel: ShellPanel) {
-        set(self.panel == panel ? .none : .panel(panel), "shell.toggle")
-    }
-
-    /// Shows the list of every computer, in place of whatever showed.
-    func openSwitcher() {
-        set(.switcher, "shell.openSwitcher")
-    }
-
-    /// Shows the list of every computer, or closes it when it shows.
-    func toggleSwitcher() {
-        set(showsSwitcher ? .none : .switcher, "shell.toggleSwitcher")
-    }
-
-    /// Closes whatever shows: a panel or the list.
-    func close() {
-        set(.none, "shell.close")
-    }
-
-    /// Closes `panel` if it is the one that shows, and nothing else: a panel that closes itself
-    /// late never closes another that opened since.
-    func close(_ panel: ShellPanel) {
-        guard self.panel == panel else { return }
-        set(.none, "shell.closePanel")
-    }
-
-    /// Closes the list of every computer if it shows, and nothing else.
-    func closeSwitcher() {
-        guard showsSwitcher else { return }
-        set(.none, "shell.closeSwitcher")
-    }
-
-    private func set(_ next: ShellOverlay, _ name: String) {
-        let before = overlay
-        overlay = next
-        if case .panel(let was) = before, next != .panel(was) { Self.releaseDismissedPanelFocus() }
-        AppKitTracerBridge.shared.noteShellChanged(name, before: before, shell: self)
-    }
-
-    /// Moves keyboard focus off an in-window text field or a non-live responder when a modal panel
-    /// closes or changes, so AppKit never leaves `firstResponder` stranded on a dismissing field
-    /// editor while leaving an open child popover outside the panel intact.
-    static func releaseDismissedPanelFocus(in window: NSWindow? = RavineMainWindow.current) {
-        guard let window, let responder = window.firstResponder as? NSView,
-              responder !== window.contentView
-        else { return }
-        let inWindowText = responder.window === window && (responder is NSTextView || responder is NSTextField)
-        guard inWindowText || !Self.responderStatus(responder, in: window, requireVisibleChild: window.isVisible).isLive
-        else { return }
-        if !window.makeFirstResponder(window.contentView) {
-            window.makeFirstResponder(nil)
-        }
-    }
-
-    /// Clears `firstResponder` only when it is already hidden or detached from `window`, safe to
-    /// call when an outgoing panel finishes fading out after another panel may already have opened.
-    static func releaseOrphanedResponder(in window: NSWindow? = RavineMainWindow.current) {
-        guard let window, let responder = window.firstResponder as? NSView,
-              responder !== window.contentView,
-              !Self.responderStatus(responder, in: window, requireVisibleChild: window.isVisible).isLive
-        else { return }
-        if !window.makeFirstResponder(window.contentView) {
-            window.makeFirstResponder(nil)
-        }
-    }
-
-    /// Where `firstResponder` lives relative to `window`.
-    struct ResponderStatus {
-        let isLive: Bool
-        let isChildWindow: Bool
-        let allChildWindowsVisible: Bool
-    }
-
-    /// Checks whether `view` is visible and belongs to `window` or a chain of attached child
-    /// windows (such as an open `NSPopover`'s `_NSPopoverWindow`, whose focused view macOS exposes
-    /// on the parent window's `firstResponder`). Sheets attach via `sheetParent`, not `parent`, so
-    /// they are excluded. When `requireVisibleChild` is true (i.e. `window` itself is shown; a
-    /// miniaturised window hides its children too), every child window on the chain to `window`
-    /// must be visible.
-    static func responderStatus(_ view: NSView, in window: NSWindow, requireVisibleChild: Bool) -> ResponderStatus {
-        guard let responderWindow = view.window else {
-            return ResponderStatus(isLive: false, isChildWindow: false, allChildWindowsVisible: false)
-        }
-        let hidden = view.isHiddenOrHasHiddenAncestor
-        if responderWindow === window {
-            return ResponderStatus(isLive: !hidden, isChildWindow: false, allChildWindowsVisible: true)
-        }
-        var current: NSWindow? = responderWindow
-        var allVisible = true
-        var hops = 0
-        while let w = current, hops < 32 {
-            if w === window {
-                let live = !hidden && (!requireVisibleChild || allVisible)
-                return ResponderStatus(isLive: live, isChildWindow: true, allChildWindowsVisible: allVisible)
-            }
-            if !w.isVisible { allVisible = false }
-            current = w.parent
-            hops += 1
-        }
-        return ResponderStatus(isLive: false, isChildWindow: false, allChildWindowsVisible: false)
-    }
-}
-
-/// The coordinate space of the whole window, below the title bar's safe area.
+/// The coordinate space of the window, including its custom titlebar.
 enum ShellSpace {
     static let name = "ravine.shell"
 }
@@ -162,8 +17,13 @@ extension RavineStore {
         return nil
     }
 
-    /// Every computer, in the order of the top bar's tabs. All computers are peers
-    /// (`computers-are-peers`): each has a tab, and none comes first by right.
+    var visibleDockHost: DockHost? {
+        guard let projection else { return nil }
+        if let id = activeComputerId, projection.computer(id) != nil { return .computer(id) }
+        return .overview
+    }
+
+    /// Every computer, in the order used by the Go menu and computer switcher.
     var peerComputers: [ComputerRow] {
         guard let p = projection else { return [] }
         let byId = Dictionary(p.computers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -174,11 +34,6 @@ extension RavineStore {
         }
         for c in p.computers where seen.insert(c.id).inserted { out.append(c) }
         return out
-    }
-
-    /// The browser links that wait for the owner on one computer.
-    func pendingLinks(computer id: UInt64) -> [LinkRow] {
-        projection?.links.filter { $0.computer == id } ?? []
     }
 
     /// The mark of the connection to the engine.
@@ -229,7 +84,6 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     var body: some View {
         VStack(spacing: 0) {
             TopBar(store: store, shell: shell, isFullScreen: isFullScreen, leadingChromeInset: leadingChromeInset)
-            Hairline()
             ShellBanners(store: store)
             stage
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -265,11 +119,19 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .background(WindowChrome(isFullScreen: $isFullScreen, leadingChromeInset: $leadingChromeInset))
+        .environment(\.shellState, shell)
         .environment(\.shellEscape, handleEscape)
         .onExitCommand { handleEscape() }
         // Watches the keyboard from the window's first moment, so its first Tab shows the ring.
         .onAppear { KeyboardFocusTracker.shared.install() }
+        .onChange(of: store.visibleDockHost, initial: true) { _, host in
+            AppKitTracerBridge.shared.noteDockHostChanged(host)
+        }
+        .onChange(of: store.projection?.history) { _, _ in
+            shell.retainComputerDocks(in: [])
+        }
         .onChange(of: store.peerTabOrder) { _, order in
+            shell.retainComputerDocks(in: Set(order))
             // A computer that is gone has no workspace to show.
             if let id = store.activeComputerId, !order.contains(id) {
                 store.showOverview()
@@ -284,14 +146,45 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         } else {
             switch store.activeView {
             case .overview:
-                overview { shell.open(.newComputer) }
+                overviewStage
             case .computer(let id):
-                if store.projection?.computer(id) != nil {
-                    workspace(id) { shell.open(.secrets) }
-                        // Each computer's sheets, pickers and drafts are its own.
-                        .id(id)
+                if let computer = store.projection?.computer(id) {
+                    HStack(spacing: 0) {
+                        workspace(id) {
+                            shell.openDock(.secrets(returnToBoundary: true), for: .computer(id))
+                        }
+                        computerDock(computer)
+                    }
+                    .id(id)
                 } else {
-                    overview { shell.open(.newComputer) }
+                    overviewStage
+                }
+            }
+        }
+    }
+
+    private var overviewStage: some View {
+        HStack(spacing: 0) {
+            overview { shell.open(.newComputer) }
+            if let content = shell.dock(for: .overview), content.isSecrets {
+                DockColumn(host: .overview, content: content) {
+                    SecretsDockContent(store: store, shell: shell, host: .overview)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func computerDock(_ computer: ComputerRow) -> some View {
+        let host = DockHost.computer(computer.id)
+        if let content = shell.dock(for: host) {
+            DockColumn(host: host, content: content) {
+                switch content {
+                case .boundary:
+                    BoundaryDockContent(store: store, shell: shell, computer: computer)
+                case .secrets(let returns):
+                    SecretsDockContent(store: store, shell: shell, host: host,
+                                       backToComputer: returns ? computer.name : nil)
                 }
             }
         }
@@ -303,9 +196,6 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         case .newComputer:
             NewComputerPanel(store: store) { shell.close(.newComputer) }
                 .transition(PanelFade())
-        case .secrets:
-            SecretsPanel(store: store) { shell.close(.secrets) }
-                .transition(PanelFade())
         case .jumpTo:
             JumpToPalette(store: store, shell: shell)
                 .transition(PanelFade())
@@ -314,18 +204,8 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         }
     }
 
-    /// Escape closes what is on top, one thing per press: a panel, the list of computers, then
-    /// the receipt the open computer is scoped to.
     private func handleEscape() {
-        let before = shell.overlay
-        if before != .none {
-            shell.close()
-        } else if let id = store.activeComputerId, !store.scope(of: id).isLive {
-            store.returnToLive(computer: id)
-        }
-        AppKitTracerBridge.shared.noteEscape("panel.escape", fields: [
-            "before": before.traceName, "after": shell.overlay.traceName,
-        ])
+        shell.unwindEscape(in: store)
     }
 }
 
@@ -334,8 +214,8 @@ private struct ShellEscapeKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    /// Escape that nothing inside the stage claimed: closes the top overlay, or returns a
-    /// receipt to Live.
+    /// Escape that nothing inside the stage claimed: closes the top overlay or current dock,
+    /// then returns a receipt to Live.
     var shellEscape: @MainActor @Sendable () -> Void {
         get { self[ShellEscapeKey.self] }
         set { self[ShellEscapeKey.self] = newValue }
@@ -348,228 +228,140 @@ private struct TopBar: View {
     let store: RavineStore
     let shell: ShellState
     let isFullScreen: Bool
-    /// Where the traffic lights end, with a gap after them. Full screen has none.
     let leadingChromeInset: CGFloat
 
     @Environment(\.palette) private var palette
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    static let height: CGFloat = 40
-
-    /// Where the traffic lights end under a compact toolbar until the window has measured them.
     nonisolated static var defaultLeadingInset: CGFloat {
         if #available(macOS 26, *) { return 76 }
         return 72
     }
 
-    private var usesGlass: Bool {
-        RavineGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast)
-    }
-
     var body: some View {
-        bar
-            .padding(.trailing, 10)
-            .frame(height: Self.height)
-            .background(WindowDragHandle())
-            .background(palette.plane)
-            .ravineAnimation(Motion.select, value: isFullScreen)
-            // One element that contains the bar's controls, so its identifier is not passed down.
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier(RavineAccessibilityID.topBar)
-            .accessibilityLabel("Top bar")
+        let fleet = store.fleetSummary
+        let activeId = store.activeComputerId
+        let active = fleet.computers.first { $0.id == activeId }
+
+        HStack(spacing: 6) {
+            overviewPill
+            if let active {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(palette.ink3)
+                    .accessibilityHidden(true)
+                ComputerSwitcher(store: store, shell: shell, computer: active)
+            }
+            waitingPill(fleet, activeId: activeId)
+            Spacer(minLength: 8)
+            trailingControls(active: active)
+        }
+        .padding(.leading, isFullScreen ? 12 : leadingChromeInset)
+        .padding(.trailing, 10)
+        .frame(height: DesignTokens.Layout.titlebarHeight)
+        .background(WindowDragHandle())
+        .background(palette.e2)
+        .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
+        .ravineAnimation(Motion.select, value: isFullScreen)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(RavineAccessibilityID.topBar)
+        .accessibilityLabel("Top bar")
+        .task(id: SshRead(computer: activeId, connected: store.connectionState.isLive)) {
+            if let activeId, active?.sshAlias == nil, store.connectionState.isLive {
+                await store.loadSshInfo(computer: activeId)
+            }
+        }
     }
 
-    /// On macOS 26 the bar's two groups of controls are islands of glass, drawn together by one
-    /// container. The empty bar between them stays plain.
+    private struct SshRead: Equatable {
+        let computer: UInt64?
+        let connected: Bool
+    }
+
+    private var overviewPill: some View {
+        Button(action: openOverview) {
+            HStack(spacing: 6) {
+                RavineLogoMark(size: 18)
+                Text("Overview")
+            }
+        }
+        .buttonStyle(ShellPillStyle(active: store.activeView == .overview))
+        .help("Overview (⌘1)")
+        .accessibilityIdentifier(RavineAccessibilityID.topBarOverview)
+        .tracedTopBarFrame(RavineAccessibilityID.topBarOverview)
+    }
+
     @ViewBuilder
-    private var bar: some View {
-        if #available(macOS 26, *), usesGlass {
-            GlassEffectContainer(spacing: 6) {
-                row(glass: true)
+    private func waitingPill(_ fleet: FleetSummary, activeId: UInt64?) -> some View {
+        let links = fleet.totalWaitingLinks
+        let otherPeers = activeId.map { fleet.otherPeersWaitingCount(excluding: $0) } ?? 0
+        if links > 0 || otherPeers > 0 {
+            Button(action: openOverview) {
+                AlertChip(tone: .amber, text: links > 0 ? "\(links) waiting" : "\(otherPeers)")
             }
-        } else {
-            row(glass: false)
+            .buttonStyle(.plain)
+            .help("Open Overview")
+            .accessibilityLabel(links > 0 ? "\(links) links waiting" : "\(otherPeers) computers need attention")
+            .accessibilityIdentifier(RavineAccessibilityID.topBarWaiting)
+            .tracedTopBarFrame(RavineAccessibilityID.topBarWaiting)
         }
     }
 
-    private func row(glass: Bool) -> some View {
-        HStack(spacing: 0) {
-            if !isFullScreen {
-                Color.clear
-                    .frame(width: leadingChromeInset)
-                    .allowsHitTesting(false)
-            }
-            // The strip inside is measured before the spacer, so it gives up its full form only
-            // when the bar is out of room.
-            navigation
-                .modifier(TopBarIsland(enabled: glass))
-                .padding(.leading, isFullScreen ? 12 : 0)
-                .layoutPriority(1)
-            Spacer(minLength: 16)
-            trailingControls
-                .modifier(TopBarIsland(enabled: glass))
-        }
-    }
+    private func trailingControls(active: FleetComputerSummary?) -> some View {
+        let host = shell.currentDockHost(for: store)
+        let count = store.projection?.secrets.count ?? 0
 
-    private var navigation: some View {
-        HStack(spacing: 0) {
-            OverviewPill(store: store, shell: shell)
-                .tracedTopBarFrame(RavineAccessibilityID.topBarOverview)
-            Hairline(color: palette.lineStrong, vertical: true)
-                .frame(height: 16)
-                .padding(.horizontal, 10)
-                .allowsHitTesting(false)
-            PeerTabStrip(store: store, shell: shell)
-                .layoutPriority(1)
-        }
-    }
-
-    private var trailingControls: some View {
-        HStack(spacing: 4) {
-            IconButton(symbol: "plus", title: "New computer (⌘N)", isOn: shell.panel == .newComputer) {
-                shell.toggle(.newComputer)
+        return HStack(spacing: 6) {
+            if let active, let alias = active.sshAlias {
+                ShellCopyPill(text: "ssh \(alias)", symbol: "terminal", title: "Copy SSH command")
+                    .id(active.id)
+                    .accessibilityIdentifier(RavineAccessibilityID.topBarSshCopy)
+                    .tracedTopBarFrame(RavineAccessibilityID.topBarSshCopy)
             }
+
+            Button { shell.toggle(.newComputer) } label: {
+                Image(systemName: "plus")
+            }
+            .buttonStyle(ShellPillStyle(active: shell.panel == .newComputer))
+            .help("New computer (⌘N)")
+            .accessibilityLabel("New computer")
             .accessibilityIdentifier(RavineAccessibilityID.topBarNewComputer)
             .tracedTopBarFrame(RavineAccessibilityID.topBarNewComputer)
-            SecretsButton(store: store, shell: shell)
-                .tracedTopBarFrame(RavineAccessibilityID.topBarSecrets)
-            JumpToButton(isOn: shell.panel == .jumpTo) {
-                shell.toggle(.jumpTo)
+
+            Button { shell.toggle(.jumpTo) } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                    Text("Jump to")
+                    Keycap(text: "⌘K")
+                }
             }
+            .buttonStyle(ShellPillStyle(active: shell.panel == .jumpTo, resting: .recess))
+            .help("Jump to (⌘K)")
+            .accessibilityIdentifier(RavineAccessibilityID.topBarJumpTo)
             .tracedTopBarFrame(RavineAccessibilityID.topBarJumpTo)
-            .padding(.leading, 4)
+
+            Button { shell.toggleSecrets(for: host) } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "key.horizontal")
+                    if count > 0 { Text("\(count)").monospacedDigit() }
+                    Keycap(text: "⌘5")
+                }
+            }
+            .buttonStyle(ShellPillStyle(active: shell.dock(for: host)?.isSecrets == true))
+            .help("Secrets (⌘5)")
+            .accessibilityLabel("Secrets")
+            .accessibilityValue(Text(verbatim: "\(count)"))
+            .accessibilityAddTraits(shell.dock(for: host)?.isSecrets == true ? .isSelected : [])
+            .accessibilityIdentifier(RavineAccessibilityID.topBarSecrets)
+            .tracedTopBarFrame(RavineAccessibilityID.topBarSecrets)
+
             ConnectionButton(store: store)
                 .tracedTopBarFrame(RavineAccessibilityID.topBarConnection)
         }
     }
-}
 
-/// The Overview pill. Its amber count is of the browser links that wait for the owner; it is
-/// there only while one waits.
-private struct OverviewPill: View {
-    let store: RavineStore
-    let shell: ShellState
-
-    var body: some View {
-        let waiting = store.projection?.links.count ?? 0
-
-        Button {
-            shell.closeSwitcher()
-            store.showOverview()
-        } label: {
-            HStack(spacing: 6) {
-                Text("Overview")
-                if waiting > 0 {
-                    StatusBadge(text: "\(waiting)", tone: .attention, filled: true)
-                        .transition(.opacity)
-                }
-            }
-        }
-        .buttonStyle(TopBarPillStyle(active: store.activeView == .overview))
-        .focusEffectDisabled()
-        .ravineAnimation(Motion.hover, value: waiting > 0)
-        .help("Overview (⌘1)")
-        .accessibilityLabel("Overview")
-        .accessibilityValue(waiting == 1 ? "1 link waits for you" : waiting > 1 ? "\(waiting) links wait for you" : "")
-        .accessibilityIdentifier(RavineAccessibilityID.topBarOverview)
-    }
-}
-
-/// The key button. It shows how many secrets Ravine holds, when it holds any.
-private struct SecretsButton: View {
-    let store: RavineStore
-    let shell: ShellState
-
-    var body: some View {
-        let count = store.projection?.secrets.count ?? 0
-
-        Button {
-            shell.toggle(.secrets)
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "key.horizontal")
-                    .font(.system(size: 13, weight: .medium))
-                    .accessibilityHidden(true)
-                if count > 0 {
-                    Text("\(count)")
-                        .font(.ravineMono(.small, weight: .medium))
-                        .monospacedDigit()
-                }
-            }
-            .padding(.horizontal, count > 0 ? -4 : 0)
-        }
-        .buttonStyle(ActionButtonStyle(role: .ghost, iconOnly: count == 0, isOn: shell.panel == .secrets))
-        .focusEffectDisabled()
-        .help("Secrets (⌘5)")
-        .accessibilityLabel("Secrets")
-        .accessibilityValue(count > 0 ? "\(count)" : "")
-        .accessibilityIdentifier(RavineAccessibilityID.topBarSecrets)
-    }
-}
-
-/// Opens Jump to: a field look with its shortcut, so the shortcut is learned by seeing it.
-private struct JumpToButton: View {
-    var isOn: Bool
-    let action: @MainActor () -> Void
-
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11, weight: .medium))
-                    .accessibilityHidden(true)
-                Text("Jump to")
-                    .font(.ravine(.small))
-                Spacer(minLength: 10)
-                Keycap(text: "⌘K")
-            }
-        }
-        .buttonStyle(JumpToButtonStyle(isOn: isOn))
-        .focusEffectDisabled()
-        .help("Jump to (⌘K)")
-        .accessibilityLabel("Jump to")
-        .accessibilityIdentifier(RavineAccessibilityID.topBarJumpTo)
-    }
-}
-
-/// The look of the Jump to button. The style reads the keyboard focus, so its ring shows.
-private struct JumpToButtonStyle: ButtonStyle {
-    let isOn: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        JumpToButtonBody(configuration: configuration, isOn: isOn)
-    }
-}
-
-private struct JumpToButtonBody: View {
-    let configuration: ButtonStyleConfiguration
-    let isOn: Bool
-
-    @State private var hovering = false
-    @Environment(\.isFocused) private var isFocused
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
-        let lit = hovering || isOn || configuration.isPressed
-
-        configuration.label
-            .foregroundStyle(lit ? palette.ink2 : palette.ink3)
-            .lineLimit(1)
-            .padding(.leading, 9)
-            .padding(.trailing, 5)
-            .frame(width: 132, height: 26)
-            .background(shape.fill(lit ? palette.hover : palette.canvas.opacity(palette.isDark ? 0.6 : 0.9)))
-            .overlay(shape.strokeBorder(lit ? palette.lineStrong : palette.line, lineWidth: 1 / max(displayScale, 1)))
-            .overlay {
-                FocusRing(visible: isFocused, radius: Metrics.Radius.control)
-            }
-            .contentShape(shape)
-            .onHover { hovering = $0 }
-            .ravineAnimation(Motion.hover, value: hovering)
+    private func openOverview() {
+        shell.close()
+        store.showOverview()
     }
 }
 
@@ -586,8 +378,7 @@ private struct ConnectionButton: View {
         } label: {
             ConnectionDot(connection: store.connectionMark)
         }
-        .buttonStyle(ActionButtonStyle(role: .ghost, iconOnly: true, isOn: showsDetails))
-        .focusEffectDisabled()
+        .buttonStyle(ShellPillStyle(active: showsDetails))
         .help(store.connectionMark.title)
         .accessibilityLabel("Engine \(store.connectionMark.title.lowercased())")
         .accessibilityIdentifier(RavineAccessibilityID.topBarConnection)
@@ -602,13 +393,6 @@ struct ConnectionDetails: View {
     let store: RavineStore
 
     @Environment(\.palette) private var palette
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    /// On macOS 26 a popover is glass of its own: an opaque fill would hide it.
-    private var onGlass: Bool {
-        RavineGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast)
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -643,7 +427,8 @@ struct ConnectionDetails: View {
         }
         .padding(12)
         .frame(width: 280, alignment: .leading)
-        .background(onGlass ? Color.clear : palette.elevated)
+        .machinedPopover()
+        .presentationBackground(palette.e3)
         .task(id: store.epoch) {
             if store.connectionState.isLive { await store.loadEngineStatus() }
         }
@@ -653,7 +438,7 @@ struct ConnectionDetails: View {
         HStack(spacing: 8) {
             Text(title)
                 .font(.ravine(.small))
-                .foregroundStyle(onGlass ? palette.ink2 : palette.ink3)
+                .foregroundStyle(palette.ink3)
             Spacer(minLength: 8)
             Text(value)
                 .font(.ravineMono(.small))
@@ -670,87 +455,6 @@ extension RecorderState {
         case .behind: "Behind"
         case .stopped: "Stopped"
         }
-    }
-}
-
-/// One group of the top bar's controls on calm, neutral glass, its corners concentric with the
-/// pills inside. Off, the group draws nothing behind it.
-private struct TopBarIsland: ViewModifier {
-    let enabled: Bool
-
-    @Environment(\.palette) private var palette
-
-    private static let inset: CGFloat = 3
-
-    func body(content: Content) -> some View {
-        if #available(macOS 26, *), enabled {
-            content
-                .padding(Self.inset)
-                .glassEffect(
-                    .regular.tint(palette.glassControlTint),
-                    in: RoundedRectangle(cornerRadius: Metrics.Radius.control + Self.inset, style: .continuous))
-        } else {
-            content
-        }
-    }
-}
-
-// MARK: - Top bar pills
-
-/// A pill of the top bar: 28pt tall and one weight, so that selecting it never changes its width.
-struct TopBarPillStyle: ButtonStyle {
-    var active: Bool = false
-    /// Picked up and being dragged.
-    var lifted: Bool = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        TopBarPillBody(configuration: configuration, active: active, lifted: lifted)
-    }
-}
-
-private struct TopBarPillBody: View {
-    let configuration: ButtonStyleConfiguration
-    let active: Bool
-    let lifted: Bool
-
-    @State private var hovering = false
-    @Environment(\.isFocused) private var isFocused
-    @Environment(\.appearsActive) private var appearsActive
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
-        let lit = active || hovering || configuration.isPressed || lifted
-
-        configuration.label
-            .font(.ravine(.body, weight: .medium))
-            .foregroundStyle(lit ? palette.ink : palette.ink2)
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-            .padding(.horizontal, 10)
-            .frame(height: Metrics.regularHeight)
-            .background(shape.fill(fill))
-            .overlay {
-                if lifted {
-                    shape.strokeBorder(palette.lineStrong, lineWidth: 1 / max(displayScale, 1))
-                }
-            }
-            .overlay {
-                FocusRing(visible: isFocused, radius: Metrics.Radius.control)
-            }
-            .shadow(color: lifted ? .black.opacity(palette.isDark ? 0.35 : 0.14) : .clear, radius: 6, y: 2)
-            .contentShape(shape)
-            .onHover { hovering = $0 }
-            .ravineAnimation(Motion.hover, value: hovering)
-            .ravineAnimation(Motion.select, value: active)
-    }
-
-    private var fill: Color {
-        if lifted { return palette.elevated }
-        if configuration.isPressed { return palette.activeFill }
-        if active { return appearsActive ? palette.activeFill : palette.inactiveActiveFill }
-        return hovering ? palette.hover : .clear
     }
 }
 

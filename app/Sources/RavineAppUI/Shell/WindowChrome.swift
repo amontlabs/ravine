@@ -123,8 +123,10 @@ struct WindowChrome: NSViewRepresentable {
         /// them further in. Nothing is reported while they are not laid out yet.
         private func reportLeadingInset() {
             guard let window, !inFullScreen,
-                  let zoom = window.standardWindowButton(.zoomButton) else { return }
-            let zoomMaxX = zoom.frame.maxX
+                  let content = window.contentView,
+                  let zoom = window.standardWindowButton(.zoomButton), zoom.window === window,
+                  !zoom.bounds.isEmpty else { return }
+            let zoomMaxX = content.convert(zoom.convert(zoom.bounds, to: nil), from: nil).maxX
             guard zoomMaxX > 0 else { return }
             let inset = ceil(zoomMaxX) + Self.gapAfterTrafficLights
             guard inset != reportedInset else { return }

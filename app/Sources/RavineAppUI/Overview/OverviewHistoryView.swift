@@ -5,13 +5,16 @@ import SwiftUI
 // MARK: - History
 
 /// Every checkpoint, fork, restore and change the owner made, newest first, across all
-/// computers. An entry that can be taken back offers it on its row, and asks before it acts.
+/// computers. An entry that can be taken back offers it on its row, under the pointer or once
+/// picked, and asks before it acts. Picking a row drops the timeline's crosshair on its moment.
 struct OverviewHistoryView: View {
     let store: RavineStore
     /// Only entries of these kinds, when any is picked.
     let categories: Set<HistoryCategory>
     /// Only entries of these computers, when any is picked.
     let computers: Set<UInt64>
+    /// The entry picked, which the timeline's crosshair follows.
+    var selectedEntryId: Binding<HistoryEntry.ID?> = .constant(nil)
 
     @Environment(\.palette) private var palette
 
@@ -28,7 +31,11 @@ struct OverviewHistoryView: View {
                 ScrollView(.vertical) {
                     LazyVStack(spacing: 0) {
                         ForEach(entries) { entry in
-                            HistoryRow(store: store, entry: entry)
+                            HistoryRow(
+                                store: store, entry: entry, selected: selectedEntryId.wrappedValue == entry.id
+                            ) {
+                                selectedEntryId.wrappedValue = selectedEntryId.wrappedValue == entry.id ? nil : entry.id
+                            }
                         }
                     }
                     .padding(.bottom, 24)
@@ -109,7 +116,7 @@ extension View {
 // MARK: - Layout
 
 private enum HistoryLayout {
-    static let rowHeight: CGFloat = 36
+    static let rowHeight: CGFloat = DesignTokens.Layout.rowHeight
     static let railWidth = EpistemicRailGeometry.width
     static let timeWidth: CGFloat = 72
     static let categoryWidth: CGFloat = 132
@@ -123,6 +130,8 @@ private enum HistoryLayout {
 private struct HistoryRow: View {
     let store: RavineStore
     let entry: HistoryEntry
+    let selected: Bool
+    let pick: @MainActor () -> Void
 
     @State private var hovering = false
 
@@ -151,8 +160,7 @@ private struct HistoryRow: View {
 
             HStack(spacing: 6) {
                 Text(verbatim: entry.title)
-                    .font(.ravine(.body, weight: spec.isVerifiedFact ? .medium : .regular))
-                    .italic(spec.usesItalicText)
+                    .font(HistoryRowText.titleFont(spec))
                     .foregroundStyle(spec.isVerifiedFact ? palette.ink : palette.ink2)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -164,13 +172,19 @@ private struct HistoryRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             if let revert = entry.revert {
+                // Quiet until the row is pointed at or picked; it keeps its place meanwhile.
                 RevertButton(store: store, revert: revert)
+                    .opacity(hovering || selected ? 1 : 0)
+                    .allowsHitTesting(hovering || selected)
             }
         }
         .padding(.leading, OverviewLayout.gutter - HistoryLayout.railWidth / 2)
         .padding(.trailing, OverviewLayout.gutter)
         .frame(height: HistoryLayout.rowHeight)
-        .background(hovering ? palette.hover : .clear)
+        .background(selected ? palette.activeFill : hovering ? palette.hover : .clear)
+        .contentShape(Rectangle())
+        .onTapGesture { pick() }
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .overlay(alignment: .bottom) {
             Hairline(color: palette.line.opacity(0.6))
         }
@@ -212,7 +226,7 @@ private struct HistoryRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .padding(.horizontal, 6)
-                        .frame(height: Metrics.compactHeight)
+                        .frame(height: 20)
                 }
                 .buttonStyle(OverviewRowButtonStyle(radius: Metrics.Radius.control))
                 .focusEffectDisabled()
@@ -230,6 +244,20 @@ private struct HistoryRow: View {
         } else {
             Color.clear.frame(height: 1)
         }
+    }
+}
+
+// MARK: - Title
+
+/// How a History title is set. Plex is bundled without an italic face, so SwiftUI's `.italic()`
+/// would change nothing: a report's slant comes from `Font.ravine(…, italic:)`.
+enum HistoryRowText {
+    static func titleUsesItalic(_ spec: EpistemicVisualSpec) -> Bool { spec.usesItalicText }
+
+    static func titleWeight(_ spec: EpistemicVisualSpec) -> Font.Weight { spec.isVerifiedFact ? .medium : .regular }
+
+    static func titleFont(_ spec: EpistemicVisualSpec) -> Font {
+        .ravine(.body, weight: titleWeight(spec), italic: titleUsesItalic(spec))
     }
 }
 

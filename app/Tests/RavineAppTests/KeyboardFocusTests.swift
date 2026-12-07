@@ -53,6 +53,22 @@ import Testing
         #expect(!tracker.isKeyboardNavigating)
     }
 
+    @Test func escapeFromAnOverlayKeepsKeyboardNavigationForTheDock() {
+        let tracker = KeyboardFocusTracker.shared
+        let shell = ShellState()
+        shell.toggleSecrets(for: .overview)
+        shell.open(.jumpTo)
+        tracker.note(type: .keyDown, keyCode: 48)
+        defer { tracker.note(type: .leftMouseDown, keyCode: nil) }
+
+        tracker.note(type: .keyDown, keyCode: 53)
+        shell.close(.jumpTo)
+
+        #expect(tracker.isKeyboardNavigating)
+        #expect(shell.overlay == .none)
+        #expect(shell.dock(for: .overview)?.isSecrets == true)
+    }
+
     @Test func installingTwiceKeepsOneMonitor() {
         KeyboardFocusTracker.shared.install()
         KeyboardFocusTracker.shared.install()

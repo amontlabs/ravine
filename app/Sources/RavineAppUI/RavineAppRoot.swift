@@ -85,6 +85,7 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillFinishLaunching(_ notification: Notification) {
+        RavineFonts.registerIfNeeded()
         // Before the window is made, so the tracer sees it land. Adds nothing unless RAVINE_TRACE
         // turns tracing on.
         AppKitTracerBridge.shared.install(shell: shell, store: store)
@@ -237,14 +238,12 @@ private struct RavineCommands: Commands {
         CommandMenu("Go") {
             Button("Overview") { go { store.showOverview() } }
                 .keyboardShortcut("1", modifiers: .command)
-            Button("Timeline") { go { store.showOverview(.timeline) } }
-            Button("History") { go { store.showOverview(.history) } }
 
             Divider()
 
-            // The computers in the order of the top bar's tabs: ⌘2 to ⌘4 for the first three,
+            // The computers in switcher order: ⌘2 to ⌘4 for the first three,
             // ⌘6 to ⌘9 for the next four, since ⌘5 is Secrets (`mac-app-design`).
-            ForEach(Array(store.peerComputers.enumerated()), id: \.element.id) { index, computer in
+            ForEach(Array(store.fleetSummary.computers.enumerated()), id: \.element.id) { index, computer in
                 Button(computer.name) { go { store.openComputer(computer.id) } }
                     .keyboardShortcut(Self.computerShortcut(index))
             }
@@ -253,7 +252,10 @@ private struct RavineCommands: Commands {
 
             Button("Jump To…") { show(.jumpTo) }
                 .keyboardShortcut("k", modifiers: .command)
-            Button("Secrets") { show(.secrets) }
+            Button("Secrets") {
+                shell.toggleSecrets(for: shell.currentDockHost(for: store))
+                RavineMainWindow.bringForward(openWindow)
+            }
                 .keyboardShortcut("5", modifiers: .command)
             Button("Reconnect Now") { store.reconnectNow() }
                 .keyboardShortcut("r", modifiers: .command)
@@ -261,7 +263,7 @@ private struct RavineCommands: Commands {
         }
     }
 
-    /// The shortcut of the computer at `index` in the tabs, if it has one.
+    /// The shortcut of the computer at `index` in the switcher, if it has one.
     private static func computerShortcut(_ index: Int) -> KeyboardShortcut? {
         let digit: Int
         switch index {

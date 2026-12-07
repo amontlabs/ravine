@@ -2,14 +2,6 @@ import RavineAppCore
 import RavineClient
 import SwiftUI
 
-/// A network mode as a choice of the sliding control.
-private struct NetworkChoice: Hashable, Identifiable {
-    let mode: NetworkMode
-    var id: String { mode.rawValue }
-
-    static let all = NetworkMode.allCases.map(NetworkChoice.init)
-}
-
 /// The panel that sets up a computer: its name and the network it starts on.
 ///
 /// Nothing is shown before the engine has it (`app-shows-only-real-states`): the panel waits
@@ -24,20 +16,13 @@ struct NewComputerPanel: View {
     let onClose: @MainActor () -> Void
 
     @State private var name = ""
-    @State private var choice = NetworkChoice(mode: .limited)
+    @State private var choice = NetworkMode.limited
     /// The setup this panel sent, until the form is edited again or the panel closes.
     @State private var mine: Submission?
     /// The name and the history the setup was asked with.
     @State private var asked: (name: String, history: String?)?
 
     @Environment(\.palette) private var palette
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    /// The panel's headers: `ink3` holds its contrast only on an opaque surface, so over the
-    /// panel's glass they take `ink2`.
-    private var headerInk: Color? {
-        RavineGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) ? palette.ink2 : nil
-    }
 
     private static let width: CGFloat = 440
 
@@ -92,22 +77,22 @@ struct NewComputerPanel: View {
     private var form: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 6) {
-                SectionHeader("Name", color: headerInk)
+                SectionHeader("Name")
                 RavineTextField(
                     placeholder: "api-worker", text: $name, monospaced: true, focusOnAppear: true,
                     accessibilityIdentifier: RavineAccessibilityID.panelNewComputerNameField, onSubmit: create)
                 .disabled(sendingOwn)
             }
             VStack(alignment: .leading, spacing: 6) {
-                SectionHeader("Network", color: headerInk)
-                SlidingControl(options: NetworkChoice.all, selection: $choice, title: { $0.mode.title })
+                SectionHeader("Network")
+                SegmentedGhostControl(options: [.closed, .limited, .open], active: choice, title: \.title) { choice = $0 }
                     .disabled(sendingOwn)
                 HStack(spacing: 6) {
-                    Image(systemName: choice.mode.symbol)
+                    Image(systemName: choice.symbol)
                         .font(.system(size: 10, weight: .medium))
                         .frame(width: 12)
                         .accessibilityHidden(true)
-                    Text(choice.mode.summary)
+                    Text(choice.summary)
                         .font(.ravine(.small))
                         .lineLimit(1)
                 }
@@ -167,7 +152,7 @@ struct NewComputerPanel: View {
         guard !busy, !name.isEmpty else { return }
         let history = store.projection?.history
         asked = (name, history)
-        mine.record(store.submit(.setUpComputer(name: name, networkMode: choice.mode), history: history))
+        mine.record(store.submit(.setUpComputer(name: name, networkMode: choice), history: history))
     }
 
     /// The computer to open once the setup named `name`, asked in `history`, is done: the one

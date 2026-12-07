@@ -21,7 +21,7 @@ struct ShellStateTests {
         case open(ShellPanel), toggle(ShellPanel), close(ShellPanel)
         case openSwitcher, toggleSwitcher, closeSwitcher, closeAll
 
-        static let panels: [ShellPanel] = [.newComputer, .secrets, .jumpTo]
+        static let panels: [ShellPanel] = [.newComputer, .jumpTo]
         static var allCases: [Step] {
             panels.map(Step.open) + panels.map(Step.toggle) + panels.map(Step.close)
                 + [.openSwitcher, .toggleSwitcher, .closeSwitcher, .closeAll]
@@ -85,23 +85,25 @@ struct ShellStateTests {
 
     @Test func openingThePanelOrTheListReplacesTheOther() {
         let shell = ShellState()
-        shell.open(.secrets)
+        shell.open(.newComputer)
         shell.openSwitcher()
         #expect(shell.panel == nil && shell.showsSwitcher)
         shell.toggle(.jumpTo)
         #expect(shell.panel == .jumpTo && !shell.showsSwitcher)
     }
 
-    /// A setup that ends after New computer closed and Secrets opened closes New computer only.
+    /// A setup that ends after Jump to opens cannot close Jump to or the dock.
     @Test func aPanelClosingLateLeavesAnotherOpen() {
         let shell = ShellState()
-        shell.open(.secrets)
+        shell.toggleSecrets(for: .overview)
+        shell.open(.newComputer)
+        shell.open(.jumpTo)
         shell.close(.newComputer)
-        #expect(shell.panel == .secrets)
+        #expect(shell.panel == .jumpTo)
+        #expect(shell.dock(for: .overview) == .secrets(returnToBoundary: false))
         shell.close(.jumpTo)
-        #expect(shell.panel == .secrets)
-        shell.close(.secrets)
         #expect(shell.overlay == .none)
+        #expect(shell.dock(for: .overview) == .secrets(returnToBoundary: false))
     }
 
     @Test func closingTheListLeavesAPanelOpen() {

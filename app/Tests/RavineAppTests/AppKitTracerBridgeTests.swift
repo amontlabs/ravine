@@ -110,8 +110,8 @@ private func sigusr1Disposition() -> Int {
 
         let window = offScreenWindow()
         bridge.attach(window: window)
-        bridge.notePanelMounted(.secrets, mounted: true)
-        bridge.noteBackdropMounted(id: "ravine.panel.secrets", mounted: true)
+        bridge.notePanelMounted(.newComputer, mounted: true)
+        bridge.noteBackdropMounted(id: "ravine.panel.newComputer", mounted: true)
         bridge.noteTopBarControl(RavineAccessibilityID.topBarSecrets, frame: CGRect(x: 0, y: 0, width: 10, height: 10))
         bridge.noteSecretFieldFocus(true)
         bridge.noteEscape("panel.escape")
@@ -498,10 +498,14 @@ private func sigusr1Disposition() -> Int {
         ShellState.releaseOrphanedResponder(in: window)
         #expect(window.firstResponder === window.contentView || window.firstResponder === window)
 
-        // Closing a panel still releases focus from an in-window text field.
+        // A dock closing under an overlay leaves the overlay's field editor alone.
         let field = NSTextField(frame: NSRect(x: 10, y: 10, width: 120, height: 22))
         window.contentView?.addSubview(field)
         #expect(window.makeFirstResponder(field))
+        let editor = window.firstResponder
+        ShellState.releaseDismissedPanelFocus(in: window, preservingLiveResponder: true)
+        #expect(window.firstResponder === editor)
+        // Dismissing the overlay itself releases that field editor.
         ShellState.releaseDismissedPanelFocus(in: window)
         #expect(window.firstResponder === window.contentView || window.firstResponder === window)
         #expect(kinds(tracer) == Array(repeating: .orphanedFirstResponder, count: 5))
@@ -550,18 +554,18 @@ private func sigusr1Disposition() -> Int {
         let (bridge, tracer, _, window) = setUp(shell)
 
         // A tap that closes an open panel lands while the panel is still open.
-        shell.open(.secrets)
-        bridge.noteBackdropTap(panel: RavineAccessibilityID.panelSecrets)
+        shell.open(.newComputer)
+        bridge.noteBackdropTap(panel: RavineAccessibilityID.panelNewComputer)
         #expect(tracer.failures.isEmpty)
 
         // A tap on a backdrop that is going or gone lands with no panel open.
         shell.close()
-        bridge.noteBackdropTap(panel: RavineAccessibilityID.panelSecrets)
+        bridge.noteBackdropTap(panel: RavineAccessibilityID.panelNewComputer)
         #expect(kinds(tracer) == [.staleOverlayHit])
 
         // A tap on an outgoing panel's backdrop after another panel opened is also caught.
         shell.open(.jumpTo)
-        bridge.noteBackdropTap(panel: RavineAccessibilityID.panelSecrets)
+        bridge.noteBackdropTap(panel: RavineAccessibilityID.panelNewComputer)
         #expect(kinds(tracer) == [.staleOverlayHit, .staleOverlayHit])
         window.close()
     }
@@ -570,15 +574,15 @@ private func sigusr1Disposition() -> Int {
         let shell = ShellState()
         let (bridge, tracer, _, window) = setUp(shell)
         let marker = PanelBackdropMarkerNSView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
-        marker.markerID = RavineAccessibilityID.panelSecrets
+        marker.markerID = RavineAccessibilityID.panelNewComputer
         marker.bridge = bridge
         window.contentView?.addSubview(marker)
-        #expect(bridge.mountedBackdrops[RavineAccessibilityID.panelSecrets] == 1)
+        #expect(bridge.mountedBackdrops[RavineAccessibilityID.panelNewComputer] == 1)
         // The marker never takes a click.
         #expect(AppKitTracerBridge.hits(in: window, at: NSPoint(x: 200, y: 150)).content === window.contentView)
 
         // A panel is open: its backdrop belongs there.
-        shell.open(.secrets)
+        shell.open(.newComputer)
         bridge.checkInvariantsNow(window: window, trigger: "settle")
         bridge.checkInvariantsNow(window: window, trigger: "mouseDown", clickedPoint: NSPoint(x: 200, y: 150))
         #expect(tracer.failures.isEmpty)
@@ -638,25 +642,25 @@ private func sigusr1Disposition() -> Int {
         let (bridge, tracer, _, window) = setUp(shell)
         bridge.windowIsShown = { _ in true }
 
-        bridge.notePanelMounted(.secrets, mounted: true)
+        bridge.notePanelMounted(.newComputer, mounted: true)
         // Before the change rests, the views may still be coming or going.
         bridge.checkInvariantsNow(window: window, trigger: "keyDown")
         #expect(tracer.failures.isEmpty)
         bridge.checkInvariantsNow(window: window, trigger: "settle")
         #expect(kinds(tracer) == [.panelLifecycleMismatch])
 
-        shell.open(.secrets)
+        shell.open(.newComputer)
         bridge.checkInvariantsNow(window: window, trigger: "settle")
         #expect(tracer.failures.count == 1)
 
-        // The shell says Jump to while Secrets is still on screen.
+        // The shell says Jump to while New computer is still on screen.
         shell.open(.jumpTo)
         bridge.checkInvariantsNow(window: window, trigger: "settle")
         #expect(kinds(tracer) == [.panelLifecycleMismatch, .panelLifecycleMismatch])
 
         // The list of computers counts too.
         shell.close()
-        bridge.notePanelMounted(.secrets, mounted: false)
+        bridge.notePanelMounted(.newComputer, mounted: false)
         shell.openSwitcher()
         bridge.checkInvariantsNow(window: window, trigger: "settle")
         #expect(tracer.failures.count == 3)
@@ -699,7 +703,7 @@ private func sigusr1Disposition() -> Int {
         bridge.bind(shell: shell, store: nil, tracer: tracer)
         bridge.windowIsShown = { _ in true }
         let window = offScreenWindow()
-        bridge.notePanelMounted(.secrets, mounted: true)
+        bridge.notePanelMounted(.newComputer, mounted: true)
         bridge.checkInvariantsNow(window: window, trigger: "settle")
         #expect(tracer.failedChecks == 0)
         window.close()
@@ -723,11 +727,12 @@ private func sigusr1Disposition() -> Int {
         let tracer = fullTracer(lines)
         let bridge = AppKitTracerBridge()
         let shell = ShellState()
-        shell.open(.secrets)
+        shell.openDock(.secrets(returnToBoundary: false), for: .overview)
+        shell.openBoundary(for: 9)
         bridge.bind(shell: shell, store: nil, tracer: tracer)
         let window = offScreenWindow()
         bridge.attach(window: window)
-        bridge.notePanelMounted(.secrets, mounted: true)
+        bridge.noteDockMounted(host: .overview, content: .secrets(returnToBoundary: false), mounted: true)
         bridge.noteTopBarControl(RavineAccessibilityID.topBarSecrets, frame: CGRect(x: 300, y: 5, width: 30, height: 30))
 
         // Enough views that the tree is cut, and a secret typed into its field.
@@ -758,8 +763,10 @@ private func sigusr1Disposition() -> Int {
         #expect(windowState.count <= TraceText.maxFieldCount)
         #expect(windowState.values.allSatisfy { $0.utf8.count <= TraceText.maxFieldValueBytes })
         let shellState = try #require(snapshot.state["shell"])
-        #expect(shellState["panel"] == "secrets")
-        #expect(shellState["mountedPanels"] == "secrets")
+        #expect(shellState["panel"] == "none")
+        #expect(shellState["mountedPanels"] == "")
+        #expect(shellState["mountedDocks"] == "overview:secrets")
+        #expect(shellState["openDocks"] == "computer.9:boundary,overview:secrets")
         #expect(shellState["topBarControls"] == "1")
         #expect(shellState["topBarFrame.0"] == "ravine.topBar.secrets 300,5,30,30")
         #expect(!snapshot.ring.isEmpty)
@@ -960,13 +967,13 @@ private func sigusr1Disposition() -> Int {
         window.contentView?.addSubview(button)
         bridge.noteTopBarControl(RavineAccessibilityID.topBarSecrets, frame: CGRect(x: 300, y: 5, width: 30, height: 30))
         let marker = PanelBackdropMarkerNSView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
-        marker.markerID = RavineAccessibilityID.panelSecrets
+        marker.markerID = RavineAccessibilityID.panelNewComputer
         marker.bridge = bridge
         window.contentView?.addSubview(marker)
         let inButton = NSPoint(x: 315, y: 280)
 
         // The panel has just closed: its backdrop is still fading out over the button.
-        bridge.noteShellChanged("panel.close", before: .panel(.secrets), shell: shell)
+        bridge.noteShellChanged("panel.close", before: .panel(.newComputer), shell: shell)
         bridge.checkInvariantsNow(window: window, trigger: "mouseDown", clickedPoint: inButton)
         #expect(tracer.failures.isEmpty)
 

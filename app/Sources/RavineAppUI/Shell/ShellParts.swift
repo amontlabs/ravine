@@ -40,15 +40,7 @@ private struct ShellRowBody: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        if #available(macOS 26, *) {
-            // Concentric with the panel it sits in, never rounder than a control.
-            styled(ConcentricRectangle(corners: .concentric(minimum: .fixed(Metrics.Radius.control)), isUniform: true))
-        } else {
-            styled(RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous))
-        }
-    }
-
-    private func styled<S: Shape>(_ shape: S) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control)
         configuration.label
             .foregroundStyle(palette.ink)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -58,8 +50,8 @@ private struct ShellRowBody: View {
     }
 
     private var fill: Color {
-        if configuration.isPressed || selected { return palette.activeFill }
-        return hovered ? palette.hover : .clear
+        if configuration.isPressed || selected { return palette.e4 }
+        return hovered ? palette.e4 : .clear
     }
 }
 
@@ -99,6 +91,7 @@ struct FloatingPanelLayer<Panel: View>: View {
     var accessibilityIdentifier: String? = nil
     /// What VoiceOver calls the panel.
     var accessibilityTitle: String? = nil
+    var topInset: CGFloat? = nil
     @ViewBuilder let panel: Panel
 
     @Environment(\.palette) private var palette
@@ -106,7 +99,6 @@ struct FloatingPanelLayer<Panel: View>: View {
     var body: some View {
         GeometryReader { proxy in
             ZStack(alignment: .top) {
-                // Light enough that a glass panel still reads the stage under it.
                 Color.black.opacity(palette.isDark ? 0.36 : 0.16)
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -125,9 +117,9 @@ struct FloatingPanelLayer<Panel: View>: View {
                     panel
                 }
                 .frame(width: min(width, max(proxy.size.width - 32, 0)))
-                .ravineFloatingPanel()
+                .machinedPopover()
                 .modifier(PanelIdentifier(id: accessibilityIdentifier, title: accessibilityTitle))
-                    .padding(.top, (proxy.size.height * 0.16).rounded())
+                    .padding(.top, topInset ?? (proxy.size.height * 0.16).rounded())
                     .accessibilityAddTraits(.isModal)
             }
             .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
@@ -192,6 +184,116 @@ extension PanelHeader where Trailing == EmptyView {
             title: title, closesOnEscape: closesOnEscape, closeAccessibilityIdentifier: closeAccessibilityIdentifier,
             onClose: onClose
         ) { EmptyView() }
+    }
+}
+
+// MARK: - Dock and titlebar controls
+
+struct DockColumn<Content: View>: View {
+    let host: DockHost
+    let content: DockContent
+    @ViewBuilder let bodyContent: Content
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        bodyContent
+            .frame(width: DesignTokens.Layout.dockWidth)
+            .frame(maxHeight: .infinity, alignment: .top)
+            .background(palette.e2)
+            .overlay(alignment: .leading) { Hairline(vertical: true).allowsHitTesting(false) }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier(content.isSecrets ? RavineAccessibilityID.dockSecrets : RavineAccessibilityID.dockBoundary)
+            .accessibilityLabel(content.isSecrets ? "Secrets" : "Boundary")
+            .onAppear { AppKitTracerBridge.shared.noteDockMounted(host: host, content: content, mounted: true) }
+            .onDisappear {
+                ShellState.releaseOrphanedResponder()
+                AppKitTracerBridge.shared.noteDockMounted(host: host, content: content, mounted: false)
+            }
+            .onChange(of: content) { previous, next in
+                AppKitTracerBridge.shared.noteDockMounted(host: host, content: previous, mounted: false)
+                AppKitTracerBridge.shared.noteDockMounted(host: host, content: next, mounted: true)
+            }
+    }
+}
+
+struct ShellPillStyle: ButtonStyle {
+    var active = false
+    var resting: MachinedStyle = .button
+
+    func makeBody(configuration: Configuration) -> some View {
+        Pill(configuration: configuration, active: active, resting: resting)
+    }
+
+    private struct Pill: View {
+        let configuration: Configuration
+        let active: Bool
+        let resting: MachinedStyle
+
+        @Environment(\.palette) private var palette
+        @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.isFocused) private var isFocused
+        @State private var hovering = false
+
+        var body: some View {
+            configuration.label
+                .font(.ravine(.small, weight: .medium))
+                .foregroundStyle(active || hovering ? palette.ink : palette.ink2)
+                .padding(.horizontal, 8)
+                .frame(minWidth: 26)
+                .frame(height: 26)
+                .machined(active || configuration.isPressed || hovering ? .pressed : resting)
+                .overlay { FocusRing(visible: isFocused, radius: Metrics.Radius.control) }
+                .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
+                .contentShape(Rectangle())
+                .onHover { hovering = $0 }
+        }
+    }
+}
+
+/// Keeps the button's width while it confirms the copy.
+struct ShellCopyPill: View {
+    let text: String
+    let symbol: String
+    let title: String
+    var maxWidth: CGFloat = 216
+
+    @State private var copiedAt: ContinuousClock.Instant?
+
+    var body: some View {
+        Button {
+            Clipboard.copy(text)
+            copiedAt = .now
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                WidthCap(max: maxWidth) {
+                    Text(text)
+                        .font(.ravineMono(.small))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .opacity(copiedAt == nil ? 1 : 0)
+            .overlay {
+                if copiedAt != nil {
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark")
+                        Text("Copied").lineLimit(1)
+                    }
+                }
+            }
+        }
+        .buttonStyle(ShellPillStyle(active: copiedAt != nil))
+        .help(title)
+        .accessibilityLabel("\(title), \(text)")
+        .accessibilityValue(copiedAt == nil ? "" : "Copied")
+        .task(id: copiedAt) {
+            guard copiedAt != nil else { return }
+            do { try await Task.sleep(for: .seconds(1.5)) }
+            catch { return }
+            copiedAt = nil
+        }
     }
 }
 

@@ -11,16 +11,13 @@ enum RavineAccessibilityID {
     static let topBarSecrets = "ravine.topBar.secrets"
     static let topBarJumpTo = "ravine.topBar.jumpTo"
     static let topBarConnection = "ravine.topBar.connection"
-    /// The pill that counts the computers without a tab, in the strip's full form.
-    static let topBarOthers = "ravine.topBar.others"
-    /// The pill of the front computer, in the strip's narrow form.
     static let topBarSwitcher = "ravine.topBar.switcher"
+    static let topBarWaiting = "ravine.topBar.waiting"
+    static let topBarSshCopy = "ravine.topBar.sshCopy"
 
-    /// The tab of the computer `id`.
-    static func topBarTab(_ id: UInt64) -> String { "ravine.topBar.tab.\(id)" }
-
-    // The floating panels.
-    static let panelSecrets = "ravine.panel.secrets"
+    // Docks and forms.
+    static let dockSecrets = "ravine.dock.secrets"
+    static let dockBoundary = "ravine.dock.boundary"
     static let panelSecretsAdd = "ravine.panel.secrets.add"
     static let panelSecretsClose = "ravine.panel.secrets.close"
     static let panelSecretsNameField = "ravine.panel.secrets.nameField"
@@ -41,11 +38,11 @@ enum RavineAccessibilityID {
     static let toastOverlay = "ravine.toast.overlay"
     static let menuBarDeck = "ravine.menuBar.deck"
 
-    /// Every identifier above but the tabs', which are made per computer.
+    /// Every static identifier of a shell control.
     static let allStatic: [String] = [
         topBar, topBarOverview, topBarNewComputer, topBarSecrets, topBarJumpTo, topBarConnection,
-        topBarOthers, topBarSwitcher,
-        panelSecrets, panelSecretsAdd, panelSecretsClose, panelSecretsNameField, panelSecretsValueField,
+        topBarSwitcher, topBarWaiting, topBarSshCopy,
+        dockSecrets, dockBoundary, panelSecretsAdd, panelSecretsClose, panelSecretsNameField, panelSecretsValueField,
         panelSecretsHostsField, panelSecretsCancelAdd, panelSecretsSubmitAdd,
         panelNewComputer, panelNewComputerClose, panelNewComputerNameField, panelNewComputerCancel,
         panelNewComputerCreate,

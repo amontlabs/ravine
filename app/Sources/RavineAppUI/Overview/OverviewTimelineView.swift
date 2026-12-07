@@ -17,6 +17,12 @@ struct OverviewTimelineView: View {
     /// Shows only the flagged computers.
     let onlyFlagged: Bool
     let onOpenNewComputer: () -> Void
+    /// The moment of the History entry selected below the timeline, and its computer: a Clay
+    /// crosshair drops on it across every lane.
+    var crosshairNs: Int64? = nil
+    var crosshairComputer: UInt64? = nil
+    /// A click on empty timeline gives up the History entry selected.
+    var onClearCrosshair: @MainActor () -> Void = {}
 
     /// The width of the whole timeline, measured: it sets the width of the left column.
     @State private var width: CGFloat = 0
@@ -24,6 +30,9 @@ struct OverviewTimelineView: View {
     @State private var graphWidth: CGFloat = 0
     @State private var heads = TimelineHeadMemory()
     @State private var sceneCache = TimelineSceneCache()
+    /// The live end of the axis. It moves once the live end has moved one whole point, and only
+    /// while the window shows.
+    @State private var nowNs = GrainBenchClock.nowNs()
 
     @Environment(\.palette) private var palette
 
@@ -43,14 +52,30 @@ struct OverviewTimelineView: View {
             }
             // The scene is built here and nowhere below: what the pointer, the pick and the
             // scrolling change lives below, so none of it builds the scene again.
+            let grainAxis = OverviewGrainAxis.make(scene: scene, leadNs: OverviewGrainAxis.leadNs(store: store, scene: scene), nowNs: nowNs)
+            let crosshair = OverviewCrosshair(
+                x: crosshairNs.flatMap { grainAxis.x(for: $0) }, ns: crosshairNs, computer: crosshairComputer)
             TimelineBody(
-                store: store, scene: scene, flags: flags, railWidth: railWidth, graphWidth: graphWidth
+                store: store, scene: scene, flags: flags, railWidth: railWidth, graphWidth: graphWidth,
+                grainAxis: grainAxis, crosshair: crosshair, onClearCrosshair: onClearCrosshair
             ) { new in
                 if abs(new - graphWidth) > 0.5 { graphWidth = new }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { new in
                 if abs(new - width) > 0.5 { width = new }
+            }
+            // One sleep until the live end has moved a whole point, never a frame loop.
+            .task(id: nowNs) {
+                let delay = GrainBenchClock.refreshDelaySeconds(axis: grainAxis) ?? GrainBenchClock.maximumSeconds
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                let visible = NSApp.mainWindow?.occlusionState.contains(.visible) ?? true
+                guard visible else {
+                    do { try await Task.sleep(for: .seconds(GrainBenchClock.maximumSeconds)) } catch { return }
+                    nowNs = GrainBenchClock.nowNs()
+                    return
+                }
+                nowNs = GrainBenchClock.nowNs()
             }
         }
     }
@@ -83,17 +108,19 @@ struct OverviewTimelineView: View {
 
 enum TimelineLayout {
     /// The left column is narrower below this width of the timeline, so the graph keeps room.
-    static let wideFrom: CGFloat = 1100
-    static let narrowRail: CGFloat = 168
-    static let wideRail: CGFloat = 188
+    static let wideFrom: CGFloat = DesignTokens.Layout.narrowBreakpoint
+    static let narrowRail: CGFloat = DesignTokens.Layout.overviewLabelNarrowWidth
+    static let wideRail: CGFloat = DesignTokens.Layout.overviewLabelWidth
 
     static let headerHeight: CGFloat = 24
-    static let laneHeight: CGFloat = 56
+    static let laneHeight: CGFloat = DesignTokens.Layout.overviewLaneHeight
     /// How far apart the rows of checkpoints a computer went back from sit above its line, and
     /// how much taller its lane is for each: room for a number between two rows.
     static let raise: CGFloat = 26
     /// From the top of a lane down to its line.
-    static let lineOffset: CGFloat = 26
+    static let lineOffset: CGFloat = DesignGeometry.OverviewTimeline.railOffset
+    /// From the line down to the first stratum of the lane's grain.
+    static let grainOffset: CGFloat = DesignGeometry.OverviewTimeline.grainTopOffset - DesignGeometry.OverviewTimeline.railOffset
     static let bottomPad: CGFloat = 16
     /// The height a checkpoint's card may take: below that much room it opens above.
     static let cardRoom: CGFloat = 180
@@ -365,6 +392,8 @@ struct TimelineScene: Equatable, Sendable {
     private(set) var connectors: [Connector] = []
     private(set) var origins: [Origin] = []
     private(set) var ticks: [Tick] = []
+    /// Each column of the axis: its moment and where it sits.
+    private(set) var axisKnots: [GrainKnot] = []
     private(set) var width: CGFloat = 0
     private(set) var height: CGFloat = 0
     /// Changes whenever a computer or a checkpoint shown, or a fork's tie, does.
@@ -441,6 +470,7 @@ struct TimelineScene: Equatable, Sendable {
         for (column, x) in zip(sorted, axis.positions) { xOf[column] = x }
         width = axis.width
         ticks = axis.ticks
+        axisKnots = zip(sorted.map(\.ns), axis.positions).map { GrainKnot(timeNs: $0, x: $1) }
         let endX = width - TimelineLayout.tailEndPad
 
         // First pass: each lane's rows and its checkpoints placed. The line of a lane runs from
@@ -821,9 +851,106 @@ struct TimelineAxis {
     }
 }
 
+// MARK: - Grain axis
+
+/// The axis Overview's grain and crosshair share: every column of the timeline at its place,
+/// the record before the first checkpoint leading in from the left, and the live end at the end
+/// of every lane. A checkpoint's moment sits exactly where `TimelineAxis` puts its column.
+enum OverviewGrainAxis {
+    static func make(knots: [GrainKnot], leadNs: Int64?, nowNs: Int64, endX: CGFloat) -> GrainAxis {
+        var list: [GrainKnot] = []
+        let firstX = knots.first?.x ?? TimelineLayout.leftPad
+        if let leadNs, leadNs < knots.first?.timeNs ?? nowNs {
+            list.append(GrainKnot(timeNs: leadNs, x: max(4, min(firstX - TimelineLayout.minStep / 2, firstX))))
+        }
+        list += knots
+        return GrainAxis(knots: list).withLiveEnd(nowNs: nowNs, x: endX)
+    }
+
+    static func make(scene: TimelineScene, leadNs: Int64?, nowNs: Int64) -> GrainAxis {
+        make(knots: scene.axisKnots, leadNs: leadNs, nowNs: nowNs, endX: scene.width - TimelineLayout.tailEndPad)
+    }
+
+    /// The first moment any lane's record holds.
+    @MainActor
+    static func leadNs(store: RavineStore, scene: TimelineScene) -> Int64? {
+        scene.lanes.compactMap { lane -> Int64? in
+            let feed = store.feed(lane.id)
+            _ = feed.logVersion
+            return feed.log.lines.first?.timeNs
+        }.min()
+    }
+}
+
+/// History's selected entry on the timeline: where its moment falls and on which computer.
+struct OverviewCrosshair: Equatable, Sendable {
+    var x: CGFloat?
+    var ns: Int64?
+    var computer: UInt64?
+
+    static let none = OverviewCrosshair()
+}
+
+/// Each lane's grain bench under its line, the neutral `NOW` rule at the live end, and History's
+/// crosshair through every lane. They take no clicks: the surface over them does.
+private struct TimelineGrainLanes: View {
+    let store: RavineStore
+    let scene: TimelineScene
+    let axis: GrainAxis
+    let crosshair: OverviewCrosshair
+    let contentHeight: CGFloat
+
+    var body: some View {
+        let endX = scene.width - TimelineLayout.tailEndPad
+        ZStack(alignment: .topLeading) {
+            Color.clear.frame(width: scene.width, height: contentHeight)
+            ForEach(scene.lanes) { lane in
+                let feed = store.feed(lane.id)
+                GrainBenchLayerView(content: GrainBenchContent(
+                    sources: [GrainBenchSource(series: feed.grain)], grainVersion: feed.grainVersion, axis: axis,
+                    style: Self.style(lane), crosshairX: crosshair.x,
+                    crosshairMarkY: crosshair.computer == lane.id ? lane.lineY - lane.top : nil, nowX: endX))
+                    .frame(width: scene.width, height: lane.height)
+                    .offset(y: lane.top)
+            }
+        }
+        .frame(width: scene.width, height: contentHeight, alignment: .topLeading)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    /// Five strata under the lane's line, at the lane's strength.
+    static func style(_ lane: TimelineScene.Lane) -> GrainBenchStyle {
+        var style = GrainBenchStyle.lane(strataTop: lane.lineY - lane.top + TimelineLayout.grainOffset, height: lane.height)
+        style.ownAlpha = alpha(lane.state)
+        return style
+    }
+
+    /// A stopped computer's grain is quieter than a paused one's, and both than a running one's.
+    static func alpha(_ state: ComputerState) -> CGFloat {
+        switch state {
+        case .stopped: 0.45
+        case .paused: 0.6
+        default: 0.8
+        }
+    }
+}
+
 enum TimelineTime {
     static func date(_ ns: Int64) -> Date {
         Date(timeIntervalSince1970: Double(ns) / 1_000_000_000)
+    }
+
+    /// `14:05:09`, for the crosshair's pill.
+    static func clock(_ ns: Int64) -> String {
+        date(ns).formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits))
+    }
+
+    /// A moment as History gives it, in nanoseconds since 1970.
+    static func ns(_ date: Date) -> Int64 {
+        let value = date.timeIntervalSince1970 * 1_000_000_000
+        guard value.isFinite else { return 0 }
+        return Int64(max(min(value, 9.2e18), -9.2e18))
     }
 
     static func text(_ ns: Int64) -> String {
@@ -852,6 +979,9 @@ private struct TimelineBody: View {
     let flags: OverviewFlags
     let railWidth: CGFloat
     let graphWidth: CGFloat
+    let grainAxis: GrainAxis
+    let crosshair: OverviewCrosshair
+    let onClearCrosshair: @MainActor () -> Void
     let setGraphWidth: (CGFloat) -> Void
 
     /// The pick and the receipt being picked, each kept with the history it was made in: a new
@@ -908,7 +1038,7 @@ private struct TimelineBody: View {
                     .frame(width: railWidth, height: TimelineLayout.headerHeight)
                     .background(palette.plane)
                 Hairline(vertical: true)
-                TimelineAxisHeader(scene: scene, viewport: viewport)
+                TimelineAxisHeader(scene: scene, viewport: viewport, crosshair: crosshair)
                     .frame(maxWidth: .infinity)
             }
             .frame(height: TimelineLayout.headerHeight)
@@ -921,7 +1051,8 @@ private struct TimelineBody: View {
                         .frame(height: contentHeight)
                     TimelineGraph(
                         store: store, scene: scene, viewport: viewport, viewportWidth: graphWidth,
-                        contentHeight: contentHeight, selection: selectionBinding, compare: compareBinding,
+                        contentHeight: contentHeight, grainAxis: grainAxis, crosshair: crosshair,
+                        onClearCrosshair: onClearCrosshair, selection: selectionBinding, compare: compareBinding,
                         cardStep: $cardStep, position: $horizontal, focused: $focused)
                         .frame(maxWidth: .infinity)
                         .frame(height: contentHeight)
@@ -1136,6 +1267,7 @@ private struct TimelineBody: View {
 private struct TimelineAxisHeader: View {
     let scene: TimelineScene
     let viewport: TimelineViewport
+    let crosshair: OverviewCrosshair
 
     @Environment(\.palette) private var palette
 
@@ -1143,13 +1275,40 @@ private struct TimelineAxisHeader: View {
         let offset = viewport.x
         let ticks = scene.ticks
         let color = palette.ink2
+        let nowColor = palette.ink3
+        let clay = palette.clay
+        let onClay = palette.e1
+        let endX = scene.width - TimelineLayout.tailEndPad
+        let pillText = crosshair.ns.map { TimelineTime.clock($0) }
         Canvas { context, size in
+            // The crosshair's pill, where it will be drawn: no tick is written under it.
+            var pill: CGRect?
+            if let x = crosshair.x.map({ $0 - offset }), let pillText {
+                let width = CGFloat(pillText.count) * 6.4 + 10
+                pill = CGRect(x: min(max(x - width / 2, 0), size.width - width), y: 4, width: width, height: 16)
+            }
+            let nowX = endX - offset
             for tick in ticks {
                 let x = tick.x - offset
-                guard x > -60, x < size.width + 60 else { continue }
+                guard x > -60, x < size.width + 60, abs(x - nowX) > 34 else { continue }
+                if let pill, pill.insetBy(dx: -30, dy: 0).contains(CGPoint(x: x, y: pill.midY)) { continue }
                 context.draw(
                     Text(verbatim: tick.text).font(.ravineMono(.caption)).foregroundStyle(color),
                     at: CGPoint(x: x, y: size.height / 2), anchor: .center)
+            }
+            // `NOW`, neutral, at the live end.
+            if nowX > -40, nowX < size.width + 40, pill.map({ !$0.insetBy(dx: -24, dy: 0).contains(CGPoint(x: nowX, y: $0.midY)) }) ?? true {
+                context.draw(
+                    Text(verbatim: "NOW").font(.ravineMono(.caption, weight: .medium)).foregroundStyle(nowColor),
+                    at: CGPoint(x: nowX - 2, y: size.height / 2), anchor: .trailing)
+                context.fill(Path(CGRect(x: nowX.rounded(), y: size.height - 6, width: 1, height: 6)), with: .color(nowColor))
+            }
+            if let pill, let pillText, let x = crosshair.x.map({ $0 - offset }) {
+                context.fill(Path(roundedRect: pill, cornerRadius: 3), with: .color(clay))
+                context.draw(
+                    Text(verbatim: pillText).font(.ravineMono(.caption, weight: .medium)).foregroundStyle(onClay),
+                    at: CGPoint(x: pill.midX, y: pill.midY), anchor: .center)
+                context.fill(Path(CGRect(x: x.rounded(), y: pill.maxY, width: 1, height: size.height - pill.maxY)), with: .color(clay))
             }
         }
         .background(palette.canvas)
@@ -1160,8 +1319,8 @@ private struct TimelineAxisHeader: View {
 
 // MARK: - Left column
 
-/// One row per computer, level with its line: its state, its name (a click opens it live), its
-/// network mode, and how many checkpoints it has.
+/// One row per computer, level with its line: its aperture, which carries its state and its
+/// network mode, its name (a click opens it live), and below the name what needs attention.
 private struct TimelineRail: View {
     let store: RavineStore
     let scene: TimelineScene
@@ -1179,6 +1338,32 @@ private struct TimelineRail: View {
     }
 }
 
+/// The alerts of a lane, below the computer's name: amber waits for the owner, carmine was
+/// refused or is wrong. Nothing for a computer that needs nothing.
+struct OverviewLaneAlerts: Equatable {
+    struct Alert: Equatable, Hashable {
+        let tone: AlertChip.Tone
+        let text: String
+    }
+
+    let alerts: [Alert]
+
+    init(summary: FleetComputerSummary?) {
+        guard let summary else {
+            alerts = []
+            return
+        }
+        var list: [Alert] = []
+        if summary.waitingLinkCount > 0 {
+            list.append(Alert(tone: .amber, text: summary.waitingLinkCount == 1 ? "1 link" : "\(summary.waitingLinkCount) links"))
+        }
+        if summary.hasRecentGap { list.append(Alert(tone: .amber, text: "gap")) }
+        if summary.recentRefusedCount > 0 { list.append(Alert(tone: .carmine, text: "\(summary.recentRefusedCount) refused")) }
+        if summary.hasVerifyFailure { list.append(Alert(tone: .carmine, text: "verify")) }
+        alerts = list
+    }
+}
+
 private struct TimelineLaneCell: View {
     let store: RavineStore
     let lane: TimelineScene.Lane
@@ -1188,83 +1373,90 @@ private struct TimelineLaneCell: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        Button {
-            store.openComputer(lane.id)
-        } label: {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    ComputerStatusMark(state: lane.state)
+        let summary = store.fleetSummary.computers.first { $0.id == lane.id }
+        let alerts = OverviewLaneAlerts(summary: summary).alerts
+        HStack(alignment: .center, spacing: 10) {
+            aperture(waiting: summary?.waitingLinkCount ?? 0)
+            Button {
+                store.openComputer(lane.id)
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(verbatim: lane.name)
                         .font(.ravine(.body, weight: .medium))
                         .foregroundStyle(palette.ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Spacer(minLength: 0)
-                    if let flag {
-                        Circle()
-                            .fill(palette.amber)
-                            .frame(width: 6, height: 6)
-                            .help(flag)
+                    if !alerts.isEmpty || originText != nil {
+                        HStack(spacing: 4) {
+                            ForEach(alerts, id: \.self) { alert in
+                                AlertChip(tone: alert.tone, text: alert.text)
+                            }
+                            if let originText {
+                                Text(verbatim: originText)
+                                    .font(.ravineMono(.micro))
+                                    .foregroundStyle(palette.ink3)
+                                    .lineLimit(1)
+                            }
+                        }
                     }
                 }
-                HStack(spacing: 6) {
-                    NetworkModeBadge(mode: lane.networkMode, compact: true)
-                    // The line drawn from the checkpoint a fork was made from says where it
-                    // came from; a fork with no such line says it here.
-                    if let parent = lane.parentCheckpoint,
-                       let label = ForkSource.originLabel(parentCheckpoint: parent, connected: lane.isConnected) {
-                        Text(verbatim: label)
-                            .font(.ravineMono(.small))
-                            .foregroundStyle(palette.ink2)
-                            .lineLimit(1)
-                            .help("Forked from checkpoint #\(parent)")
-                    }
-                    Spacer(minLength: 0)
-                    count
-                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 12)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .help("Open \(lane.name)")
         }
-        .buttonStyle(OverviewRowButtonStyle(selected: selected))
-        .focusEffectDisabled()
-        .frame(height: lane.height)
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .frame(height: lane.height, alignment: .center)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(selected ? palette.activeFill : .clear)
         .overlay(alignment: .bottom) { Hairline(color: palette.line.opacity(0.5)) }
-        .help("Open \(lane.name)")
-        .accessibilityLabel(accessibilityText)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilityText(alerts))
         .accessibilityHint("Opens the computer live")
     }
 
-    private var accessibilityText: String {
-        var parts = [lane.name, lane.state.title, "network \(lane.networkMode.title.lowercased())"]
-        if lane.checkpointsRead { parts.append(lane.checkpointCount == 1 ? "1 checkpoint" : "\(lane.checkpointCount) checkpoints") }
-        if let flag { parts.append(flag) }
-        return parts.joined(separator: ", ")
+    /// The 32pt aperture: hovering opens its chamber; a particle or a kind opens the computer's
+    /// record.
+    @ViewBuilder private func aperture(waiting: Int) -> some View {
+        if let row = store.projection?.computer(lane.id) {
+            let feed = store.feed(lane.id)
+            let id = lane.id
+            ContainmentApertureView(
+                model: ApertureModel(computer: row, profile: feed.aperture, waitingLinkCount: waiting),
+                size: DesignGeometry.Aperture.overviewLaneSize,
+                pulseToken: feed.lastArrival?.pulseToken ?? 0,
+                pulseStratum: feed.lastArrival?.primaryPulseStratum,
+                denialToken: feed.lastArrival?.denialToken ?? 0,
+                opensPreview: true,
+                onJumpToLine: { _ in openRecord(id) },
+                onFilterKind: { _ in openRecord(id) })
+                .frame(width: DesignGeometry.Aperture.overviewLaneSize, height: DesignGeometry.Aperture.overviewLaneSize)
+        } else {
+            Color.clear.frame(width: DesignGeometry.Aperture.overviewLaneSize, height: DesignGeometry.Aperture.overviewLaneSize)
+        }
     }
 
-    /// How many checkpoints the computer has: the timeline's checkpoint mark and the number.
-    @ViewBuilder private var count: some View {
-        if lane.checkpointsFailed {
-            Image(systemName: "exclamationmark.circle")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(palette.ink2)
-                .help("Checkpoints could not be read")
-        } else if lane.checkpointsLoading {
-            BusySpinner(size: 9, color: palette.ink2)
-                .help("Reading checkpoints")
-        } else if lane.checkpointsRead {
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(palette.ink2)
-                    .frame(width: 5, height: 5)
-                Text(verbatim: "\(lane.checkpointCount)")
-                    .font(.ravineMono(.small))
-                    .foregroundStyle(palette.ink2)
-                    .monospacedDigit()
-            }
-            .fixedSize()
-            .help(lane.checkpointCount == 1 ? "1 checkpoint" : "\(lane.checkpointCount) checkpoints")
-        }
+    private func openRecord(_ id: UInt64) {
+        store.openComputer(id)
+        store.selectLens(.record, computer: id)
+    }
+
+    /// The line drawn from the checkpoint a fork was made from says where it came from; a fork
+    /// with no such line says it here.
+    private var originText: String? {
+        guard let parent = lane.parentCheckpoint else { return nil }
+        return ForkSource.originLabel(parentCheckpoint: parent, connected: lane.isConnected)
+    }
+
+    private func accessibilityText(_ alerts: [OverviewLaneAlerts.Alert]) -> String {
+        var parts = [lane.name, lane.state.title, "network \(lane.networkMode.title.lowercased())"]
+        if lane.checkpointsRead { parts.append(lane.checkpointCount == 1 ? "1 checkpoint" : "\(lane.checkpointCount) checkpoints") }
+        parts += alerts.map(\.text)
+        if let flag { parts.append(flag) }
+        return parts.joined(separator: ", ")
     }
 }
 
@@ -1280,6 +1472,9 @@ private struct TimelineGraph: View {
     let viewport: TimelineViewport
     let viewportWidth: CGFloat
     let contentHeight: CGFloat
+    let grainAxis: GrainAxis
+    let crosshair: OverviewCrosshair
+    let onClearCrosshair: @MainActor () -> Void
     @Binding var selection: TimelineSelection?
     @Binding var compare: TimelineCompare?
     @Binding var cardStep: TimelineCardStep
@@ -1289,6 +1484,7 @@ private struct TimelineGraph: View {
     var body: some View {
         ScrollView(.horizontal) {
             ZStack(alignment: .topLeading) {
+                TimelineGrainLanes(store: store, scene: scene, axis: grainAxis, crosshair: crosshair, contentHeight: contentHeight)
                 TimelineHitSurface(
                     scene: scene, viewport: viewport, contentHeight: contentHeight, compare: compare,
                     click: click(at:))
@@ -1362,6 +1558,7 @@ private struct TimelineGraph: View {
             store.openComputer(id)
         case nil:
             selection = nil
+            onClearCrosshair()
         }
     }
 }
@@ -1949,7 +2146,7 @@ private struct TimelinePainter {
                 label.draw(
                     Text(verbatim: text).font(.ravineMono(.caption, weight: lit ? .semibold : .regular))
                         .foregroundStyle(lit ? palette.ink : palette.ink2),
-                    at: CGPoint(x: x, y: node.point.y + (node.isRaised ? -13 : 15)), anchor: .center)
+                    at: CGPoint(x: x, y: node.point.y - (node.isRaised ? 13 : 11)), anchor: .center)
             }
         }
         for origin in scene.origins where lanes.contains(where: { $0.id == origin.lane }) {
@@ -2010,7 +2207,7 @@ private struct TimelineCheckpointCard: View {
             }
         }
         .padding(10)
-        .ravineFloatingPanel()
+        .machinedPopover()
         // Set while the keys are in the card, so the timeline knows to take them back when the
         // card goes.
         .focusedValue(\.timelineCardHasFocus, true)

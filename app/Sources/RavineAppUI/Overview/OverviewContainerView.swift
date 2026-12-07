@@ -4,9 +4,10 @@ import SwiftUI
 
 // MARK: - Overview
 
-/// The first screen (`first-screen-branching-timeline`): the links that wait for the owner,
-/// only while one waits, above the bar that switches between the timeline of every computer and
-/// History.
+/// The first screen (`first-screen-overview-v2`): the links that wait for the owner, only while
+/// one waits, above the timeline of every computer, and History below it on the same screen,
+/// behind a divider that resizes and folds it. Picking a History entry drops a Clay crosshair on
+/// its moment across the timeline.
 struct OverviewContainerView: View {
     let store: RavineStore
     let onOpenNewComputer: () -> Void
@@ -14,6 +15,12 @@ struct OverviewContainerView: View {
     /// True while the timeline shows only the computers that are flagged.
     @State private var flaggedOnly = false
     @State private var gaps = OverviewGapIndex()
+    /// The History entry picked, which the timeline's crosshair follows.
+    @State private var selectedEntryId: HistoryEntry.ID?
+    /// The height History had when the divider was taken hold of.
+    @State private var dragStartHeight: Double?
+    @AppStorage("ravine.overview.historyHeight") private var historyHeight: Double = OverviewSplit.defaultHeight
+    @AppStorage("ravine.overview.historyCollapsed") private var historyCollapsed = false
 
     @Environment(\.palette) private var palette
 
@@ -22,34 +29,53 @@ struct OverviewContainerView: View {
         let flags = OverviewFlags(store: store, gaps: gaps)
         // History's filters are the store's, so they outlast this view while a computer is open.
         @Bindable var store = store
+        let selected = selectedEntryId.flatMap { id in store.visibleHistory.first { $0.id == id } }
 
         VStack(spacing: 0) {
             if !links.isEmpty {
                 OverviewAsksStrip(store: store, links: links)
                     .transition(.opacity)
             }
-            OverviewModeBar(
-                store: store, flags: flags, flaggedOnly: $flaggedOnly,
-                historyCategories: $store.historyCategories, historyComputers: $store.historyComputers,
-                onOpenNewComputer: onOpenNewComputer)
+            OverviewTimelineBar(store: store, flags: flags, flaggedOnly: $flaggedOnly, onOpenNewComputer: onOpenNewComputer)
             Hairline()
             // Shown only once the engine's first state is in: before it, the window shows the wait
             // for the engine instead of Overview.
-            Group {
-                switch store.overviewMode {
-                case .timeline:
+            GeometryReader { geometry in
+                let shown = OverviewSplit.height(historyHeight, total: geometry.size.height)
+                VStack(spacing: 0) {
                     OverviewTimelineView(
                         store: store, flags: flags, gaps: gaps, onlyFlagged: flaggedOnly && !flags.isEmpty,
-                        onOpenNewComputer: onOpenNewComputer)
-                case .history:
-                    OverviewHistoryView(
-                        store: store, categories: store.historyCategories, computers: store.historyComputers)
+                        onOpenNewComputer: onOpenNewComputer,
+                        crosshairNs: selected?.time.map(TimelineTime.ns), crosshairComputer: selected?.computer,
+                        onClearCrosshair: { selectedEntryId = nil })
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    OverviewSplitDivider(collapsed: historyCollapsed) { translation in
+                        let start = dragStartHeight ?? (historyCollapsed ? OverviewSplit.minHeight : shown)
+                        if dragStartHeight == nil { dragStartHeight = start }
+                        let next = OverviewSplit.height(start - Double(translation), total: geometry.size.height)
+                        if historyCollapsed, translation < -OverviewSplit.unfoldDistance { historyCollapsed = false }
+                        if !historyCollapsed { historyHeight = next }
+                    } onEnd: {
+                        dragStartHeight = nil
+                    } onToggle: {
+                        historyCollapsed.toggle()
+                    }
+                    OverviewHistoryBar(
+                        store: store, categories: $store.historyCategories, computers: $store.historyComputers,
+                        collapsed: $historyCollapsed)
+                    if !historyCollapsed {
+                        Hairline()
+                        OverviewHistoryView(
+                            store: store, categories: store.historyCategories, computers: store.historyComputers,
+                            selectedEntryId: $selectedEntryId)
+                            .frame(height: shown)
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .background(palette.canvas)
         .ravineAnimation(Motion.select, value: links.isEmpty)
+        .ravineAnimation(Motion.dock, value: historyCollapsed)
         // The narrowing ends with the last flagged computer, like the pill that asked for it, and
         // never comes back on its own with the next one.
         .onChange(of: flags.isEmpty) { _, empty in
@@ -62,6 +88,114 @@ struct OverviewContainerView: View {
             store.historyComputers.insert(id)
             store.historyFilter = nil
         }
+        // An entry no longer listed is no longer picked.
+        .onChange(of: selected == nil) { _, gone in
+            if gone, selectedEntryId != nil { selectedEntryId = nil }
+        }
+        // The records of running computers are read while Overview shows, so their apertures
+        // and grain follow what they do.
+        .task(id: store.epoch) {
+            while !Task.isCancelled {
+                if OverviewFollow.isVisible { await store.pollFleetRecords(activeOnly: true) }
+                do { try await Task.sleep(for: .seconds(OverviewFollow.pollSeconds)) } catch { return }
+            }
+        }
+        // Each aperture changes on its own when a line leaves its window or the computer goes
+        // idle: one sleep until the first of those moments, never a fixed beat.
+        .task(id: OverviewFollow.apertureClockKey(store: store)) {
+            guard let next = OverviewFollow.nextApertureChange(store: store) else { return }
+            let delay = max(0, TimelineAxis.span(GrainBenchClock.nowNs(), next)) / 1_000_000_000
+            do { try await Task.sleep(for: .seconds(delay + 0.01)) } catch { return }
+            let now = GrainBenchClock.nowNs()
+            for c in store.projection?.computers ?? [] {
+                if let due = store.feed(c.id).aperture.nextChangeNs, due <= now {
+                    store.refreshApertureClock(computer: c.id, nowNs: now)
+                }
+            }
+        }
+    }
+}
+
+/// What keeps Overview's apertures and grain current while it shows.
+@MainActor
+enum OverviewFollow {
+    static let pollSeconds: Double = 4
+
+    /// Whether the window shows Overview on screen; with no window yet, it is taken to.
+    static var isVisible: Bool {
+        NSApp.mainWindow?.occlusionState.contains(.visible) ?? true
+    }
+
+    /// Changes whenever any computer's next aperture change does.
+    static func apertureClockKey(store: RavineStore) -> [Int64] {
+        (store.projection?.computers ?? []).map { store.feed($0.id).aperture.nextChangeNs ?? -1 }
+    }
+
+    /// The first moment any computer's aperture changes on its own.
+    static func nextApertureChange(store: RavineStore) -> Int64? {
+        (store.projection?.computers ?? []).compactMap { store.feed($0.id).aperture.nextChangeNs }.min()
+    }
+}
+
+// MARK: - Split
+
+/// How tall History is below the timeline: as the owner left it, held so the timeline keeps
+/// room for a lane or two and History for a few rows.
+enum OverviewSplit {
+    static let defaultHeight: Double = 260
+    static let minHeight: Double = 112
+    /// The timeline keeps at least this much above the divider.
+    static let minTimeline: Double = 160
+    static let barHeight: CGFloat = 30
+    static let dividerHeight: CGFloat = 8
+    /// How far up a folded History must be dragged to unfold.
+    static let unfoldDistance: CGFloat = 24
+
+    static func height(_ wanted: Double, total: CGFloat) -> Double {
+        let room = Double(total) - minTimeline - Double(barHeight + dividerHeight)
+        let high = max(minHeight, room)
+        return min(max(wanted.isFinite ? wanted : defaultHeight, minHeight), high)
+    }
+}
+
+/// The divider between the timeline and History: 8pt to take hold of, a grip at its centre. A
+/// drag resizes History; a double click folds or unfolds it.
+private struct OverviewSplitDivider: View {
+    let collapsed: Bool
+    let onDrag: @MainActor (CGFloat) -> Void
+    let onEnd: @MainActor () -> Void
+    let onToggle: @MainActor () -> Void
+
+    @State private var hovering = false
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        ZStack {
+            palette.e2
+            Hairline(color: palette.lineStrong)
+                .frame(maxHeight: .infinity, alignment: .top)
+            RoundedRectangle(cornerRadius: 1, style: .continuous)
+                .fill(hovering ? palette.ink2 : palette.ink3)
+                .frame(width: 28, height: 2)
+                .accessibilityHidden(true)
+        }
+        .frame(height: OverviewSplit.dividerHeight)
+        .contentShape(Rectangle())
+        .onHover { inside in
+            hovering = inside
+            if inside { NSCursor.resizeUpDown.set() } else { NSCursor.arrow.set() }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { onDrag($0.translation.height) }
+                .onEnded { _ in onEnd() })
+        .onTapGesture(count: 2) { onToggle() }
+        .ravineAnimation(Motion.hover, value: hovering)
+        .help(collapsed ? "Drag up to show History" : "Drag to resize History")
+        .accessibilityElement()
+        .accessibilityLabel("History divider")
+        .accessibilityValue(collapsed ? "Hidden" : "Shown")
+        .accessibilityAction(named: collapsed ? "Show History" : "Hide History") { onToggle() }
     }
 }
 
@@ -327,75 +461,95 @@ struct OverviewNameTag: View {
     }
 }
 
-// MARK: - Mode bar
+// MARK: - Bars
 
-/// `Timeline | History`, and beside it what narrows the mode shown.
-private struct OverviewModeBar: View {
+/// Above the timeline: what narrows it, how many computers there are, and a new one.
+private struct OverviewTimelineBar: View {
     let store: RavineStore
     let flags: OverviewFlags
     @Binding var flaggedOnly: Bool
-    @Binding var historyCategories: Set<HistoryCategory>
-    @Binding var historyComputers: Set<UInt64>
     let onOpenNewComputer: () -> Void
 
     @Environment(\.palette) private var palette
 
     var body: some View {
         HStack(spacing: 8) {
-            SlidingControl(
-                options: OverviewModeOption.all,
-                selection: Binding(
-                    get: { OverviewModeOption(mode: store.overviewMode) },
-                    set: { store.overviewMode = $0.mode }),
-                title: { $0.mode.title },
-                compact: true)
-            switch store.overviewMode {
-            case .timeline: timelineControls
-            case .history: historyControls
+            Text("Timeline")
+                .font(.ravine(.small, weight: .semibold))
+                .foregroundStyle(palette.ink)
+            if !flags.isEmpty {
+                FilterPill(title: "Flagged", count: flags.count, isSelected: flaggedOnly) {
+                    flaggedOnly.toggle()
+                }
+                .help(flaggedOnly ? "Show every computer" : "Show flagged computers only")
+            }
+            Spacer(minLength: 8)
+            let count = store.projection?.computers.count ?? 0
+            if count > 0 {
+                Text(verbatim: count == 1 ? "1 computer" : "\(count) computers")
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.ink2)
+                    .lineLimit(1)
+                    .fixedSize()
+                ActionButton(title: "New computer", symbol: "plus", role: .ghost, size: .compact) {
+                    onOpenNewComputer()
+                }
             }
         }
         .padding(.horizontal, OverviewLayout.gutter)
         .frame(height: OverviewLayout.barHeight)
         .background(palette.plane)
     }
-
-    @ViewBuilder private var timelineControls: some View {
-        if !flags.isEmpty {
-            FilterPill(title: "Flagged", count: flags.count, isSelected: flaggedOnly) {
-                flaggedOnly.toggle()
-            }
-            .help(flaggedOnly ? "Show every computer" : "Show flagged computers only")
-        }
-        Spacer(minLength: 8)
-        let count = store.projection?.computers.count ?? 0
-        if count > 0 {
-            Text(verbatim: count == 1 ? "1 computer" : "\(count) computers")
-                .font(.ravine(.small))
-                .foregroundStyle(palette.ink2)
-                .lineLimit(1)
-                .fixedSize()
-            ActionButton(title: "New computer", symbol: "plus", role: .ghost, size: .compact) {
-                onOpenNewComputer()
-            }
-        }
-    }
-
-    @ViewBuilder private var historyControls: some View {
-        HistoryFilterBar(store: store, categories: $historyCategories, computers: $historyComputers)
-        // Said in the bar, where it never moves the list under the pointer.
-        if store.historyIsPartial {
-            StatusBadge(text: "May be incomplete", mono: false)
-                .help("History may be missing some entries")
-        }
-    }
 }
 
-/// `OverviewMode` as the sliding control takes it.
-private struct OverviewModeOption: Hashable, Identifiable {
-    let mode: OverviewMode
-    var id: OverviewMode { mode }
+/// History's bar, right under the divider: its name and count, its filters, whether it may be
+/// incomplete, and the fold.
+private struct OverviewHistoryBar: View {
+    let store: RavineStore
+    @Binding var categories: Set<HistoryCategory>
+    @Binding var computers: Set<UInt64>
+    @Binding var collapsed: Bool
 
-    static let all = OverviewMode.allCases.map(OverviewModeOption.init(mode:))
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let count = store.visibleHistory.count { entry in
+            (categories.isEmpty || categories.contains(entry.category))
+                && (computers.isEmpty || entry.computer.map(computers.contains) == true)
+        }
+        HStack(spacing: 8) {
+            Text("History")
+                .font(.ravine(.small, weight: .semibold))
+                .foregroundStyle(palette.ink)
+            Text(verbatim: "\(count)")
+                .font(.ravineMono(.small))
+                .monospacedDigit()
+                .foregroundStyle(palette.ink3)
+            HistoryFilterBar(store: store, categories: $categories, computers: $computers)
+            // Said in the bar, where it never moves the list under the pointer.
+            if store.historyIsPartial {
+                StatusBadge(text: "May be incomplete", mono: false)
+                    .help("History may be missing some entries")
+            }
+            Button {
+                collapsed.toggle()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(palette.ink2)
+                    .rotationEffect(.degrees(collapsed ? 180 : 0))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(OverviewRowButtonStyle(radius: Metrics.Radius.badge))
+            .focusEffectDisabled()
+            .help(collapsed ? "Show History" : "Hide History")
+            .accessibilityLabel(collapsed ? "Show History" : "Hide History")
+        }
+        .padding(.horizontal, OverviewLayout.gutter)
+        .frame(height: OverviewSplit.barHeight)
+        .background(palette.plane)
+    }
 }
 
 // MARK: - History filters
@@ -519,7 +673,7 @@ private struct HistoryFilterBar: View {
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: OverviewLayout.barHeight)
+        .frame(height: OverviewSplit.barHeight)
     }
 }
 
@@ -618,16 +772,12 @@ private struct HistoryFilterChoices: View {
     @State private var highlighted: HistoryFilterItem?
     @FocusState private var fieldFocused: Bool
 
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.palette) private var palette
 
-    private static let rowHeight: CGFloat = 28
+    private static let rowHeight: CGFloat = DesignTokens.Layout.rowHeight
 
-    /// The quietest ink in the popover. `ink3` holds its contrast only on an opaque surface;
-    /// over Liquid Glass, whatever shows through can lower it, so the quiet text takes `ink2`.
-    private var quietInk: Color {
-        OverviewPopoverSurface.isGlass(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) ? palette.ink2 : palette.ink3
-    }
+    /// The quietest ink in the popover, on its opaque raised surface.
+    private var quietInk: Color { palette.ink2 }
 
     var body: some View {
         let needle = query.trimmingCharacters(in: .whitespaces)
@@ -907,20 +1057,13 @@ private struct OverviewRowButtonBody: View {
 
 // MARK: - Popover surface
 
-/// The surface under a popover's content. On macOS 26 a popover is Liquid Glass of its own, and
-/// an opaque fill would cover it; the fill stays on macOS 15, and when the person asked the Mac to
-/// reduce transparency or increase contrast, where the popover is opaque.
+/// The surface under a popover's content: the opaque raised surface of a machined popover, so
+/// no glass shows inside the window, whatever the system draws around it.
 struct OverviewPopoverSurface: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.palette) private var palette
 
-    /// Whether the popover shows the system's Liquid Glass rather than the opaque fill.
-    static func isGlass(reduceTransparency: Bool, highContrast: Bool) -> Bool {
-        RavineGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: highContrast)
-    }
-
     func body(content: Content) -> some View {
-        content.background(Self.isGlass(reduceTransparency: reduceTransparency, highContrast: palette.highContrast) ? Color.clear : palette.elevated)
+        content.background(palette.e3.padding(-40))
     }
 }
 

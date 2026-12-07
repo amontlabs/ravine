@@ -3,29 +3,39 @@ import RavineAppCore
 import RavineClient
 import SwiftUI
 
-/// A computer's checkpoints on one line, oldest at the left, the live end at the right. The open
-/// receipt is an amber region on the line, edited in place:
+/// A computer's grain bench (`mac-app-design-v3`): 58pt across the workspace, its checkpoints on
+/// a rail at the top, the five strata of its record below them across its whole time, those of
+/// the computers it was forked from at the left, and the open receipt held between two Clay
+/// calipers, edited in place:
 ///
 /// - A click on a checkpoint `#B` opens the receipt that ends at `#B`; a Shift-click opens the
 ///   receipt from the last node clicked to `#B`.
-/// - A drag along the line from anywhere outside the region sweeps out a new receipt, node to node.
-/// - A drag on either edge of the region moves that end; past the other end, the two swap.
-/// - A drag inside the region slides it whole, one checkpoint at a time, keeping its width.
-/// - A drag let go of far above or below the line changes nothing, and so does one cancelled by
-///   Escape or by the checkpoints changing under it.
-/// - The mark below the line at the left of a fork is the checkpoint it was made from, on its
-///   base computer.
-/// - After a restore, checkpoints off the active lineage rise above the track, the current
-///   checkpoint is ringed, and the dashed live tail runs from it.
-/// - `+` saves a checkpoint; `Live` goes back to the computer live.
+/// - A drag from anywhere outside the calipers sweeps out a new receipt, node to node.
+/// - A drag on either caliper (within 6.5pt) moves that end; past the other end, the two swap.
+/// - A drag between the calipers slides the receipt whole, one checkpoint at a time.
+/// - A drag let go of far above or below the bench changes nothing, and so does one cancelled
+///   by Escape or by the checkpoints changing under it.
+/// - Pointing at the bench shows the timing needle and the time under it in the left cap.
+/// - A lens other than Record dims every stratum but the one it reads.
+///
+/// The left cap holds the computer's aperture, live or of the receipt, and what the bench
+/// shows; the right cap the actions of what is shown.
 struct CheckpointSpineView: View {
     let store: RavineStore
     let computer: ComputerRow
     let scope: ComputerScope
+    /// The lens shown; the store's lens of the computer when nil.
+    var activeLens: ComputerLens? = nil
+    /// Opens a line of the record, from a particle of the aperture or a click in a stratum.
+    var onJumpToLine: (@MainActor (UInt64) -> Void)? = nil
+    /// Narrows the record to a kind, from the aperture's chamber.
+    var onFilterKind: (@MainActor (ApertureParticleKind) -> Void)? = nil
 
     @State private var hovered: SpineTarget?
-    /// The part of the open region under the pointer, when no drag is on.
+    /// The part of the open receipt under the pointer, when no drag is on.
     @State private var hoverGrip: SpineGrip?
+    /// Where the pointer is across the plot, for the timing needle.
+    @State private var pointerX: CGFloat?
     /// The node last clicked without Shift, and the scope that click opened: a Shift-click
     /// stretches from it only while that scope is still the one shown.
     @State private var anchor: SpineAnchor?
@@ -39,6 +49,11 @@ struct CheckpointSpineView: View {
     @State private var cursor: SpineCursor?
     @State private var showsPicker = false
     @State private var showsCreate = false
+    @State private var showsFork = false
+    @State private var showsRestore = false
+    @State private var showsExport = false
+    /// The width of the whole bench, for its narrow caps.
+    @State private var width: CGFloat = 0
     /// The last resolved checkpoint head for this computer in this history, held across the brief
     /// window where `computer.lastCheckpoint` updates ahead of the checkpoint list refresh.
     @State private var rememberedHead: RememberedSpineHead?
@@ -74,37 +89,29 @@ struct CheckpointSpineView: View {
         } else {
             nil
         }
-        // The widest arrangement that fits: the readout goes first when room is short, then the
-        // picker; whatever is left is clipped to the spine's own frame, never drawn over the bar.
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 4) {
-                track(checkpoints, ancestry: ancestry, minWidth: 96)
-                pickerButton(checkpoints)
-                SpineReadout(
-                    hovered: hovered, preview: drag.flatMap { $0.isHeld ? $0.preview : nil }, scope: scope,
-                    ancestry: ancestry, computer: computer, store: store)
-                    // Its ideal width is fixed, so what it says on hover never changes which
-                    // arrangement fits.
-                    .frame(minWidth: 140, idealWidth: 140, maxWidth: 220, alignment: .leading)
-                Spacer(minLength: 0)
-                createButton
-                liveButton
-            }
-            HStack(spacing: 4) {
-                track(checkpoints, ancestry: ancestry, minWidth: 72)
-                pickerButton(checkpoints)
-                Spacer(minLength: 0)
-                createButton
-                liveButton
-            }
-            HStack(spacing: 4) {
-                track(checkpoints, ancestry: ancestry, minWidth: 40)
-                createButton
-                liveButton
-            }
+        let narrow = width > 0 && width < DesignTokens.Layout.narrowBreakpoint
+
+        HStack(spacing: 0) {
+            SpineLeftCap(
+                store: store, computer: computer, scope: scope, readout: readout(checkpoints: checkpoints),
+                onJumpToLine: onJumpToLine, onFilterKind: onFilterKind)
+                .frame(width: narrow ? DesignTokens.Layout.spineLeftCapNarrowWidth : DesignTokens.Layout.spineLeftCapWidth)
+            Hairline(vertical: true)
+            plot(checkpoints, ancestry: ancestry)
+                .frame(minWidth: 80, maxWidth: .infinity)
+                .layoutPriority(1)
+            Hairline(vertical: true)
+            rightCap(checkpoints)
+                .fixedSize(horizontal: true, vertical: false)
         }
+        .frame(height: DesignTokens.Layout.spineHeight)
+        .background(palette.e0)
+        .overlay(alignment: .bottom) { Hairline() }
         .clipped()
-        // On the container, so `+N` opens the picker in every arrangement.
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { new in
+            if abs(new - width) > 0.5 { width = new }
+        }
+        // On the container, so `+N` in the plot and the picker in the cap open the same list.
         .popover(isPresented: $showsPicker, arrowEdge: .bottom) {
             SpinePicker(store: store, computer: computer, checkpoints: checkpoints, ancestry: ancestry) { showsPicker = false }
         }
@@ -124,17 +131,30 @@ struct CheckpointSpineView: View {
             drag = nil
             escapeMonitor.stop()
             hoverGrip = nil
+            pointerX = nil
             pointCursor(nil)
         }
     }
 
-    private func track(_ checkpoints: [CheckpointRow], ancestry: SpineAncestry, minWidth: CGFloat) -> some View {
+    // MARK: Plot
+
+    private func plot(_ checkpoints: [CheckpointRow], ancestry: SpineAncestry) -> some View {
         GeometryReader { geometry in
             let layout = SpineLayout(width: geometry.size.width, count: checkpoints.count, origin: computer.parentCheckpoint)
-            ZStack(alignment: .leading) {
-                canvas(checkpoints: checkpoints, ancestry: ancestry, layout: layout)
+            let line = SpineLine(layout: layout, checkpoints: checkpoints, base: computer.parentCheckpoint, ancestry: ancestry)
+            let bench = SpineBench(store: store, computer: computer, line: line, width: geometry.size.width)
+            ZStack(alignment: .topLeading) {
+                GrainBenchLayerView(content: benchContent(bench, line: line))
+                    .frame(width: geometry.size.width, height: DesignTokens.Layout.spineHeight)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                SpineScale(bench: bench, line: line)
+                    .frame(width: geometry.size.width, height: DesignTokens.Layout.spineHeight)
+                    .allowsHitTesting(false)
+                canvas(checkpoints: checkpoints, ancestry: ancestry, line: line, bench: bench)
+                    .frame(width: geometry.size.width, height: DesignTokens.Layout.spineHeight)
                 if layout.hiddenCount > 0 {
-                    // Its own slot at the left of the line, which no node uses.
+                    // Its own slot at the left of the rail, which no node uses.
                     let label = layout.hiddenCount == 1 ? "1 earlier checkpoint" : "\(layout.hiddenCount) earlier checkpoints"
                     Button {
                         showsPicker = true
@@ -144,28 +164,52 @@ struct CheckpointSpineView: View {
                     }
                     .buttonStyle(ActionButtonStyle(role: .ghost, compact: true))
                     .focusEffectDisabled()
-                    .frame(width: layout.overflowWidth - 4)
+                    .frame(width: layout.overflowWidth - 4, height: SpineBench.railHeight)
                     .help(label)
                     .accessibilityLabel(label)
                 }
             }
         }
-        // As wide as the checkpoints need, so the readout keeps the rest.
-        .frame(minWidth: minWidth, maxWidth: max(minWidth, SpineLayout.idealWidth(count: checkpoints.count, origin: computer.parentCheckpoint)))
-        .frame(height: WorkspaceMetrics.barHeight)
-        .layoutPriority(1)
+        .frame(height: DesignTokens.Layout.spineHeight)
     }
 
-    private func pickerButton(_ checkpoints: [CheckpointRow]) -> some View {
-        IconButton(symbol: "arrow.left.and.right", title: "Pick a receipt", compact: true, isOn: showsPicker) {
-            showsPicker.toggle()
+    /// What the grain bench draws: the grain, the lens, the calipers of the receipt shown or
+    /// being dragged, and the needle under the pointer.
+    private func benchContent(_ bench: SpineBench, line: SpineLine) -> GrainBenchContent {
+        let held = drag.flatMap { $0.isHeld ? $0 : nil }
+        let shown = SpineDrag.shown(held, scope: scope)
+        let caliper = line.region(of: shown).flatMap { region -> GrainCaliper? in
+            guard line.isShown(region.end) else { return nil }
+            return GrainCaliper(a: line.x(region.start), b: line.x(region.end), isHeld: held != nil)
         }
+        let lens = activeLens ?? store.lens(of: computer.id)
+        return GrainBenchContent(
+            sources: bench.sources, grainVersion: bench.grainVersion, axis: bench.axis, style: .spine,
+            emphasizedStratum: GrainBenchStyle.emphasizedStratum(for: lens),
+            isLive: bench.isLive, liveEndX: bench.liveEndX, caliper: caliper, needleX: pointerX,
+            nowX: bench.isLive ? bench.liveEndX : nil)
     }
 
-    // MARK: Drawing and pointing
+    /// What the left cap says while the pointer is on the bench: the receipt a drag would open,
+    /// the checkpoint pointed at, or the time under the needle.
+    private func readout(checkpoints: [CheckpointRow]) -> SpineCapReadout? {
+        if let preview = drag.flatMap({ $0.isHeld ? $0.preview : nil }) {
+            return SpineCapReadout(title: "Receipt", value: preview.spanText)
+        }
+        if let hovered {
+            let id = hovered.checkpointId
+            let time = WorkspaceScoping.checkpoint(id, store: store).map { WorkspaceFormat.clock(WorkspaceFormat.date(ns: $0.createdAtNs)) }
+            return SpineCapReadout(title: "Checkpoint", value: "#\(id)" + (time.map { " · \($0)" } ?? ""))
+        }
+        guard let x = pointerX, let ns = lastAxis?.time(at: x) else { return nil }
+        return SpineCapReadout(title: "Time", value: WorkspaceFormat.clock(WorkspaceFormat.date(ns: ns)))
+    }
 
-    private func canvas(checkpoints: [CheckpointRow], ancestry: SpineAncestry, layout: SpineLayout) -> some View {
-        let line = SpineLine(layout: layout, checkpoints: checkpoints, base: computer.parentCheckpoint, ancestry: ancestry)
+    /// The axis last drawn, for the readout.
+    @State private var lastAxis: GrainAxis?
+
+    private func canvas(checkpoints: [CheckpointRow], ancestry: SpineAncestry, line: SpineLine, bench: SpineBench) -> some View {
+        let layout = line.layout
         // The open receipt's region, when its end is on the line: only then can it be grabbed.
         let open = line.region(of: scope).flatMap { line.isShown($0.end) ? $0 : nil }
         let held = drag.flatMap { $0.isHeld ? $0 : nil }
@@ -174,14 +218,21 @@ struct CheckpointSpineView: View {
             line: line, shown: shown, hovered: drag == nil ? hovered : nil,
             grip: held?.grip ?? (drag == nil ? hoverGrip : nil), isHeld: held != nil,
             isRunning: computer.state == .running, palette: palette, pixel: 1 / max(displayScale, 1))
-        return Canvas { context, size in
-            picture.draw(in: &context, size: size)
+        return ZStack(alignment: .topLeading) {
+            Canvas { context, size in
+                picture.draw(in: &context, size: size)
+            }
+            .frame(height: SpineBench.railHeight)
+            .allowsHitTesting(false)
+            Color.clear
         }
         .contentShape(Rectangle())
+        .onChange(of: bench.axis, initial: true) { _, axis in lastAxis = axis }
         .onContinuousHover { phase in
             switch phase {
             case .active(let point):
-                hovered = layout.target(at: point.x, checkpoints: checkpoints)
+                hovered = point.y <= SpineBench.railHeight + 4 ? layout.target(at: point.x, checkpoints: checkpoints) : nil
+                if pointerX != point.x { pointerX = point.x }
                 // A drag sets its own cursor until it ends.
                 guard drag == nil else { return }
                 let grip = line.grip(at: point.x, in: open)
@@ -190,12 +241,17 @@ struct CheckpointSpineView: View {
             case .ended:
                 hovered = nil
                 hoverGrip = nil
+                if drag == nil { pointerX = nil }
                 if drag == nil { pointCursor(nil) }
             }
         }
         .onTapGesture { point in
-            guard let target = layout.target(at: point.x, checkpoints: checkpoints) else { return }
-            activate(target, extending: NSEvent.modifierFlags.contains(.shift), checkpoints: checkpoints)
+            if point.y <= SpineBench.railHeight + 4,
+               let target = layout.target(at: point.x, checkpoints: checkpoints) {
+                activate(target, extending: NSEvent.modifierFlags.contains(.shift), checkpoints: checkpoints)
+            } else if point.y >= DesignGeometry.GrainBench.strataTop, point.y < DesignGeometry.GrainBench.scaleTop {
+                jumpToLine(at: point, axis: bench.axis)
+            }
         }
         .gesture(
             DragGesture(minimumDistance: 4)
@@ -206,7 +262,7 @@ struct CheckpointSpineView: View {
                     guard var next = drag ?? SpineDrag.begin(at: value.startLocation.x, on: line, open: open, scope: scope)
                     else { return }
                     if drag == nil { escapeMonitor.start { cancelDrag() } }
-                    // Far above or below the line, the drag is let go of; back near it, it goes on.
+                    // Far above or below the bench, the drag is let go of; back near it, it goes on.
                     next.isOutside = abs(value.translation.height) > SpineLayout.dragBand
                     if !next.isOutside, let position = line.nearest(value.location.x) {
                         next.move(to: position, on: line, scope: scope)
@@ -214,6 +270,7 @@ struct CheckpointSpineView: View {
                         next.follow(line)
                     }
                     if next != drag { drag = next }
+                    if pointerX != value.location.x { pointerX = value.location.x }
                     pointCursor(next.isHeld ? next.cursor : nil)
                 }
                 .onEnded { value in
@@ -225,11 +282,12 @@ struct CheckpointSpineView: View {
                         store.openReceipt(computer: computer.id, span: span)
                         opened = .receipt(span)
                     }
-                    // The pointer may have stopped over an edge or inside the new region.
-                    let inside = value.location.y >= 0 && value.location.y <= WorkspaceMetrics.barHeight
+                    // The pointer may have stopped over a caliper or between the new ones.
+                    let inside = value.location.y >= 0 && value.location.y <= DesignTokens.Layout.spineHeight
                         && value.location.x >= 0 && value.location.x <= layout.width
                     let region = line.region(of: opened).flatMap { line.isShown($0.end) ? $0 : nil }
                     hoverGrip = inside ? line.grip(at: value.location.x, in: region) : nil
+                    pointerX = inside ? value.location.x : nil
                     pointCursor(hoverGrip.map(SpineCursor.init(hovering:)))
                 }
         )
@@ -239,8 +297,8 @@ struct CheckpointSpineView: View {
             if let held = drag, held.takenOn != signature, !held.isCancelled { cancelDrag() }
         }
         .onChange(of: gestureActive) { _, active in
-            // If the canvas is torn down mid-drag (for example by ViewThatFits switching layout),
-            // `onEnded` never runs: clear the stale drag and stop the Escape monitor here.
+            // If the plot is torn down mid-drag, `onEnded` never runs: clear the stale drag and
+            // stop the Escape monitor here.
             if !active, drag != nil {
                 drag = nil
                 escapeMonitor.stop()
@@ -259,7 +317,7 @@ struct CheckpointSpineView: View {
         }
     }
 
-    /// Lets go of the drag under way: the line shows the receipt open again, and letting go of
+    /// Lets go of the drag under way: the bench shows the receipt open again, and letting go of
     /// the pointer opens nothing. False when no drag was left to cancel.
     @discardableResult
     private func cancelDrag() -> Bool {
@@ -269,7 +327,7 @@ struct CheckpointSpineView: View {
         return true
     }
 
-    /// Shows `next` over the line, or the arrow for none. `set` replaces the cursor instead of
+    /// Shows `next` over the bench, or the arrow for none. `set` replaces the cursor instead of
     /// stacking it, so no path can leave one behind; it is set again on each move because AppKit
     /// may put the arrow back as the pointer crosses other views.
     private func pointCursor(_ next: SpineCursor?) {
@@ -281,47 +339,67 @@ struct CheckpointSpineView: View {
         if cursor != next { cursor = next }
     }
 
-    // MARK: Controls
+    /// Opens the line of the stratum clicked nearest the time under the pointer.
+    private func jumpToLine(at point: CGPoint, axis: GrainAxis) {
+        guard let onJumpToLine, let ns = axis.time(at: point.x) else { return }
+        let stratum = min(4, max(0, Int((point.y - DesignGeometry.GrainBench.strataTop) / DesignGeometry.GrainBench.stratumPitch)))
+        let lines = store.feed(computer.id).log.lines.filter { SpineBench.stratum(of: $0) == stratum }
+        let nearest = lines.min { abs(TimelineAxis.span($0.timeNs, ns)) < abs(TimelineAxis.span($1.timeNs, ns)) }
+        if let nearest { onJumpToLine(nearest.seq) }
+    }
+
+    // MARK: Right cap
+
+    @ViewBuilder private func rightCap(_ checkpoints: [CheckpointRow]) -> some View {
+        HStack(spacing: 6) {
+            switch scope {
+            case .live:
+                Text(verbatim: "NOW")
+                    .font(.ravineMono(.small, weight: .medium))
+                    .foregroundStyle(palette.ink3)
+                    .help("The bench ends at the live end")
+                createButton
+            case .receipt(let span):
+                SpineCapButton(title: "Live", symbol: "arrow.uturn.left", isOn: false) {
+                    store.returnToLive(computer: computer.id)
+                }
+                .help("Return to Live")
+                SpineCapButton(title: "Fork", symbol: "arrow.triangle.branch", isOn: showsFork) { showsFork.toggle() }
+                    .popover(isPresented: $showsFork, arrowEdge: .bottom) {
+                        SpineForkPopover(store: store, computer: computer, checkpoint: span.to) { showsFork = false }
+                    }
+                SpineCapButton(title: "Restore", symbol: "arrow.counterclockwise", isOn: showsRestore) { showsRestore.toggle() }
+                    .popover(isPresented: $showsRestore, arrowEdge: .bottom) {
+                        SpineRestorePopover(store: store, computer: computer, checkpoint: span.to) { showsRestore = false }
+                    }
+                SpineCapButton(title: "Export", symbol: "square.and.arrow.up", isOn: showsExport) { showsExport.toggle() }
+                    .popover(isPresented: $showsExport, arrowEdge: .bottom) {
+                        SpineExportPopover(store: store, computer: computer, span: span) { showsExport = false }
+                    }
+            }
+            SpineCapButton(
+                title: checkpoints.isEmpty ? "0" : "\(checkpoints.count)", symbol: "arrow.left.and.right", isOn: showsPicker
+            ) {
+                showsPicker.toggle()
+            }
+            .help("Pick a receipt")
+            .accessibilityLabel("Pick a receipt")
+        }
+        .padding(.horizontal, 10)
+        .frame(maxHeight: .infinity)
+    }
 
     private var createButton: some View {
         let pending = store.underWay(.computer(computer.id), kind: .createCheckpoint) != nil
-        return Button {
+        return SpineCapButton(title: "Checkpoint", symbol: "plus", isOn: showsCreate, isBusy: pending) {
             showsCreate.toggle()
-        } label: {
-            ZStack {
-                Image(systemName: "plus")
-                    .font(.system(size: 11, weight: .semibold))
-                    .opacity(pending ? 0 : 1)
-                if pending { BusySpinner(size: 10) }
-            }
         }
-        .buttonStyle(ActionButtonStyle(role: .ghost, compact: true, iconOnly: true, isOn: showsCreate))
-        .focusEffectDisabled()
         .help(UserAction.Kind.createCheckpoint.title)
         .accessibilityLabel(UserAction.Kind.createCheckpoint.title)
         .accessibilityValue(pending ? "In progress" : "")
         .popover(isPresented: $showsCreate, arrowEdge: .bottom) {
             CreateCheckpointPopover(store: store, computer: computer) { showsCreate = false }
         }
-    }
-
-    private var liveButton: some View {
-        let isLive = scope.isLive
-        return Button {
-            store.returnToLive(computer: computer.id)
-        } label: {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(computer.state == .running ? palette.emerald : palette.ink3)
-                    .frame(width: 6, height: 6)
-                Text("Live")
-            }
-        }
-        .buttonStyle(ActionButtonStyle(role: .ghost, compact: true, isOn: isLive))
-        .focusEffectDisabled()
-        .help(isLive ? "Showing the computer live" : "Return to Live")
-        .accessibilityLabel("Live")
-        .accessibilityAddTraits(isLive ? .isSelected : [])
     }
 
     // MARK: Acting
@@ -380,6 +458,454 @@ struct CheckpointSpineView: View {
         } else {
             store.openReceipt(computer: computer.id, span: ReceiptSpan(endingAt: checkpoints[next].id))
         }
+    }
+}
+
+// MARK: - Bench
+
+/// What the spine's grain bench is drawn from: the computer's own grain and that of the
+/// computers it was forked from, on an axis whose knots are the checkpoints where the rail
+/// places them, so a mark and the checkpoint taken at its moment line up.
+@MainActor
+struct SpineBench {
+    /// The checkpoint rail at the top of the bench.
+    static let railHeight: CGFloat = DesignGeometry.GrainBench.railBottom + 8
+
+    let axis: GrainAxis
+    let sources: [GrainBenchSource]
+    let grainVersion: UInt64
+    let isLive: Bool
+    let liveEndX: CGFloat
+
+    init(store: RavineStore, computer: ComputerRow, line: SpineLine, width: CGFloat) {
+        let feed = store.feed(computer.id)
+        let ancestors = ReceiptCut.ancestors(of: computer.id, store: store)
+        let baseTime = computer.parentCheckpoint.flatMap { WorkspaceScoping.checkpoint($0, store: store)?.createdAtNs }
+        var sources = [GrainBenchSource(series: feed.grain, fromNs: baseTime)]
+        var version = feed.grainVersion
+        var ancestorStart: Int64?
+        for id in ancestors {
+            let parentFeed = store.feed(id)
+            sources.append(GrainBenchSource(series: parentFeed.grain, throughNs: baseTime, isAncestor: true))
+            version = version &* 31 &+ parentFeed.grainVersion
+            if let first = parentFeed.log.lines.first?.timeNs { ancestorStart = min(ancestorStart ?? first, first) }
+        }
+        self.sources = sources
+        grainVersion = version
+        liveEndX = max(SpineLayout.padding, width - DesignGeometry.GrainBench.padRight)
+        isLive = computer.state == .running
+
+        var knots: [GrainKnot] = []
+        let ownStart = feed.log.lines.first?.timeNs
+        let layout = line.layout
+        let firstShownTime: Int64? = line.checkpoints.indices.contains(layout.firstShown)
+            ? line.checkpoints[layout.firstShown].createdAtNs : nil
+        // The left edge: where the computers it was forked from begin, or its own record.
+        let leftTime = [ancestorStart, ownStart, baseTime, firstShownTime].compactMap { $0 }.min()
+        if layout.hiddenCount > 0 {
+            let hiddenLast = line.checkpoints[layout.firstShown - 1].createdAtNs
+            knots.append(GrainKnot(timeNs: hiddenLast, x: line.leftEdgeX))
+        } else if let leftTime {
+            knots.append(GrainKnot(timeNs: leftTime, x: DesignGeometry.GrainBench.padLeft))
+        }
+        if let originX = layout.originX, let baseTime { knots.append(GrainKnot(timeNs: baseTime, x: originX)) }
+        for position in line.shown where position >= 0 {
+            knots.append(GrainKnot(timeNs: line.checkpoints[position].createdAtNs, x: line.x(position)))
+        }
+        if !isLive {
+            // A computer that does not run ends where its record last moved.
+            let lastTime = [feed.log.lines.last?.timeNs, line.checkpoints.last?.createdAtNs].compactMap { $0 }.max()
+            if let lastTime { knots.append(GrainKnot(timeNs: lastTime, x: liveEndX)) }
+        }
+        axis = GrainAxis(knots: knots)
+    }
+
+    /// The stratum of a line, as the bench draws it: models, tools, files, hosts, reports.
+    nonisolated static func stratum(of line: RecordLine) -> Int? {
+        switch EpistemicClassifier.classify(recordLine: line) {
+        case .report: return 4
+        case .fact:
+            switch line.kind {
+            case .modelCall: return 0
+            case .toolCall: return 1
+            case .fileChange: return 2
+            case .hostReached: return 3
+            default: return nil
+            }
+        default: return nil
+        }
+    }
+}
+
+/// The scale under the strata: the time at each checkpoint that has room, and at the live end.
+private struct SpineScale: View {
+    let bench: SpineBench
+    let line: SpineLine
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let top = DesignGeometry.GrainBench.scaleTop
+        var marks: [(x: CGFloat, text: String)] = []
+        var lastX = -CGFloat.infinity
+        for position in line.shown where position >= 0 {
+            let x = line.x(position)
+            guard x - lastX >= 48 else { continue }
+            marks.append((x, WorkspaceFormat.clock(WorkspaceFormat.date(ns: line.checkpoints[position].createdAtNs))))
+            lastX = x
+        }
+        let ink = palette.ink3
+        return Canvas { context, size in
+            for mark in marks where mark.x > 16 && mark.x < size.width - 60 {
+                context.fill(Path(CGRect(x: mark.x.rounded(), y: top, width: 1, height: 2)), with: .color(ink))
+                context.draw(
+                    Text(verbatim: mark.text).font(.ravineMono(.micro)).foregroundStyle(ink),
+                    at: CGPoint(x: mark.x, y: top + 6), anchor: .center)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Left cap
+
+/// What the left cap says while the pointer is on the bench.
+struct SpineCapReadout: Equatable {
+    let title: String
+    let value: String
+}
+
+/// The computer's aperture, live or frozen over the receipt shown, and what the bench shows.
+private struct SpineLeftCap: View {
+    let store: RavineStore
+    let computer: ComputerRow
+    let scope: ComputerScope
+    let readout: SpineCapReadout?
+    let onJumpToLine: (@MainActor (UInt64) -> Void)?
+    let onFilterKind: (@MainActor (ApertureParticleKind) -> Void)?
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let feed = store.feed(computer.id)
+        let model = SpineAperture.model(store: store, computer: computer, scope: scope)
+        HStack(spacing: 8) {
+            ContainmentApertureView(
+                model: model, size: DesignGeometry.Aperture.spineCapSize,
+                pulseToken: scope.isLive ? feed.lastArrival?.pulseToken ?? 0 : 0,
+                pulseStratum: scope.isLive ? feed.lastArrival?.primaryPulseStratum : nil,
+                denialToken: scope.isLive ? feed.lastArrival?.denialToken ?? 0 : 0,
+                opensPreview: true, isInteractive: false,
+                onJumpToLine: onJumpToLine, onFilterKind: onFilterKind)
+                .frame(width: DesignGeometry.Aperture.spineCapSize, height: DesignGeometry.Aperture.spineCapSize)
+            VStack(alignment: .leading, spacing: 3) {
+                if let readout {
+                    Text(readout.title)
+                        .font(.ravine(.micro))
+                        .foregroundStyle(palette.ink3)
+                    Text(verbatim: readout.value)
+                        .font(.ravineMono(.small, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else {
+                    scopeText
+                    if let alert = SpineAlert(feed: feed) {
+                        AlertChip(tone: alert.tone, text: alert.text)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .frame(maxHeight: .infinity)
+    }
+
+    @ViewBuilder private var scopeText: some View {
+        switch scope {
+        case .live:
+            Text("Live")
+                .font(.ravine(.small, weight: .medium))
+                .foregroundStyle(palette.ink)
+        case .receipt(let span):
+            Text(verbatim: span.spanText)
+                .font(.ravineMono(.small, weight: .medium))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+        }
+    }
+}
+
+/// The aperture the left cap shows: live from the computer's feed, or over the receipt's cut.
+@MainActor
+enum SpineAperture {
+    static func model(store: RavineStore, computer: ComputerRow, scope: ComputerScope) -> ApertureModel {
+        switch scope {
+        case .live:
+            let waiting = store.projection?.links.filter { $0.computer == computer.id }.count ?? 0
+            return ApertureModel(computer: computer, profile: store.feed(computer.id).aperture, waitingLinkCount: waiting)
+        case .receipt(let span):
+            let segments: [ReceiptCut.Segment]
+            if case .cut(let cut) = ReceiptCut.of(span: span, computer: computer.id, store: store) {
+                segments = cut.segments
+            } else {
+                segments = []
+            }
+            let slots = ReceiptApertureSlots.compute(
+                segments: segments, computerId: computer.id, toCheckpoint: span.to,
+                log: { store.recordsByComputer[$0]?.value })
+            return ApertureModel(computer: computer, receipt: slots, spanText: span.spanText)
+        }
+    }
+}
+
+/// The one alert the left cap shows beside what the bench shows: a failed check first, then a
+/// refused host, then a gap.
+struct SpineAlert: Equatable {
+    let tone: AlertChip.Tone
+    let text: String
+
+    @MainActor
+    init?(feed: ComputerFeed) {
+        self.init(verifyFailed: feed.verifyFailure != nil, refused: feed.aperture.refusedCount, gap: feed.aperture.hasRecentGap)
+    }
+
+    init?(verifyFailed: Bool, refused: Int, gap: Bool) {
+        if verifyFailed {
+            (tone, text) = (.carmine, "verify")
+        } else if refused > 0 {
+            (tone, text) = (.carmine, "\(refused) refused")
+        } else if gap {
+            (tone, text) = (.amber, "gap")
+        } else {
+            return nil
+        }
+    }
+}
+
+// MARK: - Cap controls
+
+/// A machined button of the caps: a symbol and a short word, pressed while its popover is open.
+private struct SpineCapButton: View {
+    let title: String
+    let symbol: String
+    var isOn = false
+    var isBusy = false
+    let action: @MainActor () -> Void
+
+    @Environment(\.palette) private var palette
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                ZStack {
+                    Image(systemName: symbol)
+                        .font(.system(size: 10, weight: .semibold))
+                        .opacity(isBusy ? 0 : 1)
+                    if isBusy { BusySpinner(size: 9, color: palette.ink2) }
+                }
+                Text(verbatim: title)
+                    .font(.ravine(.small, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(palette.ink)
+            .padding(.horizontal, 8)
+            .frame(height: 24)
+            .contentShape(Rectangle())
+            .machined(isOn ? .pressed : .button, radius: Metrics.Radius.control)
+            .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+    }
+}
+
+/// Forks a new computer from the checkpoint a receipt ends at.
+private struct SpineForkPopover: View {
+    let store: RavineStore
+    let computer: ComputerRow
+    let checkpoint: UInt64
+    let dismiss: () -> Void
+
+    @State private var name = ""
+    @State private var mine: Submission?
+
+    private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var busy: Bool {
+        store.sent(mine)?.isBusy == true || store.actions[.newComputer(name: trimmed)] != nil
+    }
+
+    var body: some View {
+        let sent = store.sent(mine)
+        VStack(alignment: .leading, spacing: 8) {
+            Text(verbatim: "Fork from #\(checkpoint)")
+                .font(.ravine(.body, weight: .medium))
+            RavineTextField(placeholder: "Name of the new computer", text: $name, compact: true, focusOnAppear: true, onSubmit: fork)
+            if let text = sent?.text {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
+            }
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+                ActionButton(title: "Cancel", role: .ghost, size: .compact) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                ActionButton(title: "Fork", role: .primary, size: .compact, isBusy: busy, action: fork)
+                    .disabled(trimmed.isEmpty || !store.connectionState.isLive)
+            }
+        }
+        .padding(12)
+        .frame(width: 280)
+        .background(SpinePopoverSurface())
+        .onChange(of: sent?.isDone == true) { _, done in if done { dismiss() } }
+        .onChange(of: name) { if store.sent(mine)?.isBusy != true { mine = nil } }
+    }
+
+    private func fork() {
+        guard !busy, !trimmed.isEmpty else { return }
+        mine.record(store.submit(
+            .fork(computer: computer.id, checkpoint: checkpoint, name: trimmed), history: store.projection?.history))
+    }
+}
+
+/// Restores the computer to the checkpoint a receipt ends at, after asking.
+private struct SpineRestorePopover: View {
+    let store: RavineStore
+    let computer: ComputerRow
+    let checkpoint: UInt64
+    let dismiss: () -> Void
+
+    @State private var mine: Submission?
+    @Environment(\.palette) private var palette
+
+    private var busy: Bool {
+        store.sent(mine)?.isBusy == true || store.underWay(.computer(computer.id), kind: .restoreCheckpoint) != nil
+    }
+
+    var body: some View {
+        let kind = UserAction.Kind.restoreCheckpoint
+        let sent = store.sent(mine)
+        VStack(alignment: .leading, spacing: 8) {
+            Text(verbatim: "Restore \(computer.name) to #\(checkpoint)?")
+                .font(.ravine(.body, weight: .medium))
+                .fixedSize(horizontal: false, vertical: true)
+            if let consequence = kind.consequence {
+                Text(consequence)
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let text = sent?.text {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
+            }
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+                ActionButton(title: "Cancel", role: .ghost, size: .compact) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                ActionButton(title: "Restore", role: kind.isDestructive ? .destructive : .primary, size: .compact, isBusy: busy) {
+                    guard !busy else { return }
+                    mine.record(store.submit(
+                        .restoreCheckpoint(computer: computer.id, checkpoint: checkpoint), history: store.projection?.history))
+                }
+                .disabled(!store.connectionState.isLive || (!busy && store.computerIsHeld(computer.id)))
+            }
+        }
+        .padding(12)
+        .frame(width: 300)
+        .background(SpinePopoverSurface())
+        .onChange(of: sent?.isDone == true) { _, done in if done { dismiss() } }
+    }
+}
+
+/// Copies the receipt shown, as the engine writes it.
+private struct SpineExportPopover: View {
+    let store: RavineStore
+    let computer: ComputerRow
+    let span: ReceiptSpan
+    let dismiss: () -> Void
+
+    @State private var task: Task<Void, Never>?
+    @State private var working: ExportFormat?
+    @State private var problem: String?
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: "Receipt \(span.spanText)")
+                .font(.ravine(.small, weight: .medium))
+                .foregroundStyle(palette.ink2)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 2)
+            row("Copy Markdown", .markdown)
+            row("Copy JSONL", .jsonl)
+            if let problem {
+                Text(problem)
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.crimsonText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 8)
+            }
+        }
+        .padding(6)
+        .frame(width: 240, alignment: .leading)
+        .background(SpinePopoverSurface())
+        .onDisappear { task?.cancel() }
+    }
+
+    private func row(_ title: String, _ format: ExportFormat) -> some View {
+        Button {
+            copy(format)
+        } label: {
+            HStack(spacing: 8) {
+                Text(title).font(.ravine(.small)).foregroundStyle(palette.ink)
+                Spacer(minLength: 8)
+                if working == format { BusySpinner(size: 10, color: palette.ink2) }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: DesignTokens.Layout.rowHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(OverviewRowButtonStyle(radius: Metrics.Radius.badge))
+        .focusEffectDisabled()
+        .disabled(working != nil || !store.connectionState.isLive)
+    }
+
+    private func copy(_ format: ExportFormat) {
+        guard working == nil else { return }
+        working = format
+        problem = nil
+        let history = store.projection?.history
+        let span = span
+        let id = computer.id
+        task = Task {
+            let result: Result<ExportOutput, ExportFailure>
+            if let from = span.from {
+                result = await store.exportReceiptBetween(
+                    computer: id, from: from, to: span.to, format: format, destPath: nil, history: history)
+            } else {
+                result = await store.exportReceipt(span.to, format: format, destPath: nil, history: history)
+            }
+            guard !Task.isCancelled else { return }
+            working = nil
+            switch result {
+            case .success(.inlineText(let text)):
+                WorkspacePasteboard.copy(text)
+                dismiss()
+            case .success:
+                dismiss()
+            case .failure(let failure):
+                problem = failure.userMessage
+            }
+        }
+    }
+}
+
+/// The opaque machined surface of the bench's popovers.
+private struct SpinePopoverSurface: View {
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Rectangle().fill(palette.e3).padding(-40)
     }
 }
 
@@ -1128,19 +1654,21 @@ struct SpineLine {
             height: 2 * SpineLayout.bandHalfHeight + extraTop)
     }
 
-    /// The part of `region` at `x`: its edges first, so the nodes at its ends trim it, then its
-    /// body. A start the line cannot place has no edge to hold and does not slide.
+    /// The part of `region` at `x`: a caliper within `GrainCaliperHit.tolerance` of the
+    /// checkpoints at its ends, so the nodes at its ends trim it, then the span between them. A
+    /// start the line cannot place has no caliper to hold and does not slide.
     func grip(at x: CGFloat, in region: SpineRegion?) -> SpineGrip? {
         guard let region, isShown(region.end) else { return nil }
-        let left = self.x(region.start) - SpineLayout.bandInset
-        let right = self.x(region.end) + SpineLayout.bandInset
-        let placed = region.start != Self.elsewhere
-        let toRight = abs(x - right)
-        let toLeft = abs(x - left)
-        if toRight <= SpineLayout.edgeReach, !placed || toRight <= toLeft { return .end }
-        if placed, toLeft <= SpineLayout.edgeReach { return .start }
-        if placed, x > left, x < right { return .body }
-        return nil
+        let caliper = GrainCaliper(a: self.x(region.start), b: self.x(region.end))
+        guard region.start != Self.elsewhere else {
+            return abs(x - caliper.b) <= GrainCaliperHit.tolerance ? .end : nil
+        }
+        switch GrainCaliperHit.hit(x: x, caliper: caliper) {
+        case .a: return caliper.a <= caliper.b ? .start : .end
+        case .b: return caliper.a <= caliper.b ? .end : .start
+        case .slide: return .body
+        case .sweep: return nil
+        }
     }
 }
 
@@ -1165,10 +1693,10 @@ struct SpineRegionColors {
     }
 }
 
-/// Draws the spine: a calm active track up to the computer's current checkpoint with a dashed live
-/// tail beyond it, off-branch checkpoints raised above the track after a restore, the receipt as
-/// an amber region with an edge to hold at each end, one mark per checkpoint shaped by how it was
-/// taken, and for a fork the base computer's line below with its checkpoint.
+/// Draws the spine's checkpoint rail: a calm active track up to the computer's current checkpoint
+/// with a dashed live tail beyond it, off-branch checkpoints raised above the track after a
+/// restore, one mark per checkpoint shaped by how it was taken, those inside the receipt drawn
+/// in full ink, and for a fork the base computer's line below with its checkpoint.
 private struct SpinePicture {
     let line: SpineLine
     /// The receipt to show: the open one, or what a drag would open.
@@ -1199,9 +1727,8 @@ private struct SpinePicture {
             drawOffBranchConnectors(centerY: centerY, in: &context)
         }
 
+        // The receipt's calipers are the grain bench's; the rail lights the nodes inside them.
         let region = line.region(of: shown).flatMap { line.isShown($0.end) ? $0 : nil }
-        let regionBand = region.map { line.band($0, centerY: centerY) }
-        if let region, let regionBand { drawRegion(region, rect: regionBand, in: &context) }
 
         if let originX = layout.originX {
             drawOrigin(
@@ -1213,8 +1740,6 @@ private struct SpinePicture {
                 checkpoints[index], at: index, x: layout.x(index), region: region,
                 centerY: centerY, offBranchY: offBranchY, in: &context)
         }
-
-        if let region, let regionBand { drawPlayhead(x: line.x(region.end), band: regionBand, in: &context) }
     }
 
     /// The active track up to the computer's current checkpoint, then dashed on to the live end.
@@ -1272,44 +1797,6 @@ private struct SpinePicture {
             paths,
             with: .color(palette.lineStrong),
             style: StrokeStyle(lineWidth: 1, lineCap: .round, lineJoin: .round))
-    }
-
-    /// The region: a wash with a hairline edge, brighter while held, and a grip bar on each side.
-    private func drawRegion(_ region: SpineRegion, rect: CGRect, in context: inout GraphicsContext) {
-        let shape = Path(roundedRect: rect, cornerRadius: Metrics.Radius.badge, style: .continuous)
-        let colors = SpineRegionColors(palette: palette, body: grip == .body, isHeld: isHeld)
-        for fill in colors.fills {
-            context.fill(shape, with: .color(fill.color))
-        }
-        context.stroke(shape, with: .color(colors.edge.color), lineWidth: colors.edgeWidth)
-        if region.start != SpineLine.elsewhere {
-            drawHandle(x: rect.minX, centerY: rect.midY, isActive: grip == .start, in: &context)
-        }
-        drawHandle(x: rect.maxX, centerY: rect.midY, isActive: grip == .end, in: &context)
-    }
-
-    /// A rounded bar standing on an edge of the region, taller and with a halo when it is the one
-    /// under the pointer or held.
-    private func drawHandle(x: CGFloat, centerY: CGFloat, isActive: Bool, in context: inout GraphicsContext) {
-        if isActive {
-            let halo = CGRect(x: x - 5, y: centerY - 11, width: 10, height: 22)
-            context.fill(Path(roundedRect: halo, cornerRadius: 5, style: .continuous), with: .color(palette.amber.opacity(isHeld ? 0.3 : 0.2)))
-        }
-        let width: CGFloat = isActive ? 4 : 3
-        let height: CGFloat = isActive ? 18 : 12
-        let bar = CGRect(x: x - width / 2, y: centerY - height / 2, width: width, height: height)
-        context.fill(Path(roundedRect: bar, cornerRadius: width / 2, style: .continuous), with: .color(isActive ? palette.amber : palette.amber.opacity(0.8)))
-    }
-
-    /// A small amber cap above the region's last checkpoint: the receipt ends there.
-    private func drawPlayhead(x: CGFloat, band: CGRect, in context: inout GraphicsContext) {
-        let tipY = max(4, band.minY - 1)
-        var cap = Path()
-        cap.move(to: CGPoint(x: x - 3.5, y: tipY - 4))
-        cap.addLine(to: CGPoint(x: x + 3.5, y: tipY - 4))
-        cap.addLine(to: CGPoint(x: x, y: tipY))
-        cap.closeSubpath()
-        context.fill(cap, with: .color(palette.amber))
     }
 
     /// The base computer's line, passing under the track, its checkpoint as a dot on it, and the

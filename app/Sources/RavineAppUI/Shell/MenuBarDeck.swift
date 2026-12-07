@@ -12,7 +12,6 @@ struct MenuBarDeck: View {
 
     @Environment(\.openWindow) private var openWindow
     @Environment(\.palette) private var palette
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private static let width: CGFloat = 340
     private static let linkLimit = 4
@@ -20,7 +19,7 @@ struct MenuBarDeck: View {
 
     var body: some View {
         let links = store.projection?.links ?? []
-        let peers = store.peerComputers
+        let peers = store.fleetSummary.computers
 
         VStack(alignment: .leading, spacing: 0) {
             connection
@@ -59,15 +58,10 @@ struct MenuBarDeck: View {
             .padding(6)
         }
         .frame(width: Self.width)
-        // On macOS 26 the menu bar window is glass of its own: an opaque fill would hide it.
-        .background(usesSystemGlass ? Color.clear : palette.elevated)
+        .background(palette.e2)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(RavineAccessibilityID.menuBarDeck)
         .accessibilityLabel("Ravine")
-    }
-
-    private var usesSystemGlass: Bool {
-        RavineGlass.isEnabled(reduceTransparency: reduceTransparency, highContrast: palette.highContrast)
     }
 
     private var connection: some View {
@@ -99,7 +93,7 @@ struct MenuBarDeck: View {
     }
 
     @ViewBuilder
-    private func computers(_ peers: [ComputerRow]) -> some View {
+    private func computers(_ peers: [FleetComputerSummary]) -> some View {
         if store.projection == nil {
             Text("Ravine is waiting for the engine.")
                 .font(.ravine(.small))
@@ -217,7 +211,7 @@ private struct DeckLinkRow: View {
 /// destructive action asks in the row before anything is sent.
 private struct DeckComputerRow: View {
     let store: RavineStore
-    let computer: ComputerRow
+    let computer: FleetComputerSummary
     let open: @MainActor () -> Void
 
     /// The destructive action that waits for a confirmation in this row.
@@ -232,21 +226,19 @@ private struct DeckComputerRow: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 2) {
                 HStack(spacing: 8) {
-                    ComputerStatusMark(state: computer.state)
+                    ShellAperture(store: store, computer: computer)
                     Text(computer.name)
                         .font(.ravine(.body, weight: .medium))
                         .foregroundStyle(palette.ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    if !store.pendingLinks(computer: id).isEmpty { WaitingDot() }
+                    ShellComputerAlerts(computer: computer)
                 }
                 Spacer(minLength: 8)
-                NetworkModeBadge(mode: computer.networkMode, compact: true)
-                    .padding(.trailing, 4)
                 if busy {
                     EngineBusyMark(connected: store.connectionState.isConnected, size: 10, color: palette.ink2)
                         .frame(width: Metrics.compactHeight, height: Metrics.compactHeight)
-                        .help(store.computerBusyTitle(computer))
+                        .help(store.projection?.computer(id).map(store.computerBusyTitle) ?? "Changing computer")
                 } else if store.connectionState.isLive, asking == nil {
                     switch computer.state {
                     case .stopped:
