@@ -236,9 +236,16 @@ private struct Table: NSViewRepresentable {
             if before?.reveal != next.reveal || (before != nil && selectedLine != next.selection && next.selection != nil) {
                 revealPending = true
             }
+            var flushedDuringDeactivation = false
+            if !next.isActive && updates.isLiveScrolling {
+                if let incoming = updates.endScroll(), before?.model.version == next.model.version {
+                    apply(incoming)
+                    flushedDuringDeactivation = true
+                }
+            }
             if before?.model.version != next.model.version, let incoming = updates.receive(next.model) {
                 apply(incoming)
-            } else if !updates.isLiveScrolling {
+            } else if !flushedDuringDeactivation, !updates.isLiveScrolling {
                 syncing { syncSelection() }
             }
             if before?.palette != next.palette || before?.failedFrom != next.failedFrom {
@@ -307,6 +314,7 @@ private struct Table: NSViewRepresentable {
                             table.insertRows(at: IndexSet(integersIn: 0..<inserted), withAnimation: [])
                         }
                         table.endUpdates()
+                        table.tile()
                         syncSelection()
                         let y = viewport.prepend(inserted, originY: origin.y, inset: inset)
                         scrollClip(to: NSPoint(x: origin.x, y: y))

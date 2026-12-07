@@ -174,22 +174,6 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     }
 
     @ViewBuilder
-    private func computerDock(_ computer: ComputerRow) -> some View {
-        let host = DockHost.computer(computer.id)
-        if let content = shell.dock(for: host) {
-            DockColumn(host: host, content: content) {
-                switch content {
-                case .boundary:
-                    BoundaryDockContent(store: store, shell: shell, computer: computer)
-                case .secrets(let returns):
-                    SecretsDockContent(store: store, shell: shell, host: host,
-                                       backToComputer: returns ? computer.name : nil)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
     private var panelLayer: some View {
         switch shell.panel {
         case .newComputer:
@@ -251,8 +235,9 @@ private struct TopBar: View {
                 ComputerSwitcher(store: store, shell: shell, computer: active)
             }
             waitingPill(fleet, activeId: activeId)
+            recorderBehindPill(fleet)
             Spacer(minLength: 8)
-            trailingControls(active: active)
+            trailingControls(fleet: fleet, active: active)
         }
         .padding(.leading, isFullScreen ? 12 : leadingChromeInset)
         .padding(.trailing, 10)
@@ -291,27 +276,53 @@ private struct TopBar: View {
 
     @ViewBuilder
     private func waitingPill(_ fleet: FleetSummary, activeId: UInt64?) -> some View {
-        let links = fleet.totalWaitingLinks
-        let otherPeers = activeId.map { fleet.otherPeersWaitingCount(excluding: $0) } ?? 0
-        if links > 0 || otherPeers > 0 {
-            Button(action: openOverview) {
-                AlertChip(tone: .amber, text: links > 0 ? "\(links) waiting" : "\(otherPeers)")
+        if let activeId {
+            let otherLinks = fleet.computers
+                .filter { $0.id != activeId }
+                .reduce(0) { $0 + $1.waitingLinkCount }
+            let otherPeers = fleet.otherPeersWaitingCount(excluding: activeId)
+            if otherLinks > 0 || otherPeers > 0 {
+                let text = otherLinks > 0 ? "\(otherLinks) waiting" : "\(otherPeers) waiting"
+                let spoken = otherLinks > 0
+                    ? (otherLinks == 1 ? "1 link waiting on another computer" : "\(otherLinks) links waiting on other computers")
+                    : (otherPeers == 1 ? "1 other computer needs attention" : "\(otherPeers) other computers need attention")
+                Button(action: openOverview) {
+                    AlertChip(tone: .amber, text: text)
+                }
+                .buttonStyle(.plain)
+                .help("Open Overview")
+                .accessibilityLabel(spoken)
+                .accessibilityIdentifier(RavineAccessibilityID.topBarWaiting)
+                .tracedTopBarFrame(RavineAccessibilityID.topBarWaiting)
             }
-            .buttonStyle(.plain)
-            .help("Open Overview")
-            .accessibilityLabel(links > 0 ? "\(links) links waiting" : "\(otherPeers) computers need attention")
-            .accessibilityIdentifier(RavineAccessibilityID.topBarWaiting)
-            .tracedTopBarFrame(RavineAccessibilityID.topBarWaiting)
         }
     }
 
-    private func trailingControls(active: FleetComputerSummary?) -> some View {
+    @ViewBuilder
+    private func recorderBehindPill(_ fleet: FleetSummary) -> some View {
+        if fleet.recorderState == .behind {
+            let text: String = if let lag = fleet.recorderLag, lag > 0 {
+                "Recorder behind · \(lag)"
+            } else {
+                "Recorder behind"
+            }
+            AlertChip(tone: .amber, text: text)
+                .help("The recorder is catching up with engine events.")
+        }
+    }
+
+    private func trailingControls(fleet: FleetSummary, active: FleetComputerSummary?) -> some View {
         let host = shell.currentDockHost(for: store)
-        let count = store.projection?.secrets.count ?? 0
+        let count = fleet.secretCount
 
         return HStack(spacing: 6) {
             if let active, let alias = active.sshAlias {
-                ShellCopyPill(text: "ssh \(alias)", symbol: "terminal", title: "Copy SSH command")
+                let stopped = active.state == .stopped
+                ShellCopyPill(
+                    text: "ssh \(alias)", symbol: "terminal",
+                    title: stopped ? "Computer is stopped" : "Copy SSH command")
+                    .disabled(stopped)
+                    .help(stopped ? "Computer is stopped" : "Copy SSH command")
                     .id(active.id)
                     .accessibilityIdentifier(RavineAccessibilityID.topBarSshCopy)
                     .tracedTopBarFrame(RavineAccessibilityID.topBarSshCopy)
@@ -465,7 +476,15 @@ private struct ShellBanners: View {
     let store: RavineStore
 
     var body: some View {
+        let recorderStopped = store.projection != nil && store.fleetSummary.recorderState == .stopped
+
         VStack(spacing: 0) {
+            if recorderStopped {
+                ShellBanner(busy: false, alertSymbol: "exclamationmark.octagon.fill", tone: .carmine) {
+                    Text("The recorder stopped. What computers do now is not recorded.")
+                }
+                .transition(.opacity)
+            }
             if store.projection != nil, !store.connectionState.isLive, !unknownSaysIt {
                 ConnectionBanner(store: store)
                     .transition(.opacity)
@@ -478,6 +497,7 @@ private struct ShellBanners: View {
                 .transition(.opacity)
             }
         }
+        .ravineAnimation(Motion.select, value: recorderStopped)
         .ravineAnimation(Motion.select, value: store.connectionState)
         .ravineAnimation(Motion.select, value: unknown.isEmpty)
     }
@@ -524,8 +544,12 @@ private struct ConnectionBanner: View {
 
 /// One band: a mark, one line of text, and an optional button.
 private struct ShellBanner<Message: View, Trailing: View>: View {
+    enum Tone { case neutral, carmine }
+
     var busy: Bool
     var connection: EngineConnection?
+    var alertSymbol: String? = nil
+    var tone: Tone = .neutral
     @ViewBuilder var message: Message
     @ViewBuilder var trailing: Trailing
 
@@ -535,7 +559,12 @@ private struct ShellBanner<Message: View, Trailing: View>: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Group {
-                    if let connection {
+                    if let alertSymbol {
+                        Image(systemName: alertSymbol)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(tone == .carmine ? palette.carmine : palette.ink2)
+                            .accessibilityHidden(true)
+                    } else if let connection {
                         ConnectionDot(connection: connection)
                     } else if busy {
                         BusySpinner(size: 11, color: palette.ink2)
@@ -543,8 +572,8 @@ private struct ShellBanner<Message: View, Trailing: View>: View {
                 }
                 .frame(width: 12)
                 message
-                    .font(.ravine(.small))
-                    .foregroundStyle(palette.ink2)
+                    .font(.ravine(.small, weight: tone == .carmine ? .medium : .regular))
+                    .foregroundStyle(tone == .carmine ? palette.carmine : palette.ink2)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 8)
@@ -552,16 +581,19 @@ private struct ShellBanner<Message: View, Trailing: View>: View {
             }
             .padding(.horizontal, 14)
             .frame(height: 32)
-            .background(palette.plane)
-            Hairline()
+            .background(tone == .carmine ? palette.carmineWash : palette.plane)
+            Hairline(color: tone == .carmine ? palette.carmine.opacity(0.35) : nil)
         }
         .accessibilityElement(children: .contain)
     }
 }
 
 extension ShellBanner where Trailing == EmptyView {
-    init(busy: Bool, connection: EngineConnection? = nil, @ViewBuilder message: () -> Message) {
-        self.init(busy: busy, connection: connection, message: message) { EmptyView() }
+    init(
+        busy: Bool, connection: EngineConnection? = nil, alertSymbol: String? = nil, tone: Tone = .neutral,
+        @ViewBuilder message: () -> Message
+    ) {
+        self.init(busy: busy, connection: connection, alertSymbol: alertSymbol, tone: tone, message: message) { EmptyView() }
     }
 }
 

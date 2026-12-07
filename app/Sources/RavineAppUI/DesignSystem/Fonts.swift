@@ -74,7 +74,7 @@ enum RavineFonts {
             let faces = descriptors.compactMap { CTFontDescriptorCopyAttribute($0, kCTFontNameAttribute) as? String }
             // A face already known to the process, from an earlier registration or installed on
             // the Mac, is used as it is.
-            if faces.allSatisfy({ NSFont(name: $0, size: 12) != nil }) {
+            if !faces.isEmpty && faces.allSatisfy({ NSFont(name: $0, size: 12) != nil }) {
                 names += faces
                 continue
             }

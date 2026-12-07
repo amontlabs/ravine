@@ -199,7 +199,7 @@ private struct MenuBarLabel: View {
     let icon: NSImage
 
     var body: some View {
-        let waiting = store.projection?.links.count ?? 0
+        let waiting = store.fleetSummary.totalWaitingLinks
         HStack(spacing: 4) {
             Image(nsImage: icon)
             if waiting > 0 {

@@ -2,6 +2,7 @@ import AppKit
 import RavineAppCore
 import RavineClient
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// A computer's grain bench (`mac-app-design-v3`): 58pt across the workspace, its checkpoints on
 /// a rail at the top, the five strata of its record below them across its whole time, those of
@@ -30,6 +31,8 @@ struct CheckpointSpineView: View {
     var onJumpToLine: (@MainActor (UInt64) -> Void)? = nil
     /// Narrows the record to a kind, from the aperture's chamber.
     var onFilterKind: (@MainActor (ApertureParticleKind) -> Void)? = nil
+    /// Opens the create-checkpoint popover from the keyboard (`T`).
+    var takeCheckpointTrigger: UUID? = nil
 
     @State private var hovered: SpineTarget?
     /// The part of the open receipt under the pointer, when no drag is on.
@@ -48,10 +51,11 @@ struct CheckpointSpineView: View {
     /// The cursor this view last set, so it is put back to the arrow once and only once.
     @State private var cursor: SpineCursor?
     @State private var showsPicker = false
-    @State private var showsCreate = false
-    @State private var showsFork = false
-    @State private var showsRestore = false
-    @State private var showsExport = false
+    @State private var createRequest: SpineCreateRequest?
+    @State private var forkRequest: SpineForkRequest?
+    @State private var restoreRequest: DestructiveConfirmation?
+    @State private var exportRequest: SpineExportRequest?
+    @State private var fileExport = ReceiptExport()
     /// The width of the whole bench, for its narrow caps.
     @State private var width: CGFloat = 0
     /// The last resolved checkpoint head for this computer in this history, held across the brief
@@ -94,6 +98,7 @@ struct CheckpointSpineView: View {
         HStack(spacing: 0) {
             SpineLeftCap(
                 store: store, computer: computer, scope: scope, readout: readout(checkpoints: checkpoints),
+                onOpenPicker: { showsPicker = true },
                 onJumpToLine: onJumpToLine, onFilterKind: onFilterKind)
                 .frame(width: narrow ? DesignTokens.Layout.spineLeftCapNarrowWidth : DesignTokens.Layout.spineLeftCapWidth)
             Hairline(vertical: true)
@@ -101,7 +106,7 @@ struct CheckpointSpineView: View {
                 .frame(minWidth: 80, maxWidth: .infinity)
                 .layoutPriority(1)
             Hairline(vertical: true)
-            rightCap(checkpoints)
+            rightCap(checkpoints, history: history)
                 .fixedSize(horizontal: true, vertical: false)
         }
         .frame(height: DesignTokens.Layout.spineHeight)
@@ -115,6 +120,10 @@ struct CheckpointSpineView: View {
         .popover(isPresented: $showsPicker, arrowEdge: .bottom) {
             SpinePicker(store: store, computer: computer, checkpoints: checkpoints, ancestry: ancestry) { showsPicker = false }
         }
+        .onChange(of: takeCheckpointTrigger) { _, trigger in
+            guard trigger != nil else { return }
+            createRequest = SpineCreateRequest(history: history)
+        }
         .onChange(of: knownHead, initial: true) { _, next in
             if let next { rememberedHead = next }
         }
@@ -123,9 +132,14 @@ struct CheckpointSpineView: View {
         }
         .onChange(of: history) { _, next in
             if rememberedHead?.history != next { rememberedHead = knownHead }
+            fileExport.reset()
         }
         .onChange(of: scope) {
             if anchor?.scope != scope { anchor = nil }
+            forkRequest = nil
+            restoreRequest = nil
+            exportRequest = nil
+            fileExport.reset()
         }
         .onDisappear {
             drag = nil
@@ -133,6 +147,7 @@ struct CheckpointSpineView: View {
             hoverGrip = nil
             pointerX = nil
             pointCursor(nil)
+            fileExport.reset()
         }
     }
 
@@ -183,11 +198,13 @@ struct CheckpointSpineView: View {
             return GrainCaliper(a: line.x(region.start), b: line.x(region.end), isHeld: held != nil)
         }
         let lens = activeLens ?? store.lens(of: computer.id)
-        return GrainBenchContent(
+        var content = GrainBenchContent(
             sources: bench.sources, grainVersion: bench.grainVersion, axis: bench.axis, style: .spine,
-            emphasizedStratum: GrainBenchStyle.emphasizedStratum(for: lens),
             isLive: bench.isLive, liveEndX: bench.liveEndX, caliper: caliper, needleX: pointerX,
             nowX: bench.isLive ? bench.liveEndX : nil)
+        content.emphasizedStrata = GrainBenchStyle.emphasizedStrata(for: lens)
+        content.verifyFailX = bench.verifyFailX
+        return content
     }
 
     /// What the left cap says while the pointer is on the bench: the receipt a drag would open,
@@ -201,12 +218,12 @@ struct CheckpointSpineView: View {
             let time = WorkspaceScoping.checkpoint(id, store: store).map { WorkspaceFormat.clock(WorkspaceFormat.date(ns: $0.createdAtNs)) }
             return SpineCapReadout(title: "Checkpoint", value: "#\(id)" + (time.map { " · \($0)" } ?? ""))
         }
-        guard let x = pointerX, let ns = lastAxis?.time(at: x) else { return nil }
+        guard let x = pointerX, let ns = lastAxisMeta?.resolvedAxis().time(at: x) else { return nil }
         return SpineCapReadout(title: "Time", value: WorkspaceFormat.clock(WorkspaceFormat.date(ns: ns)))
     }
 
-    /// The axis last drawn, for the readout.
-    @State private var lastAxis: GrainAxis?
+    /// The axis and live-end bounds last drawn, for the readout.
+    @State private var lastAxisMeta: SpineBench.AxisMeta?
 
     private func canvas(checkpoints: [CheckpointRow], ancestry: SpineAncestry, line: SpineLine, bench: SpineBench) -> some View {
         let layout = line.layout
@@ -223,15 +240,16 @@ struct CheckpointSpineView: View {
                 picture.draw(in: &context, size: size)
             }
             .frame(height: SpineBench.railHeight)
+            .clipped()
             .allowsHitTesting(false)
             Color.clear
         }
         .contentShape(Rectangle())
-        .onChange(of: bench.axis, initial: true) { _, axis in lastAxis = axis }
+        .onChange(of: bench.axisMeta, initial: true) { _, meta in lastAxisMeta = meta }
         .onContinuousHover { phase in
             switch phase {
             case .active(let point):
-                hovered = point.y <= SpineBench.railHeight + 4 ? layout.target(at: point.x, checkpoints: checkpoints) : nil
+                hovered = point.y <= SpineBench.railHeight ? layout.target(at: point.x, checkpoints: checkpoints) : nil
                 if pointerX != point.x { pointerX = point.x }
                 // A drag sets its own cursor until it ends.
                 guard drag == nil else { return }
@@ -246,11 +264,11 @@ struct CheckpointSpineView: View {
             }
         }
         .onTapGesture { point in
-            if point.y <= SpineBench.railHeight + 4,
+            if point.y <= SpineBench.railHeight,
                let target = layout.target(at: point.x, checkpoints: checkpoints) {
                 activate(target, extending: NSEvent.modifierFlags.contains(.shift), checkpoints: checkpoints)
             } else if point.y >= DesignGeometry.GrainBench.strataTop, point.y < DesignGeometry.GrainBench.scaleTop {
-                jumpToLine(at: point, axis: bench.axis)
+                jumpToLine(at: point, axis: bench.resolvedAxis())
             }
         }
         .gesture(
@@ -350,32 +368,67 @@ struct CheckpointSpineView: View {
 
     // MARK: Right cap
 
-    @ViewBuilder private func rightCap(_ checkpoints: [CheckpointRow]) -> some View {
+    @ViewBuilder private func rightCap(_ checkpoints: [CheckpointRow], history: String?) -> some View {
         HStack(spacing: 6) {
             switch scope {
             case .live:
+                let behind = store.fleetSummary.recorderState == .behind
                 Text(verbatim: "NOW")
                     .font(.ravineMono(.small, weight: .medium))
-                    .foregroundStyle(palette.ink3)
-                    .help("The bench ends at the live end")
-                createButton
+                    .foregroundStyle(behind ? palette.amberText : palette.ink3)
+                    .padding(.horizontal, behind ? 5 : 0)
+                    .frame(height: behind ? 18 : nil)
+                    .background {
+                        if behind {
+                            RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
+                                .fill(palette.amberWash)
+                        }
+                    }
+                    .help(behind ? "The recorder is behind" : "The bench ends at the live end")
+                createButton(history: history)
             case .receipt(let span):
                 SpineCapButton(title: "Live", symbol: "arrow.uturn.left", isOn: false) {
                     store.returnToLive(computer: computer.id)
                 }
                 .help("Return to Live")
-                SpineCapButton(title: "Fork", symbol: "arrow.triangle.branch", isOn: showsFork) { showsFork.toggle() }
-                    .popover(isPresented: $showsFork, arrowEdge: .bottom) {
-                        SpineForkPopover(store: store, computer: computer, checkpoint: span.to) { showsFork = false }
+                SpineCapButton(title: "Fork", symbol: "arrow.triangle.branch", isOn: forkRequest != nil) {
+                    forkRequest = forkRequest == nil ? SpineForkRequest(checkpoint: span.to, history: history) : nil
+                }
+                .popover(item: $forkRequest, arrowEdge: .bottom) { request in
+                    SpineForkPopover(store: store, computer: computer, checkpoint: request.checkpoint, history: request.history) {
+                        forkRequest = nil
                     }
-                SpineCapButton(title: "Restore", symbol: "arrow.counterclockwise", isOn: showsRestore) { showsRestore.toggle() }
-                    .popover(isPresented: $showsRestore, arrowEdge: .bottom) {
-                        SpineRestorePopover(store: store, computer: computer, checkpoint: span.to) { showsRestore = false }
+                }
+                SpineCapButton(
+                    title: "Restore", symbol: "arrow.counterclockwise", isOn: restoreRequest != nil,
+                    isBusy: store.underWay(.computer(computer.id), kind: .restoreCheckpoint) != nil
+                ) {
+                    restoreRequest = restoreRequest == nil
+                        ? DestructiveConfirmation(
+                            kind: .restoreCheckpoint, computer: computer.id, history: history, checkpoint: span.to)
+                        : nil
+                }
+                .popover(item: $restoreRequest, arrowEdge: .bottom) { confirmation in
+                    SpineRestorePopover(store: store, name: computer.name, confirmation: confirmation) {
+                        restoreRequest = nil
                     }
-                SpineCapButton(title: "Export", symbol: "square.and.arrow.up", isOn: showsExport) { showsExport.toggle() }
-                    .popover(isPresented: $showsExport, arrowEdge: .bottom) {
-                        SpineExportPopover(store: store, computer: computer, span: span) { showsExport = false }
-                    }
+                }
+                SpineCapButton(
+                    title: "Export", symbol: "square.and.arrow.up", isOn: exportRequest != nil,
+                    isBusy: fileExport.isBusy
+                ) {
+                    exportRequest = exportRequest == nil ? SpineExportRequest(span: span, history: history) : nil
+                }
+                .popover(item: $exportRequest, arrowEdge: .bottom) { request in
+                    SpineExportPopover(
+                        store: store, computer: computer, span: request.span, history: request.history,
+                        isExportingFile: fileExport.isBusy,
+                        onSave: { format in
+                            exportRequest = nil
+                            saveExport(format, span: request.span, history: request.history)
+                        },
+                        dismiss: { exportRequest = nil })
+                }
             }
             SpineCapButton(
                 title: checkpoints.isEmpty ? "0" : "\(checkpoints.count)", symbol: "arrow.left.and.right", isOn: showsPicker
@@ -387,18 +440,69 @@ struct CheckpointSpineView: View {
         }
         .padding(.horizontal, 10)
         .frame(maxHeight: .infinity)
+        .popover(item: $createRequest, arrowEdge: .bottom) { request in
+            CreateCheckpointPopover(store: store, computer: computer, history: request.history) {
+                createRequest = nil
+            }
+        }
     }
 
-    private var createButton: some View {
+    private func createButton(history: String?) -> some View {
         let pending = store.underWay(.computer(computer.id), kind: .createCheckpoint) != nil
-        return SpineCapButton(title: "Checkpoint", symbol: "plus", isOn: showsCreate, isBusy: pending) {
-            showsCreate.toggle()
+        return SpineCapButton(title: "Checkpoint", symbol: "plus", isOn: createRequest != nil, isBusy: pending) {
+            createRequest = createRequest == nil ? SpineCreateRequest(history: history) : nil
         }
         .help(UserAction.Kind.createCheckpoint.title)
         .accessibilityLabel(UserAction.Kind.createCheckpoint.title)
         .accessibilityValue(pending ? "In progress" : "")
-        .popover(isPresented: $showsCreate, arrowEdge: .bottom) {
-            CreateCheckpointPopover(store: store, computer: computer) { showsCreate = false }
+    }
+
+    /// Asks where to save the receipt, then has the engine write it there, pinned to `history`.
+    private func saveExport(_ format: ExportFormat, span: ReceiptSpan, history: String?) {
+        let key = WorkspaceScoping.receiptKey(computer: computer.id, span: span)
+        guard let round = fileExport.choose(key) else { return }
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.nameFieldStringValue = SpineExportPopover.fileName(span, format: format)
+        switch format {
+        case .markdown: panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
+        case .jsonl: panel.allowedContentTypes = [UTType(filenameExtension: "jsonl") ?? .json]
+        case .bundle: break
+        }
+        let computerId = computer.id
+        let store = store
+        let chosen: @MainActor (URL?) -> Void = { url in
+            guard let url else {
+                fileExport.dismiss(round: round)
+                return
+            }
+            guard let history, store.projection?.history == history else {
+                fileExport.dismiss(round: round)
+                return
+            }
+            let tracks = fileExport.begin(key, round: round)
+            Task {
+                if let from = span.from {
+                    _ = await store.exportReceiptBetween(
+                        computer: computerId, from: from, to: span.to, format: format,
+                        includeRecord: true, includeDiffs: true, destPath: url.path, history: history)
+                } else {
+                    _ = await store.exportReceipt(
+                        span.to, format: format, includeRecord: true, includeDiffs: true,
+                        destPath: url.path, history: history)
+                }
+                if tracks { fileExport.finish(key, round: round) }
+            }
+        }
+        if let window = RavineMainWindow.current ?? NSApp.keyWindow {
+            panel.beginSheetModal(for: window) { response in
+                MainActor.assumeIsolated {
+                    chosen(response == .OK ? panel.url : nil)
+                }
+            }
+        } else {
+            chosen(panel.runModal() == .OK ? panel.url : nil)
         }
     }
 
@@ -468,16 +572,36 @@ struct CheckpointSpineView: View {
 /// places them, so a mark and the checkpoint taken at its moment line up.
 @MainActor
 struct SpineBench {
-    /// The checkpoint rail at the top of the bench.
-    static let railHeight: CGFloat = DesignGeometry.GrainBench.railBottom + 8
+    /// The checkpoint rail at the top of the bench, clear of the Model stratum at 17pt.
+    static let railHeight: CGFloat = DesignGeometry.GrainBench.railBottom
+
+    struct AxisMeta: Equatable, Sendable {
+        let axis: GrainAxis
+        let isLive: Bool
+        let liveEndX: CGFloat
+
+        func resolvedAxis(nowNs: Int64 = GrainBenchClock.nowNs()) -> GrainAxis {
+            isLive ? axis.withLiveEnd(nowNs: nowNs, x: liveEndX) : axis
+        }
+    }
 
     let axis: GrainAxis
     let sources: [GrainBenchSource]
     let grainVersion: UInt64
     let isLive: Bool
     let liveEndX: CGFloat
+    let verifyFailX: CGFloat?
 
-    init(store: RavineStore, computer: ComputerRow, line: SpineLine, width: CGFloat) {
+    var axisMeta: AxisMeta {
+        AxisMeta(axis: axis, isLive: isLive, liveEndX: liveEndX)
+    }
+
+    /// Resolves the bench axis at `nowNs`, including the live-end knot when live.
+    func resolvedAxis(nowNs: Int64 = GrainBenchClock.nowNs()) -> GrainAxis {
+        axisMeta.resolvedAxis(nowNs: nowNs)
+    }
+
+    init(store: RavineStore, computer: ComputerRow, line: SpineLine, width: CGFloat, nowNs: Int64 = GrainBenchClock.nowNs()) {
         let feed = store.feed(computer.id)
         let ancestors = ReceiptCut.ancestors(of: computer.id, store: store)
         let baseTime = computer.parentCheckpoint.flatMap { WorkspaceScoping.checkpoint($0, store: store)?.createdAtNs }
@@ -517,7 +641,31 @@ struct SpineBench {
             let lastTime = [feed.log.lines.last?.timeNs, line.checkpoints.last?.createdAtNs].compactMap { $0 }.max()
             if let lastTime { knots.append(GrainKnot(timeNs: lastTime, x: liveEndX)) }
         }
-        axis = GrainAxis(knots: knots)
+        let builtAxis = GrainAxis(knots: knots)
+        axis = builtAxis
+        if let failSeq = feed.verifyFailure?.seq {
+            _ = feed.logVersion
+            let resolved = isLive ? builtAxis.withLiveEnd(nowNs: nowNs, x: liveEndX) : builtAxis
+            verifyFailX = Self.timeNs(forSeq: failSeq, in: feed.log).flatMap { resolved.x(for: $0) }
+        } else {
+            verifyFailX = nil
+        }
+    }
+
+    /// Finds the timestamp of `seq` in `log` via binary search, anchoring to the nearest readable
+    /// neighbor when `seq` itself is unreadable or evicted.
+    nonisolated static func timeNs(forSeq seq: UInt64, in log: RecordLog) -> Int64? {
+        let lines = log.lines
+        guard !lines.isEmpty else { return nil }
+        var low = 0
+        var high = lines.count
+        while low < high {
+            let mid = (low + high) / 2
+            if lines[mid].seq < seq { low = mid + 1 } else { high = mid }
+        }
+        if low < lines.count, lines[low].seq == seq { return lines[low].timeNs }
+        if low > 0 { return lines[low - 1].timeNs }
+        return lines.first?.timeNs
     }
 
     /// The stratum of a line, as the bench draws it: models, tools, files, hosts, reports.
@@ -581,57 +729,172 @@ private struct SpineLeftCap: View {
     let computer: ComputerRow
     let scope: ComputerScope
     let readout: SpineCapReadout?
+    let onOpenPicker: @MainActor () -> Void
     let onJumpToLine: (@MainActor (UInt64) -> Void)?
     let onFilterKind: (@MainActor (ApertureParticleKind) -> Void)?
 
-    @Environment(\.palette) private var palette
-
     var body: some View {
-        let feed = store.feed(computer.id)
-        let model = SpineAperture.model(store: store, computer: computer, scope: scope)
         HStack(spacing: 8) {
-            ContainmentApertureView(
-                model: model, size: DesignGeometry.Aperture.spineCapSize,
-                pulseToken: scope.isLive ? feed.lastArrival?.pulseToken ?? 0 : 0,
-                pulseStratum: scope.isLive ? feed.lastArrival?.primaryPulseStratum : nil,
-                denialToken: scope.isLive ? feed.lastArrival?.denialToken ?? 0 : 0,
-                opensPreview: true, isInteractive: false,
+            SpineApertureCapView(
+                store: store, computer: computer, scope: scope,
                 onJumpToLine: onJumpToLine, onFilterKind: onFilterKind)
-                .frame(width: DesignGeometry.Aperture.spineCapSize, height: DesignGeometry.Aperture.spineCapSize)
-            VStack(alignment: .leading, spacing: 3) {
-                if let readout {
-                    Text(readout.title)
-                        .font(.ravine(.micro))
-                        .foregroundStyle(palette.ink3)
-                    Text(verbatim: readout.value)
-                        .font(.ravineMono(.small, weight: .medium))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                } else {
-                    scopeText
-                    if let alert = SpineAlert(feed: feed) {
-                        AlertChip(tone: alert.tone, text: alert.text)
-                    }
-                }
-            }
+            SpineLeftCapText(
+                feed: store.feed(computer.id), computer: computer, scope: scope, readout: readout,
+                onOpenPicker: onOpenPicker)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 10)
         .frame(maxHeight: .infinity)
     }
+}
 
-    @ViewBuilder private var scopeText: some View {
+/// The left cap's aperture, isolated from hover `readout` updates and memoizing its Receipt model
+/// so 120Hz hover over the bench never recomputes `ReceiptCut.of` or `ReceiptApertureSlots`.
+private struct SpineApertureCapView: View {
+    let store: RavineStore
+    let computer: ComputerRow
+    let scope: ComputerScope
+    let onJumpToLine: (@MainActor (UInt64) -> Void)?
+    let onFilterKind: (@MainActor (ApertureParticleKind) -> Void)?
+
+    @State private var cachedReceipt: (key: ReceiptApertureKey, model: ApertureModel)?
+
+    private struct ReceiptApertureKey: Equatable {
+        let computerId: UInt64
+        let computerName: String
+        let state: ComputerState
+        let networkMode: NetworkMode
+        let span: ReceiptSpan
+        let epoch: UInt64
+        let versions: [UInt64]
+        let checkpointCounts: [Int]
+        let receiptLoaded: Bool
+    }
+
+    private struct ClockKey: Equatable {
+        let computer: UInt64
+        let nextChangeNs: Int64?
+    }
+
+    var body: some View {
+        let feed = store.feed(computer.id)
+        let key = receiptKey()
+        let model = currentModel(feed: feed, receiptKey: key)
+        ContainmentApertureView(
+            model: model, size: DesignGeometry.Aperture.spineCapSize,
+            pulseToken: scope.isLive ? feed.pulseToken : 0,
+            pulseStratum: scope.isLive ? feed.pulseStratum : nil,
+            denialToken: scope.isLive ? feed.denialToken : 0,
+            opensPreview: true, isInteractive: false,
+            onJumpToLine: onJumpToLine, onFilterKind: onFilterKind)
+            .frame(width: DesignGeometry.Aperture.spineCapSize, height: DesignGeometry.Aperture.spineCapSize)
+            .onChange(of: key, initial: true) { _, next in
+                guard let next else {
+                    cachedReceipt = nil
+                    return
+                }
+                guard cachedReceipt?.key != next else { return }
+                cachedReceipt = (next, SpineAperture.model(store: store, computer: computer, scope: scope))
+            }
+            .task(id: ClockKey(computer: computer.id, nextChangeNs: scope.isLive ? feed.aperture.nextChangeNs : nil)) {
+                guard scope.isLive, let next = feed.aperture.nextChangeNs else { return }
+                let delay = max(0, TimelineAxis.span(GrainBenchClock.nowNs(), next)) / 1_000_000_000
+                do { try await Task.sleep(for: .seconds(delay + 0.01)) } catch { return }
+                store.refreshApertureClock(computer: computer.id, nowNs: GrainBenchClock.nowNs())
+            }
+    }
+
+    private func receiptKey() -> ReceiptApertureKey? {
+        guard case .receipt(let span) = scope else { return nil }
+        let chain = ReceiptCut.ancestors(of: computer.id, store: store) + [computer.id]
+        let versions = chain.map { store.feed($0).logVersion }
+        let checkpointCounts = chain.map { store.checkpointsByComputer[$0]?.value?.count ?? -1 }
+        let receiptLoaded = store.receiptDetailCache[WorkspaceScoping.receiptKey(computer: computer.id, span: span)]?.value != nil
+        return ReceiptApertureKey(
+            computerId: computer.id, computerName: computer.name, state: computer.state,
+            networkMode: computer.networkMode, span: span, epoch: store.epoch,
+            versions: versions, checkpointCounts: checkpointCounts, receiptLoaded: receiptLoaded)
+    }
+
+    private func currentModel(feed: ComputerFeed, receiptKey: ReceiptApertureKey?) -> ApertureModel {
         switch scope {
         case .live:
-            Text("Live")
-                .font(.ravine(.small, weight: .medium))
-                .foregroundStyle(palette.ink)
+            let waiting = store.fleetSummary.computers.first { $0.id == computer.id }?.waitingLinkCount
+                ?? (store.projection?.links.filter { $0.computer == computer.id }.count ?? 0)
+            return ApertureModel(
+                computer: computer, profile: feed.aperture, waitingLinkCount: waiting,
+                isObserved: computer.state != .notObserved)
         case .receipt(let span):
-            Text(verbatim: span.spanText)
-                .font(.ravineMono(.small, weight: .medium))
-                .foregroundStyle(palette.ink)
-                .lineLimit(1)
+            if let cached = cachedReceipt, cached.key == receiptKey { return cached.model }
+            return ApertureModel(
+                computer: computer,
+                receipt: ReceiptApertureSlots.compute(segments: [], computerId: computer.id, toCheckpoint: span.to),
+                spanText: span.spanText)
+        }
+    }
+}
+
+private struct SpineLeftCapText: View {
+    let feed: ComputerFeed
+    let computer: ComputerRow
+    let scope: ComputerScope
+    let readout: SpineCapReadout?
+    let onOpenPicker: @MainActor () -> Void
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if let readout {
+                Text(readout.title)
+                    .font(.ravine(.micro))
+                    .foregroundStyle(palette.ink3)
+                Text(verbatim: readout.value)
+                    .font(.ravineMono(.small, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else {
+                switch scope {
+                case .live:
+                    Text("Live")
+                        .font(.ravine(.small, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                    if let alert = SpineAlert(feed: feed) {
+                        AlertChip(tone: alert.tone, text: alert.text)
+                    } else {
+                        Text(computer.state.title)
+                            .font(.ravine(.micro))
+                            .foregroundStyle(computer.state == .running ? palette.emeraldText : palette.ink3)
+                            .lineLimit(1)
+                    }
+                case .receipt(let span):
+                    Text("RECEIPT")
+                        .font(.ravine(.micro, weight: .semibold))
+                        .tracking(Metrics.capsTracking)
+                        .foregroundStyle(palette.clay)
+                        .lineLimit(1)
+                    Button(action: onOpenPicker) {
+                        HStack(spacing: 4) {
+                            Text(verbatim: span.spanText)
+                                .font(.ravineMono(.small, weight: .medium))
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(palette.ink3)
+                                .accessibilityHidden(true)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .help("Pick a receipt")
+                    .accessibilityLabel("Receipt \(span.spanText)")
+                    .accessibilityHint("Pick another receipt")
+                }
+            }
         }
     }
 }
@@ -721,11 +984,29 @@ private struct SpineCapButton: View {
     }
 }
 
-/// Forks a new computer from the checkpoint a receipt ends at.
+private struct SpineCreateRequest: Identifiable, Equatable {
+    let id = UUID()
+    let history: String?
+}
+
+private struct SpineForkRequest: Identifiable, Equatable {
+    let id = UUID()
+    let checkpoint: UInt64
+    let history: String?
+}
+
+private struct SpineExportRequest: Identifiable, Equatable {
+    let id = UUID()
+    let span: ReceiptSpan
+    let history: String?
+}
+
+/// Forks a new computer from the checkpoint a receipt ends at, pinned to `history`.
 private struct SpineForkPopover: View {
     let store: RavineStore
     let computer: ComputerRow
     let checkpoint: UInt64
+    let history: String?
     let dismiss: () -> Void
 
     @State private var name = ""
@@ -739,19 +1020,25 @@ private struct SpineForkPopover: View {
 
     var body: some View {
         let sent = store.sent(mine)
+        let sameHistory = store.projection?.history == history
         VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: "Fork from #\(checkpoint)")
                 .font(.ravine(.body, weight: .medium))
             RavineTextField(placeholder: "Name of the new computer", text: $name, compact: true, focusOnAppear: true, onSubmit: fork)
+                .disabled(sent?.isBusy == true)
             if let text = sent?.text {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
+            } else if !sameHistory {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: UserText.otherHistory, tone: .alert)
+            } else if sent == nil, !store.connectionState.isLive {
+                WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
             }
             HStack(spacing: 6) {
                 Spacer(minLength: 0)
                 ActionButton(title: "Cancel", role: .ghost, size: .compact) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 ActionButton(title: "Fork", role: .primary, size: .compact, isBusy: busy, action: fork)
-                    .disabled(trimmed.isEmpty || !store.connectionState.isLive)
+                    .disabled(trimmed.isEmpty || !sameHistory || !store.connectionState.isLive)
             }
         }
         .padding(12)
@@ -762,33 +1049,39 @@ private struct SpineForkPopover: View {
     }
 
     private func fork() {
-        guard !busy, !trimmed.isEmpty else { return }
+        guard !busy, !trimmed.isEmpty, store.projection?.history == history else { return }
         mine.record(store.submit(
-            .fork(computer: computer.id, checkpoint: checkpoint, name: trimmed), history: store.projection?.history))
+            .fork(computer: computer.id, checkpoint: checkpoint, name: trimmed), history: history))
     }
 }
 
-/// Restores the computer to the checkpoint a receipt ends at, after asking.
+/// Restores the computer to the checkpoint a receipt ends at, pinned via `DestructiveConfirmation`.
 private struct SpineRestorePopover: View {
     let store: RavineStore
-    let computer: ComputerRow
-    let checkpoint: UInt64
+    let name: String
+    let confirmation: DestructiveConfirmation
     let dismiss: () -> Void
 
     @State private var mine: Submission?
     @Environment(\.palette) private var palette
 
-    private var busy: Bool {
-        store.sent(mine)?.isBusy == true || store.underWay(.computer(computer.id), kind: .restoreCheckpoint) != nil
-    }
-
     var body: some View {
-        let kind = UserAction.Kind.restoreCheckpoint
+        let checkpoint = confirmation.checkpoint ?? 0
+        let row = WorkspaceScoping.checkpoint(checkpoint, store: store)
+        let kind = confirmation.kind
         let sent = store.sent(mine)
+        let busy = sent?.isBusy == true || store.underWay(.computer(confirmation.computer), kind: kind) != nil
+        let holds = confirmation.holds(in: store)
         VStack(alignment: .leading, spacing: 8) {
-            Text(verbatim: "Restore \(computer.name) to #\(checkpoint)?")
+            Text(verbatim: "Restore \(name) to #\(checkpoint)?")
                 .font(.ravine(.body, weight: .medium))
                 .fixedSize(horizontal: false, vertical: true)
+            if let row {
+                Text(WorkspaceFormat.checkpointLine(row))
+                    .font(.ravine(.small))
+                    .foregroundStyle(palette.ink2)
+                    .lineLimit(1)
+            }
             if let consequence = kind.consequence {
                 Text(consequence)
                     .font(.ravine(.small))
@@ -797,17 +1090,20 @@ private struct SpineRestorePopover: View {
             }
             if let text = sent?.text {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
+            } else if !busy, !store.connectionState.isLive {
+                WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
+            } else if !busy, store.projection?.history != confirmation.history {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: UserText.otherHistory, tone: .alert)
             }
             HStack(spacing: 6) {
                 Spacer(minLength: 0)
                 ActionButton(title: "Cancel", role: .ghost, size: .compact) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 ActionButton(title: "Restore", role: kind.isDestructive ? .destructive : .primary, size: .compact, isBusy: busy) {
-                    guard !busy else { return }
-                    mine.record(store.submit(
-                        .restoreCheckpoint(computer: computer.id, checkpoint: checkpoint), history: store.projection?.history))
+                    guard !busy, confirmation.holds(in: store) else { return }
+                    mine.record(confirmation.send(in: store))
                 }
-                .disabled(!store.connectionState.isLive || (!busy && store.computerIsHeld(computer.id)))
+                .disabled(!busy && !holds)
             }
         }
         .padding(12)
@@ -817,11 +1113,14 @@ private struct SpineRestorePopover: View {
     }
 }
 
-/// Copies the receipt shown, as the engine writes it.
+/// Copies or saves the receipt shown, pinned to the history it was opened in.
 private struct SpineExportPopover: View {
     let store: RavineStore
     let computer: ComputerRow
     let span: ReceiptSpan
+    let history: String?
+    let isExportingFile: Bool
+    let onSave: @MainActor (ExportFormat) -> Void
     let dismiss: () -> Void
 
     @State private var task: Task<Void, Never>?
@@ -829,30 +1128,47 @@ private struct SpineExportPopover: View {
     @State private var problem: String?
     @Environment(\.palette) private var palette
 
+    static func fileName(_ span: ReceiptSpan, format: ExportFormat) -> String {
+        let base = span.from.map { "receipt-\($0)-\(span.to)" } ?? "receipt-\(span.to)"
+        switch format {
+        case .markdown: return "\(base).md"
+        case .jsonl: return "\(base).jsonl"
+        case .bundle: return base
+        }
+    }
+
     var body: some View {
+        let sameHistory = store.projection?.history == history
+        let canAct = sameHistory && store.connectionState.isLive
         VStack(alignment: .leading, spacing: 4) {
             Text(verbatim: "Receipt \(span.spanText)")
                 .font(.ravine(.small, weight: .medium))
                 .foregroundStyle(palette.ink2)
                 .padding(.horizontal, 8)
                 .padding(.bottom, 2)
-            row("Copy Markdown", .markdown)
-            row("Copy JSONL", .jsonl)
+            copyRow("Copy Markdown", .markdown, enabled: canAct && working == nil)
+            copyRow("Copy JSONL", .jsonl, enabled: canAct && working == nil)
+            Hairline().padding(.vertical, 3).padding(.horizontal, 6)
+            saveRow("Markdown file…", .markdown, enabled: canAct && !isExportingFile)
+            saveRow("JSONL file…", .jsonl, enabled: canAct && !isExportingFile)
+            saveRow("Receipt bundle folder…", .bundle, enabled: canAct && !isExportingFile)
             if let problem {
                 Text(problem)
                     .font(.ravine(.small))
                     .foregroundStyle(palette.crimsonText)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 8)
+            } else if !sameHistory {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: UserText.otherHistory, tone: .alert)
             }
         }
         .padding(6)
-        .frame(width: 240, alignment: .leading)
+        .frame(width: 248, alignment: .leading)
         .background(SpinePopoverSurface())
         .onDisappear { task?.cancel() }
     }
 
-    private func row(_ title: String, _ format: ExportFormat) -> some View {
+    private func copyRow(_ title: String, _ format: ExportFormat, enabled: Bool) -> some View {
         Button {
             copy(format)
         } label: {
@@ -867,23 +1183,43 @@ private struct SpineExportPopover: View {
         }
         .buttonStyle(OverviewRowButtonStyle(radius: Metrics.Radius.badge))
         .focusEffectDisabled()
-        .disabled(working != nil || !store.connectionState.isLive)
+        .disabled(!enabled)
+    }
+
+    private func saveRow(_ title: String, _ format: ExportFormat, enabled: Bool) -> some View {
+        Button {
+            onSave(format)
+        } label: {
+            HStack(spacing: 8) {
+                Text(title).font(.ravine(.small)).foregroundStyle(palette.ink)
+                Spacer(minLength: 8)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: DesignTokens.Layout.rowHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(OverviewRowButtonStyle(radius: Metrics.Radius.badge))
+        .focusEffectDisabled()
+        .disabled(!enabled)
     }
 
     private func copy(_ format: ExportFormat) {
-        guard working == nil else { return }
+        guard working == nil, store.projection?.history == history else { return }
         working = format
         problem = nil
-        let history = store.projection?.history
+        let pinnedHistory = history
         let span = span
         let id = computer.id
         task = Task {
             let result: Result<ExportOutput, ExportFailure>
             if let from = span.from {
                 result = await store.exportReceiptBetween(
-                    computer: id, from: from, to: span.to, format: format, destPath: nil, history: history)
+                    computer: id, from: from, to: span.to, format: format,
+                    includeRecord: true, includeDiffs: true, destPath: nil, history: pinnedHistory)
             } else {
-                result = await store.exportReceipt(span.to, format: format, destPath: nil, history: history)
+                result = await store.exportReceipt(
+                    span.to, format: format, includeRecord: true, includeDiffs: true,
+                    destPath: nil, history: pinnedHistory)
             }
             guard !Task.isCancelled else { return }
             working = nil
@@ -1139,6 +1475,9 @@ struct SpineLayout {
     static let maxSpacing: CGFloat = 32
     static let minSpacing: CGFloat = 14
     static let originSpacing: CGFloat = 24
+    /// Leading room before checkpoint `#1` on a non-fork timeline so its receipt caliper (`a < b`)
+    /// has visible, draggable width.
+    static let leadingRoom: CGFloat = 22
     /// The track that runs on past the last checkpoint toward the live end, with room for the
     /// region's right edge.
     static let tail: CGFloat = 18
@@ -1163,7 +1502,8 @@ struct SpineLayout {
 
     /// The width that shows every checkpoint at the widest spacing.
     static func idealWidth(count: Int, origin: UInt64?) -> CGFloat {
-        2 * padding + tail + (origin == nil ? 0 : originSpacing) + CGFloat(max(count - 1, 0)) * maxSpacing
+        let leading = origin != nil ? originSpacing : (count > 0 ? leadingRoom : 0)
+        return 2 * padding + tail + leading + CGFloat(max(count - 1, 0)) * maxSpacing
     }
 
     init(width: CGFloat, count: Int, origin: UInt64?) {
@@ -1172,14 +1512,21 @@ struct SpineLayout {
         // Room for `+` and as many digits as the count has, the most the button can need.
         overflowWidth = 22 + 7.5 * CGFloat(String(count).count)
         let usable = max(0, width - 2 * Self.padding - Self.tail)
-        let originRoom = origin == nil ? 0 : Self.originSpacing
-        let fullSpacing = count > 1 ? (usable - originRoom) / CGFloat(count - 1) : Self.maxSpacing
+        let minNeeded = CGFloat(max(count - 1, 0)) * Self.minSpacing
+        let leading: CGFloat = if origin != nil {
+            Self.originSpacing
+        } else if count > 0 {
+            min(Self.leadingRoom, max(0, usable - minNeeded))
+        } else {
+            0
+        }
+        let fullSpacing = count > 1 ? (usable - leading) / CGFloat(count - 1) : Self.maxSpacing
         if count <= 1 || fullSpacing >= Self.minSpacing {
             firstShown = 0
             spacing = min(Self.maxSpacing, max(fullSpacing, 0))
             self.origin = origin
             originX = origin == nil ? nil : Self.padding + 4
-            startX = Self.padding + originRoom
+            startX = Self.padding + leading
         } else {
             // Too many to show: the newest that fit, after the `+N` button. The base checkpoint
             // of a fork is then in the picker too.
@@ -1708,18 +2055,32 @@ private struct SpinePicture {
     let palette: Palette
     let pixel: CGFloat
 
-    /// How far below the track the base computer's line runs.
-    private static let originDrop: CGFloat = 7
+    /// How far below the track the base computer's line runs, kept inside the 16pt rail.
+    private static let originDrop: CGFloat = 4
 
     private var layout: SpineLayout { line.layout }
     private var ancestry: SpineAncestry { line.ancestry }
 
     func draw(in context: inout GraphicsContext, size: CGSize) {
-        let midY = (size.height / 2).rounded(.down)
+        let midY: CGFloat = if ancestry.hasOffBranch {
+            min(size.height - 5, layout.originX != nil ? 10 : 11)
+        } else if layout.originX != nil {
+            min(size.height - 8, 8)
+        } else {
+            min(size.height - 6, 9)
+        }
         let centerY = midY + pixel / 2
-        let offBranchY = centerY - SpineLine.abandonedRise
+        let offBranchY = max(3, centerY - SpineLine.abandonedRise)
         let checkpoints = line.checkpoints
-        let firstX = layout.originX.map { $0 + 10 } ?? (checkpoints.isEmpty ? layout.startX : layout.x(layout.firstShown))
+        let firstX: CGFloat = if let originX = layout.originX {
+            originX + 10
+        } else if checkpoints.isEmpty {
+            layout.startX
+        } else if layout.hiddenCount == 0 {
+            line.leftEdgeX
+        } else {
+            layout.x(layout.firstShown)
+        }
         let endX = size.width - SpineLayout.padding
 
         drawTrack(firstX: firstX, endX: endX, midY: midY, centerY: centerY, in: &context)
@@ -1732,13 +2093,13 @@ private struct SpinePicture {
 
         if let originX = layout.originX {
             drawOrigin(
-                in: &context, x: originX, centerY: centerY, isStart: region?.start == -1,
+                in: &context, x: originX, centerY: centerY, railHeight: size.height, isStart: region?.start == -1,
                 isHead: ancestry.hasOffBranch && ancestry.headPosition == -1)
         }
         for index in line.shown where index >= 0 {
             drawCheckpoint(
                 checkpoints[index], at: index, x: layout.x(index), region: region,
-                centerY: centerY, offBranchY: offBranchY, in: &context)
+                centerY: centerY, offBranchY: offBranchY, railHeight: size.height, in: &context)
         }
     }
 
@@ -1801,8 +2162,10 @@ private struct SpinePicture {
 
     /// The base computer's line, passing under the track, its checkpoint as a dot on it, and the
     /// tick that climbs from that dot into the fork's own track.
-    private func drawOrigin(in context: inout GraphicsContext, x: CGFloat, centerY: CGFloat, isStart: Bool, isHead: Bool) {
-        let y = centerY + Self.originDrop
+    private func drawOrigin(
+        in context: inout GraphicsContext, x: CGFloat, centerY: CGFloat, railHeight: CGFloat, isStart: Bool, isHead: Bool
+    ) {
+        let y = min(railHeight - 3.5, centerY + Self.originDrop)
         var base = Path()
         base.move(to: CGPoint(x: max(0, x - 8), y: y))
         base.addLine(to: CGPoint(x: x + 5, y: y))
@@ -1813,11 +2176,11 @@ private struct SpinePicture {
         context.stroke(tick, with: .color(palette.ink3), style: StrokeStyle(lineWidth: 1, lineCap: .round))
         // A fork with no checkpoint of its own opens nothing from here, so it shows no hover.
         if case .origin = hovered, !line.checkpoints.isEmpty {
-            context.fill(Path(ellipseIn: CGRect(x: x - 7, y: y - 7, width: 14, height: 14)), with: .color(palette.hover))
+            context.fill(Path(ellipseIn: CGRect(x: x - 6, y: y - 6, width: 12, height: 12)), with: .color(palette.hover))
         }
-        let r: CGFloat = isStart ? 3.25 : 2.75
+        let r: CGFloat = isStart ? 3.0 : 2.5
         if isHead {
-            let ringRadius = r + 2.5
+            let ringRadius = min(r + 2, railHeight - y - 0.75)
             let ring = Path(ellipseIn: CGRect(x: x - ringRadius, y: y - ringRadius, width: 2 * ringRadius, height: 2 * ringRadius))
             context.stroke(ring, with: .color(isRunning ? palette.emerald : palette.ink2), lineWidth: 1.25)
         }
@@ -1827,7 +2190,7 @@ private struct SpinePicture {
 
     private func drawCheckpoint(
         _ row: CheckpointRow, at position: Int, x: CGFloat, region: SpineRegion?,
-        centerY: CGFloat, offBranchY: CGFloat, in context: inout GraphicsContext
+        centerY: CGFloat, offBranchY: CGFloat, railHeight: CGFloat, in context: inout GraphicsContext
     ) {
         let isOffBranch = ancestry.isOffBranch(row.id)
         let isHead = ancestry.hasOffBranch && ancestry.isHead(row.id)
@@ -1836,7 +2199,7 @@ private struct SpinePicture {
         let isInside = region.map { $0.start <= position && position <= $0.end } ?? false
         let isHovered = hovered == .checkpoint(row.id)
         if isHovered {
-            let halo: CGFloat = isOffBranch ? 7 : 9
+            let halo: CGFloat = isOffBranch ? 6 : 7
             context.fill(Path(ellipseIn: CGRect(x: x - halo, y: y - halo, width: 2 * halo, height: 2 * halo)), with: .color(palette.hover))
         }
         let baseStroke = isOffBranch ? palette.ink3 : palette.ink2
@@ -1850,18 +2213,18 @@ private struct SpinePicture {
         var solid = false
         switch row.trigger {
         case .asked:
-            radius = 4
+            radius = 3.75
             shape = Path(ellipseIn: CGRect(x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius))
         case .scheduled:
-            radius = 3
+            radius = 2.75
             shape = Path(ellipseIn: CGRect(x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius))
             solid = true
         case .beforeRestore, .beforeDrop:
-            radius = 3.5
+            radius = 3.25
             shape = Path(CGRect(x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius))
         }
         if isHead {
-            let ringRadius = radius + 2.5
+            let ringRadius = min(radius + 2.25, railHeight - y - 0.75)
             let ring = Path(ellipseIn: CGRect(x: x - ringRadius, y: y - ringRadius, width: 2 * ringRadius, height: 2 * ringRadius))
             context.stroke(ring, with: .color(isRunning ? palette.emerald : palette.ink2), lineWidth: 1.25)
         }
@@ -2107,6 +2470,7 @@ private struct SpinePicker: View {
 private struct CreateCheckpointPopover: View {
     let store: RavineStore
     let computer: ComputerRow
+    let history: String?
     let dismiss: () -> Void
 
     @State private var name = ""
@@ -2121,6 +2485,7 @@ private struct CreateCheckpointPopover: View {
 
     var body: some View {
         let sent = store.sent(mine)
+        let sameHistory = store.projection?.history == history
         WorkspacePopover(width: 260) {
             WorkspacePopoverHeader("New checkpoint of \(computer.name)")
             RavineTextField(placeholder: "Name (optional)", text: $name, compact: true, focusOnAppear: true, onSubmit: create)
@@ -2128,6 +2493,8 @@ private struct CreateCheckpointPopover: View {
                 .padding(.horizontal, 6)
             if let text = sent?.text {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
+            } else if !busy, !sameHistory {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: UserText.otherHistory, tone: .alert)
             } else if !busy, !store.connectionState.isLive {
                 WorkspaceNotice(symbol: "bolt.horizontal", text: store.connectionState.userMessage)
             }
@@ -2136,7 +2503,7 @@ private struct CreateCheckpointPopover: View {
                 ActionButton(title: "Cancel", role: .ghost, size: .compact) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 ActionButton(title: UserAction.Kind.createCheckpoint.title, role: .primary, size: .compact, isBusy: busy, action: create)
-                    .disabled(!store.connectionState.isLive || (!busy && store.computerIsHeld(computer.id)))
+                    .disabled(!sameHistory || !store.connectionState.isLive || (!busy && store.computerIsHeld(computer.id)))
             }
             .padding(6)
         }
@@ -2149,9 +2516,9 @@ private struct CreateCheckpointPopover: View {
     }
 
     private func create() {
-        guard !busy, !store.computerIsHeld(computer.id) else { return }
+        guard !busy, store.projection?.history == history, !store.computerIsHeld(computer.id) else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         mine.record(store.submit(
-            .createCheckpoint(computer: computer.id, name: trimmed.isEmpty ? nil : trimmed), history: store.projection?.history))
+            .createCheckpoint(computer: computer.id, name: trimmed.isEmpty ? nil : trimmed), history: history))
     }
 }

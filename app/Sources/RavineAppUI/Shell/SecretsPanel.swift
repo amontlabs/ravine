@@ -61,11 +61,24 @@ struct SecretsDockContent: View {
                 content
             }
         }
-        .onAppear { secretHandle.onSubmit = { addSecret() } }
+        .onAppear {
+            secretHandle.onSubmit = { addSecret() }
+            shell.registerInlineDockEscape(for: host) { handleInlineEscape() }
+        }
         .onDisappear {
+            shell.clearInlineDockEscape(for: host)
             mine = nil
             secretHandle.onSubmit = nil
             secretHandle.clear()
+        }
+        .onChange(of: host) { oldHost, newHost in
+            shell.clearInlineDockEscape(for: oldHost)
+            shell.registerInlineDockEscape(for: newHost) { handleInlineEscape() }
+        }
+        .onExitCommand {
+            if !handleInlineEscape() {
+                shell.unwindEscape(in: store)
+            }
         }
         .onChange(of: store.projection?.secrets) { _, _ in
             mode.keepOnly(secrets: Set(store.projection?.secrets.map(\.id) ?? []))
@@ -169,13 +182,13 @@ struct SecretsDockContent: View {
 
     private var addForm: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
                 field("Name") {
                     RavineTextField(
                         placeholder: "github", text: $newName, monospaced: true, focusOnAppear: true,
                         accessibilityIdentifier: RavineAccessibilityID.panelSecretsNameField)
                 }
-                field("Value") {
+                field("Value", caption: "NEVER SHOWN") {
                     SecureSecretField(
                         handle: secretHandle, placeholder: "Paste or type the value",
                         accessibilityIdentifier: RavineAccessibilityID.panelSecretsValueField)
@@ -235,15 +248,39 @@ struct SecretsDockContent: View {
         .background(palette.e1)
     }
 
-    private func field<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+    private func field<Content: View>(
+        _ title: String, caption: String? = nil, @ViewBuilder content: () -> Content
+    ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            SectionHeader(title)
+            SectionHeader(title: title) {
+                if let caption {
+                    Text(caption)
+                        .font(.ravine(.micro, weight: .medium))
+                        .tracking(Metrics.capsTracking)
+                        .foregroundStyle(palette.ink3)
+                        .lineLimit(1)
+                }
+            }
             content()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: Actions
+
+    private func handleInlineEscape() -> Bool {
+        switch mode.escape() {
+        case .cancelDelete:
+            AppKitTracerBridge.shared.noteEscape("panel.escape.secrets", fields: ["step": "cancelDelete"])
+            return true
+        case .cancelAdd:
+            clearAddForm()
+            AppKitTracerBridge.shared.noteEscape("panel.escape.secrets", fields: ["step": "cancelAdd"])
+            return true
+        case .close:
+            return false
+        }
+    }
 
     /// Opens the add form, which closes a delete's confirmation.
     private func startAdd() {
@@ -492,13 +529,14 @@ private struct SecretRowView: View {
     }
 
     private func attachmentRow(_ attachment: AttachmentRow, history: String?) -> some View {
-        let computer = store.projection?.computer(attachment.computer)
+        let computer = store.fleetSummary.computers.first { $0.id == attachment.computer }
+        let fallbackName = store.projection?.computer(attachment.computer)?.name
 
         return HStack(spacing: 8) {
             if let computer {
-                ComputerStatusMark(state: computer.state)
+                ShellAperture(store: store, computer: computer)
             }
-            Text(computer?.name ?? "Computer \(attachment.computer)")
+            Text(computer?.name ?? fallbackName ?? "Computer \(attachment.computer)")
                 .font(.ravine(.small, weight: .medium))
                 .foregroundStyle(palette.ink)
                 .lineLimit(1)

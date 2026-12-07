@@ -1103,6 +1103,7 @@ public final class RavineStore {
         }
         let lag = fleetRecorderStatus.map { $0.eventSeq - min($0.eventSeq, $0.recorderAckedSeq) }
         let next = FleetSummary(computers: computers, totalWaitingLinks: projection.links.count,
+                                secretCount: projection.secrets.count,
                                 recorderState: fleetRecorderStatus?.recorderState, recorderLag: lag)
         if fleetSummary != next { fleetSummary = next }
     }
@@ -1302,40 +1303,49 @@ public final class RavineStore {
                 // with `memcmp`.
                 let changed = base != nil ? merged : !log.sameBytes(as: before)
                 update?.finish(log: log, changed: changed)
-                return RecordRead(log: log, items: HistoryBuilder.recordItems(log.lines), changed: changed, feed: update)
+                let items = (changed || before == nil) ? HistoryBuilder.recordItems(log.lines) : nil
+                return RecordRead(log: log, items: items, changed: changed, feed: update)
             }
+            var droppedLines = false
             let settled = self.settle(key, n, c, slot, answer.map(\.log)) { state in
                 switch answer {
                 case .success(let read):
                     if let computer {
                         if read.changed { self.recordLinesChanged(computer) }
-                        self.recordItemsByComputer[computer] = read.items
+                        if let items = read.items { self.recordItemsByComputer[computer] = items }
                         if let update = read.feed {
                             let feed = self.feed(computer)
                             self.updateApertureAlerts(feed) {
                                 feed.settle(log: read.log, changed: read.changed, update: update, nowNs: Self.recordClockNs())
                             }
                         }
-                    } else {
-                        self.engineRecordItems = read.items
+                    } else if let items = read.items {
+                        self.engineRecordItems = items
                     }
                 case .failure:
                     // An answer that the engine does not support this drops the lines held.
-                    if let computer, before != nil, state.value == nil {
-                        self.recordLinesChanged(computer)
-                        if let feed = self.feeds[computer] {
-                            self.updateApertureAlerts(feed) { feed.clearRecord() }
+                    if before != nil, state.value == nil {
+                        droppedLines = true
+                        if let computer {
+                            self.recordLinesChanged(computer)
+                            self.recordItemsByComputer[computer] = nil
+                            if let feed = self.feeds[computer] {
+                                self.updateApertureAlerts(feed) { feed.clearRecord() }
+                            }
+                        } else {
+                            self.engineRecordItems = []
                         }
                     }
                 }
             }
-            if settled { self.rebuildHistory() }
+            let readChanged: Bool = if case .success(let read) = answer { read.changed } else { false }
+            if settled && (readChanged || before == nil || droppedLines) { self.rebuildHistory() }
         }
     }
 
     private struct RecordRead: Sendable {
         let log: RecordLog
-        let items: [HistoryBuilder.Item]
+        let items: [HistoryBuilder.Item]?
         /// Whether `log` holds other lines than were held when the read started.
         let changed: Bool
         let feed: RecordFeedRead?
@@ -1651,8 +1661,8 @@ public final class RavineStore {
             let built = await Self.buildHistory(inputs)
             guard let self else { return }
             if self.historyGeneration == generation {
-                self.historyEntries = built.entries
-                self.historyLacksEvents = built.lacksEvents
+                if built.entries != self.historyEntries { self.historyEntries = built.entries }
+                if built.lacksEvents != self.historyLacksEvents { self.historyLacksEvents = built.lacksEvents }
                 if built.named != self.historyComputerNames { self.historyComputerNames = built.named }
             }
             self.historyLanded = asked
@@ -1718,16 +1728,15 @@ public final class RavineStore {
         return historyEntries.filter { $0.computer == filter }
     }
 
-    /// Whether History may lack entries: the engine's own record or a computer's is not read, is
-    /// being read, could not be read, holds a line the app cannot read, or was cut to its
-    /// limit; events went by that the store does
-    /// not hold; or the shown state holds what no event read explains.
+    /// Whether History may lack entries: the engine's own record or a computer's is not read,
+    /// could not be read, holds a line the app cannot read, or was cut to its limit; events went
+    /// by that the store does not hold; or the shown state holds what no event read explains.
     public var historyIsPartial: Bool {
         guard let p = projection else { return true }
         if liveEventsSkipped || historyLacksEvents { return true }
         func partial(_ state: LoadState<RecordLog>?) -> Bool {
             guard let state, let log = state.value else { return true }
-            return state.isLoading || state.error != nil || state.unsupportedReason != nil || log.mayLackLines
+            return state.error != nil || state.unsupportedReason != nil || log.mayLackLines
         }
         if partial(engineRecord) { return true }
         return p.computers.contains { partial(recordsByComputer[$0.id]) }

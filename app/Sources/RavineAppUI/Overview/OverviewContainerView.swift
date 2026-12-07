@@ -23,6 +23,7 @@ struct OverviewContainerView: View {
     @AppStorage("ravine.overview.historyCollapsed") private var historyCollapsed = false
 
     @Environment(\.palette) private var palette
+    @Environment(\.shellEscape) private var shellEscape
 
     var body: some View {
         let links = store.projection?.links ?? []
@@ -100,19 +101,35 @@ struct OverviewContainerView: View {
                 do { try await Task.sleep(for: .seconds(OverviewFollow.pollSeconds)) } catch { return }
             }
         }
-        // Each aperture changes on its own when a line leaves its window or the computer goes
-        // idle: one sleep until the first of those moments, never a fixed beat.
-        .task(id: OverviewFollow.apertureClockKey(store: store)) {
-            guard let next = OverviewFollow.nextApertureChange(store: store) else { return }
-            let delay = max(0, TimelineAxis.span(GrainBenchClock.nowNs(), next)) / 1_000_000_000
-            do { try await Task.sleep(for: .seconds(delay + 0.01)) } catch { return }
-            let now = GrainBenchClock.nowNs()
-            for c in store.projection?.computers ?? [] {
-                if let due = store.feed(c.id).aperture.nextChangeNs, due <= now {
-                    store.refreshApertureClock(computer: c.id, nowNs: now)
-                }
+        .background { OverviewApertureClockObserver(store: store) }
+        .onExitCommand {
+            if selectedEntryId != nil {
+                selectedEntryId = nil
+            } else {
+                shellEscape()
             }
         }
+    }
+}
+
+/// Sleeps until the next computer aperture changes on its own, isolated from
+/// `OverviewContainerView.body` so decay ticks never rebuild Overview.
+private struct OverviewApertureClockObserver: View {
+    let store: RavineStore
+
+    var body: some View {
+        Color.clear
+            .task(id: OverviewFollow.apertureClockKey(store: store)) {
+                guard let next = OverviewFollow.nextApertureChange(store: store) else { return }
+                let delay = max(0, TimelineAxis.span(GrainBenchClock.nowNs(), next)) / 1_000_000_000
+                do { try await Task.sleep(for: .seconds(delay + 0.01)) } catch { return }
+                let now = GrainBenchClock.nowNs()
+                for c in store.projection?.computers ?? [] {
+                    if let due = store.feed(c.id).aperture.nextChangeNs, due <= now {
+                        store.refreshApertureClock(computer: c.id, nowNs: now)
+                    }
+                }
+            }
     }
 }
 
@@ -121,9 +138,9 @@ struct OverviewContainerView: View {
 enum OverviewFollow {
     static let pollSeconds: Double = 4
 
-    /// Whether the window shows Overview on screen; with no window yet, it is taken to.
+    /// Whether the main window shows Overview on screen.
     static var isVisible: Bool {
-        NSApp.mainWindow?.occlusionState.contains(.visible) ?? true
+        (RavineMainWindow.current ?? NSApp.mainWindow)?.occlusionState.contains(.visible) ?? false
     }
 
     /// Changes whenever any computer's next aperture change does.
@@ -217,19 +234,18 @@ enum OverviewLayout {
 @MainActor
 final class OverviewGapIndex {
     private struct Key: Equatable {
-        let count: Int
-        let first: UInt64?
-        let last: UInt64?
+        let feed: ObjectIdentifier
+        let version: UInt64
     }
 
     private var cache: [UInt64: (key: Key, times: [Int64])] = [:]
 
     /// The times of the gaps in the record of `computer`, oldest first.
     func gaps(_ computer: UInt64, in store: RavineStore) -> [Int64] {
-        guard let lines = store.recordsByComputer[computer]?.value?.lines else { return [] }
-        let key = Key(count: lines.count, first: lines.first?.seq, last: lines.last?.seq)
+        let feed = store.feed(computer)
+        let key = Key(feed: ObjectIdentifier(feed), version: feed.logVersion)
         if let hit = cache[computer], hit.key == key { return hit.times }
-        let times = lines.filter { EpistemicClassifier.classify(recordLine: $0) == .gap }.map(\.timeNs)
+        let times = feed.log.lines.filter { EpistemicClassifier.classify(recordLine: $0) == .gap }.map(\.timeNs)
         cache[computer] = (key, times)
         return times
     }
@@ -391,15 +407,24 @@ struct OverviewAskRow: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .layoutPriority(1)
+            } else {
+                StatusBadge(text: DesignCopy.EpistemicBadge.noPlainHost, tone: .attention)
             }
             VStack(alignment: .leading, spacing: 1) {
-                Text(verbatim: link.url)
-                    .font(.ravineMono(.small))
-                    .foregroundStyle(host == nil ? palette.ink : palette.ink2)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-                    .help(link.url)
+                Group {
+                    if host != nil {
+                        Text(verbatim: link.url)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        Text(verbatim: link.url)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .font(.ravineMono(.small))
+                .foregroundStyle(host == nil ? palette.ink : palette.ink2)
+                .textSelection(.enabled)
+                .help(link.url)
                 if let problem = answer.problem {
                     // Why the last answer was not done, under the link it was about.
                     Text(problem)
@@ -423,13 +448,17 @@ struct OverviewAskRow: View {
                 store.submit(.denyLink(link: link.id), history: history)
             }
             .disabled(answer.isDisabled(live: live))
-            ActionButton(title: "Open in browser", role: .amber, size: .compact, isBusy: answer.underWay == .approveLink) {
+            ActionButton(
+                title: "Open in browser", role: host != nil ? .amber : .secondary, size: .compact,
+                isBusy: answer.underWay == .approveLink
+            ) {
                 store.submit(.approveLink(link: link.id), history: history)
             }
             .disabled(answer.isDisabled(live: live))
         }
         .padding(.horizontal, OverviewLayout.gutter)
-        // Taller only while a refusal is said under the link.
+        .padding(.vertical, host == nil ? 6 : 0)
+        // Taller while a non-plain-host URL wraps or a refusal is said under the link.
         .frame(minHeight: OverviewLayout.askRowHeight)
         .background(hovering ? palette.hover : .clear)
         .onHover { hovering = $0 }
@@ -805,8 +834,9 @@ private struct HistoryFilterChoices: View {
                                 section("Categories")
                                 ForEach(kinds, id: \.self) { kind in
                                     row(
-                                        .category(kind), symbol: kind.filterSymbol, title: kind.title, state: nil,
-                                        dropped: false, count: counts.categories[kind] ?? 0,
+                                        .category(kind), symbol: kind.filterSymbol, title: kind.title,
+                                        summary: nil, state: nil, dropped: false,
+                                        count: counts.categories[kind] ?? 0,
                                         selected: categories.contains(kind), highlighted: picked == .category(kind))
                                 }
                             }
@@ -814,11 +844,13 @@ private struct HistoryFilterChoices: View {
                                 Hairline().padding(.vertical, 4)
                             }
                             if !machines.isEmpty {
+                                let summaries = Dictionary(
+                                    store.fleetSummary.computers.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
                                 section("Computers")
                                 ForEach(machines) { computer in
                                     row(
                                         .computer(computer.id), symbol: "desktopcomputer", title: computer.name,
-                                        state: computer.state, dropped: computer.state == nil,
+                                        summary: summaries[computer.id], state: computer.state, dropped: computer.state == nil,
                                         count: counts.computers[computer.id] ?? 0,
                                         selected: computers.contains(computer.id),
                                         highlighted: picked == .computer(computer.id))
@@ -891,25 +923,31 @@ private struct HistoryFilterChoices: View {
     }
 
     private func row(
-        _ item: HistoryFilterItem, symbol: String, title: String, state: ComputerState?, dropped: Bool,
-        count: Int, selected: Bool, highlighted: Bool
+        _ item: HistoryFilterItem, symbol: String, title: String, summary: FleetComputerSummary?,
+        state: ComputerState?, dropped: Bool, count: Int, selected: Bool, highlighted: Bool
     ) -> some View {
         Button {
             toggle(item)
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: symbol)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(palette.ink2)
-                    .frame(width: 16)
-                    .accessibilityHidden(true)
+                if let summary {
+                    ShellAperture(store: store, computer: summary)
+                } else {
+                    Image(systemName: symbol)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.ink2)
+                        .frame(width: DesignGeometry.Aperture.titlebarSize)
+                        .accessibilityHidden(true)
+                }
                 Text(verbatim: title)
                     .font(.ravine(.body))
                     .foregroundStyle(dropped ? palette.ink2 : palette.ink)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                if let state {
-                    ComputerStatusMark(state: state)
+                if summary == nil, let state {
+                    Text(verbatim: state.title)
+                        .font(.ravine(.caption))
+                        .foregroundStyle(palette.ink2)
                 }
                 if dropped {
                     StatusBadge(text: "Dropped", mono: false)

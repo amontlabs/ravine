@@ -28,7 +28,7 @@ struct TrafficLensView: View {
         let selected = picked ?? TrafficGroup.newest(groups)
         let pin = store.feed(computerId).verifyFailure
         VStack(spacing: 0) {
-            WorkspaceSpanNotices(span: span)
+            WorkspaceSpanNotices(span: span, failure: pin, computerId: computerId)
             Group {
                 if WorkspaceRecordState.blocks(span) {
                     centered(WorkspaceRecordState(store: store, computerId: computerId, span: span))
@@ -54,7 +54,7 @@ struct TrafficLensView: View {
                             TrafficInspector(
                                 row: selected, from: WorkspaceScoping.otherComputer(selected.line, shown: computerId, store: store),
                                 conversation: groups.first { group in group.rows.contains { $0.id == selected.id } },
-                                tampered: LensVerifyMark.isTampered(selected.line, computer: computerId, pin: pin)
+                                isTampered: { LensVerifyMark.isTampered($0.line, computer: computerId, pin: pin) }
                             ) { selection = $0 }
                             .frame(width: LensLayout.inspectorWidth)
                         }
@@ -162,10 +162,7 @@ private struct TrafficTotals: View {
                 .font(.ravineMono(.small))
                 .foregroundStyle(palette.ink2)
             Spacer(minLength: 6)
-            if whole.mayLackLines {
-                AlertChip(tone: .amber, text: "gap")
-                    .help("Totals miss lines in a gap")
-            }
+            SpanWholenessChip(whole: whole)
         }
         .padding(.horizontal, WorkspaceMetrics.gutter)
         .frame(height: DesignTokens.Layout.rowHeight)
@@ -229,10 +226,7 @@ private struct TrafficList: View {
             Text(whole.count(group.rows.count, one: "call", many: "calls"))
                 .font(.ravineMono(.small))
                 .foregroundStyle(palette.ink2)
-            if whole.mayLackLines {
-                AlertChip(tone: .amber, text: "gap")
-                    .help("Totals miss lines in a gap")
-            }
+            SpanWholenessChip(whole: whole)
         }
         .padding(.horizontal, WorkspaceMetrics.gutter)
         .frame(height: 26)
@@ -316,6 +310,18 @@ private struct TrafficRowBody: View {
 
 // MARK: - Inspector
 
+/// Typography for the traffic inspector's recorded JSON block: unverified reports stay slanted so
+/// they never masquerade as observed facts.
+enum TrafficInspectorStyle {
+    static func recordedJSONUsesItalic(_ spec: EpistemicVisualSpec) -> Bool {
+        spec.usesItalicText
+    }
+
+    static func recordedJSONFont(_ spec: EpistemicVisualSpec) -> Font {
+        .ravineMono(.body, italic: recordedJSONUsesItalic(spec))
+    }
+}
+
 /// One call in full: its rail and kind, the computer whose record holds it when that is another
 /// than the one open, every scalar field it carries, the other calls of its conversation newest
 /// first, and the line as stored.
@@ -325,7 +331,7 @@ private struct TrafficInspector: View {
     let from: String?
     /// The group the call is in.
     let conversation: TrafficGroup?
-    var tampered = false
+    let isTampered: (PresentedRecordLine) -> Bool
     let select: (RecordLineID) -> Void
 
     /// The line last copied, while "Copied" shows. Each copy is a new round, so copying again
@@ -344,7 +350,7 @@ private struct TrafficInspector: View {
         let alert = row.kind != .opinion && WorkspaceRecordText.isAlert(row.line)
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                EpistemicRail(kind: row.kind, alert: alert, tampered: tampered)
+                EpistemicRail(kind: row.kind, alert: alert, tampered: isTampered(row))
                     .frame(height: 20)
                 Text(TrafficText.title(row.line))
                     .font(.ravineMono(.body, weight: .semibold, italic: spec.usesItalicText))
@@ -384,7 +390,7 @@ private struct TrafficInspector: View {
                         }
                     }
                     SectionHeader("Line as recorded")
-                    WorkspaceRecordedJSON(line: row.line)
+                    WorkspaceRecordedJSON(line: row.line, font: TrafficInspectorStyle.recordedJSONFont(spec))
                         .textSelection(.enabled)
                 }
                 .padding(WorkspaceMetrics.gutter)
@@ -402,7 +408,9 @@ private struct TrafficInspector: View {
     }
 
     private func sublistRow(_ other: PresentedRecordLine) -> some View {
-        HStack(spacing: 6) {
+        let alert = other.kind != .opinion && WorkspaceRecordText.isAlert(other.line)
+        return HStack(spacing: 6) {
+            EpistemicRail(kind: other.kind, alert: alert, tampered: isTampered(other))
             Text(RecordLineTag.of(other.line))
                 .font(.ravine(.caption, weight: .medium))
                 .foregroundStyle(palette.ink2)
@@ -421,6 +429,7 @@ private struct TrafficInspector: View {
         .padding(.horizontal, 6)
         .frame(height: 24)
         .accessibilityElement(children: .combine)
+        .accessibilityLabel(other.visual.accessibilityText("\(RecordLineTag.of(other.line)), \(TrafficText.title(other.line))"))
     }
 
     /// The line's number, time and source, then each field whose value is a single value.

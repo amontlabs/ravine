@@ -11,6 +11,7 @@ struct DiffPaneView: View {
     let store: RavineStore
     let computerId: UInt64
     let scope: ComputerScope
+    var focusFilterTrigger: UUID? = nil
 
     /// The ends picked in Live. An end not picked follows the checkpoints: `to` the newest,
     /// `from` the one before `to`.
@@ -30,7 +31,8 @@ struct DiffPaneView: View {
         VStack(spacing: 0) {
             DiffHeader(
                 scope: scope, order: order, rows: fromRows(order, checkpoints: checkpoints), pair: pair,
-                diffRows: key.flatMap { store.diffCache[$0]?.value }, livePick: $livePick, query: $query)
+                diffRows: key.flatMap { store.diffCache[$0]?.value }, livePick: $livePick, query: $query,
+                focusFilterTrigger: focusFilterTrigger)
             Hairline()
             content(key: key, pair: pair, facts: facts)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -219,7 +221,7 @@ struct DiffPaneView: View {
         let pin = store.feed(computerId).verifyFailure
         VStack(alignment: .leading, spacing: 4) {
             if let span = facts.span {
-                WorkspaceSpanNotices(span: span)
+                WorkspaceSpanNotices(span: span, failure: pin, computerId: computerId)
                 if WorkspaceRecordState.blocks(span) {
                     WorkspaceRecordState(store: store, computerId: computerId, span: span)
                         .padding(.horizontal, WorkspaceMetrics.gutter)
@@ -350,6 +352,7 @@ private struct DiffHeader: View {
     let diffRows: [DiffRow]?
     @Binding var livePick: LiveDiffPick
     @Binding var query: String
+    var focusFilterTrigger: UUID? = nil
 
     @Environment(\.palette) private var palette
 
@@ -357,7 +360,7 @@ private struct DiffHeader: View {
         HStack(spacing: 8) {
             switch scope {
             case .receipt:
-                Text("Files")
+                Text("Diff")
                     .font(.ravine(.small, weight: .semibold))
                     .foregroundStyle(palette.ink2)
                 if let pair {
@@ -385,9 +388,7 @@ private struct DiffHeader: View {
                 }
             }
             if let diffRows, !diffRows.isEmpty {
-                RavineTextField(
-                    placeholder: "Filter paths", text: $query, compact: true, monospaced: true,
-                    symbol: "magnifyingglass", clearable: true)
+                WorkspaceFilterField(placeholder: "Filter paths", text: $query, monospaced: true, focusTrigger: focusFilterTrigger)
                     .frame(maxWidth: 220)
             }
             Spacer(minLength: 8)
@@ -659,9 +660,13 @@ private struct DiffFileDetail: View {
                     ("Size", DiffRowText.size(row)),
                 ])
                 SectionHeader("In the record")
-                if let span, SpanWholeness(span).mayLackLines {
+                if let span, let badge = SpanWholenessBadge.of(SpanWholeness(span)) {
                     HStack(spacing: 6) {
-                        EpistemicBadge(kind: .gap)
+                        if badge == .gap {
+                            EpistemicBadge(kind: .gap)
+                        } else {
+                            StatusBadge(text: badge.text, tone: .neutral, mono: false)
+                        }
                         Text("Lines about this path may be missing")
                             .font(.ravine(.small))
                             .foregroundStyle(palette.ink2)

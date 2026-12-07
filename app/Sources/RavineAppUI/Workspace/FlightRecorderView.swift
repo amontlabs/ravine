@@ -213,8 +213,13 @@ struct RecorderNavigation: Equatable {
         case step(Int)
     }
 
-    let id = UUID()
+    let id: UUID
     let action: Action
+
+    init(id: UUID = UUID(), action: Action) {
+        self.id = id
+        self.action = action
+    }
 }
 
 struct FlightRecorderView: View {
@@ -223,6 +228,7 @@ struct FlightRecorderView: View {
     let scope: ComputerScope
     var isActive: Bool = true
     var navigation: RecorderNavigation?
+    var focusFilterTrigger: UUID? = nil
 
     @State private var pill: RecordPill = .all
     @State private var search = ""
@@ -245,25 +251,32 @@ struct FlightRecorderView: View {
             window: span.window, pill: pill, search: search.trimmingCharacters(in: .whitespaces))
         let failure = store.feed(computerId).verifyFailure
         let isCurrent = model.key == key
+        let showingUnreadable = pill == .unreadable && !span.unreadable.isEmpty
         HStack(spacing: 0) {
             VStack(spacing: 0) {
                 RecorderSubBar(
                     store: store, computerId: computerId, pill: $pill, search: $search, counts: model.counts,
-                    unreadableCount: span.unreadable.count, state: span.state)
+                    unreadableCount: span.unreadable.count, state: span.state, focusFilterTrigger: focusFilterTrigger)
                 Hairline()
                 if log != nil, let error = span.state?.error {
                     RecordStaleBand(error: error, isReading: span.state?.isLoading == true, canRetry: span.isConnected) {
                         Task { await store.loadRecords(computer: computerId, full: true) }
                     }
                 }
-                WorkspaceSpanNotices(span: span, unreadableReveal: unreadableReveal, failure: failure, computerId: computerId)
+                WorkspaceSpanNotices(
+                    span: span, unreadableReveal: unreadableReveal, unreadableAutoExpand: pill == .unreadable,
+                    failure: failure, computerId: computerId)
+                    .frame(maxHeight: showingUnreadable ? .infinity : nil, alignment: .top)
                 ZStack {
                     LatestFirstTable(
                         model: model, selection: $selection, reveal: reveal, palette: palette,
-                        failedFrom: failure?.seq, computerId: computerId, isActive: isActive, onEscape: escape)
+                        failedFrom: failure?.seq, computerId: computerId, isActive: isActive && !showingUnreadable, onEscape: escape)
                     placeholder(span: span, isCurrent: isCurrent)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: showingUnreadable ? 0 : .infinity)
+                .clipped()
+                .opacity(showingUnreadable ? 0 : 1)
+                .allowsHitTesting(!showingUnreadable)
             }
             if !suppressesInspector, let selection, let row = model.row(selection) {
                 Hairline(vertical: true)
@@ -637,6 +650,7 @@ private struct RecorderSubBar: View {
     let counts: [RecordPill: Int]
     let unreadableCount: Int
     let state: LoadState<RecordLog>?
+    var focusFilterTrigger: UUID? = nil
 
     @Environment(\.palette) private var palette
 
@@ -656,7 +670,7 @@ private struct RecorderSubBar: View {
                     .help("Showing \(RecordLog.limitText)")
                     .accessibilityLabel("Showing \(RecordLog.limitText)")
             }
-            RavineTextField(placeholder: "Search", text: $search, compact: true, symbol: "magnifyingglass", clearable: true)
+            WorkspaceFilterField(placeholder: "Search", text: $search, focusTrigger: focusFilterTrigger)
                 .frame(width: 168)
             IconButton(symbol: "arrow.clockwise", title: "Read the whole record again", compact: true) {
                 Task { await store.loadRecords(computer: computerId, full: true) }
@@ -744,7 +758,7 @@ private struct RecordInspector: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .background(palette.plane)
+        .background(palette.e2)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(spec.accessibilityText("line \(row.line.seq)"))
         .onChange(of: row.id) { copied = false }
@@ -842,6 +856,7 @@ final class RecorderTableView: NSTableView {
             if isInteractive {
                 refreshHover()
             } else {
+                isLiveScrolling = false
                 clearHover()
                 if window?.firstResponder === self { window?.makeFirstResponder(nil) }
             }
@@ -1009,7 +1024,11 @@ final class RecorderTableView: NSTableView {
         let center = NotificationCenter.default
         center.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
         center.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
-        guard let window else { return }
+        guard let window else {
+            isLiveScrolling = false
+            clearHover()
+            return
+        }
         center.addObserver(self, selector: #selector(windowKeyStateChanged), name: NSWindow.didBecomeKeyNotification, object: window)
         center.addObserver(self, selector: #selector(windowKeyStateChanged), name: NSWindow.didResignKeyNotification, object: window)
     }

@@ -66,7 +66,7 @@ struct ContainmentApertureView: NSViewRepresentable {
 
 /// Draws one aperture with `ApertureRenderer` and runs its few moments of motion.
 @MainActor
-final class ApertureNSView: NSView {
+final class ApertureNSView: NSView, NSPopoverDelegate {
     var side: CGFloat {
         didSet { if side != oldValue { invalidateIntrinsicContentSize(); needsDisplay = true } }
     }
@@ -117,19 +117,19 @@ final class ApertureNSView: NSView {
     private var pulseStratum: Int?
     private var pulseStart: CFTimeInterval?
     private var flashStart: CFTimeInterval?
-    private var link: CADisplayLink?
+    nonisolated(unsafe) private var link: CADisplayLink?
     /// The number of frames drawn by the display link, for tests and traces.
     private(set) var animatedFrameCount = 0
     var isAnimating: Bool { link != nil }
 
     // Preview
     private var tracking: NSTrackingArea?
-    private var openTask: Task<Void, Never>?
-    private var closeTask: Task<Void, Never>?
+    nonisolated(unsafe) private var openTask: Task<Void, Never>?
+    nonisolated(unsafe) private var closeTask: Task<Void, Never>?
     private var popover: NSPopover?
     private var popoverBox: AperturePopoverBox?
     private var isPinned = false
-    private var observers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
     init(size: CGFloat) {
         side = size
@@ -152,6 +152,14 @@ final class ApertureNSView: NSView {
         fatalError("init(coder:) is not used")
     }
 
+    deinit {
+        link?.invalidate()
+        openTask?.cancel()
+        closeTask?.cancel()
+        for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        NotificationCenter.default.removeObserver(self)
+    }
+
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize { NSSize(width: side, height: side) }
 
@@ -160,12 +168,18 @@ final class ApertureNSView: NSView {
     /// replay what happened before it was shown.
     func apply(model: ApertureModel, pulseToken: Int, pulseStratum: Int?, denialToken: Int, isNew: Bool) {
         let now = CACurrentMediaTime()
-        if let old = self.pulseToken, old != pulseToken {
-            pulseStart = now
-            self.pulseStratum = pulseStratum
-        }
-        if let old = self.denialToken, old != denialToken {
-            flashStart = now
+        if model.isReceipt {
+            pulseStart = nil
+            flashStart = nil
+            self.pulseStratum = nil
+        } else {
+            if let old = self.pulseToken, pulseToken != 0, let pulseStratum, old != pulseToken {
+                pulseStart = now
+                self.pulseStratum = pulseStratum
+            }
+            if let old = self.denialToken, denialToken != 0, old != denialToken {
+                flashStart = now
+            }
         }
         self.pulseToken = pulseToken
         self.denialToken = denialToken
@@ -189,7 +203,7 @@ final class ApertureNSView: NSView {
         case .transitional: state = DesignCopy.StateWord.starting
         case .notObserved: state = DesignCopy.StateWord.notObserved
         }
-        var parts = [model.computerName, state]
+        var parts = [model.computerName, state, model.boundaryMode.word]
         if model.refusedCount > 0 { parts.append("\(model.refusedCount) refused") }
         if model.hasRecentGap { parts.append(DesignCopy.EpistemicBadge.gap.lowercased()) }
         return parts.joined(separator: ", ")
@@ -199,9 +213,11 @@ final class ApertureNSView: NSView {
         stopLink()
         openTask?.cancel()
         closeTask?.cancel()
+        popover?.delegate = nil
         popover?.close()
         popover = nil
         popoverBox = nil
+        isPinned = false
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         observers.removeAll()
         NotificationCenter.default.removeObserver(self)
@@ -258,6 +274,16 @@ final class ApertureNSView: NSView {
         updateMotion()
     }
 
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        updateMotion()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        updateMotion()
+    }
+
     @objc private func occlusionChanged(_ note: Notification) {
         updateMotion()
         needsDisplay = true
@@ -287,9 +313,11 @@ final class ApertureNSView: NSView {
 
     /// Whether something moves in the next frame.
     private func needsMotion(now: CFTimeInterval) -> Bool {
-        guard motionAllowed, model != nil else { return false }
-        if model?.lifecycle == .transitional { return true }
-        if progress(since: pulseStart, over: DesignGeometry.Aperture.pulseSeconds, now: now) < 1 { return true }
+        guard motionAllowed, let model, !model.isReceipt else { return false }
+        if model.lifecycle == .transitional { return true }
+        if pulseStratum != nil, progress(since: pulseStart, over: DesignGeometry.Aperture.pulseSeconds, now: now) < 1 {
+            return true
+        }
         if progress(since: flashStart, over: DesignGeometry.Aperture.denialFlashSeconds, now: now) < 1 { return true }
         return false
     }
@@ -385,8 +413,10 @@ final class ApertureNSView: NSView {
     override func mouseDown(with event: NSEvent) {
         if isInteractive {
             let location = convert(event.locationInWindow, from: nil)
-            if let hit = ApertureParticleHit.nearest(to: offsetIntoSquare(location), in: lastHits) {
-                onJumpToLine?(hit.seq)
+            if let hit = ApertureParticleHit.nearest(to: offsetIntoSquare(location), in: lastHits),
+               let seq = hit.seq
+            {
+                onJumpToLine?(seq)
                 return
             }
         }
@@ -434,6 +464,7 @@ final class ApertureNSView: NSView {
         guard let model, window != nil else { return }
         isPinned = pinned
         let popover = self.popover ?? NSPopover()
+        popover.delegate = self
         popover.behavior = pinned ? .transient : .applicationDefined
         popover.animates = motionAllowed
         let box = popoverBox ?? AperturePopoverBox(model: model, palette: effectivePalette)
@@ -462,6 +493,12 @@ final class ApertureNSView: NSView {
         if !popover.isShown {
             popover.show(relativeTo: bounds, of: self, preferredEdge: .maxY)
         }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        isPinned = false
+        closeTask?.cancel()
+        closeTask = nil
     }
 }
 
@@ -524,7 +561,7 @@ struct AperturePopoverContent: View {
             HStack(spacing: 12) {
                 ContainmentApertureView(
                     model: model, size: DesignGeometry.Aperture.popoverSize,
-                    highlightKind: hoverKind, isInteractive: true,
+                    highlightKind: hoverKind, isInteractive: !model.isReceipt,
                     onJumpToLine: onJumpToLine,
                     onHoverParticle: { hoverHit = $0 })
                     .frame(width: DesignGeometry.Aperture.popoverSize, height: DesignGeometry.Aperture.popoverSize)
@@ -544,9 +581,16 @@ struct AperturePopoverContent: View {
                     }
                 }
             }
-            Text(hoverHit?.text ?? " ")
+            let captionText: String = if !model.isReceipt, let hit = hoverHit {
+                hit.text
+            } else if model.isReceipt {
+                "Proportional span summary"
+            } else {
+                "Hover a particle to inspect line"
+            }
+            Text(captionText)
                 .font(.ravineMono(.caption))
-                .foregroundStyle(palette.ink2)
+                .foregroundStyle(!model.isReceipt && hoverHit != nil ? palette.ink2 : palette.ink3)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)

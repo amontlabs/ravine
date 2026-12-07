@@ -10,6 +10,7 @@ struct NetworkLensView: View {
     let store: RavineStore
     let computerId: UInt64
     let scope: ComputerScope
+    var focusFilterTrigger: UUID? = nil
     let onOpenSettings: @MainActor () -> Void
 
     @State private var selectedHost: String?
@@ -29,7 +30,7 @@ struct NetworkLensView: View {
                 VStack(spacing: 0) {
                     toolbar(hasHosts: !all.isEmpty)
                     Hairline()
-                    WorkspaceSpanNotices(span: span)
+                    WorkspaceSpanNotices(span: span, failure: store.feed(computerId).verifyFailure, computerId: computerId)
                     if WorkspaceRecordState.blocks(span) {
                         WorkspaceRecordState(store: store, computerId: computerId, span: span)
                             .padding(WorkspaceMetrics.gutter)
@@ -73,9 +74,7 @@ struct NetworkLensView: View {
                 .font(.ravine(.small, weight: .semibold))
                 .foregroundStyle(palette.ink2)
             if hasHosts {
-                RavineTextField(
-                    placeholder: "Filter hosts", text: $query, compact: true, monospaced: true,
-                    symbol: "magnifyingglass", clearable: true)
+                WorkspaceFilterField(placeholder: "Filter hosts", text: $query, monospaced: true, focusTrigger: focusFilterTrigger)
                     .frame(maxWidth: 220)
             }
             Spacer(minLength: 8)
@@ -191,10 +190,7 @@ private struct NetworkHostTable: View {
         HStack(spacing: 0) {
             HStack(spacing: 6) {
                 Text("Host")
-                if whole.mayLackLines {
-                    AlertChip(tone: .amber, text: "gap")
-                        .help("Totals miss lines in a gap")
-                }
+                SpanWholenessChip(whole: whole)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Text("Reaches").frame(width: NetworkColumns.reachesWidth, alignment: .trailing)
@@ -307,17 +303,16 @@ private struct NetworkHostInspector: View {
                         }
                     }
                     HStack(spacing: 8) {
-                        if whole.mayLackLines {
-                            AlertChip(tone: .amber, text: "gap")
-                                .help("Totals miss lines in a gap")
-                        }
+                        SpanWholenessChip(whole: whole)
                         Spacer(minLength: 0)
                         ActionButton(title: "Boundary", symbol: "network", role: .ghost, size: .compact, action: onOpenBoundary)
                     }
                     SectionHeader("Recent lines")
                     VStack(spacing: 0) {
-                        ForEach(entry.lines.reversed(), id: \.seq) { line in
-                            lineRow(line, tampered: LensVerifyMark.isTampered(line, computer: computerId, pin: pin))
+                        // Keyed by RecordLineID(scope: computer, seq: seq) via PresentedRecordLine so
+                        // cross-computer fork receipts never collide on seq.
+                        ForEach(entry.lines.reversed().map(PresentedRecordLine.init)) { presented in
+                            lineRow(presented, tampered: LensVerifyMark.isTampered(presented.line, computer: computerId, pin: pin))
                         }
                     }
                 }
@@ -346,9 +341,9 @@ private struct NetworkHostInspector: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func lineRow(_ line: RecordLine, tampered: Bool) -> some View {
+    private func lineRow(_ presented: PresentedRecordLine, tampered: Bool) -> some View {
+        let line = presented.line
         let refused = line.fields["denied"]?.boolValue == true
-        let presented = PresentedRecordLine(line)
         return HStack(spacing: 8) {
             EpistemicRail(kind: presented.kind, alert: refused, tampered: tampered)
             Text(WorkspaceFormat.clock(line.time))

@@ -298,28 +298,3 @@ struct EpistemicBadge: View {
         }
     }
 }
-
-/// An item with the look of its kind: the rail before it, its text in italics for a report, and
-/// the kind's badge after it. VoiceOver reads the kind before the item.
-struct EpistemicItem<Content: View>: View {
-    let kind: EpistemicKind
-    var alert: Bool = false
-    /// What VoiceOver reads after the kind.
-    let accessibilityText: String
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        let spec = EpistemicVisualSpec.of(kind)
-        HStack(alignment: .center, spacing: 6) {
-            EpistemicRail(kind: kind, alert: alert)
-                .frame(maxHeight: .infinity)
-            content
-                .italic(spec.usesItalicText)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            EpistemicBadge(kind: kind)
-        }
-        .fixedSize(horizontal: false, vertical: true)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(spec.accessibilityText(accessibilityText))
-    }
-}

@@ -62,6 +62,31 @@ import Testing
         #expect(whole.count(1, one: "call", many: "calls") == "1 call")
     }
 
+    @Test func spanWholenessBadgeDistinguishesRecordedGapsFromPartialSpans() {
+        #expect(SpanWholenessBadge.of(SpanWholeness()) == nil)
+        #expect(SpanWholenessBadge.help(for: SpanWholeness()) == nil)
+
+        // Recorded gap takes precedence and shows amber "gap".
+        let gap = SpanWholeness(gapCount: 1, isCut: true)
+        #expect(SpanWholenessBadge.of(gap) == .gap)
+        #expect(SpanWholenessBadge.of(gap)?.text == "gap")
+        #expect(SpanWholenessBadge.help(for: gap)?.contains("missed") == true)
+
+        // Cut, unreadable lines, or omitted receipt facts without a recorded gap show "partial", never "gap".
+        let cut = SpanWholeness(isCut: true)
+        #expect(SpanWholenessBadge.of(cut) == .partial)
+        #expect(SpanWholenessBadge.of(cut)?.text == "partial")
+        #expect(SpanWholenessBadge.help(for: cut)?.contains("older lines") == true)
+
+        let unreadable = SpanWholeness(unreadableCount: 2)
+        #expect(SpanWholenessBadge.of(unreadable) == .partial)
+        #expect(SpanWholenessBadge.help(for: unreadable)?.contains("unreadable") == true)
+
+        let omitted = SpanWholeness(receiptLeftOut: 3)
+        #expect(SpanWholenessBadge.of(omitted) == .partial)
+        #expect(SpanWholenessBadge.help(for: omitted)?.contains("receipt facts") == true)
+    }
+
     @Test func bytesAreWrittenInStepsOfAThousand() {
         #expect(ByteText.of(0) == "0 B")
         #expect(ByteText.of(420) == "420 B")
@@ -305,5 +330,24 @@ import Testing
         for file in Self.files {
             #expect(!(try Self.code(file)).contains(".italic("), "\(file) calls .italic(")
         }
+    }
+
+    @Test func trafficInspectorSlantsUnverifiedReportJSONAndDrawsSublistRails() throws {
+        #expect(TrafficInspectorStyle.recordedJSONUsesItalic(.of(.report)))
+        #expect(!TrafficInspectorStyle.recordedJSONUsesItalic(.of(.fact)))
+        #expect(!TrafficInspectorStyle.recordedJSONUsesItalic(.of(.gap)))
+
+        let traffic = try Self.code("Workspace/TrafficLensView.swift")
+        #expect(traffic.contains("WorkspaceRecordedJSON(line: row.line, font: TrafficInspectorStyle.recordedJSONFont(spec))"))
+        #expect(traffic.contains("EpistemicRail(kind: other.kind, alert: alert, tampered: isTampered(other))"))
+        #expect(traffic.contains("WorkspaceSpanNotices(span: span, failure: pin, computerId: computerId)"))
+
+        let network = try Self.code("Workspace/NetworkLensView.swift")
+        #expect(network.contains("WorkspaceSpanNotices(span: span, failure: store.feed(computerId).verifyFailure, computerId: computerId)"))
+        #expect(!network.contains("id: \\.seq"))
+
+        let diff = try Self.code("Workspace/DiffPaneView.swift")
+        #expect(diff.contains("WorkspaceSpanNotices(span: span, failure: pin, computerId: computerId)"))
+        #expect(diff.contains("Text(\"Diff\")"))
     }
 }

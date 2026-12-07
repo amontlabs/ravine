@@ -70,12 +70,90 @@ import Testing
         #expect(shell.dock(for: host) == .secrets(returnToBoundary: true))
         #expect(!store.scope(of: id).isLive)
         shell.unwindEscape(in: store)
+        #expect(shell.dock(for: host) == .boundary)
+        #expect(!store.scope(of: id).isLive)
+        shell.unwindEscape(in: store)
         #expect(shell.dock(for: host) == nil)
         #expect(!store.scope(of: id).isLive)
         shell.unwindEscape(in: store)
         #expect(store.scope(of: id).isLive)
         #expect(shell.dock(for: .overview) == .secrets(returnToBoundary: false))
         await harness.stop()
+    }
+
+    @Test func escapeUnwindsInlineDockModeBeforeReturningToBoundaryClosingAndLive() async throws {
+        let harness = Harness()
+        try await harness.start()
+        let id = try await StoreStateMachineTests().computer(harness)
+        let store = harness.store
+        let shell = ShellState()
+        #expect(store.openReceipt(computer: id, span: ReceiptSpan(endingAt: 4)))
+        let host = DockHost.computer(id)
+        shell.openBoundary(for: id)
+        shell.openDock(.secrets(returnToBoundary: true), for: host)
+
+        @MainActor final class InlineBox {
+            var mode: SecretsInlineMode = .confirmingDelete(9)
+        }
+        let inlineBox = InlineBox()
+        shell.registerInlineDockEscape(for: host) {
+            inlineBox.mode.escape() != .close
+        }
+
+        // 1. Inline delete confirm cancelled first; dock stays on Secrets.
+        shell.unwindEscape(in: store)
+        #expect(inlineBox.mode == .none)
+        #expect(shell.dock(for: host) == .secrets(returnToBoundary: true))
+
+        // 2. Inline add form cancelled before Secrets closes.
+        inlineBox.mode = .adding
+        shell.unwindEscape(in: store)
+        #expect(inlineBox.mode == .none)
+        #expect(shell.dock(for: host) == .secrets(returnToBoundary: true))
+
+        // 3. No inline mode -> returns from Secrets to Boundary.
+        shell.unwindEscape(in: store)
+        #expect(shell.dock(for: host) == .boundary)
+
+        // 4. Boundary closes.
+        shell.unwindEscape(in: store)
+        #expect(shell.dock(for: host) == nil)
+        #expect(!store.scope(of: id).isLive)
+
+        // 5. Receipt returns to Live.
+        shell.unwindEscape(in: store)
+        #expect(store.scope(of: id).isLive)
+        await harness.stop()
+    }
+
+    @Test func recordNavigationHandoffTargetsOneComputerAndConsumesOnce() {
+        let shell = ShellState()
+        #expect(shell.pendingRecordNavigation == nil)
+
+        shell.requestRecordNavigation(computer: 42, action: .jump(108))
+        #expect(shell.consumeRecordNavigation(for: 99) == nil)
+        let jump = shell.consumeRecordNavigation(for: 42)
+        #expect(jump?.computer == 42 && jump?.action == .jump(108))
+        #expect(shell.consumeRecordNavigation(for: 42) == nil)
+
+        shell.requestRecordNavigation(computer: 42, action: .filter(.host))
+        let filter = shell.consumeRecordNavigation(for: 42)
+        #expect(filter?.action == .filter(.host))
+        #expect(shell.pendingRecordNavigation == nil)
+
+        shell.requestRecordNavigation(computer: 42, action: .jump(5))
+        shell.retainComputerDocks(in: [1, 2])
+        #expect(shell.pendingRecordNavigation == nil)
+    }
+
+    @Test func jumpToParsesTwoCheckpointNumbersIntoAReceiptSpan() {
+        #expect(JumpToPalette.parseReceiptSpan("#2 #5") == ReceiptSpan(from: 2, to: 5))
+        #expect(JumpToPalette.parseReceiptSpan("#7 -> #3") == ReceiptSpan(from: 7, to: 3))
+        #expect(JumpToPalette.parseReceiptSpan("#1 → #9") == ReceiptSpan(from: 1, to: 9))
+        #expect(JumpToPalette.parseReceiptSpan("#2 #2") == nil)
+        #expect(JumpToPalette.parseReceiptSpan("#0 #2") == nil)
+        #expect(JumpToPalette.parseReceiptSpan("2 5") == nil)
+        #expect(JumpToPalette.parseReceiptSpan("#2") == nil)
     }
 
     @Test func theBridgeChecksOnlyTheCurrentDockAndCatchesAnExtraMount() {

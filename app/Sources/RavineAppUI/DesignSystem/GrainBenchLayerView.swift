@@ -80,7 +80,10 @@ struct GrainAxis: Equatable, Sendable {
         let a = knots[index - 1], b = knots[index]
         guard b.x > a.x else { return b.timeNs }
         let part = Double((x - a.x) / (b.x - a.x))
-        return a.timeNs &+ Int64(TimelineAxis.span(a.timeNs, b.timeNs) * part)
+        let span = UInt64(bitPattern: b.timeNs &- a.timeNs)
+        let scaled = max(0, min(Double(span), Double(span) * part))
+        let delta: UInt64 = scaled >= Double(UInt64.max) ? span : UInt64(scaled)
+        return a.timeNs &+ Int64(bitPattern: delta)
     }
 
     /// How long the live end takes to move one whole point: the time one point of the last
@@ -140,8 +143,18 @@ struct GrainBenchStyle: Equatable, Sendable {
             bandBottom: height, drawsGapTicks: false, ownAlpha: 0.8)
     }
 
-    /// How much of the bench the lens leaves at full strength: all of it for Record, the one
-    /// stratum it reads for the others.
+    /// How much of the bench the lens leaves at full strength: all of it for Record, the
+    /// strata it reads for the others.
+    static func emphasizedStrata(for lens: ComputerLens) -> IndexSet? {
+        switch lens {
+        case .record: nil
+        case .diff: IndexSet(integer: 2)
+        case .network: IndexSet(integer: 3)
+        case .traffic: IndexSet([0, 1])
+        }
+    }
+
+    /// Single-stratum bridge kept for callers not yet moved to `emphasizedStrata(for:)`.
     static func emphasizedStratum(for lens: ComputerLens) -> Int? {
         switch lens {
         case .record: nil
@@ -152,8 +165,15 @@ struct GrainBenchStyle: Equatable, Sendable {
 
     /// The opacity of each stratum's layer with `emphasized` set: every one full when nil, the
     /// others dimmed as the workbench's `EMPH` dims them.
+    static func opacities(emphasized: IndexSet?) -> [Float] {
+        (0..<DesignGeometry.GrainBench.strataCount).map {
+            emphasized == nil || emphasized!.contains($0) ? 1 : 0.4
+        }
+    }
+
+    @_disfavoredOverload
     static func opacities(emphasized: Int?) -> [Float] {
-        (0..<DesignGeometry.GrainBench.strataCount).map { emphasized == nil || emphasized == $0 ? 1 : 0.4 }
+        opacities(emphasized: emphasized.map { IndexSet(integer: $0) })
     }
 }
 
@@ -183,7 +203,13 @@ struct GrainBenchColumns: Equatable, Sendable {
             let width = b.x - a.x
             guard width > 0 else { continue }
             let columns = max(1, Int((width / columnPitch).rounded(.down)))
-            let t0 = index == 0 ? a.timeNs : a.timeNs &+ 1
+            let t0: Int64
+            if index == 0 {
+                t0 = a.timeNs
+            } else {
+                guard a.timeNs < Int64.max else { continue }
+                t0 = a.timeNs + 1
+            }
             let t1 = b.timeNs
             guard t1 >= t0 else { continue }
             let base = out.xs.count
@@ -394,6 +420,30 @@ enum GrainBenchOverlayGeometry {
         return path
     }
 
+    /// A carmine tack at `x` and a broken carmine rail from `x` to `endX`, marking where record
+    /// verification first failed.
+    static func verifyFailPath(x: CGFloat, endX: CGFloat, style: GrainBenchStyle, scale: CGFloat) -> CGPath {
+        let path = CGMutablePath()
+        let cx = crisp(x, scale: scale)
+        let ex = max(cx, crisp(endX, scale: scale))
+        let railY = max(2, style.strataTop - 6)
+        path.addRect(CGRect(x: cx - 0.5, y: railY, width: 1.5, height: max(0, style.bandBottom - railY)))
+        path.move(to: CGPoint(x: cx + 0.25, y: railY - 3))
+        path.addLine(to: CGPoint(x: cx + 3.25, y: railY))
+        path.addLine(to: CGPoint(x: cx + 0.25, y: railY + 3))
+        path.addLine(to: CGPoint(x: cx - 2.75, y: railY))
+        path.closeSubpath()
+        var cursor = cx + 4
+        let dash: CGFloat = 4
+        let gap: CGFloat = 3
+        while cursor < ex {
+            let w = min(dash, ex - cursor)
+            path.addRect(CGRect(x: cursor, y: railY - 1, width: w, height: 2))
+            cursor += dash + gap
+        }
+        return path
+    }
+
     /// `x` on a device pixel.
     static func crisp(_ x: CGFloat, scale: CGFloat) -> CGFloat {
         let scale = max(scale, 1)
@@ -429,6 +479,7 @@ struct GrainBenchContent {
     var axis: GrainAxis
     var style: GrainBenchStyle
     var emphasizedStratum: Int? = nil
+    var emphasizedStrata: IndexSet? = nil
     /// The live end of the axis moves with the clock, to `liveEndX`.
     var isLive = false
     var liveEndX: CGFloat? = nil
@@ -438,6 +489,12 @@ struct GrainBenchContent {
     var crosshairMarkY: CGFloat? = nil
     /// The neutral `NOW` rule; for a live bench, where its live end is.
     var nowX: CGFloat? = nil
+    /// Where record verification first failed, if it did.
+    var verifyFailX: CGFloat? = nil
+
+    var resolvedEmphasizedStrata: IndexSet? {
+        emphasizedStrata ?? emphasizedStratum.map { IndexSet(integer: $0) }
+    }
 }
 
 /// A grain bench in SwiftUI, drawn by `GrainBenchNSView`. It takes no clicks: the view it sits
@@ -492,6 +549,19 @@ final class GrainBenchNSView: NSView {
     let needleLayer = CAShapeLayer()
     let crosshairLayer = CAShapeLayer()
     let nowLayer = CAShapeLayer()
+    let verifyFailLayer = CAShapeLayer()
+
+    private struct SourceKey: Equatable {
+        let fromNs: Int64?
+        let throughNs: Int64?
+        let isAncestor: Bool
+
+        init(_ source: GrainBenchSource) {
+            fromNs = source.fromNs
+            throughNs = source.throughNs
+            isAncestor = source.isAncestor
+        }
+    }
 
     private struct RasterKey: Equatable {
         let grainVersion: UInt64
@@ -500,12 +570,12 @@ final class GrainBenchNSView: NSView {
         let width: CGFloat
         let scale: CGFloat
         let palette: Palette
-        let sourceCount: Int
+        let sources: [SourceKey]
     }
 
     private var rasterKey: RasterKey?
     private var needsRaster = true
-    private var refreshTask: Task<Void, Never>?
+    nonisolated(unsafe) private var refreshTask: Task<Void, Never>?
     private var liveNowNs: Int64?
     private var emphasisApplied = false
 
@@ -523,7 +593,7 @@ final class GrainBenchNSView: NSView {
             root.addSublayer(stratum)
             stratumLayers.append(stratum)
         }
-        for overlay in [spanFillLayer, caliperLayer, nowLayer, crosshairLayer, needleLayer] {
+        for overlay in [spanFillLayer, caliperLayer, nowLayer, verifyFailLayer, crosshairLayer, needleLayer] {
             overlay.lineWidth = 0
             overlay.isHidden = true
             root.addSublayer(overlay)
@@ -534,6 +604,11 @@ final class GrainBenchNSView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not used")
+    }
+
+    deinit {
+        refreshTask?.cancel()
+        NotificationCenter.default.removeObserver(self)
     }
 
     /// The pointer goes to the view under the bench.
@@ -554,26 +629,34 @@ final class GrainBenchNSView: NSView {
     /// Takes what SwiftUI hands over. The grain is drawn again only when what it is drawn from
     /// changed; a lens moves opacities and an overlay moves shapes.
     func apply(_ next: GrainBenchContent) {
+        let wasInitialized = hasContent
         let old = content
         content = next
         hasContent = true
-        if next.grainVersion != old.grainVersion || next.axis != old.axis || next.style != old.style
-            || next.isLive != old.isLive || next.liveEndX != old.liveEndX || next.sources.count != old.sources.count {
+        let oldSources = old.sources.map(SourceKey.init)
+        let nextSources = next.sources.map(SourceKey.init)
+        let scheduleInputsChanged =
+            !wasInitialized || next.isLive != old.isLive || next.liveEndX != old.liveEndX || next.axis != old.axis
+        if !wasInitialized || next.grainVersion != old.grainVersion || next.axis != old.axis || next.style != old.style
+            || next.isLive != old.isLive || next.liveEndX != old.liveEndX || nextSources != oldSources {
             if next.axis != old.axis || next.isLive != old.isLive { liveNowNs = nil }
             setNeedsRaster()
         }
-        if next.emphasizedStratum != old.emphasizedStratum || !emphasisApplied {
+        if next.resolvedEmphasizedStrata != old.resolvedEmphasizedStrata || !emphasisApplied {
             applyEmphasis()
         }
-        rasterIfNeeded()
+        let axisBefore = drawnAxis
+        let didRaster = rasterIfNeeded()
         layoutOverlays()
-        scheduleRefresh()
+        if (scheduleInputsChanged || didRaster) && drawnAxis == axisBefore {
+            scheduleRefresh()
+        }
     }
 
     /// Sets each stratum layer's opacity for the lens. Nothing is drawn.
     private func applyEmphasis() {
         emphasisApplied = true
-        let opacities = GrainBenchStyle.opacities(emphasized: content.emphasizedStratum)
+        let opacities = GrainBenchStyle.opacities(emphasized: content.resolvedEmphasizedStrata)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (layer, opacity) in zip(stratumLayers, opacities) { layer.opacity = opacity }
@@ -594,17 +677,19 @@ final class GrainBenchNSView: NSView {
     }
 
     /// Draws the five stratum images again when anything they are drawn from changed.
-    func rasterIfNeeded() {
+    @discardableResult
+    func rasterIfNeeded() -> Bool {
         // A bench with no size or no content yet waits for both, so it draws once when they arrive.
-        guard hasContent, bounds.width > 0, bounds.height > 0 else { return }
+        guard hasContent, bounds.width > 0, bounds.height > 0 else { return false }
         let axis = currentAxis()
         let width = bounds.width
         let key = RasterKey(
             grainVersion: content.grainVersion, axis: axis, style: content.style, width: width, scale: scale,
-            palette: effectivePalette, sourceCount: content.sources.count)
-        guard needsRaster || key != rasterKey else { return }
+            palette: effectivePalette, sources: content.sources.map(SourceKey.init))
+        guard needsRaster || key != rasterKey else { return false }
         needsRaster = false
         rasterKey = key
+        let axisChanged = axis != drawnAxis
         drawnAxis = axis
         columns = GrainBenchColumns.project(sources: content.sources, axis: axis, columnPitch: content.style.columnPitch)
         rasterizeCount += 1
@@ -622,6 +707,8 @@ final class GrainBenchNSView: NSView {
                 : nil
         }
         CATransaction.commit()
+        if axisChanged { scheduleRefresh() }
+        return true
     }
 
     /// Moves the overlays where `content` puts them. Nothing is drawn but the shapes.
@@ -633,7 +720,7 @@ final class GrainBenchNSView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         root.frame = bounds
-        for overlay in [spanFillLayer, caliperLayer, nowLayer, crosshairLayer, needleLayer] {
+        for overlay in [spanFillLayer, caliperLayer, nowLayer, verifyFailLayer, crosshairLayer, needleLayer] {
             overlay.frame = bounds
             overlay.contentsScale = scale
         }
@@ -669,6 +756,14 @@ final class GrainBenchNSView: NSView {
         } else {
             nowLayer.isHidden = true
         }
+        if let x = content.verifyFailX {
+            let endX = content.liveEndX ?? content.nowX ?? drawnAxis.knots.last?.x ?? bounds.width
+            verifyFailLayer.path = GrainBenchOverlayGeometry.verifyFailPath(x: x, endX: endX, style: style, scale: scale)
+            verifyFailLayer.fillColor = palette.swatch(.carmine).cgColor
+            verifyFailLayer.isHidden = false
+        } else {
+            verifyFailLayer.isHidden = true
+        }
         CATransaction.commit()
     }
 
@@ -696,7 +791,7 @@ final class GrainBenchNSView: NSView {
             self.needsRaster = true
             self.rasterIfNeeded()
             self.layoutOverlays()
-            self.scheduleRefresh()
+            if self.refreshTask == nil { self.scheduleRefresh() }
         }
     }
 
@@ -745,6 +840,8 @@ final class GrainBenchNSView: NSView {
             NotificationCenter.default.addObserver(
                 self, selector: #selector(occlusionChanged(_:)),
                 name: NSWindow.didChangeOcclusionStateNotification, object: window)
+            rasterIfNeeded()
+            layoutOverlays()
         }
         scheduleRefresh()
     }

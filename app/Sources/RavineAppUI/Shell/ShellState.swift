@@ -32,13 +32,30 @@ enum DockContent: Hashable, Sendable {
     }
 }
 
+enum PendingRecordAction: Equatable, Sendable {
+    case jump(UInt64)
+    case filter(ApertureParticleKind)
+}
+
+struct PendingRecordNavigation: Equatable, Sendable {
+    let id: UUID
+    let computer: UInt64
+    let action: PendingRecordAction
+}
+
 /// The floating overlay and each stage's dock have independent lifetimes.
 @MainActor @Observable
 final class ShellState {
     private(set) var overlay: ShellOverlay = .none
     private(set) var docks: [DockHost: DockContent] = [:]
+    private(set) var pendingRecordNavigation: PendingRecordNavigation?
     /// Where the computer breadcrumb is, in the shell's coordinate space.
     var switcherAnchor: CGRect = .zero
+    /// Optional inline escape handler registered by an active dock (e.g. Secrets add form or delete confirm).
+    @ObservationIgnored var inlineDockEscape: (@MainActor () -> Bool)? {
+        didSet { inlineDockEscapeOwner = nil }
+    }
+    @ObservationIgnored private var inlineDockEscapeOwner: DockHost?
 
     /// The panel that shows, if one does.
     var panel: ShellPanel? {
@@ -136,11 +153,34 @@ final class ShellState {
         openDock(.secrets(returnToBoundary: current == .boundary), for: host)
     }
 
+    func requestRecordNavigation(computer: UInt64, action: PendingRecordAction) {
+        pendingRecordNavigation = PendingRecordNavigation(id: UUID(), computer: computer, action: action)
+    }
+
+    func consumeRecordNavigation(for computer: UInt64) -> PendingRecordNavigation? {
+        guard let pending = pendingRecordNavigation, pending.computer == computer else { return nil }
+        pendingRecordNavigation = nil
+        return pending
+    }
+
+    func registerInlineDockEscape(for host: DockHost, handler: @escaping @MainActor () -> Bool) {
+        inlineDockEscape = handler
+        inlineDockEscapeOwner = host
+    }
+
+    func clearInlineDockEscape(for host: DockHost) {
+        guard inlineDockEscapeOwner == host else { return }
+        inlineDockEscape = nil
+    }
+
     func retainComputerDocks(in ids: Set<UInt64>) {
         for host in docks.keys {
             if case .computer(let id) = host, !ids.contains(id) {
                 setDock(nil, for: host, preservingLiveResponder: true)
             }
+        }
+        if let pending = pendingRecordNavigation, !ids.contains(pending.computer) {
+            pendingRecordNavigation = nil
         }
     }
 
@@ -148,8 +188,13 @@ final class ShellState {
         let host = currentDockHost(for: store)
         let before = overlay
         let dockBefore = dock(for: host)
+        let inlineOwnedHere = inlineDockEscapeOwner == nil || (dockBefore != nil && inlineDockEscapeOwner == host)
         if before != .none {
             close()
+        } else if inlineOwnedHere, inlineDockEscape?() == true {
+            // Handled inline inside the active dock (e.g. cancelled delete confirm or add form).
+        } else if case .secrets(returnToBoundary: true) = dockBefore {
+            returnFromSecrets(for: host)
         } else if dockBefore != nil {
             closeDock(for: host)
         } else if case .computer(let id) = host, !store.scope(of: id).isLive {

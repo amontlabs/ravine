@@ -74,6 +74,7 @@ public struct GrainSeries: Equatable, Sendable {
         switch ApertureKind(line) {
         case .gap:
             gapTimes.append(line.timeNs)
+            trimGapTimes()
             record(at: line.timeNs, flags: Self.gapFlag)
         case .denied:
             record(at: line.timeNs, flags: Self.deniedFlag)
@@ -97,7 +98,14 @@ public struct GrainSeries: Equatable, Sendable {
             bins[Self.floorDividing(index, by: scale), default: Bin()].merge(bin)
         }
         gapTimes.append(contentsOf: delta.gapTimes)
+        trimGapTimes()
         compact()
+    }
+
+    private mutating func trimGapTimes() {
+        if gapTimes.count > Self.binCapacity {
+            gapTimes.removeFirst(gapTimes.count - Self.binCapacity)
+        }
     }
 
     private mutating func record(at time: Int64, stratum: Int? = nil, flags: UInt8 = 0) {

@@ -80,19 +80,20 @@ import Testing
         let images = view.stratumLayers.map { $0.contents as AnyObject? }
         for lens in ComputerLens.allCases {
             var next = view.content
-            next.emphasizedStratum = GrainBenchStyle.emphasizedStratum(for: lens)
+            next.emphasizedStrata = GrainBenchStyle.emphasizedStrata(for: lens)
             view.apply(next)
-            let expected = GrainBenchStyle.opacities(emphasized: next.emphasizedStratum)
+            let expected = GrainBenchStyle.opacities(emphasized: next.emphasizedStrata)
             #expect(view.stratumLayers.map(\.opacity) == expected, "\(lens)")
             #expect(view.rasterizeCount == drawn, "\(lens) drew the grain again")
             #expect(zip(view.stratumLayers, images).allSatisfy { ($0.contents as AnyObject?) === $1 }, "\(lens)")
         }
-        #expect(GrainBenchStyle.emphasizedStratum(for: .record) == nil)
-        #expect(GrainBenchStyle.emphasizedStratum(for: .diff) == 2)
-        #expect(GrainBenchStyle.emphasizedStratum(for: .network) == 3)
-        #expect(GrainBenchStyle.emphasizedStratum(for: .traffic) == 3)
-        #expect(GrainBenchStyle.opacities(emphasized: nil) == [1, 1, 1, 1, 1])
-        #expect(GrainBenchStyle.opacities(emphasized: 3) == [0.4, 0.4, 0.4, 1, 0.4])
+        #expect(GrainBenchStyle.emphasizedStrata(for: .record) == nil)
+        #expect(GrainBenchStyle.emphasizedStrata(for: .diff) == IndexSet(integer: 2))
+        #expect(GrainBenchStyle.emphasizedStrata(for: .network) == IndexSet(integer: 3))
+        #expect(GrainBenchStyle.emphasizedStrata(for: .traffic) == IndexSet([0, 1]))
+        #expect(GrainBenchStyle.opacities(emphasized: nil as IndexSet?) == [1, 1, 1, 1, 1])
+        #expect(GrainBenchStyle.opacities(emphasized: IndexSet(integer: 3)) == [0.4, 0.4, 0.4, 1, 0.4])
+        #expect(GrainBenchStyle.opacities(emphasized: IndexSet([0, 1])) == [1, 1, 0.4, 0.4, 0.4])
     }
 
     @Test func newGrainOrANewAxisDrawsAgainAndOverlaysDoNot() {
@@ -422,6 +423,94 @@ import Testing
         #expect(SpineBench.stratum(of: Self.line(1, at: 1, kind: "host_reached")) == 3)
         #expect(SpineBench.stratum(of: Self.line(1, at: 1, kind: "report", epistemic: "report")) == 4)
         #expect(SpineBench.stratum(of: Self.line(1, at: 1, kind: "gap")) == nil)
+    }
+
+    @Test func firstCheckpointNonForkReceiptHasNonZeroCaliperWidth() throws {
+        let line = Self.spineLine([1], width: 600)
+        let region = try #require(line.region(of: .receipt(ReceiptSpan(endingAt: 1))))
+        #expect(region == SpineRegion(start: -1, end: 0))
+        let a = line.x(region.start)
+        let b = line.x(region.end)
+        #expect(a == SpineLayout.padding)
+        #expect(b > a, "expected non-zero caliper width for first checkpoint on non-fork timeline, got \(a)..<\(b)")
+        #expect(b - a == SpineLayout.leadingRoom)
+        #expect(line.grip(at: a, in: region) == .start)
+        #expect(line.grip(at: (a + b) / 2, in: region) == .body)
+        #expect(line.grip(at: b, in: region) == .end)
+    }
+
+    @Test func spineLiveEndAxisResolvesTimestampsInLiveZoneAndWithZeroCheckpoints() throws {
+        let t0 = 10 * Self.second
+        let tNow = 40 * Self.second
+        // One checkpoint at x = 30, live zone extending to x = 330.
+        let oneCkpt = SpineBench.AxisMeta(
+            axis: GrainAxis(knots: [GrainKnot(timeNs: 0, x: 8), GrainKnot(timeNs: t0, x: 30)]),
+            isLive: true, liveEndX: 330)
+        let resolvedOne = oneCkpt.resolvedAxis(nowNs: tNow)
+        let midTime = try #require(resolvedOne.time(at: 180))
+        #expect(midTime == 25 * Self.second)
+        #expect(resolvedOne.x(for: 25 * Self.second) == 180)
+
+        // Zero checkpoints: only the record's start knot at x = 8, plus live end at x = 308.
+        let zeroCkpt = SpineBench.AxisMeta(
+            axis: GrainAxis(knots: [GrainKnot(timeNs: t0, x: 8)]),
+            isLive: true, liveEndX: 308)
+        let resolvedZero = zeroCkpt.resolvedAxis(nowNs: tNow)
+        #expect(resolvedZero.time(at: 158) == 25 * Self.second)
+        #expect(resolvedZero.x(for: 25 * Self.second) == 158)
+
+        // Non-live axis is never extended.
+        let stopped = SpineBench.AxisMeta(axis: oneCkpt.axis, isLive: false, liveEndX: 330)
+        #expect(stopped.resolvedAxis(nowNs: tNow) == oneCkpt.axis)
+    }
+
+    @Test func spineRailStaysClearOfModelStratumAndVerifyFailXLocatesSeq() {
+        #expect(SpineBench.railHeight == DesignGeometry.GrainBench.railBottom)
+        #expect(SpineBench.railHeight < DesignGeometry.GrainBench.strataTop)
+        var log = RecordLog()
+        log.merge([
+            Self.line(1, at: 10, kind: "model_call"),
+            Self.line(3, at: 30, kind: "tool_call"),
+            Self.line(5, at: 50, kind: "file_change"),
+        ])
+        #expect(SpineBench.timeNs(forSeq: 1, in: log) == 10 * Self.second)
+        #expect(SpineBench.timeNs(forSeq: 3, in: log) == 30 * Self.second)
+        // Missing seq anchors to the preceding readable line.
+        #expect(SpineBench.timeNs(forSeq: 4, in: log) == 30 * Self.second)
+        #expect(SpineBench.timeNs(forSeq: 1, in: RecordLog()) == nil)
+    }
+
+    @MainActor
+    @Test func overviewShiftClickSpanAndHistoryDoubleClickOpenTarget() {
+        let a = TimelineNodeKey(lane: 1, checkpoint: 4)
+        let b = TimelineNodeKey(lane: 1, checkpoint: 1)
+        let store = RavineStore(clientFactory: { () throws(RavineError) -> any RavineClientProtocol in
+            throw RavineError.failed(.engineUnreachable, message: "unused")
+        })
+        let gaps = OverviewGapIndex()
+        let emptyScene = TimelineScene(
+            store: store, gaps: gaps, heads: TimelineHeadMemory(), onlyFlagged: false,
+            flags: OverviewFlags(store: store, gaps: gaps), viewportWidth: 400)
+        #expect(
+            TimelineGraph.shiftClickSpan(selection: .checkpoint(a), target: b, in: emptyScene)
+                == TimelineSpan(computer: 1, span: ReceiptSpan(from: 1, to: 4)))
+        #expect(TimelineGraph.shiftClickSpan(selection: .checkpoint(a), target: a, in: emptyScene) == nil)
+        #expect(TimelineGraph.shiftClickSpan(selection: nil, target: b, in: emptyScene) == nil)
+
+        let ckpt = HistoryEntry(
+            id: "h1:1", eventSeq: 1, time: nil, computer: 1, category: .checkpoint,
+            title: "Checkpoint #7", kind: .fact, source: .record(lineSeq: 1), revert: nil)
+        let restore = HistoryEntry(
+            id: "h1:2", eventSeq: 2, time: nil, computer: 1, category: .restore,
+            title: "Restored web to checkpoint #3", kind: .fact, source: .record(lineSeq: 2), revert: nil)
+        let lifecycle = HistoryEntry(
+            id: "h1:3", eventSeq: 3, time: nil, computer: 1, category: .lifecycle,
+            title: "Started web", kind: .fact, source: .record(lineSeq: 3), revert: nil)
+        #expect(HistoryRowOpen.checkpointId(of: ckpt) == 7)
+        #expect(HistoryRowOpen.checkpointId(of: restore) == 3)
+        #expect(HistoryRowOpen.checkpointId(of: lifecycle) == nil)
+        #expect(HistoryRowOpen.matchesHistory(ckpt, current: "h1"))
+        #expect(!HistoryRowOpen.matchesHistory(ckpt, current: "h2"))
     }
 
     // MARK: Pixels

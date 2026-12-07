@@ -550,4 +550,82 @@ struct Wave1IntegrationTests {
         // Oldest first so ApertureRenderer fades older particles and keeps newest at full ink.
         #expect(model.particles.map(\.seq) == [10, 11, 12, 13])
     }
+
+    @Test func receiptApertureSlotsHaveNilSeqAndSpokenTextIncludesBoundaryMode() throws {
+        let history = Wire.historyHex(1)
+        let log = RecordLog(lines: [
+            Wire.recordLine(seq: 10, history: history, eventSeq: 10, computer: 1, timeNs: 1_000_000_000, kind: "model_call", fields: [:], outside: "test"),
+            Wire.recordLine(seq: 11, history: history, eventSeq: 11, computer: 1, timeNs: 2_000_000_000, kind: "tool_call", fields: [:], outside: "test"),
+        ])
+        let segments = [ReceiptCut.Segment(computer: 1, afterSeq: nil, throughSeq: 11)]
+        let slots = ReceiptApertureSlots.compute(segments: segments, computerId: 1, toCheckpoint: 2) { $0 == 1 ? log : nil }
+        let computer = Wire.decode(ComputerRow.self, [
+            "id": 1, "name": "worker", "state": "running", "network_mode": "limited",
+            "hosts": [], "last_checkpoint": 2, "parent_computer": NSNull(), "parent_checkpoint": NSNull(), "op": NSNull(),
+        ] as [String: Any])
+        let model = ApertureModel(computer: computer, receipt: slots, spanText: "#2")
+
+        #expect(model.isReceipt)
+        #expect(!model.particles.isEmpty)
+        #expect(model.particles.allSatisfy { $0.seq == nil })
+        #expect(ApertureParticleKind.unreadable.title == "Unreadable")
+
+        let hits = ApertureRenderer.draw(
+            in: ApertureRendererTests.bitmap(DesignGeometry.Aperture.popoverSize),
+            size: DesignGeometry.Aperture.popoverSize,
+            model: model, palette: Palette(scheme: .dark), isDark: true)
+        #expect(hits.count == model.particles.count)
+        #expect(hits.allSatisfy { $0.seq == nil && !$0.text.contains(" · ") })
+
+        for (mode, expected) in [(ApertureBoundaryMode.closed, "closed"), (.limited, "limited"), (.open, "open")] {
+            var m = ApertureRendererTests.model()
+            m.boundaryMode = mode
+            let spoken = ApertureNSView.spokenText(m)
+            #expect(spoken.hasPrefix("agent-1, \(DesignCopy.StateWord.running), \(expected)"))
+        }
+    }
+
+    @MainActor
+    @Test func grainAxisExtremeSpansDoNotTrapAndEmphasizedStrataCoversTraffic() throws {
+        let extreme = GrainAxis(knots: [
+            GrainKnot(timeNs: Int64.min, x: 0),
+            GrainKnot(timeNs: Int64.max, x: 1000),
+        ])
+        #expect(extreme.time(at: 0) == Int64.min)
+        #expect(extreme.time(at: 1000) == Int64.max)
+        #expect(extreme.time(at: 500) != nil)
+        #expect(extreme.time(at: 999.9999999999999) != nil)
+
+        // Duplicate Int64.max knot does not overflow in GrainBenchColumns.project.
+        let maxKnots = GrainAxis(knots: [
+            GrainKnot(timeNs: Int64.max - 10, x: 0),
+            GrainKnot(timeNs: Int64.max, x: 100),
+            GrainKnot(timeNs: Int64.max, x: 200),
+        ])
+        let projected = GrainBenchColumns.project(sources: [GrainBenchSource(series: GrainSeries())], axis: maxKnots, columnPitch: 2)
+        #expect(projected.count > 0)
+
+        #expect(GrainBenchStyle.emphasizedStrata(for: .record) == nil)
+        #expect(GrainBenchStyle.emphasizedStrata(for: .diff) == IndexSet(integer: 2))
+        #expect(GrainBenchStyle.emphasizedStrata(for: .network) == IndexSet(integer: 3))
+        #expect(GrainBenchStyle.emphasizedStrata(for: .traffic) == IndexSet([0, 1]))
+        #expect(GrainBenchStyle.opacities(emphasized: IndexSet([0, 1])) == [1, 1, 0.4, 0.4, 0.4])
+
+        var content = GrainBenchContent(
+            sources: [GrainBenchSource(series: GrainSeries())], grainVersion: 1,
+            axis: GrainAxis(knots: [GrainKnot(timeNs: 0, x: 6), GrainKnot(timeNs: 10_000_000_000, x: 406)]),
+            style: .spine, emphasizedStrata: GrainBenchStyle.emphasizedStrata(for: .traffic),
+            nowX: 406, verifyFailX: 180)
+        let view = GrainBenchNSView()
+        view.frame = CGRect(x: 0, y: 0, width: 412, height: DesignTokens.Layout.spineHeight)
+        view.palette = Palette(scheme: .dark)
+        view.apply(content)
+        #expect(view.stratumLayers.map(\.opacity) == [1, 1, 0.4, 0.4, 0.4])
+        #expect(!view.verifyFailLayer.isHidden)
+        #expect(view.verifyFailLayer.fillColor == Palette(scheme: .dark).swatch(.carmine).cgColor)
+        content.verifyFailX = nil
+        view.apply(content)
+        #expect(view.verifyFailLayer.isHidden)
+        view.tearDown()
+    }
 }

@@ -430,4 +430,84 @@ import Testing
             #expect(!description.contains(secretFixture) && !description.contains("SecretBytes"))
         }
     }
+
+    @MainActor
+    @Test func computerFeedTokensAreMonotonicAcrossDenialAndBenignArrivals() {
+        let feed = ComputerFeed(id: 1)
+        #expect(feed.pulseToken == 0 && feed.pulseStratum == nil && feed.denialToken == 0)
+
+        func push(_ lines: [RecordLine], into existing: inout RecordLog, nowNs: Int64) {
+            let before = existing.lines.isEmpty ? nil : existing
+            var next = existing
+            var update = RecordFeedRead(before: before, base: before, observedAt: nowNs)
+            let entries = lines.map(RecordEntry.line)
+            let changed = next.merge(entries: entries)
+            update.append(entries)
+            update.finish(log: next, changed: changed)
+            feed.settle(log: next, changed: changed, update: update, nowNs: nowNs)
+            existing = next
+        }
+
+        var log = RecordLog()
+        // Denied host increments denialToken only; pulseToken stays 0.
+        push([line(1, at: 10, kind: "host_reached", fields: ["host": "evil.example", "denied": true])], into: &log, nowNs: 10 * Self.second)
+        #expect(feed.denialToken == 1)
+        #expect(feed.pulseToken == 0 && feed.pulseStratum == nil)
+
+        // Benign tool arrival increments pulseToken and sets stratum 1; denialToken stays 1 (neither increments nor resets).
+        push([line(2, at: 11, kind: "tool_call")], into: &log, nowNs: 11 * Self.second)
+        #expect(feed.pulseToken == 1 && feed.pulseStratum == 1)
+        #expect(feed.denialToken == 1)
+
+        // Model + file arrival picks lowest set stratum bit (0) and increments pulseToken; denialToken stays 1.
+        push([line(3, at: 12, kind: "file_change"), line(4, at: 13, kind: "model_call")], into: &log, nowNs: 13 * Self.second)
+        #expect(feed.pulseToken == 2 && feed.pulseStratum == 0)
+        #expect(feed.denialToken == 1)
+
+        // Subsequent denial increments denialToken to 2; pulseToken stays 2.
+        push([line(5, at: 14, kind: "host_reached", fields: ["host": "bad.example", "denied": true])], into: &log, nowNs: 14 * Self.second)
+        #expect(feed.denialToken == 2 && feed.pulseToken == 2)
+
+        // clearRecord clears pulseStratum without resetting monotonic tokens to 0.
+        feed.clearRecord()
+        #expect(feed.pulseStratum == nil && feed.pulseToken == 2 && feed.denialToken == 2)
+    }
+
+    @Test func grainSeriesCapsGapTimesAtBinCapacity() {
+        var grain = GrainSeries()
+        let count = GrainSeries.binCapacity + 50
+        let gaps = (1...count).map { line(UInt64($0), at: Int64($0), kind: "gap") }
+        grain.append(lines: gaps[...], unreadableTimes: [])
+        #expect(grain.gapTimes.count == GrainSeries.binCapacity)
+        #expect(grain.gapTimes.first == Int64(51) * Self.second)
+        #expect(grain.gapTimes.last == Int64(count) * Self.second)
+    }
+
+    @MainActor
+    @Test func fleetSummaryTracksSecretCountAndIdleRecordPollDoesNotChurnHistory() async throws {
+        try await withHarness { h in
+            let c = try await StoreStateMachineTests().computer(h, "worker")
+            #expect(await h.store.loadRecords(computer: c))
+            #expect(await h.store.loadEngineRecord())
+            #expect(!h.store.historyIsPartial)
+            #expect(h.store.fleetSummary.secretCount == 0)
+
+            h.engine.locked { h.engine.autoFinish = true }
+            _ = await h.store.submitAnswered(
+                .addSecret(name: "tok", allowedHosts: ["api.example.com"], value: SecretBytes(copying: [1, 2, 3])))
+            try await h.converge("secret added")
+            #expect(h.store.fleetSummary.secretCount == 1)
+            #expect(await h.store.loadEngineRecord())
+            #expect(!h.store.historyIsPartial)
+
+            let historyChanges = Mutex(0)
+            withObservationTracking {
+                _ = h.store.historyEntries
+            } onChange: {
+                historyChanges.withLock { $0 += 1 }
+            }
+            #expect(await h.store.loadRecords(computer: c))
+            #expect(historyChanges.withLock { $0 } == 0)
+        }
+    }
 }

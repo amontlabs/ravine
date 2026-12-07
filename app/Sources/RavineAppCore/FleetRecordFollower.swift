@@ -13,12 +13,28 @@ public struct FleetComputerSummary: Equatable, Sendable, Identifiable {
 }
 
 public struct FleetSummary: Equatable, Sendable {
-    public static let empty = FleetSummary(computers: [], totalWaitingLinks: 0, recorderState: nil, recorderLag: nil)
+    public static let empty = FleetSummary(
+        computers: [], totalWaitingLinks: 0, secretCount: 0, recorderState: nil, recorderLag: nil)
 
     public let computers: [FleetComputerSummary]
     public let totalWaitingLinks: Int
+    public let secretCount: Int
     public let recorderState: RecorderState?
     public let recorderLag: UInt64?
+
+    public init(
+        computers: [FleetComputerSummary],
+        totalWaitingLinks: Int,
+        secretCount: Int = 0,
+        recorderState: RecorderState?,
+        recorderLag: UInt64?
+    ) {
+        self.computers = computers
+        self.totalWaitingLinks = totalWaitingLinks
+        self.secretCount = secretCount
+        self.recorderState = recorderState
+        self.recorderLag = recorderLag
+    }
 
     /// Counts computers with something that needs the person's attention.
     public func otherPeersWaitingCount(excluding computer: UInt64) -> Int {

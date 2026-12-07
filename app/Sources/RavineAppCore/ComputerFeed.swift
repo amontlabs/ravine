@@ -20,6 +20,9 @@ public final class ComputerFeed {
     public private(set) var grainVersion: UInt64 = 0
     @ObservationIgnored public private(set) var grain = GrainSeries()
     public private(set) var lastArrival: ArrivalBatch?
+    public private(set) var pulseToken: Int = 0
+    public private(set) var pulseStratum: Int? = nil
+    public private(set) var denialToken: Int = 0
     public private(set) var verifyFailure: VerifyPin?
 
     @ObservationIgnored private var unplacedUnreadableTime: Int64?
@@ -44,7 +47,15 @@ public final class ComputerFeed {
         }
         if update.arrivals.count > 0 {
             lastArrivalId += 1
-            lastArrival = update.arrivals.batch(id: lastArrivalId)
+            let batch = update.arrivals.batch(id: lastArrivalId)
+            lastArrival = batch
+            if batch.strataMask & 0b00111 != 0 {
+                pulseStratum = (0..<3).first { (batch.strataMask & (1 << $0)) != 0 }
+                pulseToken += 1
+            }
+            if batch.hadDenied {
+                denialToken += 1
+            }
         }
         if log.lines.isEmpty, !log.unreadable.isEmpty {
             unplacedUnreadableTime = unplacedUnreadableTime ?? update.observedAt
@@ -93,6 +104,7 @@ public final class ComputerFeed {
         }
         if aperture != .empty { aperture = .empty }
         if lastArrival != nil { lastArrival = nil }
+        if pulseStratum != nil { pulseStratum = nil }
         unplacedUnreadableTime = nil
         lastApertureClock = nil
     }

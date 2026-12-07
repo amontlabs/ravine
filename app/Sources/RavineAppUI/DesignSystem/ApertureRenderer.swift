@@ -16,6 +16,14 @@ enum ApertureLifecycle: Equatable, Sendable {
 /// The computer's network mode: the width of the gate in the ring.
 enum ApertureBoundaryMode: Equatable, Sendable {
     case closed, limited, open
+
+    var word: String {
+        switch self {
+        case .closed: "closed"
+        case .limited: "limited"
+        case .open: "open"
+        }
+    }
 }
 
 /// The kind of record line a particle stands for. The popover's rows filter on the same kinds.
@@ -31,7 +39,7 @@ enum ApertureParticleKind: String, CaseIterable, Hashable, Sendable {
         case .host: DesignCopy.KindLabel.hostReached
         case .report: DesignCopy.KindLabel.report
         case .gap: DesignCopy.KindLabel.gap
-        case .unreadable: DesignCopy.KindLabel.unreadable
+        case .unreadable: "Unreadable"
         }
     }
 }
@@ -39,7 +47,7 @@ enum ApertureParticleKind: String, CaseIterable, Hashable, Sendable {
 /// One record line in the chamber. `u` and `v` place it in the chamber's unit disc, x to the
 /// right and y down, from the chamber's center (`ApertureParticleItem.placement`).
 struct ApertureParticleItem: Equatable, Sendable {
-    let seq: UInt64
+    let seq: UInt64?
     let kind: ApertureParticleKind
     var u: Double
     var v: Double
@@ -52,7 +60,7 @@ struct ApertureParticleItem: Equatable, Sendable {
     var summary: String = ""
 
     init(
-        seq: UInt64, kind: ApertureParticleKind, u: Double, v: Double, isDenied: Bool = false,
+        seq: UInt64?, kind: ApertureParticleKind, u: Double, v: Double, isDenied: Bool = false,
         isReport: Bool? = nil, isGap: Bool? = nil, isUnreadable: Bool? = nil, summary: String = ""
     ) {
         self.seq = seq
@@ -156,11 +164,11 @@ struct ApertureModel: Equatable, Sendable {
 
 /// A particle drawn in the chamber, where it was drawn, for the pointer to find.
 struct ApertureParticleHit: Equatable, Sendable {
-    let seq: UInt64
+    let seq: UInt64?
     let kind: ApertureParticleKind
     /// In the aperture's own square, origin at the top left, y down.
     let point: CGPoint
-    /// `seq · summary`.
+    /// `seq · summary`, or `summary` for a proportional receipt slot.
     let text: String
 
     /// The particle nearest to `location` within `radius`, if any.
@@ -542,7 +550,8 @@ private struct Pen {
             ctx.strokeEllipse(in: CGRect(x: point.x - r, y: point.y - r, width: 2 * r, height: 2 * r))
         }
         let summary = particle.summary.isEmpty ? particle.kind.title : particle.summary
-        hits.append(ApertureParticleHit(seq: particle.seq, kind: particle.kind, point: point, text: "\(particle.seq) · \(summary)"))
+        let text = particle.seq.map { "\($0) · \(summary)" } ?? summary
+        hits.append(ApertureParticleHit(seq: particle.seq, kind: particle.kind, point: point, text: text))
     }
 
     /// An arc of the ring from `a0` to `a1` degrees, clockwise on screen from three o'clock.

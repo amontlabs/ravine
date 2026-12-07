@@ -355,7 +355,12 @@ struct SecureSecretField: View {
         .onTapGesture { handle.focus() }
         // AppKit drops the first responder of a field that is disabled without saying so.
         .onChange(of: isEnabled) { _, enabled in
-            if !enabled { focused = false }
+            if !enabled {
+                if focused {
+                    AppKitTracerBridge.shared.noteSecretFieldFocus(false)
+                }
+                focused = false
+            }
         }
     }
 }

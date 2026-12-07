@@ -183,6 +183,7 @@ private struct HistoryRow: View {
         .frame(height: HistoryLayout.rowHeight)
         .background(selected ? palette.activeFill : hovering ? palette.hover : .clear)
         .contentShape(Rectangle())
+        .onTapGesture(count: 2) { HistoryRowOpen.open(entry, in: store) }
         .onTapGesture { pick() }
         .accessibilityAddTraits(selected ? .isSelected : [])
         .overlay(alignment: .bottom) {
@@ -243,6 +244,45 @@ private struct HistoryRow: View {
             }
         } else {
             Color.clear.frame(height: 1)
+        }
+    }
+}
+
+// MARK: - Open on double-click
+
+/// Opens a History entry's computer, or the receipt ending at its checkpoint when the entry carries
+/// one in the current history.
+enum HistoryRowOpen {
+    static func checkpointId(of entry: HistoryEntry) -> UInt64? {
+        switch entry.category {
+        case .checkpoint:
+            guard entry.title.hasPrefix("Checkpoint #") else { return nil }
+            let digits = entry.title.dropFirst("Checkpoint #".count).prefix(while: \.isNumber)
+            return UInt64(digits)
+        case .restore:
+            guard let range = entry.title.range(of: " to checkpoint #", options: .backwards) else { return nil }
+            let digits = entry.title[range.upperBound...].prefix(while: \.isNumber)
+            return UInt64(digits)
+        case .fork, .boundary, .lifecycle:
+            return nil
+        }
+    }
+
+    /// True unless `entry.id` names a different history than `current`.
+    static func matchesHistory(_ entry: HistoryEntry, current: String?) -> Bool {
+        guard let current, let colon = entry.id.firstIndex(of: ":") else { return true }
+        let prefix = entry.id[..<colon]
+        if prefix == "line" || prefix == "event" { return true }
+        return prefix == current
+    }
+
+    @MainActor
+    static func open(_ entry: HistoryEntry, in store: RavineStore) {
+        guard let computer = entry.computer, store.projection?.computer(computer) != nil else { return }
+        if matchesHistory(entry, current: store.projection?.history), let checkpoint = checkpointId(of: entry) {
+            _ = store.openReceipt(computer: computer, span: ReceiptSpan(endingAt: checkpoint))
+        } else {
+            store.openComputer(computer)
         }
     }
 }

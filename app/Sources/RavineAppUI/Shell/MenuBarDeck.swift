@@ -173,14 +173,24 @@ private struct DeckLinkRow: View {
                             .foregroundStyle(palette.ink)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                    } else {
+                        StatusBadge(text: DesignCopy.EpistemicBadge.noPlainHost, tone: .attention, mono: false)
                     }
                 }
-                Text(verbatim: link.url)
-                    .font(.ravineMono(.small))
-                    .foregroundStyle(host == nil ? palette.ink : palette.ink2)
-                    .lineLimit(2)
-                    .truncationMode(.middle)
-                    .help(link.url)
+                if host == nil {
+                    Text(verbatim: link.url)
+                        .font(.ravineMono(.small))
+                        .foregroundStyle(palette.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(link.url)
+                } else {
+                    Text(verbatim: link.url)
+                        .font(.ravineMono(.small))
+                        .foregroundStyle(palette.ink2)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .help(link.url)
+                }
                 if let problem = answer.problem {
                     Text(problem)
                         .font(.ravine(.small))
@@ -193,7 +203,10 @@ private struct DeckLinkRow: View {
                         store.submit(.denyLink(link: link.id), history: history)
                     }
                     .disabled(answer.isDisabled(live: live))
-                    ActionButton(title: "Open in browser", role: .amber, size: .compact, isBusy: answer.underWay == .approveLink) {
+                    ActionButton(
+                        title: "Open in browser", role: host == nil ? .secondary : .amber, size: .compact,
+                        isBusy: answer.underWay == .approveLink
+                    ) {
                         store.submit(.approveLink(link: link.id), history: history)
                     }
                     .disabled(answer.isDisabled(live: live))

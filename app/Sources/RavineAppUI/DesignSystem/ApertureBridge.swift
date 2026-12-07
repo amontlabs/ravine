@@ -68,10 +68,10 @@ extension ApertureParticleItem {
         )
     }
 
-    init(_ slot: ReceiptApertureSlots.Slot, index: Int) {
+    init(_ slot: ReceiptApertureSlots.Slot, index: Int = 0) {
         let kind = ApertureParticleKind(slot.kind)
         self.init(
-            seq: UInt64(index + 1),
+            seq: nil,
             kind: kind,
             u: slot.u,
             v: slot.v,

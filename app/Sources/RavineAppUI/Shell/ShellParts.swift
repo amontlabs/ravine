@@ -231,22 +231,35 @@ struct ShellPillStyle: ButtonStyle {
         let resting: MachinedStyle
 
         @Environment(\.palette) private var palette
+        @Environment(\.displayScale) private var displayScale
         @Environment(\.isEnabled) private var isEnabled
         @Environment(\.isFocused) private var isFocused
         @State private var hovering = false
 
+        private var hovered: Bool { isEnabled && hovering && !active && !configuration.isPressed }
+
         var body: some View {
+            let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
             configuration.label
                 .font(.ravine(.small, weight: .medium))
-                .foregroundStyle(active || hovering ? palette.ink : palette.ink2)
+                .foregroundStyle(active || hovered ? palette.ink : palette.ink2)
                 .padding(.horizontal, 8)
                 .frame(minWidth: 26)
                 .frame(height: 26)
-                .machined(active || configuration.isPressed || hovering ? .pressed : resting)
-                .overlay { FocusRing(visible: isFocused, radius: Metrics.Radius.control) }
+                .machined(active || configuration.isPressed ? .pressed : resting)
+                .overlay {
+                    if hovered {
+                        shape
+                            .fill(palette.hover)
+                            .overlay(shape.strokeBorder(palette.lineStrong, lineWidth: 1 / max(displayScale, 1)))
+                            .allowsHitTesting(false)
+                    }
+                }
+                .overlay { FocusRing(visible: isEnabled && isFocused, radius: Metrics.Radius.control) }
                 .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
                 .contentShape(Rectangle())
                 .onHover { hovering = $0 }
+                .ravineAnimation(Motion.hover, value: hovered)
         }
     }
 }
@@ -259,6 +272,11 @@ struct ShellCopyPill: View {
     var maxWidth: CGFloat = 216
 
     @State private var copiedAt: ContinuousClock.Instant?
+    @Environment(\.palette) private var palette
+
+    private var showsLeadingSymbol: Bool {
+        !symbol.isEmpty && symbol != "doc.on.doc"
+    }
 
     var body: some View {
         Button {
@@ -266,13 +284,20 @@ struct ShellCopyPill: View {
             copiedAt = .now
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: symbol)
+                if showsLeadingSymbol {
+                    Image(systemName: symbol)
+                        .accessibilityHidden(true)
+                }
                 WidthCap(max: maxWidth) {
                     Text(text)
                         .font(.ravineMono(.small))
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
+                Image(systemName: copiedAt == nil ? "doc.on.doc" : "checkmark")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(copiedAt == nil ? palette.ink3 : palette.ink)
+                    .accessibilityHidden(true)
             }
             .opacity(copiedAt == nil ? 1 : 0)
             .overlay {

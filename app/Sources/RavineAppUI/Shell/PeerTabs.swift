@@ -55,7 +55,9 @@ struct ShellComputerAlerts: View {
 
     var body: some View {
         HStack(spacing: 3) {
-            if computer.waitingLinkCount > 0 { AlertChip(tone: .amber, text: "\(computer.waitingLinkCount) link") }
+            if computer.waitingLinkCount > 0 {
+                AlertChip(tone: .amber, text: computer.waitingLinkCount == 1 ? "1 link" : "\(computer.waitingLinkCount) links")
+            }
             if computer.recentRefusedCount > 0 { AlertChip(tone: .carmine, text: "\(computer.recentRefusedCount) refused") }
             if computer.hasRecentGap { AlertChip(tone: .amber, text: "gap") }
             if computer.hasVerifyFailure { AlertChip(tone: .carmine, text: "verify") }

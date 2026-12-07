@@ -113,6 +113,7 @@ import Testing
         let files = try #require(FileManager.default.enumerator(at: Self.views, includingPropertiesForKeys: nil))
         var calls = 0
         var missing: [String] = []
+        var liveReads: [String] = []
         for case let url as URL in files where url.pathExtension == "swift" {
             let text = try String(contentsOf: url, encoding: .utf8)
             for call in ["store.submit(", "store.exportReceipt(", "store.exportReceiptBetween("] {
@@ -125,9 +126,12 @@ import Testing
                         if text[i] == "(" { depth += 1 } else if text[i] == ")" { depth -= 1 }
                         i = text.index(after: i)
                     }
-                    if !text[r.lowerBound..<i].contains("history:") {
-                        let line = text[..<r.lowerBound].filter { $0 == "\n" }.count + 1
+                    let slice = String(text[r.lowerBound..<i])
+                    let line = text[..<r.lowerBound].filter { $0 == "\n" }.count + 1
+                    if !slice.contains("history:") {
                         missing.append("\(url.lastPathComponent):\(line)")
+                    } else if slice.replacingOccurrences(of: " ", with: "").contains("history:store.projection?.history") {
+                        liveReads.append("\(url.lastPathComponent):\(line)")
                     }
                     from = i
                 }
@@ -135,5 +139,6 @@ import Testing
         }
         #expect(calls >= 14, "the views were not found: \(calls) calls")
         #expect(missing == [], "these calls do not name their history")
+        #expect(liveReads == [], "these calls read the live history instead of pinning what was drawn")
     }
 }

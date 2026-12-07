@@ -314,9 +314,13 @@ private struct BoundaryAllowedSection: View {
                 GhostPendingRow(progress: DesignCopy.Progress.revoke, subject: host)
             }
             HStack(spacing: 6) {
-                RavineTextField(placeholder: "host.example.com", text: $newHost, compact: true, monospaced: true, onSubmit: allow)
-                ActionButton(title: "Allow", role: .amber, size: .compact, isBusy: busy, action: allow)
-                    .disabled(trimmed.isEmpty || !store.connectionState.isLive)
+                RavineTextField(placeholder: "host.example.com", text: $newHost, compact: true, monospaced: true) {
+                    allow(history: history)
+                }
+                ActionButton(title: "Allow", role: .secondary, size: .compact, isBusy: busy) {
+                    allow(history: history)
+                }
+                .disabled(trimmed.isEmpty || !store.connectionState.isLive)
             }
             if let text = sent?.text {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
@@ -341,9 +345,9 @@ private struct BoundaryAllowedSection: View {
         store.sent(mine)?.isBusy == true || store.actions[.host(computer: computer.id, host: trimmed)] != nil
     }
 
-    private func allow() {
+    private func allow(history: String?) {
         guard !busy, !trimmed.isEmpty else { return }
-        mine.record(store.submit(.allowHost(computer: computer.id, host: trimmed), history: store.projection?.history))
+        mine.record(store.submit(.allowHost(computer: computer.id, host: trimmed), history: history))
     }
 }
 
@@ -355,8 +359,10 @@ private struct BoundarySeenSection: View {
 
     var body: some View {
         let lists = store.hostsByComputer[computer.id]
+        let feed = store.feed(computer.id)
+        let _ = feed.logVersion
         let seen = BoundarySeenHost.build(
-            lists: lists?.value, lines: store.recordsByComputer[computer.id]?.value?.lines ?? [], allowed: computer.hosts)
+            lists: lists?.value, lines: feed.log.lines, allowed: computer.hosts)
         let history = store.projection?.history
         VStack(alignment: .leading, spacing: 6) {
             BoundarySectionTitle(title: "Seen, not allowed") {
@@ -485,14 +491,18 @@ private struct BoundaryPortsSection: View {
                 GhostPendingRow(progress: DesignCopy.Progress.closePort, subject: "\(port)")
             }
             HStack(spacing: 6) {
-                RavineTextField(placeholder: "port", text: $guestPort, compact: true, monospaced: true, onSubmit: open)
-                    .frame(width: 76)
+                RavineTextField(placeholder: "port", text: $guestPort, compact: true, monospaced: true) {
+                    open(history: history)
+                }
+                .frame(width: 76)
                 SegmentedGhostControl(
                     options: [PortKind.forward, .oneshotCallback], active: kind, title: \.boundaryTitle, compact: true
                 ) { kind = $0 }
                 .accessibilityLabel("Port kind")
-                ActionButton(title: "Open", role: .secondary, size: .compact, isBusy: busy, action: open)
-                    .disabled(port == nil || !store.connectionState.isLive)
+                ActionButton(title: "Open", role: .secondary, size: .compact, isBusy: busy) {
+                    open(history: history)
+                }
+                .disabled(port == nil || !store.connectionState.isLive)
             }
             if let text = sent?.text {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
@@ -522,10 +532,10 @@ private struct BoundaryPortsSection: View {
         store.sent(mine)?.isBusy == true || port.map { store.actions[.newPort(computer: computer.id, guestPort: $0)] != nil } == true
     }
 
-    private func open() {
+    private func open(history: String?) {
         guard !busy, let port else { return }
         mine.record(store.submit(
-            .openPort(computer: computer.id, guestPort: port, kind: kind), history: store.projection?.history))
+            .openPort(computer: computer.id, guestPort: port, kind: kind), history: history))
     }
 }
 
@@ -535,7 +545,7 @@ private struct BoundarySecretsSection: View {
     let ghosts: BoundaryGhosts
     let onAllSecrets: @MainActor () -> Void
 
-    @State private var picked: UInt64?
+    @State private var picked = HistoryPick<UInt64>()
     @State private var envVar = ""
     /// The attachment this form sent, until the form is edited again.
     @State private var mine: Submission?
@@ -548,6 +558,7 @@ private struct BoundarySecretsSection: View {
         let pendingIds = Set(ghosts.attaching.map(\.secretId))
         let free = secrets.filter { !attachedIds.contains($0.id) && !pendingIds.contains($0.id) }.sorted { $0.name < $1.name }
         let history = store.projection?.history
+        let chosen = pick(in: free, history: history)
         let sent = store.sent(mine)
         let name: (UInt64) -> String = { id in secrets.first { $0.id == id }?.name ?? "#\(id)" }
         VStack(alignment: .leading, spacing: 6) {
@@ -568,29 +579,35 @@ private struct BoundarySecretsSection: View {
             }
             ForEach(attachments, id: \.secret) { attachment in
                 let key = ActionKey.attachment(secret: attachment.secret, computer: computer.id)
-                BoundaryRow {
-                    HStack(spacing: 5) {
-                        Text(name(attachment.secret))
-                            .font(.ravine(.small, weight: .medium))
-                            .foregroundStyle(palette.ink)
-                            .lineLimit(1)
-                        Text(verbatim: "→")
-                            .font(.ravine(.small))
-                            .foregroundStyle(palette.ink3)
-                        Text(attachment.envVar)
-                            .font(.ravineMono(.small))
-                            .foregroundStyle(palette.ink)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                VStack(alignment: .leading, spacing: 4) {
+                    BoundaryRow {
+                        HStack(spacing: 5) {
+                            Text(name(attachment.secret))
+                                .font(.ravine(.small, weight: .medium))
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text(verbatim: "→")
+                                .font(.ravine(.small))
+                                .foregroundStyle(palette.ink3)
+                            Text(attachment.envVar)
+                                .font(.ravineMono(.small))
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                        }
+                    } trailing: {
+                        ActionButton(title: "Detach", role: .ghost, size: .compact, isBusy: store.actions[key] != nil) {
+                            store.submit(.detachSecret(secret: attachment.secret, computer: computer.id), history: history)
+                        }
+                        .disabled(!store.connectionState.isLive)
                     }
-                } trailing: {
                     ShellCopyPill(
-                        text: "ravine-secret-\(attachment.secret)", symbol: "doc.on.doc", title: "Copy placeholder", maxWidth: 110)
-                    ActionButton(title: "Detach", role: .ghost, size: .compact, isBusy: store.actions[key] != nil) {
-                        store.submit(.detachSecret(secret: attachment.secret, computer: computer.id), history: history)
-                    }
-                    .disabled(!store.connectionState.isLive)
+                        text: "ravine-secret-\(attachment.secret)", symbol: "doc.on.doc", title: "Copy placeholder")
+                        .padding(.horizontal, 8)
                 }
+                .padding(.bottom, 4)
                 if let problem = store.lastProblem(key) {
                     WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
                 }
@@ -604,12 +621,19 @@ private struct BoundarySecretsSection: View {
             if !free.isEmpty {
                 HStack(spacing: 6) {
                     MachinedMenuPicker(
-                        selection: $picked,
+                        selection: Binding(
+                            get: { picked.value(in: history) },
+                            set: { picked.set($0, in: history) }
+                        ),
                         items: free.map { .init(value: $0.id, title: $0.name) },
                         placeholder: "Secret", compact: true, maxWidth: 120, accessibilityTitle: "Secret")
-                    RavineTextField(placeholder: "ENV_VAR", text: $envVar, compact: true, monospaced: true, onSubmit: attach)
-                    ActionButton(title: "Attach", role: .secondary, size: .compact, isBusy: store.sent(mine)?.isBusy == true, action: attach)
-                        .disabled(pick(in: free) == nil || trimmed.isEmpty || !store.connectionState.isLive)
+                    RavineTextField(placeholder: "ENV_VAR", text: $envVar, compact: true, monospaced: true) {
+                        attach(free: free, history: history)
+                    }
+                    ActionButton(title: "Attach", role: .secondary, size: .compact, isBusy: store.sent(mine)?.isBusy == true) {
+                        attach(free: free, history: history)
+                    }
+                    .disabled(chosen == nil || trimmed.isEmpty || !store.connectionState.isLive)
                 }
             }
             if let text = sent?.text {
@@ -619,28 +643,30 @@ private struct BoundarySecretsSection: View {
         // The form is cleared once the secret is attached; on a refusal it keeps what it holds.
         .onChange(of: sent?.isDone == true) { _, done in
             guard done else { return }
-            picked = nil
+            picked.set(nil, in: history)
             envVar = ""
             mine = nil
         }
-        .onChange(of: picked) { mine = nil }
+        .onChange(of: history) {
+            picked.set(nil, in: history)
+            envVar = ""
+            mine = nil
+        }
+        .onChange(of: picked.value(in: history)) { mine = nil }
         .onChange(of: envVar) { mine = nil }
     }
 
     private var trimmed: String { envVar.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     /// The secret picked, while it can still be attached here.
-    private func pick(in free: [SecretRow]) -> UInt64? {
-        picked.flatMap { id in free.contains { $0.id == id } ? id : nil }
+    private func pick(in free: [SecretRow], history: String?) -> UInt64? {
+        picked.value(in: history).flatMap { id in free.contains { $0.id == id } ? id : nil }
     }
 
-    private func attach() {
-        let free = (store.projection?.secrets ?? []).filter { secret in
-            !(store.projection?.attachments ?? []).contains { $0.secret == secret.id && $0.computer == computer.id }
-        }
-        guard store.sent(mine)?.isBusy != true, let secret = pick(in: free), !trimmed.isEmpty else { return }
+    private func attach(free: [SecretRow], history: String?) {
+        guard store.sent(mine)?.isBusy != true, let secret = pick(in: free, history: history), !trimmed.isEmpty else { return }
         mine.record(store.submit(
-            .attachSecret(secret: secret, computer: computer.id, envVar: trimmed), history: store.projection?.history))
+            .attachSecret(secret: secret, computer: computer.id, envVar: trimmed), history: history))
     }
 }
 

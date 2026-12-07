@@ -65,16 +65,25 @@ struct OverviewTimelineView: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { new in
                 if abs(new - width) > 0.5 { width = new }
             }
-            // One sleep until the live end has moved a whole point, never a frame loop.
+            // One sleep until the live end has moved a whole point, never a frame loop. While the
+            // window is hidden or occluded, never mutate `nowNs` so the timeline stays idle.
             .task(id: nowNs) {
                 let delay = GrainBenchClock.refreshDelaySeconds(axis: grainAxis) ?? GrainBenchClock.maximumSeconds
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-                let visible = NSApp.mainWindow?.occlusionState.contains(.visible) ?? true
-                guard visible else {
+                while !Task.isCancelled {
+                    let visible = (RavineMainWindow.current ?? NSApp.mainWindow)?.occlusionState.contains(.visible) ?? false
+                    if visible {
+                        nowNs = GrainBenchClock.nowNs()
+                        return
+                    }
                     do { try await Task.sleep(for: .seconds(GrainBenchClock.maximumSeconds)) } catch { return }
-                    nowNs = GrainBenchClock.nowNs()
-                    return
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { note in
+                let window = RavineMainWindow.current ?? NSApp.mainWindow
+                guard let window, (note.object as? NSWindow) === window,
+                      window.occlusionState.contains(.visible)
+                else { return }
                 nowNs = GrainBenchClock.nowNs()
             }
         }
@@ -905,13 +914,9 @@ private struct TimelineGrainLanes: View {
         ZStack(alignment: .topLeading) {
             Color.clear.frame(width: scene.width, height: contentHeight)
             ForEach(scene.lanes) { lane in
-                let feed = store.feed(lane.id)
-                GrainBenchLayerView(content: GrainBenchContent(
-                    sources: [GrainBenchSource(series: feed.grain)], grainVersion: feed.grainVersion, axis: axis,
-                    style: Self.style(lane), crosshairX: crosshair.x,
-                    crosshairMarkY: crosshair.computer == lane.id ? lane.lineY - lane.top : nil, nowX: endX))
-                    .frame(width: scene.width, height: lane.height)
-                    .offset(y: lane.top)
+                TimelineGrainLaneRow(
+                    feed: store.feed(lane.id), lane: lane, width: scene.width, axis: axis,
+                    crosshair: crosshair, endX: endX)
             }
         }
         .frame(width: scene.width, height: contentHeight, alignment: .topLeading)
@@ -933,6 +938,25 @@ private struct TimelineGrainLanes: View {
         case .paused: 0.6
         default: 0.8
         }
+    }
+}
+
+/// One lane's grain bench, isolated so it observes only its own computer's `grainVersion`.
+private struct TimelineGrainLaneRow: View {
+    let feed: ComputerFeed
+    let lane: TimelineScene.Lane
+    let width: CGFloat
+    let axis: GrainAxis
+    let crosshair: OverviewCrosshair
+    let endX: CGFloat
+
+    var body: some View {
+        GrainBenchLayerView(content: GrainBenchContent(
+            sources: [GrainBenchSource(series: feed.grain)], grainVersion: feed.grainVersion, axis: axis,
+            style: TimelineGrainLanes.style(lane), crosshairX: crosshair.x,
+            crosshairMarkY: crosshair.computer == lane.id ? lane.lineY - lane.top : nil, nowX: endX))
+            .frame(width: width, height: lane.height)
+            .offset(y: lane.top)
     }
 }
 
@@ -1371,12 +1395,27 @@ private struct TimelineLaneCell: View {
     let selected: Bool
 
     @Environment(\.palette) private var palette
+    @Environment(\.shellState) private var shell
 
     var body: some View {
         let summary = store.fleetSummary.computers.first { $0.id == lane.id }
         let alerts = OverviewLaneAlerts(summary: summary).alerts
         HStack(alignment: .center, spacing: 10) {
-            aperture(waiting: summary?.waitingLinkCount ?? 0)
+            if let summary {
+                TimelineLaneAperture(
+                    feed: store.feed(lane.id), summary: summary,
+                    onJumpToLine: { seq in
+                        shell?.requestRecordNavigation(computer: lane.id, action: .jump(seq))
+                        openRecord(lane.id)
+                    },
+                    onFilterKind: { kind in
+                        shell?.requestRecordNavigation(computer: lane.id, action: .filter(kind))
+                        openRecord(lane.id)
+                    })
+            } else {
+                Color.clear.frame(
+                    width: DesignGeometry.Aperture.overviewLaneSize, height: DesignGeometry.Aperture.overviewLaneSize)
+            }
             Button {
                 store.openComputer(lane.id)
             } label: {
@@ -1418,27 +1457,6 @@ private struct TimelineLaneCell: View {
         .accessibilityHint("Opens the computer live")
     }
 
-    /// The 32pt aperture: hovering opens its chamber; a particle or a kind opens the computer's
-    /// record.
-    @ViewBuilder private func aperture(waiting: Int) -> some View {
-        if let row = store.projection?.computer(lane.id) {
-            let feed = store.feed(lane.id)
-            let id = lane.id
-            ContainmentApertureView(
-                model: ApertureModel(computer: row, profile: feed.aperture, waitingLinkCount: waiting),
-                size: DesignGeometry.Aperture.overviewLaneSize,
-                pulseToken: feed.lastArrival?.pulseToken ?? 0,
-                pulseStratum: feed.lastArrival?.primaryPulseStratum,
-                denialToken: feed.lastArrival?.denialToken ?? 0,
-                opensPreview: true,
-                onJumpToLine: { _ in openRecord(id) },
-                onFilterKind: { _ in openRecord(id) })
-                .frame(width: DesignGeometry.Aperture.overviewLaneSize, height: DesignGeometry.Aperture.overviewLaneSize)
-        } else {
-            Color.clear.frame(width: DesignGeometry.Aperture.overviewLaneSize, height: DesignGeometry.Aperture.overviewLaneSize)
-        }
-    }
-
     private func openRecord(_ id: UInt64) {
         store.openComputer(id)
         store.selectLens(.record, computer: id)
@@ -1460,13 +1478,35 @@ private struct TimelineLaneCell: View {
     }
 }
 
+/// The 32pt lane aperture, isolated so feed pulse/aperture changes only update this lane's aperture.
+private struct TimelineLaneAperture: View {
+    let feed: ComputerFeed
+    let summary: FleetComputerSummary
+    let onJumpToLine: @MainActor (UInt64) -> Void
+    let onFilterKind: @MainActor (ApertureParticleKind) -> Void
+
+    var body: some View {
+        ContainmentApertureView(
+            model: ApertureModel(
+                summary: summary, profile: feed.aperture, isObserved: summary.state != .notObserved),
+            size: DesignGeometry.Aperture.overviewLaneSize,
+            pulseToken: feed.pulseToken,
+            pulseStratum: feed.pulseStratum,
+            denialToken: feed.denialToken,
+            opensPreview: true,
+            onJumpToLine: onJumpToLine,
+            onFilterKind: onFilterKind)
+            .frame(width: DesignGeometry.Aperture.overviewLaneSize, height: DesignGeometry.Aperture.overviewLaneSize)
+    }
+}
+
 // MARK: - Graph
 
 /// What takes the pointer over the graph: hover, clicks, the card of the picked checkpoint, the
 /// pulsing end of a computer changing state. The canvas behind it draws the lines. Its body reads
 /// nothing of the viewport: the parts that follow the scrolling and the pointer are views of
 /// their own, so scrolling never builds it again.
-private struct TimelineGraph: View {
+struct TimelineGraph: View {
     let store: RavineStore
     let scene: TimelineScene
     let viewport: TimelineViewport
@@ -1480,6 +1520,8 @@ private struct TimelineGraph: View {
     @Binding var cardStep: TimelineCardStep
     @Binding var position: ScrollPosition
     var focused: FocusState<Bool>.Binding
+
+    @Environment(\.palette) private var palette
 
     var body: some View {
         ScrollView(.horizontal) {
@@ -1515,11 +1557,11 @@ private struct TimelineGraph: View {
         }
     }
 
-    /// The pulsing end of the line of a computer whose state is changing. A view of its own, so
-    /// it can move without the canvas drawing again.
+    /// The spinner at the end of the line of a computer whose state is changing. A view of its
+    /// own, so it can move without the canvas drawing again.
     private var transitionMarks: some View {
         ForEach(scene.lanes.filter { $0.state.isTransitional }) { lane in
-            ComputerStatusMark(state: lane.state)
+            BusySpinner(size: 8, color: palette.ink2)
                 .position(x: lane.endX, y: lane.lineY)
                 .allowsHitTesting(false)
         }
@@ -1547,6 +1589,14 @@ private struct TimelineGraph: View {
             return
         }
 
+        // Shift-click on a second checkpoint of the same lane (or an eligible fork/ancestor)
+        // opens the receipt between them.
+        if case .node(let key)? = target, NSEvent.modifierFlags.contains(.shift),
+           let span = Self.shiftClickSpan(selection: selection, target: key, in: scene) {
+            store.openReceipt(computer: span.computer, span: span.span)
+            return
+        }
+
         switch target {
         case .node(let key):
             selection = selection == .checkpoint(key) ? nil : .checkpoint(key)
@@ -1560,6 +1610,18 @@ private struct TimelineGraph: View {
             selection = nil
             onClearCrosshair()
         }
+    }
+
+    static func shiftClickSpan(
+        selection: TimelineSelection?, target: TimelineNodeKey, in scene: TimelineScene
+    ) -> TimelineSpan? {
+        guard case .checkpoint(let first)? = selection, first != target else { return nil }
+        if first.lane == target.lane, first.checkpoint != target.checkpoint {
+            let from = min(first.checkpoint, target.checkpoint)
+            let to = max(first.checkpoint, target.checkpoint)
+            return TimelineSpan(computer: target.lane, span: ReceiptSpan(from: from, to: to))
+        }
+        return scene.span(first, target)
     }
 }
 

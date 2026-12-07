@@ -236,7 +236,8 @@ struct JumpToPalette: View {
         let all = items()
         let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
         guard !needle.isEmpty else { return all.filter { !$0.searchOnly } }
-        return all
+        let spanItem = receiptSpanItem(for: needle)
+        let scored = all
             .compactMap { item -> (JumpItem, Int)? in
                 let haystack = [item.title, item.detail ?? ""].joined(separator: " ").lowercased()
                 guard let score = Self.fuzzyScore(needle, in: haystack) else { return nil }
@@ -245,6 +246,47 @@ struct JumpToPalette: View {
             .enumerated()
             .sorted { a, b in a.element.1 != b.element.1 ? a.element.1 > b.element.1 : a.offset < b.offset }
             .map(\.element.0)
+        if let spanItem { return [spanItem] + scored }
+        return scored
+    }
+
+    /// Parses two positive checkpoint numbers written as `#A #B` (optionally separated by `->` or `→`)
+    /// into a `ReceiptSpan(from: A, to: B)`.
+    static func parseReceiptSpan(_ query: String) -> ReceiptSpan? {
+        let cleaned = query
+            .replacingOccurrences(of: "→", with: " ")
+            .replacingOccurrences(of: "->", with: " ")
+        let tokens = cleaned.split(whereSeparator: \.isWhitespace)
+        guard tokens.count == 2 else { return nil }
+        var numbers: [UInt64] = []
+        for token in tokens {
+            guard token.hasPrefix("#"),
+                  let value = UInt64(token.dropFirst()),
+                  value > 0
+            else { return nil }
+            numbers.append(value)
+        }
+        let span = ReceiptSpan(from: numbers[0], to: numbers[1])
+        return span.isValid ? span : nil
+    }
+
+    private func receiptSpanItem(for query: String) -> JumpItem? {
+        guard let id = store.activeComputerId,
+              let computer = store.projection?.computer(id),
+              let span = Self.parseReceiptSpan(query)
+        else { return nil }
+        let store = store
+        let shell = shell
+        return JumpItem(
+            id: "receipt-span-\(id)-\(span.from ?? 0)-\(span.to)",
+            title: "Receipt \(span.spanText)",
+            section: .checkpoints,
+            detail: "Span on \(computer.name)",
+            symbol: "smallcircle.filled.circle"
+        ) {
+            shell.close(.jumpTo)
+            store.openReceipt(computer: id, span: span)
+        }
     }
 
     /// Whether every word of `needle` is found in `haystack` with its letters in order, and how
@@ -321,16 +363,43 @@ struct JumpToPalette: View {
         ]
 
         if let id = store.activeComputerId {
-            out.append(JumpItem(id: "dock-boundary", title: "Boundary", section: .navigation, symbol: "network") {
+            out.append(JumpItem(id: "dock-boundary", title: "Boundary", section: .navigation, symbol: "network",
+                                trailing: .shortcut(DesignCopy.Shortcut.boundary)) {
                 shell.close(.jumpTo)
                 shell.openBoundary(for: id)
             })
-            for (lens, symbol) in [(ComputerLens.record, "list.bullet"), (.diff, "plus.forwardslash.minus"),
-                                   (.network, "network"), (.traffic, "arrow.left.arrow.right")] {
+            let lenses: [(ComputerLens, String, String)] = [
+                (.record, "list.bullet", DesignCopy.Shortcut.recordLens),
+                (.diff, "plus.forwardslash.minus", DesignCopy.Shortcut.diffLens),
+                (.network, "network", DesignCopy.Shortcut.networkLens),
+                (.traffic, "arrow.left.arrow.right", DesignCopy.Shortcut.trafficLens),
+            ]
+            for (lens, symbol, shortcut) in lenses {
                 out.append(JumpItem(id: "lens-\(lens.rawValue)", title: lens.title, section: .navigation,
-                                    symbol: symbol) {
+                                    symbol: symbol, trailing: .shortcut(shortcut)) {
                     shell.close(.jumpTo)
                     store.selectLens(lens, computer: id)
+                })
+            }
+            if !store.scope(of: id).isLive {
+                out.append(JumpItem(
+                    id: "toggle-receipt", title: "Return to Live", section: .navigation,
+                    detail: "Leave receipt", symbol: "dot.radiowaves.left.and.right",
+                    trailing: .shortcut(DesignCopy.Shortcut.toggleReceipt)
+                ) {
+                    shell.close(.jumpTo)
+                    store.returnToLive(computer: id)
+                })
+            } else if let head = store.projection?.computer(id)?.lastCheckpoint
+                ?? store.checkpointsByComputer[id]?.value?.last?.id
+            {
+                out.append(JumpItem(
+                    id: "toggle-receipt", title: "Open latest receipt", section: .navigation,
+                    detail: "#\(head) · Live", symbol: "doc.text.magnifyingglass",
+                    trailing: .shortcut(DesignCopy.Shortcut.toggleReceipt)
+                ) {
+                    shell.close(.jumpTo)
+                    store.openReceipt(computer: id, span: ReceiptSpan(endingAt: head))
                 })
             }
         }
@@ -361,7 +430,8 @@ struct JumpToPalette: View {
             shell.open(.newComputer)
         })
         if let id = store.activeComputerId, let computer = store.projection?.computer(id), store.connectionState.isLive {
-            out.append(JumpItem(id: "verify", title: "Verify record", detail: computer.name, symbol: "checkmark.shield") {
+            out.append(JumpItem(id: "verify", title: "Verify record", detail: computer.name, symbol: "checkmark.shield",
+                                trailing: .shortcut(DesignCopy.Shortcut.verifyRecord)) {
                 shell.close(.jumpTo)
                 Task { await store.verifyRecord(computer: id) }
             })
@@ -384,12 +454,15 @@ struct JumpToPalette: View {
         let history = store.projection?.history
         var out: [JumpItem] = []
 
-        func add(_ title: String, _ symbol: String, _ action: UserAction, searchOnly: Bool = false) {
+        func add(
+            _ title: String, _ symbol: String, _ action: UserAction,
+            trailing: JumpItem.Trailing = .none, searchOnly: Bool = false
+        ) {
             let confirm = action.kind.isDestructive
                 ? DestructiveConfirmation(kind: action.kind, computer: id, history: history) : nil
             out.append(JumpItem(
                 id: "action-\(action.kind.rawValue)-\(id)", title: title, detail: computer.name,
-                symbol: symbol, searchOnly: searchOnly, confirm: confirm
+                symbol: symbol, trailing: trailing, searchOnly: searchOnly, confirm: confirm
             ) {
                 shell.close(.jumpTo)
                 store.submit(action, history: history)
@@ -397,7 +470,8 @@ struct JumpToPalette: View {
         }
 
         if computer.state == .running || computer.state == .paused {
-            add("New checkpoint", "plus.circle", .createCheckpoint(computer: id))
+            add("New checkpoint", "plus.circle", .createCheckpoint(computer: id),
+                trailing: .shortcut(DesignCopy.Shortcut.takeCheckpoint))
         }
         switch computer.state {
         case .stopped:
