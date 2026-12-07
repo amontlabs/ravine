@@ -1,0 +1,13 @@
+{
+  "asks": "What kind of Mac app is Ravine, and how should it look and feel?",
+  "answer": "A two-level native Swift Mac app (views only, over `libravine_client`) using an optical hardware palette (Obsidian Graphite in dark mode, Mineral Alabaster in light mode, IBM Plex Sans and IBM Plex Mono, and Clay `#f07647` / `#c84f22` reserved strictly for outside control, receipt calipers and selection crosshairs). Level 1 is Overview (`first-screen-overview-v2`). Level 2 is a computer's workspace with no permanent left sidebar: a constant 40pt titlebar holds `Overview › <computer> ⌄`, a fleet waiting badge when peers need you, a one-click `ssh <alias>` copy pill, `Jump to ⌘K` and `Secrets ⌘5`. Below the titlebar spans a full-width 58pt five-stratum grain bench (checkpoint rail, Model/Tool/File/Host/Report strata, and direct caliper dragging to enter or trim a Receipt span `#A → #B`, including across fork ancestors). A three-scale containment aperture encodes boundary mode and lifecycle (`18pt` pure glyph in the titlebar, `32pt`/`34pt` three-bar stratum aperture in Overview and the spine, and a `96pt` hover/click chamber where hovering a particle reads its recorded line and clicking jumps to it). Both Live and Receipt modes scope four core lenses (`Record`, `Diff`, `Network`, `Traffic`) backed only by implemented engine data: chronological streams (`Record`, `Traffic`, and Inspector sublists) place the latest entries at the top with scroll anchoring during live arrivals; `Diff` shows recorded `DiffRow` path, kind and byte size delta plus inline disk-gap rows; `Network` and `Traffic` prefix totals with `≥` whenever the span contains a gap. Facts (solid rail), unverified reports (dotted rail, italic), gaps (amber dashed rail) and unreadable lines (double rail) look unmistakably different, and failed manual verification pins a persistent strip and marks every rail from the tampered line upward in carmine. Live configuration (`Boundary`: network mode, allowed hosts, seen/refused hosts, forward/callback ports, attached secrets) and global `Secrets` share one 360pt right dock below the spine, showing dashed ghost knobs and rows while an engine change is in flight (`sent ≠ done`) and never using native dropdown menus inside the window.",
+  "needs": [
+    "mac-app-language",
+    "first-screen-overview-v2",
+    "kinds-look-different",
+    "mvp-api-v3"
+  ],
+  "replaces": [
+    "mac-app-design-v2"
+  ]
+}
