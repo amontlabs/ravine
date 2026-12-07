@@ -32,7 +32,12 @@ let package = Package(
         .target(name: "RavineAppCore", dependencies: ["RavineClient"]),
         // The views, the scenes and the app's delegate: everything the app shows, apart from the
         // program, so tests can import them.
-        .target(name: "RavineAppUI", dependencies: ["RavineClient", "RavineAppCore"]),
+        .target(
+            name: "RavineAppUI",
+            dependencies: ["RavineClient", "RavineAppCore"],
+            // IBM Plex, under the SIL Open Font License that sits beside it.
+            resources: [.copy("Resources")]
+        ),
         // The program alone: its `@main` type shows the scenes of `RavineAppUI`.
         .executableTarget(name: "RavineApp", dependencies: ["RavineClient", "RavineAppCore", "RavineAppUI"]),
         // What test targets share: the gate that runs one suite at a time on `libravine_client`.

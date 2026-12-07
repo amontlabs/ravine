@@ -2,32 +2,58 @@ import AppKit
 import SwiftUI
 
 enum Metrics {
-    /// Corner radii. Every rounded shape is `.continuous`, the stroke as well as the fill.
+    /// Corner radii, from `DesignTokens.Radius`. Every rounded shape is `.continuous`, the stroke
+    /// as well as the fill.
     enum Radius {
-        static let badge: CGFloat = 4
-        static let control: CGFloat = 6
-        static let inset: CGFloat = 10
-        static let floating: CGFloat = 14
+        static let badge: CGFloat = DesignTokens.Radius.badge
+        static let control: CGFloat = DesignTokens.Radius.control
+        /// The button that holds a computer's aperture.
+        static let apertureButton: CGFloat = DesignTokens.Radius.apertureButton
+        /// A card or a region inset in the window.
+        static let inset: CGFloat = DesignTokens.Radius.window
+        static let window: CGFloat = DesignTokens.Radius.window
+        /// A popover, a menu or a floating panel.
+        static let floating: CGFloat = DesignTokens.Radius.popover
+        static let popover: CGFloat = DesignTokens.Radius.popover
     }
 
-    /// The five text sizes. Mono text is set 1pt smaller than the sans beside it (`Font.ravineMono`).
-    enum TextSize: CGFloat, Sendable {
-        case caption = 11
-        case small = 12
-        case body = 13
-        case title = 15
-        case display = 22
+    /// The text sizes of `DesignTokens.FontSize`. Mono text is set 1pt smaller than the sans
+    /// beside it (`Font.ravineMono`).
+    struct TextSize: RawRepresentable, Hashable, Sendable {
+        let rawValue: CGFloat
+
+        init(rawValue: CGFloat) {
+            self.rawValue = rawValue
+        }
+
+        static let micro = TextSize(rawValue: DesignTokens.FontSize.micro)
+        static let caption = TextSize(rawValue: DesignTokens.FontSize.caption)
+        static let small = TextSize(rawValue: DesignTokens.FontSize.small)
+        static let body = TextSize(rawValue: DesignTokens.FontSize.body)
+        static let title = TextSize(rawValue: DesignTokens.FontSize.title)
+        static let display = TextSize(rawValue: DesignTokens.FontSize.display)
     }
 
     static let regularHeight: CGFloat = 28
     static let compactHeight: CGFloat = 22
-    /// List rows. A dotted rail tiles without a seam on this height.
-    static let rowHeight: CGFloat = 24
+    /// List rows. A dotted rail tiles without a seam across rows when it is drawn with the row's
+    /// phase (`EpistemicRailGeometry.dotRects(height:phase:)`).
+    static let rowHeight: CGFloat = DesignTokens.Layout.rowHeight
+
+    static let titlebarHeight: CGFloat = DesignTokens.Layout.titlebarHeight
+    static let spineHeight: CGFloat = DesignTokens.Layout.spineHeight
+    static let lensbarHeight: CGFloat = DesignTokens.Layout.lensbarHeight
+    static let overviewLaneHeight: CGFloat = DesignTokens.Layout.overviewLaneHeight
+    static let dockWidth: CGFloat = DesignTokens.Layout.dockWidth
+    static let inspectorWidth: CGFloat = DesignTokens.Layout.inspectorWidth
+    static let minWindowWidth: CGFloat = DesignTokens.Layout.minWindowWidth
+    static let narrowBreakpoint: CGFloat = DesignTokens.Layout.narrowBreakpoint
 
     static let capsTracking: CGFloat = 0.7
 
-    static let hoverDuration: Double = 0.12
-    static let selectDuration: Double = 0.18
+    static let hoverDuration: Double = DesignTokens.Motion.hoverSeconds
+    static let selectDuration: Double = DesignTokens.Motion.selectSeconds
+    static let dockDuration: Double = DesignTokens.Motion.dockSeconds
 
     static let focusRingWidth: CGFloat = 1.5
     static let disabledOpacity: Double = 0.40
@@ -42,10 +68,33 @@ enum Metrics {
     }
 }
 
-/// The two animations of the app. Neither bounces and nothing scales on press.
+/// The animations of the app, all on the one curve of `DesignTokens.Motion.easeCubic`. None
+/// bounces and nothing scales on press.
 enum Motion {
-    static var hover: Animation { .easeOut(duration: Metrics.hoverDuration) }
-    static var select: Animation { .easeInOut(duration: Metrics.selectDuration) }
+    static var hover: Animation { ease(Metrics.hoverDuration) }
+    static var select: Animation { ease(Metrics.selectDuration) }
+    static var dock: Animation { ease(Metrics.dockDuration) }
+
+    static func ease(_ duration: Double) -> Animation {
+        let (c1x, c1y, c2x, c2y) = DesignTokens.Motion.easeCubic
+        return .timingCurve(c1x, c1y, c2x, c2y, duration: duration)
+    }
+
+    /// The eased progress of `t` in `0...1`, for drawing done by hand.
+    static func eased(_ t: Double) -> Double {
+        let (c1x, c1y, c2x, c2y) = DesignTokens.Motion.easeCubic
+        if t <= 0 { return 0 }
+        if t >= 1 { return 1 }
+        let x = t
+        // Solves the curve's x for its parameter by bisection, then reads y there.
+        var lo = 0.0, hi = 1.0, u = x
+        for _ in 0..<24 {
+            u = (lo + hi) / 2
+            let bx = 3 * (1 - u) * (1 - u) * u * c1x + 3 * (1 - u) * u * u * c2x + u * u * u
+            if bx < x { lo = u } else { hi = u }
+        }
+        return 3 * (1 - u) * (1 - u) * u * c1y + 3 * (1 - u) * u * u * c2y + u * u * u
+    }
 }
 
 /// Runs an animation only when the person has not asked for reduced motion.
@@ -68,23 +117,25 @@ extension View {
 }
 
 extension Font {
-    static func ravine(_ size: Metrics.TextSize, weight: Font.Weight = .regular) -> Font {
-        .system(size: size.rawValue, weight: weight)
+    /// Plex Sans at one of the app's sizes (`RavineFonts`). `italic` leans it even though Plex is
+    /// bundled without an italic, where `.italic()` would not.
+    static func ravine(_ size: Metrics.TextSize, weight: Font.Weight = .regular, italic: Bool = false) -> Font {
+        RavineFonts.font(size: size.rawValue, weight: weight, italic: italic)
     }
 
-    /// Mono, 1pt smaller than the sans text of the same step.
-    static func ravineMono(_ size: Metrics.TextSize, weight: Font.Weight = .regular) -> Font {
-        .system(size: size.rawValue - 1, weight: weight, design: .monospaced)
+    /// Plex Mono, 1pt smaller than the sans text of the same step.
+    static func ravineMono(_ size: Metrics.TextSize, weight: Font.Weight = .regular, italic: Bool = false) -> Font {
+        RavineFonts.monoFont(size: size.rawValue - 1, weight: weight, italic: italic)
     }
 }
 
 extension NSFont {
-    static func ravine(_ size: Metrics.TextSize, weight: NSFont.Weight = .regular) -> NSFont {
-        .systemFont(ofSize: size.rawValue, weight: weight)
+    static func ravine(_ size: Metrics.TextSize, weight: NSFont.Weight = .regular, italic: Bool = false) -> NSFont {
+        RavineFonts.nsFont(size: size.rawValue, weight: weight, italic: italic)
     }
 
     /// Mono, 1pt smaller than the sans text of the same step.
-    static func ravineMono(_ size: Metrics.TextSize, weight: NSFont.Weight = .regular) -> NSFont {
-        .monospacedSystemFont(ofSize: size.rawValue - 1, weight: weight)
+    static func ravineMono(_ size: Metrics.TextSize, weight: NSFont.Weight = .regular, italic: Bool = false) -> NSFont {
+        RavineFonts.monoNSFont(size: size.rawValue - 1, weight: weight, italic: italic)
     }
 }

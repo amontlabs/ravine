@@ -38,5 +38,11 @@ mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$bin_dir/RavineApp" "$bundle/Contents/MacOS/Ravine"
 cp "$app/Resources/Info.plist" "$bundle/Contents/Info.plist"
 cp "$app/Resources/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
+ui_bundle="$bin_dir/Ravine_RavineAppUI.bundle"
+if [[ ! -d "$ui_bundle" ]]; then
+  echo "bundle-app.sh: missing $ui_bundle" >&2
+  exit 1
+fi
+cp -R "$ui_bundle" "$bundle/Contents/Resources/"
 codesign --force --sign - "$bundle"
 echo "made $bundle"

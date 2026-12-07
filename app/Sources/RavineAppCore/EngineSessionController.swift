@@ -44,7 +44,7 @@ protocol EngineSessionDelegate: AnyObject {
     /// A connection is being made. `reason` is why, when it replaces one that worked.
     func sessionConnecting(reason: ResyncReason?)
     /// A connection is open and its whole state read.
-    func sessionLive(_ connection: EngineConnection, snapshot: RavineProjection)
+    func sessionLive(_ connection: EngineConnection, snapshot: RavineProjection, status: EngineStatus)
     /// `follow` delivered whole inputs, and `snapshot` is the state they lead to.
     func sessionFollowed(connection: UInt64, events: EventBatch, snapshot: RavineProjection)
     /// The state was read again on the same connection, in the same history: after `follow`
@@ -377,7 +377,7 @@ public final class EngineSessionController: Sendable {
         let history = snapshot.history
         onLive()
         state.withLock { $0.wakeRequested = false }
-        await deliver(run, box) { $0.sessionLive(connection, snapshot: snapshot) }
+        await deliver(run, box) { $0.sessionLive(connection, snapshot: snapshot, status: status) }
 
         let timeout = followTimeoutMs
         while true {

@@ -43,7 +43,7 @@ enum DesignTokens {
         static let e4 = Swatch(hex: 0xEEF0F3)
         static let ink = Swatch(hex: 0x111318)
         static let ink2 = Swatch(hex: 0x525965)
-        static let ink3 = Swatch(hex: 0x646C79)
+        static let ink3 = Swatch(hex: 0x616976)
         static let line = Swatch(hex: 0x111318, alpha: 0.1)
         static let line2 = Swatch(hex: 0x111318, alpha: 0.18)
         static let clay = Swatch(hex: 0xC84F22)
@@ -93,10 +93,84 @@ enum DesignTokens {
         static let display: CGFloat = 17
     }
 
+    enum DarkShadow {
+        static let spec: [ShadowLayer] = [
+            ShadowLayer(inset: true, x: 0, y: 1, blur: 0, spread: 0, color: Swatch(hex: 0xFFFFFF, alpha: 0.07))
+        ]
+        static let lip: [ShadowLayer] = [
+            ShadowLayer(inset: false, x: 0, y: 0, blur: 0, spread: 1, color: Swatch(hex: 0xFFFFFF, alpha: 0.06))
+        ]
+        static let contact: [ShadowLayer] = [
+            ShadowLayer(inset: false, x: 0, y: 1, blur: 2, spread: 0, color: Swatch(hex: 0x000000, alpha: 0.45))
+        ]
+        static let primaryLip: [ShadowLayer] = [
+            ShadowLayer(inset: true, x: 0, y: 1, blur: 0, spread: 0, color: Swatch(hex: 0xFFFFFF, alpha: 0.6)),
+            ShadowLayer(inset: true, x: 0, y: -1, blur: 0, spread: 0, color: Swatch(hex: 0x000000, alpha: 0.22)),
+            ShadowLayer(inset: false, x: 0, y: 1, blur: 2, spread: 0, color: Swatch(hex: 0x000000, alpha: 0.45))
+        ]
+        static let recess: [ShadowLayer] = [
+            ShadowLayer(inset: true, x: 0, y: 1, blur: 2, spread: 0, color: Swatch(hex: 0x000000, alpha: 0.4)),
+            ShadowLayer(inset: true, x: 0, y: 0, blur: 0, spread: 1, color: Swatch(hex: 0xFFFFFF, alpha: 0.08))
+        ]
+        static let pressed: [ShadowLayer] = [
+            ShadowLayer(inset: true, x: 0, y: 1, blur: 2, spread: 0, color: Swatch(hex: 0x000000, alpha: 0.45)),
+            ShadowLayer(inset: true, x: 0, y: 0, blur: 0, spread: 1, color: Swatch(hex: 0xFFFFFF, alpha: 0.14))
+        ]
+        static let shadow: [ShadowLayer] = [
+            ShadowLayer(inset: false, x: 0, y: 28, blur: 70, spread: 0, color: Swatch(hex: 0x000000, alpha: 0.55)),
+            ShadowLayer(inset: false, x: 0, y: 0, blur: 0, spread: 1, color: Swatch(hex: 0xFFFFFF, alpha: 0.07))
+        ]
+        static let pop: [ShadowLayer] = [
+            ShadowLayer(inset: false, x: 0, y: 18, blur: 48, spread: 0, color: Swatch(hex: 0x000000, alpha: 0.5)),
+            ShadowLayer(inset: false, x: 0, y: 0, blur: 0, spread: 1, color: Swatch(hex: 0xFFFFFF, alpha: 0.09))
+        ]
+    }
+
+    enum LightShadow {
+        static let spec: [ShadowLayer] = [
+            ShadowLayer(inset: true, x: 0, y: 1, blur: 0, spread: 0, color: Swatch(hex: 0xFFFFFF))
+        ]
+        static let lip: [ShadowLayer] = [
+            ShadowLayer(inset: false, x: 0, y: 0, blur: 0, spread: 1, color: Swatch(hex: 0x111318, alpha: 0.1)),
+            ShadowLayer(inset: false, x: 0, y: 1, blur: 0, spread: 0, color: Swatch(hex: 0x111318, alpha: 0.05))
+        ]
+        static let contact: [ShadowLayer] = [
+            ShadowLayer(inset: false, x: 0, y: 1, blur: 2, spread: 0, color: Swatch(hex: 0x111318, alpha: 0.06))
+        ]
+        static let primaryLip: [ShadowLayer] = [
+            ShadowLayer(inset: true, x: 0, y: 1, blur: 0, spread: 0, color: Swatch(hex: 0xFFFFFF, alpha: 0.16)),
+            ShadowLayer(inset: true, x: 0, y: -1, blur: 0, spread: 0, color: Swatch(hex: 0x000000, alpha: 0.35)),
+            ShadowLayer(inset: false, x: 0, y: 1, blur: 2, spread: 0, color: Swatch(hex: 0x111318, alpha: 0.14))
+        ]
+        static let recess: [ShadowLayer] = [
+            ShadowLayer(inset: true, x: 0, y: 1, blur: 2, spread: 0, color: Swatch(hex: 0x111318, alpha: 0.07)),
+            ShadowLayer(inset: true, x: 0, y: 0, blur: 0, spread: 1, color: Swatch(hex: 0x111318, alpha: 0.1))
+        ]
+        static let pressed: [ShadowLayer] = [
+            ShadowLayer(inset: true, x: 0, y: 1, blur: 2, spread: 0, color: Swatch(hex: 0x111318, alpha: 0.12)),
+            ShadowLayer(inset: true, x: 0, y: 0, blur: 0, spread: 1, color: Swatch(hex: 0x111318, alpha: 0.18))
+        ]
+        static let shadow: [ShadowLayer] = [
+            ShadowLayer(inset: false, x: 0, y: 24, blur: 60, spread: 0, color: Swatch(hex: 0x1E222A, alpha: 0.22)),
+            ShadowLayer(inset: false, x: 0, y: 0, blur: 0, spread: 1, color: Swatch(hex: 0x111318, alpha: 0.12))
+        ]
+        static let pop: [ShadowLayer] = [
+            ShadowLayer(inset: false, x: 0, y: 16, blur: 40, spread: 0, color: Swatch(hex: 0x1E222A, alpha: 0.2)),
+            ShadowLayer(inset: false, x: 0, y: 0, blur: 0, spread: 1, color: Swatch(hex: 0x111318, alpha: 0.12))
+        ]
+    }
+
+    enum Fonts {
+        static let sansFamilies: [String] = ["Ravine Sans", "IBM Plex Sans", "system", "Helvetica Neue", "Arial"]
+        static let monoFamilies: [String] = ["Ravine Mono", "IBM Plex Mono", "system", "SF Mono", "Menlo", "Consolas"]
+    }
+
     enum Motion {
         static let hoverSeconds: Double = 0.12
         static let selectSeconds: Double = 0.18
         static let dockSeconds: Double = 0.24
+        /// The control points of the cubic Bézier every transition eases on.
+        static let easeCubic: (Double, Double, Double, Double) = (0.22, 1, 0.36, 1)
     }
 }
 
@@ -125,6 +199,10 @@ enum DesignGeometry {
         static let gapArcEndDeg: Double = 164
 
         static let stratumBarOffsets: [CGFloat] = [-0.46, 0, 0.46]
+
+        static let reticleModelOffset: CGFloat = -0.5
+        static let reticleToolOffset: CGFloat = 0.02
+        static let reticleFileOffset: CGFloat = 0.54
         static let receiptMaxSlots: Int = 12
 
         static let activityWindowSeconds: Double = 300
@@ -222,6 +300,17 @@ enum DesignCopy {
         static let unreadable = "UNREADABLE LINE"
         static let verifyFailed = "VERIFY FAILED"
         static let noPlainHost = "NO PLAIN HOST"
+    }
+
+    enum KindLabel {
+        static let modelCall = "Model"
+        static let toolCall = "Tool"
+        static let fileChange = "File"
+        static let hostReached = "Host"
+        static let report = "Report"
+        static let control = "Control"
+        static let gap = "Gap"
+        static let unreadable = "—"
     }
 
     enum Shortcut {

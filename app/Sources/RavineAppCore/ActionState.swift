@@ -84,6 +84,24 @@ public enum ActionEnd: Equatable, Sendable {
     }
 }
 
+/// Display metadata about the call the person sent.
+public enum GhostIntent: Equatable, Sendable {
+    case setNetworkMode(NetworkMode)
+    case allowHost(String)
+    case revokeHost(String)
+    case openPort(guestPort: UInt16, kind: PortKind)
+    case closePort(guestPort: UInt16)
+    case attachSecret(secretId: UInt64, envVar: String)
+    case detachSecret(secretId: UInt64)
+    case addSecret(name: String, allowedHosts: [String])
+    case deleteSecret(secretId: UInt64)
+    case setUpComputer(name: String, mode: NetworkMode)
+    case forkComputer(sourceComputer: UInt64, checkpoint: UInt64, name: String)
+    case createCheckpoint(name: String?)
+    case restoreCheckpoint(checkpoint: UInt64)
+    case lifecycle(UserAction.Kind)
+}
+
 /// An action the store sent and that has not ended. The state shown never changes for it: only
 /// the engine's states change it (`AppShowsOnlyRealStates`).
 public struct ActionUnderWay: Equatable, Sendable, Identifiable {
@@ -93,6 +111,17 @@ public struct ActionUnderWay: Equatable, Sendable, Identifiable {
     /// The connection its call went on.
     public let connectionId: UInt64
     public internal(set) var phase: ActionPhase
+    public let intent: GhostIntent?
+
+    public init(id: ActionID, key: ActionKey, kind: UserAction.Kind, connectionId: UInt64,
+                phase: ActionPhase, intent: GhostIntent? = nil) {
+        self.id = id
+        self.key = key
+        self.kind = kind
+        self.connectionId = connectionId
+        self.phase = phase
+        self.intent = intent
+    }
 
     public var isUnknown: Bool {
         if case .unknownOutcome = phase { return true }

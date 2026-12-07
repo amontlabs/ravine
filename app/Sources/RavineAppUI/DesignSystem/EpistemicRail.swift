@@ -21,6 +21,13 @@ extension Palette {
         case .unreadable: swatch(.ink3)
         }
     }
+
+    /// The color of the rail of a line that failed verification (`tampered`): carmine, whatever
+    /// its kind, since the record itself no longer holds. Its shape still says its kind, and the
+    /// broken-chain mark says why it is carmine.
+    func railSwatch(_ kind: EpistemicKind, alert: Bool = false, tampered: Bool) -> Swatch {
+        tampered ? swatch(.carmine) : railSwatch(kind, alert: alert)
+    }
 }
 
 /// The geometry of a rail, shared by the SwiftUI rail and by AppKit cells that draw it: a solid
@@ -28,21 +35,23 @@ extension Palette {
 /// line broken in its middle for a gap, and two thin lines with nothing between them for a line
 /// the app cannot read. Each differs by shape as well as by color. Every rail is
 /// symmetric top to bottom, so it reads the same in a flipped view; y runs down from the top.
+/// Its measures are those of `design/geometry.json` (`DesignGeometry.EpistemicRail`).
 enum EpistemicRailGeometry {
     /// The column the rail sits in.
-    static let width: CGFloat = 12
-    static let lineWidth: CGFloat = 2
-    static let dotSize: CGFloat = 2
+    static let width: CGFloat = DesignGeometry.EpistemicRail.columnWidth
+    static let lineWidth: CGFloat = DesignGeometry.EpistemicRail.lineWidth
+    static let dotSize: CGFloat = DesignGeometry.EpistemicRail.dotSize
     /// On a height that is a multiple of the pitch, like a 24pt row, the dots of one row go on
-    /// into the next without a seam.
-    static let dotPitch: CGFloat = 6
+    /// into the next without a seam. On any other height, such as a 28pt row, the rail is drawn
+    /// with its phase (`dotRects(height:phase:)`).
+    static let dotPitch: CGFloat = DesignGeometry.EpistemicRail.dotPitch
 
     /// The diamond of an opinion, corner to corner, and the stroke it is drawn with.
-    static let diamondSize: CGFloat = 6
-    static let diamondStroke: CGFloat = 1.25
+    static let diamondSize: CGFloat = DesignGeometry.EpistemicRail.diamondSize
+    static let diamondStroke: CGFloat = DesignGeometry.EpistemicRail.diamondStroke
     /// The line above and below the diamond, and the clear space it leaves around the diamond.
-    static let stemWidth: CGFloat = 1
-    static let stemGap: CGFloat = 2.5
+    static let stemWidth: CGFloat = DesignGeometry.EpistemicRail.stemWidth
+    static let stemGap: CGFloat = DesignGeometry.EpistemicRail.stemGap
 
     /// The stem's share of the rail's color: faint beside the diamond, and stronger under
     /// Increase Contrast so it still reads.
@@ -50,14 +59,16 @@ enum EpistemicRailGeometry {
 
     /// The clear break in the middle of a gap's rail. A short rail breaks for a third of its
     /// height, so each piece stays longer than a report's dot.
-    static let gapBreak: CGFloat = 8
+    static let gapBreak: CGFloat = DesignGeometry.EpistemicRail.gapBreak
 
     /// What to draw for one rail: rectangles to fill in the rail's color, stems to fill at
-    /// `stemOpacity` of it, and a diamond to stroke at `diamondStroke` with a miter join.
+    /// `stemOpacity` of it, a diamond to stroke at `diamondStroke` with a miter join, and, on a
+    /// line that failed verification, the broken-chain mark to fill in the rail's color.
     struct Shapes: Equatable {
         var fills: [CGRect] = []
         var stems: [CGRect] = []
         var diamond: CGPath?
+        var brokenChain: [CGRect] = []
     }
 
     static func shapes(_ kind: EpistemicKind, height: CGFloat) -> Shapes {
@@ -72,6 +83,57 @@ enum EpistemicRailGeometry {
         case .diamond: Shapes(stems: stemRects(height: height), diamond: diamondPath(height: height))
         case .hollow: Shapes(fills: hollowRects(height: height))
         }
+    }
+
+    /// The rail of one item in a list whose dots run on from row to row. `phase` is how far the
+    /// top of this rail sits below the top of the list (a row's `minY`): only the dots of a
+    /// report depend on it. `tampered` adds the broken-chain mark of a line that failed
+    /// verification, and leaves the kind's own shape as it is.
+    static func shapes(_ kind: EpistemicKind, height: CGFloat, phase: CGFloat, tampered: Bool = false) -> Shapes {
+        shapes(EpistemicVisualSpec.of(kind).railStyle, height: height, phase: phase, tampered: tampered)
+    }
+
+    static func shapes(_ style: RailStyle, height: CGFloat, phase: CGFloat, tampered: Bool = false) -> Shapes {
+        var result = shapes(style, height: height)
+        if style == .dotted { result.fills = dotRects(height: height, phase: phase) }
+        if tampered { result.brokenChain = brokenChainRects(height: height) }
+        return result
+    }
+
+    /// The square dots of a report laid on one grid for the whole list: a dot every `dotPitch`
+    /// from the list's top, centered in its pitch. A dot cut by the rail's top or bottom edge is
+    /// cut there and goes on in the next row, so a list of 28pt rows shows no seam.
+    static func dotRects(height: CGFloat, phase: CGFloat) -> [CGRect] {
+        guard height > 0 else { return [] }
+        let inset = (dotPitch - dotSize) / 2
+        let shift = phase.truncatingRemainder(dividingBy: dotPitch)
+        let offset = shift < 0 ? shift + dotPitch : shift
+        var rects: [CGRect] = []
+        var y = inset - offset
+        if y + dotSize <= 0 { y += dotPitch }
+        let x = (width - dotSize) / 2
+        while y < height {
+            let top = max(0, y)
+            let bottom = min(height, y + dotSize)
+            if bottom > top { rects.append(CGRect(x: x, y: top, width: dotSize, height: bottom - top)) }
+            y += dotPitch
+        }
+        return rects
+    }
+
+    /// The broken-chain mark of a line that failed verification: two short links, offset across
+    /// the middle of the rail as a chain looks where it snapped, beside the kind's own shape and
+    /// inside the rail's column.
+    static func brokenChainRects(height: CGFloat) -> [CGRect] {
+        guard height > 0 else { return [] }
+        let link = min(lineWidth * 1.5, height / 4)
+        let thickness = min(DesignGeometry.EpistemicRail.diamondStroke, height / 6)
+        let mid = height / 2
+        let span = (width - lineWidth) / 2
+        return [
+            CGRect(x: 0, y: mid - link / 2 - thickness, width: span - 1, height: thickness),
+            CGRect(x: width - span + 1, y: mid + link / 2, width: span - 1, height: thickness),
+        ]
     }
 
     /// The rail of a line the app cannot read: two thin lines, full height, with the space
@@ -147,9 +209,22 @@ enum EpistemicRailGeometry {
 
     /// Draws one rail into the current AppKit graphics context, for cells that are not SwiftUI.
     static func draw(_ style: RailStyle, color: NSColor, stemOpacity: Double, in bounds: NSRect) {
-        let shapes = shapes(style, height: bounds.height)
+        draw(shapes(style, height: bounds.height), color: color, stemOpacity: stemOpacity, in: bounds)
+    }
+
+    /// Draws one rail at its phase in a list, and with its broken-chain mark when `tampered`.
+    static func draw(
+        _ style: RailStyle, color: NSColor, stemOpacity: Double, in bounds: NSRect, phase: CGFloat, tampered: Bool
+    ) {
+        draw(shapes(style, height: bounds.height, phase: phase, tampered: tampered),
+             color: color, stemOpacity: stemOpacity, in: bounds)
+    }
+
+    private static func draw(_ shapes: Shapes, color: NSColor, stemOpacity: Double, in bounds: NSRect) {
         color.setFill()
-        for rect in shapes.fills { NSBezierPath(rect: rect.offsetBy(dx: bounds.minX, dy: bounds.minY)).fill() }
+        for rect in shapes.fills + shapes.brokenChain {
+            NSBezierPath(rect: rect.offsetBy(dx: bounds.minX, dy: bounds.minY)).fill()
+        }
         color.withAlphaComponent(color.alphaComponent * stemOpacity).setFill()
         for rect in shapes.stems { NSBezierPath(rect: rect.offsetBy(dx: bounds.minX, dy: bounds.minY)).fill() }
         if let diamond = shapes.diamond {
@@ -168,16 +243,24 @@ enum EpistemicRailGeometry {
 struct EpistemicRail: View {
     let kind: EpistemicKind
     var alert: Bool = false
+    /// How far the top of this rail sits below the top of its list, so a report's dots run on
+    /// from row to row (`EpistemicRailGeometry.dotRects(height:phase:)`). `nil` centers them.
+    var dotPhase: CGFloat?
+    /// A line that failed verification: a carmine rail with the broken-chain mark.
+    var tampered: Bool = false
 
     @Environment(\.palette) private var palette
 
     var body: some View {
         let spec = EpistemicVisualSpec.of(kind)
-        let color = palette.railSwatch(kind, alert: alert).color
+        let color = palette.railSwatch(kind, alert: alert, tampered: tampered).color
         let stemOpacity = EpistemicRailGeometry.stemOpacity(highContrast: palette.highContrast)
         Canvas { context, size in
-            let shapes = EpistemicRailGeometry.shapes(spec.railStyle, height: size.height)
-            for rect in shapes.fills { context.fill(Path(rect), with: .color(color)) }
+            let shapes = dotPhase == nil && !tampered
+                ? EpistemicRailGeometry.shapes(spec.railStyle, height: size.height)
+                : EpistemicRailGeometry.shapes(
+                    spec.railStyle, height: size.height, phase: dotPhase ?? 0, tampered: tampered)
+            for rect in shapes.fills + shapes.brokenChain { context.fill(Path(rect), with: .color(color)) }
             for rect in shapes.stems {
                 context.fill(Path(rect), with: .color(color.opacity(stemOpacity)))
             }
@@ -188,7 +271,7 @@ struct EpistemicRail: View {
             }
         }
         .frame(width: EpistemicRailGeometry.width)
-        .help(spec.accessibilityPrefix)
+        .help(tampered ? "\(spec.accessibilityPrefix), \(DesignCopy.EpistemicBadge.verifyFailed.lowercased())" : spec.accessibilityPrefix)
         .accessibilityHidden(true)
     }
 }

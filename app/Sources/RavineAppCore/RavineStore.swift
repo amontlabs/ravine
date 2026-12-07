@@ -132,6 +132,10 @@ public final class RavineStore {
         didSet { tracer?.record(category: .store, name: "store.epoch", fields: ["epoch": String(epoch)]) }
     }
     public private(set) var projection: RavineProjection?
+    public private(set) var fleetSummary = FleetSummary.empty
+    @ObservationIgnored private var feeds: [UInt64: ComputerFeed] = [:]
+    @ObservationIgnored private var fleetRecordFollower = FleetRecordFollower()
+    @ObservationIgnored private var fleetRecorderStatus: EngineStatus?
     /// Every action under way, at most one per key, and how the most recent ones ended.
     public private(set) var actions = ActionStates()
     /// How each operation of this history ended, as `follow` said.
@@ -439,7 +443,7 @@ public final class RavineStore {
 
     /// A state that replaces the one shown, on connection `c`: a connection's first, or one
     /// read again.
-    private func commitWhole(_ snapshot: RavineProjection, on c: EngineConnection) {
+    private func commitWhole(_ snapshot: RavineProjection, on c: EngineConnection, status: EngineStatus? = nil) {
         if projection?.history != snapshot.history {
             wipeHistory(for: snapshot.history)
         } else if let p = projection {
@@ -447,6 +451,7 @@ public final class RavineStore {
             if snapshot.seq > p.seq { liveEventsSkipped = true }
             forgetLastEnds(changedFrom: p, to: snapshot)
         }
+        if let status { fleetRecorderStatus = status }
         show(snapshot)
         setPhase(.live(c))
         settleActions()
@@ -520,6 +525,7 @@ public final class RavineStore {
         let present = Set(p.computers.map(\.id))
         if case .computer(let id) = activeView, !present.contains(id) { activeView = .overview }
         pruneComputers(keeping: present)
+        updateFleetSummary()
         rebuildHistory()
     }
 
@@ -531,6 +537,12 @@ public final class RavineStore {
             if d.keys.contains(where: { !kept.contains($0) }) { d = d.filter { kept.contains($0.key) } }
         }
         let recordsKept = present.union(ancestorsOfPresent(present))
+        for id in Array(feeds.keys) where !present.contains(id) {
+            feeds[id]?.setVerifyFailure(nil)
+            if !recordsKept.contains(id) {
+                feeds.removeValue(forKey: id)?.clearRecord()
+            }
+        }
         drop(&checkpointsByComputer) { !present.contains($0) }
         drop(&recordsByComputer) { !recordsKept.contains($0) }
         keep(&recordVersionByComputer, recordsKept)
@@ -592,6 +604,13 @@ public final class RavineStore {
         // An action under way in the old history never ends there: its outcome is not known.
         // The keys of the old history name other things in the new one.
         endEveryAction(newHistory: true)
+        for feed in feeds.values {
+            feed.setVerifyFailure(nil)
+            feed.clearRecord()
+        }
+        // A computer number in the next snapshot can keep its empty feed so its existing
+        // observers also see the first read of the new history. Pruning retires the rest.
+        fleetRecorderStatus = nil
         checkpointsByComputer = [:]
         recordsByComputer = [:]
         recordVersionByComputer = [:]
@@ -723,7 +742,13 @@ public final class RavineStore {
         }
         lastActionId += 1
         let id = ActionID(value: lastActionId)
-        actions.start(ActionUnderWay(id: id, key: key, kind: kind, connectionId: c.id, phase: .sending))
+        let intent: GhostIntent?
+        if case .closePort(let port) = action {
+            intent = action.ghostIntent(closingGuestPort: projection?.ports.first { $0.id == port }?.guestPort)
+        } else {
+            intent = action.ghostIntent
+        }
+        actions.start(ActionUnderWay(id: id, key: key, kind: kind, connectionId: c.id, phase: .sending, intent: intent))
         traceAction("store.action.start", id, kind, key)
         let client = c.client
         let call = c.calls.enqueue(.action) { () throws(RavineError) -> ActionAnswer in
@@ -1028,6 +1053,67 @@ public final class RavineStore {
     @discardableResult
     public func loadRecords(computer c: UInt64, full: Bool = false) async -> Bool { await read(.records(c), full: full) }
 
+    public func feed(_ computer: UInt64) -> ComputerFeed {
+        if let feed = feeds[computer] { return feed }
+        let feed = ComputerFeed(id: computer)
+        feeds[computer] = feed
+        return feed
+    }
+
+    public func refreshApertureClock(computer: UInt64, nowNs: Int64) {
+        guard let feed = feeds[computer] else { return }
+        updateApertureAlerts(feed) { feed.refreshClock(nowNs: nowNs) }
+    }
+
+    /// One cancellable pass over the fleet. A visible Overview or switcher may ask again.
+    public func pollFleetRecords(activeOnly: Bool = true) async {
+        guard case .live(let connection) = phase, fleetRecordFollower.begin() else { return }
+        defer { fleetRecordFollower.end() }
+        let computers = fleetSummary.computers.filter { !activeOnly || $0.state == .running }.map(\.id)
+        await FleetRecordFollower.poll(computers) { id in
+            guard case .live(let current) = phase, current.id == connection.id else { return false }
+            guard let row = projection?.computer(id), !activeOnly || row.state == .running,
+                  recordsByComputer[id]?.isLoading != true
+            else { return true }
+            _ = await loadRecords(computer: id)
+            return true
+        }
+    }
+
+    private func updateApertureAlerts(_ feed: ComputerFeed, _ update: () -> Void) {
+        let previous = feed.aperture
+        update()
+        if previous.refusedCount != feed.aperture.refusedCount || previous.hasRecentGap != feed.aperture.hasRecentGap {
+            updateFleetSummary()
+        }
+    }
+
+    private func updateFleetSummary() {
+        guard let projection else { return }
+        let rows = Dictionary(uniqueKeysWithValues: projection.computers.map { ($0.id, $0) })
+        let waiting = projection.links.reduce(into: [UInt64: Int]()) { $0[$1.computer, default: 0] += 1 }
+        let computers = peerTabOrder.compactMap { id -> FleetComputerSummary? in
+            guard let row = rows[id] else { return nil }
+            let feed = feeds[id]
+            return FleetComputerSummary(
+                id: id, name: row.name, state: row.state, networkMode: row.networkMode,
+                sshAlias: sshInfoByComputer[id]?.value?.sshAlias, waitingLinkCount: waiting[id, default: 0],
+                recentRefusedCount: feed?.aperture.refusedCount ?? 0, hasRecentGap: feed?.aperture.hasRecentGap ?? false,
+                hasVerifyFailure: feed?.verifyFailure != nil)
+        }
+        let lag = fleetRecorderStatus.map { $0.eventSeq - min($0.eventSeq, $0.recorderAckedSeq) }
+        let next = FleetSummary(computers: computers, totalWaitingLinks: projection.links.count,
+                                recorderState: fleetRecorderStatus?.recorderState, recorderLag: lag)
+        if fleetSummary != next { fleetSummary = next }
+    }
+
+    private func recordVerifySettled(_ result: Result<RecordVerify, RavineError>, computer: UInt64) {
+        let feed = feed(computer)
+        let hadFailure = feed.verifyFailure != nil
+        feed.settleVerify(result)
+        if hadFailure != (feed.verifyFailure != nil) { updateFleetSummary() }
+    }
+
     /// Reads the engine's own record as `loadRecords` reads a computer's.
     @discardableResult
     public func loadEngineRecord(full: Bool = false) async -> Bool { await read(.engineRecord, full: full) }
@@ -1127,7 +1213,12 @@ public final class RavineStore {
     private func dispatch(_ key: ReadKey, _ n: ReadNumber, full: Bool, on c: EngineConnection) {
         switch key {
         case .engineStatus:
-            carry(key, n, c, slot(\.engineStatus)) { client throws(RavineError) in try client.engineStatus() }
+            carry(key, n, c, slot(\.engineStatus), kept: { result in
+                if case .success(let status) = result {
+                    self.fleetRecorderStatus = status
+                    self.updateFleetSummary()
+                }
+            }) { client throws(RavineError) in try client.engineStatus() }
         case .engineRecord:
             carryRecord(nil, n, full: full, on: c)
         case .checkpoints(let id):
@@ -1137,11 +1228,15 @@ public final class RavineStore {
         case .recordHead(let id):
             carry(key, n, c, slot(\.recordHeadByComputer, id)) { client throws(RavineError) in try client.recordHead(computer: id) }
         case .recordVerify(let id):
-            carry(key, n, c, slot(\.recordVerifyByComputer, id)) { client throws(RavineError) in try client.recordVerify(computer: id) }
+            carry(key, n, c, slot(\.recordVerifyByComputer, id), kept: { result in
+                self.recordVerifySettled(result, computer: id)
+            }) { client throws(RavineError) in try client.recordVerify(computer: id) }
         case .hosts(let id):
             carry(key, n, c, slot(\.hostsByComputer, id)) { client throws(RavineError) in try client.networkListHosts(computer: id) }
         case .sshInfo(let id):
-            carry(key, n, c, slot(\.sshInfoByComputer, id)) { client throws(RavineError) in try client.computersSshInfo(computer: id) }
+            carry(key, n, c, slot(\.sshInfoByComputer, id), kept: { _ in
+                self.updateFleetSummary()
+            }) { client throws(RavineError) in try client.computersSshInfo(computer: id) }
         case .receipts(let q):
             carry(key, n, c, slot(\.receiptsByQuery, q)) { client throws(RavineError) in
                 try client.receiptsList(computer: q.computer, sinceNs: q.sinceNs, untilNs: q.untilNs)
@@ -1163,13 +1258,14 @@ public final class RavineStore {
     /// Carries out read `n` of `key` and settles its answer.
     private func carry<V: Sendable & Equatable>(
         _ key: ReadKey, _ n: ReadNumber, _ c: EngineConnection, _ slot: Slot<V>,
+        kept: @escaping (Result<V, RavineError>) -> Void = { _ in },
         _ body: @escaping @Sendable (any RavineClientProtocol) throws(RavineError) -> V
     ) {
         let client = c.client
         let calls = c.calls
         spawn {
             let result = await calls.submit(.read) { () throws(RavineError) -> V in try body(client) }
-            self.settle(key, n, c, slot, result)
+            self.settle(key, n, c, slot, result) { _ in kept(result) }
         }
     }
 
@@ -1193,15 +1289,20 @@ public final class RavineStore {
                 // drops what it merged.
                 var log = base ?? RecordLog()
                 var merged = false
+                var update = computer.map { _ in
+                    RecordFeedRead(before: before, base: base, observedAt: Self.recordClockNs())
+                }
                 try client.recordEntries(query) { page in
                     if log.merge(entries: page) { merged = true }
+                    update?.append(page)
                 }
                 // Compared byte for byte off the main actor with the lines held when the read
                 // started, which are still those held when it is kept. A read from those lines
                 // compares only the lines it brought; a whole read compares every line, each
                 // with `memcmp`.
                 let changed = base != nil ? merged : !log.sameBytes(as: before)
-                return RecordRead(log: log, items: HistoryBuilder.recordItems(log.lines), changed: changed)
+                update?.finish(log: log, changed: changed)
+                return RecordRead(log: log, items: HistoryBuilder.recordItems(log.lines), changed: changed, feed: update)
             }
             let settled = self.settle(key, n, c, slot, answer.map(\.log)) { state in
                 switch answer {
@@ -1209,12 +1310,23 @@ public final class RavineStore {
                     if let computer {
                         if read.changed { self.recordLinesChanged(computer) }
                         self.recordItemsByComputer[computer] = read.items
+                        if let update = read.feed {
+                            let feed = self.feed(computer)
+                            self.updateApertureAlerts(feed) {
+                                feed.settle(log: read.log, changed: read.changed, update: update, nowNs: Self.recordClockNs())
+                            }
+                        }
                     } else {
                         self.engineRecordItems = read.items
                     }
                 case .failure:
                     // An answer that the engine does not support this drops the lines held.
-                    if let computer, before != nil, state.value == nil { self.recordLinesChanged(computer) }
+                    if let computer, before != nil, state.value == nil {
+                        self.recordLinesChanged(computer)
+                        if let feed = self.feeds[computer] {
+                            self.updateApertureAlerts(feed) { feed.clearRecord() }
+                        }
+                    }
                 }
             }
             if settled { self.rebuildHistory() }
@@ -1226,6 +1338,11 @@ public final class RavineStore {
         let items: [HistoryBuilder.Item]
         /// Whether `log` holds other lines than were held when the read started.
         let changed: Bool
+        let feed: RecordFeedRead?
+    }
+
+    private nonisolated static func recordClockNs() -> Int64 {
+        Int64(Date().timeIntervalSince1970 * 1_000_000_000)
     }
 
     /// Takes the answer of read `n` of `key`, which came on connection `c`. It is kept only when
@@ -1246,6 +1363,7 @@ public final class RavineStore {
         }
         if case .failure(let e) = result, Self.readLostItsConnection(e) {
             traceReadAnswer(key, n, c, taken: "lostConnection")
+            if case .recordVerify(let id) = key { recordVerifySettled(.failure(e), computer: id) }
             let dropped = state.abandon()
             slot.put(state)
             resume(dropped, kept: false)
@@ -1700,6 +1818,7 @@ public final class RavineStore {
         let target = toOffset - valid.filter { $0 < toOffset }.count
         rest.insert(contentsOf: moving, at: min(max(target, 0), rest.count))
         setPeerTabOrder(rest)
+        updateFleetSummary()
     }
 
     /// Moves tab `id` to just before tab `before`, or to the end when `before` is nil.
@@ -1709,6 +1828,7 @@ public final class RavineStore {
         let at = before.flatMap { b in order.firstIndex(of: b) } ?? order.count
         order.insert(id, at: at)
         setPeerTabOrder(order)
+        updateFleetSummary()
     }
 }
 
@@ -1720,11 +1840,11 @@ extension RavineStore: EngineSessionDelegate {
         abandonAll()
     }
 
-    func sessionLive(_ connection: EngineConnection, snapshot: RavineProjection) {
+    func sessionLive(_ connection: EngineConnection, snapshot: RavineProjection, status: EngineStatus) {
         // Reads of any other connection are dropped before this one is shown.
         if phase.connection?.id != connection.id { abandonAll() }
         epoch += 1
-        commitWhole(snapshot, on: connection)
+        commitWhole(snapshot, on: connection, status: status)
     }
 
     func sessionFollowed(connection id: UInt64, events: EventBatch, snapshot: RavineProjection) {

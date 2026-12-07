@@ -31,20 +31,32 @@ final class SecretInputHandle {
         guard field !== newField else { return }
         if let old = field {
             wipe(old)
+            if old.owner === self { old.owner = nil }
         }
         field = newField
+        newField.owner = self
         reset()
     }
 
     /// Empties `leaving`, whatever handle it was tied to. The handle's counts reset only if
     /// `leaving` is the field it reads: a field that is on its way out must never reset what a
-    /// field that replaced it has typed.
+    /// field that replaced it has typed. Detaching a field twice, or one that was never
+    /// attached, only empties it again.
     func detach(_ leaving: SecretTextField) {
         wipe(leaving)
+        if leaving.owner === self { leaving.owner = nil }
         if field === leaving {
             field = nil
             reset()
         }
+    }
+
+    /// The field left the window or was hidden, as a dock or a panel that closes takes it off
+    /// the screen without dismantling it: its text is emptied at once. It stays attached, so it
+    /// can be typed in again when it comes back.
+    func fieldLeftScreen(_ leaving: SecretTextField) {
+        wipe(leaving)
+        if field === leaving { reset() }
     }
 
     /// Puts the cursor in the field.
@@ -141,6 +153,35 @@ final class SecretTextField: NSSecureTextField {
     var onFocusChange: (@MainActor (Bool) -> Void)?
     var focusWhenAttached = false
     var insertionPointColor: NSColor = .textColor
+    /// The handle that reads this field, told when the field leaves the screen.
+    weak var owner: SecretInputHandle?
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil, window != nil {
+            leaveScreen()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        leaveScreen()
+    }
+
+    /// Empties the field and, if it was being typed in, tells the tracer the secret field lost
+    /// focus, since AppKit may not end the editing of a field that leaves the screen.
+    private func leaveScreen() {
+        let wasEditing = currentEditor() != nil
+        if let owner {
+            owner.fieldLeftScreen(self)
+        } else {
+            stringValue = ""
+        }
+        if wasEditing {
+            onFocusChange?(false)
+            AppKitTracerBridge.shared.noteSecretFieldFocus(false)
+        }
+    }
 
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()

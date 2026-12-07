@@ -2,72 +2,146 @@ import AppKit
 import SwiftUI
 
 /// The Ravine mark (`R1` · Overhang `r`): an architectural lowercase `r` hood enclosing an isolated
-/// concentric core across a uniform channel. One geometry feeds the SwiftUI view, the menu bar
-/// image, and the app icon.
+/// concentric core across a uniform channel. Its two paths are those of `design/geometry.json`
+/// (`DesignGeometry.BrandMark`), the ones the HTML workbench draws, so the SwiftUI view, the menu
+/// bar image and the app icon are the same shape as every other drawing of the mark.
 enum RavineLogoGeometry {
-    /// Clay brand accent for the inner isolated core (distinct from achromatic app chrome and states).
-    static let clayLight = Swatch(hex: 0xC25327)
-    static let clayDark = Swatch(hex: 0xE5784C)
+    /// Clay, the brand accent of the inner core, distinct from the achromatic chrome and states.
+    static let clayLight = DesignTokens.Light.clay
+    static let clayDark = DesignTokens.Dark.clay
 
-    /// Outer `r` hood on the 32×32 canonical grid, scaled into `rect`.
+    /// The outer `r` hood, scaled from its square view box into the largest square centered in
+    /// `rect`. y runs down, as in the view box.
     static func outerPath(in rect: CGRect) -> CGPath {
-        let side = min(rect.width, rect.height)
-        let ox = rect.midX - side / 2
-        let oy = rect.midY - side / 2
-        let s = side / 32
-        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * s, y: oy + y * s) }
-
-        let p = CGMutablePath()
-        p.move(to: pt(5.6, 14.6))
-        p.addCurve(to: pt(16.0, 5.2), control1: pt(5.6, 8.4), control2: pt(9.8, 5.2))
-        p.addLine(to: pt(25.4, 5.2))
-        p.addCurve(to: pt(26.2, 6.0), control1: pt(25.9, 5.2), control2: pt(26.2, 5.5))
-        p.addLine(to: pt(26.2, 10.2))
-        p.addCurve(to: pt(25.4, 11.0), control1: pt(26.2, 10.7), control2: pt(25.9, 11.0))
-        p.addLine(to: pt(16.6, 11.0))
-        p.addCurve(to: pt(11.4, 15.8), control1: pt(13.2, 11.0), control2: pt(11.4, 12.6))
-        p.addLine(to: pt(11.4, 26.0))
-        p.addCurve(to: pt(10.6, 26.8), control1: pt(11.4, 26.5), control2: pt(11.1, 26.8))
-        p.addLine(to: pt(6.4, 26.8))
-        p.addCurve(to: pt(5.6, 26.0), control1: pt(5.9, 26.8), control2: pt(5.6, 26.5))
-        p.closeSubpath()
-        return p
+        SVGPathParser.path(DesignGeometry.BrandMark.hoodPath, transform: viewBoxTransform(into: rect))
     }
 
-    /// Inner isolated core on the 32×32 canonical grid, scaled into `rect`.
+    /// The inner isolated core, in the same square as `outerPath(in:)`.
     static func innerPath(in rect: CGRect) -> CGPath {
-        let side = min(rect.width, rect.height)
-        let ox = rect.midX - side / 2
-        let oy = rect.midY - side / 2
-        let s = side / 32
-        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: ox + x * s, y: oy + y * s) }
+        SVGPathParser.path(DesignGeometry.BrandMark.corePath, transform: viewBoxTransform(into: rect))
+    }
 
-        let p = CGMutablePath()
-        p.move(to: pt(15.0, 17.6))
-        p.addCurve(to: pt(18.0, 14.6), control1: pt(15.0, 15.8), control2: pt(16.2, 14.6))
-        p.addLine(to: pt(25.4, 14.6))
-        p.addCurve(to: pt(26.2, 15.4), control1: pt(25.9, 14.6), control2: pt(26.2, 14.9))
-        p.addLine(to: pt(26.2, 26.0))
-        p.addCurve(to: pt(25.4, 26.8), control1: pt(26.2, 26.5), control2: pt(25.9, 26.8))
-        p.addLine(to: pt(15.8, 26.8))
-        p.addCurve(to: pt(15.0, 26.0), control1: pt(15.3, 26.8), control2: pt(15.0, 26.5))
-        p.closeSubpath()
-        return p
+    /// Maps the view box onto the largest square centered in `rect`.
+    static func viewBoxTransform(into rect: CGRect) -> CGAffineTransform {
+        let side = min(rect.width, rect.height)
+        let scale = side / DesignGeometry.BrandMark.viewBox
+        return CGAffineTransform(translationX: rect.midX - side / 2, y: rect.midY - side / 2)
+            .scaledBy(x: scale, y: scale)
+    }
+}
+
+/// Reads the SVG path data the design files hold: moves, lines, cubic curves, horizontal and
+/// vertical lines and closes, absolute (`M L C H V Z`) or relative (`m l c h v z`).
+enum SVGPathParser {
+    static func path(_ data: String, transform: CGAffineTransform = .identity) -> CGPath {
+        let path = CGMutablePath()
+        var tokens = tokenize(data)[...]
+        var command: Character = "M"
+        var current = CGPoint.zero
+        var start = CGPoint.zero
+
+        func number() -> CGFloat? {
+            guard case .number(let value)? = tokens.first else { return nil }
+            tokens.removeFirst()
+            return value
+        }
+        func point(relative: Bool) -> CGPoint? {
+            guard let x = number(), let y = number() else { return nil }
+            return relative ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+        }
+
+        while let token = tokens.first {
+            if case .command(let c) = token {
+                command = c
+                tokens.removeFirst()
+            }
+            let relative = command.isLowercase
+            switch command.uppercased().first {
+            case "M":
+                guard let p = point(relative: relative) else { return path.copy() ?? path }
+                path.move(to: p, transform: transform)
+                current = p
+                start = p
+                // Pairs after a move are lines.
+                command = relative ? "l" : "L"
+            case "L":
+                guard let p = point(relative: relative) else { return path.copy() ?? path }
+                path.addLine(to: p, transform: transform)
+                current = p
+            case "H":
+                guard let x = number() else { return path.copy() ?? path }
+                current = CGPoint(x: relative ? current.x + x : x, y: current.y)
+                path.addLine(to: current, transform: transform)
+            case "V":
+                guard let y = number() else { return path.copy() ?? path }
+                current = CGPoint(x: current.x, y: relative ? current.y + y : y)
+                path.addLine(to: current, transform: transform)
+            case "C":
+                guard let c1 = point(relative: relative), let c2 = point(relative: relative),
+                    let p = point(relative: relative)
+                else { return path.copy() ?? path }
+                path.addCurve(to: p, control1: c1, control2: c2, transform: transform)
+                current = p
+            case "Z":
+                path.closeSubpath()
+                current = start
+                // A close takes no numbers: anything after it starts with its own command.
+                if case .number? = tokens.first { tokens.removeFirst() }
+            default:
+                // A command this parser does not know ends the path where it stands.
+                return path.copy() ?? path
+            }
+        }
+        return path.copy() ?? path
+    }
+
+    private enum Token {
+        case command(Character)
+        case number(CGFloat)
+    }
+
+    private static func tokenize(_ data: String) -> [Token] {
+        var tokens: [Token] = []
+        var number = ""
+        func flush() {
+            if let value = Double(number) { tokens.append(.number(CGFloat(value))) }
+            number = ""
+        }
+        for ch in data {
+            if ch.isLetter && ch != "e" && ch != "E" {
+                flush()
+                tokens.append(.command(ch))
+            } else if ch == "-" && !number.isEmpty && number.last != "e" && number.last != "E" {
+                flush()
+                number = "-"
+            } else if ch == "." && number.contains(".") && !number.contains("e") {
+                flush()
+                number = "."
+            } else if ch.isNumber || ch == "." || ch == "-" || ch == "e" || ch == "E" {
+                number.append(ch)
+            } else {
+                flush()
+            }
+        }
+        flush()
+        return tokens
     }
 }
 
 /// The mark as a SwiftUI view. Without explicit colors it takes the palette's ink for the outer
-/// overhang and Clay for the inner core.
+/// hood, `ink3` when it stands for nothing yet (`isEmpty`), and Clay for the inner core.
 struct RavineLogoMark: View {
     var size: CGFloat = 16
     var accent: Color?
     var primary: Color?
+    /// A mark shown where there is nothing yet, such as an empty list.
+    var isEmpty: Bool = false
 
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let accent = accent ?? (palette.isDark ? RavineLogoGeometry.clayDark.color : RavineLogoGeometry.clayLight.color)
-        let primary = primary ?? palette.ink
+        let accent = accent ?? palette.clay
+        let primary = primary ?? (isEmpty ? palette.ink3 : palette.ink)
 
         Canvas { context, canvasSize in
             let rect = CGRect(origin: .zero, size: canvasSize)

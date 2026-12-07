@@ -390,11 +390,10 @@ private struct ActionButtonBody: View {
             .padding(.horizontal, iconOnly ? 0 : (compact ? 8 : 12))
             .frame(width: iconOnly ? height : nil, height: height)
             .background {
-                shape
-                    .fill(baseFill)
+                MachinedBackground(fill: baseFill, layers: edges, radius: Metrics.Radius.control)
                     .overlay(shape.fill(stateFill))
-                    .overlay(shape.strokeBorder(stroke, lineWidth: 1 / max(displayScale, 1)))
             }
+            .offset(y: pressed && role != .ghost ? 0.5 : 0)
             .overlay {
                 FocusRing(visible: isEnabled && isFocused, radius: Metrics.Radius.control)
             }
@@ -408,20 +407,31 @@ private struct ActionButtonBody: View {
     private var foreground: Color {
         switch role {
         case .amber: palette.onAmber
-        case .primary: palette.canvas
+        case .primary: palette.invInk
         case .secondary: palette.ink
-        case .destructive: palette.crimsonText
+        case .destructive: .white
         case .ghost: (hovered || pressed || isOn) ? palette.ink : palette.ink2
         }
     }
 
+    /// The machined surface of each role: a raised `e3` button, the inverted primary, the danger
+    /// fill, and a ghost that only takes a surface when hovered or held.
     private var baseFill: Color {
         switch role {
         case .amber: palette.amber
-        case .primary: palette.ink
-        case .secondary: palette.elevated
-        case .destructive: palette.crimsonWash
-        case .ghost: isOn ? palette.activeFill : .clear
+        case .primary: palette.inv
+        case .secondary: (hovered && !pressed) ? palette.e4 : palette.e3
+        case .destructive: palette.dangerBg
+        case .ghost: isOn || pressed ? palette.e4 : (hovered ? palette.e3 : .clear)
+        }
+    }
+
+    private var edges: [ShadowLayer] {
+        switch role {
+        case .secondary:
+            pressed ? palette.shadow(.pressed) : palette.shadow(.spec) + palette.shadow(.lip) + palette.shadow(.contact)
+        case .primary, .destructive, .amber: palette.shadow(.primaryLip)
+        case .ghost: isOn || pressed ? palette.shadow(.pressed) : []
         }
     }
 
@@ -438,17 +448,10 @@ private struct ActionButtonBody: View {
                 ? .black.opacity(pressed ? 0.20 : 0.10)
                 : .white.opacity(pressed ? 0.24 : 0.14)
         case .secondary, .ghost:
-            return pressed ? palette.activeFill : palette.hover
+            // Their surface itself changes with the state (`baseFill`).
+            return .clear
         case .destructive:
-            return pressed ? palette.crimsonStrongWash : palette.crimsonWash
-        }
-    }
-
-    private var stroke: Color {
-        switch role {
-        case .secondary: palette.lineStrong
-        case .destructive: palette.crimson.opacity(0.32)
-        case .amber, .primary, .ghost: .clear
+            return .black.opacity(pressed ? 0.20 : 0.12)
         }
     }
 }
@@ -471,8 +474,6 @@ struct SlidingControl<Option: Hashable & Identifiable>: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let track = RoundedRectangle(cornerRadius: SlidingControlMetrics.trackRadius, style: .continuous)
-
         HStack(spacing: 0) {
             ForEach(options) { option in
                 Button {
@@ -486,7 +487,7 @@ struct SlidingControl<Option: Hashable & Identifiable>: View {
             }
         }
         .frame(height: Metrics.controlHeight(compact: compact))
-        .background(track.fill(palette.hover))
+        .machinedRecess(radius: SlidingControlMetrics.trackRadius)
         .overlay {
             FocusRing(visible: isEnabled && focused, radius: SlidingControlMetrics.trackRadius)
         }
@@ -559,11 +560,13 @@ private struct SlidingSegmentBody: View {
             .background {
                 ZStack {
                     if active {
-                        thumb
-                            .fill(palette.thumb)
-                            .overlay(thumb.strokeBorder(palette.thumbEdge, lineWidth: 1 / max(displayScale, 1)))
-                            .shadow(color: .black.opacity(palette.isDark ? 0.30 : 0.10), radius: 1, y: 0.5)
-                            .matchedGeometryEffect(id: "thumb", in: thumbSpace)
+                        MachinedBackground(
+                            fill: palette.e3,
+                            layers: palette.shadow(.spec) + palette.shadow(.lip),
+                            radius: SlidingControlMetrics.thumbRadius
+                        )
+                        .overlay(thumb.strokeBorder(palette.thumbEdge.opacity(palette.highContrast ? 1 : 0), lineWidth: 1 / max(displayScale, 1)))
+                        .matchedGeometryEffect(id: "thumb", in: thumbSpace)
                     } else if hovered || pressed {
                         thumb.fill(pressed ? palette.activeFill : palette.hover)
                     }
@@ -609,8 +612,8 @@ struct FieldShell<Content: View>: View {
         }
         .padding(.horizontal, compact ? 7 : 9)
         .frame(height: Metrics.controlHeight(compact: compact))
-        .background(shape.fill(palette.elevated))
-        .overlay(shape.strokeBorder(palette.lineStrong, lineWidth: 1 / max(displayScale, 1)))
+        .machinedRecess()
+        .overlay(shape.strokeBorder(palette.highContrast ? palette.lineStrong : .clear, lineWidth: 1 / max(displayScale, 1)))
         .overlay {
             FocusRing(visible: isEnabled && isFocused, radius: Metrics.Radius.control, keyboardOnly: keyboardOnly)
         }
@@ -720,14 +723,13 @@ struct Keycap: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
         Text(text)
-            .font(.ravineMono(.small, weight: .medium))
-            .foregroundStyle(palette.ink2)
+            .font(RavineFonts.monoFont(size: DesignTokens.FontSize.micro, weight: .medium))
+            .foregroundStyle(palette.ink3)
             .lineLimit(1)
             .fixedSize()
             .padding(.horizontal, 4)
             .frame(minWidth: 16, minHeight: 16)
-            .background(shape.fill(palette.hover))
-            .overlay(shape.strokeBorder(palette.line, lineWidth: 1 / max(displayScale, 1)))
+            .overlay(shape.strokeBorder(palette.line2, lineWidth: 1 / max(displayScale, 1)))
     }
 }
 

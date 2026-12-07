@@ -58,6 +58,29 @@ public enum UserAction: Sendable {
         }
     }
 
+    public var ghostIntent: GhostIntent? { ghostIntent(closingGuestPort: nil) }
+
+    func ghostIntent(closingGuestPort: UInt16?) -> GhostIntent? {
+        switch self {
+        case .setNetworkMode(_, let mode): .setNetworkMode(mode)
+        case .allowHost(_, let host): .allowHost(host)
+        case .revokeHost(_, let host): .revokeHost(host)
+        case .openPort(_, let port, let kind): .openPort(guestPort: port, kind: kind)
+        case .closePort: closingGuestPort.map { .closePort(guestPort: $0) }
+        case .attachSecret(let secret, _, let env): .attachSecret(secretId: secret, envVar: env)
+        case .detachSecret(let secret, _): .detachSecret(secretId: secret)
+        case .addSecret(let name, let hosts, _): .addSecret(name: name, allowedHosts: hosts)
+        case .deleteSecret(let secret): .deleteSecret(secretId: secret)
+        case .setUpComputer(let name, let mode): .setUpComputer(name: name, mode: mode)
+        case .fork(let source, let checkpoint, let name):
+            .forkComputer(sourceComputer: source, checkpoint: checkpoint, name: name)
+        case .createCheckpoint(_, let name): .createCheckpoint(name: name)
+        case .restoreCheckpoint(_, let checkpoint): .restoreCheckpoint(checkpoint: checkpoint)
+        case .start, .stop, .pause, .resume, .drop: .lifecycle(kind)
+        case .approveLink, .denyLink: nil
+        }
+    }
+
     /// What the action acts on: one action at a time per key.
     public var key: ActionKey {
         switch self {
