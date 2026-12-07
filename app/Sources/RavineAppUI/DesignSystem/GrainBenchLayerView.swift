@@ -154,15 +154,6 @@ struct GrainBenchStyle: Equatable, Sendable {
         }
     }
 
-    /// Single-stratum bridge kept for callers not yet moved to `emphasizedStrata(for:)`.
-    static func emphasizedStratum(for lens: ComputerLens) -> Int? {
-        switch lens {
-        case .record: nil
-        case .diff: 2
-        case .network, .traffic: 3
-        }
-    }
-
     /// The opacity of each stratum's layer with `emphasized` set: every one full when nil, the
     /// others dimmed as the workbench's `EMPH` dims them.
     static func opacities(emphasized: IndexSet?) -> [Float] {
@@ -221,27 +212,42 @@ struct GrainBenchColumns: Equatable, Sendable {
             out.denied += Array(repeating: false, count: columns)
             out.gap += Array(repeating: false, count: columns)
             out.unreadable += Array(repeating: false, count: columns)
+            let isLastInterval = index == knots.count - 2
             for source in sources {
                 let from = max(t0, source.fromNs ?? t0)
                 let through = min(t1, source.throughNs ?? t1)
-                guard through >= from else { continue }
-                // The columns of the clipped stretch, inside this interval.
-                let span = TimelineAxis.span(t0, t1)
-                let startPart = span > 0 ? TimelineAxis.span(t0, from) / span : 0
-                let endPart = span > 0 ? TimelineAxis.span(t0, through) / span : 1
-                let first = min(columns - 1, max(0, Int(startPart * Double(columns))))
-                let last = min(columns - 1, max(first, Int((endPart * Double(columns)).rounded(.up)) - 1))
-                let projected = source.series.project(columnCount: last - first + 1, t0: from, t1: through)
-                for c in 0...(last - first) {
-                    let column = base + first + c
+                if through >= from {
+                    // The columns of the clipped stretch, inside this interval.
+                    let span = TimelineAxis.span(t0, t1)
+                    let startPart = span > 0 ? TimelineAxis.span(t0, from) / span : 0
+                    let endPart = span > 0 ? TimelineAxis.span(t0, through) / span : 1
+                    let first = min(columns - 1, max(0, Int(startPart * Double(columns))))
+                    let last = min(columns - 1, max(first, Int((endPart * Double(columns)).rounded(.up)) - 1))
+                    let projected = source.series.project(columnCount: last - first + 1, t0: from, t1: through)
+                    for c in 0...(last - first) {
+                        let column = base + first + c
+                        for s in 0..<5 {
+                            let n = projected.densities[s][c]
+                            guard n > 0 else { continue }
+                            if source.isAncestor { out.ancestor[s][column] &+= n } else { out.own[s][column] &+= n }
+                        }
+                        if projected.denied[c] { out.denied[column] = true }
+                        if projected.gap[c] { out.gap[column] = true }
+                        if projected.unreadable[c] { out.unreadable[column] = true }
+                    }
+                }
+                if isLastInterval, source.throughNs == nil, t1 < Int64.max {
+                    let tailFrom = max(t1 + 1, source.fromNs ?? (t1 + 1))
+                    let trailing = source.series.project(columnCount: 1, t0: tailFrom, t1: Int64.max)
+                    let column = base + columns - 1
                     for s in 0..<5 {
-                        let n = projected.densities[s][c]
+                        let n = trailing.densities[s][0]
                         guard n > 0 else { continue }
                         if source.isAncestor { out.ancestor[s][column] &+= n } else { out.own[s][column] &+= n }
                     }
-                    if projected.denied[c] { out.denied[column] = true }
-                    if projected.gap[c] { out.gap[column] = true }
-                    if projected.unreadable[c] { out.unreadable[column] = true }
+                    if trailing.denied[0] { out.denied[column] = true }
+                    if trailing.gap[0] { out.gap[column] = true }
+                    if trailing.unreadable[0] { out.unreadable[column] = true }
                 }
             }
         }
@@ -529,9 +535,13 @@ final class GrainBenchNSView: NSView {
 
     /// The clock of the live end, for tests.
     var clock: () -> Int64 = GrainBenchClock.nowNs
+    /// Overrides window occlusion in tests without ordering a window on screen.
+    var visibilityOverride: Bool?
 
     /// How many times the five stratum images were drawn.
     private(set) var rasterizeCount = 0
+    /// How many times a live-end refresh timer was scheduled.
+    private(set) var refreshScheduleCount = 0
     /// Whether a single sleep until the live end moves is scheduled.
     var isRefreshScheduled: Bool { refreshTask != nil }
 
@@ -639,16 +649,18 @@ final class GrainBenchNSView: NSView {
             !wasInitialized || next.isLive != old.isLive || next.liveEndX != old.liveEndX || next.axis != old.axis
         if !wasInitialized || next.grainVersion != old.grainVersion || next.axis != old.axis || next.style != old.style
             || next.isLive != old.isLive || next.liveEndX != old.liveEndX || nextSources != oldSources {
-            if next.axis != old.axis || next.isLive != old.isLive { liveNowNs = nil }
+            if next.axis != old.axis || next.isLive != old.isLive || (next.isLive && next.grainVersion != old.grainVersion) {
+                liveNowNs = nil
+            }
             setNeedsRaster()
         }
         if next.resolvedEmphasizedStrata != old.resolvedEmphasizedStrata || !emphasisApplied {
             applyEmphasis()
         }
         let axisBefore = drawnAxis
-        let didRaster = rasterIfNeeded()
+        _ = rasterIfNeeded()
         layoutOverlays()
-        if (scheduleInputsChanged || didRaster) && drawnAxis == axisBefore {
+        if scheduleInputsChanged && drawnAxis == axisBefore {
             scheduleRefresh()
         }
     }
@@ -771,6 +783,7 @@ final class GrainBenchNSView: NSView {
 
     /// Whether the bench shows on screen now: in a window that is not hidden or covered.
     var isVisibleOnScreen: Bool {
+        if let visibilityOverride { return visibilityOverride && !isHiddenOrHasHiddenAncestor }
         guard let window, !isHiddenOrHasHiddenAncestor else { return false }
         return window.occlusionState.contains(.visible)
     }
@@ -783,6 +796,7 @@ final class GrainBenchNSView: NSView {
         guard content.isLive, content.liveEndX != nil, isVisibleOnScreen,
               let delay = GrainBenchClock.refreshDelaySeconds(axis: drawnAxis)
         else { return }
+        refreshScheduleCount += 1
         refreshTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard let self, !Task.isCancelled else { return }
@@ -843,6 +857,11 @@ final class GrainBenchNSView: NSView {
             rasterIfNeeded()
             layoutOverlays()
         }
+        scheduleRefresh()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
         scheduleRefresh()
     }
 

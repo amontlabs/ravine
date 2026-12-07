@@ -491,7 +491,8 @@ final class ApertureNSView: NSView, NSPopoverDelegate {
         }
         self.popover = popover
         if !popover.isShown {
-            popover.show(relativeTo: bounds, of: self, preferredEdge: .maxY)
+            let edge: NSRectEdge = convert(bounds, to: nil).minX < 180 ? .maxX : .maxY
+            popover.show(relativeTo: bounds, of: self, preferredEdge: edge)
         }
     }
 
@@ -585,6 +586,8 @@ struct AperturePopoverContent: View {
                 hit.text
             } else if model.isReceipt {
                 "Proportional span summary"
+            } else if model.particles.isEmpty {
+                "No recent recorded lines"
             } else {
                 "Hover a particle to inspect line"
             }

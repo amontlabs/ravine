@@ -182,21 +182,3 @@ extension ApertureModel {
             .map(ApertureParticleItem.init)
     }
 }
-
-extension ArrivalBatch {
-    /// Pulse token for `ContainmentApertureView`, incremented whenever an arrival hits a bar stratum.
-    var pulseToken: Int {
-        strataMask & 0b00111 != 0 ? Int(truncatingIfNeeded: id) : 0
-    }
-
-    /// Lowest stratum index (`0` model, `1` tool, `2` file) present in this batch.
-    var primaryPulseStratum: Int? {
-        for bit in 0..<3 where (strataMask & (1 << bit)) != 0 { return bit }
-        return nil
-    }
-
-    /// Denial flash token for `ContainmentApertureView`.
-    var denialToken: Int {
-        hadDenied ? Int(truncatingIfNeeded: id) : 0
-    }
-}

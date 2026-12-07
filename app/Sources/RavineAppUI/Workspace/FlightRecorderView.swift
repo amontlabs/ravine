@@ -238,6 +238,7 @@ struct FlightRecorderView: View {
     @State private var reveal: UUID?
     @State private var unreadableReveal: RecordLineID?
     @Environment(\.palette) private var palette
+    @Environment(\.shellState) private var shell
     @Environment(\.shellEscape) private var shellEscape
     @Environment(\.workspaceSuppressesInspector) private var suppressesInspector
 
@@ -270,7 +271,10 @@ struct FlightRecorderView: View {
                 ZStack {
                     LatestFirstTable(
                         model: model, selection: $selection, reveal: reveal, palette: palette,
-                        failedFrom: failure?.seq, computerId: computerId, isActive: isActive && !showingUnreadable, onEscape: escape)
+                        failedFrom: failure?.seq, computerId: computerId,
+                        isActive: isActive && !showingUnreadable && (shell.map { $0.overlay == .none } ?? true),
+                        escapeToShellFirst: shell?.dock(for: .computer(computerId)) != nil,
+                        onEscape: escape)
                     placeholder(span: span, isCurrent: isCurrent)
                 }
                 .frame(maxWidth: .infinity, maxHeight: showingUnreadable ? 0 : .infinity)
@@ -287,7 +291,7 @@ struct FlightRecorderView: View {
                     .frame(width: DesignTokens.Layout.inspectorWidth)
             }
         }
-        .background(palette.canvas)
+        .background(palette.canvas, ignoresSafeAreaEdges: [])
         .onExitCommand(perform: escape)
         .onChange(of: navigation, initial: true) {
             guard let navigation else { return }
@@ -324,12 +328,18 @@ struct FlightRecorderView: View {
     }
 
     private func escape() {
-        if selection != nil {
-            selection = nil
-        } else if !search.isEmpty {
-            search = ""
-        } else {
+        let action = RecorderEscapeAction.resolve(
+            overlay: shell?.overlay,
+            dockOpen: shell?.dock(for: .computer(computerId)) != nil,
+            hasSelection: selection != nil,
+            hasSearch: !search.isEmpty)
+        switch action {
+        case .shell:
             shellEscape()
+        case .clearSelection:
+            selection = nil
+        case .clearSearch:
+            search = ""
         }
     }
 
@@ -406,6 +416,24 @@ struct FlightRecorderView: View {
         if span.isCut { return "The lines of this span are older than those held in memory." }
         if span.gapCount > 0 { return "No line was recorded in this span, and Ravine missed part of it." }
         return scope.isLive ? "No lines in this computer's record yet." : "No lines of the record fall in this receipt."
+    }
+}
+
+/// Escape unwind order inside the Record lens: floating overlays and open docks always unwind
+/// through the shell first, then Inspector selection, then search text, then Receipt → Live.
+enum RecorderEscapeAction: Equatable, Sendable {
+    case shell
+    case clearSelection
+    case clearSearch
+
+    static func resolve(
+        overlay: ShellOverlay?, dockOpen: Bool, hasSelection: Bool, hasSearch: Bool
+    ) -> Self {
+        if let overlay, overlay != .none { return .shell }
+        if dockOpen { return .shell }
+        if hasSelection { return .clearSelection }
+        if hasSearch { return .clearSearch }
+        return .shell
     }
 }
 
@@ -660,9 +688,10 @@ private struct RecorderSubBar: View {
                 pills(withCounts: true)
                 pills(withCounts: false)
                 ScrollView(.horizontal, showsIndicators: false) { pills(withCounts: false) }
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             }
             .layoutPriority(1)
-            Spacer(minLength: 4)
+            Spacer(minLength: 0)
             if state?.value?.isTruncated == true {
                 Image(systemName: "scissors")
                     .font(.system(size: 10, weight: .medium))
@@ -671,14 +700,14 @@ private struct RecorderSubBar: View {
                     .accessibilityLabel("Showing \(RecordLog.limitText)")
             }
             WorkspaceFilterField(placeholder: "Search", text: $search, focusTrigger: focusFilterTrigger)
-                .frame(width: 168)
+                .frame(minWidth: 112, maxWidth: 168)
             IconButton(symbol: "arrow.clockwise", title: "Read the whole record again", compact: true) {
                 Task { await store.loadRecords(computer: computerId, full: true) }
             }
         }
         .padding(.horizontal, WorkspaceMetrics.gutter)
         .frame(height: WorkspaceMetrics.subBarHeight)
-        .background(palette.canvas)
+        .background(palette.canvas, ignoresSafeAreaEdges: [])
     }
 
     private func pills(withCounts: Bool) -> some View {
@@ -688,9 +717,10 @@ private struct RecorderSubBar: View {
                 FilterPill(title: option.title, count: withCounts ? count : nil, isSelected: pill == option) {
                     pill = option
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
-        .fixedSize()
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -737,7 +767,7 @@ private struct RecordInspector: View {
                     Text(WorkspaceRecordText.summary(row.line))
                         .font(.ravine(.body, italic: spec.usesItalicText))
                         .textSelection(.enabled)
-                    WorkspaceFactGrid(rows: facts)
+                    WorkspaceFactGrid(items: facts)
                     if !row.line.fields.isEmpty {
                         WorkspaceFactGrid(rows: row.line.fields.sorted { $0.key < $1.key }.map { key, value in
                             (key, WorkspaceRecordText.scalar(value))
@@ -758,19 +788,19 @@ private struct RecordInspector: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .background(palette.e2)
+        .background(palette.e2, ignoresSafeAreaEdges: [])
         .accessibilityElement(children: .contain)
         .accessibilityLabel(spec.accessibilityText("line \(row.line.seq)"))
         .onChange(of: row.id) { copied = false }
     }
 
-    private var facts: [(String, String)] {
-        var result = [
-            ("Seq", String(row.line.seq)),
-            ("Time", row.line.timeString),
-            ("Source", WorkspaceRecordText.source(row.line)),
+    private var facts: [WorkspaceFactGrid.Row] {
+        var result: [WorkspaceFactGrid.Row] = [
+            .init(key: "Seq", value: String(row.line.seq)),
+            .init(key: "Time", value: WorkspaceFormat.localTimestamp(ns: row.line.timeNs), help: row.line.timeString),
+            .init(key: "Source", value: WorkspaceRecordText.source(row.line)),
         ]
-        if let from { result.append(("Computer", from)) }
+        if let from { result.append(.init(key: "Computer", value: from)) }
         return result
     }
 
@@ -929,8 +959,9 @@ final class RecorderTableView: NSTableView {
         isFocused && !hasSelection && isKeyboardNavigating
     }
 
-    /// Called when Escape is pressed with no row selected: hands Escape to the shell so it can
-    /// close an overlay or leave a receipt for Live.
+    /// Called when Escape is pressed with no row selected, or when a shell dock/overlay takes
+    /// Escape before clearing table selection.
+    var escapeToShellFirst = false
     var onEscape: (@MainActor @Sendable () -> Void)?
 
     override func keyDown(with event: NSEvent) {
@@ -942,7 +973,7 @@ final class RecorderTableView: NSTableView {
     }
 
     override func cancelOperation(_ sender: Any?) {
-        if isInteractive, selectedRow >= 0 {
+        if isInteractive, !escapeToShellFirst, selectedRow >= 0 {
             deselectAll(nil)
         } else {
             onEscape?()
@@ -1073,6 +1104,12 @@ final class RecorderRowView: NSTableRowView {
         didSet { if isSelected != oldValue { needsDisplay = true } }
     }
 
+    override func setFrameSize(_ newSize: NSSize) {
+        let resized = frame.size != newSize
+        super.setFrameSize(newSize)
+        if resized { needsDisplay = true }
+    }
+
     override var isOpaque: Bool { false }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -1134,6 +1171,12 @@ final class FlightRecorderRowView: NSView {
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var wantsUpdateLayer: Bool { false }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let resized = frame.size != newSize
+        super.setFrameSize(newSize)
+        if resized { needsDisplay = true }
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)

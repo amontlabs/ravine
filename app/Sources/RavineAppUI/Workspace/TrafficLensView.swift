@@ -63,7 +63,7 @@ struct TrafficLensView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(palette.e1)
+        .background(palette.e1, ignoresSafeAreaEdges: [])
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         // The newest call is then kept as the pick, so new calls do not move the selection.
         .task(id: picked == nil ? selected?.id : nil) {
@@ -106,6 +106,13 @@ struct TrafficGroup: Identifiable {
         return byKey
             .sorted { $0.value.newest > $1.value.newest }
             .map { TrafficGroup(id: $0.key, conversation: $0.value.conversation, rows: $0.value.rows.reversed()) }
+    }
+
+    static let inspectorRowLimit = 200
+
+    /// The newest `limit` calls from `rows` (already newest first).
+    static func recentRows(_ rows: [PresentedRecordLine], limit: Int = inspectorRowLimit) -> [PresentedRecordLine] {
+        Array(rows.prefix(max(0, limit)))
     }
 
     /// The newest call of all: the first of the first group.
@@ -376,9 +383,16 @@ private struct TrafficInspector: View {
                     }
                     WorkspaceFactGrid(rows: fieldRows)
                     if let conversation, conversation.rows.count > 1 {
+                        let totalCalls = conversation.rows.count
+                        let recentCalls = TrafficGroup.recentRows(conversation.rows)
                         SectionHeader(conversation.conversation == nil ? "Calls naming no conversation" : "In this conversation")
-                        VStack(spacing: 0) {
-                            ForEach(conversation.rows) { other in
+                        if totalCalls > TrafficGroup.inspectorRowLimit {
+                            Text(verbatim: "Showing newest \(TrafficGroup.inspectorRowLimit) of \(totalCalls)")
+                                .font(.ravine(.caption))
+                                .foregroundStyle(palette.ink3)
+                        }
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(recentCalls) { other in
                                 Button {
                                     select(other.id)
                                 } label: {
@@ -398,7 +412,7 @@ private struct TrafficInspector: View {
             }
             .workspaceHardScrollTop()
         }
-        .background(palette.e2)
+        .background(palette.e2, ignoresSafeAreaEdges: [])
         .accessibilityElement(children: .contain)
         .task(id: copied) {
             guard copied != nil else { return }

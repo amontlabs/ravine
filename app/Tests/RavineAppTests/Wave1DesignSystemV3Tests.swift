@@ -628,4 +628,84 @@ struct Wave1IntegrationTests {
         #expect(view.verifyFailLayer.isHidden)
         view.tearDown()
     }
+
+    @MainActor
+    @Test func grainBenchAdvancesLiveEndWithoutStarvingRefreshAndProjectsOverviewTrailingBins() {
+        let second: Int64 = 1_000_000_000
+        let history = Wire.historyHex(1)
+        var now: Int64 = 100 * second
+        var series = GrainSeries()
+        series.append(lines: [
+            Wire.recordLine(seq: 1, history: history, eventSeq: 1, computer: 1, timeNs: 20 * second, kind: "model_call", fields: [:], outside: "test"),
+        ][...], unreadableTimes: [])
+
+        let baseAxis = GrainAxis(knots: [
+            GrainKnot(timeNs: 0, x: 6),
+            GrainKnot(timeNs: 60 * second, x: 206),
+        ])
+        let view = GrainBenchNSView()
+        view.frame = CGRect(x: 0, y: 0, width: 412, height: DesignTokens.Layout.spineHeight)
+        view.palette = Palette(scheme: .dark)
+        view.visibilityOverride = true
+        view.clock = { now }
+        defer { view.tearDown() }
+
+        var content = GrainBenchContent(
+            sources: [GrainBenchSource(series: series)], grainVersion: 1,
+            axis: baseAxis, style: .spine, isLive: true, liveEndX: 406)
+        view.apply(content)
+        #expect(view.drawnAxis.endNs == 100 * second)
+        #expect(view.isRefreshScheduled)
+        #expect(view.refreshScheduleCount == 1)
+
+        // An incidental re-raster at the same live clock does not cancel & restart the refresh timer.
+        let rastersBefore = view.rasterizeCount
+        content.grainVersion = 2
+        view.apply(content)
+        #expect(view.rasterizeCount == rastersBefore + 1)
+        #expect(view.refreshScheduleCount == 1)
+        #expect(view.isRefreshScheduled)
+
+        // A new arrival at a later clock immediately advances drawnAxis to now and projects the mark.
+        now = 102 * second
+        series.append(lines: [
+            Wire.recordLine(seq: 2, history: history, eventSeq: 2, computer: 1, timeNs: now, kind: "model_call", fields: [:], outside: "test"),
+        ][...], unreadableTimes: [])
+        content.sources = [GrainBenchSource(series: series)]
+        content.grainVersion = 3
+        view.apply(content)
+        #expect(view.drawnAxis.endNs == 102 * second)
+        #expect(view.columns.own[0].reduce(0, +) == 2)
+        #expect(view.refreshScheduleCount == 2)
+
+        // Unhiding reschedules live refresh.
+        view.isHidden = true
+        view.scheduleRefresh()
+        #expect(!view.isRefreshScheduled)
+        view.isHidden = false
+        view.viewDidUnhide()
+        #expect(view.isRefreshScheduled)
+
+        // Overview trailing bins past the last knot land in the last column only when throughNs == nil.
+        var overviewSeries = GrainSeries()
+        overviewSeries.append(lines: [
+            Wire.recordLine(seq: 10, history: history, eventSeq: 10, computer: 1, timeNs: 2 * second, kind: "model_call", fields: [:], outside: "test"),
+            Wire.recordLine(seq: 11, history: history, eventSeq: 11, computer: 1, timeNs: 15 * second, kind: "model_call", fields: [:], outside: "test"),
+            Wire.recordLine(seq: 12, history: history, eventSeq: 12, computer: 1, timeNs: 16 * second, kind: "host_reached", fields: ["host": "bad.example", "denied": true], outside: "test"),
+        ][...], unreadableTimes: [])
+        let overviewAxis = GrainAxis(knots: [
+            GrainKnot(timeNs: 0, x: 0),
+            GrainKnot(timeNs: 10 * second, x: 100),
+        ])
+        let openTail = GrainBenchColumns.project(
+            sources: [GrainBenchSource(series: overviewSeries, throughNs: nil)], axis: overviewAxis, columnPitch: 2)
+        #expect(openTail.own[0].reduce(0, +) == 2)
+        #expect(openTail.own[0].last == 1)
+        #expect(openTail.denied.last == true)
+
+        let boundedTail = GrainBenchColumns.project(
+            sources: [GrainBenchSource(series: overviewSeries, throughNs: 10 * second)], axis: overviewAxis, columnPitch: 2)
+        #expect(boundedTail.own[0].reduce(0, +) == 1)
+        #expect(!boundedTail.denied.contains(true))
+    }
 }

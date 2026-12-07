@@ -105,6 +105,7 @@ struct LatestFirstTable: View {
     let failedFrom: UInt64?
     let computerId: UInt64
     let isActive: Bool
+    var escapeToShellFirst: Bool = false
     let onEscape: @MainActor @Sendable () -> Void
 
     @State private var newCount = 0
@@ -115,7 +116,7 @@ struct LatestFirstTable: View {
         Table(
             model: model, selection: $selection, newCount: $newCount, reveal: reveal, topRequest: topRequest,
             palette: palette, failedFrom: failedFrom, computerId: computerId, isActive: isActive,
-            reduceMotion: reduceMotion, onEscape: onEscape)
+            escapeToShellFirst: escapeToShellFirst, reduceMotion: reduceMotion, onEscape: onEscape)
             .overlay(alignment: .top) {
                 if newCount > 0 {
                     Button {
@@ -146,6 +147,7 @@ private struct Table: NSViewRepresentable {
     let failedFrom: UInt64?
     let computerId: UInt64
     let isActive: Bool
+    let escapeToShellFirst: Bool
     let reduceMotion: Bool
     let onEscape: @MainActor @Sendable () -> Void
 
@@ -209,12 +211,15 @@ private struct Table: NSViewRepresentable {
             table.delegate = self
             table.observeScrolling(of: scroll)
             scroll.contentView.postsBoundsChangedNotifications = true
+            scroll.contentView.postsFrameChangedNotifications = true
             scroll.postsFrameChangedNotifications = true
             let center = NotificationCenter.default
             center.addObserver(self, selector: #selector(boundsChanged),
                                name: NSView.boundsDidChangeNotification, object: scroll.contentView)
             center.addObserver(self, selector: #selector(frameChanged),
                                name: NSView.frameDidChangeNotification, object: scroll)
+            center.addObserver(self, selector: #selector(frameChanged),
+                               name: NSView.frameDidChangeNotification, object: scroll.contentView)
             center.addObserver(self, selector: #selector(liveScrollStarted),
                                name: NSScrollView.willStartLiveScrollNotification, object: scroll)
             center.addObserver(self, selector: #selector(liveScrollEnded),
@@ -226,6 +231,7 @@ private struct Table: NSViewRepresentable {
             let before = configuration
             configuration = next
             table.onEscape = next.onEscape
+            table.escapeToShellFirst = next.escapeToShellFirst
             table.isInteractive = next.isActive
             if before?.palette != next.palette {
                 scroll.backgroundColor = next.palette.nsCanvas
@@ -267,7 +273,20 @@ private struct Table: NSViewRepresentable {
             publishCount()
         }
 
-        @objc private func frameChanged() { scheduleReveal() }
+        @objc private func frameChanged() {
+            syncColumnWidth()
+            refreshVisibleRows()
+            scheduleReveal()
+        }
+
+        private func syncColumnWidth() {
+            guard let table, let scroll else { return }
+            let width = max(1, scroll.contentSize.width)
+            if let column = table.tableColumns.first, abs(column.width - width) > 0.5 {
+                column.width = width
+            }
+            table.sizeLastColumnToFit()
+        }
 
         @objc private func liveScrollStarted() { updates.beginScroll() }
 
@@ -334,6 +353,7 @@ private struct Table: NSViewRepresentable {
                 }
             }
             boundsChanged()
+            syncColumnWidth()
             publishCount()
             refreshVisibleRows()
             table.refreshHover()
@@ -417,6 +437,7 @@ private struct Table: NSViewRepresentable {
                 if let rowView = rowView as? RecorderRowView {
                     rowView.palette = configuration.palette
                     rowView.isGap = shown.row(atDisplay: row).kind == .gap
+                    rowView.needsDisplay = true
                 }
                 if let cell = rowView.view(atColumn: 0) as? FlightRecorderRowView {
                     configure(cell, at: row, with: configuration)

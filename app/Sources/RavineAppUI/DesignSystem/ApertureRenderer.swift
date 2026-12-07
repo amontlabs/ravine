@@ -469,14 +469,14 @@ private struct Pen {
             (DesignCopy.strata[1], DesignGeometry.Aperture.reticleToolOffset),
             (DesignCopy.strata[2], DesignGeometry.Aperture.reticleFileOffset),
         ]
-        let reticleFont = RavineFonts.monoNSFont(size: 7.5, weight: .semibold)
+        let reticleFont = RavineFonts.monoNSFont(size: 8.5, weight: .semibold)
         for (word, offset) in reticles {
             let y = cy + offset * innerRadius
             let reach = chamberRadius - 2
             let half = sqrt(max(0, reach * reach - (offset * innerRadius) * (offset * innerRadius)))
             text(
                 String(word.prefix(1)), at: CGPoint(x: cx - half + 5, y: y), font: reticleFont,
-                color: palette.swatch(.ink3).opacity(0.7).cgColor, baseline: .middle, align: .left)
+                color: palette.swatch(.ink2).opacity(0.85).cgColor, baseline: .middle, align: .left)
         }
 
         var hits: [ApertureParticleHit] = []

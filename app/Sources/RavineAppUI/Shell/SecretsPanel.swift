@@ -27,6 +27,7 @@ struct SecretsDockContent: View {
     @State private var hosts: [String] = []
     /// The add the form sent, until the form is edited, cancelled or closed.
     @State private var mine: Submission?
+    @FocusState private var addNameFocused: Bool
     @Environment(\.palette) private var palette
 
     private var trimmedName: String {
@@ -184,9 +185,26 @@ struct SecretsDockContent: View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 10) {
                 field("Name") {
-                    RavineTextField(
-                        placeholder: "github", text: $newName, monospaced: true, focusOnAppear: true,
-                        accessibilityIdentifier: RavineAccessibilityID.panelSecretsNameField)
+                    FieldShell(isFocused: addNameFocused) {
+                        ZStack(alignment: .leading) {
+                            if newName.isEmpty {
+                                Text("github")
+                                    .foregroundStyle(palette.ink3)
+                                    .lineLimit(1)
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                            }
+                            TextField("", text: $newName)
+                                .textFieldStyle(.plain)
+                                .foregroundStyle(palette.ink)
+                                .tint(palette.ink)
+                                .focused($addNameFocused)
+                                .accessibilityLabel("github")
+                                .accessibilityIdentifier(RavineAccessibilityID.panelSecretsNameField)
+                        }
+                        .font(.ravineMono(Metrics.controlTextSize(compact: false)))
+                    }
+                    .onTapGesture { addNameFocused = true }
                 }
                 field("Value", caption: "NEVER SHOWN") {
                     SecureSecretField(
@@ -246,6 +264,14 @@ struct SecretsDockContent: View {
         }
         .padding(16)
         .background(palette.e1)
+        .onAppear {
+            addNameFocused = true
+        }
+        .task {
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            addNameFocused = true
+        }
     }
 
     private func field<Content: View>(
@@ -285,6 +311,7 @@ struct SecretsDockContent: View {
     /// Opens the add form, which closes a delete's confirmation.
     private func startAdd() {
         guard let history = store.projection?.history else { return }
+        ShellState.releaseDismissedPanelFocus()
         addHistory = history
         mode = .adding
         AppTracer.shared.record(category: .panel, name: "panel.secrets.startAdd")

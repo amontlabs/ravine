@@ -53,7 +53,7 @@ enum DesignTokens {
         static let bad = Swatch(hex: 0xB8253A)
         static let carmineWash = Swatch(hex: 0xB8253A, alpha: 0.08)
         static let dangerBg = Swatch(hex: 0xB8253A)
-        static let emerald = Swatch(hex: 0x17804A)
+        static let emerald = Swatch(hex: 0x126E3E)
         static let mutedRing = Swatch(hex: 0x687080)
         static let inv = Swatch(hex: 0x111318)
         static let invInk = Swatch(hex: 0xFAFAF8)

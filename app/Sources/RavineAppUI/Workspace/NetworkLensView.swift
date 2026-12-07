@@ -64,7 +64,7 @@ struct NetworkLensView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.e1)
+        .background(palette.e1, ignoresSafeAreaEdges: [])
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
     }
 
@@ -120,6 +120,13 @@ enum NetworkHostTally {
             byHost[host] = entry
         }
         return byHost.values.sorted { ($0.reaches, $0.refused, $1.host) > ($1.reaches, $1.refused, $0.host) }
+    }
+
+    static let inspectorLineLimit = 200
+
+    /// The newest `limit` lines from `lines` (oldest first), ordered newest first.
+    static func recentLines(_ lines: [RecordLine], limit: Int = inspectorLineLimit) -> [PresentedRecordLine] {
+        lines.suffix(max(0, limit)).reversed().map(PresentedRecordLine.init)
     }
 
     static func filter(_ entries: [Entry], query: String) -> [Entry] {
@@ -307,11 +314,18 @@ private struct NetworkHostInspector: View {
                         Spacer(minLength: 0)
                         ActionButton(title: "Boundary", symbol: "network", role: .ghost, size: .compact, action: onOpenBoundary)
                     }
+                    let totalLines = entry.lines.count
+                    let recentLines = NetworkHostTally.recentLines(entry.lines)
                     SectionHeader("Recent lines")
-                    VStack(spacing: 0) {
+                    if totalLines > NetworkHostTally.inspectorLineLimit {
+                        Text(verbatim: "Showing newest \(NetworkHostTally.inspectorLineLimit) of \(totalLines)")
+                            .font(.ravine(.caption))
+                            .foregroundStyle(palette.ink3)
+                    }
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         // Keyed by RecordLineID(scope: computer, seq: seq) via PresentedRecordLine so
                         // cross-computer fork receipts never collide on seq.
-                        ForEach(entry.lines.reversed().map(PresentedRecordLine.init)) { presented in
+                        ForEach(recentLines) { presented in
                             lineRow(presented, tampered: LensVerifyMark.isTampered(presented.line, computer: computerId, pin: pin))
                         }
                     }
@@ -321,7 +335,7 @@ private struct NetworkHostInspector: View {
             }
             .workspaceHardScrollTop()
         }
-        .background(palette.e2)
+        .background(palette.e2, ignoresSafeAreaEdges: [])
     }
 
     private func tile(_ title: String, _ value: String, alert: Bool = false) -> some View {

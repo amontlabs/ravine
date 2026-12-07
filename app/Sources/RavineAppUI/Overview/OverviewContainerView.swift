@@ -74,7 +74,7 @@ struct OverviewContainerView: View {
                 }
             }
         }
-        .background(palette.canvas)
+        .background(palette.canvas, ignoresSafeAreaEdges: [])
         .ravineAnimation(Motion.select, value: links.isEmpty)
         .ravineAnimation(Motion.dock, value: historyCollapsed)
         // The narrowing ends with the last flagged computer, like the pill that asked for it, and
@@ -93,15 +93,6 @@ struct OverviewContainerView: View {
         .onChange(of: selected == nil) { _, gone in
             if gone, selectedEntryId != nil { selectedEntryId = nil }
         }
-        // The records of running computers are read while Overview shows, so their apertures
-        // and grain follow what they do.
-        .task(id: store.epoch) {
-            while !Task.isCancelled {
-                if OverviewFollow.isVisible { await store.pollFleetRecords(activeOnly: true) }
-                do { try await Task.sleep(for: .seconds(OverviewFollow.pollSeconds)) } catch { return }
-            }
-        }
-        .background { OverviewApertureClockObserver(store: store) }
         .onExitCommand {
             if selectedEntryId != nil {
                 selectedEntryId = nil
@@ -109,48 +100,6 @@ struct OverviewContainerView: View {
                 shellEscape()
             }
         }
-    }
-}
-
-/// Sleeps until the next computer aperture changes on its own, isolated from
-/// `OverviewContainerView.body` so decay ticks never rebuild Overview.
-private struct OverviewApertureClockObserver: View {
-    let store: RavineStore
-
-    var body: some View {
-        Color.clear
-            .task(id: OverviewFollow.apertureClockKey(store: store)) {
-                guard let next = OverviewFollow.nextApertureChange(store: store) else { return }
-                let delay = max(0, TimelineAxis.span(GrainBenchClock.nowNs(), next)) / 1_000_000_000
-                do { try await Task.sleep(for: .seconds(delay + 0.01)) } catch { return }
-                let now = GrainBenchClock.nowNs()
-                for c in store.projection?.computers ?? [] {
-                    if let due = store.feed(c.id).aperture.nextChangeNs, due <= now {
-                        store.refreshApertureClock(computer: c.id, nowNs: now)
-                    }
-                }
-            }
-    }
-}
-
-/// What keeps Overview's apertures and grain current while it shows.
-@MainActor
-enum OverviewFollow {
-    static let pollSeconds: Double = 4
-
-    /// Whether the main window shows Overview on screen.
-    static var isVisible: Bool {
-        (RavineMainWindow.current ?? NSApp.mainWindow)?.occlusionState.contains(.visible) ?? false
-    }
-
-    /// Changes whenever any computer's next aperture change does.
-    static func apertureClockKey(store: RavineStore) -> [Int64] {
-        (store.projection?.computers ?? []).map { store.feed($0.id).aperture.nextChangeNs ?? -1 }
-    }
-
-    /// The first moment any computer's aperture changes on its own.
-    static func nextApertureChange(store: RavineStore) -> Int64? {
-        (store.projection?.computers ?? []).compactMap { store.feed($0.id).aperture.nextChangeNs }.min()
     }
 }
 
@@ -310,7 +259,7 @@ private struct OverviewAsksStrip: View {
             }
             Hairline(color: palette.lineStrong)
         }
-        .background(palette.plane)
+        .background(palette.plane, ignoresSafeAreaEdges: [])
         .clipped()
         .ravineAnimation(Motion.select, value: collapsed)
     }
@@ -527,7 +476,7 @@ private struct OverviewTimelineBar: View {
         }
         .padding(.horizontal, OverviewLayout.gutter)
         .frame(height: OverviewLayout.barHeight)
-        .background(palette.plane)
+        .background(palette.plane, ignoresSafeAreaEdges: [])
     }
 }
 
@@ -577,7 +526,7 @@ private struct OverviewHistoryBar: View {
         }
         .padding(.horizontal, OverviewLayout.gutter)
         .frame(height: OverviewSplit.barHeight)
-        .background(palette.plane)
+        .background(palette.plane, ignoresSafeAreaEdges: [])
     }
 }
 

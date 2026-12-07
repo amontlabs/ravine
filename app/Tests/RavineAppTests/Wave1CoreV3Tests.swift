@@ -436,8 +436,9 @@ import Testing
         let feed = ComputerFeed(id: 1)
         #expect(feed.pulseToken == 0 && feed.pulseStratum == nil && feed.denialToken == 0)
 
+        var initialized = false
         func push(_ lines: [RecordLine], into existing: inout RecordLog, nowNs: Int64) {
-            let before = existing.lines.isEmpty ? nil : existing
+            let before: RecordLog? = initialized ? existing : nil
             var next = existing
             var update = RecordFeedRead(before: before, base: before, observedAt: nowNs)
             let entries = lines.map(RecordEntry.line)
@@ -446,26 +447,35 @@ import Testing
             update.finish(log: next, changed: changed)
             feed.settle(log: next, changed: changed, update: update, nowNs: nowNs)
             existing = next
+            initialized = true
         }
 
         var log = RecordLog()
+        // Initial read with historical model call and refused host does not fire startup pulse/flash.
+        push([
+            line(1, at: 5, kind: "model_call"),
+            line(2, at: 6, kind: "host_reached", fields: ["host": "old.example", "denied": true]),
+        ], into: &log, nowNs: 6 * Self.second)
+        #expect(feed.lastArrival != nil)
+        #expect(feed.pulseToken == 0 && feed.pulseStratum == nil && feed.denialToken == 0)
+
         // Denied host increments denialToken only; pulseToken stays 0.
-        push([line(1, at: 10, kind: "host_reached", fields: ["host": "evil.example", "denied": true])], into: &log, nowNs: 10 * Self.second)
+        push([line(3, at: 10, kind: "host_reached", fields: ["host": "evil.example", "denied": true])], into: &log, nowNs: 10 * Self.second)
         #expect(feed.denialToken == 1)
         #expect(feed.pulseToken == 0 && feed.pulseStratum == nil)
 
         // Benign tool arrival increments pulseToken and sets stratum 1; denialToken stays 1 (neither increments nor resets).
-        push([line(2, at: 11, kind: "tool_call")], into: &log, nowNs: 11 * Self.second)
+        push([line(4, at: 11, kind: "tool_call")], into: &log, nowNs: 11 * Self.second)
         #expect(feed.pulseToken == 1 && feed.pulseStratum == 1)
         #expect(feed.denialToken == 1)
 
         // Model + file arrival picks lowest set stratum bit (0) and increments pulseToken; denialToken stays 1.
-        push([line(3, at: 12, kind: "file_change"), line(4, at: 13, kind: "model_call")], into: &log, nowNs: 13 * Self.second)
+        push([line(5, at: 12, kind: "file_change"), line(6, at: 13, kind: "model_call")], into: &log, nowNs: 13 * Self.second)
         #expect(feed.pulseToken == 2 && feed.pulseStratum == 0)
         #expect(feed.denialToken == 1)
 
         // Subsequent denial increments denialToken to 2; pulseToken stays 2.
-        push([line(5, at: 14, kind: "host_reached", fields: ["host": "bad.example", "denied": true])], into: &log, nowNs: 14 * Self.second)
+        push([line(7, at: 14, kind: "host_reached", fields: ["host": "bad.example", "denied": true])], into: &log, nowNs: 14 * Self.second)
         #expect(feed.denialToken == 2 && feed.pulseToken == 2)
 
         // clearRecord clears pulseStratum without resetting monotonic tokens to 0.

@@ -21,6 +21,7 @@ struct NewComputerPanel: View {
     @State private var mine: Submission?
     /// The name and the history the setup was asked with.
     @State private var asked: (name: String, history: String?)?
+    @FocusState private var nameFocused: Bool
 
     @Environment(\.palette) private var palette
 
@@ -61,7 +62,15 @@ struct NewComputerPanel: View {
             }
         }
         .onExitCommand { escape() }
-        .onAppear { AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: true) }
+        .onAppear {
+            nameFocused = true
+            AppKitTracerBridge.shared.notePanelMounted(.newComputer, mounted: true)
+        }
+        .task {
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            nameFocused = true
+        }
         .onDisappear {
             mine = nil
             ShellState.releaseOrphanedResponder()
@@ -78,9 +87,27 @@ struct NewComputerPanel: View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 6) {
                 SectionHeader("Name")
-                RavineTextField(
-                    placeholder: "api-worker", text: $name, monospaced: true, focusOnAppear: true,
-                    accessibilityIdentifier: RavineAccessibilityID.panelNewComputerNameField, onSubmit: create)
+                FieldShell(isFocused: nameFocused) {
+                    ZStack(alignment: .leading) {
+                        if name.isEmpty {
+                            Text("api-worker")
+                                .foregroundStyle(palette.ink3)
+                                .lineLimit(1)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                        TextField("", text: $name)
+                            .textFieldStyle(.plain)
+                            .foregroundStyle(palette.ink)
+                            .tint(palette.ink)
+                            .focused($nameFocused)
+                            .onSubmit { create() }
+                            .accessibilityLabel("api-worker")
+                            .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerNameField)
+                    }
+                    .font(.ravineMono(Metrics.controlTextSize(compact: false)))
+                }
+                .onTapGesture { nameFocused = true }
                 .disabled(sendingOwn)
             }
             VStack(alignment: .leading, spacing: 6) {

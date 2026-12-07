@@ -110,7 +110,7 @@ struct CheckpointSpineView: View {
                 .fixedSize(horizontal: true, vertical: false)
         }
         .frame(height: DesignTokens.Layout.spineHeight)
-        .background(palette.e0)
+        .background(palette.e0, ignoresSafeAreaEdges: [])
         .overlay(alignment: .bottom) { Hairline() }
         .clipped()
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { new in
@@ -685,30 +685,44 @@ struct SpineBench {
     }
 }
 
-/// The scale under the strata: the time at each checkpoint that has room, and at the live end.
-private struct SpineScale: View {
+/// The scale under the strata: the time at each checkpoint that has room, clamped inside the bench
+/// edges so the first and last digits never clip.
+struct SpineScale: View {
     let bench: SpineBench
     let line: SpineLine
 
     @Environment(\.palette) private var palette
 
+    /// Minimum horizontal center padding so a `HH:mm:ss.SSS` timestamp never clips at either edge.
+    static let edgePad: CGFloat = 44
+    /// Minimum spacing between successive drawn timestamps so adjacent marks never touch.
+    static let minLabelSpacing: CGFloat = 88
+
+    static func clampedLabelX(_ x: CGFloat, width: CGFloat) -> CGFloat {
+        guard width > 0 else { return x }
+        let pad = min(edgePad, width / 2)
+        return min(max(x, pad), width - pad)
+    }
+
     var body: some View {
         let top = DesignGeometry.GrainBench.scaleTop
-        var marks: [(x: CGFloat, text: String)] = []
-        var lastX = -CGFloat.infinity
-        for position in line.shown where position >= 0 {
-            let x = line.x(position)
-            guard x - lastX >= 48 else { continue }
-            marks.append((x, WorkspaceFormat.clock(WorkspaceFormat.date(ns: line.checkpoints[position].createdAtNs))))
-            lastX = x
-        }
         let ink = palette.ink3
+        let rawMarks: [(x: CGFloat, text: String)] = line.shown.compactMap { position in
+            guard position >= 0 else { return nil }
+            let x = line.x(position)
+            return (x, WorkspaceFormat.clock(WorkspaceFormat.date(ns: line.checkpoints[position].createdAtNs)))
+        }
         return Canvas { context, size in
-            for mark in marks where mark.x > 16 && mark.x < size.width - 60 {
+            guard size.width >= 2 * Self.edgePad else { return }
+            var lastTextX = -CGFloat.infinity
+            for mark in rawMarks where mark.x >= 0 && mark.x <= size.width {
+                let textX = Self.clampedLabelX(mark.x, width: size.width)
+                guard textX - lastTextX >= Self.minLabelSpacing else { continue }
                 context.fill(Path(CGRect(x: mark.x.rounded(), y: top, width: 1, height: 2)), with: .color(ink))
                 context.draw(
                     Text(verbatim: mark.text).font(.ravineMono(.micro)).foregroundStyle(ink),
-                    at: CGPoint(x: mark.x, y: top + 6), anchor: .center)
+                    at: CGPoint(x: textX, y: top + 6), anchor: .center)
+                lastTextX = textX
             }
         }
         .accessibilityHidden(true)
@@ -749,7 +763,8 @@ private struct SpineLeftCap: View {
 }
 
 /// The left cap's aperture, isolated from hover `readout` updates and memoizing its Receipt model
-/// so 120Hz hover over the bench never recomputes `ReceiptCut.of` or `ReceiptApertureSlots`.
+/// synchronously so switching to Receipt never flashes an empty frame and 120Hz hover never
+/// recomputes `ReceiptCut.of` or `ReceiptApertureSlots`.
 private struct SpineApertureCapView: View {
     let store: RavineStore
     let computer: ComputerRow
@@ -757,7 +772,7 @@ private struct SpineApertureCapView: View {
     let onJumpToLine: (@MainActor (UInt64) -> Void)?
     let onFilterKind: (@MainActor (ApertureParticleKind) -> Void)?
 
-    @State private var cachedReceipt: (key: ReceiptApertureKey, model: ApertureModel)?
+    @State private var receiptCache = ReceiptApertureCache()
 
     private struct ReceiptApertureKey: Equatable {
         let computerId: UInt64
@@ -771,6 +786,25 @@ private struct SpineApertureCapView: View {
         let receiptLoaded: Bool
     }
 
+    @MainActor
+    private final class ReceiptApertureCache {
+        private var key: ReceiptApertureKey?
+        private var model: ApertureModel?
+
+        func model(for key: ReceiptApertureKey, build: () -> ApertureModel) -> ApertureModel {
+            if key == self.key, let model { return model }
+            let built = build()
+            self.key = key
+            self.model = built
+            return built
+        }
+
+        func clear() {
+            key = nil
+            model = nil
+        }
+    }
+
     private struct ClockKey: Equatable {
         let computer: UInt64
         let nextChangeNs: Int64?
@@ -782,20 +816,12 @@ private struct SpineApertureCapView: View {
         let model = currentModel(feed: feed, receiptKey: key)
         ContainmentApertureView(
             model: model, size: DesignGeometry.Aperture.spineCapSize,
-            pulseToken: scope.isLive ? feed.pulseToken : 0,
+            pulseToken: feed.pulseToken,
             pulseStratum: scope.isLive ? feed.pulseStratum : nil,
-            denialToken: scope.isLive ? feed.denialToken : 0,
+            denialToken: feed.denialToken,
             opensPreview: true, isInteractive: false,
             onJumpToLine: onJumpToLine, onFilterKind: onFilterKind)
             .frame(width: DesignGeometry.Aperture.spineCapSize, height: DesignGeometry.Aperture.spineCapSize)
-            .onChange(of: key, initial: true) { _, next in
-                guard let next else {
-                    cachedReceipt = nil
-                    return
-                }
-                guard cachedReceipt?.key != next else { return }
-                cachedReceipt = (next, SpineAperture.model(store: store, computer: computer, scope: scope))
-            }
             .task(id: ClockKey(computer: computer.id, nextChangeNs: scope.isLive ? feed.aperture.nextChangeNs : nil)) {
                 guard scope.isLive, let next = feed.aperture.nextChangeNs else { return }
                 let delay = max(0, TimelineAxis.span(GrainBenchClock.nowNs(), next)) / 1_000_000_000
@@ -819,17 +845,19 @@ private struct SpineApertureCapView: View {
     private func currentModel(feed: ComputerFeed, receiptKey: ReceiptApertureKey?) -> ApertureModel {
         switch scope {
         case .live:
+            receiptCache.clear()
             let waiting = store.fleetSummary.computers.first { $0.id == computer.id }?.waitingLinkCount
                 ?? (store.projection?.links.filter { $0.computer == computer.id }.count ?? 0)
             return ApertureModel(
                 computer: computer, profile: feed.aperture, waitingLinkCount: waiting,
                 isObserved: computer.state != .notObserved)
-        case .receipt(let span):
-            if let cached = cachedReceipt, cached.key == receiptKey { return cached.model }
-            return ApertureModel(
-                computer: computer,
-                receipt: ReceiptApertureSlots.compute(segments: [], computerId: computer.id, toCheckpoint: span.to),
-                spanText: span.spanText)
+        case .receipt:
+            guard let receiptKey else {
+                return SpineAperture.model(store: store, computer: computer, scope: scope)
+            }
+            return receiptCache.model(for: receiptKey) {
+                SpineAperture.model(store: store, computer: computer, scope: scope)
+            }
         }
     }
 }

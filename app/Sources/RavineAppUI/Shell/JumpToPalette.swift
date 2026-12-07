@@ -85,9 +85,16 @@ struct JumpToPalette: View {
         .onAppear {
             fieldFocused = true
             loadCheckpoints()
+            shell.registerInlineOverlayEscape(for: .panel(.jumpTo)) { cancelConfirmationIfNeeded() }
             AppKitTracerBridge.shared.notePanelMounted(.jumpTo, mounted: true)
         }
+        .task {
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            fieldFocused = true
+        }
         .onDisappear {
+            shell.clearInlineOverlayEscape(for: .panel(.jumpTo))
             ShellState.releaseOrphanedResponder()
             AppKitTracerBridge.shared.notePanelMounted(.jumpTo, mounted: false)
         }
@@ -390,9 +397,7 @@ struct JumpToPalette: View {
                     shell.close(.jumpTo)
                     store.returnToLive(computer: id)
                 })
-            } else if let head = store.projection?.computer(id)?.lastCheckpoint
-                ?? store.checkpointsByComputer[id]?.value?.last?.id
-            {
+            } else if let head = WorkspaceScoping.sortedCheckpoints(store: store, computer: id).last?.id {
                 out.append(JumpItem(
                     id: "toggle-receipt", title: "Open latest receipt", section: .navigation,
                     detail: "#\(head) · Live", symbol: "doc.text.magnifyingglass",
@@ -521,14 +526,18 @@ struct JumpToPalette: View {
         shell.close(.jumpTo)
     }
 
+    /// Cancels an active destructive confirmation and refocuses the field.
+    private func cancelConfirmationIfNeeded() -> Bool {
+        guard confirming != nil else { return false }
+        confirming = nil
+        fieldFocused = true
+        AppKitTracerBridge.shared.noteEscape("panel.escape.jumpTo", fields: ["step": "cancelConfirm"])
+        return true
+    }
+
     /// Escape goes back from a confirmation to the list, and closes the palette otherwise.
     private func escape() {
-        if confirming != nil {
-            confirming = nil
-            fieldFocused = true
-            AppKitTracerBridge.shared.noteEscape("panel.escape.jumpTo", fields: ["step": "cancelConfirm"])
-            return
-        }
+        if cancelConfirmationIfNeeded() { return }
         AppKitTracerBridge.shared.noteEscape("panel.escape.jumpTo", fields: ["step": "close"])
         close()
     }

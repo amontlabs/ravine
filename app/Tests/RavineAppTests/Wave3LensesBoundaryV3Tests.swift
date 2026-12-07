@@ -350,4 +350,35 @@ import Testing
         #expect(diff.contains("WorkspaceSpanNotices(span: span, failure: pin, computerId: computerId)"))
         #expect(diff.contains("Text(\"Diff\")"))
     }
+
+    @Test func inspectorSublistsCapAtNewestTwoHundredItemsAndUseLazyVStack() throws {
+        let hostLines = (1...250).map { reached(UInt64($0), "api.example.com", out: 10) }
+        let cappedHost = NetworkHostTally.recentLines(hostLines)
+        #expect(cappedHost.count == 200)
+        #expect(cappedHost.first?.line.seq == 250)
+        #expect(cappedHost.last?.line.seq == 51)
+        let smallHost = NetworkHostTally.recentLines(Array(hostLines.prefix(25)))
+        #expect(smallHost.count == 25)
+        #expect(smallHost.first?.line.seq == 25)
+        #expect(smallHost.last?.line.seq == 1)
+
+        let trafficCalls = (1...250).map { call(UInt64($0), conversation: "conv-1") }
+        let group = try #require(TrafficGroup.build(trafficCalls).first)
+        let cappedTraffic = TrafficGroup.recentRows(group.rows)
+        #expect(cappedTraffic.count == 200)
+        #expect(cappedTraffic.first?.line.seq == 250)
+        #expect(cappedTraffic.last?.line.seq == 51)
+        let smallTraffic = TrafficGroup.recentRows(Array(group.rows.prefix(30)))
+        #expect(smallTraffic.count == 30)
+        #expect(smallTraffic.first?.line.seq == 250)
+        #expect(smallTraffic.last?.line.seq == 221)
+
+        let network = try Self.code("Workspace/NetworkLensView.swift")
+        #expect(network.contains("LazyVStack(alignment: .leading, spacing: 0)"))
+        #expect(network.contains("Showing newest \\(NetworkHostTally.inspectorLineLimit) of \\(totalLines)"))
+
+        let traffic = try Self.code("Workspace/TrafficLensView.swift")
+        #expect(traffic.contains("LazyVStack(alignment: .leading, spacing: 0)"))
+        #expect(traffic.contains("Showing newest \\(TrafficGroup.inspectorRowLimit) of \\(totalCalls)"))
+    }
 }

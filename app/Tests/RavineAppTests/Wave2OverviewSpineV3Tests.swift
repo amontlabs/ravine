@@ -513,6 +513,25 @@ import Testing
         #expect(!HistoryRowOpen.matchesHistory(ckpt, current: "h2"))
     }
 
+    @Test func timelineAxisPreservesFractionalViewportWidthAndOffsetsCheckpointLabels() {
+        let axis = TimelineAxis(times: [100 * Self.second], viewportWidth: 883.5)
+        #expect(axis.width == 883.5)
+        let origin = TimelineLayout.nodeLabelOrigin(for: CGPoint(x: 28, y: 16), isRaised: false)
+        #expect(origin.x == 28 + TimelineLayout.nodeLabelOffsetX)
+        #expect(origin.x > 28)
+        let raisedOrigin = TimelineLayout.nodeLabelOrigin(for: CGPoint(x: 28, y: 16), isRaised: true)
+        #expect(raisedOrigin.x == 28 + TimelineLayout.nodeLabelOffsetX)
+        #expect(raisedOrigin.y < origin.y)
+    }
+
+    @Test func spineScaleClampsEdgeTimestampsInsideTheBench() {
+        #expect(SpineScale.clampedLabelX(30, width: 400) == SpineScale.edgePad)
+        #expect(SpineScale.clampedLabelX(0, width: 400) == SpineScale.edgePad)
+        #expect(SpineScale.clampedLabelX(200, width: 400) == 200)
+        #expect(SpineScale.clampedLabelX(390, width: 400) == 400 - SpineScale.edgePad)
+        #expect(SpineScale.clampedLabelX(10, width: 60) == 30)
+    }
+
     // MARK: Pixels
 
     static func render(_ model: ApertureModel, size: CGFloat, palette: Palette) throws -> CGImage {

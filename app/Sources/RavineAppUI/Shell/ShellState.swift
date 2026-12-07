@@ -51,6 +51,11 @@ final class ShellState {
     private(set) var pendingRecordNavigation: PendingRecordNavigation?
     /// Where the computer breadcrumb is, in the shell's coordinate space.
     var switcherAnchor: CGRect = .zero
+    /// Optional inline escape handler registered by an active overlay (e.g. Jump to confirmation).
+    @ObservationIgnored var inlineOverlayEscape: (@MainActor () -> Bool)? {
+        didSet { inlineOverlayEscapeOwner = nil }
+    }
+    @ObservationIgnored private var inlineOverlayEscapeOwner: ShellOverlay?
     /// Optional inline escape handler registered by an active dock (e.g. Secrets add form or delete confirm).
     @ObservationIgnored var inlineDockEscape: (@MainActor () -> Bool)? {
         didSet { inlineDockEscapeOwner = nil }
@@ -163,6 +168,16 @@ final class ShellState {
         return pending
     }
 
+    func registerInlineOverlayEscape(for target: ShellOverlay, handler: @escaping @MainActor () -> Bool) {
+        inlineOverlayEscape = handler
+        inlineOverlayEscapeOwner = target
+    }
+
+    func clearInlineOverlayEscape(for target: ShellOverlay) {
+        guard inlineOverlayEscapeOwner == target else { return }
+        inlineOverlayEscape = nil
+    }
+
     func registerInlineDockEscape(for host: DockHost, handler: @escaping @MainActor () -> Bool) {
         inlineDockEscape = handler
         inlineDockEscapeOwner = host
@@ -188,9 +203,14 @@ final class ShellState {
         let host = currentDockHost(for: store)
         let before = overlay
         let dockBefore = dock(for: host)
+        let inlineOverlayOwnedHere = inlineOverlayEscapeOwner == nil || inlineOverlayEscapeOwner == before
         let inlineOwnedHere = inlineDockEscapeOwner == nil || (dockBefore != nil && inlineDockEscapeOwner == host)
         if before != .none {
-            close()
+            if inlineOverlayOwnedHere, inlineOverlayEscape?() == true {
+                // Handled inline inside the active overlay (e.g. cancelled confirmation in Jump to).
+            } else {
+                close()
+            }
         } else if inlineOwnedHere, inlineDockEscape?() == true {
             // Handled inline inside the active dock (e.g. cancelled delete confirm or add form).
         } else if case .secrets(returnToBoundary: true) = dockBefore {
@@ -225,7 +245,9 @@ final class ShellState {
     private func set(_ next: ShellOverlay, _ name: String) {
         let before = overlay
         overlay = next
-        if case .panel(let was) = before, next != .panel(was) { Self.releaseDismissedPanelFocus() }
+        let openingPanel: Bool = if case .panel = next { next != before } else { false }
+        let closingPanel: Bool = if case .panel(let was) = before { next != .panel(was) } else { false }
+        if openingPanel || closingPanel { Self.releaseDismissedPanelFocus() }
         AppKitTracerBridge.shared.noteShellChanged(name, before: before, shell: self)
     }
 

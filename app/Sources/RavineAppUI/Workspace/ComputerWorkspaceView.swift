@@ -31,7 +31,7 @@ struct ComputerWorkspaceView: View {
     @State private var navigation: RecorderNavigation?
     @State private var lastReceipt: ReceiptSpan?
     @State private var takeCheckpointTrigger: UUID?
-    @State private var focusFilterTrigger: UUID?
+    @State private var focusFilterTarget: FocusFilterTarget?
     @Environment(\.palette) private var palette
     @Environment(\.shellState) private var shell
 
@@ -53,7 +53,7 @@ struct ComputerWorkspaceView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .background(palette.canvas)
+        .background(palette.canvas, ignoresSafeAreaEdges: [])
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .task(id: WorkspaceReload(id: computerId, store: store)) {
             guard store.connectionState.isLive else { return }
@@ -101,7 +101,7 @@ struct ComputerWorkspaceView: View {
                     Hairline()
                     WorkspaceLenses(
                         store: store, computerId: computerId, scope: scope, lens: lens, navigation: navigation,
-                        focusFilterTrigger: focusFilterTrigger,
+                        focusFilterTarget: focusFilterTarget,
                         openBoundary: { shell?.openBoundary(for: computerId) })
                         .environment(\.workspaceSuppressesInspector, Self.suppressesInspector(width: width, dockOpen: dock != nil))
                 }
@@ -136,6 +136,7 @@ struct ComputerWorkspaceView: View {
             if case .receipt(let span) = scope { lastReceipt = span }
         }
         .onChange(of: store.epoch) { lastReceipt = nil }
+        .onChange(of: lens) { focusFilterTarget = nil }
         .task(id: WorkspaceReload(id: receiptKey, store: store)) {
             guard case .receipt(let span) = scope, let receiptKey, store.connectionState.isLive else { return }
             await store.loadReceipt(receiptKey)
@@ -151,6 +152,17 @@ struct ComputerWorkspaceView: View {
 
     static func suppressesInspector(width: CGFloat, dockOpen: Bool) -> Bool {
         width > 0 && width < DesignTokens.Layout.narrowBreakpoint && dockOpen
+    }
+
+    static func receiptShortcutSpan(ownCheckpoints: [CheckpointRow], lastReceipt: ReceiptSpan?) -> ReceiptSpan? {
+        if let lastReceipt { return lastReceipt }
+        return ownCheckpoints.last.map { ReceiptSpan(endingAt: $0.id) }
+    }
+
+    static func receiptShortcutSpan(store: RavineStore, computerId: UInt64, lastReceipt: ReceiptSpan?) -> ReceiptSpan? {
+        receiptShortcutSpan(
+            ownCheckpoints: WorkspaceScoping.sortedCheckpoints(store: store, computer: computerId),
+            lastReceipt: lastReceipt)
     }
 
     private func navigateRecord(_ action: RecorderNavigation.Action) {
@@ -170,16 +182,15 @@ struct ComputerWorkspaceView: View {
         case .receipt:
             if !store.scope(of: computerId).isLive {
                 store.returnToLive(computer: computerId)
-            } else if let span = lastReceipt {
+            } else if let span = Self.receiptShortcutSpan(store: store, computerId: computerId, lastReceipt: lastReceipt) {
                 _ = store.openReceipt(computer: computerId, span: span)
-            } else if let head = store.projection?.computer(computerId)?.lastCheckpoint {
-                _ = store.openReceipt(computer: computerId, span: ReceiptSpan(endingAt: head))
             }
         case .takeCheckpoint:
             takeCheckpointTrigger = UUID()
         case .focusFilter:
-            guard store.lens(of: computerId) != .traffic else { return false }
-            focusFilterTrigger = UUID()
+            let lens = store.lens(of: computerId)
+            guard lens != .traffic else { return false }
+            focusFilterTarget = FocusFilterTarget(lens: lens)
         case .newest, .step:
             guard store.lens(of: computerId) == .record else { return false }
             if case .step(let direction) = shortcut { navigateRecord(.step(direction)) }
@@ -196,16 +207,37 @@ struct ComputerWorkspaceView: View {
         let stopped: Bool
     }
 
-    /// Reads the lines written since the last read: once for a receipt or a stopped computer,
-    /// and every few seconds while a running computer is shown live. Nothing is read while the
-    /// engine is not connected; a new connection starts it again.
+    /// Reads the lines written since the last read: once on appear (and once for a receipt or a
+    /// stopped computer), and every few seconds while a running computer is shown live in a visible
+    /// window. Nothing is read while the engine is not connected; a new connection starts it again.
     private func followRecord(live: Bool) async {
         guard store.connectionState.isLive else { return }
-        repeat {
-            await store.loadRecords(computer: computerId)
-            guard live else { return }
-            try? await Task.sleep(for: WorkspaceMetrics.recordRefresh)
-        } while !Task.isCancelled && store.connectionState.isLive
+        await store.loadRecords(computer: computerId)
+        guard live else { return }
+        while !Task.isCancelled && store.connectionState.isLive {
+            do { try await Task.sleep(for: WorkspaceMetrics.recordRefresh) } catch { return }
+            guard !Task.isCancelled && store.connectionState.isLive else { return }
+            let visible = (RavineMainWindow.current ?? NSApp.mainWindow)?.occlusionState.contains(.visible) ?? false
+            if visible {
+                await store.loadRecords(computer: computerId)
+            }
+        }
+    }
+}
+
+/// Tags a keyboard `F` filter-focus request with the lens that was active when it fired, so a
+/// mounted background lens (`FlightRecorderView`) never steals focus later on a lens switch.
+struct FocusFilterTarget: Equatable, Sendable {
+    let id: UUID
+    let lens: ComputerLens
+
+    init(id: UUID = UUID(), lens: ComputerLens) {
+        self.id = id
+        self.lens = lens
+    }
+
+    func trigger(for targetLens: ComputerLens) -> UUID? {
+        lens == targetLens ? id : nil
     }
 }
 
@@ -323,14 +355,14 @@ private struct WorkspaceLenses: View {
     let scope: ComputerScope
     let lens: ComputerLens
     let navigation: RecorderNavigation?
-    let focusFilterTrigger: UUID?
+    let focusFilterTarget: FocusFilterTarget?
     let openBoundary: @MainActor () -> Void
 
     var body: some View {
         ZStack {
             FlightRecorderView(
                 store: store, computerId: computerId, scope: scope, isActive: lens == .record,
-                navigation: navigation, focusFilterTrigger: lens == .record ? focusFilterTrigger : nil)
+                navigation: navigation, focusFilterTrigger: focusFilterTarget?.trigger(for: .record))
                 .opacity(lens == .record ? 1 : 0)
                 .allowsHitTesting(lens == .record)
                 .disabled(lens != .record)
@@ -341,11 +373,11 @@ private struct WorkspaceLenses: View {
             case .diff:
                 DiffPaneView(
                     store: store, computerId: computerId, scope: scope,
-                    focusFilterTrigger: focusFilterTrigger)
+                    focusFilterTrigger: focusFilterTarget?.trigger(for: .diff))
             case .network:
                 NetworkLensView(
                     store: store, computerId: computerId, scope: scope,
-                    focusFilterTrigger: focusFilterTrigger, onOpenSettings: { openBoundary() })
+                    focusFilterTrigger: focusFilterTarget?.trigger(for: .network), onOpenSettings: { openBoundary() })
             case .traffic:
                 TrafficLensView(store: store, computerId: computerId, scope: scope)
             }
@@ -428,7 +460,7 @@ private struct WorkspaceLensBar: View {
         }
         .padding(.horizontal, WorkspaceMetrics.gutter)
         .frame(height: WorkspaceMetrics.barHeight)
-        .background(palette.e0)
+        .background(palette.e0, ignoresSafeAreaEdges: [])
     }
 }
 
@@ -489,7 +521,7 @@ private struct VerifyFailedStrip: View {
         }
         .padding(.horizontal, WorkspaceMetrics.gutter)
         .frame(height: 32)
-        .background(palette.carmineWash)
+        .background(palette.carmineWash, ignoresSafeAreaEdges: [])
         .overlay(alignment: .leading) {
             Rectangle().fill(palette.carmine).frame(width: 2)
         }
@@ -853,7 +885,7 @@ private struct ReceiptNoticeBand: View {
             VStack(spacing: 0) {
                 WorkspaceNotice(symbol: notice.symbol, text: notice.text, tone: notice.tone)
                     .padding(.horizontal, WorkspaceMetrics.gutter - 6)
-                    .background(palette.plane)
+                    .background(palette.plane, ignoresSafeAreaEdges: [])
                 Hairline()
             }
         }
@@ -1465,12 +1497,24 @@ enum WorkspaceFormat {
         return f
     }()
 
+    private static let dayOnlyFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("d MMM")
+        return f
+    }()
+
     /// `14:02:11.204`, in the Mac's time zone.
     static func clock(_ date: Date) -> String { clockFormatter.string(from: date) }
 
     static func date(ns: Int64) -> Date { Date(timeIntervalSince1970: Double(ns) / 1_000_000_000) }
 
     static func day(ns: Int64) -> String { dayFormatter.string(from: date(ns: ns)) }
+
+    /// Local date and wall-clock time to the millisecond (`7 Dec · 14:02:11.204`), matching the
+    /// record list's local clock.
+    static func localTimestamp(ns: Int64) -> String {
+        "\(dayOnlyFormatter.string(from: date(ns: ns))) · \(RecorderModel.clock(ns: ns))"
+    }
 
     static func bytes(_ n: UInt64) -> String { ByteText.of(n) }
 
@@ -1764,26 +1808,48 @@ struct WorkspaceLoadingLine: View {
 
 /// Names and values in two aligned columns.
 struct WorkspaceFactGrid: View {
-    let rows: [(String, String)]
+    struct Row {
+        let key: String
+        let value: String
+        var help: String? = nil
+    }
+
+    let items: [Row]
+
+    init(rows: [(String, String)]) {
+        self.items = rows.map { Row(key: $0.0, value: $0.1) }
+    }
+
+    init(items: [Row]) {
+        self.items = items
+    }
 
     @Environment(\.palette) private var palette
 
     var body: some View {
         Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+            ForEach(Array(items.enumerated()), id: \.offset) { _, row in
                 GridRow {
-                    Text(row.0)
+                    Text(row.key)
                         .font(.ravine(.small))
                         .foregroundStyle(palette.ink2)
-                    Text(row.1)
-                        .font(.ravineMono(.body))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
+                    if let help = row.help {
+                        valueText(row.value).help(help)
+                    } else {
+                        valueText(row.value)
+                    }
                 }
             }
         }
+    }
+
+    private func valueText(_ value: String) -> some View {
+        Text(value)
+            .font(.ravineMono(.body))
+            .foregroundStyle(palette.ink)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .textSelection(.enabled)
     }
 }
 

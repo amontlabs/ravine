@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import RavineAppCore
 import RavineClient
 import SwiftUI
@@ -84,9 +85,13 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     var body: some View {
         VStack(spacing: 0) {
             TopBar(store: store, shell: shell, isFullScreen: isFullScreen, leadingChromeInset: leadingChromeInset)
+                .zIndex(1)
             ShellBanners(store: store)
+                .zIndex(0)
             stage
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+                .zIndex(0)
         }
         // The bar stays at the top and the window keeps its size whatever the stage draws.
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -119,11 +124,23 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .background(WindowChrome(isFullScreen: $isFullScreen, leadingChromeInset: $leadingChromeInset))
+        .background(ShellEscapeMonitor(store: store, shell: shell))
+        .background { FleetApertureClockObserver(store: store) }
         .environment(\.shellState, shell)
         .environment(\.shellEscape, handleEscape)
         .onExitCommand { handleEscape() }
         // Watches the keyboard from the window's first moment, so its first Tab shows the ring.
         .onAppear { KeyboardFocusTracker.shared.install() }
+        // Keeps active computer feeds polling across both Overview and Workspace while visible.
+        .task(id: FleetPollKey(epoch: store.epoch, isLive: store.connectionState.isLive)) {
+            guard store.connectionState.isLive else { return }
+            while !Task.isCancelled && store.connectionState.isLive {
+                if FleetFollow.isVisible {
+                    await store.pollFleetRecords(activeOnly: true)
+                }
+                do { try await Task.sleep(for: .seconds(FleetFollow.pollSeconds)) } catch { return }
+            }
+        }
         .onChange(of: store.visibleDockHost, initial: true) { _, host in
             AppKitTracerBridge.shared.noteDockHostChanged(host)
         }
@@ -190,6 +207,150 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
     private func handleEscape() {
         shell.unwindEscape(in: store)
     }
+
+    private struct FleetPollKey: Equatable {
+        let epoch: UInt64
+        let isLive: Bool
+    }
+}
+
+/// Keeps every computer's aperture decaying across both Overview and Workspace, isolated from
+/// `RootShellView.body` so decay ticks never rebuild the shell.
+private struct FleetApertureClockObserver: View {
+    let store: RavineStore
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .task(id: FleetFollow.apertureClockKey(store: store)) {
+                guard let next = FleetFollow.nextApertureChange(store: store) else { return }
+                let delay = max(0, TimelineAxis.span(GrainBenchClock.nowNs(), next)) / 1_000_000_000
+                do { try await Task.sleep(for: .seconds(delay + 0.01)) } catch { return }
+                let now = GrainBenchClock.nowNs()
+                for computer in store.fleetSummary.computers {
+                    if let due = store.feed(computer.id).aperture.nextChangeNs, due <= now {
+                        store.refreshApertureClock(computer: computer.id, nowNs: now)
+                    }
+                }
+            }
+    }
+}
+
+@MainActor
+private enum FleetFollow {
+    static let pollSeconds: Double = 4
+
+    struct ClockEntry: Equatable {
+        let id: UInt64
+        let nextChangeNs: Int64?
+    }
+
+    static var isVisible: Bool {
+        (RavineMainWindow.current ?? NSApp.mainWindow)?.occlusionState.contains(.visible) ?? false
+    }
+
+    static func apertureClockKey(store: RavineStore) -> [ClockEntry] {
+        store.fleetSummary.computers.map {
+            ClockEntry(id: $0.id, nextChangeNs: store.feed($0.id).aperture.nextChangeNs)
+        }
+    }
+
+    static func nextApertureChange(store: RavineStore) -> Int64? {
+        store.fleetSummary.computers.compactMap { store.feed($0.id).aperture.nextChangeNs }.min()
+    }
+}
+
+/// Window-level Escape monitor so Escape always closes floating overlays even if a background
+/// text field holds focus, and unwinds open docks or Receipt scope when the window itself holds
+/// first responder and SwiftUI's `.onExitCommand` does not fire.
+struct ShellEscapeMonitor: NSViewRepresentable {
+    let store: RavineStore
+    let shell: ShellState
+
+    func makeNSView(context: Context) -> Host {
+        let host = Host(frame: .zero)
+        update(host)
+        return host
+    }
+
+    func updateNSView(_ host: Host, context: Context) {
+        update(host)
+    }
+
+    static func dismantleNSView(_ host: Host, coordinator: ()) {
+        host.removeMonitor()
+    }
+
+    private func update(_ host: Host) {
+        let store = store
+        let shell = shell
+        host.handle = { event, window in
+            Self.handle(event: event, in: window, store: store, shell: shell)
+        }
+    }
+
+    @MainActor
+    static func handle(event: NSEvent, in window: NSWindow, store: RavineStore, shell: ShellState) -> Bool {
+        guard event.keyCode == UInt16(kVK_Escape),
+              event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
+              !hasVisiblePopoverOrSheet(on: window)
+        else { return false }
+
+        if shell.overlay != .none {
+            shell.unwindEscape(in: store)
+            return true
+        }
+
+        let responder = window.firstResponder
+        let windowHoldsFocus = responder === window || responder === window.contentView
+        guard windowHoldsFocus else { return false }
+
+        let host = shell.currentDockHost(for: store)
+        let hasDock = shell.dock(for: host) != nil
+        let inReceipt = store.activeComputerId.map { !store.scope(of: $0).isLive } ?? false
+        guard hasDock || inReceipt else { return false }
+
+        shell.unwindEscape(in: store)
+        return true
+    }
+
+    @MainActor
+    static func hasVisiblePopoverOrSheet(on window: NSWindow) -> Bool {
+        if window.attachedSheet != nil { return true }
+        return window.childWindows?.contains { child in
+            child.isVisible && (child is NSPanel || NSStringFromClass(type(of: child)).contains("Popover"))
+        } == true
+    }
+
+    final class Host: NSView {
+        fileprivate var handle: ((NSEvent, NSWindow) -> Bool)?
+        nonisolated(unsafe) private var monitor: Any?
+
+        deinit {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeMonitor()
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, let window = self.window, window.isKeyWindow, event.window === window,
+                      self.handle?(event, window) == true
+                else { return event }
+                return nil
+            }
+        }
+
+        fileprivate func removeMonitor() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+    }
 }
 
 private struct ShellEscapeKey: EnvironmentKey {
@@ -243,7 +404,7 @@ private struct TopBar: View {
         .padding(.trailing, 10)
         .frame(height: DesignTokens.Layout.titlebarHeight)
         .background(WindowDragHandle())
-        .background(palette.e2)
+        .background(palette.e2, ignoresSafeAreaEdges: .top)
         .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
         .ravineAnimation(Motion.select, value: isFullScreen)
         .accessibilityElement(children: .contain)
@@ -581,7 +742,7 @@ private struct ShellBanner<Message: View, Trailing: View>: View {
             }
             .padding(.horizontal, 14)
             .frame(height: 32)
-            .background(tone == .carmine ? palette.carmineWash : palette.plane)
+            .background(tone == .carmine ? palette.carmineWash : palette.plane, ignoresSafeAreaEdges: [])
             Hairline(color: tone == .carmine ? palette.carmine.opacity(0.35) : nil)
         }
         .accessibilityElement(children: .contain)
@@ -641,7 +802,7 @@ private struct WaitingForEngineView: View {
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.canvas)
+        .background(palette.canvas, ignoresSafeAreaEdges: [])
     }
 
     /// No engine answered yet: nothing went wrong but its absence.

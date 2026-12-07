@@ -207,12 +207,13 @@ LCU finds the app's controls by their accessibility identifiers:
 | `ravine.topBar.secrets` | The top bar's secrets button |
 | `ravine.topBar.jumpTo` | The top bar's jump to button |
 | `ravine.topBar.connection` | The top bar's connection status |
-| `ravine.topBar.others` | The top bar's button for the other computers |
 | `ravine.topBar.switcher` | The top bar's computer switcher button |
-| `ravine.topBar.tab.<id>` | The top bar's tab of the computer `<id>` |
-| `ravine.panel.secrets` | The secrets panel |
-| `ravine.panel.secrets.add` | The secrets panel's add button |
-| `ravine.panel.secrets.close` | The secrets panel's close button |
+| `ravine.topBar.waiting` | The top bar's waiting button for other computers |
+| `ravine.topBar.sshCopy` | The top bar's SSH copy button |
+| `ravine.dock.secrets` | The secrets dock |
+| `ravine.dock.boundary` | The boundary dock |
+| `ravine.panel.secrets.add` | The secrets dock's add button |
+| `ravine.panel.secrets.close` | The secrets dock's close button |
 | `ravine.panel.secrets.nameField` | The new secret's name field |
 | `ravine.panel.secrets.valueField` | The new secret's value field |
 | `ravine.panel.secrets.hostsField` | The new secret's hosts field |

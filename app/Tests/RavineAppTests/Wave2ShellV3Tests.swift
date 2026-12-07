@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Observation
 import RavineClient
 import Synchronization
@@ -243,5 +244,90 @@ import Testing
         ])
         #expect(rows.map(\.subject) == ["github", "github · worker · GITHUB_TOKEN", "github · worker", "github"])
         #expect(!String(reflecting: rows).contains(secret))
+    }
+
+    @Test func openingPanelReleasesBackgroundTextFieldFocus() {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let previousWindow = RavineMainWindow.current
+        RavineMainWindow.current = window
+        defer {
+            RavineMainWindow.current = previousWindow
+            window.close()
+        }
+
+        let field = NSTextField(frame: NSRect(x: 20, y: 20, width: 200, height: 22))
+        window.contentView?.addSubview(field)
+        #expect(window.makeFirstResponder(field))
+        #expect(window.firstResponder !== window.contentView && window.firstResponder !== window)
+
+        let shell = ShellState()
+        shell.open(.jumpTo)
+        #expect(shell.panel == .jumpTo)
+        #expect(window.firstResponder === window.contentView || window.firstResponder === window)
+
+        shell.close()
+        #expect(window.makeFirstResponder(field))
+        #expect(window.firstResponder !== window.contentView && window.firstResponder !== window)
+        shell.open(.newComputer)
+        #expect(shell.panel == .newComputer)
+        #expect(window.firstResponder === window.contentView || window.firstResponder === window)
+    }
+
+    @Test func shellEscapeMonitorClosesOverlayOverFocusedTextFieldAndUnwindsDockFromWindowFocus() throws {
+        final class VisiblePopoverPanel: NSPanel {
+            override var isVisible: Bool { true }
+        }
+
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        let field = NSTextField(frame: NSRect(x: 20, y: 20, width: 200, height: 22))
+        window.contentView?.addSubview(field)
+        let harness = Harness()
+        let store = harness.store
+        let shell = ShellState()
+        let escapeEvent = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "\u{1b}",
+            charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: UInt16(kVK_Escape)))
+
+        // Overlay open + background text field focused -> Escape closes overlay and is consumed.
+        shell.open(.jumpTo)
+        #expect(window.makeFirstResponder(field))
+        #expect(ShellEscapeMonitor.handle(event: escapeEvent, in: window, store: store, shell: shell))
+        #expect(shell.overlay == .none)
+
+        // Dock open + text field focused -> monitor leaves Escape for the text field / SwiftUI.
+        shell.openDock(.secrets(returnToBoundary: false), for: .overview)
+        #expect(window.makeFirstResponder(field))
+        #expect(!ShellEscapeMonitor.handle(event: escapeEvent, in: window, store: store, shell: shell))
+        #expect(shell.dock(for: .overview)?.isSecrets == true)
+
+        // Dock open + window/contentView holds focus -> monitor unwinds dock and consumes Escape.
+        #expect(window.makeFirstResponder(window.contentView))
+        #expect(ShellEscapeMonitor.handle(event: escapeEvent, in: window, store: store, shell: shell))
+        #expect(shell.dock(for: .overview) == nil)
+
+        // Visible child popover -> monitor does not swallow Escape.
+        let popover = VisiblePopoverPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 120, height: 80),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        popover.isReleasedWhenClosed = false
+        window.addChildWindow(popover, ordered: .above)
+        defer {
+            window.removeChildWindow(popover)
+            popover.close()
+        }
+        shell.open(.jumpTo)
+        #expect(!ShellEscapeMonitor.handle(event: escapeEvent, in: window, store: store, shell: shell))
+        #expect(shell.panel == .jumpTo)
     }
 }

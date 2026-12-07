@@ -139,4 +139,59 @@ import Testing
         #expect(!ComputerWorkspaceView.suppressesInspector(width: 1160, dockOpen: true))
         #expect(!ComputerWorkspaceView.suppressesInspector(width: 0, dockOpen: true))
     }
+
+    @Test func focusFilterTargetDeliversTriggerOnlyToItsTargetLens() {
+        let diffTarget = FocusFilterTarget(lens: .diff)
+        #expect(diffTarget.trigger(for: .diff) == diffTarget.id)
+        #expect(diffTarget.trigger(for: .record) == nil)
+        #expect(diffTarget.trigger(for: .network) == nil)
+        #expect(diffTarget.trigger(for: .traffic) == nil)
+
+        let recordTarget = FocusFilterTarget(lens: .record)
+        #expect(recordTarget.trigger(for: .record) == recordTarget.id)
+        #expect(recordTarget.trigger(for: .diff) == nil)
+
+        let networkTarget = FocusFilterTarget(lens: .network)
+        #expect(networkTarget.trigger(for: .network) == networkTarget.id)
+        #expect(networkTarget.trigger(for: .record) == nil)
+    }
+
+    @MainActor
+    @Test func recordEscapeUnwindsOverlayAndDockBeforeSelectionAndSearch() {
+        #expect(RecorderEscapeAction.resolve(overlay: .panel(.jumpTo), dockOpen: false, hasSelection: true, hasSearch: true) == .shell)
+        #expect(RecorderEscapeAction.resolve(overlay: .switcher, dockOpen: false, hasSelection: true, hasSearch: true) == .shell)
+        #expect(RecorderEscapeAction.resolve(overlay: ShellOverlay.none, dockOpen: true, hasSelection: true, hasSearch: true) == .shell)
+        #expect(RecorderEscapeAction.resolve(overlay: ShellOverlay.none, dockOpen: false, hasSelection: true, hasSearch: true) == .clearSelection)
+        #expect(RecorderEscapeAction.resolve(overlay: ShellOverlay.none, dockOpen: false, hasSelection: false, hasSearch: true) == .clearSearch)
+        #expect(RecorderEscapeAction.resolve(overlay: ShellOverlay.none, dockOpen: false, hasSelection: false, hasSearch: false) == .shell)
+        #expect(RecorderEscapeAction.resolve(overlay: nil, dockOpen: false, hasSelection: true, hasSearch: false) == .clearSelection)
+
+        final class OneRowSource: NSObject, NSTableViewDataSource {
+            func numberOfRows(in tableView: NSTableView) -> Int { 1 }
+        }
+        let source = OneRowSource()
+        let table = RecorderTableView()
+        table.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("record")))
+        table.dataSource = source
+        table.reloadData()
+        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        var escapes = 0
+        table.onEscape = { escapes += 1 }
+        table.escapeToShellFirst = true
+        table.cancelOperation(nil)
+        #expect(escapes == 1)
+        #expect(table.selectedRow == 0)
+    }
+
+    @MainActor
+    @Test func receiptShortcutResolvesNewestOwnCheckpointAndSkipsEmptyFork() {
+        #expect(ComputerWorkspaceView.receiptShortcutSpan(ownCheckpoints: [], lastReceipt: nil) == nil)
+        let own = [
+            WorkspaceReviewTests.checkpoint(2, parent: 1),
+            WorkspaceReviewTests.checkpoint(5, parent: 2),
+        ]
+        #expect(ComputerWorkspaceView.receiptShortcutSpan(ownCheckpoints: own, lastReceipt: nil) == ReceiptSpan(endingAt: 5))
+        let previous = ReceiptSpan(from: 1, to: 2)
+        #expect(ComputerWorkspaceView.receiptShortcutSpan(ownCheckpoints: own, lastReceipt: previous) == previous)
+    }
 }

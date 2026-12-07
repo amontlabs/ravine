@@ -49,12 +49,14 @@ public final class ComputerFeed {
             lastArrivalId += 1
             let batch = update.arrivals.batch(id: lastArrivalId)
             lastArrival = batch
-            if batch.strataMask & 0b00111 != 0 {
-                pulseStratum = (0..<3).first { (batch.strataMask & (1 << $0)) != 0 }
-                pulseToken += 1
-            }
-            if batch.hadDenied {
-                denialToken += 1
+            if !update.isInitial {
+                if batch.strataMask & 0b00111 != 0 {
+                    pulseStratum = (0..<3).first { (batch.strataMask & (1 << $0)) != 0 }
+                    pulseToken += 1
+                }
+                if batch.hadDenied {
+                    denialToken += 1
+                }
             }
         }
         if log.lines.isEmpty, !log.unreadable.isEmpty {
@@ -135,6 +137,7 @@ struct RecordFeedRead: Sendable {
     }
 
     let observedAt: Int64
+    let isInitial: Bool
     private(set) var replacesGrain: Bool
     private(set) var grain = GrainSeries()
     private(set) var arrivals = Arrivals()
@@ -146,6 +149,7 @@ struct RecordFeedRead: Sendable {
 
     init(before: RecordLog?, base: RecordLog?, observedAt: Int64) {
         self.observedAt = observedAt
+        self.isInitial = before == nil
         wasThrough = Self.frontier(before)
         through = Self.frontier(base)
         lastReadableTime = base?.lines.last?.timeNs

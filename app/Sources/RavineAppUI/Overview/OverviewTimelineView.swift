@@ -59,7 +59,7 @@ struct OverviewTimelineView: View {
                 store: store, scene: scene, flags: flags, railWidth: railWidth, graphWidth: graphWidth,
                 grainAxis: grainAxis, crosshair: crosshair, onClearCrosshair: onClearCrosshair
             ) { new in
-                if abs(new - graphWidth) > 0.5 { graphWidth = new }
+                if abs(new - graphWidth) > 0.01 { graphWidth = new }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { new in
@@ -152,6 +152,13 @@ enum TimelineLayout {
     static let scheduledSize: CGFloat = 5
     static let elbow: CGFloat = 8
     static let hitRadius: CGFloat = 10
+    /// Horizontal offset from a checkpoint's center to the leading edge of its `#N` label, keeping
+    /// the label clear of the vertical crosshair and grid lines.
+    static let nodeLabelOffsetX: CGFloat = 8
+
+    static func nodeLabelOrigin(for point: CGPoint, isRaised: Bool) -> CGPoint {
+        CGPoint(x: point.x + nodeLabelOffsetX, y: point.y - (isRaised ? 13 : 11))
+    }
 
     /// The centre of a line of this width that puts both its edges on device pixels.
     static func crisp(_ center: CGFloat, width: CGFloat, scale: CGFloat) -> CGFloat {
@@ -790,8 +797,8 @@ struct TimelineAxis {
         self.times = times
         let left = TimelineLayout.leftPad
         let steps = max(times.count - 1, 0)
-        let needed = left + TimelineLayout.minStep * CGFloat(steps) + TimelineLayout.tailRoom
-        width = max(viewportWidth, needed).rounded(.up)
+        let needed = (left + TimelineLayout.minStep * CGFloat(steps) + TimelineLayout.tailRoom).rounded(.up)
+        width = max(viewportWidth, needed)
         let right = width - TimelineLayout.tailRoom
 
         guard times.count > 1 else {
@@ -1524,6 +1531,8 @@ struct TimelineGraph: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
+        let overflows = viewportWidth > 0 && scene.width > viewportWidth + 1
+        let frameWidth = overflows ? scene.width : max(scene.width, viewportWidth)
         ScrollView(.horizontal) {
             ZStack(alignment: .topLeading) {
                 TimelineGrainLanes(store: store, scene: scene, axis: grainAxis, crosshair: crosshair, contentHeight: contentHeight)
@@ -1536,8 +1545,10 @@ struct TimelineGraph: View {
                     contentHeight: contentHeight, selection: $selection, compare: $compare, cardStep: $cardStep,
                     focused: focused)
             }
-            .frame(width: scene.width, height: contentHeight, alignment: .topLeading)
+            .frame(width: frameWidth, height: contentHeight, alignment: .topLeading)
         }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .scrollIndicators(overflows ? .automatic : .hidden, axes: .horizontal)
         .scrollPosition($position)
         .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.x } action: { _, new in
             if viewport.x != new { viewport.x = new }
@@ -2180,9 +2191,9 @@ private struct TimelinePainter {
 
     // MARK: Text
 
-    /// The number of each checkpoint that has room, under it on the line and over it when
-    /// raised, and the parent checkpoint of a fork whose parent is not shown. Lit checkpoints
-    /// go first.
+    /// The number of each checkpoint that has room, above and to the right of its node so it stays
+    /// clear of the vertical crosshair and grid lines, and the parent checkpoint of a fork whose
+    /// parent is not shown. Lit checkpoints go first.
     private func drawText(_ context: GraphicsContext, lanes: ArraySlice<TimelineScene.Lane>, visible: CGRect) {
         let advance: CGFloat = 6.2
         for lane in lanes {
@@ -2195,10 +2206,9 @@ private struct TimelinePainter {
             }
             for node in order {
                 let text = "#\(node.checkpoint)"
-                let half = CGFloat(text.count) * advance / 2
-                // Kept inside the graph when the checkpoint sits near its left edge.
-                let x = max(node.point.x, half + 2)
-                let span = (x - half - 3)...(x + half + 3)
+                let textWidth = CGFloat(text.count) * advance
+                let origin = TimelineLayout.nodeLabelOrigin(for: node.point, isRaised: node.isRaised)
+                let span = (origin.x - 2)...(origin.x + textWidth + 3)
                 guard !(taken[node.point.y]?.contains { $0.overlaps(span) } ?? false) else { continue }
                 taken[node.point.y, default: []].append(span)
                 let lit = node.key == state.selected || node.key == state.hoveredNode || node.key == state.target
@@ -2208,7 +2218,7 @@ private struct TimelinePainter {
                 label.draw(
                     Text(verbatim: text).font(.ravineMono(.caption, weight: lit ? .semibold : .regular))
                         .foregroundStyle(lit ? palette.ink : palette.ink2),
-                    at: CGPoint(x: x, y: node.point.y - (node.isRaised ? 13 : 11)), anchor: .center)
+                    at: origin, anchor: .leading)
             }
         }
         for origin in scene.origins where lanes.contains(where: { $0.id == origin.lane }) {
