@@ -3,5 +3,6 @@
   "answer": "All shared visual definitions live once under `design/`: `tokens.json` (Dark and Light sRGB swatches, typography, spacing, radii, layout widths, motion timings), `geometry.json` (aperture optical scales and gate angles, grain-bench track pitches, epistemic rail geometry, brand mark paths), `copy.json` (state labels, consequence sentences, in-flight phrases, shortcuts) and `fixtures/` (canonical scenarios). `tools/design/sync.mjs` deterministically generates both the CSS/JS modules used by the interactive HTML workbench (`design/workbench/`) and `app/Sources/RavineAppUI/DesignSystem/GeneratedDesign.swift`, and `tools/ci/check.sh` fails if either target drifts from `design/`. UI changes are prototyped and visually verified in `design/workbench/` first, then ported as thin views to `app/Sources/RavineAppUI/`.",
   "needs": [
     "mac-app-language"
-  ]
+  ],
+  "verdict": "take"
 }
