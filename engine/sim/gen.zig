@@ -142,11 +142,17 @@ const Pressure = struct {
                 call(.{ .computers = .{ .setup = .{ .name = numbered(api.ComputerName, "load-", p.left / 2), .network_mode = .open } } })
             else
                 .{ .driver = .{ .pick = actions.asked_last, .outcome = .ok, .around = actions.calm } },
-            .fill_ports => out.* = call(.{ .ports = .{ .open = .{
-                .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId),
-                .guest_port = 4000 + @as(u16, @intCast(p.left)),
-                .kind = .oneshot_callback,
-            } } }),
+            .fill_ports => {
+                // Fill the computer's port table via link approvals (`BindFirst`), one port past the limit.
+                const port_num: u16 = 4000 + @as(u16, @intCast(p.left / 2));
+                if (p.left % 2 == 0) {
+                    var buf: [128]u8 = undefined;
+                    const cb = std.fmt.bufPrint(&buf, "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:{d}/cb", .{port_num}) catch plain_url;
+                    out.* = linkRequestOf(0, cb);
+                } else {
+                    out.* = call(.{ .links = .{ .approve = .{ .link = (Pick{ .held = true, .index = 0 }).as(ids.LinkId) } } });
+                }
+            },
             // Each computer holds its share of links: the table fills from all of them, each
             // started first so that it asks.
             .fill_links => out.* = switch (p.left % 3) {
@@ -180,7 +186,7 @@ const Pressure = struct {
             .set_up => p.* = .{ .stage = .answer, .left = 1 },
             .answer => p.* = .{ .stage = .start_main, .left = 1 },
             .start_main => p.* = .{ .stage = .answer_start, .left = 1 },
-            .answer_start => p.* = .{ .stage = .fill_ports, .left = limits.ports_per_computer + 1 },
+            .answer_start => p.* = .{ .stage = .fill_ports, .left = 2 * (limits.ports_per_computer + 1) },
             .fill_ports => p.* = .{ .stage = .grow, .left = 2 * (limits.links / limits.links_per_computer + 1) },
             .grow => p.* = .{ .stage = .fill_links, .left = 3 * (limits.links + 2) },
             .fill_links => p.* = .{ .stage = .jump, .left = 1 },

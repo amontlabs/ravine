@@ -716,22 +716,18 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try testing.expectEqualStrings("No link waits.\n", try live.text("links", "list_pending", &.{}));
     try live.refused("links", "approve", &.{num(&b2, int(links[0], "id"))}, .unknown_link);
 
-    // ports
-    const opened = try live.one("ports", "open", &.{ m, "8080", "oneshot_callback" });
-    try testing.expectEqualStrings("port", str(opened, "kind"));
-    const port = num(&b3, int(dataOf(opened), "port"));
-    try support.waitIdle(d);
-    try live.refused("ports", "open", &.{ m, "8080", "oneshot-callback" }, .port_busy);
+    // ports: manual ports.open is refused in MVP for both kinds (B13); sign-in callbacks open via links.approve.
+    try live.refused("ports", "open", &.{ m, "8080", "oneshot_callback" }, .not_supported_in_mvp);
     try live.refused("ports", "open", &.{ m, "8081", "forward" }, .not_supported_in_mvp);
-    try testing.expectEqual(@as(usize, 2), (try live.lines("ports", "list", &.{})).len);
-    try testing.expectEqual(@as(usize, 2), (try live.lines("ports", "list", &.{m})).len);
+    try testing.expectEqual(@as(usize, 1), (try live.lines("ports", "list", &.{})).len);
+    try testing.expectEqual(@as(usize, 1), (try live.lines("ports", "list", &.{m})).len);
     try testing.expectEqual(@as(usize, 0), (try live.lines("ports", "list", &.{num(&b2, fork)})).len);
     try expectHolds(try live.text("ports", "list", &.{}), "oneshot_callback");
-    _ = try live.one("ports", "close", &.{port});
-    _ = try live.one("ports", "close", &.{num(&b2, int(dataOf(callback), "port"))});
+    const cb_port = num(&b3, int(dataOf(callback), "port"));
+    _ = try live.one("ports", "close", &.{cb_port});
     try support.waitIdle(d);
     try testing.expectEqualStrings("No port is open.\n", try live.text("ports", "list", &.{}));
-    try live.refused("ports", "close", &.{port}, .unknown_port);
+    try live.refused("ports", "close", &.{cb_port}, .unknown_port);
 
     // A computer is dropped once it is stopped, a fork as any other.
     _ = try live.one("computers", "start", &.{num(&b2, fork)});
@@ -1273,8 +1269,13 @@ const PipeLines = struct {
 
     /// Reads until what came holds `needle`, for at most `ms`.
     fn waitFor(self: *PipeLines, needle: []const u8, ms: u32) !void {
+        return self.waitForAfter(0, needle, ms);
+    }
+
+    /// Reads until what came at or after `offset` holds `needle`, for at most `ms`.
+    fn waitForAfter(self: *PipeLines, offset: usize, needle: []const u8, ms: u32) !void {
         var waited: u32 = 0;
-        while (std.mem.indexOf(u8, self.got.items, needle) == null) {
+        while (offset > self.got.items.len or std.mem.indexOf(u8, self.got.items[offset..], needle) == null) {
             if (waited >= ms) {
                 std.debug.print("never came: {s}\nwhat came:\n{s}\n", .{ needle, self.got.items });
                 return error.Timeout;
@@ -1346,7 +1347,7 @@ test "engine follow prints the whole state, each event, and a resync and the sta
     stopped = false;
     try lines.waitFor("{\"v\":3,\"kind\":\"resync\",\"data\":{\"history\":", 20_000);
     const after_resync = std.mem.indexOf(u8, lines.got.items, "\"kind\":\"resync\"").?;
-    try lines.waitFor("\"kind\":\"state\"", 10_000);
+    try lines.waitForAfter(after_resync + 1, "\"kind\":\"state\"", 10_000);
     try testing.expect(std.mem.lastIndexOf(u8, lines.got.items, "\"kind\":\"state\"").? > after_resync);
 
     stop.store(true, .release);

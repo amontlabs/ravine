@@ -14,15 +14,16 @@ import Testing
 @Suite struct UIContractParityTests {
     enum EngineSupport: Equatable {
         case supported
+        case notExposedInMvp
         case quarantinedAuditGap(String)
     }
 
     static func portKindSupport(_ kind: PortKind) -> EngineSupport {
         switch kind {
-        // Audited Bug B13: standalone `ports.open(.oneshotCallback)` fails in HelperDriver without
-        // a matching pending link; `ports.open(.forward)` is refused by core (`not_supported_in_mvp`).
-        case .oneshotCallback: .quarantinedAuditGap("B13-standalone-oneshot")
-        case .forward: .quarantinedAuditGap("B13-forward-refused-in-core")
+        // B13 fixed: one-shot callback ports open automatically via `links.approve` (`BindFirst`);
+        // persistent port forwarding waits for `ports-reached-from-your-mac` (`after-mvp`).
+        case .oneshotCallback: .supported
+        case .forward: .notExposedInMvp
         }
     }
 
@@ -37,9 +38,10 @@ import Testing
         // Audited Bug B2: `secrets.attach.env_var` is accepted by core but never injected into VM.
         case .attachSecret:
             .quarantinedAuditGap("B2-env-var-not-injected")
-        // Audited Bug B13: `ports.open` fails on HelperDriver for both PortKinds.
+        // B13 fixed: manual `ports.open` is refused with `not_supported_in_mvp` and removed from UI;
+        // sign-in callbacks open atomically via `approveLink`.
         case .openPort:
-            .quarantinedAuditGap("B13-ports-open-helper-gap")
+            .notExposedInMvp
         }
     }
 
@@ -47,7 +49,7 @@ import Testing
         var quarantined: Set<UserAction.Kind> = []
         for kind in UserAction.Kind.allCases {
             switch Self.userActionSupport(kind) {
-            case .supported:
+            case .supported, .notExposedInMvp:
                 #expect(!kind.title.isEmpty)
                 #expect(!kind.progressText.isEmpty)
             case .quarantinedAuditGap(let tag):
@@ -55,18 +57,16 @@ import Testing
                 quarantined.insert(kind)
             }
         }
-        // Hard ceiling from the 2026-12-08 MVP audit: never add a new unbacked UI action.
-        #expect(quarantined == [.attachSecret, .openPort])
+        // Tightened ceiling (B13 closed): only B2 remains quarantined until env_var injection lands.
+        #expect(quarantined == [.attachSecret])
         #expect(UserAction.Kind.allCases.count == 20)
     }
 
     @Test func everyPortKindAndNetworkModeMatchesProtocolCodes() {
         #expect(Set(PortKind.allCases) == [.oneshotCallback, .forward])
         #expect(Set(NetworkMode.allCases) == [.open, .limited, .closed])
-        // Every PortKind is explicitly classified.
-        for kind in PortKind.allCases {
-            _ = Self.portKindSupport(kind)
-        }
+        #expect(Self.portKindSupport(.oneshotCallback) == .supported)
+        #expect(Self.portKindSupport(.forward) == .notExposedInMvp)
     }
 
     @Test func epistemicClassifierMarksGapDiskGapAndSilenceAsGaps() {

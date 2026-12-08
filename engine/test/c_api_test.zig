@@ -2608,19 +2608,14 @@ fn everyFunction() !void {
     try expectCode(@backingInt(api.ErrorCode.unknown_link), lib("ravine_links_approve")(a, link1, &acc));
     try expectCode(@backingInt(api.ErrorCode.unknown_link), lib("ravine_links_deny")(a, link2, &acc));
 
-    // ports
-    try expectOk(lib("ravine_ports_open")(a, main, 8080, h.RAVINE_PORT_ONESHOT_CALLBACK, &acc));
-    const port = acc.port;
-    try testing.expect(port != 0 and acc.op != 0);
-    try testing.expectEqual(engine.core.limits.host_port_first, acc.host_port);
-    try support.waitIdle(data);
-    try expectCode(@backingInt(api.ErrorCode.port_busy), lib("ravine_ports_open")(a, main, 8080, h.RAVINE_PORT_ONESHOT_CALLBACK, &acc));
+    // ports: manual ports.open is not supported in MVP (both kinds); one-shot callback ports open
+    // atomically via links.approve (already opened as `callback_port` above, B13).
+    try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), lib("ravine_ports_open")(a, main, 8080, h.RAVINE_PORT_ONESHOT_CALLBACK, &acc));
     try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), lib("ravine_ports_open")(a, main, 8081, h.RAVINE_PORT_FORWARD, &acc));
     {
         const of_main = try takeText(lib("ravine_ports_list")(a, main, &out), &out);
         defer gpa.free(of_main);
-        try expectHolds(of_main, "\"guest_port\":8080,\"host_port\":49152,\"kind\":\"oneshot_callback\",\"state\":\"open\"");
-        try expectHolds(of_main, "\"guest_port\":50946,\"host_port\":50946");
+        try expectHolds(of_main, "\"guest_port\":50946,\"host_port\":50946,\"kind\":\"oneshot_callback\",\"state\":\"open\"");
         const of_fork = try takeText(lib("ravine_ports_list")(a, fork, &out), &out);
         defer gpa.free(of_fork);
         try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", of_fork);
@@ -2628,16 +2623,15 @@ fn everyFunction() !void {
         defer gpa.free(of_all);
         try testing.expectEqualStrings(of_main, of_all);
     }
-    try expectOk(lib("ravine_ports_close")(a, port, &acc));
-    try testing.expect(acc.op != 0);
     try expectOk(lib("ravine_ports_close")(a, callback_port, &acc));
+    try testing.expect(acc.op != 0);
     try support.waitIdle(data);
     {
         const of_all = try takeText(lib("ravine_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
         try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", of_all);
     }
-    try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("ravine_ports_close")(a, port, &acc));
+    try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("ravine_ports_close")(a, callback_port, &acc));
 
     // A computer is dropped once nothing is under way on it, whatever it was made from.
     try expectOk(lib("ravine_computers_drop")(a, fork, &acc));

@@ -45,14 +45,14 @@ const EffectTag = std.meta.Tag(core.Effect);
 const MutationExpectation = enum {
     /// Accepted end-to-end by engine core, MockDriver, and HelperDriver.
     supported,
-    /// Audited gap (B13): `ports.open(.forward)` refused in core; standalone `.oneshot_callback`
-    /// succeeds in MockDriver but fails in HelperDriver without a pending link.
-    quarantined_audit_gap_b13,
+    /// Intentionally refused with `not_supported_in_mvp` in MVP (`B13`): one-shot sign-in callback
+    /// ports open automatically via `links.approve`, and port forwarding waits for `after-mvp`.
+    not_supported_in_mvp,
 };
 
 fn classifyMutation(comptime group: []const u8, comptime action: []const u8) MutationExpectation {
     if (std.mem.eql(u8, group, "ports") and std.mem.eql(u8, action, "open")) {
-        return .quarantined_audit_gap_b13;
+        return .not_supported_in_mvp;
     }
     return .supported;
 }
@@ -489,17 +489,8 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
         .{ .effect = .{ .create_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(1), .label = null, .trigger = .asked } } },
         .{ .effect = .{ .open_link = .{ .link = @fromBackingInt(1), .computer = @fromBackingInt(1), .url = try api.Url.init("https://example.com/auth") } } },
         .{ .effect = .{ .close_port = .{ .port = @fromBackingInt(1) } } },
-        // Audited Bug B13: standalone `open_port(.oneshot_callback)` succeeds on MockDriver,
-        // fails on HelperDriver because HelperDriver requires a pending link with matching callback port.
-        .{
-            .effect = .{ .open_port = .{ .port = @fromBackingInt(1), .computer = @fromBackingInt(1), .guest_port = 8080, .host_port = 8080, .kind = .oneshot_callback } },
-            .quarantined_divergence = true,
-        },
-        // Audited Bug B13: `open_port(.forward)` succeeds on MockDriver, fails on HelperDriver.
-        .{
-            .effect = .{ .open_port = .{ .port = @fromBackingInt(2), .computer = @fromBackingInt(1), .guest_port = 3000, .host_port = 3000, .kind = .forward } },
-            .quarantined_divergence = true,
-        },
+        // B13 fixed: `open_port(.forward)` fails on BOTH MockDriver and HelperDriver.
+        .{ .effect = .{ .open_port = .{ .port = @fromBackingInt(2), .computer = @fromBackingInt(1), .guest_port = 3000, .host_port = 3000, .kind = .forward } } },
     };
 
     for (cases) |tc| {
@@ -507,6 +498,34 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
         const h_out = try runDriverOutcome(helper_drv, helper_sink, &helper_id, tc.effect);
         try assertDriverParity(m_out, h_out, tc.quarantined_divergence);
     }
+
+    // B13 fixed: link-driven `open_port(.oneshot_callback)` (via a `bind_callback` operation in
+    // engine state) succeeds on BOTH MockDriver and HelperDriver.
+    // `runDriverOutcome` increments `helper_id` before constructing the EffectRow, so the next op/effect id is `helper_id + 1`.
+    const cb_op = @as(core.ids.OperationId, @fromBackingInt(helper_id + 1));
+    const cb_port: core.effects.OpenPort = .{
+        .port = @fromBackingInt(1),
+        .computer = @fromBackingInt(1),
+        .guest_port = 8080,
+        .host_port = 8080,
+        .kind = .oneshot_callback,
+    };
+    const cb_url = try api.Url.init("https://auth.example.com/oauth?redirect_uri=http://127.0.0.1:8080/cb");
+    try world.state.operations.append(.{
+        .id = cb_op,
+        .effect = @fromBackingInt(helper_id + 1),
+        .work = .{ .bind_callback = .{
+            .link = .{ .link = @fromBackingInt(1), .computer = @fromBackingInt(1), .url = cb_url },
+            .port = cb_port,
+            .requested_awake_ns = 0,
+            .port_finished = false,
+            .helper_gen = 1,
+        } },
+    });
+    defer world.state.operations.len -= 1;
+    const m_cb = try runDriverOutcome(mock_drv, mock_sink, &mock_id, .{ .open_port = cb_port });
+    const h_cb = try runDriverOutcome(helper_drv, helper_sink, &helper_id, .{ .open_port = cb_port });
+    try assertDriverParity(m_cb, h_cb, false);
 }
 
 test "planted fault: driver parity comparator catches unquarantined divergence and stale waivers" {

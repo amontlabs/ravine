@@ -452,9 +452,15 @@ pub fn bucketAt(cov: *Coverage, family: Family, i: usize) ?Bucket {
             if (i >= kinds.len * hows.len) return null;
             const kind = kinds[i / hows.len];
             const how = hows[i % hows.len];
-            return .{ .family = family, .name = .of("{s} {s}", .{ @tagName(kind), @tagName(how) }), .hits = cov.calls.getPtr(kind).getPtr(how), .tracked = true };
+            // Manual `ports.open` is refused with `not_supported_in_mvp` in MVP (B13).
+            return .{ .family = family, .name = .of("{s} {s}", .{ @tagName(kind), @tagName(how) }), .hits = cov.calls.getPtr(kind).getPtr(how), .tracked = !(kind == .ports_open and how == .accepted) };
         },
-        .accepted => return plain(family, &cov.accepted, i),
+        .accepted => {
+            const tags = std.enums.values(std.meta.Tag(api.Accepted));
+            if (i >= tags.len) return null;
+            const tag = tags[i];
+            return .{ .family = family, .name = .of("{s}", .{@tagName(tag)}), .hits = cov.accepted.getPtr(tag), .tracked = tag != .port };
+        },
         .refused => return namedFailure(family, &cov.refused, i),
         .failed => return namedFailure(family, &cov.failed, i),
         .invalid => return namedFailure(family, &cov.invalid, i),
@@ -467,7 +473,8 @@ pub fn bucketAt(cov: *Coverage, family: Family, i: usize) ?Bucket {
             if (i >= works.len * outcomes.len) return null;
             const work = works[i / outcomes.len];
             const outcome = outcomes[i % outcomes.len];
-            return .{ .family = family, .name = .of("{s} {s}", .{ @tagName(work), @tagName(outcome) }), .hits = cov.works.getPtr(work).getPtr(outcome), .tracked = true };
+            // Manual `ports.open` work waits for `ports-reached-from-your-mac` after MVP (B13).
+            return .{ .family = family, .name = .of("{s} {s}", .{ @tagName(work), @tagName(outcome) }), .hits = cov.works.getPtr(work).getPtr(outcome), .tracked = work != .open_port };
         },
         .failures => return plain(family, &cov.failures, i),
         .cells => {

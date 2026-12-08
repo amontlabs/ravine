@@ -326,10 +326,12 @@ fn build(root: Root, b: *Bench) BuildError!void {
                 _ = try accepted(try b.call(.{ .secrets_attach = .{ .secret = secret, .computer = computer, .env_var = text(api.EnvVar, env_vars[0]) } }));
                 try b.drive(.ok);
             }
-            // The fork runs: a port forwards into it, and a program inside it asks for a link.
+            // The fork runs: a callback port forwards into it, and a program inside it asks for a link.
             _ = try accepted(try b.call(.{ .computers_start = .{ .computer = fork } }));
             try b.drive(.ok);
-            _ = try accepted(try b.call(.{ .ports_open = .{ .computer = fork, .guest_port = guest_port, .kind = .oneshot_callback } }));
+            try b.observe(.{ .link_requested = .{ .computer = fork, .helper_gen = 1, .url = text(api.Url, callback_url) } });
+            _ = try accepted(try b.call(.{ .links_approve = .{ .link = b.state.links.items[0].id } }));
+            try b.drive(.ok);
             try b.drive(.ok);
             try b.observe(.{ .link_requested = .{ .computer = fork, .helper_gen = 1, .url = text(api.Url, url) } });
         },
@@ -349,7 +351,9 @@ fn build(root: Root, b: *Bench) BuildError!void {
             const base = try setUp(b);
             _ = try accepted(try b.call(.{ .computers_start = .{ .computer = base } }));
             try b.drive(.ok);
-            _ = try accepted(try b.call(.{ .ports_open = .{ .computer = base, .guest_port = callback_port, .kind = .oneshot_callback } }));
+            try b.observe(.{ .link_requested = .{ .computer = base, .helper_gen = 1, .url = text(api.Url, callback_url) } });
+            _ = try accepted(try b.call(.{ .links_approve = .{ .link = b.state.links.items[0].id } }));
+            try b.drive(.ok);
             try b.drive(.ok);
             for (0..@min(limits.links - 1, 3)) |i| {
                 try b.observe(.{ .link_requested = .{ .computer = base, .helper_gen = 1, .url = text(api.Url, if (i == 0) callback_url else url) } });
@@ -361,10 +365,12 @@ fn build(root: Root, b: *Bench) BuildError!void {
             _ = try accepted(try b.call(.{ .computers_start = .{ .computer = base } }));
             try b.drive(.ok);
             const secret = try addSecret(b);
+            try b.observe(.{ .link_requested = .{ .computer = base, .helper_gen = 1, .url = text(api.Url, callback_url) } });
+            const cb_link = b.state.links.items[0].id;
             const calls = [_]input.Call{
                 .{ .network_set_mode = .{ .computer = base, .mode = .open } },
                 .{ .network_allow_host = .{ .computer = base, .host = text(api.Host, host) } },
-                .{ .ports_open = .{ .computer = base, .guest_port = guest_port, .kind = .oneshot_callback } },
+                .{ .links_approve = .{ .link = cb_link } },
                 .{ .secrets_attach = .{ .secret = secret, .computer = base, .env_var = text(api.EnvVar, env_vars[0]) } },
                 .{ .checkpoints_create = .{ .computer = base, .label = null } },
             };
