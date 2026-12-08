@@ -31,12 +31,14 @@ final class Harness {
         followTimeoutMs: Int32 = 25,
         backoff: ReconnectPolicy = ReconnectPolicy(initial: .milliseconds(2), maximum: .milliseconds(20)),
         defaults: UserDefaults? = nil,
-        tracer: AppTracer? = nil
+        tracer: AppTracer? = nil,
+        dataDirectory: String? = nil
     ) {
         self.engine = engine
         store = RavineStore(
             clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try engine.connect() },
-            followTimeoutMs: followTimeoutMs, reconnectBackoff: backoff, defaults: defaults, tracer: tracer)
+            followTimeoutMs: followTimeoutMs, reconnectBackoff: backoff, defaults: defaults,
+            tracer: tracer, dataDirectory: dataDirectory)
         store.projectionObserver = { [unowned self] p in
             shownCount += 1
             engine.noteShown(p)
@@ -270,6 +272,33 @@ final class Harness {
         await h.store.submitAnswered(.allowHost(computer: c, host: "api.github.com"))
         #expect(h.store.actions.isEmpty)
         #expect(h.store.toasts.items.last?.message == RavineErrorCode.driverFailed.userMessage)
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// When setting up a computer fails with `driverFailed` because base-image acquisition wrote
+    /// an offline diagnostic to `<data>/base/status.json`, the toast surfaces that plain-English
+    /// reason instead of the generic driver error.
+    @Test func setupComputerDriverFailureSurfacesBaseImageOfflineDiagnostic() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ravine-store-offline-\(UUID().uuidString)")
+        let baseDir = dir.appendingPathComponent("base")
+        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let msg = "No internet connection. Ravine needs to download Ubuntu 26.04 LTS arm64 (~943 MB) before creating the first Linux computer."
+        try """
+        {"state":"offline","downloaded_bytes":0,"total_bytes":943232000,"image":"Ubuntu 26.04 LTS arm64","message":"\(msg)"}
+        """.write(to: baseDir.appendingPathComponent("status.json"), atomically: true, encoding: .utf8)
+
+        let h = Harness(dataDirectory: dir.path)
+        try await h.start()
+        h.engine.locked {
+            h.engine.armFollowBeatsAccepted = true
+            h.engine.autoOutcome = .failed(.driverFailed)
+        }
+        await h.store.submitAnswered(.setUpComputer(name: "first-box", networkMode: .limited))
+        #expect(h.store.toasts.items.last?.message == msg)
         h.checkConverged()
         await h.stop()
     }

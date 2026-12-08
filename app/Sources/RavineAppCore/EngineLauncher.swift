@@ -124,7 +124,33 @@ public struct EngineLaunchPlan: Sendable, Equatable {
             ],
             matching: isExecutable
         )
-        let baseDiskPath = firstPath(
+        // Prefer explicit developer env overrides, then signed app-bundle assets, and fall back to
+        // `<data>/base/` only when an asset is absent from the bundle.
+        let kernel = firstPath(
+            candidates: [
+                envPath(config.environment, "RAVINE_KERNEL"),
+                (contentsDir as NSString).appendingPathComponent("Resources/Image"),
+                (dataBaseDir as NSString).appendingPathComponent("Image"),
+            ],
+            matching: fileExists
+        )
+        let libkrun = firstPath(
+            candidates: [
+                envPath(config.environment, "RAVINE_LIBKRUN"),
+                (contentsDir as NSString).appendingPathComponent("Frameworks/libkrun.dylib"),
+                (dataBaseDir as NSString).appendingPathComponent("libkrun.dylib"),
+            ],
+            matching: fileExists
+        )
+        let gvproxy = firstPath(
+            candidates: [
+                envPath(config.environment, "RAVINE_GVPROXY"),
+                (engineDir as NSString).appendingPathComponent("gvproxy"),
+                (dataBaseDir as NSString).appendingPathComponent("gvproxy"),
+            ],
+            matching: isExecutable
+        )
+        let existingBaseDisk = firstPath(
             candidates: [
                 envPath(config.environment, "RAVINE_BASE_DISK"),
                 (dataBaseDir as NSString).appendingPathComponent("disk.raw"),
@@ -133,42 +159,35 @@ public struct EngineLaunchPlan: Sendable, Equatable {
             matching: fileExists
         )
 
+        // Start the helper driver when `ravine-helper` is present and either a base disk already
+        // exists or all three VM runtime assets are present (in which case `ravine-engine` acquires
+        // and prepares `<data>/base/disk.raw` on first Linux computer creation).
+        let baseDiskPath: String?
+        if let existingBaseDisk {
+            baseDiskPath = existingBaseDisk
+        } else if kernel != nil, libkrun != nil, gvproxy != nil {
+            let candidate = envPath(config.environment, "RAVINE_BASE_DISK")
+                ?? (dataBaseDir as NSString).appendingPathComponent("disk.raw")
+            baseDiskPath = (!candidate.isEmpty && !candidate.hasPrefix("--")) ? candidate : nil
+        } else {
+            baseDiskPath = nil
+        }
+
         guard let helperPath, let baseDiskPath else {
             return EngineLaunchPlan(executablePath: enginePath, arguments: args, usesHelperDriver: false)
         }
 
         args += ["--driver", "helper", "--helper", helperPath, "--base-disk", baseDiskPath]
 
-        if let kernel = firstPath(
-            candidates: [
-                envPath(config.environment, "RAVINE_KERNEL"),
-                (dataBaseDir as NSString).appendingPathComponent("Image"),
-                (contentsDir as NSString).appendingPathComponent("Resources/Image"),
-            ],
-            matching: fileExists
-        ) {
+        if let kernel {
             args += ["--kernel", kernel]
         }
 
-        if let libkrun = firstPath(
-            candidates: [
-                envPath(config.environment, "RAVINE_LIBKRUN"),
-                (dataBaseDir as NSString).appendingPathComponent("libkrun.dylib"),
-                (contentsDir as NSString).appendingPathComponent("Frameworks/libkrun.dylib"),
-            ],
-            matching: fileExists
-        ) {
+        if let libkrun {
             args += ["--libkrun", libkrun]
         }
 
-        if let gvproxy = firstPath(
-            candidates: [
-                envPath(config.environment, "RAVINE_GVPROXY"),
-                (dataBaseDir as NSString).appendingPathComponent("gvproxy"),
-                (engineDir as NSString).appendingPathComponent("gvproxy"),
-            ],
-            matching: isExecutable
-        ) {
+        if let gvproxy {
             args += ["--gvproxy", gvproxy]
         }
 
@@ -459,6 +478,8 @@ public final class EngineLauncher: Sendable {
             "HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TZ",
             "RAVINE_LIBKRUN", "RAVINE_GVPROXY", "RAVINE_KERNEL", "RAVINE_BASE_DISK",
             "RAVINE_HELPER_BIN", "RAVINE_ENGINE_LAUNCHD",
+            "RAVINE_BASE_IMAGE_URL", "RAVINE_BASE_IMAGE_MIRROR_URL",
+            "RAVINE_BASE_IMAGE_SHA256", "RAVINE_BASE_IMAGE_SIZE",
         ]
         var pairs: [String] = []
         pairs.reserveCapacity(allowed.count)

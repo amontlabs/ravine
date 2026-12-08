@@ -251,6 +251,8 @@ public final class RavineStore {
     @ObservationIgnored private var lifecycle: UInt64 = 0
     @ObservationIgnored private let defaults: UserDefaults?
     @ObservationIgnored private let peerTabOrderKey: String
+    /// Engine data directory when known (for reading `<data>/base/status.json` diagnostics).
+    @ObservationIgnored private let dataDirectory: String?
     /// Told of every projection the store shows, and of every connection state, in order: for
     /// the tests of the protocol.
     @ObservationIgnored var projectionObserver: ((RavineProjection) -> Void)?
@@ -265,13 +267,15 @@ public final class RavineStore {
         reconnectBackoff: ReconnectPolicy = .standard,
         defaults: UserDefaults? = nil,
         peerTabOrderKey: String = "ravine.peerTabOrder",
-        tracer: AppTracer? = nil
+        tracer: AppTracer? = nil,
+        dataDirectory: String? = nil
     ) {
         session = EngineSessionController(
             clientFactory: clientFactory, followTimeoutMs: followTimeoutMs, reconnectBackoff: reconnectBackoff)
         self.defaults = defaults
         self.peerTabOrderKey = peerTabOrderKey
         self.tracer = tracer
+        self.dataDirectory = dataDirectory
         if let tracer, tracer.isEnabled {
             // Held weakly: a store that is gone is left out of every snapshot.
             tracer.registerStateDumper(name: "store") { [weak self] in self?.traceState() }
@@ -923,7 +927,16 @@ public final class RavineStore {
             let notSent = error.code == .handleClosed || error.code == .historyChanged
             toasts.push(notSent ? .warning : .error, ended.end.text ?? error.userMessage)
         case .failed(let code):
-            toasts.push(.error, ended.end.text ?? UserText.operationFailed(code))
+            let diagnostic: String? = if ended.kind == .setUpComputer,
+                                         code == .driverFailed,
+                                         let dir = dataDirectory,
+                                         let status = BaseImageStatus.read(dataDirectory: dir)
+            {
+                status.failureDiagnostic
+            } else {
+                nil
+            }
+            toasts.push(.error, diagnostic ?? ended.end.text ?? UserText.operationFailed(code))
         case .unknown:
             if case .unknownOutcome = phase { return false }
             return true

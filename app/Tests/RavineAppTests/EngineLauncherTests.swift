@@ -108,6 +108,116 @@ struct EngineLauncherTests {
         ])
     }
 
+    @Test func resolvesHelperDriverBeforeFirstBaseDiskWhenBundledRuntimePresent() throws {
+        let cfg = EngineLaunchConfig(
+            dataDirectory: "/Users/test/Library/Application Support/Ravine",
+            executableDirectory: "/Applications/Ravine.app/Contents/MacOS",
+            environment: [:]
+        )
+        let files: Set<String> = [
+            "/Applications/Ravine.app/Contents/MacOS/ravine-engine",
+            "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
+            "/Applications/Ravine.app/Contents/MacOS/gvproxy",
+            "/Applications/Ravine.app/Contents/Frameworks/libkrun.dylib",
+            "/Applications/Ravine.app/Contents/Resources/Image",
+        ]
+        let execs: Set<String> = [
+            "/Applications/Ravine.app/Contents/MacOS/ravine-engine",
+            "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
+            "/Applications/Ravine.app/Contents/MacOS/gvproxy",
+        ]
+        let plan = try #require(EngineLaunchPlan.resolve(
+            config: cfg,
+            fileExists: { files.contains($0) },
+            isExecutable: { execs.contains($0) }
+        ))
+        #expect(plan.usesHelperDriver)
+        #expect(plan.arguments == [
+            "--data", "/Users/test/Library/Application Support/Ravine",
+            "--driver", "helper",
+            "--helper", "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
+            "--base-disk", "/Users/test/Library/Application Support/Ravine/base/disk.raw",
+            "--kernel", "/Applications/Ravine.app/Contents/Resources/Image",
+            "--libkrun", "/Applications/Ravine.app/Contents/Frameworks/libkrun.dylib",
+            "--gvproxy", "/Applications/Ravine.app/Contents/MacOS/gvproxy",
+        ])
+    }
+
+    @Test func signedBundleRuntimeBeatsDataBaseCopiesUnlessEnvOverrides() throws {
+        let dataDir = "/Users/test/Library/Application Support/Ravine"
+        let files: Set<String> = [
+            "/Applications/Ravine.app/Contents/MacOS/ravine-engine",
+            "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
+            "/Applications/Ravine.app/Contents/MacOS/gvproxy",
+            "/Applications/Ravine.app/Contents/Frameworks/libkrun.dylib",
+            "/Applications/Ravine.app/Contents/Resources/Image",
+            "\(dataDir)/base/disk.raw",
+            "\(dataDir)/base/Image",
+            "\(dataDir)/base/libkrun.dylib",
+            "\(dataDir)/base/gvproxy",
+            "/opt/dev/Image",
+        ]
+        let execs: Set<String> = [
+            "/Applications/Ravine.app/Contents/MacOS/ravine-engine",
+            "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
+            "/Applications/Ravine.app/Contents/MacOS/gvproxy",
+            "\(dataDir)/base/gvproxy",
+        ]
+        let bundleFirst = try #require(EngineLaunchPlan.resolve(
+            config: EngineLaunchConfig(
+                dataDirectory: dataDir,
+                executableDirectory: "/Applications/Ravine.app/Contents/MacOS",
+                environment: [:]
+            ),
+            fileExists: { files.contains($0) },
+            isExecutable: { execs.contains($0) }
+        ))
+        #expect(bundleFirst.arguments.contains("/Applications/Ravine.app/Contents/Resources/Image"))
+        #expect(bundleFirst.arguments.contains("/Applications/Ravine.app/Contents/Frameworks/libkrun.dylib"))
+        #expect(bundleFirst.arguments.contains("/Applications/Ravine.app/Contents/MacOS/gvproxy"))
+        #expect(!bundleFirst.arguments.contains("\(dataDir)/base/Image"))
+        #expect(!bundleFirst.arguments.contains("\(dataDir)/base/libkrun.dylib"))
+        #expect(!bundleFirst.arguments.contains("\(dataDir)/base/gvproxy"))
+
+        let envOverride = try #require(EngineLaunchPlan.resolve(
+            config: EngineLaunchConfig(
+                dataDirectory: dataDir,
+                executableDirectory: "/Applications/Ravine.app/Contents/MacOS",
+                environment: ["RAVINE_KERNEL": "/opt/dev/Image"]
+            ),
+            fileExists: { files.contains($0) },
+            isExecutable: { execs.contains($0) }
+        ))
+        #expect(envOverride.arguments.contains("/opt/dev/Image"))
+        #expect(envOverride.arguments.contains("/Applications/Ravine.app/Contents/Frameworks/libkrun.dylib"))
+    }
+
+    @Test func baseImageStatusReadsOfflineDiagnosticAndIgnoresReadyState() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ravine-status-\(UUID().uuidString)")
+        let baseDir = dir.appendingPathComponent("base")
+        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let statusFile = baseDir.appendingPathComponent("status.json")
+        try """
+        {"state":"offline","downloaded_bytes":0,"total_bytes":943232000,"image":"Ubuntu 26.04 LTS arm64","message":"No internet connection. Ravine needs to download Ubuntu 26.04 LTS arm64 (~943 MB) before creating the first Linux computer."}
+        """.write(to: statusFile, atomically: true, encoding: .utf8)
+
+        let offline = try #require(BaseImageStatus.read(dataDirectory: dir.path))
+        #expect(offline.state == .offline)
+        #expect(offline.totalBytes == 943_232_000)
+        #expect(offline.failureDiagnostic?.contains("943 MB") == true)
+
+        try """
+        {"state":"ready","downloaded_bytes":943232000,"total_bytes":943232000,"image":"Ubuntu 26.04 LTS arm64","message":"Base Linux image is ready."}
+        """.write(to: statusFile, atomically: true, encoding: .utf8)
+
+        let ready = try #require(BaseImageStatus.read(dataDirectory: dir.path))
+        #expect(ready.state == .ready)
+        #expect(ready.failureDiagnostic == nil)
+    }
+
     @Test func respectsOptOutAndRejectsMissingOrFlagLikePaths() {
         let disabled = EngineLaunchConfig(
             dataDirectory: "/tmp/d",
@@ -153,10 +263,14 @@ struct EngineLauncherTests {
             "RAVINE_TRACE": "full",
             "RAVINE_TRACE_FILE": "/tmp/trace.jsonl",
             "RAVINE_KERNEL": "/opt/Image",
+            "RAVINE_BASE_IMAGE_URL": "https://example.test/ubuntu.img",
+            "RAVINE_BASE_IMAGE_SHA256": "0123456789abcdef",
         ])
         #expect(env.contains("HOME=/Users/test"))
         #expect(env.contains("PATH=/usr/bin:/bin"))
         #expect(env.contains("RAVINE_KERNEL=/opt/Image"))
+        #expect(env.contains("RAVINE_BASE_IMAGE_URL=https://example.test/ubuntu.img"))
+        #expect(env.contains("RAVINE_BASE_IMAGE_SHA256=0123456789abcdef"))
         #expect(!env.contains { $0.hasPrefix("RAVINE_DATA=") })
         #expect(!env.contains { $0.hasPrefix("RAVINE_TRACE") })
     }

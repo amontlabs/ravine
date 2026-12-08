@@ -85,7 +85,7 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         self.engineLauncher = launcher
         self.store = RavineStore(
             clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try launcher.open() },
-            defaults: .standard, tracer: AppTracer.shared)
+            defaults: .standard, tracer: AppTracer.shared, dataDirectory: launcher.config.dataDirectory)
         super.init()
     }
 

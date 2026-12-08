@@ -27,13 +27,21 @@ app/Scripts/bundle-app.sh debug
 ```
 
 This builds `app/.build/Ravine.app` with `ravine-engine`, `ravine-helper` (signed with the
-hypervisor entitlement) and `ravine` bundled under `Contents/MacOS/`. It is signed ad hoc, and its
-bundle identifier is `com.amontlabs.ravine`.
+hypervisor entitlement) and `ravine` bundled under `Contents/MacOS/`, plus
+`Contents/Resources/THIRD_PARTY_NOTICES.txt`. Run `vm/stage.sh` first to stage the pinned VM
+runtime (`libkrun.dylib`, `gvproxy` and the arm64 Linux `Image`) into `app/.vm-out/`; release
+builds (`bundle-app.sh release`) fail if any of those three assets is missing. The bundle is signed
+ad hoc, and its bundle identifier is `com.amontlabs.ravine`.
 
 When `Ravine.app` opens and no engine listens on its data folder, it starts the bundled
 `ravine-engine` detached in its own session so running computers outlive the app (`processes`). If
-`ravine-helper` and a prepared base disk (`$RAVINE_BASE_DISK`, `<data>/base/disk.raw` or
-`Contents/Resources/disk.raw`) are present, it starts the engine with `--driver helper`. Set
+`ravine-helper` and all three bundled VM runtime assets (`Image`, `libkrun.dylib` and `gvproxy`) —
+or an existing base disk (`$RAVINE_BASE_DISK`, `<data>/base/disk.raw` or
+`Contents/Resources/disk.raw`) — are present, it starts the engine with `--driver helper` and
+prefers signed app-bundle runtime assets over `<data>/base/` (developer overrides `RAVINE_KERNEL`,
+`RAVINE_LIBKRUN` and `RAVINE_GVPROXY` still win). When `<data>/base/disk.raw` does not exist yet,
+`ravine-engine` downloads the pinned Ubuntu arm64 image, verifies its SHA-256, converts it to
+whole-disk ext4 and prepares it offline on the first Linux computer creation. Set
 `RAVINE_NO_AUTOSTART_ENGINE=1` to disable automatic launch (as `launch-traced.sh` does).
 
 On a fresh checkout, `swift test` needs the engine's library first:
