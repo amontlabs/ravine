@@ -90,5 +90,6 @@
     "verdict": "take",
     "why": "Reading model calls from outside is what lets Ravine verify what an agent asked and received without trusting the program inside."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "built": "2026-12-08"
 }

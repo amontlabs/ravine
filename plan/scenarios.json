@@ -36,7 +36,8 @@
         "id": "outside-facts-and-receipt-export",
         "check": "The outside record and exported receipt capture host, model, and file facts with zero secret leakage."
       }
-    ]
+    ],
+    "at": "engine/test/acceptance/acceptance_runner.zig::mvp end to end computer workflow"
   },
   {
     "id": "mvp-hostile-guest-and-secret-boundary-failure",
@@ -66,6 +67,7 @@
         "id": "secret-never-sent-to-other-host",
         "check": "No non-allowed host ever receives the real secret value, and no secret value appears in any record or log."
       }
-    ]
+    ],
+    "at": "engine/test/acceptance/acceptance_runner.zig::mvp hostile guest and secret boundary failure"
   }
 ]

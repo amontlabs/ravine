@@ -95,5 +95,6 @@
     "verdict": "take",
     "why": "Every checkpoint span — including from an ancestor checkpoint to a fork — produces one unopinionated, exportable core record and diff that people, agents and extensions can read."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "built": "2026-12-08"
 }

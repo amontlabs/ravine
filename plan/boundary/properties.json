@@ -29,6 +29,7 @@
     ],
     "at": [
       "engine/src/helper/boundary/relay.zig::B4: UDP and ICMP handoff notifications record denied-attempt facts",
+      "engine/src/helper/boundary/relay.zig::denied TCP handoff notifications record refused private and outbound attempts",
       "engine/src/helper/boundary/relay.zig::B4: open mode passes non-TLS TCP connections unread while limited mode refuses them",
       "engine/src/helper/boundary/relay.zig::B20h: an open computer's unparseable model request fails closed before reaching the host"
     ]

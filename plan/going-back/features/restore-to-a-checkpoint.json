@@ -81,5 +81,6 @@
     "verdict": "take",
     "why": "Putting a computer back to a checkpoint is the plain way back when an agent breaks the machine, and saving first makes the restore itself undoable."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "built": "2026-12-08"
 }

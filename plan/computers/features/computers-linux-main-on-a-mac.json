@@ -97,5 +97,6 @@
     "verdict": "take",
     "why": "Linux computers on Apple Silicon are verified on polarzero's Mac (30 November 2026): Zig helper on libkrun, Ravine's initrd-free Linux 6.12 kernel, Docker and systemd working, idle memory returned, and the sealed network stack verified."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "built": "2026-12-08"
 }
