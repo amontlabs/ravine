@@ -7,8 +7,10 @@
 # Signing defaults to ad-hoc (`-`) for local development and CI. Set RAVINE_SIGN_IDENTITY to
 # `auto` (picks the single Developer ID Application identity in Keychain) or an explicit identity
 # name / SHA-1 hash to sign inside-out with Hardened Runtime (`--options runtime`) and a secure
-# timestamp (`--timestamp`). Set RAVINE_VERSION / RAVINE_BUILD_NUMBER to stamp the copied
-# Contents/Info.plist before signing without modifying tracked files.
+# timestamp (`--timestamp`). Developer ID builds embed a matching provisioning profile for
+# `com.amontlabs.ravine.engine` inside `Contents/Helpers/RavineEngine.app` so `ravine-engine` can
+# access the macOS Data Protection Keychain (`secret-values-v2`). Set RAVINE_VERSION /
+# RAVINE_BUILD_NUMBER to stamp Info.plist before signing without modifying tracked files.
 set -euo pipefail
 
 config="${1:-debug}"
@@ -27,7 +29,7 @@ engine="$(cd "$app/../engine" && pwd)"
 # shellcheck source=app/Scripts/signing-common.sh
 source "$here/signing-common.sh"
 
-# Validate optional version overrides and resolve the signing identity before compiling.
+# Validate optional version overrides and resolve signing identity + provisioning profile upfront.
 version_pat='^[A-Za-z0-9._+-]+$'
 if [[ -n "${RAVINE_VERSION:-}" && ! "$RAVINE_VERSION" =~ $version_pat ]]; then
   echo "bundle-app.sh: invalid RAVINE_VERSION: $RAVINE_VERSION" >&2
@@ -41,6 +43,19 @@ fi
 resolve_sign_identity "${RAVINE_SIGN_IDENTITY:--}" "bundle-app.sh"
 sign_id="$RAVINE_RESOLVED_SIGN_ID"
 sign_label="$RAVINE_RESOLVED_SIGN_LABEL"
+sign_team="$RAVINE_RESOLVED_TEAM_ID"
+
+engine_entitlements=""
+cleanup_tmp() {
+  if [[ -n "$engine_entitlements" ]]; then
+    rm -f "$engine_entitlements"
+  fi
+}
+trap cleanup_tmp EXIT
+
+if [[ "$sign_id" != "-" ]]; then
+  resolve_engine_provisionprofile "$sign_team" "bundle-app.sh"
+fi
 
 # VM runtime assets (built from vm/ or staged via vm/stage.sh into app/.vm-out/).
 # Fail fast before compiling engine or Swift when a release build (or RAVINE_REQUIRE_VM_RUNTIME=1)
@@ -90,11 +105,21 @@ fi
 swift build -c "$config" --product RavineApp -Xswiftc -warnings-as-errors
 
 bundle="$app/.build/Ravine.app"
+engine_bundle="$bundle/Contents/Helpers/RavineEngine.app"
 rm -rf "$bundle"
-mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$bundle/Contents/Resources"
+mkdir -p \
+  "$bundle/Contents/MacOS" \
+  "$bundle/Contents/Helpers" \
+  "$bundle/Contents/Resources" \
+  "$engine_bundle/Contents/MacOS"
+
 cp "$bin_dir/RavineApp" "$bundle/Contents/MacOS/Ravine"
-cp "$zig_bin/ravine-engine" "$bundle/Contents/MacOS/ravine-engine"
 cp "$zig_bin/ravine-helper" "$bundle/Contents/MacOS/ravine-helper"
+# Place `ravine-engine` in its own app-like helper bundle so Developer ID builds can embed a
+# provisioning profile authorizing the macOS Data Protection Keychain (`secret-values-v2`),
+# whether started by `Ravine.app`, the CLI or `launchd`.
+cp "$zig_bin/ravine-engine" "$engine_bundle/Contents/MacOS/ravine-engine"
+cp "$app/Resources/RavineEngine-Info.plist" "$engine_bundle/Contents/Info.plist"
 # Place the `ravine` CLI in `Contents/Helpers/ravine`, never `Contents/MacOS/ravine`: on default
 # case-insensitive APFS, `Contents/MacOS/ravine` overwrites `Contents/MacOS/Ravine` (the Mac app).
 cp "$zig_bin/ravine" "$bundle/Contents/Helpers/ravine"
@@ -106,10 +131,14 @@ cp "$app/Resources/Info.plist" "$bundle/Contents/Info.plist"
 if [[ -n "${RAVINE_VERSION:-}" ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $RAVINE_VERSION" \
     "$bundle/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $RAVINE_VERSION" \
+    "$engine_bundle/Contents/Info.plist"
 fi
 if [[ -n "${RAVINE_BUILD_NUMBER:-}" ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $RAVINE_BUILD_NUMBER" \
     "$bundle/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $RAVINE_BUILD_NUMBER" \
+    "$engine_bundle/Contents/Info.plist"
 fi
 cp "$app/Resources/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
 notices="$app/Resources/THIRD_PARTY_NOTICES.txt"
@@ -150,10 +179,18 @@ if [[ "$config" == "debug" && -n "${RAVINE_BUNDLE_BASE_DISK:-}" && -f "${RAVINE_
     cp "$RAVINE_BUNDLE_BASE_DISK" "$bundle/Contents/Resources/disk.raw"
 fi
 
-# Sign companion binaries inside-out before sealing the outer bundle so ravine-helper keeps its
-# hypervisor entitlement (`engine/entitlements/ravine-helper.plist`).
+# Sign companion binaries and nested RavineEngine.app inside-out before sealing the outer bundle
+# so ravine-helper keeps its hypervisor entitlement and RavineEngine.app keeps its Data Protection
+# Keychain entitlements and embedded provisioning profile.
 sign_executable "$sign_id" "com.amontlabs.ravine.cli" "$bundle/Contents/Helpers/ravine"
-sign_executable "$sign_id" "com.amontlabs.ravine.engine" "$bundle/Contents/MacOS/ravine-engine"
+if [[ "$sign_id" != "-" ]]; then
+  cp "$RAVINE_ENGINE_PROFILE_PATH" "$engine_bundle/Contents/embedded.provisionprofile"
+  engine_entitlements="$(mktemp "${TMPDIR:-/tmp}/ravine-engine-entitlements.XXXXXX.plist")"
+  write_engine_entitlements "$RAVINE_ENGINE_TEAM_ID" "$RAVINE_ENGINE_APP_ID" "$engine_entitlements"
+  sign_bundle "$sign_id" "$engine_bundle" "$engine_entitlements"
+else
+  sign_bundle "$sign_id" "$engine_bundle"
+fi
 sign_executable "$sign_id" "com.amontlabs.ravine.helper" \
   "$bundle/Contents/MacOS/ravine-helper" \
   "$engine/entitlements/ravine-helper.plist"
