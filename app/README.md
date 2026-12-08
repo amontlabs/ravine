@@ -13,7 +13,8 @@ and let an agent drive it.
 | `Sources/RavineAppUI` | The SwiftUI and AppKit views, `AppKitTracerBridge` and the accessibility identifiers |
 | `Sources/RavineApp` | The `@main` entry point, which only starts the app |
 | `Scripts/build-engine-lib.sh` | Builds the engine's library and `ravine-engine` into `app/.zig-out` |
-| `Scripts/bundle-app.sh` | Builds `app/.build/Ravine.app` |
+| `Scripts/bundle-app.sh` | Builds `app/.build/Ravine.app` (ad hoc by default, or Developer ID signed) |
+| `Scripts/release-dmg.sh` | Builds a Developer ID signed, notarized and stapled release DMG |
 | `Scripts/launch-traced.sh` | Starts `Ravine.app` with tracing on and data of its own |
 | `Tests/RavineClientTests` | Tests of the Swift client |
 | `Tests/RavineAppTests` | Tests of the store and the view models |
@@ -65,6 +66,47 @@ Then:
 ```
 
 The second command runs one test target.
+
+## Signed releases and notarization
+
+Development builds (`bundle-app.sh debug`) sign ad hoc. To build a signed, notarized DMG for
+distribution outside the Mac App Store:
+
+1. Create a `Developer ID Application` certificate in Xcode (`Settings -> Accounts -> Manage
+   Certificates -> + -> Developer ID Application`) so it is stored in your login Keychain.
+2. Store an App-Specific Password from [account.apple.com](https://account.apple.com) under the
+   `ravine-notary` Keychain profile once:
+
+   ```sh
+   xcrun notarytool store-credentials "ravine-notary" \
+     --apple-id "<your-apple-id>" \
+     --team-id "<YOUR_TEAM_ID>" \
+     --password "<app-specific-password>"
+   ```
+
+3. Stage the VM runtime assets and build the DMG:
+
+   ```sh
+   vm/stage.sh
+   app/Scripts/release-dmg.sh
+   ```
+
+`release-dmg.sh` picks the `Developer ID Application` identity in Keychain automatically, signs
+every bundled binary inside-out with Hardened Runtime (`--options runtime`) and a secure timestamp,
+checks that no debug or DYLD entitlements are present, creates and signs
+`app/.build/Ravine-<version>-arm64.dmg` with a matching `.sha256` file, submits it to Apple
+notarization, staples the ticket and runs `spctl` Gatekeeper verification.
+
+Pass `--version 0.1.0` to stamp `CFBundleShortVersionString` in the built bundle without editing
+`app/Resources/Info.plist`, or `--skip-notarize` to test signing and packaging locally. In CI, set
+`RAVINE_NOTARY_KEY`, `RAVINE_NOTARY_KEY_ID` and `RAVINE_NOTARY_ISSUER` to use an App Store Connect
+API key instead of a Keychain profile.
+
+To sign `Ravine.app` alone without packaging a DMG:
+
+```sh
+RAVINE_SIGN_IDENTITY=auto app/Scripts/bundle-app.sh release
+```
 
 ## Tracing
 

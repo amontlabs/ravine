@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # Builds the engine's client library, its companion binaries (ravine-engine, ravine-helper, ravine)
-# and the app, and puts them together as app/.build/Ravine.app, signed ad hoc so macOS opens it.
+# and the app, and puts them together as app/.build/Ravine.app.
 #
 #   Scripts/bundle-app.sh [debug|release]    (default: debug)
+#
+# Signing defaults to ad-hoc (`-`) for local development and CI. Set RAVINE_SIGN_IDENTITY to
+# `auto` (picks the single Developer ID Application identity in Keychain) or an explicit identity
+# name / SHA-1 hash to sign inside-out with Hardened Runtime (`--options runtime`) and a secure
+# timestamp (`--timestamp`). Set RAVINE_VERSION / RAVINE_BUILD_NUMBER to stamp the copied
+# Contents/Info.plist before signing without modifying tracked files.
 set -euo pipefail
 
 config="${1:-debug}"
@@ -17,6 +23,24 @@ esac
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 app="$(cd "$here/.." && pwd)"
 engine="$(cd "$app/../engine" && pwd)"
+
+# shellcheck source=app/Scripts/signing-common.sh
+source "$here/signing-common.sh"
+
+# Validate optional version overrides and resolve the signing identity before compiling.
+version_pat='^[A-Za-z0-9._+-]+$'
+if [[ -n "${RAVINE_VERSION:-}" && ! "$RAVINE_VERSION" =~ $version_pat ]]; then
+  echo "bundle-app.sh: invalid RAVINE_VERSION: $RAVINE_VERSION" >&2
+  exit 2
+fi
+if [[ -n "${RAVINE_BUILD_NUMBER:-}" && ! "$RAVINE_BUILD_NUMBER" =~ $version_pat ]]; then
+  echo "bundle-app.sh: invalid RAVINE_BUILD_NUMBER: $RAVINE_BUILD_NUMBER" >&2
+  exit 2
+fi
+
+resolve_sign_identity "${RAVINE_SIGN_IDENTITY:--}" "bundle-app.sh"
+sign_id="$RAVINE_RESOLVED_SIGN_ID"
+sign_label="$RAVINE_RESOLVED_SIGN_LABEL"
 
 # VM runtime assets (built from vm/ or staged via vm/stage.sh into app/.vm-out/).
 # Fail fast before compiling engine or Swift when a release build (or RAVINE_REQUIRE_VM_RUNTIME=1)
@@ -79,6 +103,14 @@ if ! cmp -s "$bin_dir/RavineApp" "$bundle/Contents/MacOS/Ravine"; then
   exit 1
 fi
 cp "$app/Resources/Info.plist" "$bundle/Contents/Info.plist"
+if [[ -n "${RAVINE_VERSION:-}" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $RAVINE_VERSION" \
+    "$bundle/Contents/Info.plist"
+fi
+if [[ -n "${RAVINE_BUILD_NUMBER:-}" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $RAVINE_BUILD_NUMBER" \
+    "$bundle/Contents/Info.plist"
+fi
 cp "$app/Resources/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
 notices="$app/Resources/THIRD_PARTY_NOTICES.txt"
 if [[ ! -f "$notices" ]]; then
@@ -99,11 +131,13 @@ if [[ -f "$opt_libkrun" ]]; then
   chmod 0755 "$bundle/Contents/Frameworks/libkrun.dylib"
   install_name_tool -id @executable_path/../Frameworks/libkrun.dylib \
     "$bundle/Contents/Frameworks/libkrun.dylib"
-  codesign --force --sign - "$bundle/Contents/Frameworks/libkrun.dylib"
+  sign_library "$sign_id" "com.amontlabs.ravine.libkrun" \
+    "$bundle/Contents/Frameworks/libkrun.dylib"
 fi
 if [[ -x "$opt_gvproxy" ]]; then
   cp "$opt_gvproxy" "$bundle/Contents/MacOS/gvproxy"
-  codesign --force --sign - "$bundle/Contents/MacOS/gvproxy"
+  sign_executable "$sign_id" "com.amontlabs.ravine.gvproxy" \
+    "$bundle/Contents/MacOS/gvproxy"
 fi
 if [[ -f "$opt_kernel" ]]; then
   cp "$opt_kernel" "$bundle/Contents/Resources/Image"
@@ -116,11 +150,17 @@ if [[ "$config" == "debug" && -n "${RAVINE_BUNDLE_BASE_DISK:-}" && -f "${RAVINE_
     cp "$RAVINE_BUNDLE_BASE_DISK" "$bundle/Contents/Resources/disk.raw"
 fi
 
-# Sign companion binaries before sealing the outer bundle so ravine-helper keeps its hypervisor
-# entitlement (`engine/entitlements/ravine-helper.plist`).
-codesign --force --sign - "$bundle/Contents/Helpers/ravine"
-codesign --force --sign - "$bundle/Contents/MacOS/ravine-engine"
-codesign --force --sign - --entitlements "$engine/entitlements/ravine-helper.plist" \
-  "$bundle/Contents/MacOS/ravine-helper"
-codesign --force --sign - "$bundle"
-echo "made $bundle"
+# Sign companion binaries inside-out before sealing the outer bundle so ravine-helper keeps its
+# hypervisor entitlement (`engine/entitlements/ravine-helper.plist`).
+sign_executable "$sign_id" "com.amontlabs.ravine.cli" "$bundle/Contents/Helpers/ravine"
+sign_executable "$sign_id" "com.amontlabs.ravine.engine" "$bundle/Contents/MacOS/ravine-engine"
+sign_executable "$sign_id" "com.amontlabs.ravine.helper" \
+  "$bundle/Contents/MacOS/ravine-helper" \
+  "$engine/entitlements/ravine-helper.plist"
+sign_bundle "$sign_id" "$bundle"
+
+if [[ "$sign_id" != "-" ]]; then
+  verify_hardened_bundle "$bundle" "bundle-app.sh"
+fi
+
+echo "made $bundle (signed: $sign_label)"
