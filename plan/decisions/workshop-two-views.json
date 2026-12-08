@@ -4,5 +4,6 @@
   "replaces": [
     "workshop-as-showcase"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "workshop-single-view"
 }

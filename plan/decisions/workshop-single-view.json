@@ -3,5 +3,6 @@
   "answer": "The Workshop is a single public page at ravine.amontlabs.com/workshop for understanding Ravine's features, where development stands, and what is already checked in code—without a separate Technical view or decision browser. It presents the interactive particle sculpture of the seven capability areas (Computers, Outside record, Rules & secrets, Rewind & forks, Extensions, App & CLI, and Engine & checks) linked to the searchable Capabilities list (Built, Building, Planned), a concise Checked in code proof list of properties verified by tests on GitHub, and community feature proposals (workshop:suggestion). Architecture decisions and the full plan live in plan/ on GitHub. Decisions are taken through the plan tool, not in the browser, so the Workshop GitHub App needs no repository contents write permission. Anyone signed in with GitHub can vote, comment, and propose features.",
   "replaces": [
     "workshop-two-views"
-  ]
+  ],
+  "verdict": "take"
 }
