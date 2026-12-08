@@ -26,8 +26,9 @@ and let an agent drive it.
 app/Scripts/bundle-app.sh debug
 ```
 
-This builds `app/.build/Ravine.app` with `ravine-engine`, `ravine-helper` (signed with the
-hypervisor entitlement) and `ravine` bundled under `Contents/MacOS/`, plus
+This builds `app/.build/Ravine.app` with `ravine-engine` and `ravine-helper` (signed with the
+hypervisor entitlement) under `Contents/MacOS/`, `ravine` under `Contents/Helpers/` (avoiding a
+case-insensitive APFS collision with `Contents/MacOS/Ravine`), and
 `Contents/Resources/THIRD_PARTY_NOTICES.txt`. Run `vm/stage.sh` first to stage the pinned VM
 runtime (`libkrun.dylib`, `gvproxy` and the arm64 Linux `Image`) into `app/.vm-out/`; release
 builds (`bundle-app.sh release`) fail if any of those three assets is missing. The bundle is signed

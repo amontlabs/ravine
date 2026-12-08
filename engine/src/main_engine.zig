@@ -150,6 +150,14 @@ fn ravineBeside(buf: *sys.PathBuf, argv0: []const u8) ?[]const u8 {
 fn ravineBesideOf(buf: *sys.PathBuf, exe: []const u8) ?[]const u8 {
     const dir = std.fs.path.dirname(exe) orelse return null;
     if (!std.fs.path.isAbsolute(dir)) return null;
+    // Inside a macOS `.app` bundle (`.../Contents/MacOS/ravine-engine`), `Contents/MacOS/Ravine`
+    // is the Mac app binary (case-colliding with `ravine` on default APFS), so the CLI lives at
+    // `Contents/Helpers/ravine`.
+    if (std.mem.endsWith(u8, dir, "/Contents/MacOS")) {
+        if (std.fs.path.dirname(dir)) |contents| {
+            return sys.pathZ(buf, "{s}/Helpers/ravine", .{contents}) catch null;
+        }
+    }
     const p = sys.pathZ(buf, "{s}/ravine", .{dir}) catch return null;
     return p;
 }
@@ -434,6 +442,10 @@ test "the driver's flags: a value missing, a flag in a value's place, a driver u
 test "the ravine program is looked for beside the engine as the system names it, or its absolute argv0" {
     var buf: sys.PathBuf = undefined;
     try testing.expectEqualStrings("/a/bin/ravine", ravineBesideOf(&buf, "/a/bin/ravine-engine").?);
+    try testing.expectEqualStrings(
+        "/Applications/Ravine.app/Contents/Helpers/ravine",
+        ravineBesideOf(&buf, "/Applications/Ravine.app/Contents/MacOS/ravine-engine").?,
+    );
     try testing.expect(ravineBesideOf(&buf, "ravine-engine") == null);
     try testing.expect(ravineBesideOf(&buf, "bin/ravine-engine") == null);
     // Started through `$PATH`, by its name alone: the program's own path still names its folder.

@@ -67,11 +67,17 @@ swift build -c "$config" --product RavineApp -Xswiftc -warnings-as-errors
 
 bundle="$app/.build/Ravine.app"
 rm -rf "$bundle"
-mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$bundle/Contents/Resources"
 cp "$bin_dir/RavineApp" "$bundle/Contents/MacOS/Ravine"
 cp "$zig_bin/ravine-engine" "$bundle/Contents/MacOS/ravine-engine"
 cp "$zig_bin/ravine-helper" "$bundle/Contents/MacOS/ravine-helper"
-cp "$zig_bin/ravine" "$bundle/Contents/MacOS/ravine"
+# Place the `ravine` CLI in `Contents/Helpers/ravine`, never `Contents/MacOS/ravine`: on default
+# case-insensitive APFS, `Contents/MacOS/ravine` overwrites `Contents/MacOS/Ravine` (the Mac app).
+cp "$zig_bin/ravine" "$bundle/Contents/Helpers/ravine"
+if ! cmp -s "$bin_dir/RavineApp" "$bundle/Contents/MacOS/Ravine"; then
+  echo "bundle-app.sh: Contents/MacOS/Ravine was overwritten (case-insensitive collision)" >&2
+  exit 1
+fi
 cp "$app/Resources/Info.plist" "$bundle/Contents/Info.plist"
 cp "$app/Resources/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
 notices="$app/Resources/THIRD_PARTY_NOTICES.txt"
@@ -112,7 +118,7 @@ fi
 
 # Sign companion binaries before sealing the outer bundle so ravine-helper keeps its hypervisor
 # entitlement (`engine/entitlements/ravine-helper.plist`).
-codesign --force --sign - "$bundle/Contents/MacOS/ravine"
+codesign --force --sign - "$bundle/Contents/Helpers/ravine"
 codesign --force --sign - "$bundle/Contents/MacOS/ravine-engine"
 codesign --force --sign - --entitlements "$engine/entitlements/ravine-helper.plist" \
   "$bundle/Contents/MacOS/ravine-helper"
