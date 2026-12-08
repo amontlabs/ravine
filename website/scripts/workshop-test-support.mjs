@@ -49,18 +49,24 @@ export async function setup({ configured = true, seed = true, cuttable, entries 
   }
   const config = readConfig(env, { apiBase: fake.url, webBase: fake.url });
   const cutting = new Set();
-  const limited = cuttable
-    ? async (url, init) => {
-        if (!cuttable(new URL(url).pathname, init.body ?? '')) return fetch(url, init);
-        const abort = new AbortController();
-        cutting.add(abort);
-        try {
-          return await fetch(url, { ...init, signal: abort.signal });
-        } finally {
-          cutting.delete(abort);
-        }
-      }
-    : fetch;
+  const dispatched = [];
+  const limited = async (url, init = {}) => {
+    const parsed = new URL(url);
+    dispatched.push({
+      method: (init.method || 'GET').toUpperCase(),
+      path: parsed.pathname,
+      query: parsed.search,
+      wall: Date.now(),
+    });
+    if (!cuttable || !cuttable(parsed.pathname, init.body ?? '')) return fetch(url, init);
+    const abort = new AbortController();
+    cutting.add(abort);
+    try {
+      return await fetch(url, { ...init, signal: abort.signal });
+    } finally {
+      cutting.delete(abort);
+    }
+  };
   const workshop = createWorkshop({ config, entries: readPlanEntries(entries), now, log: (entry) => logs.push(JSON.stringify(entry)), fetch: limited, ...(map ? { map } : {}) });
   const secrets = () => [...fake.issuedTokens, fake.clientSecret, env.WORKSHOP_SESSION_SECRET, ...[...fake.state.codes.keys()]].filter(Boolean);
 
@@ -103,7 +109,7 @@ export async function setup({ configured = true, seed = true, cuttable, entries 
   }
 
   const cut = () => cutting.forEach((abort) => abort.abort(new DOMException('The operation timed out.', 'TimeoutError')));
-  return { fake, workshop, config, clock, logs, outputs, secrets, client, cut, close: () => fake.close() };
+  return { fake, workshop, config, clock, logs, outputs, dispatched, secrets, client, cut, close: () => fake.close() };
 }
 
 export const count = (fake, method, pattern, kind) => fake.state.requests.filter((r) => r.method === method && pattern.test(r.path) && (!kind || r.kind === kind)).length;

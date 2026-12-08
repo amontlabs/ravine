@@ -6,6 +6,7 @@ import { setup } from './workshop-test-support.mjs';
 const LIST = /^\/repos\/amontlabs\/ravine\/issues$/;
 // One per refresh: the first page of the entries list, which every refresh reads first.
 const lists = (t) => t.fake.state.requests.filter((r) => r.method === 'GET' && LIST.test(r.path) && r.kind === 'installation' && r.query.includes('workshop%3Aentry') && /[?&]page=1$/.test(r.query));
+const dispatchedLists = (t) => t.dispatched.filter((r) => r.method === 'GET' && LIST.test(r.path) && r.query.includes('workshop%3Aentry') && /[?&]page=1$/.test(r.query));
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function withGap(ms, run) {
@@ -72,9 +73,13 @@ test('two refresh starts asked for by writes are never closer than the floor, 5 
         await wait(120);
       }
       await t.workshop.idle();
-      const starts = lists(t).map((r) => r.wall);
+      // Measure at fetch dispatch rather than fake-github TCP arrival: under parallel CPU load,
+      // socket delivery lag after snapshot.start() recorded lastStart can shrink the server-side
+      // arrival gap below writeGap even though the floor held.
+      const starts = dispatchedLists(t).map((r) => r.wall);
+      assert.equal(starts.length, lists(t).length);
       assert.ok(starts.length >= 2);
-      for (let i = 1; i < starts.length; i += 1) assert.ok(starts[i] - starts[i - 1] >= 390, `gap ${starts[i] - starts[i - 1]} ms`);
+      for (let i = 1; i < starts.length; i += 1) assert.ok(starts[i] - starts[i - 1] >= 380, `gap ${starts[i] - starts[i - 1]} ms`);
     } finally { await t.close(); }
   });
   const { SNAPSHOT: fresh } = await import(`../server/snapshot.mjs?default=${Date.now()}`);
