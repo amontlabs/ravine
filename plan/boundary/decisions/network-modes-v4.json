@@ -7,5 +7,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Separates host reachability from traffic reading so nothing bypasses a limited allowlist or is decrypted silently, and defines the ask behavior for unlisted hosts."
-  }
+  },
+  "verdict": "take"
 }
