@@ -1182,6 +1182,12 @@ pub const HelperDriver = struct {
                 .alive, .unknown => return .gave_up,
             },
         }
+        // A newer policy written to the lease while the widening was out, a narrowing among
+        // them, holds: the widening is not written over it, nor told applied.
+        if (!narrowing) {
+            const now = readLease(dir) catch return failed;
+            if (now.policy.epoch > l.policy.epoch) return failed;
+        }
         if (!narrowing) lease_mod.write(dir, &l) catch {
             // The helper applies a policy its lease does not hold: a gvproxy started again would
             // take the older one. The network is cut rather than left to drift.
@@ -2095,7 +2101,8 @@ fn computerRow(st: *const core.State, id: core.ids.ComputerId) ?*const api.Compu
 
 fn policyOf(st: *const core.State, id: core.ids.ComputerId) ?PolicyCopy {
     const row = computerRow(st, id) orelse return null;
-    return .{ .epoch = row.policy_epoch, .mode = row.network_mode, .hosts = row.hosts, .read_hosts = row.read_hosts };
+    // Numbered as the newest policy the row holds whole: a widening under way is applied after.
+    return .{ .epoch = st.rowPolicyEpoch(id), .mode = row.network_mode, .hosts = row.hosts, .read_hosts = row.read_hosts };
 }
 
 fn addReadHost(p: *PolicyCopy, host: *const api.Host) void {

@@ -485,6 +485,27 @@ pub const State = struct {
     holders: api.List(Holder, limits.holders),
     ring: events.Ring,
 
+    /// The number of the newest policy of `computer` its row holds whole: its last number, or
+    /// the one before a widening still under way that no narrowing passed, whose host or mode
+    /// the row takes in only once it is applied. A helper launched from the row is given this
+    /// number, so that the widening's own policy, numbered above it, is still applied to it.
+    pub fn rowPolicyEpoch(self: *const State, computer: ids.ComputerId) u64 {
+        const c = self.computers.items[indexOf(&self.computers, computer) orelse return 0];
+        const mark = self.computer_marks.items[indexOf(&self.computer_marks, computer) orelse return c.policy_epoch];
+        var epoch = c.policy_epoch;
+        for (self.operations.constSlice()) |*op| {
+            const on, const widening = switch (op.work) {
+                .allow_host, .read_host => |*w| .{ w.change.computer, w.epoch },
+                .set_mode => |w| if (w.narrowing) continue else .{ w.change.computer, w.epoch },
+                .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => continue,
+                .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => continue,
+            };
+            if (on != computer or mark.passed(widening)) continue;
+            epoch = @min(epoch, widening - 1);
+        }
+        return epoch;
+    }
+
     /// Sets up the state of a new history, in place: the state is too large for the stack.
     pub fn init(self: *State, history: ids.HistoryId) void {
         self.history = history;

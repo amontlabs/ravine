@@ -728,14 +728,18 @@ fn control(ctx: *Ctx, id: ids.ComputerId, control_kind: moves.Control) Error!api
         .drop => save = .{ .checkpoint = try nextId(ids.CheckpointId, &state.next.checkpoint), .taken = false },
         .pause, .@"resume" => {},
     }
-    const op = try startOperation(ctx, .{ .control = .{
-        .control = control_kind,
-        .computer = id,
-        .before = before,
-        .helper_gen = c.helper_gen,
-        .policy_epoch = c.policy_epoch,
-        .save = save,
-    } });
+    const op = try startOperation(ctx, .{
+        .control = .{
+            .control = control_kind,
+            .computer = id,
+            .before = before,
+            .helper_gen = c.helper_gen,
+            // A widening under way is not in the row: the helper launched is given the policy the
+            // row holds, and the widening applied to it after.
+            .policy_epoch = ctx.state.rowPolicyEpoch(id),
+            .save = save,
+        },
+    });
     return accept(.{ .op = op });
 }
 

@@ -699,6 +699,29 @@ test "a widening a narrowing passed while it was under way is never taken in, in
     }
 }
 
+test "a start launched while a widening is under way is given the policy without it, numbered below it" {
+    // The helper launched reads its policy whole from the lease: numbered as the widening, it
+    // would take the widening's own policy later as one it already holds.
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    const s = m.session;
+    _ = try acceptedOf(try h.call(s, m.next, try hostCall(.read, m.base, "pypi.org")));
+    const read = h.lastEffect();
+    const epoch = read.effect.read_host.epoch;
+    try testing.expectEqual(epoch - 1, h.state.rowPolicyEpoch(m.base));
+    _ = try acceptedOf(try h.call(s, m.next + 1, .{ .computers = .{ .start = .{ .computer = m.base } } }));
+    const start = h.lastEffect();
+    try testing.expectEqual(epoch - 1, start.effect.start_computer.policy_epoch);
+    try h.finish(start, .ok);
+    // The start confirmed what it read, not the read still under way.
+    try testing.expectEqual(epoch - 1, h.state.computers.items[0].acked_epoch);
+    try h.finish(read, .ok);
+    try testing.expectEqual(epoch, h.state.computers.items[0].acked_epoch);
+    try testing.expectEqual(epoch, h.state.rowPolicyEpoch(m.base));
+    try h.follow();
+}
+
 test "hosts being allowed count against the table before the driver answers" {
     var h = try Harness.init();
     defer h.deinit();
@@ -2001,14 +2024,14 @@ test "a start confirms only the policy it read: a failure after it stays, one be
     defer h.deinit();
     const m = try withComputer(&h);
     const s = m.session;
-    // Changes 1 and 2 fail around a start launched with policy 1. Change 2 attaches a secret: a
-    // second widening of the hosts waits for the first.
+    // Changes 1 and 2 fail around a start launched with policy 1. Change 1 attaches a secret,
+    // which a start reads whole; change 2 allows a host, which it would not read while under way.
     const secret = (try acceptedOf(try h.call(s, m.next, try secretAdd("token", "api.github.com", "v")))).secret.secret;
-    _ = try acceptedOf(try h.call(s, m.next + 1, try hostCall(.allow, m.base, "pypi.org")));
+    _ = try acceptedOf(try h.call(s, m.next + 1, .{ .secrets = .{ .attach = .{ .secret = secret, .computer = m.base, .env_var = try api.EnvVar.init("TOKEN") } } }));
     const one = h.lastEffect();
     _ = try acceptedOf(try h.call(s, m.next + 2, .{ .computers = .{ .start = .{ .computer = m.base } } }));
     const start = h.lastEffect();
-    _ = try acceptedOf(try h.call(s, m.next + 3, .{ .secrets = .{ .attach = .{ .secret = secret, .computer = m.base, .env_var = try api.EnvVar.init("TOKEN") } } }));
+    _ = try acceptedOf(try h.call(s, m.next + 3, try hostCall(.allow, m.base, "pypi.org")));
     const two = h.lastEffect();
     try h.finish(one, .{ .failed = .failed });
     try h.finish(two, .{ .failed = .failed });
@@ -2027,14 +2050,16 @@ test "a failure of a change a start already read whole never holds back the chan
     defer h.deinit();
     const m = try withComputer(&h);
     const s = m.session;
-    _ = try acceptedOf(try h.call(s, m.next, try hostCall(.allow, m.base, "pypi.org")));
+    // Change 1 attaches a secret, which a start reads whole even while it is under way.
+    const secret = (try acceptedOf(try h.call(s, m.next, try secretAdd("token", "api.github.com", "v")))).secret.secret;
+    _ = try acceptedOf(try h.call(s, m.next + 1, .{ .secrets = .{ .attach = .{ .secret = secret, .computer = m.base, .env_var = try api.EnvVar.init("TOKEN") } } }));
     const one = h.lastEffect();
-    _ = try acceptedOf(try h.call(s, m.next + 1, .{ .computers = .{ .start = .{ .computer = m.base } } }));
+    _ = try acceptedOf(try h.call(s, m.next + 2, .{ .computers = .{ .start = .{ .computer = m.base } } }));
     try h.driverOk();
     try testing.expectEqual(@as(u64, 1), h.state.computers.items[0].acked_epoch);
     // The answer to change 1 comes after the start read it.
     try h.finish(one, .{ .failed = .failed });
-    _ = try acceptedOf(try h.call(s, m.next + 2, try hostCall(.allow, m.base, "crates.io")));
+    _ = try acceptedOf(try h.call(s, m.next + 3, try hostCall(.allow, m.base, "crates.io")));
     try h.driverOk();
     try testing.expectEqual(@as(u64, 2), h.state.computers.items[0].acked_epoch);
     try h.follow();

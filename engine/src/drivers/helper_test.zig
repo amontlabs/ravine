@@ -1688,6 +1688,40 @@ test "B12: writeSsh checks user_ssh_config for AliasCollision before overwriting
     try testing.expect(b.driver.ssh_failures.load(.acquire) > 0);
 }
 
+test "a widening and a narrowing asked after it end without the widening in the lease and the helper, in either order" {
+    for ([_]bool{ true, false }) |widening_first| {
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        b.computerRow(0).state = .starting;
+        try b.computerRow(0).hosts.append(try api.Host.init("crates.io"));
+        try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+        // The read (2) is under way when the revoke (3) is asked: the revoke's policy is built
+        // from the hosts the computer has, without the host being read.
+        const read: core.Effect = .{ .read_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 2 } };
+        const revoke: core.Effect = .{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("crates.io") }, .epoch = 3, .narrowing = true } };
+        b.computerRow(0).hosts.len = 0;
+        if (widening_first) {
+            try testing.expectEqual(ok, try b.run(read));
+            try testing.expectEqual(ok, try b.run(revoke));
+        } else {
+            try testing.expectEqual(ok, try b.run(revoke));
+            try testing.expectEqual(failed, try b.run(read));
+        }
+        // The core takes neither in (`ComputerMark.last_narrowing`); the lease and the helper agree.
+        const l = try b.leaseOf(1);
+        try testing.expectEqual(@as(u64, 3), l.policy.epoch);
+        try testing.expect(!l.policy.read_hosts.contains("pypi.org"));
+        try testing.expect(!l.policy.allows("crates.io"));
+        try testing.expectEqual(@as(u64, 3), f.policy.?.epoch);
+        try testing.expect(!f.policy.?.read_hosts.contains("pypi.org"));
+    }
+}
+
 test "a narrowing that fails before it reaches the helper cuts its lifeline all the same" {
     if (!sys.is_darwin) return error.SkipZigTest;
     var b: Bench = undefined;

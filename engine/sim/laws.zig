@@ -330,6 +330,27 @@ fn endedAs(before: *const Before, op: *const Operation, result: core.effects.Dri
 
 /// Whether `op` widens a computer's policy and a narrowing asked after it passed it: the
 /// narrowing's policy left out what it adds.
+/// The number of the newest policy the row of `c` holds whole: the one before a widening of it
+/// still under way that no narrowing passed, or its last. A start launches its helper with it.
+fn rowEpochOf(before: *const Before, c: *const api.ComputerRow) u64 {
+    var epoch = c.policy_epoch;
+    for (before.operations.constSlice()) |*op| {
+        const on = switch (op.work) {
+            .allow_host, .read_host => |*w| w.change.computer,
+            .set_mode => |w| w.change.computer,
+            else => continue,
+        };
+        if (on != c.id or passedWidening(before, op)) continue;
+        const widening = switch (op.work) {
+            .allow_host, .read_host => |*w| w.epoch,
+            .set_mode => |w| if (w.narrowing) continue else w.epoch,
+            else => continue,
+        };
+        if (widening - 1 < epoch) epoch = widening - 1;
+    }
+    return epoch;
+}
+
 fn passedWidening(before: *const Before, op: *const Operation) bool {
     const computer, const epoch = switch (op.work) {
         .allow_host, .read_host => |*w| .{ w.change.computer, w.epoch },
@@ -3372,7 +3393,7 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
                 },
                 .pause, .@"resume" => {},
             }
-            c.started = .{ .control = .{ .control = control.control, .computer = was.id, .before = was.state, .helper_gen = helper_gen, .policy_epoch = was.policy_epoch, .save = save } };
+            c.started = .{ .control = .{ .control = control.control, .computer = was.id, .before = was.state, .helper_gen = helper_gen, .policy_epoch = rowEpochOf(before, was), .save = save } };
             return .{ .op = op };
         },
         // A narrowing is in force from the call on, and a close cancels the pending links; each
