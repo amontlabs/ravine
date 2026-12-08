@@ -73,5 +73,6 @@
   "suggest": {
     "verdict": "take",
     "why": "It is what decides at the edge of a computer, and fourteen other features wait on it."
-  }
+  },
+  "verdict": "take"
 }
