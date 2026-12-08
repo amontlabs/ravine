@@ -64,7 +64,7 @@ const DiskReader = struct {
 /// programs agents sign in with, which a fork must not carry from its source. A fork of a stopped
 /// computer and one of a running computer are scrubbed of the same.
 pub const login_token_prefixes = [_][]const u8{
-    "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "sk-ant-", "xoxb-", "xoxp-", "ya29.",
+    "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "sk-ant-", "sk-proj-", "sk-svcacct-", "sk-admin-", "xoxb-", "xoxp-", "ya29.",
 };
 
 pub fn scrub(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []const []const u8) Error!void {
@@ -1170,4 +1170,15 @@ test "a block-mapped file whose data names one of its own index blocks fails the
         try s.preadExact(h, &after, index_block * block_size);
         try testing.expectEqualSlices(u8, &before, &after);
     }
+}
+
+test "B10: login_token_prefixes covers OpenAI API key prefixes" {
+    var has_proj = false;
+    var has_svc = false;
+    for (login_token_prefixes) |p| {
+        if (std.mem.eql(u8, p, "sk-proj-")) has_proj = true;
+        if (std.mem.eql(u8, p, "sk-svcacct-")) has_svc = true;
+    }
+    try testing.expect(has_proj);
+    try testing.expect(has_svc);
 }

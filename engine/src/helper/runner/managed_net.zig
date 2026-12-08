@@ -42,8 +42,13 @@ pub const secret_places = [_][]const u8{ "authorization:Bearer", "header:x-api-k
 
 /// The vsock port the guest reads the boundary's authority from, on the Mac.
 pub const ca_port: u32 = 2203;
-/// What the guest has to read the authority's PEM text.
+/// The vsock port the guest reads its attached secret placeholder env vars from (`B2`).
+/// Serves only `ENV_VAR=ravine-secret-<16hex>\n` lines; never holds or transmits real secret values.
+pub const env_port: u32 = 2204;
+/// What the guest has to read the authority's PEM text or placeholder env lines.
 const ca_send_timeout_ms = 2_000;
+/// Maximum rendered placeholder env payload (`ENV_VAR=ravine-secret-<16hex>\n` * `secrets_max`).
+pub const env_text_max = lease.secrets_max * 128;
 
 /// The connections gvproxy's supervisor tracks at once.
 pub const conns_cap = 256;
@@ -499,6 +504,112 @@ pub const CaServer = struct {
             if (fds[1].revents != 0) s.wake.drain();
             if (ready == 0 or fds[0].revents == 0) continue;
             // A stop is heard between two connections: no flood of them holds it up.
+            while (!s.stopping.load(.acquire)) {
+                const next = s.listener.accept() catch |err| switch (err) {
+                    error.TooManyOpen, error.AcceptFailed => break,
+                };
+                const fd = next orelse break;
+                defer sys.close(fd);
+                if (s.sendOne(fd)) _ = s.served.fetchAdd(1, .acq_rel);
+            }
+        }
+    }
+};
+
+/// Serves the computer's attached placeholder environment variables (`ENV_VAR=ravine-secret-<16hex>\n`)
+/// on `{computer}/env.sock`, connected by libkrun to vsock port `env_port` (`B2`).
+/// Read-only channel: real secret values are never placed in this buffer.
+pub const EnvServer = struct {
+    listener: daemon.control.Listener,
+    mutex: sys.Mutex = .{},
+    buf: [env_text_max]u8 = @splat(0),
+    len: usize = 0,
+    wake: sys.Wake = undefined,
+    stopping: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+    served: std.atomic.Value(u64) = .init(0),
+
+    pub fn start(s: *EnvServer) error{ NoWake, ThreadFailed }!void {
+        s.wake = sys.Wake.init() catch return error.NoWake;
+        s.thread = std.Thread.spawn(.{}, loop, .{s}) catch {
+            s.wake.deinit();
+            return error.ThreadFailed;
+        };
+    }
+
+    pub fn stop(s: *EnvServer) void {
+        s.stopping.store(true, .release);
+        s.wake.signal();
+        if (s.thread) |t| t.join();
+        s.thread = null;
+        s.listener.close();
+        s.wake.deinit();
+    }
+
+    pub fn set(s: *EnvServer, text: []const u8) void {
+        s.mutex.lock();
+        defer s.mutex.unlock();
+        const n = @min(text.len, s.buf.len);
+        @memcpy(s.buf[0..n], text[0..n]);
+        s.len = n;
+    }
+
+    fn sendOne(s: *EnvServer, fd: Fd) bool {
+        io.socket.setNonBlocking(fd) catch |err| switch (err) {
+            error.NonBlockingFailed => return false,
+        };
+        var copy: [env_text_max]u8 = undefined;
+        const copy_len = blk: {
+            s.mutex.lock();
+            defer s.mutex.unlock();
+            const n = s.len;
+            @memcpy(copy[0..n], s.buf[0..n]);
+            break :blk n;
+        };
+        const payload = copy[0..copy_len];
+        const began = sys.tryAwakeNs() catch |err| switch (err) {
+            error.ClockFailed => return false,
+        };
+        const until = began + @as(u64, ca_send_timeout_ms) * std.time.ns_per_ms;
+        var done: usize = 0;
+        while (done < payload.len) {
+            const n = io.socket.sendSome(fd, payload[done..]) catch |err| switch (err) {
+                error.SendFailed => return false,
+            };
+            done += n;
+            if (done == payload.len) break;
+            switch (signin_mod.waitReady(fd, io.socket.poll_out, &s.wake, &s.stopping, until)) {
+                .ready => {},
+                .stopping, .timed_out => return false,
+            }
+        }
+        if (c.shutdown(fd, c.SHUT.WR) != 0) return false;
+        var discard: [64]u8 = undefined;
+        while (true) {
+            switch (signin_mod.waitReady(fd, io.socket.poll_in, &s.wake, &s.stopping, until)) {
+                .ready => {},
+                .stopping, .timed_out => break,
+            }
+            const n = io.socket.recvSome(fd, &discard) catch break;
+            if (n != null) break;
+        }
+        return true;
+    }
+
+    fn loop(s: *EnvServer) void {
+        var fds = [_]io.socket.PollFd{
+            .{ .fd = s.listener.fd, .events = io.socket.poll_in, .revents = 0 },
+            .{ .fd = s.wake.read_fd, .events = io.socket.poll_in, .revents = 0 },
+        };
+        while (!s.stopping.load(.acquire)) {
+            const ready = io.socket.pollMany(&fds, 1000) catch |err| switch (err) {
+                error.PollFailed => {
+                    sys.sleepMs(100);
+                    continue;
+                },
+            };
+            if (fds[1].revents != 0) s.wake.drain();
+            if (ready == 0 or fds[0].revents == 0) continue;
             while (!s.stopping.load(.acquire)) {
                 const next = s.listener.accept() catch |err| switch (err) {
                     error.TooManyOpen, error.AcceptFailed => break,

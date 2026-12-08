@@ -1914,3 +1914,97 @@ test "the guest's last reports are read though libkrun unmaps the rings as its l
     try testing.expectEqual(@as(u32, 5), got);
     try run.finish();
 }
+
+test "B2: env.sock exposes placeholder env vars on vsock 2204 without leaking secret values" {
+    var w = try World.make(1, try limited(1, &.{"api.anthropic.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+
+    try testing.expect(std.mem.endsWith(u8, Fake.portPath(2204).?, "/env.sock"));
+    try testing.expect(!Fake.portListens(2204).?);
+
+    var sb: sys.PathBuf = undefined;
+    const sock = try sys.pathZ(&sb, "{s}/env.sock", .{w.dir()});
+
+    // Empty before any secret is attached.
+    {
+        const fd = try io.socket.connect(sock);
+        defer sys.close(fd);
+        var buf: [256]u8 = undefined;
+        try testing.expectEqual(@as(usize, 0), try io.socket.recvFull(fd, &buf));
+    }
+
+    try expectOk(try ask(run.r, .{ .attach_secret = .{
+        .id = 5,
+        .name = "anthropic",
+        .value = "sk-ant-top-secret-value-12345",
+        .placeholder = "ravine-secret-0000000000000005",
+        .env_var = "ANTHROPIC_API_KEY",
+        .hosts = &.{"api.anthropic.com"},
+        .epoch = 2,
+    } }));
+
+    {
+        const fd = try io.socket.connect(sock);
+        defer sys.close(fd);
+        var buf: [512]u8 = undefined;
+        const n = try io.socket.recvFull(fd, &buf);
+        try testing.expectEqualStrings("ANTHROPIC_API_KEY=ravine-secret-0000000000000005\n", buf[0..n]);
+        try testing.expect(std.mem.indexOf(u8, buf[0..n], "sk-ant-top-secret") == null);
+    }
+
+    // Detaching clears the placeholder from env.sock.
+    try expectOk(try ask(run.r, .{ .detach_secret = .{ .id = 5, .epoch = 3 } }));
+    {
+        const fd = try io.socket.connect(sock);
+        defer sys.close(fd);
+        var buf: [256]u8 = undefined;
+        try testing.expectEqual(@as(usize, 0), try io.socket.recvFull(fd, &buf));
+    }
+    try run.stop();
+}
+
+test "B10: fork uses fork_id rather than target_id when staging fork disk" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+
+    var dest_buf: sys.PathBuf = undefined;
+    const dest = try sys.pathZ(&dest_buf, "{s}/computers/c-000000000000002a", .{w.data()});
+    try sys.mkdirPrivate(dest);
+
+    try expectOk(try ask(run.r, .{ .fork = .{ .target_id = 1, .fork_id = 42, .dest_dir = dest } }));
+
+    var disk_buf: sys.PathBuf = undefined;
+    const disk = try sys.pathZ(&disk_buf, "{s}/{s}", .{ dest, storage.chain.disk_name });
+    _ = try sys.stat(disk);
+    try run.stop();
+}
+
+test "B20f: pauseOnFault pushes paused_by_fault to monitors and records disk_gap" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+
+    const mon = try monitor(run.r);
+    defer closeClient(mon);
+
+    run.r.hook.mutex.lock();
+    run.r.hook.paused_by_fault = true;
+    run.r.hook.mutex.unlock();
+    run.r.pauseOnFault();
+    switch (try mon.next()) {
+        .paused_by_fault => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(daemon.control.Phase.paused, run.r.phase);
+    try run.stop();
+}

@@ -112,6 +112,8 @@ const Secret = struct {
     name_len: usize = 0,
     placeholder_buf: [control.label_max]u8 = @splat(0),
     placeholder_len: usize = 0,
+    env_var_buf: [control.label_max]u8 = @splat(0),
+    env_var_len: usize = 0,
     hosts: lease.Hosts = .{},
     host_list: [lease.hosts_max][]const u8 = undefined,
 
@@ -121,6 +123,10 @@ const Secret = struct {
 
     fn placeholder(s: *const Secret) []const u8 {
         return s.placeholder_buf[0..s.placeholder_len];
+    }
+
+    fn envVar(s: *const Secret) []const u8 {
+        return s.env_var_buf[0..s.env_var_len];
     }
 
     fn hostSlice(s: *Secret) []const []const u8 {
@@ -198,6 +204,8 @@ pub const Runner = struct {
     /// The secrets attached: the lease the vault holds values for.
     attached: lease.Lease,
     secrets: [lease.secrets_max]Secret = @splat(.{}),
+    env_server: net_mod.EnvServer = undefined,
+    env_running: bool = false,
     /// The ids of the secrets in the boundary's configuration in force: those the helper holds,
     /// and one whose attach the boundary put in force without the helper acknowledging it (a
     /// timeout), which a detach must still take out.
@@ -409,6 +417,7 @@ pub const Runner = struct {
         var links_buf: sys.PathBuf = undefined;
         var cb_buf: sys.PathBuf = undefined;
         var ca_buf: sys.PathBuf = undefined;
+        var env_buf: sys.PathBuf = undefined;
         const ports = [_]krun.VsockPort{
             .{ .port = 22, .path = try r.pathIn(&ssh_buf, "ssh.sock"), .listen = true },
             // The guest connects out: libkrun connects to the helper's socket.
@@ -416,6 +425,8 @@ pub const Runner = struct {
             .{ .port = signin_mod.callback_port, .path = try r.pathIn(&cb_buf, "callback.sock"), .listen = true },
             // The guest reads the boundary's authority: libkrun connects to the helper's socket.
             .{ .port = net_mod.ca_port, .path = try r.pathIn(&ca_buf, "ca.sock"), .listen = false },
+            // The guest reads attached placeholder env vars (never real values): libkrun connects to env.sock (`B2`).
+            .{ .port = net_mod.env_port, .path = try r.pathIn(&env_buf, "env.sock"), .listen = false },
         };
         var console: krun.Console = .log;
         if (r.opts.pty) {
@@ -488,6 +499,13 @@ pub const Runner = struct {
             return err;
         };
         r.links_running = true;
+        var eb: sys.PathBuf = undefined;
+        r.env_server = .{ .listener = try control.Listener.open(try r.pathIn(&eb, "env.sock")) };
+        r.env_server.start() catch |err| {
+            r.env_server.listener.close();
+            return err;
+        };
+        r.env_running = true;
         r.signals = try sys.Wake.init();
     }
 
@@ -547,6 +565,8 @@ pub const Runner = struct {
         // The links and the ports send events through the server: they end first.
         if (r.links_running) r.links.stop();
         r.links_running = false;
+        if (r.env_running) r.env_server.stop();
+        r.env_running = false;
         if (r.ports_ready) r.ports.closeAll();
         r.ports_ready = false;
         if (r.serving) r.server.stop();
@@ -596,6 +616,7 @@ pub const Runner = struct {
         for (&r.secrets) |*s| {
             std.crypto.secureZero(u8, &s.name_buf);
             std.crypto.secureZero(u8, &s.placeholder_buf);
+            std.crypto.secureZero(u8, &s.env_var_buf);
         }
         if (r.pty) |*p| p.close();
         for ([_]Fd{ r.console_log, r.krun_log }) |fd| {
@@ -651,7 +672,7 @@ pub const Runner = struct {
         r.net.startGvproxy(&r.helper.applied, &now.policy);
     }
 
-    fn pauseOnFault(r: *Runner) void {
+    pub fn pauseOnFault(r: *Runner) void {
         if (!r.hook_ready) return;
         r.hook.mutex.lock();
         const fault = r.hook.paused_by_fault;
@@ -662,6 +683,8 @@ pub const Runner = struct {
                 const h = r.handle orelse return;
                 h.pauseWait(pause_timeout_ms, null) catch return;
                 r.phase = .paused;
+                if (r.serving) r.server.push(.paused_by_fault);
+                if (r.link) |l| l.storageFault();
             },
             .waiting, .holding, .paused, .exited => {},
         }
@@ -816,7 +839,7 @@ pub const Runner = struct {
             .pause => r.pause(),
             .@"resume" => r.unpause(),
             .checkpoint => |k| r.checkpoint(k.id),
-            .fork => |f| r.fork(f.target_id, f.dest_dir),
+            .fork => |f| r.fork(f.target_id, f.dest_dir, f.fork_id),
             // The engine restores while the helper is stopped.
             .restore => refused,
             // Taken before the lock, by `command`.
@@ -938,10 +961,15 @@ pub const Runner = struct {
         defer {
             std.crypto.secureZero(u8, &s.name_buf);
             std.crypto.secureZero(u8, &s.placeholder_buf);
+            std.crypto.secureZero(u8, &s.env_var_buf);
         }
         for (a.hosts) |h| s.hosts.add(h) catch return .{ .err = .{ .code = .bad_command } };
         @memcpy(s.name_buf[0..a.name.len], a.name);
         s.name_len = a.name.len;
+        if (a.env_var.len > 0) {
+            @memcpy(s.env_var_buf[0..a.env_var.len], a.env_var);
+            s.env_var_len = a.env_var.len;
+        }
         if (a.placeholder.len > 0) {
             @memcpy(s.placeholder_buf[0..a.placeholder.len], a.placeholder);
             s.placeholder_len = a.placeholder.len;
@@ -969,7 +997,21 @@ pub const Runner = struct {
             return failed;
         };
         slot.* = s;
+        r.syncEnv();
         return .ok;
+    }
+
+    /// Publishes attached placeholder env vars (`ENV_VAR=ravine-secret-<16hex>\n`) on `env.sock` (`B2`).
+    /// Never writes or touches real secret values.
+    fn syncEnv(r: *Runner) void {
+        if (!r.env_running) return;
+        var out: [net_mod.env_text_max]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&out);
+        for (&r.secrets) |*s| {
+            if (s.id == 0 or s.env_var_len == 0 or s.placeholder_len == 0) continue;
+            w.print("{s}={s}\n", .{ s.envVar(), s.placeholder() }) catch break;
+        }
+        r.env_server.set(w.buffered());
     }
 
     /// Drops secret `id` from the lease the vault holds values for, and wipes its value and its
@@ -991,8 +1033,10 @@ pub const Runner = struct {
         if (r.findSecret(id)) |s| {
             std.crypto.secureZero(u8, &s.name_buf);
             std.crypto.secureZero(u8, &s.placeholder_buf);
+            std.crypto.secureZero(u8, &s.env_var_buf);
             s.* = .{};
         }
+        r.syncEnv();
         return found;
     }
 
@@ -1053,8 +1097,9 @@ pub const Runner = struct {
     /// token that makes the fork's SSH host keys its own. The token is in place before the disk,
     /// so a disk in `dest_dir` never boots as its parent; anything that fails leaves `dest_dir`
     /// as it found it.
-    fn fork(r: *Runner, target_id: u64, dest_dir: []const u8) control.Reply {
+    fn fork(r: *Runner, target_id: u64, dest_dir: []const u8, fork_id: u64) control.Reply {
         if (!r.hook_ready) return failed;
+        const fid = if (fork_id != 0) fork_id else target_id;
         var db: sys.PathBuf = undefined;
         const dest = sys.pathZ(&db, "{s}", .{dest_dir}) catch return refused;
         var dd: sys.PathBuf = undefined;
@@ -1101,14 +1146,14 @@ pub const Runner = struct {
                 undo(made_dir, false, dest, dest_token);
                 return refused;
             }
-            storage.fork.make(st, .{ .checkpoint = target_id }, target_id, &login_token_prefixes) catch {
+            storage.fork.make(st, .{ .checkpoint = target_id }, fid, &login_token_prefixes) catch {
                 undo(made_dir, false, dest, dest_token);
                 return failed;
             };
         }
         var fb: [storage.io.name_max]u8 = undefined;
         var src_buf: sys.PathBuf = undefined;
-        const made = r.pathIn(&src_buf, storage.chain.fork_raw(&fb, target_id)) catch {
+        const made = r.pathIn(&src_buf, storage.chain.fork_raw(&fb, fid)) catch {
             undo(made_dir, false, dest, dest_token);
             return failed;
         };

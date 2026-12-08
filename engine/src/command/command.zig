@@ -28,6 +28,7 @@ pub const manifest = @import("manifest.zig");
 pub const secret_input = @import("secret_input.zig");
 pub const calls = @import("calls.zig");
 pub const proxy = @import("proxy.zig");
+pub const ssh_install = @import("ssh_install.zig");
 
 const sys = io.sys;
 const default_data = io.default_data;
@@ -45,6 +46,7 @@ pub fn run(world: *const World, args: []const []const u8) u8 {
     // failures as plain text for the terminal ssh was run in.
     switch (req.what) {
         .proxy => |given| return proxy.run(world, req.data, given),
+        .ssh_install => |given| return ssh_install.run(world, req.data, given),
         .run, .help, .version, .llms, .schema, .usage => {},
     }
     var failed = executeRaw(world, &req) catch |err| switch (err) {
@@ -88,6 +90,7 @@ fn executeRaw(world: *const World, req: *const parse.Request) error{ OutOfMemory
         .usage => |u| return .{ .usage = u },
         // `run` carries it out before this is reached; a call of `execute` gets the usage.
         .proxy => return .{ .usage = .{ .scope = .{}, .problem = .proxy_usage } },
+        .ssh_install => return .{ .usage = .{ .scope = .{}, .problem = .ssh_install_usage } },
         .run => |*parsed| {
             var buf: sys.PathBuf = undefined;
             const found = req.data orelse default_data.defaultData(&buf, world.env, world.darwin) catch |err| switch (err) {
@@ -410,4 +413,5 @@ test {
     _ = secret_input;
     _ = calls;
     _ = proxy;
+    _ = ssh_install;
 }

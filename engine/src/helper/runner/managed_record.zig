@@ -582,6 +582,18 @@ pub const Link = struct {
         l.wake.signal();
     }
 
+    /// Records a storage fault pause as a `disk_gap` fact so the immutable record shows why the
+    /// helper paused the computer (`B20f`).
+    pub fn storageFault(l: *Link) void {
+        {
+            l.mutex.lock();
+            defer l.mutex.unlock();
+            const s = &l.streams[indexOf(.disk_tap)];
+            s.putAs("disk_gap", "{\"reason\":\"paused_by_fault\",\"block\":0,\"commit\":0,\"ino\":0}", .kept);
+        }
+        l.wake.signal();
+    }
+
     /// What reads each record of the report rings before the matcher hears it.
     pub fn kernelTap(l: *Link) ring_drain.Sink {
         return .{ .ctx = l, .record = onKernelRecord };
@@ -1018,6 +1030,19 @@ fn writeFileChange(jw: *std.json.Stringify, commit: types.Tid, fact: *const type
     try jw.write(fact.metadata);
     try jw.objectField("checksum_unchecked");
     try jw.write(checksum_unchecked);
+    if (fact.range_count > 0) {
+        try jw.objectField("ranges");
+        try jw.beginArray();
+        for (fact.blocks()) |rng| {
+            try jw.beginObject();
+            try jw.objectField("start");
+            try jw.write(rng.start);
+            try jw.objectField("len");
+            try jw.write(rng.len);
+            try jw.endObject();
+        }
+        try jw.endArray();
+    }
     try jw.endObject();
 }
 
@@ -1569,4 +1594,15 @@ test "B16: kernel exit emits exit_code and rename emits structured name, old_nam
     try testing.expect(std.mem.indexOf(u8, ren_mapped.fields, "\"name\":\"new\"") != null);
     try testing.expect(std.mem.indexOf(u8, ren_mapped.fields, "\"old_name\":\"old\"") != null);
     try testing.expect(std.mem.indexOf(u8, ren_mapped.fields, "\"old_dir\":999") != null);
+}
+
+test "B20j: unowned file_change emits its block ranges" {
+    var out: [1024]u8 = undefined;
+    var fact: types.FileFact = .{ .op = .unowned };
+    fact.ranges[0] = .{ .start = 100, .len = 4 };
+    fact.ranges[1] = .{ .start = 205, .len = 2 };
+    fact.range_count = 2;
+    const fields = fileChange(&out, 7, &fact, false, null) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, fields, "\"op\":\"unowned\"") != null);
+    try testing.expect(std.mem.indexOf(u8, fields, "\"ranges\":[{\"start\":100,\"len\":4},{\"start\":205,\"len\":2}]") != null);
 }

@@ -91,6 +91,13 @@ pub const registry = [_]Artifact{
         .purpose = "Sign-in URL channel from guest browser helper to host approval queue",
     },
     .{
+        .pattern = "computers/<id>/env.sock",
+        .kind = .guest_channel,
+        .writer = "src/helper/runner/managed.zig (managed_net.EnvServer)",
+        .consumer = "guest /usr/local/bin/ravine-env-sync over vsock port 2204",
+        .purpose = "Read-only placeholder environment-variable channel (ENV_VAR=ravine-secret-<16hex>, never real values)",
+    },
+    .{
         .pattern = "computers/<id>/kernel.ring",
         .kind = .guest_channel,
         .writer = "guest Linux probe over virtio/shared ring",

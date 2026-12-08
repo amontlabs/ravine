@@ -1437,7 +1437,7 @@ test "a command line made from each action's schema reads, and one without a req
             try commandLineOf(a, action, form, &words);
             switch (command.parse.parse(words.items).what) {
                 .run => |p| try testing.expectEqual(action, p.action),
-                .help, .version, .llms, .schema, .usage, .proxy => {
+                .help, .version, .llms, .schema, .usage, .proxy, .ssh_install => {
                     for (words.items) |w| std.debug.print("{s} ", .{w});
                     std.debug.print("does not read\n", .{});
                     return error.TestUnexpectedResult;
@@ -1450,7 +1450,7 @@ test "a command line made from each action's schema reads, and one without a req
                 try fewer.appendSlice(a, words.items[drop + 1 ..]);
                 switch (command.parse.parse(fewer.items).what) {
                     .usage => {},
-                    .run, .help, .version, .llms, .schema, .proxy => {
+                    .run, .help, .version, .llms, .schema, .proxy, .ssh_install => {
                         for (fewer.items) |w| std.debug.print("{s} ", .{w});
                         std.debug.print("still reads\n", .{});
                         return error.TestUnexpectedResult;
@@ -1483,7 +1483,7 @@ test "a command line made from each action's schema reads, and one without a req
         }
         const reads = switch (command.parse.parse(case.args).what) {
             .run => true,
-            .usage, .help, .version, .llms, .schema, .proxy => false,
+            .usage, .help, .version, .llms, .schema, .proxy, .ssh_install => false,
         };
         try testing.expectEqual(case.holds, reads);
     }

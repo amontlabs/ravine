@@ -31,13 +31,10 @@ import Testing
         switch kind {
         case .setUpComputer, .start, .stop, .pause, .resume, .drop,
              .setNetworkMode, .allowHost, .revokeHost,
-             .addSecret, .detachSecret, .deleteSecret,
+             .addSecret, .attachSecret, .detachSecret, .deleteSecret,
              .createCheckpoint, .restoreCheckpoint, .fork,
              .approveLink, .denyLink, .closePort:
             .supported
-        // Audited Bug B2: `secrets.attach.env_var` is accepted by core but never injected into VM.
-        case .attachSecret:
-            .quarantinedAuditGap("B2-env-var-not-injected")
         // B13 fixed: manual `ports.open` is refused with `not_supported_in_mvp` and removed from UI;
         // sign-in callbacks open atomically via `approveLink`.
         case .openPort:
@@ -57,8 +54,8 @@ import Testing
                 quarantined.insert(kind)
             }
         }
-        // Tightened ceiling (B13 closed): only B2 remains quarantined until env_var injection lands.
-        #expect(quarantined == [.attachSecret])
+        // Zero quarantined audit waivers remain (B2 + B13 closed).
+        #expect(quarantined.isEmpty)
         #expect(UserAction.Kind.allCases.count == 20)
     }
 
