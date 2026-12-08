@@ -2578,6 +2578,7 @@ const Change = struct {
     /// Of the checkpoint reached: whether it was just taken, and the label it was asked for with.
     checkpoint_taken: bool = false,
     checkpoint_label: ?api.Label = null,
+    checkpoint_trigger: ?api.CheckpointTrigger = null,
     network_mode: ?api.NetworkMode = null,
     host_allowed: ?*const api.Host = null,
     host_revoked: ?*const api.Host = null,
@@ -3123,7 +3124,7 @@ fn tells(t: *const Transition, c: *const Change) bool {
         if (c.checkpoint) |checkpoint| {
             // A fork that has no checkpoint of its own yet is at the one it was made from.
             const parent: ?ids.CheckpointId = if (rowOf(&t.before.computers, computer)) |was| was.last_checkpoint orelse was.parent_checkpoint else null;
-            told.next(.{ .computer_checkpoint = .{ .computer = computer, .checkpoint = checkpoint, .parent = parent, .taken = c.checkpoint_taken, .label = c.checkpoint_label } });
+            told.next(.{ .computer_checkpoint = .{ .computer = computer, .checkpoint = checkpoint, .parent = parent, .taken = c.checkpoint_taken, .label = c.checkpoint_label, .trigger = c.checkpoint_trigger } });
         }
         if (c.network_mode) |mode| told.next(.{ .network_mode = .{ .computer = computer, .mode = mode } });
     }
@@ -3527,6 +3528,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 c.computer = w.computer;
                 c.checkpoint = w.save.checkpoint;
                 c.checkpoint_taken = true;
+                c.checkpoint_trigger = .before_restore;
                 // A computer that ran comes back from the swap under a helper of its own, of a
                 // generation never given out; it takes it once the swap ran.
                 if (w.before == .running or w.before == .paused) {
@@ -3541,6 +3543,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 c.computer = w.computer;
                 c.checkpoint = save.checkpoint;
                 c.checkpoint_taken = true;
+                c.checkpoint_trigger = .before_drop;
             },
             // Asked again once its wait passed.
             .set_mode => |*w| waits(&w.retry, before.awake_ns),
@@ -3681,6 +3684,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 c.checkpoint = w.checkpoint;
                 c.checkpoint_taken = true;
                 c.checkpoint_label = w.label;
+                c.checkpoint_trigger = .asked;
             } else c.checkpoint_failed = w.checkpoint;
         },
         // The link left its table when it was approved.

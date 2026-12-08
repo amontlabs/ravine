@@ -354,5 +354,5 @@ test "every read is answered from the tables exactly when it is classed as the c
         }
     }
     try testing.expectEqual(@as(usize, 7), of_the_core);
-    try testing.expectEqual(@as(usize, 10), of_the_loop);
+    try testing.expectEqual(@as(usize, 11), of_the_loop);
 }
