@@ -96,6 +96,7 @@ pub const Projection = struct {
                 .parent_checkpoint = e.parent_checkpoint,
                 .op = e.op,
                 .hosts = .{},
+                .read_hosts = .{},
                 .helper_gen = 0,
                 .policy_epoch = 0,
                 .acked_epoch = 0,
@@ -121,6 +122,17 @@ pub const Projection = struct {
                 for (c.hosts.constSlice(), 0..) |*h, i| {
                     if (h.eql(&e.host)) {
                         c.hosts.orderedRemove(i);
+                        return;
+                    }
+                }
+                return error.UnknownRow;
+            },
+            .host_read => |*e| try append(&(try self.computer(e.computer)).read_hosts, e.host),
+            .host_unread => |*e| {
+                const c = try self.computer(e.computer);
+                for (c.read_hosts.constSlice(), 0..) |*h, i| {
+                    if (h.eql(&e.host)) {
+                        c.read_hosts.orderedRemove(i);
                         return;
                     }
                 }

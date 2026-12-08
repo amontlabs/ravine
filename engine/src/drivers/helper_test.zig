@@ -144,6 +144,7 @@ const World = struct {
             .parent_checkpoint = null,
             .op = null,
             .hosts = .{},
+            .read_hosts = .{},
             .helper_gen = gen,
             .policy_epoch = 1,
             .acked_epoch = 1,

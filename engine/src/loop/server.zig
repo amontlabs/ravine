@@ -974,7 +974,7 @@ pub const Engine = struct {
                 return;
             },
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
-            .update_network_mode, .allow_host, .revoke_host, .detach_secret, .delete_secret => {},
+            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret, .delete_secret => {},
             .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port => {},
         }
         self.opts.driver.issue(row, &self.sink);
@@ -1712,7 +1712,8 @@ pub const Engine = struct {
         return .reply;
     }
 
-    /// The hosts a computer may reach, and those its record shows it reached and was refused.
+    /// The hosts a computer may reach, those whose traffic is read, and those its record shows it
+    /// reached and was refused.
     fn listHosts(self: *Engine, computer: api.ComputerId) error{OutOfMemory}!Answered {
         const st = self.rt.store.state;
         const i = indexOf(&st.computers, computer) orelse return self.refuse(.unknown_computer);
@@ -1725,7 +1726,7 @@ pub const Engine = struct {
             .refused => |code| return self.refuse(code),
             .ok => |p| p,
         };
-        self.reply.* = .{ .read = .{ .network_list_hosts = .{ .allowed = st.computers.items[i].hosts, .seen = .{}, .denied = .{} } } };
+        self.reply.* = .{ .read = .{ .network_list_hosts = .{ .allowed = st.computers.items[i].hosts, .read = st.computers.items[i].read_hosts, .seen = .{}, .denied = .{} } } };
         const out = &self.reply.read.network_list_hosts;
         for ([_]struct { *const receipt_index.Hosts, *api.List(api.Host, 64) }{ .{ &p.index.seen, &out.seen }, .{ &p.index.denied, &out.denied } }) |pair| {
             for (pair[0].items.items) |host| {

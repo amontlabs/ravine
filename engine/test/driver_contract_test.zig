@@ -114,7 +114,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
     var helper_count: usize = 0;
     inline for (std.enums.values(EffectTag)) |tag| {
         switch (tag) {
-            .update_network_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => local_count += 1,
+            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => local_count += 1,
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer, .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port => helper_count += 1,
         }
     }

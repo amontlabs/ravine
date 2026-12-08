@@ -128,6 +128,8 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .network_set_mode,
         .network_allow_host,
         .network_revoke_host,
+        .network_read_host,
+        .network_unread_host,
         .network_list_hosts,
         .secrets_list,
         .secrets_attach,

@@ -255,6 +255,8 @@ RavineStatus ravine_computers_ssh_info(RavineClient client, uint64_t computer, R
 RavineStatus ravine_network_set_mode(RavineClient client, uint64_t computer, int32_t mode, RavineAccepted *out);
 RavineStatus ravine_network_allow_host(RavineClient client, uint64_t computer, RavineStr host, RavineAccepted *out);
 RavineStatus ravine_network_revoke_host(RavineClient client, uint64_t computer, RavineStr host, RavineAccepted *out);
+RavineStatus ravine_network_read_host(RavineClient client, uint64_t computer, RavineStr host, RavineAccepted *out);
+RavineStatus ravine_network_unread_host(RavineClient client, uint64_t computer, RavineStr host, RavineAccepted *out);
 RavineStatus ravine_network_list_hosts(RavineClient client, uint64_t computer, RavineBuf *out_json);
 
 /* secrets. ravine_secrets_add wipes value_len bytes at value before it returns, whatever the

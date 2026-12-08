@@ -83,7 +83,7 @@ pub const Catalog = struct {
             .restore_checkpoint => |e| if (!c.made.contains(ids.raw(e.checkpoint))) return .{ .failed = .unknown_checkpoint },
             .fork_computer => |e| if (!c.made.contains(ids.raw(e.checkpoint))) return .{ .failed = .unknown_checkpoint },
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
-            .update_network_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => {},
+            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => {},
             .open_link, .open_port, .close_port => {},
         }
         return wanted;
@@ -154,7 +154,7 @@ fn policyAnswered(state: *const core.State, in: *const core.input.Body) ?PolicyA
     };
     return switch (op.work) {
         .set_mode => |w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
-        .allow_host, .revoke_host => |*w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
+        .allow_host, .revoke_host, .read_host, .unread_host => |*w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
         .attach_secret => |*w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
         .detach_secret => |w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
         .control => |w| switch (w.control) {
@@ -981,7 +981,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                     else => false,
                 };
                 const is_policy = switch (effect.*) {
-                    .update_network_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret => true,
+                    .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => true,
                     else => false,
                 };
                 const is_bind = switch (effect.*) {

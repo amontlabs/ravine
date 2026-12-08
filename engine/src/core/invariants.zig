@@ -189,6 +189,8 @@ const state_rules = [_]Rule{
     .{ .path = "operations.work.set_mode.change.computer", .rule = .live },
     .{ .path = "operations.work.allow_host.change.computer", .rule = .live },
     .{ .path = "operations.work.revoke_host.change.computer", .rule = .live },
+    .{ .path = "operations.work.read_host.change.computer", .rule = .live },
+    .{ .path = "operations.work.unread_host.change.computer", .rule = .live },
     .{ .path = "operations.work.attach_secret.change.secret", .rule = .live },
     .{ .path = "operations.work.attach_secret.change.computer", .rule = .live },
     // A narrowing is in force from the call on: the secret may be deleted since.
@@ -474,6 +476,7 @@ fn checkComputers(computers: []const api.ComputerRow) InvariantError!void {
             if (earlier.name.eql(&c.name)) return error.NameNotUnique;
         }
         try hostsUnique(c.hosts.constSlice());
+        try hostsUnique(c.read_hosts.constSlice());
     }
 }
 
@@ -531,7 +534,7 @@ fn held(c: *const api.ComputerRow, op: *const Operation) bool {
         },
         .restore => |w| restoring(c.state) and moves.observedAndSettled(w.before),
         .create_checkpoint => moves.observedAndSettled(c.state),
-        .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => false,
+        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => false,
         .open_link, .bind_callback, .open_port, .close_port => false,
     };
 }
@@ -576,6 +579,7 @@ fn computersOf(touch: Touch) [2]?ids.ComputerId {
         .computer, .network_mode, .restore, .link => |id| .{ id, null },
         .fork => |f| .{ f.fork, f.source },
         .host => |h| .{ h.computer, null },
+        .read => |r| .{ r.computer, null },
         .attach => |a| .{ a.computer, null },
         .detach => |d| .{ d.computer, null },
         .checkpoint_being_made => |c| .{ c.computer, null },
@@ -595,7 +599,7 @@ fn attachmentRaces(other: Touch, secret: ids.SecretId, computer: ids.ComputerId,
         },
         .detach => |d| return d.secret == secret and d.computer == computer,
         .secret => |id| return id == secret,
-        .computer, .fork, .network_mode, .host, .checkpoint_being_made, .restore, .link, .port => return false,
+        .computer, .fork, .network_mode, .host, .read, .checkpoint_being_made, .restore, .link, .port => return false,
     }
 }
 
@@ -605,11 +609,15 @@ fn races(a: Touch, b: Touch) bool {
     switch (a) {
         .host => |x| switch (b) {
             .host => |y| return x.computer == y.computer and x.host.eql(y.host),
-            .computer, .fork, .network_mode, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port => return false,
+            .computer, .fork, .network_mode, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port => return false,
+        },
+        .read => |x| switch (b) {
+            .read => |y| return x.computer == y.computer and x.host.eql(y.host),
+            .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port => return false,
         },
         .network_mode => |x| switch (b) {
             .network_mode => |y| return x == y,
-            .computer, .fork, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port => return false,
+            .computer, .fork, .host, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port => return false,
         },
         .attach => |x| return attachmentRaces(b, x.secret, x.computer, x.env_var),
         .detach => |x| return attachmentRaces(b, x.secret, x.computer, null),
@@ -617,15 +625,15 @@ fn races(a: Touch, b: Touch) bool {
             .secret => |y| return x == y,
             .attach => |y| return y.secret == x,
             .detach => |y| return y.secret == x,
-            .computer, .fork, .network_mode, .host, .checkpoint_being_made, .restore, .link, .port => return false,
+            .computer, .fork, .network_mode, .host, .read, .checkpoint_being_made, .restore, .link, .port => return false,
         },
         .checkpoint_being_made => |x| switch (b) {
             .checkpoint_being_made => |y| return x.checkpoint == y.checkpoint,
-            .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .restore, .link, .port => return false,
+            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .restore, .link, .port => return false,
         },
         .port => |x| switch (b) {
             .port => |y| return x.port == y.port,
-            .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link => return false,
+            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link => return false,
         },
         .computer, .fork, .restore, .link => return false,
     }
@@ -638,6 +646,13 @@ fn computerOf(state: *const State, id: ids.ComputerId) InvariantError!*const api
 
 fn hostListed(c: *const api.ComputerRow, host: *const api.Host) bool {
     for (c.hosts.constSlice()) |*h| {
+        if (h.eql(host)) return true;
+    }
+    return false;
+}
+
+fn hostRead(c: *const api.ComputerRow, host: *const api.Host) bool {
+    for (c.read_hosts.constSlice()) |*h| {
         if (h.eql(host)) return true;
     }
     return false;
@@ -689,13 +704,30 @@ fn checkOperations(state: *const State) InvariantError!void {
                         .host => |h| if (h.allows and h.computer == w.change.computer) {
                             allows += 1;
                         },
-                        .computer, .fork, .network_mode, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port => {},
+                        .computer, .fork, .network_mode, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port => {},
                     }
                 }
                 if (c.hosts.len + allows > limits.allowed_hosts_per_computer) return error.OperationCannotFinish;
             },
             // A narrowing is in force from its call on: the host and the attachment are gone.
             .revoke_host => |*w| if (hostListed(try computerOf(state, w.change.computer), &w.change.host)) return error.OperationCannotFinish,
+            .read_host => |*w| {
+                const c = try computerOf(state, w.change.computer);
+                if (hostRead(c, &w.change.host)) return error.OperationCannotFinish;
+                // Every host being read has its room.
+                var reads: usize = 0;
+                for (operations) |*other| {
+                    switch (state_mod.touches(&other.work)) {
+                        .read => |r| if (r.reads and r.computer == w.change.computer) {
+                            reads += 1;
+                        },
+                        .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port => {},
+                    }
+                }
+                if (c.read_hosts.len + reads > limits.read_hosts_per_computer) return error.OperationCannotFinish;
+            },
+            // Turning reading off is in force from its call on: the host is no longer read.
+            .unread_host => |*w| if (hostRead(try computerOf(state, w.change.computer), &w.change.host)) return error.OperationCannotFinish,
             .attach_secret => |*w| {
                 attaches += 1;
                 for (state.attachments.constSlice()) |*row| {
@@ -739,7 +771,7 @@ fn checkPortStates(state: *const State) InvariantError!void {
                     if (w.computer != p.computer) return error.PortStateMismatch;
                     closing += 1;
                 },
-                .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host => {},
+                .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
                 .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link => {},
             }
         }
@@ -761,7 +793,7 @@ fn checkEpochs(state: *const State) InvariantError!void {
     for (state.operations.constSlice()) |*op| {
         const computer, const epoch = switch (op.work) {
             .set_mode => |w| .{ w.change.computer, w.epoch },
-            .allow_host, .revoke_host => |*w| .{ w.change.computer, w.epoch },
+            .allow_host, .revoke_host, .read_host, .unread_host => |*w| .{ w.change.computer, w.epoch },
             .attach_secret => |*w| .{ w.change.computer, w.epoch },
             .detach_secret => |w| .{ w.change.computer, w.epoch },
             .control => |w| {
@@ -862,7 +894,7 @@ fn checkHolders(state: *const State) InvariantError!void {
     }
     for (state.operations.constSlice()) |*op| switch (op.work) {
         .attach_secret => |*w| if (!holdsNothing(state, w.change.computer) and !holderListed(state, w.change.secret, w.change.computer)) return error.HolderMissing,
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .detach_secret => {},
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret => {},
         .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
     };
 }
@@ -955,7 +987,7 @@ fn shownHeld(c: *const api.ComputerRow, kind: api.OperationKind) bool {
         .drop => .dropping,
         .restore_checkpoint => .restoring,
         .create_checkpoint => return moves.observedAndSettled(c.state),
-        .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => return false,
+        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => return false,
         .open_link, .open_port, .close_port => return false,
     };
     return c.state == during;
@@ -1044,6 +1076,7 @@ pub const Planted = enum {
     two_secrets_with_one_name,
     two_computers_with_one_name,
     host_allowed_twice,
+    host_read_twice,
     two_secrets_under_one_variable,
     two_ports_on_one_host_port,
     host_port_not_given,
@@ -1053,6 +1086,7 @@ pub const Planted = enum {
     operation_on_a_computer_being_dropped,
     two_operations_on_one_host,
     host_already_allowed,
+    host_already_read,
     port_open_while_being_opened,
     ring_ends_inside_an_input,
     link_from_the_future,
@@ -1089,7 +1123,7 @@ pub fn caughtAs(fault: Planted) InvariantError {
         .attachment_of_no_computer, .attachment_of_no_secret, .port_of_no_computer, .link_of_no_computer => error.RowMissing,
         .operation_on_no_port, .operation_on_no_computer, .computer_held_by_no_operation => error.RowMissing,
         .two_secrets_with_one_name, .two_computers_with_one_name => error.NameNotUnique,
-        .host_allowed_twice => error.HostNotUnique,
+        .host_allowed_twice, .host_read_twice => error.HostNotUnique,
         .two_secrets_under_one_variable => error.AttachmentNotUnique,
         .two_ports_on_one_host_port => error.HostPortNotUnique,
         .host_port_not_given => error.HostPortOutOfRange,
@@ -1097,7 +1131,7 @@ pub fn caughtAs(fault: Planted) InvariantError {
         .held_computer_names_no_operation, .computer_between_states_with_no_operation => error.ComputerHeldWrongly,
         .operation_on_a_computer_being_dropped => error.OperationRacesSetupOrDrop,
         .two_operations_on_one_host => error.OperationsRace,
-        .host_already_allowed => error.OperationCannotFinish,
+        .host_already_allowed, .host_already_read => error.OperationCannotFinish,
         .port_open_while_being_opened => error.PortStateMismatch,
         .ring_ends_inside_an_input => error.RingDamaged,
         .link_from_the_future => error.FromTheFuture,
@@ -1176,6 +1210,7 @@ pub fn fixture(state: *State) void {
         .parent_checkpoint = null,
         .op = null,
         .hosts = fixtureHosts(@FieldType(api.ComputerRow, "hosts"), &.{"pypi.org"}),
+        .read_hosts = fixtureHosts(@FieldType(api.ComputerRow, "read_hosts"), &.{"pypi.org"}),
         .helper_gen = 1,
         .policy_epoch = 3,
         .acked_epoch = 2,
@@ -1190,6 +1225,7 @@ pub fn fixture(state: *State) void {
         .parent_checkpoint = first_checkpoint,
         .op = ids.make(ids.OperationId, 1),
         .hosts = .{},
+        .read_hosts = .{},
         .helper_gen = 1,
         .policy_epoch = 0,
         .acked_epoch = 0,
@@ -1204,6 +1240,7 @@ pub fn fixture(state: *State) void {
         .parent_checkpoint = first_checkpoint,
         .op = null,
         .hosts = .{},
+        .read_hosts = .{},
         .helper_gen = 0,
         .policy_epoch = 1,
         .acked_epoch = 0,
@@ -1313,6 +1350,7 @@ pub fn plant(state: *State, fault: Planted) void {
         .two_secrets_with_one_name => state.secrets.items[1].name = state.secrets.items[0].name,
         .two_computers_with_one_name => computers[2].name = computers[1].name,
         .host_allowed_twice => computers[0].hosts.appendAssumeCapacity(computers[0].hosts.items[0]),
+        .host_read_twice => computers[0].read_hosts.appendAssumeCapacity(computers[0].read_hosts.items[0]),
         .two_secrets_under_one_variable => state.attachments.appendAssumeCapacity(.{
             .secret = state.secrets.items[1].id,
             .computer = computers[0].id,
@@ -1342,6 +1380,12 @@ pub fn plant(state: *State, fault: Planted) void {
             state.next.effect = 6;
         },
         .host_already_allowed => computers[0].hosts.appendAssumeCapacity(operations[2].work.allow_host.change.host),
+        .host_already_read => {
+            // The host being allowed is being read instead, and is read already.
+            const change = operations[2].work.allow_host.change;
+            operations[2].work = .{ .read_host = .{ .change = change, .epoch = 3 } };
+            computers[0].read_hosts.appendAssumeCapacity(change.host);
+        },
         .port_open_while_being_opened => ports[1].state = .open,
         .ring_ends_inside_an_input => state.ring.slots[checked.ringSlot(state.ring.last, events.capacity)].ends_input = false,
         .link_from_the_future => state.links.items[0].requested_awake_ns = state.awake_ns + 1,

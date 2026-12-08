@@ -130,13 +130,14 @@ const secret_value_max = @typeInfo(@FieldType(api.SecretValue, "bytes")).array.l
 /// The prefixes of login tokens a fork's disk is scrubbed of: the storage's one list.
 pub const scrub_tokens = storage.scrub.login_token_prefixes;
 
-/// A computer's mode and hosts, as the engine holds them with an effect's change in.
+/// A computer's mode, hosts and read hosts, as the engine holds them with an effect's change in.
 const PolicyCopy = struct {
     /// The number of the computer's last policy, as the engine holds it.
     epoch: u64,
     mode: api.NetworkMode,
     hosts: api.List(api.Host, 64),
-    /// The change did not fit the list of hosts.
+    read_hosts: api.List(api.Host, 64),
+    /// The change did not fit a list of hosts.
     overflow: bool = false,
 };
 
@@ -499,7 +500,7 @@ pub const HelperDriver = struct {
         errdefer job.deinit(self.gpa);
         switch (row.effect) {
             .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link => return job,
-            .setup_computer, .start_computer, .drop_computer, .update_network_mode, .allow_host, .revoke_host => {},
+            .setup_computer, .start_computer, .drop_computer, .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
             .attach_secret, .restore_checkpoint, .fork_computer, .open_port, .close_port => {},
         }
         const v = self.view orelse return error.NoView;
@@ -523,6 +524,14 @@ pub const HelperDriver = struct {
             .revoke_host => |*e| {
                 job.snap.policy = policyOf(st, e.change.computer);
                 if (job.snap.policy) |*p| removeHost(p, &e.change.host);
+            },
+            .read_host => |*e| {
+                job.snap.policy = policyOf(st, e.change.computer);
+                if (job.snap.policy) |*p| addReadHost(p, &e.change.host);
+            },
+            .unread_host => |*e| {
+                job.snap.policy = policyOf(st, e.change.computer);
+                if (job.snap.policy) |*p| removeReadHost(p, &e.change.host);
             },
             .attach_secret => |e| {
                 const one = try self.gpa.alloc(SecretCopy, 1);
@@ -638,6 +647,8 @@ pub const HelperDriver = struct {
             .update_network_mode => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .allow_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .revoke_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
+            .read_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
+            .unread_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .attach_secret => |e| self.attachSecret(client, job, @backingInt(e.change.computer), e.epoch),
             .detach_secret => |e| self.detachSecret(client, row.id, @backingInt(e.change.computer), @backingInt(e.change.secret), e.epoch),
             .delete_secret => |*e| self.deleteSecret(client, e),
@@ -673,6 +684,7 @@ pub const HelperDriver = struct {
         if (epoch < l.policy.epoch) return;
         var policy: lease_mod.Policy = .{ .epoch = epoch, .mode = leaseMode(p.mode) };
         for (p.hosts.constSlice()) |*h| policy.hosts.add(h.slice()) catch return error.BadPolicy;
+        for (p.read_hosts.constSlice()) |*h| policy.read_hosts.add(h.slice()) catch return error.BadPolicy;
         l.policy = policy;
     }
 
@@ -1127,7 +1139,14 @@ pub const HelperDriver = struct {
         lease_mod.write(dir, &l) catch return failed;
         var hosts: [lease_mod.hosts_max][]const u8 = undefined;
         for (0..l.policy.hosts.len) |i| hosts[i] = l.policy.hosts.get(i);
-        const cmd: control.Command = .{ .apply_policy = .{ .epoch = l.policy.epoch, .mode = l.policy.mode, .hosts = hosts[0..l.policy.hosts.len] } };
+        var read_hosts: [lease_mod.hosts_max][]const u8 = undefined;
+        for (0..l.policy.read_hosts.len) |i| read_hosts[i] = l.policy.read_hosts.get(i);
+        const cmd: control.Command = .{ .apply_policy = .{
+            .epoch = l.policy.epoch,
+            .mode = l.policy.mode,
+            .hosts = hosts[0..l.policy.hosts.len],
+            .read_hosts = read_hosts[0..l.policy.read_hosts.len],
+        } };
         const asked = try self.ask(client, id, cmd);
         const outcome: Outcome = switch (asked) {
             .ok => return .ok,
@@ -2046,7 +2065,21 @@ fn computerRow(st: *const core.State, id: core.ids.ComputerId) ?*const api.Compu
 
 fn policyOf(st: *const core.State, id: core.ids.ComputerId) ?PolicyCopy {
     const row = computerRow(st, id) orelse return null;
-    return .{ .epoch = row.policy_epoch, .mode = row.network_mode, .hosts = row.hosts };
+    return .{ .epoch = row.policy_epoch, .mode = row.network_mode, .hosts = row.hosts, .read_hosts = row.read_hosts };
+}
+
+fn addReadHost(p: *PolicyCopy, host: *const api.Host) void {
+    for (p.read_hosts.constSlice()) |*h| if (h.eql(host)) return;
+    p.read_hosts.append(host.*) catch |err| switch (err) {
+        error.Full => p.overflow = true,
+    };
+}
+
+fn removeReadHost(p: *PolicyCopy, host: *const api.Host) void {
+    var i: usize = 0;
+    while (i < p.read_hosts.len) {
+        if (p.read_hosts.items[i].eql(host)) p.read_hosts.orderedRemove(i) else i += 1;
+    }
 }
 
 fn addHost(p: *PolicyCopy, host: *const api.Host) void {
@@ -2084,7 +2117,7 @@ fn restartOf(st: *const core.State, op: core.ids.OperationId) Restart {
             .paused => .pause,
             .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => .none,
         },
-        .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => .none,
+        .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => .none,
         .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => .none,
     };
     return .none;
@@ -2094,7 +2127,7 @@ fn restartOf(st: *const core.State, op: core.ids.OperationId) Restart {
 fn linkOf(st: *const core.State, op: core.ids.OperationId) ?api.Url {
     for (st.operations.constSlice()) |*o| if (o.id == op) return switch (o.work) {
         .bind_callback => |*b| b.link.url,
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => null,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => null,
         .create_checkpoint, .open_link, .open_port, .close_port => null,
     };
     return null;
@@ -2105,7 +2138,7 @@ fn portComputer(st: *const core.State, op: core.ids.OperationId, port: core.ids.
         if (o.id != op) continue;
         switch (o.work) {
             .close_port => |w| return @backingInt(w.computer),
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => {},
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => {},
             .create_checkpoint, .open_link, .bind_callback, .open_port => {},
         }
     }

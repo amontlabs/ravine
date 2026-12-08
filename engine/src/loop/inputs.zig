@@ -131,7 +131,7 @@ fn callHoldsSecret(vault: *const Vault, call: *const api.SealedCall) bool {
             .start, .stop, .pause, .@"resume", .drop => false,
         },
         .network => |*n| switch (n.*) {
-            .allow_host, .revoke_host => |*h| textHolds(vault, &h.host),
+            .allow_host, .revoke_host, .read_host, .unread_host => |*h| textHolds(vault, &h.host),
             .set_mode => false,
         },
         .secrets => |*sc| switch (sc.*) {
@@ -395,7 +395,7 @@ pub fn followAndRecord(
                 buried.len += 1;
             },
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state => {},
-            .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked => {},
+            .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread => {},
             .secret_host, .secret_attached, .secret_detached, .link_requested => {},
             .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
             .computer_epochs => {},

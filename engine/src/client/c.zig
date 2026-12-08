@@ -914,6 +914,20 @@ pub export fn ravine_network_revoke_host(h: RavineClient, computer: u64, host: R
     return mutate(h, out, &c);
 }
 
+pub export fn ravine_network_read_host(h: RavineClient, computer: u64, host: RavineStr, out: ?*RavineAccepted) RavineStatus {
+    clearAccepted(out);
+    const hv = hostOf(host) orelse return refused(.invalid_host);
+    const c: api.MutationCall = .{ .network = .{ .read_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
+    return mutate(h, out, &c);
+}
+
+pub export fn ravine_network_unread_host(h: RavineClient, computer: u64, host: RavineStr, out: ?*RavineAccepted) RavineStatus {
+    clearAccepted(out);
+    const hv = hostOf(host) orelse return refused(.invalid_host);
+    const c: api.MutationCall = .{ .network = .{ .unread_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
+    return mutate(h, out, &c);
+}
+
 pub export fn ravine_network_list_hosts(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
     const c: api.ReadCall = .{ .network = .{ .list_hosts = .{ .computer = idOf(api.ComputerId, computer) } } };
     return readJson(h, out, &c);

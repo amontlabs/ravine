@@ -614,7 +614,7 @@ test "the generator makes every kind of action, every call, every read the core 
                 switch (in.body.request.call) {
                     .ports_open => |a| port_kinds.getPtr(a.kind).* += 1,
                     .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {},
-                    .network_set_mode, .network_allow_host, .network_revoke_host, .secrets_add, .secrets_attach, .secrets_detach => {},
+                    .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => {},
                     .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => {},
                     .ports_close => {},
                 }
