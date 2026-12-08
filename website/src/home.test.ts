@@ -124,7 +124,7 @@ describe('the home page', () => {
     expect(wsDoc.querySelector('main.workshop.joint')).not.toBeNull();
     for (const pageDoc of [doc, wsDoc]) {
       expect(pageDoc.querySelector('footer.site-footer:not(.joint)')).not.toBeNull();
-      expect(text('.site-footer .footer-meta a', pageDoc)).toEqual(['Amont Labs', 'MIT License']);
+      expect(text('.site-footer .footer-meta a', pageDoc)).toEqual(['Amont Labs', 'Apache-2.0 License']);
       expect(text('.site-footer nav a', pageDoc)).toEqual(['Security', 'Report an issue']);
     }
   });
