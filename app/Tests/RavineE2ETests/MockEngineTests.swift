@@ -120,7 +120,7 @@ extension RavineE2ETests {
                 #expect(attached.envVar == "API_KEY")
                 let notice = try #require(store.toasts.items.first { !before.contains($0.id) && $0.detail != nil })
                 #expect(notice.kind == .success)
-                #expect(notice.detail?.text == "ravine-secret-\(secret.id)")
+                #expect(notice.detail?.text == String(format: "ravine-secret-%016llx", secret.id))
                 for toast in store.toasts.items {
                     #expect(!toast.message.contains(secretValue))
                     #expect(toast.detail?.text.contains(secretValue) != true)

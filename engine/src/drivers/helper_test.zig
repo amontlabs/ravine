@@ -840,7 +840,7 @@ test "a start leases the generation and its policy, finds its helper booted, and
     try testing.expectEqual(@as(u64, 5), f.secret_id);
     try testing.expectEqualStrings("ghp_value", f.secret_value[0..f.secret_len]);
     try testing.expectEqualStrings("gh", f.secret_name[0..f.secret_name_len]);
-    try testing.expectEqualStrings("ravine-secret-5", f.secret_placeholder[0..f.secret_placeholder_len]);
+    try testing.expectEqualStrings("ravine-secret-0000000000000005", f.secret_placeholder[0..f.secret_placeholder_len]);
     try testing.expectEqual(@as(?u32, 4), b.driver.watching(3));
 }
 

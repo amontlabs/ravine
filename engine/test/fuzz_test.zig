@@ -1169,7 +1169,7 @@ fn checkRedact(comptime redact: fn (*const loop.secret_vault.Vault, std.mem.Allo
     var at: usize = 0;
     while (std.mem.indexOfPos(u8, rest, at, "ravine-secret-")) |i| {
         var end = i + "ravine-secret-".len;
-        while (end < rest.len and std.ascii.isDigit(rest[end])) end += 1;
+        while (end < rest.len and std.ascii.isHex(rest[end])) end += 1;
         @memset(rest[i..end], cut);
         at = end;
     }

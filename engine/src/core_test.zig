@@ -306,7 +306,7 @@ test "links, callback ports, secrets and hosts follow their events" {
         .computer = m.base,
         .env_var = try api.EnvVar.init("GITHUB_TOKEN"),
     } } }));
-    try testing.expectEqualStrings("ravine-secret-1", attached.attachment.placeholder.slice());
+    try testing.expectEqualStrings("ravine-secret-0000000000000001", attached.attachment.placeholder.slice());
     try h.driverOk();
     _ = try acceptedOf(try h.call(s, 5, try hostCall(.allow, m.base, "pypi.org")));
     try h.driverOk();

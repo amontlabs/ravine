@@ -142,16 +142,12 @@ fn checkPlaceholderRange(max_id: u64) error{PlaceholdersOverlap}!void {
     }
 }
 
-test "secret placeholder non-overlap contract (quarantined audit gap B1)" {
-    // Audited Bug B1 (`research/2026-12-08-mvp-contract-audit/README.md`):
-    // `api.placeholder(1)` = "ravine-secret-1" is a prefix of `api.placeholder(10)` = "ravine-secret-10",
-    // which `boundary/swap.zig` rejects with `PlaceholdersOverlap`.
-    // Self-expiring quarantine: once B1 is fixed (e.g. fixed-width hex placeholders), this test
-    // fails here to force replacing expectError with `try checkPlaceholderRange(64)`.
-    try testing.expectError(error.PlaceholdersOverlap, checkPlaceholderRange(12));
-
-    // Verify 1..9 do not collide among themselves (contrast check).
-    try checkPlaceholderRange(9);
+test "secret placeholder non-overlap contract (B1 fixed)" {
+    // Fixed-width 16-hex placeholders ("ravine-secret-0000000000000001" .. "ravine-secret-0000000000000040")
+    // guarantee no pair of secrets collides as substrings in `boundary/swap.zig`.
+    try checkPlaceholderRange(64);
+    try testing.expectEqualStrings("ravine-secret-0000000000000001", api.placeholder(@fromBackingInt(1)).slice());
+    try testing.expectEqualStrings("ravine-secret-000000000000000a", api.placeholder(@fromBackingInt(10)).slice());
 }
 
 // ---------------------------------------------------------------------------------------------

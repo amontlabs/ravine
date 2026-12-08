@@ -242,7 +242,8 @@ fn violation(schema: Value, value: Value) ?[]const u8 {
     }
     if (s.get("enum")) |e| {
         const found = for (e.array.items) |item| {
-            if (value == .string and std.mem.eql(u8, item.string, value.string)) break true;
+            if (value == .string and item == .string and std.mem.eql(u8, item.string, value.string)) break true;
+            if (value == .integer and item == .integer and item.integer == value.integer) break true;
         } else false;
         if (!found) return "a word not in the enum";
     }
@@ -629,7 +630,7 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try testing.expectEqualStrings("github", str(dataOf(added), "name"));
     const secret = num(&b2, int(dataOf(added), "secret"));
     const attached = try live.one("secrets", "attach", &.{ secret, m, "GITHUB_TOKEN" });
-    try testing.expectEqualStrings("ravine-secret-1", str(dataOf(attached), "placeholder"));
+    try testing.expectEqualStrings("ravine-secret-0000000000000001", str(dataOf(attached), "placeholder"));
     try support.waitIdle(d);
     const secrets = try live.lines("secrets", "list", &.{});
     try testing.expectEqual(@as(usize, 1), secrets.len);

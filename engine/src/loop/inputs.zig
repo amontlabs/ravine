@@ -450,7 +450,7 @@ test "AUDIT-L: a URL that grows past its bound once a value is taken out is drop
     var vault = try Vault.init(testing.allocator);
     defer vault.deinit();
     try vault.put(@fromBackingInt(1), "hunter2");
-    // Each `hunter2` becomes `ravine-secret-1`, six bytes longer: the URL fits as it came, and
+    // Each `hunter2` becomes `ravine-secret-0000000000000001`, 23 bytes longer: the URL fits as it came, and
     // would not once its values are taken out.
     var url: [api.Url.capacity]u8 = undefined;
     var w: std.Io.Writer = .fixed(&url);
@@ -468,7 +468,7 @@ test "AUDIT-L: a URL that grows past its bound once a value is taken out is drop
     // One that still fits is kept, with its value taken out whole.
     var short = try linkRequested("https://x.example/?code=hunter2");
     try testing.expectEqual(Taken.redacted, redactObservation(testing.allocator, &vault, &short));
-    try testing.expectEqualStrings("https://x.example/?code=ravine-secret-1", short.observation.link_requested.url.slice());
+    try testing.expectEqualStrings("https://x.example/?code=ravine-secret-0000000000000001", short.observation.link_requested.url.slice());
 }
 
 /// A URL of `len` bytes, `https://x.example/?` then `a`s, ending in `hunter2`.
@@ -492,14 +492,14 @@ test "AUDIT-L: a URL redacted to exactly its bound is kept, one byte past it is 
     var vault = try Vault.init(testing.allocator);
     defer vault.deinit();
     try vault.put(@fromBackingInt(1), "hunter2");
-    const grows = "ravine-secret-1".len - "hunter2".len;
+    const grows = "ravine-secret-0000000000000001".len - "hunter2".len;
     var buf: [api.Url.capacity]u8 = undefined;
 
     var fits = try linkRequested(paddedToSecret(&buf, api.Url.capacity - grows));
     try testing.expectEqual(Taken.redacted, redactObservation(testing.allocator, &vault, &fits));
     const kept = fits.observation.link_requested.url.slice();
     try testing.expectEqual(api.Url.capacity, kept.len);
-    try testing.expect(std.mem.endsWith(u8, kept, "a" ++ "ravine-secret-1"));
+    try testing.expect(std.mem.endsWith(u8, kept, "a" ++ "ravine-secret-0000000000000001"));
 
     var past = try linkRequested(paddedToSecret(&buf, api.Url.capacity - grows + 1));
     try testing.expectEqual(Taken.drop, redactObservation(testing.allocator, &vault, &past));
@@ -524,7 +524,7 @@ test "AUDIT-L: every secret in one URL is taken out, each by its own placeholder
     var raw = try linkRequested("https://x.example/?a=hunter2&b=s3cr3t&c=hunter2");
     try testing.expectEqual(Taken.redacted, redactObservation(testing.allocator, &vault, &raw));
     try testing.expectEqualStrings(
-        "https://x.example/?a=ravine-secret-1&b=ravine-secret-2&c=ravine-secret-1",
+        "https://x.example/?a=ravine-secret-0000000000000001&b=ravine-secret-0000000000000002&c=ravine-secret-0000000000000001",
         raw.observation.link_requested.url.slice(),
     );
 }

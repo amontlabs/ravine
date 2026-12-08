@@ -2496,7 +2496,7 @@ fn everyFunction() !void {
     try expectOk(lib("ravine_buf_free")(&acc.details_json));
     try expectOk(lib("ravine_secrets_attach")(a, secret, main, str("GITHUB_TOKEN"), &acc));
     try testing.expect(acc.op != 0 and acc.secret == secret and acc.computer == main);
-    try expectHolds(bufText(&acc.details_json), "\"placeholder\":\"ravine-secret-1\"");
+    try expectHolds(bufText(&acc.details_json), "\"placeholder\":\"ravine-secret-0000000000000001\"");
     try expectOk(lib("ravine_buf_free")(&acc.details_json));
     try support.waitIdle(data);
     {

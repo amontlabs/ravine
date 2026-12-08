@@ -462,7 +462,7 @@ final class Harness {
             return
         }
         #expect(ready() == 1)
-        #expect(h.store.toasts.items.last?.detail?.text == "ravine-secret-\(s)")
+        #expect(h.store.toasts.items.last?.detail?.text == String(format: "ravine-secret-%016llx", s))
         await h.stop()
     }
 

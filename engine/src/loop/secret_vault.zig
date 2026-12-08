@@ -536,7 +536,7 @@ test "a value in base64 of every alphabet, padded or not, is found and redacted"
         const r = try v.redact(std.testing.allocator, text);
         defer std.testing.allocator.free(r);
         try std.testing.expect(std.mem.indexOf(u8, r, encoded) == null);
-        try std.testing.expect(std.mem.indexOf(u8, r, "ravine-secret-2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "ravine-secret-0000000000000002") != null);
     }
 }
 
@@ -552,7 +552,7 @@ test "a value is kept once, found in its forms, redacted and wiped" {
     try std.testing.expect(!v.appearsIn("nothing here"));
     const r = try v.redact(std.testing.allocator, "a tok\"en-1 b");
     defer std.testing.allocator.free(r);
-    try std.testing.expectEqualStrings("a ravine-secret-4 b", r);
+    try std.testing.expectEqualStrings("a ravine-secret-0000000000000004 b", r);
     v.remove(id);
     try std.testing.expect(v.value(id) == null);
     try std.testing.expectEqual(@as(usize, 0), v.count());
@@ -566,7 +566,7 @@ test "a value inside a longer one is never left in part" {
     try v.put(@fromBackingInt(2), "abcdef");
     const r = try v.redact(std.testing.allocator, "x abcdef y abc z");
     defer std.testing.allocator.free(r);
-    try std.testing.expectEqualStrings("x ravine-secret-2 y ravine-secret-1 z", r);
+    try std.testing.expectEqualStrings("x ravine-secret-0000000000000002 y ravine-secret-0000000000000001 z", r);
 }
 
 test "every form looked for is found and redacted whole, and a value is wiped when removed" {
@@ -588,7 +588,7 @@ test "every form looked for is found and redacted whole, and a value is wiped wh
         try std.testing.expect(v.appearsIn(text));
         const r = try v.redact(gpa, text);
         defer gpa.free(r);
-        try std.testing.expect(std.mem.indexOf(u8, r, "ravine-secret-7") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "ravine-secret-0000000000000007") != null);
         try std.testing.expect(!v.appearsIn(r));
     }
     // The base64 of a value cased otherwise is another text.
@@ -626,7 +626,7 @@ test "an empty value is never looked for, and the longest value is found in ever
     try std.testing.expect(v.appearsIn(aw.written()));
     const r = try v.redact(gpa, aw.written());
     defer gpa.free(r);
-    try std.testing.expectEqualStrings("ravine-secret-2", r);
+    try std.testing.expectEqualStrings("ravine-secret-0000000000000002", r);
 
     const too_long: [api.SecretValue.capacity + 1]u8 = @splat('a');
     try std.testing.expectError(error.TooLong, v.put(@fromBackingInt(3), &too_long));
@@ -657,7 +657,7 @@ test "two values in one text, one in the other's forms, are both redacted" {
     // whole, and the first secret's placeholder takes it, as on every tie.
     const r = try v.redact(gpa, "a token b dG9rZW4= c dG9rZW4 d");
     defer gpa.free(r);
-    try std.testing.expectEqualStrings("a ravine-secret-1 b ravine-secret-1 c ravine-secret-1 d", r);
+    try std.testing.expectEqualStrings("a ravine-secret-0000000000000001 b ravine-secret-0000000000000001 c ravine-secret-0000000000000001 d", r);
 }
 
 test "a value that starts inside another's match is redacted whole, with no byte of either left" {
@@ -667,12 +667,12 @@ test "a value that starts inside another's match is redacted whole, with no byte
     const Case = struct { values: []const []const u8, text: []const u8, want: []const u8 };
     for ([_]Case{
         // The second starts inside the first and runs past its end.
-        .{ .values = &.{ "ab", "bcdefgh" }, .text = "x abcdefgh y", .want = "x ravine-secret-2 y" },
+        .{ .values = &.{ "ab", "bcdefgh" }, .text = "x abcdefgh y", .want = "x ravine-secret-0000000000000002 y" },
         // A chain, each starting inside the one before: one run, named by its longest value.
-        .{ .values = &.{ "ab", "bcd", "def" }, .text = "abcdef", .want = "ravine-secret-2" },
-        .{ .values = &.{ "abcd", "cdef", "efgh" }, .text = "abcdefgh!", .want = "ravine-secret-1!" },
+        .{ .values = &.{ "ab", "bcd", "def" }, .text = "abcdef", .want = "ravine-secret-0000000000000002" },
+        .{ .values = &.{ "abcd", "cdef", "efgh" }, .text = "abcdefgh!", .want = "ravine-secret-0000000000000001!" },
         // A value that overlaps itself.
-        .{ .values = &.{"aa"}, .text = "aaa", .want = "ravine-secret-1" },
+        .{ .values = &.{"aa"}, .text = "aaa", .want = "ravine-secret-0000000000000001" },
     }) |case| {
         for (case.values, 1..) |value, i| try v.put(@fromBackingInt(i), value);
         defer for (1..case.values.len + 1) |i| v.remove(@fromBackingInt(i));
@@ -744,7 +744,7 @@ test "an orphan is searched for, named by no secret, kept once, and never erased
     try std.testing.expectEqual(@as(usize, 0), v.count());
     const r = try v.redact(std.testing.allocator, "a of-a-lost-history b");
     defer std.testing.allocator.free(r);
-    try std.testing.expectEqualStrings("a ravine-secret-0 b", r);
+    try std.testing.expectEqualStrings("a ravine-secret-0000000000000000 b", r);
     v.erase(@fromBackingInt(0));
     v.remove(@fromBackingInt(0));
     try std.testing.expectEqual(@as(usize, 1), v.searched());

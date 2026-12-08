@@ -596,7 +596,7 @@ private struct SecretRowView: View {
         let free = store.peerComputers.filter { !attached.contains($0.id) }
         // The history this row is drawn in: what it picks and sends names things of it only.
         let history = store.projection?.history
-        let placeholder = "ravine-secret-\(secret.id)"
+        let placeholder = String(format: "ravine-secret-%016llx", secret.id)
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {

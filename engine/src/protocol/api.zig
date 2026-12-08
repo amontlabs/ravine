@@ -730,12 +730,13 @@ pub const Reply = union(enum(u8)) {
     refused: ErrorCode = 2,
 };
 
-/// The placeholder a computer sees in place of an attached secret. It names the secret and is not
-/// secret itself.
+/// The placeholder a computer sees in place of an attached secret. It names the secret with a
+/// fixed 16-hex-digit width so no placeholder is ever a substring of another (`swap.zig`) and is
+/// not secret itself.
 pub fn placeholder(secret: SecretId) Placeholder {
     var out: Placeholder = .{};
-    const written = std.fmt.bufPrint(&out.bytes, "ravine-secret-{d}", .{@backingInt(secret)}) catch |err| switch (err) {
-        // 40 bytes hold the prefix and any u64.
+    const written = std.fmt.bufPrint(&out.bytes, "ravine-secret-{x:0>16}", .{@backingInt(secret)}) catch |err| switch (err) {
+        // 40 bytes hold the 14-byte prefix and 16 hex digits.
         error.NoSpaceLeft => return out,
     };
     out.len = @intCast(written.len);
