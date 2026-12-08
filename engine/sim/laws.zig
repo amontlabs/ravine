@@ -137,9 +137,13 @@ pub const bounds = struct {
     /// takes its save then does its work, and a bound callback port then opens its link, so
     /// each operation under way needs at most two.
     pub const drain_answers: usize = 2 * limits.operations;
-    /// Ticks of the clock until no link is pending: the jump past the links' time, then one per
-    /// `link_expiries_per_tick` links still due.
-    pub const expiry_ticks: usize = (limits.links + limits.link_expiries_per_tick - 1) / limits.link_expiries_per_tick + 1;
+    /// Ticks of the clock until no link is pending and no due one-shot port is still open: each
+    /// tick expires up to `link_expiries_per_tick` links and starts closing up to
+    /// `effects_per_input_max` due one-shot ports.
+    pub const expiry_ticks: usize = @max(
+        (limits.links + limits.link_expiries_per_tick - 1) / limits.link_expiries_per_tick,
+        (limits.ports + limits.effects_per_input_max - 1) / limits.effects_per_input_max,
+    ) + 1;
     /// Reads of the ring until a client holds the last event: a start from the whole state, then
     /// reads that each hand out at least one whole input.
     pub const follow_reads: usize = limits.events / (limits.read_events_max - limits.events_per_input_max + 1) + 2;
