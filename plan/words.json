@@ -198,5 +198,9 @@
   {
     "word": "receipt",
     "means": "The unopinionated account of what happened from an ancestor checkpoint to a descendant checkpoint on the same computer or a fork, made from the record and checkpoint diffs."
+  },
+  {
+    "word": "refusal",
+    "means": "What comes back to a computer when Ravine refuses a request: denied, or not answered."
   }
 ]
