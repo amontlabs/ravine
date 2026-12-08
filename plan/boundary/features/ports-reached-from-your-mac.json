@@ -4,7 +4,7 @@
   "needs": [
     "channel-list",
     "open-limited-or-closed",
-    "computers-main-on-a-mac",
+    "computers-linux-main-on-a-mac",
     "network-stack"
   ],
   "suggest": {

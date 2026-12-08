@@ -4,7 +4,7 @@
   "needs": [
     "files-through-a-channel",
     "device-not-shared",
-    "computers-main-on-a-mac"
+    "computers-linux-main-on-a-mac"
   ],
   "keeps": [
     "nothing-shared-from-your-device"
