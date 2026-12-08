@@ -1,0 +1,13 @@
+{
+  "asks": "Which parts of an extension does Ravine read directly without making a computer?",
+  "answer": "Four declarative parts of an extension run directly inside Ravine with no computer, no WebAssembly runtime and no untrusted code executed: presets (host lists, traffic-reading defaults and secret templates that prefill UI forms), reading maps (fixed-memory, loop-free extraction tables over Ravine's own wire grammars), rules (allow, hold or deny checks on extracted items, shown at import), and panel projections (summary and table layouts over recorded items drawn with Ravine's own UI components). Because every part is plain readable data, Ravine computes the extension's memory per stream, the fields it reads and its worst-case grants at import time. An extension that executes any arbitrary program still ships its own computer (`extension-ships-a-computer`), and may use a declarative reading map in the same manifest to wake its computer only on matching requests.",
+  "needs": [
+    "extension-manifest",
+    "extension-ships-a-computer",
+    "shipped-extensions-use-the-manifest"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Keeps extension-ships-a-computer intact while avoiding a Linux VM or WebAssembly runtime for presets, traffic decoding, request rules and UI panels."
+  }
+}

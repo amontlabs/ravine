@@ -1,0 +1,20 @@
+{
+  "name": "Extension manifest, presets and rule packs",
+  "what": "Load, inspect, enable and remove readable data-only extensions with no computer created. Before enabling an extension, Ravine shows every preset, host, traffic-reading default and rule it brings; importing changes nothing until you enable it. Built-in preset packs (such as Anthropic, OpenAI, Google, GitHub, npm and PyPI) ship using this exact manifest and prefill the Add Host and Add Secret forms in the app and command line.",
+  "needs": [
+    "explicit-hosts-and-reading",
+    "allow-hold-or-deny",
+    "declarative-extensions-need-no-computer",
+    "what-ships-with-ravine",
+    "shipped-as-readable-files",
+    "rule-sets",
+    "rule-set-shows-grants"
+  ],
+  "keeps": [
+    "importing-changes-nothing"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Ships the foundation of the extension system and replaces hardcoded host groups right away, without waiting for full VM-based extensions or user recipes."
+  }
+}

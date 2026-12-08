@@ -1,0 +1,19 @@
+{
+  "name": "Explicit hosts and traffic reading",
+  "what": "Remove hardcoded model-provider hostnames from the boundary's reachability and automatic decryption. Each computer holds one explicit host list where whether a host is allowed (in limited mode) and whether Ravine reads its encrypted traffic (off by default in every mode, including open) are separate and visible. In limited mode, read hosts and attached-secret hosts never bypass the allowlist. Attaching a secret explicitly asks you to turn on reading for its host (and allowing it in limited mode, or warns you when closed).",
+  "needs": [
+    "open-limited-or-closed",
+    "secrets-held-outside",
+    "network-modes-v4",
+    "ending-the-encrypted-connection-v3"
+  ],
+  "keeps": [
+    "record-shows-what-was-sent",
+    "denied-attempts-are-recorded",
+    "secret-value-never-inside"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Fixes the allowlist bypass in limited mode and clears hardcoded vendor hosts out of the boundary before rules and extensions build on top."
+  }
+}

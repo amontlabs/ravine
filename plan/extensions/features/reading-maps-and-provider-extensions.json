@@ -1,0 +1,18 @@
+{
+  "name": "Reading maps, data panels and shipped AI provider extensions",
+  "what": "Build the zero-allocation, loop-free reading-map engine in the boundary over Ravine's existing streaming JSON, SSE and WebSocket readers, together with engine-side declarative panel projections for the Mac app and command line. Port Anthropic, OpenAI (Responses and Chat) and Google Gemini into shipped readable extensions — verified byte-for-byte against the existing decoder test and fuzz corpus before removing the hardcoded decoders and provider tool lists from core — with configurable rules per provider tool (such as allowing web_search while holding web_fetch) and data-driven Traffic panels.",
+  "needs": [
+    "extension-manifest-and-presets",
+    "held-requests-and-asks",
+    "grammars-in-core-vocabularies-in-extensions"
+  ],
+  "keeps": [
+    "no-silent-change-to-traffic",
+    "importing-changes-nothing",
+    "deny-beats-hold-beats-allow"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Proves the extension architecture on Ravine's real AI traffic immediately, removes all hardcoded provider code from core, and unlocks configurable provider-tool rules and custom data panels with zero VMs."
+  }
+}

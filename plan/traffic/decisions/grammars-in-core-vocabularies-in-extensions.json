@@ -1,0 +1,16 @@
+{
+  "asks": "How does the boundary decode decrypted traffic without provider-specific code in core?",
+  "answer": "Ravine's core holds only generic, fuzzed, zero-allocation streaming wire grammars (JSON, SSE, WebSocket messages, URL-encoded forms, Git `pkt-line`, GraphQL) with no vendor hostnames or provider tool lists. Extensions ship plain, readable reading maps that declare which paths in a grammar's parse to extract into typed items, compiled at load time into a loop-free, fixed-memory table (about 2–4 KB per stream) that runs in a single pass alongside Ravine's tokenizer. Duplicate keys, unexpected value types and truncated strings automatically mark an extracted slot unclear so rules fail closed without each extension author re-implementing parsing defenses. Shipped AI provider extensions (Anthropic, OpenAI, Google) use this exact mechanism — replacing the hardcoded decoders and provider tool lists in core — so users can allow, hold or deny individual provider-run tools (such as allowing `web_search` while holding `web_fetch`) through ordinary rules shown at import. On traffic Ravine does not read, Ravine cannot inspect these tools and says so.",
+  "needs": [
+    "declarative-extensions-need-no-computer",
+    "ending-the-encrypted-connection-v3"
+  ],
+  "replaces": [
+    "adapters-follow-formats",
+    "tools-the-provider-runs"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Moves all provider-specific hosts, tool lists and format vocabularies out of core into readable extensions with zero untrusted code on the traffic path and configurable rules per provider tool."
+  }
+}

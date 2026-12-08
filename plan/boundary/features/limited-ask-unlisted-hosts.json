@@ -1,0 +1,20 @@
+{
+  "name": "Limited mode: ask on unlisted hosts",
+  "what": "In limited mode, you can switch unlisted hosts between immediate refusal (best when away) and holding for your answer. Unlisted hosts arriving together group into one open ask per computer with four actions: Allow once (this connection or request), Allow & add (add the host to the computer's allowlist), Deny (refuse this attempt), and Always deny (persistently refuse noisy background hosts). To keep unlisted names from leaving the Mac in DNS lookups while held, Ravine's resolver returns a local placeholder address and resolves the real host upstream only if you approve. Asks stay open past short client timeouts so a late Allow & add lets the next retry pass.",
+  "needs": [
+    "explicit-hosts-and-reading",
+    "allow-hold-or-deny",
+    "held-requests-and-asks",
+    "asks-for-a-burst",
+    "name-lookups"
+  ],
+  "keeps": [
+    "deny-beats-hold-beats-allow",
+    "denied-attempts-are-recorded",
+    "record-shows-what-was-sent"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Lets a limited computer grow its allowlist interactively as real work hits new hosts instead of failing repeatedly and pushing users to open mode."
+  }
+}
