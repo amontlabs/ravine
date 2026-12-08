@@ -999,6 +999,8 @@ test "fuzz: validation of a call's body, a host, a URL a program asked to open, 
     try entry(&corpus, try api.encodeToBuffer(api.SealedRequest, &sealed_req, &out));
     sealed_req.call = .{ .network = .{ .allow_host = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("pypi.org") } } };
     try entry(&corpus, try api.encodeToBuffer(api.SealedRequest, &sealed_req, &out));
+    sealed_req.call = .{ .network = .{ .read_host = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("api.anthropic.com") } } };
+    try entry(&corpus, try api.encodeToBuffer(api.SealedRequest, &sealed_req, &out));
     for ([_][]const u8{ "https://login.example.com/cb?code=1", "http://a", "https://", "https://a b", "ftp://a", "https://a\x7f" }) |u| try entry(&corpus, u);
     for (host_spellings) |h| try entry(&corpus, h);
     try testing.fuzz({}, fuzzValidate, .{ .corpus = corpus.items });

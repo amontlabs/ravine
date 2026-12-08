@@ -404,11 +404,13 @@ pub const specs = [_]Spec{
     .{
         .action = .secrets_attach,
         .kind = "granting",
-        .about = "Attaches a secret to a computer, under an environment variable. The computer sees a placeholder there, never the value: Ravine puts the value in place of the placeholder on the way to the secret's hosts.",
+        .about = "Attaches a secret to a computer, under an environment variable. The computer sees a placeholder there, never the value: Ravine puts the value in place of the placeholder on the way to the secret's hosts whose traffic it reads. Neither reading nor allowing a host is turned on unless you pass --read or --allow; what the hosts still need is said on standard error.",
         .params = &.{
             arg("secret", .{ .id = .secret }, "The secret's id."),
             computer,
             textArg("env_var", api.EnvVar.capacity, .env_var, "The environment variable that holds the placeholder: uppercase letters, digits and _, not starting with a digit."),
+            on("read", "Turns reading on for each of the secret's hosts the computer does not read yet, before the secret is attached: Ravine puts the value in place only in traffic it reads."),
+            on("allow", "Allows each of the secret's hosts a limited computer does not allow yet, before the secret is attached."),
         },
         .shape = .accepted,
         .refusals = &.{ .unknown_secret, .unknown_computer, .invalid_input },

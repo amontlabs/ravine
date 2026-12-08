@@ -111,6 +111,7 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .engine_follow => follow(s, p),
         .engine_stop => stopEngine(s, p),
         .secrets_add => secretsAdd(s, p),
+        .secrets_attach => secretsAttach(s, p),
         .record_query => recordQuery(s, p),
         .record_opinions => recordOpinions(s, p),
         .receipts_get => receiptsGet(s, p),
@@ -132,7 +133,6 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .network_unread_host,
         .network_list_hosts,
         .secrets_list,
-        .secrets_attach,
         .secrets_detach,
         .secrets_delete,
         .checkpoints_create,
@@ -734,6 +734,119 @@ fn destPath(buf: *sys.PathBuf, cwd: ?[]const u8, given: []const u8) Dest {
         error.NameTooLong => return .too_long,
     };
     return .{ .ok = out };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Attaching a secret
+// ---------------------------------------------------------------------------------------------
+
+/// How long `secrets attach` waits for each host it allows or reads to be in force.
+const in_force_ms: u64 = 30_000;
+
+/// `secrets attach`: with `--allow` and `--read`, each of the secret's hosts the computer does not
+/// allow (when limited) or read yet is allowed, then read, and each change is waited for before
+/// the next is asked: a change of policy is written whole, so one asked while another is under
+/// way could leave it out. The secret is attached last. Without them nothing but the attach
+/// changes, and what the hosts still need is said on standard error.
+fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
+    const world = s.world;
+    const secret: api.SecretId = @fromBackingInt(p.number(.secrets_attach, "secret"));
+    const computer: api.ComputerId = @fromBackingInt(p.number(.secrets_attach, "computer"));
+    const env_var = api.EnvVar.init(p.text(.secrets_attach, "env_var")) catch |err| switch (err) {
+        error.TooLong => return notTaken(.secrets_attach, .invalid_input),
+    };
+    const attach: api.MutationCall = .{ .secrets = .{ .attach = .{ .secret = secret, .computer = computer, .env_var = env_var } } };
+    if ((try s.calls()).refusedBeforeSending(&attach)) |code| return notTaken(.secrets_attach, code);
+    const f = try Follower.open(world.gpa, s.data, world.client);
+    defer f.close();
+    // An unknown secret or computer: the engine refuses the attach by its name.
+    const hosts = if (secretRow(f.view(), secret)) |row| row.hosts else return mutate(s, .secrets_attach, &attach);
+    const before = computerRow(f.view(), computer) orelse return mutate(s, .secrets_attach, &attach);
+    const limited = before.network_mode == .limited;
+    if (p.isOn(.secrets_attach, "allow") and limited) for (hosts.constSlice()) |*h| {
+        if (listed(&before.hosts, h)) continue;
+        if (try inForce(s, f, &.{ .network = .{ .allow_host = .{ .computer = computer, .host = h.* } } })) |bad| return bad;
+    };
+    if (p.isOn(.secrets_attach, "read")) for (hosts.constSlice()) |*h| {
+        if (listed(&before.read_hosts, h)) continue;
+        if (try inForce(s, f, &.{ .network = .{ .read_host = .{ .computer = computer, .host = h.* } } })) |bad| return bad;
+    };
+    if (try mutate(s, .secrets_attach, &attach)) |bad| return bad;
+    if (s.json) return null;
+    const now = computerRow(f.view(), computer) orelse return null;
+    const id = @backingInt(computer);
+    switch (now.network_mode) {
+        .closed => try world.err.print("Computer {d}'s network is closed: the secret is sent to no host until you open or limit it.\n", .{id}),
+        .open, .limited => {},
+    }
+    for (hosts.constSlice()) |*h| {
+        if (now.network_mode == .limited and !listed(&now.hosts, h)) {
+            try world.err.print("Computer {d} does not allow {s}: run `ravine network allow-host {d} {s}`, or attach with --allow.\n", .{ id, h.slice(), id, h.slice() });
+        }
+        if (!listed(&now.read_hosts, h)) {
+            try world.err.print("Ravine does not read computer {d}'s traffic to {s}, so the secret is not put in place there: run `ravine network read-host {d} {s}`, or attach with --read.\n", .{ id, h.slice(), id, h.slice() });
+        }
+    }
+    return null;
+}
+
+/// Asks for `c`, prints what was accepted, and waits until its operation ends: null once it is
+/// in force or nothing had to change.
+fn inForce(s: *Session, f: *Follower, c: *const api.MutationCall) RunError!?Failure {
+    const cl = try s.calls();
+    const reply = try cl.call(c);
+    const op = switch (reply) {
+        .refused => |code| return .{ .refused = code },
+        .accepted => |*a| blk: {
+            if (s.json) try jsonl.line(s.world.out, api.Accepted, a) else try text.writeAccepted(s.world.out, a);
+            break :blk switch (a.*) {
+                .unchanged => return null,
+                .op => |op| op,
+                .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port => return error.ProtocolViolation,
+            };
+        },
+    };
+    const start = sys.tryAwakeNs() catch |err| switch (err) {
+        error.ClockFailed => return .clock_failed,
+    };
+    while (true) {
+        const now = sys.tryAwakeNs() catch |err| switch (err) {
+            error.ClockFailed => return .clock_failed,
+        };
+        if (now - start >= in_force_ms * std.time.ns_per_ms) return .outcome_unknown;
+        switch (try f.poll(@intCast(look_ms))) {
+            .none => {},
+            .events => for (f.applied.items) |*record| switch (record.event) {
+                .operation_finished => |e| if (e.op == op) return switch (e.outcome) {
+                    .done => null,
+                    .failed => |code| .{ .refused = code },
+                },
+                else => {},
+            },
+            // What happened meanwhile is not known: whether it ended is read from the state.
+            .resynced => if (!operationUnderWay(f.view(), op)) return .outcome_unknown,
+        }
+    }
+}
+
+fn secretRow(view: *const Projection, id: api.SecretId) ?*const api.SecretRow {
+    for (view.secrets.constSlice()) |*row| if (row.id == id) return row;
+    return null;
+}
+
+fn computerRow(view: *const Projection, id: api.ComputerId) ?*const api.ComputerRow {
+    for (view.computers.constSlice()) |*row| if (row.id == id) return row;
+    return null;
+}
+
+fn operationUnderWay(view: *const Projection, id: api.OperationId) bool {
+    for (view.operations.constSlice()) |*row| if (row.id == id) return true;
+    return false;
+}
+
+fn listed(list: *const api.List(api.Host, 64), host: *const api.Host) bool {
+    for (list.constSlice()) |*h| if (h.eql(host)) return true;
+    return false;
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -404,6 +404,19 @@ const Live = struct {
         return self.arena.dupe(u8, ran.out);
     }
 
+    /// Runs `group name args...` as text, which must exit 0, and returns what it printed on its
+    /// standard output and error.
+    fn textErr(self: *const Live, group: []const u8, name: []const u8, args: []const []const u8) !struct { out: []const u8, err: []const u8 } {
+        var full: std.ArrayList([]const u8) = .empty;
+        defer full.deinit(gpa);
+        try full.appendSlice(gpa, &.{ group, name });
+        try full.appendSlice(gpa, args);
+        const ran = try runIn(self.data, full.items, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        return .{ .out = try self.arena.dupe(u8, ran.out), .err = try self.arena.dupe(u8, ran.err) };
+    }
+
     /// Runs `group name args...` with and without `--json`: both are refused with `code`, exit
     /// 1, and with `--json` the error is one line that holds to its schema.
     fn refused(self: *const Live, group: []const u8, name: []const u8, args: []const []const u8, code: api.ErrorCode) !void {
@@ -636,6 +649,49 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try testing.expectEqual(@as(usize, 1), secrets.len);
     try testing.expectEqual(main, secrets[0].get("attached_computers").?.array.items[0].integer);
     try expectLacks(try live.text("secrets", "list", &.{}), "tok_");
+    // Attaching turns on nothing it is not told to. As text it says what the secret's host still
+    // needs: on a closed computer, that nothing is sent at all.
+    _ = try live.one("secrets", "detach", &.{ secret, m });
+    try support.waitIdle(d);
+    const closed_attach = try live.textErr("secrets", "attach", &.{ secret, m, "GITHUB_TOKEN" });
+    try expectHolds(closed_attach.err, "network is closed");
+    try expectHolds(closed_attach.err, "network read-host");
+    try expectLacks(closed_attach.err, "allow-host");
+    try support.waitIdle(d);
+    _ = try live.one("secrets", "detach", &.{ secret, m });
+    _ = try live.one("network", "set_mode", &.{ m, "limited" });
+    try support.waitIdle(d);
+    const plain = try live.textErr("secrets", "attach", &.{ secret, m, "GITHUB_TOKEN" });
+    try expectHolds(plain.err, "does not allow api.github.com");
+    try expectHolds(plain.err, "ravine network read-host");
+    try support.waitIdle(d);
+    const untouched = try live.one("network", "list_hosts", &.{m});
+    try testing.expectEqual(@as(usize, 0), untouched.get("allowed").?.array.items.len);
+    try testing.expectEqual(@as(usize, 0), untouched.get("read").?.array.items.len);
+    _ = try live.one("secrets", "detach", &.{ secret, m });
+    try support.waitIdle(d);
+    // With --allow and --read, the host is allowed, then read, each in force before the attach.
+    const both = try live.lines("secrets", "attach", &.{ secret, m, "GITHUB_TOKEN", "--allow", "--read" });
+    try testing.expectEqual(@as(usize, 3), both.len);
+    try testing.expectEqualStrings("op", str(both[0], "kind"));
+    try testing.expectEqualStrings("op", str(both[1], "kind"));
+    try testing.expectEqualStrings("attachment", str(both[2], "kind"));
+    try support.waitIdle(d);
+    const opened = try live.one("network", "list_hosts", &.{m});
+    try testing.expectEqualStrings("api.github.com", opened.get("allowed").?.array.items[0].string);
+    try testing.expectEqualStrings("api.github.com", opened.get("read").?.array.items[0].string);
+    try expectHolds(try live.text("network", "list_hosts", &.{m}), "read");
+    // Reading is its own setting: read again changes nothing, unread leaves the host allowed.
+    try testing.expectEqualStrings("unchanged", str(try live.one("network", "read-host", &.{ m, "api.github.com" }), "kind"));
+    try testing.expectEqualStrings("op", str(try live.one("network", "unread-host", &.{ m, "api.github.com" }), "kind"));
+    try support.waitIdle(d);
+    const unread = try live.one("network", "list_hosts", &.{m});
+    try testing.expectEqual(@as(usize, 0), unread.get("read").?.array.items.len);
+    try testing.expectEqualStrings("api.github.com", unread.get("allowed").?.array.items[0].string);
+    try refusedUnsent(&live, "network", "read_host", &.{ m, "localhost" }, "localhost", .invalid_host);
+    _ = try live.one("network", "revoke_host", &.{ m, "api.github.com" });
+    _ = try live.one("network", "set_mode", &.{ m, "closed" });
+    try support.waitIdle(d);
     _ = try live.one("secrets", "detach", &.{ secret, m });
     try support.waitIdle(d);
     try live.refused("secrets", "detach", &.{ secret, m }, .invalid_input);
