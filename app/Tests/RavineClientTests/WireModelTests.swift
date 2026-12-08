@@ -44,9 +44,9 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         let p = try RavineJSON.decode(RavineProjection.self, from: json("""
         {"v":3,"history":"0000000000000000000000000000abcd","seq":40,
          "computers":[{"id":1,"name":"main","state":"running","network_mode":"limited",
-           "last_checkpoint":3,"parent_computer":null,"parent_checkpoint":null,"op":7,"hosts":["api.github.com","pypi.org"]},
+           "last_checkpoint":3,"parent_computer":null,"parent_checkpoint":null,"op":7,"hosts":["api.github.com","pypi.org"],"read_hosts":["api.github.com"]},
           {"id":2,"name":"try","state":"setting_up","network_mode":"closed",
-           "last_checkpoint":null,"parent_computer":1,"parent_checkpoint":3,"op":null,"hosts":[]}],
+           "last_checkpoint":null,"parent_computer":1,"parent_checkpoint":3,"op":null,"hosts":[],"read_hosts":[]}],
          "secrets":[{"id":4,"name":"github","hosts":["api.github.com"]}],
          "attachments":[{"secret":4,"computer":1,"env_var":"GITHUB_TOKEN"}],
          "links":[{"id":5,"computer":1,"url":"https://github.com/login","callback_port":50946,"requested_awake_ns":1200}],
@@ -55,6 +55,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         """))
         #expect(p.computers[0].networkMode == .limited)
         #expect(p.computers[0].op == 7)
+        #expect(p.computers[0].readHosts == ["api.github.com"] && p.computers[1].readHosts.isEmpty)
         #expect(p.computers[0].parentComputer == nil && p.computers[0].parentCheckpoint == nil)
         #expect(p.computers[1].state == .settingUp && p.computers[1].parentComputer == 1 && p.computers[1].parentCheckpoint == 3)
         #expect(p.attachments == [AttachmentRow(secret: 4, computer: 1, envVar: "GITHUB_TOKEN")])
@@ -134,6 +135,8 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         (#"{"kind":"network_mode","data":{"computer":2,"mode":"limited"}}"#, .networkMode(computer: 2, mode: .limited)),
         (#"{"kind":"host_allowed","data":{"computer":2,"host":"pypi.org"}}"#, .hostAllowed(computer: 2, host: "pypi.org")),
         (#"{"kind":"host_revoked","data":{"computer":2,"host":"pypi.org"}}"#, .hostRevoked(computer: 2, host: "pypi.org")),
+        (#"{"kind":"host_read","data":{"computer":2,"host":"pypi.org"}}"#, .hostRead(computer: 2, host: "pypi.org")),
+        (#"{"kind":"host_unread","data":{"computer":2,"host":"pypi.org"}}"#, .hostUnread(computer: 2, host: "pypi.org")),
         (#"{"kind":"secret_added","data":{"secret":1,"name":"github"}}"#, .secretAdded(secret: 1, name: "github")),
         (#"{"kind":"secret_host","data":{"secret":1,"host":"api.github.com"}}"#, .secretHost(secret: 1, host: "api.github.com")),
         (#"{"kind":"secret_attached","data":{"secret":1,"computer":2,"env_var":"GITHUB_TOKEN"}}"#, .secretAttached(AttachmentRow(secret: 1, computer: 2, envVar: "GITHUB_TOKEN"))),
@@ -250,7 +253,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
     @Test func aParentIsBothFieldsOrNeither() throws {
         for (computer, checkpoint) in [("1", "null"), ("null", "4")] {
             let parent = #""parent_computer":\#(computer),"parent_checkpoint":\#(checkpoint)"#
-            let row = #"{"v":3,"id":2,"name":"b","state":"stopped","network_mode":"closed","last_checkpoint":null,\#(parent),"op":null,"hosts":[]}"#
+            let row = #"{"v":3,"id":2,"name":"b","state":"stopped","network_mode":"closed","last_checkpoint":null,\#(parent),"op":null,"hosts":[],"read_hosts":[]}"#
             #expect(throws: RavineError.self, "\(parent)") { try RavineJSON.decode(ComputerRow.self, from: json(row)) }
             let summary = #"{"v":3,"id":2,"name":"b","state":"stopped","network_mode":"closed","ssh_alias":"ravine-b","last_checkpoint":null,\#(parent),"op":null}"#
             #expect(throws: RavineError.self, "\(parent)") { try RavineJSON.decode(ComputerSummary.self, from: json(summary)) }
@@ -274,8 +277,9 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         let ssh = try RavineJSON.decode(SshInfo.self, from: json(#"{"v":3,"ssh_alias":"ravine-main","user":"agent","config_installed":false,"ssh_command":"ssh ravine-main"}"#))
         #expect(ssh == SshInfo(sshAlias: "ravine-main", user: "agent", configInstalled: false, sshCommand: "ssh ravine-main"))
 
-        let hosts = try RavineJSON.decode(HostLists.self, from: json(#"{"v":3,"allowed":["pypi.org"],"seen":["pypi.org","evil.example"],"denied":["evil.example"]}"#))
+        let hosts = try RavineJSON.decode(HostLists.self, from: json(#"{"v":3,"allowed":["pypi.org"],"read":["pypi.org"],"seen":["pypi.org","evil.example"],"denied":["evil.example"]}"#))
         #expect(hosts.denied == ["evil.example"] && hosts.seen.count == 2)
+        #expect(hosts.read == ["pypi.org"])
 
         let secrets = try RavineJSON.rows(SecretSummary.self, from: json(#"{"v":3,"rows":[{"id":3,"name":"npm","allowed_hosts":["registry.npmjs.org"],"attached_computers":[1,2]}]}"#))
         #expect(secrets.first?.attachedComputers == [1, 2])

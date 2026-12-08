@@ -21,7 +21,8 @@ public enum ActionKey: Hashable, Sendable {
     case newComputer(name: String)
     /// `setNetworkMode`.
     case networkMode(computer: UInt64)
-    /// `allowHost` and `revokeHost`.
+    /// `allowHost`, `revokeHost`, `readHost` and `unreadHost`: one at a time per host, as each
+    /// writes the computer's whole policy.
     case host(computer: UInt64, host: String)
     /// `addSecret`: the secret it makes, by its name.
     case newSecret(name: String)
@@ -89,6 +90,8 @@ public enum GhostIntent: Equatable, Sendable {
     case setNetworkMode(NetworkMode)
     case allowHost(String)
     case revokeHost(String)
+    case readHost(String)
+    case unreadHost(String)
     case openPort(guestPort: UInt16, kind: PortKind)
     case closePort(guestPort: UInt16)
     case attachSecret(secretId: UInt64, envVar: String)

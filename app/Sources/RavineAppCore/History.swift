@@ -40,6 +40,8 @@ public struct HistoryRevertAction: Hashable, Sendable {
     public enum Call: Hashable, Sendable {
         case restoreCheckpoint(computer: UInt64, checkpoint: UInt64)
         case revokeHost(computer: UInt64, host: String)
+        case readHost(computer: UInt64, host: String)
+        case unreadHost(computer: UInt64, host: String)
         case setNetworkMode(computer: UInt64, mode: NetworkMode)
         case detachSecret(secret: UInt64, computer: UInt64)
     }
@@ -56,6 +58,8 @@ public struct HistoryRevertAction: Hashable, Sendable {
         switch call {
         case .restoreCheckpoint(let c, let cp): .restoreCheckpoint(computer: c, checkpoint: cp)
         case .revokeHost(let c, let host): .revokeHost(computer: c, host: host)
+        case .readHost(let c, let host): .readHost(computer: c, host: host)
+        case .unreadHost(let c, let host): .unreadHost(computer: c, host: host)
         case .setNetworkMode(let c, let mode): .setNetworkMode(computer: c, mode: mode)
         case .detachSecret(let s, let c): .detachSecret(secret: s, computer: c)
         }
@@ -65,6 +69,8 @@ public struct HistoryRevertAction: Hashable, Sendable {
         switch call {
         case .restoreCheckpoint(_, let cp): "Restore #\(cp)"
         case .revokeHost: "Revoke"
+        case .readHost: "Turn reading on"
+        case .unreadHost: "Turn reading off"
         case .setNetworkMode(_, let mode): "Set back to \(mode.rawValue)"
         case .detachSecret: "Detach"
         }
@@ -283,6 +289,17 @@ public enum HistoryBuilder {
                 return make(.boundary, c, "Allowed \(host) on \(name(c))", still ? revert(.revokeHost(computer: c, host: host)) : nil)
             case .hostRevoked(let c, let host):
                 return make(.boundary, c, "Revoked \(host) on \(name(c))")
+            case .hostRead(let c, let host):
+                let still = projection?.computer(c)?.readHosts.contains(host) ?? false
+                return make(
+                    .boundary, c, "Turned reading on for \(host) on \(name(c))",
+                    still ? revert(.unreadHost(computer: c, host: host)) : nil)
+            case .hostUnread(let c, let host):
+                let present = projection?.computer(c) != nil
+                let unread = present && !(projection?.computer(c)?.readHosts.contains(host) ?? true)
+                return make(
+                    .boundary, c, "Turned reading off for \(host) on \(name(c))",
+                    unread ? revert(.readHost(computer: c, host: host)) : nil)
             case .secretAdded(let s, let n):
                 secretNames[s] = n
                 return make(.boundary, nil, "Added secret \(n)")

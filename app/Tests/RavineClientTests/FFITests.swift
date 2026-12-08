@@ -50,6 +50,8 @@ import Testing
         ("ravine_network_set_mode", { _ = try $0.networkSetMode(computer: 1, mode: .limited) }),
         ("ravine_network_allow_host", { _ = try $0.networkAllowHost(computer: 1, host: "pypi.org") }),
         ("ravine_network_revoke_host", { _ = try $0.networkRevokeHost(computer: 1, host: "pypi.org") }),
+        ("ravine_network_read_host", { _ = try $0.networkReadHost(computer: 1, host: "pypi.org") }),
+        ("ravine_network_unread_host", { _ = try $0.networkUnreadHost(computer: 1, host: "pypi.org") }),
         ("ravine_network_list_hosts", { _ = try $0.networkListHosts(computer: 1) }),
         ("ravine_secrets_add", { _ = try $0.secretsAdd(name: "github", allowedHosts: ["api.github.com"], value: SecretBytes(copying: Array("v".utf8))) }),
         ("ravine_secrets_list", { _ = try $0.secretsList() }),
@@ -135,7 +137,7 @@ import Testing
                     #expect(FFI.code { try call(client) } == .handleClosed, "\(name) on closed \(raw)")
                 }
             }
-            #expect(FFI.everyCall.count == 44)
+            #expect(FFI.everyCall.count == 46)
             FFI.stopClean()
         }
 
@@ -155,6 +157,8 @@ import Testing
             #expect(FFI.code { _ = try client.checkpointsFork(computer: 1, checkpoint: 1, name: String(repeating: "n", count: 33)) } == .invalidInput)
             #expect(FFI.code { _ = try client.networkAllowHost(computer: 1, host: String(repeating: "h", count: 254)) } == .invalidHost)
             #expect(FFI.code { _ = try client.networkRevokeHost(computer: 1, host: String(repeating: "h", count: 254)) } == .invalidHost)
+            #expect(FFI.code { _ = try client.networkReadHost(computer: 1, host: String(repeating: "h", count: 254)) } == .invalidHost)
+            #expect(FFI.code { _ = try client.networkUnreadHost(computer: 1, host: String(repeating: "h", count: 254)) } == .invalidHost)
             #expect(FFI.code { _ = try client.secretsAttach(secret: 1, computer: 1, envVar: String(repeating: "E", count: 64)) } == .invalidInput)
             #expect(FFI.code { _ = try client.checkpointsCreate(computer: 1, label: String(repeating: "l", count: 64)) } == .invalidInput)
             #expect(FFI.code { _ = try client.receiptsExport(receipt: 1, format: .bundle, includeRecord: false, includeDiffs: false, destPath: nil) } == .invalidArgument)

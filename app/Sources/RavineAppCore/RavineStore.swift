@@ -140,6 +140,12 @@ public final class RavineStore {
     @ObservationIgnored private var fleetRecorderStatus: EngineStatus?
     /// Every action under way, at most one per key, and how the most recent ones ended.
     public private(set) var actions = ActionStates()
+    /// The sequences of actions sent one at a time, the most recent `sequenceCapacity` of them.
+    public private(set) var sequences: [SequenceID: ActionSequence] = [:]
+    @ObservationIgnored private var sequenceSteps: [SequenceID: SequenceSteps] = [:]
+    @ObservationIgnored private var lastSequenceId: UInt64 = 0
+    /// How many sequences are kept, the oldest forgotten first.
+    public static let sequenceCapacity = 64
     /// How each operation of this history ended, as `follow` said.
     public private(set) var completedOpsInHistory = CompletedOps()
     /// Live base-image acquisition progress read from `<dataDirectory>/base/status.json` while a
@@ -591,8 +597,8 @@ public final class RavineStore {
             case .operationFinished(let op, let outcome, _):
                 completedOpsInHistory.record(op, outcome)
             case .operationStarted, .sessionRegistered, .sessionEvicted, .callRefused, .computerAdded, .computerState,
-                 .computerDropped, .computerCheckpoint, .networkMode, .hostAllowed, .hostRevoked, .secretAdded,
-                 .secretHost, .secretAttached, .secretDetached, .secretDeleted, .linkRequested, .linkResolved,
+                 .computerDropped, .computerCheckpoint, .networkMode, .hostAllowed, .hostRevoked, .hostRead, .hostUnread,
+                 .secretAdded, .secretHost, .secretAttached, .secretDetached, .secretDeleted, .linkRequested, .linkResolved,
                  .portOpening, .portState, .portClosed, .computerEpochs:
                 break
             }
@@ -861,6 +867,67 @@ public final class RavineStore {
         return .started(id)
     }
 
+    /// Sends `steps` one at a time, in order: each once the one before it ended done, never two
+    /// at once. A step the store does not send, or that ends otherwise, stops the sequence, and
+    /// no step after it is sent. Each step is sent as `submit` sends it, in history `shownIn`.
+    @discardableResult
+    public func submitInOrder(_ steps: [UserAction], history shownIn: String? = nil) -> SequenceID {
+        lastSequenceId += 1
+        let id = SequenceID(value: lastSequenceId)
+        guard let first = steps.first else {
+            keep(ActionSequence(id: id, kinds: [], keys: [], phase: .done))
+            return id
+        }
+        let phase: ActionSequence.Phase = switch submit(first, history: shownIn) {
+        case .started(let action): .running(step: 0, action: action)
+        case .notStarted(let why): .stopped(step: 0, .notStarted(why))
+        }
+        keep(ActionSequence(id: id, kinds: steps.map(\.kind), keys: steps.map(\.key), phase: phase))
+        let rest = Array(steps.dropFirst())
+        if case .running = phase {
+            sequenceSteps[id] = SequenceSteps(history: shownIn, rest: rest)
+        } else {
+            for step in rest { step.discard() }
+        }
+        return id
+    }
+
+    private func keep(_ sequence: ActionSequence) {
+        sequences[sequence.id] = sequence
+        guard sequences.count > Self.sequenceCapacity else { return }
+        // The oldest that is not under way goes first; one under way is kept until it ends.
+        if let oldest = sequences.values.filter({ !$0.isBusy }).map(\.id).min() { sequences[oldest] = nil }
+    }
+
+    /// Moves on the sequence whose step under way is the action that `ended`.
+    private func sequenceStepEnded(_ ended: ActionEnded) {
+        guard let sequence = sequences.values.first(where: {
+            if case .running(_, let action) = $0.phase { return action == ended.id }
+            return false
+        }), case .running(let step, _) = sequence.phase else { return }
+        let id = sequence.id
+        guard case .done = ended.end else {
+            sequences[id]?.phase = .stopped(step: step, .ended(ended.end))
+            for rest in sequenceSteps.removeValue(forKey: id)?.rest ?? [] { rest.discard() }
+            return
+        }
+        guard var steps = sequenceSteps[id], !steps.rest.isEmpty else {
+            sequences[id]?.phase = .done
+            sequenceSteps[id] = nil
+            return
+        }
+        let next = steps.rest.removeFirst()
+        switch submit(next, history: steps.history) {
+        case .started(let action):
+            sequences[id]?.phase = .running(step: step + 1, action: action)
+            sequenceSteps[id] = steps
+        case .notStarted(let why):
+            sequences[id]?.phase = .stopped(step: step + 1, .notStarted(why))
+            for rest in steps.rest { rest.discard() }
+            sequenceSteps[id] = nil
+        }
+    }
+
     /// Sends a revert from History, only if the engine still has the history it was offered in.
     @discardableResult
     public func submitRevert(_ revert: HistoryRevertAction) -> Submission {
@@ -977,6 +1044,7 @@ public final class RavineStore {
         guard case .underWay(let action) = actions[id], let ended = actions.end(id, end) else { return }
         syncBaseImagePolling()
         if actionEnded(ended, from: action.phase) { toasts.push(.warning, UserText.unknownActionOutcome) }
+        sequenceStepEnded(ended)
     }
 
     /// Ends every action under way `unknown`, oldest first: in a new history, or once the store
@@ -991,6 +1059,8 @@ public final class RavineStore {
             if let phase = phases[e.id], actionEnded(e, from: phase) { untold = true }
         }
         if untold { toasts.push(.warning, UserText.unknownActionOutcome) }
+        // Each ended `unknown`: their sequences stop here, before anything else is sent.
+        for e in ended { sequenceStepEnded(e) }
     }
 
     /// What the person is told of an end that came from `phase`: a secret's placeholder once
@@ -1699,7 +1769,8 @@ public final class RavineStore {
                 refresh(.records(e.computer))
             case .computerCheckpoint(let e):
                 refresh(.checkpoints(e.computer))
-            case .hostAllowed(let c, _), .hostRevoked(let c, _), .networkMode(let c, _):
+            case .hostAllowed(let c, _), .hostRevoked(let c, _), .hostRead(let c, _), .hostUnread(let c, _),
+                 .networkMode(let c, _):
                 // Only lists a view asked for are kept fresh.
                 if hostsByComputer[c] != nil { refresh(.hosts(c)) }
             case .secretAdded, .secretDeleted:

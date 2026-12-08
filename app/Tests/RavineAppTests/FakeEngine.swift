@@ -24,6 +24,7 @@ struct FakeState: Hashable, Sendable {
         var parentCheckpoint: UInt64? = nil
         var op: UInt64? = nil
         var hosts: [String] = []
+        var readHosts: [String] = []
     }
 
     struct Secret: Hashable, Sendable {
@@ -189,6 +190,8 @@ final class FakeEngine: @unchecked Sendable {
     private(set) var secretValuesReceived: [String?] = []
     /// Every call of a client that reached the engine, in order: a read's key, or "action".
     private(set) var callOrder: [String] = []
+    /// The kind of every operation started, in order.
+    private(set) var startedKinds: [OperationKind] = []
 
     /// One read a client made.
     struct ReadCall: Hashable {
@@ -616,6 +619,7 @@ final class FakeEngine: @unchecked Sendable {
         finish: @escaping (FakeEngine, OperationOutcome) -> [(RavineEventKind, [String: Any])]
     ) -> UInt64 {
         let op = id()
+        startedKinds.append(kind)
         state.operations.append(.init(id: op, computer: computer, kind: kind))
         if holds, let computer, let i = index(computer) { state.computers[i].op = op }
         running[op] = Running(kind: kind, computer: computer, finish: finish)
@@ -749,6 +753,37 @@ final class FakeEngine: @unchecked Sendable {
             guard outcome == .done, let i = e.index(c), let h = e.state.computers[i].hosts.firstIndex(of: host) else { return [] }
             e.state.computers[i].hosts.remove(at: h)
             return [(.hostRevoked, ["computer": c, "host": host])]
+        }
+        return RavineAcceptedResult(op: op, computer: c)
+    }
+
+    /// Like `allowHost`: in force once the helper confirms, which is when the operation ends.
+    func readHost(_ c: UInt64, _ host: String) throws(RavineError) -> RavineAcceptedResult {
+        let row = try computer(c)
+        guard host.contains(".") else { throw .failed(.invalidHost, message: "") }
+        if row.readHosts.contains(host) { return RavineAcceptedResult() }
+        if running.values.contains(where: { [.allowHost, .revokeHost, .readHost, .unreadHost].contains($0.kind) && $0.computer == c }) {
+            throw .failed(.operationUnderWay, message: "")
+        }
+        let op = start(.readHost, computer: c, holds: false) { e, outcome in
+            guard outcome == .done, let i = e.index(c), !e.state.computers[i].readHosts.contains(host) else { return [] }
+            e.state.computers[i].readHosts.append(host)
+            return [(.hostRead, ["computer": c, "host": host])]
+        }
+        return RavineAcceptedResult(op: op, computer: c)
+    }
+
+    /// Like `revokeHost`: a narrowing, taken off the list once the operation ends.
+    func unreadHost(_ c: UInt64, _ host: String) throws(RavineError) -> RavineAcceptedResult {
+        let row = try computer(c)
+        guard row.readHosts.contains(host) else { return RavineAcceptedResult() }
+        if running.values.contains(where: { [.allowHost, .revokeHost, .readHost, .unreadHost].contains($0.kind) && $0.computer == c }) {
+            throw .failed(.operationUnderWay, message: "")
+        }
+        let op = start(.unreadHost, computer: c, holds: false) { e, outcome in
+            guard outcome == .done, let i = e.index(c), let h = e.state.computers[i].readHosts.firstIndex(of: host) else { return [] }
+            e.state.computers[i].readHosts.remove(at: h)
+            return [(.hostUnread, ["computer": c, "host": host])]
         }
         return RavineAcceptedResult(op: op, computer: c)
     }
@@ -1171,10 +1206,16 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
     func networkRevokeHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult {
         try engine.mutate(self) { e throws(RavineError) in try e.revokeHost(computer, host) }
     }
+    func networkReadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult {
+        try engine.mutate(self) { e throws(RavineError) in try e.readHost(computer, host) }
+    }
+    func networkUnreadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult {
+        try engine.mutate(self) { e throws(RavineError) in try e.unreadHost(computer, host) }
+    }
     func networkListHosts(computer: UInt64) throws(RavineError) -> HostLists {
         try engine.read(self, key: "hosts:\(computer)") { e throws(RavineError) in
             guard let i = e.index(computer) else { throw .failed(.unknownComputer, message: "") }
-            return Wire.decode(HostLists.self, ["allowed": e.state.computers[i].hosts, "seen": [String](), "denied": [String]()] as [String: Any])
+            return Wire.decode(HostLists.self, ["allowed": e.state.computers[i].hosts, "read": e.state.computers[i].readHosts, "seen": [String](), "denied": [String]()] as [String: Any])
         }
     }
 

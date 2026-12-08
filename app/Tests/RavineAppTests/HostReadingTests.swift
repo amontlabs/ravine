@@ -1,0 +1,242 @@
+import Foundation
+import RavineClient
+import Testing
+
+@testable import RavineAppCore
+@testable import RavineAppUI
+
+// Explicit hosts and traffic reading (`explicit-hosts-and-reading`): reading is a setting of
+// its own, nothing is turned on that the person did not tick, and attaching a secret sends what
+// was ticked one step at a time, each once the one before it is done.
+
+@Suite struct AttachNeedsTests {
+    @Test func limitedNeedsAllowingAndReadingOfWhatIsMissing() {
+        let needs = AttachNeeds(
+            secretHosts: ["github.com", "api.github.com"], mode: .limited, allowed: ["github.com"],
+            readHosts: ["api.github.com"])
+        #expect(needs.allow == ["api.github.com"])
+        #expect(needs.read == ["github.com"])
+        #expect(!needs.closed && !needs.isEmpty)
+    }
+
+    @Test func openNeedsOnlyReadingAndAllowsNothing() {
+        let needs = AttachNeeds(secretHosts: ["api.stripe.com"], mode: .open, allowed: [], readHosts: [])
+        #expect(needs.allow.isEmpty)
+        #expect(needs.read == ["api.stripe.com"])
+        #expect(!needs.closed)
+    }
+
+    /// Closed: a warning, and still the box for reading; allowing is not offered, as closed
+    /// reaches no host at all.
+    @Test func closedWarnsAndOffersReadingOnly() {
+        let needs = AttachNeeds(secretHosts: ["api.anthropic.com"], mode: .closed, allowed: [], readHosts: [])
+        #expect(needs.closed)
+        #expect(needs.allow.isEmpty)
+        #expect(needs.read == ["api.anthropic.com"])
+        let read = AttachNeeds(secretHosts: ["api.anthropic.com"], mode: .closed, allowed: [], readHosts: ["api.anthropic.com"])
+        #expect(read.closed && !read.isEmpty, "the closed warning stays when nothing else is needed")
+    }
+
+    @Test func nothingIsNeededWhenEveryHostIsAllowedAndRead() {
+        let needs = AttachNeeds(
+            secretHosts: ["a.example", "a.example"], mode: .limited, allowed: ["a.example"], readHosts: ["a.example"])
+        #expect(needs.isEmpty)
+    }
+
+    /// Allow, then read, then attach; a box left unticked adds no step.
+    @Test func stepsAreAllowThenReadThenAttachAndOnlyWhatWasTicked() {
+        let needs = AttachNeeds(
+            secretHosts: ["github.com", "api.github.com"], mode: .limited, allowed: [], readHosts: [])
+        let all = needs.steps(secret: 4, computer: 1, envVar: "GITHUB_TOKEN", allow: true, read: true)
+        #expect(all.map(\.kind) == [.allowHost, .allowHost, .readHost, .readHost, .attachSecret])
+        #expect(all.map(\.key).prefix(2) == [.host(computer: 1, host: "github.com"), .host(computer: 1, host: "api.github.com")])
+
+        let none = needs.steps(secret: 4, computer: 1, envVar: "GITHUB_TOKEN", allow: false, read: false)
+        #expect(none.map(\.kind) == [.attachSecret], "nothing is turned on without its box")
+
+        let readOnly = needs.steps(secret: 4, computer: 1, envVar: "GITHUB_TOKEN", allow: false, read: true)
+        #expect(readOnly.map(\.kind) == [.readHost, .readHost, .attachSecret])
+    }
+}
+
+@Suite struct HostReadingActionTests {
+    @Test func readAndUnreadShowAsTheirOwnGhosts() {
+        #expect(UserAction.readHost(computer: 1, host: "a.example").ghostIntent == .readHost("a.example"))
+        #expect(UserAction.unreadHost(computer: 1, host: "a.example").ghostIntent == .unreadHost("a.example"))
+        let actions = [
+            ActionUnderWay(
+                id: ActionID(value: 1), key: .host(computer: 1, host: "a.example"), kind: .readHost, connectionId: 1,
+                phase: .sending, intent: .readHost("a.example")),
+            ActionUnderWay(
+                id: ActionID(value: 2), key: .host(computer: 1, host: "b.example"), kind: .unreadHost, connectionId: 1,
+                phase: .sending, intent: .unreadHost("b.example")),
+            ActionUnderWay(
+                id: ActionID(value: 3), key: .host(computer: 2, host: "c.example"), kind: .readHost, connectionId: 1,
+                phase: .sending, intent: .readHost("c.example")),
+        ]
+        let ghosts = BoundaryGhosts(actions: actions, computer: 1, ports: [])
+        #expect(ghosts.reading == ["a.example"])
+        #expect(ghosts.unreading == ["b.example"])
+        #expect(ghosts.allowing.isEmpty)
+    }
+
+    /// Turning reading on is reverted by turning it off, and the other way round, while the
+    /// state shown still has what the entry did.
+    @Test func historyRevertsReadingBothWays() {
+        let h = HistoryTests.h
+        let list: [(RavineEventKind, [String: Any])] = [
+            HistoryTests.added(1, "dev-box", state: "stopped"),
+            (.hostRead, ["computer": 1, "host": "a.example"]),
+            (.hostUnread, ["computer": 1, "host": "b.example"]),
+        ]
+        var p = FakeState(history: h, seq: 3)
+        p.computers = [.init(id: 1, name: "dev-box", state: .stopped, networkMode: .open, readHosts: ["a.example"])]
+        let entries = HistoryTests.build(list, projection: p)
+        #expect(entries[1].title == "Turned reading on for a.example on dev-box")
+        #expect(entries[1].revert == HistoryRevertAction(history: h, call: .unreadHost(computer: 1, host: "a.example")))
+        #expect(entries[2].title == "Turned reading off for b.example on dev-box")
+        #expect(entries[2].revert == HistoryRevertAction(history: h, call: .readHost(computer: 1, host: "b.example")))
+        #expect(entries[1].revert?.action.kind == .unreadHost && entries[2].revert?.action.kind == .readHost)
+
+        // Once the state no longer has what an entry did, it offers nothing.
+        p.computers[0].readHosts = ["b.example"]
+        let moved = HistoryTests.build(list, projection: p)
+        #expect(moved[1].revert == nil && moved[2].revert == nil)
+    }
+}
+
+/// The attach of a secret with what it needs, on the real store against `FakeEngine`.
+@Suite @MainActor struct AttachSequenceTests {
+    struct Setup {
+        let h: Harness
+        let computer: UInt64
+        let secret: UInt64
+    }
+
+    /// A limited computer, and a secret for `hosts`.
+    func setup(mode: NetworkMode = .limited, hosts: [String] = ["api.stripe.com"]) async throws -> Setup {
+        let h = Harness()
+        try await h.start()
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.setUpComputer(name: "dev-box", networkMode: mode))
+        await h.store.submitAnswered(.addSecret(name: "stripe", allowedHosts: hosts, value: SecretBytes(copying: Array("v".utf8))))
+        h.engine.autoFinish = false
+        try await h.converge("set up")
+        let c = try #require(h.store.projection?.computers.first { $0.name == "dev-box" }?.id)
+        let s = try #require(h.store.projection?.secrets.first { $0.name == "stripe" }?.id)
+        return Setup(h: h, computer: c, secret: s)
+    }
+
+    func steps(_ s: Setup, allow: Bool, read: Bool) throws -> [UserAction] {
+        let p = try #require(s.h.store.projection)
+        let row = try #require(p.computer(s.computer))
+        let secret = try #require(p.secrets.first { $0.id == s.secret })
+        return AttachNeeds(secret: secret, computer: row)
+            .steps(secret: s.secret, computer: s.computer, envVar: "STRIPE_KEY", allow: allow, read: read)
+    }
+
+    /// Each step starts only once the one before it is done: never two at once.
+    @Test func ticksAreSentOneAtATimeInOrderThenTheAttach() async throws {
+        let s = try await setup()
+        let h = s.h
+        let before = h.engine.locked { h.engine.startedKinds.count }
+        let id = h.store.submitInOrder(try steps(s, allow: true, read: true), history: h.store.projection?.history)
+        let started = { h.engine.locked { Array(h.engine.startedKinds.dropFirst(before)) } }
+
+        for (n, kind) in [OperationKind.allowHost, .readHost, .attachSecret].enumerated() {
+            try await h.eventually("\(kind) started") { started().count == n + 1 }
+            #expect(started() == Array([OperationKind.allowHost, .readHost, .attachSecret].prefix(n + 1)))
+            #expect(h.engine.runningOps.count == 1, "one step at a time")
+            // The next step waits while this one runs.
+            try await Task.sleep(for: .milliseconds(30))
+            #expect(started().count == n + 1)
+            h.engine.finishAll()
+        }
+        try await h.eventually("sequence done") { h.store.sequences[id]?.isDone == true }
+        try await h.converge("attached")
+        let row = try #require(h.store.projection?.computer(s.computer))
+        #expect(row.hosts.contains("api.stripe.com") && row.readHosts == ["api.stripe.com"])
+        #expect(h.store.projection?.attachments.contains { $0.secret == s.secret && $0.computer == s.computer } == true)
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// Unticked, nothing is allowed or read: only the attach is sent.
+    @Test func nothingUntickedIsTurnedOn() async throws {
+        let s = try await setup()
+        let h = s.h
+        let before = h.engine.locked { h.engine.startedKinds.count }
+        h.engine.autoFinish = true
+        let id = h.store.submitInOrder(try steps(s, allow: false, read: false), history: h.store.projection?.history)
+        try await h.eventually("sequence done") { h.store.sequences[id]?.isDone == true }
+        try await h.converge("attached")
+        #expect(h.engine.locked { Array(h.engine.startedKinds.dropFirst(before)) } == [.attachSecret])
+        let row = try #require(h.store.projection?.computer(s.computer))
+        #expect(row.hosts.isEmpty && row.readHosts.isEmpty)
+        await h.stop()
+    }
+
+    /// A step that fails stops the rest: the attach is never sent.
+    @Test func aFailedStepStopsEverythingAfterIt() async throws {
+        let s = try await setup()
+        let h = s.h
+        let before = h.engine.locked { h.engine.startedKinds.count }
+        let id = h.store.submitInOrder(try steps(s, allow: true, read: true), history: h.store.projection?.history)
+        try await h.eventually("allow started") { h.engine.runningOps.count == 1 }
+        h.engine.finishAll(outcome: .failed(.driverFailed))
+        try await h.eventually("sequence stopped") {
+            if case .stopped(0, .ended(.failed(.driverFailed)))? = h.store.sequences[id]?.phase { return true }
+            return false
+        }
+        try await h.converge("after the failure")
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(h.engine.locked { Array(h.engine.startedKinds.dropFirst(before)) } == [.allowHost])
+        let row = try #require(h.store.projection?.computer(s.computer))
+        #expect(row.readHosts.isEmpty)
+        #expect(h.store.projection?.attachments.isEmpty == true)
+        await h.stop()
+    }
+
+    /// Reading is turned on and off by its own actions, and History reverts each.
+    @Test func readingIsItsOwnSettingAndRevertsFromHistory() async throws {
+        let s = try await setup(mode: .open)
+        let h = s.h
+        h.engine.autoFinish = true
+        let read = try #require(await h.store.submitAnswered(.readHost(computer: s.computer, host: "api.stripe.com")))
+        try await h.eventually("read") { endOf(h, read)?.isDone == true }
+        try await h.converge("read shown")
+        var row = try #require(h.store.projection?.computer(s.computer))
+        #expect(row.readHosts == ["api.stripe.com"])
+        #expect(row.hosts.isEmpty, "reading allows nothing")
+
+        let entry = try #require(h.store.historyEntries.first { $0.title.hasPrefix("Turned reading on") })
+        let revert = try #require(entry.revert)
+        #expect(revert.call == .unreadHost(computer: s.computer, host: "api.stripe.com"))
+        let undone = try #require(await h.store.submitRevertAnswered(revert))
+        try await h.eventually("unread") { endOf(h, undone)?.isDone == true }
+        try await h.converge("unread shown")
+        row = try #require(h.store.projection?.computer(s.computer))
+        #expect(row.readHosts.isEmpty)
+        await h.stop()
+    }
+
+    /// The closed warning is shown for a closed computer, and the attach is still the person's
+    /// to send: nothing opens the network.
+    @Test func closedComputerKeepsItsModeWhenASecretIsAttached() async throws {
+        let s = try await setup(mode: .closed)
+        let h = s.h
+        let p = try #require(h.store.projection)
+        let needs = AttachNeeds(secret: try #require(p.secrets.first), computer: try #require(p.computer(s.computer)))
+        #expect(needs.closed && needs.allow.isEmpty)
+        h.engine.autoFinish = true
+        let id = h.store.submitInOrder(
+            needs.steps(secret: s.secret, computer: s.computer, envVar: "STRIPE_KEY", allow: true, read: true),
+            history: p.history)
+        try await h.eventually("sequence done") { h.store.sequences[id]?.isDone == true }
+        try await h.converge("attached")
+        let row = try #require(h.store.projection?.computer(s.computer))
+        #expect(row.networkMode == .closed)
+        #expect(row.hosts.isEmpty && row.readHosts == ["api.stripe.com"])
+        await h.stop()
+    }
+}

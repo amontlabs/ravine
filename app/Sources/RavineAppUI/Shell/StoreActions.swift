@@ -79,6 +79,19 @@ extension RavineStore {
         }
     }
 
+    /// What a form says under its buttons of the steps it sent in order: why one was not done,
+    /// or that the outcome of the one under way is not known yet.
+    func text(of sequence: ActionSequence?) -> String? {
+        switch sequence?.phase {
+        case nil, .done?: return nil
+        case .running(_, let id)?:
+            if case .underWay(let action)? = actions[id], action.isUnknown { return SentAction.unknownText }
+            return nil
+        case .stopped(_, .notStarted(let why))?: return why.text
+        case .stopped(_, .ended(let end))?: return end.text
+        }
+    }
+
     /// Why the last action on `key` was not done, while none is under way on it: what a control
     /// says beside itself, so a refusal inside a sheet is never only a notice behind it.
     func lastProblem(_ key: ActionKey) -> String? {

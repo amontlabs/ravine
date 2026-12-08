@@ -33,6 +33,8 @@ public protocol RavineClientProtocol: Sendable {
     func networkSetMode(computer: UInt64, mode: NetworkMode) throws(RavineError) -> RavineAcceptedResult
     func networkAllowHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult
     func networkRevokeHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult
+    func networkReadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult
+    func networkUnreadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult
     func networkListHosts(computer: UInt64) throws(RavineError) -> HostLists
 
     // secrets

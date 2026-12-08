@@ -894,6 +894,12 @@ final class GatedFollowClient: RavineClientProtocol, @unchecked Sendable {
     func networkRevokeHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult {
         try inner.networkRevokeHost(computer: computer, host: host)
     }
+    func networkReadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult {
+        try inner.networkReadHost(computer: computer, host: host)
+    }
+    func networkUnreadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult {
+        try inner.networkUnreadHost(computer: computer, host: host)
+    }
     func networkListHosts(computer: UInt64) throws(RavineError) -> HostLists { try inner.networkListHosts(computer: computer) }
     func secretsAdd(name: String, allowedHosts: [String], value: SecretBytes) throws(RavineError) -> RavineAcceptedResult {
         try inner.secretsAdd(name: name, allowedHosts: allowedHosts, value: value)

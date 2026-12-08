@@ -12,6 +12,8 @@ public enum RavineEventKind: String, Codable, Sendable, CaseIterable {
     case networkMode = "network_mode"
     case hostAllowed = "host_allowed"
     case hostRevoked = "host_revoked"
+    case hostRead = "host_read"
+    case hostUnread = "host_unread"
     case secretAdded = "secret_added"
     case secretHost = "secret_host"
     case secretAttached = "secret_attached"
@@ -39,6 +41,10 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
     case networkMode(computer: UInt64, mode: NetworkMode)
     case hostAllowed(computer: UInt64, host: String)
     case hostRevoked(computer: UInt64, host: String)
+    /// The boundary reads the host's encrypted traffic on the computer from now on.
+    case hostRead(computer: UInt64, host: String)
+    /// The boundary no longer reads the host's traffic on the computer.
+    case hostUnread(computer: UInt64, host: String)
     case secretAdded(secret: UInt64, name: String)
     case secretHost(secret: UInt64, host: String)
     case secretAttached(AttachmentRow)
@@ -135,6 +141,8 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
         case .networkMode: .networkMode
         case .hostAllowed: .hostAllowed
         case .hostRevoked: .hostRevoked
+        case .hostRead: .hostRead
+        case .hostUnread: .hostUnread
         case .secretAdded: .secretAdded
         case .secretHost: .secretHost
         case .secretAttached: .secretAttached
@@ -197,6 +205,12 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
         case .hostRevoked:
             let d = try data(HostChange.self)
             self = .hostRevoked(computer: d.computer, host: d.host)
+        case .hostRead:
+            let d = try data(HostChange.self)
+            self = .hostRead(computer: d.computer, host: d.host)
+        case .hostUnread:
+            let d = try data(HostChange.self)
+            self = .hostUnread(computer: d.computer, host: d.host)
         case .secretAdded:
             let d = try data(SecretAdded.self)
             self = .secretAdded(secret: d.secret, name: d.name)

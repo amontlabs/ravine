@@ -44,7 +44,7 @@ enum Wire {
                     "id": c.id, "name": c.name, "state": c.state.rawValue,
                     "network_mode": c.networkMode.rawValue, "last_checkpoint": null(c.lastCheckpoint),
                     "parent_computer": null(c.parentComputer), "parent_checkpoint": null(c.parentCheckpoint), "op": null(c.op),
-                    "hosts": c.hosts,
+                    "hosts": c.hosts, "read_hosts": c.readHosts,
                 ] as [String: Any]
             },
             "secrets": p.secrets.map { ["id": $0.id, "name": $0.name, "hosts": $0.hosts] as [String: Any] },

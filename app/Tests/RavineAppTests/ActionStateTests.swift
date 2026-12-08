@@ -12,6 +12,7 @@ import Testing
         .setUpComputer(name: "dev", networkMode: .open), .start(computer: 1), .stop(computer: 1), .pause(computer: 1),
         .resume(computer: 1), .drop(computer: 1), .setNetworkMode(computer: 1, mode: .closed),
         .allowHost(computer: 1, host: "a.example"), .revokeHost(computer: 1, host: "a.example"),
+        .readHost(computer: 1, host: "a.example"), .unreadHost(computer: 1, host: "a.example"),
         .addSecret(name: "github", allowedHosts: ["a.example"], value: SecretBytes(copying: [1])),
         .attachSecret(secret: 2, computer: 1, envVar: "TOKEN"), .detachSecret(secret: 2, computer: 1),
         .deleteSecret(secret: 2), .createCheckpoint(computer: 1), .restoreCheckpoint(computer: 1, checkpoint: 3),
@@ -26,7 +27,8 @@ import Testing
         #expect(keys[.computer(1)].map(Set.init) == [.start, .stop, .pause, .resume, .drop, .createCheckpoint, .restoreCheckpoint])
         #expect(keys[.newComputer(name: "dev")] == [.setUpComputer, .fork])
         #expect(keys[.networkMode(computer: 1)] == [.setNetworkMode])
-        #expect(keys[.host(computer: 1, host: "a.example")] == [.allowHost, .revokeHost])
+        // Allowing and reading one host share its key: each writes the computer's whole policy.
+        #expect(keys[.host(computer: 1, host: "a.example")] == [.allowHost, .revokeHost, .readHost, .unreadHost])
         #expect(keys[.newSecret(name: "github")] == [.addSecret])
         #expect(keys[.attachment(secret: 2, computer: 1)] == [.attachSecret, .detachSecret])
         #expect(keys[.secret(2)] == [.deleteSecret])

@@ -72,7 +72,7 @@ enum RecordPill: String, Hashable, Identifiable, CaseIterable, Sendable {
         case .hostReached: return .network
         case .event(let e):
             switch e {
-            case .networkMode, .hostAllowed, .hostRevoked, .secretHost, .linkRequested, .linkResolved,
+            case .networkMode, .hostAllowed, .hostRevoked, .hostRead, .hostUnread, .secretHost, .linkRequested, .linkResolved,
                  .portOpening, .portState, .portClosed:
                 return .network
             default:
@@ -248,6 +248,8 @@ enum WorkbenchRecordFormatter {
                 return "Forked from \(from) at #\(at)"
             case "allow_host": return "Allowed \(f["host"]?.stringValue ?? "")"
             case "revoke_host": return "Revoked \(f["host"]?.stringValue ?? "")"
+            case "read_host": return "Turned reading on for \(f["host"]?.stringValue ?? "")"
+            case "unread_host": return "Turned reading off for \(f["host"]?.stringValue ?? "")"
             case "set_mode":
                 let mode = f["mode"]?.stringValue ?? ""
                 let was = f["was"]?.stringValue
@@ -328,6 +330,10 @@ enum WorkbenchRecordFormatter {
                 return "Allowed \(f["host"]?.stringValue ?? "")"
             case .hostRevoked:
                 return "Revoked \(f["host"]?.stringValue ?? "")"
+            case .hostRead:
+                return "Turned reading on for \(f["host"]?.stringValue ?? "")"
+            case .hostUnread:
+                return "Turned reading off for \(f["host"]?.stringValue ?? "")"
             case .secretAttached:
                 let env = f["env_var"]?.stringValue
                 let s = f["secret"].map(WorkspaceRecordText.scalar) ?? ""

@@ -115,6 +115,8 @@ import Testing
             r(.networkMode, ["computer": 1, "mode": "closed"]),
             r(.hostAllowed, ["computer": 1, "host": "api.github.com"]),
             r(.hostRevoked, ["computer": 1, "host": "api.github.com"]),
+            r(.hostRead, ["computer": 1, "host": "api.github.com"]),
+            r(.hostUnread, ["computer": 1, "host": "api.github.com"]),
             r(.secretAdded, ["secret": 4, "name": "github"]),
             r(.secretAttached, ["secret": 4, "computer": 1, "env_var": "GITHUB_TOKEN"]),
             r(.secretDetached, ["secret": 4, "computer": 1]),
