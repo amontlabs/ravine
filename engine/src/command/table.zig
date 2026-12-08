@@ -572,9 +572,9 @@ pub const specs = [_]Spec{
 /// The flags every command takes.
 pub const global_params = [_]Param{
     flag("data", .path, "The engine's data directory. Without it: $RAVINE_DATA, else ~/Library/Application Support/Ravine on a Mac, and $XDG_DATA_HOME/ravine or ~/.local/share/ravine on Linux."),
-    on("json", "Prints one JSON object per line, each with \"v\":3. A line of the record keeps the record's own \"v\":1. An error goes to standard error as one such line."),
+    on("json", "Prints one JSON object per line, each with \"v\":4. A line of the record keeps the record's own \"v\":1. An error goes to standard error as one such line."),
     on("help", "Prints how to use ravine, a group or an action. -h is the same."),
-    on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":3,\"program\":\"ravine\",\"version\":...,\"protocol\":3}."),
+    on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":4,\"program\":\"ravine\",\"version\":...,\"protocol\":4}."),
     on("llms", "Prints, as one JSON object, every group, action, argument, flag, output and exit code: for a program that drives ravine."),
     on("schema", "Prints the JSON Schema of the arguments of every action, one per line; after a group, of its actions; after an action, of that one."),
 };

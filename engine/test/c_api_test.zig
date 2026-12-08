@@ -266,7 +266,7 @@ test "every handle is checked on every call, and every buffer is freed once" {
     try expectOk(ravine.ravine_client_open(str(tmp.path()), &handle));
     var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
     try expectOk(ravine.ravine_engine_status(handle, &out));
-    try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"version\":3") != null);
+    try testing.expect(std.mem.indexOf(u8, bufText(&out), std.fmt.comptimePrint("\"version\":{d}", .{api.version})) != null);
 
     // A copy of a buffer freed already is refused, and so is the same struct freed twice.
     const copy = out;
@@ -2431,7 +2431,7 @@ fn everyFunction() !void {
     {
         const status = try takeText(lib("ravine_engine_status")(a, &out), &out);
         defer gpa.free(status);
-        try expectHolds(status, "\"v\":3,\"version\":3,");
+        try expectHolds(status, "\"v\":4,\"version\":4,");
         try expectHolds(status, "\"computers_count\":0");
         // App-managed-only stop is refused on this unmanaged engine, proving the call works
         // on both the main stack and a 512 KiB app thread stack without stopping the test engine.
@@ -2531,7 +2531,7 @@ fn everyFunction() !void {
     {
         const list = try takeText(lib("ravine_secrets_list")(a, &out), &out);
         defer gpa.free(list);
-        try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", list);
+        try testing.expectEqualStrings("{\"v\":4,\"rows\":[]}", list);
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_secret), lib("ravine_secrets_delete")(a, secret, &acc));
 
@@ -2629,7 +2629,7 @@ fn everyFunction() !void {
         try expectHolds(of_main, "\"guest_port\":50946,\"host_port\":50946,\"kind\":\"oneshot_callback\",\"state\":\"open\"");
         const of_fork = try takeText(lib("ravine_ports_list")(a, fork, &out), &out);
         defer gpa.free(of_fork);
-        try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", of_fork);
+        try testing.expectEqualStrings("{\"v\":4,\"rows\":[]}", of_fork);
         const of_all = try takeText(lib("ravine_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
         try testing.expectEqualStrings(of_main, of_all);
@@ -2640,7 +2640,7 @@ fn everyFunction() !void {
     {
         const of_all = try takeText(lib("ravine_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
-        try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", of_all);
+        try testing.expectEqualStrings("{\"v\":4,\"rows\":[]}", of_all);
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("ravine_ports_close")(a, callback_port, &acc));
 

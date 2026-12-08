@@ -393,8 +393,8 @@ fn sendMalformed(raw: *Raw, which: Malformed) !void {
     var send_body: []const u8 = body;
     switch (which) {
         .bad_magic => header[0] = 'X',
-        .old_version => std.mem.writeInt(u16, header[4..6], 1, .little),
-        .later_version => std.mem.writeInt(u16, header[4..6], 4, .little),
+        .old_version => std.mem.writeInt(u16, header[4..6], 3, .little),
+        .later_version => std.mem.writeInt(u16, header[4..6], api.version + 1, .little),
         .bad_crc => header[12] ^= 0xff,
         .oversized => std.mem.writeInt(u32, header[8..12], api.body_size_max + 1, .little),
         // A nonce that is not the one the welcome gave, or a frame before any welcome.
@@ -416,7 +416,8 @@ test "a hello that offers only another version of the protocol is refused by nam
     errdefer if (!stopped) r.stop(gpa) catch {};
     // Version 1, of before computers were peers, and a later one.
     // Version 2, before the welcome carried its nonce, refused cleanly as the others.
-    for ([_]u16{ 1, 2, 4 }) |other| {
+    // Version 3, before a computer's row carried the hosts whose traffic is read.
+    for ([_]u16{ 1, 2, 3, 5 }) |other| {
         var raw = try Raw.open(tmp.path());
         defer raw.close();
         var h: api.Hello = .{ .versions = .{}, .role = .command };
