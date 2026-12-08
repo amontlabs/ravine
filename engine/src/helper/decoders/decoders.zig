@@ -34,6 +34,11 @@ pub const gemini = @import("gemini.zig");
 pub const unescape = @import("unescape.zig");
 /// Reading maps: the same decoding written as readable tables, compiled at load time.
 pub const rmap = @import("rmap/rmap.zig");
+/// The wire readers of bodies that are no JSON, which give what they read as JSON's events for a
+/// reading map to follow: Git's pkt-lines, forms and JSON Web Tokens.
+pub const git_pktline = @import("git_pktline.zig");
+pub const form_urlencoded = @import("form_urlencoded.zig");
+pub const jwt_claim = @import("jwt_claim.zig");
 
 pub const Format = facts.Format;
 pub const Side = facts.Side;
@@ -371,6 +376,9 @@ test {
     _ = gemini;
     _ = unescape;
     _ = rmap;
+    _ = git_pktline;
+    _ = form_urlencoded;
+    _ = jwt_claim;
     _ = @import("shown.zig");
     _ = @import("trace.zig");
     _ = @import("decoders_test.zig");

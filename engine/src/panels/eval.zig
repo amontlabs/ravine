@@ -1,0 +1,757 @@
+//! Shows a panel (`spec.zig`) over the lines of a record, as they are read: each line is read
+//! once, folded into the panel's widgets, and never kept. The same lines in the same order give
+//! the same output, byte for byte, so the app and the `ravine` command show the same panel.
+//!
+//! The record writes one line for each fact the boundary read of a model call
+//! (`helper/runner/managed_record.zig`): `{"kind":"model_call","id":1,"request":2,"side":"reply",
+//! "fact":"tokens.output=12", …}`, with the connection's `id`, the call's `request` on it, and the
+//! fact as `facts.zig` writes it. A line's fields are its own, by their path (`side`,
+//! `source.outside`), and those of its fact, read from that text:
+//!
+//! - `tokens.output=12` is the field `tokens.output`, the number 12;
+//! - `model_answered=claude-x` is the field `model_answered`, the string `claude-x`;
+//! - `tool_call index=0 runs=provider kind=…` is `tool_call.index`, `tool_call.runs`, …; a word
+//!   with no `=` belongs to the value before it, as a name with a space does.
+//!
+//! A value that reads as a number is a number, `true` and `false` are booleans, and any other is
+//! a string. A field the line holds as its own is read before one of its fact.
+//!
+//! What a row is, the panel says (`rows`):
+//!
+//! - `lines`: each line of the record;
+//! - `calls`: each model call, joined from its lines of kind `model_call` and `tool_call` (one
+//!   connection's `id` and `request`, on one computer). A field of a call is the last value its
+//!   lines gave it, as `facts.zig` says the record keeps a fact given twice. Its `kind` is
+//!   `model_call`, and its `host` is the one the connection's `host_reached` line names. At most
+//!   `calls_open_max` calls are open at once: past that, the one written to longest ago is folded
+//!   and its later lines, if any, make a call of their own, which the output counts
+//!   (`calls_split`). The rest are folded at `finish`, in the order they began.
+//!
+//! A line that is not a JSON object with no member twice, or that is longer than `line_max`, is
+//! counted as skipped and read no further. Nothing grows with what is read: every table has a
+//! fixed size, and a table full past its groups, or with more groups than its limit shows, says so
+//! (`truncated`) instead of growing. A sum or a ratio past f64's range is unknown: null.
+
+const std = @import("std");
+const spec = @import("spec.zig");
+
+const Panel = spec.Panel;
+const Scalar = spec.Scalar;
+const Str = spec.Str;
+const Field = spec.Field;
+const J = std.json.Value;
+const Obj = std.json.ObjectMap;
+
+/// The longest line read; a longer one is skipped.
+pub const line_max = 64 << 10;
+/// What parsing one line may take.
+pub const scratch_size = 512 << 10;
+pub const calls_open_max = 64;
+pub const conns_max = 256;
+/// Calls folded lately, kept to tell a call whose lines came after it was folded.
+pub const folded_max = 256;
+/// The fields of a fact's text, past its name.
+const fact_pairs_max = 8;
+
+/// What one value holds while rows are folded into it.
+const Acc = struct {
+    n: u64 = 0,
+    sum: f64 = 0,
+    den: f64 = 0,
+    /// `sum` added at least one row.
+    any: bool = false,
+    /// Rows a lookup found nothing for.
+    misses: u64 = 0,
+    /// A product or the running sum went past f64's range: the value is unknown.
+    lost: bool = false,
+    last: Scalar = .null,
+};
+
+const Row = [spec.fields_max]Scalar;
+
+const CallKey = struct {
+    computer: Str = .{},
+    id: i64 = 0,
+    request: i64 = 0,
+
+    fn eql(a: *const CallKey, b: *const CallKey) bool {
+        return a.id == b.id and a.request == b.request and a.computer.eql(&b.computer);
+    }
+};
+
+const Call = struct {
+    key: CallKey,
+    row: Row,
+    touched: u64,
+    opened: u64,
+};
+
+const Conn = struct {
+    computer: Str,
+    id: i64,
+    host: Scalar,
+};
+
+const Groups = struct {
+    keys: [spec.groups_max]Scalar,
+    accs: [spec.groups_max][spec.columns_max]Acc,
+    n: u16,
+    /// A row came for a group past `groups_max`, and was counted in none.
+    overflow: bool,
+};
+
+const Ring = struct {
+    rows: [spec.list_rows_max][spec.columns_max]Scalar,
+    next: u16,
+    n: u16,
+    seen: u64,
+};
+
+const State = union(enum) {
+    summary: [spec.items_max]Acc,
+    table: Groups,
+    list: Ring,
+};
+
+/// A fact's text, read into its name and its fields: indexes into the text.
+///
+/// A fact is `name=value`, whose value is the whole rest, or one of the shapes `facts.zig` writes
+/// with several fields (`Shape`). Those write their free texts as they are, so a text can hold
+/// what looks like a later field (`name=web_search name=evil`): a free text ends at the next
+/// field's marker only when that marker comes once in the rest, and otherwise it and every field
+/// after it are not read. Any other fact with a space gives no field.
+const Fact = struct {
+    text: []const u8 = "",
+    name: []const u8 = "",
+    pairs: [fact_pairs_max]Pair = undefined,
+    n: u8 = 0,
+
+    const Pair = struct { key: []const u8, from: usize, to: usize };
+
+    /// What a field holds: digits, a word of `a-z` and `_`, or any text.
+    const Kind = enum { digits, word, free };
+    const Key = struct { key: []const u8, kind: Kind };
+    /// A fact with several fields, in the order `facts.zig` writes them. Each may end in
+    /// ` cut=true`.
+    const Shape = struct { name: []const u8, keys: []const Key };
+    const shapes = [_]Shape{
+        .{ .name = "tool_declared", .keys = &.{
+            .{ .key = "index", .kind = .digits }, .{ .key = "runs", .kind = .word },
+            .{ .key = "kind", .kind = .free },    .{ .key = "name", .kind = .free },
+        } },
+        .{ .name = "tool_call", .keys = &.{
+            .{ .key = "index", .kind = .digits }, .{ .key = "runs", .kind = .word },
+            .{ .key = "kind", .kind = .free },    .{ .key = "id", .kind = .free },
+            .{ .key = "name", .kind = .free },
+        } },
+        .{ .name = "program.tool_result", .keys = &.{
+            .{ .key = "id", .kind = .free }, .{ .key = "bytes", .kind = .digits },
+        } },
+    };
+    const cut_mark = " cut=true";
+
+    fn holds(kind: Kind, v: []const u8) bool {
+        switch (kind) {
+            .free => return true,
+            .digits => {
+                if (v.len == 0) return false;
+                for (v) |c| if (c < '0' or c > '9') return false;
+                return true;
+            },
+            .word => {
+                if (v.len == 0) return false;
+                for (v) |c| if (!((c >= 'a' and c <= 'z') or c == '_')) return false;
+                return true;
+            },
+        }
+    }
+
+    fn of(text: []const u8) Fact {
+        var f: Fact = .{ .text = text };
+        const name_end = std.mem.indexOfAny(u8, text, " =") orelse {
+            f.name = text;
+            return f;
+        };
+        f.name = text[0..name_end];
+        switch (text[name_end]) {
+            '=' => {
+                f.pairs[0] = .{ .key = "", .from = name_end + 1, .to = text.len };
+                f.n = 1;
+                return f;
+            },
+            else => {},
+        }
+        for (&shapes) |*shape| {
+            if (std.mem.eql(u8, f.name, shape.name)) {
+                f.fields(shape, name_end + 1);
+                return f;
+            }
+        }
+        return f;
+    }
+
+    /// Reads the fields of `shape` from `start`, up to the first it cannot tell for sure.
+    fn fields(f: *Fact, shape: *const Shape, start: usize) void {
+        const text = f.text;
+        var pos = start;
+        var marker_buf: [24]u8 = undefined;
+        for (shape.keys, 0..) |k, i| {
+            if (!std.mem.startsWith(u8, text[pos..], k.key)) return;
+            pos += k.key.len;
+            if (pos >= text.len or text[pos] != '=') return;
+            pos += 1;
+            var to: usize = undefined;
+            var next: usize = undefined;
+            if (i + 1 == shape.keys.len) {
+                to = text.len;
+                if (std.mem.endsWith(u8, text[pos..], cut_mark)) to -= cut_mark.len;
+                next = text.len;
+            } else {
+                const later = shape.keys[i + 1].key;
+                const marker = std.fmt.bufPrint(&marker_buf, " {s}=", .{later}) catch return;
+                to = std.mem.indexOfPos(u8, text, pos, marker) orelse return;
+                if (std.mem.indexOfPos(u8, text, to + 1, marker) != null) return;
+                next = to + 1;
+            }
+            if (!holds(k.kind, text[pos..to])) return;
+            f.pairs[f.n] = .{ .key = k.key, .from = pos, .to = to };
+            f.n += 1;
+            pos = next;
+        }
+        if (f.n == shape.keys.len and f.pairs[f.n - 1].to + cut_mark.len == text.len) {
+            f.pairs[f.n] = .{ .key = "cut", .from = text.len - 4, .to = text.len };
+            f.n += 1;
+        }
+    }
+
+    /// The text of the field at `path`, when the fact gives one.
+    fn at(f: *const Fact, path: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, path, f.name) or f.name.len == 0) return null;
+        for (f.pairs[0..f.n]) |p| {
+            const matches = if (p.key.len == 0)
+                path.len == f.name.len
+            else
+                path.len == f.name.len + 1 + p.key.len and path[f.name.len] == '.' and std.mem.endsWith(u8, path, p.key);
+            if (matches) return f.text[p.from..p.to];
+        }
+        return null;
+    }
+};
+
+/// A value of a fact's text: a number, a boolean, or a string.
+fn scalarOfText(t: []const u8) Scalar {
+    if (std.mem.eql(u8, t, "true")) return .{ .bool = true };
+    if (std.mem.eql(u8, t, "false")) return .{ .bool = false };
+    const digits = if (t.len > 0 and t[0] == '-') t[1..] else t;
+    if (digits.len > 0 and digits[0] >= '0' and digits[0] <= '9') {
+        for (digits) |c| {
+            switch (c) {
+                '0'...'9', '.', 'e', 'E', '+', '-' => {},
+                else => return .{ .str = Str.of(t) },
+            }
+        }
+        const n = std.fmt.parseFloat(f64, t) catch return .{ .str = Str.of(t) };
+        if (std.math.isFinite(n)) return .{ .num = n };
+    }
+    return .{ .str = Str.of(t) };
+}
+
+/// A value of the line's JSON: a scalar, or nothing for a container or null.
+fn scalarOfJson(v: J) Scalar {
+    return switch (v) {
+        .string => |s| .{ .str = Str.of(s) },
+        .integer => |n| .{ .num = @floatFromInt(n) },
+        .float => |f| if (std.math.isFinite(f)) .{ .num = f } else .null,
+        .number_string => |s| scalarOfText(s),
+        .bool => |b| .{ .bool = b },
+        .null, .array, .object => .null,
+    };
+}
+
+fn finite(n: f64) Scalar {
+    return if (std.math.isFinite(n)) .{ .num = n } else .null;
+}
+
+fn numOf(s: *const Scalar) ?f64 {
+    return switch (s.*) {
+        .num => |n| n,
+        .null, .str, .bool => null,
+    };
+}
+
+fn strField(o: Obj, name: []const u8) ?[]const u8 {
+    return switch (o.get(name) orelse return null) {
+        .string => |s| s,
+        .null, .bool, .integer, .float, .number_string, .array, .object => null,
+    };
+}
+
+fn intField(o: Obj, name: []const u8) ?i64 {
+    return switch (o.get(name) orelse return null) {
+        .integer => |n| n,
+        .null, .bool, .float, .number_string, .string, .array, .object => null,
+    };
+}
+
+/// The value at `path` of a line: its own field, else its fact's.
+fn valueAt(o: Obj, fact: *const Fact, path: []const u8) Scalar {
+    var cur: J = .{ .object = o };
+    var it = std.mem.splitScalar(u8, path, '.');
+    const own = while (it.next()) |seg| {
+        switch (cur) {
+            .object => |m| cur = m.get(seg) orelse break false,
+            .null, .bool, .integer, .float, .number_string, .string, .array => break false,
+        }
+    } else true;
+    if (own) return scalarOfJson(cur);
+    if (fact.at(path)) |text| return scalarOfText(text);
+    return .null;
+}
+
+pub const Evaluator = struct {
+    panel: *const Panel,
+    /// Lines read, lines skipped, rows the panel counted, and calls split by `calls_open_max`.
+    read: u64,
+    skipped: u64,
+    rows: u64,
+    calls_split: u64,
+    calls: [calls_open_max]Call,
+    n_calls: u8,
+    tick: u64,
+    conns: [conns_max]Conn,
+    n_conns: u16,
+    conn_next: u16,
+    folded: [folded_max]CallKey,
+    n_folded: u16,
+    folded_next: u16,
+    /// The panel's fields named `kind` and `host`, which a call sets itself.
+    kind_field: ?Field,
+    host_field: ?Field,
+    state: [spec.widgets_max]State,
+    scratch: [scratch_size]u8,
+
+    /// Sets the evaluator up in place, for `panel`, which must outlive it. Large: keep it where it
+    /// is made, such as on the heap.
+    pub fn init(ev: *Evaluator, panel: *const Panel) void {
+        ev.panel = panel;
+        ev.read = 0;
+        ev.skipped = 0;
+        ev.rows = 0;
+        ev.calls_split = 0;
+        ev.n_calls = 0;
+        ev.tick = 0;
+        ev.n_conns = 0;
+        ev.conn_next = 0;
+        ev.n_folded = 0;
+        ev.folded_next = 0;
+        ev.kind_field = null;
+        ev.host_field = null;
+        for (panel.fields[0..panel.n_fields], 0..) |*f, i| {
+            if (std.mem.eql(u8, f.slice(), "kind")) ev.kind_field = @intCast(i);
+            if (std.mem.eql(u8, f.slice(), "host")) ev.host_field = @intCast(i);
+        }
+        for (panel.widgets[0..panel.n_widgets], 0..) |*w, i| {
+            switch (w.kind) {
+                .summary => ev.state[i] = .{ .summary = @splat(.{}) },
+                .table => {
+                    ev.state[i] = .{ .table = undefined };
+                    ev.state[i].table.n = 0;
+                    ev.state[i].table.overflow = false;
+                },
+                .list => {
+                    ev.state[i] = .{ .list = undefined };
+                    ev.state[i].list.next = 0;
+                    ev.state[i].list.n = 0;
+                    ev.state[i].list.seen = 0;
+                },
+            }
+        }
+    }
+
+    /// Reads one line of the record, with or without its line feed.
+    pub fn line(ev: *Evaluator, text_in: []const u8) void {
+        const text = std.mem.trimEnd(u8, text_in, "\r\n");
+        if (text.len == 0) return;
+        ev.read += 1;
+        if (text.len > line_max) {
+            ev.skipped += 1;
+            return;
+        }
+        var fba: std.heap.FixedBufferAllocator = .init(&ev.scratch);
+        const v = std.json.parseFromSliceLeaky(J, fba.allocator(), text, .{ .duplicate_field_behavior = .@"error" }) catch {
+            ev.skipped += 1;
+            return;
+        };
+        const o = switch (v) {
+            .object => |o| o,
+            .null, .bool, .integer, .float, .number_string, .string, .array => {
+                ev.skipped += 1;
+                return;
+            },
+        };
+        const fact: Fact = if (strField(o, "fact")) |t| Fact.of(t) else .{};
+        switch (ev.panel.rows) {
+            .lines => {
+                var row: Row = undefined;
+                for (0..ev.panel.n_fields) |f| row[f] = valueAt(o, &fact, ev.panel.field(@intCast(f)));
+                ev.offer(&row);
+            },
+            .calls => {
+                const kind = strField(o, "kind") orelse return;
+                const id = intField(o, "id") orelse return;
+                const computer = Str.of(strField(o, "computer") orelse "");
+                if (std.mem.eql(u8, kind, "host_reached")) {
+                    if (o.get("host")) |h| ev.connection(computer, id, scalarOfJson(h));
+                    return;
+                }
+                if (!std.mem.eql(u8, kind, "model_call") and !std.mem.eql(u8, kind, "tool_call")) return;
+                const request = intField(o, "request") orelse return;
+                const call = ev.callOf(.{ .computer = computer, .id = id, .request = request });
+                for (0..ev.panel.n_fields) |f| {
+                    const got = valueAt(o, &fact, ev.panel.field(@intCast(f)));
+                    switch (got) {
+                        .null => {},
+                        .num, .str, .bool => call.row[f] = got,
+                    }
+                }
+                if (ev.kind_field) |k| call.row[k] = .{ .str = Str.of("model_call") };
+            },
+        }
+    }
+
+    /// Nothing more comes: the calls still open are folded, in the order they began.
+    pub fn finish(ev: *Evaluator) void {
+        while (ev.n_calls > 0) {
+            var first: usize = 0;
+            for (ev.calls[0..ev.n_calls], 0..) |*c, i| {
+                if (c.opened < ev.calls[first].opened) first = i;
+            }
+            ev.foldCall(first);
+        }
+    }
+
+    fn connection(ev: *Evaluator, computer: Str, id: i64, host: Scalar) void {
+        for (ev.conns[0..ev.n_conns]) |*c| {
+            if (c.id == id and c.computer.eql(&computer)) {
+                c.host = host;
+                return;
+            }
+        }
+        ev.conns[ev.conn_next] = .{ .computer = computer, .id = id, .host = host };
+        // A call whose lines came before its connection's takes its host now.
+        if (ev.host_field) |h| for (ev.calls[0..ev.n_calls]) |*c| {
+            if (c.key.id == id and c.key.computer.eql(&computer)) switch (c.row[h]) {
+                .null => c.row[h] = host,
+                .num, .str, .bool => {},
+            };
+        };
+        ev.conn_next = (ev.conn_next + 1) % conns_max;
+        if (ev.n_conns < conns_max) ev.n_conns += 1;
+    }
+
+    fn hostOf(ev: *const Evaluator, key: *const CallKey) Scalar {
+        for (ev.conns[0..ev.n_conns]) |*c| {
+            if (c.id == key.id and c.computer.eql(&key.computer)) return c.host;
+        }
+        return .null;
+    }
+
+    fn callOf(ev: *Evaluator, key: CallKey) *Call {
+        ev.tick += 1;
+        for (ev.calls[0..ev.n_calls]) |*c| {
+            if (c.key.eql(&key)) {
+                c.touched = ev.tick;
+                return c;
+            }
+        }
+        for (ev.folded[0..ev.n_folded]) |*k| {
+            if (k.eql(&key)) {
+                ev.calls_split += 1;
+                break;
+            }
+        }
+        if (ev.n_calls == calls_open_max) {
+            var oldest: usize = 0;
+            for (ev.calls[0..ev.n_calls], 0..) |*c, i| {
+                if (c.touched < ev.calls[oldest].touched) oldest = i;
+            }
+            ev.foldCall(oldest);
+        }
+        const c = &ev.calls[ev.n_calls];
+        ev.n_calls += 1;
+        c.key = key;
+        c.row = @splat(.null);
+        // The host is taken now: the connection may be forgotten among many before the call ends.
+        if (ev.host_field) |h| c.row[h] = ev.hostOf(&key);
+        c.touched = ev.tick;
+        c.opened = ev.tick;
+        return c;
+    }
+
+    fn foldCall(ev: *Evaluator, i: usize) void {
+        const c = &ev.calls[i];
+        if (ev.host_field) |h| switch (c.row[h]) {
+            .null => c.row[h] = ev.hostOf(&c.key),
+            .num, .str, .bool => {},
+        };
+        ev.offer(&c.row);
+        ev.folded[ev.folded_next] = c.key;
+        ev.folded_next = (ev.folded_next + 1) % folded_max;
+        if (ev.n_folded < folded_max) ev.n_folded += 1;
+        ev.n_calls -= 1;
+        ev.calls[i] = ev.calls[ev.n_calls];
+    }
+
+    /// A row, kept when it holds every value of `from`.
+    fn offer(ev: *Evaluator, row: *const Row) void {
+        const p = ev.panel;
+        for (p.from[0..p.n_from]) |*f| {
+            if (!row[f.field].eql(&f.eq)) return;
+        }
+        ev.rows += 1;
+        for (p.widgets[0..p.n_widgets], 0..) |*w, wi| {
+            switch (ev.state[wi]) {
+                .summary => |*accs| {
+                    for (w.items[0..w.n_items], 0..) |*item, i| ev.fold(&accs[i], &item.value, row);
+                },
+                .table => |*g| {
+                    const key = &row[w.group_by];
+                    const at: ?usize = for (g.keys[0..g.n], 0..) |*k, i| {
+                        if (k.eql(key)) break i;
+                    } else blk: {
+                        if (g.n == spec.groups_max) {
+                            g.overflow = true;
+                            break :blk null;
+                        }
+                        g.keys[g.n] = key.*;
+                        g.accs[g.n] = @splat(.{});
+                        g.n += 1;
+                        break :blk @as(usize, g.n - 1);
+                    };
+                    if (at) |gi| {
+                        for (w.items[0..w.n_items], 0..) |*item, i| ev.fold(&g.accs[gi][i], &item.value, row);
+                    }
+                },
+                .list => |*r| {
+                    for (w.items[0..w.n_items], 0..) |*item, i| r.rows[r.next][i] = row[item.value.field];
+                    r.next = (r.next + 1) % w.limit;
+                    if (r.n < w.limit) r.n += 1;
+                    r.seen += 1;
+                },
+            }
+        }
+    }
+
+    fn found(ev: *const Evaluator, find: spec.Find, row: *const Row) ?*const Scalar {
+        return ev.panel.lookups[find.table].find(&row[find.key], find.column);
+    }
+
+    fn fold(ev: *const Evaluator, acc: *Acc, v: *const spec.Value, row: *const Row) void {
+        switch (v.op) {
+            .count => acc.n += 1,
+            .count_where => {
+                if (row[v.field].eql(&v.eq)) acc.n += 1;
+            },
+            .last => switch (row[v.field]) {
+                .null => {},
+                .num, .str, .bool => acc.last = row[v.field],
+            },
+            .sum => {
+                var n = numOf(&row[v.field]) orelse return;
+                if (v.find) |f| {
+                    const price = if (ev.found(f, row)) |s| numOf(s) else null;
+                    n *= price orelse {
+                        acc.misses += 1;
+                        return;
+                    };
+                }
+                acc.sum += n;
+                acc.any = true;
+                if (!std.math.isFinite(acc.sum)) acc.lost = true;
+            },
+            .ratio => {
+                if (numOf(&row[v.field])) |n| acc.sum += n;
+                if (numOf(&row[v.den])) |d| acc.den += d;
+                if (!std.math.isFinite(acc.sum) or !std.math.isFinite(acc.den)) acc.lost = true;
+            },
+            .key => {},
+            .lookup => if (v.find) |f| {
+                if (ev.found(f, row)) |s| acc.last = s.*;
+            },
+        }
+    }
+
+    fn result(acc: *const Acc, v: *const spec.Value, key: ?*const Scalar) Scalar {
+        return switch (v.op) {
+            .count, .count_where => .{ .num = @floatFromInt(acc.n) },
+            .sum => if (acc.lost) .null else if (acc.any) .{ .num = acc.sum } else if (acc.misses > 0) .null else .{ .num = 0 },
+            .last, .lookup => acc.last,
+            .ratio => if (acc.lost or acc.den == 0) .null else finite(acc.sum / acc.den),
+            .key => if (key) |k| k.* else .null,
+        };
+    }
+
+    // The output.
+
+    fn writeScalar(jw: *std.json.Stringify, s: Scalar) std.Io.Writer.Error!void {
+        switch (s) {
+            .null => try jw.write(null),
+            .bool => |b| try jw.write(b),
+            .str => |*t| try jw.write(t.slice()),
+            .num => |n| {
+                if (!std.math.isFinite(n)) return jw.write(null);
+                // A whole number is written as one, the same on every machine.
+                if (@floor(n) == n and @abs(n) < 9007199254740992.0) return jw.write(@as(i64, @intFromFloat(n)));
+                try jw.write(n);
+            },
+        }
+    }
+
+    const Sorter = struct {
+        g: *const Groups,
+        w: *const spec.Widget,
+
+        fn lessThan(s: Sorter, a: u16, b: u16) bool {
+            if (s.w.order) |o| {
+                const item = &s.w.items[o.column];
+                const va = result(&s.g.accs[a][o.column], &item.value, &s.g.keys[a]);
+                const vb = result(&s.g.accs[b][o.column], &item.value, &s.g.keys[b]);
+                // Nothing comes last, whichever way the table is sorted.
+                const na = switch (va) {
+                    .null => true,
+                    .num, .str, .bool => false,
+                };
+                const nb = switch (vb) {
+                    .null => true,
+                    .num, .str, .bool => false,
+                };
+                if (na != nb) return nb;
+                const ord = va.order(&vb);
+                switch (ord) {
+                    .lt => return !o.desc,
+                    .gt => return o.desc,
+                    .eq => {},
+                }
+            }
+            return s.g.keys[a].order(&s.g.keys[b]) == .lt;
+        }
+    };
+
+    fn writeWidget(jw: *std.json.Stringify, w: *const spec.Widget, st: *const State) std.Io.Writer.Error!void {
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write(@tagName(w.kind));
+        if (w.id.len > 0) {
+            try jw.objectField("id");
+            try jw.write(w.id.slice());
+        }
+        switch (st.*) {
+            .summary => |*accs| {
+                try jw.objectField("items");
+                try jw.beginArray();
+                for (w.items[0..w.n_items], 0..) |*item, i| {
+                    try jw.beginObject();
+                    if (item.id.len > 0) {
+                        try jw.objectField("id");
+                        try jw.write(item.id.slice());
+                    }
+                    try jw.objectField("label");
+                    try jw.write(item.label.slice());
+                    try jw.objectField("value");
+                    try writeScalar(jw, result(&accs[i], &item.value, null));
+                    const priced = switch (item.value.op) {
+                        .sum => item.value.find != null,
+                        .count, .last, .ratio, .count_where, .key, .lookup => false,
+                    };
+                    if (priced) {
+                        try jw.objectField("unpriced");
+                        try jw.write(accs[i].misses);
+                    }
+                    try jw.endObject();
+                }
+                try jw.endArray();
+            },
+            .table => |*g| {
+                try writeColumns(jw, w);
+                var order: [spec.groups_max]u16 = undefined;
+                for (0..g.n) |i| order[i] = @intCast(i);
+                std.mem.sort(u16, order[0..g.n], Sorter{ .g = g, .w = w }, Sorter.lessThan);
+                try jw.objectField("rows");
+                try jw.beginArray();
+                for (order[0..@min(g.n, w.limit)]) |gi| {
+                    try jw.beginArray();
+                    for (w.items[0..w.n_items], 0..) |*item, i| try writeScalar(jw, result(&g.accs[gi][i], &item.value, &g.keys[gi]));
+                    try jw.endArray();
+                }
+                try jw.endArray();
+                try jw.objectField("groups");
+                try jw.write(g.n);
+                try jw.objectField("truncated");
+                try jw.write(g.overflow or g.n > w.limit);
+            },
+            .list => |*r| {
+                try writeColumns(jw, w);
+                try jw.objectField("rows");
+                try jw.beginArray();
+                // The rows kept, oldest first.
+                const start = (r.next + w.limit - r.n) % w.limit;
+                for (0..r.n) |k| {
+                    const at = (start + k) % w.limit;
+                    try jw.beginArray();
+                    for (0..w.n_items) |i| try writeScalar(jw, r.rows[at][i]);
+                    try jw.endArray();
+                }
+                try jw.endArray();
+                try jw.objectField("seen");
+                try jw.write(r.seen);
+                try jw.objectField("truncated");
+                try jw.write(r.seen > r.n);
+            },
+        }
+        try jw.endObject();
+    }
+
+    fn writeColumns(jw: *std.json.Stringify, w: *const spec.Widget) std.Io.Writer.Error!void {
+        try jw.objectField("columns");
+        try jw.beginArray();
+        for (w.items[0..w.n_items]) |*item| {
+            try jw.beginObject();
+            if (item.id.len > 0) {
+                try jw.objectField("id");
+                try jw.write(item.id.slice());
+            }
+            try jw.objectField("label");
+            try jw.write(item.label.slice());
+            try jw.endObject();
+        }
+        try jw.endArray();
+    }
+
+    /// Writes what the panel shows, as one line of JSON.
+    pub fn write(ev: *const Evaluator, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const p = ev.panel;
+        var jw: std.json.Stringify = .{ .writer = w };
+        try jw.beginObject();
+        try jw.objectField("id");
+        try jw.write(p.id.slice());
+        try jw.objectField("title");
+        try jw.write(p.title.slice());
+        try jw.objectField("where");
+        try jw.write(@tagName(p.where));
+        try jw.objectField("rows");
+        try jw.write(@tagName(p.rows));
+        try jw.objectField("read");
+        try jw.write(ev.read);
+        try jw.objectField("skipped");
+        try jw.write(ev.skipped);
+        try jw.objectField("counted");
+        try jw.write(ev.rows);
+        try jw.objectField("calls_split");
+        try jw.write(ev.calls_split);
+        try jw.objectField("widgets");
+        try jw.beginArray();
+        for (p.widgets[0..p.n_widgets], 0..) |*wd, i| try writeWidget(&jw, wd, &ev.state[i]);
+        try jw.endArray();
+        try jw.endObject();
+    }
+};

@@ -767,10 +767,10 @@ fn followAnywhere(p: *const rmap.Program, data: []const u8, knob: u64) anyerror!
     var prng = std.Random.DefaultPrng.init(knob);
     const size = 1 + knob % 7;
     for ([_]decoders.Side{ .request, .reply }) |side| {
-        for ([_]decoders.Framing{ .json, .events, .messages }) |framing| {
+        for (std.enums.values(rmap.body.Framing)) |framing| {
             for (0..2) |round| {
                 b.init(p, side, framing, &sink) catch |err| switch (err) {
-                    error.SideNotRead, error.FramingNotDeclared => continue,
+                    error.SideNotRead, error.FramingNotDeclared, error.RawNotRead => continue,
                     error.Unverified => return err,
                 };
                 var at: usize = 0;
@@ -780,14 +780,14 @@ fn followAnywhere(p: *const rmap.Program, data: []const u8, knob: u64) anyerror!
                     at += n;
                     switch (framing) {
                         .messages => if (prng.random().boolean()) b.endDocument(),
-                        .json, .events => {},
+                        .json, .events, .git_pktline, .form_urlencoded, .jwt_claim => {},
                     }
                 }
                 b.finish();
                 const read = b.reply();
                 try testing.expect(read.unread <= read.documents);
                 if (b.request()) |r| try testing.expect(r.documents > 0) else |err| switch (err) {
-                    error.NotJson, error.TooDeep, error.NumberTooLong, error.CutShort, error.NoDocument => {},
+                    error.NotJson, error.TooDeep, error.NumberTooLong, error.CutShort, error.NoDocument, error.Malformed, error.TooLong => {},
                 }
             }
         }
@@ -1139,4 +1139,138 @@ test "who runs each tool, through the maps, on random lists of tools, against th
             try testing.expectEqual(modelCount(list[0..step]), got);
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The wire readers
+// ---------------------------------------------------------------------------------------------
+
+const wire_log = @import("events.zig");
+const wire_test = @import("rmap/wire_test.zig");
+
+const Wire = enum { git_pktline, form_urlencoded, jwt_claim };
+
+/// Reads `data` with one wire reader, whole or in pieces `r` picks; the error it ended with, if
+/// any.
+fn readWire(which: Wire, data: []const u8, r: ?std.Random, log: *wire_log.Log) ?anyerror {
+    switch (which) {
+        .git_pktline => {
+            var reader: decoders.git_pktline.Reader = .{};
+            feedWire(&reader, data, r, log) catch |err| return err;
+            reader.finish() catch |err| return err;
+        },
+        .form_urlencoded => {
+            var reader: decoders.form_urlencoded.Reader = .{};
+            feedWire(&reader, data, r, log) catch |err| return err;
+            reader.finish(log) catch |err| return err;
+        },
+        .jwt_claim => {
+            var reader: decoders.jwt_claim.Reader = .{};
+            feedWire(&reader, data, r, log) catch |err| return err;
+            reader.finish(log) catch |err| return err;
+        },
+    }
+    return null;
+}
+
+fn feedWire(reader: anytype, data: []const u8, r: ?std.Random, log: *wire_log.Log) !void {
+    const rnd = r orelse return reader.feed(data, log);
+    var at: usize = 0;
+    while (at < data.len) {
+        const n = piece(rnd, data.len - at, 9);
+        try reader.feed(data[at..][0..n], log);
+        at += n;
+    }
+}
+
+/// Reads any bytes with the wire reader the knob picks, whole and in random pieces: the same
+/// events up to the same verdict, and a document read whole that is JSON.
+fn checkWire(data: []const u8, knob: u64) anyerror!void {
+    const which: Wire = @fromBackingInt(@intCast((knob >> 56) % 3));
+    var prng = std.Random.DefaultPrng.init(knob);
+    var whole: wire_log.Log = .{};
+    defer whole.deinit();
+    var pieces: wire_log.Log = .{};
+    defer pieces.deinit();
+    const a = readWire(which, data, null, &whole);
+    const b = readWire(which, data, prng.random(), &pieces);
+    try testing.expect(!whole.failed and !pieces.failed);
+    try testing.expectEqual(a, b);
+    try testing.expectEqualStrings(whole.text(), pieces.text());
+    if (a == null) try testing.expect(try std.json.validate(gpa, whole.text()));
+}
+
+fn fuzzWire(_: void, smith: *Smith) anyerror!void {
+    var buf: [4096]u8 = undefined;
+    const in = take(smith, &buf);
+    try checkWire(in.data, in.knob);
+}
+
+const wire_seeds = [_][]const u8{
+    "00820000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/heads/main\x00report-status side-band-64k\n0000PACK\x00\x00\x00\x02",
+    "003cwant 1111111111111111111111111111111111111111 ofs-delta\n000ddeepen 1\n0000",
+    "0000",
+    "amount=2000&currency=usd&description=Tea+%26+cake&amount=1",
+    "a=%zz&&=&%e2%82%AC=b",
+    "eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJpIiwic3ViIjoicyIsImF1ZCI6WyJhIiwiYiJdfQ.c2lnbmF0dXJl",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1In1.c2ln",
+};
+
+test "fuzz: the wire readers, whole and in pieces" {
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer freeCorpus(&corpus);
+    try corpusOf(&corpus, &wire_seeds);
+    try testing.fuzz({}, fuzzWire, .{ .corpus = corpus.items });
+}
+
+const WireMaps = struct { git: *rmap.Program, form: *rmap.Program, jwt: *rmap.Program };
+
+fn fuzzWireMaps(maps: WireMaps, smith: *Smith) anyerror!void {
+    var buf: [4096]u8 = undefined;
+    const in = take(smith, &buf);
+    for ([_]*rmap.Program{ maps.git, maps.form, maps.jwt }) |p| try followAnywhere(p, in.data, in.knob);
+}
+
+test "fuzz: maps over the wire readers read any bytes safely" {
+    var diag: rmap.compiler.Diag = .{};
+    const maps: WireMaps = .{
+        .git = try gpa.create(rmap.Program),
+        .form = try gpa.create(rmap.Program),
+        .jwt = try gpa.create(rmap.Program),
+    };
+    defer {
+        gpa.destroy(maps.git);
+        gpa.destroy(maps.form);
+        gpa.destroy(maps.jwt);
+    }
+    try rmap.compile(wire_test.git_map, maps.git, &diag);
+    try rmap.compile(wire_test.form_map, maps.form, &diag);
+    try rmap.compile(wire_test.jwt_map, maps.jwt, &diag);
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer freeCorpus(&corpus);
+    try corpusOf(&corpus, &wire_seeds);
+    try testing.fuzz(maps, fuzzWireMaps, .{ .corpus = corpus.items });
+}
+
+test "the wire target catches a reader whose events depend on how its bytes are cut" {
+    // A planted fault: a form read in pieces loses its first piece's bytes.
+    const Broken = struct {
+        inner: decoders.form_urlencoded.Reader = .{},
+        calls: usize = 0,
+        fn feed(b: *@This(), bytes: []const u8, log: *wire_log.Log) !void {
+            b.calls += 1;
+            if (b.calls == 2) return;
+            try b.inner.feed(bytes, log);
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(1);
+    var whole: wire_log.Log = .{};
+    defer whole.deinit();
+    var pieces: wire_log.Log = .{};
+    defer pieces.deinit();
+    var a: Broken = .{};
+    try feedWire(&a, wire_seeds[3], null, &whole);
+    var b: Broken = .{};
+    try feedWire(&b, wire_seeds[3], prng.random(), &pieces);
+    try testing.expect(!std.mem.eql(u8, whole.text(), pieces.text()));
 }

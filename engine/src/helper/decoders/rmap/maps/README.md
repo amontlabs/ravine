@@ -36,8 +36,13 @@ model facts, because a key written twice may be read differently by two readers.
 - `reading` names the format, as the record writes it.
 - `route ends` lists the endings of the paths the map reads. `model between "/models/" and ":"`
   takes the model from the path: the text between the last `/models/` and the last `:` after it.
-- `framing` lists how a body may come: one JSON document, server-sent events with one document
-  each, or WebSocket messages with one document each.
+- `framing` lists how a body may come: one JSON document (`json`), server-sent events with one
+  document each (`events`), or WebSocket messages with one document each (`messages`). A body
+  that is no JSON is read by a wire reader, as the events of one JSON document: Git's pkt-lines
+  (`git_pktline`, `{"commands":[{"old","new","ref","capabilities"}]}`, or `want`, `have`,
+  `shallow`, `deepen`, `filter` for a fetch), a form (`form_urlencoded`, one object of its
+  fields, decoded) or a JSON Web Token (`jwt_claim`, `{"header":{…},"payload":{…}}`). A map read
+  through a wire reader takes no value as written: `on raw` is refused there.
 - `request { … }` and `reply { … }` read each side of a call. A side starts with its
   declarations, then its rules.
 
