@@ -98,5 +98,7 @@
     "verdict": "take",
     "why": "It gives both you and your agents scriptable text and JSONL access to Ravine from the first feature built."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "started": "2026-12-01",
+  "built": "2026-12-01"
 }

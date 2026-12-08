@@ -108,5 +108,7 @@
     "verdict": "take",
     "why": "Every feature of Ravine talks to the engine through this core and client."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "started": "2026-11-28",
+  "built": "2026-11-28"
 }
