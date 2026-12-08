@@ -81,6 +81,8 @@ public enum UserText {
         "A secret is still being attached, detached or deleted. Wait for it to finish, then try again. Nothing was changed."
     public static let attachAttachmentsFull =
         "Ravine holds as many attached secrets as it can. Detach one, then try again. Nothing was changed."
+    public static let attachOperationsFull =
+        "Ravine is busy with as many changes as it can hold. Wait for one to finish, then try again. Nothing was changed."
     public static let exportWritten = "Receipt exported."
     public static let exportCopied = "Receipt copied."
     public static let exportPathNotAbsolute = "Choose a full path for the export, starting with /."
@@ -110,7 +112,7 @@ public enum UserText {
             notConnected, notConnectedForAction, otherHistory, connectionReplacedForAction, unknownActionOutcome,
             secretValueInUse,
             attachUnknownSecret, attachUnknownComputer, attachComputerBusy, attachAlreadyAttached, attachInvalidEnvVar,
-            attachEnvVarTaken, attachSecretChangeUnderWay, attachAttachmentsFull,
+            attachEnvVarTaken, attachSecretChangeUnderWay, attachAttachmentsFull, attachOperationsFull,
             exportWritten, exportCopied,
             exportPathNotAbsolute, exportPathGoesUp, exportFolderMissing, exportFileIsLink,
             placeholderReady(name: "github"), placeholderReady(name: nil),

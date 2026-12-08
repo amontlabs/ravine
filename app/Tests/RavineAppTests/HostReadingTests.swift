@@ -293,6 +293,16 @@ import Testing
         }
     }
 
+    /// As the core: an attach is one more operation, so a full table of them refuses it, whatever
+    /// those operations are.
+    @Test func aFullTableOfOperationsRefusesTheAttach() {
+        let max = AttachNeeds.operationsMax
+        let busy = { (n: Int) in (0..<n).map { FakeState.Operation(id: 900 + UInt64($0), computer: 3, kind: .createCheckpoint) } }
+        #expect(AttachNeeds.refusal(secret: 2, computer: 1, envVar: "STRIPE_KEY", in: projection(others: busy(max - 1))) == nil)
+        #expect(
+            AttachNeeds.refusal(secret: 2, computer: 1, envVar: "STRIPE_KEY", in: projection(others: busy(max))) == .operationsFull)
+    }
+
     /// The projection shows an operation's computer and kind, not its secret or variable: an
     /// attach or detach under way on the computer, or a secret being deleted, may be one the
     /// core refuses this attach for, so nothing is sent until it ends.

@@ -64,6 +64,8 @@ public enum AttachRefusal: Equatable, Sendable, CaseIterable {
     /// The attachments and the attaches under way fill the engine's table
     /// (`AttachNeeds.attachmentsMax`).
     case attachmentsFull
+    /// The operations under way fill the engine's table (`AttachNeeds.operationsMax`).
+    case operationsFull
 
     public var text: String {
         switch self {
@@ -75,6 +77,7 @@ public enum AttachRefusal: Equatable, Sendable, CaseIterable {
         case .envVarTaken: UserText.attachEnvVarTaken
         case .secretChangeUnderWay: UserText.attachSecretChangeUnderWay
         case .attachmentsFull: UserText.attachAttachmentsFull
+        case .operationsFull: UserText.attachOperationsFull
         }
     }
 }
@@ -83,6 +86,10 @@ extension AttachNeeds {
     /// How many attachments the engine holds, with the attaches under way counted among them:
     /// `limits.secret_attachments` of the `prod` profile in `engine/src/core/limits.zig`.
     public static let attachmentsMax = 256
+
+    /// How many operations the engine holds under way: `limits.operations` of the `prod` profile
+    /// in `engine/src/core/limits.zig`.
+    public static let operationsMax = 128
 
     /// The longest variable the engine takes, in bytes (`api.EnvVar`).
     public static let envVarMax = 63
@@ -125,6 +132,8 @@ extension AttachNeeds {
         // Attaches under way, on every computer, hold their row of the table until they end.
         let attaching = projection.operations.filter { $0.kind == .attachSecret }.count
         if projection.attachments.count + attaching >= attachmentsMax { return .attachmentsFull }
+        // The attach is one more operation: it needs a free row of that table too.
+        if projection.operations.count >= operationsMax { return .operationsFull }
         return nil
     }
 }
