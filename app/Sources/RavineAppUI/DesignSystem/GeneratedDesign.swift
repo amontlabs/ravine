@@ -267,6 +267,8 @@ enum DesignCopy {
         static let mode = "Changing network mode"
         static let allow = "Allowing host"
         static let revoke = "Revoking host"
+        static let read = "Turning reading on"
+        static let unread = "Turning reading off"
         static let addSecret = "Adding secret"
         static let attach = "Attaching secret"
         static let detach = "Detaching secret"
@@ -290,6 +292,23 @@ enum DesignCopy {
         static let stopping = "Stopping…"
         static let dropping = "Dropping…"
         static let notObserved = "Not observed"
+    }
+
+    enum Hosts {
+        static let title = "Hosts"
+        static let readColumn = "Read traffic"
+        static let readToggle = "Read traffic on"
+        static let notAllowed = "not allowed"
+        static let allow = "Allow"
+        static let allowHost = "Allow host"
+        static let readHost = "Read traffic"
+        static let emptyLimited = "None: the computer reaches nothing"
+        static let empty = "None"
+        static let attachRead = "Read traffic on"
+        static let attachReadWhy = "Ravine swaps the secret in only on traffic it reads."
+        static let attachAllow = "Allow"
+        static let attachAllowWhy = "Limited mode refuses every host not on the list."
+        static let attachClosed = "The network is closed, so the secret reaches no host until you change the mode."
     }
 
     enum PortKindLabel {
