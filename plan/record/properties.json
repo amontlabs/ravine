@@ -38,5 +38,13 @@
       "engine/check/planted/record_line_import.zig",
       "engine/test/record_stream_test.zig"
     ]
+  },
+  {
+    "id": "drivers-enforce-issued-rules",
+    "says": "A driver enforces only rules the core issued, identified by a version.",
+    "kind": "safety",
+    "check": [
+      "simulator"
+    ]
   }
 ]
