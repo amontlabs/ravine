@@ -18,11 +18,13 @@ pub const serve = @import("runner/serve.zig");
 pub const prep = @import("runner/prep.zig");
 pub const managed = @import("runner/managed.zig");
 pub const managed_record = @import("runner/managed_record.zig");
+pub const artifacts = @import("runner/artifacts.zig");
 
 test {
     _ = process;
     _ = serve;
     _ = prep;
     _ = managed;
+    _ = artifacts;
     _ = @import("runner/runner_test.zig");
 }

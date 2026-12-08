@@ -1,0 +1,527 @@
+//! Parametric contract tests over every API call, effect, enum, and `MockDriver` vs `HelperDriver`
+//! parity (`fakes-share-contract-tests`, `feature-contracts-and-scenarios`).
+//!
+//! 1. Comptime exhaustiveness tables guarantee every `api.MutationCall`, `api.ReadCall`,
+//!    `core.Effect`, `api.PortKind`, and `api.NetworkMode` variant is explicitly classified.
+//! 2. Runtime parity runs the same effect suite against BOTH `MockDriver` and `HelperDriver`
+//!    (backed by a fake helper control socket) and fails on any unquarantined accept/refuse
+//!    divergence.
+//! 3. Audited divergences (from `research/2026-12-08-mvp-contract-audit/README.md`) are
+//!    quarantined with self-expiring assertions: fixing a quarantined bug forces deletion of
+//!    its waiver rather than silently leaving stale exemptions behind.
+//! 4. A planted-fault self-check proves an unquarantined divergence fails the contract comparator.
+
+const std = @import("std");
+const engine = @import("engine");
+const io = @import("io");
+const drivers = @import("drivers");
+const helper_daemon = @import("helper_daemon");
+const storage = @import("storage");
+const signin = @import("signin");
+
+const core = engine.core;
+const api = engine.api;
+const sys = io.sys;
+const socket = io.socket;
+const c = std.c;
+const lease_mod = helper_daemon.lease;
+const lock_mod = helper_daemon.lock;
+const control = helper_daemon.control;
+const control_json = helper_daemon.control_json;
+const testing = std.testing;
+
+const Driver = drivers.Driver;
+const Sink = drivers.Sink;
+const EffectRow = drivers.EffectRow;
+const MockDriver = drivers.MockDriver;
+const HelperDriver = drivers.HelperDriver;
+const Outcome = core.effects.DriverOutcome;
+const EffectTag = std.meta.Tag(core.Effect);
+
+// ---------------------------------------------------------------------------------------------
+// Layer 3A: Comptime exhaustive classification over every API call and core effect
+// ---------------------------------------------------------------------------------------------
+
+const MutationExpectation = enum {
+    /// Accepted end-to-end by engine core, MockDriver, and HelperDriver.
+    supported,
+    /// Audited gap (B13): `ports.open(.forward)` refused in core; standalone `.oneshot_callback`
+    /// succeeds in MockDriver but fails in HelperDriver without a pending link.
+    quarantined_audit_gap_b13,
+};
+
+fn classifyMutation(comptime group: []const u8, comptime action: []const u8) MutationExpectation {
+    if (std.mem.eql(u8, group, "ports") and std.mem.eql(u8, action, "open")) {
+        return .quarantined_audit_gap_b13;
+    }
+    return .supported;
+}
+
+const ReadCapability = enum {
+    /// Answered purely from engine state / recorder without driver hooks.
+    engine_only,
+    /// Depends on driver capability hooks (`ssh_info_fn` / `supports_diff`).
+    driver_capability,
+};
+
+fn classifyRead(comptime group: []const u8, comptime action: []const u8) ReadCapability {
+    if (std.mem.eql(u8, group, "computers") and std.mem.eql(u8, action, "ssh_info")) {
+        return .driver_capability;
+    }
+    if (std.mem.eql(u8, group, "checkpoints") and std.mem.eql(u8, action, "diff")) {
+        return .driver_capability;
+    }
+    return .engine_only;
+}
+
+test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, PortKind, and NetworkMode" {
+    comptime {
+        // Every MutationCall group + action is enumerated and classified.
+        var mutation_count: usize = 0;
+        const m_info = @typeInfo(api.MutationCall).@"union";
+        for (m_info.field_names, m_info.field_types) |group, Inner| {
+            const inner = @typeInfo(Inner).@"union";
+            for (inner.field_names) |action| {
+                _ = classifyMutation(group, action);
+                mutation_count += 1;
+            }
+        }
+        if (mutation_count != 20) @compileError("expected 20 MutationCall variants; update contract matrix");
+
+        // Every ReadCall group + action is enumerated and classified.
+        var read_count: usize = 0;
+        const r_info = @typeInfo(api.ReadCall).@"union";
+        for (r_info.field_names, r_info.field_types) |group, Inner| {
+            const inner = @typeInfo(Inner).@"union";
+            for (inner.field_names) |action| {
+                _ = classifyRead(group, action);
+                read_count += 1;
+            }
+        }
+        if (read_count != 17) @compileError("expected 17 ReadCall variants; update contract matrix");
+
+        // Every core.Effect variant is explicitly handled with no wildcard fallback.
+        const e_info = @typeInfo(core.Effect).@"union";
+        if (e_info.field_names.len != 18) @compileError("expected 18 core.Effect variants; update contract matrix");
+
+        // Every PortKind and NetworkMode variant is accounted for.
+        if (@typeInfo(api.PortKind).@"enum".field_names.len != 2) @compileError("PortKind changed; update contract matrix");
+        if (@typeInfo(api.NetworkMode).@"enum".field_names.len != 3) @compileError("NetworkMode changed; update contract matrix");
+    }
+
+    // Verify every EffectTag has a deterministic reachOf classification.
+    var local_count: usize = 0;
+    var helper_count: usize = 0;
+    inline for (std.enums.values(EffectTag)) |tag| {
+        switch (tag) {
+            .update_network_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => local_count += 1,
+            .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer, .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port => helper_count += 1,
+        }
+    }
+    try testing.expectEqual(@as(usize, 6), local_count);
+    try testing.expectEqual(@as(usize, 12), helper_count);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Layer 3B: Cross-seam contract check on secret placeholder prefix safety (Audited Bug B1)
+// ---------------------------------------------------------------------------------------------
+
+fn placeholdersOverlap(a: []const u8, b: []const u8) bool {
+    return std.mem.indexOf(u8, a, b) != null or std.mem.indexOf(u8, b, a) != null;
+}
+
+fn checkPlaceholderRange(max_id: u64) error{PlaceholdersOverlap}!void {
+    var i: u64 = 1;
+    while (i <= max_id) : (i += 1) {
+        const pi = api.placeholder(@fromBackingInt(i));
+        var j: u64 = i + 1;
+        while (j <= max_id) : (j += 1) {
+            const pj = api.placeholder(@fromBackingInt(j));
+            if (placeholdersOverlap(pi.slice(), pj.slice())) return error.PlaceholdersOverlap;
+        }
+    }
+}
+
+test "secret placeholder non-overlap contract (quarantined audit gap B1)" {
+    // Audited Bug B1 (`research/2026-12-08-mvp-contract-audit/README.md`):
+    // `api.placeholder(1)` = "ravine-secret-1" is a prefix of `api.placeholder(10)` = "ravine-secret-10",
+    // which `boundary/swap.zig` rejects with `PlaceholdersOverlap`.
+    // Self-expiring quarantine: once B1 is fixed (e.g. fixed-width hex placeholders), this test
+    // fails here to force replacing expectError with `try checkPlaceholderRange(64)`.
+    try testing.expectError(error.PlaceholdersOverlap, checkPlaceholderRange(12));
+
+    // Verify 1..9 do not collide among themselves (contrast check).
+    try checkPlaceholderRange(9);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Layer 3C: Live MockDriver vs HelperDriver parity contract with self-expiring quarantine
+// ---------------------------------------------------------------------------------------------
+
+const ParityError = error{
+    DriverContractDivergence,
+    StaleQuarantineWaiver,
+};
+
+const OutcomeClass = enum { ok, failed, gave_up };
+
+fn outcomeClass(o: Outcome) OutcomeClass {
+    return switch (o) {
+        .ok => .ok,
+        .failed => .failed,
+        .gave_up => .gave_up,
+    };
+}
+
+/// Compares `MockDriver` and `HelperDriver` outcomes on the same effect.
+/// When `quarantined` is false, any mismatch returns `error.DriverContractDivergence`.
+/// When `quarantined` is true, matching outcomes return `error.StaleQuarantineWaiver` so
+/// waivers can never silently linger after the underlying audit bug is fixed.
+fn assertDriverParity(mock_out: Outcome, helper_out: Outcome, quarantined: bool) ParityError!void {
+    const same = outcomeClass(mock_out) == outcomeClass(helper_out);
+    if (!quarantined and !same) return error.DriverContractDivergence;
+    if (quarantined and same) return error.StaleQuarantineWaiver;
+}
+
+const Tmp = struct {
+    buf: sys.PathBuf = undefined,
+    len: usize = 0,
+
+    fn make() !Tmp {
+        var rnd: [8]u8 = undefined;
+        try sys.randomBytes(&rnd);
+        const env = sys.getenv("ATELIER_TMP");
+        const base = if (env) |e| (if (e.len <= 48) e else "/tmp") else "/tmp";
+        var t: Tmp = .{};
+        const p = try sys.pathZ(&t.buf, "{s}/dct-{x}", .{ std.mem.trimEnd(u8, base, "/"), std.mem.readInt(u64, &rnd, .little) });
+        t.len = p.len;
+        try sys.mkdirExclusive(p);
+        return t;
+    }
+
+    fn path(t: *const Tmp) [:0]const u8 {
+        return t.buf[0..t.len :0];
+    }
+
+    fn sub(t: *const Tmp, buf: *sys.PathBuf, name: []const u8) ![:0]const u8 {
+        return sys.pathZ(buf, "{s}/{s}", .{ t.path(), name });
+    }
+
+    fn remove(t: *const Tmp) void {
+        drivers.helper.removeTree(testing.allocator, t.path(), 6) catch {};
+    }
+};
+
+fn computerDir(buf: *sys.PathBuf, data: []const u8, id: u64) ![:0]const u8 {
+    var name: [18]u8 = undefined;
+    return sys.pathZ(buf, "{s}/computers/{s}", .{ data, lease_mod.folderName(&name, id) });
+}
+
+fn writeBaseDisk(tmp: *const Tmp, buf: *sys.PathBuf) ![:0]const u8 {
+    const img = try testing.allocator.alloc(u8, 40 * storage.image.block_size);
+    defer testing.allocator.free(img);
+    try storage.image.format(img, true);
+    const p = try tmp.sub(buf, "base.raw");
+    try sys.writeFileAtomic(tmp.path(), "base.raw", img);
+    return p;
+}
+
+const World = struct {
+    state: *core.State,
+    secret_val: []const u8 = "sk-contract-test-secret",
+
+    fn make() !World {
+        const st = try testing.allocator.create(core.State);
+        st.init(@fromBackingInt(1));
+        return .{ .state = st };
+    }
+
+    fn deinit(w: *World) void {
+        testing.allocator.destroy(w.state);
+    }
+
+    fn view(w: *World) drivers.EngineView {
+        return .{ .ctx = w, .state_fn = stateOf, .secret_value_fn = valueOf };
+    }
+
+    fn stateOf(ctx: *anyopaque) *const core.State {
+        const w: *World = @ptrCast(@alignCast(ctx));
+        return w.state;
+    }
+
+    fn valueOf(ctx: *anyopaque, id: core.ids.SecretId, out: []u8) ?[]const u8 {
+        const w: *World = @ptrCast(@alignCast(ctx));
+        if (@backingInt(id) != 1) return null;
+        @memcpy(out[0..w.secret_val.len], w.secret_val);
+        return out[0..w.secret_val.len];
+    }
+};
+
+const StubOpener = struct {
+    fn runner(self: *StubOpener) signin.opener.Runner {
+        return .{ .ctx = self, .run = run };
+    }
+
+    fn run(_: *anyopaque, _: []const u8, _: []const []const u8) signin.opener.RunError!void {}
+};
+
+/// Minimal in-process fake helper serving `control.sock` with `.ok` for valid helper commands.
+const ContractFakeHelper = struct {
+    data: []const u8,
+    id: u64,
+    held: ?lock_mod.Lock = null,
+    listener: ?control.Listener = null,
+    quit: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+    conns: [16]?std.Thread = @splat(null),
+    ended: [16]std.atomic.Value(bool) = @splat(.init(false)),
+    line_read: ?sys.Fd = null,
+
+    fn start(f: *ContractFakeHelper) !void {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, f.data, f.id);
+        var lb: sys.PathBuf = undefined;
+        const lp = try sys.pathZ(&lb, "{s}/{s}", .{ dir, lock_mod.file_name });
+        var held = (try lock_mod.tryTake(lp)) orelse return error.LockBusy;
+        errdefer held.release();
+        var sb: [socket.path_len_max + 1]u8 = undefined;
+        const sp = try control.socketPath(&sb, f.data, f.id);
+        f.listener = try control.Listener.open(sp);
+        f.held = held;
+        f.thread = try std.Thread.spawn(.{}, acceptLoop, .{f});
+    }
+
+    fn stop(f: *ContractFakeHelper) void {
+        f.quit.store(true, .release);
+        if (f.thread) |th| th.join();
+        for (&f.conns) |*slot| if (slot.*) |th| {
+            th.join();
+            slot.* = null;
+        };
+        if (f.listener) |*l| l.close();
+        if (f.held) |*h| h.release();
+        if (f.line_read) |fd| sys.close(fd);
+    }
+
+    fn acceptLoop(f: *ContractFakeHelper) void {
+        while (!f.quit.load(.acquire)) {
+            const conn = if (f.listener) |*l| (l.accept() catch null) else null;
+            if (conn) |fd| {
+                const placed = for (&f.conns, &f.ended, 0..) |*t, *done, i| {
+                    if (t.*) |th| {
+                        if (!done.load(.acquire)) continue;
+                        th.join();
+                        t.* = null;
+                    }
+                    done.store(false, .release);
+                    t.* = std.Thread.spawn(.{}, serveAt, .{ f, fd, i }) catch null;
+                    break t.* != null;
+                } else false;
+                if (!placed) sys.close(fd);
+                continue;
+            }
+            sys.sleepMs(2);
+        }
+    }
+
+    fn serveAt(f: *ContractFakeHelper, fd: sys.Fd, i: usize) void {
+        defer f.ended[i].store(true, .release);
+        defer sys.close(fd);
+        const buf = testing.allocator.alloc(u8, control.frame_max) catch return;
+        defer testing.allocator.free(buf);
+        const scratch = testing.allocator.alignedAlloc(u8, .fromByteUnits(control_json.scratch_align), control.scratch_size) catch return;
+        defer testing.allocator.free(scratch);
+        var len: usize = 0;
+        while (!f.quit.load(.acquire)) {
+            var pfd = [_]socket.PollFd{.{ .fd = fd, .events = socket.poll_in, .revents = 0 }};
+            if (c.poll(&pfd, 1, 10) <= 0) continue;
+            const got = socket.recvSome(fd, buf[len..]) catch return;
+            const n = got orelse continue;
+            if (n == 0) return;
+            len += n;
+            while (std.mem.indexOfScalar(u8, buf[0..len], '\n')) |nl| {
+                const cmd = control_json.parse(control.Command, buf[0..nl], scratch) catch return;
+                switch (cmd) {
+                    .lifeline => {
+                        var pipe: [2]c.fd_t = undefined;
+                        if (c.pipe(&pipe) == 0) {
+                            defer sys.close(pipe[1]);
+                            control.sendFd(fd, pipe[1]) catch {
+                                sys.close(pipe[0]);
+                                return;
+                            };
+                            if (f.line_read) |old| sys.close(old);
+                            f.line_read = pipe[0];
+                        }
+                        return;
+                    },
+                    else => {},
+                }
+                const reply: control.Reply = switch (cmd) {
+                    .status => .{ .status = .{ .generation = 1, .phase = .booted, .policy_epoch = 1 } },
+                    .ping, .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .checkpoint, .open_port, .close_port, .pause, .@"resume", .restore, .fork, .connect, .stop, .lifeline => .ok,
+                };
+                var out: [1024]u8 = undefined;
+                const line = control_json.writeLine(&out, reply) catch return;
+                socket.sendAll(fd, line) catch return;
+                std.mem.copyForwards(u8, buf[0 .. len - nl - 1], buf[nl + 1 .. len]);
+                len -= nl + 1;
+            }
+        }
+    }
+};
+
+fn runDriverOutcome(d: Driver, sink: *Sink, id_counter: *u64, effect: core.Effect) !Outcome {
+    id_counter.* += 1;
+    const row: EffectRow = .{
+        .id = @fromBackingInt(id_counter.*),
+        .op = @fromBackingInt(id_counter.*),
+        .effect = effect,
+    };
+    d.issue(&row, sink);
+    var waited: u32 = 0;
+    while (waited < 15_000) : (waited += 5) {
+        while (sink.take()) |p| switch (p) {
+            .driver => |res| if (res.effect == row.id) return res.outcome,
+            .observation => {},
+        };
+        sys.sleepMs(5);
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "MockDriver vs HelperDriver live effect parity contract and self-expiring audit quarantine" {
+    var tmp = try Tmp.make();
+    defer tmp.remove();
+    var base_buf: sys.PathBuf = undefined;
+    const base = try writeBaseDisk(&tmp, &base_buf);
+
+    var world = try World.make();
+    defer world.deinit();
+    var hosts: api.SecretHosts = .{};
+    try hosts.append(try api.Host.init("api.openai.com"));
+    try world.state.secrets.append(.{
+        .id = @fromBackingInt(1),
+        .name = try api.SecretName.init("openai"),
+        .hosts = hosts,
+    });
+    try world.state.computers.append(.{
+        .id = @fromBackingInt(1),
+        .name = try api.ComputerName.init("work"),
+        .state = .setting_up,
+        .network_mode = .limited,
+        .last_checkpoint = null,
+        .parent_computer = null,
+        .parent_checkpoint = null,
+        .op = null,
+        .hosts = .{},
+        .helper_gen = 1,
+        .policy_epoch = 1,
+        .acked_epoch = 1,
+    });
+
+    const mock_sink = try testing.allocator.create(Sink);
+    defer testing.allocator.destroy(mock_sink);
+    mock_sink.* = .{};
+    const helper_sink = try testing.allocator.create(Sink);
+    defer testing.allocator.destroy(helper_sink);
+    helper_sink.* = .{};
+
+    var mock: MockDriver = .{ .faults = .init(1, 0) };
+    const mock_drv = mock.driver();
+    mock_drv.attach(mock_sink);
+    defer mock_drv.attach(null);
+
+    var opener: StubOpener = .{};
+    const hdrv = try HelperDriver.init(testing.allocator, .{
+        .data_dir = tmp.path(),
+        .helper_bin = "/usr/bin/false",
+        .base_disk_path = base,
+        .opener_runner = opener.runner(),
+        .start_timeout_ms = 2_000,
+        .cmd_timeout_ms = 2_000,
+        .poll_ms = 5,
+        .workers = 2,
+    });
+    defer {
+        hdrv.driver().setView(null);
+        hdrv.driver().attach(null);
+        hdrv.deinit();
+    }
+    const helper_drv = hdrv.driver();
+    helper_drv.attach(helper_sink);
+    helper_drv.setView(world.view());
+
+    // Capability contract: HelperDriver advertises SSH + diff; MockDriver does not (known test-driver difference).
+    try testing.expect(mock_drv.ssh_info_fn == null and helper_drv.ssh_info_fn != null);
+    try testing.expect(!mock_drv.supports_diff and helper_drv.supports_diff);
+
+    var mock_id: u64 = 100;
+    var helper_id: u64 = 1000;
+
+    // 1. Setup computer on both drivers.
+    const setup_eff: core.Effect = .{ .setup_computer = .{
+        .computer = @fromBackingInt(1),
+        .name = try api.ComputerName.init("work"),
+        .network_mode = .limited,
+    } };
+    try assertDriverParity(
+        try runDriverOutcome(mock_drv, mock_sink, &mock_id, setup_eff),
+        try runDriverOutcome(helper_drv, helper_sink, &helper_id, setup_eff),
+        false,
+    );
+
+    // Move computer to running with an in-process fake helper serving control.sock.
+    world.state.computers.items[0].state = .running;
+    var fake: ContractFakeHelper = .{ .data = tmp.path(), .id = 1 };
+    try fake.start();
+    defer fake.stop();
+
+    // 2. Shared effects that MUST agree between MockDriver and HelperDriver.
+    const Case = struct {
+        effect: core.Effect,
+        quarantined_divergence: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .effect = .{ .update_network_mode = .{ .change = .{ .computer = @fromBackingInt(1), .mode = .open }, .epoch = 2 } } },
+        .{ .effect = .{ .allow_host = .{ .change = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("github.com") }, .epoch = 3 } } },
+        .{ .effect = .{ .revoke_host = .{ .change = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("github.com") }, .epoch = 4, .narrowing = true } } },
+        .{ .effect = .{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(1), .computer = @fromBackingInt(1), .env_var = try api.EnvVar.init("OPENAI_API_KEY") }, .epoch = 5 } } },
+        .{ .effect = .{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(1), .computer = @fromBackingInt(1) }, .epoch = 6, .narrowing = true } } },
+        .{ .effect = .{ .pause_computer = .{ .computer = @fromBackingInt(1) } } },
+        .{ .effect = .{ .resume_computer = .{ .computer = @fromBackingInt(1) } } },
+        .{ .effect = .{ .create_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(1), .label = null, .trigger = .asked } } },
+        .{ .effect = .{ .open_link = .{ .link = @fromBackingInt(1), .computer = @fromBackingInt(1), .url = try api.Url.init("https://example.com/auth") } } },
+        .{ .effect = .{ .close_port = .{ .port = @fromBackingInt(1) } } },
+        // Audited Bug B13: standalone `open_port(.oneshot_callback)` succeeds on MockDriver,
+        // fails on HelperDriver because HelperDriver requires a pending link with matching callback port.
+        .{
+            .effect = .{ .open_port = .{ .port = @fromBackingInt(1), .computer = @fromBackingInt(1), .guest_port = 8080, .host_port = 8080, .kind = .oneshot_callback } },
+            .quarantined_divergence = true,
+        },
+        // Audited Bug B13: `open_port(.forward)` succeeds on MockDriver, fails on HelperDriver.
+        .{
+            .effect = .{ .open_port = .{ .port = @fromBackingInt(2), .computer = @fromBackingInt(1), .guest_port = 3000, .host_port = 3000, .kind = .forward } },
+            .quarantined_divergence = true,
+        },
+    };
+
+    for (cases) |tc| {
+        const m_out = try runDriverOutcome(mock_drv, mock_sink, &mock_id, tc.effect);
+        const h_out = try runDriverOutcome(helper_drv, helper_sink, &helper_id, tc.effect);
+        try assertDriverParity(m_out, h_out, tc.quarantined_divergence);
+    }
+}
+
+test "planted fault: driver parity comparator catches unquarantined divergence and stale waivers" {
+    // Unquarantined Mock=.ok vs Helper=.failed must fail.
+    try testing.expectError(
+        error.DriverContractDivergence,
+        assertDriverParity(.ok, .{ .failed = .failed }, false),
+    );
+    // Quarantined waiver that no longer diverges (both .ok) must fail so waivers never linger.
+    try testing.expectError(
+        error.StaleQuarantineWaiver,
+        assertDriverParity(.ok, .ok, true),
+    );
+}
