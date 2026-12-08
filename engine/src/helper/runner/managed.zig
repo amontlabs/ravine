@@ -912,13 +912,30 @@ pub const Runner = struct {
         return failed;
     }
 
+    /// A widening the boundary failed to apply: the boundary takes the policy the helper applies
+    /// back, so it reads and reaches nothing the widening would have added, and the network stays
+    /// up. Only when that fails too is the network ended, as for a narrowing.
+    fn wideningFailed(r: *Runner, err: net_mod.Net.ApplyError, list: []const net_mod.Secret) control.Reply {
+        switch (err) {
+            // Refused before it was in force: there is nothing to take back.
+            error.Refused => return refused,
+            error.TimedOut, error.OutOfMemory, error.Failed => {},
+        }
+        const applied = r.helper.applied;
+        r.applyBoundary(&applied, list) catch r.net.killGvproxy();
+        return failed;
+    }
+
     fn applyPolicy(r: *Runner, a: *const control.ApplyPolicy) control.Reply {
         const p = a.policy() orelse return .{ .err = .{ .code = .bad_command } };
         if (p.epoch <= r.helper.applied.epoch) return .ok;
         // The boundary first: every connection the policy no longer allows is cut before the
         // helper says it applies it (ConnsCut). Until then the helper applies the one before.
         var list: [lease.secrets_max]net_mod.Secret = undefined;
-        r.applyBoundary(&p, r.secretList(&list, null, null)) catch |err| return r.boundaryFailed(err);
+        const secrets = r.secretList(&list, null, null);
+        r.applyBoundary(&p, secrets) catch |err| {
+            return if (a.narrowing) r.boundaryFailed(err) else r.wideningFailed(err, secrets);
+        };
         var gv_applied = r.helper.applied;
         _ = r.helper.apply(&p);
         r.net.applyGvproxy(&gv_applied, &p) catch {

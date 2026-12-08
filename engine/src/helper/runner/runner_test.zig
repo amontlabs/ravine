@@ -1172,6 +1172,40 @@ test "a policy whose apply timed out is not applied: its retry applies again, an
     try run.stop();
 }
 
+test "a read-host widening whose apply timed out is rolled back: nothing is read, and the network stays up" {
+    if (!is_darwin) return;
+    var w = try World.make(1, try limited(1, &.{"api.example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const first = gvproxyOtherThan(run.r, null) orelse return error.TestUnexpectedResult;
+    const widening: control.Command = .{ .apply_policy = .{ .epoch = 2, .mode = .limited, .hosts = &.{"api.example.com"}, .read_hosts = &.{"api.example.com"}, .narrowing = false } };
+    // The widening times out; the boundary takes the policy in force back.
+    run.r.net.test_fault = error.TimedOut;
+    run.r.net.test_faults = 1;
+    try expectErr(.failed, try ask(run.r, widening));
+    try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
+    try testing.expectEqual(@as(usize, 0), run.r.net.shared.?.policies.current.cfg.read.len);
+    try testing.expectEqual(@as(u8, 0), run.r.helper.applied.read_hosts.len);
+    try testing.expectEqual(@as(u8, 0), run.r.net.in_force.read_hosts.len);
+    // gvproxy was not cut: what the computer reached before, it still reaches.
+    try testing.expectEqual(first, gvproxyOtherThan(run.r, null).?);
+    // Its retry applies it.
+    try expectOk(try ask(run.r, widening));
+    try testing.expectEqual(@as(u64, 2), (try status(run.r)).policy_epoch);
+    try testing.expectEqual(@as(usize, 1), run.r.net.shared.?.policies.current.cfg.read.len);
+    try testing.expectEqual(first, gvproxyOtherThan(run.r, null).?);
+    // A widening whose rollback fails too ends the network: reading could not be taken back.
+    const wider: control.Command = .{ .apply_policy = .{ .epoch = 3, .mode = .limited, .hosts = &.{ "api.example.com", "api.other.com" }, .read_hosts = &.{ "api.example.com", "api.other.com" }, .narrowing = false } };
+    run.r.net.test_fault = error.TimedOut;
+    run.r.net.test_faults = 2;
+    try expectErr(.failed, try ask(run.r, wider));
+    try testing.expectEqual(@as(u64, 2), (try status(run.r)).policy_epoch);
+    try testing.expect(processGone(first));
+    try run.stop();
+}
+
 test "a new value for a secret the boundary refused leaves the old one held, at the helper and the boundary" {
     var w = try World.make(1, try limited(1, &.{"api.anthropic.com"}));
     defer w.remove();
