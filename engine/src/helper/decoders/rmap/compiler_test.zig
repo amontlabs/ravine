@@ -48,7 +48,7 @@ test "a map that is not one is refused by name" {
         .{ head ++ "request { on string a. { } }", error.Syntax },
         .{ head ++ "request { on string a.(b|) { } }", error.Syntax },
         .{ head ++ "request { on string a { declare program \"x\" } }", error.UnknownName },
-        .{ head ++ "request { } request { }", error.Duplicate },
+        .{ head ++ "request { on string a { } } request { on string a { } }", error.Duplicate },
         .{ head ++ "request { proc p { add nothing 1 } }", error.Unused },
         .{ "reading t route ends \"/t\" framing json request { on string a { fact stop \"x\x01\" } }", error.BadString },
         .{ "reading t route ends \"/t", error.BadString },
@@ -91,6 +91,7 @@ test "a table of choices that does not fail closed is refused" {
     try compileText(head ++
         \\request { doc slot k 8
         \\  classify c of k { absent -> program  == "a" -> program  else -> unknown }
+        \\  on string a { }
         \\}
     );
 }
@@ -122,14 +123,14 @@ test "more keys or more text than a stream holds is refused" {
     w = .fixed(&buf);
     try w.writeAll(head ++ "request { twice k0");
     for (1..program.keys_max) |i| try w.print(", k{d}", .{i});
-    try w.writeAll(" }");
+    try w.writeAll(" on string k0 { } }");
     try compileText(w.buffered());
 
     try testing.expectError(error.PoolFull, compileText(head ++
         \\request { doc text a 1024 doc text b 1024 doc text c 1 }
     ));
     try compileText(head ++
-        \\request { doc text a 1024 doc text b 1024 }
+        \\request { doc text a 1024 doc text b 1024 on string a { } }
     );
     try testing.expectError(error.Syntax, compileText(head ++
         \\request { doc text a 4096 }
@@ -495,7 +496,7 @@ test "a request's table reads a slot, and a slot taken is written on every value
     ));
     // A reply's table may still read a text, as the reply decoders do.
     try compileText(head ++
-        \\reply { doc text k 8 classify c of k { == "a" -> program  else -> unknown } }
+        \\reply { doc text k 8 classify c of k { == "a" -> program  else -> unknown } on string a { } }
     );
     try testing.expectError(error.UncoveredSlot, compileText(head ++
         \\request { doc slot k 8 on string tools.type { take k } }
@@ -655,14 +656,16 @@ test "an event that could read too many bytes is refused" {
     for (0..84) |_| try w.writeAll(" declare c \"\"");
     try w.writeAll(" } } }");
     try testing.expectError(error.MatchTooLong, compileText(w.buffered()));
-    // Strings each short enough, but too many bytes read for one event.
-    w = .fixed(&buf);
-    try w.writeAll(head ++ "request { scratch 256 doc text n 8 declared name n reset n classify c of text { contains_ci \"");
-    for (0..program.match_lit_max) |_| try w.writeByte('a');
-    try w.writeAll("\" -> provider else -> unknown } on string x { whole {");
-    for (0..84) |_| try w.writeAll(" declare c \"\"");
-    try w.writeAll(" } } }");
-    try testing.expectError(error.TooManySteps, compileText(w.buffered()));
+    // Strings each short enough, and few steps, but too many bytes read for one event: two
+    // searches of a 64-byte string in 256 bytes. Only the count of bytes refuses it.
+    const two_searches = head ++ "request { scratch 256 doc text n 8 declared name n reset n classify c of text { contains_ci \"" ++
+        @as([program.match_lit_max]u8, @splat('a')) ++ "\" -> provider else -> unknown } on string x { whole { declare c \"\" declare c \"\" } } }";
+    try testing.expectError(error.TooManySteps, compileText(two_searches));
+    const one = try compiledOf(head ++ "request { scratch 256 doc text n 8 declared name n reset n classify c of text { contains_ci \"" ++
+        @as([program.match_lit_max]u8, @splat('a')) ++ "\" -> provider else -> unknown } on string x { whole { declare c \"\" } } }");
+    defer gpa.destroy(one);
+    // One search fits, and two cost few steps more: the steps are far from their bound.
+    try testing.expect(try program.worstSteps(one) <= 180 / 2);
     // A text matched that holds more than a match may read.
     try testing.expectError(error.MatchTooLong, compileText(head ++
         \\request { doc text t 300 on string x { if t contains_ci "a" { } } }
@@ -755,4 +758,188 @@ test "a string read whole starts again at its first piece, whatever an earlier s
     b.plain(",\"a\":\"z\"}");
     b.finish();
     try testing.expectEqualStrings("model_asked=z\n", lines.out.items);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Regressions of the second review of the reading maps
+// ---------------------------------------------------------------------------------------------
+
+test "a slot taken behind an earlier rule that takes an event of its path is uncovered" {
+    // A rule before it consumes numbers at the path, so a number never reaches the take.
+    try testing.expectError(error.UncoveredSlot, compileText(head ++
+        \\request { doc slot k 8 on number tools.type { } on string begin number bool null tools.type { take k } }
+    ));
+    // The same with a guard: when it holds, the number stops there.
+    try testing.expectError(error.UncoveredSlot, compileText(head ++
+        \\request { doc slot k 8 on number tools.type if wrapped { } on string begin number bool null tools.type { take k } }
+    ));
+    // The same through a path that matches any key.
+    try testing.expectError(error.UncoveredSlot, compileText(head ++
+        \\request { doc slot k 8 on number tools.* { } on string begin number bool null tools.type { take k } }
+    ));
+    // A guarded take with no later take for when the guard fails.
+    try testing.expectError(error.UncoveredSlot, compileText(head ++
+        \\request { doc slot k 8 on string tools.type if not empty { take k } on begin number bool null tools.type { take k } }
+    ));
+    // A take inside `whole` would write only the last piece: refused.
+    try testing.expectError(error.WrongPlace, compileText(head ++
+        \\request { scratch 8 doc slot k 8 on string tools.type { whole { take k } } on begin number bool null tools.type { take k } }
+    ));
+    // An earlier rule that takes the slot too, or a later rule for another path, is fine.
+    try compileText(head ++
+        \\request { doc slot k 8 on number tools.type { take k } on string begin number bool null tools.type { take k } on number tools.name { } }
+    );
+    try compileText(head ++
+        \\request { doc slot k 8 on string tools.type if not empty { take k } on string begin number bool null tools.type { take k } }
+    );
+}
+
+/// Reads `doc` as a request with `p`, in the pieces given, and returns the log.
+fn readPieces(p: *const program.Program, pieces: []const []const u8, out: *std.ArrayList(u8)) !void {
+    const lockstep = @import("lockstep.zig");
+    const body = @import("body.zig");
+    const b = try gpa.create(body.Body(lockstep.Log));
+    defer gpa.destroy(b);
+    var lines: lockstep.Log = .{ .gpa = gpa };
+    defer lines.deinit();
+    try b.init(p, .request, .json, &lines);
+    for (pieces) |x| b.plain(x);
+    b.finish();
+    _ = try b.request();
+    try out.appendSlice(gpa, lines.out.items);
+}
+
+test "a table fails closed on a slot that is cut or unclear, whatever its guards" {
+    const p = try compiledOf(head ++
+        \\request {
+        \\  doc slot k 4
+        \\  doc text n 8
+        \\  declared name n reset k, n
+        \\  classify c of k { if not wrapped -> program  else -> unknown }
+        \\  on string begin number bool null tools.type { take k }
+        \\  on end tools if object { declare c "" }
+        \\}
+    );
+    defer gpa.destroy(p);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try readPieces(p, &.{"{\"tools\":[{\"type\":\"a\"}]}"}, &out);
+    try testing.expect(std.mem.find(u8, out.items, "runs=program") != null);
+    for ([_][]const u8{
+        "{\"tools\":[{\"type\":\"a\",\"type\":\"b\"}]}",
+        "{\"tools\":[{\"type\":7}]}",
+        "{\"tools\":[{\"type\":\"abcdefgh\"}]}",
+    }) |doc| {
+        out.clearRetainingCapacity();
+        try readPieces(p, &.{doc}, &out);
+        try testing.expect(std.mem.find(u8, out.items, "runs=unknown") != null);
+    }
+}
+
+test "a table of the string read whole holds only for the whole string, kept whole" {
+    // Outside `whole` there is no string read whole to choose by.
+    try testing.expectError(error.WrongPlace, compileText(head ++
+        \\request { scratch 8 doc text n 8 declared name n reset n classify c of text { == "z" -> program else -> unknown } on string x { declare c "" } }
+    ));
+    // Only the last piece reaches `whole`: its first piece was never read.
+    const p = try compiledOf(head ++
+        \\request {
+        \\  scratch 8
+        \\  doc text n 8
+        \\  declared name n reset n
+        \\  classify c of text { == "z" -> program  else -> unknown }
+        \\  classify g of text { if not wrapped -> program  else -> unknown }
+        \\  on string x if last { whole { declare c "" } }
+        \\  on string y { whole { declare g "" } }
+        \\}
+    );
+    defer gpa.destroy(p);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try readPieces(p, &.{"{\"x\":\"z\"}"}, &out);
+    try testing.expect(std.mem.find(u8, out.items, "runs=program") != null);
+    out.clearRetainingCapacity();
+    try readPieces(p, &.{ "{\"x\":\"a", "z\"}" }, &out);
+    try testing.expect(std.mem.find(u8, out.items, "runs=unknown") != null);
+    // A string cut to fit fails closed, even for an arm of a guard alone.
+    out.clearRetainingCapacity();
+    try readPieces(p, &.{"{\"y\":\"0123456789\"}"}, &out);
+    try testing.expect(std.mem.find(u8, out.items, "runs=unknown") != null);
+}
+
+test "a slot equals the string read whole only when both are kept whole" {
+    const p = try compiledOf(head ++
+        \\request {
+        \\  scratch 2
+        \\  doc slot k 8
+        \\  doc counter same
+        \\  on string begin number bool null a { take k }
+        \\  on string b { whole { if k == text { add same 1 } } }
+        \\  on document end { account messages same }
+        \\}
+    );
+    defer gpa.destroy(p);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try readPieces(p, &.{"{\"a\":\"ab\",\"b\":\"ab\"}"}, &out);
+    try testing.expectEqualStrings("program.messages=1\n", out.items);
+    // `abc` is cut to `ab`, which the slot holds: not the same string.
+    out.clearRetainingCapacity();
+    try readPieces(p, &.{"{\"a\":\"ab\",\"b\":\"abc\"}"}, &out);
+    try testing.expectEqualStrings("program.messages=0\n", out.items);
+    // A text matched as a whole string holds at most what a match may read.
+    try testing.expectError(error.MatchTooLong, compileText(head ++
+        \\request { scratch 8 doc text t 300 on string x { whole { if t == text { } } } }
+    ));
+}
+
+test "planted: a table arm that holds for anything before its last is refused" {
+    try testing.expectError(error.FailOpen, plantedVerify(struct {
+        fn f(p: *program.Program) void {
+            const t = p.tables[0];
+            p.arms[t.arms.from] = .{ .result = .{ .lit = .program } };
+        }
+    }.f));
+}
+
+test "procedures padded with blank text stop at a bound of bytes read" {
+    var buf: [64 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.writeAll(head ++ "request { proc p0 {");
+    for (0..4000) |_| try w.writeByte(' ');
+    try w.writeAll("# a comment read again each time\n }");
+    for (1..7) |i| try w.print(" proc p{d} {{ do p{d} do p{d} do p{d} do p{d} }}", .{ i, i - 1, i - 1, i - 1, i - 1 });
+    try w.writeAll(" on string x { do p6 } }");
+    try testing.expectError(error.TooMuchWork, compileText(w.buffered()));
+}
+
+test "planted: two sides that share registers, rules or tables are refused" {
+    const Plant = struct { *const fn (*program.Program) void, program.VerifyError };
+    const plants = [_]Plant{
+        .{ struct {
+            fn f(p: *program.Program) void {
+                p.reply.regs.from -= 1;
+                p.reply.regs.n += 1;
+            }
+        }.f, error.SidesOverlap },
+        .{ struct {
+            fn f(p: *program.Program) void {
+                p.reply.rules.from -= 1;
+                p.reply.rules.n += 1;
+            }
+        }.f, error.SidesOverlap },
+        .{ struct {
+            fn f(p: *program.Program) void {
+                p.reply.tables.from -= 1;
+                p.reply.tables.n += 1;
+            }
+        }.f, error.SidesOverlap },
+    };
+    for (plants) |plant| try testing.expectError(plant[1], plantedVerify(plant[0]));
+}
+
+test "a side that holds no rule is refused" {
+    try testing.expectError(error.NothingRead, compileText(head ++ "request { }"));
+    try testing.expectError(error.NothingRead, compileText(head ++ "reply { doc flag f }"));
+    try testing.expectError(error.NothingRead, compileText(head ++ "request { on string a { } } reply { }"));
 }

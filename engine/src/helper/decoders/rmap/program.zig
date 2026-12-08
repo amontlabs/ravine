@@ -334,6 +334,7 @@ pub const SideProgram = struct {
     scratch: Reg = 0,
     twice: u128 = 0,
     regs: Range = .{},
+    tables: Range = .{},
     /// Where a declared tool takes its name, and the registers it resets.
     declare_name: ?Reg = null,
     declare_reset: Range = .{},
@@ -464,6 +465,8 @@ pub const VerifyError = error{
     IndexMayBeAbsent,
     /// A key id past the keys the program holds.
     BadKey,
+    /// The request and the reply share a register, a rule or a table.
+    SidesOverlap,
 };
 
 /// What a side's code is checked against: the side, the events the block runs on, and what the
@@ -509,6 +512,7 @@ pub fn verify(p: *const Program) VerifyError!void {
 /// The most steps one event of either side may cost, for a program `verify` accepts.
 pub fn worstSteps(p: *const Program) VerifyError!usize {
     try verifyTables(p);
+    try verifyApart(p);
     const a = try verifySide(p, &p.request, .request);
     const b = try verifySide(p, &p.reply, .reply);
     return @max(a.steps, b.steps);
@@ -517,6 +521,7 @@ pub fn worstSteps(p: *const Program) VerifyError!usize {
 /// The most bytes one event of either side may read or write, for a program `verify` accepts.
 pub fn worstWork(p: *const Program) VerifyError!usize {
     try verifyTables(p);
+    try verifyApart(p);
     const a = try verifySide(p, &p.request, .request);
     const b = try verifySide(p, &p.reply, .reply);
     return @max(a.work, b.work);
@@ -552,6 +557,22 @@ fn verifyTables(p: *const Program) VerifyError!void {
         try rangeIn(t.arms, p.n_arms);
     }
     for (p.arms[0..p.n_arms]) |arm| try rangeIn(arm.strs, p.n_strs);
+}
+
+/// The request and the reply each hold their own registers, rules and tables.
+fn verifyApart(p: *const Program) VerifyError!void {
+    if (!p.request.present or !p.reply.present) return;
+    const pairs = [_][2]Range{
+        .{ p.request.regs, p.reply.regs },
+        .{ p.request.rules, p.reply.rules },
+        .{ p.request.tables, p.reply.tables },
+    };
+    for (pairs) |pair| {
+        const a = pair[0];
+        const b = pair[1];
+        if (a.n == 0 or b.n == 0) continue;
+        if (a.from < b.end() and b.from < a.end()) return error.SidesOverlap;
+    }
 }
 
 fn strIn(p: *const Program, s: Str) VerifyError!void {
@@ -634,7 +655,7 @@ fn matchWork(c: *const Check, src_bytes: usize, how: Match, strs: Range) VerifyE
         if (len > match_lit_max) return error.MatchTooLong;
         work += switch (how) {
             // A search for a string anywhere may compare it at every byte.
-            .contains_ci => src_bytes * @max(len, 1),
+            .contains_ci => src_bytes * @max(len, 1) + src_bytes + len + 256,
             .eq, .starts, .ends, .versioned, .starts_ci, .ends_ci, .basename_starts_ci => src_bytes + len,
         };
     }
@@ -681,7 +702,8 @@ fn checkAtom(c: *Check, a: Atom) VerifyError!void {
         },
         .same => |r| {
             try c.text(r);
-            c.work += c.capOf(r);
+            if (c.capOf(r) > match_src_max or c.capOf(c.s.scratch) > match_src_max) return error.MatchTooLong;
+            c.work += c.capOf(r) + c.capOf(c.s.scratch);
         },
         .bit => |b| {
             switch (try c.reg(b.reg)) {
@@ -705,6 +727,7 @@ fn checkRunner(c: *Check, r: RunnerExpr) VerifyError!void {
         .table => |t| t,
     };
     if (first >= c.p.n_tables) return error.OutOfBounds;
+    try rangeIn(c.s.tables, c.p.n_tables);
     // The tables to check, one bit each: a table leads only to tables before it.
     var todo: u64 = @as(u64, 1) << @intCast(first);
     var t: usize = first + 1;
@@ -712,7 +735,13 @@ fn checkRunner(c: *Check, r: RunnerExpr) VerifyError!void {
         t -= 1;
         if (todo & (@as(u64, 1) << @intCast(t)) == 0) continue;
         const table = c.p.tables[t];
+        if (t < c.s.tables.from or t >= c.s.tables.end()) return error.OtherSide;
         if (table.arms.n == 0) return error.FailOpen;
+        // The string read whole is there to choose by only where a string is read.
+        if (table.src) |src| switch (src) {
+            .whole => try c.only(Event.string.bit()),
+            .reg, .key => {},
+        };
         const src_bytes: usize = if (table.src) |src| try checkTextSrc(c, src) else 0;
         if (table.src) |src| switch (src) {
             // A request's table reads a slot, which a key written twice, a value that is no
@@ -736,6 +765,12 @@ fn checkRunner(c: *Check, r: RunnerExpr) VerifyError!void {
                     .absent, .one => return error.FailOpen,
                 }
             }
+            // An arm that holds for anything before the last makes `else` unreachable.
+            const holds_always = arm.how == null and arm.guard == null and switch (arm.when) {
+                .any => true,
+                .absent, .one => false,
+            };
+            if (holds_always and ai + 1 != table.arms.n) return error.FailOpen;
             if (arm.how) |how| c.work += try matchWork(c, src_bytes, how, arm.strs);
             if (arm.guard) |g| try checkCond(c, g);
             switch (arm.result) {

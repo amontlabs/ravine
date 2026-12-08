@@ -66,6 +66,9 @@ const macros_max = 32;
 /// The tokens one compile reads, procedures and named conditions read again included: what
 /// bounds a compile's time, whatever the text.
 pub const tokens_max = 64 * 1024;
+/// The bytes of text one compile reads, procedures and named conditions read again included:
+/// blank text and comments cost no token, and are bounded here.
+pub const bytes_max = 512 * 1024;
 const takes_max = 64;
 /// The value events a slot must be written on at a path it takes: a string's piece, and every
 /// value that is no string.
@@ -76,8 +79,9 @@ const take_events: u8 = program.Event.string.bit() | program.Event.begin.bit() |
 /// runs when its rule does.
 const Take = struct {
     reg: Reg,
-    pats: program.Range,
-    events: u8,
+    /// The rule it is part of, by its index in the program.
+    rule: u16,
+    /// Whether it runs each time its rule does: outside any `if`.
     always: bool,
 };
 
@@ -186,12 +190,11 @@ const Parser = struct {
     place: Place = .value,
     /// Tokens read so far, against `tokens_max`.
     tokens: usize = 0,
+    /// Bytes read so far, against `bytes_max`.
+    bytes: usize = 0,
     /// While a named condition is checked where it is declared, before any event is known.
     lenient: bool = false,
-    /// The rule being read: its paths, whether it has a guard, and how deep in `if` the
-    /// operation being read is.
-    rule_pats: program.Range = .{},
-    rule_guarded: bool = false,
+    /// How deep in `if` the operation being read is.
     branch_depth: usize = 0,
     takes: [takes_max]Take = undefined,
     which: facts.Side = .request,
@@ -202,10 +205,13 @@ const Parser = struct {
     fn advance(ps: *Parser) Error!void {
         ps.tokens += 1;
         if (ps.tokens > tokens_max) return error.TooMuchWork;
+        const from = ps.lx.at;
         ps.tok = ps.lx.next() catch |err| {
             ps.diag.line = ps.lx.line;
             return err;
         };
+        ps.bytes += ps.lx.at - from;
+        if (ps.bytes > bytes_max) return error.TooMuchWork;
         ps.diag.line = ps.tok.line;
     }
 
@@ -560,7 +566,31 @@ const Parser = struct {
     fn runner(ps: *Parser) Error!program.RunnerExpr {
         const w = try ps.takeWord();
         if (std.meta.stringToEnum(tools.Runner, w)) |r| return .{ .lit = r };
-        return .{ .table = ps.table(w) orelse return error.UnknownName };
+        const t = ps.table(w) orelse return error.UnknownName;
+        // A table of the string read whole chooses only where one was read.
+        if (ps.readsWhole(t) and !ps.in_whole) return error.WrongPlace;
+        return .{ .table = t };
+    }
+
+    /// Whether a table, or a table it leads to, reads the string read whole.
+    fn readsWhole(ps: *const Parser, first: u8) bool {
+        const p = ps.p;
+        var todo: u64 = @as(u64, 1) << @intCast(first);
+        var t: usize = first + 1;
+        while (t > 0) {
+            t -= 1;
+            if (todo & (@as(u64, 1) << @intCast(t)) == 0) continue;
+            const tb = p.tables[t];
+            if (tb.src) |src| switch (src) {
+                .whole => return true,
+                .reg, .key => {},
+            };
+            for (p.arms[tb.arms.from..tb.arms.end()]) |arm| switch (arm.result) {
+                .lit => {},
+                .table => |next| todo |= @as(u64, 1) << @intCast(next),
+            };
+        }
+        return false;
     }
 
     // Conditions, written in postfix order into the program's items.
@@ -783,12 +813,6 @@ const Parser = struct {
             try ps.needEvent(.string);
             if (ps.in_whole) return error.NestedTooDeep;
             const scratch = ps.side.scratch;
-            // A string's first piece starts the text again, whatever an earlier string left.
-            const first_from = ps.p.n_conds;
-            try ps.atom(.first);
-            const not_first = try ps.emit(.{ .jump_unless = .{ .cond = .{ .from = first_from, .n = 1 }, .to = 0 } });
-            _ = try ps.emit(.{ .reset = try ps.resetList(&.{scratch}) });
-            ps.patch(not_first, ps.p.n_ops);
             _ = try ps.emit(.{ .text_add = .{ .reg = scratch, .src = .piece } });
             const from = ps.p.n_conds;
             try ps.atom(.last);
@@ -891,9 +915,11 @@ const Parser = struct {
                 .counter, .flag, .text, .index, .temp, .bits => return error.WrongKind,
             }
             try ps.needOnly(program.value_events);
+            // Inside `whole` only the string's last piece would be written: never a slot.
+            if (ps.in_whole) return error.WrongPlace;
             if (std.mem.eql(u8, w, "take")) {
                 if (ps.n_takes >= ps.takes.len) return error.ProgramTooLarge;
-                ps.takes[ps.n_takes] = .{ .reg = r, .pats = ps.rule_pats, .events = ps.events, .always = !ps.rule_guarded and ps.branch_depth == 0 };
+                ps.takes[ps.n_takes] = .{ .reg = r, .rule = ps.p.n_rules, .always = ps.branch_depth == 0 };
                 ps.n_takes += 1;
             }
             _ = try ps.emit(if (std.mem.eql(u8, w, "take")) .{ .take = r } else if (std.mem.eql(u8, w, "other")) .{ .other = r } else .{ .mark = r });
@@ -1254,8 +1280,6 @@ const Parser = struct {
             try ps.advance();
             r.guard = try ps.cond();
         }
-        ps.rule_pats = r.pats;
-        ps.rule_guarded = r.guard != null;
         ps.branch_depth = 0;
         const from = p.n_ops;
         try ps.block();
@@ -1265,27 +1289,81 @@ const Parser = struct {
         p.n_rules += 1;
     }
 
-    fn samePatterns(ps: *const Parser, a: program.Range, b: program.Range) bool {
-        const p = ps.p;
-        if (a.n != b.n) return false;
-        for (p.patterns[a.from..a.end()], p.patterns[b.from..b.end()]) |x, y| {
-            if (x.root != y.root or x.segs.n != y.segs.n) return false;
-            const xs = p.segments[x.segs.from..x.segs.end()];
-            const ys = p.segments[y.segs.from..y.segs.end()];
-            if (!std.mem.eql(u128, xs, ys)) return false;
-        }
-        return true;
+    /// The full paths a pattern may match: itself, or, relative to an envelope, the envelope's
+    /// key before it.
+    fn shapes(ps: *const Parser, pat: program.Pattern, env: program.Key, out: *[2]Shape) []const Shape {
+        const segs = ps.p.segments[pat.segs.from..pat.segs.end()];
+        out[0] = .{ .head = null, .segs = segs };
+        if (pat.root or env == 0) return out[0..1];
+        out[1] = .{ .head = @as(u128, 1) << @intCast(env), .segs = segs };
+        return out[0..2];
     }
 
-    /// Every path a slot is taken at has it written on every value event, by rules that always
-    /// write it: a value that is no string makes it unclear, and never leaves it absent.
-    fn takesCovered(ps: *const Parser) Error!void {
-        for (ps.takes[0..ps.n_takes]) |t| {
-            var events: u8 = 0;
-            for (ps.takes[0..ps.n_takes]) |u| {
-                if (u.reg == t.reg and u.always and ps.samePatterns(t.pats, u.pats)) events |= u.events;
+    const Shape = struct {
+        head: ?u128,
+        segs: []const u128,
+
+        fn len(s: Shape) usize {
+            return s.segs.len + @intFromBool(s.head != null);
+        }
+
+        fn at(s: Shape, i: usize) u128 {
+            if (s.head) |h| return if (i == 0) h else s.segs[i - 1];
+            return s.segs[i];
+        }
+    };
+
+    /// Whether some path matches both patterns.
+    fn overlap(ps: *const Parser, a: program.Pattern, b: program.Pattern, env: program.Key) bool {
+        var xa: [2]Shape = undefined;
+        var xb: [2]Shape = undefined;
+        for (ps.shapes(a, env, &xa)) |sa| {
+            for (ps.shapes(b, env, &xb)) |sb| {
+                if (sa.len() != sb.len()) continue;
+                var all = true;
+                for (0..sa.len()) |i| {
+                    if (sa.at(i) & sb.at(i) == 0) all = false;
+                }
+                if (all) return true;
             }
-            if (events & take_events != take_events) return error.UncoveredSlot;
+        }
+        return false;
+    }
+
+    fn ruleTakes(ps: *const Parser, ri: usize, slot: Reg) bool {
+        for (ps.takes[0..ps.n_takes]) |t| {
+            if (t.rule == ri and t.reg == slot and t.always) return true;
+        }
+        return false;
+    }
+
+    /// Every path a slot is taken at has it written on every value event: for each such event,
+    /// the rules tried in order reach one that always takes it and has no guard before any rule
+    /// that could take the event without writing the slot. So a value that is no string makes it
+    /// unclear, every piece of a string is written, and the slot is never left absent.
+    fn takesCovered(ps: *const Parser) Error!void {
+        const p = ps.p;
+        const side = ps.side;
+        const rules = side.rules;
+        for (ps.takes[0..ps.n_takes]) |t| {
+            const taker = p.rules[t.rule];
+            for (p.patterns[taker.pats.from..taker.pats.end()]) |pat| {
+                for (0..6) |e| {
+                    const bit = @as(u8, 1) << @intCast(e);
+                    if (take_events & bit == 0) continue;
+                    const covered = for (rules.from..rules.end()) |ri| {
+                        const r = p.rules[ri];
+                        if (r.events & bit == 0) continue;
+                        const meets = for (p.patterns[r.pats.from..r.pats.end()]) |other| {
+                            if (ps.overlap(pat, other, side.envelope)) break true;
+                        } else false;
+                        if (!meets) continue;
+                        if (!ps.ruleTakes(ri, t.reg)) break false;
+                        if (r.guard == null) break true;
+                    } else false;
+                    if (!covered) return error.UncoveredSlot;
+                }
+            }
         }
     }
 
@@ -1379,11 +1457,13 @@ const Parser = struct {
         for (ps.procs[0..ps.n_procs]) |m| {
             if (!m.used) return error.Unused;
         }
-        try ps.takesCovered();
         if (!scratch_declared) side.scratch = try ps.declareReg(.text, .doc, "(scratch)", 0);
         if (!rules_started) side.rules.from = p.n_rules;
         side.rules.n = p.n_rules - side.rules.from;
         side.regs.n = p.n_regs - side.regs.from;
+        side.tables = .{ .from = ps.side_tables_from, .n = p.n_tables - ps.side_tables_from };
+        if (side.rules.n == 0 and side.raw.n == 0 and side.doc_end.n == 0 and side.body_end.n == 0) return error.NothingRead;
+        try ps.takesCovered();
     }
 
     fn file(ps: *Parser) Error!void {
