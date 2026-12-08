@@ -781,13 +781,12 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
     if (try mutate(s, .secrets_attach, &attach)) |bad| return bad;
     const now = computerRow(f.view(), computer) orelse return null;
     const id = @backingInt(computer);
-    var buf: [512]u8 = undefined;
     switch (now.network_mode) {
-        .closed => try warn(s, .network_closed, id, null, std.fmt.bufPrint(&buf, "Computer {d}'s network is closed: the secret is sent to no host until you open or limit it.", .{id}) catch unreachable),
+        .closed => try warn(s, .network_closed, id, null, "Computer {d}'s network is closed: the secret is sent to no host until you open or limit it.", .{id}),
         .open, .limited => {},
     }
     if (allow and !limited) {
-        try warn(s, .allow_not_limited, id, null, std.fmt.bufPrint(&buf, "Computer {d}'s network is not limited: --allow allowed nothing.", .{id}) catch unreachable);
+        try warn(s, .allow_not_limited, id, null, "Computer {d}'s network is not limited: --allow allowed nothing.", .{id});
     }
     const now_limited = switch (now.network_mode) {
         .limited => true,
@@ -795,10 +794,10 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
     };
     for (hosts.constSlice()) |*h| {
         if (now_limited and !listed(&now.hosts, h)) {
-            try warn(s, .host_not_allowed, id, h, std.fmt.bufPrint(&buf, "Computer {d} does not allow {s}: run `ravine network allow-host {d} {s}`, or attach with --allow.", .{ id, h.slice(), id, h.slice() }) catch unreachable);
+            try warn(s, .host_not_allowed, id, h, "Computer {d} does not allow {s}: run `ravine network allow-host {d} {s}`, or attach with --allow.", .{ id, h.slice(), id, h.slice() });
         }
         if (!listed(&now.read_hosts, h)) {
-            try warn(s, .host_not_read, id, h, std.fmt.bufPrint(&buf, "Ravine does not read computer {d}'s traffic to {s}, so the secret is not put in place there: run `ravine network read-host {d} {s}`, or attach with --read.", .{ id, h.slice(), id, h.slice() }) catch unreachable);
+            try warn(s, .host_not_read, id, h, "Ravine does not read computer {d}'s traffic to {s}, so the secret is not put in place there: run `ravine network read-host {d} {s}`, or attach with --read.", .{ id, h.slice(), id, h.slice() });
         }
     }
     return null;
@@ -807,8 +806,10 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
 /// What a secret's hosts still need once it is attached, said on standard error.
 const Warning = enum { network_closed, allow_not_limited, host_not_allowed, host_not_read };
 
-fn warn(s: *Session, comptime what: Warning, computer: u64, host: ?*const api.Host, message: []const u8) RunError!void {
-    if (!s.json) return s.world.err.print("{s}\n", .{message});
+fn warn(s: *Session, comptime what: Warning, computer: u64, host: ?*const api.Host, comptime fmt: []const u8, args: anytype) RunError!void {
+    if (!s.json) return s.world.err.print(fmt ++ "\n", args);
+    const message = try std.fmt.allocPrint(s.world.gpa, fmt, args);
+    defer s.world.gpa.free(message);
     try jsonl.warningLine(s.world.err, @tagName(what), computer, if (host) |h| h.slice() else null, message);
 }
 
