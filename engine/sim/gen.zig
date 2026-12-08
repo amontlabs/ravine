@@ -143,14 +143,17 @@ const Pressure = struct {
             else
                 .{ .driver = .{ .pick = actions.asked_last, .outcome = .ok, .around = actions.calm } },
             .fill_ports => {
-                // Fill the computer's port table via link approvals (`BindFirst`), one port past the limit.
-                const port_num: u16 = 4000 + @as(u16, @intCast(p.left / 2));
-                if (p.left % 2 == 0) {
-                    var buf: [128]u8 = undefined;
-                    const cb = std.fmt.bufPrint(&buf, "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:{d}/cb", .{port_num}) catch plain_url;
-                    out.* = linkRequestOf(0, cb);
-                } else {
-                    out.* = call(.{ .links = .{ .approve = .{ .link = (Pick{ .held = true, .index = 0 }).as(ids.LinkId) } } });
+                // Fill computer 0's port table via approved callback links (`BindFirst`), one port
+                // past the limit: request, approve, bind ok, open_link ok.
+                const port_num: u16 = 4000 + @as(u16, @intCast((p.left - 1) / 4));
+                switch (@as(u2, @truncate(p.left))) {
+                    0 => {
+                        var buf: [128]u8 = undefined;
+                        const cb = std.fmt.bufPrint(&buf, "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:{d}/cb", .{port_num}) catch plain_url;
+                        out.* = linkRequestOf(0, cb);
+                    },
+                    3 => out.* = call(.{ .links = .{ .approve = .{ .link = (Pick{ .held = true, .index = 0 }).as(ids.LinkId) } } }),
+                    2, 1 => out.* = .{ .driver = .{ .pick = actions.asked_last, .outcome = .ok, .around = actions.calm } },
                 }
             },
             // Each computer holds its share of links: the table fills from all of them, each
@@ -186,8 +189,7 @@ const Pressure = struct {
             .set_up => p.* = .{ .stage = .answer, .left = 1 },
             .answer => p.* = .{ .stage = .start_main, .left = 1 },
             .start_main => p.* = .{ .stage = .answer_start, .left = 1 },
-            .answer_start => p.* = .{ .stage = .fill_ports, .left = 2 * (limits.ports_per_computer + 1) },
-            .fill_ports => p.* = .{ .stage = .grow, .left = 2 * (limits.links / limits.links_per_computer + 1) },
+            .answer_start => p.* = .{ .stage = .grow, .left = 2 * (limits.links / limits.links_per_computer + 1) },
             .grow => p.* = .{ .stage = .fill_links, .left = 3 * (limits.links + 2) },
             .fill_links => p.* = .{ .stage = .jump, .left = 1 },
             .jump => p.* = .{ .stage = .approve_expired, .left = slack },
@@ -195,7 +197,8 @@ const Pressure = struct {
             .clear => p.* = .{ .stage = .sign_in_request, .left = 1 },
             .sign_in_request => p.* = .{ .stage = .sign_in_approve, .left = 1 },
             .sign_in_approve => p.* = .{ .stage = .sign_in_settle, .left = 1 },
-            .sign_in_settle => p.* = .{ .stage = .request, .left = limits.links, .round = 0 },
+            .sign_in_settle => p.* = .{ .stage = .fill_ports, .left = 4 * (limits.ports_per_computer + 1) },
+            .fill_ports => p.* = .{ .stage = .request, .left = limits.links, .round = 0 },
             .request => p.* = .{ .stage = .approve, .left = limits.links, .round = p.round },
             .approve => p.* = if (p.round + 1 < rounds)
                 .{ .stage = .request, .left = limits.links, .round = p.round + 1 }
