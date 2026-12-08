@@ -365,11 +365,15 @@ fn build(root: Root, b: *Bench) BuildError!void {
             _ = try accepted(try b.call(.{ .computers_start = .{ .computer = base } }));
             try b.drive(.ok);
             const secret = try addSecret(b);
+            // The host is allowed first, and revoked beside the mode's widening: two widenings of
+            // one computer are never under way at once.
+            _ = try accepted(try b.call(.{ .network_allow_host = .{ .computer = base, .host = text(api.Host, host) } }));
+            try b.drive(.ok);
             try b.observe(.{ .link_requested = .{ .computer = base, .helper_gen = 1, .url = text(api.Url, callback_url) } });
             const cb_link = b.state.links.items[0].id;
             const calls = [_]input.Call{
                 .{ .network_set_mode = .{ .computer = base, .mode = .open } },
-                .{ .network_allow_host = .{ .computer = base, .host = text(api.Host, host) } },
+                .{ .network_revoke_host = .{ .computer = base, .host = text(api.Host, host) } },
                 .{ .links_approve = .{ .link = cb_link } },
                 .{ .secrets_attach = .{ .secret = secret, .computer = base, .env_var = text(api.EnvVar, env_vars[0]) } },
                 .{ .checkpoints_create = .{ .computer = base, .label = null } },

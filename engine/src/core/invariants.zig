@@ -573,6 +573,17 @@ fn checkHolds(state: *const State) InvariantError!void {
     }
 }
 
+/// The computer whose policy `op` widens, when it widens one: an allow, a read, or a mode that
+/// narrows nothing.
+fn widens(op: *const Operation) ?ids.ComputerId {
+    return switch (op.work) {
+        .allow_host, .read_host => |*w| w.change.computer,
+        .set_mode => |w| if (w.narrowing) null else w.change.computer,
+        .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => null,
+        .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => null,
+    };
+}
+
 /// The computers an operation works on, the one it reads to make a fork included.
 fn computersOf(touch: Touch) [2]?ids.ComputerId {
     return switch (touch) {
@@ -692,6 +703,11 @@ fn checkOperations(state: *const State) InvariantError!void {
         }
         for (operations[0..i]) |*earlier| {
             if (races(touch, state_mod.touches(&earlier.work))) return error.OperationsRace;
+            // One widening of a computer's policy at a time: each is written whole, from the
+            // hosts the computer had when it was asked.
+            if (widens(op)) |computer| if (widens(earlier)) |other| {
+                if (computer == other) return error.OperationsRace;
+            };
         }
         switch (op.work) {
             .allow_host => |*w| {
@@ -1085,6 +1101,7 @@ pub const Planted = enum {
     computer_between_states_with_no_operation,
     operation_on_a_computer_being_dropped,
     two_operations_on_one_host,
+    two_widenings_of_one_computer,
     host_already_allowed,
     host_already_read,
     port_open_while_being_opened,
@@ -1130,7 +1147,7 @@ pub fn caughtAs(fault: Planted) InvariantError {
         .two_ports_on_one_guest_port => error.GuestPortNotUnique,
         .held_computer_names_no_operation, .computer_between_states_with_no_operation => error.ComputerHeldWrongly,
         .operation_on_a_computer_being_dropped => error.OperationRacesSetupOrDrop,
-        .two_operations_on_one_host => error.OperationsRace,
+        .two_operations_on_one_host, .two_widenings_of_one_computer => error.OperationsRace,
         .host_already_allowed, .host_already_read => error.OperationCannotFinish,
         .port_open_while_being_opened => error.PortStateMismatch,
         .ring_ends_inside_an_input => error.RingDamaged,
@@ -1369,6 +1386,16 @@ pub fn plant(state: *State, fault: Planted) void {
             operations[3].work.attach_secret.change.computer = computers[1].id;
             operations[3].work.attach_secret.epoch = 0;
             computers[1].policy_epoch = 0;
+        },
+        .two_widenings_of_one_computer => {
+            // The base computer reads a host while a host of it is being allowed.
+            state.operations.appendAssumeCapacity(.{
+                .id = ids.make(ids.OperationId, 5),
+                .effect = ids.make(ids.EffectId, 5),
+                .work = .{ .read_host = .{ .change = .{ .computer = computers[0].id, .host = fixtureText(api.Host, "pypi.org") }, .epoch = 3 } },
+            });
+            state.next.operation = 6;
+            state.next.effect = 6;
         },
         .two_operations_on_one_host => {
             state.operations.appendAssumeCapacity(.{

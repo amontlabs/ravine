@@ -527,6 +527,24 @@ fn pendingReadHost(state: *const State, computer: ids.ComputerId, host: *const a
     return .{ .same = same, .reads = reads };
 }
 
+/// Whether a widening of `computer`'s policy is under way: an allow, a read, or a mode that
+/// narrows nothing. A change of policy reaches the helper whole, built from the hosts the
+/// computer has when it is asked; a second widening asked meanwhile would be built without the
+/// first and, applied after it, take it back out. So one waits for the other. A narrowing never
+/// waits: it is wanted from its call on.
+fn pendingPolicyWidening(state: *const State, computer: ids.ComputerId) bool {
+    for (state.operations.constSlice()) |*op| {
+        const on = switch (op.work) {
+            .allow_host, .read_host => |*w| w.change.computer,
+            .set_mode => |w| if (w.narrowing) continue else w.change.computer,
+            .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => continue,
+            .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => continue,
+        };
+        if (on == computer) return true;
+    }
+    return false;
+}
+
 fn pendingMode(state: *const State, computer: ids.ComputerId) bool {
     for (state.operations.constSlice()) |*op| {
         switch (state_mod.touches(&op.work)) {
@@ -720,8 +738,9 @@ fn setMode(ctx: *Ctx, a: api.SetMode) Error!api.Reply {
     const c = &ctx.state.computers.items[i];
     if (moves.beingMadeOrDropped(c.state)) return refuse(.operation_under_way);
     if (pendingMode(ctx.state, a.computer)) return refuse(.operation_under_way);
-    if (!roomForOperation(ctx)) return refuse(.table_full);
     const narrowing = narrows(c.network_mode, a.mode);
+    if (!narrowing and pendingPolicyWidening(ctx.state, a.computer)) return refuse(.operation_under_way);
+    if (!roomForOperation(ctx)) return refuse(.table_full);
     if (narrowing) {
         c.network_mode = a.mode;
         try emit(ctx, .{ .network_mode = a });
@@ -750,6 +769,7 @@ fn allowHost(ctx: *Ctx, a: *const api.HostChange) Error!api.Reply {
     const pending = pendingHost(ctx.state, a.computer, &a.host);
     if (pending.same) return refuse(.operation_under_way);
     if (hostIndex(c, &a.host) != null) return accept(.unchanged);
+    if (pendingPolicyWidening(ctx.state, a.computer)) return refuse(.operation_under_way);
     // Hosts being allowed count against the table, so their completion always has room.
     if (c.hosts.len + pending.allows >= limits.allowed_hosts_per_computer or !roomForOperation(ctx)) return refuse(.table_full);
     const epoch = try nextEpoch(ctx, a.computer);
@@ -773,6 +793,7 @@ fn readHost(ctx: *Ctx, a: *const api.HostChange) Error!api.Reply {
     const pending = pendingReadHost(ctx.state, a.computer, &a.host);
     if (pending.same) return refuse(.operation_under_way);
     if (readIndex(c, &a.host) != null) return accept(.unchanged);
+    if (pendingPolicyWidening(ctx.state, a.computer)) return refuse(.operation_under_way);
     // Hosts being read count against the table, so their completion always has room.
     if (c.read_hosts.len + pending.reads >= limits.read_hosts_per_computer or !roomForOperation(ctx)) return refuse(.table_full);
     const epoch = try nextEpoch(ctx, a.computer);

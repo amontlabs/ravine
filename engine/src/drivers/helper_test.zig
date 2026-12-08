@@ -902,9 +902,41 @@ test "a policy reaches the lease and the running helper; a stopped computer's le
     const l2 = try b.leaseOf(2);
     try testing.expect(l2.policy.allows("anything.example.com"));
     try testing.expectEqual(@as(u64, 2), l2.policy.epoch);
-    // An older policy never takes the place of a newer one in a lease.
-    try testing.expectEqual(ok, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(2), .mode = .closed }, .epoch = 1 } }));
+    // An older policy never takes the place of a newer one in a lease, and a widening a newer
+    // policy passed is never told applied.
+    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(2), .mode = .closed }, .epoch = 1 } }));
     try testing.expect((try b.leaseOf(2)).policy.allows("anything.example.com"));
+}
+
+test "a widening the running helper does not apply leaves the lease as it was, and one a newer policy passed fails" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    b.computerRow(0).state = .starting;
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    const host = try api.Host.init("api.anthropic.com");
+    // Refused by the helper: a gvproxy started again from the lease would read the host all the
+    // same, were it written first.
+    f.apply_reply = .{ .err = .{ .code = .failed } };
+    try testing.expectEqual(failed, try b.run(.{ .read_host = .{ .change = .{ .computer = cid(1), .host = host }, .epoch = 2 } }));
+    const kept = try b.leaseOf(1);
+    try testing.expectEqual(@as(u64, 1), kept.policy.epoch);
+    try testing.expect(!kept.policy.read_hosts.contains("api.anthropic.com"));
+    // Applied: the lease holds it once the helper does.
+    f.apply_reply = .ok;
+    try testing.expectEqual(ok, try b.run(.{ .read_host = .{ .change = .{ .computer = cid(1), .host = host }, .epoch = 3 } }));
+    const read = try b.leaseOf(1);
+    try testing.expectEqual(@as(u64, 3), read.policy.epoch);
+    try testing.expect(read.policy.read_hosts.contains("api.anthropic.com"));
+    try testing.expect(f.policy.?.read_hosts.contains("api.anthropic.com"));
+    // A widening older than the policy the lease holds: a newer one, a narrowing among them,
+    // was applied after it was asked, so it is not told applied.
+    try testing.expectEqual(failed, try b.run(.{ .allow_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 2 } }));
+    try testing.expect(!(try b.leaseOf(1)).policy.allows("pypi.org"));
 }
 
 test "a secret is attached, detached and deleted on every holder, and a holder that fails the wipe fails the delete" {
@@ -1654,6 +1686,30 @@ test "B12: writeSsh checks user_ssh_config for AliasCollision before overwriting
     b.driver.config.user_ssh_config = user_cfg;
     try b.setUp(1, "main", .limited);
     try testing.expect(b.driver.ssh_failures.load(.acquire) > 0);
+}
+
+test "a narrowing that fails before it reaches the helper cuts its lifeline all the same" {
+    if (!sys.is_darwin) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .launch_mode = .launchd });
+    defer b.deinit();
+    var script_buf: sys.PathBuf = undefined;
+    const script = try b.tmp.sub(&script_buf, "launchctl");
+    try sys.writeFileAtomic(b.tmp.path(), "launchctl", "#!/bin/sh\nexit 0\n");
+    try sys.chmod(script, 0o700);
+    b.driver.config.launchctl_path = script;
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .starting;
+    var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true };
+    try f.loop();
+    defer f.stop();
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
+    // The lease no longer reads: the narrowing fails before the helper is asked.
+    var dir_buf: sys.PathBuf = undefined;
+    try sys.writeFileAtomic(try computerDir(&dir_buf, b.tmp.path(), 1), lease_mod.file_name, "not a lease");
+    try testing.expectEqual(failed, try b.run(.{ .unread_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("api.anthropic.com") }, .epoch = 2, .narrowing = true } }));
+    try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1000));
 }
 
 test "B20b: failing delete_secret or detach_secret narrowing on a live helper cuts its lifeline" {

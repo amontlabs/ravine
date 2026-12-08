@@ -2202,6 +2202,21 @@ fn heldByAnOperation(before: *const Before, computer: ids.ComputerId) bool {
     return row.op != null;
 }
 
+/// Whether a widening of `computer`'s policy is under way: an allow, a read, or a mode that
+/// narrows nothing. Each is written to the helper whole, so a second waits for the first.
+fn wideningUnderWay(before: *const Before, computer: ids.ComputerId) bool {
+    for (before.operations.constSlice()) |*op| {
+        const on = switch (op.work) {
+            .allow_host, .read_host => |*w| w.change.computer,
+            .set_mode => |w| if (w.narrowing) continue else w.change.computer,
+            .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => continue,
+            .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => continue,
+        };
+        if (on == computer) return true;
+    }
+    return false;
+}
+
 /// Whether something is under way on what `call` names, so that the call would race with it:
 /// the computer is being made or dropped, an operation holds it, or one is under way on the
 /// same mode, host, attachment, secret or port.
@@ -2227,7 +2242,9 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
                     .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
                 }
             }
-            return false;
+            // A mode that narrows nothing is a widening: it waits for one under way.
+            const was = rowOf(&before.computers, a.computer) orelse return false;
+            return !narrower(was.network_mode, a.mode) and wideningUnderWay(before, a.computer);
         },
         .network_allow_host, .network_revoke_host => |*a| {
             if (beingMadeOrDropped(before, a.computer)) return true;
@@ -2238,7 +2255,14 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
                     .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
                 }
             }
-            return false;
+            // An allow that changes something is a widening: it waits for one under way.
+            switch (call.*) {
+                .network_allow_host => {
+                    const was = rowOf(&before.computers, a.computer) orelse return false;
+                    return !holdsHost(was, &a.host) and wideningUnderWay(before, a.computer);
+                },
+                else => return false,
+            }
         },
         // Reading a host is its own setting: it races only with reading that host.
         .network_read_host, .network_unread_host => |*a| {
@@ -2250,7 +2274,14 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
                     .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
                 }
             }
-            return false;
+            // A read that changes something is a widening: it waits for one under way.
+            switch (call.*) {
+                .network_read_host => {
+                    const was = rowOf(&before.computers, a.computer) orelse return false;
+                    return !readsHost(was, &a.host) and wideningUnderWay(before, a.computer);
+                },
+                else => return false,
+            }
         },
         .secrets_attach => |*a| {
             if (beingMadeOrDropped(before, a.computer)) return true;

@@ -119,6 +119,13 @@ pub const Config = struct {
 pub const workers_max = 8;
 /// Every operation under way has one effect: the queue holds all of them.
 const queue_capacity = core.limits.operations;
+
+// A computer's whole policy goes into its lease: every host it may allow and every host it may
+// read fits there, so no change the core accepts is refused for want of room in the lease.
+comptime {
+    if (lease_mod.hosts_max < core.limits.allowed_hosts_per_computer) @compileError("the lease holds fewer hosts than a computer may allow");
+    if (lease_mod.hosts_max < core.limits.read_hosts_per_computer) @compileError("the lease holds fewer hosts than a computer may read");
+}
 /// Helpers the monitor watches at once: during a restore's swap, two of one computer.
 const watch_max = 2 * core.limits.computers;
 /// Stripes of the per-computer locks: two computers may share one, which only serializes them.
@@ -1127,16 +1134,33 @@ pub const HelperDriver = struct {
     /// Writes the policy the job copied into the lease, numbered `epoch` unless the lease holds
     /// a newer one, and hands it to the running helper. A narrowing the helper did not apply
     /// ends its gvproxy (`GvKill`).
+    /// Applies the job's policy, numbered `epoch`. A narrowing is written to the lease first, so
+    /// that a gvproxy started again reads it, and any failure on its way cuts the computer's
+    /// lifeline: the computer never stays wider than asked. A widening is written to the lease
+    /// only once the helper applied it, or at once when no helper runs, which reads the lease
+    /// when it starts: one the helper refused never comes back from the lease. A widening older
+    /// than the policy the lease holds is never told applied: a newer one, a narrowing among
+    /// them, was applied after it was asked.
     fn applyPolicy(self: *HelperDriver, client: *control.Client, job: *Job, id: u64, epoch: u64, narrowing: bool) Stopping!Outcome {
         const m = self.stripe(id);
         m.lock();
         defer m.unlock();
+        const outcome = try self.applyPolicyLocked(client, job, id, epoch, narrowing);
+        switch (outcome) {
+            .ok => {},
+            .failed, .gave_up => if (narrowing) self.cutLifeline(id),
+        }
+        return outcome;
+    }
+
+    fn applyPolicyLocked(self: *HelperDriver, client: *control.Client, job: *Job, id: u64, epoch: u64, narrowing: bool) Stopping!Outcome {
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         var l = readLease(dir) catch return failed;
+        if (!narrowing and epoch < l.policy.epoch) return failed;
         self.leasePolicy(&l, job, epoch) catch return failed;
         l.effect = @max(l.effect, @backingInt(job.row.id));
-        lease_mod.write(dir, &l) catch return failed;
+        if (narrowing) lease_mod.write(dir, &l) catch return failed;
         var hosts: [lease_mod.hosts_max][]const u8 = undefined;
         for (0..l.policy.hosts.len) |i| hosts[i] = l.policy.hosts.get(i);
         var read_hosts: [lease_mod.hosts_max][]const u8 = undefined;
@@ -1146,19 +1170,25 @@ pub const HelperDriver = struct {
             .mode = l.policy.mode,
             .hosts = hosts[0..l.policy.hosts.len],
             .read_hosts = read_hosts[0..l.policy.read_hosts.len],
+            .narrowing = narrowing,
         } };
         const asked = try self.ask(client, id, cmd);
-        const outcome: Outcome = switch (asked) {
-            .ok => return .ok,
-            .err, .status => failed,
+        switch (asked) {
+            .ok => {},
+            .err, .status => return failed,
             .absent, .lost => switch (self.life(id)) {
                 // A stopped computer reads its lease whole when it starts.
-                .gone => return .ok,
-                .alive, .unknown => .gave_up,
+                .gone => {},
+                .alive, .unknown => return .gave_up,
             },
+        }
+        if (!narrowing) lease_mod.write(dir, &l) catch {
+            // The helper applies a policy its lease does not hold: a gvproxy started again would
+            // take the older one. The network is cut rather than left to drift.
+            self.cutLifeline(id);
+            return failed;
         };
-        if (narrowing) self.cutLifeline(id);
-        return outcome;
+        return .ok;
     }
 
     fn attachSecret(self: *HelperDriver, client: *control.Client, job: *Job, id: u64, epoch: u64) Stopping!Outcome {
