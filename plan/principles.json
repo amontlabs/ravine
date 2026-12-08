@@ -27,5 +27,10 @@
     "says": "A promise never rests on the agent not knowing it.",
     "asks": "Does it still hold when the agent knows exactly how it works?",
     "known_as": "no security through obscurity"
+  },
+  {
+    "id": "true-and-readable",
+    "says": "What comes back to an agent is true and readable.",
+    "asks": "What does the agent get back, and is all of it true?"
   }
 ]
