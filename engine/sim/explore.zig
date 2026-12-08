@@ -610,7 +610,7 @@ fn noteSessionsAndLinks(t: *const laws.Transition, races: *Races) void {
 pub const Options = struct {
     /// The most states the search holds. It stops taking new ones there, and still makes every
     /// move from each state it holds. It holds every start at least.
-    states_max: usize = 12_000,
+    states_max: usize = 16_000,
 };
 
 /// Of the calls refused with one failure, one in this many is sent again, the first of them

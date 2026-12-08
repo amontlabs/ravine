@@ -4783,6 +4783,13 @@ fn startWork(b: *Bench, work: WorkKind) !void {
             try b.drive(.ok);
             break :blk try b.call(.{ .network_revoke_host = .{ .computer = computer, .host = host } });
         },
+        .read_host => try b.call(.{ .network_read_host = .{ .computer = try setUp(b, name), .host = host } }),
+        .unread_host => blk: {
+            const computer = try running(b, name);
+            _ = try acceptedOf(try b.call(.{ .network_read_host = .{ .computer = computer, .host = host } }));
+            try b.drive(.ok);
+            break :blk try b.call(.{ .network_unread_host = .{ .computer = computer, .host = host } });
+        },
         .attach_secret, .detach_secret, .delete_secret => blk: {
             const computer = switch (work) {
                 .detach_secret => try running(b, name),
@@ -4835,10 +4842,10 @@ fn startWork(b: *Bench, work: WorkKind) !void {
 fn doneDiffersIn(work: WorkKind) std.meta.FieldEnum(Before) {
     return switch (work) {
         // A change of policy done is confirmed on its computer's row.
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .create_checkpoint => .computers,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .read_host, .create_checkpoint => .computers,
         .attach_secret => .computers,
         // A narrowing or a deletion that fails is asked again, with an effect of its own.
-        .revoke_host, .detach_secret, .delete_secret => .next,
+        .revoke_host, .unread_host, .detach_secret, .delete_secret => .next,
         // A bind done once its link's time passed is closed by an operation of its own.
         .bind_callback => .next,
         .open_port, .close_port => .ports,
@@ -4906,7 +4913,7 @@ test "every work ends as it says, done and failed, and the state the other answe
             try expectDetail(notAs(.last_event), holds(law, &b.transition()));
         }
     }
-    try testing.expectEqual(@as(usize, 28), ended);
+    try testing.expectEqual(@as(usize, 32), ended);
 }
 
 /// Runs a short history on `b` after which `kind` is accepted, and gives the call. `second`
@@ -4938,6 +4945,21 @@ fn acceptedCall(b: *Bench, kind: CallKind, second: bool) !?input.Call {
             }
             return .{ .network_allow_host = .{ .computer = computer, .host = host } };
         },
+        // A host that is read already, and one that is not: nothing to do.
+        .network_read_host => {
+            if (second) {
+                _ = try acceptedOf(try b.call(.{ .network_read_host = .{ .computer = computer, .host = host } }));
+                try b.drive(.ok);
+            }
+            return .{ .network_read_host = .{ .computer = computer, .host = host } };
+        },
+        .network_unread_host => {
+            if (!second) {
+                _ = try acceptedOf(try b.call(.{ .network_read_host = .{ .computer = computer, .host = host } }));
+                try b.drive(.ok);
+            }
+            return .{ .network_unread_host = .{ .computer = computer, .host = host } };
+        },
         .network_revoke_host => {
             if (!second) {
                 _ = try acceptedOf(try b.call(.{ .network_allow_host = .{ .computer = computer, .host = host } }));
@@ -4962,7 +4984,7 @@ fn acceptedCall(b: *Bench, kind: CallKind, second: bool) !?input.Call {
                 .computers_pause => return .{ .computers_pause = .{ .computer = computer } },
                 .computers_resume => {},
                 .computers_setup, .computers_start, .computers_drop, .network_set_mode, .network_allow_host => return error.TestUnexpectedResult,
-                .network_revoke_host, .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete => return error.TestUnexpectedResult,
+                .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete => return error.TestUnexpectedResult,
                 .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => return error.TestUnexpectedResult,
                 .ports_open, .ports_close => return error.TestUnexpectedResult,
             }
@@ -5061,7 +5083,7 @@ test "every call is accepted as its call decides, in every way a call is accepte
             try expectDetail(notAs(.operations), holds(law, &b.transition()));
         }
     }
-    try testing.expectEqual(@as(usize, 22), accepted_calls);
+    try testing.expectEqual(@as(usize, 26), accepted_calls);
     for (std.enums.values(std.meta.Tag(api.Accepted))) |way| {
         if (way == .port) continue;
         if (ways.get(way) == 0) {
