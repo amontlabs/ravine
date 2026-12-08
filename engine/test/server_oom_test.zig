@@ -577,7 +577,7 @@ const Rig = struct {
         try api.decodeAll(api.ReplyBody, a.bodyAt(0), &body);
         return switch (body) {
             .call => |r| r,
-            .read => error.TestUnexpectedResult,
+            .read, .stop_engine => error.TestUnexpectedResult,
         };
     }
 

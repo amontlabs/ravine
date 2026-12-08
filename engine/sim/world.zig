@@ -619,7 +619,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                     };
                     break :blk "";
                 },
-                .hello, .welcome, .registered, .request, .reply, .read, .state, .follow, .events, .resync, .error_msg => blk: {
+                .hello, .welcome, .registered, .request, .reply, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => blk: {
                     const sealed = api.seal(&secret_key, h, body, w.seal_buf, w.seal_scratch) catch |err| switch (err) {
                         error.BodyTooLarge, error.BodySizeMismatch, error.CrcMismatch => return .{ .refused = .invalid_input },
                         error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return .{ .refused = .invalid_input },
