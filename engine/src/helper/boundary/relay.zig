@@ -1521,6 +1521,8 @@ const Exchange = struct {
         const upgrade = request.isWebSocketUpgrade(head);
         var ws_key_buf: [24]u8 = undefined;
         var ws_key: ?[]const u8 = null;
+        var ws_proto_buf: [512]u8 = undefined;
+        var ws_offered_protos: ?[]const u8 = null;
         if (upgrade) {
             if (request.fields.sec_websocket_key) |k| {
                 const kb = k.of(head);
@@ -1529,8 +1531,11 @@ const Exchange = struct {
                     ws_key = &ws_key_buf;
                 }
             }
+            ws_offered_protos = request.copyOfferedWebSocketProtocols(head, &ws_proto_buf);
         }
-        if (read_first and upgrade) {
+        // Refuse any WebSocket upgrade attempt on a limited model host, even an incomplete one,
+        // before it reaches the provider.
+        if (read_first and (upgrade or request.fields.upgrade_websocket)) {
             // Its messages would go on before they are read.
             self.note("\"request-refused\",\"why\":\"websocket-not-read-before-sending\"", .{});
             self.answer("403 Forbidden", "a limited computer's messages to a model host are read before they are sent, which a WebSocket does not allow");
@@ -1669,7 +1674,12 @@ const Exchange = struct {
             };
             if (response.status == 101) {
                 const key = ws_key orelse return self.cut("upgrade-not-read");
-                if (!upgrade or early_reply or !response.isWebSocketUpgrade() or !response.matchesWebSocketKey(self.ubuf[0..reply_head_len], key)) {
+                const offered = ws_offered_protos orelse return self.cut("upgrade-not-read");
+                const reply_head = self.ubuf[0..reply_head_len];
+                if (!upgrade or early_reply or !response.isWebSocketUpgrade() or
+                    !response.matchesWebSocketKey(reply_head, key) or
+                    !response.matchesWebSocketProtocol(reply_head, offered))
+                {
                     // A switch the boundary did not ask for, an early 101 before the request body
                     // finished, or a 101 that does not confirm the WebSocket handshake: what
                     // follows is not read.
@@ -3411,11 +3421,14 @@ test "a 101 reply that does not confirm WebSocket upgrade is cut instead of rela
         try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"upgrade-not-read\"") != null);
     }
 
-    // Case 2: 101 missing Connection: upgrade, wrong Sec-WebSocket-Accept, or carrying Content-Length is cut.
+    // Case 2: 101 missing Connection: upgrade, wrong Sec-WebSocket-Accept, carrying Content-Length,
+    // or selecting an empty/malformed/unoffered Sec-WebSocket-Protocol is cut.
     const bad_101s = [_][]const u8{
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n",
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n",
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nSec-WebSocket-Protocol: unoffered\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nSec-WebSocket-Protocol: \r\n\r\n",
     };
     for (bad_101s) |bad_101| {
         const t = try TestConn.open(h, "api.example.com");
@@ -3452,7 +3465,7 @@ test "a 101 reply that does not confirm WebSocket upgrade is cut instead of rela
         try testing.expectEqual(@as(usize, 0), (try t.program.message(&pb)).len);
     }
 
-    // Case 5: If redaction mutates Sec-WebSocket-Protocol on a 101 reply, searchHead cuts it.
+    // Case 5: If redaction mutates an offered Sec-WebSocket-Protocol on a 101 reply, searchHead cuts it.
     {
         const hs = try Harness.create(
             \\{"computer":"c1","epoch":1,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
@@ -3464,22 +3477,37 @@ test "a 101 reply that does not confirm WebSocket upgrade is cut instead of rela
         defer t.close();
         var hb: [4096]u8 = undefined;
         var pb: [4096]u8 = undefined;
-        try t.program.write(valid_req);
+        try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, VAL-k-0123456789abcdef\r\n\r\n");
         try testing.expect((try t.host.message(&hb)).len > 0);
         try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nSec-WebSocket-Protocol: VAL-k-0123456789abcdef\r\n\r\n");
         try testing.expectEqual(@as(usize, 0), (try t.program.message(&pb)).len);
         try testing.expect(std.mem.find(u8, try hs.lines(), "\"why\":\"value-in-the-framing\"") != null);
     }
 
-    // Case 6: Valid RFC 6455 handshake confirmed by matching 101 relays frames.
+    // Case 6: On a limited model host, even an incomplete WebSocket upgrade attempt is refused 403 before forwarding.
+    {
+        const hm = try Harness.create(
+            \\{"computer":"c1","epoch":1,"mode":"limited","read":["api.example.com"],"model_hosts":["api.example.com"],"roots":"r"}
+        , null);
+        defer hm.destroy();
+        const t = try TestConn.open(hm, "api.example.com");
+        defer t.close();
+        var pb: [4096]u8 = undefined;
+        try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+        const reply = try t.program.message(&pb);
+        try testing.expect(std.mem.startsWith(u8, reply, "HTTP/1.1 403 Forbidden\r\n"));
+        try testing.expect(std.mem.find(u8, try hm.lines(), "\"why\":\"websocket-not-read-before-sending\"") != null);
+    }
+
+    // Case 7: Valid RFC 6455 handshake with negotiated subprotocol confirmed by matching 101 relays frames.
     {
         const t = try TestConn.open(h, "api.example.com");
         defer t.close();
         var hb: [4096]u8 = undefined;
         var pb: [4096]u8 = undefined;
-        try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, realtime\r\n\r\n");
         try testing.expect((try t.host.message(&hb)).len > 0);
-        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n");
+        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nSec-WebSocket-Protocol: realtime\r\n\r\n");
         const reply = try t.program.readSome(&pb);
         try testing.expect(std.mem.startsWith(u8, pb[0..reply], "HTTP/1.1 101 Switching Protocols\r\n"));
         // Unmasked text frame from host ("hi"): 0x81, 0x02, 'h', 'i'.

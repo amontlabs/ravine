@@ -188,6 +188,7 @@ const Fields = struct {
     sec_websocket_accept: ?Span = null,
     sec_websocket_protocol: ?Span = null,
     ws_protocol_count: u8 = 0,
+    ws_resp_proto_invalid: bool = false,
     ws_header_invalid: bool = false,
     expect_continue: bool = false,
 
@@ -293,6 +294,7 @@ const Fields = struct {
             } else if (eqlIgnoreCase(name, "sec-websocket-protocol")) {
                 if (f.sec_websocket_protocol == null) f.sec_websocket_protocol = value;
                 if (f.ws_protocol_count < 2) f.ws_protocol_count += 1;
+                if (!isToken(v)) f.ws_resp_proto_invalid = true;
             } else if (eqlIgnoreCase(name, "expect")) {
                 if (eqlIgnoreCase(v, "100-continue")) f.expect_continue = true;
             }
@@ -301,6 +303,15 @@ const Fields = struct {
         if (f.content_length != null and f.chunked) return error.LengthAndChunked;
     }
 };
+
+/// Whether `s` is a non-empty RFC 9110 token (`1*tchar`).
+fn isToken(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |ch| {
+        if (!isTchar(ch)) return false;
+    }
+    return true;
+}
 
 /// RFC 6455 section 4.1: `Sec-WebSocket-Key` is a 16-byte nonce in standard base64 (24 chars).
 fn isValidWebSocketKey(v: []const u8) bool {
@@ -358,6 +369,32 @@ pub const Request = struct {
             r.fields.sec_websocket_key != null and
             r.fields.sec_websocket_version_13 and
             !r.fields.ws_header_invalid;
+    }
+
+    /// Copies every comma-separated `Sec-WebSocket-Protocol` token offered by `r` into `out`,
+    /// separated by `'\n'`. Returns null if an offered protocol is empty/non-token or exceeds `out`.
+    pub fn copyOfferedWebSocketProtocols(r: *const Request, head: []const u8, out: []u8) ?[]const u8 {
+        var n: usize = 0;
+        for (r.headers()) |h| {
+            if (!eqlIgnoreCase(h.name.of(head), "sec-websocket-protocol")) continue;
+            var it = std.mem.splitScalar(u8, h.value.of(head), ',');
+            var any = false;
+            while (it.next()) |raw| {
+                const tok = std.mem.trim(u8, raw, " \t");
+                if (!isToken(tok)) return null;
+                any = true;
+                if (n > 0) {
+                    if (n >= out.len) return null;
+                    out[n] = '\n';
+                    n += 1;
+                }
+                if (n + tok.len > out.len) return null;
+                @memcpy(out[n..][0..tok.len], tok);
+                n += tok.len;
+            }
+            if (!any) return null;
+        }
+        return out[0..n];
     }
 
     /// Reads a request head, `head`, which ends with its empty line. `host` and `port` are those
@@ -440,8 +477,8 @@ pub const Response = struct {
 
     /// Whether this reply confirms a switch to WebSocket (RFC 6455 section 4.2.2, RFC 9110
     /// section 8.6): status `101`, `Upgrade: websocket` (and no other protocol), an `upgrade`
-    /// token in `Connection`, `Sec-WebSocket-Accept`, at most one `Sec-WebSocket-Protocol`, and no
-    /// `Content-Length` or `Transfer-Encoding`.
+    /// token in `Connection`, `Sec-WebSocket-Accept`, at most one valid token
+    /// `Sec-WebSocket-Protocol`, and no `Content-Length` or `Transfer-Encoding`.
     pub fn isWebSocketUpgrade(r: *const Response) bool {
         return r.status == 101 and
             r.fields.upgrade_websocket and
@@ -449,6 +486,7 @@ pub const Response = struct {
             r.fields.connection_upgrade and
             r.fields.sec_websocket_accept != null and
             r.fields.ws_protocol_count <= 1 and
+            !r.fields.ws_resp_proto_invalid and
             r.fields.content_length == null and
             !r.fields.chunked and
             !r.fields.ws_header_invalid;
@@ -459,6 +497,19 @@ pub const Response = struct {
         const accept = r.fields.sec_websocket_accept orelse return false;
         var want: [28]u8 = undefined;
         return std.mem.eql(u8, accept.of(reply_head), webSocketAccept(req_key, &want));
+    }
+
+    /// Whether this reply's selected `Sec-WebSocket-Protocol` (if present) is a single token that
+    /// appeared in `offered` (`'\n'`-separated tokens from `Request.copyOfferedWebSocketProtocols`).
+    pub fn matchesWebSocketProtocol(r: *const Response, reply_head: []const u8, offered: []const u8) bool {
+        const sel_span = r.fields.sec_websocket_protocol orelse return true;
+        const sel = sel_span.of(reply_head);
+        if (!isToken(sel) or offered.len == 0) return false;
+        var it = std.mem.splitScalar(u8, offered, '\n');
+        while (it.next()) |tok| {
+            if (std.mem.eql(u8, tok, sel)) return true;
+        }
+        return false;
     }
 
     pub fn parse(r: *Response, head: []const u8) Refusal!void {
@@ -855,6 +906,8 @@ test "websocket upgrade requires GET, Upgrade: websocket and a Connection upgrad
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nContent-Length: 0\r\n\r\n",
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nSec-WebSocket-Protocol: a\r\nSec-WebSocket-Protocol: b\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nSec-WebSocket-Protocol: \r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nSec-WebSocket-Protocol: a, b\r\n\r\n",
         "HTTP/1.1 200 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n",
     };
     for (bad_resp) |raw| {
@@ -872,5 +925,19 @@ test "websocket upgrade requires GET, Upgrade: websocket and a Connection upgrad
         try testing.expect(resp.isWebSocketUpgrade());
         try testing.expect(resp.matchesWebSocketKey(raw, key));
         try testing.expect(!resp.matchesWebSocketKey(raw, "AAAAAAAAAAAAAAAAAAAAAA=="));
+        try testing.expect(resp.matchesWebSocketProtocol(raw, ""));
     }
+    // Subprotocol negotiation: response may only select a token the client offered.
+    const req_proto = "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, superchat\r\n\r\n";
+    const parsed_proto = try parseReq(req_proto);
+    var pbuf: [128]u8 = undefined;
+    const offered = parsed_proto.copyOfferedWebSocketProtocols(req_proto, &pbuf) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("chat\nsuperchat", offered);
+    var sel_ok: Response = undefined;
+    const sel_ok_raw = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nSec-WebSocket-Protocol: superchat\r\n\r\n";
+    try sel_ok.parse(sel_ok_raw);
+    try testing.expect(sel_ok.isWebSocketUpgrade());
+    try testing.expect(sel_ok.matchesWebSocketProtocol(sel_ok_raw, offered));
+    try testing.expect(!sel_ok.matchesWebSocketProtocol(sel_ok_raw, ""));
+    try testing.expect(!sel_ok.matchesWebSocketProtocol(sel_ok_raw, "other"));
 }
