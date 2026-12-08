@@ -1,4 +1,5 @@
 {
   "asks": "Does Ravine ship extensions of its own?",
-  "answer": "Ravine ships some extensions, and people write their own. Ravine's own come with it ready to install, and none is switched on until the user installs it, as for any extension."
+  "answer": "Ravine ships some extensions, and people write their own. Ravine's own come with it ready to install, and none is switched on until the user installs it, as for any extension.",
+  "verdict": "take"
 }
