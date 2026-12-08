@@ -21,5 +21,11 @@
     "says": "The engine holds the mechanism, never one use of it.",
     "asks": "Is this the mechanism, or one way of using it?",
     "known_as": "separation of mechanism and policy"
+  },
+  {
+    "id": "holds-when-known",
+    "says": "A promise never rests on the agent not knowing it.",
+    "asks": "Does it still hold when the agent knows exactly how it works?",
+    "known_as": "no security through obscurity"
   }
 ]
