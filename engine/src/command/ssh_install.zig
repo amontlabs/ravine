@@ -101,12 +101,48 @@ fn fail(world: *const World, message: []const u8, exit: Exit) u8 {
 
 const testing = std.testing;
 
-test "B12: ravine ssh-install installs Include first, is idempotent, and --uninstall removes it" {
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+fn makeTmpDir(buf: *sys.PathBuf) ![:0]const u8 {
+    var rnd: [8]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    const p = try sys.pathZ(buf, "/tmp/ravine-ssh-install-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try sys.mkdirPrivate(p);
+    return p;
+}
 
-    var root_buf: [sys.path_max]u8 = undefined;
-    const root_path = try tmp_dir.dir.realpath(".", &root_buf);
+fn removeTree(dir: [:0]const u8) void {
+    const names = sys.listDir(testing.allocator, dir) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong, error.OutOfMemory => return,
+    };
+    defer sys.freeNames(testing.allocator, names);
+    for (names) |name| {
+        var child_buf: sys.PathBuf = undefined;
+        const child = sys.pathZ(&child_buf, "{s}/{s}", .{ dir, name }) catch |err| switch (err) {
+            error.NameTooLong => continue,
+        };
+        const info = sys.stat(child) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => {
+                sys.unlink(child) catch |uerr| switch (uerr) {
+                    error.WriteFailed => {},
+                };
+                continue;
+            },
+        };
+        switch (info.kind) {
+            .directory => removeTree(child),
+            .file, .socket, .symlink, .other => sys.unlink(child) catch |uerr| switch (uerr) {
+                error.WriteFailed => {},
+            },
+        }
+    }
+    sys.rmdir(dir) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+}
+
+test "B12: ravine ssh-install installs Include first, is idempotent, and --uninstall removes it" {
+    var root_buf: sys.PathBuf = undefined;
+    const root_path = try makeTmpDir(&root_buf);
+    defer removeTree(root_path);
 
     var data_buf: sys.PathBuf = undefined;
     const data_path = try sys.pathZ(&data_buf, "{s}/data", .{root_path});
@@ -144,11 +180,9 @@ test "B12: ravine ssh-install installs Include first, is idempotent, and --unins
 }
 
 test "B12: ravine ssh-install refuses symlinks without overwriting them" {
-    var tmp_dir = testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    var root_buf: [sys.path_max]u8 = undefined;
-    const root_path = try tmp_dir.dir.realpath(".", &root_buf);
+    var root_buf: sys.PathBuf = undefined;
+    const root_path = try makeTmpDir(&root_buf);
+    defer removeTree(root_path);
 
     var ssh_dir_buf: sys.PathBuf = undefined;
     const ssh_dir = try sys.pathZ(&ssh_dir_buf, "{s}/ssh", .{root_path});
@@ -158,7 +192,7 @@ test "B12: ravine ssh-install refuses symlinks without overwriting them" {
     const real_cfg = try sys.pathZ(&real_buf, "{s}/real_config", .{ssh_dir});
     var link_buf: sys.PathBuf = undefined;
     const link_cfg = try sys.pathZ(&link_buf, "{s}/config", .{ssh_dir});
-    try std.posix.symlink(real_cfg, link_cfg);
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(real_cfg.ptr, link_cfg.ptr));
 
     var data_buf: sys.PathBuf = undefined;
     const data_path = try sys.pathZ(&data_buf, "{s}/data", .{root_path});

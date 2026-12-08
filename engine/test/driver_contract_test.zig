@@ -98,7 +98,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
                 read_count += 1;
             }
         }
-        if (read_count != 17) @compileError("expected 17 ReadCall variants; update contract matrix");
+        if (read_count != 18) @compileError("expected 18 ReadCall variants; update contract matrix");
 
         // Every core.Effect variant is explicitly handled with no wildcard fallback.
         const e_info = @typeInfo(core.Effect).@"union";
@@ -355,7 +355,7 @@ const ContractFakeHelper = struct {
                 }
                 const reply: control.Reply = switch (cmd) {
                     .status => .{ .status = .{ .generation = 1, .phase = .booted, .policy_epoch = 1 } },
-                    .ping, .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .checkpoint, .open_port, .close_port, .pause, .@"resume", .restore, .fork, .connect, .stop, .lifeline => .ok,
+                    .ping, .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .checkpoint, .open_port, .close_port, .pause, .@"resume", .restore, .fork, .connect, .stop, .lifeline, .register_launch => .ok,
                 };
                 var out: [1024]u8 = undefined;
                 const line = control_json.writeLine(&out, reply) catch return;
