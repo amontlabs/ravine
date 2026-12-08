@@ -2,10 +2,12 @@ import RavineAppCore
 import SwiftUI
 
 /// The 26×16pt switch of a host's `Read traffic`, matching `.tg` in the HTML workbench: a
-/// recessed track, Clay when on.
+/// recessed track, Clay when on. On a closed computer it is disabled and says why: no traffic
+/// leaves it to be read.
 struct ReadTrafficSwitch: View {
     let isOn: Bool
     let host: String
+    var closed = false
     let action: @MainActor () -> Void
 
     @State private var hovering = false
@@ -28,7 +30,7 @@ struct ReadTrafficSwitch: View {
         }
         .buttonStyle(.plain)
         .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
-        .help(DesignCopy.Hosts.readColumn)
+        .help(closed ? DesignCopy.Hosts.readClosed : DesignCopy.Hosts.readColumn)
         .accessibilityLabel("\(DesignCopy.Hosts.readToggle) \(host)")
         .accessibilityValue(isOn ? "on" : "off")
         .accessibilityAddTraits(.isToggle)

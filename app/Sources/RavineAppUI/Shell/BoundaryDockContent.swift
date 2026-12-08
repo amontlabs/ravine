@@ -123,6 +123,23 @@ struct BoundaryGhosts: Equatable {
 
     init() {}
 
+    /// A host change under way that shows as a pending row of the host list.
+    struct PendingHost: Hashable {
+        let progress: String
+        let host: String
+    }
+
+    /// The pending rows under the host list: a host being allowed or read that is not on the
+    /// list yet; a host being unread that left it, as unread takes the host off the read list
+    /// when it is called, and stays shown until the helper confirms; and a host being revoked
+    /// while it is still allowed.
+    func pendingHostRows(listed: Set<String>, allowed: Set<String>) -> [PendingHost] {
+        allowing.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.allow, host: $0) }
+            + reading.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.read, host: $0) }
+            + unreading.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.unread, host: $0) }
+            + revoking.filter { allowed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.revoke, host: $0) }
+    }
+
     /// `ports` are this computer's open ports: a close names its port by the engine's number,
     /// which only they tie to the computer.
     init(actions: [ActionUnderWay], computer: UInt64, ports: [PortRow]) {
@@ -372,6 +389,7 @@ private struct BoundaryHostsSection: View {
         let read = Set(computer.readHosts)
         let listed = allowed.union(read).sorted()
         let limited = computer.networkMode == .limited
+        let closed = computer.networkMode == .closed
         let addsRead = computer.networkMode == .open
         let live = store.connectionState.isLive
         let history = store.projection?.history
@@ -391,7 +409,7 @@ private struct BoundaryHostsSection: View {
                 }
             }
             VStack(alignment: .leading, spacing: 0) {
-                if listed.isEmpty && ghosts.allowing.isEmpty && ghosts.reading.isEmpty {
+                if listed.isEmpty && ghosts.allowing.isEmpty && ghosts.reading.isEmpty && ghosts.unreading.isEmpty {
                     Text(limited ? DesignCopy.Hosts.emptyLimited : DesignCopy.Hosts.empty)
                         .font(.ravine(.small))
                         .foregroundStyle(palette.ink3)
@@ -433,13 +451,13 @@ private struct BoundaryHostsSection: View {
                                     .frame(width: 26, height: 16)
                                     .help(underWay.kind.progressText)
                             } else {
-                                ReadTrafficSwitch(isOn: isRead, host: host) {
+                                ReadTrafficSwitch(isOn: isRead, host: host, closed: closed) {
                                     let action: UserAction = isRead
                                         ? .unreadHost(computer: computer.id, host: host)
                                         : .readHost(computer: computer.id, host: host)
                                     store.submit(action, history: history)
                                 }
-                                .disabled(!live || underWay != nil)
+                                .disabled(!live || underWay != nil || closed)
                             }
                             if !isAllowed {
                                 Color.clear.frame(width: 22, height: 22)
@@ -460,16 +478,8 @@ private struct BoundaryHostsSection: View {
                             .padding(.top, 4)
                     }
                 }
-                ForEach(ghosts.allowing.filter { !listed.contains($0) }, id: \.self) { host in
-                    GhostPendingRow(progress: DesignCopy.Progress.allow, subject: host)
-                        .padding(.top, 2)
-                }
-                ForEach(ghosts.reading.filter { !listed.contains($0) }, id: \.self) { host in
-                    GhostPendingRow(progress: DesignCopy.Progress.read, subject: host)
-                        .padding(.top, 2)
-                }
-                ForEach(ghosts.revoking.filter { allowed.contains($0) }, id: \.self) { host in
-                    GhostPendingRow(progress: DesignCopy.Progress.revoke, subject: host)
+                ForEach(ghosts.pendingHostRows(listed: Set(listed), allowed: allowed), id: \.self) { row in
+                    GhostPendingRow(progress: row.progress, subject: row.host)
                         .padding(.top, 2)
                 }
             }

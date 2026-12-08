@@ -394,3 +394,110 @@ import Testing
         await h.stop()
     }
 }
+
+/// The dock's host list while a host is being unread, and the `hosts-and-reading` scenario of
+/// `design/fixtures/scenarios.json`, which the HTML workbench shows as its scenario 7.
+@Suite @MainActor struct HostListDockTests {
+    /// Unread takes a host off the read list when it is called. One that is not allowed either
+    /// leaves the list at once; it shows as a pending row until the helper confirms.
+    @Test func aHostBeingUnreadStaysPendingUntilConfirmed() async throws {
+        let h = Harness()
+        try await h.start()
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.setUpComputer(name: "dev-box", networkMode: .open))
+        try await h.converge("set up")
+        let c = try #require(h.store.projection?.computers.first { $0.name == "dev-box" }?.id)
+        await h.store.submitAnswered(.readHost(computer: c, host: "api.stripe.com"))
+        try await h.converge("read")
+        h.engine.autoFinish = false
+
+        let unread = try #require(await h.store.submitAnswered(.unreadHost(computer: c, host: "api.stripe.com")))
+        try await h.converge("unread called")
+        let row = try #require(h.store.projection?.computer(c))
+        #expect(row.readHosts.isEmpty && row.hosts.isEmpty, "off the list at call time")
+        let rows = { () -> [BoundaryGhosts.PendingHost] in
+            let row = h.store.projection?.computer(c)
+            let allowed = Set(row?.hosts ?? []), listed = allowed.union(row?.readHosts ?? [])
+            return BoundaryGhosts(actions: h.store.actions.underWay, computer: c, ports: [])
+                .pendingHostRows(listed: listed, allowed: allowed)
+        }
+        #expect(rows() == [.init(progress: DesignCopy.Progress.unread, host: "api.stripe.com")])
+
+        h.engine.finishAll()
+        try await h.eventually("unread done") { endOf(h, unread)?.isDone == true }
+        #expect(rows().isEmpty)
+        await h.stop()
+    }
+
+    /// A host being unread that is still allowed keeps its own row: no pending row is added.
+    @Test func anAllowedHostBeingUnreadKeepsItsRow() {
+        var ghosts = BoundaryGhosts()
+        ghosts.unreading = ["a.example", "b.example"]
+        let rows = ghosts.pendingHostRows(listed: ["a.example"], allowed: ["a.example"])
+        #expect(rows == [.init(progress: DesignCopy.Progress.unread, host: "b.example")])
+    }
+
+    struct Scenarios: Decodable {
+        /// Only the fields these tests read; other scenarios give `computers` another shape.
+        struct Scenario: Decodable {
+            let id: String
+            let computers: [Computer]?
+            let attach: [Attach]?
+            let secrets: [Secret]?
+
+            enum CodingKeys: String, CodingKey { case id, computers, attach, secrets }
+
+            init(from decoder: any Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                id = try c.decode(String.self, forKey: .id)
+                computers = try? c.decodeIfPresent([Computer].self, forKey: .computers)
+                attach = try? c.decodeIfPresent([Attach].self, forKey: .attach)
+                secrets = try? c.decodeIfPresent([Secret].self, forKey: .secrets)
+            }
+        }
+
+        struct Computer: Decodable {
+            let computer: String
+            let networkMode: NetworkMode
+            let allowedHosts: [String]
+            let readHosts: [String]
+        }
+
+        struct Attach: Decodable {
+            let secret: String
+            let computer: String
+            let needsRead: [String]
+            let needsAllow: [String]
+            let closed: Bool
+        }
+
+        struct Secret: Decodable {
+            let name: String
+            let hosts: [String]
+        }
+
+        let scenarios: [Scenario]
+    }
+
+    /// What attaching each secret of the scenario needs is what `AttachNeeds` asks for, from the
+    /// computers' modes and host lists there and the secrets' hosts of `boundary-secrets`.
+    @Test func hostsAndReadingScenarioNeedsWhatTheFixtureSays() throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("design/fixtures/scenarios.json")
+        let all = try JSONDecoder().decode(Scenarios.self, from: Data(contentsOf: url)).scenarios
+        let scenario = try #require(all.first { $0.id == "hosts-and-reading" })
+        let secrets = try #require(all.first { $0.id == "boundary-secrets" }?.secrets)
+        let attaches = try #require(scenario.attach)
+        #expect(attaches.count == 3)
+        for a in attaches {
+            let computer = try #require(scenario.computers?.first { $0.computer == a.computer })
+            let secret = try #require(secrets.first { $0.name == a.secret })
+            let needs = AttachNeeds(
+                secretHosts: secret.hosts, mode: computer.networkMode, allowed: computer.allowedHosts,
+                readHosts: computer.readHosts)
+            #expect(needs.read == a.needsRead, "\(a.secret) → \(a.computer)")
+            #expect(needs.allow == a.needsAllow, "\(a.secret) → \(a.computer)")
+            #expect(needs.closed == a.closed, "\(a.secret) → \(a.computer)")
+        }
+    }
+}
