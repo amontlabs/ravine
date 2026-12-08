@@ -722,6 +722,40 @@ test "a start launched while a widening is under way is given the policy without
     try h.follow();
 }
 
+test "a detach asked while a widening is under way never keeps the widening out, in either order" {
+    // A detach takes a secret out and leaves the policy as it is: the helper and the lease take
+    // the widening whichever comes first, so the row does too.
+    for ([_]bool{ true, false }) |widening_first| {
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withRunning(&h);
+        const s = m.session;
+        var n: u64 = m.next;
+        const secret = (try acceptedOf(try h.call(s, n, try secretAdd("tok", "api.github.com", "v-1")))).secret.secret;
+        n += 1;
+        _ = try acceptedOf(try h.call(s, n, .{ .secrets = .{ .attach = .{ .secret = secret, .computer = m.base, .env_var = try api.EnvVar.init("TOK") } } }));
+        n += 1;
+        try h.driverOk();
+        _ = try acceptedOf(try h.call(s, n, try hostCall(.read, m.base, "pypi.org")));
+        n += 1;
+        const read = h.lastEffect();
+        _ = try acceptedOf(try h.call(s, n, .{ .secrets = .{ .detach = .{ .secret = secret, .computer = m.base } } }));
+        n += 1;
+        const detach = h.lastEffect();
+        if (widening_first) {
+            try h.finish(read, .ok);
+            try h.finish(detach, .ok);
+        } else {
+            try h.finish(detach, .ok);
+            try h.finish(read, .ok);
+        }
+        const c = &h.state.computers.items[0];
+        try testing.expectEqual(@as(u16, 1), c.read_hosts.len);
+        try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+        try h.follow();
+    }
+}
+
 test "hosts being allowed count against the table before the driver answers" {
     var h = try Harness.init();
     defer h.deinit();

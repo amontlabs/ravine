@@ -909,8 +909,9 @@ fn detachSecret(ctx: *Ctx, a: api.Detach) Error!api.Reply {
     if (!roomForOperation(ctx)) return refuse(.table_full);
     state.attachments.orderedRemove(at);
     try emit(ctx, .{ .secret_detached = a });
+    // A detach takes the secret out and leaves the policy as it is: a widening under way stays
+    // in the policy the lease and the helper apply, so it is not passed.
     const epoch = try nextEpoch(ctx, a.computer);
-    markOf(ctx.state, a.computer).last_narrowing = epoch;
     const op = try startOperation(ctx, .{ .detach_secret = .{ .change = a, .epoch = epoch, .narrowing = true } });
     return accept(.{ .op = op });
 }

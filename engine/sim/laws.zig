@@ -328,8 +328,6 @@ fn endedAs(before: *const Before, op: *const Operation, result: core.effects.Dri
     return finishedAs(result);
 }
 
-/// Whether `op` widens a computer's policy and a narrowing asked after it passed it: the
-/// narrowing's policy left out what it adds.
 /// The number of the newest policy the row of `c` holds whole: the one before a widening of it
 /// still under way that no narrowing passed, or its last. A start launches its helper with it.
 fn rowEpochOf(before: *const Before, c: *const api.ComputerRow) u64 {
@@ -351,6 +349,8 @@ fn rowEpochOf(before: *const Before, c: *const api.ComputerRow) u64 {
     return epoch;
 }
 
+/// Whether `op` widens a computer's policy and a narrowing asked after it passed it: the
+/// narrowing's policy left out what it adds.
 fn passedWidening(before: *const Before, op: *const Operation) bool {
     const computer, const epoch = switch (op.work) {
         .allow_host, .read_host => |*w| .{ w.change.computer, w.epoch },
@@ -3484,12 +3484,7 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             c.computer = a.computer;
             c.detached = a;
             c.policy_epoch = was.policy_epoch + 1;
-            // A narrowing is the last one asked of its computer from now on.
-            {
-                var mark = markOfBefore(before, a.computer) orelse return null;
-                mark.last_narrowing = was.policy_epoch + 1;
-                c.mark = mark;
-            }
+            // It leaves the policy as it is: a widening under way is not passed.
             c.started = .{ .detach_secret = .{ .change = a, .epoch = was.policy_epoch + 1, .narrowing = true } };
             return .{ .op = op };
         },

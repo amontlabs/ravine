@@ -1722,6 +1722,42 @@ test "a widening and a narrowing asked after it end without the widening in the 
     }
 }
 
+test "a widening and a detach asked after it both hold in the lease and the helper, in either order, as in the row" {
+    for ([_]bool{ true, false }) |widening_first| {
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        b.computerRow(0).state = .starting;
+        try b.world.attach(9, 1);
+        try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+        try testing.expect((try b.leaseOf(1)).attaches(9));
+        // The read (2) is under way when the detach (3) is asked, which leaves the policy as it is.
+        b.world.state.attachments.len = 0;
+        const read: core.Effect = .{ .read_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 2 } };
+        const detach: core.Effect = .{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 3, .narrowing = true } };
+        if (widening_first) {
+            try testing.expectEqual(ok, try b.run(read));
+            try testing.expectEqual(ok, try b.run(detach));
+        } else {
+            try testing.expectEqual(ok, try b.run(detach));
+            try testing.expectEqual(ok, try b.run(read));
+        }
+        // The core takes the read in: the row reads the host, as the lease and the helper do.
+        const l = try b.leaseOf(1);
+        try testing.expect(!l.attaches(9));
+        try testing.expectEqual(@as(u64, 2), l.policy.epoch);
+        try testing.expect(l.policy.read_hosts.contains("pypi.org"));
+        try testing.expectEqual(@as(u64, 2), f.policy.?.epoch);
+        try testing.expect(f.policy.?.read_hosts.contains("pypi.org"));
+        try testing.expectEqual(@as(u64, 9), f.detached.?.id);
+    }
+}
+
 /// A bench of a launchd helper for computer 1, started, whose fake hands a fresh lifeline each
 /// time its gvproxy starts again.
 fn launchdStarted(b: *Bench, f: *Fake) !void {
