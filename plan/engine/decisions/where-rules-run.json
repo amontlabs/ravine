@@ -3,5 +3,6 @@
   "answer": "Rules stay with the engine and the helper: a rule never depends on the recorder. A rule that counts facts (a budget, a host seen for the first time, a meter passing a line) keeps its count in the helper of the computer it applies to, and tells the engine when a line is passed. It does not read the record back.",
   "needs": [
     "processes"
-  ]
+  ],
+  "verdict": "take"
 }
