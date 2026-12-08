@@ -853,6 +853,7 @@ pub const ComputerCheckpoint = struct {
     parent: ?CheckpointId,
     taken: bool,
     label: ?Label,
+    trigger: ?CheckpointTrigger = null,
 };
 pub const SecretAdded = struct { secret: SecretId, name: SecretName };
 pub const SecretHost = struct { secret: SecretId, host: Host };

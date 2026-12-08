@@ -465,7 +465,7 @@ const Details = struct {
     link: ?api.LinkId = null,
     port: ?api.PortId = null,
     host_port: ?u16 = null,
-    secret_name: ?api.SecretName = null,
+    name: ?api.SecretName = null,
     allowed_hosts: ?api.SecretHosts = null,
     placeholder: ?api.Placeholder = null,
 };
@@ -475,7 +475,7 @@ fn detailsOf(a: *const api.Accepted) Details {
         .unchanged => .{},
         .op => |op| .{ .op = op },
         .computer => |x| .{ .op = x.op, .computer = x.computer },
-        .secret => |*x| .{ .secret = x.secret, .secret_name = x.name, .allowed_hosts = x.allowed_hosts },
+        .secret => |*x| .{ .secret = x.secret, .name = x.name, .allowed_hosts = x.allowed_hosts },
         .attachment => |x| .{ .op = x.op, .secret = x.secret, .computer = x.computer, .placeholder = x.placeholder },
         .checkpoint => |x| .{ .op = x.op, .checkpoint = x.checkpoint },
         .link => |x| .{ .op = x.op, .link = x.link },
@@ -1375,7 +1375,7 @@ test "an accepted reply fills the fields its call names, and no other" {
     const details = detailsOf(&cases[3].accepted);
     var buf = try jsonBuf(Details, &details);
     try testing.expectEqualStrings(
-        "{\"v\":3,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"secret_name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
+        "{\"v\":3,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
         buf.ptr.?[0..buf.len],
     );
     try testing.expectEqual(@as(i32, 0), ravine_buf_free(&buf).code);

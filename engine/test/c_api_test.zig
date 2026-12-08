@@ -1070,7 +1070,7 @@ test "ravine_secrets_add wipes the caller's copy of the value" {
     var acc: ravine.RavineAccepted = undefined;
     try expectOk(ravine.ravine_secrets_add(a, str("github"), &hosts, hosts.len, &value, value.len, &acc));
     try testing.expect(acc.secret != 0);
-    try testing.expect(std.mem.indexOf(u8, bufText(&acc.details_json), "\"secret_name\":\"github\"") != null);
+    try testing.expect(std.mem.indexOf(u8, bufText(&acc.details_json), "\"name\":\"github\"") != null);
     try expectOk(ravine.ravine_buf_free(&acc.details_json));
     for (value) |byte| try testing.expectEqual(@as(u8, 0), byte);
 
@@ -2132,18 +2132,18 @@ test "W2B-5: a call woken by ravine_client_deinit returns a status whose message
 
 /// Every function the library exports, as the header declares them.
 const exported = [_][]const u8{
-    "ravine_client_init",          "ravine_client_deinit",    "ravine_buf_free",                "ravine_client_open",
-    "ravine_client_close",         "ravine_engine_status",    "ravine_engine_snapshot",         "ravine_engine_follow",
-    "ravine_computers_setup",      "ravine_computers_list",   "ravine_computers_get",           "ravine_computers_start",
-    "ravine_computers_stop",       "ravine_computers_pause",  "ravine_computers_resume",        "ravine_computers_drop",
-    "ravine_computers_ssh_info",   "ravine_network_set_mode", "ravine_network_allow_host",      "ravine_network_revoke_host",
-    "ravine_network_list_hosts",   "ravine_secrets_add",      "ravine_secrets_list",            "ravine_secrets_attach",
-    "ravine_secrets_detach",       "ravine_secrets_delete",   "ravine_checkpoints_create",      "ravine_checkpoints_list",
-    "ravine_checkpoints_restore",  "ravine_checkpoints_fork", "ravine_checkpoints_diff",        "ravine_links_list_pending",
-    "ravine_links_approve",        "ravine_links_deny",       "ravine_ports_list",              "ravine_ports_open",
-    "ravine_ports_close",          "ravine_record_query",     "ravine_record_query_pages",      "ravine_record_head",
-    "ravine_record_verify",        "ravine_record_opinions",  "ravine_receipts_list",           "ravine_receipts_get",
-    "ravine_receipts_get_between", "ravine_receipts_export",  "ravine_receipts_export_between",
+    "ravine_client_init",          "ravine_client_deinit",       "ravine_buf_free",                "ravine_client_open",
+    "ravine_client_close",         "ravine_engine_status",       "ravine_engine_snapshot",         "ravine_engine_follow",
+    "ravine_engine_stop",          "ravine_computers_setup",     "ravine_computers_list",          "ravine_computers_get",
+    "ravine_computers_start",      "ravine_computers_stop",      "ravine_computers_pause",         "ravine_computers_resume",
+    "ravine_computers_drop",       "ravine_computers_ssh_info",  "ravine_network_set_mode",        "ravine_network_allow_host",
+    "ravine_network_revoke_host",  "ravine_network_list_hosts",  "ravine_secrets_add",             "ravine_secrets_list",
+    "ravine_secrets_attach",       "ravine_secrets_detach",      "ravine_secrets_delete",          "ravine_checkpoints_create",
+    "ravine_checkpoints_list",     "ravine_checkpoints_restore", "ravine_checkpoints_fork",        "ravine_checkpoints_diff",
+    "ravine_links_list_pending",   "ravine_links_approve",       "ravine_links_deny",              "ravine_ports_list",
+    "ravine_ports_open",           "ravine_ports_close",         "ravine_record_query",            "ravine_record_query_pages",
+    "ravine_record_head",          "ravine_record_verify",       "ravine_record_opinions",         "ravine_receipts_list",
+    "ravine_receipts_get",         "ravine_receipts_get_between", "ravine_receipts_export",        "ravine_receipts_export_between",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2492,7 +2492,7 @@ fn everyFunction() !void {
     try expectOk(lib("ravine_secrets_add")(a, str("github"), &secret_hosts, secret_hosts.len, &value, value.len, &acc));
     const secret = acc.secret;
     try testing.expect(secret != 0 and acc.op == 0);
-    try expectHolds(bufText(&acc.details_json), "\"secret_name\":\"github\",\"allowed_hosts\":[\"api.github.com\"]");
+    try expectHolds(bufText(&acc.details_json), "\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"]");
     try expectOk(lib("ravine_buf_free")(&acc.details_json));
     try expectOk(lib("ravine_secrets_attach")(a, secret, main, str("GITHUB_TOKEN"), &acc));
     try testing.expect(acc.op != 0 and acc.secret == secret and acc.computer == main);
@@ -2952,4 +2952,27 @@ test "ravine_engine_stop enforces idle, managed-by-app, history pinning, and clo
     try expectOk(ravine.ravine_client_close(handle));
     try expectCode(@backingInt(ravine.Code.handle_closed), ravine.ravine_engine_stop(handle, false, false));
     try end();
+}
+
+test "B18b: secrets.add details_json uses name per mvp-api-v3" {
+    try begin();
+    var tmp = try support.TmpDir.make("c-b18b-name");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    defer r.stop(gpa) catch {};
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    const hosts = [_]ravine.RavineStr{str("api.github.com")};
+    var val = "ghp_valid_secret_value_123456".*;
+    var acc: ravine.RavineAccepted = undefined;
+    try expectOk(ravine.ravine_secrets_add(a, str("github"), &hosts, hosts.len, &val, val.len, &acc));
+    defer _ = ravine.ravine_buf_free(&acc.details_json);
+    const details = try gpa.dupe(u8, bufText(&acc.details_json));
+    defer gpa.free(details);
+    try expectOk(ravine.ravine_buf_free(&acc.details_json));
+    try expectOk(ravine.ravine_client_close(a));
+    try end();
+    try expectHolds(details, "\"name\":\"github\"");
+    try expectLacks(details, "\"secret_name\"");
 }

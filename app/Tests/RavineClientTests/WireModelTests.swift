@@ -341,7 +341,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
     @Test func secretDetailsDecodeWithoutAValue() throws {
         let add = try RavineJSON.decode(SecretAcceptedDetails.self, from: fixture("accepted_secrets_add.json"))
         #expect(add == SecretAcceptedDetails(op: nil, computer: nil, secret: 1, secretName: "github", allowedHosts: ["api.github.com"], placeholder: nil))
-        let attach = try RavineJSON.decode(SecretAcceptedDetails.self, from: json(#"{"v":3,"op":7,"computer":2,"secret":3,"checkpoint":null,"link":null,"port":null,"host_port":null,"secret_name":null,"allowed_hosts":null,"placeholder":"ravine-secret-3"}"#))
+        let attach = try RavineJSON.decode(SecretAcceptedDetails.self, from: json(#"{"v":3,"op":7,"computer":2,"secret":3,"checkpoint":null,"link":null,"port":null,"host_port":null,"name":null,"allowed_hosts":null,"placeholder":"ravine-secret-3"}"#))
         #expect(attach.placeholder == "ravine-secret-3" && attach.op == 7 && attach.secretName == nil)
     }
 

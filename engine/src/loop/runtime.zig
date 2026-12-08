@@ -831,7 +831,7 @@ test "a checkpoint taken keeps its label when the engine stops between its slot 
     crashAfterNextFlush(c);
     try testing.expectError(error.Crashed, c.drive());
     try restartAfterCrash(c);
-    const want = "\"kind\":\"computer_checkpoint\",\"computer_id\":1,\"checkpoint\":1,\"parent\":null,\"taken\":true,\"label\":\"before tests\"";
+    const want = "\"kind\":\"computer_checkpoint\",\"computer_id\":1,\"checkpoint\":1,\"parent\":null,\"taken\":true,\"label\":\"before tests\",\"trigger\":\"asked\"";
     if (try countLines(c, main, want) != 1) {
         std.debug.print("no line `{s}` in the record of main\n", .{want});
         return error.TestUnexpectedResult;

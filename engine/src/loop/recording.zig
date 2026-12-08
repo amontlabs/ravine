@@ -785,7 +785,7 @@ test "the line of an event names its computer, so the engine's own record holds 
         .{ .event = .{ .port_closed = .{ .port = @fromBackingInt(2), .computer = @fromBackingInt(1) } }, .line = "{\"port\":2,\"computer_id\":1}" },
         .{ .event = .{ .operation_finished = .{ .op = @fromBackingInt(4), .outcome = .done, .computer = @fromBackingInt(1) } }, .line = "{\"op\":4,\"outcome\":{\"kind\":\"done\"},\"computer_id\":1}" },
         .{ .event = .{ .operation_finished = .{ .op = @fromBackingInt(5), .outcome = .done, .computer = null } }, .line = "{\"op\":5,\"outcome\":{\"kind\":\"done\"},\"computer_id\":null}" },
-        .{ .event = .{ .computer_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(2), .parent = null, .taken = true, .label = try api.Label.init("before") } }, .line = "{\"computer_id\":1,\"checkpoint\":2,\"parent\":null,\"taken\":true,\"label\":\"before\"}" },
+        .{ .event = .{ .computer_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(2), .parent = null, .taken = true, .label = try api.Label.init("before"), .trigger = .asked } }, .line = "{\"computer_id\":1,\"checkpoint\":2,\"parent\":null,\"taken\":true,\"label\":\"before\",\"trigger\":\"asked\"}" },
     };
     for (&cases) |*c| {
         var aw: std.Io.Writer.Allocating = .init(testing.allocator);

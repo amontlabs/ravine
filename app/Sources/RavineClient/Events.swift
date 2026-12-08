@@ -96,6 +96,23 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
         public let parent: UInt64?
         public let taken: Bool
         public let label: String?
+        public let trigger: CheckpointTrigger?
+
+        public init(
+            computer: UInt64,
+            checkpoint: UInt64,
+            parent: UInt64?,
+            taken: Bool,
+            label: String?,
+            trigger: CheckpointTrigger? = nil
+        ) {
+            self.computer = computer
+            self.checkpoint = checkpoint
+            self.parent = parent
+            self.taken = taken
+            self.label = label
+            self.trigger = trigger
+        }
     }
 
     public struct OperationStarted: Hashable, Sendable, Decodable {

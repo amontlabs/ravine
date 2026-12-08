@@ -1347,7 +1347,7 @@ fn advance(ctx: *Ctx, index: usize, outcome: moves.Outcome) Error!bool {
         .restore => |*w| if (!w.save.taken) switch (outcome) {
             .done => {
                 w.save.taken = true;
-                try reachCheckpoint(ctx, w.computer, w.save.checkpoint, .{ .taken = null });
+                try reachCheckpoint(ctx, w.computer, w.save.checkpoint, .{ .taken = .{ .label = null, .trigger = .before_restore } });
                 // A computer that ran comes back from the swap under a helper of its own, of a
                 // generation never given before. The computer takes it once the swap ran: until
                 // then the helper it ran under is the one heard (`StaleAnswerIgnored`).
@@ -1368,7 +1368,7 @@ fn advance(ctx: *Ctx, index: usize, outcome: moves.Outcome) Error!bool {
             switch (outcome) {
                 .done => {
                     save.taken = true;
-                    try reachCheckpoint(ctx, w.computer, save.checkpoint, .{ .taken = null });
+                    try reachCheckpoint(ctx, w.computer, save.checkpoint, .{ .taken = .{ .label = null, .trigger = .before_drop } });
                 },
                 .failed, .gave_up => return false,
             }
@@ -1451,7 +1451,7 @@ fn setPortState(ctx: *Ctx, id: ids.PortId, to: api.PortState) Error!void {
 /// How a computer reached a checkpoint: it was taken, asked for with a label or none, or the
 /// computer went back to it.
 const Reached = union(enum) {
-    taken: ?api.Label,
+    taken: struct { label: ?api.Label, trigger: api.CheckpointTrigger },
     gone_back,
 };
 
@@ -1462,8 +1462,8 @@ fn reachCheckpoint(ctx: *Ctx, computer: ids.ComputerId, checkpoint: ids.Checkpoi
     const parent = c.last_checkpoint orelse c.parent_checkpoint;
     c.last_checkpoint = checkpoint;
     const reached: api.ComputerCheckpoint = switch (how) {
-        .taken => |label| .{ .computer = computer, .checkpoint = checkpoint, .parent = parent, .taken = true, .label = label },
-        .gone_back => .{ .computer = computer, .checkpoint = checkpoint, .parent = parent, .taken = false, .label = null },
+        .taken => |t| .{ .computer = computer, .checkpoint = checkpoint, .parent = parent, .taken = true, .label = t.label, .trigger = t.trigger },
+        .gone_back => .{ .computer = computer, .checkpoint = checkpoint, .parent = parent, .taken = false, .label = null, .trigger = null },
     };
     try emit(ctx, .{ .computer_checkpoint = reached });
 }
@@ -1618,7 +1618,7 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
         .create_checkpoint => |*w| {
             if (ctx.exited and showsAHelper(rowOf(&state.computers, w.computer).state)) try setComputerState(ctx, w.computer, .stopped);
             switch (outcome) {
-                .done => try reachCheckpoint(ctx, w.computer, w.checkpoint, .{ .taken = w.label }),
+                .done => try reachCheckpoint(ctx, w.computer, w.checkpoint, .{ .taken = .{ .label = w.label, .trigger = .asked } }),
                 .failed, .gave_up => checkpointFailed(state, w.checkpoint),
             }
             try endExited(ctx, w.computer);
