@@ -11,9 +11,10 @@
 (* it holds, parks held requests, applies your answers and asks the        *)
 (* upstream DNS server. The guest is hostile: it looks names up, chooses   *)
 (* bodies, reuses its client request id across bodies and gives up while   *)
-(* a request is held. Every message between engine, helper and upstream    *)
-(* resolver is explicit; crashes, message losses and the hold timer are    *)
-(* actions.                                                                *)
+(* a request is held or waits for its address. Every message between       *)
+(* engine, helper and upstream resolver is explicit; crashes, dropped      *)
+(* connections, failed lookups and Ravine's two timers are actions. Only   *)
+(* the engine's and the helper's own steps are fair.                       *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -76,10 +77,11 @@ VARIABLES
   hTok,      \* late yeses (Allow once) the helper holds for the next exact copy
   hSpent,    \* answers the helper has spent, written before it forwards
   hres,      \* [Hosts -> none|pending|real]: the helper's upstream resolution of each name
-  upq,       \* lookups in flight to the upstream DNS server: [h, v, why]
+  upq,       \* lookups in flight to the upstream DNS server: [h, v, why, and the yes (b, g) behind it]
   cv,        \* newest rule version the core issued
   issued,    \* [1..MaxV -> rules]: the rules issued at each version
   ent,       \* [FPs -> line]: the open ask's line for each fingerprint, and its answer
+  approved,  \* ghost: every Allow once or Allow & add you gave, as (host, body, line generation)
   toH, toE,  \* messages in flight on the engine-helper connection, each way
   link,      \* up | down: the engine-helper connection; it loses messages only by dropping
   faults,    \* crashes and losses so far
@@ -87,7 +89,7 @@ VARIABLES
 
 guestV  == <<sent, gdns>>
 helperV == <<hv, hTok, hSpent, hres, upq>>
-engineV == <<cv, issued, ent>>
+engineV == <<cv, issued, ent, approved>>
 metaV   == <<faults, cut, link>>
 vars    == <<slot, guestV, helperV, engineV, toH, toE, metaV>>
 
@@ -105,7 +107,11 @@ ResRec(h, b, how, yb, g, va) ==
 PassRec(h, b, how, yb, g, va) ==
   IF hres[h] = "real" THEN FwdRec(h, b, how, yb, g, va) ELSE ResRec(h, b, how, yb, g, va)
 
-Parked(s) == slot[s].st \in {"parked", "late"}
+Parked(s)    == slot[s].st \in {"parked", "late"}
+\* A request released or allowed, waiting for the upstream address of its host ("rlate": Ravine's
+\* limit on that wait has passed).
+Resolving(s) == slot[s].st \in {"resolving", "rlate"}
+Waiting      == {"parked", "late", "resolving", "rlate"}
 
 Msg(t, h, b, g, a, v) == [t |-> t, h |-> h, b |-> b, g |-> g, a |-> a, v |-> v]
 RulesMsg(v)       == Msg("rules", "-", "-", 0, "-", v)
@@ -119,11 +125,11 @@ SendH(ms) == IF link = "up" THEN toH \cup ms ELSE toH
 SendE(ms) == IF link = "up" THEN toE \cup ms ELSE toE
 
 \* Ask Ravine's upstream resolver for h, unless an answer is held or already asked for.
-Query(h, why) ==
+Query(h, why, b, g) ==
   IF hres[h] # "none"
   THEN UNCHANGED <<hres, upq>>
   ELSE /\ hres' = [hres EXCEPT ![h] = "pending"]
-       /\ upq' = upq \cup {[h |-> h, v |-> hv, why |-> why]}
+       /\ upq' = upq \cup {[h |-> h, v |-> hv, why |-> why, b |-> b, g |-> g]}
 
 \* Spend a yes as it forwards: written to the spent list, then confirmed to the engine.
 SpendIf(cond, k) ==
@@ -132,8 +138,19 @@ SpendIf(cond, k) ==
        /\ toE' = SendE({DoneMsg(k.h, k.b, k.g)})
   ELSE UNCHANGED <<hSpent, toE>>
 
+\* Requests that wait for an address end without being forwarded. Each unspent yes they carry is
+\* kept: back to the late yeses for the next exact copy, or spent if its host is listed now, since
+\* the rule then lets that copy through. Only a deny at release uses a yes up without forwarding.
+KeepYeses(S) ==
+  LET Y    == {slot[s] : s \in {x \in S : slot[x].how = "yes"}}
+      Done == {r \in Y : Listed(issued[hv], r.h)}
+      Back == Y \ Done
+  IN /\ hSpent' = hSpent \cup {Key(r.h, r.yb, r.g) : r \in Done}
+     /\ toE' = SendE({DoneMsg(r.h, r.yb, r.g) : r \in Done})
+     /\ hTok' = hTok \cup {[h |-> r.h, b |-> r.yb, g |-> r.g, va |-> r.va] : r \in Back}
+
 TypeOK ==
-  /\ slot \in [Slots -> [st : {"free", "parked", "late", "resolving", "fwd", "denied", "ended"},
+  /\ slot \in [Slots -> [st : {"free", "parked", "late", "resolving", "rlate", "fwd", "denied", "ended"},
                           h : Hosts \cup {"-"}, b : Bodies \cup {"-"}, hd : 0..MaxV,
                           how : {"-", "rule", "yes", "you"}, yb : Bodies \cup {"-"},
                           g : 0..NSlots, va : 0..MaxV]]
@@ -143,8 +160,10 @@ TypeOK ==
   /\ hTok \subseteq [h : Hosts, b : Bodies, g : Gens, va : 1..MaxV]
   /\ hSpent \subseteq [h : Hosts, b : Bodies, g : Gens]
   /\ hres \in [Hosts -> {"none", "pending", "real"}]
-  /\ upq \subseteq [h : Hosts, v : 1..MaxV, why : {"lookup", "rule", "yes"}]
+  /\ upq \subseteq [h : Hosts, v : 1..MaxV, why : {"lookup", "rule", "yes"},
+                    b : Bodies \cup {"-"}, g : 0..NSlots]
   /\ issued \in [1..MaxV -> SUBSET Rules]
+  /\ approved \subseteq [h : Hosts, b : Bodies, g : Gens]
   /\ ent \in [FPs -> [a : {"none", "open"} \cup Answers, g : 0..NSlots, va : 0..MaxV, done : BOOLEAN]]
   /\ toH \subseteq [t : {"rules", "ans"}, h : Hosts \cup {"-"}, b : Bodies \cup {"-"},
                     g : 0..NSlots, a : Answers \cup {"-"}, v : 0..MaxV]
@@ -161,6 +180,7 @@ Init ==
   /\ cv = 1
   /\ issued = [v \in 1..MaxV |-> IF v = 1 THEN R1 ELSE {}]
   /\ ent = [fp \in FPs |-> [a |-> "none", g |-> 0, va |-> 0, done |-> FALSE]]
+  /\ approved = {}
   /\ toH = {} /\ toE = {}
   /\ faults = 0 /\ cut = FALSE /\ link = "up"
 
@@ -182,10 +202,10 @@ GuestLookup(h) ==
             THEN /\ gdns' = [gdns EXCEPT ![h] = "real"]
                  /\ UNCHANGED <<hres, upq>>
             ELSE /\ gdns' = [gdns EXCEPT ![h] = "waiting"]
-                 /\ Query(h, "rule")
+                 /\ Query(h, "rule", "-", 0)
        [] AskRule \in R ->
             /\ gdns' = [gdns EXCEPT ![h] = "fake"]
-            /\ IF UpstreamAfterYes THEN UNCHANGED <<hres, upq>> ELSE Query(h, "lookup")
+            /\ IF UpstreamAfterYes THEN UNCHANGED <<hres, upq>> ELSE Query(h, "lookup", "-", 0)
        [] OTHER ->
             /\ gdns' = [gdns EXCEPT ![h] = "refused"]
             /\ UNCHANGED <<hres, upq>>
@@ -211,26 +231,28 @@ GuestSend(h, b) ==
                  /\ slot' = [slot EXCEPT ![s] = PassRec(h, b, "yes", t.b, t.g, t.va)]
                  /\ hTok' = hTok \ {t}
                  /\ SpendIf(hres[h] = "real", Key(t.h, t.b, t.g))
-                 /\ Query(h, "yes")
+                 /\ Query(h, "yes", t.b, t.g)
           [] d = "hold" ->              \* parked; the request joins the computer's open ask
                /\ slot' = [slot EXCEPT ![s] = ParkRec(h, b)]
                /\ toE' = SendE({AskMsg(h, b)})
                /\ UNCHANGED <<hTok, hSpent, hres, upq>>
           [] d = "allow" ->
                /\ slot' = [slot EXCEPT ![s] = PassRec(h, b, "rule", "-", 0, 0)]
-               /\ Query(h, "rule")
+               /\ Query(h, "rule", "-", 0)
                /\ UNCHANGED <<hTok, hSpent, toE>>
           [] OTHER ->                   \* no rule: denied
                /\ slot' = [slot EXCEPT ![s] = DenyRec("rule")]
                /\ UNCHANGED <<hTok, hSpent, hres, upq, toE>>
   /\ UNCHANGED <<gdns, hv, engineV, toH, metaV>>
 
-\* The program inside gives up, or its connection closes, while the request is held.
+\* The program inside gives up, or its connection closes, while the request is held or waits for its
+\* address. A yes it carried is kept.
 GuestCancel(s) ==
-  /\ Parked(s)
+  /\ slot[s].st \in Waiting
   /\ slot' = [slot EXCEPT ![s] = Ended]
+  /\ KeepYeses({s})
   /\ cut' = (faults = 0)
-  /\ UNCHANGED <<guestV, helperV, engineV, toH, toE, faults, link>>
+  /\ UNCHANGED <<guestV, hv, hres, upq, engineV, toH, faults, link>>
 
 -----------------------------------------------------------------------------
 (* The helper.                                                              *)
@@ -247,6 +269,20 @@ HoldLimit(s) ==
   /\ slot[s].st = "late"
   /\ slot' = [slot EXCEPT ![s] = Ended]
   /\ UNCHANGED <<guestV, helperV, engineV, toH, toE, metaV>>
+
+\* Ravine's limit on the wait for an upstream address passes. Not forced, like the hold limit.
+ResolveTimerFires(s) ==
+  /\ slot[s].st = "resolving"
+  /\ slot' = [slot EXCEPT ![s].st = "rlate"]
+  /\ cut' = (faults = 0)
+  /\ UNCHANGED <<guestV, helperV, engineV, toH, toE, faults, link>>
+
+\* The helper ends the wait itself: the request is refused, and a yes it carried is kept.
+ResolveLimit(s) ==
+  /\ slot[s].st = "rlate"
+  /\ slot' = [slot EXCEPT ![s] = Ended]
+  /\ KeepYeses({s})
+  /\ UNCHANGED <<guestV, hv, hres, upq, engineV, toH, metaV>>
 
 \* A newer version only; a held request a deny rule now matches is refused.
 HRecvRules(m) ==
@@ -267,7 +303,7 @@ HRecvAns(m) ==
   /\ toH' = toH \ {m}
   /\ LET k      == Key(m.h, m.b, m.g)
          inprog == \/ \E t \in hTok : t.h = m.h /\ t.b = m.b /\ t.g = m.g
-                   \/ \E s \in Slots : /\ slot[s].st = "resolving" /\ slot[s].how = "yes"
+                   \/ \E s \in Slots : /\ Resolving(s) /\ slot[s].how = "yes"
                                        /\ slot[s].h = m.h /\ slot[s].yb = m.b /\ slot[s].g = m.g
          M      == {s \in Slots : Parked(s) /\ slot[s].h = m.h /\ MatchB(m.b, slot[s].b)}
          ack    == toE \cup {DoneMsg(m.h, m.b, m.g)}
@@ -299,7 +335,7 @@ HRecvAns(m) ==
                                IF s = x THEN PassRec(slot[x].h, slot[x].b, "yes", m.b, m.g, m.v)
                                ELSE IF s \in M THEN Ended ELSE slot[s]]
                  /\ SpendIf(hres[m.h] = "real", k)
-                 /\ Query(m.h, "yes")
+                 /\ Query(m.h, "yes", m.b, m.g)
                  /\ UNCHANGED hTok
   /\ UNCHANGED <<guestV, hv, engineV, metaV>>
 
@@ -311,9 +347,23 @@ UpstreamReply(q) ==
   /\ gdns' = [gdns EXCEPT ![q.h] = IF @ = "waiting" THEN "real" ELSE @]
   /\ UNCHANGED <<slot, sent, hv, hTok, hSpent, engineV, toH, toE, metaV>>
 
+\* The upstream lookup fails or is lost: the name has no address. Every request waiting for it is
+\* refused and keeps its yes; a lookup the guest made fails. An outside failure, counted as a fault.
+UpstreamFail(q) ==
+  /\ faults < MaxFaults /\ q \in upq
+  /\ faults' = faults + 1
+  /\ cut' = FALSE
+  /\ upq' = upq \ {q}
+  /\ hres' = [hres EXCEPT ![q.h] = "none"]
+  /\ gdns' = [gdns EXCEPT ![q.h] = IF @ = "waiting" THEN "none" ELSE @]
+  /\ LET S == {s \in Slots : Resolving(s) /\ slot[s].h = q.h}
+     IN /\ slot' = [s \in Slots |-> IF s \in S THEN Ended ELSE slot[s]]
+        /\ KeepYeses(S)
+  /\ UNCHANGED <<sent, hv, engineV, toH, link>>
+
 \* A request that waited for its real address is decided again and forwarded, spending its yes.
 ForwardResolved(s) ==
-  /\ slot[s].st = "resolving"
+  /\ Resolving(s)
   /\ hres[slot[s].h] = "real"
   /\ LET r == slot[s]
          k == Key(r.h, r.yb, r.g)
@@ -328,7 +378,7 @@ ForwardResolved(s) ==
 HCrash ==
   /\ faults < MaxFaults
   /\ faults' = faults + 1
-  /\ slot' = [s \in Slots |-> IF slot[s].st \in {"parked", "late", "resolving"} THEN Ended ELSE slot[s]]
+  /\ slot' = [s \in Slots |-> IF slot[s].st \in Waiting THEN Ended ELSE slot[s]]
   /\ gdns' = [h \in Hosts |-> IF gdns[h] = "waiting" THEN "none" ELSE gdns[h]]
   /\ hTok' = {}
   /\ hSpent' = IF DurableSpent THEN hSpent ELSE {}
@@ -350,14 +400,14 @@ ERecvAsk(m) ==
      IN IF (e.a = "none" \/ (e.a \in Answers /\ e.done)) /\ e.g < NSlots
         THEN ent' = [ent EXCEPT ![fp] = [a |-> "open", g |-> e.g + 1, va |-> 0, done |-> FALSE]]
         ELSE UNCHANGED ent
-  /\ UNCHANGED <<slot, guestV, helperV, cv, issued, toH, metaV>>
+  /\ UNCHANGED <<slot, guestV, helperV, cv, issued, approved, toH, metaV>>
 
 ERecvDone(m) ==
   /\ m \in toE /\ m.t = "done"
   /\ toE' = toE \ {m}
   /\ ent' = IF ent[<<m.h, m.b>>].g = m.g
             THEN [ent EXCEPT ![<<m.h, m.b>>].done = TRUE] ELSE ent
-  /\ UNCHANGED <<slot, guestV, helperV, cv, issued, toH, metaV>>
+  /\ UNCHANGED <<slot, guestV, helperV, cv, issued, approved, toH, metaV>>
 
 \* The engine crashes and starts again: its connections drop; rules and asks are in its store.
 ECrash ==
@@ -387,7 +437,7 @@ Reconnect ==
 \* Nothing is in flight and nothing waits at the helper: the run may stay where it is.
 Settled ==
   /\ link = "up" /\ toH = {} /\ toE = {} /\ upq = {}
-  /\ \A s \in Slots : slot[s].st \notin {"parked", "late", "resolving"}
+  /\ \A s \in Slots : slot[s].st \notin Waiting
   /\ UNCHANGED vars
 
 
@@ -403,6 +453,8 @@ NewVersion(R) ==
 \* Answer a line under the version in force; Allow & add and Always deny issue a new version first.
 Answer(fp, a, va) ==
   /\ ent' = [ent EXCEPT ![fp] = [@ EXCEPT !.a = a, !.va = va]]
+  /\ approved' = IF a \in {"once", "add"}
+                 THEN approved \cup {Key(fp[1], fp[2], ent[fp].g)} ELSE approved
   /\ toH' = SendH({Msg("ans", fp[1], fp[2], ent[fp].g, a, va)}
                      \cup (IF va > cv THEN {RulesMsg(va)} ELSE {}))
 
@@ -439,7 +491,7 @@ OwnerAddRule(r) ==
   /\ r \notin issued[cv]
   /\ NewVersion(issued[cv] \cup {r})
   /\ toH' = SendH({RulesMsg(cv + 1)})
-  /\ UNCHANGED <<slot, guestV, helperV, ent, toE, metaV>>
+  /\ UNCHANGED <<slot, guestV, helperV, ent, approved, toE, metaV>>
 
 -----------------------------------------------------------------------------
 (* The next-state relation. An action over a constant set is reported by  *)
@@ -449,6 +501,7 @@ OwnerAddRule(r) ==
 HRecvRulesAny    == \E m \in toH : HRecvRules(m)
 HRecvAnsAny      == \E m \in toH : HRecvAns(m)
 UpstreamReplyAny == \E q \in upq : UpstreamReply(q)
+UpstreamFailAny  == \E q \in upq : UpstreamFail(q)
 ERecvAskAny      == \E m \in toE : ERecvAsk(m)
 ERecvDoneAny     == \E m \in toE : ERecvDone(m)
 
@@ -458,7 +511,9 @@ Next ==
   \/ \E s \in Slots : GuestCancel(s)
   \/ \E s \in Slots : TimerFires(s)
   \/ \E s \in Slots : HoldLimit(s)
-  \/ HRecvRulesAny \/ HRecvAnsAny \/ UpstreamReplyAny
+  \/ \E s \in Slots : ResolveTimerFires(s)
+  \/ \E s \in Slots : ResolveLimit(s)
+  \/ HRecvRulesAny \/ HRecvAnsAny \/ UpstreamReplyAny \/ UpstreamFailAny
   \/ \E s \in Slots : ForwardResolved(s)
   \/ HCrash
   \/ ERecvAskAny \/ ERecvDoneAny \/ ECrash \/ LinkDrop \/ Reconnect
@@ -472,12 +527,12 @@ Next ==
 HRecvAnsFor(fp)     == \E m \in toH : m.t = "ans" /\ m.h = fp[1] /\ m.b = fp[2] /\ HRecvAns(m)
 UpstreamReplyFor(h) == \E q \in upq : q.h = h /\ UpstreamReply(q)
 
-\* Weak fairness on the processes' own steps. The guest, you, the clock and faults are never forced.
+\* Weak fairness on the engine's and the helper's own steps only. The guest, you, the clock, the
+\* upstream DNS server and faults are never forced.
 Fairness ==
   /\ WF_vars(HRecvRulesAny)
   /\ \A fp \in FPs : WF_vars(HRecvAnsFor(fp))
-  /\ \A s \in Slots : WF_vars(HoldLimit(s)) /\ WF_vars(ForwardResolved(s))
-  /\ \A h \in Hosts : WF_vars(UpstreamReplyFor(h))
+  /\ \A s \in Slots : WF_vars(HoldLimit(s)) /\ WF_vars(ResolveLimit(s)) /\ WF_vars(ForwardResolved(s))
   /\ WF_vars(ERecvAskAny) /\ WF_vars(ERecvDoneAny) /\ WF_vars(Reconnect)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
@@ -486,15 +541,12 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 (* Safety.                                                                  *)
 
 Fwd(s) == slot[s].st = "fwd"
-YesFor(r) == LET e == ent[<<r.h, r.yb>>] IN e.g = r.g /\ e.a \in {"once", "add"}
 
 \* An unlisted name goes upstream only for a request you allowed (once, or by adding its host).
 NoUnlistedUpstreamDns ==
   \A q \in upq :
     \/ Listed(issued[q.v], q.h)
-    \/ /\ q.why = "yes"
-       /\ \E s \in Slots : /\ slot[s].st = "resolving" /\ slot[s].how = "yes"
-                           /\ slot[s].h = q.h /\ YesFor(slot[s])
+    \/ q.why = "yes" /\ Key(q.h, q.b, q.g) \in approved
 
 \* No request is forwarded while a deny rule the helper enforces matches its host.
 DenyAlwaysWins == \A s \in Slots : Fwd(s) => ~Has(issued[slot[s].hd], "deny", slot[s].h)
@@ -520,21 +572,30 @@ AlwaysDenyNoUpstream ==
 -----------------------------------------------------------------------------
 (* Liveness.                                                                *)
 
-\* Once Ravine's limit has passed, the hold ends; a request waiting for its address ends too.
+\* Once Ravine's hold limit has passed, the request stops being held (refused, or released by a yes
+\* that came first); once the limit on a wait for an upstream address has passed, that wait ends.
 EveryHoldEnds ==
-  \A s \in Slots : (slot[s].st \in {"late", "resolving"}) ~> (slot[s].st \in Final)
+  \A s \in Slots :
+    /\ (slot[s].st = "late") ~> ~Parked(s)
+    /\ (slot[s].st = "rlate") ~> (slot[s].st \in Final)
 
 \* The helper ends on the newest rules.
 RulesConverge == <>[](hv = cv)
 
-\* An Allow once is never lost: it is spent, or the helper keeps it for the next copy.
+\* An Allow once is never lost: it is spent, the helper keeps it for the next copy, or a request
+\* carrying it waits for its address (and gives it back if that wait ends without forwarding).
 YesNeverLost ==
   \A fp \in FPs, g \in Gens :
     (ent[fp].a = "once" /\ ent[fp].g = g)
-      ~> [](Key(fp[1], fp[2], g) \in hSpent \/ \E t \in hTok : t.h = fp[1] /\ t.b = fp[2] /\ t.g = g)
+      ~> [](\/ Key(fp[1], fp[2], g) \in hSpent
+            \/ \E t \in hTok : t.h = fp[1] /\ t.b = fp[2] /\ t.g = g
+            \/ \E s \in Slots : /\ Resolving(s) /\ slot[s].how = "yes"
+                              /\ slot[s].h = fp[1] /\ slot[s].yb = fp[2] /\ slot[s].g = g)
 
-\* No-fault progress: with no fault, no hold cut short and no deny rule, a held request you answer
-\* Allow & add or Allow once is resolved upstream and forwarded.
+\* No-fault progress: when the upstream server answers, with no fault, no wait cut short and no deny
+\* rule, a held request you answer Allow & add or Allow once is resolved upstream and forwarded.
+UpstreamAnswers == \A h \in Hosts : WF_vars(UpstreamReplyFor(h))
+
 PassesOn(fp, a) ==
   (ent[fp].a = a /\ \E s \in Slots : Parked(s) /\ slot[s].h = fp[1] /\ slot[s].b = fp[2])
     ~> (\E s \in Slots : Fwd(s) /\ slot[s].h = fp[1] /\ slot[s].b = fp[2] /\ hres[fp[1]] = "real")
@@ -543,6 +604,6 @@ PassesOn(fp, a) ==
 DenyIssued == \E h \in Hosts : Has(issued[cv], "deny", h)
 
 NoFaultProgress ==
-  [](faults = 0 /\ ~cut /\ ~DenyIssued) => \A fp \in FPs : PassesOn(fp, "add") /\ PassesOn(fp, "once")
+  (UpstreamAnswers /\ [](faults = 0 /\ ~cut /\ ~DenyIssued)) => \A fp \in FPs : PassesOn(fp, "add") /\ PassesOn(fp, "once")
 
 =============================================================================
