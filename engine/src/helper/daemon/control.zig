@@ -306,6 +306,7 @@ pub const Session = struct {
                 if (h.connect_fn(h.ctx, k.port)) |conn| {
                     defer sys.close(conn);
                     s.sendDescriptor(fd, conn) catch return .failed;
+                    io.fdpass.waitPeerClose(fd, io.fdpass.peer_close_wait_ms);
                 } else {
                     s.send(fd, "x") catch return .failed;
                 }
@@ -316,6 +317,7 @@ pub const Session = struct {
                 if (given) |write_end| {
                     defer sys.close(write_end);
                     s.sendDescriptor(fd, write_end) catch return .failed;
+                    io.fdpass.waitPeerClose(fd, io.fdpass.peer_close_wait_ms);
                 } else {
                     s.send(fd, "x") catch return .failed;
                 }
