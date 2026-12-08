@@ -1531,7 +1531,14 @@ const Exchange = struct {
                     ws_key = &ws_key_buf;
                 }
             }
-            ws_offered_protos = request.copyOfferedWebSocketProtocols(self.gpa, head) catch null;
+            ws_offered_protos = request.copyOfferedWebSocketProtocols(self.gpa, head) catch |err| switch (err) {
+                error.Invalid => {
+                    self.note("\"request-refused\",\"why\":\"bad-websocket-protocol\"", .{});
+                    self.answer("400 Bad Request", "bad-websocket-protocol");
+                    return false;
+                },
+                error.OutOfMemory => return error.Cut,
+            };
         }
         // Refuse any WebSocket upgrade attempt on a limited model host, even an incomplete one,
         // before it reaches the provider.
@@ -1688,6 +1695,8 @@ const Exchange = struct {
             }
             if (response.status < 200) try self.searchHead(self.ubuf[0..reply_head_len], &response);
             if (response.status == 101) {
+                if (ws_offered_protos) |*p| p.deinit(self.gpa);
+                ws_offered_protos = null;
                 try client.writeAll(self.ubuf[0..reply_head_len], timeouts.idle_ms);
                 try self.relayUpgraded(route, reply_head_len);
                 return false;
@@ -3517,16 +3526,15 @@ test "a 101 reply that does not confirm WebSocket upgrade is cut instead of rela
         try testing.expectEqualStrings(&[_]u8{ 0x81, 0x02, 'h', 'i' }, pb[0..frame]);
     }
 
-    // Case 8: Duplicate Sec-WebSocket-Protocol offers in request are rejected (RFC 6455 section 4.1).
+    // Case 8: Duplicate Sec-WebSocket-Protocol offers in request are refused 400 before forwarding (RFC 6455 section 4.1).
     {
         const t = try TestConn.open(h, "api.example.com");
         defer t.close();
-        var hb: [4096]u8 = undefined;
         var pb: [4096]u8 = undefined;
         try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, chat\r\n\r\n");
-        try testing.expect((try t.host.message(&hb)).len > 0);
-        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nSec-WebSocket-Protocol: chat\r\n\r\n");
-        try testing.expectEqual(@as(usize, 0), (try t.program.message(&pb)).len);
+        const reply = try t.program.message(&pb);
+        try testing.expect(std.mem.startsWith(u8, reply, "HTTP/1.1 400 Bad Request\r\n"));
+        try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"bad-websocket-protocol\"") != null);
     }
 }
 
