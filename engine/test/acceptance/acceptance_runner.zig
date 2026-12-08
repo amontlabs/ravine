@@ -239,16 +239,47 @@ fn waitForHostAllowed(
     host: []const u8,
     timeout_ms: u32,
 ) !void {
-    var needle_buf: [128]u8 = undefined;
-    const needle = try std.fmt.bufPrint(&needle_buf, "\"{s}\"", .{host});
+    if (!try waitForHostIn(gpa, tio, ravine_bin, data_dir, computer_id, "allowed", host, timeout_ms)) return error.HostAllowTimeout;
+}
+
+/// Waits until `host` is among the hosts whose traffic Ravine reads for the computer: no host is
+/// read unless it is marked so, model providers' included (`ending-the-encrypted-connection-v3`).
+fn waitForHostRead(
+    gpa: std.mem.Allocator,
+    tio: std.Io,
+    ravine_bin: []const u8,
+    data_dir: []const u8,
+    computer_id: []const u8,
+    host: []const u8,
+    timeout_ms: u32,
+) !void {
+    if (!try waitForHostIn(gpa, tio, ravine_bin, data_dir, computer_id, "read", host, timeout_ms)) return error.HostReadTimeout;
+}
+
+/// Whether `host` shows in the list `list` of `network list-hosts` within `timeout_ms`.
+fn waitForHostIn(
+    gpa: std.mem.Allocator,
+    tio: std.Io,
+    ravine_bin: []const u8,
+    data_dir: []const u8,
+    computer_id: []const u8,
+    list: []const u8,
+    host: []const u8,
+    timeout_ms: u32,
+) !bool {
     var elapsed: u32 = 0;
     while (elapsed < timeout_ms) : (elapsed += 150) {
         var res = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "network", "list-hosts", computer_id, "--json" }, null);
         defer res.deinit(gpa);
-        if (std.mem.indexOf(u8, res.stdout, needle) != null) return;
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, std.mem.trim(u8, res.stdout, " \t\r\n"), .{});
+        defer parsed.deinit();
+        const hosts = parsed.value.object.get(list) orelse return error.MissingJsonField;
+        for (hosts.array.items) |item| {
+            if (item == .string and std.mem.eql(u8, item.string, host)) return true;
+        }
         sys.sleepMs(150);
     }
-    return error.HostAllowTimeout;
+    return false;
 }
 
 fn extractJsonStringField(gpa: std.mem.Allocator, json_line: []const u8, field: []const u8) ![]u8 {
@@ -472,6 +503,13 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
         r.deinit(gpa);
     }
     try waitForHostAllowed(gpa, tio, ravine_bin, data_dir, "1", allowed_model_host, 10_000);
+    // The secret is swapped, and the model call decoded, only in traffic Ravine reads: reading is
+    // turned on for both hosts, as nothing is read by default.
+    for ([_][]const u8{ allowed_echo_host, allowed_model_host }) |host| {
+        var r = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "network", "read-host", "1", host, "--json" }, null);
+        r.deinit(gpa);
+        try waitForHostRead(gpa, tio, ravine_bin, data_dir, "1", host, 10_000);
+    }
 
     {
         var r = try runRavineOk(
