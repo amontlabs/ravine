@@ -166,7 +166,7 @@ pub const Net = struct {
         const subs = n.subscriptionViews(&sub_buf);
         const cfg = configOf(n.gpa, &n.computer_text, n.roots, n.epoch, policy, secrets, subs) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.BadConfig, error.BadPlace, error.BadAddress => return error.BoundaryFailed,
+            error.BadConfig, error.BadPlace, error.BadAddress, error.BadRule => return error.BoundaryFailed,
         };
         var seed: [32]u8 = undefined;
         defer std.crypto.secureZero(u8, &seed);
@@ -311,7 +311,7 @@ pub const Net = struct {
         const subs = n.subscriptionViews(&sub_buf);
         const cfg = configOf(n.gpa, &n.computer_text, n.roots, n.epoch, policy, secrets, subs) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.BadConfig, error.BadPlace, error.BadAddress => return error.Refused,
+            error.BadConfig, error.BadPlace, error.BadAddress, error.BadRule => return error.Refused,
         };
         const wanted = policy.*;
         shared.policies.apply(cfg, apply_timeout_ms) catch |err| switch (err) {
@@ -668,6 +668,7 @@ fn freeShared(gpa: std.mem.Allocator, s: *relay.Shared) void {
     s.policies.deinit();
     s.authority.deinit(gpa);
     s.deinitLeaves();
+    s.deinitHolds();
     boundary.tls.stls_ctx_free(s.server_ctx);
     boundary.tls.stls_ctx_free(s.client_ctx);
     gpa.destroy(s);

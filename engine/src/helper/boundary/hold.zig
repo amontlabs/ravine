@@ -69,21 +69,40 @@ pub const Fingerprint = struct {
 
     /// A request Ravine reads: the host, method, whole path and body hash make the key.
     pub fn ofRequest(host_name: []const u8, method_name: []const u8, full_path: []const u8, body_sha: [32]u8) Fingerprint {
-        var h = Sha256.init(.{});
-        part(&h, "request");
-        part(&h, host_name);
-        part(&h, method_name);
-        part(&h, full_path);
-        h.update(&body_sha);
-        var f: Fingerprint = .{ .key = h.finalResult(), .body = body_sha, .read = true };
-        f.setHost(host_name);
-        f.method_len = @intCast(@min(method_name.len, method_max));
-        @memcpy(f.method_buf[0..f.method_len], method_name[0..f.method_len]);
-        f.path_len = @intCast(@min(full_path.len, path_shown_max));
-        @memcpy(f.path_buf[0..f.path_len], full_path[0..f.path_len]);
-        f.path_cut = full_path.len > path_shown_max;
-        return f;
+        var b = Begun.of(host_name, method_name, full_path);
+        return b.finish(body_sha);
     }
+
+    /// A request's fingerprint begun from its head, finished once its body was read: the head's
+    /// bytes are not kept that long.
+    pub const Begun = struct {
+        h: Sha256,
+        f: Fingerprint,
+
+        pub fn of(host_name: []const u8, method_name: []const u8, full_path: []const u8) Begun {
+            var h = Sha256.init(.{});
+            part(&h, "request");
+            part(&h, host_name);
+            part(&h, method_name);
+            part(&h, full_path);
+            var f: Fingerprint = .{ .key = @splat(0), .read = true };
+            f.setHost(host_name);
+            f.method_len = @intCast(@min(method_name.len, method_max));
+            @memcpy(f.method_buf[0..f.method_len], method_name[0..f.method_len]);
+            f.path_len = @intCast(@min(full_path.len, path_shown_max));
+            @memcpy(f.path_buf[0..f.path_len], full_path[0..f.path_len]);
+            f.path_cut = full_path.len > path_shown_max;
+            return .{ .h = h, .f = f };
+        }
+
+        pub fn finish(b: *Begun, body_sha: [32]u8) Fingerprint {
+            b.h.update(&body_sha);
+            var f = b.f;
+            f.key = b.h.finalResult();
+            f.body = body_sha;
+            return f;
+        }
+    };
 
     /// A connection Ravine does not read: its host and port make the key.
     pub fn ofConnection(host_name: []const u8, port_number: u16) Fingerprint {

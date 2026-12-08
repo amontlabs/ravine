@@ -14,6 +14,7 @@ const std = @import("std");
 const swap = @import("swap.zig");
 const match = @import("match.zig");
 const net = @import("net.zig");
+const rules_mod = @import("rules.zig");
 
 pub const NetworkMode = enum { open, limited, closed };
 
@@ -52,6 +53,24 @@ const File = struct {
     /// goes on, so a value in it is replaced and the reply is not cut.
     hold_whole_max: usize = 1024 * 1024,
     tls13_only_inside: bool = false,
+    /// The computer's rules (`allow-hold-or-deny`): data the engine issues at this epoch, which
+    /// is their rule version.
+    rules: []const struct {
+        id: []const u8,
+        action: []const u8,
+        host: []const u8,
+        method: ?[]const u8 = null,
+        path_prefix: ?[]const u8 = null,
+        reason: []const u8 = "",
+    } = &.{},
+    /// In a limited computer, whether a host not on the list is held for your answer rather than
+    /// refused at once (`limited-ask-unlisted-hosts`). Off unless the engine turns it on.
+    ask_unlisted: bool = false,
+    /// How long a hold lasts before Ravine ends it (`hold-limit-length`): 90 seconds where the
+    /// client is not known.
+    hold_limit_ms: u32 = 90_000,
+    /// How long a request a yes released waits for its host's address upstream.
+    resolve_limit_ms: u32 = 10_000,
 };
 
 pub const Resolve = struct { host: []const u8, address: net.Address };
@@ -73,6 +92,10 @@ pub const Config = struct {
     window: usize,
     hold_whole_max: usize,
     tls13_only_inside: bool,
+    rules: []const rules_mod.Rule,
+    ask_unlisted: bool,
+    hold_limit_ms: u32,
+    resolve_limit_ms: u32,
 
     /// Frees the configuration, with every secret's value wiped first.
     pub fn deinit(self: *Config) void {
@@ -117,7 +140,7 @@ pub const Config = struct {
     }
 };
 
-pub const Error = error{ OutOfMemory, BadConfig, BadPlace, BadAddress };
+pub const Error = error{ OutOfMemory, BadConfig, BadPlace, BadAddress, BadRule };
 
 fn parsePlace(text: []const u8) Error!swap.Place {
     if (std.mem.eql(u8, text, "basic-password")) return .basic_password;
@@ -154,6 +177,19 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) Error!Config {
         out.* = .{ .name = s.name, .computer = s.computer, .placeholder = s.placeholder, .value = s.value, .hosts = s.hosts, .places = places };
         k.* = s.known_prefix;
     }
+    if (file.rules.len > rules_mod.rules_max) return error.BadRule;
+    const rules = try a.alloc(rules_mod.Rule, file.rules.len);
+    for (file.rules, rules) |r, *out| {
+        out.* = .{
+            .id = r.id,
+            .action = rules_mod.Action.parse(r.action) orelse return error.BadRule,
+            .host = r.host,
+            .method = r.method,
+            .path_prefix = r.path_prefix,
+            .reason = r.reason,
+        };
+        if (!out.valid()) return error.BadRule;
+    }
     // Everything is allocated before the arena is handed over: an allocation after would grow
     // the copy left behind, and what it took would never be freed.
     const roots = try a.dupeSentinel(u8, file.roots, 0);
@@ -174,6 +210,10 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) Error!Config {
         .window = file.window,
         .hold_whole_max = file.hold_whole_max,
         .tls13_only_inside = file.tls13_only_inside,
+        .rules = rules,
+        .ask_unlisted = file.ask_unlisted,
+        .hold_limit_ms = file.hold_limit_ms,
+        .resolve_limit_ms = file.resolve_limit_ms,
     };
 }
 
@@ -198,4 +238,22 @@ test "a configuration is read, with its secrets' places" {
     try std.testing.expectEqual(@as(u16, 9443), cfg.addressOf("API.anthropic.com").?.port);
     try std.testing.expectError(error.BadConfig, parse(std.testing.allocator, "{\"computer\":1}"));
     try std.testing.expectError(error.BadPlace, parse(std.testing.allocator, "{\"computer\":\"c\",\"roots\":\"r\",\"secrets\":[{\"name\":\"n\",\"computer\":\"c\",\"placeholder\":\"p\",\"places\":[\"body\"]}]}"));
+}
+
+test "a configuration carries its rules and whether it asks on unlisted hosts, and refuses a rule it cannot read" {
+    var cfg = try parse(std.testing.allocator,
+        \\{"computer":"c1","epoch":4,"mode":"limited","roots":"r","ask_unlisted":true,"hold_limit_ms":5000,
+        \\ "rules":[{"id":"r1","action":"deny","host":"noisy.example"},{"id":"r2","action":"hold","host":"api.example.com","method":"POST","path_prefix":"/v1/charges","reason":"charges"}]}
+    );
+    defer cfg.deinit();
+    try std.testing.expect(cfg.ask_unlisted);
+    try std.testing.expectEqual(@as(u32, 5000), cfg.hold_limit_ms);
+    try std.testing.expectEqual(@as(usize, 2), cfg.rules.len);
+    try std.testing.expectEqualStrings("/v1/charges", cfg.rules[1].path_prefix orelse "");
+    try std.testing.expectError(error.BadRule, parse(std.testing.allocator,
+        \\{"computer":"c1","roots":"r","rules":[{"id":"r1","action":"block","host":"x.example"}]}
+    ));
+    try std.testing.expectError(error.BadRule, parse(std.testing.allocator,
+        \\{"computer":"c1","roots":"r","rules":[{"id":"r1","action":"deny","host":"X.example"}]}
+    ));
 }
