@@ -1,0 +1,13 @@
+{
+  "name": "Preserving rotating logins across restore",
+  "what": "When you restore a computer to an earlier checkpoint, Ravine preserves the computer's current known rotating agent-program login files safely from outside without following guest symlinks, so restoring past an OAuth refresh rotation does not sign out the active computer.",
+  "needs": [
+    "restore-to-a-checkpoint",
+    "what-a-restore-leaves",
+    "login-handling"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Without preserving rotated refresh tokens across a restore, rolling back past a login renewal causes the provider to revoke the session."
+  }
+}

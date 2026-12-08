@@ -1,0 +1,12 @@
+{
+  "name": "Checkpoint image reconciler for file changes",
+  "what": "When the live outside disk-journal tap encounters a gap, crash, or write outside the journal, Ravine reconciles the file-change stream by comparing retained checkpoint disk images from outside and emitting the reconciled file differences after the gap.",
+  "needs": [
+    "file-changes-in-the-record",
+    "checkpoints-taken-on-their-own"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "MVP records live journal facts and explicit disk_gap lines; adding the checkpoint-image comparer recovers exact file diffs even after a disk-tap gap."
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "Record compression and on-disk index",
+  "what": "Sealed record segments are compressed on disk and paired with an on-disk line and time index, so long-running computers use less disk space and engine startups or large span queries avoid scanning every sealed segment from byte zero.",
+  "needs": [
+    "record-of-a-computer",
+    "record-file-format"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Plain JSONL segments work cleanly for MVP, while compression and a persistent index keep disk usage and startup reads fast once records grow across weeks."
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "Byte and line file content diffs between checkpoints",
+  "what": "Inspect and export line-level file content patches (and binary byte summaries) between two checkpoints or inside a receipt, in addition to the path, kind, and size metadata diff that MVP provides.",
+  "needs": [
+    "receipts-of-work",
+    "checkpoints-taken-on-their-own"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "MVP diffs report which files were added, changed, or removed and their size deltas; content diffs let you read the exact changed lines of files outside Git too."
+  }
+}

@@ -1,6 +1,6 @@
 {
   "name": "Linux computers on your Mac",
-  "what": "Ravine creates and runs Linux computers on your Mac: Ubuntu for arm64, booted with a locked-down kernel Ravine builds and the computer cannot replace. Nothing from your Mac is shared into a computer; files move between your Mac and a computer only through an explicit channel you grant.",
+  "what": "Ravine creates and runs Linux computers on your Mac: Ubuntu for arm64, booted with a locked-down kernel Ravine builds and the computer cannot replace. Nothing from your Mac is shared into a computer. Explicit Mac-to-computer file import comes after MVP (`files-imported-from-your-mac`).",
   "needs": [
     "computers-are-peers",
     "device-not-shared",
@@ -16,8 +16,5 @@
   "suggest": {
     "verdict": "take",
     "why": "Linux computers on Apple Silicon are verified on polarzero's Mac (30 November 2026): Zig helper on libkrun, Ravine's initrd-free Linux 6.12 kernel, Docker and systemd working, idle memory returned, and the sealed network stack verified."
-  },
-  "verdict": "take",
-  "started": "2026-12-03",
-  "built": "2026-12-03"
+  }
 }
