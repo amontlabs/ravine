@@ -63,5 +63,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Lets a limited computer grow its allowlist interactively as real work hits new hosts instead of failing repeatedly and pushing users to open mode."
-  }
+  },
+  "verdict": "take"
 }
