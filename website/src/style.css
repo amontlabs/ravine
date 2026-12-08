@@ -39,6 +39,7 @@
   font-size: 15px;
   line-height: 1.5;
   color: var(--muted);
+  text-wrap: balance;
 }
 .pitch span {
   display: block;
@@ -833,7 +834,8 @@
 }
 
 .control,
-.prims {
+.prims,
+.notice {
   --ledger-num: 28px;
   --ledger-gap: 18px;
   --ledger-name: 164px;
@@ -1070,11 +1072,6 @@
   color: var(--muted);
   text-wrap: pretty;
 }
-.ledger-body b {
-  font-weight: 500;
-  color: var(--ink);
-  white-space: nowrap;
-}
 
 /* While a link above points at a row: a Clay edge, a faint tint and a sharper tile hairline. */
 main:has(a[href="#prim-01"]:is(:hover, :focus-visible)) #prim-01,
@@ -1156,7 +1153,8 @@ main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 .ledger-num {
 /* The heavy-development notice: a quiet row; an amber dot says it waits for you. */
 .notice {
   display: grid;
-  grid-template-columns: 240px minmax(0, 1fr);
+  grid-template-columns: calc(var(--ledger-num) + var(--ledger-name) + var(--ledger-gap) * 2) minmax(0, 1fr);
+  align-items: baseline;
   gap: 4px 0;
   padding: 11px var(--gutter);
   font-size: 13.5px;

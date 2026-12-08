@@ -12,6 +12,7 @@ import {
   eO,
   hash01,
   lerp,
+  remapTime,
   rng,
   seat,
   seg,
@@ -33,7 +34,7 @@ import {
   type SwarmSnap,
 } from './stage';
 import { NP, SwarmClock, assignByX, dotText, evalSwarm, makeSeeds, type Attractor, type SwarmFrame, type SwarmSeeds } from './swarm';
-import { MARK_CORE, MARK_HALF, hullK, markSlots, paintControlBead, paintMark } from './mark';
+import { MARK_CORE, MARK_CORE_OFF, MARK_HALF, hullK, markSlots, paintControlBead, paintMark } from './mark';
 import { css, mix, type RGB } from './tokens';
 
 // =====================================================================================
@@ -110,11 +111,12 @@ const MC: Pt = { x: 960, y: 430 };
 /** Pixels per unit of the mark the film closes on (the Overhang r, 48 units across). */
 const MARK_S = 5.4;
 const MARK_R = MARK_HALF * MARK_S;
+const MC_CORE: Pt = { x: MC.x + MARK_CORE_OFF.x * MARK_S, y: MC.y + MARK_CORE_OFF.y * MARK_S };
 const POSTER: Geo = { x: 720, y: 452, R: 278 };
 
 const FORK0 = 120.98;
 const GLIDE0 = 155.35;
-const GLIDE1 = 156.55;
+const GLIDE1 = 156.45;
 
 const A_KEYS: readonly GeoKey[] = [
   [34.75, 36.2, L2A],
@@ -464,14 +466,14 @@ const pauseEnv = (t: number) => smooth(seg(t, PAUSE[0], PAUSE[1])) * (1 - smooth
 /** Only your rules, or you, can allow access: the rules brighten and send out one hold ring. */
 const AUTH0 = 153.8;
 const AUTH_RING = 154.2;
-// The fold: the primary computer becomes the two brackets of the mark, the extensions fold into
-// its core, and the control seats there as the diamond.
+// The fold: the primary computer forms the Overhang r hood and core lattice, the extensions and
+// control glide into the lower-right Clay core, and the solid mark blooms seamlessly over them.
 const SLOT_T = 155.4;
-const OPEN0 = 156.35;
-const OPEN1 = 157.05;
-const STROKE0 = 156.85;
-const STROKE1 = 157.65;
-const SWARM_END = 157.7;
+const OPEN0 = 155.85;
+const OPEN1 = 156.6;
+const STROKE0 = 156.55;
+const STROKE1 = 157.02;
+const SWARM_END = 157.38;
 
 /** Where an act leaves extension j and where it lands on the primary boundary, facing each other. */
 const actPath = (j: number) => {
@@ -619,9 +621,11 @@ export class OverviewSculpture implements SculptureFilm {
   private calm = 1;
   private claimAssign: Int16Array | null = null;
   private faultDist: Float32Array | null = null;
-  private slots: [Float32Array, Float32Array] | null = null;
+  private slots: [Float32Array, Float32Array, Uint8Array] | null = null;
   private slipMask: Uint8Array | null = null;
   private field = 0;
+  private coreMix = 0;
+  private markAlpha = 0;
   private surge: (Pt & { w: number }) | null = null;
   private lean: { dx: number; dy: number; w: number } | null = null;
   private pal: { ink: RGB; accent: RGB } | null = null;
@@ -670,16 +674,15 @@ export class OverviewSculpture implements SculptureFilm {
     this.launchedFromPoster = live;
   }
 
-  private stepLiveMotion(t: number, motionT?: number) {
-    const m = motionT ?? t;
-    this.liveT = m;
+  private stepLiveMotion(rawT: number, t: number, motionT?: number) {
+    const amb = motionT !== undefined ? Math.max(0, motionT - rawT) : 0;
+    this.liveT = t + amb;
     if (this.options.exportMode) {
       this.livePhiOffset = 0;
       this.livePrimaryPhiOffset = 0;
       this.lastAmbientDelta = 0;
       return;
     }
-    const amb = Math.max(0, m - t);
     if (amb + 1e-6 < this.lastAmbientDelta) {
       this.livePhiOffset = 0;
       this.livePrimaryPhiOffset = 0;
@@ -722,10 +725,10 @@ export class OverviewSculpture implements SculptureFilm {
     return mg > 0 ? lerpGeo(g, this.geoA(t), mg) : g;
   }
 
-  /** Each extension computer, until it folds into the core of the mark. */
+  /** Each extension computer, until it folds into the Clay core of the mark. */
   private extGeo(j: number, t: number): Geo {
     const em = eIO(seg(t, GLIDE0, GLIDE1));
-    return em > 0 ? lerpGeo(EXT[j], { x: MC.x, y: MC.y, R: (j === 0 ? 1.6 : 1.2) * MARK_CORE * MARK_S }, em) : EXT[j];
+    return em > 0 ? lerpGeo(EXT[j], { x: MC_CORE.x, y: MC_CORE.y, R: (j === 0 ? 1.15 : 0.85) * MARK_CORE * MARK_S }, em) : EXT[j];
   }
 
   /** The boundary each membrane follows in the closing fold. */
@@ -830,12 +833,12 @@ export class OverviewSculpture implements SculptureFilm {
     return this.faultDist;
   }
 
-  /** Where each agent of the primary computer lands in the brackets of the mark, in mark units. */
+  /** Where each agent of the primary computer lands in the Overhang r lattice, in mark units. */
   private ringSlots() {
     if (!this.slots) {
       this.basePositions(0, SLOT_T, this.tmpX, this.tmpY);
-      const { tx, ty } = markSlots(this.tmpX, this.tmpY, this.visibleCount(0, SLOT_T));
-      this.slots = [tx, ty];
+      const { tx, ty, part } = markSlots(this.tmpX, this.tmpY, this.visibleCount(0, SLOT_T));
+      this.slots = [tx, ty, part];
     }
     return this.slots;
   }
@@ -917,6 +920,8 @@ export class OverviewSculpture implements SculptureFilm {
 
     // The calm outside field arrives with Ravine, when control moves outside.
     this.field = eIO(seg(t, 33.4, 34.6)) * (1 - seg(t, 155.25, 156.45));
+    this.coreMix = 0;
+    this.markAlpha = eIO(seg(t, 156.72, 157.45));
 
     // ----- swarms: base positions -----
     for (let o = 0; o < 3; o++) {
@@ -1097,10 +1102,10 @@ export class OverviewSculpture implements SculptureFilm {
       return;
     }
     const ed = eIO(seg(t, 155.45, 156.45));
-    am.x = lerp(MAIN.x + MAIN.R + RAIL_OFF, MC.x, ed);
-    am.y = lerp(MAIN.y, MC.y, ed);
+    am.x = lerp(MAIN.x + MAIN.R + RAIL_OFF, MC_CORE.x, ed);
+    am.y = lerp(MAIN.y, MC_CORE.y, ed);
     am.r = AMBER_R * auth;
-    am.morph = eIO(seg(t, 156.3, 157.1));
+    am.morph = eIO(seg(t, 156.45, 156.95));
   }
 
   /** Distance of the control from the centre of the first computer while it moves outside. */
@@ -1240,19 +1245,22 @@ export class OverviewSculpture implements SculptureFilm {
       if (mA.on) mA.flex.ripples.push({ a: DENY_A, t0: ACTS[3][0], amp: 3, d: 6, w: 16, width: 0.16 });
     }
 
-    // 05 · the primary boundary straightens into the hull of the mark and gives way to its two
-    // brackets; both extension boundaries fold into the core
-    if (t >= OPEN0 - 0.2) {
+    // 05 · the primary boundary squares into the hull ahead of the lattice, then dissolves cleanly
+    // before the solid mark locks in so no hairline bridges the open channel; extension boundaries
+    // fold into the Clay core.
+    if (t >= OPEN0) {
       const open = eIO(seg(t, OPEN0, OPEN1));
-      const sg = seg(t, STROKE0, STROKE1);
+      const sg = eIO(seg(t, STROKE0, STROKE1));
       for (let o = 0; o < 3; o++) {
         const m = this.mem[o];
-        m.moat = false;
+        if (this.field <= 0.003) m.moat = false;
         if (o === 0) {
           m.hull = open;
           m.offK = 1 - open;
           m.alpha *= 1 - sg;
-        } else m.alpha *= 1 - seg(t, OPEN0 - 0.2, OPEN0 + 0.4);
+        } else {
+          m.alpha *= 1 - eIO(seg(t, 155.95, 156.45));
+        }
       }
     }
 
@@ -1536,35 +1544,75 @@ export class OverviewSculpture implements SculptureFilm {
         A.y[i] = lerp(A.y[i], fy + (A.y[i] - fy) * 0.5, s);
       }
     }
-    // The primary computer's agents condense into the two brackets of the mark and fuse into them;
-    // the extensions' agents fold into the core with their boundaries.
+    // The primary computer's agents settle into the exact two-tone Overhang r lattice and melt into
+    // the solid mark; the extensions' agents fold smoothly into the Clay core.
     if (t >= SLOT_T) {
-      const [tx, ty] = this.ringSlots();
-      const form = eIO(seg(t, SLOT_T + 0.05, OPEN1));
-      const shrink = 1 - seg(t, 156.95, 157.6);
+      const [tx, ty, part] = this.ringSlots();
+      const form = eIO(seg(t, SLOT_T + 0.05, 156.82));
+      const shrink = 1 - eIO(seg(t, 156.82, 157.32));
+      const extraFade = 1 - eIO(seg(form, 0.25, 0.72));
+      this.coreMix = eIO(seg(t, 156.1, 156.78));
+      const extFade = 1 - eIO(seg(t, 155.95, 156.45));
       for (let o = 0; o < 3; o++) {
         const s = this.sw[o];
         if (!s.on) continue;
         const g = this.memGeo(o, t);
         for (let i = 0; i < NP; i++) {
-          const gx = o === 0 ? g.x + tx[i] * MARK_S : g.x;
-          const gy = o === 0 ? g.y + ty[i] * MARK_S : g.y;
-          s.x[i] = lerp(s.x[i], gx, form);
-          s.y[i] = lerp(s.y[i], gy, form);
-          s.size[i] *= o === 0 ? shrink : 1 - seg(t, 156.0, 156.7);
+          if (o === 0) {
+            const gx = g.x + tx[i] * MARK_S;
+            const gy = g.y + ty[i] * MARK_S;
+            s.x[i] = lerp(s.x[i], gx, form);
+            s.y[i] = lerp(s.y[i], gy, form);
+            if (part[i] !== 0 && this.coreMix > 0.003) s.col[i] = 2;
+            s.size[i] *= part[i] === 2 ? extraFade * shrink : shrink;
+          } else {
+            s.x[i] = lerp(s.x[i], g.x, form);
+            s.y[i] = lerp(s.y[i], g.y, form);
+            if (this.coreMix > 0.003) s.col[i] = 2;
+            s.size[i] *= extFade;
+          }
         }
         s.uniform = form;
       }
     }
   }
 
+  private static readonly TIME_ANCHORS: readonly (readonly [number, number])[] = [
+    [0, 0],
+    [0.3, 0.3],
+    [18.54, 18.3],
+    [18.94, 18.86],
+    [30.94, 31.5],
+    [31.59, 32.15],
+    [31.87, 32.43],
+    [34.91, 34.47],
+    [35.39, 34.67],
+    [57.07, 57.23],
+    [57.69, 57.85],
+    [57.97, 58.13],
+    [71.81, 71.49],
+    [72.21, 71.73],
+    [91.65, 90.93],
+    [92.33, 91.61],
+    [92.61, 91.89],
+    [109.97, 110.05],
+    [110.62, 110.7],
+    [110.9, 110.98],
+    [125.22, 122.5],
+    [125.46, 122.7],
+    [154.98, 155.06],
+    [155.65, 155.73],
+    [159.65, 159.73],
+  ];
+
   // =====================================================================================
   // Drawing
   // =====================================================================================
-  draw(P: Painter, t: number, fieldImg: HTMLCanvasElement | null, motionT?: number, opts?: DrawPassOptions) {
+  draw(P: Painter, rawT: number, fieldImg: HTMLCanvasElement | null, motionT?: number, opts?: DrawPassOptions) {
+    const t = remapTime(rawT, OverviewSculpture.TIME_ANCHORS);
     this.pal = P.pal;
     this.lastMode = 'film';
-    this.stepLiveMotion(t, motionT);
+    this.stepLiveMotion(rawT, t, motionT);
     this.compose(t);
     const skipHero = Boolean(opts?.skipHero);
     if (!skipHero) this.paintField(P, fieldImg, this.field);
@@ -1614,7 +1662,8 @@ export class OverviewSculpture implements SculptureFilm {
   private paintSwarms(P: Painter) {
     const c = P.ctx;
     const pal = P.pal;
-    const cols: RGB[] = [pal.ink, pal.bad, pal.accent];
+    const accentCol = this.coreMix < 0.999 ? mix(pal.ink, pal.accent, this.coreMix) : pal.accent;
+    const cols: RGB[] = [pal.ink, pal.bad, accentCol];
     const sink = P.sink;
     const draw2D = P.dots2D > 0.003;
     for (let g = 0; g < 3; g++) {
@@ -1623,7 +1672,7 @@ export class OverviewSculpture implements SculptureFilm {
         c.beginPath();
         let any = false;
         const sn = s.seeds.sn;
-        const a = s.alpha * (g === 0 ? pal.swarm : 1);
+        const a = s.alpha * (g === 0 ? pal.swarm : g === 2 ? lerp(pal.swarm, 1, this.coreMix) : 1);
         for (let i = 0; i < NP; i++) {
           if (s.col[i] !== g) continue;
           const r = P.PR * (sn[i] + (1 - sn[i]) * s.uniform) * s.size[i];
@@ -1682,9 +1731,9 @@ export class OverviewSculpture implements SculptureFilm {
     paintControlBead(P, am.x, am.y, am.r, am.morph, color, am.a);
   }
 
-  /** The Overhang r mark, once the primary computer's agents have fused into its two halves. */
+  /** The Overhang r mark, blooming smoothly as the two-tone lattice fuses into solid geometry. */
   private paintFold(P: Painter, t: number) {
-    const fuse = eIO(seg(t, 156.85, 157.55));
+    const fuse = eIO(seg(t, 156.72, 157.45));
     if (fuse > 0) paintMark(P, MC.x, MC.y, MARK_R, P.pal.ink, P.pal.accent, fuse);
   }
 
@@ -2174,8 +2223,8 @@ export class OverviewSculpture implements SculptureFilm {
       // the gate flashes as it scrubs the key out of the reply
       this.ripple(P, p.x, p.y, t, SCRUB_T, 0.6, 9, 26, pal.accent, tokA);
       const lo = { alpha: tokA * seg(t, 60.0, 60.4), from: pal.muted, to: pal.accentInk };
-      if (t < SCRUB_T) P.flipText('ravine_ref_9f2a', 'sk_live_••94a', p.x + 24, p.y + 28, 68.9, t, lo);
-      else P.flipText('sk_live_••94a', 'ravine_ref_9f2a', p.x + 24, p.y + 28, SCRUB_T + 0.02, t, { ...lo, from: pal.accentInk, to: pal.muted });
+      if (t < SCRUB_T) P.flipText('ravine_ref_9f2a', 'ghp_••••••94a', p.x + 24, p.y + 28, 68.9, t, lo);
+      else P.flipText('ghp_••••••94a', 'ravine_ref_9f2a', p.x + 24, p.y + 28, SCRUB_T + 0.02, t, { ...lo, from: pal.accentInk, to: pal.muted });
     }
     // the vault and its impulse: down to the gate for the call, back up as the reply is scrubbed
     const va = seg(t, 66.2, 66.6) * (1 - seg(t, 72.9, 73.4)) * out;
@@ -2187,7 +2236,7 @@ export class OverviewSculpture implements SculptureFilm {
       P.stroke(pal.ink, va, P.BW);
       c.strokeRect(gA.x - 15, vy - 15, 30, 30);
       P.circle(gA.x, vy, 6);
-      P.text('vault', gA.x + 28, vy, { color: pal.muted, alpha: va });
+      P.text('secrets', gA.x + 28, vy, { color: pal.muted, alpha: va });
       const y1 = vy + 16;
       const y2 = gA.y - 10;
       const iu = seg(t, 68.5, 68.8);
@@ -2622,7 +2671,7 @@ export class OverviewSculpture implements SculptureFilm {
         P.stroke(pal.ink, Math.min(1, 0.5 * sa * breathe + 0.5 * lit), lit > 0.05 ? P.BW : P.HW);
         P.line(SPINE_X, ty, SPINE_X + len, ty);
       }
-      P.text('outside record', SPINE_X, SPINE_Y0 - 28, { align: 'center', color: pal.muted, alpha: seg(t, 126.68, 127.18) * fade });
+      P.text('record', SPINE_X, SPINE_Y0 - 28, { align: 'center', color: pal.muted, alpha: seg(t, 126.68, 127.18) * fade });
     }
     if (scanA > 0) {
       P.fill(pal.ink, scanA);
@@ -2952,7 +3001,7 @@ export class OverviewSculpture implements SculptureFilm {
     const pal = P.pal;
     const base = MC.y + MARK_R + 10;
     P.text('Ravine', MC.x, base + 82, { align: 'center', face: 'sans', size: 64, weight: 600, ls: -0.01, alpha: eO(seg(t, 157.75, 158.45)), halo: false });
-    P.text('Free and open source', MC.x, base + 142, { align: 'center', size: 24, color: pal.muted, alpha: eO(seg(t, 158.15, 158.85)), halo: false });
+    P.text('Open source · MIT', MC.x, base + 142, { align: 'center', size: 24, color: pal.muted, alpha: eO(seg(t, 158.15, 158.85)), halo: false });
     if (this.options.exportMode) {
       P.text('ravine.amontlabs.com', MC.x, base + 186, { align: 'center', size: 24, color: pal.accentInk, alpha: eO(seg(t, 158.55, 159.25)), halo: false });
     }
@@ -2975,6 +3024,7 @@ export class OverviewSculpture implements SculptureFilm {
             round: m.round,
             dash: m.dash,
             color: m.color,
+            hull: m.hull,
           }
         : null;
     const snapSwarm = (s: SwarmBuf): SwarmSnap | null =>
@@ -2995,6 +3045,7 @@ export class OverviewSculpture implements SculptureFilm {
       if (!m.on || !m.moat || m.sweep < 0.2) continue;
       moats.push({ x: m.x, y: m.y, r: m.R + 22, a: clamp(m.alpha) * clamp(m.sweep / TAU) });
     }
+    const amA = am.a * (1 - am.morph);
     return {
       kind: this.lastMode,
       mem: snapMem(this.mem[0]),
@@ -3004,7 +3055,8 @@ export class OverviewSculpture implements SculptureFilm {
       label: isPoster ? { text: 'web-app', x: POSTER.x, y: POSTER.y - POSTER.R + 40, alpha: 1 } : null,
       swarm: snapSwarm(this.sw[0]),
       extraSwarms: [snapSwarm(this.sw[1]), snapSwarm(this.sw[2])],
-      amber: am.a > 0.003 && am.r > 0.05 ? { x: am.x, y: am.y, r: am.r, alpha: am.a } : null,
+      amber: amA > 0.003 && am.r > 0.05 ? { x: am.x, y: am.y, r: am.r * (1 - 0.35 * am.morph), alpha: amA } : null,
+      mark: !isPoster && this.markAlpha > 0.003 ? { x: MC.x, y: MC.y, R: MARK_R, alpha: this.markAlpha } : null,
       fieldAlpha: isPoster ? 1 : this.field,
       moats,
     };
@@ -3052,8 +3104,9 @@ export class OverviewSculpture implements SculptureFilm {
     };
   }
 
-  evalLaunchTarget(t: number, motionT: number, outX: Float32Array, outY: Float32Array): LaunchTarget {
-    this.stepLiveMotion(t, motionT);
+  evalLaunchTarget(rawT: number, motionT: number, outX: Float32Array, outY: Float32Array): LaunchTarget {
+    const t = remapTime(rawT, OverviewSculpture.TIME_ANCHORS);
+    this.stepLiveMotion(rawT, t, motionT);
     const f = this.frameA(t, true);
     evalSwarm(this.seedsA, f, outX, outY);
     return {
@@ -3120,7 +3173,7 @@ export class OverviewSculpture implements SculptureFilm {
     P.stroke(pal.ink, 0.68 * p, P.HW);
     c.strokeRect(vaultPt.x - 12, vaultPt.y - 12, 24, 24);
     P.circle(vaultPt.x, vaultPt.y, 3.8 * lerp(0.5, 1, p));
-    P.text('vault', vaultPt.x + 22, vaultPt.y, { size: SMALL, color: pal.muted, alpha: 0.78 * p });
+    P.text('secrets', vaultPt.x + 22, vaultPt.y, { size: SMALL, color: pal.muted, alpha: 0.78 * p });
 
     // Gentle cycling placeholder-to-key pulse gliding from the rim to api.github.com.
     const cyc = (m * 0.145) % 1;
@@ -3161,11 +3214,12 @@ export class OverviewSculpture implements SculptureFilm {
     c.lineWidth = P.HW;
     P.line(spineX, spineTop, spineX, spineBot);
 
+    P.text('record', spineX, spineTop - 18, { align: 'center', size: SMALL, color: pal.muted, alpha: 0.78 * p });
     const ticks: readonly [number, number, string | null, boolean][] = [
       [392, 14, null, false],
       [414, 24, 'src/auth.ts', false],
       [434, 11, null, false],
-      [454, 20, 'record', false],
+      [454, 20, 'api.anthropic.com', false],
       [476, 13, null, false],
       [498, 22, 'ci.yml', true],
       [518, 12, null, false],

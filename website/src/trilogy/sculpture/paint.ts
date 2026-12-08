@@ -1,6 +1,6 @@
 import type { Flex } from './membrane';
-import { TAU, clamp, lerp, seg } from './math';
-import { hullK, paintMark } from './mark';
+import { TAU, clamp, lerp, seg, smooth } from './math';
+import { hullK, paintMark, traceMarkHull } from './mark';
 import { MONO, SANS, css, type RGB, type SculpturePalette } from './tokens';
 
 /** Logical size of the stage: every coordinate in the film is in these pixels. */
@@ -226,12 +226,19 @@ export class Painter {
    */
   ring(cx: number, cy: number, R: number, start: number, sweep: number, flex: Flex | null, offK = 1, hull = 0) {
     const c = this.ctx;
-    // The boundary also becomes the chamber's glass, at the alpha it is about to be stroked with.
-    if (this.sink && hull <= 0.0005) this.sink.lens(cx, cy, R, c.globalAlpha, flex, offK, sweep);
+    // The boundary also becomes the chamber's glass, melting cleanly away as it squares into the mark hull.
+    if (this.sink && hull < 0.45) {
+      const lensFade = 1 - smooth(seg(hull, 0, 0.45));
+      if (lensFade > 0.003) this.sink.lens(cx, cy, R, c.globalAlpha * lensFade, flex, offK, sweep);
+    }
     c.beginPath();
     const full = sweep >= TAU - 1e-4;
     if (hull > 0.0005) {
-      // Straightening into the octagonal hull of the mark, R being its half-width.
+      if (full) {
+        traceMarkHull(c, cx, cy, R, hull);
+        return;
+      }
+      // Partial arc straightening into the R1 hull, R being its half-width.
       const steps = Math.max(48, Math.round((sweep / TAU) * 360));
       for (let j = 0; j <= steps; j++) {
         const a = start + (sweep * j) / steps;

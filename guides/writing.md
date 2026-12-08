@@ -1,32 +1,60 @@
 # Writing for people
 
-Read this before you write anything a person reads: the website, the text of the app and of the
-command line, release notes, and the pages of this repository (a README, a guide, a page or the
-notes of the plan). It does not apply to code comments, commit messages or a brief for another
-agent.
+Read this before you write anything a person reads: the website, film narration, subtitles and
+canvas labels, the text of the app and of the command line, release notes, and the pages of this
+repository (a README, a guide, a page or the notes of the plan). It does not apply to code
+comments, commit messages or a brief for another agent.
+
+Treat these rules as strong defaults, not rigid bans. If a word or shape listed here is genuinely
+the clearest, most accurate choice in context, use it and challenge the rule rather than twisting
+the sentence around a worse substitute.
+
+## Know where the reader is
+
+- **Home page and product walkthroughs:** say what Ravine is and what the reader gets, short enough
+  to scan. Describe the product in the present tense — these pages sell the product, not a
+  changelog. One honest status note (`in heavy development`) and the Workshop or README carry what
+  works today; only explicit shipping claims ("ships with", "built") must match built state. Leave
+  out stack internals (`libkrun`, filesystem journal) and built-versus-planned lists, and do not
+  pile undefined product nouns into an opening line.
+- **Workshop, README, docs and plan:** "Explain it", stack mechanisms, and exact built-versus-planned
+  status belong here.
+- **Every layer stands alone** for a reader who stops there.
 
 ## Say it plainly
 
-Write one ordinary sentence per idea, the way you would say it to another developer. Write from
-the reader's side: what they get, or what happens when they act. When the owner gives the
-wording, keep it.
+Write one ordinary sentence per idea, the way you would say it to another developer. Write from the
+reader's side: what they get, or what happens when they act. Lead with what Ravine gives them
+before what it withholds ("parallel runs, each scoped to its own secrets", not "Secrets never carry
+over by default"). Name what the design makes true, not how things stand now, and from where
+("logged outside the VM as untamperable facts", not "untampered facts").
 
-The formulations below are shaped to sound good instead of saying the thing. Do not write them.
+When the owner gives the wording, keep it. Change the sentence that fails and leave the rest; a
+page that comes back longer needs a reason for each added line.
 
-| Formulation | Example, not to be written |
+The formulations below are shaped to sound good instead of saying the thing. Avoid them, and do not
+swap a discouraged word for its nearest substitute — that is the same fault.
+
+| Formulation | Example to avoid |
 | --- | --- |
 | Two sentences built alike, so that the second lands as a punchline | "Worktrees separate the code. A fork separates the machine." |
 | A list of three kept for its rhythm | "the packages installed, the settings edited, the database rows changed" |
 | A colon that sets up a reveal | "See what a Git diff leaves out: the packages…" |
-| A command used as a slogan | "Set up main once." |
 | A number followed by a call to act | "13 of 110 features are planned. Have a say in the rest." |
 | A last line meant to be quoted | "A computer is the same wherever it runs." |
 | Fragments and pauses for effect | "Not out yet. First up: one computer…", "Follow us building Ravine, live." |
-| An opening that defines the thing instead of saying what the reader gets | "The Ravine Workshop is the public plan of Ravine." |
-| One fact said twice | "The App is installed only on amontlabs/ravine […] and it works only there." |
+| An opening that defines the thing by another name of ours | "The Ravine Workshop is the public plan of Ravine." |
+| One fact said twice, in two sentences or inside one phrase | "Open design decisions are public.", "protective precautions" |
+| A trailing `, with…` or `, …ing` that tacks a second claim onto the subject (a clause describing the noun just before it is fine) | "…in isolated macOS and Linux computers, sitting outside their reach as a composable base." |
+| One verb stretched over objects it does not fit | "enforces rules and real secrets", "rewind, fork and build any workflow" |
+| One word used in two senses on one page | "core holds" beside "allow, hold or deny"; "guarantees" above "no security guarantees" |
+| A verb of position where an action is meant | "Guards sit next to the agent", "while Ravine stays outside" |
+| A heading balanced on a comma | "Full access inside, exact control outside" |
+| A heading that fits any project (an imperative is fine when it states this product's claim) | "Built in the open" |
+| Bold on a keyword in every sentence (bold marks what a skimming reader must not miss in a comparison, never feature names on every row) | Three `<b>` spans in every ledger row |
 
-A list is fine when its items are the content: the diff covers code, packages, settings, files
-and databases.
+A list is fine when its items are the content: the diff covers code, packages, settings, files and
+databases.
 
 ## Explain it
 
@@ -38,15 +66,14 @@ was designed.
   prints.
 - **Use the words the reader already has.** When the page needs a term of its own, define it once,
   where it is first needed and with an example. Then use only that term, for that one thing.
-- **One fact per sentence.** A condition or an exception gets its own sentence.
 - **The common case comes first.** A rare case comes after it, or is left to the tool that reports
   it.
 - **Keep a page short by leaving out what the reader does not need, not by packing what stays.** A
   page without its example or its definitions is shorter and takes longer to read.
 
-Do not write these. The examples come from a page of this repository that had to be rewritten.
+Avoid these. The examples come from a page of this repository that had to be rewritten.
 
-| Formulation | Example, not to be written |
+| Formulation | Example to avoid |
 | --- | --- |
 | A label made up for the page, used as if the reader knew it | "What holds", "the first half", "an answer that is only put forward" |
 | One term used for two things | "sentence" for an item of a list, then for the question of a decision |
@@ -58,24 +85,33 @@ Do not write these. The examples come from a page of this repository that had to
 ## Use the accurate term
 
 Simple does not mean vague. Name the real thing: "its own virtual machine", not "its own copy of
-the whole machine"; "a snapshot of main's disk"; "sudo"; "a Linux server with KVM". A concrete
-case says more than an adjective: "two agents can listen on port 3000".
+the whole machine"; "a snapshot of the disk"; "sudo"; "a Linux server with KVM". A concrete case
+says more than an adjective: "two agents can listen on port 3000".
 
-The terms are in [`plan/words.json`](../plan/words.json), and the measured facts in the plan's
-files under [`plan/`](../plan/). Take them from there, and state nothing the plan does not support. A term's `not` lists the
-words not to write in its place. One precise term per idea is
-enough: a sentence stacked with technical words reads as badly as a slogan.
+[`plan/words.json`](../plan/words.json) holds the product's words, and [`plan/`](../plan/) holds
+its measured facts. Use `words.json` verbatim in the app, the command line and the plan. On a page
+a newcomer reads first, use a plan word only if it reads clearly with no definition (`computer`,
+`rule`, `fork`), and never give a plan word a second meaning. Every term's `not` list holds
+everywhere. One precise term per idea is enough: a sentence stacked with technical words reads as
+badly as a slogan.
 
 ## What not to say
 
 - **"Operating system for agents."**
 - **"Sandbox."** A tired word, and people cannot tell sandbox products apart.
-- **"Safe", "secure", "proven".** Ravine enforces the rules the user sets and shows what they allow.
-  Say "enforced", "what the rules allow", "checked by a simulator against these failures".
+- **Result claims and their stand-ins: "safe", "secure", "proven", "guaranteed", "exact", uncontrasted "real".**
+  Unless one of these is genuinely the clearest word in context, state the mechanism instead
+  ("Rules match facts at the boundary", not "exact rules"). Keep "real" only beside its direct
+  contrast ("the real key" beside "placeholders").
 - **"Observability", "dashboard", "monitoring".** People ask for less to look at, not more.
-- **Fear.** Safety is not what this audience asks for. Full access without worry is.
+- **Threat as caricature or fear.** State the threat once as a calm engineering premise — what
+  Ravine assumes, not what agents will do ("Prompt instructions rely on self-policing", "assumes it
+  could be tampered with", not "get silently ignored" or "because the agent can tamper with it").
+- **Casual slang or tooltip filler.** Write for a technical reader deciding whether to fund or
+  adopt Ravine: skip slang ("free rein", "do anything") and filler ("You choose which … gets").
 
 ## Before you show it
 
-Reread the text against the two tables above. Then check each fact against its source: the plan's
-files, the code, or what the tool prints.
+Reread the text against the two tables above. Read the headline alone, then the headline and the
+next line — each must make sense to someone who reads no further. Verify every fact and statistic
+against its primary source: the plan's files, the code, cited research, or what the tool prints.

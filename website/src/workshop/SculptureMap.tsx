@@ -45,7 +45,6 @@ interface SceneGeo {
   rules: { x: number; y: number };
   hold: { x: number; y: number };
   vault: { x: number; y: number };
-  lanX: number;
   api: { x: number; y: number };
   ext: { x: number; y: number; R: number };
   spine: { x: number; top: number; bot: number; tickYs: readonly [number, number, number] };
@@ -72,7 +71,6 @@ const DESKTOP_GEO: SceneGeo = {
   rules: { x: 718, y: 312 },
   hold: { x: 818, y: 312 },
   vault: { x: DESK_PORT_X, y: 128 },
-  lanX: 714,
   api: { x: 866, y: DESK_PORT_Y },
   ext: { x: 718, y: 454, R: 40 },
   spine: { x: 1196, top: 134, bot: 278, tickYs: [168, 208, 248] },
@@ -107,7 +105,6 @@ const COMPACT_GEO: SceneGeo = {
   rules: { x: 382, y: 234 },
   hold: { x: 492, y: 234 },
   vault: { x: MOB_PORT_X, y: 98 },
-  lanX: 356,
   api: { x: 454, y: MOB_PORT_Y },
   ext: { x: 382, y: 338, R: 29 },
   spine: { x: 44, top: 444, bot: 548, tickYs: [464, 496, 528] },
@@ -1028,33 +1025,21 @@ export function SculptureMap({
           P.stroke(pal.ink, (0.52 + 0.3 * f) * a, HW * (1 + 0.15 * f));
           P.line(portX, portY, g.api.x - 9, g.api.y);
 
-          // Vertical vault feed straight into the swap port
-          const vHalf = g.compact ? 9.5 : 11;
+          // Vertical secrets feed straight into the swap port (matches rules & hold instrument style)
+          const vR = g.compact ? 10 : 11.5;
           ctx.setLineDash([2.5, 4]);
           P.stroke(pal.wire, (0.55 + 0.2 * f) * a, HW);
-          P.line(g.vault.x, g.vault.y + vHalf + 2, portX, portY - 6);
+          P.line(g.vault.x, g.vault.y + vR + 2, portX, portY - 6);
           ctx.setLineDash([]);
 
           P.fill(pal.paper, 0.96 * a);
-          ctx.fillRect(g.vault.x - vHalf, g.vault.y - vHalf, vHalf * 2, vHalf * 2);
-          P.stroke(pal.ink, (0.76 + 0.18 * f) * a, HW);
-          ctx.strokeRect(g.vault.x - vHalf, g.vault.y - vHalf, vHalf * 2, vHalf * 2);
-          P.circle(g.vault.x, g.vault.y, g.compact ? 2.8 : 3.2);
-          P.text('vault', g.compact ? g.vault.x + vHalf + 7 : g.vault.x - (vHalf + 6), g.vault.y, {
-            size: g.compact ? 15.5 : 16.5, align: g.compact ? 'left' : 'right', color: mix(pal.muted, pal.ink, f * 0.5), alpha: 0.88 * a,
-          });
-
-          // Blocked LAN probe branching vertically off the wire midpoint
-          const stubX = g.lanX;
-          const stubH = g.compact ? 36 : 42;
-          ctx.setLineDash([2, 4]);
-          P.stroke(pal.wire, 0.48 * a, HW);
-          P.line(stubX, portY - 4, stubX, portY - stubH);
-          ctx.setLineDash([]);
-          P.stroke(pal.bad, 0.88 * a, BW);
-          P.line(stubX - 8, portY - stubH - 4, stubX + 8, portY - stubH - 4);
-          P.text('LAN ✕', stubX, portY - stubH - 22, {
-            size: g.compact ? 15 : 15.5, align: 'center', color: pal.bad, alpha: 0.88 * a,
+          P.disc(g.vault.x, g.vault.y, vR);
+          P.stroke(pal.accent, (0.82 + 0.14 * f) * a, BW * 0.92);
+          P.circle(g.vault.x, g.vault.y, vR);
+          P.fill(pal.accent, 0.94 * a);
+          P.disc(g.vault.x, g.vault.y, g.compact ? 3.2 : 3.6);
+          P.text('secrets', g.vault.x + vR + 8, g.vault.y, {
+            size: g.compact ? 15.5 : 16, align: 'left', color: pal.accentInk, alpha: 0.92 * a,
           });
 
           P.stroke(pal.wire, (0.72 + 0.18 * f) * a, HW);
@@ -1184,7 +1169,7 @@ export function SculptureMap({
             });
           });
 
-          drawZoneTag('02', 'Record', 'record', g);
+          drawZoneTag('02', 'Outside record', 'record', g);
         }
 
         // 04 Checkpoints & forks (checkpoint ruler + straight vertical 0 B CoW fork)
@@ -1220,7 +1205,7 @@ export function SculptureMap({
           if (!g.compact) {
             P.text('0 B fork', g.fork.x, g.fork.y + g.fork.R + 20, { size: 15, align: 'center', color: pal.muted, alpha: 0.84 * a });
           }
-          drawZoneTag('04', 'Checkpoints & forks', 'checkpoints', g);
+          drawZoneTag('04', 'Rewind & forks', 'checkpoints', g);
         }
 
         // 05 Extensions (protective precaution stem + opinion diamond + isolated extension vm)
@@ -1256,7 +1241,7 @@ export function SculptureMap({
           P.ring(g.ext.x, g.ext.y, g.ext.R, 0, TAU, extFlex);
           ctx.stroke();
           if (!g.compact) {
-            P.text('extension vm', g.ext.x, g.ext.y + g.ext.R + 20, {
+            P.text('extension VM', g.ext.x, g.ext.y + g.ext.R + 20, {
               size: 15, align: 'center', color: pal.opinion, alpha: 0.86 * a,
             });
           }
@@ -1296,7 +1281,7 @@ export function SculptureMap({
             ctx.lineCap = 'butt';
           }
 
-          P.text(`${valG} / ${totalG} verified`, cx, cy - vR - (g.compact ? 17 : 18), {
+          P.text(`${valG} / ${totalG} checked`, cx, cy - vR - (g.compact ? 17 : 18), {
             size: 15, align: 'center', color: pal.ok, alpha: 0.9 * a,
           });
           drawZoneTag('07', 'Engine & checks', 'core', g);
@@ -1537,7 +1522,7 @@ export function SculptureMap({
   };
 
   return (
-    <section className="ws-map-band joint" aria-label="Ravine interactive architecture sculpture">
+    <section className="ws-map-band joint" aria-label="Ravine interactive architecture map">
       <div className="ws-map-stage" ref={stageRef}>
         <canvas className="ws-map-optics" ref={opticsRef} aria-hidden="true" />
         <canvas
@@ -1606,7 +1591,7 @@ export function SculptureMap({
               <span className="ws-zt-top">
                 <span className="ws-zt-num">{pillar.num}</span>
                 <span className={`ws-counter${pillar.built > 0 ? ' is-hot' : ''}`}>
-                  <b>{String(pillar.built).padStart(2, '0')}</b>
+                  <b>{pillar.built}</b>
                   <span>/{pillar.total}</span>
                 </span>
               </span>

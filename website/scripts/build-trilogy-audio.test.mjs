@@ -12,6 +12,7 @@ import {
   makeFeltKeysBed,
   patchFilmModuleSource,
   splitTextForSubtitles,
+  suppressPlosives,
   validateScriptsManifest,
 } from './build-trilogy-audio.mjs';
 
@@ -120,5 +121,36 @@ describe('build-trilogy-audio helpers', () => {
     assert.match(patched, /title: 'New'/);
     assert.match(patched, /text: 'It\\'s new\.'/);
     assert.match(patched, /export const keepMe = true;/);
+  });
+
+  it('suppresses isolated low-frequency mic thumps while preserving voiced speech harmonics', () => {
+    const sr = 48000;
+    const n = sr; // 1.0s
+    const sig = new Float32Array(n);
+    // 0.15s..0.25s: pure 95 Hz mic-handling thump (no upper harmonics)
+    for (let i = Math.round(0.15 * sr); i < Math.round(0.25 * sr); i += 1) {
+      const t = (i - 0.15 * sr) / (0.1 * sr);
+      const env = Math.sin(Math.PI * t);
+      sig[i] = 0.25 * env * Math.sin((2 * Math.PI * 95 * i) / sr);
+    }
+    // 0.55s..0.80s: natural voiced vowel (200 Hz fundamental + 600 Hz + 1000 Hz harmonics)
+    for (let i = Math.round(0.55 * sr); i < Math.round(0.8 * sr); i += 1) {
+      sig[i] =
+        0.12 * Math.sin((2 * Math.PI * 200 * i) / sr) +
+        0.14 * Math.sin((2 * Math.PI * 600 * i) / sr) +
+        0.09 * Math.sin((2 * Math.PI * 1000 * i) / sr);
+    }
+    const out = suppressPlosives(sig, sr);
+    const rms = (arr, t0, t1) => {
+      const a = Math.round(t0 * sr);
+      const b = Math.round(t1 * sr);
+      let sq = 0;
+      for (let i = a; i < b; i += 1) sq += arr[i] * arr[i];
+      return Math.sqrt(sq / (b - a));
+    };
+    const popDropDb = 20 * Math.log10(rms(out, 0.17, 0.23) / rms(sig, 0.17, 0.23));
+    const voiceDeltaDb = Math.abs(20 * Math.log10(rms(out, 0.6, 0.75) / rms(sig, 0.6, 0.75)));
+    assert.ok(popDropDb < -12, `expected >12 dB pop attenuation, got ${popDropDb.toFixed(1)} dB`);
+    assert.ok(voiceDeltaDb < 0.5, `expected <0.5 dB voice change, got ${voiceDeltaDb.toFixed(2)} dB`);
   });
 });

@@ -269,7 +269,7 @@ try {
     // Scrubbing updates timeline, renders subtitle, and chapter menu + transcript open cleanly
     await page.click('#tab-overview');
     const scrubBox = await page.locator('[data-stage-scrub]').boundingBox();
-    await page.mouse.click(scrubBox.x + scrubBox.width * 0.22, scrubBox.y + scrubBox.height / 2);
+    await page.mouse.click(scrubBox.x + scrubBox.width * 0.25, scrubBox.y + scrubBox.height / 2);
     await page.mouse.move(10, 10);
     await page.waitForTimeout(240);
     const scrubState = await page.evaluate(() => ({
@@ -350,7 +350,7 @@ try {
     for (const theme of ['light', 'dark']) {
       const { page, close } = await open([390, 844], { theme });
       const scrubBox = await page.locator('[data-stage-scrub]').boundingBox();
-      await page.mouse.click(scrubBox.x + scrubBox.width * 0.22, scrubBox.y + scrubBox.height / 2);
+      await page.mouse.click(scrubBox.x + scrubBox.width * 0.25, scrubBox.y + scrubBox.height / 2);
       await page.mouse.move(10, 10);
       await page.waitForTimeout(260);
       await page.screenshot({ path: join(values.shots, `390x844-${theme}-playing.png`), fullPage: false });

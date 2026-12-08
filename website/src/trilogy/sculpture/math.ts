@@ -75,3 +75,20 @@ export interface Pt {
 }
 
 export const lerpPt = (a: Pt, b: Pt, u: number): Pt => ({ x: lerp(a.x, b.x, u), y: lerp(a.y, b.y, u) });
+
+/** Maps playback seconds into a sculpture's authored timeline via monotonic [from, to] anchors. */
+export function remapTime(t: number, anchors: readonly (readonly [number, number])[]): number {
+  const n = anchors.length;
+  if (n === 0) return t;
+  if (t <= anchors[0][0]) return anchors[0][1] + (t - anchors[0][0]);
+  for (let i = 1; i < n; i++) {
+    const [a0, b0] = anchors[i - 1];
+    const [a1, b1] = anchors[i];
+    if (t <= a1) {
+      if (a1 === a0) return b1;
+      return b0 + ((t - a0) / (a1 - a0)) * (b1 - b0);
+    }
+  }
+  const [aLast, bLast] = anchors[n - 1];
+  return bLast + (t - aLast);
+}

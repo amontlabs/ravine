@@ -109,10 +109,10 @@ export function ProductView({
     headTitle = 'Focused area';
     headSub = `${activePillar.num} · ${activePillar.built} / ${activePillar.total} built`;
   } else if (lens === 'built') {
-    headTitle = 'Built in main';
+    headTitle = 'Built';
     headSub = `${plan.builtFeatures.length} / ${plan.activeFeatures.length} built`;
   } else if (lens === 'proposed') {
-    headTitle = 'Proposed by people';
+    headTitle = 'Community proposals';
     headSub = `${proposalCount} open on GitHub`;
   }
 
@@ -231,7 +231,7 @@ export function ProductView({
               <div className="ws-focus-right">
                 {activePillar.guarantees > 0 ? (
                   <button type="button" className="ws-btn-soft" onClick={onOpenTechnical}>
-                    {activePillar.validatedGuarantees} / {activePillar.guarantees} guarantees →
+                    {activePillar.validatedGuarantees} / {activePillar.guarantees} properties →
                   </button>
                 ) : null}
               </div>
@@ -292,7 +292,7 @@ export function ProductView({
                     <span className="ws-pc-num">{pil.num}</span>
                     <h3 className="ws-pc-title">{pil.title}</h3>
                     <span className={`ws-counter${pil.built > 0 ? ' is-hot' : ''}`} title={`${pil.built} of ${pil.total} built`}>
-                      <b>{String(pil.built).padStart(2, '0')}</b>
+                      <b>{pil.built}</b>
                       <span>/{pil.total}</span>
                     </span>
                   </div>
@@ -327,11 +327,11 @@ export function ProductView({
                     {plan.hasMap && pil.validatedGuarantees > 0 ? (
                       <span className="ws-verified">
                         <i className="ws-dot is-ok" aria-hidden="true" />
-                        {pil.validatedGuarantees} / {pil.guarantees} verified
+                        {pil.validatedGuarantees} / {pil.guarantees} checked
                       </span>
                     ) : (
                       <span className="ws-pc-parts">
-                        {plan.hasMap && pil.guarantees > 0 ? `0 / ${pil.guarantees} verified` : partNames}
+                        {plan.hasMap && pil.guarantees > 0 ? `0 / ${pil.guarantees} checked` : partNames}
                       </span>
                     )}
                     <button type="button" className="ws-link-accent" onClick={() => onSelectArea(pil.id)}>
@@ -348,10 +348,10 @@ export function ProductView({
       </section>
 
       {showProposalsBand ? (
-        <section className="ws-band joint" aria-label="Proposed by people">
+        <section className="ws-band joint" aria-label="Community proposals">
           <div className="ws-band-head">
             <div className="ws-band-head-left">
-              <h2 className="ws-band-title">Proposed by people</h2>
+              <h2 className="ws-band-title">Community proposals</h2>
               <span className="ws-band-sub">{proposalCount} open on GitHub</span>
             </div>
             <button type="button" className="ws-btn-soft" onClick={() => onOpenPropose('suggestion')}>
@@ -408,7 +408,7 @@ function FeatureRowList({
               aria-expanded={isOpen}
               onClick={() => onToggleRow(row.key)}
             >
-              <i className={`ws-pip ${isProposal ? 'open' : featurePip(row)}`} />
+              <i className={`ws-pip ${isProposal ? 'open' : featurePip(row)}`} title={isProposal ? 'Proposed' : featureBadge(row)} />
               <span className="ws-dline">
                 <b><CodeName text={row.name} /></b>
                 {isProposal && row.author
@@ -419,11 +419,9 @@ function FeatureRowList({
               </span>
               <span className="ws-row-end">
                 {votes ? <span className="ws-hint ws-votes"><UpMark />{votes}</span> : null}
-                {isProposal || row.status !== 'built' ? (
-                  <span className={`ws-tag${isProposal ? ' is-open' : ''}`}>
-                    {isProposal ? 'Proposed' : featureBadge(row)}
-                  </span>
-                ) : null}
+                <span className={`ws-tag${isProposal ? ' is-open' : row.status === 'built' ? ' is-built' : ''}`}>
+                  {isProposal ? 'Proposed' : featureBadge(row)}
+                </span>
                 <Chevron />
               </span>
             </button>

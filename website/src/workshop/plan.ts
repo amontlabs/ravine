@@ -185,17 +185,17 @@ export const PILLAR_DEFS: readonly PillarDef[] = [
     id: 'compute',
     num: '01',
     short: 'Computers',
-    title: 'Computers & agents',
-    desc: 'Unmodified agents running at full speed in macOS and Linux VMs, with real desktops and plain-text recipes.',
+    title: 'Computers',
+    desc: 'Isolated macOS and Linux VMs built from plain-text recipes. Agents get sudo and a dedicated display without touching your host files, ports or local network.',
     parts: ['computers', 'agent-programs', 'recipes'],
     highlights: ['computers-linux-main-on-a-mac', 'agent-programs-reach-every-computer', 'computers-main-on-a-mac', 'made-from-a-recipe'],
   },
   {
     id: 'record',
     num: '02',
-    short: 'Record',
-    title: 'Record',
-    desc: 'Disk writes and model calls written once outside as untampered facts, inside reports, and separate opinions on top.',
+    short: 'Outside record',
+    title: 'Outside record',
+    desc: 'Disk writes and network calls, including model calls, logged outside the VM as untamperable facts. Inside process context and classifier notes stay separate.',
     parts: ['record', 'traffic', 'opinions'],
     highlights: ['record-of-a-computer', 'file-changes-in-the-record', 'model-calls-in-the-record', 'opinions-beside-the-record'],
   },
@@ -204,16 +204,16 @@ export const PILLAR_DEFS: readonly PillarDef[] = [
     num: '03',
     short: 'Rules & secrets',
     title: 'Rules & secrets',
-    desc: 'Exact rules that allow, hold or deny requests, network limits, and wire-only secret swaps kept off the computer.',
+    desc: 'Rules match facts at the boundary to allow, hold for approval or deny requests. Secrets stay off the VM and swap in only on permitted hosts.',
     parts: ['boundary', 'rules'],
     highlights: ['open-limited-or-closed', 'secrets-held-outside', 'allow-hold-or-deny', 'held-requests-and-asks'],
   },
   {
     id: 'checkpoints',
     num: '04',
-    short: 'Checkpoints & forks',
-    title: 'Checkpoints & forks',
-    desc: 'Automatic whole-computer checkpoints, one-click restore, and instant copy-on-write forks.',
+    short: 'Rewind & forks',
+    title: 'Rewind & forks',
+    desc: 'Automatic whole-computer checkpoints beyond Git. Rewind any time, or fork copy-on-write into parallel runs scoped to their own secrets.',
     parts: ['going-back'],
     highlights: ['checkpoints-taken-on-their-own', 'restore-to-a-checkpoint', 'forking-a-computer', 'a-path-from-a-checkpoint'],
   },
@@ -222,7 +222,7 @@ export const PILLAR_DEFS: readonly PillarDef[] = [
     num: '05',
     short: 'Extensions',
     title: 'Extensions',
-    desc: 'Spend budgets, claim audits, and custom guards running in their own isolated VMs with protective precautions.',
+    desc: 'Built-in and custom extensions add rules or run code in isolated VMs for any workflow, using a scoped API that can’t widen access or break state.',
     parts: ['extensions'],
     highlights: ['spend-per-conversation', 'said-compared-with-done', 'transaction-guard', 'extension-that-protects'],
   },
@@ -231,7 +231,7 @@ export const PILLAR_DEFS: readonly PillarDef[] = [
     num: '06',
     short: 'App & CLI',
     title: 'App & CLI',
-    desc: 'Native Swift Mac app, scriptable ravine CLI, and unopinionated receipts for every run and pull request.',
+    desc: 'Native Swift Mac app, JSON-lines CLI, and run receipts built from the outside record and checkpoint diffs.',
     parts: ['views'],
     highlights: ['mac-app', 'ravine-command', 'receipts-of-work', 'receipts-on-pull-requests'],
   },
@@ -240,7 +240,7 @@ export const PILLAR_DEFS: readonly PillarDef[] = [
     num: '07',
     short: 'Engine & checks',
     title: 'Engine & checks',
-    desc: 'Deterministic Zig core, crash-resilient per-VM helpers, fault simulators, and hostile tests.',
+    desc: 'Deterministic Zig core, per-VM isolation helpers, fault simulators and hostile boundary tests.',
     parts: ['engine', 'checking'],
     highlights: ['engine-program-and-clients', 'engine-outlived-by-computers', 'simulated-core-histories', 'hostile-tests-on-the-real-thing'],
   },
@@ -251,12 +251,7 @@ export const DECISION_META: Readonly<Record<string, { head: string; sum: string;
   // High-impact open after-mvp decisions curated for "Open for input"
   'fork-identity': {
     head: 'Fork identity & services',
-    sum: 'Fresh machine ID, SSH keys, and paused cron/CI/Tailscale so forks never act as main',
-    featured: 'open',
-  },
-  'fork-becomes-main': {
-    head: 'Promoting a fork to main',
-    sum: 'Atomic swap stops old main, transfers rules and secrets, and keeps old main aside',
+    sum: 'Fresh machine ID, SSH keys, and paused background jobs so forks never impersonate their parent',
     featured: 'open',
   },
   'enforcing-and-recording': {
@@ -285,7 +280,7 @@ export const DECISION_META: Readonly<Record<string, { head: string; sum: string;
     featured: 'open',
   },
   'budgets-in-dollars-or-a-window': {
-    head: 'Exact dollar rules vs. window precautions',
+    head: 'Dollar rules vs. window precautions',
     sum: 'Dollar and reserve limits enforce as rules; estimated run and plan shares stay precautions',
     featured: 'open',
   },
@@ -296,7 +291,7 @@ export const DECISION_META: Readonly<Record<string, { head: string; sum: string;
   },
   'agent-summary-checked': {
     head: 'Auditing agent claims against receipts',
-    sum: 'Isolated Audit extension checks claims, prompt drift, and silent edits strictly as opinions',
+    sum: 'Isolated Audit extension checks claims, prompt drift, and unmentioned edits as opinions',
     featured: 'open',
   },
   'files-through-a-channel': {
@@ -316,41 +311,40 @@ export const DECISION_META: Readonly<Record<string, { head: string; sum: string;
   },
   'what-ravine-cannot-see': {
     head: 'Limits of outside observation',
-    sum: 'Names every blind spot explicitly and separates outside facts, inside reports, and opinions',
+    sum: 'Names every blind spot explicitly and separates facts, inside reports, and opinions',
     featured: 'open',
   },
 
   // Settled early decisions (keep curated headlines for search & deep links)
-  'linux-vm-engine': { head: 'Linux VM engine', sum: 'libkrun with Ravine patches on Mac & Linux', featured: 'open' },
-  'ending-the-encrypted-connection': { head: 'Model traffic inspection', sum: 'Selective TLS termination at the boundary' },
+  'linux-vm-engine': { head: 'Linux VM engine', sum: 'libkrun with Ravine patches on Mac & Linux', featured: 'decided' },
+  'ending-the-encrypted-connection-v2': { head: 'Model traffic inspection', sum: 'Selective TLS termination at the boundary' },
   'secret-and-prompt-cache': { head: 'Secret wire swap & prompt cache', sum: 'Byte-preserving substitution keeps provider caches warm' },
-  'network-stack': { head: 'Boundary network stack', sum: 'One Ravine-owned stack across Linux and macOS VMs' },
+  'network-stack-v2': { head: 'Boundary network stack', sum: 'One Ravine-owned stack across Linux and macOS VMs' },
   'which-process-holds-the-boundary': { head: 'Per-VM helper boundary', sum: 'Helper holds VM + boundary so rules survive engine restarts' },
-  'fork-shares-disk-blocks': { head: 'Copy-on-write fork storage', sum: 'Forks share parent disk blocks via APFS CoW' },
-  'processes-from-inside-linux': { head: 'In-kernel Linux observer', sum: 'Small observer built into Ravine’s Linux kernel for process reports' },
-  'matching-reports-to-facts': { head: 'Exact-key report matching', sum: 'Match inside reports to outside facts by exact keys, never timestamps' },
-  'guarantees-outside-the-computer': { head: 'Outside guarantee boundary', sum: 'Every safety and liveness property enforced outside the VM' },
+  'fork-shares-disk-blocks-v2': { head: 'Copy-on-write fork storage', sum: 'Forks share parent disk blocks via APFS CoW' },
+  'processes-from-inside-linux-v2': { head: 'In-kernel Linux probe', sum: 'Small probe built into Ravine’s Linux kernel for process reports' },
+  'matching-reports-to-facts-v2': { head: 'Identifier-keyed report matching', sum: 'Match inside reports to facts by identifiers, never timestamps' },
+  'guarantees-outside-the-computer': { head: 'Outside property boundary', sum: 'Every safety and liveness property enforced outside the VM' },
   'computer-reached-over-ssh': { head: 'Named SSH computer access', sum: 'Reach every VM over SSH from any terminal, editor, or agent app' },
-  'network-modes': { head: 'Open, limited, or closed network', sum: 'Three modes per computer; Mac, LAN, VPN, and metadata always blocked' },
-  'secret-placeholder': { head: 'Placeholder wire swap', sum: 'VM sees only placeholders; boundary swaps real values mid-flight' },
-  'checkpoint-per-system': { head: 'Outside copy-on-write checkpoints', sum: 'Snapshots taken from outside the VM without trusting the guest' },
-  'mac-app-design': { head: 'Mac app design', sum: 'Native Swift views-only client following engine events' },
-  'what-a-receipt-is': { head: 'Unopinionated work receipts', sum: 'Outside account of model calls, file diffs, and hosts for a run or fork' },
+  'network-modes-v3': { head: 'Open, limited, or closed network', sum: 'Three modes per computer; Mac, LAN, VPN, and metadata always blocked' },
+  'secret-placeholder-v2': { head: 'Placeholder wire swap', sum: 'VM sees only placeholders; boundary swaps real values mid-flight' },
+  'checkpoint-per-system-v2': { head: 'Outside copy-on-write checkpoints', sum: 'Snapshots taken from outside the VM without trusting the guest' },
+  'mac-app-design-v3': { head: 'Mac app design', sum: 'Native Swift views-only client following engine events' },
+  'what-a-receipt-is-v2': { head: 'Work receipts', sum: 'Outside account of model calls, file diffs, and hosts for a run or fork' },
   'record-path-and-core': { head: 'Dedicated record path', sum: 'Facts flow to storage on their own path without stalling the core' },
 
   // Key decided architectural foundations
   'engine-language': { head: 'Zig engine core', sum: 'Deterministic memory, compile-time exhaustiveness, C ABI', featured: 'decided' },
   'engine-shape': { head: 'Pure core + effect drivers', sum: 'Core decides transitions and touches zero I/O', featured: 'decided' },
-  'protocol-model-before-code': { head: 'Throwaway TLA+ before code', sum: 'TLC check on concurrent protocols; permanent checks in Zig' },
-  'protocol-model-before-code-v2': { head: 'Upfront TLA+ archived in research', sum: 'TLC check before code, specs kept under research/; permanent checks in Zig', featured: 'decided' },
-  'file-changes-from-outside': { head: 'Outside file diffs', sum: 'Compare virtual disks between checkpoints from outside', featured: 'decided' },
+  'protocol-model-before-code-v2': { head: 'Upfront TLA+ before code', sum: 'TLC checks multi-process protocols before implementation; permanent checks run in Zig', featured: 'decided' },
+  'file-changes-from-outside-v2': { head: 'Outside file diffs', sum: 'Parse virtual disk writes and journals outside the VM', featured: 'decided' },
   'record-queried-with-ordinary-tools': { head: 'JSON-lines record export', sum: 'Read-only JSONL stream via ravine for grep, jq, and SIEMs', featured: 'decided' },
   'security-framing': { head: 'Hostile-agent threat model', sum: 'Assume prompt injection inside; zero prompts, hard outside limits', featured: 'decided' },
-  'law-of-triggers': { head: 'Less sure, less power', sum: 'Opinions and inside reports trigger protective precautions only', featured: 'decided' },
+  'what-a-report-may-trigger': { head: 'Less sure, less power', sum: 'Opinions and inside reports trigger precautions only, never grants', featured: 'decided' },
   'extension-manifest': { head: 'Isolated extension VMs', sum: 'Every extension runs in its own VM from a manifest', featured: 'decided' },
-  'core-simulator': { head: 'Deterministic core simulator', sum: 'Single-process simulation under injected crashes, drops, and OOM', featured: 'decided' },
+  'core-and-its-loop-simulated': { head: 'Deterministic core simulator', sum: 'Single-process simulation under injected crashes, drops, and OOM', featured: 'decided' },
   'device-not-shared': { head: 'Zero host sharing', sum: 'Nothing from your Mac is mounted or shared into a computer', featured: 'decided' },
-  'main-and-its-agents': { head: 'One main computer + forks', sum: 'Long-lived main VM for daily work; copy-on-write forks for tasks', featured: 'decided' },
+  'computers-are-peers': { head: 'Peer computers & forks', sum: 'Every computer is a peer VM; fork any checkpoint into parallel runs', featured: 'decided' },
   'engine-design': { head: 'Single deterministic engine', sum: 'App, CLI, and helpers share one authenticated event protocol', featured: 'decided' },
 };
 
@@ -424,7 +418,7 @@ export function featureBadge(row: Row): string {
 export function formatCheckMethod(checks: readonly string[]): string {
   if (!checks.length) return 'check';
   return checks.map((c) => {
-    if (c === 'bounded exhaustive test') return 'exhaustive';
+    if (c === 'bounded exhaustive test') return 'bounded exhaustive';
     return c;
   }).join(' + ');
 }

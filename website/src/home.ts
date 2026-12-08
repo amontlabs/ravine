@@ -424,10 +424,11 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       lastChapterTitle = chapter;
       chapterEl.textContent = chapter;
     }
-    if (chapterIdx !== lastChapterIndex) {
+    const activeBtnIdx = Math.min(chapterIdx, chapterButtons.length - 1);
+    if (activeBtnIdx !== lastChapterIndex) {
       if (lastChapterIndex >= 0) chapterButtons[lastChapterIndex]?.classList.remove('is-current');
-      chapterButtons[chapterIdx]?.classList.add('is-current');
-      lastChapterIndex = chapterIdx;
+      if (activeBtnIdx >= 0) chapterButtons[activeBtnIdx]?.classList.add('is-current');
+      lastChapterIndex = activeBtnIdx;
     }
 
     highlightTranscript(displayT);
@@ -464,6 +465,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     if (chapterMenu) {
       chapterMenu.replaceChildren();
       for (const s of mod.timeline.scenes) {
+        if (!s.lines.length) continue;
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'stage-chapter-item';

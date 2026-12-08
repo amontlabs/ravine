@@ -2,11 +2,11 @@
 
 Read this before you build a page or a screen: the site, the Workshop, the app.
 
-- Pages for people must be obvious to use and short on text: one place to look, no explanatory
-  paragraphs, no assistant-sounding copy.
-- The Workshop is where visitors meet the product. It shows the full product vision, where each
-  release stands, and verified guarantees in code. Architecture and features come before internal
-  decision logs.
+- Pages for people must be obvious to use and short on text: one place to look, no paragraph that
+  explains the page itself, and copy that follows [`guides/writing.md`](writing.md).
+- The Workshop shows the live architecture, what is built and planned, checked properties in code,
+  and open decisions. What Ravine is belongs on the home page, not in the Workshop. Architecture
+  and features come before internal decision logs.
 - What a person came to look at is louder than the controls. Controls fit one line and stay few:
   what is always needed is visible, and the rest is one click away in a menu.
 - No caption explains the page. A control's own content says what it is. What a mark means is in a

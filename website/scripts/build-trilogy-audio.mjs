@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Synthesize and master Ravine's trilogy narration tracks with ElevenLabs (Simone · eleven_v4),
-// producing stereo 48 kHz AAC (.m4a) tracks with a ducked felt-piano bed plus exact character-level
-// scene/line/subtitle timings.
+// producing clean dry stereo 48 kHz AAC (.m4a) tracks (optional --with-bed for music) plus exact
+// character-level scene/line/subtitle timings.
 //
 // Usage:
 //   node scripts/build-trilogy-audio.mjs [overview|architecture|announcement ...]
@@ -10,6 +10,7 @@
 //     [--cache-dir <dir>]       Per-scene content-hash cache (default: $TMPDIR/ravine-trilogy-audio-cache)
 //     [--timings-out <path>]    Optional JSON manifest output path
 //     [--sync-ts]               Rewrite *_TIMELINE and *_SUBTITLES in src/trilogy/films/<id>.ts
+//     [--with-bed]              Mix the legacy felt-piano chord bed underneath voice (off by default)
 //     [--no-cache]              Ignore cached takes and re-synthesize
 //     [--dry-run]               Validate scripts and inspect cache status without calling ElevenLabs
 
@@ -29,13 +30,16 @@ const FILMS_SRC_DIR = join(websiteDir, 'src', 'trilogy', 'films');
 
 export const OUT_RATE = 48000;
 const FORMAT_PREFERENCE = ['pcm_48000', 'pcm_44100', 'mp3_44100_192', 'mp3_44100_128'];
-const VOICE_FILTER =
+const VOICE_PRE_FILTER =
   `aresample=${OUT_RATE}:filter_size=64,` +
-  'highpass=f=90:poles=2,' +
-  'equalizer=f=140:t=q:w=1.2:g=-2.0,' +
+  'adeclick=w=55:o=75:a=2:t=2.0,' +
+  'highpass=f=105:poles=2,' +
+  'highpass=f=105:poles=2';
+const VOICE_POST_FILTER =
+  'equalizer=f=145:t=q:w=1.2:g=-1.8,' +
   'deesser=i=0.45:m=0.55:f=0.55:s=o,' +
   'acompressor=threshold=-18dB:ratio=2.2:attack=5:release=60:makeup=1.5,' +
-  'alimiter=limit=-1.2dB:attack=5:release=50';
+  'alimiter=limit=-1.2dB:attack=5:release=50:level=false';
 
 const BANNED_COPY_RE =
   /sandbox|\bsafe\b|\bsecure\b|\bproven\b|dashboard|monitor|observab|operating system for agents/i;
@@ -327,19 +331,164 @@ function runProcessCapture(bin, args, inputBuffer = null) {
   });
 }
 
+function biquadCoeffs(type, fc, sr, q = Math.SQRT1_2) {
+  const w0 = (2 * Math.PI * fc) / sr;
+  const c = Math.cos(w0);
+  const s = Math.sin(w0);
+  const alpha = s / (2 * q);
+  let b0;
+  let b1;
+  let b2;
+  if (type === 'lp') {
+    b0 = (1 - c) / 2;
+    b1 = 1 - c;
+    b2 = (1 - c) / 2;
+  } else {
+    b0 = (1 + c) / 2;
+    b1 = -(1 + c);
+    b2 = (1 + c) / 2;
+  }
+  const a0 = 1 + alpha;
+  const a1 = -2 * c;
+  const a2 = 1 - alpha;
+  return [b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0];
+}
+
+function filtfilt(x, coeffs) {
+  const [b0, b1, b2, a1, a2] = coeffs;
+  const n = x.length;
+  const y = new Float32Array(n);
+  let x1 = 0;
+  let x2 = 0;
+  let y1 = 0;
+  let y2 = 0;
+  for (let i = 0; i < n; i += 1) {
+    const x0 = x[i];
+    const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    y[i] = y0;
+    x2 = x1;
+    x1 = x0;
+    y2 = y1;
+    y1 = y0;
+  }
+  x1 = 0;
+  x2 = 0;
+  y1 = 0;
+  y2 = 0;
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const x0 = y[i];
+    const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    y[i] = y0;
+    x2 = x1;
+    x1 = x0;
+    y2 = y1;
+    y1 = y0;
+  }
+  return y;
+}
+
+/**
+ * Zero-phase split-band dynamic de-plosive: attenuates sub-170 Hz mic-handling bumps and plosive
+ * air thumps whenever low-band energy spikes without matching 280-2400 Hz vocal harmonics.
+ */
+export function suppressPlosives(samples, sampleRate = OUT_RATE) {
+  const n = samples.length;
+  if (n === 0) return new Float32Array(0);
+  const low = filtfilt(samples, biquadCoeffs('lp', 170, sampleRate));
+  const rest = new Float32Array(n);
+  for (let i = 0; i < n; i += 1) rest[i] = samples[i] - low[i];
+  const mid = filtfilt(
+    filtfilt(rest, biquadCoeffs('hp', 280, sampleRate)),
+    biquadCoeffs('lp', 2400, sampleRate),
+  );
+
+  const win = Math.max(1, Math.round(0.012 * sampleRate));
+  const half = win >> 1;
+  const lowSq = new Float64Array(n + 1);
+  const midSq = new Float64Array(n + 1);
+  for (let i = 0; i < n; i += 1) {
+    lowSq[i + 1] = lowSq[i] + low[i] * low[i];
+    midSq[i + 1] = midSq[i] + mid[i] * mid[i];
+  }
+
+  const rawGain = new Float32Array(n);
+  for (let i = 0; i < n; i += 1) {
+    const a = Math.max(0, i - half);
+    const b = Math.min(n, i + half);
+    const len = b - a;
+    const lRms = Math.sqrt((lowSq[b] - lowSq[a]) / len);
+    const mRms = Math.sqrt((midSq[b] - midSq[a]) / len);
+    if (lRms > 0.008 && lRms > mRms * 1.45) {
+      rawGain[i] = Math.max(0.04, Math.min(1.0, (mRms * 0.4) / lRms));
+    } else {
+      rawGain[i] = 1.0;
+    }
+  }
+
+  // Zero-phase forward-backward envelope so gain dips gently ahead of the thump with zero click.
+  const att = Math.exp(-1 / (0.004 * sampleRate));
+  const rel = Math.exp(-1 / (0.018 * sampleRate));
+  const envF = new Float32Array(n);
+  let g = 1.0;
+  for (let i = 0; i < n; i += 1) {
+    const target = rawGain[i];
+    g = target < g ? target + (g - target) * att : target + (g - target) * rel;
+    envF[i] = g;
+  }
+  const out = new Float32Array(n);
+  g = 1.0;
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const target = Math.min(rawGain[i], envF[i]);
+    g = target < g ? target + (g - target) * att : target + (g - target) * rel;
+    out[i] = rest[i] + low[i] * Math.min(envF[i], g);
+  }
+  return out;
+}
+
 async function decodeAndMasterMono(rawBuffer, fmt) {
-  const args = ['-y', '-loglevel', 'error'];
+  const preArgs = ['-y', '-loglevel', 'error'];
   if (fmt.startsWith('pcm_')) {
     const inRate = fmt.split('_')[1];
-    args.push('-f', 's16le', '-ar', inRate, '-ac', '1', '-i', 'pipe:0');
+    preArgs.push('-f', 's16le', '-ar', inRate, '-ac', '1', '-i', 'pipe:0');
   } else {
-    args.push('-f', 'mp3', '-i', 'pipe:0');
+    preArgs.push('-f', 'mp3', '-i', 'pipe:0');
   }
-  args.push('-ac', '1', '-af', VOICE_FILTER, '-f', 'f32le', '-c:a', 'pcm_f32le', 'pipe:1');
-  const pcmBuf = await runProcessCapture('ffmpeg', args, rawBuffer);
+  preArgs.push('-ac', '1', '-af', VOICE_PRE_FILTER, '-f', 'f32le', '-c:a', 'pcm_f32le', 'pipe:1');
+  const preBuf = await runProcessCapture('ffmpeg', preArgs, rawBuffer);
+  const preCopy = new Uint8Array(preBuf.byteLength);
+  preCopy.set(preBuf);
+  const dePlosed = suppressPlosives(new Float32Array(preCopy.buffer), OUT_RATE);
+
+  const postBytes = Buffer.from(dePlosed.buffer, dePlosed.byteOffset, dePlosed.byteLength);
+  const postBuf = await runProcessCapture(
+    'ffmpeg',
+    [
+      '-y',
+      '-loglevel',
+      'error',
+      '-f',
+      'f32le',
+      '-ar',
+      String(OUT_RATE),
+      '-ac',
+      '1',
+      '-i',
+      'pipe:0',
+      '-ac',
+      '1',
+      '-af',
+      VOICE_POST_FILTER,
+      '-f',
+      'f32le',
+      '-c:a',
+      'pcm_f32le',
+      'pipe:1',
+    ],
+    postBytes,
+  );
   // Copy into an aligned Float32Array view.
-  const copy = new Uint8Array(pcmBuf.byteLength);
-  copy.set(pcmBuf);
+  const copy = new Uint8Array(postBuf.byteLength);
+  copy.set(postBuf);
   return new Float32Array(copy.buffer);
 }
 
@@ -352,7 +501,7 @@ async function encodeStereoM4a(stereoFloat32, outPath) {
     '-ar', String(OUT_RATE),
     '-ac', '2',
     '-i', 'pipe:0',
-    '-af', 'alimiter=limit=-1.2dB:attack=5:release=60',
+    '-af', 'alimiter=limit=-1.2dB:attack=5:release=60:level=false',
     '-ac', '2',
     '-ar', String(OUT_RATE),
     '-c:a', 'aac',
@@ -410,6 +559,9 @@ function createElevenLabsClient(apiKey, voice) {
   let usePrevReqIds = true;
 
   async function callScene(text, prevReqIds, prevText, nextText) {
+    if (!apiKey) {
+      throw new Error('Missing ElevenLabs API key for uncached scene. Pass --key-file <path> or set ELEVENLABS_API_KEY.');
+    }
     const fmts = selectedFormat ? [selectedFormat] : FORMAT_PREFERENCE;
     let lastErr = null;
     for (const fmt of fmts) {
@@ -545,7 +697,7 @@ async function synthSceneRhythmGated({ client, voice, cacheDir, noCache, label, 
   return { rawBuffer: best.rawBuffer, alignment: best.alignment, reqId: best.reqId, fmt: best.fmt };
 }
 
-async function buildFilm({ film, voice, client, cacheDir, noCache, syncTs }) {
+async function buildFilm({ film, voice, client, cacheDir, noCache, syncTs, withBed = false }) {
   console.log(`\n=== Building ${film.id} (${film.title}) — ${voice.label} (${voice.model}) + studio mastering ===`);
   const spokenScenes = film.scenes.filter((sc) => sc.lines.length > 0);
   const reqIds = [];
@@ -716,8 +868,9 @@ async function buildFilm({ film, voice, client, cacheDir, noCache, syncTs }) {
     }
   }
 
-  const speechEnv = boxcarEnvelope(speechMask, Math.floor(0.3 * OUT_RATE));
-  const stereo = makeFeltKeysBed(speechEnv, OUT_RATE);
+  const stereo = withBed
+    ? makeFeltKeysBed(boxcarEnvelope(speechMask, Math.floor(0.3 * OUT_RATE)), OUT_RATE)
+    : new Float32Array(totalSamples * 2);
   for (let i = 0; i < totalSamples; i += 1) {
     const v = voiceMono[i];
     stereo[i * 2] += v;
@@ -767,6 +920,7 @@ async function main() {
       'cache-dir': { type: 'string' },
       'timings-out': { type: 'string' },
       'sync-ts': { type: 'boolean', default: false },
+      'with-bed': { type: 'boolean', default: false },
       'no-cache': { type: 'boolean', default: false },
       'dry-run': { type: 'boolean', default: false },
     },
@@ -811,10 +965,6 @@ async function main() {
   if (values['key-file']) {
     apiKey = (await readFile(resolve(values['key-file']), 'utf8')).trim();
   }
-  if (!apiKey) {
-    console.error('Missing ElevenLabs API key. Pass --key-file <path> or set ELEVENLABS_API_KEY.');
-    process.exit(1);
-  }
 
   const client = createElevenLabsClient(apiKey, manifest.voice);
   const timingsOutPath = values['timings-out'] ? resolve(values['timings-out']) : null;
@@ -828,6 +978,7 @@ async function main() {
       cacheDir,
       noCache: values['no-cache'],
       syncTs: values['sync-ts'],
+      withBed: values['with-bed'],
     });
   }
 

@@ -17,7 +17,7 @@ const filmSources = [
 
 const HEADLINE = 'Computers for agents, built on deterministic primitives.';
 const DESCRIPTION =
-  'Ravine runs your usual agents and tools in isolated macOS and Linux computers, sitting outside their reach as a composable base.';
+  'Give your agents full autonomy in isolated macOS and Linux computers you can rewind and fork, while Ravine controls traffic and secrets, keeps untamperable logs and lets you build any workflow on top.';
 
 const parse = (source: string) => new DOMParser().parseFromString(source, 'text/html');
 const doc = parse(html);
@@ -34,11 +34,10 @@ afterEach(() => {
 describe('the home page', () => {
   it('leads with the headline, pitch and metadata, and is titled Ravine', () => {
     expect(text('h1')).toEqual([HEADLINE]);
-    expect(text('.pitch span')).toEqual([
-      'Ravine runs your usual agents and tools in isolated macOS and Linux computers, sitting outside their reach as a composable base.',
-    ]);
-    expect(doc.querySelector('meta[name="description"]')?.getAttribute('content')).toBe(DESCRIPTION);
-    expect(doc.querySelector('meta[property="og:description"]')?.getAttribute('content')).toBe(DESCRIPTION);
+    const joinedPitch = text('.pitch span').join(' ');
+    expect(joinedPitch).toBe(DESCRIPTION);
+    expect(doc.querySelector('meta[name="description"]')?.getAttribute('content')).toBe(joinedPitch);
+    expect(doc.querySelector('meta[property="og:description"]')?.getAttribute('content')).toBe(joinedPitch);
     expect(doc.title).toBe('Ravine');
     expect(doc.querySelector('meta[property="og:title"]')?.getAttribute('content')).toBe('Ravine');
   });
@@ -49,7 +48,6 @@ describe('the home page', () => {
     const blocks = [...doc.querySelectorAll('main > *')].map((node) => `${node.tagName}.${node.className}`);
     expect(blocks).toEqual(['SECTION.hero joint', 'SECTION.control joint', 'SECTION.prims joint', 'SECTION.closing joint', 'DIV.notice joint']);
     expect(doc.querySelector('.strip, .band, .spec-strip, .explorer, [data-instrument], .axis, .steps, .compare-stage, .prim-deck, .core-canvas')).toBeNull();
-    expect(html).not.toMatch(/zero lock-in/);
     // the hero's stage keeps its own canvas; nothing below docks it
     expect(doc.querySelectorAll('[data-stage-canvas]')).toHaveLength(1);
     expect(doc.querySelector('[data-video-stage] [data-stage-viewport] [data-stage-canvas]')).not.toBeNull();
@@ -66,12 +64,12 @@ describe('the home page', () => {
     const audio = doc.querySelector<HTMLAudioElement>('[data-stage-audio]')!;
     expect(audio.getAttribute('src')).toBe(VIDEOS.overview.audioSrc);
     expect(text('[data-video-tab] .reel-name')).toEqual(['Product overview', 'Technical overview']);
-    expect(text('[data-video-tab] .reel-time')).toEqual(['2:40', '4:23']);
+    expect(text('[data-video-tab] .reel-time')).toEqual(['2:40', '4:19']);
   });
 
   it('contrasts today inside with Ravine outside and links straight to the four primitive rows', () => {
-    expect(text('#control-title')).toEqual(["Control outside the agent's reach"]);
-    expect(text('.side-tag')).toEqual(['today · inside', 'with ravine · outside']);
+    expect(text('#control-title')).toEqual(['Stop asking agents to police themselves']);
+    expect(text('.side-tag')).toEqual(['today · inside', 'with Ravine · outside']);
     expect(doc.querySelectorAll('.side')).toHaveLength(2);
     expect(doc.querySelectorAll('.side.is-ravine')).toHaveLength(1);
     const links = [...doc.querySelectorAll<HTMLAnchorElement>('.side.is-ravine a.prim-link')];
@@ -84,14 +82,11 @@ describe('the home page', () => {
     expect(doc.querySelectorAll('.ledger-row .ledger-num svg.prim-glyph')).toHaveLength(4);
     expect(text('.ledger-row .ledger-num')).toEqual(['', '', '', '']);
     expect(text('.ledger-row .ledger-name')).toEqual(['Computers', 'Outside record', 'Rules & secrets', 'Rewind & forks']);
-    const rulesText = doc.querySelector('#prim-03')?.textContent ?? '';
-    expect(rulesText).not.toMatch(/spend|package age|\$25|precaution/i);
-    expect(doc.querySelector('main')?.textContent ?? '').not.toMatch(/\bjbd2\b|boundary TLS|hash-chained/i);
     expect(text('#core-title')).toEqual(['Small composable core, isolated extensions']);
     expect(doc.querySelector('.core-row svg.core-mark use')?.getAttribute('href')).toBe('#ravine');
     const coreText = doc.querySelector('.core-row .ledger-body')?.textContent ?? '';
     expect(coreText).toMatch(/spend budgets/i);
-    expect(coreText).toMatch(/deploy guards/i);
+    expect(coreText).toMatch(/testing deploys/i);
   });
 
   it('pings the target primitive row on click without mutating the URL hash', () => {
@@ -109,8 +104,10 @@ describe('the home page', () => {
   });
 
   it('ends on one plain closing action and heavy-development notice with dark-safe shadows', () => {
-    expect(text('#deeper-title')).toEqual(['Built in the open']);
-    expect(text('#deeper .closing-body')).toEqual(['See the architecture map, the guarantees checked in code and the open decisions in the Workshop.']);
+    expect(text('#deeper-title')).toEqual(['Architecture and roadmap']);
+    expect(text('#deeper .closing-body')).toEqual([
+      'Browse built and planned features or propose your own. You can also comment on open decisions and check the tests behind each property.',
+    ]);
     expect(text('#deeper .button span')).toEqual(['Open Workshop']);
     expect(doc.querySelector('#deeper svg:not(.go)')).toBeNull();
     expect(doc.querySelector('.notice .notice-dot')).not.toBeNull();
@@ -132,10 +129,10 @@ describe('the home page', () => {
     }
   });
 
-  it('uses only bundled glyphs and respects the writing guide vocabulary', () => {
+  it('uses only bundled glyphs and avoids discouraged marketing terms in main', () => {
     expect(html).not.toMatch(/[↗↑→✓≥]/);
     const bodyText = doc.querySelector('main')?.textContent ?? '';
-    expect(bodyText).not.toMatch(/sandbox|\bsafe\b|\bsecure\b|\bproven\b|dashboard|monitor|observab|operating system for agents|\broot\b/i);
+    expect(bodyText).not.toMatch(/sandbox|\bsafe\b|\bsecure\b|\bproven\b|dashboard|monitor|observab|operating system for agents/i);
   });
 
   it('takes every colour in main, style.css, home.ts and trilogy films from theme CSS variables', () => {
@@ -285,8 +282,8 @@ describe('live trilogy stage', () => {
     expect(stage.classList.contains('is-playing')).toBe(true);
     expect(playSpy).toHaveBeenCalledTimes(1);
 
-    controller.seek(7.0);
-    expect(sub.textContent).toBe('Instructions get silently ignored.');
+    controller.seek(9.0);
+    expect(sub.textContent).toBe('Prompt instructions rely on self-policing.');
     expect(sub.classList.contains('is-visible')).toBe(true);
 
     ccBtn.click();
@@ -308,10 +305,10 @@ describe('live trilogy stage', () => {
     chapterBtn.click();
     expect(chapterMenu.hidden).toBe(false);
     const items = [...chapterMenu.querySelectorAll<HTMLButtonElement>('.stage-chapter-item')];
-    expect(items.length).toBe(6);
+    expect(items.length).toBe(5);
     items[2].click();
     expect(chapterMenu.hidden).toBe(true);
-    expect(document.querySelector('[data-stage-scrub]')?.getAttribute('aria-valuetext')).toContain('Keys and the boundary');
+    expect(document.querySelector('[data-stage-scrub]')?.getAttribute('aria-valuetext')).toContain('Rules and secrets');
 
     // Slider PageDown/PageUp jumps chapters cleanly
     const scrub = document.querySelector<HTMLElement>('[data-stage-scrub]')!;
@@ -327,7 +324,7 @@ describe('live trilogy stage', () => {
     const lines = [...transcriptEl.querySelectorAll<HTMLButtonElement>('.stage-transcript-line')];
     expect(lines.length).toBeGreaterThan(6);
     lines[2].click();
-    expect(sub.textContent).toBe('Ravine moves control outside.');
+    expect(sub.textContent).toBe('With Ravine, control lives outside the VM.');
 
     muteBtn.click();
     expect(audio.muted).toBe(true);

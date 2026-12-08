@@ -63,6 +63,7 @@ export function TechnicalView({
   returnHash: string;
 }) {
   const [showAllOpen, setShowAllOpen] = useState(false);
+  const [showAllDecided, setShowAllDecided] = useState(false);
 
   const repo = workshop.live.state?.repo ?? 'amontlabs/ravine';
   const repoUrl = repoAddress(repo);
@@ -79,6 +80,7 @@ export function TechnicalView({
   const allOpen = allOpenDecisionsOf(plan);
   const decidedHighlights = decidedHighlightsOf(plan);
   const activeDecisions = plan.decisions.filter((d) => d.status !== 'dropped' && d.status !== 'replaced');
+  const allDecided = activeDecisions.filter((d) => d.status === 'decided' || d.status === 'built');
   const pendingTech = workshop.proposalsSending.filter((p) => p.kind === 'technical');
   const techProposalCount = plan.technicalProposals.length + pendingTech.length;
 
@@ -93,7 +95,7 @@ export function TechnicalView({
   } else if (decFilter === 'open') {
     shownDecisions = showAllOpen ? allOpen : curatedOpen;
   } else if (decFilter === 'decided') {
-    shownDecisions = decidedHighlights;
+    shownDecisions = showAllDecided ? allDecided : decidedHighlights;
   }
 
   // Ensure any deep-linked decision open in openRows stays visible even if outside curated highlights.
@@ -108,30 +110,30 @@ export function TechnicalView({
 
   return (
     <div className="ws-technical">
-      {/* Band 1: Guarantees Ledger */}
-      <section className="ws-band joint" aria-label="Guarantees">
+      {/* Band 1: Properties Ledger */}
+      <section className="ws-band joint" aria-label="Properties">
         <div className="ws-band-head">
           <div className="ws-band-head-left">
-            <h2 className="ws-band-title">Guarantees</h2>
+            <h2 className="ws-band-title">Properties</h2>
             <div className="ws-bar-mini">
               <span className="ws-counter is-ok">
-                <b>{String(plan.validatedCount).padStart(2, '0')}</b>
+                <b>{plan.validatedCount}</b>
                 <span>/{plan.guarantees.length}</span>
               </span>
-              <span>verified</span>
-              <span className="ws-meter" role="img" aria-label={`${plan.validatedCount} of ${plan.guarantees.length} guarantees verified`}>
+              <span>checked</span>
+              <span className="ws-meter" role="img" aria-label={`${plan.validatedCount} of ${plan.guarantees.length} properties checked`}>
                 {[...plan.guarantees]
                   .sort((a, b) => Number(b.at.length > 0) - Number(a.at.length > 0))
                   .map((g) => (
-                    <i key={g.id} className={`ws-mdot ${g.at.length > 0 ? 'is-ok' : 'is-plan'}`} title={g.says} />
+                    <i key={g.id} className={`ws-mdot ${g.at.length > 0 ? 'is-ok' : 'is-plan'}`} />
                   ))}
               </span>
             </div>
           </div>
-          <div className="ws-seg cal-track" role="group" aria-label="Filter guarantees">
+          <div className="ws-seg cal-track" role="group" aria-label="Filter properties">
             <span className="cal-bar" aria-hidden="true" />
             <button type="button" aria-pressed={guarFilter === 'validated'} onClick={() => onGuarFilter('validated')}>
-              Validated {count(plan.validatedCount)}
+              Checked {count(plan.validatedCount)}
             </button>
             <button type="button" aria-pressed={guarFilter === 'unvalidated'} onClick={() => onGuarFilter('unvalidated')}>
               Not yet {count(unvalidatedCount)}
@@ -147,9 +149,10 @@ export function TechnicalView({
             {visibleGuarantees.map((g) => {
               const ok = g.at.length > 0;
               const partTitle = g.part ? plan.partById.get(g.part)?.part.title ?? g.part : 'Whole product';
+              const method = formatCheckMethod(g.check);
               return (
                 <li key={g.id} className={`ws-lrow${ok ? '' : ' is-unval'}`}>
-                  <span className={`ws-chk ${ok ? 'is-ok' : 'is-no'}`} role="img" aria-label={ok ? 'Validated' : 'Not yet validated'}>
+                  <span className={`ws-chk ${ok ? 'is-ok' : 'is-no'}`} role="img" aria-label={ok ? 'Checked' : 'Not yet checked'}>
                     {ok ? (
                       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.4 6.6 11.4 12.6 4.6" /></svg>
                     ) : (
@@ -157,18 +160,21 @@ export function TechnicalView({
                     )}
                   </span>
                   <span className="ws-ltext">{g.says}</span>
-                  <span className="ws-lmethod">{formatCheckMethod(g.check)}</span>
+                  <span className="ws-lmethod" title={method}>{method}</span>
                   <span className="ws-levidence">
                     {ok ? (
-                      <a
-                        className="ws-code-pill"
-                        href={`${repoUrl}/blob/main/${g.at[0]}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        title={g.at[0]}
-                      >
-                        {fileLabel(g.at[0])} ↗
-                      </a>
+                      g.at.map((path) => (
+                        <a
+                          key={path}
+                          className="ws-code-pill"
+                          href={`${repoUrl}/blob/main/${path}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title={path}
+                        >
+                          {fileLabel(path)} ↗
+                        </a>
+                      ))
                     ) : (
                       <span className="ws-lpart">{partTitle}</span>
                     )}
@@ -179,7 +185,7 @@ export function TechnicalView({
           </ul>
         ) : (
           <p className="ws-empty">
-            {guarFilter === 'validated' ? 'No guarantees validated in code yet.' : 'No guarantees in this list.'}
+            {guarFilter === 'validated' ? 'No properties checked in code yet.' : 'No properties in this list.'}
           </p>
         )}
       </section>
@@ -192,7 +198,7 @@ export function TechnicalView({
             <span className="ws-band-sub">
               {needle
                 ? `${shownDecisions.length} ${shownDecisions.length === 1 ? 'match' : 'matches'} of ${activeDecisions.length}`
-                : `${activeDecisions.length} in plan/ · search finds every one`}
+                : `${activeDecisions.length} decisions · search finds every one`}
             </span>
           </div>
           <div className="ws-lens-controls">
@@ -204,7 +210,7 @@ export function TechnicalView({
                 aria-pressed={!needle && decFilter === 'open'}
                 onClick={() => { onSearch(''); onDecFilter('open'); }}
               >
-                Open {count(curatedOpen.length)}
+                Open {count(allOpen.length)}
               </button>
               <button
                 type="button"
@@ -212,7 +218,7 @@ export function TechnicalView({
                 aria-pressed={!needle && decFilter === 'decided'}
                 onClick={() => { onSearch(''); onDecFilter('decided'); }}
               >
-                Decided {count(decidedHighlights.length)}
+                Decided {count(allDecided.length)}
               </button>
               <button
                 type="button"
@@ -247,10 +253,10 @@ export function TechnicalView({
               onToggleRow={onToggleRow}
               workshop={workshop}
               returnHash={returnHash}
-              emptyText="No technical proposals yet. Propose an architecture question or guarantee below."
+              emptyText="No technical proposals yet. Propose an architecture question or property below."
             />
             <div className="ws-list-foot">
-              <span>Opened as <code>workshop:technical</code> GitHub issues</span>
+              <span>Tracked as public GitHub issues</span>
               <button type="button" className="ws-link-accent" onClick={() => onOpenPropose('technical')}>
                 + Propose technical idea
               </button>
@@ -296,7 +302,11 @@ export function TechnicalView({
                           ) : (
                             <span>{partTitle}</span>
                           )}
-                          {row.by === 'agents' ? <span>Decided by agents</span> : null}
+                          {row.by === 'agents' ? (
+                            <span title="Internal engineering practice (non-user-facing, reviewed by a judge agent and verified by checks)">
+                              Engine practice · agent-decided
+                            </span>
+                          ) : null}
                         </div>
                         <Thread
                           row={row}
@@ -316,22 +326,36 @@ export function TechnicalView({
                 <span>
                   {showAllOpen
                     ? `Showing all ${allOpen.length} open decisions`
-                    : `Showing ${curatedOpen.length} key open of ${allOpen.length} · search finds all ${activeDecisions.length}`}
+                    : `Showing ${curatedOpen.length} highlighted of ${allOpen.length} open · search finds all ${activeDecisions.length}`}
                 </span>
                 <button
                   type="button"
                   className="ws-link-accent"
                   onClick={() => setShowAllOpen((cur) => !cur)}
                 >
-                  {showAllOpen ? `Show key ${curatedOpen.length}` : `Show all ${allOpen.length}`}
+                  {showAllOpen ? `Show highlighted ${curatedOpen.length}` : `Show all ${allOpen.length}`}
                 </button>
               </div>
             ) : !needle && decFilter === 'decided' ? (
               <div className="ws-list-foot">
-                <span>Showing {decidedHighlights.length} foundational decisions · search finds all {activeDecisions.length}</span>
-                <button type="button" className="ws-link-accent" onClick={() => onOpenPropose('technical')}>
-                  + Propose technical idea
-                </button>
+                <span>
+                  {showAllDecided
+                    ? `Showing all ${allDecided.length} decided entries`
+                    : `Showing ${decidedHighlights.length} highlighted of ${allDecided.length} decided · search finds all ${activeDecisions.length}`}
+                </span>
+                {allDecided.length > decidedHighlights.length ? (
+                  <button
+                    type="button"
+                    className="ws-link-accent"
+                    onClick={() => setShowAllDecided((cur) => !cur)}
+                  >
+                    {showAllDecided ? `Show highlighted ${decidedHighlights.length}` : `Show all ${allDecided.length}`}
+                  </button>
+                ) : (
+                  <button type="button" className="ws-link-accent" onClick={() => onOpenPropose('technical')}>
+                    + Propose technical idea
+                  </button>
+                )}
               </div>
             ) : null}
           </>

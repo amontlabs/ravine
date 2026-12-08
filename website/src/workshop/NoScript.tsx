@@ -59,12 +59,12 @@ export function NoScript({ data }: { data: BuildData }) {
         </section>
       ) : null}
       {plan.guarantees.length ? (
-        <section data-part="guarantees">
-          <h2>Guarantees</h2>
+        <section data-part="properties">
+          <h2>Properties</h2>
           <ul className="ws-noscript-rows">
             {plan.guarantees.map((g) => (
               <li key={g.id}>
-                <code>{g.id}</code>{` ${g.says} `}<span className="ws-noscript-state">{g.at.length ? 'Validated' : 'Not yet validated'}</span>
+                <code>{g.id}</code>{` ${g.says} `}<span className="ws-noscript-state">{g.at.length ? 'Checked' : 'Not yet checked'}</span>
               </li>
             ))}
           </ul>

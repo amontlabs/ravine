@@ -111,19 +111,19 @@ describe('Workshop App', () => {
     // Switch to Built lens & test feature search.
     const lensGroup = screen.getByRole('group', { name: 'Capability lens' });
     await user.click(within(lensGroup).getByRole('button', { name: /^Built / }));
-    expect(screen.getByRole('heading', { name: 'Built in main' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Built' })).toBeInTheDocument();
 
     await user.type(screen.getByLabelText('Search features'), 'checkpoint');
     expect(screen.getByRole('heading', { name: /Search “checkpoint”/ })).toBeInTheDocument();
   });
 
-  it('switches to Technical view with Guarantees ledger, curated open decisions, proposals, and full search', async () => {
+  it('switches to Technical view with Properties ledger, curated open decisions, proposals, and full search', async () => {
     const user = userEvent.setup();
     render(<App data={REAL_DATA} accountSlot={false} />);
 
     await user.click(screen.getByRole('tab', { name: 'Technical' }));
 
-    expect(screen.getByRole('heading', { name: 'Guarantees' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Properties' })).toBeInTheDocument();
     expect(document.querySelectorAll('.ws-code-pill').length).toBeGreaterThan(0);
 
     // Open decisions stay curated instead of dumping hundreds of uncurated rows.

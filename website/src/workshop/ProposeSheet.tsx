@@ -51,7 +51,7 @@ export function ProposeSheet({
             maxLength={120}
             value={workshop.proposeDraft.title}
             onChange={(event) => workshop.setProposeDraft((cur) => ({ ...cur, title: event.target.value }))}
-            placeholder={isTech ? 'Technical question, guarantee, or architecture suggestion' : 'Name the feature'}
+            placeholder={isTech ? 'Technical question, property, or architecture suggestion' : 'Name the feature'}
             disabled={!canSend}
           />
           <textarea
@@ -66,7 +66,7 @@ export function ProposeSheet({
           />
           <div className="ws-propose-foot">
             <span className="ws-hint">
-              Opens a GitHub issue labelled <code>{isTech ? 'workshop:technical' : 'workshop:suggestion'}</code>
+              Opens a public GitHub issue in <code>amontlabs/ravine</code>
             </span>
             <button type="submit" className="ws-btn-primary" disabled={!canSend || !workshop.proposeDraft.title.trim()}>
               {sending ? 'Submitting…' : 'Submit proposal'}
@@ -76,7 +76,7 @@ export function ProposeSheet({
       ) : (
         <div className="ws-propose-foot">
           <span className="ws-hint">
-            Proposals open a public GitHub issue labelled <code>{isTech ? 'workshop:technical' : 'workshop:suggestion'}</code>.
+            Proposals open a public GitHub issue in <code>amontlabs/ravine</code>.
           </span>
           <a className="ws-btn-primary" href={loginUrl(returnHash)}>
             Sign in with GitHub

@@ -764,9 +764,9 @@ button.ws-mdot:hover,
 }
 .ws-levidence {
   font: 11px/1.3 var(--mono);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
 }
 .ws-code-pill { color: var(--ok-ink); }
 .ws-code-pill:hover { text-decoration: underline; text-underline-offset: 3px; color: var(--ok-ink); }

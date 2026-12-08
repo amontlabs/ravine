@@ -101,10 +101,10 @@ describe('plan.ts', () => {
     expect(plan.builtFeatures.map((f) => f.id)).toEqual(['engine-program-and-clients']);
     expect(plan.activeFeatures[0].up).toBe(7);
 
-    // Validated guarantees sort first.
+    // Checked properties sort first.
     expect(plan.validatedCount).toBe(1);
     expect(plan.guarantees[0].id).toBe('p-val');
-    expect(formatCheckMethod(plan.guarantees[0].check)).toBe('simulation + exhaustive');
+    expect(formatCheckMethod(plan.guarantees[0].check)).toBe('simulation + bounded exhaustive');
 
     // Proposals split cleanly by kind and sort by votes descending.
     expect(plan.featureProposals.map((p) => p.name)).toEqual(['Feature B', 'Feature A']);

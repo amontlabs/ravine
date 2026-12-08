@@ -665,7 +665,7 @@ export class TrilogyEngine {
     }
     this.showingPoster = false;
     const t = clamp(rawT, 0, film.timeline.totalDuration);
-    const motionT = rawMotionT ?? t;
+    const motionT = rawMotionT !== undefined ? t + (rawMotionT - rawT) : t;
     this.lastT = t;
     this.lastMotionT = motionT;
     this.stage.launchFromPoster(t, motionT, this.reducedMotion ? 0 : transitionDur);
@@ -686,7 +686,7 @@ export class TrilogyEngine {
       this.showingPoster = false;
     }
     const t = clamp(rawT, 0, film.timeline.totalDuration);
-    const motionT = rawMotionT ?? t;
+    const motionT = rawMotionT !== undefined ? t + (rawMotionT - rawT) : t;
     this.lastT = t;
     this.lastMotionT = motionT;
     this.stage.seekTo(t, motionT, this.reducedMotion ? 0 : transitionDur);
@@ -782,7 +782,7 @@ export class TrilogyEngine {
       this.showingPoster = false;
     }
     const t = clamp(rawT, 0, film.timeline.totalDuration);
-    const motionT = rawMotionT ?? t;
+    const motionT = rawMotionT !== undefined ? t + (rawMotionT - rawT) : t;
     this.lastT = t;
     this.lastMotionT = motionT;
 

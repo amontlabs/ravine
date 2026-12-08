@@ -221,7 +221,7 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
                   onClick={() => setTab('technical')}
                 >
                   <i className="ws-dot is-ok" />
-                  <span><strong>{plan.validatedCount}</strong><span className="ws-tel-of"> / {plan.guarantees.length}</span> verified</span>
+                  <span><strong>{plan.validatedCount}</strong><span className="ws-tel-of"> / {plan.guarantees.length}</span> checked</span>
                 </button>
               </>
             ) : null}
@@ -334,9 +334,9 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
       <div className="ws-bottom">
         <div className="ws-video-links">
           <span>Watch:</span>
-          <a href="/?watch=overview">Product overview (2:40) ↗</a>
+          <a href="/?watch=overview">Product overview (2:40)</a>
           <span aria-hidden="true">·</span>
-          <a href="/?watch=architecture">Technical overview (4:23) ↗</a>
+          <a href="/?watch=architecture">Technical overview (4:19)</a>
         </div>
         <a href={`${repoUrl}/tree/main/plan`} target="_blank" rel="noopener noreferrer">
           Full plan &amp; vocabulary on GitHub ↗

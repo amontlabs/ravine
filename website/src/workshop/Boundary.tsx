@@ -53,7 +53,7 @@ function PlainPlan({ data }: { data: BuildData }) {
         <h1 className="ws-h1">Workshop</h1>
         {plan ? (
           <p className="ws-hint">
-            {plan.builtFeatures.length} / {plan.activeFeatures.length} features built · {plan.validatedCount} / {plan.guarantees.length} guarantees validated
+            {plan.builtFeatures.length} / {plan.activeFeatures.length} features built · {plan.validatedCount} / {plan.guarantees.length} properties checked
           </p>
         ) : null}
       </div>

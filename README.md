@@ -2,94 +2,89 @@
 
 ### Computers for agents, built on deterministic primitives.
 
-Ravine runs your usual agents and tools in isolated macOS and Linux computers, sitting outside their reach as a composable base.
+Give your agents full autonomy in isolated macOS and Linux computers you can rewind and fork, while Ravine controls traffic and secrets, keeps untamperable logs and lets you build any workflow on top.
 
-https://github.com/user-attachments/assets/0bf6ae2b-2675-490a-8985-52c551e2cca6
+https://github.com/user-attachments/assets/0bf6ae2b-795c-490a-8985-52c551e2cca6
 
-[Website](https://ravine.amontlabs.com) · [Workshop](https://ravine.amontlabs.com/workshop) · [Product overview (2:40)](https://ravine.amontlabs.com/?watch=overview) · [Technical overview (4:23)](https://ravine.amontlabs.com/?watch=architecture)
+[Website](https://ravine.amontlabs.com) · [Workshop](https://ravine.amontlabs.com/workshop) · [Product overview (2:40)](https://ravine.amontlabs.com/?watch=overview) · [Technical overview (4:19)](https://ravine.amontlabs.com/?watch=architecture)
 
-## Why Ravine exists
+## Why Ravine
 
-Agents are non-deterministic by nature, yet most agent tooling tries to control them either by asking another model to guess live or by placing rules and logs inside the environment the agent controls.
+In Anthropic's [Claude Code study](https://claude.com/blog/auto-mode-default-in-claude-code), users approved **97%** of permission prompts, and human review caught **13.6%** of dangerous commands. Prompt instructions rely on self-policing; auto-mode classifiers guess what to allow and can be tricked; same-machine hooks, logs and keys live in the system the agent controls, where it can read, tamper with or bypass them.
 
-- People manually approve roughly 95% of permission prompts until they stop reading and turn approvals off.
-- Prompt instructions get silently ignored mid-run.
-- Auto-mode puts another probabilistic classifier in charge on your own machine, where it blocks normal work and can still be tricked next to your host files and keys.
-- Same-machine hooks, allowlists, and logs sit inside the environment an agent with full access controls, so they can be altered, bypassed, or misreported.
-- A plain virtual machine separates your host disk from the agent, but real keys still sit on disk inside the guest, external calls leave unchecked, and you still have to take the agent's word for what happened.
-
-| | Probabilistic (guesses) | Deterministic (exact rules and facts) |
+| | Probabilistic (guesses) | Deterministic (rules and facts) |
 |---|---|---|
-| **Inside** (agent can reach or bypass) | Auto-mode classifiers, prompt instructions, agent summaries | Same-machine hooks, local command allowlists |
-| **Outside** (agent cannot reach or alter) | External classifiers reading logs | **Ravine**: isolated computers with untamperable, deterministic primitives outside |
+| **Inside** (agent can reach or bypass) | Auto-mode classifiers, prompt instructions, agent summaries | Same-machine hooks, local allowlists |
+| **Outside** (agent cannot read or alter) | External classifiers reading logs | **Ravine**: isolated computers with deterministic primitives outside the VM |
 
-Ravine moves control outside. You keep your usual agents, editors, and `localhost`. Your agents work with full `sudo` access inside isolated macOS and Linux computers on your machines, while Ravine sits strictly outside the network and virtual disk boundary where nothing inside can reach or alter it.
+Ravine separates autonomy inside from deterministic control outside. Agents get `sudo` and full access in isolated virtual machines, while Ravine enforces network and secret rules, logs disk and wire facts, and takes whole-computer checkpoints from outside the VM.
 
-Just as cryptographic primitives replaced self-reported trust with independent verification, Ravine gives you deterministic low-level primitives instead of one opinionated wrapper. You can verify what happened directly from facts Ravine saw itself, and you, your agents, or the community can build budgets, audits, and deploy guards on a base that holds.
+## Primitives & extensions
 
-## The primitives
+- **Computers** — Isolated macOS and Linux VMs built from plain-text recipes. Agents get `sudo` and a dedicated display to run any software (like Docker, browsers or Xcode) without touching your host files, ports or local network.
+- **Outside record** — Disk writes (parsed from the virtual disk journal outside the VM) and network calls (including model traffic on the wire) are logged as untamperable, hash-chained facts and exported as JSON lines and receipts. Process reports from a small guest `probe` stay separate and marked unverified.
+- **Rules & secrets** — Rules match facts at the boundary to allow, hold for your approval or deny requests (`deny > hold > allow`). Secrets never enter the VM; agents see only placeholders that Ravine swaps on the way out for permitted hosts and scrubs from replies.
+- **Rewind & forks** — Copy-on-write checkpoints capture files, packages and local databases that Git leaves out. Rewind any time, or fork a checkpoint into parallel runs, each scoped to its own secrets.
+- **Small composable core, isolated extensions** — Ravine's core contains only these primitives. It includes built-in extensions, and anyone can build and share their own — adding rules or running code in a dedicated VM with a scoped manifest API for any workflow (spend budgets, package-age checks, auditing agent claims, testing deploys in a disposable fork) so faulty code can't widen access or break state.
 
-1. **Isolated macOS and Linux computers.** Ravine runs peer macOS and Linux virtual machines on your machines, created from base images, plain-text recipes, or checkpoints of another computer. Inside, agents have `sudo` and run whatever software the work needs (such as Docker, a browser, Xcode, or iOS Simulator) on their own screen without touching your mouse, focus, or ports. Nothing from your host is shared in unless you put it there, and nothing inside can turn Ravine off. A plain-text recipe proposes the system image, packages, allowed hosts, secrets, and holds for your approval before anything runs.
-2. **An untamperable outside record and receipts.** Disk writes and network calls, including every call to a model on the wire, land in an append-only, hash-chained record outside the computer that nothing inside can edit. Because shared folders break tools like Docker, Ravine intercepts virtual disk writes outside the virtual machine and parses the filesystem journal for file changes. Process reports arrive from a small guest observer over a shared memory ring, stay marked unverified, and match facts only by exact identifiers. Classifier opinions are kept apart from facts as well. Each run produces an unopinionated receipt of model calls, hosts, and disk diffs, and the same record exports as JSON lines.
-3. **Boundary rules and off-computer secrets.** Your real keys and tokens never enter a computer, and a compile-time check keeps secret values out of Ravine's core state as well. Agents see only placeholders, swapped outside into declared fields strictly for allowed hosts and scrubbed from replies. Rules act only on facts at the boundary, on traffic going out or coming back, where deny beats hold and hold beats allow. Routine work runs without interruption while calls that matter hold for you. Reports and classifier opinions can trigger only protective precautions (hold a request, take a checkpoint, pause a computer, cut its network and secrets, or alert you). They have no path to grant access or destroy state.
-4. **Whole-computer rewind and instant forks.** Ravine takes automatic copy-on-write checkpoints of the whole virtual disk, covering files, packages, settings, and local state beyond Git, regardless of which agent program runs inside. Every rewind saves a checkpoint first and restores the disk in one click, while external calls already sent out stay done. Any checkpoint can be forked copy-on-write into parallel runs with zero copied secrets, and dropped computers wait in the bin.
-5. **Small composable core, isolated extensions.** Ravine's core holds only mechanisms and never domain policy. An extension can be pure rules with no virtual machine, or your own code running in a small isolated computer with its own boundary rules and outside record. To act on your other computers, an extension calls only the tools declared in its manifest. Those tools can read records, show alerts or panels, inspect traffic going out or coming back, test a waiting call in a disposable closed-network fork without secrets, or take protective actions such as holding, pausing, or denying. None of those tools can destroy state or grant access, and extensions can be tested by replaying past records first.
-
-Example extensions built on these primitives:
-
-- **Auto-mode, inverted** checks a held call from your prompt alone, blind to poisoned tool or web output.
-- **Claims vs. facts** compares an agent's summary against recorded disk and wire facts to catch faked test passes, quiet logic changes, or edits left out of its summary.
-- **Deploy and transaction guards** hold irreversible deploys or transactions at the boundary, simulate or dry-run them outside or in a disposable fork, and wait for your approval.
-- **Spend budgets and package-age rules** price recorded model calls or hold new packages at the registry edge.
-
-Ravine is open source and runs locally with no account gate. It uses standard disk images, JSON-lines records readable with ordinary tools, signed PR receipts, and external secret stores such as 1Password, Vault, Doppler, or Infisical.
-
-## Architecture and verification
+## Architecture & verification
 
 https://github.com/user-attachments/assets/0d387720-795c-4daf-9f7f-a6de843104e2
 
-Assume prompt injection or a hostile install script gets root inside a computer. Reading `.env` returns a placeholder instead of your key. Probing your host or local network is refused. A deploy call holds at the boundary while other work keeps going. If it wipes the project folder, you rewind to a checkpoint.
+Assume prompt injection or a hostile install script gets `root` inside a computer. Reading `.env` returns a placeholder; probing your host or local network fails; a held call waits at the boundary; a wiped workspace rewinds to a checkpoint.
 
-Three separate processes enforce that boundary:
+Two host-side processes enforce that boundary around each guest VM:
 
-1. **The virtual machine** runs Linux (patched `libkrun` with Ravine's initrd-free arm64 Linux 6.12 kernel) or macOS (Apple's Virtualization framework, driven from Swift on the engine side), where the agent has full access inside.
-2. **One dedicated helper per computer** (`ravine-helper`) runs outside the guest and owns that computer's userspace network stack (`gvproxy`), virtual disk interception, TLS certificates, and only the secrets attached to it. If a helper crashes, only its computer stops, and helpers keep enforcing their active numbered rule version while the engine restarts.
-3. **One core engine** (`ravine-engine`) is written in single-threaded Zig with zero I/O and no agent-specific logic. Drivers, clock, and randomness sit behind interfaces. The native Swift Mac app (`Ravine.app`) and the `ravine` CLI talk only to the engine over an authenticated protocol.
+1. **Per-computer helper (`ravine-helper`)** — Runs outside the guest and owns its VM (`libkrun` for Linux; Apple's Virtualization framework planned for macOS), userspace network stack (`gvproxy`), virtual disk interception, TLS inspection (only for model providers, secret hosts, registries and inspected endpoints), and the secrets attached to that computer. A helper crash stops only its computer.
+2. **Core engine (`ravine-engine`)** — Single-threaded Zig daemon driving `Ravine.app` and the `ravine` CLI over an authenticated protocol. Its pure state-machine `core` performs zero I/O, keeps drivers/clock/RNG behind interfaces, and excludes secret values from core inputs at compile time ([`SecretMeta`](engine/src/core/input.zig)).
 
-Every network packet crosses the helper's userspace stack. Even in open mode, Ravine resolves addresses outside and blocks your host, local network, private tunnels, and cloud metadata. In limited mode, Ravine handles DNS at the boundary and rejects raw addresses or hidden hostnames. Tightening a rule cuts disallowed connections right away. Ravine opens TLS only for model providers, hosts receiving secrets, package registries, and endpoints a rule inspects. Other traffic stays unread, and uninspectable traffic on an inspected host is refused. Terminal access uses a dedicated SSH key per computer with agent and port forwarding off. Editor links back to your Mac show as explicit channels, and Git pushes use HTTPS so tokens swap at the boundary instead of living inside.
+Every boundary fails closed: certificate or decoding errors drop traffic, a full disk pauses with checkpoints intact, and timed-out holds deny.
 
-Every boundary fails closed. A broken helper stops only its computer, certificate or decoding errors drop traffic, a full disk pauses with checkpoints intact, and a timed-out hold denies.
+Verification runs alongside the code:
 
-Verification is built alongside the code:
+- **Fault simulators ([`engine/sim/`](engine/sim/))** — Deterministic Zig simulators drive the real core, event loop, recorder, storage, report-to-fact matcher and helper across crashes, OOM, full disks, dropped facts, lying reports and floods.
+- **Fuzzing & hostile tests** — Guest-facing parsers are fuzzed ([`engine/test/fuzz_test.zig`](engine/test/fuzz_test.zig)), and hostile suites ([`engine/test/auth_hostile.zig`](engine/test/auth_hostile.zig)) attack the boundaries directly.
+- **Upfront TLA+ checks (`tools/tla/tlc`)** — Multi-process recovery protocols are model-checked before implementation, with specs and counterexample reports archived in [`research/`](research/2026-12-01-linux-vm-hostile-design-and-tla/README.md) while permanent checks run in Zig.
 
-- Concurrent protocols are checked upfront with TLA+ models (`tools/tla/tlc`), with passing specs kept as dated evidence under [`research/`](research/README.md) while every permanent check runs in Zig.
-- Deterministic fault simulators in Zig ([`engine/sim/`](engine/sim/)) drive the real core, event loop, recorder, storage, report-to-fact matcher, and helper across injected crashes, OOM, full disks, dropped facts, lying reports, and floods, shrinking failures to the shortest reproducing sequence.
-- Guest-facing parsers are fuzzed ([`engine/test/fuzz_test.zig`](engine/test/fuzz_test.zig)), and hostile tests ([`engine/test/auth_hostile.zig`](engine/test/auth_hostile.zig)) attack the boundaries directly.
+## What works today
 
-## What is in this repository
+Ravine is in **heavy development**. Expect rough edges, breaking changes, no security guarantees and no data migration between versions — do not keep anything in Ravine that is not backed up.
+
+- **Built (MVP, 18 features):** Linux VMs on Apple Silicon Macs (`libkrun` + arm64 Linux 6.12 + `gvproxy`), `ravine-engine`, `ravine-helper`, `ravine` CLI, native Swift `Ravine.app`, open/limited/closed network modes, off-computer secret placeholders, automatic copy-on-write checkpoints/restore/forks, outside disk & model-traffic recording, probe report matching, and JSON-lines receipts.
+- **Planned next:** macOS guest VMs, plain-text recipes, boundary rules & held calls, classifiers & precautions, isolated extensions. Track every item in the [Workshop](https://ravine.amontlabs.com/workshop#built).
+
+```sh
+# Build the Zig engine, helper, CLI and C client library
+(cd engine && zig build)
+
+# Run tests and deterministic fault simulators
+(cd engine && zig build test)
+(cd engine && zig build sims)
+
+# Build and launch Ravine.app (macOS, traced with mock engine)
+app/Scripts/bundle-app.sh debug
+app/Scripts/launch-traced.sh --build --engine mock --trace full
+```
+
+To prepare the Linux VM kernel, `libkrun`, `gvproxy` and Ubuntu arm64 base image, see [`vm/README.md`](vm/README.md).
+
+## Repository layout
 
 | Path | Holds |
 |---|---|
-| [`engine/`](engine/) | Zig core engine (`ravine-engine`), per-computer helper (`ravine-helper`), `ravine` CLI, C client library, fault simulators, and tests |
-| [`app/`](app/README.md) | Native Swift Mac app (`Ravine.app`), tracing, and UI test scripts |
-| [`vm/`](vm/README.md) | Arm64 Linux 6.12 kernel config and patches, patched `libkrun`, patched `gvproxy`, and base image scripts |
-| [`plan/`](plan/README.md) | Public design of Ravine, including the [product thesis](plan/PRODUCT.md), vocabulary, principles, properties, architectural decisions, and feature roadmap |
-| [`website/`](website/README.md) | Public site at [ravine.amontlabs.com](https://ravine.amontlabs.com), the narrated walkthroughs, and [the Workshop](https://ravine.amontlabs.com/workshop) |
-| [`tools/`](tools/) | The `plan` CLI, Workshop GitHub tooling, TLC wrapper, and repository checks |
-| [`research/`](research/README.md) | Dated engineering reports, audits, and prototypes cited by the plan |
+| [`engine/`](engine/) | Zig `ravine-engine`, `ravine-helper`, `ravine` CLI, C client library, fault simulators and tests |
+| [`app/`](app/README.md) | Native Swift Mac app (`Ravine.app`), tracing and UI scripts |
+| [`vm/`](vm/README.md) | Arm64 Linux 6.12 kernel patches, patched `libkrun` & `gvproxy`, and base image scripts |
+| [`design/`](design/README.md) | Single-source UI tokens, optical geometry, copy fixtures and HTML workbench synced to Swift |
+| [`plan/`](plan/README.md) | Public design: [product thesis](plan/PRODUCT.md), vocabulary, principles, properties, decisions and roadmap |
+| [`website/`](website/README.md) | Public site at [ravine.amontlabs.com](https://ravine.amontlabs.com), walkthroughs and [Workshop](https://ravine.amontlabs.com/workshop) |
+| [`films/`](films/README.md) | Narrated explainer recordings for entries of the plan |
+| [`guides/`](guides/) | Engineering, writing and interface guides |
+| [`tools/`](tools/) | `plan` CLI, Workshop GitHub tooling, design sync, TLC wrapper and CI checks |
+| [`research/`](research/README.md) | Dated engineering reports, TLA+ trial logs, audits and prototypes cited by the plan |
 
-## Status
+Follow what is [built](https://ravine.amontlabs.com/workshop#built), [planned](https://ravine.amontlabs.com/workshop#proposed), and [checked properties & open decisions](https://ravine.amontlabs.com/workshop#technical) in the Workshop (signed-in visitors can upvote, comment and propose ideas). Earlier code is archived at tag `legacy-2026-11-16` (`legacy` branch) and the earlier plan at `plan-2026-11-18`.
 
-Ravine is built in public, one feature at a time, and is in heavy development. If you try it now, expect rough edges, breaking changes, no security guarantees, and no data migration between versions. Do not keep anything in it that is not backed up.
+## Security & license
 
-Follow the architecture map, planned and built capabilities, validated guarantees linked directly to their checks, and open decisions in [the Workshop](https://ravine.amontlabs.com/workshop) ([Map](https://ravine.amontlabs.com/workshop#map), [Features](https://ravine.amontlabs.com/workshop#features), [Technical & Guarantees](https://ravine.amontlabs.com/workshop#technical)) or in [`plan/`](plan/README.md). Signed-in visitors can upvote, comment, and propose features or technical ideas directly in the Workshop.
-
-The earlier code is kept at the tag `legacy-2026-11-16` (branch `legacy`). The earlier plan is kept at the tag `plan-2026-11-18`.
-
-## Security
-
-Report vulnerabilities privately through [GitHub private vulnerability reporting](https://github.com/amontlabs/ravine/security/advisories/new). See [`SECURITY.md`](SECURITY.md) for details.
-
-## License
-
-Ravine is [MIT licensed](LICENSE).
+Report vulnerabilities privately through [GitHub private vulnerability reporting](https://github.com/amontlabs/ravine/security/advisories/new) (see [`SECURITY.md`](SECURITY.md)). Ravine is [MIT licensed](LICENSE).

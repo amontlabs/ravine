@@ -1,6 +1,7 @@
 import type { StageCanvasController, StageCanvasOptions, StagePointer, ThemeMode } from '../types';
 import { SwarmPointerState, paintPointerField, reactSwarmToPointer } from './interactive';
 import { angDiff, clamp, eIO, eO, lerp, seg, TAU, type Pt } from './math';
+import { MARK_CORE, MARK_CORE_OFF, MARK_HALF, markLatticeSwarm, paintMark } from './mark';
 import { Flex } from './membrane';
 import { loadOptics, opticsAllowed, type Optics } from './optics';
 import { Painter, STAGE_H, STAGE_W, buildField } from './paint';
@@ -26,6 +27,7 @@ export interface MemSnap {
   round?: boolean;
   dash?: number;
   color?: RGB | null;
+  hull?: number;
 }
 
 export interface CollarSnap {
@@ -65,6 +67,13 @@ export interface SwarmSnap {
   baseColor?: RGB | null;
 }
 
+export interface MarkSnap {
+  x: number;
+  y: number;
+  R: number;
+  alpha: number;
+}
+
 export interface SculpturePose {
   kind: 'poster' | 'film';
   mem: MemSnap | null;
@@ -75,6 +84,7 @@ export interface SculpturePose {
   swarm: SwarmSnap | null;
   extraSwarms?: Array<SwarmSnap | null>;
   amber: { x: number; y: number; r: number; alpha: number } | null;
+  mark?: MarkSnap | null;
   fieldAlpha: number;
   moats: Array<{ x: number; y: number; r: number; a: number }>;
 }
@@ -145,7 +155,11 @@ interface ActiveTransition {
   /** Poster base positions at transition start so outgoing poster swarms can keep swimming smoothly. */
   fromBaseX: Float32Array | null;
   fromBaseY: Float32Array | null;
+  /** Synthesized lattice swarm when unfolding out of or folding into a closing Overhang r mark. */
+  fromMarkSwarm: SwarmSnap | null;
+  toMarkSwarm: SwarmSnap | null;
   hasSnap: boolean;
+  hasOutChrome: boolean;
   /** Last composited incoming chrome alpha (used when redirecting a seek-morph mid-flight). */
   lastInChromeA: number;
 }
@@ -183,9 +197,20 @@ function clonePose(p: SculpturePose): SculpturePose {
     swarm: cloneSwarm(p.swarm),
     extraSwarms: p.extraSwarms?.map((s) => cloneSwarm(s)),
     amber: p.amber ? { ...p.amber } : null,
+    mark: p.mark ? { ...p.mark } : null,
     fieldAlpha: p.fieldAlpha,
     moats: p.moats.map((m) => ({ ...m })),
   };
+}
+
+function markCorePt(m: MarkSnap): Pt {
+  const s = m.R / MARK_HALF;
+  return { x: m.x + MARK_CORE_OFF.x * s, y: m.y + MARK_CORE_OFF.y * s };
+}
+
+function makeMarkSwarmSnap(m: MarkSnap): SwarmSnap {
+  const { x, y, size, sn } = markLatticeSwarm(m.x, m.y, m.R, NP);
+  return { x, y, size, alpha: m.alpha, uniform: 1, sn, baseColor: null };
 }
 
 function pairSwarms(from: SwarmSnap, to: SwarmSnap): Int16Array {
@@ -229,7 +254,7 @@ function paintMemSnap(P: Painter, m: MemSnap) {
   P.stroke(m.color ?? P.pal.ink, m.alpha, lw);
   c.lineCap = m.round ? 'round' : 'butt';
   if (m.dash && m.dash > 0.002) c.setLineDash([7, 7 * m.dash]);
-  P.ring(m.x, m.y, m.R, m.start, m.sweep, null, 0);
+  P.ring(m.x, m.y, m.R, m.start, m.sweep, null, 0, m.hull ?? 0);
   c.stroke();
   c.setLineDash([]);
   c.lineCap = 'butt';
@@ -361,6 +386,7 @@ function morphMem(a: MemSnap | null | undefined, b: MemSnap | null | undefined, 
       round: Boolean((e < 0.5 ? a.round : b.round) || (a.round && b.round)),
       dash: lerp(a.dash ?? 0, b.dash ?? 0, e),
       color: a.color || b.color ? mix(colA, colB, e) : null,
+      hull: lerp(a.hull ?? 0, b.hull ?? 0, e),
     };
   }
   if (a) {
@@ -563,25 +589,33 @@ export function createSculptureStage(
     const e = eIO(u);
     const ptrPresence = activePtr ? activePtr.presence : 0;
     const toMeta = film.evalPosterPose(motionT, toX, toY, ptrPresence);
-    const fromMem = tr.fromPose.mem ?? {
-      x: toMeta.mem.x,
-      y: toMeta.mem.y,
-      R: toMeta.mem.R * 0.88,
-      alpha: 0,
-      sweep: TAU,
-      start: 0,
-    };
+    const fromMark = tr.fromPose.mark ?? null;
+    const fromMem =
+      tr.fromPose.mem ??
+      (fromMark
+        ? { x: fromMark.x, y: fromMark.y, R: fromMark.R, alpha: 0, sweep: TAU, start: 0, hull: 1 }
+        : {
+            x: toMeta.mem.x,
+            y: toMeta.mem.y,
+            R: toMeta.mem.R * 0.88,
+            alpha: 0,
+            sweep: TAU,
+            start: 0,
+            hull: 0,
+          });
 
     const curGeo = {
       x: lerp(fromMem.x, toMeta.mem.x, e),
       y: lerp(fromMem.y, toMeta.mem.y, e),
       R: lerp(fromMem.R, toMeta.mem.R, e),
     };
-    const curMemAlpha = lerp(fromMem.alpha, 1, eO(seg(u, 0, 0.48)));
+    const curMemAlpha = fromMark && !tr.fromPose.mem ? eO(seg(u, 0.08, 0.5)) : lerp(fromMem.alpha, 1, eO(seg(u, 0, 0.48)));
     const curMemSweep = lerp(fromMem.sweep, TAU, eIO(seg(u, 0, 0.58)));
     const curMemStart = curMemSweep >= TAU - 1e-3 ? 0 : fromMem.start;
+    const curMemHull = lerp(fromMem.hull ?? 0, 0, eIO(seg(u, 0.06, 0.66)));
 
     const fromAmber = tr.fromPose.amber;
+    const markCore = fromMark ? markCorePt(fromMark) : null;
     const curAmber = fromAmber
       ? {
           x: lerp(fromAmber.x, toMeta.amber.x, e),
@@ -589,14 +623,22 @@ export function createSculptureStage(
           r: lerp(fromAmber.r, toMeta.amber.r, e),
           alpha: lerp(fromAmber.alpha, 1, eO(seg(u, 0, 0.5))),
         }
-      : {
-          x: toMeta.amber.x,
-          y: toMeta.amber.y,
-          r: toMeta.amber.r * eO(seg(u, 0.3, 0.92)),
-          alpha: eO(seg(u, 0.3, 0.92)),
-        };
+      : markCore
+        ? {
+            x: lerp(markCore.x, toMeta.amber.x, e),
+            y: lerp(markCore.y, toMeta.amber.y, e),
+            r: toMeta.amber.r * lerp(0.75, 1, eO(seg(u, 0.14, 0.65))),
+            alpha: eO(seg(u, 0.14, 0.58)),
+          }
+        : {
+            x: toMeta.amber.x,
+            y: toMeta.amber.y,
+            r: toMeta.amber.r * eO(seg(u, 0.3, 0.92)),
+            alpha: eO(seg(u, 0.3, 0.92)),
+          };
 
-    const fromSwarm = tr.fromPose.swarm;
+    const fromSwarm = tr.fromPose.swarm ?? tr.fromMarkSwarm;
+    const unfoldingMarkSwarm = !tr.fromPose.swarm && Boolean(tr.fromMarkSwarm);
     const pair = tr.pair;
     const hasLiveOutgoing = Boolean(
       fromSwarm && tr.fromPose.kind === 'poster' && tr.fromFilm.evalPosterPose && tr.fromBaseX && tr.fromBaseY,
@@ -690,6 +732,13 @@ export function createSculptureStage(
           amber: curAmber,
           controlFocus: rxn.controlFocus * outP,
         });
+      } else if (tr.hasOutChrome && outChromeCanvas.width > 0) {
+        const c = painter.ctx;
+        c.save();
+        c.setTransform(1, 0, 0, 1, 0, 0);
+        c.globalAlpha = 1 - eO(seg(u, 0, 0.34));
+        c.drawImage(outChromeCanvas, 0, 0, canvas.width, canvas.height);
+        c.restore();
       } else if (tr.hasSnap && snapCanvas.width > 0) {
         const c = painter.ctx;
         c.save();
@@ -711,7 +760,11 @@ export function createSculptureStage(
       });
     }
 
-    const swAlpha = fromSwarm ? lerp(fromSwarm.alpha, 1, eO(seg(u, 0, 0.45))) : eO(seg(u, 0.1, 0.6));
+    const swAlpha = unfoldingMarkSwarm
+      ? eO(seg(u, 0.06, 0.34))
+      : fromSwarm
+        ? lerp(fromSwarm.alpha, 1, eO(seg(u, 0, 0.45)))
+        : eO(seg(u, 0.1, 0.6));
     const swUniform = fromSwarm ? lerp(fromSwarm.uniform, 0, e) : 0;
     const swCol = fromSwarm?.baseColor ? mix(fromSwarm.baseColor, pal.ink, e) : null;
     paintSwarmDots(painter, curX, curY, curSn, curSize, swAlpha, swUniform, swCol);
@@ -719,14 +772,26 @@ export function createSculptureStage(
     if (curMemAlpha > 0.003 && curMemSweep > 1e-3) {
       const c = painter.ctx;
       painter.stroke(pal.ink, curMemAlpha, painter.BW);
-      painter.ring(curGeo.x, curGeo.y, curGeo.R, curMemStart, curMemSweep, morphFlex, 1);
+      painter.ring(curGeo.x, curGeo.y, curGeo.R, curMemStart, curMemSweep, morphFlex, 1 - curMemHull, curMemHull);
       c.stroke();
-      if (rxn.outsidePull > 0.04) {
+      if (rxn.outsidePull > 0.04 && curMemHull < 0.05) {
         c.lineCap = 'round';
         painter.stroke(pal.accent, rxn.outsidePull * 0.62 * curMemAlpha, painter.BW * 1.32);
         painter.ring(curGeo.x, curGeo.y, curGeo.R, rxn.contactAngle - 0.24, 0.48, morphFlex, 1);
         c.stroke();
         c.lineCap = 'butt';
+      }
+    }
+
+    let morphedMark: MarkSnap | null = null;
+    if (fromMark) {
+      const mA = fromMark.alpha * (1 - eIO(seg(u, 0, 0.44)));
+      if (mA > 0.003) {
+        const mx = lerp(fromMark.x, toMeta.mem.x, e * 0.22);
+        const my = lerp(fromMark.y, toMeta.mem.y, e * 0.22);
+        const mR = lerp(fromMark.R, toMeta.mem.R, e * 0.14);
+        paintMark(painter, mx, my, mR, pal.ink, pal.accent, mA);
+        morphedMark = { x: mx, y: my, R: mR, alpha: mA };
       }
     }
 
@@ -748,7 +813,7 @@ export function createSculptureStage(
 
     lastMorphedPose = {
       kind: 'poster',
-      mem: { ...curGeo, alpha: curMemAlpha, sweep: curMemSweep, start: curMemStart },
+      mem: { ...curGeo, alpha: curMemAlpha, sweep: curMemSweep, start: curMemStart, hull: curMemHull },
       collar: toMeta.collar
         ? {
             x: curGeo.x,
@@ -771,6 +836,7 @@ export function createSculptureStage(
         baseColor: swCol,
       },
       amber: { ...curAmber },
+      mark: morphedMark,
       fieldAlpha,
       moats,
     };
@@ -1024,10 +1090,14 @@ export function createSculptureStage(
       c.restore();
     }
 
-    // 3. Primary swarm + secondary swarms morphing smoothly in place.
+    // 3. Primary swarm + secondary swarms morphing smoothly in place (including unfolding/folding the closing mark).
+    const fromMark = fromPose.mark ?? null;
+    const toMark = toPose.mark ?? null;
     let morphedPrimarySwarm: SwarmSnap | null = null;
-    const fSw = fromPose.swarm;
-    const tSw = toPose.swarm;
+    const fSw = fromPose.swarm ?? tr.fromMarkSwarm;
+    const tSw = toPose.swarm ?? tr.toMarkSwarm;
+    const unfoldingMarkSwarm = !fromPose.swarm && Boolean(tr.fromMarkSwarm);
+    const foldingMarkSwarm = !toPose.swarm && Boolean(tr.toMarkSwarm);
     if (fSw && tSw) {
       const pair = tr.pair;
       for (let i = 0; i < NP; i++) {
@@ -1037,7 +1107,12 @@ export function createSculptureStage(
         curSize[i] = lerp(fSw.size[i], tSw.size[dst], e);
         curSn[i] = lerp(fSw.sn[i], tSw.sn[dst], e);
       }
-      const swAlpha = lerp(fSw.alpha, tSw.alpha, e);
+      const swAlpha =
+        unfoldingMarkSwarm && !foldingMarkSwarm
+          ? tSw.alpha * eO(seg(u, 0.06, 0.34))
+          : foldingMarkSwarm && !unfoldingMarkSwarm
+            ? fSw.alpha * (1 - eIO(seg(u, 0.56, 0.86)))
+            : lerp(fSw.alpha, tSw.alpha, e);
       const swUniform = lerp(fSw.uniform, tSw.uniform, e);
       const swCol = fSw.baseColor || tSw.baseColor ? mix(fSw.baseColor ?? pal.ink, tSw.baseColor ?? pal.ink, e) : null;
       paintSwarmDots(painter, curX, curY, curSn, curSize, swAlpha, swUniform, swCol);
@@ -1100,8 +1175,43 @@ export function createSculptureStage(
       }
     }
 
-    // 4. Primary + secondary computer membranes morphing cleanly.
-    const morphedMem = morphMem(fromPose.mem, toPose.mem, u, e, pal);
+    // 4. Primary + secondary computer membranes morphing cleanly (including un-squaring from / squaring into the mark).
+    let morphedMem: MemSnap | null;
+    if (!fromPose.mem && fromMark && toPose.mem) {
+      const tm = toPose.mem;
+      const arc = lerpArc(0, TAU, tm.start, tm.sweep, e);
+      morphedMem = {
+        x: lerp(fromMark.x, tm.x, e),
+        y: lerp(fromMark.y, tm.y, e),
+        R: lerp(fromMark.R, tm.R, e),
+        alpha: tm.alpha * eO(seg(u, 0.08, 0.46)),
+        start: arc.start,
+        sweep: arc.sweep,
+        lw: tm.lw,
+        round: tm.round,
+        dash: tm.dash ? tm.dash * e : 0,
+        color: tm.color,
+        hull: lerp(1, tm.hull ?? 0, eIO(seg(u, 0.06, 0.68))),
+      };
+    } else if (fromPose.mem && !toPose.mem && toMark) {
+      const fm = fromPose.mem;
+      const arc = lerpArc(fm.start, fm.sweep, 0, TAU, e);
+      morphedMem = {
+        x: lerp(fm.x, toMark.x, e),
+        y: lerp(fm.y, toMark.y, e),
+        R: lerp(fm.R, toMark.R, e),
+        alpha: fm.alpha * (1 - eIO(seg(u, 0.52, 0.82))),
+        start: arc.start,
+        sweep: arc.sweep,
+        lw: fm.lw,
+        round: fm.round,
+        dash: fm.dash ? fm.dash * (1 - e) : 0,
+        color: fm.color,
+        hull: lerp(fm.hull ?? 0, 1, eIO(seg(u, 0.16, 0.66))),
+      };
+    } else {
+      morphedMem = morphMem(fromPose.mem, toPose.mem, u, e, pal);
+    }
     if (morphedMem) paintMemSnap(painter, morphedMem);
 
     const morphedExtraMems: Array<MemSnap | null> = [];
@@ -1174,10 +1284,42 @@ export function createSculptureStage(
         color: fe.color || te.color ? mix(fe.color ?? pal.ink, te.color ?? pal.ink, e) : null,
       };
       paintEngineSnap(painter, morphedEngine);
+    } else if (fromPose.engine && toMark) {
+      const fe = fromPose.engine;
+      const core = markCorePt(toMark);
+      const coreR = 1.15 * MARK_CORE * (toMark.R / MARK_HALF);
+      const outA = 1 - eIO(seg(u, 0.52, 0.82));
+      morphedEngine = {
+        ...fe,
+        x: lerp(fe.x, core.x, e),
+        y: lerp(fe.y, core.y, e),
+        R: lerp(fe.R, coreR, e),
+        alpha: fe.alpha * outA,
+        dbl: fe.dbl * (1 - eIO(seg(u, 0, 0.45))),
+        handAlpha: fe.handAlpha * (1 - eO(seg(u, 0, 0.35))),
+        color: mix(fe.color ?? pal.ink, pal.accent, eIO(seg(u, 0.2, 0.72))),
+      };
+      paintEngineSnap(painter, morphedEngine);
     } else if (fromPose.engine) {
       const fe = fromPose.engine;
       const outA = 1 - eO(seg(u, 0, 0.48));
       morphedEngine = { ...fe, R: fe.R * lerp(0.65, 1, outA), alpha: fe.alpha * outA, handAlpha: fe.handAlpha * outA };
+      paintEngineSnap(painter, morphedEngine);
+    } else if (toPose.engine && fromMark) {
+      const te = toPose.engine;
+      const core = markCorePt(fromMark);
+      const coreR = 1.15 * MARK_CORE * (fromMark.R / MARK_HALF);
+      const inA = eO(seg(u, 0.12, 0.52));
+      morphedEngine = {
+        ...te,
+        x: lerp(core.x, te.x, e),
+        y: lerp(core.y, te.y, e),
+        R: lerp(coreR, te.R, e),
+        alpha: te.alpha * inA,
+        dbl: te.dbl * eIO(seg(u, 0.35, 0.9)),
+        handAlpha: te.handAlpha * eO(seg(u, 0.45, 0.95)),
+        color: mix(pal.accent, te.color ?? pal.ink, eIO(seg(u, 0.18, 0.72))),
+      };
       paintEngineSnap(painter, morphedEngine);
     } else if (toPose.engine) {
       const te = toPose.engine;
@@ -1198,7 +1340,37 @@ export function createSculptureStage(
       c.restore();
     }
 
-    // 8. Amber control bead glides smoothly on top.
+    // 8. Closing Overhang r mark folding in or unfolding out cleanly.
+    let morphedMark: MarkSnap | null = null;
+    if (fromMark && toMark) {
+      morphedMark = {
+        x: lerp(fromMark.x, toMark.x, e),
+        y: lerp(fromMark.y, toMark.y, e),
+        R: lerp(fromMark.R, toMark.R, e),
+        alpha: lerp(fromMark.alpha, toMark.alpha, e),
+      };
+    } else if (fromMark) {
+      const mA = fromMark.alpha * (1 - eIO(seg(u, 0, 0.44)));
+      if (mA > 0.003) {
+        const dest = toPose.mem ?? toPose.engine ?? fromMark;
+        morphedMark = {
+          x: lerp(fromMark.x, dest.x, e * 0.22),
+          y: lerp(fromMark.y, dest.y, e * 0.22),
+          R: lerp(fromMark.R, dest.R, e * 0.14),
+          alpha: mA,
+        };
+      }
+    } else if (toMark) {
+      const mA = toMark.alpha * eIO(seg(u, 0.44, 0.94));
+      if (mA > 0.003) {
+        morphedMark = { x: toMark.x, y: toMark.y, R: toMark.R, alpha: mA };
+      }
+    }
+    if (morphedMark && morphedMark.alpha > 0.003) {
+      paintMark(painter, morphedMark.x, morphedMark.y, morphedMark.R, pal.ink, pal.accent, morphedMark.alpha);
+    }
+
+    // 9. Amber control bead glides smoothly on top (emerging from or entering the mark's Clay core).
     let morphedAmber: { x: number; y: number; r: number; alpha: number } | null = null;
     if (fromPose.amber && toPose.amber) {
       morphedAmber = {
@@ -1207,9 +1379,27 @@ export function createSculptureStage(
         r: lerp(fromPose.amber.r, toPose.amber.r, e),
         alpha: lerp(fromPose.amber.alpha, toPose.amber.alpha, e),
       };
+    } else if (fromPose.amber && toMark) {
+      const core = markCorePt(toMark);
+      const s = 1 - eIO(seg(u, 0.44, 0.82));
+      morphedAmber = {
+        x: lerp(fromPose.amber.x, core.x, e),
+        y: lerp(fromPose.amber.y, core.y, e),
+        r: fromPose.amber.r * lerp(0.75, 1, s),
+        alpha: fromPose.amber.alpha * s,
+      };
     } else if (fromPose.amber) {
       const s = 1 - eO(seg(u, 0, 0.44));
       morphedAmber = { ...fromPose.amber, r: fromPose.amber.r * s, alpha: fromPose.amber.alpha * s };
+    } else if (toPose.amber && fromMark) {
+      const core = markCorePt(fromMark);
+      const s = eO(seg(u, 0.14, 0.56));
+      morphedAmber = {
+        x: lerp(core.x, toPose.amber.x, e),
+        y: lerp(core.y, toPose.amber.y, e),
+        r: toPose.amber.r * lerp(0.75, 1, s),
+        alpha: toPose.amber.alpha * s,
+      };
     } else if (toPose.amber) {
       const s = eO(seg(u, 0.28, 0.88));
       morphedAmber = { ...toPose.amber, r: toPose.amber.r * s, alpha: toPose.amber.alpha * s };
@@ -1230,6 +1420,7 @@ export function createSculptureStage(
       swarm: morphedPrimarySwarm,
       extraSwarms: morphedExtraSwarms,
       amber: morphedAmber,
+      mark: morphedMark,
       fieldAlpha,
       moats,
     };
@@ -1417,8 +1608,32 @@ export function createSculptureStage(
     swapSculpture(next: SculptureFilm, opts: { showPoster: boolean; t: number; motionT: number; transitionDur: number }) {
       const prevFilm = film;
       const prevPose = currentPose();
+      const prevLast = last;
+      const prevTr = transition;
       const canAnimate = !options.exportMode && !reduced && opts.transitionDur > 0 && Boolean(prevPose);
-      const hasSnap = canAnimate && (!opts.showPoster || prevPose?.kind === 'film') ? captureSnap() : false;
+      const canOutChrome = Boolean(
+        canAnimate && prevPose?.kind === 'film' && prevFilm.capturePose && outChromePainter && outChromeCtx,
+      );
+      let hasOutChrome = false;
+      if (canOutChrome && outChromePainter && outChromeCtx) {
+        ensureChromeBacking();
+        if (prevTr && prevTr.kind === 'seek-morph' && inChromeCanvas.width > 0) {
+          const prevInA = prevTr.lastInChromeA;
+          outChromeCtx.setTransform(1, 0, 0, 1, 0, 0);
+          outChromeCtx.clearRect(0, 0, outChromeCanvas.width, outChromeCanvas.height);
+          if (prevInA > 0.02) {
+            outChromeCtx.globalAlpha = prevInA;
+            outChromeCtx.drawImage(inChromeCanvas, 0, 0);
+            outChromeCtx.globalAlpha = 1;
+            hasOutChrome = true;
+          }
+        } else if (prevLast && !prevLast.poster) {
+          outChromePainter.begin(pal, k, viewScale);
+          prevFilm.draw(outChromePainter, prevLast.t, null, prevLast.motionT, { skipHero: true });
+          hasOutChrome = true;
+        }
+      }
+      const hasSnap = canAnimate && !hasOutChrome && (!opts.showPoster || prevPose?.kind === 'film') ? captureSnap() : false;
 
       next.setCalm(reduced);
       film = next;
@@ -1430,13 +1645,15 @@ export function createSculptureStage(
           let pair: Int16Array | null = null;
           let fromBaseX: Float32Array | null = null;
           let fromBaseY: Float32Array | null = null;
-          if (prevPose.swarm) {
+          const fromMarkSwarm = !prevPose.swarm && prevPose.mark ? makeMarkSwarmSnap(prevPose.mark) : null;
+          const effFromSwarm = prevPose.swarm ?? fromMarkSwarm;
+          if (effFromSwarm) {
             const prevPtrPresence = ptr.presence;
-            const prevMotionT = last?.motionT ?? opts.motionT;
+            const prevMotionT = prevLast?.motionT ?? opts.motionT;
             next.evalPosterPose(opts.motionT, toX, toY, prevPtrPresence);
             const targets: Pt[] = new Array(NP);
             for (let i = 0; i < NP; i++) targets[i] = { x: toX[i], y: toY[i] };
-            pair = assignByX(prevPose.swarm.x, prevPose.swarm.y, targets);
+            pair = assignByX(effFromSwarm.x, effFromSwarm.y, targets);
             // prevPose.swarm already bakes in any live pointer offsets at u = 0; clear offsets so we never double-apply.
             pointerState.clearOffsets();
             if (prevPose.kind === 'poster' && prevFilm.evalPosterPose) {
@@ -1457,7 +1674,48 @@ export function createSculptureStage(
             extraPairs: [],
             fromBaseX,
             fromBaseY,
+            fromMarkSwarm,
+            toMarkSwarm: null,
             hasSnap,
+            hasOutChrome,
+            lastInChromeA: 0,
+          };
+        } else if (!opts.showPoster && next.capturePose && outChromePainter && inChromePainter && outChromeCtx) {
+          resetPointer();
+          ensureChromeBacking();
+          if (!hasOutChrome) {
+            outChromeCtx.setTransform(1, 0, 0, 1, 0, 0);
+            outChromeCtx.clearRect(0, 0, outChromeCanvas.width, outChromeCanvas.height);
+          }
+          inChromePainter.begin(pal, k, viewScale);
+          next.draw(inChromePainter, opts.t, null, opts.motionT, { skipHero: true });
+          const toPose = next.capturePose();
+
+          const fromMarkSwarm = !prevPose.swarm && prevPose.mark && toPose.swarm ? makeMarkSwarmSnap(prevPose.mark) : null;
+          const toMarkSwarm = !toPose.swarm && toPose.mark && prevPose.swarm ? makeMarkSwarmSnap(toPose.mark) : null;
+          const effFromSwarm = prevPose.swarm ?? fromMarkSwarm;
+          const effToSwarm = toPose.swarm ?? toMarkSwarm;
+          const pair = effFromSwarm && effToSwarm ? pairSwarms(effFromSwarm, effToSwarm) : null;
+          const extraPairs: Array<Int16Array | null> = [];
+          for (let j = 0; j < 2; j++) {
+            const fa = prevPose.extraSwarms?.[j] ?? null;
+            const tb = toPose.extraSwarms?.[j] ?? null;
+            extraPairs.push(fa && tb ? pairSwarms(fa, tb) : null);
+          }
+          transition = {
+            kind: 'seek-morph',
+            startSec: nowSec(),
+            dur: opts.transitionDur,
+            fromFilm: prevFilm,
+            fromPose: prevPose,
+            pair,
+            extraPairs,
+            fromBaseX: null,
+            fromBaseY: null,
+            fromMarkSwarm,
+            toMarkSwarm,
+            hasSnap: false,
+            hasOutChrome,
             lastInChromeA: 0,
           };
         } else if (!opts.showPoster && hasSnap) {
@@ -1472,7 +1730,10 @@ export function createSculptureStage(
             extraPairs: [],
             fromBaseX: null,
             fromBaseY: null,
+            fromMarkSwarm: null,
+            toMarkSwarm: null,
             hasSnap: true,
+            hasOutChrome: false,
             lastInChromeA: 0,
           };
         }
@@ -1513,7 +1774,10 @@ export function createSculptureStage(
           extraPairs: [],
           fromBaseX: null,
           fromBaseY: null,
+          fromMarkSwarm: null,
+          toMarkSwarm: null,
           hasSnap: false,
+          hasOutChrome: false,
           lastInChromeA: 0,
         };
       } else {
@@ -1578,7 +1842,11 @@ export function createSculptureStage(
         film.draw(inChromePainter, t, null, motionT, { skipHero: true });
         const toPose = film.capturePose();
 
-        const pair = prevPose.swarm && toPose.swarm ? pairSwarms(prevPose.swarm, toPose.swarm) : null;
+        const fromMarkSwarm = !prevPose.swarm && prevPose.mark && toPose.swarm ? makeMarkSwarmSnap(prevPose.mark) : null;
+        const toMarkSwarm = !toPose.swarm && toPose.mark && prevPose.swarm ? makeMarkSwarmSnap(toPose.mark) : null;
+        const effFromSwarm = prevPose.swarm ?? fromMarkSwarm;
+        const effToSwarm = toPose.swarm ?? toMarkSwarm;
+        const pair = effFromSwarm && effToSwarm ? pairSwarms(effFromSwarm, effToSwarm) : null;
         const extraPairs: Array<Int16Array | null> = [];
         for (let j = 0; j < 2; j++) {
           const fa = prevPose.extraSwarms?.[j] ?? null;
@@ -1596,7 +1864,10 @@ export function createSculptureStage(
           extraPairs,
           fromBaseX: null,
           fromBaseY: null,
+          fromMarkSwarm,
+          toMarkSwarm,
           hasSnap: false,
+          hasOutChrome: true,
           lastInChromeA: 0,
         };
       } else {

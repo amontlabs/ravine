@@ -22,7 +22,7 @@ describe('prerender.tsx', () => {
     expect(out.root).toContain('data-area="checkpoints"');
     expect(out.root).toContain('ws-pillar-grid');
     expect(out.account).toContain('/api/workshop/login?return=%2Fworkshop');
-    expect(out.noscript).toContain('Guarantees');
+    expect(out.noscript).toContain('Properties');
 
     // Verify client first render (pending API) produces valid matching landmarks.
     vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise(() => {}));

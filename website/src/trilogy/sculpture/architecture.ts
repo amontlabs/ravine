@@ -1,7 +1,7 @@
 import type { StageCanvasController, StageCanvasOptions, StagePointer } from '../types';
 import { SwarmPointerState, paintPointerField, reactSwarmToPointer } from './interactive';
 import { Flex } from './membrane';
-import { DEG, TAU, bump, clamp, click, eIO, eO, hash01, lerp, seat, seg, smooth, win, type Pt } from './math';
+import { DEG, TAU, bump, clamp, click, eIO, eO, hash01, lerp, remapTime, seat, seg, smooth, win, type Pt } from './math';
 import { Painter, type TextOptions } from './paint';
 import {
   createSculptureStage,
@@ -17,7 +17,7 @@ import {
   type SwarmSnap,
 } from './stage';
 import { NP, SwarmClock, evalSwarm, makeSeeds, type SwarmFrame, type SwarmSeeds } from './swarm';
-import { MARK_CORE, MARK_HALF, paintMark } from './mark';
+import { MARK_CORE, MARK_CORE_OFF, MARK_HALF, paintMark, traceMarkCore } from './mark';
 import { css, mix, type RGB } from './tokens';
 
 // =====================================================================================
@@ -82,6 +82,7 @@ const MC: Pt = { x: 960, y: 425 };
 /** Pixels per unit of the mark the film closes on (the Overhang r, 48 units across). */
 const MARK_S = 5.4;
 const MARK_R = MARK_HALF * MARK_S;
+const MC_CORE: Pt = { x: MC.x + MARK_CORE_OFF.x * MARK_S, y: MC.y + MARK_CORE_OFF.y * MARK_S };
 const VC: Geo = { x: MC.x, y: MC.y, R: MARK_R };
 
 const H0: Geo = { ...V0, R: 298 };
@@ -96,18 +97,18 @@ const E1: Geo = { x: 1410, y: CY, R: 108 };
 const Z4: Geo = { x: 685, y: CY, R: 112 };
 const E5: Geo = { x: 1485, y: CY, R: 96 };
 const Z6: Geo = { x: 680, y: CY, R: 118 };
-const EC: Geo = { x: MC.x, y: MC.y, R: MARK_CORE * MARK_S };
+const EC: Geo = { x: MC_CORE.x, y: MC_CORE.y, R: 1.15 * MARK_CORE * MARK_S };
 
-// The fold into the mark follows the last spoken word and finishes just before the silent close at
-// 258.52: the VM's boundary straightens into the rounded-square hull of the Overhang r,
-// the helper's collar dissolves, and the engine fuses into the Clay lower slab.
-const GLIDE0 = 257.36;
-const GLIDE1 = 258.16;
-const FOLD = 0.5;
-const OPEN0 = 257.86;
-const OPEN1 = 258.36;
-const STROKE0 = 258.01;
-const STROKE1 = 258.46;
+// The fold into the mark follows the last spoken word and finishes cleanly before the silent close:
+// the VM boundary squares into the hull, the helper dissolves, the engine glides into the lower-right
+// Clay core, and all rings dissolve cleanly ahead of the solid Overhang r bloom.
+const GLIDE0 = 257.25;
+const GLIDE1 = 258.02;
+const FOLD = 0.35;
+const OPEN0 = 257.55;
+const OPEN1 = 258.12;
+const STROKE0 = 257.94;
+const STROKE1 = 258.24;
 
 const T_S1: readonly [number, number] = [20.6, 22.77];
 const T_S2: readonly [number, number] = [53.6, 55.55];
@@ -254,21 +255,23 @@ const SPINE_X = 985;
 const SPINE_Y0 = 262;
 const SPINE_PITCH = 24;
 const SPINE_N = 18;
-const RULE_N: Pt = { x: 1180, y: 405 };
-const PREC_N: Pt = { x: 1180, y: 535 };
-const OUT_X = 1290;
+const RULE_N: Pt = { x: 1188, y: 385 };
+const PREC_N: Pt = { x: 1188, y: 576 };
+const OUT_X = 1296;
 /** Verdict labels start a little right of the lane ends, clear of the pulse on the winning verdict. */
-const OUT_LBL_X = OUT_X + 6;
-const WALL_Y = 470;
+const OUT_LBL_X = OUT_X + 8;
+const WALL_Y = 478;
+/** Interior point inside V4 where untrusted agents can tamper with material before a report leaves. */
+const VM_REPORT_PT: Pt = { x: V4.x + 56, y: V4.y + 62 };
 const RULE_OUT = [
-  { y: 350, name: 'deny' },
-  { y: 405, name: 'hold' },
-  { y: 450, name: 'allow' },
+  { y: 335, name: 'deny' },
+  { y: 385, name: 'hold' },
+  { y: 435, name: 'allow' },
 ];
 const PREC_OUT = [
-  { y: 490, name: 'hold', t0: 160.4 },
-  { y: 535, name: 'deny', t0: 163.1 },
-  { y: 585, name: 'pause', t0: 161.8 },
+  { y: 528, name: 'hold call', t0: 160.35 },
+  { y: 576, name: 'pause VM', t0: 161.6 },
+  { y: 624, name: 'cut net / keys', t0: 163.05 },
 ];
 const RULE_ARC: Geo = { x: 1530, y: 250, R: 50 };
 const EXT: Geo = { x: 1530, y: CY, R: 78 };
@@ -284,7 +287,7 @@ const GIT_A = 35 * DEG;
 const GH5: Pt = { x: 1312, y: 702 };
 const STANZA_X = 1350;
 const STANZA_Y = [214, 240, 266, 292];
-const STANZA = ['os      = "ubuntu-24.04"', 'nix     = "flake.nix"', 'hosts   = ["api.github.com"]', 'hold    = ["POST /deploy"]'];
+const STANZA = ['os       = "ubuntu-26.04"', 'packages = ["node", "git"]', 'hosts    = ["api.github.com"]', 'hold     = ["POST /deploy"]'];
 /** When each stanza line types itself, as the narration names the image, packages, hosts and holds. */
 const STANZA_T = [207.5, 209.2, 210.0, 211.5];
 
@@ -398,6 +401,7 @@ export class ArchitectureSculpture implements SculptureFilm {
   private lastMode: 'poster' | 'film' = 'poster';
   private lastT = 0;
   private lastMotionT = 0;
+  private markAlpha = 0;
   private readonly ones = new Float32Array(NP).fill(1);
   private readonly posterFlex = new Flex();
 
@@ -428,16 +432,15 @@ export class ArchitectureSculpture implements SculptureFilm {
     return false;
   }
 
-  private stepLiveMotion(t: number, motionT?: number) {
-    const m = motionT ?? t;
-    this.liveT = m;
+  private stepLiveMotion(rawT: number, t: number, motionT?: number) {
+    const amb = motionT !== undefined ? Math.max(0, motionT - rawT) : 0;
+    this.liveT = t + amb;
     if (this.options.exportMode) {
       this.livePhiOffset = 0;
       this.livePrimaryPhiOffset = 0;
       this.lastAmbientDelta = 0;
       return;
     }
-    const amb = Math.max(0, m - t);
     if (amb + 1e-6 < this.lastAmbientDelta) {
       this.livePhiOffset = 0;
       this.livePrimaryPhiOffset = 0;
@@ -507,6 +510,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       s.base = null;
     }
     this.moats.length = 0;
+    this.markAlpha = eIO(seg(t, 257.98, 258.5));
 
     const gV = this.vmGeo(t);
     const gH = this.helperGeo(t);
@@ -556,18 +560,28 @@ export class ArchitectureSculpture implements SculptureFilm {
     A.frame = fA;
 
     this.gestures(t, gV, fA, mV);
-    if (t >= GLIDE0 + FOLD) {
-      // the VM's boundary straightens into the hull of the mark, then gives way to its brackets
+    if (t >= OPEN0) {
+      // the VM's boundary squares into the hull and dissolves ahead of the solid mark so no hairline crosses the channel
       const open = eIO(seg(t, OPEN0, OPEN1));
       mV.hull = open;
       mV.offK = 1 - open;
-      mV.alpha *= 1 - seg(t, STROKE0, STROKE1 + 0.1);
+      mV.alpha *= 1 - eIO(seg(t, STROKE0, STROKE1));
     }
     fA.offset = (a) => mV.flex.at(a);
     if (A.on) {
       evalSwarm(A.seeds, fA, A.x, A.y);
       this.srcCluster(t, A);
       if (t > 112.49 && t < 126.5) this.keepOffCircle(A, KRING.x, KRING.y - 18, 84, win(t, 112.76, 113.81, 125.68, 126.33));
+      // 4 · untrusted agents inside the VM briefly crowd and tamper with material that feeds reports/opinions
+      if (t > 156.85 && t < 159.1) {
+        for (let i = 0; i < NP; i++) {
+          const d = Math.hypot(A.x[i] - VM_REPORT_PT.x, A.y[i] - VM_REPORT_PT.y);
+          if (d > 64) continue;
+          const on = 156.9 + (d / 64) * 0.26;
+          const off = 158.4 + hash01(i + 311) * 0.6;
+          if (t >= on && t < off) A.col[i] = 1;
+        }
+      }
     }
 
     // ----- small computers beside the first one -----
@@ -661,6 +675,14 @@ export class ArchitectureSculpture implements SculptureFilm {
     }
     // 3 · a raw write hits /dev/vda outside and falls back
     if (t > 107 && t < 112.5) rip(Math.asin((RAW_Y - CY) / V2.R), 108.76, 6);
+    // 4 · agents inside the VM crowd around the interior origin of a report before it leaves the guest
+    if (t > 156.6 && t < 159.4) {
+      const w = 0.28 * win(t, 156.7, 157.2, 158.2, 159.0);
+      if (w > 0.001) {
+        fA.att = [{ x: (VM_REPORT_PT.x - V4.x) / V4.R, y: (VM_REPORT_PT.y - V4.y) / V4.R, w }];
+      }
+      rip(Math.atan2(VM_REPORT_PT.y - V4.y, VM_REPORT_PT.x - V4.x), 157.45, 4.5);
+    }
     // 5 · the Git push leaves through the helper
     if (t > 199.5 && t < 204.5) rip(GIT_A, 200.5, 4);
 
@@ -703,23 +725,68 @@ export class ArchitectureSculpture implements SculptureFilm {
     }
   }
 
+  private static readonly TIME_ANCHORS: readonly (readonly [number, number])[] = [
+    [0, 0],
+    [0.35, 0.35],
+    [5.51, 5.23],
+    [5.79, 5.79],
+    [20.27, 19.79],
+    [20.92, 20.44],
+    [21.2, 20.72],
+    [30.48, 30],
+    [30.8, 30.2],
+    [44.56, 43.84],
+    [45.12, 44.08],
+    [53.2, 52.08],
+    [53.85, 52.73],
+    [54.13, 53.01],
+    [76.41, 74.93],
+    [76.61, 75.33],
+    [96.05, 95.33],
+    [96.7, 95.98],
+    [96.98, 96.26],
+    [112.9, 112.74],
+    [113.3, 113.14],
+    [124.74, 125.62],
+    [125.22, 126.02],
+    [137.46, 138.58],
+    [138.11, 139.23],
+    [138.39, 139.51],
+    [149.75, 151.03],
+    [149.99, 151.51],
+    [165.59, 168.87],
+    [165.83, 169.43],
+    [187.03, 191.03],
+    [187.68, 191.68],
+    [187.96, 191.96],
+    [202.88, 207],
+    [203.08, 207.24],
+    [213.48, 217.8],
+    [214.13, 218.45],
+    [214.41, 218.73],
+    [233.93, 237.49],
+    [234.25, 237.69],
+    [253.85, 257.85],
+    [254.52, 258.52],
+    [258.52, 262.52],
+  ];
+
   // =====================================================================================
   // Drawing
   // =====================================================================================
-  draw(P: Painter, t: number, fieldImg: HTMLCanvasElement | null, motionT?: number, opts?: DrawPassOptions) {
-    t = clamp(t, 0, END + 2);
+  draw(P: Painter, rawT: number, fieldImg: HTMLCanvasElement | null, motionT?: number, opts?: DrawPassOptions) {
+    const t = clamp(remapTime(rawT, ArchitectureSculpture.TIME_ANCHORS), 0, END + 2);
     this.lastMode = 'film';
     this.lastT = t;
     this.lastMotionT = motionT ?? t;
-    this.stepLiveMotion(t, motionT);
+    this.stepLiveMotion(rawT, t, motionT);
     this.compose(t, P.pal);
     if (!opts?.skipHero) {
       this.paintField(P, fieldImg, (this.launchedFromPoster ? 1 : seg(t, 0, 0.8)) * (1 - seg(t, GLIDE0 + 0.15, GLIDE1)));
       this.paintSwarms(P);
       this.paintMembranes(P);
       this.paintHelper(P, t);
-      const fuse = eIO(seg(t, STROKE0 - 0.1, STROKE1 + 0.05));
-      if (fuse > 0) paintMark(P, MC.x, MC.y, MARK_R, P.pal.ink, P.pal.accent, fuse);
+      if (this.markAlpha > 0.003) paintMark(P, MC.x, MC.y, MARK_R, P.pal.ink, P.pal.accent, this.markAlpha);
       this.paintEngine(P, t);
     }
     this.frontUid(P, t);
@@ -871,9 +938,9 @@ export class ArchitectureSculpture implements SculptureFilm {
     let lw: number | undefined;
     let ticks = 0.18 * (1 - seg(t, GLIDE0, GLIDE0 + FOLD)) * (t > T_S6[0] ? 1 - seg(t, T_S6[0], T_S6[0] + 0.8) : 1);
     let round = false;
-    if (t >= GLIDE0 + FOLD) {
-      // the collar dissolves as the hull of the mark forms around it
-      alpha *= 1 - seg(t, OPEN0, OPEN1);
+    if (t >= OPEN0) {
+      // the collar dissolves cleanly before the solid mark blooms
+      alpha *= 1 - eIO(seg(t, OPEN0, OPEN0 + 0.45));
       ticks = 0;
       if (alpha <= 0.003) return;
     }
@@ -896,12 +963,18 @@ export class ArchitectureSculpture implements SculptureFilm {
     const dbl = this.engineDouble(t);
     const start = -Math.PI / 2 - st.sweep / 2;
     if (t >= GLIDE0 + FOLD) {
-      // the engine ring dissolves as the Overhang r fuses in Clay
+      // the engine ring warms into Clay, squares cleanly into MARK_LOWER, and dissolves into the solid mark
+      const warm = eIO(seg(t, GLIDE0 + FOLD, STROKE0));
+      const sq = eIO(seg(t, OPEN0, OPEN1));
       const fill = eIO(seg(t, STROKE0, STROKE1));
       if (fill < 1) {
-        P.stroke(pal.ink, 0.86 * (1 - fill), P.HW * 1.2);
-        c.beginPath();
-        c.arc(g.x, g.y, g.R, 0, TAU);
+        P.stroke(mix(pal.ink, pal.accent, warm), 0.86 * (1 - fill), P.HW * 1.2);
+        if (sq > 0.0005) {
+          traceMarkCore(c, g.x, g.y, g.R, MARK_R, sq);
+        } else {
+          c.beginPath();
+          c.arc(g.x, g.y, g.R, 0, TAU);
+        }
         c.stroke();
         c.globalAlpha = 1;
       }
@@ -1561,7 +1634,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       this.ripple(P, SWAP_X, y, t, 89.84, 0.6, 6, 26, pal.accent, sa);
       const tx = SWAP_X + 26;
       const ta = sa * seg(t, 89.39, 89.79);
-      P.flipText('ravine_ref_9f2a', 'sk_live_••94a', tx, y - 28, 89.9, t, { alpha: ta, size: SMALL, from: pal.ink, to: pal.accentInk });
+      P.flipText('ravine_ref_9f2a', 'sk-ant-•••94a', tx, y - 28, 89.9, t, { alpha: ta, size: SMALL, from: pal.ink, to: pal.accentInk });
       this.lbl(P, 'ravine_ref_9f2a', tx, y + 28, ta, { color: pal.ink });
       P.stroke(pal.wire, 0.5 * ta, P.HW);
       c.setLineDash([2, 4]);
@@ -1934,69 +2007,300 @@ export class ArchitectureSculpture implements SculptureFilm {
       if (rh > 0 && rh < 1) this.bead(P, SPINE_X - 10, lerp(SPINE_Y0, SPINE_Y0 + (SPINE_N - 1) * SPINE_PITCH, rh), 4, pal.accent, out * (1 - seg(rh, 0.8, 1)));
     }
 
-    // trust law: rules read only facts; precautions are walled off from allow
-    const ta = seg(t, 150.6, 151.1) * out;
-    const tdim = 1 - 0.7 * seg(t, 167.95, 168.59);
+    // trust law: progressive disclosure from outside boundary facts -> rules, then inside-VM
+    // tamperable origin -> reports & derived opinions -> precautions behind a hard barrier wall.
+    const ta = seg(t, 151.35, 151.85) * out;
+    const tdim = 1 - 0.72 * seg(t, 168.55, 169.25);
+    const lblFade = 1 - seg(t, 168.55, 169.15);
     if (ta > 0) {
-      const ra = ta * tdim;
+      // Soften upper facts lane slightly while precautions take focus, then re-light allow on "no path".
+      const upperFocus = 1 - 0.38 * win(t, 157.4, 158.2, 165.0, 165.8);
+      const ra = ta * tdim * upperFocus;
+
+      // Beat 1: outside facts originate at the helper boundary, pass cleanly through core & record into rules
+      const bndFocus = win(t, 151.35, 151.85, 156.5, 157.15) * out;
+      if (bndFocus > 0.004) {
+        c.lineCap = 'round';
+        P.stroke(pal.accent, 0.9 * bndFocus, P.BW * 1.25);
+        c.beginPath();
+        c.arc(H4.x, H4.y, H4.R, -0.26, 0.26);
+        c.stroke();
+        c.lineCap = 'butt';
+        P.stroke(pal.accent, 0.85 * bndFocus, P.BW);
+        P.line(H4.x + H4.R + 4, CY, z.x - z.R - 6, CY);
+        const coreOutU = eIO(seg(t, 151.75, 152.2));
+        if (coreOutU > 0) {
+          P.stroke(pal.accent, 0.78 * bndFocus, P.BW * 0.9);
+          this.part(P, { x: z.x + z.R + 8, y: CY }, { x: SPINE_X - 4, y: CY }, 0, coreOutU);
+        }
+        const spineUpU = eIO(seg(t, 152.0, 152.4));
+        if (spineUpU > 0) {
+          P.stroke(pal.accent, 0.78 * bndFocus, P.BW * 0.9);
+          this.part(P, { x: SPINE_X, y: CY }, { x: SPINE_X, y: RULE_N.y }, 0, spineUpU);
+        }
+        this.node(P, H4.x + H4.R, CY, 5.5, pal.accent, bndFocus);
+        this.lbl(P, 'boundary', 539, CY - 46, bndFocus, { align: 'center', color: pal.accentInk, size: 14 });
+        this.ripple(P, H4.x + H4.R, CY, t, 151.55, 0.7, 6, 22, pal.accent, bndFocus);
+        const fb1 = seg(t, 151.6, 152.2);
+        if (fb1 > 0 && fb1 < 1) this.bead(P, lerp(H4.x + H4.R + 4, z.x - z.R - 6, eIO(fb1)), CY, 3.6, pal.accent, bndFocus);
+        const fb2 = seg(t, 152.1, 152.65);
+        if (fb2 > 0 && fb2 < 1) this.bead(P, lerp(z.x + z.R + 8, SPINE_X - 4, eIO(fb2)), CY, 3.6, pal.accent, bndFocus);
+      }
+
+      // Upper rail: solid Clay facts -> rules
+      const railU = eIO(seg(t, 151.65, 152.4));
       c.lineCap = 'round';
-      P.stroke(pal.accent, 0.9 * ra, P.BW);
-      this.part(P, { x: SPINE_X + 30, y: RULE_N.y }, { x: RULE_N.x - 8, y: RULE_N.y }, 0, eIO(seg(t, 150.6, 151.2)));
+      P.stroke(pal.accent, 0.92 * ra, P.BW);
+      this.part(P, { x: SPINE_X + 28, y: RULE_N.y }, { x: RULE_N.x - 8, y: RULE_N.y }, 0, railU);
       c.lineCap = 'butt';
-      this.node(P, RULE_N.x, RULE_N.y, 7, pal.ink, ra * seg(t, 151.1, 151.43));
-      const deny = win(t, 154.3, 154.43, 156.03, 156.57);
+      const fb3 = seg(t, 152.35, 152.95);
+      if (fb3 > 0 && fb3 < 1) this.bead(P, lerp(SPINE_X + 28, RULE_N.x - 8, eIO(fb3)), RULE_N.y, 3.6, pal.accent, ra);
+      this.lbl(P, 'facts', (SPINE_X + 28 + RULE_N.x - 8) / 2, RULE_N.y - 18, ra * lblFade * seg(t, 151.85, 152.3), {
+        align: 'center',
+        color: pal.accentInk,
+        size: 18,
+      });
+      this.node(P, RULE_N.x, RULE_N.y, 7, pal.ink, ra * seg(t, 152.25, 152.6));
+      this.lbl(P, 'rules', RULE_N.x, RULE_N.y - 26, ra * lblFade * seg(t, 152.35, 152.75), {
+        align: 'center',
+        color: pal.muted,
+        size: 16,
+      });
+
+      // Progressive reveal of rule outcomes: deny + hold ("deny beats hold"), then allow ("hold beats allow")
+      const denyWin = win(t, 154.45, 154.6, 155.15, 155.55);
+      const holdWin = win(t, 155.95, 156.1, 156.65, 157.05);
+      const allowTarget = win(t, 165.4, 165.9, 168.1, 168.7);
+      const outStart = [153.25, 153.45, 154.95];
       for (let j = 0; j < 3; j++) {
         const o = RULE_OUT[j];
-        const oa = ra * seg(t, 151.3 + j * 0.15, 151.81 + j * 0.15);
+        const oa = ra * seg(t, outStart[j], outStart[j] + 0.45);
         if (oa <= 0) continue;
-        const lose = j > 0 ? deny : 0;
-        const col = j === 0 ? mix(pal.ink, pal.bad, deny) : pal.ink;
-        P.stroke(col, 0.75 * oa * (1 - 0.6 * lose), P.HW);
+        const dimForDeny = j === 1 ? denyWin : 0;
+        const dimForHold = j === 2 ? holdWin : 0;
+        const lose = Math.max(dimForDeny, dimForHold);
+        let col = pal.ink;
+        if (j === 0 && denyWin > 0) col = mix(pal.ink, pal.bad, denyWin);
+        else if (j === 1 && holdWin > 0) col = mix(pal.ink, pal.warn, holdWin);
+        else if (j === 2 && allowTarget > 0) col = mix(pal.ink, pal.accent, allowTarget * 0.65);
+        const alphaBoost = j === 2 && allowTarget > 0 ? Math.min(1, oa / Math.max(upperFocus, 0.1)) : oa;
+        P.stroke(col, (0.78 + 0.22 * (j === 2 ? allowTarget : 0)) * alphaBoost * (1 - 0.6 * lose), P.HW);
         P.line(RULE_N.x + 8, RULE_N.y + (o.y - RULE_N.y) * 0.1, OUT_X - 10, o.y);
-        this.lbl(P, o.name, OUT_LBL_X, o.y, oa * (1 - 0.6 * lose) * (1 - seg(t, 167.95, 168.59)), {
-          color: j === 0 ? mix(pal.ink, pal.bad, deny) : pal.ink,
-        });
-        // three verdicts at once: deny beats hold, hold beats allow
-        const bu = seg(t, 153.6, 154.3);
-        if (bu > 0 && bu < 1) this.bead(P, lerp(RULE_N.x + 8, OUT_X - 10, eIO(bu)), lerp(RULE_N.y, o.y, eIO(bu)), 3.4, pal.ink, oa);
+        this.lbl(P, o.name, OUT_LBL_X, o.y, alphaBoost * (1 - 0.6 * lose) * lblFade, { color: col });
       }
-      this.ripple(P, OUT_X - 10, RULE_OUT[0].y, t, 154.3, 0.6, 4, 10, pal.bad, ra);
-      // precautions: reports (dotted) and opinions (dashed) feed only protective outcomes
-      const pa = ta * tdim * seg(t, 156.7, 157.59);
+      // Race 1 ("deny beats hold"): deny & hold beads race, deny wins in red
+      const r1 = seg(t, 153.85, 154.45);
+      if (r1 > 0 && r1 < 1) {
+        this.bead(P, lerp(RULE_N.x + 8, OUT_X - 10, eIO(r1)), lerp(RULE_N.y, RULE_OUT[0].y, eIO(r1)), 3.4, pal.bad, ra);
+        this.bead(P, lerp(RULE_N.x + 8, OUT_X - 10, eIO(r1)), lerp(RULE_N.y, RULE_OUT[1].y, eIO(r1)), 3.0, pal.ink, ra * 0.7);
+      }
+      this.ripple(P, OUT_X - 10, RULE_OUT[0].y, t, 154.45, 0.6, 4, 13, pal.bad, ra);
+      // Race 2 ("hold beats allow"): hold & allow beads race, hold wins in amber
+      const r2 = seg(t, 155.35, 155.95);
+      if (r2 > 0 && r2 < 1) {
+        this.bead(P, lerp(RULE_N.x + 8, OUT_X - 10, eIO(r2)), lerp(RULE_N.y, RULE_OUT[1].y, eIO(r2)), 3.4, pal.warn, ra);
+        this.bead(P, lerp(RULE_N.x + 8, OUT_X - 10, eIO(r2)), lerp(RULE_N.y, RULE_OUT[2].y, eIO(r2)), 3.0, pal.ink, ra * 0.7);
+      }
+      this.ripple(P, OUT_X - 10, RULE_OUT[1].y, t, 155.95, 0.6, 4, 13, pal.warn, ra);
+
+      // Beat 2: reports & derived opinions originate INSIDE the untrusted VM (visibly tamperable)
+      const pa = ta * tdim * seg(t, 156.85, 157.35);
+      const originFade = seg(t, 156.85, 157.35) * (1 - seg(t, 168.45, 169.15)) * out;
       if (pa > 0) {
-        const lu = eIO(seg(t, 156.7, 157.94));
-        c.setLineDash([2, 5]);
-        P.stroke(pal.ink, 0.7 * pa, P.HW);
-        this.part(P, { x: SPINE_X + 30, y: PREC_N.y - 14 }, { x: PREC_N.x - 8, y: PREC_N.y - 2 }, 0, lu);
-        c.setLineDash([7, 5]);
-        this.part(P, { x: SPINE_X + 30, y: PREC_N.y + 14 }, { x: PREC_N.x - 8, y: PREC_N.y + 2 }, 0, lu);
-        c.setLineDash([]);
-        this.node(P, PREC_N.x, PREC_N.y, 7, pal.ink, pa * seg(t, 157.59, 158.12));
+        // Interior tamperable packet inside V4 + dashed untrusted trace sweeping cleanly beneath Z4 & record
+        const traceU = eIO(seg(t, 157.05, 158.15));
+        const splitPt: Pt = { x: 1034, y: PREC_N.y };
+        const tracePts: Pt[] = [
+          VM_REPORT_PT,
+          { x: 472, y: 656 },
+          { x: 525, y: 706 },
+          { x: 1008, y: 706 },
+          { x: 1034, y: 680 },
+          splitPt,
+        ];
+        if (originFade > 0.004) {
+          // Hollow dashed badge inside V4 where hostile agents briefly touch & tamper with the payload
+          const tamper = win(t, 156.9, 157.25, 158.25, 158.95);
+          const origCol = mix(pal.warn, pal.bad, tamper);
+          const origPulse = 12 + 1.5 * Math.sin(this.liveT * 3.2);
+          P.fill(pal.paper, 0.88 * originFade);
+          P.disc(VM_REPORT_PT.x, VM_REPORT_PT.y, origPulse);
+          c.setLineDash([3, 3]);
+          P.stroke(origCol, 0.95 * originFade, P.BW);
+          P.circle(VM_REPORT_PT.x, VM_REPORT_PT.y, origPulse);
+          c.setLineDash([]);
+          this.bead(P, VM_REPORT_PT.x, VM_REPORT_PT.y, 3.6, origCol, originFade);
+          this.ripple(P, VM_REPORT_PT.x, VM_REPORT_PT.y, t, 157.0, 0.65, 12, 36, pal.bad, originFade * 0.92);
+          this.ripple(P, VM_REPORT_PT.x, VM_REPORT_PT.y, t, 157.55, 0.65, 12, 28, pal.warn, originFade * 0.78);
+
+          // Route the dotted untrusted path progressively along tracePts (zero overlap with Z4 or record spine)
+          let totalLen = 0;
+          const segLens: number[] = [];
+          for (let i = 1; i < tracePts.length; i++) {
+            const L = Math.hypot(tracePts[i].x - tracePts[i - 1].x, tracePts[i].y - tracePts[i - 1].y);
+            segLens.push(L);
+            totalLen += L;
+          }
+          const drawLen = totalLen * traceU;
+          c.setLineDash([3, 5]);
+          P.stroke(mix(pal.warn, pal.ink, 0.2), 0.9 * originFade, P.HW * 1.25);
+          c.beginPath();
+          c.moveTo(tracePts[0].x, tracePts[0].y);
+          let rem = drawLen;
+          let tipPt = tracePts[0];
+          for (let i = 1; i < tracePts.length && rem > 0; i++) {
+            const a = tracePts[i - 1];
+            const b = tracePts[i];
+            const L = segLens[i - 1];
+            if (rem >= L) {
+              c.lineTo(b.x, b.y);
+              tipPt = b;
+              rem -= L;
+            } else {
+              const f = rem / L;
+              tipPt = { x: lerp(a.x, b.x, f), y: lerp(a.y, b.y, f) };
+              c.lineTo(tipPt.x, tipPt.y);
+              rem = 0;
+            }
+          }
+          c.stroke();
+          c.setLineDash([]);
+          if (traceU > 0.02 && traceU < 0.99) {
+            this.bead(P, tipPt.x, tipPt.y, 3.8, origCol, originFade);
+          }
+
+          // Periodic untrusted beads flowing from inside VM along the lower corridor to show live origin
+          for (let k = 0; k < 5; k++) {
+            const bt = 158.4 + k * 2.05;
+            const bu = seg(t, bt, bt + 1.35);
+            if (bu <= 0 || bu >= 1) continue;
+            let dRem = totalLen * eIO(bu);
+            let bp = tracePts[0];
+            for (let i = 1; i < tracePts.length; i++) {
+              const L = segLens[i - 1];
+              if (dRem <= L) {
+                const f = dRem / L;
+                bp = { x: lerp(tracePts[i - 1].x, tracePts[i].x, f), y: lerp(tracePts[i - 1].y, tracePts[i].y, f) };
+                break;
+              }
+              dRem -= L;
+            }
+            this.bead(P, bp.x, bp.y, 3.0, pal.warn, 0.88 * originFade);
+          }
+
+          // Label fades in as the dotted path sweeps right above it (never floating over empty space)
+          this.lbl(P, 'from inside VM · tamperable', 745, 730, originFade * seg(traceU, 0.34, 0.68), {
+            align: 'center',
+            color: pal.warnInk,
+            size: 17,
+          });
+        }
+
+        // Split node: same untrusted VM stream splits symmetrically into direct `reports` (above) and derived `opinions` (below)
+        const repU = eIO(seg(t, 157.85, 158.45));
+        const opU = eIO(seg(t, 158.2, 158.85));
+        const splitA = pa * seg(t, 157.75, 158.15);
+        if (splitA > 0.004) {
+          this.node(P, splitPt.x, splitPt.y, 4.8, pal.warn, splitA);
+          // Upper dotted branch: direct reports from inside VM
+          const repKnee: Pt = { x: splitPt.x + 42, y: PREC_N.y - 34 };
+          c.setLineDash([2, 5]);
+          P.stroke(mix(pal.warn, pal.ink, 0.25), 0.88 * splitA, P.HW * 1.15);
+          this.part(P, { x: splitPt.x + 4, y: splitPt.y - 3 }, repKnee, 0, clamp(repU * 2.2));
+          this.part(P, repKnee, { x: PREC_N.x - 9, y: PREC_N.y - 5 }, 0, clamp((repU - 0.35) / 0.65));
+          // Lower dashed branch: opinions derived through a crisp hollow analysis diamond from that same VM input
+          const lensX = splitPt.x + 48;
+          const lensY = PREC_N.y + 36;
+          c.setLineDash([7, 5]);
+          this.part(P, { x: splitPt.x + 4, y: splitPt.y + 3 }, { x: lensX - 9, y: lensY }, 0, clamp(opU * 2));
+          this.part(P, { x: lensX + 9, y: lensY }, { x: PREC_N.x - 9, y: PREC_N.y + 5 }, 0, clamp(opU * 2 - 1));
+          c.setLineDash([]);
+          const la2 = splitA * seg(opU, 0.25, 0.65);
+          if (la2 > 0.004) {
+            P.fill(pal.paper, la2);
+            c.beginPath();
+            c.moveTo(lensX, lensY - 9);
+            c.lineTo(lensX + 9, lensY);
+            c.lineTo(lensX, lensY + 9);
+            c.lineTo(lensX - 9, lensY);
+            c.closePath();
+            c.fill();
+            P.stroke(pal.warn, 0.95 * la2, P.HW * 1.15);
+            c.stroke();
+            this.bead(P, lensX, lensY, 2.2, pal.warn, la2 * 0.9);
+          }
+          this.lbl(P, 'reports', (repKnee.x + PREC_N.x) / 2 - 12, PREC_N.y - 52, splitA * lblFade * seg(t, 158.0, 158.4), {
+            align: 'center',
+            color: pal.warnInk,
+            size: 17,
+          });
+          this.lbl(P, 'opinions', (lensX + PREC_N.x) / 2 - 8, PREC_N.y + 58, splitA * lblFade * seg(t, 158.35, 158.75), {
+            align: 'center',
+            color: pal.warnInk,
+            size: 17,
+          });
+        }
+
+        // Beat 3: solid barrier wall seals precautions below rules, then recedes cleanly when `ext` enters on y=470
+        const wallExtFade = 1 - 0.88 * seg(t, 169.8, 171.4);
+        const wallA = ta * tdim * wallExtFade * seg(t, 158.7, 159.2);
+        const wallBoost = win(t, 165.2, 165.65, 168.3, 168.9);
+        if (wallA > 0.004) {
+          const wu = eIO(seg(t, 158.75, 159.65));
+          P.stroke(mix(pal.ink, pal.bad, wallBoost * 0.25), (0.9 + 0.1 * wallBoost) * wallA, P.BW * (1.15 + 0.25 * wallBoost));
+          this.part(P, { x: 1020, y: WALL_Y }, { x: 1440, y: WALL_Y }, 0.5 - 0.5 * wu, 0.5 + 0.5 * wu);
+          const cap = wallA * seg(t, 159.5, 159.75);
+          P.stroke(pal.ink, 0.95 * cap, P.BW);
+          P.line(1020, WALL_Y - 8, 1020, WALL_Y + 8);
+          P.line(1440, WALL_Y - 8, 1440, WALL_Y + 8);
+        }
+
+        this.node(P, PREC_N.x, PREC_N.y, 7, pal.ink, pa * seg(t, 158.65, 159.1));
         for (let j = 0; j < 3; j++) {
           const o = PREC_OUT[j];
-          const oa = pa * seg(t, 157.94 + j * 0.15, 158.53 + j * 0.15);
-          if (oa <= 0) continue;
-          const lit = win(t, o.t0 + 0.4, o.t0 + 0.5, o.t0 + 1.0, o.t0 + 1.4);
-          P.stroke(pal.ink, (0.6 + 0.4 * lit) * oa, P.HW);
-          P.line(PREC_N.x + 8, PREC_N.y + (o.y - PREC_N.y) * 0.1, OUT_X - 10, o.y);
-          this.lbl(P, o.name, OUT_LBL_X, o.y, oa * (1 - seg(t, 167.95, 168.59)), { color: pal.ink });
-          const bu = seg(t, o.t0, o.t0 + 0.5);
-          if (bu > 0 && bu < 1) this.bead(P, lerp(PREC_N.x + 8, OUT_X - 10, eIO(bu)), lerp(PREC_N.y, o.y, eIO(bu)), 3.4, pal.ink, oa);
+          const branchU = eIO(seg(t, o.t0, o.t0 + 0.48));
+          const oa = pa * seg(t, o.t0, o.t0 + 0.35);
+          if (oa <= 0.004) continue;
+          const lit = win(t, o.t0 + 0.42, o.t0 + 0.55, o.t0 + 1.15, o.t0 + 1.65);
+          const pCol = mix(pal.ink, pal.warn, lit * 0.85);
+          P.stroke(pCol, (0.68 + 0.32 * lit) * oa, P.HW * (1 + 0.3 * lit));
+          this.part(P, { x: PREC_N.x + 8, y: PREC_N.y + (o.y - PREC_N.y) * 0.1 }, { x: OUT_X - 10, y: o.y }, 0, branchU);
+          this.lbl(P, o.name, OUT_LBL_X, o.y, oa * lblFade * seg(t, o.t0 + 0.2, o.t0 + 0.55), { color: pCol });
+          const bu = seg(t, o.t0 + 0.15, o.t0 + 0.65);
+          if (bu > 0 && bu < 1) {
+            this.bead(P, lerp(PREC_N.x + 8, OUT_X - 10, eIO(bu)), lerp(PREC_N.y, o.y, eIO(bu)), 3.4, pal.warn, oa);
+          }
+          this.ripple(P, OUT_X - 10, o.y, t, o.t0 + 0.65, 0.55, 4, 11, pal.warn, oa * 0.85);
         }
-        // the wall: no path from a precaution to allow
-        const wu = eIO(seg(t, 158.3, 159.09));
-        P.stroke(pal.ink, 0.95 * pa, P.BW * 1.1);
-        this.part(P, { x: RULE_N.x - 60, y: WALL_Y }, { x: 1420, y: WALL_Y }, 0.5 - 0.5 * wu, 0.5 + 0.5 * wu);
-        const cap = pa * seg(t, 158.97, 159.2);
-        P.stroke(pal.ink, 0.95 * cap, P.BW);
-        P.line(RULE_N.x - 60, WALL_Y - 8, RULE_N.x - 60, WALL_Y + 8);
-        P.line(1420, WALL_Y - 8, 1420, WALL_Y + 8);
-        const pr = seg(t, 165.5, 165.95);
-        if (pr > 0) {
-          const back = eIO(seg(t, 165.99, 166.4));
-          const y = lerp(PREC_N.y, WALL_Y + 5, eIO(pr)) + 40 * back;
-          this.bead(P, PREC_N.x + 40, y, 3.4, pal.ink, pa * (1 - seg(t, 166.24, 166.56)));
-          this.ripple(P, PREC_N.x + 40, WALL_Y, t, 165.95, 0.6, 5, 24, pal.bad, pa);
+
+        // Beat 4: "They have no path to grant access or destroy state." — two upward probes strike the wall and rebound
+        const noPathLbl = pa * lblFade * win(t, 165.5, 166.0, 168.4, 168.9);
+        if (noPathLbl > 0.004) {
+          this.lbl(P, 'no path', 1102, WALL_Y - 16, noPathLbl, { align: 'center', color: pal.bad, size: 16 });
+        }
+        for (const [probeX, tHit] of [
+          [PREC_N.x + 56, 166.65], // "grant access" -> blocked beneath `allow`
+          [PREC_N.x + 98, 167.75], // "destroy state" -> blocked at the wall
+        ] as const) {
+          const pr = seg(t, tHit - 0.45, tHit);
+          if (pr <= 0) continue;
+          const back = eIO(seg(t, tHit + 0.03, tHit + 0.48));
+          const y = lerp(PREC_N.y - 6, WALL_Y + 6, eIO(pr)) + 44 * back;
+          const pAlpha = pa * (1 - seg(t, tHit + 0.34, tHit + 0.65));
+          if (pAlpha > 0.004) {
+            c.setLineDash([2, 4]);
+            P.stroke(pal.bad, 0.55 * pAlpha * (1 - back), P.HW);
+            P.line(probeX, PREC_N.y - 6, probeX, y);
+            c.setLineDash([]);
+            this.bead(P, probeX, y, 3.6, pal.bad, pAlpha);
+          }
+          this.ripple(P, probeX, WALL_Y, t, tHit, 0.65, 5, 24, pal.bad, pa);
+          const xFlash = pa * win(t, tHit, tHit + 0.08, tHit + 0.42, tHit + 0.72);
+          if (xFlash > 0.004) {
+            P.stroke(pal.bad, xFlash, P.BW);
+            P.line(probeX - 6, WALL_Y - 6, probeX + 6, WALL_Y + 6);
+            P.line(probeX + 6, WALL_Y - 6, probeX - 6, WALL_Y + 6);
+          }
         }
       }
     }
@@ -2136,7 +2440,7 @@ export class ArchitectureSculpture implements SculptureFilm {
         const y = v > 0 ? lerp(g1.y, GH5.y, eIO(v)) : lerp(g0.y, g1.y, eIO(u));
         this.bead(P, x, y, 4, t > 202.3 ? pal.accent : pal.ink, ga * (1 - seg(t, 203.69, 204.0)));
         this.ripple(P, g1.x, g1.y, t, 202.3, 0.6, 6, 26, pal.accent, ga);
-        P.flipText('ravine_ref_9f2a', 'sk_live_••94a', 1150, 612, 202.35, t, { alpha: ga, size: SMALL, from: pal.ink, to: pal.accentInk });
+        P.flipText('ravine_ref_9f2a', 'ghp_••••••94a', 1150, 612, 202.35, t, { alpha: ga, size: SMALL, from: pal.ink, to: pal.accentInk });
       }
     }
 
@@ -2380,7 +2684,7 @@ export class ArchitectureSculpture implements SculptureFilm {
     const pal = P.pal;
     const base = MC.y + MARK_R + 10;
     P.text('Ravine', MC.x, base + 82, { align: 'center', face: 'sans', size: 64, weight: 600, ls: -0.01, alpha: eO(seg(t, 258.56, 259.26)), halo: false });
-    P.text('Free and open source', MC.x, base + 142, { align: 'center', size: 24, color: pal.muted, alpha: eO(seg(t, 258.96, 259.66)), halo: false });
+    P.text('Open source · MIT', MC.x, base + 142, { align: 'center', size: 24, color: pal.muted, alpha: eO(seg(t, 258.96, 259.66)), halo: false });
     if (this.options.exportMode) {
       P.text('ravine.amontlabs.com', MC.x, base + 186, { align: 'center', size: 24, color: pal.accentInk, alpha: eO(seg(t, 259.36, 260.06)), halo: false });
     }
@@ -2402,6 +2706,7 @@ export class ArchitectureSculpture implements SculptureFilm {
             lw: m.lw,
             round: m.round,
             color: m.color,
+            hull: m.hull,
           }
         : null;
     const snapSwarm = (s: SwarmBuf): SwarmSnap | null =>
@@ -2494,6 +2799,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       swarm: snapSwarm(this.sw[0]),
       extraSwarms: [snapSwarm(this.sw[1]), snapSwarm(this.sw[2])],
       amber: isPoster ? { x: PZ.x + sway, y: PZ.y, r: AMBER_R, alpha: 1 } : null,
+      mark: !isPoster && this.markAlpha > 0.003 ? { x: MC.x, y: MC.y, R: MARK_R, alpha: this.markAlpha } : null,
       fieldAlpha: isPoster ? 1 : (this.launchedFromPoster ? 1 : seg(t, 0, 0.8)) * (1 - seg(t, GLIDE0 + 0.15, GLIDE1)),
       moats: this.moats.map((m) => ({ ...m })),
     };
@@ -2543,8 +2849,9 @@ export class ArchitectureSculpture implements SculptureFilm {
     };
   }
 
-  evalLaunchTarget(t: number, motionT: number, outX: Float32Array, outY: Float32Array): LaunchTarget {
-    this.stepLiveMotion(t, motionT);
+  evalLaunchTarget(rawT: number, motionT: number, outX: Float32Array, outY: Float32Array): LaunchTarget {
+    const t = remapTime(rawT, ArchitectureSculpture.TIME_ANCHORS);
+    this.stepLiveMotion(rawT, t, motionT);
     const gV = this.vmGeo(t);
     const gH = this.helperGeo(t);
     evalSwarm(
@@ -2774,6 +3081,7 @@ export class ArchitectureSculpture implements SculptureFilm {
     for (const mb of this.mem) mb.reset(m);
     for (const s of this.sw) s.on = false;
     this.moats.length = 0;
+    this.markAlpha = 0;
 
     const mem = this.mem[0];
     mem.on = true;
