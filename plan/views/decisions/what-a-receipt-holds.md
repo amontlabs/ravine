@@ -94,3 +94,7 @@ An agent's part, 2 December 2026, from `research/2026-12-01-plan-and-threat-mode
 them on, the system prompt, the tool results) are the program's account, not facts; the case and the
 proposed text are in the notes of `what-traffic-gives`. A receipt should not file them under facts.
 polarzero's to rule.
+
+## Screen recordings belong with facts (8 December 2026)
+
+An agent's part, 8 December 2026. Moved `screen recordings captured from the virtual display when present` out of unverified inside reports and into facts. Under `one-position` and `linux-screen`, Ravine receives frames from the virtual machine's graphics device outside the computer, so what rendered on screen cannot be forged by a program inside.

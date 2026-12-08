@@ -33,3 +33,12 @@ review, and nothing is published that the member did not choose.
 
 Which commits a run made: a commit made in a computer changes files there, which Ravine sees from
 outside; joining the commit to the run that made it is as sure as `the-chain` makes it.
+
+## Visual evidence from screen recordings (8 December 2026)
+
+An agent's part, 8 December 2026. An agent changes a UI, opens it in a browser inside the computer
+and opens a pull request. A text-only Markdown receipt leaves the reviewer either reproducing the
+change locally or trusting screenshots the agent saved inside the computer. When
+`computer-use-recordings` captured the virtual display during those runs, letting the member export
+selected screenshots or a short clip beside the Markdown gives reviewers frames recorded outside the
+computer while keeping the same member choice over what is published.
