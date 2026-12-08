@@ -2,8 +2,8 @@ import RavineAppCore
 import SwiftUI
 
 /// The 26×16pt switch of a host's `Read traffic`, matching `.tg` in the HTML workbench: a
-/// recessed track, Clay when on. On a closed computer it is disabled and says why: no traffic
-/// leaves it to be read.
+/// recessed track, Clay when on. On a closed computer it is shown off and disabled, and says
+/// why: no traffic leaves it to be read, whatever reading is stored for the host.
 struct ReadTrafficSwitch: View {
     let isOn: Bool
     let host: String
@@ -14,14 +14,17 @@ struct ReadTrafficSwitch: View {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.palette) private var palette
 
+    /// Whether the switch shows reading on: never on a closed computer.
+    var shownOn: Bool { isOn && !closed }
+
     var body: some View {
         Button(action: action) {
-            ZStack(alignment: isOn ? .trailing : .leading) {
+            ZStack(alignment: shownOn ? .trailing : .leading) {
                 Capsule()
-                    .fill(isOn ? palette.clay : .clear)
-                    .background { if !isOn { Color.clear.machinedRecess(radius: 8) } }
+                    .fill(shownOn ? palette.clay : .clear)
+                    .background { if !shownOn { Color.clear.machinedRecess(radius: 8) } }
                 Circle()
-                    .fill(isOn ? palette.invInk : (hovering && isEnabled ? palette.e4 : palette.e3))
+                    .fill(shownOn ? palette.invInk : (hovering && isEnabled ? palette.e4 : palette.e3))
                     .frame(width: 12, height: 12)
                     .padding(2)
             }
@@ -32,10 +35,10 @@ struct ReadTrafficSwitch: View {
         .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
         .help(closed ? DesignCopy.Hosts.readClosed : DesignCopy.Hosts.readColumn)
         .accessibilityLabel("\(DesignCopy.Hosts.readToggle) \(host)")
-        .accessibilityValue(isOn ? "on" : "off")
+        .accessibilityValue(shownOn ? "on" : "off")
         .accessibilityAddTraits(.isToggle)
         .onHover { hovering = $0 }
-        .ravineAnimation(Motion.select, value: isOn)
+        .ravineAnimation(Motion.select, value: shownOn)
     }
 }
 

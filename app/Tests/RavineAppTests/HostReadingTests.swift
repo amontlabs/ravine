@@ -580,6 +580,15 @@ import Testing
         let scenarios: [Scenario]
     }
 
+    /// A closed computer reads no traffic, so a host whose reading is stored on shows its switch
+    /// off, and disabled, until the computer's network is opened again.
+    @Test func aClosedComputerShowsEveryReadSwitchOff() {
+        for (read, closed) in [(true, true), (false, true), (true, false), (false, false)] {
+            let toggle = ReadTrafficSwitch(isOn: read, host: "pypi.org", closed: closed) {}
+            #expect(toggle.shownOn == (read && !closed), "read \(read), closed \(closed)")
+        }
+    }
+
     /// What attaching each secret of the scenario needs is what `AttachNeeds` asks for, from the
     /// computers' modes and host lists there and the secrets' hosts of `boundary-secrets`.
     @Test func hostsAndReadingScenarioNeedsWhatTheFixtureSays() throws {
@@ -599,6 +608,14 @@ import Testing
             #expect(needs.read == a.needsRead, "\(a.secret) → \(a.computer)")
             #expect(needs.allow == a.needsAllow, "\(a.secret) → \(a.computer)")
             #expect(needs.closed == a.closed, "\(a.secret) → \(a.computer)")
+        }
+        // The closed computer keeps a host marked read, and the dock shows its switch off.
+        let closed = (scenario.computers ?? []).filter { $0.networkMode == .closed }
+        #expect(closed.contains { !$0.readHosts.isEmpty })
+        for computer in closed {
+            for host in computer.readHosts {
+                #expect(!ReadTrafficSwitch(isOn: true, host: host, closed: true) {}.shownOn, "\(host) on \(computer.computer)")
+            }
         }
     }
 }

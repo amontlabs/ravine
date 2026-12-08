@@ -2895,14 +2895,15 @@ function boundaryHTML(cid) {
   const lit = h => w.lit && w.lit.replace(/:\d+$/, '') === h ? ' lit' : '';
   const busy = k => S.busy[k];
   // One list: every host allowed or read. Allowing counts only in limited mode; reading is off
-  // unless the host is marked read, in every mode.
+  // unless the host is marked read, in every mode. A closed computer reads nothing: its
+  // switches show off and are disabled, whatever reading is stored.
   const listed = hostList(c), closed = c.mode === 'closed';
   const rows = listed.map(h => {
     const ok = c.hosts.allowed.includes(h), rd = c.hosts.read.includes(h), rk = 'read:' + cid + ':' + h;
     const na = c.mode === 'limited' && !ok
       ? `<span class="na">${HOSTS.notAllowed}</span>${busy('allow:' + cid + ':' + h) ? spinX : `<button class="btn sm" data-act="allow-seen" data-host="${esc(h)}" data-mut>${HOSTS.allow}</button>`}` : '';
     const tg = busy(rk) ? `<span class="tgw" title="${esc(busy(rk))}"><span class="spin"></span></span>`
-      : `<button class="tg" role="switch" aria-checked="${rd}" data-act="read-tg" data-host="${esc(h)}" data-mut title="${closed ? HOSTS.readClosed : HOSTS.readColumn}" aria-label="${HOSTS.readToggle} ${esc(h)}"${closed ? ' disabled' : ''}></button>`;
+      : `<button class="tg" role="switch" aria-checked="${rd && !closed}" data-act="read-tg" data-host="${esc(h)}" data-mut title="${closed ? HOSTS.readClosed : HOSTS.readColumn}" aria-label="${HOSTS.readToggle} ${esc(h)}"${closed ? ' disabled' : ''}></button>`;
     const x = !ok ? '<span class="xs"></span>' : busy('revoke:' + cid + ':' + h) ? spinX : `<button class="x" data-act="revoke" data-host="${esc(h)}" data-mut title="Revoke ${esc(h)}" aria-label="Revoke ${esc(h)}">${ic('x', 's12')}</button>`;
     return `<div class="hr${lit(h)}" data-host="${esc(h)}"><span class="h">${esc(h)}</span>${na}${tg}${x}</div>`;
   }).join('');
@@ -3966,6 +3967,11 @@ function setScenario(n) {
       const n = needsOf(a.computer, S.W.secrets.find(x => x.name === a.secret));
       const same = (x, y) => x.length === y.length && x.every((h, i) => h === y[i]);
       if (!same(n.read, a.needsRead) || !same(n.allow, a.needsAllow) || n.closed !== a.closed) console.error('hosts-and-reading: attach of', a.secret, 'to', a.computer, 'needs', n);
+    }
+    // A closed computer shows every read switch off, even for a host whose reading is stored on.
+    for (const f of SCENARIO('hosts-and-reading').computers.filter(f => f.networkMode === 'closed')) {
+      const on = (boundaryHTML(f.computer).match(/<button class="tg"[^>]*>/g) || []).filter(b => b.includes('aria-checked="true"'));
+      if (on.length) console.error('hosts-and-reading: closed', f.computer, 'shows reading on', on);
     }
   }
   syncHarness(); renderAll(); focusList();

@@ -121,7 +121,7 @@ window.RAVINE_SCENARIOS = Object.freeze({
     {
       "id": "hosts-and-reading",
       "name": "Hosts & Reading",
-      "description": "One host list per computer. Reading is off unless a host is marked read, in every mode; in limited a read host still needs to be allowed.",
+      "description": "One host list per computer. Reading is off unless a host is marked read, in every mode; in limited a read host still needs to be allowed, and a closed computer reads no host, even one marked read.",
       "computers": [
         {
           "computer": "dev-box",
@@ -145,7 +145,9 @@ window.RAVINE_SCENARIOS = Object.freeze({
           "computer": "scratch",
           "networkMode": "closed",
           "allowedHosts": [],
-          "readHosts": []
+          "readHosts": [
+            "pypi.org"
+          ]
         },
         {
           "computer": "fix-auth",

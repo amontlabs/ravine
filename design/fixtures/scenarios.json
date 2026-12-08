@@ -52,11 +52,11 @@
     {
       "id": "hosts-and-reading",
       "name": "Hosts & Reading",
-      "description": "One host list per computer. Reading is off unless a host is marked read, in every mode; in limited a read host still needs to be allowed.",
+      "description": "One host list per computer. Reading is off unless a host is marked read, in every mode; in limited a read host still needs to be allowed, and a closed computer reads no host, even one marked read.",
       "computers": [
         { "computer": "dev-box", "networkMode": "limited", "allowedHosts": ["api.anthropic.com", "index.crates.io", "static.crates.io"], "readHosts": ["api.anthropic.com"] },
         { "computer": "try-bun", "networkMode": "open", "allowedHosts": [], "readHosts": [] },
-        { "computer": "scratch", "networkMode": "closed", "allowedHosts": [], "readHosts": [] },
+        { "computer": "scratch", "networkMode": "closed", "allowedHosts": [], "readHosts": ["pypi.org"] },
         { "computer": "fix-auth", "networkMode": "limited", "allowedHosts": ["api.anthropic.com", "index.crates.io", "static.crates.io", "github.com"], "readHosts": ["api.anthropic.com", "github.com", "api.github.com"] }
       ],
       "attach": [
