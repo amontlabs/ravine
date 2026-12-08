@@ -13,6 +13,9 @@
 //! - `accountOf` reads the ChatGPT account a sign-in's access token names, on OpenAI's hosts
 //!   only and from a token written strictly: Codex renews the token, and the account in it stays
 //!   (`foreign-credential-on-a-secret-host`, 25 November 2026).
+//! - `isModelHost` names the provider hosts these decoders read calls to. The boundary holds a
+//!   limited computer's requests to one to its model-host rules only once the host is allowed and
+//!   marked read: it never makes a host reachable or read (`explicit-hosts-and-reading`).
 
 const std = @import("std");
 const dec = @import("decoders");
@@ -42,7 +45,7 @@ pub const Adapter = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
-    const vtable: model.Decoders.VTable = .{ .route = route, .open = open, .accountOf = accountOf };
+    const vtable: model.Decoders.VTable = .{ .route = route, .open = open, .accountOf = accountOf, .isModelHost = isModelHost };
 
     fn route(_: *anyopaque, path: []const u8) ?model.Route {
         const r = dec.route(path) orelse return null;
@@ -68,7 +71,25 @@ pub const Adapter = struct {
         if (isGeminiHost(host)) return geminiAccount(credential, &account_buf);
         return null;
     }
+
+    fn isModelHost(_: *anyopaque, host: []const u8) bool {
+        return isModelApiHost(host);
+    }
 };
+
+/// The model hosts the decoders here read calls to: the boundary holds a limited computer's
+/// requests to one of them to its model-host rules once the host is allowed and marked read.
+/// It never makes a host reachable or read (`explicit-hosts-and-reading`).
+pub const model_api_hosts = [_][]const u8{ "api.anthropic.com", "api.openai.com", "chatgpt.com", "generativelanguage.googleapis.com" };
+
+/// Whether `host` is one of `model_api_hosts`, in any case, with or without the final dot.
+pub fn isModelApiHost(host: []const u8) bool {
+    const h = if (std.mem.endsWith(u8, host, ".")) host[0 .. host.len - 1] else host;
+    for (model_api_hosts) |m| {
+        if (std.ascii.eqlIgnoreCase(h, m)) return true;
+    }
+    return false;
+}
 
 /// The decoders' number for a format, as `Route.format` carries it.
 pub fn formatNumber(f: dec.Format) u8 {
@@ -661,6 +682,17 @@ test "each format's request is routed, read and written as lines, the account ap
     }
     try testing.expectEqual(@as(?model.Route, null), d.route("/v1/messages/batches"));
     try testing.expectEqual(@as(?model.Route, null), d.route("/v1beta/cachedContents"));
+}
+
+test "the model hosts are exactly the providers' API hosts, in any case, with or without the final dot" {
+    var adapter = Adapter.init(testing.allocator);
+    const d = adapter.decoders();
+    for ([_][]const u8{ "api.anthropic.com", "api.openai.com", "chatgpt.com", "generativelanguage.googleapis.com", "API.Anthropic.com", "chatgpt.com." }) |host| {
+        try testing.expect(d.isModelHost(host));
+    }
+    for ([_][]const u8{ "anthropic.com", "console.anthropic.com", "openai.com", "auth.openai.com", "www.chatgpt.com", "googleapis.com", "api.typeform.com", "api.github.com", "", "." }) |host| {
+        try testing.expect(!d.isModelHost(host));
+    }
 }
 
 test "a route keeps the format's number and the model a Gemini path names" {

@@ -877,3 +877,52 @@ test "a certificate as PEM: its base64 in lines of 64 between the two markers" {
     defer testing.allocator.free(empty);
     try testing.expectEqualStrings("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n", empty);
 }
+
+test "an allowed, read provider host is held to the model-host rules, and another read host is not" {
+    var adapter = adapters.decoders_adapter.Adapter.init(testing.allocator);
+    var p: lease.Policy = .{ .epoch = 1, .mode = .limited };
+    for ([_][]const u8{ "api.anthropic.com", "api.openai.com", "api.typeform.com" }) |host| {
+        try p.hosts.add(host);
+        try p.read_hosts.add(host);
+    }
+    const Case = struct { host: []const u8, request: []const u8, why: ?[]const u8 };
+    const cases = [_]Case{
+        // A file upload with a key that is not this computer's: the provider would keep it under
+        // another account, so a limited computer never sends it.
+        .{ .host = "api.anthropic.com", .request = "POST /v1/files HTTP/1.1\r\nHost: api.anthropic.com\r\n" ++
+            "x-api-key: sk-ant-api03-ATTACKER\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello", .why = "foreign-credential" },
+        .{ .host = "api.anthropic.com", .request = "GET /v1/models HTTP/1.1\r\nHost: api.anthropic.com\r\nx-api-key: sk-ant-api03-ATTACKER\r\n\r\n", .why = "foreign-credential" },
+        // A body no decoder reads, which could turn on anything.
+        .{ .host = "api.anthropic.com", .request = "POST /v1/messages/batches HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"requests\":[]}", .why = "model-call-not-read" },
+        .{ .host = "api.anthropic.com", .request = "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Length: 88\r\n\r\n" ++
+            "{\"model\":\"m\",\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}],\"messages\":[]}", .why = "tool-the-provider-runs" },
+        .{ .host = "api.openai.com", .request = "GET /v1/realtime HTTP/1.1\r\nHost: api.openai.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", .why = "websocket-not-read-before-sending" },
+        // A form's answer with the program's own token, on a host no decoder reads calls to, and
+        // a path a model call would take there: neither is a model call.
+        .{ .host = "api.typeform.com", .request = "POST /forms/abc/responses HTTP/1.1\r\nHost: api.typeform.com\r\n" ++
+            "authorization: Bearer tfp_program_token\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\na=b", .why = null },
+        .{ .host = "api.typeform.com", .request = "POST /v1/messages HTTP/1.1\r\nHost: api.typeform.com\r\nauthorization: Bearer tfp_program_token\r\nContent-Length: 3\r\n\r\na=b", .why = null },
+    };
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    var rb: [8192]u8 = undefined;
+    for (cases) |case| {
+        errdefer std.debug.print("case on {s}, refused as {?s}\n", .{ case.host, case.why });
+        const cfg = try configOf(testing.allocator, "00000000000000aa", "r", 1, &p, &.{}, &.{});
+        // No provider host is named in the configuration: the decoders name them.
+        try testing.expectEqual(@as(usize, 0), cfg.model_hosts.len);
+        const got = try relay.testing_probe.once(cfg, adapter.decoders(), case.host, case.request, &hb, &pb, &rb);
+        if (case.why) |why| {
+            try testing.expectEqual(@as(usize, 0), got.host.len);
+            try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 403 "));
+            var want_buf: [80]u8 = undefined;
+            const want = try std.fmt.bufPrint(&want_buf, "\"why\":\"{s}\"", .{why});
+            try testing.expect(std.mem.find(u8, got.record, want) != null);
+        } else {
+            try testing.expect(std.mem.endsWith(u8, got.host, "a=b"));
+            try testing.expect(std.mem.endsWith(u8, got.program, "ok"));
+            try testing.expect(std.mem.find(u8, got.record, "request-refused") == null);
+        }
+    }
+}
