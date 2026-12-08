@@ -297,7 +297,8 @@ enum DesignCopy {
     enum Hosts {
         static let title = "Hosts"
         static let readColumn = "Read traffic"
-        static let readToggle = "Read traffic on"
+        static let readToggle = "Read traffic for"
+        static let readClosed = "Closed: no traffic to read"
         static let notAllowed = "not allowed"
         static let allow = "Allow"
         static let allowHost = "Allow host"

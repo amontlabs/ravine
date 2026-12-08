@@ -117,6 +117,13 @@ export function renderGeometryJs(geometry) {
   );
 }
 
+export function renderScenariosJs(scenarios) {
+  return (
+    JS_HEADER +
+    `window.RAVINE_SCENARIOS = Object.freeze(${JSON.stringify(scenarios, null, 2)});\n`
+  );
+}
+
 export function renderCopyJs(copy) {
   return (
     JS_HEADER +
@@ -397,6 +404,7 @@ export function buildOutputs(root = REPO_ROOT) {
   const tokens = readJson('design/tokens.json');
   const geometry = readJson('design/geometry.json');
   const copy = readJson('design/copy.json');
+  const scenarios = readJson('design/fixtures/scenarios.json');
   validateDesign(tokens, geometry, copy);
 
   return [
@@ -411,6 +419,10 @@ export function buildOutputs(root = REPO_ROOT) {
     {
       rel: 'design/workbench/generated/copy.js',
       content: renderCopyJs(copy),
+    },
+    {
+      rel: 'design/workbench/generated/scenarios.js',
+      content: renderScenariosJs(scenarios),
     },
     {
       rel: 'app/Sources/RavineAppUI/DesignSystem/GeneratedDesign.swift',

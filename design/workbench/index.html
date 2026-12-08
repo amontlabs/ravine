@@ -348,6 +348,8 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
 .tg[aria-checked="true"]::after{transform:translateX(10px);background:var(--inv-ink)}
 .tg:hover::after{background:var(--e4)}
 .tg[aria-checked="true"]:hover::after{background:var(--inv-ink)}
+.tg:disabled{opacity:.4;cursor:default}
+.tg:disabled:not([aria-checked="true"]):hover::after{background:var(--e3)}
 .tgw{width:26px;height:16px;display:inline-flex;align-items:center;justify-content:center;flex:none}
 .hr .xs{width:22px;flex:none}
 .hr .na{font:11px var(--mono);color:var(--amber);white-space:nowrap}
@@ -573,6 +575,7 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
     <button class="b" data-sc="4"><span class="n">4</span>Boundary<span class="long"> &amp; Secrets</span></button>
     <button class="b" data-sc="5"><span class="n">5</span>Scale<span class="long"> · 12 Peers · 50k</span></button>
     <button class="b" data-sc="6"><span class="n">6</span>Edge<span class="long"> States</span></button>
+    <button class="b" data-sc="7"><span class="n">7</span>Hosts<span class="long"> &amp; Reading</span></button>
   </div>
   <div class="g" id="hz-edge" hidden><span class="lb">Edge</span>
     <button class="b" data-edge="behind">Recorder behind</button>
@@ -628,10 +631,13 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
 </div>
 <script src="./generated/geometry.js"></script>
 <script src="./generated/copy.js"></script>
+<script src="./generated/scenarios.js"></script>
 <script>
 'use strict';
 const G = window.RAVINE_GEOMETRY;
 const CP = window.RAVINE_COPY;
+// `design/fixtures/scenarios.json`, shared with the Swift tests.
+const SCENARIO = id => window.RAVINE_SCENARIOS.scenarios.find(x => x.id === id);
 /* ============================================================================================
    Ravine Design Workbench. Consumes generated/tokens.css, geometry.js and copy.js from
    design/*.json (synced with native Swift via tools/design/sync.mjs).
@@ -895,6 +901,11 @@ function genLines(d, now) {
 function buildWorld(sc) {
   const now = H(14, 32, 0);
   let defs = baseDefs();
+  // Hosts & Reading: each computer's mode and host lists as the shared fixture has them.
+  if (sc === 7) for (const f of SCENARIO('hosts-and-reading').computers) {
+    const d = defs.find(x => x.id === f.computer);
+    if (d) { d.mode = f.networkMode; d.hosts = { allowed: f.allowedHosts.slice(), read: f.readHosts.slice() }; }
+  }
   if (sc === 5) {
     defs = defs.concat(scaleDefs());
     const db = defs.find(d => d.id === 'dev-box');
@@ -2885,17 +2896,17 @@ function boundaryHTML(cid) {
   const busy = k => S.busy[k];
   // One list: every host allowed or read. Allowing counts only in limited mode; reading is off
   // unless the host is marked read, in every mode.
-  const listed = hostList(c);
+  const listed = hostList(c), closed = c.mode === 'closed';
   const rows = listed.map(h => {
     const ok = c.hosts.allowed.includes(h), rd = c.hosts.read.includes(h), rk = 'read:' + cid + ':' + h;
     const na = c.mode === 'limited' && !ok
       ? `<span class="na">${HOSTS.notAllowed}</span>${busy('allow:' + cid + ':' + h) ? spinX : `<button class="btn sm" data-act="allow-seen" data-host="${esc(h)}" data-mut>${HOSTS.allow}</button>`}` : '';
     const tg = busy(rk) ? `<span class="tgw" title="${esc(busy(rk))}"><span class="spin"></span></span>`
-      : `<button class="tg" role="switch" aria-checked="${rd}" data-act="read-tg" data-host="${esc(h)}" data-mut title="${HOSTS.readColumn}" aria-label="${HOSTS.readToggle} ${esc(h)}"></button>`;
+      : `<button class="tg" role="switch" aria-checked="${rd}" data-act="read-tg" data-host="${esc(h)}" data-mut title="${closed ? HOSTS.readClosed : HOSTS.readColumn}" aria-label="${HOSTS.readToggle} ${esc(h)}"${closed ? ' disabled' : ''}></button>`;
     const x = !ok ? '<span class="xs"></span>' : busy('revoke:' + cid + ':' + h) ? spinX : `<button class="x" data-act="revoke" data-host="${esc(h)}" data-mut title="Revoke ${esc(h)}" aria-label="Revoke ${esc(h)}">${ic('x', 's12')}</button>`;
     return `<div class="hr${lit(h)}" data-host="${esc(h)}"><span class="h">${esc(h)}</span>${na}${tg}${x}</div>`;
   }).join('');
-  const gh = w.ghostRows.filter(g => (g.kind === 'allow' || g.kind === 'read') && !listed.includes(g.host)).map(g => `<div class="hr ghost"><span class="h">${esc(g.host)}</span>${ghostStat(g.kind === 'read' ? PROGRESS.read : PROGRESS.allow)}</div>`).join('');
+  const gh = w.ghostRows.filter(g => (g.kind === 'allow' || g.kind === 'read' || g.kind === 'unread') && !listed.includes(g.host)).map(g => `<div class="hr ghost"><span class="h">${esc(g.host)}</span>${ghostStat(g.kind === 'read' ? PROGRESS.read : g.kind === 'unread' ? PROGRESS.unread : PROGRESS.allow)}</div>`).join('');
   const none = rows || gh ? '' : `<div class="note" style="color:var(--ink3)">${c.mode === 'limited' ? HOSTS.emptyLimited : HOSTS.empty}</div>`;
   const addRead = c.mode === 'open';
   const seen = seenHosts(c).map(e => {
@@ -3446,11 +3457,16 @@ function readTyped(cid, raw) {
 function setRead(cid, host, on, hid, done) {
   const c = comp(cid), k = 'read:' + cid + ':' + host; if (!c || !guard() || S.busy[k]) return false;
   if (on === c.hosts.read.includes(host)) { done && done(true); return true; }
-  S.busy[k] = on ? PROGRESS.read : PROGRESS.unread; if (hid) S.busy[hid] = S.busy[k]; renderDock(); if (S.view === 'overview') renderHistory();
+  const w = ws(cid), g = on ? null : { kind: 'unread', host };
+  S.busy[k] = on ? PROGRESS.read : PROGRESS.unread; if (hid) S.busy[hid] = S.busy[k];
+  // A narrowing is in force from the call on: the host leaves the read list at once, and shows
+  // as a pending row until the helper confirms.
+  if (!on) { c.hosts.read = c.hosts.read.filter(h => h !== host); w.ghostRows.push(g); appendLine(cid, 'control', { action: 'unread_host', host, by: 'you' }); }
+  renderDock(); if (S.view === 'overview') renderHistory();
   later(on ? ENGINE_MS : ENGINE_MS - 150, () => {
     delete S.busy[k]; if (hid) delete S.busy[hid];
-    c.hosts.read = on ? [...c.hosts.read, host] : c.hosts.read.filter(h => h !== host);
-    appendLine(cid, 'control', { action: on ? 'read_host' : 'unread_host', host, by: 'you' });
+    if (on) { c.hosts.read = [...c.hosts.read, host]; appendLine(cid, 'control', { action: 'read_host', host, by: 'you' }); }
+    else w.ghostRows = w.ghostRows.filter(x => x !== g);
     renderDock(); done && done(true);
   });
   return true;
@@ -3488,13 +3504,19 @@ const ENV_RE = /^[A-Z_][A-Z0-9_]*$/;
 // rest, so nothing after it is turned on; nothing unticked is turned on at all.
 function attachSecret(cid, name, env, err, key) {
   env = (env || '').trim();
+  // Checked as the engine checks the attach, before anything is sent: a refused attach allows
+  // and reads nothing.
+  const sec = name && S.W.secrets.find(x => x.name === name);
   if (!name) return err('Refused: pick a secret');
+  if (!sec) return err('Refused: secret not found');
   if (!cid || !comp(cid)) return err('Refused: pick a computer');
+  if (comp(cid).state === 'settingUp' || comp(cid).state === 'dropping') return err(`Refused: ${esc(cid)} is being set up or dropped`);
+  if (sec.attached.some(a => a.cid === cid) || S.ui.attGhosts.some(g => g.cid === cid && g.name === name)) return err(`Refused: already attached to ${esc(cid)}`);
   if (!env) return err('Refused: ENV_VAR is empty');
-  if (!ENV_RE.test(env)) return err(`Refused: ENV_VAR uses A–Z, 0–9 and _ <span class="m">${esc(env)}</span>`);
+  if (env.length > 63 || !ENV_RE.test(env)) return err(`Refused: ENV_VAR uses A–Z, 0–9 and _ <span class="m">${esc(env)}</span>`);
   if (attOf(cid).some(a => a.env === env) || S.ui.attGhosts.some(g => g.cid === cid && g.env === env)) return err(`Refused: ${esc(env)} is taken on ${esc(cid)}`);
   if (!guard()) return err(OFFLINE_REFUSAL);
-  const sec = S.W.secrets.find(x => x.name === name), n = sec ? needsOf(cid, sec) : { allow: [], read: [] }, o = (key && S.ui.needs[key]) || {};
+  const n = needsOf(cid, sec), o = (key && S.ui.needs[key]) || {};
   const steps = [...(o.allow ? n.allow.map(h => ['allow', h]) : []), ...(o.read ? n.read.map(h => ['read', h]) : [])];
   if (key) delete S.ui.needs[key];
   const g = { cid, name, env, step: null }; S.ui.attGhosts.push(g); err(null);
@@ -3937,6 +3959,15 @@ function setScenario(n) {
     const d = netData('fix-auth'); const i = d.findIndex(e => e.host.startsWith('api.anthropic.com')); w.sel.network = Math.max(0, i); w.lit = 'api.anthropic.com';
   }
   if (n === 6) { S.view = 'computer'; S.cid = 'fix-auth'; }
+  if (n === 7) {
+    S.view = 'computer'; S.cid = 'dev-box'; const w = ws('dev-box'); w.dock = 'boundary'; w.attPick = 'stripe';
+    // What each attach of the fixture needs is what the attach form offers.
+    for (const a of SCENARIO('hosts-and-reading').attach) {
+      const n = needsOf(a.computer, S.W.secrets.find(x => x.name === a.secret));
+      const same = (x, y) => x.length === y.length && x.every((h, i) => h === y[i]);
+      if (!same(n.read, a.needsRead) || !same(n.allow, a.needsAllow) || n.closed !== a.closed) console.error('hosts-and-reading: attach of', a.secret, 'to', a.computer, 'needs', n);
+    }
+  }
   syncHarness(); renderAll(); focusList();
 }
 function applySize() {
@@ -3982,7 +4013,7 @@ function boot() {
   setBreakpoints(winEl(), winEl().offsetWidth);
   const sc = +(new URLSearchParams(location.search).get('sc') || 1), th = new URLSearchParams(location.search).get('theme');
   if (th === 'light' || th === 'dark') { S.theme = th; document.documentElement.dataset.theme = th; readTheme(); }
-  setScenario(sc >= 1 && sc <= 6 ? sc : 1);
+  setScenario(sc >= 1 && sc <= 7 ? sc : 1);
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { SP.statKey = ''; OV.statKey = ''; if (S.view === 'computer') spDraw(); else drawOverview(); });
 }
 window.RAVINE = { S, setScenario, fireBurst, fireDeny, fireGap, escUnwind, comp, ws, REC, AP, SP, OV, openReceipt, openComputer, lineageMarks, get VL() { return VL; } };

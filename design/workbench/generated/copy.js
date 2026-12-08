@@ -44,7 +44,8 @@ window.RAVINE_COPY = Object.freeze({
   "hosts": {
     "title": "Hosts",
     "readColumn": "Read traffic",
-    "readToggle": "Read traffic on",
+    "readToggle": "Read traffic for",
+    "readClosed": "Closed: no traffic to read",
     "notAllowed": "not allowed",
     "allow": "Allow",
     "allowHost": "Allow host",
