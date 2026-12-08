@@ -52,3 +52,17 @@ right, in 0.06 ms per request at the median.
   SQL inside POST bodies (the core reason for `operation-of-a-request`), shipping REST method, path
   and query matching as the first parser right after MVP closes the immediate per-endpoint rule gap
   while keeping the rule schema ready for GraphQL, AWS, MCP, Git and SQL parsers next.
+- Path, host and SQL parser lessons (8 December 2026, from
+  [`research/2026-12-08-iron-proxy-audit/README.md`](../../../research/2026-12-08-iron-proxy-audit/README.md)):
+  - Before REST path and method rules ship, reject path traversal and parser-divergence forms at the
+    boundary: `.` and `..` segments, `..\` (IIS/ASP.NET), `..;` and non-dot `;` path parameters
+    (Tomcat/Jetty/Spring), `//` duplicate slashes, opaque request targets, non-ASCII hosts (blocking
+    Unicode case-folding such as Turkish `İ` to `i`), trailing dots on hosts, and `%` IPv6 zone IDs,
+    while preserving `%2F` in forwarded paths.
+  - For PostgreSQL wire or HTTPS SQL classifiers: pin lexer-affecting session settings
+    (`standard_conforming_strings = on`, `client_encoding = UTF8`, rejecting `SET NAMES`,
+    `RESET ALL`, `DISCARD ALL`), reject `set_config`, `pg_settings` writes/views/rules,
+    callback-binding DDL (`CREATE AGGREGATE`, operators, casts, FDWs, event triggers), `DO` blocks,
+    opaque SQL-executing functions (`query_to_xml*`, `ts_stat`, `ts_rewrite`, `tablefunc`, `dblink*`,
+    `pg_background_*`, `pg_cron`), and recursively classify SQL-standard `BEGIN ATOMIC` routine
+    bodies (which `iron-proxy` `v0.62.0` missed).

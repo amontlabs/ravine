@@ -500,12 +500,7 @@ pub fn pemOf(gpa: std.mem.Allocator, der: []const u8) error{OutOfMemory}![]u8 {
 fn freeShared(gpa: std.mem.Allocator, s: *relay.Shared) void {
     s.policies.deinit();
     s.authority.deinit(gpa);
-    for (s.leaves.items) |leaf| {
-        gpa.free(leaf.der);
-        // A replaced certificate shares its host's name with the one that took its place.
-        if (leaf.made != std.math.minInt(i64)) gpa.free(leaf.host);
-    }
-    s.leaves.deinit(gpa);
+    s.deinitLeaves();
     boundary.tls.stls_ctx_free(s.server_ctx);
     boundary.tls.stls_ctx_free(s.client_ctx);
     gpa.destroy(s);

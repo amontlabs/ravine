@@ -126,3 +126,31 @@ The options for this entry:
   how near the session keys were. The limit above still holds and is still stated.
 - End SSH at the boundary (the second option of the choice). It sees what a session does, but not
   who drives it either, and it costs an SSH server and client in the boundary.
+
+## Challenge from `iron-proxy` (8 December 2026)
+
+An agent's part, 8 December 2026, from
+[`research/2026-12-08-iron-proxy-audit/README.md`](../../../research/2026-12-08-iron-proxy-audit/README.md).
+This entry recommends against ending SSH at the boundary mainly because of the cost of an SSH
+server and client there. `paradigmxyz/iron-proxy` (`v0.62.0`, `78b5833`, `internal/sshproxy/`)
+shows that a terminating SSH credential proxy restricted to non-interactive `exec`, `sftp`, and
+`signal` fits in ~460 lines on stock `x/crypto/ssh` and closes concrete gaps the boundary SSH agent
+leaves open:
+
+- **Concrete case:** an agent running `ssh -L 5432:internal-db:5432 bastion` or
+  `ssh deploy@prod "kubectl delete ..."` through the boundary SSH agent gets an opaque encrypted
+  tunnel after signing. Ravine cannot record the `exec` command, cannot deterministically block
+  `-L`/`-R` port forwarding or `shell`/`pty-req` channels (relying only on the post-signature timing
+  deadline above), and cannot cut individual channels.
+- **Mechanisms worth borrowing if Ravine ends SSH for non-Git hosts:** verify client proof of
+  possession before authorizing or dialing upstream (`VerifiedPublicKeyCallback` vs unsigned
+  `PublicKeyCallback`), renew leases on a short cadence with an immutable-grant check and a hard
+  expiry timer, pin host keys while excluding SHA-1 `ssh-rsa` (`rsa-sha2-512`/`rsa-sha2-256` only),
+  allow only `session` channels with `exec`/`sftp`/`signal`, hold a lock across forwarding a
+  session request and sending its reply so fast-exiting commands do not close the downstream channel
+  before OpenSSH receives the `exec` reply (`#332`), and run bidirectional `keepalive@openssh.com`
+  probes.
+
+For polarzero to weigh when ruling on `ssh-keys`: keep Git-over-HTTPS rewriting for Git hosts, and
+consider a small terminating `exec` + `sftp` SSH proxy at the boundary alongside or in place of the
+SSH agent + timing deadline for non-Git SSH hosts.

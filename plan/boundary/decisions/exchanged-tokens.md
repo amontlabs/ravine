@@ -61,3 +61,21 @@ against `google-auth`, `azure-identity` and `msal` with stand-ins for the two cl
 - Google's refresh answer carries an ID token too. It is a JWT, so its placeholder must be one:
   the real header and claims, with another signature.
 
+## Lessons from `iron-proxy` (8 December 2026)
+
+An agent's part, 8 December 2026, from
+[`research/2026-12-08-iron-proxy-audit/README.md`](../../../research/2026-12-08-iron-proxy-audit/README.md).
+`paradigmxyz/iron-proxy` (`v0.62.0`, `78b5833`) handles token endpoints with a dedicated stub
+outcome (`ActionStub`, distinct from a denial in the audit record) across four OAuth grants
+(`refresh_token`, `client_credentials`, `password`, and RFC 7523 `jwt_bearer`), plus extra secret
+headers on the token POST (`token_endpoint_headers`) and a length-prefixed BLAKE3 digest over the
+resolved credentials so the cached token source rebuilds when backing secrets rotate. Its `gcpjwt`
+helper also inspects `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` bodies to tell
+access-token exchanges apart from OIDC ID-token (`target_audience`) exchanges hitting the same
+`oauth2.googleapis.com/token` path.
+
+Three pitfalls found in `iron-proxy`'s code to avoid when Ravine builds this: never tie the cached
+token refresher to the first HTTP request's cancelable context (`oauth/grant.go` cancels on request
+completion and breaks the first post-expiry refresh), match stubbed endpoints by exact scheme, host,
+port, method and path (normalized ASCII lowercase), and keep Ravine's response scrubbing active on
+every host receiving minted tokens.

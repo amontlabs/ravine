@@ -39,3 +39,20 @@ Recommended: host command resolution first (borrowed from Docker Sandboxes'
 `sbx secret set --command`), with direct store references optional on top. Caching TTL, refresh on
 401, and how the engine signs in to a store on a host nobody sits at are details settled when it is
 built.
+
+## Caching and field extraction from `iron-proxy` (8 December 2026)
+
+An agent's part, 8 December 2026, from
+[`research/2026-12-08-iron-proxy-audit/README.md`](../../../research/2026-12-08-iron-proxy-audit/README.md).
+`paradigmxyz/iron-proxy` (`v0.62.0`, `78b5833`, `internal/transform/secrets/resolver.go`) gives three
+caching details worth adopting when this is built:
+
+- Keep `failure_ttl` (default 1 minute) separate from success `ttl` so a transient store failure is
+  not pinned for a long success TTL.
+- After a first successful load, serve the cached value on a refresh error and back off the next
+  retry by `ttl / 2` so a brief store outage does not break running tasks.
+- Detach the store fetch timeout from the calling request's cancellation so one aborted request does
+  not poison the failure cache (while still letting other waiters cancel their own wait, avoiding
+  `iron-proxy`'s single mutex held across the 30-second fetch).
+- Offer a composable `json_key` extractor across every source, including the host command resolver,
+  so one JSON secret or CLI output can supply individual fields cleanly.
