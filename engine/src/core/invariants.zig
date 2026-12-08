@@ -864,6 +864,7 @@ fn checkMarks(state: *const State) InvariantError!void {
         if (c.id != m.id) return error.MarkMismatch;
         if (m.done_max > c.policy_epoch) return error.EpochAhead;
         if (m.whole > c.policy_epoch) return error.EpochAhead;
+        if (m.last_narrowing > c.policy_epoch) return error.EpochAhead;
         // No helper generation is ahead of the last one given out.
         if (c.helper_gen > m.last_helper_gen) return error.EpochAhead;
         for (m.failed.constSlice(), 0..) |f, i| {
@@ -1118,6 +1119,7 @@ pub const Planted = enum {
     restore_of_a_failed_checkpoint,
     restore_of_a_checkpoint_being_made,
     acked_past_the_policy,
+    narrowing_past_the_policy,
     operation_of_a_policy_not_asked,
     link_of_a_stopped_computer,
     port_open_on_a_stopped_computer,
@@ -1156,7 +1158,7 @@ pub fn caughtAs(fault: Planted) InvariantError {
         .fork_with_no_parent, .setup_with_a_parent, .fork_of_itself, .two_forks_of_each_other => error.ParentCheckpointWrong,
         .fork_made_from_another_source, .fork_made_from_another_checkpoint => error.ComputerHeldWrongly,
         .restore_of_a_failed_checkpoint, .restore_of_a_checkpoint_being_made, .restore_of_its_own_save_being_taken => error.CheckpointUnusable,
-        .acked_past_the_policy, .operation_of_a_policy_not_asked => error.EpochAhead,
+        .acked_past_the_policy, .narrowing_past_the_policy, .operation_of_a_policy_not_asked => error.EpochAhead,
         .link_of_a_stopped_computer, .port_open_on_a_stopped_computer, .link_of_a_closed_computer => error.RunOutlived,
         .secret_without_its_digest => error.DigestMismatch,
         .computer_without_its_mark => error.MarkMismatch,
@@ -1455,6 +1457,7 @@ pub fn plant(state: *State, fault: Planted) void {
             operations[0].work = .{ .restore = .{ .computer = computers[1].id, .checkpoint = save, .before = .stopped, .save = .{ .checkpoint = save, .taken = false }, .helper_gen = 1 } };
         },
         .acked_past_the_policy => computers[0].acked_epoch = computers[0].policy_epoch + 1,
+        .narrowing_past_the_policy => state.computer_marks.items[0].last_narrowing = computers[0].policy_epoch + 1,
         .operation_of_a_policy_not_asked => operations[2].work.allow_host.epoch = computers[0].policy_epoch + 1,
         .link_of_a_stopped_computer => state.links.items[0].computer = computers[2].id,
         .port_open_on_a_stopped_computer => ports[0].computer = computers[2].id,

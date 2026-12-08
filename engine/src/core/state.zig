@@ -107,9 +107,18 @@ pub const ComputerMark = struct {
     /// The last helper generation given out for the computer: never given again, even by a swap
     /// that failed, so what a helper says is always of one generation alone.
     last_helper_gen: u32,
+    /// The number of the last narrowing of the computer's policy asked for. A widening numbered
+    /// below it was asked before it, and the narrowing's policy, built from the computer's hosts,
+    /// left it out: it is never taken in.
+    last_narrowing: u64,
 
     pub fn init(id: ids.ComputerId) ComputerMark {
-        return .{ .id = id, .done_max = 0, .whole = 0, .failed = .{}, .failed_beyond = null, .helper_exited = false, .swap_exited = false, .last_helper_gen = 0 };
+        return .{ .id = id, .done_max = 0, .whole = 0, .failed = .{}, .failed_beyond = null, .helper_exited = false, .swap_exited = false, .last_helper_gen = 0, .last_narrowing = 0 };
+    }
+
+    /// Whether a widening numbered `epoch` was passed by a narrowing asked after it.
+    pub fn passed(m: *const ComputerMark, epoch: u64) bool {
+        return m.last_narrowing > epoch;
     }
 
     /// Gives out the next helper generation.

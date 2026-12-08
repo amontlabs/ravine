@@ -321,9 +321,23 @@ pub fn outcomeOf(result: core.effects.DriverResult) moves.Outcome {
 /// What the core tells of how an operation ended, for what its driver said.
 /// How `op` ends once its driver answered `result` and it does not go on: as the answer says, but
 /// a bind one of whose tries gave up, whose last try failed, ends as one that gave up.
-fn endedAs(op: *const Operation, result: core.effects.DriverResult) api.OperationOutcome {
+fn endedAs(before: *const Before, op: *const Operation, result: core.effects.DriverResult) api.OperationOutcome {
+    // A widening a narrowing passed is not taken in, however its driver answered.
+    if (passedWidening(before, op)) return .{ .failed = .operation_under_way };
     if (endedMoved(op, outcomeOf(result)) != outcomeOf(result)) return .{ .failed = .outcome_unknown };
     return finishedAs(result);
+}
+
+/// Whether `op` widens a computer's policy and a narrowing asked after it passed it: the
+/// narrowing's policy left out what it adds.
+fn passedWidening(before: *const Before, op: *const Operation) bool {
+    const computer, const epoch = switch (op.work) {
+        .allow_host, .read_host => |*w| .{ w.change.computer, w.epoch },
+        .set_mode => |w| if (w.narrowing) return false else .{ w.change.computer, w.epoch },
+        else => return false,
+    };
+    const mark = markOfBefore(before, computer) orelse return false;
+    return mark.last_narrowing > epoch;
 }
 
 fn endedMoved(op: *const Operation, moved: moves.Outcome) moves.Outcome {
@@ -378,6 +392,9 @@ pub const Reach = struct {
     reply: bool = false,
     /// An operation ends with it, as its driver said.
     operation: bool = false,
+    /// A widening of a computer's policy ends with it, whatever its driver said, when a
+    /// narrowing asked after it passed it.
+    passed: bool = false,
     /// Validation refuses an input with it, before the core.
     validation: bool = false,
     /// Who gives it, when neither the core nor validation does.
@@ -402,7 +419,7 @@ pub const reach: std.EnumArray(api.ErrorCode, Reach) = .init(.{
     .disk_too_small = .{ .operation = true },
     .unknown_computer = .{ .reply = true },
     .invalid_state = .{ .reply = true },
-    .operation_under_way = .{ .reply = true },
+    .operation_under_way = .{ .reply = true, .passed = true },
     .computer_running = .{ .reply = true },
     .invalid_host = .{ .validation = true },
     .duplicate_secret_name = .{ .reply = true },
@@ -436,6 +453,8 @@ comptime {
             if (failure.code() == code) reported = true;
         }
         if (reported != reach.get(code).operation) @compileError("`" ++ @tagName(code) ++ "` is classed against what a driver may report");
+        // One failure ends a widening a narrowing passed, and no driver reports it.
+        if (reach.get(code).passed != (code == .operation_under_way)) @compileError("`" ++ @tagName(code) ++ "` is classed against the end of a widening passed");
     }
     // Validation refuses with exactly the failures its errors name.
     for (std.enums.values(api.ErrorCode)) |code| {
@@ -1091,7 +1110,7 @@ fn operationsStartAndFinishOnce(t: *const Transition, its_case: *bool) ?[]const 
                 if (!same.eql(?ids.ComputerId, &e.computer, &about)) return "an operation finished names another computer than the one it was about";
                 if (rowOf(&t.after.operations, e.op) != null) return "an operation that finished is still under way";
                 const result = resultOf(t) orelse return "an operation finished that no driver's result names";
-                const expected = endedAs(op, result);
+                const expected = endedAs(t.before, op, result);
                 if (!same.eql(api.OperationOutcome, &e.outcome, &expected)) return "an operation did not end as its driver said";
             },
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped => {},
@@ -1888,7 +1907,7 @@ fn failuresAreTheOnesClassed(t: *const Transition, its_case: *bool) ?[]const u8 
                 .done => {},
                 .failed => |code| {
                     its_case.* = true;
-                    if (!reach.get(code).operation) return "an operation ended with a failure no driver reports";
+                    if (!reach.get(code).operation and !reach.get(code).passed) return "an operation ended with a failure no driver reports";
                 },
             },
             .session_registered, .session_evicted, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => {},
@@ -3367,6 +3386,12 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
                 if (a.mode == .closed) c.run_ended = .{ .computer = a.computer, .ports = false };
             }
             c.policy_epoch = was.policy_epoch + 1;
+            // A narrowing is the last one asked of its computer from now on.
+            if (narrowing) {
+                var mark = markOfBefore(before, a.computer) orelse return null;
+                mark.last_narrowing = was.policy_epoch + 1;
+                c.mark = mark;
+            }
             c.started = .{ .set_mode = .{ .change = a, .epoch = was.policy_epoch + 1, .narrowing = narrowing } };
             return .{ .op = op };
         },
@@ -3385,6 +3410,12 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             c.computer = a.computer;
             c.host_revoked = &a.host;
             c.policy_epoch = was.policy_epoch + 1;
+            // A narrowing is the last one asked of its computer from now on.
+            {
+                var mark = markOfBefore(before, a.computer) orelse return null;
+                mark.last_narrowing = was.policy_epoch + 1;
+                c.mark = mark;
+            }
             c.started = .{ .revoke_host = .{ .change = a.*, .epoch = was.policy_epoch + 1, .narrowing = true } };
             return .{ .op = op };
         },
@@ -3404,6 +3435,12 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             c.computer = a.computer;
             c.host_unread = &a.host;
             c.policy_epoch = was.policy_epoch + 1;
+            // A narrowing is the last one asked of its computer from now on.
+            {
+                var mark = markOfBefore(before, a.computer) orelse return null;
+                mark.last_narrowing = was.policy_epoch + 1;
+                c.mark = mark;
+            }
             c.started = .{ .unread_host = .{ .change = a.*, .epoch = was.policy_epoch + 1, .narrowing = true } };
             return .{ .op = op };
         },
@@ -3426,6 +3463,12 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             c.computer = a.computer;
             c.detached = a;
             c.policy_epoch = was.policy_epoch + 1;
+            // A narrowing is the last one asked of its computer from now on.
+            {
+                var mark = markOfBefore(before, a.computer) orelse return null;
+                mark.last_narrowing = was.policy_epoch + 1;
+                c.mark = mark;
+            }
             c.started = .{ .detach_secret = .{ .change = a, .epoch = was.policy_epoch + 1, .narrowing = true } };
             return .{ .op = op };
         },
@@ -3680,7 +3723,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
         c.went_on = next;
         return c;
     }
-    var c: Change = .{ .ended = .{ .op = op.id, .outcome = endedAs(op, result), .computer = op.computer() } };
+    var c: Change = .{ .ended = .{ .op = op.id, .outcome = endedAs(before, op, result), .computer = op.computer() } };
     // The closes of its computer waiting to be asked again whose helper the end leaves behind
     // end with it.
     c.retires = op.holds();
@@ -3767,18 +3810,18 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
         },
         // A widening is in force once applied; a narrowing was from the call on.
         .set_mode => |w| {
-            if (done) if (rowOf(&before.computers, w.change.computer)) |was| {
+            if (done and !passedWidening(before, op)) if (rowOf(&before.computers, w.change.computer)) |was| {
                 if (was.network_mode != w.change.mode) c.network_mode = w.change.mode;
             };
             answeredPolicy(before, &c, op, w.change.computer, w.epoch, done);
         },
         .allow_host => |*w| {
-            if (done) c.host_allowed = &w.change.host;
+            if (done and !passedWidening(before, op)) c.host_allowed = &w.change.host;
             answeredPolicy(before, &c, op, w.change.computer, w.epoch, done);
         },
         .revoke_host => |*w| answeredPolicy(before, &c, op, w.change.computer, w.epoch, done),
         .read_host => |*w| {
-            if (done) c.host_read = &w.change.host;
+            if (done and !passedWidening(before, op)) c.host_read = &w.change.host;
             answeredPolicy(before, &c, op, w.change.computer, w.epoch, done);
         },
         .unread_host => |*w| answeredPolicy(before, &c, op, w.change.computer, w.epoch, done),

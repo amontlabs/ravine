@@ -545,6 +545,19 @@ fn pendingPolicyWidening(state: *const State, computer: ids.ComputerId) bool {
     return false;
 }
 
+/// Whether `work` widens a computer's policy and a narrowing asked after it passed it: the
+/// narrowing's policy left out what the widening adds, so it is never taken in
+/// (`ComputerMark.last_narrowing`).
+fn passedWidening(state: *State, work: *const Work) bool {
+    const computer, const epoch = switch (work.*) {
+        .allow_host, .read_host => |*w| .{ w.change.computer, w.epoch },
+        .set_mode => |w| if (w.narrowing) return false else .{ w.change.computer, w.epoch },
+        .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => return false,
+        .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => return false,
+    };
+    return markOf(state, computer).passed(epoch);
+}
+
 fn pendingMode(state: *const State, computer: ids.ComputerId) bool {
     for (state.operations.constSlice()) |*op| {
         switch (state_mod.touches(&op.work)) {
@@ -751,6 +764,7 @@ fn setMode(ctx: *Ctx, a: api.SetMode) Error!api.Reply {
         }
     }
     const epoch = try nextEpoch(ctx, a.computer);
+    if (narrowing) markOf(ctx.state, a.computer).last_narrowing = epoch;
     const op = try startOperation(ctx, .{ .set_mode = .{ .change = a, .epoch = epoch, .narrowing = narrowing } });
     return accept(.{ .op = op });
 }
@@ -812,6 +826,7 @@ fn unreadHost(ctx: *Ctx, a: *const api.HostChange) Error!api.Reply {
     c.read_hosts.orderedRemove(at);
     try emit(ctx, .{ .host_unread = a.* });
     const epoch = try nextEpoch(ctx, a.computer);
+    markOf(ctx.state, a.computer).last_narrowing = epoch;
     const op = try startOperation(ctx, .{ .unread_host = .{ .change = a.*, .epoch = epoch, .narrowing = true } });
     return accept(.{ .op = op });
 }
@@ -826,6 +841,7 @@ fn revokeHost(ctx: *Ctx, a: *const api.HostChange) Error!api.Reply {
     c.hosts.orderedRemove(at);
     try emit(ctx, .{ .host_revoked = a.* });
     const epoch = try nextEpoch(ctx, a.computer);
+    markOf(ctx.state, a.computer).last_narrowing = epoch;
     const op = try startOperation(ctx, .{ .revoke_host = .{ .change = a.*, .epoch = epoch, .narrowing = true } });
     return accept(.{ .op = op });
 }
@@ -890,6 +906,7 @@ fn detachSecret(ctx: *Ctx, a: api.Detach) Error!api.Reply {
     state.attachments.orderedRemove(at);
     try emit(ctx, .{ .secret_detached = a });
     const epoch = try nextEpoch(ctx, a.computer);
+    markOf(ctx.state, a.computer).last_narrowing = epoch;
     const op = try startOperation(ctx, .{ .detach_secret = .{ .change = a, .epoch = epoch, .narrowing = true } });
     return accept(.{ .op = op });
 }
@@ -1260,6 +1277,8 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => {},
         }
+        // A widening a narrowing passed is not taken in, however its driver answered.
+        if (passedWidening(state, &state.operations.items[i].work)) finished = .{ .failed = .operation_under_way };
         try endOperation(ctx, i, ending, finished);
     } else {
         // A result for an effect no longer under way changes nothing: a driver may answer
@@ -1638,7 +1657,7 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
         .set_mode => |w| switch (outcome) {
             .done => {
                 const c = rowOf(&state.computers, w.change.computer);
-                if (c.network_mode != w.change.mode) {
+                if (!markOf(state, w.change.computer).passed(w.epoch) and c.network_mode != w.change.mode) {
                     c.network_mode = w.change.mode;
                     try emit(ctx, .{ .network_mode = w.change });
                 }
@@ -1650,9 +1669,12 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
             .done => {
                 const c = rowOf(&state.computers, w.change.computer);
                 std.debug.assert(hostIndex(c, &w.change.host) == null);
-                // Room was kept when the call was accepted.
-                c.hosts.appendAssumeCapacity(w.change.host);
-                try emit(ctx, .{ .host_allowed = w.change });
+                // Room was kept when the call was accepted. A narrowing that passed it applied a
+                // policy without the host after it: the host stays out.
+                if (!markOf(state, w.change.computer).passed(w.epoch)) {
+                    c.hosts.appendAssumeCapacity(w.change.host);
+                    try emit(ctx, .{ .host_allowed = w.change });
+                }
                 try policyAnswered(ctx, w.change.computer, w.epoch, true);
             },
             .failed, .gave_up => try policyAnswered(ctx, w.change.computer, w.epoch, false),
@@ -1667,9 +1689,12 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
             .done => {
                 const c = rowOf(&state.computers, w.change.computer);
                 std.debug.assert(readIndex(c, &w.change.host) == null);
-                // Room was kept when the call was accepted.
-                c.read_hosts.appendAssumeCapacity(w.change.host);
-                try emit(ctx, .{ .host_read = w.change });
+                // Room was kept when the call was accepted. A narrowing that passed it applied a
+                // policy without the host after it: the host stays unread.
+                if (!markOf(state, w.change.computer).passed(w.epoch)) {
+                    c.read_hosts.appendAssumeCapacity(w.change.host);
+                    try emit(ctx, .{ .host_read = w.change });
+                }
                 try policyAnswered(ctx, w.change.computer, w.epoch, true);
             },
             .failed, .gave_up => try policyAnswered(ctx, w.change.computer, w.epoch, false),

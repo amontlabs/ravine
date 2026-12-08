@@ -621,9 +621,9 @@ test "effects under way on the same thing are refused, and their room is kept" {
     try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, .{ .secrets = .{ .attach = .{ .secret = other, .computer = m.base, .env_var = try api.EnvVar.init("TOKEN") } } }));
     n += 1;
 
-    // The first allow still completes into its kept room.
+    // The first allow ends, but the closing asked after it passed it: its host stays out.
     try h.finish(allow_effect, .ok);
-    try testing.expectEqual(@as(u16, 1), h.state.computers.items[0].hosts.len);
+    try testing.expectEqual(@as(u16, 0), h.state.computers.items[0].hosts.len);
     try h.follow();
 }
 
@@ -660,6 +660,43 @@ test "a second widening of a computer's policy waits for the one under way, and 
     try h.finish(allow, .ok);
     _ = try acceptedOf(try h.call(s, n, try hostCall(.read, m.base, "crates.io")));
     try h.follow();
+}
+
+test "a widening a narrowing passed while it was under way is never taken in, in either order" {
+    // The narrowing's policy is built from the hosts the computer has, without the host still
+    // being allowed: whichever the helper applies last, it ends without that host.
+    for ([_]bool{ true, false }) |widening_first| {
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withRunning(&h);
+        const s = m.session;
+        var n: u64 = m.next;
+        _ = try acceptedOf(try h.call(s, n, try hostCall(.allow, m.base, "crates.io")));
+        n += 1;
+        try h.driverOk();
+        _ = try acceptedOf(try h.call(s, n, try hostCall(.read, m.base, "pypi.org")));
+        n += 1;
+        const read = h.lastEffect();
+        _ = try acceptedOf(try h.call(s, n, try hostCall(.revoke, m.base, "crates.io")));
+        n += 1;
+        const revoke = h.lastEffect();
+        if (widening_first) {
+            try h.finish(read, .ok);
+            try h.finish(revoke, .ok);
+        } else {
+            try h.finish(revoke, .ok);
+            try h.finish(read, .ok);
+        }
+        const c = &h.state.computers.items[0];
+        try testing.expectEqual(@as(u16, 0), c.read_hosts.len);
+        try testing.expectEqual(@as(u16, 0), c.hosts.len);
+        try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+        try h.follow();
+        // The next read is taken in as asked.
+        _ = try acceptedOf(try h.call(s, n, try hostCall(.read, m.base, "pypi.org")));
+        try h.driverOk();
+        try testing.expectEqual(@as(u16, 1), h.state.computers.items[0].read_hosts.len);
+    }
 }
 
 test "hosts being allowed count against the table before the driver answers" {
