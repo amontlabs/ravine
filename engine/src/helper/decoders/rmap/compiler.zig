@@ -48,7 +48,7 @@ pub const Error = error{
     /// A slot written by `take` at a path where some value that is no string is never written
     /// to it: such a value would leave the slot `absent` instead of `unclear`.
     UncoveredSlot,
-    /// Procedures or named conditions read in place more often than `tokens_max` tokens allow.
+    /// The compile read more than `tokens_max` tokens or `bytes_max` bytes.
     TooMuchWork,
     /// A map that reads neither side.
     NothingRead,
@@ -106,12 +106,24 @@ const Lexer = struct {
         };
     }
 
-    fn next(l: *Lexer) Error!Tok {
+    fn peek(l: *const Lexer, limit: usize, ahead: usize) Error!?u8 {
+        const at = l.at + ahead;
+        if (at >= l.src.len) return null;
+        if (at >= limit) return error.TooMuchWork;
+        return l.src[at];
+    }
+
+    fn next(l: *Lexer, bytes: *usize) Error!Tok {
+        const from = l.at;
+        const limit = from + @min(l.src.len - from, bytes_max - bytes.*);
+        defer bytes.* += l.at - from;
         var space = false;
-        while (l.at < l.src.len) {
-            const c = l.src[l.at];
+        while (try l.peek(limit, 0)) |c| {
             if (c == '#') {
-                while (l.at < l.src.len and l.src[l.at] != '\n') l.at += 1;
+                while (try l.peek(limit, 0)) |b| {
+                    if (b == '\n') break;
+                    l.at += 1;
+                }
             } else if (c == '\n') {
                 l.line += 1;
                 l.at += 1;
@@ -121,19 +133,16 @@ const Lexer = struct {
                 space = true;
             } else break;
         }
-        if (l.at >= l.src.len) return .{ .kind = .eof, .line = l.line, .space_before = true };
+        const c = (try l.peek(limit, 0)) orelse return .{ .kind = .eof, .line = l.line, .space_before = true };
         const start = l.at;
-        const c = l.src[l.at];
         if (c == '"') {
             l.at += 1;
             while (true) {
-                if (l.at >= l.src.len) return error.BadString;
-                const b = l.src[l.at];
+                const b = (try l.peek(limit, 0)) orelse return error.BadString;
                 if (b == '"') break;
                 if (b < 0x20 or b == 0x7f) return error.BadString;
                 if (b == '\\') {
-                    if (l.at + 1 >= l.src.len) return error.BadString;
-                    switch (l.src[l.at + 1]) {
+                    switch ((try l.peek(limit, 1)) orelse return error.BadString) {
                         '"', '\\' => l.at += 2,
                         else => return error.BadString,
                     }
@@ -142,7 +151,7 @@ const Lexer = struct {
             l.at += 1;
             return .{ .kind = .str, .text = l.src[start + 1 .. l.at - 1], .line = l.line, .space_before = space };
         }
-        if (c == '=' and l.at + 1 < l.src.len and l.src[l.at + 1] == '=') {
+        if (c == '=' and (try l.peek(limit, 1)) == '=') {
             l.at += 2;
             return .{ .kind = .word, .text = "==", .line = l.line, .space_before = space };
         }
@@ -154,7 +163,10 @@ const Lexer = struct {
             else => {},
         }
         if (!isWordByte(c)) return error.Syntax;
-        while (l.at < l.src.len and isWordByte(l.src[l.at])) l.at += 1;
+        while (try l.peek(limit, 0)) |b| {
+            if (!isWordByte(b)) break;
+            l.at += 1;
+        }
         return .{ .kind = .word, .text = l.src[start..l.at], .line = l.line, .space_before = space };
     }
 };
@@ -205,13 +217,10 @@ const Parser = struct {
     fn advance(ps: *Parser) Error!void {
         ps.tokens += 1;
         if (ps.tokens > tokens_max) return error.TooMuchWork;
-        const from = ps.lx.at;
-        ps.tok = ps.lx.next() catch |err| {
+        ps.tok = ps.lx.next(&ps.bytes) catch |err| {
             ps.diag.line = ps.lx.line;
             return err;
         };
-        ps.bytes += ps.lx.at - from;
-        if (ps.bytes > bytes_max) return error.TooMuchWork;
         ps.diag.line = ps.tok.line;
     }
 
@@ -1295,13 +1304,17 @@ const Parser = struct {
         const segs = ps.p.segments[pat.segs.from..pat.segs.end()];
         out[0] = .{ .head = null, .segs = segs };
         if (pat.root or env == 0) return out[0..1];
-        out[1] = .{ .head = @as(u128, 1) << @intCast(env), .segs = segs };
+        const envelope = @as(u128, 1) << @intCast(env);
+        out[0].exclude_first = envelope;
+        out[1] = .{ .head = envelope, .segs = segs };
+        if (out[0].at(0) == 0) return out[1..2];
         return out[0..2];
     }
 
     const Shape = struct {
         head: ?u128,
         segs: []const u128,
+        exclude_first: u128 = 0,
 
         fn len(s: Shape) usize {
             return s.segs.len + @intFromBool(s.head != null);
@@ -1309,7 +1322,7 @@ const Parser = struct {
 
         fn at(s: Shape, i: usize) u128 {
             if (s.head) |h| return if (i == 0) h else s.segs[i - 1];
-            return s.segs[i];
+            return if (i == 0) s.segs[i] & ~s.exclude_first else s.segs[i];
         }
     };
 
@@ -1328,6 +1341,23 @@ const Parser = struct {
             }
         }
         return false;
+    }
+
+    /// Every full path matched by `sub` is matched by `sup`.
+    fn pathCovers(ps: *const Parser, sup: program.Pattern, sub: program.Pattern, env: program.Key) bool {
+        var supers: [2]Shape = undefined;
+        var subs: [2]Shape = undefined;
+        const candidates = ps.shapes(sup, env, &supers);
+        for (ps.shapes(sub, env, &subs)) |b| {
+            const covered = for (candidates) |a| {
+                if (a.len() != b.len()) continue;
+                for (0..b.len()) |i| {
+                    if (b.at(i) & ~a.at(i) != 0) break;
+                } else break true;
+            } else false;
+            if (!covered) return false;
+        }
+        return true;
     }
 
     fn ruleTakes(ps: *const Parser, ri: usize, slot: Reg) bool {
@@ -1354,12 +1384,17 @@ const Parser = struct {
                     const covered = for (rules.from..rules.end()) |ri| {
                         const r = p.rules[ri];
                         if (r.events & bit == 0) continue;
-                        const meets = for (p.patterns[r.pats.from..r.pats.end()]) |other| {
+                        const patterns = p.patterns[r.pats.from..r.pats.end()];
+                        const meets = for (patterns) |other| {
                             if (ps.overlap(pat, other, side.envelope)) break true;
                         } else false;
                         if (!meets) continue;
                         if (!ps.ruleTakes(ri, t.reg)) break false;
-                        if (r.guard == null) break true;
+                        if (r.guard != null) continue;
+                        for (patterns) |other| {
+                            if (ps.pathCovers(other, pat, side.envelope)) break;
+                        } else continue;
+                        break true;
                     } else false;
                     if (!covered) return error.UncoveredSlot;
                 }

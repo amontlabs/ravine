@@ -70,11 +70,10 @@ pub fn Reader(comptime Sink: type) type {
         st: State,
         /// Whether a string's pieces are under way, so that the next piece is not its first.
         in_string: bool = false,
-        /// Of the string under way: its pieces, those `whole` read into the scratch, and whether
-        /// it read the first. The string read whole is whole only when it read every one.
-        pieces: u64 = 0,
-        pieces_kept: u64 = 0,
-        kept_first: bool = false,
+        /// A string is complete only if the scratch received each piece once in order.
+        string_piece_idx: u64 = 0,
+        scratch_next_piece: u64 = 0,
+        scratch_ok: bool = false,
 
         const Self = @This();
         pub const W = rwalk.Walker(Self);
@@ -86,9 +85,9 @@ pub fn Reader(comptime Sink: type) type {
             self.sink = sink;
             self.st = .{};
             self.in_string = false;
-            self.pieces = 0;
-            self.pieces_kept = 0;
-            self.kept_first = false;
+            self.string_piece_idx = 0;
+            self.scratch_next_piece = 0;
+            self.scratch_ok = false;
             self.w = W.init(self);
         }
 
@@ -115,9 +114,7 @@ pub fn Reader(comptime Sink: type) type {
         fn resetDocument(self: *Self) void {
             self.w.reset();
             self.in_string = false;
-            self.pieces = 0;
-            self.pieces_kept = 0;
-            self.kept_first = false;
+            self.scratch_ok = false;
             const s = self.side;
             for (s.regs.from..s.regs.end()) |r| {
                 switch (self.prog.regs[r].life) {
@@ -170,11 +167,13 @@ pub fn Reader(comptime Sink: type) type {
                     // A string starts the scratch again, whatever an earlier string left in it.
                     if (ctx.first) {
                         self.st.regs[self.side.scratch] = .{};
-                        self.pieces = 0;
-                        self.pieces_kept = 0;
-                        self.kept_first = false;
+                        self.string_piece_idx = 0;
+                        self.scratch_next_piece = 0;
+                        self.scratch_ok = true;
+                    } else {
+                        self.string_piece_idx +|= 1;
+                        if (self.string_piece_idx == std.math.maxInt(u64)) self.scratch_ok = false;
                     }
-                    self.pieces += 1;
                     break :blk .string;
                 },
                 .number => |n| blk: {
@@ -396,7 +395,7 @@ pub fn Reader(comptime Sink: type) type {
                     },
                 },
                 .match => |m| self.matches(m.src, m.how, m.strs),
-                .same => |r| if (self.srcText(.{ .reg = r })) |t| !t[1] and self.wholeKept() and std.mem.eql(u8, t[0], self.textOf(self.side.scratch)) else false,
+                .same => |r| if (self.srcText(.{ .reg = r })) |t| !t[1] and self.wholeIsComplete(ctx) and std.mem.eql(u8, t[0], self.textOf(self.side.scratch)) else false,
                 .bit => |b| if (bitOf(self.indexValue(b.at, ctx))) |bit| self.st.regs[b.reg].n & bit != 0 else false,
                 .under => |u| self.patternMatches(self.prog.patterns[u], ctx.full, true),
             };
@@ -461,13 +460,18 @@ pub fn Reader(comptime Sink: type) type {
 
         /// Whether the scratch holds the whole string: every piece of it, from the first, and
         /// nothing cut.
-        fn wholeKept(self: *const Self) bool {
-            return self.kept_first and self.pieces_kept == self.pieces and !self.st.regs[self.side.scratch].cut;
+        fn wholeIsComplete(self: *const Self, ctx: *const Ctx) bool {
+            const event = ctx.event orelse return false;
+            return switch (event) {
+                .string => ctx.piece.last and self.scratch_ok and !self.st.regs[self.side.scratch].cut and
+                    self.scratch_next_piece == self.string_piece_idx + 1,
+                .begin, .end, .number, .bool, .null => false,
+            };
         }
 
         /// Whether a table may choose by its text at all: a slot that is cut or unclear, and a
         /// string not read whole, choose nothing, whatever the arms' guards say.
-        fn tableReadable(self: *const Self, table: program.Table) bool {
+        fn tableReadable(self: *const Self, table: program.Table, ctx: *const Ctx) bool {
             const src = table.src orelse return true;
             return switch (src) {
                 .reg => |r| switch (self.prog.regs[r].kind) {
@@ -477,7 +481,7 @@ pub fn Reader(comptime Sink: type) type {
                     },
                     .text, .counter, .flag, .index, .temp, .bits => true,
                 },
-                .whole => self.wholeKept(),
+                .whole => self.wholeIsComplete(ctx),
                 .key => true,
             };
         }
@@ -491,7 +495,7 @@ pub fn Reader(comptime Sink: type) type {
             var left: usize = self.prog.n_tables;
             while (left > 0) : (left -= 1) {
                 const table = self.prog.tables[at];
-                if (!self.tableReadable(table)) return .unknown;
+                if (!self.tableReadable(table, ctx)) return .unknown;
                 const result = for (self.prog.arms[table.arms.from..table.arms.end()]) |arm| {
                     if (self.armHolds(table, arm, ctx)) break arm.result;
                 } else return .unknown;
@@ -519,17 +523,23 @@ pub fn Reader(comptime Sink: type) type {
                         pc = j.to;
                     },
                     .text_add => |t| {
+                        if (t.reg == self.side.scratch) {
+                            switch (t.src) {
+                                .piece => {
+                                    if (!self.scratch_ok or self.scratch_next_piece != self.string_piece_idx) {
+                                        self.scratch_ok = false;
+                                        continue;
+                                    }
+                                    self.scratch_next_piece = self.string_piece_idx + 1;
+                                },
+                                .reg, .lit, .whole, .key => self.scratch_ok = false,
+                            }
+                        }
                         self.textAdd(t.reg, self.textValue(t.src, ctx));
-                        if (t.reg == self.side.scratch) switch (t.src) {
-                            .piece => {
-                                self.pieces_kept += 1;
-                                if (ctx.first) self.kept_first = true;
-                            },
-                            .reg, .lit, .whole, .key => {},
-                        };
                     },
                     .text_set => |t| {
                         const src = self.textValue(t.src, ctx);
+                        if (t.reg == self.side.scratch) self.scratch_ok = false;
                         self.st.regs[t.reg] = .{};
                         self.textAdd(t.reg, src);
                     },
@@ -540,6 +550,7 @@ pub fn Reader(comptime Sink: type) type {
                     .other => |r| self.slotOther(r),
                     .mark => |r| self.st.regs[r].writes +|= 1,
                     .reset => |range| for (p.resets[range.from..range.end()]) |r| {
+                        if (r == self.side.scratch) self.scratch_ok = false;
                         self.st.regs[r] = .{};
                     },
                     .num_add => |n| if (self.numValue(n.src, ctx)) |v| {

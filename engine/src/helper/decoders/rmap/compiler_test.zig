@@ -943,3 +943,118 @@ test "a side that holds no rule is refused" {
     try testing.expectError(error.NothingRead, compileText(head ++ "reply { doc flag f }"));
     try testing.expectError(error.NothingRead, compileText(head ++ "request { on string a { } } reply { }"));
 }
+
+test "a narrower taker does not cover the rest of a slot's path" {
+    try bothSides(
+        \\doc slot k 8
+        \\on number tools.type { take k }
+        \\on string begin bool null tools.* { take k }
+    , error.UncoveredSlot);
+    try bothSides(
+        \\envelope response
+        \\doc slot k 8
+        \\on number ^response.tools.type { take k }
+        \\on string begin bool null tools.(type|name) { take k }
+    , error.UncoveredSlot);
+    try bothSides(
+        \\envelope response
+        \\doc slot k 8
+        \\on number response.tools.type { take k }
+        \\on string begin bool null ^response.tools.type, response.tools.type { take k }
+    , error.UncoveredSlot);
+    try bothSidesCompile(
+        \\envelope response
+        \\doc slot k 8
+        \\on number ^response.tools.type { take k }
+        \\on number tools.(type|name) { take k }
+        \\on string begin bool null tools.(type|name) { take k }
+    );
+}
+
+test "two appends on one piece cannot complete a string with a missing piece" {
+    const p = try compiledOf(head ++
+        \\request {
+        \\  scratch 8
+        \\  doc text n 8
+        \\  declared name n reset n
+        \\  classify c of text { if not wrapped -> program else -> unknown }
+        \\  on string x if empty { whole { } }
+        \\  on string x if last { whole { } whole { declare c "" } }
+        \\}
+    );
+    defer gpa.destroy(p);
+    // The map language has no condition for the first piece; the first rule is made to read it.
+    const keep_first = p.rules[p.request.rules.from].guard orelse return error.TestUnexpectedResult;
+    p.conds[keep_first.from] = .{ .atom = .first };
+    // Pieces "a" and "c" are kept, "c" twice, and "b" is missed: as many appends as pieces.
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try readPieces(p, &.{ "{\"x\":\"a", "b", "c\"}" }, &out);
+    try testing.expect(std.mem.find(u8, out.items, "runs=unknown") != null);
+}
+
+test "a non-final piece cannot classify or equal a string read whole" {
+    const p = try compiledOf(head ++
+        \\request {
+        \\  scratch 8
+        \\  doc slot k 8
+        \\  doc text n 8
+        \\  doc counter hits
+        \\  declared name n reset n
+        \\  classify c of text { == "a" -> program else -> unknown }
+        \\  on string begin number bool null k { take k }
+        \\  on string x { whole { if k == text { add hits 1 } declare c "" } }
+        \\  on document end { account messages hits }
+        \\}
+    );
+    defer gpa.destroy(p);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try readPieces(p, &.{"{\"k\":\"a\",\"x\":\"a\"}"}, &out);
+    try testing.expect(std.mem.find(u8, out.items, "runs=program") != null);
+    try testing.expect(std.mem.find(u8, out.items, "program.messages=1\n") != null);
+
+    const rule = p.rules[p.request.rules.from + 1];
+    const guard = p.ops[rule.body.from + 1].jump_unless.cond;
+    p.conds[guard.from] = .{ .atom = .first };
+    out.clearRetainingCapacity();
+    try readPieces(p, &.{ "{\"k\":\"a\",\"x\":\"a", "b\"}" }, &out);
+    try testing.expect(std.mem.find(u8, out.items, "runs=unknown") != null);
+    try testing.expect(std.mem.find(u8, out.items, "program.messages=0\n") != null);
+}
+
+test "case-insensitive substring searches spend bytes on their skip table" {
+    const start = head ++
+        \\request { doc text t 256 on string x {
+        \\
+    ;
+    const search = "if t contains_ci \"abcde\" { }";
+    const within = try compiledOf(start ++ (comptime repeat(search, " ", 9)) ++ " } }");
+    defer gpa.destroy(within);
+    try testing.expect(try program.worstSteps(within) < 90);
+    try testing.expectError(error.TooManySteps, compileText(start ++ (comptime repeat(search, " ", 10)) ++ " } }"));
+}
+
+test "a single comment or whitespace run stops at the compile byte limit" {
+    const input = try gpa.alloc(u8, compiler.bytes_max + 16);
+    defer gpa.free(input);
+    for ([_][]const u8{ head ++ "request { ", head ++ "request { proc p { #" }) |start| {
+        @memcpy(input[0..start.len], start);
+        @memset(input[start.len .. input.len - 2], ' ');
+        @memcpy(input[input.len - 2 ..], "\n;");
+        try testing.expectError(error.TooMuchWork, compileText(input));
+    }
+}
+
+test "planted: an unused table with an unreachable fallback is refused" {
+    const p = try compiledOf(head ++
+        \\request {
+        \\  doc slot k 8
+        \\  classify spare of k { == "a" -> program else -> unknown }
+        \\  on string begin number bool null k { take k }
+        \\}
+    );
+    defer gpa.destroy(p);
+    p.arms[p.tables[0].arms.from] = .{ .result = .{ .lit = .program } };
+    try testing.expectError(error.FailOpen, program.verify(p));
+}

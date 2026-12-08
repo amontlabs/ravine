@@ -476,14 +476,15 @@ const Check = struct {
     s: *const SideProgram,
     which: facts.Side,
     /// A rule's events, `raw_bit` for `on raw`, 0 for the end of a document or of a body and for
-    /// a table of choices.
-    mask: u8,
+    /// a table arm at document or body end. Null checks a declaration without a caller.
+    mask: ?u8,
     steps: usize = 0,
     work: usize = 0,
 
     /// Every event the block runs on is one of `allowed`, and it runs on one at least.
     fn only(c: *const Check, allowed: u8) VerifyError!void {
-        if (c.mask == 0 or c.mask & ~allowed != 0) return error.WrongEvent;
+        const mask = c.mask orelse return;
+        if (mask == 0 or mask & ~allowed != 0) return error.WrongEvent;
     }
 
     fn reg(c: *const Check, r: Reg) VerifyError!RegKind {
@@ -561,18 +562,21 @@ fn verifyTables(p: *const Program) VerifyError!void {
 
 /// The request and the reply each hold their own registers, rules and tables.
 fn verifyApart(p: *const Program) VerifyError!void {
-    if (!p.request.present or !p.reply.present) return;
     const pairs = [_][2]Range{
         .{ p.request.regs, p.reply.regs },
         .{ p.request.rules, p.reply.rules },
         .{ p.request.tables, p.reply.tables },
     };
-    for (pairs) |pair| {
-        const a = pair[0];
-        const b = pair[1];
-        if (a.n == 0 or b.n == 0) continue;
-        if (a.from < b.end() and b.from < a.end()) return error.SidesOverlap;
+    if (p.request.present and p.reply.present) {
+        for (pairs) |pair| {
+            const a = pair[0];
+            const b = pair[1];
+            if (a.n == 0 or b.n == 0) continue;
+            if (a.from < b.end() and b.from < a.end()) return error.SidesOverlap;
+        }
     }
+    if ((!p.request.present and p.request.tables.n != 0) or (!p.reply.present and p.reply.tables.n != 0) or
+        @as(usize, p.request.tables.n) + p.reply.tables.n != p.n_tables) return error.OtherSide;
 }
 
 fn strIn(p: *const Program, s: Str) VerifyError!void {
@@ -654,8 +658,8 @@ fn matchWork(c: *const Check, src_bytes: usize, how: Match, strs: Range) VerifyE
         const len = c.p.strs[s].len;
         if (len > match_lit_max) return error.MatchTooLong;
         work += switch (how) {
-            // A search for a string anywhere may compare it at every byte.
-            .contains_ci => src_bytes * @max(len, 1) + src_bytes + len + 256,
+            // A search may compare at every byte and initialize the standard library's skip table.
+            .contains_ci => src_bytes * @max(len, 1) + src_bytes + len + 256 * @sizeOf(usize),
             .eq, .starts, .ends, .versioned, .starts_ci, .ends_ci, .basename_starts_ci => src_bytes + len,
         };
     }
@@ -734,67 +738,74 @@ fn checkRunner(c: *Check, r: RunnerExpr) VerifyError!void {
     while (t > 0) {
         t -= 1;
         if (todo & (@as(u64, 1) << @intCast(t)) == 0) continue;
-        const table = c.p.tables[t];
-        if (t < c.s.tables.from or t >= c.s.tables.end()) return error.OtherSide;
-        if (table.arms.n == 0) return error.FailOpen;
-        // The string read whole is there to choose by only where a string is read.
-        if (table.src) |src| switch (src) {
-            .whole => try c.only(Event.string.bit()),
-            .reg, .key => {},
-        };
-        const src_bytes: usize = if (table.src) |src| try checkTextSrc(c, src) else 0;
-        if (table.src) |src| switch (src) {
-            // A request's table reads a slot, which a key written twice, a value that is no
-            // string or a text cut makes unclear: never a text, whose pieces are joined.
-            .reg => |reg| switch (c.which) {
-                .request => switch (c.p.regs[reg].kind) {
-                    .slot => {},
-                    .counter, .flag, .text, .index, .temp, .bits => return error.FailOpen,
-                },
-                .reply => {},
+        todo |= try checkTable(c, t);
+    }
+}
+
+fn checkTable(c: *Check, t: usize) VerifyError!u64 {
+    if (t < c.s.tables.from or t >= c.s.tables.end()) return error.OtherSide;
+    const table = c.p.tables[t];
+    if (table.arms.n == 0) return error.FailOpen;
+    // The string read whole is there to choose by only where a string is read.
+    if (table.src) |src| switch (src) {
+        .whole => try c.only(Event.string.bit()),
+        .reg, .key => {},
+    };
+    const src_bytes: usize = if (table.src) |src| try checkTextSrc(c, src) else 0;
+    if (table.src) |src| switch (src) {
+        // A request's table reads a slot, which a key written twice, a value that is no
+        // string or a text cut makes unclear: never a text, whose pieces are joined.
+        .reg => |reg| switch (c.which) {
+            .request => switch (c.p.regs[reg].kind) {
+                .slot => {},
+                .counter, .flag, .text, .index, .temp, .bits => return error.FailOpen,
             },
-            .whole, .key => {},
-        };
-        for (c.p.arms[table.arms.from..table.arms.end()], 0..) |arm, ai| {
-            c.steps += 1;
-            if (table.src == null) {
-                // A table that reads no text holds arms of conditions only.
-                if (arm.how != null) return error.FailOpen;
-                switch (arm.when) {
-                    .any => {},
-                    .absent, .one => return error.FailOpen,
-                }
-            }
-            // An arm that holds for anything before the last makes `else` unreachable.
-            const holds_always = arm.how == null and arm.guard == null and switch (arm.when) {
-                .any => true,
-                .absent, .one => false,
-            };
-            if (holds_always and ai + 1 != table.arms.n) return error.FailOpen;
-            if (arm.how) |how| c.work += try matchWork(c, src_bytes, how, arm.strs);
-            if (arm.guard) |g| try checkCond(c, g);
-            switch (arm.result) {
-                .lit => {},
-                .table => |next| {
-                    if (next >= t) return error.TableCycle;
-                    todo |= @as(u64, 1) << @intCast(next);
-                },
-            }
-            if (ai + 1 == table.arms.n) {
-                const fails_closed = arm.how == null and arm.guard == null and switch (arm.when) {
-                    .any => true,
-                    .absent, .one => false,
-                } and switch (arm.result) {
-                    .lit => |lit| switch (lit) {
-                        .unknown => true,
-                        .program, .provider => false,
-                    },
-                    .table => false,
-                };
-                if (!fails_closed) return error.FailOpen;
+            .reply => {},
+        },
+        .whole, .key => {},
+    };
+    var follows: u64 = 0;
+    for (c.p.arms[table.arms.from..table.arms.end()], 0..) |arm, ai| {
+        c.steps += 1;
+        if (table.src == null) {
+            // A table that reads no text holds arms of conditions only.
+            if (arm.how != null) return error.FailOpen;
+            switch (arm.when) {
+                .any => {},
+                .absent, .one => return error.FailOpen,
             }
         }
+        // An arm that holds for anything before the last makes `else` unreachable.
+        const holds_always = arm.how == null and arm.guard == null and switch (arm.when) {
+            .any => true,
+            .absent, .one => false,
+        };
+        if (holds_always and ai + 1 != table.arms.n) return error.FailOpen;
+        if (arm.how) |how| c.work += try matchWork(c, src_bytes, how, arm.strs);
+        if (arm.guard) |g| try checkCond(c, g);
+        switch (arm.result) {
+            .lit => {},
+            .table => |next| {
+                if (next >= t) return error.TableCycle;
+                if (next < c.s.tables.from) return error.OtherSide;
+                follows |= @as(u64, 1) << @intCast(next);
+            },
+        }
+        if (ai + 1 == table.arms.n) {
+            const fails_closed = arm.how == null and arm.guard == null and switch (arm.when) {
+                .any => true,
+                .absent, .one => false,
+            } and switch (arm.result) {
+                .lit => |lit| switch (lit) {
+                    .unknown => true,
+                    .program, .provider => false,
+                },
+                .table => false,
+            };
+            if (!fails_closed) return error.FailOpen;
+        }
     }
+    return follows;
 }
 
 fn checkTextWrite(c: *Check, w: TextWrite) VerifyError!void {
@@ -945,6 +956,12 @@ fn verifySide(p: *const Program, s: *const SideProgram, which: facts.Side) Verif
         .counter, .flag, .slot, .index, .temp, .bits => return error.WrongRegister,
     };
     try checkResets(&base, s.declare_reset);
+    try rangeIn(s.tables, p.n_tables);
+    for (s.tables.from..s.tables.end()) |t| {
+        var declaration = base;
+        declaration.mask = null;
+        _ = try checkTable(&declaration, t);
+    }
     // The twice mask names only keys the program holds, and never `unknown`.
     if (s.twice & 1 != 0) return error.BadKey;
     if (p.n_keys <= 127 and (s.twice >> @intCast(p.n_keys)) != 0) return error.BadKey;
