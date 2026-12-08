@@ -81,13 +81,16 @@ pub const Ask = enum {
     ignore,
 };
 
-/// The asks a helper had: the newest link asked, and the newest whose port was bound.
+/// The asks a helper had: the newest link asked, the newest whose port was bound, and the newest
+/// whose close came. Links are numbered as they are made, so an ask of a link no newer than one
+/// closed is for a link the engine let go: a close can overtake its ask on the way.
 pub const Asks = struct {
     asked: u64 = 0,
     bound: u64 = 0,
+    closed: u64 = 0,
 
     pub fn on(a: *Asks, effect: u64, listening: bool) Ask {
-        if (effect < a.asked) return .ignore;
+        if (effect < a.asked or effect <= a.closed) return .ignore;
         a.asked = effect;
         if (effect != a.bound) return .bind;
         return if (listening) .ack else .ignore;
@@ -95,6 +98,11 @@ pub const Asks = struct {
 
     pub fn didBind(a: *Asks, effect: u64) void {
         a.bound = effect;
+    }
+
+    /// The close of the link of `effect` came.
+    pub fn didClose(a: *Asks, effect: u64) void {
+        a.closed = @max(a.closed, effect);
     }
 };
 
@@ -147,6 +155,15 @@ test "a link's port is bound once, and a failed bind is tried again" {
     a.didBind(5);
     try testing.expect(a.on(5, true) == .ack);
     // Taken or closed: a resend binds nothing.
+    try testing.expect(a.on(5, false) == .ignore);
+    try testing.expect(a.on(4, false) == .ignore);
+    try testing.expect(a.on(6, false) == .bind);
+}
+
+test "an ask that comes after its link's close binds nothing" {
+    // The close overtook the ask on its way: the link is let go, its port never opens.
+    var a: Asks = .{};
+    a.didClose(5);
     try testing.expect(a.on(5, false) == .ignore);
     try testing.expect(a.on(4, false) == .ignore);
     try testing.expect(a.on(6, false) == .bind);
