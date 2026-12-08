@@ -95,6 +95,10 @@ pub const Differs = error{
 pub const Fault = struct {
     /// The map's reading drops the fact of this number.
     drop_fact: ?usize = null,
+    /// The map's reply says one document more was not read.
+    reply_unread: bool = false,
+    /// The map's request says one tool more is of a kind Ravine does not know.
+    request_unknown: bool = false,
 };
 
 const Cutter = struct {
@@ -167,9 +171,19 @@ pub fn run(gpa: std.mem.Allocator, set: *const providers.Set, format: facts.Form
     readInto(b, input, cuts);
     if (a_log.failed or b_log.failed) return error.OutOfMemory;
     if (!std.mem.eql(u8, a_log.out.items, b_log.out.items)) return error.LogDiffers;
-    if (!sameReply(a.reply(), b.reply())) return error.ReplyDiffers;
+    var b_reply = b.reply();
+    if (fault.reply_unread) b_reply.unread += 1;
+    if (!sameReply(a.reply(), b_reply)) return error.ReplyDiffers;
     const ra = a.request();
-    const rb = b.request();
+    var rb = b.request();
+    if (fault.request_unknown) {
+        if (rb) |*read| {
+            read.tools.unknown += 1;
+        } else |err| switch (err) {
+            // A request the map refused has no tools to count one more of.
+            error.NotJson, error.TooDeep, error.NumberTooLong, error.CutShort, error.NoDocument => {},
+        }
+    }
     if (ra) |x| {
         const y = rb catch return error.RequestDiffers;
         if (!sameRequest(x, y)) return error.RequestDiffers;
@@ -212,4 +226,17 @@ pub fn explain(gpa: std.mem.Allocator, set: *const providers.Set, format: facts.
     readInto(b, input, cuts);
     try out_a.appendSlice(gpa, a_log.out.items);
     try out_b.appendSlice(gpa, b_log.out.items);
+}
+
+/// How many facts the hand-written decoder gives for `input`: a fault that drops one of them can
+/// be caught only when there is one.
+pub fn factsOf(gpa: std.mem.Allocator, format: facts.Format, side: facts.Side, framing: decoders.Framing, input: Input, cuts: Cuts) error{OutOfMemory}!usize {
+    var reading: Log = .{ .gpa = gpa };
+    defer reading.deinit();
+    const a = try gpa.create(Oracle);
+    defer gpa.destroy(a);
+    a.init(format, side, framing, &reading);
+    readInto(a, input, cuts);
+    if (reading.failed) return error.OutOfMemory;
+    return reading.told;
 }

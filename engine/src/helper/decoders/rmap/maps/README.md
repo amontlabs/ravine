@@ -68,9 +68,16 @@ The kinds of register:
 | `bits` | 64 bits, one for each call under way. |
 
 A `slot` is how a map reads a field that decides what a request may do, such as the `type` of a
-tool. `{"type":"custom","type":"web_search_20250305"}` makes the slot `unclear`, and an unclear
-slot matches no arm of a table but `else`, which must say `unknown`. A map cannot be written that
-lets a duplicate key, a number in place of a string or a cut text pass as a known kind.
+tool. `{"type":"custom","type":"web_search_20250305"}` makes the slot `unclear`, and a slot in any
+state but `one` matches no string, in a condition or in a table, so only the `else` arm of a table
+holds for it, which must say `unknown`. Three rules keep a map from letting a duplicate key, a
+number in place of a string or a cut text pass as a known kind:
+
+- a table of the request reads a slot, never a text, whose pieces are joined;
+- a slot a rule takes at a path is taken there on every value event (`string begin number bool
+  null`), by rules with no condition and outside any `if`, so that `{"type":{"a":1}}` makes it
+  `unclear` and never leaves it `absent`;
+- a match on a slot holds only while the slot is `one`.
 
 ## Rules
 
@@ -90,7 +97,10 @@ levels of arrays left out: in `{"tools":[{"type":"x"}]}` the string `x` is at `t
 | `^type` | From the root, with the envelope not taken off. |
 
 For each value the rules of the side are tried in order, and the first whose event, path and
-condition match runs. `on raw { … }` runs for each piece of a value taken whole with `capture`,
+condition match runs. What an operation or a condition reads must be given by every event of its
+rule: `capture` only on `begin`, a string's `piece`, `len`, `last`, `empty` and `whole` only on
+`string`, `count` only on `number`, `value` only on `bool`, `object` and `array` only on `begin`
+and `end`. `on raw { … }` runs for each piece of a value taken whole with `capture`,
 `on document end { … }` after a document was read whole, and `on body end { … }` once the body
 ended.
 
@@ -156,8 +166,15 @@ A map is refused when it is compiled if it breaks one of these:
 - at most 127 keys, and 2048 bytes of text registers on each side;
 - no loop: every jump goes forward, a procedure or a condition names only those declared before
   it, and a table names only tables before it;
-- one value read costs at most 256 steps: every rule tried for it and the longest body run whole;
-- every register, key, string and table it names exists, and is of the kind it is used as;
+- one value read costs at most 256 steps, and reads, compares, copies or writes at most 32 KiB:
+  every rule tried for it and the longest body run whole, each match counted by the bytes it may
+  read;
+- a string matched is at most 64 bytes, and a text matched holds at most 256;
+- a compile reads at most 64 Ki tokens, procedures and named conditions read where they are used
+  included;
+- every register, key, string and table it names exists, is of the kind it is used as, and
+  belongs to the side that uses it;
+- no text is written from itself;
 - every procedure is used, so that every line of the map is checked.
 
 A stream read with a map holds the same fixed state whatever it reads: about 3 KiB of registers and

@@ -521,3 +521,153 @@ test "what a stream of a map holds is fixed, and of the order of a decoder's" {
         try testing.expect(p.reply.pool <= program.pool_max);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Capacities, at their bounds
+// ---------------------------------------------------------------------------------------------
+
+/// A text or a slot of a shipped map, the line that declares it, and a reading that writes it
+/// with a text of a given length.
+const Capacity = struct {
+    format: Format,
+    side: Side,
+    framing: Framing,
+    /// The line of the map that declares the register, and its capacity.
+    line: []const u8,
+    cap: usize,
+    /// The reading, around a text of `cap - 1`, `cap` and `cap + 1` bytes: before it, the
+    /// bytes it starts with, and after it.
+    before: []const u8,
+    lead: []const u8,
+    after: []const u8,
+    /// Whether a capacity one byte off can change what is read at all. A text kept only to be
+    /// compared with a string much shorter than it never can: one byte more or less of it is
+    /// cut, and a text cut, like a text longer than the string, equals no string.
+    observable: bool = true,
+};
+
+const capacities = [_]Capacity{
+    .{ .format = .anthropic_messages, .side = .request, .framing = .json, .line = "doc slot tool.kind 64", .cap = 64, .before = "{\"tools\":[{\"type\":\"", .lead = "web_search_", .after = "\"}]}" },
+    .{ .format = .anthropic_messages, .side = .request, .framing = .json, .line = "doc text tool.name 128", .cap = 128, .before = "{\"tools\":[{\"name\":\"", .lead = "n", .after = "\"}]}" },
+    .{ .format = .anthropic_messages, .side = .reply, .framing = .events, .line = "doc text event 40", .cap = 40, .before = "data: {\"type\":\"", .lead = "content_block_stop", .after = "\",\"index\":0}\n\n", .observable = false },
+    .{ .format = .openai_responses, .side = .request, .framing = .json, .line = "body slot tool.env 32", .cap = 32, .before = "{\"tools\":[{\"type\":\"shell\",\"environment\":{\"type\":\"", .lead = "container_", .after = "\"}}]}" },
+    .{ .format = .openai_responses, .side = .reply, .framing = .events, .line = "doc text event 64", .cap = 64, .before = "data: {\"type\":\"", .lead = "response.output_item.done", .after = "\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\"}}\n\n", .observable = false },
+    .{ .format = .openai_responses, .side = .reply, .framing = .json, .line = "scratch 160", .cap = 160, .before = "{\"model\":\"", .lead = "m", .after = "\"}" },
+    .{ .format = .openai_chat, .side = .reply, .framing = .json, .line = "body text call_kind 32", .cap = 32, .before = "{\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"c\",\"type\":\"", .lead = "function", .after = "\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]}" },
+    .{ .format = .openai_chat, .side = .reply, .framing = .json, .line = "body text call_id 128", .cap = 128, .before = "{\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"", .lead = "c", .after = "\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]}" },
+    .{ .format = .gemini, .side = .reply, .framing = .json, .line = "body text call_name 128", .cap = 128, .before = "{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"", .lead = "f", .after = "\",\"args\":{}}}]}}]}" },
+};
+
+/// The readings of a capacity: its text `cap - 1`, `cap` and `cap + 1` bytes long.
+fn boundaryInputs(a: std.mem.Allocator, c: Capacity) ![3][]const u8 {
+    var out: [3][]const u8 = undefined;
+    for (&out, 0..) |*o, k| {
+        const len = c.cap - 1 + k;
+        var b: std.ArrayList(u8) = .empty;
+        try b.appendSlice(a, c.before);
+        try b.appendSlice(a, c.lead);
+        try b.appendNTimes(a, 'x', len - c.lead.len);
+        try b.appendSlice(a, c.after);
+        o.* = b.items;
+    }
+    return out;
+}
+
+test "every text and slot of the maps reads the same as the decoders one byte short of, at and past its capacity" {
+    const set = try loadSet();
+    defer gpa.destroy(set);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var tally: Tally = .{};
+    var why: std.ArrayList(u8) = .empty;
+    defer why.deinit(gpa);
+    errdefer std.debug.print("{s}", .{why.items});
+    for (capacities, 0..) |c, i| {
+        // The line is the map's, once.
+        const text = providers.texts[@backingInt(c.format)][1];
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, c.line));
+        for (try boundaryInputs(arena.allocator(), c)) |b| {
+            for (lockstep.allCuts(i + 1)) |cuts| try check(set, .{ .format = c.format, .side = c.side, .framing = c.framing, .input = .{ .body = b } }, cuts, &tally, &why);
+        }
+    }
+    try testing.expectEqual(tally.runs, tally.same);
+    std.debug.print("rmap parity: capacities at their bounds {d}/{d} readings the same ({d} capacities x 3 lengths x 5 cuts)\n", .{ tally.same, tally.runs, capacities.len });
+}
+
+test "planted: a capacity one byte off is caught at its bound, unless no reading can show it" {
+    const set = try loadSet();
+    defer gpa.destroy(set);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var caught: usize = 0;
+    var unseen: usize = 0;
+    for (capacities) |c| {
+        for ([_]i8{ -1, 1 }) |delta| {
+            const at = @backingInt(c.format);
+            const text = providers.texts[at][1];
+            const line_at = std.mem.find(u8, text, c.line) orelse return error.TestUnexpectedResult;
+            const wrong = try std.fmt.allocPrint(a, "{s}{d}", .{ c.line[0 .. c.line.len - std.fmt.count("{d}", .{c.cap})], @as(i64, @intCast(c.cap)) + delta });
+            const broken = try std.mem.concat(a, u8, &.{ text[0..line_at], wrong, text[line_at + c.line.len ..] });
+            var diag: compiler.Diag = .{};
+            try compiler.compile(broken, &set.programs[at], &diag);
+            var differs = false;
+            for (try boundaryInputs(a, c)) |b| {
+                lockstep.run(gpa, set, c.format, c.side, c.framing, .{ .body = b }, .whole, .{}) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    error.LogDiffers, error.ReplyDiffers, error.RequestDiffers, error.MapRefused => differs = true,
+                };
+            }
+            try compiler.compile(text, &set.programs[at], &diag);
+            try testing.expectEqual(c.observable, differs);
+            if (differs) caught += 1 else unseen += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 14), caught);
+    try testing.expectEqual(@as(usize, 4), unseen);
+    std.debug.print("rmap parity: capacity mutations caught {d}/{d} observable; {d} that no reading can show\n", .{ caught, caught, unseen });
+}
+
+test "planted: each way two readings differ is caught, every time" {
+    const set = try loadSet();
+    defer gpa.destroy(set);
+    const samples = [_]struct { Format, []const u8, []const u8 }{
+        .{ .anthropic_messages, anthropic.sample_request, anthropic.sample_reply },
+        .{ .openai_responses, responses.sample_request, responses.sample_reply },
+        .{ .openai_chat, chat.sample_request, chat.sample_reply },
+        .{ .gemini, gemini.sample_request, gemini.sample_reply },
+    };
+    var caught: [4]usize = @splat(0);
+    for (samples) |s| {
+        // Unbroken, each reading is the same.
+        try lockstep.run(gpa, set, s[0], .reply, .json, .{ .body = s[2] }, .whole, .{});
+        try lockstep.run(gpa, set, s[0], .request, .json, .{ .body = s[1] }, .whole, .{});
+        lockstep.run(gpa, set, s[0], .reply, .json, .{ .body = s[2] }, .whole, .{ .drop_fact = 0 }) catch |err| switch (err) {
+            error.LogDiffers => caught[0] += 1,
+            else => return err,
+        };
+        lockstep.run(gpa, set, s[0], .reply, .json, .{ .body = s[2] }, .whole, .{ .reply_unread = true }) catch |err| switch (err) {
+            error.ReplyDiffers => caught[1] += 1,
+            else => return err,
+        };
+        lockstep.run(gpa, set, s[0], .request, .json, .{ .body = s[1] }, .whole, .{ .request_unknown = true }) catch |err| switch (err) {
+            error.RequestDiffers => caught[2] += 1,
+            else => return err,
+        };
+        // A map that does not declare the framing the decoder reads.
+        const at = @backingInt(s[0]);
+        const text = providers.texts[at][1];
+        const framing_line = "framing json, events, messages";
+        const line_at = std.mem.find(u8, text, framing_line) orelse return error.TestUnexpectedResult;
+        const only_json = try std.mem.concat(gpa, u8, &.{ text[0..line_at], "framing json", text[line_at + framing_line.len ..] });
+        defer gpa.free(only_json);
+        var diag: compiler.Diag = .{};
+        try compiler.compile(only_json, &set.programs[at], &diag);
+        lockstep.run(gpa, set, s[0], .reply, .events, .{ .body = "data: {}\n\n" }, .whole, .{}) catch |err| switch (err) {
+            error.MapRefused => caught[3] += 1,
+            else => return err,
+        };
+        try compiler.compile(text, &set.programs[at], &diag);
+    }
+    try testing.expectEqual([4]usize{ 4, 4, 4, 4 }, caught);
+}

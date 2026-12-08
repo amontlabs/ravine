@@ -447,16 +447,16 @@ fn slotMatches(p: *const program.Program, doc: []const u8) !u64 {
     const body = @import("body.zig");
     const b = try gpa.create(body.Body(lockstep.Log));
     defer gpa.destroy(b);
-    var log: lockstep.Log = .{ .gpa = gpa };
-    defer log.deinit();
-    try b.init(p, .request, .json, &log);
+    var reading: lockstep.Log = .{ .gpa = gpa };
+    defer reading.deinit();
+    try b.init(p, .request, .json, &reading);
     b.plain(doc);
     b.finish();
     _ = try b.request();
     const prefix = "program.messages=";
-    const at = std.mem.find(u8, log.out.items, prefix) orelse return error.TestUnexpectedResult;
-    const end = std.mem.findScalarPos(u8, log.out.items, at, '\n') orelse return error.TestUnexpectedResult;
-    return std.fmt.parseInt(u64, log.out.items[at + prefix.len .. end], 10);
+    const at = std.mem.find(u8, reading.out.items, prefix) orelse return error.TestUnexpectedResult;
+    const end = std.mem.findScalarPos(u8, reading.out.items, at, '\n') orelse return error.TestUnexpectedResult;
+    return std.fmt.parseInt(u64, reading.out.items[at + prefix.len .. end], 10);
 }
 
 test "a slot's text matches only while the slot holds one value kept whole" {
@@ -735,4 +735,24 @@ test "a named condition writes its strings once for each use" {
         if (std.mem.eql(u8, p.str(@intCast(s)), "only")) count += 1;
     }
     try testing.expectEqual(@as(usize, 1), count);
+}
+
+test "a string read whole starts again at its first piece, whatever an earlier string left" {
+    // The first string's last piece is empty, so the guard skips it and `whole` never ends it.
+    const p = try compiledOf(head ++
+        \\request { scratch 16 on string a if not empty { whole { fact model_asked text } } }
+    );
+    defer gpa.destroy(p);
+    const lockstep = @import("lockstep.zig");
+    const body = @import("body.zig");
+    const b = try gpa.create(body.Body(lockstep.Log));
+    defer gpa.destroy(b);
+    var lines: lockstep.Log = .{ .gpa = gpa };
+    defer lines.deinit();
+    try b.init(p, .request, .json, &lines);
+    b.plain("{\"a\":\"xy");
+    b.plain("\"");
+    b.plain(",\"a\":\"z\"}");
+    b.finish();
+    try testing.expectEqualStrings("model_asked=z\n", lines.out.items);
 }
