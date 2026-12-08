@@ -256,3 +256,38 @@ Discard scratch files and delete any `trial/<id>` branch and worktree. Never com
 - **A check counts once it has caught a fault put in on purpose.** A new rule of the source check
   comes with its file in `check/planted/`, and a new property of a simulator with its planted
   fault.
+
+## Feature contracts, scenarios, and parametric checks
+
+Ravine verifies features in five layers so subsystem unit tests and `MockDriver` checks never hide
+broken cross-component seams:
+
+1. **Protocol models (upfront TLA+).** Multi-process protocols, crash recovery, racing actors, and
+   temporal liveness run through `tools/tla/tlc` before implementation and freeze under `research/`.
+2. **Subsystem invariants and fuzzing.** `zig build test`, `zig build check-source`, the six DST
+   simulators (`engine/sim/`), OOM sweeps, and parser fuzzers prove each component in isolation.
+3. **Parametric seam contracts.** Exhaustive compile-time and runtime tables bind surfaces together:
+   - `engine/test/driver_contract_test.zig` (`zig build test-driver-contract`) enumerates every
+     `api.MutationCall`, `api.ReadCall`, `core.Effect`, `PortKind`, and `NetworkMode` and runs
+     shared contract cases against both `MockDriver` and `HelperDriver` (`fakes-share-contract-tests`).
+   - `engine/src/helper/runner/artifacts.zig` registers every file, directory, and socket written by
+     `ravine-helper` or `HelperDriver` with its writer and consumer, preventing silent orphan outputs.
+   - `app/Tests/RavineAppTests/UIContractParityTests.swift` classifies every `UserAction.Kind`,
+     `PortKind`, and `NetworkMode` against engine capabilities.
+   - Pre-existing audited gaps use self-expiring quarantines that fail once fixed so waivers never
+     linger.
+4. **Structured feature scenarios and stage journeys.** A `property` (`plan/**/properties.json`)
+   states a universal invariant across every run. A `scenario` on a feature (`scenarios[]`) or a
+   whole-stage journey (`plan/scenarios.json`) states a concrete end-to-end journey (`id`,
+   `kind: "use" | "failure"`, `surfaces`, `given`, `when`, `contrast`, `then: [{ id, check }]`,
+   `at: "<file>::<test-name>"`). Every `failure` scenario requires an explicit `contrast` proving
+   the matching healthy or permitted path works (non-vacuity). Real-stack VM acceptance runs through
+   `engine/test/acceptance/harness.zig` and `tools/ci/check.sh acceptance`, emitting
+   `executed-checks.jsonl` with verified clause IDs and contrast flags.
+5. **Proof binding and strict `built` gate.** `tools/plan/` enforces scenario schema, Rule 11 on
+   ruled scenario text (while allowing builders to populate or move `at`), and the strict `built`
+   gate (`--strict-contracts`, or automatically once `feature-contracts-and-scenarios` is taken).
+   `tools/ci/verify-checks.mjs` (run by `tools/ci/check.sh plan` and `check.sh acceptance`)
+   verifies statically that every `<file>::<test-name>` exists uncommented and dynamically (with
+   `--manifest`) that every test, every `then[].id` clause, and every failure `contrast` executed
+   and passed. Every contract check includes a planted-fault self-check (`check-must-catch-a-fault`).
