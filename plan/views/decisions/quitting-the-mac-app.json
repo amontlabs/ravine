@@ -1,0 +1,9 @@
+{
+  "asks": "What happens when you quit the Mac app?",
+  "answer": "Closing the window leaves the Mac app running in the menu bar (`mac-app`). Quitting the Mac app (`⌘Q` or Quit Ravine) stops an app-launched engine cleanly when no computers are active and no operations are in flight, leaving nothing running in the background. When one or more computers are active (running, paused, not observed, or in a transition), Ravine asks whether to keep them running in the background or stop them and quit, with a checkbox to remember the chosen action as the default and a matching setting in Settings (`⌘,`, defaulting to Ask every time). Stopping computers and quitting uses `computers.stop` for stoppable computers and stops an app-launched engine atomically via `engine.stop` only once every computer is stopped; a failure or un-stoppable setup cancels the quit and lets you stay open or quit while keeping them running. The `ravine engine stop` command exposes the same idle-guarded shutdown (`--force` stops the engine immediately while helpers keep running).",
+  "needs": [
+    "processes",
+    "mac-app",
+    "mvp-api-v3"
+  ]
+}
