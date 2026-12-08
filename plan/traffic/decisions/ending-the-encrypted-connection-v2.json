@@ -4,5 +4,6 @@
   "replaces": [
     "ending-the-encrypted-connection"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "ending-the-encrypted-connection-v3"
 }

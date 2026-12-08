@@ -7,5 +7,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Removes implicit decryption of hardcoded provider hosts so Ravine never decrypts traffic in any mode without explicit user choice."
-  }
+  },
+  "verdict": "take"
 }
