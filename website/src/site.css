@@ -427,6 +427,7 @@ svg.go {
   display: inline-flex;
   align-items: center;
   white-space: nowrap;
+  font-weight: 500;
   color: var(--muted);
   transition: color var(--slide);
 }
@@ -436,7 +437,6 @@ svg.go {
 /* The page you are on: ink text and the Clay calibration bar on the header's bottom edge. */
 .site-header nav a[aria-current="page"] {
   color: var(--ink);
-  font-weight: 500;
 }
 .site-header nav a[aria-current="page"]::after {
   content: "";
@@ -767,6 +767,43 @@ svg.go {
   }
   .site-header nav {
     gap: 14px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition {
+    navigation: auto;
+  }
+  /* Pin the header during cross-route transitions only so normal sticky backdrop-filter stays untouched. */
+  html.is-navigating .site-header {
+    view-transition-name: site-header;
+  }
+  ::view-transition-group(site-header) {
+    z-index: 2;
+    animation-duration: 150ms;
+    animation-timing-function: var(--ease);
+  }
+  ::view-transition-old(site-header),
+  ::view-transition-new(site-header) {
+    animation-duration: 140ms;
+    animation-timing-function: var(--ease);
+  }
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    mix-blend-mode: normal;
+  }
+  ::view-transition-old(root) {
+    animation: ravine-vt-out 75ms ease-out both;
+  }
+  ::view-transition-new(root) {
+    animation: ravine-vt-in 120ms var(--ease) 45ms both;
+  }
+  @keyframes ravine-vt-out {
+    from { opacity: 1; }
+    to { opacity: 0; }
+  }
+  @keyframes ravine-vt-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
   }
 }
 @media (prefers-reduced-motion: reduce) {

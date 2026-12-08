@@ -1,0 +1,382 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ensureAccountSlot, ensureSymbols, installNavigation, routeForPath } from './nav';
+import type { NavigationHandle, RouteController } from './nav';
+
+const read = (file: string) => readFileSync(join(process.cwd(), file), 'utf8');
+
+function mountShell(initialPage: 'home' | 'workshop' = 'home'): {
+  shell: HTMLElement;
+  main: HTMLElement;
+  homeLink: HTMLAnchorElement;
+  workshopLink: HTMLAnchorElement;
+  githubLink: HTMLAnchorElement;
+  filmLink: HTMLAnchorElement;
+  themeMenu: HTMLElement;
+  themeTrigger: HTMLButtonElement;
+} {
+  document.head.innerHTML = `
+    <title>${initialPage === 'home' ? 'Ravine' : 'Workshop — Ravine'}</title>
+    <meta name="description" content="initial" />
+    <meta property="og:title" content="initial" />
+    <meta property="og:description" content="initial" />
+    <meta property="og:url" content="https://ravine.amontlabs.com/" />
+    <link rel="canonical" href="https://ravine.amontlabs.com/" />
+  `;
+  document.body.innerHTML = `
+    <svg class="symbols" xmlns="http://www.w3.org/2000/svg"><defs><symbol id="theme-auto" viewBox="0 0 24 24"></symbol></defs></svg>
+    <div class="page-shell ${initialPage === 'home' ? 'home-shell' : 'workshop-shell'}">
+      <header class="site-header">
+        <a class="brand" href="/">Ravine</a>
+        <div class="header-right">
+          <nav>
+            <a href="/workshop"${initialPage === 'workshop' ? ' aria-current="page"' : ''}>Workshop</a>
+            <a href="https://github.com/amontlabs/ravine"${initialPage === 'workshop' ? ' class="source-nav"' : ''}>GitHub</a>
+          </nav>
+          <div class="header-actions">
+            ${initialPage === 'workshop' ? '<div class="ws-account-slot" id="workshop-account"></div>' : ''}
+            <div class="theme-switch">
+              <button type="button" data-theme-trigger aria-expanded="false">Theme</button>
+              <div id="theme-menu" hidden></div>
+            </div>
+          </div>
+        </div>
+      </header>
+      <main id="main" class="${initialPage}">
+        <a id="film-link" href="/films/sandbox-is-a-computer/">Film</a>
+        <a id="hash-link" href="#model">Model</a>
+      </main>
+      <footer class="site-footer">Footer</footer>
+    </div>
+  `;
+  return {
+    shell: document.querySelector<HTMLElement>('.page-shell')!,
+    main: document.querySelector<HTMLElement>('main')!,
+    homeLink: document.querySelector<HTMLAnchorElement>('a.brand')!,
+    workshopLink: document.querySelector<HTMLAnchorElement>('nav a[href="/workshop"]')!,
+    githubLink: document.querySelector<HTMLAnchorElement>('nav a[href*="github.com"]')!,
+    filmLink: document.querySelector<HTMLAnchorElement>('#film-link')!,
+    themeMenu: document.getElementById('theme-menu')!,
+    themeTrigger: document.querySelector<HTMLButtonElement>('[data-theme-trigger]')!,
+  };
+}
+
+function makeController(page: 'home' | 'workshop', existingMain?: HTMLElement): {
+  controller: RouteController;
+  events: string[];
+  lastUrl: () => URL | null;
+  lastSlot: () => HTMLElement | null;
+} {
+  const main = existingMain ?? document.createElement('main');
+  main.id = 'main';
+  main.dataset.page = page;
+  const events: string[] = [];
+  let url: URL | null = null;
+  let slot: HTMLElement | null = null;
+  return {
+    events,
+    lastUrl: () => url,
+    lastSlot: () => slot,
+    controller: {
+      page,
+      main,
+      meta: {
+        title: page === 'home' ? 'Ravine' : 'Workshop — Ravine',
+        description: `${page} description`,
+        canonical: page === 'home' ? 'https://ravine.amontlabs.com/' : 'https://ravine.amontlabs.com/workshop',
+      },
+      activate(nextUrl, ctx) {
+        events.push(`activate:${page}`);
+        url = nextUrl;
+        slot = ctx.accountSlot;
+      },
+      suspend() {
+        events.push(`suspend:${page}`);
+      },
+    },
+  };
+}
+
+let activeNav: NavigationHandle | null = null;
+
+afterEach(() => {
+  activeNav?.destroy();
+  activeNav = null;
+  document.documentElement.className = '';
+  document.body.innerHTML = '';
+  document.head.innerHTML = '';
+  window.history.replaceState(null, '', '/');
+  vi.restoreAllMocks();
+});
+
+describe('persistent shell router (nav.ts)', () => {
+  it('maps Home and Workshop paths and leaves films and unknown paths for native navigation', () => {
+    expect(routeForPath('/')).toBe('home');
+    expect(routeForPath('/index.html')).toBe('home');
+    expect(routeForPath('/workshop')).toBe('workshop');
+    expect(routeForPath('/workshop/')).toBe('workshop');
+    expect(routeForPath('/workshop/index.html')).toBe('workshop');
+    expect(routeForPath('/films/sandbox-is-a-computer/')).toBeNull();
+    expect(routeForPath('/api/state')).toBeNull();
+  });
+
+  it('merges missing SVG symbols once without duplicating existing definitions', () => {
+    mountShell('home');
+    const markup =
+      '<svg class="symbols" xmlns="http://www.w3.org/2000/svg"><defs>' +
+      '<symbol id="theme-auto" viewBox="0 0 24 24"><circle /></symbol>' +
+      '<symbol id="github-icon" viewBox="0 0 24 24"><path d="M0 0" /></symbol>' +
+      '</defs></svg>';
+    ensureSymbols(document, markup);
+    ensureSymbols(document, markup);
+    expect(document.querySelectorAll('svg.symbols symbol[id="theme-auto"]')).toHaveLength(1);
+    expect(document.querySelectorAll('svg.symbols symbol[id="github-icon"]')).toHaveLength(1);
+  });
+
+  it('keeps #workshop-account before .theme-switch in .header-actions and both HTML entries keep .theme-switch flush right', () => {
+    mountShell('home');
+    const slot = ensureAccountSlot(document);
+    expect(slot?.id).toBe('workshop-account');
+    expect(slot?.nextElementSibling?.classList.contains('theme-switch')).toBe(true);
+
+    for (const file of ['index.html', 'workshop/index.html']) {
+      const parsed = new DOMParser().parseFromString(read(file), 'text/html');
+      const actions = parsed.querySelector('.site-header .header-actions');
+      expect(actions?.lastElementChild?.classList.contains('theme-switch'), file).toBe(true);
+      const themeMeta = parsed.head.querySelector('meta[name="theme-color"]');
+      const firstScript = parsed.head.querySelector('script');
+      expect(themeMeta && firstScript && Boolean(themeMeta.compareDocumentPosition(firstScript) & Node.DOCUMENT_POSITION_FOLLOWING), file).toBe(true);
+    }
+  });
+
+  it('swaps Home and Workshop in place, preserves DOM instances, syncs chrome/meta and suspends before attaching', async () => {
+    const dom = mountShell('home');
+    const log: string[] = [];
+    const home = makeController('home', dom.main);
+    const workshop = makeController('workshop');
+    const origHomeSuspend = home.controller.suspend;
+    const origWsActivate = workshop.controller.activate;
+    home.controller.suspend = () => {
+      log.push('suspend:home');
+      origHomeSuspend();
+    };
+    workshop.controller.activate = (u, ctx) => {
+      log.push('activate:workshop');
+      origWsActivate(u, ctx);
+    };
+
+    const loadWorkshop = vi.fn(async () => workshop.controller);
+    activeNav = installNavigation({
+      initial: home.controller,
+      loaders: { home: async () => home.controller, workshop: loadWorkshop },
+      prewarmOnIdle: false,
+    });
+
+    // Open the theme menu first so we verify navigation closes it.
+    dom.themeMenu.hidden = false;
+    dom.themeTrigger.setAttribute('aria-expanded', 'true');
+
+    dom.workshopLink.click();
+    await vi.waitFor(() => expect(activeNav?.current()).toBe('workshop'));
+
+    expect(log).toEqual(['suspend:home', 'activate:workshop']);
+    expect(loadWorkshop).toHaveBeenCalledTimes(1);
+    expect(window.location.pathname).toBe('/workshop');
+    expect(dom.shell.classList.contains('workshop-shell')).toBe(true);
+    expect(dom.shell.classList.contains('home-shell')).toBe(false);
+    expect(dom.workshopLink.getAttribute('aria-current')).toBe('page');
+    expect(dom.githubLink.classList.contains('source-nav')).toBe(true);
+    expect(document.title).toBe('Workshop — Ravine');
+    expect(document.querySelector('link[rel="canonical"]')?.getAttribute('href')).toBe('https://ravine.amontlabs.com/workshop');
+    expect(dom.shell.querySelector('main')).toBe(workshop.controller.main);
+    expect(dom.themeMenu.hidden).toBe(true);
+    expect(dom.themeTrigger.getAttribute('aria-expanded')).toBe('false');
+    expect(workshop.lastSlot()?.id).toBe('workshop-account');
+    expect(workshop.lastSlot()?.hidden).toBe(false);
+
+    // Return to Home: reuses the exact same Home <main> node and hides #workshop-account.
+    dom.homeLink.click();
+    await vi.waitFor(() => expect(activeNav?.current()).toBe('home'));
+
+    expect(window.location.pathname).toBe('/');
+    expect(dom.shell.querySelector('main')).toBe(home.controller.main);
+    expect(dom.shell.classList.contains('home-shell')).toBe(true);
+    expect(dom.workshopLink.getAttribute('aria-current')).toBeNull();
+    expect(dom.githubLink.classList.contains('source-nav')).toBe(false);
+    expect(document.getElementById('workshop-account')?.hidden).toBe(true);
+    expect(document.title).toBe('Ravine');
+    expect(home.events).toEqual(['suspend:home', 'activate:home']);
+    expect(workshop.events).toEqual(['activate:workshop', 'suspend:workshop']);
+  });
+
+  it('prewarms the target route on hover/focus once and ignores modified, external, hash, and /films/ clicks', async () => {
+    const dom = mountShell('home');
+    const home = makeController('home', dom.main);
+    const workshop = makeController('workshop');
+    const loadWorkshop = vi.fn(async () => workshop.controller);
+
+    activeNav = installNavigation({
+      initial: home.controller,
+      loaders: { home: async () => home.controller, workshop: loadWorkshop },
+      prewarmOnIdle: false,
+    });
+
+    dom.workshopLink.dispatchEvent(new Event('pointerover', { bubbles: true }));
+    dom.workshopLink.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    expect(loadWorkshop).toHaveBeenCalledTimes(1);
+
+    // Modified click stays unhandled so browser opens a new tab natively.
+    const metaClick = new MouseEvent('click', { bubbles: true, cancelable: true, metaKey: true });
+    dom.workshopLink.dispatchEvent(metaClick);
+    expect(metaClick.defaultPrevented).toBe(false);
+
+    // /films/ link is NOT intercepted.
+    const filmClick = new MouseEvent('click', { bubbles: true, cancelable: true });
+    dom.filmLink.dispatchEvent(filmClick);
+    expect(filmClick.defaultPrevented).toBe(false);
+
+    // External GitHub link is NOT intercepted.
+    const extClick = new MouseEvent('click', { bubbles: true, cancelable: true });
+    dom.githubLink.dispatchEvent(extClick);
+    expect(extClick.defaultPrevented).toBe(false);
+  });
+
+  it('uses View Transitions when supported and clears html.is-navigating when finished', async () => {
+    const dom = mountShell('home');
+    const home = makeController('home', dom.main);
+    const workshop = makeController('workshop');
+    let finishVt!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      finishVt = resolve;
+    });
+    const startViewTransition = vi.fn((update: () => void) => {
+      expect(document.documentElement.classList.contains('is-navigating')).toBe(true);
+      update();
+      return {
+        finished,
+        ready: Promise.resolve(),
+        updateCallbackDone: Promise.resolve(),
+        skipTransition: vi.fn(),
+        types: new Set<string>(),
+      } as unknown as ViewTransition;
+    });
+    Object.defineProperty(document, 'startViewTransition', {
+      value: startViewTransition,
+      configurable: true,
+      writable: true,
+    });
+
+    activeNav = installNavigation({
+      initial: home.controller,
+      loaders: { home: async () => home.controller, workshop: async () => workshop.controller },
+      prewarmOnIdle: false,
+    });
+
+    await activeNav.navigate('/workshop');
+    expect(startViewTransition).toHaveBeenCalledTimes(1);
+    expect(document.documentElement.classList.contains('is-navigating')).toBe(true);
+
+    finishVt();
+    await finished;
+    await Promise.resolve();
+    expect(document.documentElement.classList.contains('is-navigating')).toBe(false);
+
+    // Rapid second navigation calls skipTransition() and rejects ready/finished without unhandled rejections.
+    let rejectFirstReady!: (err: unknown) => void;
+    let rejectFirstFinished!: (err: unknown) => void;
+    let finishSecond!: () => void;
+    let calls = 0;
+    const rapidVt = vi.fn((update: () => void) => {
+      calls += 1;
+      update();
+      if (calls === 1) {
+        const ready = new Promise<void>((_, reject) => { rejectFirstReady = reject; });
+        const fin = new Promise<void>((_, reject) => { rejectFirstFinished = reject; });
+        return {
+          ready,
+          finished: fin,
+          updateCallbackDone: Promise.resolve(),
+          skipTransition: () => {
+            rejectFirstReady(new DOMException('Transition was skipped.', 'AbortError'));
+            rejectFirstFinished(new DOMException('Transition was skipped.', 'AbortError'));
+          },
+          types: new Set<string>(),
+        } as unknown as ViewTransition;
+      }
+      return {
+        ready: Promise.resolve(),
+        finished: new Promise<void>((resolve) => { finishSecond = resolve; }),
+        updateCallbackDone: Promise.resolve(),
+        skipTransition: vi.fn(),
+        types: new Set<string>(),
+      } as unknown as ViewTransition;
+    });
+    Object.defineProperty(document, 'startViewTransition', {
+      value: rapidVt,
+      configurable: true,
+      writable: true,
+    });
+    await activeNav.navigate('/');
+    await activeNav.navigate('/workshop');
+    expect(rapidVt).toHaveBeenCalledTimes(2);
+    expect(document.documentElement.classList.contains('is-navigating')).toBe(true);
+    finishSecond();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(document.documentElement.classList.contains('is-navigating')).toBe(false);
+    Reflect.deleteProperty(document, 'startViewTransition');
+  });
+
+  it('handles browser popstate back/forward and forwards query params like ?watch=architecture', async () => {
+    const dom = mountShell('workshop');
+    window.history.replaceState(null, '', '/workshop');
+    const workshop = makeController('workshop', dom.main);
+    const home = makeController('home');
+    const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+
+    activeNav = installNavigation({
+      initial: workshop.controller,
+      loaders: { home: async () => home.controller, workshop: async () => workshop.controller },
+      prewarmOnIdle: false,
+    });
+
+    await activeNav.navigate('/?watch=architecture');
+    expect(activeNav.current()).toBe('home');
+    expect(home.lastUrl()?.search).toBe('?watch=architecture');
+    expect(window.location.search).toBe('?watch=architecture');
+
+    // Simulate browser Back to /workshop.
+    window.history.replaceState(null, '', '/workshop');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await vi.waitFor(() => expect(activeNav?.current()).toBe('workshop'));
+    expect(scrollTo).toHaveBeenCalled();
+  });
+
+  it('drops stale in-flight navigations when a newer click arrives before the first resolves', async () => {
+    const dom = mountShell('home');
+    const home = makeController('home', dom.main);
+    const workshop = makeController('workshop');
+    let resolveWs!: (c: RouteController) => void;
+    const loadWorkshop = vi.fn(
+      () =>
+        new Promise<RouteController>((resolve) => {
+          resolveWs = resolve;
+        }),
+    );
+
+    activeNav = installNavigation({
+      initial: home.controller,
+      loaders: { home: async () => home.controller, workshop: loadWorkshop },
+      prewarmOnIdle: false,
+    });
+
+    const first = activeNav.navigate('/workshop');
+    const second = activeNav.navigate('/');
+    await second;
+    resolveWs(workshop.controller);
+    await first;
+
+    expect(activeNav.current()).toBe('home');
+    expect(workshop.events).toEqual([]);
+  });
+});

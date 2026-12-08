@@ -1,14 +1,14 @@
 // Live interactive Ravine architecture sculpture built from the home page's shared
 // particle, membrane, pointer-physics, and Overhang r primitives (src/trilogy/sculpture/).
-import { useEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import type { StagePointer, ThemeMode } from '../trilogy/types';
 import { reactSwarmToPointer, SwarmPointerState } from '../trilogy/sculpture/interactive';
 import { paintMark } from '../trilogy/sculpture/mark';
 import { angDiff, DEG, TAU, clamp, eIO, eO, lerp, seg, smooth } from '../trilogy/sculpture/math';
 import { Flex } from '../trilogy/sculpture/membrane';
 import type { Ripple } from '../trilogy/sculpture/membrane';
-import { loadOptics, opticsAllowed } from '../trilogy/sculpture/optics';
-import type { Optics } from '../trilogy/sculpture/optics';
+import { acquireOptics, acquireOpticsSync, disposeSharedOptics, opticsAllowed } from '../trilogy/sculpture/optics';
+import type { Optics, OpticsLease } from '../trilogy/sculpture/optics';
 import { Painter } from '../trilogy/sculpture/paint';
 import { evalSwarm, makeSeeds } from '../trilogy/sculpture/swarm';
 import type { SwarmSeeds } from '../trilogy/sculpture/swarm';
@@ -393,11 +393,15 @@ interface PulseRing {
   kind: 'accent' | 'ok' | 'opinion';
 }
 
+const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+
 export interface SculptureMapProps {
   plan: Plan;
   selectedArea: string | null;
   hoveredArea: string | null;
   lens: FeatureLens;
+  /** False while the Workshop route is parked off-DOM during client navigation. */
+  active?: boolean;
   onSelectArea: (areaId: string | null, fromMap?: boolean) => void;
   onHoverArea: (areaId: string | null, immediate?: boolean) => void;
 }
@@ -427,12 +431,15 @@ export function SculptureMap({
   selectedArea,
   hoveredArea,
   lens,
+  active = true,
   onSelectArea,
   onHoverArea,
 }: SculptureMapProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const opticsRef = useRef<HTMLCanvasElement | null>(null);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const activeControlRef = useRef<((next: boolean) => void) | null>(null);
 
   // Live reactive refs read by the animation loop without tearing down the canvas on state change.
   const stateRef = useRef({
@@ -505,7 +512,12 @@ export function SculptureMap({
     }
   }, [selectedArea]);
 
-  useEffect(() => {
+  // Synchronously pause/resume the animation loop and hand off the shared WebGL2 chamber on route switches.
+  useIsoLayoutEffect(() => {
+    activeControlRef.current?.(active);
+  }, [active]);
+
+  useIsoLayoutEffect(() => {
     const stage = stageRef.current;
     const canvas = canvasRef.current;
     if (!stage || !canvas) return;
@@ -559,37 +571,56 @@ export function SculptureMap({
     let rebuildField = true;
     let disposed = false;
 
-    // The optical chamber under the map: lenses for the three computers, depth for their agents and a
-    // recessed grid that leans toward the focused area. The 2D canvas keeps every label and hit test.
-    const opticsCanvas = opticsRef.current;
+    // The optical chamber under the map: shared across Home and Workshop so switching routes
+    // reattaches the already-compiled WebGL2 layer on frame 0 with zero shader-compile stall.
+    let opticsLease: OpticsLease | null = null;
     let optics: Optics | null = null;
+    let opticsLoading = false;
+    let isActive = activeRef.current;
     let opticsBorn = 0;
     let tiltX = 0;
     let tiltY = 0;
     let spotAmt = 0;
     let spotX = DESKTOP_GEO.w / 2;
     let spotY = DESKTOP_GEO.h / 2;
-    const dropOptics = () => {
-      const o = optics;
+    const releaseOptics = (destroy = false) => {
+      const lease = opticsLease;
+      opticsLease = null;
       optics = null;
       P.sink = null;
-      if (opticsCanvas) opticsCanvas.style.opacity = '0';
-      o?.dispose();
+      lease?.release();
+      if (destroy) disposeSharedOptics();
+    };
+    const onOpticsLost = () => {
+      releaseOptics(false);
+      if (reducedMotion && isActive) scheduleSingle();
+    };
+    const attachOptics = (lease: OpticsLease) => {
+      opticsLease = lease;
+      optics = lease.optics;
+      lease.optics.setPalette(pal);
+      const now = performance.now() / 1000;
+      opticsBorn = lease.warm ? now - OPTICS_FADE - 1 : now;
+      lease.optics.canvas.style.opacity = lease.warm ? '1' : '0';
     };
     const startOptics = () => {
-      if (!opticsCanvas || optics || disposed || !opticsAllowed(false)) return;
+      if (!isActive || optics || opticsLoading || disposed || reducedMotion || !opticsAllowed(false)) return;
+      const warm = acquireOpticsSync(stage, canvas, 'ws-map-optics', onOpticsLost);
+      if (warm) {
+        attachOptics(warm);
+        return;
+      }
+      opticsLoading = true;
       const r = stage.getBoundingClientRect();
       const g0 = r.width < COMPACT_BP ? COMPACT_GEO : DESKTOP_GEO;
-      void loadOptics(opticsCanvas, { w: g0.w, h: g0.h, bw: 1, bh: 1, scale: 1, offX: 0, offY: 0 }).then((o) => {
-        if (!o) return;
-        if (disposed || reducedMotion) {
-          o.dispose();
+      void acquireOptics(stage, canvas, 'ws-map-optics', { w: g0.w, h: g0.h, bw: 1, bh: 1, scale: 1, offX: 0, offY: 0 }, onOpticsLost).then((lease) => {
+        opticsLoading = false;
+        if (!lease) return;
+        if (disposed || reducedMotion || !isActive) {
+          lease.release();
           return;
         }
-        optics = o;
-        o.setPalette(pal);
-        o.onLost(() => dropOptics());
-        opticsBorn = performance.now() / 1000;
+        attachOptics(lease);
       });
     };
     let rafId = 0;
@@ -601,7 +632,6 @@ export function SculptureMap({
     let reducedMotion = motionQuery?.matches ?? false;
 
     const layoutForWidth = (width: number): SceneGeo => (width < COMPACT_BP ? COMPACT_GEO : DESKTOP_GEO);
-    if (!reducedMotion) requestAnimationFrame(() => startOptics());
 
     const toStage = (clientX: number, clientY: number) => {
       const r = stage.getBoundingClientRect();
@@ -874,7 +904,7 @@ export function SculptureMap({
         // The chamber takes the field, the agents and the glass over as it fades in.
         const live = optics;
         const share = live ? smooth(clamp((now - opticsBorn) / OPTICS_FADE)) : 0;
-        if (opticsCanvas) opticsCanvas.style.opacity = live ? String(share) : '0';
+        if (live) live.canvas.style.opacity = share >= 1 ? '' : String(share);
         P.sink = live;
         live?.begin();
         const agents = (xs: Float32Array, ys: Float32Array, n: number, base: number, radius: (i: number) => number, alpha: number) => {
@@ -1361,7 +1391,7 @@ export function SculptureMap({
         });
       }
 
-      if (!reducedMotion) {
+      if (!reducedMotion && isActive) {
         rafId = requestAnimationFrame(renderFrame);
       } else {
         rafId = 0;
@@ -1369,11 +1399,11 @@ export function SculptureMap({
     };
 
     const scheduleSingle = () => {
-      if (disposed || rafId) return;
+      if (disposed || !isActive || rafId) return;
       rafId = requestAnimationFrame(renderFrame);
     };
     requestRedrawRef.current = () => {
-      if (reducedMotion) scheduleSingle();
+      if (reducedMotion && isActive) scheduleSingle();
     };
 
     const onPointerMove = (e: PointerEvent) => {
@@ -1443,8 +1473,9 @@ export function SculptureMap({
 
     const onMotionChange = (ev: MediaQueryListEvent) => {
       reducedMotion = ev.matches;
-      if (reducedMotion) dropOptics();
+      if (reducedMotion) releaseOptics(true);
       else startOptics();
+      if (!isActive) return;
       if (!reducedMotion && !rafId) {
         lastT = null;
         rafId = requestAnimationFrame(renderFrame);
@@ -1454,11 +1485,57 @@ export function SculptureMap({
     };
     motionQuery?.addEventListener('change', onMotionChange);
 
-    rafId = requestAnimationFrame(renderFrame);
+    const activate = () => {
+      pal = readPalette(currentThemeMode());
+      rebuildField = true;
+      lastT = null;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      // Attach an already-compiled optical chamber synchronously so frame 0 paints complete 3D optics.
+      if (!reducedMotion && !optics && opticsAllowed(false)) {
+        const warm = acquireOpticsSync(stage, canvas, 'ws-map-optics', onOpticsLost);
+        if (warm) attachOptics(warm);
+        else requestAnimationFrame(() => startOptics());
+      } else if (optics) {
+        optics.setPalette(pal);
+      }
+      // Paint frame 0 synchronously inside layout effect so the browser never commits an empty canvas.
+      renderFrame(performance.now());
+    };
+
+    activeControlRef.current = (next: boolean) => {
+      if (next === isActive) return;
+      isActive = next;
+      if (!next) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        pointer.inside = false;
+        pointer.presence = 0;
+        pointer.seeded = false;
+        if (canvasHit !== null) {
+          canvasHit = null;
+          stateRef.current.onHoverArea(null, true);
+        }
+        releaseOptics(false);
+        return;
+      }
+      activate();
+    };
+
+    document.fonts?.ready.then(() => {
+      if (!disposed && isActive && reducedMotion) scheduleSingle();
+    }).catch(() => {});
+
+    if (isActive) activate();
 
     return () => {
       disposed = true;
-      dropOptics();
+      activeControlRef.current = null;
+      releaseOptics(false);
       requestRedrawRef.current = null;
       if (rafId) cancelAnimationFrame(rafId);
       stage.removeEventListener('pointermove', onPointerMove);
@@ -1473,7 +1550,6 @@ export function SculptureMap({
   return (
     <div className="ws-map-band" aria-hidden="true">
       <div className="ws-map-stage" ref={stageRef}>
-        <canvas className="ws-map-optics" ref={opticsRef} aria-hidden="true" />
         <canvas
           className="ws-map-canvas"
           ref={canvasRef}

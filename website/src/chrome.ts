@@ -23,6 +23,20 @@ export function placeCalibration(track: HTMLElement): void {
   if (!track.classList.contains('cal-ready')) requestAnimationFrame(() => track.classList.add('cal-ready'));
 }
 
+/** Synchronously updates the header scroll state and all calibration bars after a client route swap. */
+export function syncChrome(doc: Document = document): void {
+  const win = doc.defaultView;
+  const header = doc.querySelector<HTMLElement>('.site-header');
+  if (header && win) {
+    const scrolled = win.scrollY > 4;
+    if (header.classList.contains('is-scrolled') !== scrolled) header.classList.toggle('is-scrolled', scrolled);
+  }
+  for (const track of doc.querySelectorAll<HTMLElement>('.cal-track')) {
+    track.classList.remove('cal-ready');
+    placeCalibration(track);
+  }
+}
+
 export function mountChrome(doc: Document = document): () => void {
   const win = doc.defaultView;
   if (!win) return () => {};

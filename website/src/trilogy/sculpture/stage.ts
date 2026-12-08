@@ -3,7 +3,7 @@ import { SwarmPointerState, paintPointerField, reactSwarmToPointer } from './int
 import { angDiff, clamp, eIO, eO, lerp, seg, TAU, type Pt } from './math';
 import { MARK_CORE, MARK_CORE_OFF, MARK_HALF, markLatticeSwarm, paintMark } from './mark';
 import { Flex } from './membrane';
-import { loadOptics, opticsAllowed, type Optics } from './optics';
+import { acquireOptics, acquireOpticsSync, disposeSharedOptics, opticsAllowed, type Optics, type OpticsLease } from './optics';
 import { Painter, STAGE_H, STAGE_W, buildField } from './paint';
 import { NP, assignByX, type SwarmSeeds } from './swarm';
 import { MONO, SANS, css, mix, readPalette, type RGB, type SculpturePalette } from './tokens';
@@ -452,12 +452,12 @@ export function createSculptureStage(
   let reduced = false;
   let last: { poster: boolean; t: number; motionT: number } | null = null;
 
-  // The optical chamber (threeStage.ts): fetched after the first 2D frame, drawn under this canvas.
-  const opticsCanvas = document.createElement('canvas');
-  opticsCanvas.className = 'st-optics';
-  opticsCanvas.setAttribute('aria-hidden', 'true');
+  // The optical chamber (threeStage.ts): shared across Home and Workshop so switching routes
+  // reattaches the already-compiled WebGL2 layer on frame 0 without a shader-compile stall.
+  let opticsLease: OpticsLease | null = null;
   let optics: Optics | null = null;
   let opticsLoading = false;
+  let suspended = false;
   let opticsBorn = 0;
   let opticsDepth = 0;
   let opticsDust = 0;
@@ -1432,51 +1432,67 @@ export function createSculptureStage(
 
   const opticsView = () => ({ w: STAGE_W, h: STAGE_H, bw: canvas.width, bh: canvas.height, scale: k, offX: 0, offY: 0 });
 
-  const dropOptics = () => {
+  const releaseOptics = (destroy = false) => {
     if (opticsFadeRaf) cancelAnimationFrame(opticsFadeRaf);
     opticsFadeRaf = 0;
-    const o = optics;
+    const lease = opticsLease;
+    opticsLease = null;
     optics = null;
     painter.sink = null;
     painter.dots2D = 1;
-    opticsCanvas.remove();
+    lease?.release();
+    if (destroy) disposeSharedOptics();
     if (fieldFade !== 1) {
       fieldFade = 1;
       fieldDirty = true;
     }
-    o?.dispose();
+  };
+
+  const onOpticsLost = () => {
+    releaseOptics(false);
+    paint();
+  };
+
+  const attachOptics = (lease: OpticsLease, paintNow: boolean) => {
+    opticsLease = lease;
+    optics = lease.optics;
+    lease.optics.setPalette(pal);
+    opticsLast = nowSec();
+    opticsBorn = lease.warm ? opticsLast - OPTICS_FADE - 1 : opticsLast;
+    opticsDepth = last?.poster ? 1 : 0;
+    opticsDust = opticsDepth;
+    lease.optics.canvas.style.opacity = lease.warm ? '' : '0';
+    if (!paintNow) return;
+    if (lease.warm) {
+      paint();
+      return;
+    }
+    // Repaint through the cold-load cross-fade even when the page's own loop is idle.
+    const step = () => {
+      opticsFadeRaf = 0;
+      if (!optics || disposed || suspended) return;
+      if (paint() < 1) opticsFadeRaf = requestAnimationFrame(step);
+    };
+    step();
   };
 
   const enableOptics = () => {
-    if (optics || opticsLoading || disposed || reduced || !opticsAllowed(options.exportMode)) return;
+    if (suspended || optics || opticsLoading || disposed || reduced || !opticsAllowed(options.exportMode)) return;
+    const warm = acquireOpticsSync(container, canvas, 'st-optics', onOpticsLost);
+    if (warm) {
+      attachOptics(warm, Boolean(last));
+      return;
+    }
     opticsLoading = true;
     sizeBacking();
-    void loadOptics(opticsCanvas, opticsView()).then((o) => {
+    void acquireOptics(container, canvas, 'st-optics', opticsView(), onOpticsLost).then((lease) => {
       opticsLoading = false;
-      if (!o) return;
-      if (disposed || reduced) {
-        o.dispose();
+      if (!lease) return;
+      if (disposed || reduced || suspended) {
+        lease.release();
         return;
       }
-      optics = o;
-      o.setPalette(pal);
-      o.onLost(() => {
-        dropOptics();
-        paint();
-      });
-      opticsCanvas.style.opacity = '0';
-      container.insertBefore(opticsCanvas, canvas);
-      opticsBorn = nowSec();
-      opticsLast = opticsBorn;
-      opticsDepth = last?.poster ? 1 : 0;
-      opticsDust = opticsDepth;
-      // Repaint through the cross-fade even when the page's own loop is idle.
-      const step = () => {
-        opticsFadeRaf = 0;
-        if (!optics || disposed) return;
-        if (paint() < 1) opticsFadeRaf = requestAnimationFrame(step);
-      };
-      step();
+      attachOptics(lease, Boolean(last));
     });
   };
 
@@ -1494,7 +1510,7 @@ export function createSculptureStage(
     const nx = p ? clamp((p.x - STAGE_W / 2) / (STAGE_W / 2), -1, 1) : 0;
     const ny = p ? clamp((p.y - STAGE_H / 2) / (STAGE_H / 2), -1, 1) : 0;
     const pres = p ? p.presence : 0;
-    opticsCanvas.style.opacity = share >= 1 ? '' : String(share);
+    o.canvas.style.opacity = share >= 1 ? '' : String(share);
     o.setView(opticsView());
     o.render({
       time: last.motionT,
@@ -1583,8 +1599,13 @@ export function createSculptureStage(
           })
       : Promise.resolve();
 
-  // Frame 0 is the 2D poster; the chamber is fetched once the page has painted it.
-  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => enableOptics());
+  // If the shared optical chamber is already warm (e.g. arriving from Workshop), attach it now so
+  // frame 0 paints with 3D optics immediately; otherwise fetch three.js after frame 0 paints in 2D.
+  if (!options.exportMode && !reduced && opticsAllowed(options.exportMode)) {
+    const warm = acquireOpticsSync(container, canvas, 'st-optics', onOpticsLost);
+    if (warm) attachOptics(warm, false);
+    else if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => enableOptics());
+  }
 
   return {
     ready,
@@ -1924,7 +1945,7 @@ export function createSculptureStage(
         transition = null;
         lastMorphedPose = null;
         resetPointer();
-        dropOptics();
+        releaseOptics(true);
       }
       paint();
       if (!nextReduced) enableOptics();
@@ -1935,9 +1956,20 @@ export function createSculptureStage(
       viewScale = next;
       paint();
     },
+    suspend() {
+      suspended = true;
+      resetPointer();
+      releaseOptics(false);
+    },
+    resume() {
+      if (!suspended || disposed) return;
+      suspended = false;
+      enableOptics();
+      paint();
+    },
     dispose() {
       disposed = true;
-      dropOptics();
+      releaseOptics(false);
       transition = null;
       lastMorphedPose = null;
       canvas.width = 0;

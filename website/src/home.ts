@@ -3,6 +3,7 @@
 
 import './trilogy/trilogy.css';
 import { mountChrome } from './chrome';
+import { installNavigation, type RouteController } from './nav';
 import { PlaybackClock } from './trilogy/clock';
 import { TrilogyEngine, activeSubtitleAt, activeTheme } from './trilogy/engine';
 import { FILM_MODULES, FILM_ORDER, FILMS, type FilmCatalogEntry } from './trilogy/registry';
@@ -60,6 +61,10 @@ export interface StageController {
   pause(): void;
   seek(seconds: number): void;
   active(): FilmId;
+  /** Pauses playback/loops and releases shared GPU resources when parked off-DOM during navigation. */
+  suspend(): void;
+  /** Re-acquires shared GPU resources and paints synchronously when Home becomes active again. */
+  resume(film?: FilmId): void;
   destroy(): void;
 }
 
@@ -122,6 +127,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   let pendingAudioSeek: number | null = null;
   let deferredAudioSeek: number | null = null;
   let destroyed = false;
+  let suspended = false;
   let inView = true;
 
   // Audio playback resilience state
@@ -563,7 +569,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     }
   };
 
-  const canAnimateAmbient = () => !reducedMotion && inView && !document.hidden;
+  const canAnimateAmbient = () => !suspended && !reducedMotion && inView && !document.hidden;
 
   const finishPlayback = () => {
     stopLoop();
@@ -576,7 +582,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   const tick = (now: number) => {
     rafId = 0;
-    if (destroyed) return;
+    if (destroyed || suspended) return;
 
     if (scrubbing && scrubDragged) {
       const dtSec = Number.isNaN(lastScrubPerf) ? 1 / 60 : Math.min(0.05, Math.max(0, (now - lastScrubPerf) / 1000));
@@ -689,7 +695,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   };
 
   const ensureLoop = () => {
-    if (destroyed || rafId) return;
+    if (destroyed || suspended || rafId) return;
     if (
       state === 'playing' ||
       (scrubbing && scrubDragged) ||
@@ -1401,7 +1407,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   });
 
   const onDocKeyDown = (event: KeyboardEvent) => {
-    if (event.defaultPrevented) return;
+    if (suspended || event.defaultPrevented) return;
     if (document.activeElement !== document.body) return;
     if (!inView || (state !== 'playing' && state !== 'paused')) return;
     handleShortcut(event, null);
@@ -1437,6 +1443,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     typeof IntersectionObserver !== 'undefined'
       ? new IntersectionObserver(
           (entries) => {
+            if (suspended) return;
             inView = entries.some((entry) => entry.isIntersecting);
             if (!inView && (state === 'idle' || state === 'paused')) stopLoop();
             else if (inView) {
@@ -1450,12 +1457,17 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   intersectionObserver?.observe(stage);
 
   const themeObserver =
-    typeof MutationObserver !== 'undefined' ? new MutationObserver(() => engine.setTheme(activeTheme())) : null;
+    typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(() => {
+          if (!suspended) engine.setTheme(activeTheme());
+        })
+      : null;
   themeObserver?.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 
   const onMotionChange = (event: MediaQueryListEvent) => {
     reducedMotion = event.matches;
     engine.setReducedMotion(reducedMotion);
+    if (suspended) return;
     if (reducedMotion && (state === 'idle' || state === 'paused')) stopLoop();
     else {
       if (state === 'paused') lastAmbientPerf = performance.now();
@@ -1465,6 +1477,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   motionQuery?.addEventListener?.('change', onMotionChange);
 
   const onVisibility = () => {
+    if (suspended) return;
     if (document.hidden && (state === 'idle' || state === 'paused')) stopLoop();
     else if (!document.hidden) {
       if (state === 'paused') lastAmbientPerf = performance.now();
@@ -1484,8 +1497,35 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     pause,
     seek,
     active: () => current,
+    suspend() {
+      if (suspended || destroyed) return;
+      suspended = true;
+      if (state === 'playing') pause();
+      closeChapterMenu();
+      stopLoop();
+      engine.setIdlePointer(null);
+      engine.suspend();
+    },
+    resume(nextFilm?: FilmId) {
+      if (destroyed) return;
+      suspended = false;
+      inView = true;
+      engine.setTheme(activeTheme());
+      updateScale();
+      if (nextFilm && nextFilm !== current) {
+        engine.resume();
+        select(nextFilm, { autoplay: false, syncUrl: false });
+        return;
+      }
+      engine.resume();
+      if (state === 'idle') engine.renderIdle(idleClock(performance.now()));
+      else engine.renderAt(visualTime, liveMotionT(visualTime));
+      if (state === 'paused') lastAmbientPerf = performance.now();
+      ensureLoop();
+    },
     destroy() {
       destroyed = true;
+      suspended = true;
       stopLoop();
       clearFsQuiet();
       engine.destroy();
@@ -1508,6 +1548,32 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 }
 
 if (typeof document !== 'undefined' && document.querySelector('[data-video-stage]')) {
-  mountStage(document.body);
+  const main = document.querySelector<HTMLElement>('main#main') ?? document.body;
+  const controller = mountStage(main);
   mountChrome(document);
+  if (main.tagName === 'MAIN' && controller) {
+    const initial: RouteController = {
+      page: 'home',
+      meta: {
+        title: document.title || 'Ravine',
+        description: document.querySelector('meta[name="description"]')?.getAttribute('content') ?? '',
+        canonical: document.querySelector('link[rel="canonical"]')?.getAttribute('href') ?? 'https://ravine.amontlabs.com/',
+      },
+      main,
+      activate(url) {
+        const requested = new URLSearchParams(url.search).has('watch') ? videoFromQuery(url.search) : undefined;
+        controller.resume(requested);
+      },
+      suspend() {
+        controller.suspend();
+      },
+    };
+    installNavigation({
+      initial,
+      loaders: {
+        home: async () => initial,
+        workshop: () => import('./workshop/route').then((m) => m.loadWorkshopRoute()),
+      },
+    });
+  }
 }
