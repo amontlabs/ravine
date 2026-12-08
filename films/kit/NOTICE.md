@@ -1,7 +1,7 @@
 # Third-party files
 
 The kit is the Fjord explainer kit, copied at its commit 7ce714b533 without its examples/. These files in it
-were made by others, and this repository's MIT licence does not cover them. Each built film inlines
+were made by others, and this repository's Apache-2.0 licence does not cover them. Each built film inlines
 all of them.
 
 | File | What | Made by | Licence | Licence text here |

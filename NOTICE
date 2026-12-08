@@ -1,0 +1,18 @@
+Ravine
+Copyright 2026 Amont Labs
+
+This product includes software developed by Amont Labs (https://amontlabs.com).
+
+The Ravine name, wordmark, logo and Amont Labs name are trademarks of Amont Labs
+and are not licensed under the Apache License, Version 2.0 (see TRADEMARK.md).
+
+Third-party components and patch series in this repository keep their own
+licenses:
+- Linux kernel patches under vm/kernel/ are licensed under GPL-2.0-only,
+  matching the upstream Linux kernel.
+- Patch series under vm/libkrun/ and vm/gvproxy/ apply to upstream Apache-2.0
+  projects (libkrun and gvisor-tap-vsock).
+- IBM Plex fonts under app/Sources/RavineAppUI/Resources/Fonts/ are licensed
+  under the SIL Open Font License 1.1 (see OFL.txt beside them).
+- Third-party assets under films/kit/ carry their own licenses (see
+  films/kit/NOTICE.md).

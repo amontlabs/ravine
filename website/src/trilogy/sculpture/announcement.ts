@@ -2117,7 +2117,7 @@ export class AnnouncementSculpture implements SculptureFilm {
     const pal = P.pal;
     const base = MC.y + MARK_R + 10;
     P.text('Ravine', MC.x, base + 82, { align: 'center', face: 'sans', size: 64, weight: 600, ls: -0.01, alpha: eO(seg(t, 59.63, 60.33)), halo: false });
-    P.text('Open source · MIT', MC.x, base + 142, { align: 'center', size: 24, color: pal.muted, alpha: eO(seg(t, 59.98, 60.68)), halo: false });
+    P.text('Open source · Apache-2.0', MC.x, base + 142, { align: 'center', size: 24, color: pal.muted, alpha: eO(seg(t, 59.98, 60.68)), halo: false });
     if (this.options.exportMode) {
       P.text('ravine.amontlabs.com', MC.x, base + 186, { align: 'center', size: 24, color: pal.accentInk, alpha: eO(seg(t, 60.33, 61.03)), halo: false });
     }

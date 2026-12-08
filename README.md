@@ -85,6 +85,6 @@ To prepare the Linux VM kernel, `libkrun`, `gvproxy` and Ubuntu arm64 base image
 
 Follow what is [built](https://ravine.amontlabs.com/workshop#built), [planned](https://ravine.amontlabs.com/workshop#proposed), and [checked properties & open decisions](https://ravine.amontlabs.com/workshop#technical) in the Workshop (signed-in visitors can upvote, comment and propose ideas).
 
-## Security & license
+## Contributing, security & license
 
-Report vulnerabilities privately through [GitHub private vulnerability reporting](https://github.com/amontlabs/ravine/security/advisories/new) (see [`SECURITY.md`](SECURITY.md)). Ravine is [MIT licensed](LICENSE).
+Pull requests require a Developer Certificate of Origin sign-off (`git commit -s`; see [`CONTRIBUTING.md`](CONTRIBUTING.md)). Report vulnerabilities privately through [GitHub private vulnerability reporting](https://github.com/amontlabs/ravine/security/advisories/new) (see [`SECURITY.md`](SECURITY.md)). Ravine is licensed under [Apache-2.0](LICENSE) (see [`NOTICE`](NOTICE)); use of the Ravine name and logo is governed by [`TRADEMARK.md`](TRADEMARK.md).
