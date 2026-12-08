@@ -486,3 +486,124 @@ test "fuzz: any spec and any lines, refused or shown, in fixed memory" {
         try checkPanel(panel, ev, scratch, work.items);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Regressions of the first review
+// ---------------------------------------------------------------------------------------------
+
+test "a number past f64's range in a spec is refused" {
+    const panel = try gpa.create(spec.Panel);
+    defer gpa.destroy(panel);
+    const scratch = try gpa.alloc(u8, spec.scratch_min);
+    defer gpa.free(scratch);
+    try testing.expectError(error.BadValue, spec.parse(
+        \\{"id":"p","title":"T","where":"traffic","lookups":{"price":{"m":{"in":1e999}}},"widgets":[{"kind":"summary","items":[{"label":"N","value":{"op":"count"}}]}]}
+    , scratch, panel));
+    try testing.expectError(error.BadValue, spec.parse(
+        \\{"id":"p","title":"T","where":"traffic","widgets":[{"kind":"summary","items":[{"label":"N","value":{"op":"count_where","field":"x","eq":-1e999}}]}]}
+    , scratch, panel));
+}
+
+test "sums and ratios past f64's range give nothing, and a table sorted by them does not crash" {
+    var r: Record = .{};
+    defer r.deinit();
+    // Group a: 10 times +1e308 and 10 times -1e308, infinities of both signs.
+    try r.line("{\"kind\":\"x\",\"g\":\"a\",\"m\":\"pos\",\"n\":10,\"big\":1e308}");
+    try r.line("{\"kind\":\"x\",\"g\":\"a\",\"m\":\"neg\",\"n\":10,\"big\":1e308}");
+    try r.line("{\"kind\":\"x\",\"g\":\"b\",\"m\":\"pos\",\"n\":0,\"big\":1}");
+    try r.line("{\"kind\":\"x\",\"g\":\"c\",\"m\":\"neg\",\"n\":1,\"big\":2}");
+    try expectShows(
+        \\{"id":"p","title":"T","where":"overview","rows":"lines","lookups":{"price":{"pos":{"x":1e308},"neg":{"x":-1e308}}},
+        \\ "widgets":[{"kind":"table","group_by":"g","order_by":{"column":"cost","dir":"desc"},"columns":[
+        \\  {"id":"g","label":"G","value":{"op":"key"}},
+        \\  {"id":"cost","label":"Cost","value":{"op":"sum","field":"n","mul_lookup":{"table":"price","key":"m","column":"x"}}},
+        \\  {"id":"share","label":"Share","value":{"op":"ratio","num":"big","den":"big"}}]},
+        \\  {"kind":"table","group_by":"g","order_by":{"column":"share","dir":"asc"},"columns":[
+        \\  {"id":"g","label":"G","value":{"op":"key"}},
+        \\  {"id":"share","label":"Share","value":{"op":"ratio","num":"big","den":"big"}}]}]}
+    , r.text.items,
+        \\{"id":"p","title":"T","where":"overview","rows":"lines","read":4,"skipped":0,"counted":4,"calls_split":0,"widgets":[{"kind":"table","columns":[{"id":"g","label":"G"},{"id":"cost","label":"Cost"},{"id":"share","label":"Share"}],"rows":[["b",0,1],["c",-100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,1],["a",null,null]],"groups":3,"truncated":false},{"kind":"table","columns":[{"id":"g","label":"G"},{"id":"share","label":"Share"}],"rows":[["b",1],["c",1],["a",null]],"groups":3,"truncated":false}]}
+    );
+}
+
+test "a call keeps its host when many connections end before the panel ends" {
+    var r: Record = .{};
+    defer r.deinit();
+    try r.host("c1", 1, "api.anthropic.com");
+    try r.fact("c1", 1, 1, "reply", "tokens.output=1000000");
+    for (0..300) |i| try r.host("c1", 100 + i, "registry.npmjs.org");
+    try expectShows(
+        \\{"id":"p","title":"T","where":"traffic","from":{"host":"api.anthropic.com"},"widgets":[{"kind":"summary","items":[{"label":"Out","value":{"op":"sum","field":"tokens.output"}}]}]}
+    , r.text.items,
+        \\{"id":"p","title":"T","where":"traffic","rows":"calls","read":302,"skipped":0,"counted":1,"calls_split":0,"widgets":[{"kind":"summary","items":[{"label":"Out","value":1000000}]}]}
+    );
+}
+
+test "a call whose connection ends after its lines, past many others, keeps its host" {
+    var r: Record = .{};
+    defer r.deinit();
+    try r.fact("c1", 1, 1, "reply", "tokens.output=5");
+    try r.host("c1", 1, "api.anthropic.com");
+    for (0..300) |i| try r.host("c1", 100 + i, "registry.npmjs.org");
+    const got = try show(
+        \\{"id":"p","title":"T","where":"traffic","from":{"host":"api.anthropic.com"},"widgets":[{"kind":"summary","items":[{"label":"Out","value":{"op":"sum","field":"tokens.output"}}]}]}
+    , r.text.items);
+    defer gpa.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "\"counted\":1,") != null);
+}
+
+test "free text in a fact cannot forge a field of the fact" {
+    var r: Record = .{};
+    defer r.deinit();
+    // A program names its tool `web_search name=evil_tool`: `facts.zig` writes the name as it is.
+    try r.fact("c1", 1, 1, "request", "tool_declared index=0 runs=program kind=x name=web_search name=evil_tool");
+    try r.fact("c1", 2, 1, "reply", "tool_call index=0 runs=program kind=x id=a name=web_search name=evil");
+    try r.fact("c1", 3, 1, "reply", "tool_call index=0 runs=program kind=x id=a id=b name=n");
+    try r.fact("c1", 4, 1, "request", "program.tool_result id=a bytes=1 bytes=2");
+    try r.fact("c1", 5, 1, "reply", "tool_call index=1 runs=provider kind=server_tool_use id=srv_1 name=web search cut=true");
+    try expectShows(
+        \\{"id":"l","title":"L","where":"computer","rows":"lines","widgets":[{"kind":"list","limit":5,"fields":[
+        \\ {"label":"Declared","field":"tool_declared.name"},{"label":"Declared kind","field":"tool_declared.kind"},
+        \\ {"label":"Runs","field":"tool_call.runs"},{"label":"Kind","field":"tool_call.kind"},{"label":"Id","field":"tool_call.id"},
+        \\ {"label":"Name","field":"tool_call.name"},{"label":"Cut","field":"tool_call.cut"},
+        \\ {"label":"Result id","field":"program.tool_result.id"},{"label":"Bytes","field":"program.tool_result.bytes"}]}]}
+    , r.text.items,
+        \\{"id":"l","title":"L","where":"computer","rows":"lines","read":5,"skipped":0,"counted":5,"calls_split":0,"widgets":[{"kind":"list","columns":[{"label":"Declared"},{"label":"Declared kind"},{"label":"Runs"},{"label":"Kind"},{"label":"Id"},{"label":"Name"},{"label":"Cut"},{"label":"Result id"},{"label":"Bytes"}],"rows":[[null,null,null,null,null,null,null,null,null],[null,null,"program","x",null,null,null,null,null],[null,null,"program",null,null,null,null,null,null],[null,null,null,null,null,null,null,null,null],[null,null,"provider","server_tool_use","srv_1","web search",true,null,null]],"seen":5,"truncated":false}]}
+    );
+}
+
+test "a string to compare with holds no control byte" {
+    const panel = try gpa.create(spec.Panel);
+    defer gpa.destroy(panel);
+    const scratch = try gpa.alloc(u8, spec.scratch_min);
+    defer gpa.free(scratch);
+    try testing.expectError(error.BadString, spec.parse(
+        \\{"id":"p","title":"T","where":"traffic","from":{"m":"a\u0001"},"widgets":[{"kind":"summary","items":[{"label":"N","value":{"op":"count"}}]}]}
+    , scratch, panel));
+    try testing.expectError(error.BadString, spec.parse(
+        \\{"id":"p","title":"T","where":"traffic","lookups":{"price":{"m":{"tier":"x\n"}}},"widgets":[{"kind":"summary","items":[{"label":"N","value":{"op":"count"}}]}]}
+    , scratch, panel));
+}
+
+test "a table says it is truncated when its limit hides rows" {
+    var r: Record = .{};
+    defer r.deinit();
+    try r.line("{\"kind\":\"x\",\"key\":\"a\"}");
+    try r.line("{\"kind\":\"x\",\"key\":\"b\"}");
+    const spec_text =
+        \\{"id":"t","title":"T","where":"overview","rows":"lines","widgets":[{"kind":"table","group_by":"key","limit":LIMIT,"columns":[
+        \\ {"id":"k","label":"K","value":{"op":"key"}}]}]}
+    ;
+    var one_buf: [512]u8 = undefined;
+    const n1 = std.mem.replacementSize(u8, spec_text, "LIMIT", "1");
+    _ = std.mem.replace(u8, spec_text, "LIMIT", "1", one_buf[0..n1]);
+    var two_buf: [512]u8 = undefined;
+    const n2 = std.mem.replacementSize(u8, spec_text, "LIMIT", "2");
+    _ = std.mem.replace(u8, spec_text, "LIMIT", "2", two_buf[0..n2]);
+    const one = try show(one_buf[0..n1], r.text.items);
+    defer gpa.free(one);
+    try testing.expect(std.mem.endsWith(u8, one, "\"rows\":[[\"a\"]],\"groups\":2,\"truncated\":true}]}"));
+    const two = try show(two_buf[0..n2], r.text.items);
+    defer gpa.free(two);
+    try testing.expect(std.mem.endsWith(u8, two, "\"rows\":[[\"a\"],[\"b\"]],\"groups\":2,\"truncated\":false}]}"));
+}

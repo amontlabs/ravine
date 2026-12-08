@@ -29,7 +29,8 @@
 //!
 //! A line that is not a JSON object with no member twice, or that is longer than `line_max`, is
 //! counted as skipped and read no further. Nothing grows with what is read: every table has a
-//! fixed size, and a table full past its groups says so (`truncated`) instead of growing.
+//! fixed size, and a table full past its groups, or with more groups than its limit shows, says so
+//! (`truncated`) instead of growing. A sum or a ratio past f64's range is unknown: null.
 
 const std = @import("std");
 const spec = @import("spec.zig");
@@ -50,7 +51,7 @@ pub const conns_max = 256;
 /// Calls folded lately, kept to tell a call whose lines came after it was folded.
 pub const folded_max = 256;
 /// The fields of a fact's text, past its name.
-const fact_pairs_max = 16;
+const fact_pairs_max = 8;
 
 /// What one value holds while rows are folded into it.
 const Acc = struct {
@@ -61,6 +62,8 @@ const Acc = struct {
     any: bool = false,
     /// Rows a lookup found nothing for.
     misses: u64 = 0,
+    /// A product or the running sum went past f64's range: the value is unknown.
+    lost: bool = false,
     last: Scalar = .null,
 };
 
@@ -111,6 +114,12 @@ const State = union(enum) {
 };
 
 /// A fact's text, read into its name and its fields: indexes into the text.
+///
+/// A fact is `name=value`, whose value is the whole rest, or one of the shapes `facts.zig` writes
+/// with several fields (`Shape`). Those write their free texts as they are, so a text can hold
+/// what looks like a later field (`name=web_search name=evil`): a free text ends at the next
+/// field's marker only when that marker comes once in the rest, and otherwise it and every field
+/// after it are not read. Any other fact with a space gives no field.
 const Fact = struct {
     text: []const u8 = "",
     name: []const u8 = "",
@@ -119,12 +128,42 @@ const Fact = struct {
 
     const Pair = struct { key: []const u8, from: usize, to: usize };
 
-    fn isKey(k: []const u8) bool {
-        if (k.len == 0) return false;
-        for (k) |c| {
-            if (!((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_')) return false;
+    /// What a field holds: digits, a word of `a-z` and `_`, or any text.
+    const Kind = enum { digits, word, free };
+    const Key = struct { key: []const u8, kind: Kind };
+    /// A fact with several fields, in the order `facts.zig` writes them. Each may end in
+    /// ` cut=true`.
+    const Shape = struct { name: []const u8, keys: []const Key };
+    const shapes = [_]Shape{
+        .{ .name = "tool_declared", .keys = &.{
+            .{ .key = "index", .kind = .digits }, .{ .key = "runs", .kind = .word },
+            .{ .key = "kind", .kind = .free },    .{ .key = "name", .kind = .free },
+        } },
+        .{ .name = "tool_call", .keys = &.{
+            .{ .key = "index", .kind = .digits }, .{ .key = "runs", .kind = .word },
+            .{ .key = "kind", .kind = .free },    .{ .key = "id", .kind = .free },
+            .{ .key = "name", .kind = .free },
+        } },
+        .{ .name = "program.tool_result", .keys = &.{
+            .{ .key = "id", .kind = .free }, .{ .key = "bytes", .kind = .digits },
+        } },
+    };
+    const cut_mark = " cut=true";
+
+    fn holds(kind: Kind, v: []const u8) bool {
+        switch (kind) {
+            .free => return true,
+            .digits => {
+                if (v.len == 0) return false;
+                for (v) |c| if (c < '0' or c > '9') return false;
+                return true;
+            },
+            .word => {
+                if (v.len == 0) return false;
+                for (v) |c| if (!((c >= 'a' and c <= 'z') or c == '_')) return false;
+                return true;
+            },
         }
-        return true;
     }
 
     fn of(text: []const u8) Fact {
@@ -134,25 +173,55 @@ const Fact = struct {
             return f;
         };
         f.name = text[0..name_end];
-        if (text[name_end] == '=') {
-            f.pairs[0] = .{ .key = "", .from = name_end + 1, .to = text.len };
-            f.n = 1;
-            return f;
+        switch (text[name_end]) {
+            '=' => {
+                f.pairs[0] = .{ .key = "", .from = name_end + 1, .to = text.len };
+                f.n = 1;
+                return f;
+            },
+            else => {},
         }
-        var start = name_end + 1;
-        while (start <= text.len) {
-            const end = std.mem.indexOfScalarPos(u8, text, start, ' ') orelse text.len;
-            const token = text[start..end];
-            const eq = std.mem.indexOfScalar(u8, token, '=') orelse token.len;
-            if (eq < token.len and isKey(token[0..eq]) and f.n < fact_pairs_max) {
-                f.pairs[f.n] = .{ .key = token[0..eq], .from = start + eq + 1, .to = end };
-                f.n += 1;
-            } else if (f.n > 0) {
-                f.pairs[f.n - 1].to = end;
+        for (&shapes) |*shape| {
+            if (std.mem.eql(u8, f.name, shape.name)) {
+                f.fields(shape, name_end + 1);
+                return f;
             }
-            start = end + 1;
         }
         return f;
+    }
+
+    /// Reads the fields of `shape` from `start`, up to the first it cannot tell for sure.
+    fn fields(f: *Fact, shape: *const Shape, start: usize) void {
+        const text = f.text;
+        var pos = start;
+        var marker_buf: [24]u8 = undefined;
+        for (shape.keys, 0..) |k, i| {
+            if (!std.mem.startsWith(u8, text[pos..], k.key)) return;
+            pos += k.key.len;
+            if (pos >= text.len or text[pos] != '=') return;
+            pos += 1;
+            var to: usize = undefined;
+            var next: usize = undefined;
+            if (i + 1 == shape.keys.len) {
+                to = text.len;
+                if (std.mem.endsWith(u8, text[pos..], cut_mark)) to -= cut_mark.len;
+                next = text.len;
+            } else {
+                const later = shape.keys[i + 1].key;
+                const marker = std.fmt.bufPrint(&marker_buf, " {s}=", .{later}) catch return;
+                to = std.mem.indexOfPos(u8, text, pos, marker) orelse return;
+                if (std.mem.indexOfPos(u8, text, to + 1, marker) != null) return;
+                next = to + 1;
+            }
+            if (!holds(k.kind, text[pos..to])) return;
+            f.pairs[f.n] = .{ .key = k.key, .from = pos, .to = to };
+            f.n += 1;
+            pos = next;
+        }
+        if (f.n == shape.keys.len and f.pairs[f.n - 1].to + cut_mark.len == text.len) {
+            f.pairs[f.n] = .{ .key = "cut", .from = text.len - 4, .to = text.len };
+            f.n += 1;
+        }
     }
 
     /// The text of the field at `path`, when the fact gives one.
@@ -197,6 +266,10 @@ fn scalarOfJson(v: J) Scalar {
         .bool => |b| .{ .bool = b },
         .null, .array, .object => .null,
     };
+}
+
+fn finite(n: f64) Scalar {
+    return if (std.math.isFinite(n)) .{ .num = n } else .null;
 }
 
 fn numOf(s: *const Scalar) ?f64 {
@@ -365,6 +438,13 @@ pub const Evaluator = struct {
             }
         }
         ev.conns[ev.conn_next] = .{ .computer = computer, .id = id, .host = host };
+        // A call whose lines came before its connection's takes its host now.
+        if (ev.host_field) |h| for (ev.calls[0..ev.n_calls]) |*c| {
+            if (c.key.id == id and c.key.computer.eql(&computer)) switch (c.row[h]) {
+                .null => c.row[h] = host,
+                .num, .str, .bool => {},
+            };
+        };
         ev.conn_next = (ev.conn_next + 1) % conns_max;
         if (ev.n_conns < conns_max) ev.n_conns += 1;
     }
@@ -401,6 +481,8 @@ pub const Evaluator = struct {
         ev.n_calls += 1;
         c.key = key;
         c.row = @splat(.null);
+        // The host is taken now: the connection may be forgotten among many before the call ends.
+        if (ev.host_field) |h| c.row[h] = ev.hostOf(&key);
         c.touched = ev.tick;
         c.opened = ev.tick;
         return c;
@@ -485,10 +567,12 @@ pub const Evaluator = struct {
                 }
                 acc.sum += n;
                 acc.any = true;
+                if (!std.math.isFinite(acc.sum)) acc.lost = true;
             },
             .ratio => {
                 if (numOf(&row[v.field])) |n| acc.sum += n;
                 if (numOf(&row[v.den])) |d| acc.den += d;
+                if (!std.math.isFinite(acc.sum) or !std.math.isFinite(acc.den)) acc.lost = true;
             },
             .key => {},
             .lookup => if (v.find) |f| {
@@ -500,9 +584,9 @@ pub const Evaluator = struct {
     fn result(acc: *const Acc, v: *const spec.Value, key: ?*const Scalar) Scalar {
         return switch (v.op) {
             .count, .count_where => .{ .num = @floatFromInt(acc.n) },
-            .sum => if (acc.any) .{ .num = acc.sum } else if (acc.misses > 0) .null else .{ .num = 0 },
+            .sum => if (acc.lost) .null else if (acc.any) .{ .num = acc.sum } else if (acc.misses > 0) .null else .{ .num = 0 },
             .last, .lookup => acc.last,
-            .ratio => if (acc.den == 0) .null else .{ .num = acc.sum / acc.den },
+            .ratio => if (acc.lost or acc.den == 0) .null else finite(acc.sum / acc.den),
             .key => if (key) |k| k.* else .null,
         };
     }
@@ -603,7 +687,7 @@ pub const Evaluator = struct {
                 try jw.objectField("groups");
                 try jw.write(g.n);
                 try jw.objectField("truncated");
-                try jw.write(g.overflow);
+                try jw.write(g.overflow or g.n > w.limit);
             },
             .list => |*r| {
                 try writeColumns(jw, w);

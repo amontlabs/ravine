@@ -151,6 +151,16 @@ pub const Str = struct {
     }
 };
 
+/// A total order of numbers: NaN after every other, and equal to itself. No value a panel holds
+/// is NaN, since every sum and ratio past f64's range gives nothing; this holds the sort if one
+/// ever came.
+fn orderNum(x: f64, y: f64) std.math.Order {
+    const xn = std.math.isNan(x);
+    const yn = std.math.isNan(y);
+    if (xn or yn) return std.math.order(@intFromBool(xn), @intFromBool(yn));
+    return std.math.order(x, y);
+}
+
 /// One value of a field, of a table of values, or written in a spec.
 pub const Scalar = union(enum) {
     null,
@@ -196,7 +206,7 @@ pub const Scalar = union(enum) {
         const rb = rank.of(b);
         if (ra != rb) return std.math.order(ra, rb);
         return switch (a.*) {
-            .num => |x| std.math.order(x, b.num),
+            .num => |x| orderNum(x, b.num),
             .str => |*x| switch (std.mem.order(u8, x.slice(), b.str.slice())) {
                 .eq => std.math.order(@intFromBool(x.cut), @intFromBool(b.str.cut)),
                 .lt => .lt,
@@ -368,7 +378,13 @@ fn idOf(v: J) Error!Str {
 
 fn textOf(v: J) Error!Str {
     const s = try string(v);
-    if (s.len == 0 or s.len > str_max) return error.BadString;
+    if (s.len == 0) return error.BadString;
+    return shownStr(s);
+}
+
+/// A string of a spec: valid UTF-8 of at most `str_max` bytes, with no control byte.
+fn shownStr(s: []const u8) Error!Str {
+    if (s.len > str_max) return error.BadString;
     if (!std.unicode.utf8ValidateSlice(s)) return error.BadString;
     for (s) |c| {
         if (c < 0x20 or c == 0x7f) return error.BadString;
@@ -379,10 +395,13 @@ fn textOf(v: J) Error!Str {
 /// A value written in a spec to compare with or to look up: a string, a number or a boolean.
 pub fn scalarOf(v: J) Error!Scalar {
     return switch (v) {
-        .string => |s| if (s.len > str_max) error.BadString else .{ .str = Str.of(s) },
+        .string => |s| .{ .str = try shownStr(s) },
         .integer => |n| .{ .num = @floatFromInt(n) },
         .float => |f| if (std.math.isFinite(f)) .{ .num = f } else error.BadValue,
-        .number_string => |s| .{ .num = std.fmt.parseFloat(f64, s) catch return error.BadValue },
+        .number_string => |s| blk: {
+            const f = std.fmt.parseFloat(f64, s) catch return error.BadValue;
+            break :blk if (std.math.isFinite(f)) .{ .num = f } else error.BadValue;
+        },
         .bool => |b| .{ .bool = b },
         .null, .array, .object => error.BadValue,
     };
@@ -500,7 +519,7 @@ const Parser = struct {
             var rit = rows.iterator();
             while (rit.next()) |row| {
                 const key = row.key_ptr.*;
-                if (key.len == 0 or key.len > str_max) return error.BadString;
+                if (key.len == 0) return error.BadString;
                 const cols = try object(row.value_ptr.*);
                 if (l.n_keys == 0) {
                     if (cols.count() == 0 or cols.count() > lookup_columns_max) return error.BadLookupSize;
@@ -511,7 +530,7 @@ const Parser = struct {
                     }
                 } else if (cols.count() != l.n_columns) return error.LookupColumnsDiffer;
                 const at = l.n_keys;
-                l.keys[at] = Str.of(key);
+                l.keys[at] = try shownStr(key);
                 for (l.columns[0..l.n_columns], 0..) |*c, ci| {
                     const cell = cols.get(c.slice()) orelse return error.LookupColumnsDiffer;
                     l.values[at][ci] = try scalarOf(cell);
