@@ -4,5 +4,6 @@
   "needs": [
     "what-an-ask-holds",
     "what-an-ask-shows"
-  ]
+  ],
+  "verdict": "take"
 }
