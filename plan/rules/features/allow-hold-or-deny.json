@@ -28,6 +28,48 @@
     "allow-hold-deny-only-synchronous",
     "every-action-has-a-kind"
   ],
+  "scenarios": [
+    {
+      "id": "rules-allow-hold-deny-precedence-and-version",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "helper",
+        "boundary",
+        "cli"
+      ],
+      "given": "A computer with data rules issued by the core across monotonically numbered rule versions.",
+      "when": "Requests match allow, hold, and deny rules set in any order.",
+      "then": [
+        {
+          "id": "strictest-wins-order-free",
+          "check": "Deny beats hold, hold beats allow, and no matching rule denies regardless of insertion order."
+        },
+        {
+          "id": "decision-stamps-helper-version",
+          "check": "Every boundary rule decision in the record names the exact rule version the helper enforced."
+        }
+      ]
+    },
+    {
+      "id": "rules-unissued-or-stale-version-refused",
+      "kind": "failure",
+      "surfaces": [
+        "engine",
+        "helper",
+        "boundary"
+      ],
+      "given": "A helper enforcing a core-issued rule version.",
+      "when": "A stale rule version arrives out of order or an unissued version is offered, or a guest attempts to alter rules from inside.",
+      "contrast": "A newer core-issued rule version is applied and enforced monotonically by the helper.",
+      "then": [
+        {
+          "id": "no-rollback-or-forgery",
+          "check": "The helper never rolls back to an older rule version, refuses unissued versions with a recorded fact, and guest actions cannot alter rules."
+        }
+      ]
+    }
+  ],
   "suggest": {
     "verdict": "take",
     "why": "It is what decides at the edge of a computer, and fourteen other features wait on it."

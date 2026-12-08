@@ -19,6 +19,53 @@
     "kinds-of-lines",
     "allow-hold-or-deny"
   ],
+  "scenarios": [
+    {
+      "id": "held-request-waits-and-passes-on-yes",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "helper",
+        "boundary",
+        "cli",
+        "app"
+      ],
+      "given": "A computer with a rule holding a request and another request to an allowed host.",
+      "when": "The held request arrives, an allowed request runs concurrently, and the user approves the ask.",
+      "then": [
+        {
+          "id": "only-held-request-waits",
+          "check": "The allowed request completes while the held request waits and the computer keeps running."
+        },
+        {
+          "id": "yes-spends-once-and-forwards",
+          "check": "The user's approval forwards that exact fingerprinted request once and records the spent decision."
+        }
+      ]
+    },
+    {
+      "id": "hold-timeout-and-mismatched-late-retry-refused",
+      "kind": "failure",
+      "surfaces": [
+        "engine",
+        "helper",
+        "boundary"
+      ],
+      "given": "A held request whose hold reaches Ravine's limit before the user answers.",
+      "when": "The hold times out, then the user gives a late yes and the agent sends a different body reusing the same client request id, or a deny rule was added before release.",
+      "contrast": "Sending an exact matching retry with the same body hash and no matching deny rule passes once on the late yes.",
+      "then": [
+        {
+          "id": "hold-ends-with-not-answered",
+          "check": "At the hold limit the request is refused as held and not answered while the ask stays open."
+        },
+        {
+          "id": "mismatched-body-or-new-deny-refused",
+          "check": "A different body reusing a client request id never consumes the yes, and an active deny rule at release refuses the request and consumes the late yes."
+        }
+      ]
+    }
+  ],
   "suggest": {
     "verdict": "take",
     "why": "Without a hold a rule can only allow or deny, so everything you want to look at first has to be denied and retried by hand."

@@ -1,11 +1,11 @@
 {
   "asks": "What does a pending ask hold?",
-  "answer": "A pending ask holds only the one request it is about. The computer keeps running.",
+  "answer": "A pending ask holds only the requests it lists. The computer keeps running.",
   "sets": [
     {
       "in": "boundary/properties",
       "id": "ask-holds-only-its-request",
-      "says": "A pending ask holds only the one request it is about. The computer keeps running.",
+      "says": "A pending ask holds only the requests it lists. The computer keeps running.",
       "kind": "safety",
       "check": [
         "simulator"

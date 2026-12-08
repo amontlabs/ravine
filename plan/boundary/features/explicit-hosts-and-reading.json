@@ -12,10 +12,59 @@
     "denied-attempts-are-recorded",
     "secret-value-never-inside"
   ],
+  "scenarios": [
+    {
+      "id": "explicit-hosts-reading-opt-in",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "helper",
+        "boundary",
+        "cli",
+        "app"
+      ],
+      "given": "A computer in open or limited mode with no hosts marked for traffic reading.",
+      "when": "Traffic reaches a provider host unread by default, then the user turns reading on for that host and later turns reading off.",
+      "then": [
+        {
+          "id": "default-passes-unread",
+          "check": "Provider hosts pass encrypted and unread by default in both open and limited modes with no hardcoded vendor auto-reading."
+        },
+        {
+          "id": "read-cuts-and-decodes",
+          "check": "Turning reading on cuts live unread connections before epoch confirmation, decodes model calls, and swaps attached secrets."
+        },
+        {
+          "id": "unread-narrowing-cuts",
+          "check": "Turning reading off cuts live decrypted connections before epoch confirmation."
+        }
+      ]
+    },
+    {
+      "id": "limited-read-and-secret-never-bypass-allowlist",
+      "kind": "failure",
+      "surfaces": [
+        "engine",
+        "helper",
+        "boundary"
+      ],
+      "given": "A computer in limited mode with an empty allowlist, a host marked read, and a secret attached for that host.",
+      "when": "A program inside the computer resolves or connects to that host.",
+      "contrast": "Allowing the same host on the computer's allowlist permits both DNS lookup and the read TLS connection.",
+      "then": [
+        {
+          "id": "dns-local-nxdomain",
+          "check": "Ravine's resolver answers NXDOMAIN locally without querying upstream."
+        },
+        {
+          "id": "tcp-refused-not-listed",
+          "check": "The boundary refuses the connection with host-not-on-the-list and records a denied-attempt fact."
+        }
+      ]
+    }
+  ],
   "suggest": {
     "verdict": "take",
     "why": "Fixes the allowlist bypass in limited mode and clears hardcoded vendor hosts out of the boundary before rules and extensions build on top."
-  },
-  "verdict": "take",
-  "started": "2026-12-08"
+  }
 }

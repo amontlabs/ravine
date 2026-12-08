@@ -11,9 +11,54 @@
     "importing-changes-nothing",
     "deny-beats-hold-beats-allow"
   ],
+  "scenarios": [
+    {
+      "id": "reading-maps-provider-rules-and-panels",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "helper",
+        "boundary",
+        "cli",
+        "app"
+      ],
+      "given": "A limited computer with the shipped Anthropic, OpenAI, and Google readable extensions enabled, allowing web_search while holding web_fetch.",
+      "when": "Model calls pass through the boundary with web_search and web_fetch tools and replies stream back.",
+      "then": [
+        {
+          "id": "per-tool-allow-vs-hold",
+          "check": "Requests declaring web_search pass while requests declaring web_fetch are held in an ask naming the extracted tool."
+        },
+        {
+          "id": "secret-ordering-and-panels",
+          "check": "Reading maps run strictly on pre-swap request bytes and post-redaction reply bytes, and engine-side declarative panels project matching summary and table widgets for both CLI and Mac app."
+        }
+      ]
+    },
+    {
+      "id": "reading-map-ambiguous-json-fails-closed",
+      "kind": "failure",
+      "surfaces": [
+        "helper",
+        "boundary"
+      ],
+      "given": "A limited computer with a shipped provider reading map active.",
+      "when": "A hostile request uses duplicate JSON keys, unicode-escaped duplicate keys, non-string tool types, or truncated fields to smuggle a disallowed provider tool, or an extension attempts to load a looping or out-of-bounds reading map.",
+      "contrast": "A clean request declaring only an allowed tool passes unchanged and matches the compiled reading map's output.",
+      "then": [
+        {
+          "id": "slot-unclear-fails-closed",
+          "check": "The 4-state TextSlot lattice marks duplicate, non-string, or cut fields unclear so allow rules do not match and the request fails closed."
+        },
+        {
+          "id": "unsafe-reading-map-rejected",
+          "check": "The load-time verifier rejects looping, oversized, or out-of-bounds reading maps before installation."
+        }
+      ]
+    }
+  ],
   "suggest": {
     "verdict": "take",
     "why": "Proves the extension architecture on Ravine's real AI traffic immediately, removes all hardcoded provider code from core, and unlocks configurable provider-tool rules and custom data panels with zero VMs."
-  },
-  "verdict": "take"
+  }
 }

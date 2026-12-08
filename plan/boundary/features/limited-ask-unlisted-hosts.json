@@ -13,9 +13,55 @@
     "denied-attempts-are-recorded",
     "record-shows-what-was-sent"
   ],
+  "scenarios": [
+    {
+      "id": "limited-ask-unlisted-burst-and-actions",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "helper",
+        "boundary",
+        "cli",
+        "app"
+      ],
+      "given": "A limited computer with ask-on-unlisted-hosts enabled.",
+      "when": "Programs inside resolve and connect to multiple unlisted hosts concurrently, and the user answers Allow once, Allow & add, Deny, or Always deny.",
+      "then": [
+        {
+          "id": "placeholder-ip-without-upstream-dns",
+          "check": "Ravine's resolver returns local placeholder addresses for unlisted names without querying any upstream DNS server."
+        },
+        {
+          "id": "burst-groups-into-one-ask",
+          "check": "Concurrent unlisted hosts join one open ask per computer and each chosen action takes exact effect (once, persisted allow, single deny, or persistent deny)."
+        },
+        {
+          "id": "late-allow-and-add-passes-retry",
+          "check": "When a client times out before approval, the ask stays open and Allow & add lets the next retry resolve upstream and connect."
+        }
+      ]
+    },
+    {
+      "id": "limited-always-deny-stops-reasking-and-blocks-upstream",
+      "kind": "failure",
+      "surfaces": [
+        "engine",
+        "helper",
+        "boundary"
+      ],
+      "given": "A limited computer with ask-on-unlisted-hosts enabled where the user answered Always deny for a noisy host.",
+      "when": "The computer attempts to look up or connect to that denied host again.",
+      "contrast": "An unlisted host answered Allow & add resolves upstream and connects without opening another ask.",
+      "then": [
+        {
+          "id": "persistent-deny-refuses-without-ask",
+          "check": "Subsequent attempts are denied immediately with no new ask opened, no upstream DNS query sent, and a denied-attempt fact recorded."
+        }
+      ]
+    }
+  ],
   "suggest": {
     "verdict": "take",
     "why": "Lets a limited computer grow its allowlist interactively as real work hits new hosts instead of failing repeatedly and pushing users to open mode."
-  },
-  "verdict": "take"
+  }
 }

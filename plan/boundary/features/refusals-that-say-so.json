@@ -1,6 +1,6 @@
 {
   "name": "Refusals",
-  "what": "When Ravine refuses a request, what comes back to the computer says so: denied, or not answered. Only a refusal carries words, and they come from the classifier or precaution that refused. The computer sees nothing else of what watches it.",
+  "what": "When Ravine refuses a request, what comes back to the computer says so in protocol-appropriate terms: denied, or held and not answered. A refusal by a rule names what the rule refused; a refusal by a precaution says only denied by default. The computer sees nothing else of what watches it.",
   "needs": [
     "refusal-says-so",
     "words-of-a-refusal",
@@ -8,6 +8,45 @@
     "what-comes-back-to-an-agent",
     "where-precautions-live",
     "allow-hold-or-deny"
+  ],
+  "scenarios": [
+    {
+      "id": "refusal-reports-truthful-protocol-reason",
+      "kind": "use",
+      "surfaces": [
+        "helper",
+        "boundary"
+      ],
+      "given": "A computer with a rule denying a read HTTP request and a rule denying a model request.",
+      "when": "Programs inside the computer send requests matching each deny rule.",
+      "then": [
+        {
+          "id": "http-403-names-rule-reason",
+          "check": "The read HTTP refusal returns status 403 naming what the rule refused."
+        },
+        {
+          "id": "model-400-provider-format",
+          "check": "The model refusal returns status 400 in the provider's error shape with Ravine's refusal text."
+        }
+      ]
+    },
+    {
+      "id": "refusal-never-leaks-watchers",
+      "kind": "failure",
+      "surfaces": [
+        "helper",
+        "boundary"
+      ],
+      "given": "A computer whose request is refused by a precaution or unread TCP deny.",
+      "when": "The boundary refuses the request.",
+      "contrast": "A rule refusal on a read HTTP request names what the rule refused while an allowed request forwards unchanged.",
+      "then": [
+        {
+          "id": "no-watcher-details-leaked",
+          "check": "The refusal reveals nothing about classifiers or precautions watching the computer, and unread TCP connections reset cleanly."
+        }
+      ]
+    }
   ],
   "suggest": {
     "verdict": "take",

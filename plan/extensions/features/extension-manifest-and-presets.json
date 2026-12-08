@@ -13,9 +13,52 @@
   "keeps": [
     "importing-changes-nothing"
   ],
+  "scenarios": [
+    {
+      "id": "extension-manifest-inspect-enable-and-prefill",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "cli",
+        "app"
+      ],
+      "given": "Shipped readable data-only preset packs (Anthropic, OpenAI, Google, GitHub, npm, PyPI) and a user computer.",
+      "when": "The user loads and inspects an extension manifest, enables it, and picks a preset in Add Host and Add Secret.",
+      "then": [
+        {
+          "id": "no-computer-created",
+          "check": "Loading and enabling a data-only extension creates no VM or computer."
+        },
+        {
+          "id": "grants-shown-and-forms-prefilled",
+          "check": "Every host, reading default, secret template, and rule is inspectable as readable files before enabling, and picking a preset prefills the Add Host and Add Secret forms without applying silently."
+        }
+      ]
+    },
+    {
+      "id": "extension-import-inert-and-invalid-rejected",
+      "kind": "failure",
+      "surfaces": [
+        "engine",
+        "cli"
+      ],
+      "given": "A computer with an existing boundary policy.",
+      "when": "A valid data-only extension is imported without enabling it, or a malformed manifest requesting unknown tools is loaded.",
+      "contrast": "Enabling a valid inspected extension applies its shown rules and presets cleanly.",
+      "then": [
+        {
+          "id": "import-changes-nothing",
+          "check": "Importing without enabling adds zero hosts, zero read defaults, and zero active rules."
+        },
+        {
+          "id": "malformed-manifest-refused",
+          "check": "A malformed or unauthorized manifest is refused cleanly without altering state."
+        }
+      ]
+    }
+  ],
   "suggest": {
     "verdict": "take",
     "why": "Ships the foundation of the extension system and replaces hardcoded host groups right away, without waiting for full VM-based extensions or user recipes."
-  },
-  "verdict": "take"
+  }
 }
