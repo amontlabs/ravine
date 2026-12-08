@@ -49,6 +49,7 @@ test "a map that is not one is refused by name" {
         .{ head ++ "request { on string a.(b|) { } }", error.Syntax },
         .{ head ++ "request { on string a { declare program \"x\" } }", error.UnknownName },
         .{ head ++ "request { } request { }", error.Duplicate },
+        .{ head ++ "request { proc p { add nothing 1 } }", error.Unused },
         .{ "reading t route ends \"/t\" framing json request { on string a { fact stop \"x\x01\" } }", error.BadString },
         .{ "reading t route ends \"/t", error.BadString },
         .{ "reading t route ends \"\\n\"", error.BadString },

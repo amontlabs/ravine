@@ -157,7 +157,8 @@ A map is refused when it is compiled if it breaks one of these:
 - no loop: every jump goes forward, a procedure or a condition names only those declared before
   it, and a table names only tables before it;
 - one value read costs at most 256 steps: every rule tried for it and the longest body run whole;
-- every register, key, string and table it names exists, and is of the kind it is used as.
+- every register, key, string and table it names exists, and is of the kind it is used as;
+- every procedure is used, so that every line of the map is checked.
 
 A stream read with a map holds the same fixed state whatever it reads: about 3 KiB of registers and
 text, beside the walker of the JSON reader. Nothing is allocated while it reads.

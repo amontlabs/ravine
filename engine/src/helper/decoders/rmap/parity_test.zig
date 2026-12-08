@@ -253,6 +253,26 @@ fn decoderCases(a: std.mem.Allocator, list: *std.ArrayList(Case)) !void {
         try list.append(a, .{ .format = s[0], .side = .reply, .framing = .messages, .input = .{ .messages = .{ .docs = s[3] } } });
         for (s[3]) |doc| try list.append(a, .{ .format = s[0], .side = .reply, .framing = .json, .input = .{ .body = doc } });
     }
+    // The format files' own tests: a stream of Google's as one JSON array that grows, WebSocket
+    // messages of OpenAI's that are no request, a key written twice, and an event not JSON.
+    var array: std.ArrayList(u8) = .empty;
+    try array.append(a, '[');
+    for (gemini.sample_stream, 0..) |doc, i| {
+        if (i > 0) try array.appendSlice(a, ",\n");
+        try array.appendSlice(a, doc);
+    }
+    try array.append(a, ']');
+    try list.append(a, .{ .format = .gemini, .side = .reply, .framing = .json, .input = .{ .body = array.items } });
+    try list.append(a, .{ .format = .openai_responses, .side = .request, .framing = .messages, .input = .{ .messages = .{ .docs = &.{
+        responses.sample_request,
+        "{\"type\":\"response.cancel\",\"response_id\":\"resp_1\"}",
+        "{\"type\":\"response.create\",\"model\":\"gpt-6.2-sol\",\"previous_response_id\":\"resp_9\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"ok\"}]}",
+    } } } });
+    try list.append(a, .{ .format = .anthropic_messages, .side = .request, .framing = .json, .input = .{ .body = "{\"model\":\"cheap\",\"mod\\u0065l\":\"dear\",\"messages\":[]}" } });
+    try list.append(a, .{ .format = .anthropic_messages, .side = .reply, .framing = .messages, .input = .{ .messages = .{ .docs = &.{
+        "{\"type\":\"message_delta\",oops",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}",
+    } } } });
     for (requests) |r| try list.append(a, .{ .format = r[0], .side = .request, .framing = .json, .input = .{ .body = r[1] } });
     for (formats) |f| {
         for (unreadable) |u| try list.append(a, .{ .format = f, .side = .request, .framing = .json, .input = .{ .body = u } });

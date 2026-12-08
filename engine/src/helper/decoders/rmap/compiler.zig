@@ -43,6 +43,8 @@ pub const Error = error{
     /// A procedure or a named condition that names itself or one declared after it: a map has
     /// no loop, not even through its names.
     Cycle,
+    /// A procedure no rule uses: its text is read only where it is used, so it is never checked.
+    Unused,
     /// An operation used where its event gives it nothing to read.
     WrongPlace,
 } || program.VerifyError;
@@ -132,6 +134,7 @@ const Lexer = struct {
 /// A procedure or a named condition: the text it stands for, read again where it is used.
 const Macro = struct {
     name: []const u8 = "",
+    used: bool = false,
     lx: Lexer = .{ .src = "" },
     tok: Tok = .{},
 };
@@ -856,6 +859,7 @@ const Parser = struct {
             for (ps.procs[0..ps.n_procs], 0..) |m, i| {
                 if (std.mem.eql(u8, m.name, name)) {
                     if (i >= ps.proc_limit) return error.Cycle;
+                    ps.procs[i].used = true;
                     return ps.expandProc(i);
                 }
             }
@@ -1277,6 +1281,9 @@ const Parser = struct {
             } else return error.Syntax;
         }
         try ps.advance();
+        for (ps.procs[0..ps.n_procs]) |m| {
+            if (!m.used) return error.Unused;
+        }
         if (!scratch_declared) side.scratch = try ps.declareReg(.text, .doc, "(scratch)", 0);
         if (!rules_started) side.rules.from = p.n_rules;
         side.rules.n = p.n_rules - side.rules.from;
