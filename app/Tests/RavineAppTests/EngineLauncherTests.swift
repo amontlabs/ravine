@@ -52,6 +52,46 @@ struct EngineLauncherTests {
         func receiptsExportBetween(computer: UInt64, from: UInt64, to: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool, destPath: String?) throws(RavineError) -> ExportOutput { throw .failed(.notSupportedInMvp, message: "stub") }
     }
 
+    @Test func resolvesNestedRavineEngineHelperBundleAndOuterAssets() throws {
+        let cfg = EngineLaunchConfig(
+            dataDirectory: "/Users/test/Library/Application Support/Ravine",
+            executableDirectory: "/Applications/Ravine.app/Contents/MacOS",
+            environment: [:]
+        )
+        let nestedEngine = "/Applications/Ravine.app/Contents/Helpers/RavineEngine.app/Contents/MacOS/ravine-engine"
+        let files: Set<String> = [
+            nestedEngine,
+            "/Applications/Ravine.app/Contents/MacOS/ravine-engine",
+            "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
+            "/Applications/Ravine.app/Contents/MacOS/gvproxy",
+            "/Applications/Ravine.app/Contents/Frameworks/libkrun.dylib",
+            "/Applications/Ravine.app/Contents/Resources/Image",
+        ]
+        let execs: Set<String> = [
+            nestedEngine,
+            "/Applications/Ravine.app/Contents/MacOS/ravine-engine",
+            "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
+            "/Applications/Ravine.app/Contents/MacOS/gvproxy",
+        ]
+        let plan = try #require(EngineLaunchPlan.resolve(
+            config: cfg,
+            fileExists: { files.contains($0) },
+            isExecutable: { execs.contains($0) }
+        ))
+        #expect(plan.executablePath == nestedEngine)
+        #expect(plan.usesHelperDriver)
+        #expect(plan.arguments == [
+            "--data", "/Users/test/Library/Application Support/Ravine",
+            "--managed-by-app",
+            "--driver", "helper",
+            "--helper", "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
+            "--base-disk", "/Users/test/Library/Application Support/Ravine/base/disk.raw",
+            "--kernel", "/Applications/Ravine.app/Contents/Resources/Image",
+            "--libkrun", "/Applications/Ravine.app/Contents/Frameworks/libkrun.dylib",
+            "--gvproxy", "/Applications/Ravine.app/Contents/MacOS/gvproxy",
+        ])
+    }
+
     @Test func resolvesBundledLocalEngineWhenBaseDiskAbsent() throws {
         let cfg = EngineLaunchConfig(
             dataDirectory: "/Users/test/Library/Application Support/Ravine",

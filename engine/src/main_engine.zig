@@ -150,30 +150,44 @@ fn ravineBeside(buf: *sys.PathBuf, argv0: []const u8) ?[]const u8 {
     return ravineBesideOf(buf, exe);
 }
 
+/// The outer `Ravine.app/Contents` directory when `exe` is bundled inside `Ravine.app` (either
+/// `Contents/Helpers/RavineEngine.app/Contents/MacOS/ravine-engine` or legacy
+/// `Contents/MacOS/ravine-engine`), else null.
+fn appContentsDir(exe: []const u8) ?[]const u8 {
+    const dir = std.fs.path.dirname(exe) orelse return null;
+    if (!std.fs.path.isAbsolute(dir)) return null;
+    const nested = "/Contents/Helpers/RavineEngine.app/Contents/MacOS";
+    if (std.mem.endsWith(u8, dir, nested)) {
+        return dir[0 .. dir.len - "/Helpers/RavineEngine.app/Contents/MacOS".len];
+    }
+    if (std.mem.endsWith(u8, dir, "/Contents/MacOS")) {
+        return std.fs.path.dirname(dir);
+    }
+    return null;
+}
+
 fn ravineBesideOf(buf: *sys.PathBuf, exe: []const u8) ?[]const u8 {
     const dir = std.fs.path.dirname(exe) orelse return null;
     if (!std.fs.path.isAbsolute(dir)) return null;
-    // Inside a macOS `.app` bundle (`.../Contents/MacOS/ravine-engine`), `Contents/MacOS/Ravine`
-    // is the Mac app binary (case-colliding with `ravine` on default APFS), so the CLI lives at
-    // `Contents/Helpers/ravine`.
-    if (std.mem.endsWith(u8, dir, "/Contents/MacOS")) {
-        if (std.fs.path.dirname(dir)) |contents| {
-            return sys.pathZ(buf, "{s}/Helpers/ravine", .{contents}) catch null;
-        }
+    // Inside a macOS `.app` bundle, `Contents/MacOS/Ravine` is the Mac app binary (case-colliding
+    // with `ravine` on default APFS), so the CLI lives at `Contents/Helpers/ravine`.
+    if (appContentsDir(exe)) |contents| {
+        return sys.pathZ(buf, "{s}/Helpers/ravine", .{contents}) catch null;
     }
     const p = sys.pathZ(buf, "{s}/ravine", .{dir}) catch return null;
     return p;
 }
 
-/// The bundled arm64 Linux kernel at `../Resources/Image` relative to `ravine-engine` inside
-/// `Ravine.app/Contents/MacOS/`, or null when absent on disk.
+fn bundledKernelPathOf(buf: *sys.PathBuf, exe: []const u8) ?[:0]const u8 {
+    const contents = appContentsDir(exe) orelse return null;
+    return sys.pathZ(buf, "{s}/Resources/Image", .{contents}) catch null;
+}
+
+/// The bundled arm64 Linux kernel at `Ravine.app/Contents/Resources/Image`, or null when absent.
 fn bundledKernel(buf: *sys.PathBuf, argv0: []const u8) ?[]const u8 {
     var exe_buf: sys.PathBuf = undefined;
     const exe = selfPath(&exe_buf) orelse argv0;
-    const macos_dir = std.fs.path.dirname(exe) orelse return null;
-    if (!std.fs.path.isAbsolute(macos_dir)) return null;
-    const contents_dir = std.fs.path.dirname(macos_dir) orelse return null;
-    const p = sys.pathZ(buf, "{s}/Resources/Image", .{contents_dir}) catch return null;
+    const p = bundledKernelPathOf(buf, exe) orelse return null;
     _ = sys.stat(p) catch return null;
     return p;
 }
@@ -451,6 +465,19 @@ test "the ravine program is looked for beside the engine as the system names it,
         "/Applications/Ravine.app/Contents/Helpers/ravine",
         ravineBesideOf(&buf, "/Applications/Ravine.app/Contents/MacOS/ravine-engine").?,
     );
+    try testing.expectEqualStrings(
+        "/Applications/Ravine.app/Contents/Helpers/ravine",
+        ravineBesideOf(&buf, "/Applications/Ravine.app/Contents/Helpers/RavineEngine.app/Contents/MacOS/ravine-engine").?,
+    );
+    try testing.expectEqualStrings(
+        "/Applications/Ravine.app/Contents/Resources/Image",
+        bundledKernelPathOf(&buf, "/Applications/Ravine.app/Contents/Helpers/RavineEngine.app/Contents/MacOS/ravine-engine").?,
+    );
+    try testing.expectEqualStrings(
+        "/Applications/Ravine.app/Contents/Resources/Image",
+        bundledKernelPathOf(&buf, "/Applications/Ravine.app/Contents/MacOS/ravine-engine").?,
+    );
+    try testing.expect(bundledKernelPathOf(&buf, "/a/bin/ravine-engine") == null);
     try testing.expect(ravineBesideOf(&buf, "ravine-engine") == null);
     try testing.expect(ravineBesideOf(&buf, "bin/ravine-engine") == null);
     // Started through `$PATH`, by its name alone: the program's own path still names its folder.

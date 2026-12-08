@@ -27,10 +27,11 @@ and let an agent drive it.
 app/Scripts/bundle-app.sh debug
 ```
 
-This builds `app/.build/Ravine.app` with `ravine-engine` and `ravine-helper` (signed with the
-hypervisor entitlement) under `Contents/MacOS/`, `ravine` under `Contents/Helpers/` (avoiding a
-case-insensitive APFS collision with `Contents/MacOS/Ravine`), and
-`Contents/Resources/THIRD_PARTY_NOTICES.txt`. Run `vm/stage.sh` first to stage the pinned VM
+This builds `app/.build/Ravine.app` with `ravine-helper` (signed with the hypervisor entitlement)
+under `Contents/MacOS/`, `ravine-engine` wrapped in `Contents/Helpers/RavineEngine.app` (so signed
+releases embed a Developer ID provisioning profile for the macOS Data Protection Keychain), `ravine`
+under `Contents/Helpers/` (avoiding a case-insensitive APFS collision with `Contents/MacOS/Ravine`),
+and `Contents/Resources/THIRD_PARTY_NOTICES.txt`. Run `vm/stage.sh` first to stage the pinned VM
 runtime (`libkrun.dylib`, `gvproxy` and the arm64 Linux `Image`) into `app/.vm-out/`; release
 builds (`bundle-app.sh release`) fail if any of those three assets is missing. The bundle is signed
 ad hoc, and its bundle identifier is `com.amontlabs.ravine`.
@@ -78,17 +79,22 @@ distribution outside the Mac App Store:
 
 1. Create a `Developer ID Application` certificate in Xcode (`Settings -> Accounts -> Manage
    Certificates -> + -> Developer ID Application`) so it is stored in your login Keychain.
-2. Store an App-Specific Password from [account.apple.com](https://account.apple.com) under the
-   `ravine-notary` Keychain profile once:
+2. Register the Explicit App ID `com.amontlabs.ravine.engine`, download its **Developer ID**
+   provisioning profile, and save it at `~/.config/ravine/profiles/RavineEngine.provisionprofile`
+   (or set `RAVINE_ENGINE_PROVISIONPROFILE`). `bundle-app.sh` embeds it into
+   `Contents/Helpers/RavineEngine.app` so Developer ID builds can store secrets in the macOS Data
+   Protection Keychain.
+3. Store Apple notarization credentials under the `ravine-notary` Keychain profile once (an App Store
+   Connect Team Key or an App-Specific Password from [account.apple.com](https://account.apple.com)):
 
    ```sh
    xcrun notarytool store-credentials "ravine-notary" \
-     --apple-id "<your-apple-id>" \
-     --team-id "<YOUR_TEAM_ID>" \
-     --password "<app-specific-password>"
+     --key "/path/to/AuthKey_<KEY_ID>.p8" \
+     --key-id "<KEY_ID>" \
+     --issuer "<ISSUER_ID>"
    ```
 
-3. Stage the VM runtime assets and build the DMG:
+4. Stage the VM runtime assets and build the DMG:
 
    ```sh
    vm/stage.sh

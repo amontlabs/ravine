@@ -98,9 +98,15 @@ public struct EngineLaunchPlan: Sendable, Equatable {
         guard !isAutoStartDisabled(environment: config.environment) else { return nil }
         guard !config.dataDirectory.isEmpty, !config.dataDirectory.hasPrefix("--") else { return nil }
 
+        let appContentsDir = config.executableDirectory.map {
+            ($0 as NSString).deletingLastPathComponent
+        }
         guard let enginePath = firstPath(
             candidates: [
                 envPath(config.environment, "RAVINE_ENGINE_BIN"),
+                appContentsDir.map {
+                    ($0 as NSString).appendingPathComponent("Helpers/RavineEngine.app/Contents/MacOS/ravine-engine")
+                },
                 config.executableDirectory.map { ($0 as NSString).appendingPathComponent("ravine-engine") },
             ],
             matching: isExecutable
@@ -114,13 +120,23 @@ public struct EngineLaunchPlan: Sendable, Equatable {
         }
 
         let engineDir = (enginePath as NSString).deletingLastPathComponent
-        let contentsDir = (engineDir as NSString).deletingLastPathComponent
+        let nestedEngineSuffix = "/Contents/Helpers/RavineEngine.app/Contents/MacOS"
+        let contentsDir: String
+        let macOSDir: String
+        if engineDir.hasSuffix(nestedEngineSuffix) {
+            let appRoot = String(engineDir.dropLast(nestedEngineSuffix.count))
+            contentsDir = "\(appRoot)/Contents"
+            macOSDir = "\(contentsDir)/MacOS"
+        } else {
+            contentsDir = (engineDir as NSString).deletingLastPathComponent
+            macOSDir = engineDir
+        }
         let dataBaseDir = (config.dataDirectory as NSString).appendingPathComponent("base")
 
         let helperPath = firstPath(
             candidates: [
                 envPath(config.environment, "RAVINE_HELPER_BIN"),
-                (engineDir as NSString).appendingPathComponent("ravine-helper"),
+                (macOSDir as NSString).appendingPathComponent("ravine-helper"),
             ],
             matching: isExecutable
         )
@@ -145,7 +161,7 @@ public struct EngineLaunchPlan: Sendable, Equatable {
         let gvproxy = firstPath(
             candidates: [
                 envPath(config.environment, "RAVINE_GVPROXY"),
-                (engineDir as NSString).appendingPathComponent("gvproxy"),
+                (macOSDir as NSString).appendingPathComponent("gvproxy"),
                 (dataBaseDir as NSString).appendingPathComponent("gvproxy"),
             ],
             matching: isExecutable
