@@ -4,41 +4,16 @@
   "needs": [
     "words-for-the-boundary"
   ],
-  "sets": [
-    {
-      "in": "words",
-      "word": "allow",
-      "means": "What happens to one request waiting at the boundary: it passes.",
-      "not": [
-        "exception"
-      ]
-    },
-    {
-      "in": "words",
-      "word": "hold",
-      "means": "What happens to one request waiting at the boundary: it waits for your answer."
-    },
-    {
-      "in": "words",
-      "word": "deny",
-      "means": "What happens to one request waiting at the boundary: it is refused, and what comes back says denied.",
-      "not": [
-        "block"
-      ]
-    },
-    {
-      "in": "words",
-      "word": "ask",
-      "means": "What a hold shows you: a request that waits for your answer."
-    },
-    {
-      "in": "words",
-      "word": "secret",
-      "means": "A value a computer can use and cannot read."
-    }
+  "adds": [
+    "allow",
+    "hold",
+    "deny",
+    "ask",
+    "secret"
   ],
   "suggest": {
     "verdict": "take",
     "why": "The word is agreed; this meaning comes from the word list of the old design document, which carries no mark."
-  }
+  },
+  "verdict": "take"
 }

@@ -202,5 +202,31 @@
   {
     "word": "refusal",
     "means": "What comes back to a computer when Ravine refuses a request: denied, or not answered."
+  },
+  {
+    "word": "allow",
+    "means": "What happens to one request waiting at the boundary: it passes.",
+    "not": [
+      "exception"
+    ]
+  },
+  {
+    "word": "hold",
+    "means": "What happens to one request waiting at the boundary: it waits for your answer."
+  },
+  {
+    "word": "deny",
+    "means": "What happens to one request waiting at the boundary: it is refused, and what comes back says denied.",
+    "not": [
+      "block"
+    ]
+  },
+  {
+    "word": "ask",
+    "means": "What a hold shows you: a request that waits for your answer."
+  },
+  {
+    "word": "secret",
+    "means": "A value a computer can use and cannot read."
   }
 ]
