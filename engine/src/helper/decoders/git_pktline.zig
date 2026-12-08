@@ -21,9 +21,9 @@
 //! 1 to 3 (the delimiter and response-end packets of protocol version 2 have no place in this
 //! list), a length past 65520, an empty packet, an object id that is not 40 or 64 lower-case hex
 //! digits, an update whose two ids differ in length, an empty ref, a control byte or a space
-//! inside a ref or an argument, capabilities on a line other than the first, a line feed before
-//! the end of its packet, or a command it does not know. A body that ends before the flush fails
-//! with `CutShort`.
+//! inside a ref or an argument, capabilities on any update or want but the first, a line feed
+//! before the end of its packet, or a command it does not know. A body that ends before the flush
+//! fails with `CutShort`.
 //!
 //! Nothing is allocated, and what is held is the same whatever is read: an object id is kept
 //! whole to be checked, and a ref, an argument or a capability passes in pieces, as the bytes
@@ -109,6 +109,11 @@ pub const Reader = struct {
     line: Line = .start,
     /// Lines read before the one under way.
     lines: u32 = 0,
+    /// Updates and wants read: the first of them alone carries capabilities, after any
+    /// `shallow` line before it.
+    commands: u32 = 0,
+    /// The line under way is an update or a want.
+    command: bool = false,
     /// Whether the document's root and its list were opened.
     opened: bool = false,
     oid: [oid_max]u8 = undefined,
@@ -166,7 +171,7 @@ pub const Reader = struct {
                             // What came of a ref, an argument or a capability before the byte
                             // that broke it is given, as it is when the bytes come one by one.
                             switch (r.line) {
-                                .ref, .arg_text, .cap => sink.event(.{ .string = .{ .bytes = bytes[run..i], .last = false } }),
+                                .ref, .arg_text, .cap => r.pieceSoFar(bytes[run..i], sink),
                                 .start, .old, .new, .word, .arg_oid, .caps, .ended => {},
                             }
                             return err;
@@ -180,11 +185,17 @@ pub const Reader = struct {
         // A piece of what is under way, up to the end of these bytes.
         switch (r.state) {
             .payload => switch (r.line) {
-                .ref, .arg_text, .cap => sink.event(.{ .string = .{ .bytes = bytes[run..], .last = false } }),
+                .ref, .arg_text, .cap => r.pieceSoFar(bytes[run..], sink),
                 .start, .old, .new, .word, .arg_oid, .caps, .ended => {},
             },
             .length, .done, .failed => {},
         }
+    }
+
+    /// A piece of a string under way that is not its last: none when empty, as JSON's tokenizer
+    /// gives none, so that where the bytes are cut gives no event of its own.
+    fn pieceSoFar(_: *const Self, bytes: []const u8, sink: anytype) void {
+        if (bytes.len > 0) sink.event(.{ .string = .{ .bytes = bytes, .last = false } });
     }
 
     /// The body ended.
@@ -221,6 +232,7 @@ pub const Reader = struct {
         r.open(sink);
         r.left = n - 4;
         r.line = .start;
+        r.command = false;
         r.oid_len = 0;
         r.word_len = 0;
         r.field_len = 0;
@@ -240,8 +252,8 @@ pub const Reader = struct {
     }
 
     fn capsBegin(r: *Self, sink: anytype) Error!void {
-        // Capabilities come on the first line only.
-        if (r.lines != 0) return r.fail(error.Malformed);
+        // Capabilities come on the first update or want only, after any `shallow` line.
+        if (r.commands != 0) return r.fail(error.Malformed);
         sink.event(.{ .key = .{ .bytes = "capabilities", .last = true } });
         sink.event(.array_begin);
         r.line = .caps;
@@ -255,6 +267,7 @@ pub const Reader = struct {
                 // told apart at its first letter past `f`.
                 if (isLowerHex(c)) {
                     r.line = .old;
+                    r.command = true;
                     try r.oidByte(c);
                 } else if (c >= 'a' and c <= 'z') {
                     r.line = .word;
@@ -275,6 +288,7 @@ pub const Reader = struct {
                     r.word[r.oid_len] = c;
                     r.word_len = r.oid_len + 1;
                     r.line = .word;
+                    r.command = false;
                 } else try r.oidByte(c);
             },
             .new => {
@@ -289,7 +303,7 @@ pub const Reader = struct {
             },
             .ref => {
                 if (c == 0) {
-                    if (r.field_len == 0 or r.lines != 0) return r.fail(error.Malformed);
+                    if (r.field_len == 0 or r.commands != 0) return r.fail(error.Malformed);
                     sink.event(.{ .string = .{ .bytes = bytes[run.*..i], .last = true } });
                     try r.capsBegin(sink);
                 } else if (isTokenByte(c)) {
@@ -304,6 +318,7 @@ pub const Reader = struct {
                     } else return r.fail(error.Malformed);
                     sink.event(.object_begin);
                     sink.event(.{ .key = .{ .bytes = w, .last = true } });
+                    r.command = std.mem.eql(u8, w, "want");
                     if (isOidWord(w)) {
                         r.line = .arg_oid;
                         r.oid_len = 0;
@@ -321,7 +336,7 @@ pub const Reader = struct {
                 if (c == ' ') {
                     // Only a fetch's first `want` carries capabilities, after a space.
                     if (!std.mem.eql(u8, r.word[0..r.word_len], "want")) return r.fail(error.Malformed);
-                    if (r.oid_len != 40 and r.oid_len != 64 or r.lines != 0) return r.fail(error.Malformed);
+                    if (r.oid_len != 40 and r.oid_len != 64 or r.commands != 0) return r.fail(error.Malformed);
                     sink.event(.{ .string = .{ .bytes = r.oid[0..r.oid_len], .last = true } });
                     try r.capsBegin(sink);
                 } else try r.oidByte(c);
@@ -367,6 +382,7 @@ pub const Reader = struct {
         sink.event(.object_end);
         r.line = .ended;
         r.lines +|= 1;
+        if (r.command) r.commands +|= 1;
     }
 };
 
@@ -508,6 +524,43 @@ test "a line that breaks inside a capability fails after the same events, howeve
         try testing.expectError(error.Malformed, events.feedIn(&r2, line, size, &pieces));
         try testing.expectEqualStrings(whole.text(), pieces.text());
     }
+}
+
+test "a cut right before a ref's or an argument's end gives no empty piece" {
+    // Read whole, an empty ref gives no string at all before it fails; cut before its line feed,
+    // it gave an empty piece first, which a map reads as a string begun.
+    for ([_][]const u8{ "0057" ++ zero ++ " " ++ one ++ " \n", "000cdeepen \n", "0057" ++ zero ++ " " ++ one ++ " r" }) |line| {
+        var whole: events.Log = .{};
+        defer whole.deinit();
+        var r: Reader = .{};
+        const a = r.feed(line, &whole);
+        var cut: events.Log = .{};
+        defer cut.deinit();
+        var r2: Reader = .{};
+        const b = if (r2.feed(line[0 .. line.len - 1], &cut)) |_| r2.feed(line[line.len - 1 ..], &cut) else |err| err;
+        try testing.expectEqual(a, b);
+        try testing.expectEqualStrings(whole.text(), cut.text());
+    }
+}
+
+test "a shallow push's first update carries the capabilities" {
+    var b: [256]u8 = undefined;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(testing.allocator);
+    try list.appendSlice(testing.allocator, try pkt(&b, "shallow " ++ two ++ "\n"));
+    try list.appendSlice(testing.allocator, try pkt(&b, zero ++ " " ++ one ++ " refs/heads/main\x00report-status\n"));
+    try list.appendSlice(testing.allocator, "0000");
+    var log: events.Log = .{};
+    defer log.deinit();
+    var r: Reader = .{};
+    try events.feedIn(&r, list.items, 1, &log);
+    try r.finish();
+    try testing.expectEqualStrings("{\"commands\":[{\"shallow\":\"" ++ two ++ "\"},{\"old\":\"" ++ zero ++ "\",\"new\":\"" ++ one ++ "\",\"ref\":\"refs/heads/main\",\"capabilities\":[\"report-status\"]}]}", log.text());
+    // A second update still carries none.
+    var r2: Reader = .{};
+    try r2.feed(try pkt(&b, "shallow " ++ two ++ "\n"), &log);
+    try r2.feed(try pkt(&b, zero ++ " " ++ one ++ " refs/heads/a\n"), &log);
+    try testing.expectError(error.Malformed, r2.feed(try pkt(&b, zero ++ " " ++ one ++ " refs/heads/b\x00caps\n"), &log));
 }
 
 test "a packet of the longest length is read, one byte longer is refused" {

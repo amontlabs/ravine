@@ -12,9 +12,15 @@
 //! - the first `=` splits a pair's key from its value; a pair with no `=` has an empty value, and
 //!   a later `=` belongs to the value;
 //! - `+` is a space, and `%` with two hex digits is the byte they write;
-//! - a `%` not followed by two hex digits, and a control byte written as it is, fail with
-//!   `Malformed`: the standard keeps the first as written and no client writes the second, so
-//!   both are bytes two readers may take apart.
+//! - a `%` not followed by two hex digits, and a control byte or a space written as it is, fail
+//!   with `Malformed`: the standard keeps the first as written and no client writes the others,
+//!   so all are bytes two readers may take apart;
+//! - a key that holds a control byte once decoded, or starts or ends with a space, fails with
+//!   `Malformed`: a server that trims a key, or stops it at a NUL, reads `+amount` or
+//!   `amount%00x` as `amount`, a key written twice that this reader would take as another.
+//!
+//! What a server makes of a key past decoding is its own and is not read here: PHP's `a[b]`
+//! arrays and its `a.b` read as `a_b`, or Rails' nested keys, are keys as they are written.
 //!
 //! An empty body is the empty object. Nothing is allocated: a key or a value of any length passes
 //! in pieces, decoded through a buffer of fixed size. A key longer than the walker keeps
@@ -24,7 +30,8 @@ const std = @import("std");
 const json = @import("json.zig");
 
 pub const Error = error{
-    /// A `%` with no two hex digits after it, or a control byte.
+    /// A `%` with no two hex digits after it, a control byte or a space written as it is, or a
+    /// key that holds a control byte, or starts or ends with a space, once decoded.
     Malformed,
 };
 
@@ -42,6 +49,9 @@ pub const Reader = struct {
     /// Decoded bytes waiting to be given as a piece.
     buf: [128]u8 = undefined,
     buf_len: u8 = 0,
+    /// Decoded bytes of the key under way, and whether the last of them is a space.
+    key_len: u32 = 0,
+    key_space: bool = false,
     failed: bool = false,
 
     const Self = @This();
@@ -63,7 +73,15 @@ pub const Reader = struct {
         }
     }
 
-    fn push(r: *Self, b: u8, sink: anytype) void {
+    fn push(r: *Self, b: u8, sink: anytype) Error!void {
+        switch (r.part) {
+            .key => {
+                if (b < 0x20 or b == 0x7f or (b == ' ' and r.key_len == 0)) return r.fail(sink);
+                r.key_len +|= 1;
+                r.key_space = b == ' ';
+            },
+            .value => {},
+        }
         if (r.buf_len == r.buf.len) r.flush(false, sink);
         r.buf[r.buf_len] = b;
         r.buf_len += 1;
@@ -77,15 +95,21 @@ pub const Reader = struct {
         }
         r.in_pair = true;
         r.part = .key;
+        r.key_len = 0;
+        r.key_space = false;
     }
 
-    fn pairEnds(r: *Self, sink: anytype) void {
+    /// The key under way ended: one that ends with a space fails.
+    fn keyEnds(r: *Self, sink: anytype) Error!void {
+        if (r.key_space) return r.fail(sink);
+        r.flush(true, sink);
+        r.part = .value;
+    }
+
+    fn pairEnds(r: *Self, sink: anytype) Error!void {
         if (!r.in_pair) return;
         switch (r.part) {
-            .key => {
-                r.flush(true, sink);
-                r.part = .value;
-            },
+            .key => try r.keyEnds(sink),
             .value => {},
         }
         r.flush(true, sink);
@@ -113,34 +137,31 @@ pub const Reader = struct {
                     r.escape = 2;
                 } else {
                     r.escape = 0;
-                    r.push((@as(u8, r.high) << 4) | v, sink);
+                    try r.push((@as(u8, r.high) << 4) | v, sink);
                 }
                 continue;
             }
             switch (c) {
-                '&' => r.pairEnds(sink),
+                '&' => try r.pairEnds(sink),
                 '=' => {
                     r.pairBegins(sink);
                     switch (r.part) {
-                        .key => {
-                            r.flush(true, sink);
-                            r.part = .value;
-                        },
-                        .value => r.push('=', sink),
+                        .key => try r.keyEnds(sink),
+                        .value => try r.push('=', sink),
                     }
                 },
                 '+' => {
                     r.pairBegins(sink);
-                    r.push(' ', sink);
+                    try r.push(' ', sink);
                 },
                 '%' => {
                     r.pairBegins(sink);
                     r.escape = 1;
                 },
-                0...0x1f, 0x7f => return r.fail(sink),
+                0...0x20, 0x7f => return r.fail(sink),
                 else => {
                     r.pairBegins(sink);
-                    r.push(c, sink);
+                    try r.push(c, sink);
                 },
             }
         }
@@ -151,7 +172,7 @@ pub const Reader = struct {
     pub fn finish(r: *Self, sink: anytype) Error!void {
         if (r.failed) return error.Malformed;
         if (r.escape != 0) return r.fail(sink);
-        r.pairEnds(sink);
+        try r.pairEnds(sink);
         if (!r.opened) {
             r.opened = true;
             sink.event(.object_begin);
@@ -229,4 +250,32 @@ test "an escape cut or not hex, and a control byte, fail closed" {
             try testing.expectError(error.Malformed, r.feed("b=2", &log));
         }
     }
+}
+
+test "a key disguised as another, by a space or a control byte, fails closed" {
+    // Each of these is `amount` written a second time to a reader that trims a key or stops it at
+    // a NUL, and a key of its own to this one: the review's bypasses of the slot's `unclear`.
+    for ([_][]const u8{
+        "amount=1& amount=9999",
+        "amount=1&+amount=9999",
+        "amount=1&%20amount=9999",
+        "amount=1&amount+=9999",
+        "amount=1&amount%00=9999",
+        "amount=1&amount%00x=9999",
+        "amount=1&amo%1Funt=9999",
+        "amount=1 ",
+    }) |bad| {
+        for ([_]usize{ 0, 1 }) |size| {
+            var log: events.Log = .{};
+            defer log.deinit();
+            var r: Reader = .{};
+            const got = if (events.feedIn(&r, bad, size, &log)) |_| r.finish(&log) else |err| err;
+            try testing.expectError(error.Malformed, got);
+        }
+    }
+    // A space inside a key, written `+`, and any byte in a value, decoded, still read.
+    var log: events.Log = .{};
+    defer log.deinit();
+    try readAll("first+name=a+%00b", 0, &log);
+    try testing.expectEqualStrings("{\"first name\":\"a \\u0000b\"}", log.text());
 }

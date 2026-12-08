@@ -23,6 +23,7 @@ pub const git_map =
     \\request {
     \\  scratch 256
     \\  doc counter commands
+    \\  on string commands.ref, commands.deepen, commands.filter, commands.capabilities if empty and not last { fact failure "empty piece" }
     \\  on begin commands if object { add commands 1 }
     \\  on string commands.old { whole { fact reply_id text } }
     \\  on string commands.new { whole { fact previous_reply text } }
