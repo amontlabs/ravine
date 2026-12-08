@@ -421,7 +421,7 @@ public enum ExportOutput: Hashable, Sendable {
     case written(path: String)
 
     /// Reads the answer of an export. Without a destination the answer is the export's own
-    /// text; with one it is `{"v":3,"kind":"written","data":"<path>"}`.
+    /// text; with one it is `{"v":4,"kind":"written","data":"<path>"}`.
     static func decode(_ data: Data, wroteToPath: Bool) throws(RavineError) -> ExportOutput {
         if !wroteToPath {
             guard let text = String(data: data, encoding: .utf8) else {
