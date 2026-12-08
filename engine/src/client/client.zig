@@ -755,8 +755,8 @@ noinline fn encodeRequestInto(buf: []u8, history: api.HistoryId, c: *const api.M
 }
 
 /// How many bytes of the stack `scrubStack` writes over: more than encoding and validating a call
-/// take.
-const scrub_size = 32 * 1024;
+/// take, including debug-build stack frames for `api.Request` and `input.validate`.
+const scrub_size = 64 * 1024;
 
 /// Writes zeros over the stack below its caller's frame, where encoding or validating a call ran.
 /// Copying a secret's value into the encoding passes it through the stack in a debug build, and
