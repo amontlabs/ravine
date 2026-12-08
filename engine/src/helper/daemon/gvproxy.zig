@@ -1150,3 +1150,66 @@ test "the guard passes gvproxy every argument of the longest list, across real p
     try testing.expect(lines.next() == null);
     try testing.expectEqual(@as(usize, 25), want.len - 1);
 }
+
+test "hostile: nothing inside reaches a control API or an unopened gateway port under any policy" {
+    // Property `nothing-inside-reaches-the-stack`: every gvproxy Ravine spawns runs under `-closed`
+    // or `-sealed` (which sets `-no-gateway-api`, `-no-host-loopback`, and drops all unmapped
+    // gateway ports in `vm/gvproxy/patches/0003`, `0006`, `0010`), disables the SSH forwarder
+    // (`-ssh-port -1`), hands every outbound flow to the boundary socket (`-outbound-handoff`),
+    // and never passes any flag that opens a control listener or host port forward.
+    const forbidden = [_][]const u8{
+        "-listen",
+        "-services",
+        "-forward-sock",
+        "-forward-dest",
+        "-forward-user",
+        "-forward-identity",
+        "-ec2-metadata-access",
+        "-api-token-file",
+        "-debug",
+    };
+    const cases = [_]struct { mode: lease.Mode, hosts: []const []const u8 }{
+        .{ .mode = .closed, .hosts = &.{} },
+        .{ .mode = .closed, .hosts = &.{ "192.168.127.1", "localhost" } },
+        .{ .mode = .limited, .hosts = &.{} },
+        .{ .mode = .limited, .hosts = &.{ "api.anthropic.com", "192.168.127.1" } },
+        .{ .mode = .open, .hosts = &.{} },
+    };
+    for (cases) |tc| {
+        const policy = try mkPolicy(1, tc.mode, tc.hosts);
+        var argv: Argv = undefined;
+        var text: BudgetText = .{};
+        var list: [argv_max][]const u8 = undefined;
+        const no_dns: Config = .{ .program = "/gv", .handoff = "/h.sock", .link = 3, .budget = .forComputers(2) };
+        if (tc.mode != .closed) {
+            try testing.expectError(error.DnsUpstreamMissing, argvFor(&policy, &no_dns, &text, &argv));
+        }
+        const cfg: Config = .{
+            .program = "/gv",
+            .handoff = "/h.sock",
+            .link = 3,
+            .dns_upstream = "10.0.0.1:53",
+            .budget = .forComputers(2),
+        };
+        const args = argList(try argvFor(&policy, &cfg, &text, &argv), &list);
+        if (tc.mode == .closed) {
+            try testing.expectEqualStrings("-closed", args[1]);
+            try testing.expect(flagValue(args, "-sealed") == null);
+            try testing.expect(flagValue(args, "-dns-upstream") == null);
+        } else {
+            try testing.expectEqualStrings("-sealed", args[1]);
+            try testing.expect(flagValue(args, "-closed") == null);
+            try testing.expectEqualStrings("10.0.0.1:53", flagValue(args, "-dns-upstream").?);
+        }
+        try testing.expectEqualStrings("-1", flagValue(args, "-ssh-port").?);
+        try testing.expectEqualStrings("fd://3", flagValue(args, "-listen-vfkit").?);
+        try testing.expectEqualStrings("/h.sock", flagValue(args, "-outbound-handoff").?);
+        for (args[1..]) |arg| {
+            for (forbidden) |bad| {
+                try testing.expect(!std.mem.eql(u8, arg, bad));
+                const with_eq = std.mem.startsWith(u8, arg, bad) and arg.len > bad.len and arg[bad.len] == '=';
+                try testing.expect(!with_eq);
+            }
+        }
+    }
+}
