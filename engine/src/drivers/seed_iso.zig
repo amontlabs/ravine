@@ -62,7 +62,7 @@ pub fn buildPrepUserData(gpa: std.mem.Allocator, ssh_pubkey_line: []const u8) Er
         \\"]
         \\ssh_pwauth: false
         \\growpart: {mode: "off"}
-        \\resize_rootfs: true
+        \\resize_rootfs: false
         \\write_files:
         \\  - path: /etc/systemd/system/sshd-vsock.socket
         \\    content: |
@@ -84,24 +84,46 @@ pub fn buildPrepUserData(gpa: std.mem.Allocator, ssh_pubkey_line: []const u8) Er
     try out.appendSlice(gpa, b64);
     try out.appendSlice(gpa,
         \\"
-        \\  - path: /run/ravine-layout-check.sh
+        \\  - path: /run/ravine-prep.sh
         \\    permissions: "0700"
         \\    content: |
         \\      #!/bin/bash
-        \\      set -eu
+        \\      set -euo pipefail
+        \\      # Grow whole-disk ext4 online via EXT4_IOC_RESIZE_FS on `/` (works with
+        \\      # CONFIG_BLK_DEV_WRITE_MOUNTED=n, whereas resize2fs opens /dev/vda O_RDWR).
+        \\      python3 -c '
+        \\      import fcntl, os, struct
+        \\      dev_fd = os.open("/dev/vda", os.O_RDONLY)
+        \\      try:
+        \\          dev_bytes = struct.unpack("<Q", fcntl.ioctl(dev_fd, 0x80081272, b"\x00" * 8))[0]
+        \\      finally:
+        \\          os.close(dev_fd)
+        \\      st = os.statvfs("/")
+        \\      target_blocks = dev_bytes // st.f_frsize
+        \\      if target_blocks > st.f_blocks:
+        \\          root_fd = os.open("/", os.O_RDONLY)
+        \\          try:
+        \\              fcntl.ioctl(root_fd, 0x40086610, struct.pack("<Q", target_blocks))
+        \\          finally:
+        \\              os.close(root_fd)
+        \\      '
+        \\      systemctl daemon-reload
+        \\      systemctl enable sshd-vsock.socket
+        \\      /bin/bash /run/ravine-guest-setup.sh
         \\      src="$(findmnt -no SOURCE /)"
-        \\      [ "$src" = /dev/vda ] || exit 1
+        \\      [ "$src" = /dev/vda ]
         \\      if ls /sys/block/vda/ | grep -q '^vda[0-9]'; then exit 1; fi
         \\      if sh -c 'exec 3>>/dev/vda' 2>/dev/null; then exit 1; fi
         \\      if losetup -f --show /dev/vda >/dev/null 2>&1; then exit 1; fi
         \\      if [ -e /proc/config.gz ] && zcat /proc/config.gz | grep -q '^CONFIG_BLK_DEV_WRITE_MOUNTED=y'; then exit 1; fi
         \\      [ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key
+        \\      # Offline prep has no NIC; cancel wait-online so ACPI shutdown does not stall 90 s.
+        \\      systemctl kill --signal=SIGKILL systemd-networkd-wait-online.service 2>/dev/null || true
+        \\      rm -f /run/ravine-guest-setup.sh /run/ravine-prep.sh
+        \\      sync
+        \\      systemctl start sshd-vsock.socket
         \\runcmd:
-        \\  - [/bin/bash, /run/ravine-guest-setup.sh]
-        \\  - [/bin/bash, /run/ravine-layout-check.sh]
-        \\  - [/bin/rm, -f, /run/ravine-guest-setup.sh, /run/ravine-layout-check.sh]
-        \\  - [/bin/sync]
-        \\  - [systemctl, enable, --now, sshd-vsock.socket]
+        \\  - [/bin/bash, /run/ravine-prep.sh]
         \\
     );
 
@@ -470,12 +492,14 @@ test "cidata ISO 9660 image carries valid PVD, Joliet SVD, Rock Ridge NM entries
 
     try testing.expect(std.mem.startsWith(u8, ud, "#cloud-config\n"));
     try testing.expect(std.mem.indexOf(u8, ud, "/run/ravine-guest-setup.sh") != null);
-    try testing.expect(std.mem.indexOf(u8, ud, "/run/ravine-layout-check.sh") != null);
-    // sshd-vsock.socket must come after guest-setup and layout-check in runcmd.
-    const setup_pos = std.mem.indexOf(u8, ud, "[/bin/bash, /run/ravine-guest-setup.sh]").?;
-    const layout_pos = std.mem.indexOf(u8, ud, "[/bin/bash, /run/ravine-layout-check.sh]").?;
-    const sshd_pos = std.mem.indexOf(u8, ud, "[systemctl, enable, --now, sshd-vsock.socket]").?;
-    try testing.expect(setup_pos < layout_pos and layout_pos < sshd_pos);
+    try testing.expect(std.mem.indexOf(u8, ud, "/run/ravine-prep.sh") != null);
+    // sshd-vsock.socket must be enabled before guest-setup (which checks is-enabled) and started
+    // only after guest-setup and layout verification succeed under `set -euo pipefail`.
+    const enable_pos = std.mem.indexOf(u8, ud, "systemctl enable sshd-vsock.socket").?;
+    const setup_pos = std.mem.indexOf(u8, ud, "/bin/bash /run/ravine-guest-setup.sh").?;
+    const layout_pos = std.mem.indexOf(u8, ud, "findmnt -no SOURCE /").?;
+    const start_pos = std.mem.indexOf(u8, ud, "systemctl start sshd-vsock.socket").?;
+    try testing.expect(enable_pos < setup_pos and setup_pos < layout_pos and layout_pos < start_pos);
 
     const iso = try buildCidIso(gpa, ud, md);
     defer gpa.free(iso);

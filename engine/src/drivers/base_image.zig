@@ -49,25 +49,30 @@ pub const Error = error{
     OutOfMemory,
 };
 
-/// Pinned Ubuntu 26.04 LTS arm64 cloud image specification.
+/// Pinned Ubuntu 26.04 LTS arm64 cloud image specification (immutable Canonical release-20261129).
 pub const ImageSpec = struct {
     /// Human-readable description shown in offline/progress diagnostics.
     display_name: []const u8 = "Ubuntu 26.04 LTS arm64 cloud image",
-    /// Primary official Canonical download URL.
-    primary_url: []const u8 = "https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-arm64.img",
+    /// Primary official immutable Canonical download URL.
+    primary_url: []const u8 = "https://cloud-images.ubuntu.com/releases/resolute/release-20261129/ubuntu-26.04-server-cloudimg-arm64.img",
     /// Unmodified mirror fallback URL in case Canonical prunes an older point release.
-    mirror_url: ?[]const u8 = "https://github.com/amontlabs/ravine/releases/download/ubuntu-base-26.04/ubuntu-26.04-server-cloudimg-arm64.img",
-    /// Pinned 64-hex SHA-256 of the official unmodified qcow2 image.
-    sha256_hex: []const u8 = "cf3b8472b84e7de37cdc2d2e9a9bf82b3edf0ab97113a1422eff048f26688e2f",
-    /// Expected download size in bytes (~943 MB).
-    expected_bytes: u64 = 943_232_000,
+    mirror_url: ?[]const u8 = "https://github.com/amontlabs/ravine/releases/download/ubuntu-base-26.04-20261129/ubuntu-26.04-server-cloudimg-arm64.img",
+    /// Pinned 64-hex SHA-256 from Canonical's official release-20261129/SHA256SUMS.
+    sha256_hex: []const u8 = "acb311a9343b123eab094ffd2bc21ba29dea96a39d40f24f0aff3feef1492a89",
+    /// Expected download size in bytes (~928 MB).
+    expected_bytes: u64 = 928_380_928,
     /// Sparse prepared base disk size (8 GiB, grown by cloud-init resize_rootfs).
     prepared_disk_bytes: u64 = 8 * 1024 * 1024 * 1024,
     /// Only for unit tests against a local loopback HTTP server.
     allow_http_loopback: bool = false,
 };
 
-pub const prep_cmdline = "root=/dev/vda rw rootfstype=ext4 rootwait console=hvc0 lockdown=integrity";
+/// Offline prep boot cmdline: disables `systemd-ssh-generator` (`systemd.ssh_auto=no`) so
+/// `sshd-vsock.socket` cannot accept host connections before `cloud-init`'s `/run/ravine-prep.sh`
+/// completes `guest-setup.sh`, online ext4 resize, and `/dev/vda` layout verification, and masks
+/// `systemd-networkd-wait-online.service` in RAM for this offline boot so `cloud-final.service`
+/// does not stall 120 s waiting for a NIC that is intentionally absent.
+pub const prep_cmdline = "root=/dev/vda rw rootfstype=ext4 rootwait console=hvc0 lockdown=integrity systemd.ssh_auto=no systemd.mask=systemd-networkd-wait-online.service";
 
 /// Parameters passed to the offline prep helper runner.
 pub const PrepLaunch = struct {
@@ -78,6 +83,7 @@ pub const PrepLaunch = struct {
     seed_path: [:0]const u8,
     ssh_sock: [:0]const u8,
     ctl_sock: [:0]const u8,
+    log_path: [:0]const u8,
     cpus: u8 = 4,
     mem_mib: u32 = 4096,
 };
@@ -123,7 +129,7 @@ pub const Config = struct {
     /// Total wait limit for the offline prep boot to bring up SSH after setup completes.
     prep_timeout_ms: u32 = 300_000,
     /// Total wait limit after sending `shutdown\n` for `ravine-helper` to exit cleanly.
-    shutdown_timeout_ms: u32 = 90_000,
+    shutdown_timeout_ms: u32 = 120_000,
     /// Poll interval while waiting for guest SSH / helper exit.
     poll_ms: u32 = 250,
     /// Optional cancellation flag checked across all stages.
@@ -337,6 +343,8 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     const ssh_sock = sys.pathZ(&ssh_sock_buf, "{s}/ssh.sock", .{sock_dir}) catch return error.IoFailed;
     var ctl_sock_buf: sys.PathBuf = undefined;
     const ctl_sock = sys.pathZ(&ctl_sock_buf, "{s}/ctl.sock", .{sock_dir}) catch return error.IoFailed;
+    var prep_log_buf: sys.PathBuf = undefined;
+    const prep_log = sys.pathZ(&prep_log_buf, "{s}/prep.log", .{base_dir}) catch return error.IoFailed;
 
     var default_runner: PosixPrepRunner = .{};
     const runner = cfg.prep_runner orelse default_runner.runner();
@@ -348,6 +356,7 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
         .seed_path = prep_seed,
         .ssh_sock = ssh_sock,
         .ctl_sock = ctl_sock,
+        .log_path = prep_log,
     });
     var child_reaped = false;
     defer if (!child_reaped) child.killAndWait();
@@ -649,7 +658,7 @@ fn cleanupTransientFiles(gpa: std.mem.Allocator, base_dir: [:0]const u8) void {
     if (sys.pathZ(&prep_buf, "{s}/prep.tmp", .{base_dir})) |p| removeTreeQuiet(gpa, p, 4) else |err| switch (err) {
         error.NameTooLong => {},
     }
-    for ([_][]const u8{ "rootfs.raw", "rootfs.raw.part", "ubuntu.img", "ubuntu.img.part" }) |name| {
+    for ([_][]const u8{ "rootfs.raw", "rootfs.raw.part", "ubuntu.img", "ubuntu.img.part", "prep.log" }) |name| {
         var b: sys.PathBuf = undefined;
         if (sys.pathZ(&b, "{s}/{s}", .{ base_dir, name })) |p| unlinkQuiet(p) else |err| switch (err) {
             error.NameTooLong => {},
@@ -769,10 +778,29 @@ const PosixPrepRunner = struct {
         const prog: [*:0]const u8 = argv_buf[0] orelse return error.PrepFailed;
         const argv_ptr: [*:null]const ?[*:0]const u8 = argv_buf[0..n :null].ptr;
 
+        var log_fd: ?sys.Fd = null;
+        if (launch.log_path.len > 0) {
+            if (sys.open(launch.log_path, .write_create)) |fd| {
+                log_fd = fd;
+            } else |err| switch (err) {
+                error.OpenFailed, error.AccessDenied, error.NameTooLong, error.NotFound, error.AlreadyExists => {},
+            }
+        }
+        defer if (log_fd) |fd| sys.close(fd);
+        var keep_buf: [2]spawn_mod.Keep = undefined;
+        const keep: []const spawn_mod.Keep = if (log_fd) |fd| blk: {
+            keep_buf = .{
+                .{ .from = fd, .to = c.STDOUT_FILENO },
+                .{ .from = fd, .to = c.STDERR_FILENO },
+            };
+            break :blk &keep_buf;
+        } else &.{};
+
         const pid = spawn_mod.spawn(.{
             .path = prog,
             .argv = argv_ptr,
             .env = &spawn_mod.clean_env,
+            .keep = keep,
         }) catch return error.PrepFailed;
         self.pid = pid;
         self.reaped = false;
