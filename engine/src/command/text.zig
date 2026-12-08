@@ -347,6 +347,82 @@ pub fn writeRecordLine(gpa: std.mem.Allocator, w: *Writer, raw: []const u8, widt
     try writeRows(w, first, next, content.written(), width);
 }
 
+/// Writes one line of matcher opinions (`opinions.jsonl`), always marked as an opinion (never as
+/// a fact), distinguishing fact attributions from report match/mismatch verdicts.
+pub fn writeOpinionLine(gpa: std.mem.Allocator, w: *Writer, raw: []const u8, width: usize) (Error || error{OutOfMemory})!void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var content: Writer.Allocating = .init(arena.allocator());
+    writeOpinionContent(arena.allocator(), &content.writer, raw) catch |err| switch (err) {
+        error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+    };
+    try writeRows(w, "opinion             ", "opinion             ", content.written(), width);
+}
+
+fn writeOpinionContent(arena: std.mem.Allocator, w: *Writer, raw: []const u8) (Error || error{OutOfMemory})!void {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Overflow, error.InvalidCharacter, error.UnexpectedToken, error.InvalidNumber, error.InvalidEnumTag => {
+            try w.writeAll("a line that does not read: ");
+            try writeEscaped(w, raw);
+            return;
+        },
+        error.DuplicateField, error.UnknownField, error.MissingField, error.LengthMismatch, error.SyntaxError => {
+            try w.writeAll("a line that does not read: ");
+            try writeEscaped(w, raw);
+            return;
+        },
+        error.UnexpectedEndOfInput, error.BufferUnderrun, error.ValueTooLong => {
+            try w.writeAll("a line that does not read: ");
+            try writeEscaped(w, raw);
+            return;
+        },
+    };
+    const obj = switch (value) {
+        .object => |o| o,
+        .null, .bool, .integer, .float, .number_string, .string, .array => {
+            try w.writeAll("a line that does not read: ");
+            try writeEscaped(w, raw);
+            return;
+        },
+    };
+    if (obj.get("report_index")) |ri| {
+        try w.writeAll("report #");
+        try writeJsonValue(arena, w, ri);
+        if (obj.get("report_n")) |rn| {
+            try w.writeAll(" (n=");
+            try writeJsonValue(arena, w, rn);
+            try w.writeAll(")");
+        }
+        try w.writeAll("  ");
+    } else if (obj.get("fact_index")) |fi| {
+        try w.writeAll("fact #");
+        try writeJsonValue(arena, w, fi);
+        if (obj.get("fact_line")) |fl| {
+            try w.writeAll(" (line=");
+            try writeJsonValue(arena, w, fl);
+            try w.writeAll(")");
+        }
+        try w.writeAll("  ");
+    }
+    if (obj.get("opinion")) |op| {
+        switch (op) {
+            .string => |s| {
+                if (std.mem.eql(u8, s, "matched")) {
+                    try w.writeAll("matched (still unverified)");
+                } else if (std.mem.eql(u8, s, "mismatch")) {
+                    try w.writeAll("MISMATCH (disagrees with facts)");
+                } else {
+                    try writeEscaped(w, s);
+                }
+            },
+            .null, .bool, .integer, .float, .number_string, .array, .object => try writeJsonValue(arena, w, op),
+        }
+    } else {
+        try w.writeAll("?");
+    }
+}
+
 /// Writes what follows a record line's mark: `#12  <time>  <kind>  <fields>`, its text values
 /// quoted, everything escaped. Returns the line's mark.
 fn writeLineContent(arena: std.mem.Allocator, w: *Writer, raw: []const u8) (Error || error{OutOfMemory})!Mark {

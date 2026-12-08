@@ -2132,18 +2132,18 @@ test "W2B-5: a call woken by ravine_client_deinit returns a status whose message
 
 /// Every function the library exports, as the header declares them.
 const exported = [_][]const u8{
-    "ravine_client_init",          "ravine_client_deinit",       "ravine_buf_free",                "ravine_client_open",
-    "ravine_client_close",         "ravine_engine_status",       "ravine_engine_snapshot",         "ravine_engine_follow",
-    "ravine_engine_stop",          "ravine_computers_setup",     "ravine_computers_list",          "ravine_computers_get",
-    "ravine_computers_start",      "ravine_computers_stop",      "ravine_computers_pause",         "ravine_computers_resume",
-    "ravine_computers_drop",       "ravine_computers_ssh_info",  "ravine_network_set_mode",        "ravine_network_allow_host",
-    "ravine_network_revoke_host",  "ravine_network_list_hosts",  "ravine_secrets_add",             "ravine_secrets_list",
-    "ravine_secrets_attach",       "ravine_secrets_detach",      "ravine_secrets_delete",          "ravine_checkpoints_create",
-    "ravine_checkpoints_list",     "ravine_checkpoints_restore", "ravine_checkpoints_fork",        "ravine_checkpoints_diff",
-    "ravine_links_list_pending",   "ravine_links_approve",       "ravine_links_deny",              "ravine_ports_list",
-    "ravine_ports_open",           "ravine_ports_close",         "ravine_record_query",            "ravine_record_query_pages",
-    "ravine_record_head",          "ravine_record_verify",       "ravine_receipts_list",           "ravine_receipts_get",
-    "ravine_receipts_get_between", "ravine_receipts_export",     "ravine_receipts_export_between",
+    "ravine_client_init",          "ravine_client_deinit",    "ravine_buf_free",                "ravine_client_open",
+    "ravine_client_close",         "ravine_engine_status",    "ravine_engine_snapshot",         "ravine_engine_follow",
+    "ravine_computers_setup",      "ravine_computers_list",   "ravine_computers_get",           "ravine_computers_start",
+    "ravine_computers_stop",       "ravine_computers_pause",  "ravine_computers_resume",        "ravine_computers_drop",
+    "ravine_computers_ssh_info",   "ravine_network_set_mode", "ravine_network_allow_host",      "ravine_network_revoke_host",
+    "ravine_network_list_hosts",   "ravine_secrets_add",      "ravine_secrets_list",            "ravine_secrets_attach",
+    "ravine_secrets_detach",       "ravine_secrets_delete",   "ravine_checkpoints_create",      "ravine_checkpoints_list",
+    "ravine_checkpoints_restore",  "ravine_checkpoints_fork", "ravine_checkpoints_diff",        "ravine_links_list_pending",
+    "ravine_links_approve",        "ravine_links_deny",       "ravine_ports_list",              "ravine_ports_open",
+    "ravine_ports_close",          "ravine_record_query",     "ravine_record_query_pages",      "ravine_record_head",
+    "ravine_record_verify",        "ravine_record_opinions",  "ravine_receipts_list",           "ravine_receipts_get",
+    "ravine_receipts_get_between", "ravine_receipts_export",  "ravine_receipts_export_between",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2685,6 +2685,38 @@ fn everyFunction() !void {
     }
     try expectCode(unknown_computer, lib("ravine_record_head")(a, 99, &out));
     try expectCode(unknown_computer, lib("ravine_record_verify")(a, 99, &out));
+    // record_opinions: empty when no opinions.jsonl exists yet, unknown_computer for 99, and reads
+    // fact + report opinions written to computers/c-<hex16>/opinions.jsonl apart from the record.
+    {
+        const empty_ops = try takeText(lib("ravine_record_opinions")(a, main, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
+        defer gpa.free(empty_ops);
+        try testing.expectEqualStrings("", empty_ops);
+        try expectCode(unknown_computer, lib("ravine_record_opinions")(a, 99, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
+
+        var comp_root_buf: sys.PathBuf = undefined;
+        const comp_root = try sys.pathZ(&comp_root_buf, "{s}/computers", .{tmp.path()});
+        sys.mkdirPrivate(comp_root) catch {};
+        var comp_dir_buf: sys.PathBuf = undefined;
+        const comp_dir = try sys.pathZ(&comp_dir_buf, "{s}/computers/c-{x:0>16}", .{ tmp.path(), main });
+        sys.mkdirPrivate(comp_dir) catch {};
+        var op_buf: sys.PathBuf = undefined;
+        const op_path = try sys.pathZ(&op_buf, "{s}/opinions.jsonl", .{comp_dir});
+        const sample_ops =
+            "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"fact_index\":0,\"fact_line\":1,\"opinion\":{\"matched\":1}}\n" ++
+            "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"target\":\"report\",\"report_index\":0,\"report_count\":1,\"report_n\":1,\"opinion\":\"matched\"}\n" ++
+            "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"target\":\"report\",\"report_index\":1,\"report_count\":1,\"report_n\":2,\"opinion\":\"mismatch\"}\n";
+        const op_fd = try sys.open(op_path, .write_create);
+        defer sys.close(op_fd);
+        try sys.writeAll(op_fd, sample_ops);
+
+        const all_ops = try takeText(lib("ravine_record_opinions")(a, main, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
+        defer gpa.free(all_ops);
+        try testing.expectEqualStrings(sample_ops, all_ops);
+        const page2 = try takeText(lib("ravine_record_opinions")(a, main, .{ .present = true, .value = 1 }, .{ .present = true, .value = 2 }, &out), &out);
+        defer gpa.free(page2);
+        try expectHolds(page2, "\"opinion\":\"mismatch\"");
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, page2, "\n"));
+    }
     // Computer 0: the engine's own record, which holds the events of every computer.
     {
         const lines = try takeText(lib("ravine_record_query")(a, 0, none, none, .{ .present = false, .value = 0 }, h.RAVINE_RECORD_ALL, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);

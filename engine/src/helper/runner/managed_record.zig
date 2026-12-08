@@ -405,6 +405,13 @@ pub const Options = struct {
     end_wait_ms: u32 = 3_000,
 };
 
+/// Callback invoked when the boundary records a connection fact (`host_reached`), so the
+/// helper feeds `Matcher.connection(...)` (`B15`).
+pub const ConnHook = struct {
+    ctx: *anyopaque,
+    on_conn: *const fn (ctx: *anyopaque, conn: types.Connection, line_n: u64) void,
+};
+
 pub const Link = struct {
     gpa: std.mem.Allocator,
     computer: u64,
@@ -427,6 +434,8 @@ pub const Link = struct {
     /// Where a line's fields are read and made, under the lock.
     scratch: []u8,
     fields_buf: []u8,
+    /// Optional matcher connection feed (`B15`); set before the machine runs.
+    conn_hook: ?ConnHook = null,
     // For the helper's own counters and the tests.
     connects: u64 = 0,
     replies: u64 = 0,
@@ -532,15 +541,23 @@ pub const Link = struct {
         return .{ .ctx = l, .line_fn = onBoundaryLine };
     }
 
+    const ConnEvent = struct { conn: types.Connection, line_n: u64 };
+
     fn onBoundaryLine(ctx: *anyopaque, text: []const u8) void {
         const l: *Link = @ptrCast(@alignCast(ctx));
+        var conn_event: ?ConnEvent = null;
+        var hook: ?ConnHook = null;
         l.mutex.lock();
-        const kept = l.boundaryLocked(text);
+        const kept = l.boundaryLocked(text, &conn_event);
+        hook = l.conn_hook;
         l.mutex.unlock();
+        if (conn_event) |ev| {
+            if (hook) |h| h.on_conn(h.ctx, ev.conn, ev.line_n);
+        }
         if (kept) l.wake.signal();
     }
 
-    fn boundaryLocked(l: *Link, text: []const u8) bool {
+    fn boundaryLocked(l: *Link, text: []const u8, conn_out: *?ConnEvent) bool {
         var kind_buf: [64]u8 = undefined;
         const m = boundaryLine(l.scratch, l.fields_buf, &kind_buf, text) orelse {
             l.streams[indexOf(.boundary)].skip(1);
@@ -549,7 +566,9 @@ pub const Link = struct {
         if (m.is_report) {
             l.streams[indexOf(.program_account)].putAs(m.kind, m.fields, .ordinary);
         } else {
+            const line_n = l.streams[indexOf(.boundary)].next_n;
             l.streams[indexOf(.boundary)].putAs(m.kind, m.fields, boundaryClass(m.kind));
+            if (m.connection) |conn| conn_out.* = .{ .conn = conn, .line_n = line_n };
         }
         return true;
     }
@@ -847,7 +866,13 @@ pub const LineHook = @import("boundary").record.LineHook;
 // Lines of the boundary
 // ---------------------------------------------------------------------------------------------
 
-pub const Mapped = struct { kind: []const u8, fields: []const u8, is_report: bool = false };
+pub const Mapped = struct {
+    kind: []const u8,
+    fields: []const u8,
+    is_report: bool = false,
+    /// Non-null when this line is an established boundary connection fact for `Matcher.connection` (`B15`).
+    connection: ?types.Connection = null,
+};
 
 /// The boundary's lines that keep room of their own: its decisions on connections and the model
 /// traffic it read.
@@ -918,7 +943,118 @@ pub fn boundaryLine(scratch: []u8, out: []u8, kind_buf: *[64]u8, text: []const u
     var w: std.Io.Writer = .fixed(out);
     var jw: std.json.Stringify = .{ .writer = &w };
     writeBoundaryFields(&jw, &o, set_way, denied) catch return null;
-    return .{ .kind = kind, .fields = w.buffered(), .is_report = is_report };
+    return .{
+        .kind = kind,
+        .fields = w.buffered(),
+        .is_report = is_report,
+        .connection = if (!is_report and std.mem.eql(u8, raw_kind, "connection")) parseBoundaryConnection(o) else null,
+    };
+}
+
+/// Parses a boundary `"kind":"connection"` JSON object into a matcher `types.Connection` fact (`B15`).
+/// Refused attempts carry no established upstream address and return null.
+fn parseBoundaryConnection(o: std.json.ObjectMap) ?types.Connection {
+    if (o.get("way")) |way_v| switch (way_v) {
+        .string => |s| if (std.mem.eql(u8, s, "refused") or std.mem.eql(u8, s, "closed")) return null,
+        else => {},
+    };
+    const id_v = o.get("id") orelse return null;
+    const boundary_n: u64 = switch (id_v) {
+        .integer => |n| if (n > 0) @intCast(n) else return null,
+        else => return null,
+    };
+    const addr_v = o.get("address") orelse return null;
+    const addr = switch (addr_v) {
+        .string => |s| s,
+        else => return null,
+    };
+    const parsed = parseHostPort(addr) orelse return null;
+    const proto: types.Proto = if (o.get("proto")) |pv| switch (pv) {
+        .string => |s| if (std.ascii.eqlIgnoreCase(s, "udp")) .udp else .tcp,
+        else => .tcp,
+    } else .tcp;
+    const sport: u16 = if (o.get("sport")) |sv| switch (sv) {
+        .integer => |n| if (n >= 0 and n <= 65535) @intCast(n) else 0,
+        else => 0,
+    } else 0;
+    const isn: u32 = if (o.get("isn")) |iv| switch (iv) {
+        .integer => |n| if (n >= 0 and n <= std.math.maxInt(u32)) @intCast(n) else 0,
+        else => 0,
+    } else 0;
+    return .{
+        .proto = proto,
+        .flow = .{ .dst = parsed.ip, .dport = parsed.port, .sport = sport },
+        .isn = isn,
+        .boundary_n = boundary_n,
+    };
+}
+
+fn parseHostPort(addr: []const u8) ?struct { ip: u128, port: u16 } {
+    if (addr.len == 0) return null;
+    if (addr[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, addr, ']') orelse return null;
+        if (close + 2 > addr.len or addr[close + 1] != ':') return null;
+        const port = std.fmt.parseInt(u16, addr[close + 2 ..], 10) catch |err| switch (err) {
+            error.Overflow, error.InvalidCharacter => return null,
+        };
+        const ip = parseIpv6ToU128(addr[1..close]) orelse return null;
+        return .{ .ip = ip, .port = port };
+    }
+    const colon = std.mem.lastIndexOfScalar(u8, addr, ':') orelse return null;
+    const port = std.fmt.parseInt(u16, addr[colon + 1 ..], 10) catch |err| switch (err) {
+        error.Overflow, error.InvalidCharacter => return null,
+    };
+    const host = addr[0..colon];
+    var parts = std.mem.splitScalar(u8, host, '.');
+    var octets: [4]u8 = undefined;
+    var count: usize = 0;
+    while (parts.next()) |p| {
+        if (count == 4) return null;
+        octets[count] = std.fmt.parseInt(u8, p, 10) catch |err| switch (err) {
+            error.Overflow, error.InvalidCharacter => return null,
+        };
+        count += 1;
+    }
+    if (count != 4) return null;
+    const v4 = std.mem.readInt(u32, &octets, .big);
+    return .{ .ip = (@as(u128, 0xffff) << 32) | @as(u128, v4), .port = port };
+}
+
+fn parseIpv6ToU128(text: []const u8) ?u128 {
+    if (text.len < 2 or text.len > 39) return null;
+    var head: [8]u16 = undefined;
+    var tail: [8]u16 = undefined;
+    var head_len: usize = 0;
+    var tail_len: usize = 0;
+    if (std.mem.indexOf(u8, text, "::")) |at| {
+        if (std.mem.indexOf(u8, text[at + 1 ..], "::") != null) return null;
+        head_len = readV6Groups(text[0..at], &head) orelse return null;
+        tail_len = readV6Groups(text[at + 2 ..], &tail) orelse return null;
+        if (head_len + tail_len > 7) return null;
+    } else {
+        head_len = readV6Groups(text, &head) orelse return null;
+        if (head_len != 8) return null;
+    }
+    var groups: [8]u16 = @splat(0);
+    @memcpy(groups[0..head_len], head[0..head_len]);
+    @memcpy(groups[8 - tail_len ..], tail[0..tail_len]);
+    var out: u128 = 0;
+    for (groups) |g| out = (out << 16) | g;
+    return out;
+}
+
+fn readV6Groups(text: []const u8, out: *[8]u16) ?usize {
+    if (text.len == 0) return 0;
+    var count: usize = 0;
+    var parts = std.mem.splitScalar(u8, text, ':');
+    while (parts.next()) |part| {
+        if (count == 8 or part.len == 0 or part.len > 4) return null;
+        out[count] = std.fmt.parseInt(u16, part, 16) catch |err| switch (err) {
+            error.Overflow, error.InvalidCharacter => return null,
+        };
+        count += 1;
+    }
+    return count;
 }
 
 fn writeBoundaryFields(jw: *std.json.Stringify, o: *const std.json.ObjectMap, set_way: ?[]const u8, denied: bool) std.Io.Writer.Error!void {
@@ -1192,13 +1328,21 @@ fn ipText(buf: *[64]u8, a: u128) []const u8 {
 // Opinions
 // ---------------------------------------------------------------------------------------------
 
-/// The matcher's opinions of the facts, appended to `{computer}/opinions.jsonl` as it decides
-/// them, one line each, written once (`opinion-stored-apart`). Each names the fact by its index
-/// in this helper's matcher and the matcher's own number of its line, and this helper process.
+/// The matcher's opinions of facts and reports, appended to `{computer}/opinions.jsonl` as it
+/// decides them, one line each, written once (`opinion-stored-apart`, `reports-matched-to-facts`).
 pub const Opinions = struct {
     fd: Fd,
     process: u64,
     written: u32 = 0,
+    reports_written: [(types.limits.reports + 63) / 64]u64 = @splat(0),
+
+    fn reportWritten(o: *const Opinions, idx: u32) bool {
+        return (o.reports_written[idx / 64] & (@as(u64, 1) << @intCast(idx % 64))) != 0;
+    }
+
+    fn markReportWritten(o: *Opinions, idx: u32) void {
+        o.reports_written[idx / 64] |= @as(u64, 1) << @intCast(idx % 64);
+    }
 
     pub fn open(dir: []const u8, process: u64) error{ NameTooLong, OpenFailed }!Opinions {
         var buf: sys.PathBuf = undefined;
@@ -1213,16 +1357,26 @@ pub const Opinions = struct {
         o.fd = -1;
     }
 
-    /// Appends every opinion `m` decided since the last call.
+    /// Appends every fact opinion and report opinion `m` decided since the last call.
     pub fn catchUp(o: *Opinions, m: *const matcher_mod.Matcher) void {
         while (o.written < m.opinions.decided_facts) {
             const i = o.written;
-            const opinion = m.opinions.ofFact(i) orelse return;
+            const opinion = m.opinions.ofFact(i) orelse break;
             const line: u64 = if (i < m.fact_len) m.facts[i].line else 0;
             var buf: [512]u8 = undefined;
             const text = opinionLine(&buf, o.process, i, line, opinion) orelse return;
             if (!writeAll(o.fd, text)) return;
             o.written += 1;
+        }
+        var ri: u32 = 0;
+        while (ri < m.report_len) : (ri += 1) {
+            if (o.reportWritten(ri)) continue;
+            const rep_opinion = m.opinions.ofReport(ri) orelse continue;
+            const rep = m.reports[ri];
+            var buf: [512]u8 = undefined;
+            const text = reportOpinionLine(&buf, o.process, ri, rep.count, rep.n, rep_opinion) orelse return;
+            if (!writeAll(o.fd, text)) return;
+            o.markReportWritten(ri);
         }
     }
 };
@@ -1231,6 +1385,14 @@ pub fn opinionLine(buf: []u8, process: u64, index: u32, line: u64, opinion: type
     var w: std.Io.Writer = .fixed(buf);
     var jw: std.json.Stringify = .{ .writer = &w };
     writeOpinion(&jw, process, index, line, opinion) catch return null;
+    w.writeByte('\n') catch return null;
+    return w.buffered();
+}
+
+pub fn reportOpinionLine(buf: []u8, process: u64, index: u32, count: types.Count, n: types.Number, opinion: types.ReportOpinion) ?[]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    var jw: std.json.Stringify = .{ .writer = &w };
+    writeReportOpinion(&jw, process, index, count, n, opinion) catch return null;
     w.writeByte('\n') catch return null;
     return w.buffered();
 }
@@ -1262,6 +1424,36 @@ fn writeOpinion(jw: *std.json.Stringify, process: u64, index: u32, line: u64, op
             try jw.endObject();
         },
         .unverified_touched => try jw.write("unverified_touched"),
+    }
+    try jw.endObject();
+}
+
+fn writeReportOpinion(jw: *std.json.Stringify, process: u64, index: u32, count: types.Count, n: types.Number, opinion: types.ReportOpinion) std.Io.Writer.Error!void {
+    try jw.beginObject();
+    try jw.objectField("classifier");
+    try jw.write("matcher");
+    try jw.objectField("version");
+    try jw.write(1);
+    try jw.objectField("process");
+    try jw.write(process);
+    try jw.objectField("target");
+    try jw.write("report");
+    try jw.objectField("report_index");
+    try jw.write(index);
+    try jw.objectField("report_count");
+    try jw.write(count);
+    try jw.objectField("report_n");
+    try jw.write(n);
+    try jw.objectField("opinion");
+    switch (opinion) {
+        .matched => try jw.write("matched"),
+        .mismatch => try jw.write("mismatch"),
+        .none => |why| {
+            try jw.beginObject();
+            try jw.objectField("unverified");
+            try jw.write(@tagName(why));
+            try jw.endObject();
+        },
     }
     try jw.endObject();
 }
@@ -1605,4 +1797,45 @@ test "B20j: unowned file_change emits its block ranges" {
     const fields = fileChange(&out, 7, &fact, false, null) orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.indexOf(u8, fields, "\"op\":\"unowned\"") != null);
     try testing.expect(std.mem.indexOf(u8, fields, "\"ranges\":[{\"start\":100,\"len\":4},{\"start\":205,\"len\":2}]") != null);
+}
+
+test "B15: Opinions.catchUp writes both FactOpinion and ReportOpinion lines without mutating record" {
+    var td = try daemon.lock.TestDir.make();
+    defer td.remove();
+    const root_path = td.path();
+
+    var m = try testing.allocator.create(matcher_mod.Matcher);
+    defer testing.allocator.destroy(m);
+    try m.init(1, 0);
+    try m.procs.launch(1, "agent", "tok-123");
+    const c0 = m.count();
+    try m.report(.{ .count = c0, .n = 1, .pser = 10, .body = .{ .exec = .{ .argv = try .of("/usr/local/bin/ravine-run\x00--token\x00tok-123\x00agent\x00sh\x00") } } });
+    // Report 1: matched name create
+    const fk: types.FileKey = .{ .dev = 1, .ino = 100, .gen = 1 };
+    const entry: types.Entry = .{ .parent = 2, .name = try .of("ok.txt") };
+    try m.report(.{ .count = c0, .n = 2, .pser = 10, .body = .{ .name = .{ .op = .create, .file = fk, .tid = 1, .entry = entry } } });
+    // Report 2: mismatched name create (never actually on disk)
+    const fk_bad: types.FileKey = .{ .dev = 1, .ino = 101, .gen = 1 };
+    try m.report(.{ .count = c0, .n = 3, .pser = 10, .body = .{ .name = .{ .op = .create, .file = fk_bad, .tid = 1, .entry = .{ .parent = 2, .name = try .of("ghost.txt") } } } });
+    try m.commit(c0, 1, 10, 50, &.{.{ .op = .create, .file = fk, .entry = entry }});
+    try m.delivered(c0, 1);
+    try m.drained(c0, 10);
+    _ = try m.decide();
+    try m.finish();
+
+    var op = try Opinions.open(root_path, 77);
+    defer op.close();
+    op.catchUp(m);
+
+    var op_buf: sys.PathBuf = undefined;
+    const op_path = try sys.pathZ(&op_buf, "{s}/opinions.jsonl", .{root_path});
+    const text = try sys.readFileAlloc(testing.allocator, op_path, 16384);
+    defer testing.allocator.free(text);
+
+    // Must persist fact opinion AND matched + mismatch report opinions.
+    try testing.expect(std.mem.indexOf(u8, text, "\"fact_index\":0") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"report_index\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"opinion\":\"matched\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"report_index\":2") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"opinion\":\"mismatch\"") != null);
 }

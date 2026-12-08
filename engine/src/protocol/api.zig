@@ -568,6 +568,13 @@ pub const RecordQuery = struct {
     /// The line to continue after, from the previous page.
     after_seq: ?u64,
 };
+/// Reads the matcher's opinions for one computer, stored apart from its record (`opinions.jsonl`).
+pub const OpinionsQuery = struct {
+    computer: ComputerId,
+    limit: ?u32,
+    /// The 1-based line number in `opinions.jsonl` to continue after, from the previous page.
+    after_line: ?u64,
+};
 pub const ReceiptsList = struct { computer: ComputerId, since_ns: ?i64, until_ns: ?i64, after: ?ReceiptId };
 /// The span from `from` to `to`, a checkpoint taken of `computer`. `from` is a checkpoint taken
 /// of `computer` before `to`, or one taken of a computer `computer` was forked from, at any
@@ -610,7 +617,7 @@ pub const LinksRead = union(enum(u8)) { list_pending: LinksQuery = 1 };
 pub const PortsMutation = union(enum(u8)) { open: PortOpen = 2, close: PortRef = 3 };
 pub const PortsRead = union(enum(u8)) { list: ComputerFilter = 1 };
 /// A null computer reads the engine's own record, which holds every event.
-pub const RecordRead = union(enum(u8)) { query: RecordQuery = 1, head: ComputerFilter = 2, verify: ComputerFilter = 3 };
+pub const RecordRead = union(enum(u8)) { query: RecordQuery = 1, head: ComputerFilter = 2, verify: ComputerFilter = 3, opinions: OpinionsQuery = 4 };
 pub const ReceiptsRead = union(enum(u8)) {
     list: ReceiptsList = 1,
     get: ReceiptGet = 2,
@@ -1010,6 +1017,7 @@ pub const ReadReply = union(enum(u8)) {
     receipts_get: Receipt = 15,
     receipts_export: ExportResult = 16,
     refused: ErrorCode = 17,
+    record_opinions: RecordLines = 18,
 };
 
 /// Asks the engine process to stop cleanly (`quitting-the-mac-app`).

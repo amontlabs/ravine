@@ -1340,6 +1340,10 @@ pub const Engine = struct {
                     self.reply.* = .{ .read = .{ .record_verify = .{ .ok = ok, .checked_lines = rep.lines, .first_bad_seq = if (ok) null else rep.lines + 1 } } };
                     return .reply;
                 },
+                .opinions => |q| {
+                    if (!self.rt.vaultComplete()) return self.refuse(.not_allowed);
+                    return self.recordOpinions(&q);
+                },
             },
             // While a secret of the state has no value in the vault, record text is not handed
             // out: what to take out of it is not known (`VaultGate`).
@@ -1411,6 +1415,159 @@ pub const Engine = struct {
                         error.TooLong => return self.refuse(.source_full),
                     },
                     .next_seq = page.next_seq,
+                },
+            },
+        };
+        return .reply;
+    }
+
+    fn jsonValueLeaks(self: *const Engine, v: std.json.Value) bool {
+        return switch (v) {
+            .string => |s| self.rt.vault.appearsIn(s),
+            .array => |arr| blk: {
+                for (arr.items) |item| if (self.jsonValueLeaks(item)) break :blk true;
+                break :blk false;
+            },
+            .object => |obj| blk: {
+                var it = obj.iterator();
+                while (it.next()) |kv| {
+                    if (self.rt.vault.appearsIn(kv.key_ptr.*) or self.jsonValueLeaks(kv.value_ptr.*)) break :blk true;
+                }
+                break :blk false;
+            },
+            .null, .bool, .integer, .float, .number_string => false,
+        };
+    }
+
+    fn opinionLineCheck(self: *const Engine, line: []const u8) error{ OutOfMemory, Damaged, Leaked }!void {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), line, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SyntaxError,
+            error.UnexpectedEndOfInput,
+            error.BufferUnderrun,
+            error.ValueTooLong,
+            error.Overflow,
+            error.InvalidCharacter,
+            error.InvalidNumber,
+            error.InvalidEnumTag,
+            error.DuplicateField,
+            error.UnknownField,
+            error.MissingField,
+            error.LengthMismatch,
+            error.UnexpectedToken,
+            => return error.Damaged,
+        };
+        switch (parsed.value) {
+            .object => {},
+            .null, .bool, .integer, .float, .number_string, .string, .array => return error.Damaged,
+        }
+        if (self.jsonValueLeaks(parsed.value)) return error.Leaked;
+    }
+
+    /// Reads matcher opinions for `q.computer` from `{data}/computers/c-<hex16>/opinions.jsonl`,
+    /// strictly separate from the computer's record (`opinion-stored-apart`). Paginates by 1-based
+    /// line number using `q.after_line` and `q.limit`, bounded by `api.RecordText.capacity`.
+    fn recordOpinions(self: *Engine, q: *const api.OpinionsQuery) error{OutOfMemory}!Answered {
+        if (indexOf(&self.rt.store.state.computers, q.computer) == null) return self.refuse(.unknown_computer);
+        if (q.limit) |lim| if (lim == 0) {
+            self.reply.* = .{ .read = .{ .record_opinions = .{ .lines = .{}, .next_seq = null } } };
+            return .reply;
+        };
+        var path_buf: sys.PathBuf = undefined;
+        const path = sys.pathZ(&path_buf, "{s}/computers/c-{x:0>16}/opinions.jsonl", .{ self.rt.dir.path(), @backingInt(q.computer) }) catch |err| switch (err) {
+            error.NameTooLong => return self.refuse(.log_damaged),
+        };
+        const ops = self.rt.dir.ops;
+        const fd = ops.open(path, .read) catch |err| switch (err) {
+            error.NotFound => {
+                self.reply.* = .{ .read = .{ .record_opinions = .{ .lines = .{}, .next_seq = null } } };
+                return .reply;
+            },
+            error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return self.refuse(.log_damaged),
+        };
+        defer ops.close(fd);
+        const info = ops.fstat(fd) catch |err| switch (err) {
+            error.ReadFailed => return self.refuse(.log_damaged),
+        };
+        switch (info.kind) {
+            .file => {},
+            .directory, .socket, .symlink, .other => return self.refuse(.log_damaged),
+        }
+
+        const after: u64 = q.after_line orelse 0;
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.gpa);
+        var pending: std.ArrayList(u8) = .empty;
+        defer pending.deinit(self.gpa);
+
+        var line_no: u64 = 0;
+        var emitted: u32 = 0;
+        var last_emitted: u64 = 0;
+        var more_lines = false;
+        var chunk: [8192]u8 = undefined;
+
+        read_loop: while (true) {
+            const n = ops.readFull(fd, &chunk) catch |err| switch (err) {
+                error.ReadFailed => return self.refuse(.log_damaged),
+            };
+            if (n == 0) break;
+            var pos: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, chunk[0..n], pos, '\n')) |nl| {
+                const seg = chunk[pos..nl];
+                pos = nl + 1;
+                if (pending.items.len + seg.len > api.RecordText.capacity) {
+                    if (line_no + 1 <= after) {
+                        // Skipped oversized line before cursor.
+                        pending.clearRetainingCapacity();
+                        line_no += 1;
+                        continue;
+                    }
+                    return self.refuse(.source_full);
+                }
+                try pending.appendSlice(self.gpa, seg);
+                const line = pending.items;
+                line_no += 1;
+                if (line_no > after and line.len > 0) {
+                    if (q.limit) |lim| {
+                        if (emitted >= lim) {
+                            more_lines = true;
+                            break :read_loop;
+                        }
+                    }
+                    if (out.items.len + line.len + 1 > api.RecordText.capacity) {
+                        if (emitted == 0) return self.refuse(.source_full);
+                        more_lines = true;
+                        break :read_loop;
+                    }
+                    self.opinionLineCheck(line) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.Damaged => return self.refuse(.log_damaged),
+                        error.Leaked => return self.refuse(.not_allowed),
+                    };
+                    try out.appendSlice(self.gpa, line);
+                    try out.append(self.gpa, '\n');
+                    emitted += 1;
+                    last_emitted = line_no;
+                }
+                pending.clearRetainingCapacity();
+            }
+            if (pos < n) {
+                const rem = chunk[pos..n];
+                if (pending.items.len + rem.len <= api.RecordText.capacity + 1) {
+                    try pending.appendSlice(self.gpa, rem);
+                }
+            }
+        }
+
+        self.reply.* = .{
+            .read = .{
+                .record_opinions = .{
+                    .lines = api.RecordText.init(out.items) catch |err| switch (err) {
+                        error.TooLong => return self.refuse(.source_full),
+                    },
+                    .next_seq = if (more_lines) last_emitted else null,
                 },
             },
         };

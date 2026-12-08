@@ -87,7 +87,7 @@ fn isStructOrUnion(comptime T: type) bool {
 /// Whether `T` has a definition of its own in the manifest's `$defs`, which every other schema
 /// that holds it names: a struct or a union of the protocol, but a text or a list.
 fn isNamed(comptime T: type) bool {
-    if (T == api.HistoryId or T == []const u8 or T == table.RecordLine) return false;
+    if (T == api.HistoryId or T == []const u8 or T == table.RecordLine or T == table.OpinionLine) return false;
     return isStructOrUnion(T) and !isText(T) and !isList(T);
 }
 
@@ -347,7 +347,7 @@ fn writeDefs(jw: *Stringify) Error!void {
     }
     inline for (line_types) |T| {
         try jw.objectField("line." ++ comptime defName(T));
-        if (T == table.RecordLine) try writeRecordLineSchema(jw) else try writeTypeSchema(jw, T, true);
+        if (T == table.RecordLine) try writeRecordLineSchema(jw) else if (T == table.OpinionLine) try writeOpinionLineSchema(jw) else try writeTypeSchema(jw, T, true);
     }
     try jw.endObject();
 }
@@ -406,6 +406,35 @@ fn writeRecordLineSchema(jw: *Stringify) Error!void {
     try jw.objectField("required");
     try jw.beginArray();
     inline for (.{ "v", "seq", "prev", "time", "computer", "source", "is", "kind" }) |name| try jw.write(name);
+    try jw.endArray();
+    try jw.objectField("additionalProperties");
+    try jw.write(true);
+    try jw.endObject();
+}
+
+/// The schema of one matcher opinion line stored in `opinions.jsonl`, apart from the record.
+fn writeOpinionLineSchema(jw: *Stringify) Error!void {
+    try jw.beginObject();
+    try jw.objectField("type");
+    try jw.write("object");
+    try jw.objectField("description");
+    try jw.write("One opinion written by the matcher in opinions.jsonl, stored apart from the record. An opinion is never a fact.");
+    try jw.objectField("properties");
+    try jw.beginObject();
+    inline for (.{ .{ "classifier", "string" }, .{ "version", "integer" }, .{ "process", "integer" } }) |f| {
+        try jw.objectField(f[0]);
+        try jw.beginObject();
+        try jw.objectField("type");
+        try jw.write(f[1]);
+        try jw.endObject();
+    }
+    try jw.objectField("opinion");
+    try jw.beginObject();
+    try jw.endObject();
+    try jw.endObject();
+    try jw.objectField("required");
+    try jw.beginArray();
+    inline for (.{ "classifier", "version", "process", "opinion" }) |name| try jw.write(name);
     try jw.endArray();
     try jw.objectField("additionalProperties");
     try jw.write(true);

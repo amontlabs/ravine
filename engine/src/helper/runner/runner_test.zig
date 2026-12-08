@@ -2008,3 +2008,29 @@ test "B20f: pauseOnFault pushes paused_by_fault to monitors and records disk_gap
     try testing.expectEqual(daemon.control.Phase.paused, run.r.phase);
     try run.stop();
 }
+
+test "B15: register_launch and boundary connection facts feed Matcher and persist opinions" {
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+
+    try expectOk(try ask(run.r, .{ .register_launch = .{ .run = 7, .name = "claude", .token = "tok-run-7" } }));
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 1), m.procs.launch_len);
+    try testing.expectEqual(@as(u32, 7), m.procs.launches[0].run);
+
+    // Feed a boundary connection line through the real LineHook into Matcher.connection.
+    const hook = run.r.net.lines orelse return error.TestUnexpectedResult;
+    hook.line_fn(hook.ctx, "{\"t\":10,\"computer\":\"0000000000000001\",\"kind\":\"connection\",\"id\":1,\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":10,\"received\":20}\n");
+    try testing.expectEqual(@as(u32, 1), m.fact_len);
+    switch (m.facts[0].body) {
+        .connection => |conn| {
+            try testing.expectEqual(@as(u16, 443), conn.flow.dport);
+            try testing.expectEqual(@as(u64, 1), conn.boundary_n);
+        },
+        .file => return error.TestUnexpectedResult,
+    }
+    try run.stop();
+}

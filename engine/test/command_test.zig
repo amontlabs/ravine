@@ -1540,7 +1540,7 @@ test "every value of the protocol the command prints holds to the schema --llms 
     defer manifest.deinit();
     inline for (comptime std.enums.values(table.Action)) |action| {
         const T = table.Line(action);
-        const printed_whole = comptime !command.text.isList(T) and T != table.RecordLine and T != table.FollowLine and T != table.ExportLine and T != engine.core.projection.Projection;
+        const printed_whole = comptime !command.text.isList(T) and T != table.RecordLine and T != table.OpinionLine and T != table.FollowLine and T != table.ExportLine and T != engine.core.projection.Projection;
         if (printed_whole) {
             inline for (.{ false, true }) |alt| {
                 const v = try gpa.create(T);
@@ -1567,6 +1567,12 @@ test "every value of the protocol the command prints holds to the schema --llms 
     aw.clearRetainingCapacity();
     try command.jsonl.followState(&aw.writer, whole);
     try manifest.expectLinesHold("engine", "follow", aw.written());
+    try manifest.expectLinesHold(
+        "record",
+        "opinions",
+        "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"fact_index\":0,\"fact_line\":1,\"opinion\":{\"matched\":1}}\n" ++
+            "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"target\":\"report\",\"report_index\":1,\"report_count\":1,\"report_n\":2,\"opinion\":\"mismatch\"}\n",
+    );
 
     // Lines that do not hold are caught: the check catches what it is for.
     for ([_][]const u8{
@@ -1642,7 +1648,7 @@ test "a read registers no session: the engine's events and its record stay as th
         }) |read| _ = try live.lines(read[0], read[1], &.{});
         for ([_][2][]const u8{
             .{ "computers", "get" }, .{ "network", "list_hosts" }, .{ "checkpoints", "list" }, .{ "record", "query" },
-            .{ "record", "head" },   .{ "record", "verify" },      .{ "receipts", "list" },
+            .{ "record", "head" },   .{ "record", "verify" },      .{ "record", "opinions" },  .{ "receipts", "list" },
         }) |read| _ = try live.lines(read[0], read[1], &.{"1"});
         // The engine's own record, read whole.
         for ([_][2][]const u8{ .{ "record", "query" }, .{ "record", "head" }, .{ "record", "verify" } }) |read| _ = try live.lines(read[0], read[1], &.{});
@@ -2846,6 +2852,55 @@ test "W2B-1: a signal that stops engine follow while it prints leaves no line cu
         std.debug.print("exit 0, and the last line is cut: {s}\n", .{got.items[last + 1 ..]});
         return error.TestUnexpectedResult;
     }
+}
+
+test "B15: ravine record opinions reads matcher opinions in text and JSONL without mutating the record" {
+    var tmp = try support.TmpDir.make("cmd-opinions");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    defer r.stop(gpa) catch {};
+    var manifest = try Manifest.load();
+    defer manifest.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const live: Live = .{ .data = tmp.path(), .manifest = &manifest, .arena = arena_state.allocator() };
+    _ = try live.one("computers", "setup", &.{ "main", "limited" });
+    try support.waitIdle(tmp.path());
+
+    // Empty when no opinions file exists yet.
+    const empty_txt = try runArgs(&.{ "--data", tmp.path(), "record", "opinions", "1" }, .{});
+    defer empty_txt.deinit();
+    try empty_txt.expectCode(0);
+    try testing.expect(std.mem.indexOf(u8, empty_txt.out, "No opinion.") != null);
+
+    // Write fact + matched + mismatch report opinions to computers/c-0000000000000001/opinions.jsonl.
+    var comp_root_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&comp_root_buf, "computers"));
+    var comp_dir_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&comp_dir_buf, "computers/c-0000000000000001"));
+    var op_buf: sys.PathBuf = undefined;
+    const op_path = try tmp.sub(&op_buf, "computers/c-0000000000000001/opinions.jsonl");
+    const sample_ops =
+        "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"fact_index\":0,\"fact_line\":1,\"opinion\":{\"matched\":1}}\n" ++
+        "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"target\":\"report\",\"report_index\":0,\"report_count\":1,\"report_n\":1,\"opinion\":\"matched\"}\n" ++
+        "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"target\":\"report\",\"report_index\":1,\"report_count\":1,\"report_n\":2,\"opinion\":\"mismatch\"}\n";
+    const fd = try sys.open(op_path, .write_create);
+    defer sys.close(fd);
+    try sys.writeAll(fd, sample_ops);
+
+    const json_res = try runArgs(&.{ "--data", tmp.path(), "--json", "record", "opinions", "1" }, .{});
+    defer json_res.deinit();
+    try json_res.expectCode(0);
+    try manifest.expectLinesHold("record", "opinions", json_res.out);
+    try testing.expectEqualStrings(sample_ops, json_res.out);
+
+    const txt_res = try runArgs(&.{ "--data", tmp.path(), "record", "opinions", "1" }, .{});
+    defer txt_res.deinit();
+    try txt_res.expectCode(0);
+    try testing.expect(std.mem.indexOf(u8, txt_res.out, "opinion") != null);
+    try testing.expect(std.mem.indexOf(u8, txt_res.out, "matched (still unverified)") != null);
+    try testing.expect(std.mem.indexOf(u8, txt_res.out, "MISMATCH (disagrees with facts)") != null);
 }
 
 test "ravine engine stop refuses while a computer runs, stops when idle, and supports --force" {

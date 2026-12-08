@@ -72,6 +72,7 @@ import Testing
         ("ravine_record_query_pages", { try $0.recordEntries(RecordQuery(computer: 1, limit: 5)) { _ in } }),
         ("ravine_record_head", { _ = try $0.recordHead(computer: 1) }),
         ("ravine_record_verify", { _ = try $0.recordVerify(computer: 1) }),
+        ("ravine_record_opinions", { _ = try $0.recordOpinions(computer: 1, limit: 5, afterLine: nil) }),
         ("ravine_receipts_list", { _ = try $0.receiptsList(computer: 1, sinceNs: 0, untilNs: nil) }),
         ("ravine_receipts_get", { _ = try $0.receiptsGet(receipt: 1) }),
         ("ravine_receipts_get_between", { _ = try $0.receiptsGetBetween(computer: 1, from: 1, to: 2) }),

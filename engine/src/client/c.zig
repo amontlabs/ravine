@@ -580,7 +580,7 @@ fn readJson(h: RavineClient, out: ?*RavineBuf, c: *const api.ReadCall) RavineSta
         .refused => refused(api.caseOf(api.ReadReply, "refused", r).*),
         inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => |tag| replyOut(o, r, tag),
         inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |tag| replyOut(o, r, tag),
-        inline .record_verify, .receipts_list, .receipts_get, .receipts_export => |tag| replyOut(o, r, tag),
+        inline .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => |tag| replyOut(o, r, tag),
     };
 }
 
@@ -1143,6 +1143,32 @@ pub export fn ravine_record_verify(h: RavineClient, computer: u64, out: ?*Ravine
     return readJson(h, out, &c);
 }
 
+pub export fn ravine_record_opinions(h: RavineClient, computer: u64, limit: RavineOptU32, after_line: RavineOptU64, out: ?*RavineBuf) RavineStatus {
+    const o = out orelse return invalidArg("out is NULL");
+    o.* = empty_buf;
+    var st: RavineStatus = undefined;
+    const e = acquire(h, &st) orelse return st;
+    defer release(e);
+    lockCall(e) catch |err| return fromError(err);
+    defer e.call_mutex.unlock();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(g.gpa);
+    const query: api.OpinionsQuery = .{
+        .computer = idOf(api.ComputerId, computer),
+        .limit = if (limit.present) limit.value else null,
+        .after_line = if (after_line.present) after_line.value else null,
+    };
+    var pages = client_mod.OpinionsPages.init(&e.client.reads, query);
+    defer pages.deinit();
+    while (pages.next() catch |err| return fromError(err)) |got| switch (got) {
+        .ok => |lines| text.appendSlice(g.gpa, lines) catch |err| switch (err) {
+            error.OutOfMemory => return noMemory(),
+        },
+        .refused => |code| return refused(code),
+    };
+    return handOutText(o, text.items);
+}
+
 // receipts -------------------------------------------------------------------------------------
 
 pub export fn ravine_receipts_list(h: RavineClient, computer: u64, since_ns: RavineOptI64, until_ns: RavineOptI64, out: ?*RavineBuf) RavineStatus {
@@ -1204,7 +1230,7 @@ fn exportReceipt(h: RavineClient, target: api.ReceiptGet, format: i32, include_r
             // No other reply answers an export.
             .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts => return failCode(.protocol_violation, "protocol_violation"),
             .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return failCode(.protocol_violation, "protocol_violation"),
-            .record_query, .record_head, .record_verify, .receipts_list, .receipts_get => return failCode(.protocol_violation, "protocol_violation"),
+            .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get => return failCode(.protocol_violation, "protocol_violation"),
         },
     }
 }

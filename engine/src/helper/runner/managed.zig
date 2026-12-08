@@ -338,7 +338,12 @@ pub const Runner = struct {
         r.matcher = m;
         try m.init(root_devs[0], 0);
         r.bridge = try ring_matcher.Bridge.init(m, 1, .{ .devs = &root_devs, .bytes = r.disk_bytes });
-        if (r.link) |l| r.bridge.tap = l.kernelTap();
+        if (r.link) |l| {
+            r.bridge.tap = l.kernelTap();
+            l.mutex.lock();
+            l.conn_hook = .{ .ctx = r, .on_conn = onBoundaryConnection };
+            l.mutex.unlock();
+        }
         r.bridge_ready = true;
         // The observer reads ext4's journal; a disk it cannot read leaves the file facts out.
         const obs = try r.gpa.create(observer.Observer);
@@ -370,6 +375,33 @@ pub const Runner = struct {
             .fact => {},
         }
         r.noteOpinions();
+    }
+
+    fn onBoundaryConnection(ctx: *anyopaque, conn: matcher_mod.types.Connection, line_n: u64) void {
+        const r: *Runner = @ptrCast(@alignCast(ctx));
+        if (!r.bridge_ready) return;
+        r.bridge_mutex.lock();
+        defer r.bridge_mutex.unlock();
+        const m = r.matcher orelse return;
+        m.connection(m.count(), r.bridge.next, line_n, conn) catch |err| switch (err) {
+            error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => {
+                r.undecided += 1;
+                return;
+            },
+        };
+        r.noteOpinions();
+    }
+
+    /// Registers a one-time run launch token with the matcher's process tracker (`B15`).
+    pub fn registerLaunch(r: *Runner, run_id: u32, name: []const u8, token: []const u8) control.Reply {
+        if (!r.bridge_ready) return refused;
+        r.bridge_mutex.lock();
+        defer r.bridge_mutex.unlock();
+        const m = r.matcher orelse return refused;
+        m.procs.launch(run_id, name, token) catch |err| switch (err) {
+            error.TooMany, error.TooLong, error.UnknownCount, error.AlreadyDecided => return refused,
+        };
+        return .ok;
     }
 
     /// Decides what the matcher can and appends the opinions decided since the last time; under
@@ -840,6 +872,7 @@ pub const Runner = struct {
             .@"resume" => r.unpause(),
             .checkpoint => |k| r.checkpoint(k.id),
             .fork => |f| r.fork(f.target_id, f.dest_dir, f.fork_id),
+            .register_launch => |l| r.registerLaunch(l.run, l.name, l.token),
             // The engine restores while the helper is stopped.
             .restore => refused,
             // Taken before the lock, by `command`.

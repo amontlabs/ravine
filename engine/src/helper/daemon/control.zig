@@ -100,6 +100,13 @@ pub const DetachSecret = struct {
     epoch: u64 = 0,
 };
 
+/// Registers a one-time run launch token with the helper's matcher (`procs.zig`, `B15`).
+pub const RegisterLaunch = struct {
+    run: u32,
+    name: []const u8,
+    token: []const u8,
+};
+
 /// What the engine asks a helper. The slices of a command point into the frame, which is wiped
 /// once it is handled: a handler copies what it keeps.
 pub const Command = union(enum) {
@@ -118,6 +125,7 @@ pub const Command = union(enum) {
     fork: struct { target_id: u64, dest_dir: []const u8, fork_id: u64 = 0 },
     open_port: struct { port_id: u64, link_url: []const u8 },
     close_port: struct { port_id: u64 },
+    register_launch: RegisterLaunch,
     stop: void,
     status: void,
     ping: void,
@@ -140,6 +148,7 @@ pub const Command = union(enum) {
             .restore => |r| r.checkpoint_id != 0,
             .close_port => |k| k.port_id != 0,
             .open_port => |o| o.port_id != 0 and o.link_url.len > 0 and plainText(o.link_url),
+            .register_launch => |l| l.run != 0 and l.name.len > 0 and l.token.len > 0 and labelValid(l.name) and labelValid(l.token),
             .pause, .@"resume", .stop, .status, .ping, .lifeline => true,
         };
     }

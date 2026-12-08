@@ -383,6 +383,13 @@ public final class LiveRavineClient: RavineClientProtocol {
         try RavineJSON.decode(RecordVerify.self, from: read { ravine_record_verify($0, computer ?? 0, $1) })
     }
 
+    public func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> [MatcherOpinion] {
+        let lim = RavineOptU32(present: limit != nil, value: limit ?? 0)
+        let after = RavineOptU64(present: afterLine != nil, value: afterLine ?? 0)
+        let data = try read { ravine_record_opinions($0, computer, lim, after, $1) }
+        return MatcherOpinion.decodeLines(data)
+    }
+
     // -----------------------------------------------------------------------------------------
     // receipts
     // -----------------------------------------------------------------------------------------

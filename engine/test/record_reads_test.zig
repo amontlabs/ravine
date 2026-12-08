@@ -737,3 +737,127 @@ test "a page of a long record, its checkpoints and a receipt cost the engine a f
     }
     try testing.expect(!failed);
 }
+
+test "B15: record.opinions reads opinions.jsonl across pages, respects after_line and limit, and refuses leaked secrets" {
+    var tmp = try support.TmpDir.make("reads-opinions");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    defer r.stop(testing.allocator) catch {};
+
+    const c = try client.Client.open(testing.allocator, tmp.path(), .{});
+    defer c.close();
+    const setup: api.MutationCall = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("box"), .network_mode = .limited } } };
+    _ = try c.call(&setup);
+    try support.waitIdle(tmp.path());
+
+    // Unknown computer refused.
+    {
+        var pages = client.OpinionsPages.init(&c.reads, .{ .computer = @fromBackingInt(99), .limit = null, .after_line = null });
+        defer pages.deinit();
+        const first = (try pages.next()) orelse return error.TestUnexpectedResult;
+        switch (first) {
+            .refused => |code| try testing.expectEqual(api.ErrorCode.unknown_computer, code),
+            .ok => return error.TestUnexpectedResult,
+        }
+    }
+
+    // Absent opinions.jsonl -> empty success.
+    {
+        var pages = client.OpinionsPages.init(&c.reads, .{ .computer = @fromBackingInt(1), .limit = null, .after_line = null });
+        defer pages.deinit();
+        const first = (try pages.next()) orelse return error.TestUnexpectedResult;
+        switch (first) {
+            .ok => |txt| try testing.expectEqualStrings("", txt),
+            .refused => return error.TestUnexpectedResult,
+        }
+        try testing.expect((try pages.next()) == null);
+    }
+
+    // Populate many opinion lines spanning multiple RecordText pages (RecordText.capacity = 32768).
+    var comp_root_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&comp_root_buf, "computers"));
+    var comp_dir_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&comp_dir_buf, "computers/c-0000000000000001"));
+    var op_buf: sys.PathBuf = undefined;
+    const op_path = try tmp.sub(&op_buf, "computers/c-0000000000000001/opinions.jsonl");
+    var expected_all: std.ArrayList(u8) = .empty;
+    defer expected_all.deinit(testing.allocator);
+    {
+        const fd = try sys.open(op_path, .write_create);
+        defer sys.close(fd);
+        for (0..450) |i| {
+            var line_buf: [256]u8 = undefined;
+            const kind = if (i % 2 == 0) "matched" else "mismatch";
+            const line = try std.fmt.bufPrint(
+                &line_buf,
+                "{{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"target\":\"report\",\"report_index\":{d},\"report_count\":1,\"report_n\":{d},\"opinion\":\"{s}\"}}\n",
+                .{ i, i + 1, kind },
+            );
+            try sys.writeAll(fd, line);
+            try expected_all.appendSlice(testing.allocator, line);
+        }
+    }
+
+    // Full multi-page read equals file bytes verbatim.
+    {
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(testing.allocator);
+        var page_count: usize = 0;
+        var pages = client.OpinionsPages.init(&c.reads, .{ .computer = @fromBackingInt(1), .limit = null, .after_line = null });
+        defer pages.deinit();
+        while (try pages.next()) |res| {
+            switch (res) {
+                .ok => |txt| {
+                    page_count += 1;
+                    try got.appendSlice(testing.allocator, txt);
+                },
+                .refused => return error.TestUnexpectedResult,
+            }
+        }
+        try testing.expect(page_count >= 2);
+        try testing.expectEqualStrings(expected_all.items, got.items);
+    }
+
+    // after_line + limit returns exact slice.
+    {
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(testing.allocator);
+        var pages = client.OpinionsPages.init(&c.reads, .{ .computer = @fromBackingInt(1), .limit = 3, .after_line = 445 });
+        defer pages.deinit();
+        while (try pages.next()) |res| {
+            switch (res) {
+                .ok => |txt| try got.appendSlice(testing.allocator, txt),
+                .refused => return error.TestUnexpectedResult,
+            }
+        }
+        try testing.expectEqual(@as(usize, 3), std.mem.count(u8, got.items, "\n"));
+        try testing.expect(std.mem.indexOf(u8, got.items, "\"report_index\":445") != null);
+        try testing.expect(std.mem.indexOf(u8, got.items, "\"report_index\":447") != null);
+    }
+
+    // A secret's value appearing in opinions.jsonl is refused (VaultGate).
+    var hosts: api.SecretHosts = .{};
+    try hosts.append(try api.Host.init("api.openai.com"));
+    const add_secret: api.MutationCall = .{ .secrets = .{ .add = .{
+        .name = try api.SecretName.init("tok"),
+        .allowed_hosts = hosts,
+        .value = try api.SecretValue.init("sk-live-secret-token-9999"),
+    } } };
+    _ = try c.call(&add_secret);
+    try support.waitIdle(tmp.path());
+    {
+        const fd = try sys.open(op_path, .write_create);
+        defer sys.close(fd);
+        try sys.writeAll(fd, "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"opinion\":\"sk-live-secret-token-9999\"}\n");
+    }
+    {
+        var pages = client.OpinionsPages.init(&c.reads, .{ .computer = @fromBackingInt(1), .limit = null, .after_line = null });
+        defer pages.deinit();
+        const first = (try pages.next()) orelse return error.TestUnexpectedResult;
+        switch (first) {
+            .refused => |code| try testing.expectEqual(api.ErrorCode.not_allowed, code),
+            .ok => return error.TestUnexpectedResult,
+        }
+    }
+}

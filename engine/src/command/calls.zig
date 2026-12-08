@@ -112,6 +112,7 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .engine_stop => stopEngine(s, p),
         .secrets_add => secretsAdd(s, p),
         .record_query => recordQuery(s, p),
+        .record_opinions => recordOpinions(s, p),
         .receipts_get => receiptsGet(s, p),
         .receipts_export => receiptsExport(s, p),
         inline .engine_status,
@@ -569,6 +570,38 @@ fn recordQuery(s: *Session, p: *const Parsed) RunError!?Failure {
         }
     }
     if (!s.json and printed == 0) try s.world.out.print("{s}\n", .{table.specOf(.record_query).empty});
+    return null;
+}
+
+/// `record opinions`: every page of matcher opinions for one computer, stored apart from the
+/// record (`opinions.jsonl`). With `--json`, lines go out as stored (escaped for terminal safety).
+fn recordOpinions(s: *Session, p: *const Parsed) RunError!?Failure {
+    const payload: api.OpinionsQuery = .{
+        .computer = @fromBackingInt(p.number(.record_opinions, "computer")),
+        .limit = if (p.optNumber(.record_opinions, "limit")) |n| std.math.cast(u32, n) orelse return notTaken(.record_opinions, .invalid_input) else null,
+        .after_line = p.optNumber(.record_opinions, "after"),
+    };
+    const c = callOf(.record_opinions, &payload);
+    var pages = client_mod.OpinionsPages.init(try s.reads(), c.record.opinions);
+    defer pages.deinit();
+    var printed: usize = 0;
+    while (try pages.next()) |got| {
+        const lines = switch (got) {
+            .ok => |t| t,
+            .refused => |code| return .{ .refused = code },
+        };
+        if (s.json) {
+            try io.printable.writeSafeJson(s.world.out, lines);
+            continue;
+        }
+        var it = std.mem.splitScalar(u8, lines, '\n');
+        while (it.next()) |l| {
+            if (l.len == 0) continue;
+            try text.writeOpinionLine(s.world.gpa, s.world.out, l, s.world.width);
+            printed += 1;
+        }
+    }
+    if (!s.json and printed == 0) try s.world.out.print("{s}\n", .{table.specOf(.record_opinions).empty});
     return null;
 }
 

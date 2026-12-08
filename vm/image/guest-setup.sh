@@ -70,7 +70,7 @@ import sys
 
 HOST_CID = 2
 PORT = 2201
-LINK_MAX = 8192
+LINK_MAX = 3072
 TIMEOUT = 5
 
 
@@ -642,6 +642,19 @@ def main():
 if __name__ == "__main__":
     sys.exit(main())
 S
+cat > /usr/local/bin/ravine-run <<'R'
+#!/bin/sh
+# Minimal run-launch wrapper recognized by Ravine's kernel exec probe (`procs.zig`):
+#   /usr/local/bin/ravine-run --token <TOKEN> <NAME> <command> [args...]
+if [ "$1" = "--token" ] && [ $# -ge 4 ]; then
+  shift 3
+  exec "$@"
+fi
+echo "usage: ravine-run --token <token> <name> <command> [args...]" >&2
+exit 2
+R
+chmod 755 /usr/local/bin/ravine-run
+
 chmod 755 /usr/local/bin/ravine-env-sync
 cat > /etc/systemd/system/ravine-env-sync.service <<'U'
 [Unit]
