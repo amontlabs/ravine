@@ -745,9 +745,10 @@ const in_force_ms: u64 = 30_000;
 
 /// `secrets attach`: with `--allow` and `--read`, each of the secret's hosts the computer does not
 /// allow (when limited) or read yet is allowed, then read, and each change is waited for before
-/// the next is asked: a change of policy is written whole, so one asked while another is under
-/// way could leave it out. The secret is attached last. Without them nothing but the attach
-/// changes, and what the hosts still need is said on standard error.
+/// the next is asked: a change of policy is written whole, so the core takes one widening of a
+/// computer at a time. The secret is attached last. Nothing is allowed or read for an attach the
+/// engine would refuse: it is sent alone, and refused by its name. What the secret's hosts still
+/// need is said on standard error, as one JSON line each with `--json`.
 fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
     const world = s.world;
     const secret: api.SecretId = @fromBackingInt(p.number(.secrets_attach, "secret"));
@@ -759,28 +760,34 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
     if ((try s.calls()).refusedBeforeSending(&attach)) |code| return notTaken(.secrets_attach, code);
     const f = try Follower.open(world.gpa, s.data, world.client);
     defer f.close();
-    // An unknown secret or computer: the engine refuses the attach by its name.
-    const hosts = if (secretRow(f.view(), secret)) |row| row.hosts else return mutate(s, .secrets_attach, &attach);
-    const before = computerRow(f.view(), computer) orelse return mutate(s, .secrets_attach, &attach);
+    const allow = p.isOn(.secrets_attach, "allow");
+    const read = p.isOn(.secrets_attach, "read");
+    if (!attachTaken(f.view(), &attach.secrets.attach)) return mutate(s, .secrets_attach, &attach);
+    // Both rows are there: `attachTaken` found them.
+    const hosts = (secretRow(f.view(), secret) orelse return error.ProtocolViolation).hosts;
+    const before = computerRow(f.view(), computer) orelse return error.ProtocolViolation;
     const limited = switch (before.network_mode) {
         .limited => true,
         .open, .closed => false,
     };
-    if (p.isOn(.secrets_attach, "allow") and limited) for (hosts.constSlice()) |*h| {
+    if (allow and limited) for (hosts.constSlice()) |*h| {
         if (listed(&before.hosts, h)) continue;
-        if (try inForce(s, f, &.{ .network = .{ .allow_host = .{ .computer = computer, .host = h.* } } })) |bad| return bad;
+        if (try inForce(s, f, .allow, computer, h)) |bad| return bad;
     };
-    if (p.isOn(.secrets_attach, "read")) for (hosts.constSlice()) |*h| {
+    if (read) for (hosts.constSlice()) |*h| {
         if (listed(&before.read_hosts, h)) continue;
-        if (try inForce(s, f, &.{ .network = .{ .read_host = .{ .computer = computer, .host = h.* } } })) |bad| return bad;
+        if (try inForce(s, f, .read, computer, h)) |bad| return bad;
     };
     if (try mutate(s, .secrets_attach, &attach)) |bad| return bad;
-    if (s.json) return null;
     const now = computerRow(f.view(), computer) orelse return null;
     const id = @backingInt(computer);
+    var buf: [512]u8 = undefined;
     switch (now.network_mode) {
-        .closed => try world.err.print("Computer {d}'s network is closed: the secret is sent to no host until you open or limit it.\n", .{id}),
+        .closed => try warn(s, .network_closed, id, null, std.fmt.bufPrint(&buf, "Computer {d}'s network is closed: the secret is sent to no host until you open or limit it.", .{id}) catch unreachable),
         .open, .limited => {},
+    }
+    if (allow and !limited) {
+        try warn(s, .allow_not_limited, id, null, std.fmt.bufPrint(&buf, "Computer {d}'s network is not limited: --allow allowed nothing.", .{id}) catch unreachable);
     }
     const now_limited = switch (now.network_mode) {
         .limited => true,
@@ -788,20 +795,53 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
     };
     for (hosts.constSlice()) |*h| {
         if (now_limited and !listed(&now.hosts, h)) {
-            try world.err.print("Computer {d} does not allow {s}: run `ravine network allow-host {d} {s}`, or attach with --allow.\n", .{ id, h.slice(), id, h.slice() });
+            try warn(s, .host_not_allowed, id, h, std.fmt.bufPrint(&buf, "Computer {d} does not allow {s}: run `ravine network allow-host {d} {s}`, or attach with --allow.", .{ id, h.slice(), id, h.slice() }) catch unreachable);
         }
         if (!listed(&now.read_hosts, h)) {
-            try world.err.print("Ravine does not read computer {d}'s traffic to {s}, so the secret is not put in place there: run `ravine network read-host {d} {s}`, or attach with --read.\n", .{ id, h.slice(), id, h.slice() });
+            try warn(s, .host_not_read, id, h, std.fmt.bufPrint(&buf, "Ravine does not read computer {d}'s traffic to {s}, so the secret is not put in place there: run `ravine network read-host {d} {s}`, or attach with --read.", .{ id, h.slice(), id, h.slice() }) catch unreachable);
         }
     }
     return null;
 }
 
-/// Asks for `c`, prints what was accepted, and waits until its operation ends: null once it is
-/// in force or nothing had to change.
-fn inForce(s: *Session, f: *Follower, c: *const api.MutationCall) RunError!?Failure {
+/// What a secret's hosts still need once it is attached, said on standard error.
+const Warning = enum { network_closed, allow_not_limited, host_not_allowed, host_not_read };
+
+fn warn(s: *Session, comptime what: Warning, computer: u64, host: ?*const api.Host, message: []const u8) RunError!void {
+    if (!s.json) return s.world.err.print("{s}\n", .{message});
+    try jsonl.warningLine(s.world.err, @tagName(what), computer, if (host) |h| h.slice() else null, message);
+}
+
+/// Whether the engine would take `a` in the state `view` shows, as `secrets.attach` refuses: an
+/// unknown secret or computer, a computer being made or dropped, an attachment or a deletion of
+/// the secret under way on it, the same secret or variable attached there already.
+fn attachTaken(view: *const Projection, a: *const api.Attach) bool {
+    if (secretRow(view, a.secret) == null) return false;
+    const c = computerRow(view, a.computer) orelse return false;
+    if (engine.core.moves.beingMadeOrDropped(c.state)) return false;
+    for (view.operations.constSlice()) |*op| switch (op.kind) {
+        // The view names an operation's kind and computer, not its secret: any of these may race.
+        .attach_secret, .detach_secret => if (op.computer) |on| if (on == a.computer) return false,
+        .delete_secret => return false,
+        .setup, .start, .stop, .pause, .@"resume", .drop, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
+        .create_checkpoint, .restore_checkpoint, .fork, .open_link, .open_port, .close_port => {},
+    };
+    for (view.attachments.constSlice()) |*row| {
+        if (row.computer == a.computer and (row.secret == a.secret or row.env_var.eql(&a.env_var))) return false;
+    }
+    return true;
+}
+
+/// Asks to allow or read `host` of `computer`, prints what was accepted, and waits until its
+/// operation ends: null once it is in force or nothing had to change.
+fn inForce(s: *Session, f: *Follower, comptime change: enum { allow, read }, computer: api.ComputerId, host: *const api.Host) RunError!?Failure {
+    const hc: api.HostChange = .{ .computer = computer, .host = host.* };
+    const c: api.MutationCall = .{ .network = switch (change) {
+        .allow => .{ .allow_host = hc },
+        .read => .{ .read_host = hc },
+    } };
     const cl = try s.calls();
-    const reply = try cl.call(c);
+    const reply = try cl.call(&c);
     const op = switch (reply) {
         .refused => |code| return .{ .refused = code },
         .accepted => |*a| blk: {
@@ -830,8 +870,15 @@ fn inForce(s: *Session, f: *Follower, c: *const api.MutationCall) RunError!?Fail
                     .failed => |code| .{ .refused = code },
                 };
             },
-            // What happened meanwhile is not known: whether it ended is read from the state.
-            .resynced => if (!operationUnderWay(f.view(), op)) return .outcome_unknown,
+            // What happened meanwhile was not told: the state says whether it ended, and how.
+            .resynced => if (!operationUnderWay(f.view(), op)) {
+                const row = computerRow(f.view(), computer) orelse return .outcome_unknown;
+                const in = switch (change) {
+                    .allow => listed(&row.hosts, host),
+                    .read => listed(&row.read_hosts, host),
+                };
+                return if (in) null else .outcome_unknown;
+            },
         }
     }
 }

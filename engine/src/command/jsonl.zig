@@ -192,6 +192,25 @@ pub fn errorLine(w: *Writer, name: []const u8, exit: table.Exit, message: []cons
     try w.writeAll("\n");
 }
 
+/// A line `secrets attach --json` prints on standard error: what a secret's host still needs.
+/// `host` is null for what is said of the whole computer.
+pub fn warningLine(w: *Writer, warning: []const u8, computer: u64, host: ?[]const u8, message: []const u8) Error!void {
+    var jw: json.Stringify = .{ .writer = w };
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(json.form_version);
+    try jw.objectField("warning");
+    try writeString(&jw, warning);
+    try jw.objectField("computer");
+    try jw.write(computer);
+    try jw.objectField("host");
+    if (host) |h| try writeString(&jw, h) else try jw.write(null);
+    try jw.objectField("message");
+    try writeString(&jw, message);
+    try jw.endObject();
+    try w.writeAll("\n");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------

@@ -380,7 +380,13 @@ const Live = struct {
         const ran = try runIn(self.data, full.items, .{});
         defer ran.deinit();
         try ran.expectCode(0);
-        try testing.expectEqualStrings("", ran.err);
+        // `secrets attach` says on standard error what the secret's hosts still need, one JSON
+        // line each; every other action says nothing there when it succeeds.
+        if (std.mem.eql(u8, group, "secrets") and std.mem.eql(u8, name, "attach")) {
+            for (try jsonLines(self.arena, try self.arena.dupe(u8, ran.err))) |w| {
+                try testing.expect(w.get("warning").? == .string and w.get("message").? == .string);
+            }
+        } else try testing.expectEqualStrings("", ran.err);
         try self.manifest.expectLinesHold(group, name, ran.out);
         const record = std.mem.eql(u8, group, "record") and std.mem.eql(u8, name, "query");
         return jsonLinesOf(self.arena, try self.arena.dupe(u8, ran.out), if (record) 1 else io.json.form_version);
@@ -689,6 +695,26 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try testing.expectEqual(@as(usize, 0), unread.get("read").?.array.items.len);
     try testing.expectEqualStrings("api.github.com", unread.get("allowed").?.array.items[0].string);
     try refusedUnsent(&live, "network", "read_host", &.{ m, "localhost" }, "localhost", .invalid_host);
+    // An attach the engine refuses turns nothing on: the same variable is taken on the computer.
+    _ = try live.one("network", "unread-host", &.{ m, "api.github.com" });
+    try support.waitIdle(d);
+    try live.refused("secrets", "attach", &.{ secret, m, "GITHUB_TOKEN", "--allow", "--read" }, .invalid_input);
+    try testing.expectEqual(@as(usize, 0), (try live.one("network", "list_hosts", &.{m})).get("read").?.array.items.len);
+    // With --json, what is still needed comes as JSON lines on standard error, stdout untouched.
+    _ = try live.one("secrets", "detach", &.{ secret, m });
+    try support.waitIdle(d);
+    _ = try live.one("network", "set_mode", &.{ m, "open" });
+    try support.waitIdle(d);
+    {
+        const ran = try runIn(d, &.{ "secrets", "attach", secret, m, "GITHUB_TOKEN", "--allow", "--json" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try testing.expectEqual(@as(usize, 1), (try jsonLines(arena_state.allocator(), try arena_state.allocator().dupe(u8, ran.out))).len);
+        try expectHolds(ran.err, "\"warning\":\"allow_not_limited\"");
+        try expectHolds(ran.err, "\"warning\":\"host_not_read\",\"computer\":");
+        try expectLacks(ran.err, "host_not_allowed");
+    }
+    try support.waitIdle(d);
     _ = try live.one("network", "revoke_host", &.{ m, "api.github.com" });
     _ = try live.one("network", "set_mode", &.{ m, "closed" });
     try support.waitIdle(d);
