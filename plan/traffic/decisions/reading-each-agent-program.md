@@ -389,3 +389,17 @@ program's own updater off in the recipe and move the pin after the check passes 
 what the app calls read has then been seen read, at the cost of a day or more behind), or to let it
 update and run the check when the boundary first sees a new version in the `user-agent`, showing
 that version's traffic as "read, not checked" until it passes.
+
+## From handz
+
+Agent, 8 December 2026. Note on `N0xMare/handz` (`v0.0.1`), a Zig coding-agent binary (`hz`, MIT)
+that runs shell commands directly as the OS user with no virtual machine of its own.
+
+- **Single-binary guest agent for boundary checks.** `hz` compiles to a static Linux ARM64 binary
+  (`1.49 MiB`, zero runtime dependencies) that speaks Anthropic Messages, OpenAI Responses (HTTP
+  SSE and WebSocket), OpenAI Chat Completions and ChatGPT OAuth PKCE (`~/.handz/auth.json`). When
+  live boundary, traffic or receipt checks need an unmodified agent binary inside a Linux computer
+  without pulling in Node or larger vendor installers, `hz` is a lightweight test target (not a
+  Ravine dependency). Shipping a data file for it under `offered-programs-list` waits on user
+  adoption.
+  ([source](https://github.com/N0xMare/handz/blob/97b77b184650258bcd5e3418a7decb3eb6d93934/README.md))

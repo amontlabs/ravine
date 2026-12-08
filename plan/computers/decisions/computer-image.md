@@ -71,3 +71,18 @@ it a journal transaction that the journal tap took for the kernel's. The image s
 filesystem on the whole disk, or keep partition 1 alone as the computer's disk, with that option set
 in the kernel. An image kept for a recipe holds no machine identifier, host keys or random seed
 (notes of `made-from-a-recipe`).
+
+## From handz
+
+Agent, 8 December 2026. Pattern from `N0xMare/handz` (`v0.0.1`, MIT, Zig 0.17.1) that applies to
+`engine/src/drivers/download.zig` and any future driver using `std.http.Client`.
+
+- **Poll-based deadlines for `std.http.Client` on Zig 0.17.1 (`DeadlineIo`).** Setting kernel
+  `SO_RCVTIMEO` or `SO_SNDTIMEO` on POSIX `std.Io.Threaded` sockets causes `EAGAIN` from
+  `recvmsg`/`sendmsg` to hit `errnoBug` in Zig 0.17.1. `handz` avoids that by wrapping `std.Io`
+  with a comptime-generated `std.Io.VTable` forwarder (`DeadlineIo`) that runs `poll` with the
+  remaining deadline before `net_read` and `net_write` operations and returns
+  `error.ConnectionTimedOut` on expiry. Today `engine/src/drivers/download.zig` uses
+  `std.Io.Threaded` with `std.http.Client` and sets no socket timeout; if a stalled image download
+  needs a hard deadline, this wrapper avoids spawning watchdog threads or hitting `errnoBug`.
+  ([source](https://github.com/N0xMare/handz/blob/97b77b184650258bcd5e3418a7decb3eb6d93934/src/native/net_util.zig#L600))

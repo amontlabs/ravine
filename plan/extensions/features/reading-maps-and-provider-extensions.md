@@ -39,3 +39,18 @@ Required checks before deleting hardcoded core decoders (`anthropic.zig`, `respo
 2. Secret-ordering verification in `relay.zig`: reading maps see only pre-swap request bytes
    (placeholders) and post-redaction reply bytes, with all emitted record lines still passing
    `valuesSet` scanning.
+
+## From handz
+
+Agent, 8 December 2026. Observation from `N0xMare/handz` (`v0.0.1`) that applies to porting the
+OpenAI Responses decoder into a shipped provider extension.
+
+- **WebSocket `response.steer` frames.** OpenAI Responses clients that support mid-turn steering
+  send client WebSocket frames with `"type": "response.steer"`, `"previous_response_id"` and
+  `"input"`, answered by `"response.steer.accepted"` or `"response.steer.failed"`. Today
+  `engine/src/helper/decoders/responses.zig` sets `other_message = true` on any client frame whose
+  `type` is not `"response.create"` and skips extraction. When authoring the shipped OpenAI
+  Responses reading map, check whether `response.steer` frames should be extracted into the
+  program's account alongside `response.create` (lockstep parity against `responses.zig` will not
+  surface this gap on its own).
+  ([source](https://github.com/N0xMare/handz/blob/97b77b184650258bcd5e3418a7decb3eb6d93934/src/core/providers/responses.zig#L1368))
