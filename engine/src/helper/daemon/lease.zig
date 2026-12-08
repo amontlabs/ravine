@@ -13,8 +13,10 @@
 //!   secret count u8, read host count u8, each host as its length (u8) and bytes, each read
 //!   host the same way, each secret ref (u64), crc32 u32.
 //!
-//! Version 1, before the read hosts, had a zero byte where the read host count is. It is refused
-//! as any other version: the engine writes the lease again before it starts a helper.
+//! Version 1, before the read hosts, had a zero byte where the read host count is. `decode`
+//! refuses it as an unsupported version (`BadVersion`), as it does any version but this one:
+//! nothing here reads it or rewrites it. A helper waiting for its lock stops with that error; a
+//! running helper that rereads it keeps the policy it applies.
 //!
 //! A start being given up is recorded by its fence: `run = false` with the start's effect in
 //! `fence_effect`, written and flushed before the engine reads the lock (rule 10). The fence is
@@ -33,8 +35,9 @@ pub const file_name = "lease";
 pub const magic = "RAVNLEAS".*;
 pub const version: u16 = 2;
 
-/// Hosts a limited computer may reach, at most; and hosts whose traffic is read, at most.
-pub const hosts_max = 32;
+/// Hosts a limited computer may reach, at most; and hosts whose traffic is read, at most: as many
+/// as the engine allows a computer of each.
+pub const hosts_max = 64;
 /// The longest host name DNS allows.
 pub const host_len_max = 253;
 /// Secrets attached to one computer, at most.
@@ -44,6 +47,11 @@ pub const secrets_max = 32;
 /// Magic, version, flags, six u64 fields, mode and three counts, the hosts, the read hosts, the
 /// secrets, the CRC.
 pub const encoded_max = 8 + 2 + 2 + 8 * 6 + 4 + 2 * hosts_max * (1 + host_len_max) + secrets_max * 8 + 4;
+
+comptime {
+    // Each count is one byte.
+    if (hosts_max > std.math.maxInt(u8) or secrets_max > std.math.maxInt(u8)) @compileError("a lease's counts are one byte each");
+}
 
 /// A computer's network mode, from the narrowest to the widest.
 pub const Mode = enum(u8) {
@@ -559,6 +567,24 @@ test "a computer id is never 0, and its folder holds all of it" {
     }
     var buf: [18]u8 = undefined;
     try testing.expectEqualStrings("c-00000000000000ff", folderName(&buf, 0xff));
+}
+
+test "a lease of 64 hosts and 64 read hosts, as many as the engine allows, is read back whole" {
+    var l: Lease = .{ .computer = 7, .generation = 3 };
+    l.policy = .{ .epoch = 9, .mode = .limited };
+    var name_buf: [32]u8 = undefined;
+    for (0..64) |i| {
+        try l.policy.hosts.add(try std.fmt.bufPrint(&name_buf, "host{d}.example.com", .{i}));
+        try l.policy.read_hosts.add(try std.fmt.bufPrint(&name_buf, "read{d}.example.com", .{i}));
+    }
+    var buf: [encoded_max]u8 = undefined;
+    const back = try decode(encode(&l, &buf));
+    try testing.expectEqual(@as(u8, 64), back.policy.hosts.len);
+    try testing.expectEqual(@as(u8, 64), back.policy.read_hosts.len);
+    for (0..64) |i| {
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&name_buf, "host{d}.example.com", .{i}), back.policy.hosts.get(i));
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&name_buf, "read{d}.example.com", .{i}), back.policy.read_hosts.get(i));
+    }
 }
 
 test "the longest lease the format allows is exactly encoded_max bytes" {

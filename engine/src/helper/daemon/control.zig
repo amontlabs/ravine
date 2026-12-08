@@ -46,6 +46,13 @@ pub const frame_max = 64 * 1024;
 /// The parser's scratch for one frame: the strings it decodes and the lists it builds. A frame's
 /// strings never decode longer than the frame, and each string of a list takes one slice.
 pub const scratch_size = 4 * frame_max;
+
+comptime {
+    // The longest `apply_policy` the engine sends fits one frame: its keys, epoch and mode in
+    // well under 256 bytes, and each host and read host at its longest, quoted, with a comma.
+    const policy_frame_max = 256 + 2 * lease.hosts_max * (lease.host_len_max + 3);
+    if (policy_frame_max > frame_max) @compileError("the longest apply_policy does not fit a frame");
+}
 const Scratch = [scratch_size]u8;
 /// The longest path of a helper's socket: what a Unix socket takes on macOS.
 pub const socket_path_max = socket.helper_path_max;
