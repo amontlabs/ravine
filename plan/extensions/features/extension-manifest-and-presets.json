@@ -60,5 +60,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Ships the foundation of the extension system and replaces hardcoded host groups right away, without waiting for full VM-based extensions or user recipes."
-  }
+  },
+  "verdict": "take"
 }
