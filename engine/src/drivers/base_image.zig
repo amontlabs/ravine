@@ -251,10 +251,19 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
         if (isStopped(cfg.stopping)) return error.Cancelled;
 
         // Stage 2: Pure-Zig qcow2 v3 -> whole-disk ext4 + /etc/fstab patch + verification.
-        writeStatus(base_dir, .converting, spec.expected_bytes, spec.expected_bytes, spec.display_name, "Converting Ubuntu image to whole-disk ext4.");
+        var convert_ctx: ProgressCtx = .{
+            .base_dir = base_dir,
+            .display_name = spec.display_name,
+            .expected_bytes = 0,
+            .last_reported = 0,
+        };
+        writeStatus(base_dir, .converting, 0, 0, spec.display_name, "Converting Ubuntu image to whole-disk ext4.");
         var rootfs_part_buf: sys.PathBuf = undefined;
         const rootfs_part = sys.pathZ(&rootfs_part_buf, "{s}/rootfs.raw.part", .{base_dir}) catch return error.IoFailed;
-        _ = storage.diskprep.convertUbuntuQcow2(gpa, img_path, rootfs_part) catch |err| {
+        _ = storage.diskprep.convertUbuntuQcow2WithProgress(gpa, img_path, rootfs_part, .{
+            .ctx = &convert_ctx,
+            .on_progress = onConvertProgress,
+        }) catch |err| {
             unlinkQuiet(rootfs_part);
             return switch (err) {
                 error.NoSpace => error.NoSpace,
@@ -279,7 +288,7 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
 
     // Stage 3: Isolated offline prep boot in `{base_dir}/prep.tmp/`.
     if (cfg.helper_bin.len == 0 or cfg.kernel_path.len == 0) return error.RuntimeMissing;
-    writeStatus(base_dir, .preparing, spec.expected_bytes, spec.expected_bytes, spec.display_name, "Preparing base Linux computer offline.");
+    writeStatus(base_dir, .preparing, 0, 3, spec.display_name, "Starting offline Linux setup.");
 
     sys.mkdirPrivate(prep_tmp) catch return error.IoFailed;
     errdefer removeTreeQuiet(gpa, prep_tmp, 4);
@@ -389,6 +398,7 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     }
 
     // Request clean ACPI/GPIO guest shutdown over `ctl.sock` (`SendShutdown`).
+    writeStatus(base_dir, .preparing, 1, 3, spec.display_name, "Shutting down offline setup VM.");
     try sendShutdownLine(ctl_sock);
 
     // Wait for `ravine-helper` to exit 0 after guest cleanly unmounts ext4 (`HelperCleanExit`).
@@ -415,6 +425,7 @@ pub fn ensureReady(gpa: std.mem.Allocator, cfg: Config) Error!void {
     }
 
     // Verify clean whole-disk ext4 (no dirty journal, no MBR/GPT) and setup marker.
+    writeStatus(base_dir, .preparing, 2, 3, spec.display_name, "Checking whole-disk ext4 image.");
     {
         const check_fd = sys.open(prep_disk, .read) catch return error.IoFailed;
         defer sys.close(check_fd);
@@ -512,6 +523,15 @@ fn onDownloadProgress(raw_ctx: ?*anyopaque, downloaded: u64, total: ?u64) void {
     if (downloaded != 0 and downloaded != t and downloaded < ctx.last_reported + 2 * 1024 * 1024) return;
     ctx.last_reported = downloaded;
     writeStatus(ctx.base_dir, .downloading, downloaded, t, ctx.display_name, "Downloading Ubuntu 26.04 arm64 cloud image.");
+}
+
+fn onConvertProgress(raw_ctx: ?*anyopaque, converted: u64, total: u64) void {
+    const ptr = raw_ctx orelse return;
+    const ctx: *ProgressCtx = @ptrCast(@alignCast(ptr));
+    // Throttle status writes to every ~16 MiB (or start/completion).
+    if (converted != 0 and converted != total and converted < ctx.last_reported + 16 * 1024 * 1024) return;
+    ctx.last_reported = converted;
+    writeStatus(ctx.base_dir, .converting, converted, total, ctx.display_name, "Converting Ubuntu image to whole-disk ext4.");
 }
 
 fn writeStatus(base_dir: [:0]const u8, state: StatusState, downloaded: u64, total: u64, image_name: []const u8, message: []const u8) void {

@@ -500,9 +500,31 @@ pub fn extractRootfs(gpa: std.mem.Allocator, disk_fd: c.fd_t, dst_fd: c.fd_t, la
     return part.length_bytes;
 }
 
+/// Optional progress callback for long-running disk extraction (`done_bytes` advances monotonically
+/// up to `total_bytes`, the extracted partition's length in bytes).
+pub const Progress = struct {
+    ctx: ?*anyopaque = null,
+    on_progress: ?*const fn (ctx: ?*anyopaque, done_bytes: u64, total_bytes: u64) void = null,
+
+    fn emit(self: Progress, done_bytes: u64, total_bytes: u64) void {
+        if (self.on_progress) |cb| cb(self.ctx, done_bytes, total_bytes);
+    }
+};
+
 /// Extracts the GPT partition named `label` straight from qcow2 v3 `src_fd` into sparse `dst_fd`,
 /// skipping every cluster outside that partition.
 pub fn qcow2ExtractRootfs(gpa: std.mem.Allocator, src_fd: c.fd_t, dst_fd: c.fd_t, label: []const u8) Error!u64 {
+    return qcow2ExtractRootfsWithProgress(gpa, src_fd, dst_fd, label, .{});
+}
+
+/// Same as `qcow2ExtractRootfs`, reporting processed partition bytes via `progress`.
+pub fn qcow2ExtractRootfsWithProgress(
+    gpa: std.mem.Allocator,
+    src_fd: c.fd_t,
+    dst_fd: c.fd_t,
+    label: []const u8,
+    progress: Progress,
+) Error!u64 {
     var qr = try Qcow2Reader.init(gpa, src_fd);
     defer qr.deinit();
 
@@ -527,22 +549,26 @@ pub fn qcow2ExtractRootfs(gpa: std.mem.Allocator, src_fd: c.fd_t, dst_fd: c.fd_t
     if (le16(&sb, 56) != 0xEF53) return error.Refused;
 
     try setFileSize(dst_fd, part.length_bytes);
+    progress.emit(0, part.length_bytes);
     const cs: u64 = qr.hdr.cluster_size;
     const first_cluster = part.start_byte / cs;
     const last_cluster = (part_end - 1) / cs;
     var cidx = first_cluster;
     while (cidx <= last_cluster) : (cidx += 1) {
-        const has_data = try qr.readCluster(cidx, cluster);
-        if (!has_data) continue;
         const c_start = cidx * cs;
         const c_end = c_start + cs;
         const ov_start = @max(c_start, part.start_byte);
         const ov_end = @min(c_end, part_end);
-        const slice_off: usize = @intCast(ov_start - c_start);
-        const slice_len: usize = @intCast(ov_end - ov_start);
-        const slice = cluster[slice_off..][0..slice_len];
-        if (allZero(slice)) continue;
-        try pwriteAll(dst_fd, slice, ov_start - part.start_byte);
+        const has_data = try qr.readCluster(cidx, cluster);
+        if (has_data) {
+            const slice_off: usize = @intCast(ov_start - c_start);
+            const slice_len: usize = @intCast(ov_end - ov_start);
+            const slice = cluster[slice_off..][0..slice_len];
+            if (!allZero(slice)) {
+                try pwriteAll(dst_fd, slice, ov_start - part.start_byte);
+            }
+        }
+        progress.emit(ov_end - part.start_byte, part.length_bytes);
     }
     return part.length_bytes;
 }
@@ -811,12 +837,22 @@ pub fn hasRegularFile(gpa: std.mem.Allocator, img_fd: c.fd_t, path: []const u8) 
 /// End-to-end conversion of a verified Ubuntu qcow2 file at `qcow2_path` into a checked, flushed
 /// whole-disk ext4 file at `rootfs_part_path` (with `/etc/fstab` patched to mount only `/`).
 pub fn convertUbuntuQcow2(gpa: std.mem.Allocator, qcow2_path: [:0]const u8, rootfs_part_path: [:0]const u8) Error!Summary {
+    return convertUbuntuQcow2WithProgress(gpa, qcow2_path, rootfs_part_path, .{});
+}
+
+/// Same as `convertUbuntuQcow2`, reporting rootfs extraction progress via `progress`.
+pub fn convertUbuntuQcow2WithProgress(
+    gpa: std.mem.Allocator,
+    qcow2_path: [:0]const u8,
+    rootfs_part_path: [:0]const u8,
+    progress: Progress,
+) Error!Summary {
     const src_fd = openRegular(qcow2_path, false) catch return error.IoFailed;
     defer _ = c.close(src_fd);
     const dst_fd = openRegular(rootfs_part_path, true) catch return error.IoFailed;
     defer _ = c.close(dst_fd);
 
-    _ = try qcow2ExtractRootfs(gpa, src_fd, dst_fd, default_rootfs_label);
+    _ = try qcow2ExtractRootfsWithProgress(gpa, src_fd, dst_fd, default_rootfs_label, progress);
     try patchFstabInPlace(gpa, dst_fd);
     const summary = try checkWholeDiskExt4(gpa, dst_fd);
     try flushFd(dst_fd);
@@ -1213,4 +1249,57 @@ test "diskprep refuses malformed qcow2, GPT with missing/duplicate rootfs, MBR/G
     try testing.expectError(error.Refused, transformFstabBytes(&no_root));
     var two_roots = "/dev/vda / ext4 defaults 0 1\n/dev/vdb / ext4 defaults 0 1\n".*;
     try testing.expectError(error.Refused, transformFstabBytes(&two_roots));
+}
+
+test "convertUbuntuQcow2WithProgress reports monotonic progress to partition size" {
+    const gpa = testing.allocator;
+    const ext4_img = try buildTestExt4(gpa, "LABEL=cloudimg-rootfs / ext4 defaults 0 1\n", false);
+    defer gpa.free(ext4_img);
+    const gpt_disk = try buildTestGptDisk(gpa, ext4_img);
+    defer gpa.free(gpt_disk);
+    const qcow2_bytes = try buildTestQcow2(gpa, gpt_disk);
+    defer gpa.free(qcow2_bytes);
+
+    var q_buf: [128:0]u8 = undefined;
+    const qf = try makeTmpFile(&q_buf, "prog-q");
+    defer {
+        _ = c.close(qf.fd);
+        _ = c.unlink(qf.path.ptr);
+    }
+    try pwriteAll(qf.fd, qcow2_bytes, 0);
+
+    var out_buf: [128:0]u8 = undefined;
+    const outf = try makeTmpFile(&out_buf, "prog-r");
+    _ = c.close(outf.fd);
+    defer _ = c.unlink(outf.path.ptr);
+
+    const Tracker = struct {
+        calls: usize = 0,
+        last_done: u64 = 0,
+        total: u64 = 0,
+        monotonic: bool = true,
+
+        fn onProgress(raw: ?*anyopaque, done: u64, total: u64) void {
+            const ptr = raw orelse return;
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.calls > 0 and (done < self.last_done or total != self.total)) {
+                self.monotonic = false;
+            }
+            if (done > total) self.monotonic = false;
+            self.calls += 1;
+            self.last_done = done;
+            self.total = total;
+        }
+    };
+
+    var tracker: Tracker = .{};
+    _ = try convertUbuntuQcow2WithProgress(gpa, qf.path, outf.path, .{
+        .ctx = &tracker,
+        .on_progress = Tracker.onProgress,
+    });
+
+    try testing.expect(tracker.calls >= 2);
+    try testing.expect(tracker.monotonic);
+    try testing.expectEqual(@as(u64, ext4_img.len), tracker.total);
+    try testing.expectEqual(@as(u64, ext4_img.len), tracker.last_done);
 }
