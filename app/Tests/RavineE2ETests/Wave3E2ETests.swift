@@ -193,8 +193,10 @@ extension RavineE2ETests {
             try await E2EEnvironment.run(.mock) { env in
                 let store = env.store
                 for (n, name) in ["scan-token", "scan-token"].enumerated() {
-                    let masked = (0..<48).map { _ in UInt8.random(in: 0...255) }
+                    // Generate printable-ASCII bytes (accepted by boundary secret validation) without
+                    // leaving a plaintext copy on the Swift heap.
                     let mask = (0..<48).map { _ in UInt8.random(in: 1...255) }
+                    let masked = mask.map { m in UInt8.random(in: 0x21...0x7e) ^ m }
                     let value = SecretBytes(count: 48)
                     value.withMutableBytes { out in for i in 0..<48 { out[i] = masked[i] ^ mask[i] } }
                     let held = value.withUnsafeBytes { $0 }

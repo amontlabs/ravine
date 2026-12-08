@@ -166,7 +166,7 @@ extension FFI {
             let secret = try #require(added.secret)
             #expect(added.secretDetails?.secretName == "github")
             #expect(added.secretDetails?.allowedHosts == ["api.github.com"])
-            let again = SecretBytes(copying: Array("other".utf8))
+            let again = SecretBytes(copying: Array("other-live-value".utf8))
             #expect(FFI.code { _ = try client.secretsAdd(name: "github", allowedHosts: ["api.github.com"], value: again) } == .duplicateSecretName)
             #expect(SecretBytesTests.allZero(again))
             // A value no text of the record holds: `secrets.add` refuses one it holds before it

@@ -223,8 +223,9 @@ struct MaskedSecret {
     let mask: [UInt8]
 
     init(count: Int) {
-        masked = (0..<count).map { _ in UInt8.random(in: 0...255) }
-        mask = (0..<count).map { _ in UInt8.random(in: 1...255) }
+        let m = (0..<count).map { _ in UInt8.random(in: 1...255) }
+        mask = m
+        masked = m.map { byte in UInt8.random(in: 0x21...0x7e) ^ byte }
     }
 
     /// The value, written straight into new `SecretBytes`.
@@ -600,7 +601,11 @@ extension FFI {
                 // An empty host list is refused by the engine after the value went through the
                 // library's call: the refusal's way out is searched too.
                 let hosts = refuse ? [String]() : ["api.example.com"]
-                _ = try? client.secretsAdd(name: "scan\(n)", allowedHosts: hosts, value: value)
+                if refuse {
+                    #expect(FFI.code { _ = try client.secretsAdd(name: "scan\(n)", allowedHosts: hosts, value: value) } == .emptyHosts)
+                } else {
+                    _ = try client.secretsAdd(name: "scan\(n)", allowedHosts: hosts, value: value)
+                }
                 #expect(value.isWiped)
                 #expect(secret.copies(excluding: [held]) == 0, "a copy of the value is left in the process (round \(n))")
             }
