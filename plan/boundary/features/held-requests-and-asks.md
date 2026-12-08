@@ -58,3 +58,20 @@ from a set of rules holds, and that what travels around it does not yet. TLC pri
 Open for polarzero: you remove the rule that holds pushes while an ask about a push is open, then
 say yes. The model lets the push pass, since your yes is the grant `kinds-of-action` names and only
 a deny rule beats it. No entry says so (`which-rule-wins`).
+
+## Protocol model
+
+An agent's part, 8 December 2026. All four triggers in [`guides/engineering.md`](../../../guides/engineering.md)
+apply (engine/helper/upstream-DNS cross-process protocol, crash recovery of durable spent yeses,
+racing guest cancels / retries / rule changes / answers, and bounded-hold & progress liveness).
+
+- **Evidence:** [`research/2026-12-08-holds-and-unlisted-hosts-tla/HoldsAndUnlistedHosts.tla`](../../../research/2026-12-08-holds-and-unlisted-hosts-tla/HoldsAndUnlistedHosts.tla),
+  [`HoldsAndUnlistedHosts.cfg`](../../../research/2026-12-08-holds-and-unlisted-hosts-tla/HoldsAndUnlistedHosts.cfg), and
+  [`README.md`](../../../research/2026-12-08-holds-and-unlisted-hosts-tla/README.md) (1,422,984 states generated,
+  346,807 distinct, depth 28, zero TLC relaxations, all 24 actions fired, 8/8 planted faults caught).
+- **Key protocol findings enforced in Zig:** `ApprovalBindsExactBody`, `YesSpentOnce` (durable spent
+  write before forward, confirm on spend, outside checkpoints and forks), `DenyAlwaysWins` (recheck
+  at release and again before forwarding after upstream DNS), `AnswerVersionFence`, `EveryHoldEnds`,
+  `YesNeverLost` (including returning an unspent yes when a resolving request cancels, times out, or
+  fails lookup), `NoFaultProgress`, and fencing stale ask messages via `asks-for-a-burst` list
+  numbering. See the full Zig check mapping table in the trial's `README.md`.

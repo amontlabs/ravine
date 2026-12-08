@@ -21,3 +21,11 @@ The options:
 
 Recommended: ship the data-only manifest, preset packs, and rule packs as Step 3, directly on top
 of explicit hosts and boundary rules.
+
+## Protocol model
+
+None of the four triggers in [`guides/engineering.md`](../../../guides/engineering.md) applies:
+data-only manifests, preset templates, and rule-pack inspection run locally in the engine and app
+with no VM created, no cross-process protocol beyond existing policy epochs and `allow-hold-or-deny`
+rule versions (`research/2026-12-08-holds-and-unlisted-hosts-tla/README.md`), and no new multi-step
+crash-recovery state (`importing-changes-nothing`).

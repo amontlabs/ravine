@@ -37,3 +37,18 @@ rule set it reached: deny beats hold, hold beats allow, no rule means deny. Arou
   TLC checked it in that form. Its sentence should say so; polarzero writes it.
 - Releasing a held request, and an answer to an ask, re-check the rules in force at release
   (the audit notes of `held-requests-and-asks`).
+
+## Protocol model
+
+An agent's part, 8 December 2026. All four triggers in [`guides/engineering.md`](../../../guides/engineering.md)
+apply (engine/helper/upstream-DNS cross-process protocol, crash recovery with durable spent yeses,
+racing rules and answers, and temporal liveness).
+
+- **Evidence:** [`research/2026-12-08-holds-and-unlisted-hosts-tla/HoldsAndUnlistedHosts.tla`](../../../research/2026-12-08-holds-and-unlisted-hosts-tla/HoldsAndUnlistedHosts.tla),
+  [`HoldsAndUnlistedHosts.cfg`](../../../research/2026-12-08-holds-and-unlisted-hosts-tla/HoldsAndUnlistedHosts.cfg), and
+  [`README.md`](../../../research/2026-12-08-holds-and-unlisted-hosts-tla/README.md) (1,422,984 states generated,
+  346,807 distinct, depth 28, zero TLC relaxations, all 24 actions fired, 8/8 planted faults caught).
+- **Invariants & Zig enforcement:** `StrictestWinsOrderFree` (`policy.zig` + `sim/laws.zig`),
+  `DenyAlwaysWins` (`hold.zig` + `sim/laws.zig` + `sim/explore.zig`), `AnswerVersionFence`
+  (`hold.zig` + `policy.zig` + `sim/explore.zig`), and `RulesConverge` (`policy.zig` monotone epochs
+  + `sim/loop_sim.zig`); see the full 17-row mapping table in the trial's `README.md`.

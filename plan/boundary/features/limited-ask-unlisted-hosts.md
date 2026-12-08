@@ -26,3 +26,20 @@ The options:
 
 Recommended: build it on top of `allow-hold-or-deny` and `held-requests-and-asks`, keeping strict
 immediate refusal available for unattended work.
+
+## Protocol model
+
+An agent's part, 8 December 2026. All four triggers in [`guides/engineering.md`](../../../guides/engineering.md)
+apply (engine/helper/upstream-DNS three-process protocol with local placeholder IPs, crash recovery
+of placeholder map and spent yeses, concurrent guest lookups/cancels/rule changes/answers, and
+liveness without forcing upstream DNS).
+
+- **Evidence:** [`research/2026-12-08-holds-and-unlisted-hosts-tla/HoldsAndUnlistedHosts.tla`](../../../research/2026-12-08-holds-and-unlisted-hosts-tla/HoldsAndUnlistedHosts.tla),
+  [`HoldsAndUnlistedHosts.cfg`](../../../research/2026-12-08-holds-and-unlisted-hosts-tla/HoldsAndUnlistedHosts.cfg), and
+  [`README.md`](../../../research/2026-12-08-holds-and-unlisted-hosts-tla/README.md) (1,422,984 states generated,
+  346,807 distinct, depth 28, zero TLC relaxations, all 24 actions fired, 8/8 planted faults caught).
+- **Invariants & Zig enforcement:** `NoUnlistedUpstreamDns` (`dns.zig` placeholder IP + `sim/laws.zig`),
+  `AlwaysDenyNoUpstream` (`dns.zig` + `hold.zig`), `DenyAlwaysWins` (recheck at release and before
+  forward after upstream reply), `YesSpentOnce`, `YesNeverLost` (unspent yes returned when a
+  resolving request ends without forwarding), `EveryHoldEnds`, and `NoFaultProgress`; see the full
+  Zig mapping table in the trial's `README.md`.

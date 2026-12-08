@@ -100,3 +100,16 @@ cases the answer must settle before it is built, each checked with TLC:
 
 A restore and a fork each touch the list of spent yeses too; see `what-a-restore-leaves` and
 `what-a-fork-is-given`.
+
+## Upfront TLA+ trial notes (8 December 2026)
+
+An agent's part, 8 December 2026, from
+[`research/2026-12-08-holds-and-unlisted-hosts-tla/README.md`](../../../research/2026-12-08-holds-and-unlisted-hosts-tla/README.md):
+
+- **Unspent yes survives an aborted upstream lookup:** when a released request waiting for its
+  upstream DNS address ends without forwarding (guest cancel, resolve timeout, or failed upstream
+  lookup), its unspent yes returns to the late-yes table (or is spent if the host is now listed);
+  only a deny rule at release or before forwarding uses a yes up without forwarding (planted fault
+  #8 caught by `YesNeverLost` at depth 12 with `MaxFaults = 0`).
+- **Stale ask messages:** `asks-for-a-burst`'s monotonic ask list numbering fences stale ask
+  messages so a delayed message cannot reopen a line with no held request behind it.

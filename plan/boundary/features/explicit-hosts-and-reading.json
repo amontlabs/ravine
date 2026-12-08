@@ -38,7 +38,8 @@
           "id": "unread-narrowing-cuts",
           "check": "Turning reading off cuts live decrypted connections before epoch confirmation."
         }
-      ]
+      ],
+      "at": "engine/src/helper/boundary/policy.zig::turning reading on or off cuts the live connections it changes before the epoch is acknowledged"
     },
     {
       "id": "limited-read-and-secret-never-bypass-allowlist",
@@ -60,7 +61,8 @@
           "id": "tcp-refused-not-listed",
           "check": "The boundary refuses the connection with host-not-on-the-list and records a denied-attempt fact."
         }
-      ]
+      ],
+      "at": "engine/src/helper/boundary/policy.zig::a limited computer checks its list before anything else: a read host or a secret's host not on it is refused"
     }
   ],
   "suggest": {

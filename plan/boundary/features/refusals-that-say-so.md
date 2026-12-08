@@ -16,3 +16,11 @@ The options:
 
 Recommended: build it. What comes back to an agent should be true, and a rule holds whether the
 agent knows it or not.
+
+## Protocol model
+
+None of the four triggers in [`guides/engineering.md`](../../../guides/engineering.md) applies on its
+own: refusal formatting runs synchronously inside the boundary process from the already-decided
+verdict and adds no new cross-process state, crash recovery, concurrent actors, or liveness
+obligation beyond the shared Wave 2 model in
+[`research/2026-12-08-holds-and-unlisted-hosts-tla/README.md`](../../../research/2026-12-08-holds-and-unlisted-hosts-tla/README.md).
