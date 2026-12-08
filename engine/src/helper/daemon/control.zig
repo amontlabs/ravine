@@ -66,6 +66,11 @@ pub const ApplyPolicy = struct {
     /// The hosts whose encrypted traffic the boundary reads (`lease.Policy.read_hosts`); none
     /// when the engine names none, so a frame without it reads nothing.
     read_hosts: []const []const u8 = &.{},
+    /// Whether the policy may take away what the one in force gives (a host, a read host, a
+    /// wider mode), rather than only add to it. A widening that fails is rolled back to the
+    /// policy in force; a narrowing that fails cuts the computer's network. A frame that does
+    /// not say is read as a narrowing, the safer of the two.
+    narrowing: bool = true,
 
     /// The policy it names; null when a host or read host is not a host name or there are too
     /// many.
@@ -1290,6 +1295,24 @@ test "a command with no optional field is written as before, and one with them i
     try testing.expectEqualStrings("api.example.com", ap_back.read_hosts[0]);
     const d = try json.writeLine(&out, Command{ .detach_secret = .{ .id = 4, .epoch = 2 } });
     try testing.expectEqual(@as(u64, 2), (try json.parse(Command, d[0 .. d.len - 1], &scratch)).detach_secret.epoch);
+}
+
+test "a policy is a narrowing unless its frame says it widens, and a frame without the word is one" {
+    var out: [512]u8 = undefined;
+    var scratch: Scratch align(json.scratch_align) = undefined;
+    defer std.crypto.secureZero(u8, &scratch);
+    // An older engine names no direction: what it sends is held to a narrowing's rules.
+    try testing.expect((try json.parse(Command, "{\"apply_policy\":{\"epoch\":3,\"mode\":\"open\"}}", &scratch)).apply_policy.narrowing);
+    const wide = try json.writeLine(&out, Command{ .apply_policy = .{ .epoch = 3, .mode = .open, .narrowing = false } });
+    try testing.expectEqualStrings("{\"apply_policy\":{\"epoch\":3,\"mode\":\"open\",\"narrowing\":false}}\n", wide);
+    try testing.expect(!(try json.parse(Command, wide[0 .. wide.len - 1], &scratch)).apply_policy.narrowing);
+    try testing.expect((try json.parse(Command, "{\"apply_policy\":{\"epoch\":3,\"mode\":\"open\",\"narrowing\":true}}", &scratch)).apply_policy.narrowing);
+    // Only the literals are a yes or a no.
+    for ([_][]const u8{ "0", "1", "\"false\"", "null", "fals", "falsey", "True" }) |v| {
+        var frame_buf: [128]u8 = undefined;
+        const frame = try std.fmt.bufPrint(&frame_buf, "{{\"apply_policy\":{{\"epoch\":3,\"mode\":\"open\",\"narrowing\":{s}}}}}", .{v});
+        try testing.expectError(error.Invalid, json.parse(Command, frame, &scratch));
+    }
 }
 
 test "a name or placeholder past its bound or with a control byte is refused, at the bound it is not" {
