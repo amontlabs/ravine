@@ -800,10 +800,10 @@ private struct BoundarySecretsSection: View {
                         items: free.map { .init(value: $0.id, title: $0.name, detail: $0.hosts.first) },
                         placeholder: "Secret", compact: false, maxWidth: 112, accessibilityTitle: "Secret")
                     RavineTextField(placeholder: "ENV_VAR", text: $envVar, compact: false, monospaced: true, blurOnEscape: true) {
-                        attach(free: free, needs: needs, history: history)
+                        attach(free: free, history: history)
                     }
                     ActionButton(title: "Attach", role: .secondary, size: .regular, isBusy: sent?.isBusy == true) {
-                        attach(free: free, needs: needs, history: history)
+                        attach(free: free, history: history)
                     }
                     .disabled(chosen == nil || trimmed.isEmpty || !store.connectionState.isLive)
                 }
@@ -844,14 +844,14 @@ private struct BoundarySecretsSection: View {
         picked.value(in: history).flatMap { id in free.contains { $0.id == id } ? id : nil }
     }
 
-    /// Sends what was ticked, then the attach, one at a time (`AttachNeeds.steps`).
-    private func attach(free: [SecretRow], needs: AttachNeeds?, history: String?) {
+    /// Sends what was ticked, then the attach, one at a time (`RavineStore.submitAttach`): an
+    /// attach the engine would refuse sends nothing and says why.
+    private func attach(free: [SecretRow], history: String?) {
         guard mine.flatMap({ store.sequences[$0] })?.isBusy != true, let secret = pick(in: free, history: history),
-              !trimmed.isEmpty, let needs
+              !trimmed.isEmpty
         else { return }
-        mine = store.submitInOrder(
-            needs.steps(secret: secret, computer: computer.id, envVar: trimmed, allow: allowTicked, read: readTicked),
-            history: history)
+        mine = store.submitAttach(
+            secret: secret, computer: computer.id, envVar: trimmed, allow: allowTicked, read: readTicked, history: history)
     }
 }
 

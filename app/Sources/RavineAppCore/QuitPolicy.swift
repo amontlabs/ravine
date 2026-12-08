@@ -371,7 +371,7 @@ public enum QuitStopCoordinator {
                     return .failed("Lost connection to Ravine's engine.")
                 case .notStarted(.otherHistory):
                     return .failed("Ravine's engine switched to a different history while stopping computers.")
-                case .notStarted(.secretValueInUse):
+                case .notStarted(.secretValueInUse), .notStarted(.attachRefused):
                     break
                 }
             }

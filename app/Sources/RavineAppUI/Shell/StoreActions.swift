@@ -47,6 +47,7 @@ extension NotStarted {
         case .otherHistory: UserText.otherHistory
         case .alreadyUnderWay: nil
         case .secretValueInUse: UserText.secretValueInUse
+        case .attachRefused(let why): why.text
         }
     }
 }

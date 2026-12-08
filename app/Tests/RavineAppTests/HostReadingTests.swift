@@ -241,6 +241,79 @@ import Testing
     }
 }
 
+/// An attach the engine would refuse is found before anything is sent: no host is allowed or
+/// read for a secret that cannot be attached.
+@Suite @MainActor struct AttachPreconditionTests {
+    @Test func variablesAreCheckedAsTheEngineChecksThem() {
+        for good in ["STRIPE_KEY", "_X", "A1", String(repeating: "A", count: 63)] {
+            #expect(AttachNeeds.validEnvVar(good), "\(good)")
+        }
+        for bad in ["", "1KEY", "stripe_key", "STRIPE-KEY", "STRIPE KEY", "ÉKEY", String(repeating: "A", count: 64)] {
+            #expect(!AttachNeeds.validEnvVar(bad), "\(bad)")
+        }
+    }
+
+    @Test func aComputerBeingMadeOrDroppedTakesNoAttach() {
+        for state in ComputerState.allCases {
+            var p = FakeState(history: HistoryTests.h, seq: 1)
+            p.computers = [.init(id: 1, name: "dev-box", state: state, networkMode: .limited)]
+            p.secrets = [.init(id: 2, name: "stripe", hosts: ["api.stripe.com"])]
+            let projection = Wire.decode(RavineProjection.self, Wire.json(p))
+            let why = AttachNeeds.refusal(secret: 2, computer: 1, envVar: "STRIPE_KEY", in: projection)
+            #expect(why == ((state == .settingUp || state == .dropping) ? .computerBusy : nil), "\(state)")
+        }
+    }
+
+    /// Each refusal, with both boxes ticked: the sequence stops at its first step, says why,
+    /// and the engine starts nothing.
+    @Test func aRefusedAttachAllowsAndReadsNothing() async throws {
+        let s = try await AttachSequenceTests().setup()
+        let h = s.h
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.addSecret(name: "gh", allowedHosts: ["api.github.com"], value: SecretBytes(copying: Array("v".utf8))))
+        try await h.converge("second secret")
+        let gh = try #require(h.store.projection?.secrets.first { $0.name == "gh" }?.id)
+        let taken = h.store.submitAttach(
+            secret: gh, computer: s.computer, envVar: "TAKEN_KEY", allow: false, read: false, history: h.store.projection?.history)
+        try await h.eventually("gh attached") { h.store.sequences[taken]?.isDone == true }
+        try await h.converge("gh attached")
+        h.engine.autoFinish = false
+
+        let cases: [(secret: UInt64, computer: UInt64, env: String, why: AttachRefusal)] = [
+            (s.secret, s.computer, "stripe-key", .invalidEnvVar),
+            (s.secret, s.computer, "1KEY", .invalidEnvVar),
+            (s.secret, s.computer, "TAKEN_KEY", .envVarTaken),
+            (gh, s.computer, "OTHER_KEY", .alreadyAttached),
+            (s.secret, 999, "STRIPE_KEY", .unknownComputer),
+            (999, s.computer, "STRIPE_KEY", .unknownSecret),
+        ]
+        for c in cases {
+            let before = h.engine.locked { h.engine.startedKinds.count }
+            let id = h.store.submitAttach(
+                secret: c.secret, computer: c.computer, envVar: c.env, allow: true, read: true,
+                history: h.store.projection?.history)
+            #expect(h.store.sequences[id]?.phase == .stopped(step: 0, .notStarted(.attachRefused(c.why))), "\(c.why)")
+            #expect(h.store.text(of: h.store.sequences[id]) == c.why.text)
+            try await Task.sleep(for: .milliseconds(30))
+            #expect(h.engine.locked { h.engine.startedKinds.count } == before, "\(c.why): something was sent")
+            #expect(h.store.actions.underWay.isEmpty)
+        }
+        let row = try #require(h.engine.locked { h.engine.state.computers.first { $0.id == s.computer } })
+        #expect(row.hosts.isEmpty && row.readHosts.isEmpty, "no host newly allowed or read")
+
+        // The same attach, once it can be made, sends what was ticked and then the attach.
+        h.engine.autoFinish = true
+        let ok = h.store.submitAttach(
+            secret: s.secret, computer: s.computer, envVar: "STRIPE_KEY", allow: true, read: true,
+            history: h.store.projection?.history)
+        try await h.eventually("attached") { h.store.sequences[ok]?.isDone == true }
+        try await h.converge("attached")
+        let after = try #require(h.store.projection?.computer(s.computer))
+        #expect(after.hosts == ["api.stripe.com"] && after.readHosts == ["api.stripe.com"])
+        await h.stop()
+    }
+}
+
 /// `FakeEngine` answers read, unread and the other policy changes as the core does, so the
 /// store's tests run against the engine's rules.
 @Suite @MainActor struct FakeEnginePolicyParityTests {

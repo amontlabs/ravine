@@ -42,3 +42,62 @@ public struct AttachNeeds: Equatable, Sendable {
         return out
     }
 }
+
+/// Why the engine would refuse to attach a secret to a computer, found before anything is sent.
+/// An attach refused here sends nothing at all: no host is allowed or read for it.
+public enum AttachRefusal: Equatable, Sendable, CaseIterable {
+    /// The secret is no longer in the engine's state.
+    case unknownSecret
+    /// The computer is no longer in the engine's state.
+    case unknownComputer
+    /// The computer is being set up or dropped.
+    case computerBusy
+    /// The secret is already attached to the computer.
+    case alreadyAttached
+    /// The variable is not one the engine takes (`AttachNeeds.validEnvVar`).
+    case invalidEnvVar
+    /// Another secret is read under the same variable on the computer.
+    case envVarTaken
+
+    public var text: String {
+        switch self {
+        case .unknownSecret: UserText.attachUnknownSecret
+        case .unknownComputer: UserText.attachUnknownComputer
+        case .computerBusy: UserText.attachComputerBusy
+        case .alreadyAttached: UserText.attachAlreadyAttached
+        case .invalidEnvVar: UserText.attachInvalidEnvVar
+        case .envVarTaken: UserText.attachEnvVarTaken
+        }
+    }
+}
+
+extension AttachNeeds {
+    /// The longest variable the engine takes, in bytes (`api.EnvVar`).
+    public static let envVarMax = 63
+
+    /// A variable the engine takes (`validEnvVar` in `engine/src/core/input.zig`): 1 to 63
+    /// bytes, an uppercase letter or `_` first, then uppercase letters, digits and `_`.
+    public static func validEnvVar(_ name: String) -> Bool {
+        let bytes = Array(name.utf8)
+        guard let first = bytes.first, bytes.count <= envVarMax else { return false }
+        func upper(_ b: UInt8) -> Bool { b >= UInt8(ascii: "A") && b <= UInt8(ascii: "Z") }
+        func digit(_ b: UInt8) -> Bool { b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9") }
+        guard upper(first) || first == UInt8(ascii: "_") else { return false }
+        return bytes.allSatisfy { upper($0) || digit($0) || $0 == UInt8(ascii: "_") }
+    }
+
+    /// Why the engine would refuse to attach `secret` to `computer` under `envVar` in the state
+    /// `projection` shows, checked in the engine's order; nil when it would take it.
+    public static func refusal(secret: UInt64, computer: UInt64, envVar: String, in projection: RavineProjection)
+        -> AttachRefusal?
+    {
+        guard projection.secrets.contains(where: { $0.id == secret }) else { return .unknownSecret }
+        guard let row = projection.computer(computer) else { return .unknownComputer }
+        if row.state == .settingUp || row.state == .dropping { return .computerBusy }
+        let here = projection.attachments.filter { $0.computer == computer }
+        if here.contains(where: { $0.secret == secret }) { return .alreadyAttached }
+        guard validEnvVar(envVar) else { return .invalidEnvVar }
+        if here.contains(where: { $0.envVar == envVar }) { return .envVarTaken }
+        return nil
+    }
+}

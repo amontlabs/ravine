@@ -892,6 +892,42 @@ public final class RavineStore {
         return id
     }
 
+    /// Attaches `secret` to `computer` under `envVar`, after allowing and reading the secret's
+    /// hosts the person ticked (`AttachNeeds.steps`), one step at a time. The attach is checked
+    /// first as the engine checks it, in the state shown: when the engine would refuse it,
+    /// nothing is sent, not even what was ticked, and the sequence stops at its first step.
+    @discardableResult
+    public func submitAttach(
+        secret: UInt64, computer: UInt64, envVar: String, allow: Bool, read: Bool, history shownIn: String? = nil
+    ) -> SequenceID {
+        let attach = UserAction.attachSecret(secret: secret, computer: computer, envVar: envVar)
+        // Another history, or no state yet: `submit` says why when it refuses the attach.
+        guard let projection, shownIn == nil || shownIn == projection.history else {
+            return submitInOrder([attach], history: shownIn)
+        }
+        let why: NotStarted?
+        if let existing = actions[attach.key] {
+            why = .alreadyUnderWay(existing.id)
+        } else {
+            why = AttachNeeds.refusal(secret: secret, computer: computer, envVar: envVar, in: projection).map {
+                .attachRefused($0)
+            }
+        }
+        if let why {
+            lastSequenceId += 1
+            let id = SequenceID(value: lastSequenceId)
+            traceAction("store.action.unsent", nil, attach.kind, attach.key, ["reason": "attachRefused"])
+            keep(ActionSequence(id: id, kinds: [attach.kind], keys: [attach.key], phase: .stopped(step: 0, .notStarted(why))))
+            return id
+        }
+        // `refusal` found both rows; without them only the attach is sent, for the engine to refuse.
+        guard let row = projection.computer(computer), let secretRow = projection.secrets.first(where: { $0.id == secret })
+        else { return submitInOrder([attach], history: shownIn) }
+        let needs = AttachNeeds(secret: secretRow, computer: row)
+        return submitInOrder(
+            needs.steps(secret: secret, computer: computer, envVar: envVar, allow: allow, read: read), history: shownIn)
+    }
+
     private func keep(_ sequence: ActionSequence) {
         sequences[sequence.id] = sequence
         guard sequences.count > Self.sequenceCapacity else { return }

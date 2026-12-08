@@ -816,9 +816,14 @@ final class FakeEngine: @unchecked Sendable {
     func attach(_ s: UInt64, _ c: UInt64, _ env: String) throws(RavineError) -> RavineAcceptedResult {
         _ = try idle(c)
         guard state.secrets.contains(where: { $0.id == s }) else { throw .failed(.unknownSecret, message: "") }
-        if state.attachments.contains(where: { $0.secret == s && $0.computer == c }) { return RavineAcceptedResult() }
+        // As the core: a variable it does not take, a secret already attached here, or a
+        // variable another secret is read under here, is `invalid_input`.
+        guard AttachNeeds.validEnvVar(env) else { throw .failed(.invalidInput, message: "") }
         if running.values.contains(where: { $0.kind == .attachSecret || $0.kind == .detachSecret || $0.kind == .deleteSecret }) {
             throw .failed(.operationUnderWay, message: "")
+        }
+        if state.attachments.contains(where: { $0.computer == c && ($0.secret == s || $0.envVar == env) }) {
+            throw .failed(.invalidInput, message: "")
         }
         let op = start(.attachSecret, computer: c, holds: false) { e, outcome in
             guard outcome == .done, e.index(c) != nil, e.state.secrets.contains(where: { $0.id == s }) else { return [] }

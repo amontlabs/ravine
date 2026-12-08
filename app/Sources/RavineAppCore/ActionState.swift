@@ -162,6 +162,8 @@ public enum NotStarted: Equatable, Sendable {
     /// The secret's value passed is held by the queued call of action `ActionID`, on another
     /// key, which sends it and then wipes it.
     case secretValueInUse(ActionID)
+    /// The engine would refuse the attach in the state shown: nothing of it was sent.
+    case attachRefused(AttachRefusal)
 }
 
 /// What `submit` did.

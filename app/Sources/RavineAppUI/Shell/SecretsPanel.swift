@@ -728,6 +728,9 @@ private struct SecretRowView: View {
             readTicked = false
             if sequence.flatMap({ store.sequences[$0] })?.isBusy != true { sequence = nil }
         }
+        .onChange(of: envVar) {
+            if sequence.flatMap({ store.sequences[$0] })?.isBusy != true { sequence = nil }
+        }
         .onChange(of: free.map(\.id)) { _, ids in
             // The picked computer is no longer free: the engine's state now shows it attached.
             if let picked = attachTo.value(in: history), !ids.contains(picked) {
@@ -790,16 +793,13 @@ private struct SecretRowView: View {
 
     /// Attaches the secret to the computer picked in `history`, the one the form was drawn in.
     /// The form keeps what was typed until the engine's state shows the attachment.
-    /// What was ticked is sent first, one step at a time, then the attach (`AttachNeeds.steps`).
+    /// What was ticked is sent first, one step at a time, then the attach
+    /// (`RavineStore.submitAttach`); an attach the engine would refuse sends nothing and says why.
     private func attach(history: String?) {
         let env = envVar.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard live, let computer = attachTo.value(in: history), !env.isEmpty, !attachBusy,
-              let row = store.projection?.computer(computer)
-        else { return }
-        let needs = AttachNeeds(secret: secret, computer: row)
-        sequence = store.submitInOrder(
-            needs.steps(secret: secret.id, computer: computer, envVar: env, allow: allowTicked, read: readTicked),
-            history: history)
+        guard live, let computer = attachTo.value(in: history), !env.isEmpty, !attachBusy else { return }
+        sequence = store.submitAttach(
+            secret: secret.id, computer: computer, envVar: env, allow: allowTicked, read: readTicked, history: history)
     }
 
     private func detach(computer: UInt64, history: String?) {
