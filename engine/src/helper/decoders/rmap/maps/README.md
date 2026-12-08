@@ -76,14 +76,16 @@ number in place of a string or a cut text pass as a known kind:
 - a table of the request reads a slot, never a text, whose pieces are joined;
 - a slot a rule takes at a path is taken there on every value event (`string begin number bool
   null`): for each event, the rules tried in order reach a rule with no condition that takes the
-  slot outside any `if` before any rule that could take that event at that path without writing
-  the slot. So `{"type":{"a":1}}` makes it `unclear` and never leaves it `absent`, and every piece
+  slot outside any `if` at every path the slot is taken at, before any rule that could take that
+  event at one of those paths without writing the slot. A rule that takes the slot at only some of
+  them, such as `tools.type` before `tools.*`, does not end the search. So `{"type":{"a":1}}` makes it `unclear` and never leaves it `absent`, and every piece
   of a string is written. `take` is refused inside `whole`, which sees only the last piece;
 - a match on a slot holds only while the slot is `one`, and a table reading a slot that is `cut`
   or `unclear` gives `unknown` whatever its arms' conditions say.
 
 A table may read the string read whole (`classify NAME of text`) only inside `whole`, and it gives
-`unknown` unless `whole` read every piece of the string from the first and cut none. `R == text`
+`unknown` unless it is read on the last piece and `whole` kept each piece of the string once, in
+order from the first, and cut none. `R == text`
 holds on the same terms. Each string's first piece starts the scratch again.
 
 ## Rules
@@ -181,7 +183,7 @@ A map is refused when it is compiled if it breaks one of these:
   where they are used included;
 - each side that is declared holds at least one rule or block, and the two sides share no
   register, rule or table;
-- no arm of a table but the last holds for anything;
+- no arm of a table but the last holds for anything, in every table declared, used or not;
 - every register, key, string and table it names exists, is of the kind it is used as, and
   belongs to the side that uses it;
 - no text is written from itself;
