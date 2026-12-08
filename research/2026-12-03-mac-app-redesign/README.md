@@ -13,7 +13,7 @@ Complete Phase 1 architecture, design grammar, view-by-state matrix, navigation 
 | [`03-navigation-and-keys.md`](03-navigation-and-keys.md) | Navigation graph + exact transitions, `G`-chord state machine, single deterministic 9-step `Esc` unwind chain, 13 native `NSMenu` / AppKit context-menu definitions, `⌘K` schema, AZERTY (Apple French & French-PC) + QWERTY keyboard grammar, and 20/20 `UserAction.Kind` coverage |
 | [`04-interaction-chains.md`](04-interaction-chains.md) | All 13 end-to-end interaction chains (incl. Receipt Export `NSSavePanel`, async `Copy SSH`, disconnect-while-busy, stale-history guards), serving as behavioral scripts for Phase 2/4 LCU verification |
 | [`05-copy-audit.md`](05-copy-audit.md) | Complete epistemically faithful Copy Audit across `Epistemic`, `Feedback`, `SiloError`, `UserAction`, `OverviewFlags`, `MenuBarDeck`, views, and all 19 `HistoryEntry.shortTitle` cases — verified 0 `TerminologyTests` violations |
-| [`pixel-audit/`](pixel-audit/) | Output folder for LCU screenshots (see verification status below) |
+| `pixel-audit/` | Output folder for LCU screenshots (see verification status below) |
 
 ## Confirmed Owner Leans Baked In (3 December 2026)
 
