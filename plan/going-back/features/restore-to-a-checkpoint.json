@@ -4,14 +4,81 @@
   "needs": [
     "checkpoints-taken-on-their-own",
     "restore-main",
-    "whole-computer-grain"
+    "whole-computer-grain-v2"
   ],
   "keeps": [
     "grant-needs-a-fact-or-you"
   ],
+  "scenarios": [
+    {
+      "id": "restore-swaps-disk-and-preserves-before-restore-save",
+      "kind": "use",
+      "surfaces": [
+        "helper"
+      ],
+      "given": "A computer disk with a target checkpoint and later disk modifications.",
+      "when": "The storage layer restores the disk to the chosen checkpoint.",
+      "then": [
+        {
+          "id": "target-disk-restored",
+          "check": "The active disk matches the target checkpoint verbatim while the pre-restore state stays preserved in its save."
+        }
+      ],
+      "at": "engine/src/helper/storage/restore.zig::a restore lays the checkpoint over the disk and keeps the save"
+    },
+    {
+      "id": "restore-drains-kernel-ring-and-opens-new-count",
+      "kind": "use",
+      "surfaces": [
+        "helper"
+      ],
+      "given": "A paused computer with unread kernel ring reports queued before a restore.",
+      "when": "The helper performs a restore transition on the ring-to-matcher bridge.",
+      "then": [
+        {
+          "id": "ring-drained-and-epoch-advanced",
+          "check": "Pending reports drain into the old count, a new count epoch opens, and pre-restore records cannot cross-match."
+        }
+      ],
+      "at": "engine/src/helper/adapters/ring_matcher_test.zig::a restore drains the paused guest's ring, opens a count, and leaves earlier records stale"
+    },
+    {
+      "id": "restore-crash-at-any-step-leaves-save-or-target",
+      "kind": "failure",
+      "surfaces": [
+        "helper"
+      ],
+      "given": "A simulated disk store injecting crashes at every filesystem step during a restore.",
+      "when": "The restore sequence crashes and recovers on restart.",
+      "contrast": "An uninterrupted restore commits the swap marker and boots the restored disk cleanly.",
+      "then": [
+        {
+          "id": "no-half-restored-disk",
+          "check": "Every crash point recovers cleanly to either the pre-restore save or the target checkpoint, never a half-written disk."
+        }
+      ],
+      "at": "engine/src/helper/storage/restore.zig::a crash at every call of a restore leaves the save or the target, never half"
+    },
+    {
+      "id": "restore-refused-preserves-prior-ring-reservations",
+      "kind": "failure",
+      "surfaces": [
+        "helper"
+      ],
+      "given": "A ring-to-matcher bridge whose restore transition is refused.",
+      "when": "The restore attempt fails to open the new count.",
+      "contrast": "An accepted restore drains the ring and advances cleanly to the new count.",
+      "then": [
+        {
+          "id": "old-slots-untouched",
+          "check": "Reserved ring slots from the prior guest stay pinned and intact rather than silently advancing."
+        }
+      ],
+      "at": "engine/src/helper/adapters/ring_matcher_test.zig::a restore refused leaves the old guest's reserved slots pinned before the tail"
+    }
+  ],
   "suggest": {
     "verdict": "take",
     "why": "Putting a computer back to a checkpoint is the plain way back when an agent breaks the machine, and saving first makes the restore itself undoable."
-  },
-  "verdict": "take"
+  }
 }

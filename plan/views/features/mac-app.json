@@ -3,10 +3,10 @@
   "what": "A native Swift Mac app, views only, linked to the Zig client through its C interface. Overview shows a collapsible strip of live blocking asks (such as browser sign-in links with one-shot callbacks) above a branching peer timeline of all computers with a linked, resizable, collapsible History pane below it on the same screen. Opening a computer shows a unified workspace in either Live mode or a clearly non-live Receipt span (selecting a checkpoint or sweeping a span scopes Record, Diff, Network and Traffic to that receipt, including across fork ancestors, with Copy and Export). A single right dock holds live Boundary controls and global Secrets outside any chat. From the app you set up, start, stop, pause, resume and drop computers, copy SSH access, approve browser links, switch network modes and allowed hosts, enter and attach secrets, take and restore checkpoints, and fork from any checkpoint without touching the command line. Extension lenses come after MVP (`panels-from-an-extension`).",
   "needs": [
     "engine-program-and-clients",
-    "mvp-api",
+    "mvp-api-v3",
     "mac-app-language",
     "kinds-look-different",
-    "mac-app-design"
+    "mac-app-design-v3"
   ],
   "keeps": [
     "never-shown-as-a-fact",

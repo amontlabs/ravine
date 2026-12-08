@@ -3,7 +3,7 @@
   "what": "Every MVP feature is reached from the `ravine` command on your Mac through the same client API the Swift app uses. It prints plain text for a person and one JSON line per item with `--json`, and exports a receipt with its record and file diffs so you or a script can inspect it or hand it to an agent. Scoped `ravine` tools inside a computer come after MVP.",
   "needs": [
     "engine-program-and-clients",
-    "mvp-api-v2",
+    "mvp-api-v3",
     "ravine-command-reads-the-app",
     "record-queried-with-ordinary-tools"
   ],

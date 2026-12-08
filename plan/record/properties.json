@@ -9,7 +9,9 @@
     ],
     "at": [
       "engine/sim/matcher_sim.zig",
-      "engine/src/receipts/matcher/scenarios_test.zig"
+      "engine/src/receipts/matcher/scenarios_test.zig",
+      "engine/src/helper/runner/runner_test.zig::B15: register_launch and boundary connection facts feed Matcher and persist opinions",
+      "engine/test/record_reads_test.zig::B17a: receipts.get and receipts.export agree on post-restore stretch with source cutoffs"
     ]
   },
   {

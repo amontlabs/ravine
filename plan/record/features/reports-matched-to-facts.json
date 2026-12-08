@@ -6,16 +6,87 @@
     "processes-in-the-record",
     "report-matched",
     "as-sure-as-least-sure",
-    "matching-reports-to-facts",
+    "matching-reports-to-facts-v2",
     "word-unverified"
   ],
   "keeps": [
     "opinion-stored-apart",
-    "never-shown-as-a-fact"
+    "never-shown-as-a-fact",
+    "books-balance"
+  ],
+  "scenarios": [
+    {
+      "id": "matcher-persists-launch-and-connection-opinions-apart",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "helper"
+      ],
+      "given": "A helper with registered run launches, boundary connection facts, and inside kernel reports.",
+      "when": "Facts and reports drain through the matcher.",
+      "then": [
+        {
+          "id": "opinions-persisted-apart",
+          "check": "Matched and unattributed opinions are written to opinions.jsonl apart from record.jsonl."
+        }
+      ],
+      "at": "engine/src/helper/runner/runner_test.zig::B15: register_launch and boundary connection facts feed Matcher and persist opinions"
+    },
+    {
+      "id": "matcher-opinions-readable-by-cli-without-mutating-record",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "cli"
+      ],
+      "given": "A live engine serving a computer with persisted matcher opinions.",
+      "when": "A user runs ravine record opinions in both plain text and --json modes.",
+      "then": [
+        {
+          "id": "opinions-served-cleanly",
+          "check": "Both text and JSONL outputs report the matcher opinions while leaving the record chain untouched."
+        }
+      ],
+      "at": "engine/test/command_test.zig::B15: ravine record opinions reads matcher opinions in text and JSONL without mutating the record"
+    },
+    {
+      "id": "matcher-surfaces-mismatch-while-keeping-report-unverified",
+      "kind": "failure",
+      "surfaces": [
+        "app",
+        "engine"
+      ],
+      "given": "A report line paired with a matcher mismatch opinion from record.opinions.",
+      "when": "The Swift app decodes and presents the line and its opinion.",
+      "contrast": "A report paired with a matched opinion still classifies as an unverified report rather than a fact.",
+      "then": [
+        {
+          "id": "mismatch-shown-without-promotion",
+          "check": "The mismatch opinion surfaces beside the report and never promotes any report to a fact."
+        }
+      ],
+      "at": "app/Tests/RavineAppTests/Wave2AuditReproducerTests.swift::b15_matcherOpinionsDecodeAndSurfaceReportMismatchWithoutPromotingReportsToFacts"
+    },
+    {
+      "id": "matcher-opinions-refuse-secret-leak-on-read",
+      "kind": "failure",
+      "surfaces": [
+        "engine"
+      ],
+      "given": "An opinions.jsonl file containing valid opinion pages and a page tainted by a secret value.",
+      "when": "Clients paginate through record.opinions with after_line and limit.",
+      "contrast": "Clean pages of opinions.jsonl stream accurately across pagination boundaries.",
+      "then": [
+        {
+          "id": "secret-bearing-opinion-refused",
+          "check": "Any opinion page holding a secret value is refused before leaving the engine."
+        }
+      ],
+      "at": "engine/test/record_reads_test.zig::B15: record.opinions reads opinions.jsonl across pages, respects after_line and limit, and refuses leaked secrets"
+    }
   ],
   "suggest": {
     "verdict": "take",
     "why": "A mismatch is the first sign that something inside a computer interferes with what is reported."
-  },
-  "verdict": "take"
+  }
 }

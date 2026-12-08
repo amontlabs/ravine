@@ -1,6 +1,6 @@
 {
   "name": "Receipts",
-  "what": "Request a core, unopinionated receipt along any causal checkpoint path—from an ancestor checkpoint to a descendant on the same computer (across restores, keeping restore markers) or on a fork derived from it: the file diff between checkpoints (path, kind, and size metadata), the model-call wire facts and provider replies, the hosts reached, bytes sent and dropped packets, and any gap in the record, cut per source by the engine at each checkpoint. The agent program's request contents (user turns, system prompt, tool results) and inside reports (`processes-in-the-record`) are kept apart from facts and clearly marked unverified. Both restore and drop take a checkpoint first. In the Swift Mac app, selecting a causal checkpoint span scopes Record, Diff, Network and Traffic to that receipt (with Copy and Export in Markdown, JSONL or a `.ravine-bundle`-marked bundle, with no secret values), and `ravine` prints and exports the same bytes. Line-level file content diffs come after MVP (`file-content-diffs`).",
+  "what": "Request a core, unopinionated receipt along any causal checkpoint path—from an ancestor checkpoint to a descendant on the same computer (across restores, keeping restore markers) or on a fork derived from it: the file diff between checkpoints (path, kind, and size metadata), the model-call wire facts and provider replies, the hosts reached, bytes sent and dropped packets, and any gap in the record, cut per source by the engine at each checkpoint. The agent program's request account (turn counts, tool-result ids and sizes, and conversation tags) and inside reports (`processes-in-the-record`) are kept apart from facts and clearly marked unverified. Both restore and drop take a checkpoint first. In the Swift Mac app, selecting a causal checkpoint span scopes Record, Diff, Network and Traffic to that receipt (with Copy and Export in Markdown, JSONL or a `.ravine-bundle`-marked bundle, with no secret values), and `ravine` prints and exports the same bytes. Line-level file content diffs come after MVP (`file-content-diffs`).",
   "needs": [
     "ravine-command",
     "mac-app",
@@ -17,11 +17,82 @@
   ],
   "keeps": [
     "never-shown-as-a-fact",
-    "books-balance"
+    "books-balance",
+    "secret-never-written-down"
+  ],
+  "scenarios": [
+    {
+      "id": "receipts-get-and-export-agree-across-post-restore-stretch",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "cli"
+      ],
+      "given": "A computer that took checkpoints, restored to an earlier checkpoint, and recorded new work with per-source cutoffs.",
+      "when": "The client fetches the post-restore span via both receipts.get and receipts.export.",
+      "then": [
+        {
+          "id": "get-matches-export",
+          "check": "Both APIs return the same causal stretch and source cutoffs while keeping restore markers intact."
+        }
+      ],
+      "at": "engine/test/record_reads_test.zig::B17a: receipts.get and receipts.export agree on post-restore stretch with source cutoffs"
+    },
+    {
+      "id": "receipts-diff-supports-sibling-branches-and-forks",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "app"
+      ],
+      "given": "Checkpoints spanning a restore branch and a forked child computer.",
+      "when": "The client requests checkpoints.diff across sibling branches and across parent-to-fork checkpoints.",
+      "then": [
+        {
+          "id": "cross-fork-and-sibling-diffs",
+          "check": "checkpoints.diff computes accurate path, kind, and size diffs across both sibling branches and forks."
+        }
+      ],
+      "at": "engine/test/record_reads_test.zig::B17b: checkpoints.diff compares sibling branches after restore and checkpoints across forks"
+    },
+    {
+      "id": "receipts-export-isolates-all-gap-kinds-apart-from-facts",
+      "kind": "failure",
+      "surfaces": [
+        "engine",
+        "cli"
+      ],
+      "given": "A receipt span containing ordinary facts alongside gap, disk_gap, and silence outside gap lines.",
+      "when": "The receipt exporter renders Markdown and JSONL output.",
+      "contrast": "A span without gaps exports clean fact and report sections with zero gap entries.",
+      "then": [
+        {
+          "id": "all-gaps-in-gaps-section",
+          "check": "gap, disk_gap, and silence lines all appear in the Gaps section rather than silently dropping or mixing into facts."
+        }
+      ],
+      "at": "engine/src/receipts/export.zig::B9: receipt export places gap, disk_gap, and silence in gaps section"
+    },
+    {
+      "id": "receipts-refuse-export-when-secret-value-detected",
+      "kind": "failure",
+      "surfaces": [
+        "engine"
+      ],
+      "given": "A record page or receipt span tainted with a boundary secret value.",
+      "when": "A client queries or exports the affected receipt.",
+      "contrast": "Clean receipts containing no secret values export byte-identically across Markdown, JSONL, and bundle formats.",
+      "then": [
+        {
+          "id": "tainted-receipt-refused",
+          "check": "The engine refuses the secret-bearing page or receipt while still serving unaffected receipts."
+        }
+      ],
+      "at": "engine/test/record_reads_test.zig::a page or a receipt that holds a secret's value is refused, and the others are handed out"
+    }
   ],
   "suggest": {
     "verdict": "take",
     "why": "Every checkpoint span — including from an ancestor checkpoint to a fork — produces one unopinionated, exportable core record and diff that people, agents and extensions can read."
-  },
-  "verdict": "take"
+  }
 }

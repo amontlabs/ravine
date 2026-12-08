@@ -13,9 +13,9 @@
     "engine-inputs",
     "numbered-events",
     "call-ids",
-    "who-can-call-the-engine",
+    "who-can-call-the-engine-v2",
     "formats-carry-versions",
-    "mvp-api"
+    "mvp-api-v3"
   ],
   "keeps": [
     "app-shows-only-real-states",

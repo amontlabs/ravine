@@ -3,11 +3,87 @@
   "what": "When an agent program or an MCP server in a computer starts a sign-in, the page opens in the browser on your Mac, with your yes. The answer the provider sends to localhost reaches the program in the computer.",
   "needs": [
     "agent-programs-reach-every-computer",
-    "login-handling"
+    "login-handling",
+    "link-channel-rule"
+  ],
+  "keeps": [
+    "secret-never-written-down"
+  ],
+  "scenarios": [
+    {
+      "id": "signin-bindfirst-holds-port-before-browser-opens",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "helper",
+        "guest"
+      ],
+      "given": "A program inside a computer sends an HTTPS sign-in link with a loopback redirect URL.",
+      "when": "The user approves opening the link on the Mac.",
+      "then": [
+        {
+          "id": "port-bound-first",
+          "check": "Ravine binds the one-shot loopback callback listener on the Mac before launching the browser."
+        }
+      ],
+      "at": "engine/src/helper/signin/signin_test.zig::BindFirst: the browser gets the link only once the port is held"
+    },
+    {
+      "id": "signin-forwards-single-callback-to-guest",
+      "kind": "use",
+      "surfaces": [
+        "helper",
+        "guest"
+      ],
+      "given": "An open one-shot loopback callback listener waiting for a provider redirect.",
+      "when": "The browser delivers the matching HTTP callback request to localhost.",
+      "then": [
+        {
+          "id": "callback-streamed-to-guest",
+          "check": "The callback request forwards whole to the guest program, streams the reply back, and spends the one-shot port."
+        }
+      ],
+      "at": "engine/src/helper/signin/listener_test.zig::a callback is forwarded whole, its reply streamed back, and the port reported bare"
+    },
+    {
+      "id": "signin-refuses-mismatched-state-callback",
+      "kind": "failure",
+      "surfaces": [
+        "helper",
+        "guest"
+      ],
+      "given": "An active sign-in callback listener bound for one link's state parameter.",
+      "when": "A request arrives with another link's state value before the matching callback.",
+      "contrast": "A callback carrying the expected state forwards once to the guest that requested the sign-in.",
+      "then": [
+        {
+          "id": "wrong-state-refused",
+          "check": "The mismatched request is refused without consuming the one-shot forward."
+        }
+      ],
+      "at": "engine/src/helper/signin/listener_test.zig::CodeStaysInItsComputer: another link's state is refused, and the callback goes to its own"
+    },
+    {
+      "id": "signin-drops-links-containing-secret-values",
+      "kind": "failure",
+      "surfaces": [
+        "engine",
+        "helper"
+      ],
+      "given": "An engine holding a boundary secret and a computer requesting a sign-in link.",
+      "when": "The guest submits a URL containing a percent-encoded copy of a secret value.",
+      "contrast": "A valid HTTPS sign-in link containing no secret value is accepted and shown to the user for approval.",
+      "then": [
+        {
+          "id": "secret-link-dropped",
+          "check": "The link is dropped and never written to engine state, events, or the record."
+        }
+      ],
+      "at": "engine/test/persistence_test.zig::a value percent-encoded in a URL a program asked to open is never kept"
+    }
   ],
   "suggest": {
     "verdict": "take",
     "why": "Without it, an OAuth sign-in inside a headless Linux computer never finishes cleanly, and Ravine never touches or stores the subscription credential."
-  },
-  "verdict": "take"
+  }
 }

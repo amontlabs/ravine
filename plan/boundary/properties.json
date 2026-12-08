@@ -5,6 +5,11 @@
     "kind": "safety",
     "check": [
       "live check"
+    ],
+    "at": [
+      "engine/src/helper/boundary/relay.zig::an open computer records the address it dials as a fact, apart from the name claimed",
+      "engine/src/helper/adapters/decoders_adapter.zig::each format's request is routed, read and written as lines, the account apart from the facts",
+      "engine/src/helper/adapters/decoders_adapter.zig::a reply is read as JSON, as events and as WebSocket messages"
     ]
   },
   {
@@ -21,6 +26,11 @@
     "kind": "safety",
     "check": [
       "simulator"
+    ],
+    "at": [
+      "engine/src/helper/boundary/relay.zig::B4: UDP and ICMP handoff notifications record denied-attempt facts",
+      "engine/src/helper/boundary/relay.zig::B4: open mode passes non-TLS TCP connections unread while limited mode refuses them",
+      "engine/src/helper/boundary/relay.zig::B20h: an open computer's unparseable model request fails closed before reaching the host"
     ]
   },
   {
@@ -31,6 +41,8 @@
       "hostile test"
     ],
     "at": [
+      "engine/test/driver_contract_test.zig::secret placeholder non-overlap contract (B1 fixed)",
+      "engine/src/helper/runner/runner_test.zig::B2: env.sock exposes placeholder env vars on vsock 2204 without leaking secret values",
       "engine/src/helper/boundary/test/track5_ported_test.zig",
       "engine/src/helper/boundary/test/wave3d_test.zig",
       "engine/src/helper/boundary/test/wave5f_test.zig",
@@ -45,7 +57,9 @@
       "hostile test"
     ],
     "at": [
-      "engine/test/auth_hostile.zig",
+      "engine/test/auth_hostile.zig::a secret's value is in no file, snapshot, event, record line or export",
+      "engine/test/persistence_test.zig::a value percent-encoded in a URL a program asked to open is never kept",
+      "engine/test/record_reads_test.zig::a page or a receipt that holds a secret's value is refused, and the others are handed out",
       "engine/src/helper/boundary/test/track5_ported_test.zig",
       "engine/src/helper/boundary/record.zig",
       "engine/test/record_stream_test.zig",
@@ -60,7 +74,8 @@
       "test"
     ],
     "at": [
-      "engine/src/helper/boundary/swap.zig"
+      "engine/src/helper/boundary/swap.zig::a named header: the value goes in, every other byte stays",
+      "engine/src/helper/boundary/swap.zig::another host, another computer, another place: forwarded as it is and noted"
     ]
   }
 ]

@@ -11,11 +11,96 @@
     "what-a-report-carries",
     "line-never-mixes",
     "record-file-format",
-    "record-path-and-core"
+    "record-path-and-core",
+    "kinds-of-lines",
+    "sources-number-their-lines-v2"
+  ],
+  "keeps": [
+    "old-records-stay-readable",
+    "lines-bypass-the-core",
+    "report-never-stored-as-fact",
+    "secret-never-written-down"
+  ],
+  "scenarios": [
+    {
+      "id": "record-streams-facts-reports-and-gaps-outside-core",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "helper"
+      ],
+      "given": "A live engine recorder listening on record.sock beside a computer helper.",
+      "when": "The helper streams outside facts, inside reports, gaps, and checkpoint cutoffs over record.sock.",
+      "then": [
+        {
+          "id": "epistemic-origin-preserved",
+          "check": "Each line carries its time, computer, source, and fact-or-report mark stamped by the recorder."
+        },
+        {
+          "id": "secret-values-scrubbed",
+          "check": "Any secret value arriving in a record line is redacted before writing to disk."
+        }
+      ],
+      "at": "engine/test/record_stream_test.zig::a helper's lines reach the record over record.sock: facts, reports, gaps, a secret's value replaced, cutoffs, receipts and hosts"
+    },
+    {
+      "id": "record-paged-queries-match-whole-record",
+      "kind": "use",
+      "surfaces": [
+        "engine"
+      ],
+      "given": "A computer record spanning multiple indexed blocks on disk.",
+      "when": "Clients query the record page by page through the engine API.",
+      "then": [
+        {
+          "id": "pages-match-full-scan",
+          "check": "Concatenating all paged responses matches reading the whole hash-chained record in order."
+        }
+      ],
+      "at": "engine/test/record_reads_test.zig::every page of a record the engine hands out is the page a reading of the whole record gives"
+    },
+    {
+      "id": "record-logs-gap-on-unclosed-source-and-refuses-spoofed-origin",
+      "kind": "failure",
+      "surfaces": [
+        "engine",
+        "helper"
+      ],
+      "given": "A recorder serving helper streams on record.sock.",
+      "when": "A source disconnects without sending its final count, or a frame claims no computer or the recorder source.",
+      "contrast": "A valid helper source that sends its final count closes cleanly with zero gaps.",
+      "then": [
+        {
+          "id": "unclosed-source-emits-gap",
+          "check": "An abrupt source disconnect leaves an explicit gap line of unknown size."
+        },
+        {
+          "id": "spoofed-frame-refused",
+          "check": "Frames claiming no computer or impersonating the recorder are refused."
+        }
+      ],
+      "at": "engine/test/record_stream_test.zig::a source whose process ends without its final number leaves a gap of unknown size; a frame of no computer, or as the recorder, is refused"
+    },
+    {
+      "id": "record-refuses-tampered-hash-chained-blocks",
+      "kind": "failure",
+      "surfaces": [
+        "engine"
+      ],
+      "given": "A committed hash-chained computer record on disk.",
+      "when": "Bytes inside a recorded block are modified or truncated after commit.",
+      "contrast": "Untampered blocks read cleanly and pass hash-chain verification.",
+      "then": [
+        {
+          "id": "tampered-block-refused",
+          "check": "Readers refuse the damaged block rather than serving altered record lines."
+        }
+      ],
+      "at": "engine/src/recorder/recorder.zig::a block whose bytes changed or were cut is refused to its readers, and so is a record written again whole"
+    }
   ],
   "suggest": {
     "verdict": "take",
     "why": "The outside record is the core of Ravine, and receipts, diffs and model calls all write to and read from it."
-  },
-  "verdict": "take"
+  }
 }

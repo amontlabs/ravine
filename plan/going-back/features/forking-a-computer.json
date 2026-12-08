@@ -6,17 +6,86 @@
     "checkpoints-taken-on-their-own",
     "fork-from-the-moment",
     "when-a-fork-is-made",
-    "whole-computer-grain",
+    "whole-computer-grain-v2",
     "login-handling",
     "fork-shares-disk-blocks-v2",
     "checkpoint-per-system-v2"
   ],
   "keeps": [
-    "grant-needs-a-fact-or-you"
+    "grant-needs-a-fact-or-you",
+    "nothing-shared-from-your-device"
+  ],
+  "scenarios": [
+    {
+      "id": "fork-replays-journal-punches-free-blocks-and-scrubs-tokens",
+      "kind": "use",
+      "surfaces": [
+        "helper"
+      ],
+      "given": "A parent ext4 disk image containing an active journal, freed blocks, host keys, and rotating login tokens.",
+      "when": "Ravine scrubs the cloned fork disk before first boot.",
+      "then": [
+        {
+          "id": "journal-replayed-and-scrubbed",
+          "check": "The ext4 journal replays, freed blocks are punched, and host keys and login tokens are removed before boot."
+        }
+      ],
+      "at": "engine/src/helper/storage/scrub.zig::the scrub replays the journal, punches free blocks and overwrites tokens"
+    },
+    {
+      "id": "fork-of-running-computer-matches-stopped-scrub-and-fork-id",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "helper"
+      ],
+      "given": "A running computer with login tokens on disk.",
+      "when": "The helper forks the running computer from a checkpoint.",
+      "then": [
+        {
+          "id": "running-fork-scrubbed",
+          "check": "The live fork removes every login token that a stopped-source fork removes and leaves the parent untouched."
+        }
+      ],
+      "at": "engine/src/helper/runner/runner_test.zig::a fork of a running computer is scrubbed of every login token a fork of a stopped one is"
+    },
+    {
+      "id": "fork-fails-closed-on-damaged-journal",
+      "kind": "failure",
+      "surfaces": [
+        "helper"
+      ],
+      "given": "A fork disk image whose ext4 journal replays a corrupt superblock.",
+      "when": "The fork scrub runs before booting the fork.",
+      "contrast": "A valid ext4 disk image passes scrub with intact checksums and boots with fresh host keys.",
+      "then": [
+        {
+          "id": "scrub-fails-closed",
+          "check": "The scrub refuses the damaged image and releases all allocated resources once."
+        }
+      ],
+      "at": "engine/src/helper/storage/scrub.zig::a journal that replays a broken superblock fails the scrub, and frees what it held once"
+    },
+    {
+      "id": "fork-failure-cleans-up-staged-disk",
+      "kind": "failure",
+      "surfaces": [
+        "helper"
+      ],
+      "given": "A fork operation that encounters an error after renaming its staged disk image.",
+      "when": "The fork step aborts.",
+      "contrast": "A successful fork commits its disk image inside the fork computer's folder.",
+      "then": [
+        {
+          "id": "no-orphan-fork-disk",
+          "check": "No half-made fork disk remains on disk after the failed fork."
+        }
+      ],
+      "at": "engine/src/helper/storage/fork.zig::a fork that fails after its rename leaves no made disk"
+    }
   ],
   "suggest": {
     "verdict": "take",
     "why": "A fork is how an agent tries something risky without touching its source computer, which `the-shape` names as one of the reasons for Ravine."
-  },
-  "verdict": "take"
+  }
 }

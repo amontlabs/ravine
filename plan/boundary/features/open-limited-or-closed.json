@@ -4,7 +4,7 @@
   "needs": [
     "computers-linux-main-on-a-mac",
     "network-stack-v2",
-    "network-modes-v2",
+    "network-modes-v3",
     "tools-the-provider-runs",
     "foreign-credential-on-a-secret-host",
     "network-policy-by-the-user",
@@ -13,9 +13,89 @@
     "security-framing",
     "where-limits-are-set"
   ],
+  "keeps": [
+    "nothing-inside-reaches-the-stack",
+    "denied-attempts-are-recorded",
+    "record-shows-what-was-sent"
+  ],
+  "scenarios": [
+    {
+      "id": "boundary-open-passes-non-tls-and-limited-refuses",
+      "kind": "use",
+      "surfaces": [
+        "helper",
+        "boundary"
+      ],
+      "given": "A computer connected through Ravine's outbound handoff relay.",
+      "when": "A plain non-TLS TCP connection is attempted in open mode and then in limited mode.",
+      "then": [
+        {
+          "id": "open-passes-unread",
+          "check": "In open mode, non-TLS TCP connects and relays unread while recording connection facts."
+        },
+        {
+          "id": "limited-refuses-non-tls",
+          "check": "In limited mode, the non-TLS connection is refused with a no-tls-hello denied fact."
+        }
+      ],
+      "at": "engine/src/helper/boundary/relay.zig::B4: open mode passes non-TLS TCP connections unread while limited mode refuses them"
+    },
+    {
+      "id": "boundary-narrowing-cuts-live-connections-before-ack",
+      "kind": "use",
+      "surfaces": [
+        "helper",
+        "boundary"
+      ],
+      "given": "A computer with live outbound connections open through the boundary relay.",
+      "when": "The user narrows the network policy to close or revoke an active host.",
+      "then": [
+        {
+          "id": "live-connections-cut",
+          "check": "Every connection no longer allowed by the new policy is cut before the policy narrowing acknowledges."
+        }
+      ],
+      "at": "engine/src/helper/boundary/relay.zig::a narrowing cuts every live connection it no longer allows before it is acknowledged"
+    },
+    {
+      "id": "boundary-records-udp-and-icmp-denials-as-facts",
+      "kind": "failure",
+      "surfaces": [
+        "helper",
+        "boundary"
+      ],
+      "given": "A computer in open mode attempting outbound UDP and ICMP traffic dropped by gvproxy.",
+      "when": "gvproxy notifies the boundary handoff socket of the refused UDP and ICMP attempts.",
+      "contrast": "Allowed TCP connections through the same handoff socket connect to the upstream host.",
+      "then": [
+        {
+          "id": "udp-and-icmp-logged-as-facts",
+          "check": "Both denied attempts are recorded outside as refused host_reached facts naming destination address and reason."
+        }
+      ],
+      "at": "engine/src/helper/boundary/relay.zig::B4: UDP and ICMP handoff notifications record denied-attempt facts"
+    },
+    {
+      "id": "boundary-denies-control-api-and-unopened-gateway-ports",
+      "kind": "failure",
+      "surfaces": [
+        "helper",
+        "boundary"
+      ],
+      "given": "A guest running behind gvproxy under open, limited, or closed policy.",
+      "when": "Guest traffic probes gvproxy's control API or unopened gateway and host ports.",
+      "contrast": "Allowed DNS queries on gateway port 53 succeed when enabled by policy.",
+      "then": [
+        {
+          "id": "gateway-and-control-unreachable",
+          "check": "No control API or unopened gateway port is reachable under any network mode."
+        }
+      ],
+      "at": "engine/src/helper/daemon/gvproxy.zig::hostile: nothing inside reaches a control API or an unopened gateway port under any policy"
+    }
+  ],
   "suggest": {
     "verdict": "take",
     "why": "Every other limit and observation at the edge of a computer stands on owning the network boundary."
-  },
-  "verdict": "take"
+  }
 }

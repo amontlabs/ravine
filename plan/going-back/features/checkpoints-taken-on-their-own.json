@@ -5,14 +5,81 @@
     "computers-linux-main-on-a-mac",
     "record-of-a-computer",
     "automatic-checkpoints",
-    "whole-computer-grain",
+    "whole-computer-grain-v2",
     "git-words",
-    "fork-shares-disk-blocks",
-    "checkpoint-per-system"
+    "fork-shares-disk-blocks-v2",
+    "checkpoint-per-system-v2"
+  ],
+  "scenarios": [
+    {
+      "id": "checkpoint-cbw-preserves-exact-disk-moment",
+      "kind": "use",
+      "surfaces": [
+        "helper"
+      ],
+      "given": "A running disk store with copy-before-write deltas enabled.",
+      "when": "A checkpoint is taken and subsequent batches overwrite and flush disk blocks.",
+      "then": [
+        {
+          "id": "checkpoint-immutable",
+          "check": "Reading the saved checkpoint yields the disk bytes from that moment after later writes land."
+        }
+      ],
+      "at": "engine/src/helper/storage/delta.zig::a checkpoint holds the disk at its moment, through a batch and its flush"
+    },
+    {
+      "id": "checkpoint-automatic-before-restore-and-before-drop-triggers",
+      "kind": "use",
+      "surfaces": [
+        "engine"
+      ],
+      "given": "A computer with manual checkpoints that is restored and later dropped.",
+      "when": "The client lists checkpoints through checkpoints.list.",
+      "then": [
+        {
+          "id": "triggers-reported",
+          "check": "Checkpoints carry their recorded asked, before_restore, and before_drop triggers."
+        }
+      ],
+      "at": "engine/test/record_reads_test.zig::B18a: checkpoints.list returns real before_restore and before_drop triggers"
+    },
+    {
+      "id": "checkpoint-pauses-on-full-disk-without-corrupting-delta",
+      "kind": "failure",
+      "surfaces": [
+        "helper"
+      ],
+      "given": "A disk volume with no remaining space for copy-before-write delta storage.",
+      "when": "The guest issues a write against a checkpointed block.",
+      "contrast": "When space is available, copy-before-write writes the original block into the delta and lets the write land.",
+      "then": [
+        {
+          "id": "write-fails-and-pauses",
+          "check": "The write fails closed, marks nothing copied, and pauses the computer while keeping prior checkpoints intact."
+        }
+      ],
+      "at": "engine/src/helper/storage/delta.zig::a full volume fails the change, marks nothing copied and pauses"
+    },
+    {
+      "id": "checkpoint-failed-or-in-flight-never-restored-or-forked",
+      "kind": "failure",
+      "surfaces": [
+        "engine"
+      ],
+      "given": "An engine tracking a checkpoint that failed or has not yet finished.",
+      "when": "A caller tries to restore or fork from that checkpoint ID.",
+      "contrast": "A completed checkpoint is accepted for restore and fork.",
+      "then": [
+        {
+          "id": "incomplete-checkpoint-refused",
+          "check": "Both restore and fork refuse any checkpoint that did not finish cleanly."
+        }
+      ],
+      "at": "engine/src/core_test.zig::a checkpoint that failed or is still being made is never restored or forked"
+    }
   ],
   "suggest": {
     "verdict": "take",
     "why": "It is the way back `the-shape` promises, and both restore and outside file diffs stand on it."
-  },
-  "verdict": "take"
+  }
 }

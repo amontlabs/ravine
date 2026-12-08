@@ -7,9 +7,87 @@
     "full-access-inside",
     "computer-reached-over-ssh"
   ],
+  "keeps": [
+    "nothing-shared-from-your-device"
+  ],
+  "scenarios": [
+    {
+      "id": "ssh-install-adds-include-first-and-uninstalls",
+      "kind": "use",
+      "surfaces": [
+        "cli",
+        "engine"
+      ],
+      "given": "A user SSH config file on macOS.",
+      "when": "The user runs ravine ssh-install and later ravine ssh-install --uninstall.",
+      "then": [
+        {
+          "id": "include-placed-first",
+          "check": "Ravine's Include line is inserted before existing user SSH settings and stays idempotent on repeat runs."
+        },
+        {
+          "id": "uninstall-removes-cleanly",
+          "check": "Running --uninstall removes Ravine's Include line while preserving every other line."
+        }
+      ],
+      "at": "engine/src/command/ssh_install.zig::B12: ravine ssh-install installs Include first, is idempotent, and --uninstall removes it"
+    },
+    {
+      "id": "ssh-proxy-passes-allowed-connection-descriptor",
+      "kind": "use",
+      "surfaces": [
+        "cli",
+        "helper"
+      ],
+      "given": "An SSH client connecting through Ravine's managed entry with ProxyUseFdpass enabled.",
+      "when": "ravine proxy validates the effective SSH settings and hands off the computer socket.",
+      "then": [
+        {
+          "id": "fd-handed-to-ssh",
+          "check": "The proxy passes the connected computer socket descriptor to ssh cleanly."
+        }
+      ],
+      "at": "engine/src/ssh/proxy.zig::an allowed connection hands its socket to ssh with the descriptor passed"
+    },
+    {
+      "id": "ssh-guard-refuses-agent-and-port-forwarding",
+      "kind": "failure",
+      "surfaces": [
+        "cli",
+        "helper"
+      ],
+      "given": "An SSH invocation targeting a Ravine computer with agent forwarding, X11, remote forwards, tunnels, or shared connections turned on.",
+      "when": "The SSH guard inspects effective options from ssh -G.",
+      "contrast": "A plain SSH connection using Ravine's managed entry with forwarding off passes the guard.",
+      "then": [
+        {
+          "id": "forwarding-refused",
+          "check": "Every forwarding or sharing option is refused before connecting to the computer."
+        }
+      ],
+      "at": "engine/src/ssh/guard.zig::live: the agent, X11, remote forwards, tunnels and shared connections are refused"
+    },
+    {
+      "id": "ssh-refuses-alias-collision-with-user-config",
+      "kind": "failure",
+      "surfaces": [
+        "engine",
+        "helper"
+      ],
+      "given": "A user ~/.ssh/config that already defines a Host stanza with the same name as a Ravine computer.",
+      "when": "HelperDriver refreshes the managed SSH entries file.",
+      "contrast": "Refreshing managed entries when no user Host stanza collides writes the entry cleanly.",
+      "then": [
+        {
+          "id": "collision-detected",
+          "check": "writeSsh detects the alias collision against user_ssh_config instead of silently shadowing the user's entry."
+        }
+      ],
+      "at": "engine/src/drivers/helper_test.zig::B12: writeSsh checks user_ssh_config for AliasCollision before overwriting managed entries"
+    }
+  ],
   "suggest": {
     "verdict": "take",
     "why": "Forks come and go too often to be added to SSH by hand, and every tool that works on another machine reads these settings."
-  },
-  "verdict": "take"
+  }
 }
