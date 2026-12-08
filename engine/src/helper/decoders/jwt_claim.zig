@@ -171,7 +171,10 @@ pub const Reader = struct {
         const n = r.buf_len;
         r.buf_len = 0;
         var inner: Inner(@TypeOf(sink)) = .{ .sink = sink, .depth = r.depth, .first = r.first, .failure = null };
-        r.tok.feed(r.buf[0..n], &inner) catch |err| return r.fail(err);
+        // A part that is no object, or too deep, fails at an event before any byte the
+        // tokenizer refuses after it in the same bytes: the first failure is the one given, as
+        // it is when the bytes come one by one.
+        r.tok.feed(r.buf[0..n], &inner) catch |err| return r.fail(inner.failure orelse err);
         r.depth = inner.depth;
         r.first = inner.first;
         if (inner.failure) |err| return r.fail(err);
@@ -215,7 +218,7 @@ pub const Reader = struct {
         try r.drain(sink);
         if (r.utf8.need != 0) return r.fail(error.Malformed);
         var inner: Inner(@TypeOf(sink)) = .{ .sink = sink, .depth = r.depth, .first = r.first, .failure = null };
-        r.tok.finish(&inner) catch |err| return r.fail(err);
+        r.tok.finish(&inner) catch |err| return r.fail(inner.failure orelse err);
         if (inner.failure) |err| return r.fail(err);
         r.lone_halves +|= r.tok.lone_halves;
         r.tok = .{};
@@ -388,6 +391,18 @@ test "a token that is not canonical, not three segments or not objects fails clo
             defer log.deinit();
             try testing.expectError(case[1], readAll(case[0], size, &log));
         }
+    }
+}
+
+test "a part that is no object fails as no object, whatever the tokenizer refuses after it" {
+    // The header `":"s"}`: a string first, then a byte no JSON document takes. Found by the
+    // fuzz target, which read it whole as `Syntax` and in pieces as `Malformed`.
+    var buf: [256]u8 = undefined;
+    const t = token(&buf, "\":\"s\"}", "{}", "c2ln");
+    for ([_]usize{ 0, 1, 2, 3 }) |size| {
+        var log: events.Log = .{};
+        defer log.deinit();
+        try testing.expectError(error.Malformed, readAll(t, size, &log));
     }
 }
 

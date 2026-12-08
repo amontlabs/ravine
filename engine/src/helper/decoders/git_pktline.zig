@@ -157,8 +157,9 @@ pub const Reader = struct {
                 .payload => {
                     r.left -= 1;
                     const eol = r.left == 0;
-                    if (c == '\n') {
-                        if (!eol) return r.fail(error.Malformed);
+                    // A line feed ends a line at its packet's end only; anywhere else it is a
+                    // control byte, which every part of a line refuses.
+                    if (c == '\n' and eol) {
                         try r.lineEnds(bytes, run, i, sink);
                     } else {
                         r.byte(c, bytes, &run, i, sink) catch |err| {
@@ -489,6 +490,24 @@ test "what breaks the grammar fails closed" {
     // Once failed, the reader stays failed.
     try testing.expectError(error.Malformed, r.feed("0000", &log));
     try testing.expectError(error.Malformed, r.finish());
+}
+
+test "a line that breaks inside a capability fails after the same events, however it is cut" {
+    // Found by the fuzz target: a line feed before the packet's end, inside a capability, failed
+    // read whole before the capability's first byte was given, and read in pieces after it.
+    var b: [256]u8 = undefined;
+    const line = try pkt(&b, "want " ++ one ++ " \xe0\nx");
+    var whole: events.Log = .{};
+    defer whole.deinit();
+    var r: Reader = .{};
+    try testing.expectError(error.Malformed, r.feed(line, &whole));
+    for ([_]usize{ 1, 2, 3 }) |size| {
+        var pieces: events.Log = .{};
+        defer pieces.deinit();
+        var r2: Reader = .{};
+        try testing.expectError(error.Malformed, events.feedIn(&r2, line, size, &pieces));
+        try testing.expectEqualStrings(whole.text(), pieces.text());
+    }
 }
 
 test "a packet of the longest length is read, one byte longer is refused" {
