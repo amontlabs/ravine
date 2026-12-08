@@ -83,7 +83,7 @@ To prepare the Linux VM kernel, `libkrun`, `gvproxy` and Ubuntu arm64 base image
 | [`tools/`](tools/) | `plan` CLI, Workshop GitHub tooling, design sync, TLC wrapper and CI checks |
 | [`research/`](research/README.md) | Dated engineering reports, TLA+ trial logs, audits and prototypes cited by the plan |
 
-Follow what is [built](https://ravine.amontlabs.com/workshop#built), [planned](https://ravine.amontlabs.com/workshop#proposed), and [checked properties & open decisions](https://ravine.amontlabs.com/workshop#technical) in the Workshop (signed-in visitors can upvote, comment and propose ideas). Earlier code is archived at tag `legacy-2026-11-16` (`legacy` branch) and the earlier plan at `plan-2026-11-18`.
+Follow what is [built](https://ravine.amontlabs.com/workshop#built), [planned](https://ravine.amontlabs.com/workshop#proposed), and [checked properties & open decisions](https://ravine.amontlabs.com/workshop#technical) in the Workshop (signed-in visitors can upvote, comment and propose ideas).
 
 ## Security & license
 

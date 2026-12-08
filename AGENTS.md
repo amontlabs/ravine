@@ -25,13 +25,6 @@ of the features built so far.
 
 Other work does not need them.
 
-- The old code stays outside this tree. It is frozen at the tag `legacy-2026-11-16` of this
-  repository and is not checked out: `git show legacy-2026-11-16:<path>` prints one file, and
-  `git grep <text> legacy-2026-11-16` searches it. It is read only when needed, through a fresh
-  agent dedicated to that lookup, which brings back only what is relevant.
-- Work on MicroSandbox or libkrun itself (a bug we found, an upstream PR) happens in
-  `~/code/projects/msb-upstream`. Read its `AGENTS.md` first; other work does not need it.
-
 Use Node.js 26.
 
 ## Context
@@ -74,5 +67,5 @@ Rules for every agent. Orchestrator: also read .atelier/rules/ORCHESTRATOR.md. W
 - A doc that no longer describes the code is deleted, not moved to an archive.
 - No time estimates and no plans built from dates.
 - Every non-merge commit uses Conventional Commits (`<type>(<scope>): <description>` or `<type>: <description>`) with the standard types (`feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `style`, `revert`); plan entries use `docs(plan):` (`plan take`/`drop` commits `docs(plan): owner|agents take|drop <id>`) and research uses `docs(research):`.
-- Agents may push to this repository's remote. The old history stays on the branch `legacy`.
+- Agents may push to this repository's remote.
 <!-- atelier:end -->
