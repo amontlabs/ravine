@@ -77,6 +77,10 @@ public enum UserText {
     public static let attachInvalidEnvVar =
         "Name the variable with capital letters, digits and _, not starting with a digit. Nothing was changed."
     public static let attachEnvVarTaken = "Another secret on this computer uses this variable. Nothing was changed."
+    public static let attachSecretChangeUnderWay =
+        "A secret is still being attached, detached or deleted. Wait for it to finish, then try again. Nothing was changed."
+    public static let attachAttachmentsFull =
+        "Ravine holds as many attached secrets as it can. Detach one, then try again. Nothing was changed."
     public static let exportWritten = "Receipt exported."
     public static let exportCopied = "Receipt copied."
     public static let exportPathNotAbsolute = "Choose a full path for the export, starting with /."
@@ -106,7 +110,7 @@ public enum UserText {
             notConnected, notConnectedForAction, otherHistory, connectionReplacedForAction, unknownActionOutcome,
             secretValueInUse,
             attachUnknownSecret, attachUnknownComputer, attachComputerBusy, attachAlreadyAttached, attachInvalidEnvVar,
-            attachEnvVarTaken,
+            attachEnvVarTaken, attachSecretChangeUnderWay, attachAttachmentsFull,
             exportWritten, exportCopied,
             exportPathNotAbsolute, exportPathGoesUp, exportFolderMissing, exportFileIsLink,
             placeholderReady(name: "github"), placeholderReady(name: nil),

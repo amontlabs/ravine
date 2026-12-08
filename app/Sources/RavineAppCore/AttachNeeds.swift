@@ -58,6 +58,12 @@ public enum AttachRefusal: Equatable, Sendable, CaseIterable {
     case invalidEnvVar
     /// Another secret is read under the same variable on the computer.
     case envVarTaken
+    /// A secret is being attached to or detached from the computer, or a secret is being
+    /// deleted: the change may be one of this secret or of this variable.
+    case secretChangeUnderWay
+    /// The attachments and the attaches under way fill the engine's table
+    /// (`AttachNeeds.attachmentsMax`).
+    case attachmentsFull
 
     public var text: String {
         switch self {
@@ -67,11 +73,17 @@ public enum AttachRefusal: Equatable, Sendable, CaseIterable {
         case .alreadyAttached: UserText.attachAlreadyAttached
         case .invalidEnvVar: UserText.attachInvalidEnvVar
         case .envVarTaken: UserText.attachEnvVarTaken
+        case .secretChangeUnderWay: UserText.attachSecretChangeUnderWay
+        case .attachmentsFull: UserText.attachAttachmentsFull
         }
     }
 }
 
 extension AttachNeeds {
+    /// How many attachments the engine holds, with the attaches under way counted among them:
+    /// `limits.secret_attachments` of the `prod` profile in `engine/src/core/limits.zig`.
+    public static let attachmentsMax = 256
+
     /// The longest variable the engine takes, in bytes (`api.EnvVar`).
     public static let envVarMax = 63
 
@@ -94,10 +106,25 @@ extension AttachNeeds {
         guard projection.secrets.contains(where: { $0.id == secret }) else { return .unknownSecret }
         guard let row = projection.computer(computer) else { return .unknownComputer }
         if row.state == .settingUp || row.state == .dropping { return .computerBusy }
+        // The engine refuses an attach that races an attach or detach of this secret or this
+        // variable on the computer, or a deletion of this secret (`pendingSecret`). An operation
+        // row names its computer and kind only, so any of them that could be one is waited for.
+        if projection.operations.contains(where: {
+            switch $0.kind {
+            case .attachSecret, .detachSecret: $0.computer == computer
+            case .deleteSecret: true
+            default: false
+            }
+        }) {
+            return .secretChangeUnderWay
+        }
         let here = projection.attachments.filter { $0.computer == computer }
         if here.contains(where: { $0.secret == secret }) { return .alreadyAttached }
         guard validEnvVar(envVar) else { return .invalidEnvVar }
         if here.contains(where: { $0.envVar == envVar }) { return .envVarTaken }
+        // Attaches under way, on every computer, hold their row of the table until they end.
+        let attaching = projection.operations.filter { $0.kind == .attachSecret }.count
+        if projection.attachments.count + attaching >= attachmentsMax { return .attachmentsFull }
         return nil
     }
 }

@@ -264,6 +264,83 @@ import Testing
         }
     }
 
+    /// A state with computers 1 and 3, secret 2, `attached` attachments and `attaching`
+    /// attaches under way on computer 3, and the operations `others`.
+    func projection(attached: Int = 0, attaching: Int = 0, others: [FakeState.Operation] = []) -> RavineProjection {
+        var p = FakeState(history: HistoryTests.h, seq: 1)
+        p.computers = [
+            .init(id: 1, name: "dev-box", state: .running, networkMode: .limited),
+            .init(id: 3, name: "other", state: .running, networkMode: .limited),
+        ]
+        p.secrets = [.init(id: 2, name: "stripe", hosts: ["api.stripe.com"])]
+        p.attachments = (0..<attached).map { i in
+            Wire.decode(AttachmentRow.self, ["secret": 1000 + i, "computer": 3, "env_var": "K\(i)"] as [String: Any])
+        }
+        p.operations = (0..<attaching).map { .init(id: 500 + UInt64($0), computer: 3, kind: .attachSecret) } + others
+        return Wire.decode(RavineProjection.self, Wire.json(p))
+    }
+
+    /// As the core: the attachments and the attaches under way, on every computer, fill one
+    /// table of `limits.secret_attachments` rows.
+    @Test func attachmentsAndAttachesUnderWayFillOneTable() {
+        let max = AttachNeeds.attachmentsMax
+        let cases: [(attached: Int, attaching: Int, why: AttachRefusal?)] = [
+            (max - 1, 0, nil), (max, 0, .attachmentsFull), (max - 1, 1, .attachmentsFull), (0, max, .attachmentsFull),
+        ]
+        for c in cases {
+            let p = projection(attached: c.attached, attaching: c.attaching)
+            #expect(AttachNeeds.refusal(secret: 2, computer: 1, envVar: "STRIPE_KEY", in: p) == c.why, "\(c)")
+        }
+    }
+
+    /// The projection shows an operation's computer and kind, not its secret or variable: an
+    /// attach or detach under way on the computer, or a secret being deleted, may be one the
+    /// core refuses this attach for, so nothing is sent until it ends.
+    @Test func aSecretChangeUnderWayHoldsTheAttach() {
+        let cases: [(op: FakeState.Operation, why: AttachRefusal?)] = [
+            (.init(id: 9, computer: 1, kind: .attachSecret), .secretChangeUnderWay),
+            (.init(id: 9, computer: 1, kind: .detachSecret), .secretChangeUnderWay),
+            (.init(id: 9, computer: nil, kind: .deleteSecret), .secretChangeUnderWay),
+            (.init(id: 9, computer: 3, kind: .detachSecret), nil),
+            (.init(id: 9, computer: 1, kind: .readHost), nil),
+        ]
+        for c in cases {
+            let p = projection(others: [c.op])
+            #expect(AttachNeeds.refusal(secret: 2, computer: 1, envVar: "STRIPE_KEY", in: p) == c.why, "\(c.op)")
+        }
+        // An attach under way elsewhere counts against the table only.
+        #expect(AttachNeeds.refusal(secret: 2, computer: 1, envVar: "STRIPE_KEY", in: projection(attaching: 1)) == nil)
+    }
+
+    /// With another attach under way on the computer, an attach with both boxes ticked stops
+    /// at its first step and the engine starts nothing: no host is allowed or read for it.
+    @Test func anAttachUnderWayOnTheComputerSendsNothing() async throws {
+        let s = try await AttachSequenceTests().setup()
+        let h = s.h
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.addSecret(name: "gh", allowedHosts: ["api.github.com"], value: SecretBytes(copying: Array("v".utf8))))
+        try await h.converge("second secret")
+        h.engine.autoFinish = false
+        let gh = try #require(h.store.projection?.secrets.first { $0.name == "gh" }?.id)
+        let other = try h.engine.connect()
+        _ = try other.secretsAttach(secret: gh, computer: s.computer, envVar: "GH_TOKEN")
+        try await h.eventually("attach under way") { h.store.projection?.operations.contains { $0.kind == .attachSecret } == true }
+
+        let before = h.engine.locked { h.engine.startedKinds.count }
+        let id = h.store.submitAttach(
+            secret: s.secret, computer: s.computer, envVar: "STRIPE_KEY", allow: true, read: true,
+            history: h.store.projection?.history)
+        #expect(h.store.sequences[id]?.phase == .stopped(step: 0, .notStarted(.attachRefused(.secretChangeUnderWay))))
+        #expect(h.store.text(of: h.store.sequences[id]) == AttachRefusal.secretChangeUnderWay.text)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(h.engine.locked { h.engine.startedKinds.count } == before, "something was sent")
+        let row = try #require(h.engine.locked { h.engine.state.computers.first { $0.id == s.computer } })
+        #expect(row.hosts.isEmpty && row.readHosts.isEmpty, "no host newly allowed or read")
+        h.engine.finishAll()
+        other.close()
+        await h.stop()
+    }
+
     /// Each refusal, with both boxes ticked: the sequence stops at its first step, says why,
     /// and the engine starts nothing.
     @Test func aRefusedAttachAllowsAndReadsNothing() async throws {
