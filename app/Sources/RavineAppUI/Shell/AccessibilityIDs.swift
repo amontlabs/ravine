@@ -38,6 +38,7 @@ enum RavineAccessibilityID {
     static let switcherList = "ravine.switcher.list"
     static let toastOverlay = "ravine.toast.overlay"
     static let menuBarDeck = "ravine.menuBar.deck"
+    static let settingsWindow = "ravine.settings"
 
     /// Every static identifier of a shell control.
     static let allStatic: [String] = [
@@ -48,7 +49,7 @@ enum RavineAccessibilityID {
         panelNewComputer, panelNewComputerClose, panelNewComputerNameField, panelNewComputerCancel,
         panelNewComputerCreate, panelNewComputerProgress,
         panelJumpTo, panelJumpToField,
-        switcherList, toastOverlay, menuBarDeck,
+        switcherList, toastOverlay, menuBarDeck, settingsWindow,
     ]
 }
 

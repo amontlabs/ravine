@@ -871,6 +871,9 @@ final class GatedFollowClient: RavineClientProtocol, @unchecked Sendable {
     }
 
     func engineStatus() throws(RavineError) -> EngineStatus { try inner.engineStatus() }
+    func engineStop(force: Bool, appManagedOnly: Bool) throws(RavineError) {
+        try inner.engineStop(force: force, appManagedOnly: appManagedOnly)
+    }
     func computersSetup(name: String, networkMode: NetworkMode) throws(RavineError) -> RavineAcceptedResult {
         try inner.computersSetup(name: name, networkMode: networkMode)
     }

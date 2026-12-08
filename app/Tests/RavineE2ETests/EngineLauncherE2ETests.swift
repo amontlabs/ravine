@@ -83,6 +83,20 @@ extension RavineE2ETests {
                 #expect(secondLauncher.launchCount == 0)
                 #expect(reopened.projection?.history == firstHistory)
                 #expect(reopened.projection?.secrets.map(\.name) == ["autostart-secret"])
+
+                // Even though `secondLauncher` did not spawn the engine (`runningChildPid == nil`),
+                // the engine remembers `--managed-by-app`, so an idle quit stops it cleanly and
+                // releases the data-directory lock.
+                #expect(secondLauncher.runningChildPid == nil)
+                secondLauncher.suppressAutoStart()
+                let stopErr = await reopened.requestEngineStop(force: false, appManagedOnly: true)
+                #expect(stopErr == nil)
+                await reopened.stop()
+                let exited = await secondLauncher.waitForEngineExit(timeout: .seconds(5))
+                #expect(exited)
+                #expect(EngineLauncher.isDataDirectoryLockFree(folder.data))
+                #expect(secondLauncher.launchCount == 0)
+                spawnedPid = nil
             } catch {
                 failure = error
             }

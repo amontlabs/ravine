@@ -12,6 +12,7 @@ struct EngineLauncherTests {
         func engineStatus() throws(RavineError) -> EngineStatus { throw .failed(.notSupportedInMvp, message: "stub") }
         func snapshot() throws(RavineError) -> RavineProjection { throw .failed(.notSupportedInMvp, message: "stub") }
         func follow(timeoutMs: Int32) throws(RavineError) -> FollowResult { throw .failed(.notSupportedInMvp, message: "stub") }
+        func engineStop(force: Bool, appManagedOnly: Bool) throws(RavineError) { throw .failed(.notSupportedInMvp, message: "stub") }
         func computersSetup(name: String, networkMode: NetworkMode) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
         func computersList() throws(RavineError) -> [ComputerSummary] { [] }
         func computersGet(computer: UInt64) throws(RavineError) -> ComputerSummary { throw .failed(.notSupportedInMvp, message: "stub") }
@@ -67,7 +68,7 @@ struct EngineLauncherTests {
             isExecutable: { executables.contains($0) }
         ))
         #expect(plan.executablePath == "/Applications/Ravine.app/Contents/MacOS/ravine-engine")
-        #expect(plan.arguments == ["--data", "/Users/test/Library/Application Support/Ravine"])
+        #expect(plan.arguments == ["--data", "/Users/test/Library/Application Support/Ravine", "--managed-by-app"])
         #expect(!plan.usesHelperDriver)
     }
 
@@ -98,6 +99,7 @@ struct EngineLauncherTests {
         #expect(plan.usesHelperDriver)
         #expect(plan.arguments == [
             "--data", "/Users/test/Library/Application Support/Ravine",
+            "--managed-by-app",
             "--driver", "helper",
             "--helper", "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
             "--base-disk", "/Users/test/Library/Application Support/Ravine/base/disk.raw",
@@ -134,6 +136,7 @@ struct EngineLauncherTests {
         #expect(plan.usesHelperDriver)
         #expect(plan.arguments == [
             "--data", "/Users/test/Library/Application Support/Ravine",
+            "--managed-by-app",
             "--driver", "helper",
             "--helper", "/Applications/Ravine.app/Contents/MacOS/ravine-helper",
             "--base-disk", "/Users/test/Library/Application Support/Ravine/base/disk.raw",
@@ -426,5 +429,30 @@ struct EngineLauncherTests {
         )
         _ = try launcher.open()
         #expect(launcher.launchCount == 1)
+    }
+
+    @Test func suppressAutoStartPreventsRespawnDuringQuit() {
+        let cfg = EngineLaunchConfig(
+            dataDirectory: "/tmp/d",
+            executableDirectory: "/app/MacOS",
+            environment: [:],
+            startupTimeout: .seconds(1),
+            pollInterval: .milliseconds(5),
+            restartCooldown: .seconds(5)
+        )
+        let launcher = EngineLauncher(
+            config: cfg,
+            openClient: { _ throws(RavineError) in
+                throw .failed(.engineUnreachable, message: "stopped")
+            },
+            spawnProcess: { _, _ in SpawnedEngine() },
+            fileExists: { _ in true },
+            isExecutable: { _ in true }
+        )
+        launcher.suppressAutoStart()
+        #expect(throws: RavineError.self) {
+            _ = try launcher.open()
+        }
+        #expect(launcher.launchCount == 0)
     }
 }

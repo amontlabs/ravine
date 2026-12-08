@@ -507,8 +507,8 @@ struct TerminationPhaseTests {
     @Test func theFirstQuitWaitsAndAppKitIsAnsweredOnce() {
         var phase = TerminationPhase.running
         let first = phase.askToQuit()
-        #expect(first == .waitForStore)
-        #expect(phase == .stopping)
+        #expect(first == .beginQuit)
+        #expect(phase == .quittingApp)
         // The store closed, then the wait ran out: one answer.
         let storeClosed = phase.reply()
         let waitRanOut = phase.reply()
@@ -519,13 +519,29 @@ struct TerminationPhaseTests {
         #expect(phase == .replied)
     }
 
-    /// A second Quit while the first waits quits at once, and no answer follows it.
-    @Test func aSecondQuitQuitsAtOnce() {
+    /// A second Quit while stopping quits at once, and no answer follows it.
+    @Test func aSecondQuitWhileStoppingQuitsAtOnce() {
         var phase = TerminationPhase.running
         let first = phase.askToQuit()
+        let entered = phase.enterStoppingComputers()
         let second = phase.askToQuit()
         let reply = phase.reply()
-        #expect(first == .waitForStore && second == .quitNow && !reply)
+        #expect(first == .beginQuit && entered && second == .quitNow && !reply)
+    }
+
+    @Test func cancellingReturnsToRunningSoALaterQuitWorks() {
+        var phase = TerminationPhase.running
+        let first = phase.askToQuit()
+        let enteredAsking = phase.enterAsking()
+        let whileAsking = phase.askToQuit()
+        let cancelled = phase.cancel()
+        let afterCancel = phase
+        let cancelAgain = phase.cancel()
+        let second = phase.askToQuit()
+        let replied = phase.reply()
+        #expect(first == .beginQuit && enteredAsking && whileAsking == .alreadyAsking)
+        #expect(cancelled && afterCancel == .running && !cancelAgain)
+        #expect(second == .beginQuit && replied)
     }
 
     @Test func nothingAnswersAQuitNeverAsked() {
@@ -533,5 +549,186 @@ struct TerminationPhaseTests {
         let reply = phase.reply()
         #expect(!reply)
         #expect(phase == .running)
+    }
+}
+
+struct QuitPolicyTests {
+    private static func projection(
+        computers: [(UInt64, String, String)] = [],
+        opsCount: Int = 0
+    ) -> RavineProjection {
+        let rows: [[String: Any]] = computers.map { id, name, state in
+            [
+                "id": id, "name": name, "state": state, "network_mode": "closed",
+                "last_checkpoint": NSNull(), "parent_computer": NSNull(),
+                "parent_checkpoint": NSNull(), "op": NSNull(), "hosts": [] as [String],
+            ]
+        }
+        let ops: [[String: Any]] = (0..<opsCount).map { i in
+            [
+                "id": UInt64(i + 1), "kind": "start", "computer": UInt64(1),
+                "secret": NSNull(), "checkpoint": NSNull(),
+                "link": NSNull(), "port": NSNull(),
+            ]
+        }
+        return Wire.decode(RavineProjection.self, [
+            "v": 3, "history": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "seq": UInt64(1),
+            "computers": rows, "secrets": [] as [Any], "attachments": [] as [Any],
+            "links": [] as [Any], "ports": [] as [Any], "operations": ops,
+        ] as [String: Any])
+    }
+
+    @Test func disconnectedQuitsAppOnlyWithoutPrompting() {
+        let p = Self.projection(computers: [(1, "main", "running")])
+        #expect(QuitPlan.decide(isLive: false, projection: p, savedBehavior: .ask) == .quitAppOnly)
+        #expect(QuitPlan.decide(isLive: true, projection: nil, savedBehavior: .ask) == .quitAppOnly)
+    }
+
+    @Test func idleStopsAppEngineDirectlyWhateverTheSetting() {
+        let idle = Self.projection(computers: [(1, "main", "stopped")])
+        for behavior in QuitBehavior.allCases {
+            #expect(QuitPlan.decide(isLive: true, projection: idle, savedBehavior: behavior) == .stopIdleEngineAndQuit)
+        }
+    }
+
+    @Test func activeComputersFollowSavedBehaviorAndOneOffOverride() {
+        let active = Self.projection(computers: [(1, "main", "running"), (2, "fork", "paused")])
+        let summary = ActiveComputersSummary(projection: active)
+        #expect(summary.activeCount == 2)
+        #expect(summary.stoppable.count == 2)
+        #expect(summary.headline == "2 computers are active.")
+
+        #expect(QuitPlan.decide(isLive: true, projection: active, savedBehavior: .ask) == .prompt(summary))
+        #expect(QuitPlan.decide(isLive: true, projection: active, savedBehavior: .keepRunning) == .keepRunningAndQuit)
+        #expect(QuitPlan.decide(isLive: true, projection: active, savedBehavior: .stopComputers) == .stopComputersAndQuit)
+        #expect(QuitPlan.decide(isLive: true, projection: active, savedBehavior: .keepRunning, override: .stopComputers) == .stopComputersAndQuit)
+        #expect(QuitPlan.decide(isLive: true, projection: active, savedBehavior: .stopComputers, override: .keepRunning) == .keepRunningAndQuit)
+    }
+
+    @Test func promptCancelNeverPersistsPreference() {
+        let cancelled = QuitPromptResolution.resolve(.cancel)
+        #expect(cancelled.action == .cancel)
+        #expect(cancelled.newSavedBehavior == nil)
+
+        let keepOnce = QuitPromptResolution.resolve(.keepRunning(remember: false))
+        #expect(keepOnce.action == .keepRunningAndQuit)
+        #expect(keepOnce.newSavedBehavior == nil)
+
+        let keepAlways = QuitPromptResolution.resolve(.keepRunning(remember: true))
+        #expect(keepAlways.action == .keepRunningAndQuit)
+        #expect(keepAlways.newSavedBehavior == .keepRunning)
+
+        let stopAlways = QuitPromptResolution.resolve(.stopComputers(remember: true))
+        #expect(stopAlways.action == .stopComputersAndQuit)
+        #expect(stopAlways.newSavedBehavior == .stopComputers)
+    }
+
+    @Test func quitBehaviorRoundTripsInUserDefaults() {
+        let suiteName = "ravine.tests.quitBehavior.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        #expect(QuitBehavior.load(from: defaults) == .ask)
+        QuitBehavior.stopComputers.save(to: defaults)
+        #expect(QuitBehavior.load(from: defaults) == .stopComputers)
+        QuitBehavior.keepRunning.save(to: defaults)
+        #expect(QuitBehavior.load(from: defaults) == .keepRunning)
+    }
+}
+
+@MainActor
+@Suite(.serialized)
+struct QuitStopCoordinatorTests {
+    private func addAndStart(_ h: Harness, _ name: String) async throws -> UInt64 {
+        h.engine.autoFinish = true
+        h.engine.autoOutcome = .done
+        await h.store.submitAnswered(.setUpComputer(name: name, networkMode: .closed))
+        try await h.converge("setup of \(name)")
+        let c = try #require(h.store.projection?.computers.first { $0.name == name }?.id)
+        await h.store.submitAnswered(.start(computer: c))
+        try await h.eventually("\(name) running") { h.store.projection?.computer(c)?.state == .running && h.store.actions.isEmpty }
+        return c
+    }
+
+    @Test func stopsRunningAndPausedComputersThenStopsManagedEngine() async throws {
+        let h = Harness()
+        try await h.start()
+        let main = try await addAndStart(h, "main")
+        let fork = try await addAndStart(h, "fork")
+        await h.store.submitAnswered(.pause(computer: fork))
+        try await h.eventually("fork paused") { h.store.projection?.computer(fork)?.state == .paused && h.store.actions.isEmpty }
+
+        let outcome = await QuitStopCoordinator.stopAllComputers(
+            in: h.store,
+            timeout: .seconds(5),
+            pollInterval: .milliseconds(10)
+        )
+        #expect(outcome == .allStopped)
+        #expect(h.store.projection?.computer(main)?.state == .stopped)
+        #expect(h.store.projection?.computer(fork)?.state == .stopped)
+
+        let stopErr = await h.store.requestEngineStop(force: false, appManagedOnly: true)
+        #expect(stopErr == nil)
+        #expect(h.engine.engineStopped)
+        await h.stop()
+    }
+
+    @Test func unmanagedEngineRefusesAppManagedStop() async throws {
+        let h = Harness()
+        h.engine.managedByApp = false
+        try await h.start()
+
+        let stopErr = await h.store.requestEngineStop(force: false, appManagedOnly: true)
+        #expect(stopErr?.code == .notAllowed)
+        #expect(!h.engine.engineStopped)
+        await h.stop()
+    }
+
+    @Test func failsFastWhenComputerIsSettingUp() async throws {
+        let h = Harness()
+        try await h.start()
+        h.engine.autoFinish = false
+        let submission = h.store.submit(.setUpComputer(name: "fresh", networkMode: .closed))
+        guard case .started = submission else {
+            Issue.record("expected setup action to start, got \(submission)")
+            await h.stop()
+            return
+        }
+        try await h.eventually("setting_up shown") {
+            h.store.projection?.computers.first?.state == .settingUp
+        }
+
+        let outcome = await QuitStopCoordinator.stopAllComputers(
+            in: h.store,
+            timeout: .seconds(2),
+            pollInterval: .milliseconds(10)
+        )
+        if case .failed(let reason) = outcome {
+            #expect(reason.contains("fresh"))
+            #expect(reason.contains("setting up"))
+        } else {
+            Issue.record("expected .failed for setting_up computer, got \(outcome)")
+        }
+        await h.stop()
+    }
+
+    @Test func surfacesStopFailureInsteadOfSilentlyQuitting() async throws {
+        let h = Harness()
+        try await h.start()
+        _ = try await addAndStart(h, "main")
+        h.engine.autoFinish = true
+        h.engine.autoOutcome = .failed(.driverFailed)
+
+        let outcome = await QuitStopCoordinator.stopAllComputers(
+            in: h.store,
+            timeout: .seconds(5),
+            pollInterval: .milliseconds(10)
+        )
+        if case .failed(let reason) = outcome {
+            #expect(reason.contains("main"))
+        } else {
+            Issue.record("expected .failed when stop fails, got \(outcome)")
+        }
+        await h.stop()
     }
 }

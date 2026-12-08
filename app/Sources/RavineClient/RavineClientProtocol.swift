@@ -13,6 +13,10 @@ public protocol RavineClientProtocol: Sendable {
     func snapshot() throws(RavineError) -> RavineProjection
     /// Waits up to `timeoutMs` (-1: no limit) for the engine's next events.
     func follow(timeoutMs: Int32) throws(RavineError) -> FollowResult
+    /// Asks the engine process to stop cleanly. When `force` is false, refuses while any computer
+    /// is not stopped or an operation is under way. When `appManagedOnly` is true, refuses unless
+    /// the engine was started with `--managed-by-app`.
+    func engineStop(force: Bool, appManagedOnly: Bool) throws(RavineError)
 
     // computers
     func computersSetup(name: String, networkMode: NetworkMode) throws(RavineError) -> RavineAcceptedResult

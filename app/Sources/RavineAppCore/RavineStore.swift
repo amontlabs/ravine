@@ -379,6 +379,21 @@ public final class RavineStore {
         session.reconnectNow()
     }
 
+    /// Asks the currently connected engine to stop cleanly over its live pinned handle.
+    /// Returns `nil` when the engine accepted the stop (or no live connection exists), or the
+    /// error returned by the engine/client.
+    public func requestEngineStop(force: Bool = false, appManagedOnly: Bool = true) async -> RavineError? {
+        guard case .live(let connection) = phase else { return nil }
+        let client = connection.client
+        let call = connection.calls.enqueue(.action) { () throws(RavineError) -> Void in
+            try client.engineStop(force: force, appManagedOnly: appManagedOnly)
+        }
+        switch await call.value {
+        case .success: return nil
+        case .failure(let error): return error
+        }
+    }
+
     private var isLive: Bool {
         if case .live = phase { return true }
         return false

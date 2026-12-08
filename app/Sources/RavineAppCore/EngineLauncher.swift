@@ -108,7 +108,7 @@ public struct EngineLaunchPlan: Sendable, Equatable {
             return nil
         }
 
-        var args = ["--data", config.dataDirectory]
+        var args = ["--data", config.dataDirectory, "--managed-by-app"]
         if config.keychainInMemory {
             args.append("--keychain-in-memory")
         }
@@ -276,6 +276,7 @@ public final class EngineLauncher: Sendable {
         var activeChild: SpawnedEngine?
         var lastLaunchAttempt: ContinuousClock.Instant?
         var launchCount: Int = 0
+        var autoStartSuppressed: Bool = false
     }
 
     private let state = Mutex(State())
@@ -309,6 +310,68 @@ public final class EngineLauncher: Sendable {
         }
     }
 
+    /// Prevents any future `open()` call from auto-starting `ravine-engine`.
+    ///
+    /// Called right before quitting `Ravine.app` (and before sending an idle `engine.stop`) so a
+    /// racing reconnect attempt from the store cannot respawn the engine that is shutting down.
+    public func suppressAutoStart() {
+        state.withLock { $0.autoStartSuppressed = true }
+    }
+
+    /// Waits off the main actor until the engine for this launcher's data directory has exited and
+    /// released its directory `flock`, or until `timeout` elapses. Works both when this app
+    /// instance spawned the engine and when it reconnected to an engine from an earlier launch.
+    @discardableResult
+    public func waitForEngineExit(timeout: Duration = .milliseconds(1500)) async -> Bool {
+        let child = state.withLock { $0.activeChild }
+        let dataDir = config.dataDirectory
+        return await Task.detached(priority: .userInitiated) {
+            Self.waitForEngineExitSync(dataDirectory: dataDir, spawnedChild: child, timeout: timeout)
+        }.value
+    }
+
+    /// Synchronous probe used by `waitForEngineExit`: succeeds once any spawned child tracked by
+    /// this launcher has exited and a non-blocking exclusive `flock` on `dataDirectory` succeeds.
+    public static func waitForEngineExitSync(
+        dataDirectory: String,
+        spawnedChild: SpawnedEngine? = nil,
+        timeout: Duration = .milliseconds(1500),
+        pollInterval: Duration = .milliseconds(15)
+    ) -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        let sleepSeconds = max(0.005, Self.durationSecondsStatic(pollInterval))
+        while true {
+            let childStillAlive = spawnedChild.map { !$0.hasExited } ?? false
+            if !childStillAlive && isDataDirectoryLockFree(dataDirectory) {
+                return true
+            }
+            if ContinuousClock.now >= deadline {
+                return false
+            }
+            Thread.sleep(forTimeInterval: sleepSeconds)
+        }
+    }
+
+    /// Returns `true` when no engine holds the exclusive `flock` on `dataDirectory` (or when
+    /// `dataDirectory` does not exist).
+    public static func isDataDirectoryLockFree(_ dataDirectory: String) -> Bool {
+        let fd = Darwin.open(dataDirectory, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        if fd < 0 {
+            return errno == ENOENT
+        }
+        defer { close(fd) }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            _ = flock(fd, LOCK_UN)
+            return true
+        }
+        return false
+    }
+
+    private static func durationSecondsStatic(_ duration: Duration) -> TimeInterval {
+        let c = duration.components
+        return TimeInterval(c.seconds) + TimeInterval(c.attoseconds) / 1e18
+    }
+
     /// Opens a client to `ravine-engine`. If no engine listens yet and auto-start is enabled,
     /// launches the bundled `ravine-engine` detached and polls until its socket accepts clients.
     public func open() throws(RavineError) -> any RavineClientProtocol {
@@ -318,6 +381,7 @@ public final class EngineLauncher: Sendable {
             return client
         } catch let initialError {
             guard initialError.code == .engineUnreachable else { throw initialError }
+            guard !state.withLock({ $0.autoStartSuppressed }) else { throw initialError }
             guard let plan = EngineLaunchPlan.resolve(
                 config: config, fileExists: fileExists, isExecutable: isExecutable
             ) else {

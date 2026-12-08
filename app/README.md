@@ -36,7 +36,11 @@ builds (`bundle-app.sh release`) fail if any of those three assets is missing. T
 ad hoc, and its bundle identifier is `com.amontlabs.ravine`.
 
 When `Ravine.app` opens and no engine listens on its data folder, it starts the bundled
-`ravine-engine` detached in its own session so running computers outlive the app (`processes`). If
+`ravine-engine` detached in its own session (`--managed-by-app`) so running computers outlive the
+app (`processes`). When you quit `Ravine.app` with zero active computers, it stops that
+app-launched engine cleanly through `engine.stop`; with active computers, it prompts whether to
+keep them running in the background or stop them and quit (configurable in Settings `⌘,`,
+`quitting-the-mac-app`). If
 `ravine-helper` and all three bundled VM runtime assets (`Image`, `libkrun.dylib` and `gvproxy`) —
 or an existing base disk (`$RAVINE_BASE_DISK`, `<data>/base/disk.raw` or
 `Contents/Resources/disk.raw`) — are present, it starts the engine with `--driver helper` and
@@ -288,6 +292,7 @@ LCU finds the app's controls by their accessibility identifiers:
 | `ravine.switcher.list` | The list of the computer switcher |
 | `ravine.toast.overlay` | The layer that shows toasts |
 | `ravine.menuBar.deck` | The deck in the menu bar |
+| `ravine.settings` | The Settings window (`⌘,`) |
 
 The backdrop behind an open panel has no identifier: it is hidden from accessibility.
 

@@ -133,6 +133,10 @@ final class FakeEngine: @unchecked Sendable {
     var inputsPerFollow = Int.max
     /// The last event of this history the store showed, as `Harness` tells it.
     private var shownSeq: UInt64 = 0
+    /// Whether this fake engine was launched with `--managed-by-app`.
+    var managedByApp = true
+    /// Set to `true` once `stopEngine` accepts a stop request.
+    private(set) var engineStopped = false
     /// Reads of the engine's own record fail.
     var failEngineRecord = false
     /// `checkpoints_list` answers with text the client cannot decode.
@@ -684,23 +688,24 @@ final class FakeEngine: @unchecked Sendable {
 
     func lifecycle(_ c: UInt64, _ kind: OperationKind) throws(RavineError) -> RavineAcceptedResult {
         let row = try idle(c)
-        let (from, during, to): (ComputerState, ComputerState, ComputerState) = switch kind {
-        case .start: (.stopped, .starting, .running)
-        case .stop: (.running, .stopping, .stopped)
-        case .pause: (.running, .pausing, .paused)
-        case .resume: (.paused, .resuming, .running)
-        default: (.stopped, .dropping, .stopped)
+        let (allowed, during, to): ([ComputerState], ComputerState, ComputerState) = switch kind {
+        case .start: ([.stopped], .starting, .running)
+        case .stop: ([.running, .paused, .notObserved], .stopping, .stopped)
+        case .pause: ([.running], .pausing, .paused)
+        case .resume: ([.paused], .resuming, .running)
+        default: ([.stopped], .dropping, .stopped)
         }
-        guard row.state == from else { throw .failed(.invalidState, message: "") }
+        guard allowed.contains(row.state) else { throw .failed(.invalidState, message: "") }
+        let before = row.state
         if kind == .drop {
             let op = start(.drop, computer: c, holds: true, after: [setState(c, .dropping)]) { e, outcome in
-                if case .failed = outcome { return [e.setState(c, .stopped)] }
+                if case .failed = outcome { return [e.setState(c, before)] }
                 return e.dropRows(c)
             }
             return RavineAcceptedResult(op: op, computer: c)
         }
         let op = start(kind, computer: c, holds: true, after: [setState(c, during)]) { e, outcome in
-            if case .failed = outcome { return [e.setState(c, from)] }
+            if case .failed = outcome { return [e.setState(c, before)] }
             return [e.setState(c, to)]
         }
         return RavineAcceptedResult(op: op, computer: c)
@@ -1031,6 +1036,30 @@ final class FakeEngine: @unchecked Sendable {
         ] as [String: Any])
     }
 
+    func stopEngine(_ client: FakeClient, force: Bool, appManagedOnly: Bool) throws(RavineError) {
+        let error: RavineError? = locked {
+            if client.closed { return .failed(.handleClosed, message: "handle_closed") }
+            if client.historyChanged || client.openedHistory != state.history {
+                client.historyChanged = true
+                return .failed(.historyChanged, message: "history_changed")
+            }
+            if appManagedOnly && !managedByApp {
+                return .failed(.notAllowed, message: "not_allowed")
+            }
+            if !force {
+                if state.computers.contains(where: { $0.state != .stopped }) {
+                    return .failed(.computerRunning, message: "computer_running")
+                }
+                if !running.isEmpty {
+                    return .failed(.operationUnderWay, message: "operation_under_way")
+                }
+            }
+            engineStopped = true
+            return nil
+        }
+        if let error { throw error }
+    }
+
     func checkpointRows(_ c: UInt64) -> [CheckpointRow] {
         (checkpoints[c] ?? []).map {
             Wire.decode(CheckpointRow.self, [
@@ -1103,6 +1132,9 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
     func engineStatus() throws(RavineError) -> EngineStatus { try engine.status(self) }
     func snapshot() throws(RavineError) -> RavineProjection { try engine.snapshot(self) }
     func follow(timeoutMs: Int32) throws(RavineError) -> FollowResult { try engine.follow(self, timeoutMs: timeoutMs) }
+    func engineStop(force: Bool, appManagedOnly: Bool) throws(RavineError) {
+        try engine.stopEngine(self, force: force, appManagedOnly: appManagedOnly)
+    }
 
     func computersSetup(name: String, networkMode: NetworkMode) throws(RavineError) -> RavineAcceptedResult {
         try engine.mutate(self) { e throws(RavineError) in try e.setup(name: name, mode: networkMode) }

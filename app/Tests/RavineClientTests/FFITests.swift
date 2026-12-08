@@ -37,6 +37,7 @@ import Testing
         ("ravine_engine_status", { _ = try $0.engineStatus() }),
         ("ravine_engine_snapshot", { _ = try $0.snapshot() }),
         ("ravine_engine_follow", { _ = try $0.follow(timeoutMs: 0) }),
+        ("ravine_engine_stop", { try $0.engineStop(force: false, appManagedOnly: true) }),
         ("ravine_computers_setup", { _ = try $0.computersSetup(name: "main", networkMode: .open) }),
         ("ravine_computers_list", { _ = try $0.computersList() }),
         ("ravine_computers_get", { _ = try $0.computersGet(computer: 1) }),
@@ -133,7 +134,7 @@ import Testing
                     #expect(FFI.code { try call(client) } == .handleClosed, "\(name) on closed \(raw)")
                 }
             }
-            #expect(FFI.everyCall.count == 42)
+            #expect(FFI.everyCall.count == 43)
             FFI.stopClean()
         }
 

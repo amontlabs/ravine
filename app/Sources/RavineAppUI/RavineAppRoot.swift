@@ -29,45 +29,10 @@ enum AppearanceChoice: String, CaseIterable, Identifiable {
     static let storageKey = "ravine.appearance"
 }
 
-/// Where a quit is: the app runs, waits for the store to close its connection, or has told AppKit
-/// to quit. It only moves forward.
-enum TerminationPhase: Equatable, Sendable {
-    case running
-    /// A quit was asked and waits for the store, at most `RavineAppDelegate.stopLimit`.
-    case stopping
-    /// AppKit was told to quit.
-    case replied
-
-    /// What a Quit does.
-    enum QuitStep: Equatable, Sendable {
-        /// The first Quit: wait for the store to close its connection.
-        case waitForStore
-        /// A Quit while one already waits or was answered: quit at once.
-        case quitNow
-    }
-
-    /// A Quit was asked. One that quits at once has answered AppKit, so no reply follows it.
-    mutating func askToQuit() -> QuitStep {
-        guard self == .running else {
-            self = .replied
-            return .quitNow
-        }
-        self = .stopping
-        return .waitForStore
-    }
-
-    /// The store closed, or the wait ran out: true only the first time while stopping, so AppKit
-    /// is answered once.
-    mutating func reply() -> Bool {
-        guard self == .stopping else { return false }
-        self = .replied
-        return true
-    }
-}
-
 /// Owns the store for the life of the process: it connects once the app has launched (starting
-/// the bundled `ravine-engine` alongside the app if none is running yet) and closes the
-/// connection, waiting for every call in flight, before the app quits.
+/// the bundled `ravine-engine` alongside the app if none is running yet), handles quit choices
+/// when computers are active, stops an idle app-launched engine cleanly, and closes its
+/// connection before the app exits (`quitting-the-mac-app`).
 @MainActor
 public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
     private let engineLauncher: EngineLauncher
@@ -76,9 +41,17 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
     /// Drawn once for the life of the app, not each time the scenes are read.
     let menuBarIcon = RavineIconRenderer.menuBarTemplateImage(side: 18)
     private var termination = TerminationPhase.running
+    private var quitOverride: QuitBehavior?
+    private var quitTask: Task<Void, Never>?
+    private var quitTimeoutTask: Task<Void, Never>?
+    private var quitProgressPanel: NSPanel?
 
     /// The longest a quit waits for the store to close its connection.
     private static let stopLimit: Duration = .seconds(2)
+    /// The longest an idle engine stop waits for `ravine-engine` to release its directory lock.
+    private static let engineExitLimit: Duration = .milliseconds(1500)
+    /// The longest "Stop Computers and Quit" waits for computers to reach `.stopped`.
+    private static let computerStopLimit: Duration = .seconds(20)
 
     override public init() {
         let launcher = EngineLauncher(config: .bundledApp())
@@ -87,6 +60,12 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
             clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try launcher.open() },
             defaults: .standard, tracer: AppTracer.shared, dataDirectory: launcher.config.dataDirectory)
         super.init()
+    }
+
+    /// Triggers termination with a one-off override (`nil` follows the saved `QuitBehavior`).
+    func requestQuit(override behavior: QuitBehavior? = nil) {
+        quitOverride = behavior
+        NSApp.terminate(nil)
     }
 
     public func applicationWillFinishLaunching(_ notification: Notification) {
@@ -114,28 +93,223 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
-    /// The app quits once the store has closed its connection and every call it started has
-    /// returned, so no engine loop outlives it; or after two seconds, so a call stuck on a
-    /// connection never holds the quit. A second Quit while it waits quits at once.
+    /// Coordinates quitting (`quitting-the-mac-app`):
+    /// - 0 active computers: stops an app-launched engine cleanly if still idle, then exits.
+    /// - 1+ active computers: asks (or follows the saved setting / `⌥⌘Q` override) whether to
+    ///   keep computers running in the background or stop them and quit.
+    /// - A second Quit while stopping always exits immediately so the app can never hang.
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard termination.askToQuit() == .waitForStore else {
+        let overrideChoice = quitOverride
+        quitOverride = nil
+        switch termination.askToQuit() {
+        case .alreadyAsking:
+            NSApp.activate()
+            return .terminateLater
+        case .quitNow:
+            cleanupQuitWork()
             stopTracing()
             return .terminateNow
+        case .beginQuit:
+            break
         }
-        let store = store
-        Task { @MainActor [weak self] in
-            await store.stop()
-            self?.replyOnce()
-        }
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: Self.stopLimit)
-            self?.replyOnce()
+
+        let plan = QuitPlan.decide(
+            isLive: store.connectionState.isLive,
+            projection: store.projection,
+            savedBehavior: QuitBehavior.load(),
+            override: overrideChoice
+        )
+        switch plan {
+        case .quitAppOnly, .keepRunningAndQuit:
+            finishQuittingAppOnly()
+        case .stopIdleEngineAndQuit:
+            finishStoppingEngineAndQuit()
+        case .prompt(let summary):
+            _ = termination.enterAsking()
+            quitTask = Task { @MainActor [weak self] in
+                self?.runQuitPrompt(summary: summary)
+            }
+        case .stopComputersAndQuit:
+            beginStoppingComputersAndQuit()
         }
         return .terminateLater
     }
 
+    private func runQuitPrompt(summary: ActiveComputersSummary) {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = summary.headline
+        alert.informativeText = summary.detail + "\n\nYou can change this anytime in Settings (⌘,)."
+        alert.addButton(withTitle: "Keep Running in Background")
+        let stopButton = alert.addButton(withTitle: "Stop Computers and Quit")
+        stopButton.hasDestructiveAction = true
+        if summary.hasSetupBlocker && summary.stoppable.isEmpty && summary.transitioning.isEmpty {
+            stopButton.isEnabled = false
+        }
+        alert.addButton(withTitle: "Cancel")
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = "Don't ask again (make this the default)"
+
+        let response = alert.runModal()
+        let remember = alert.suppressionButton?.state == .on
+        let choice: QuitPromptChoice = switch response {
+        case .alertFirstButtonReturn: .keepRunning(remember: remember)
+        case .alertSecondButtonReturn: .stopComputers(remember: remember)
+        default: .cancel
+        }
+
+        let resolution = QuitPromptResolution.resolve(choice)
+        if let saved = resolution.newSavedBehavior {
+            saved.save()
+        }
+        switch resolution.action {
+        case .cancel:
+            cancelQuitOnce()
+        case .keepRunningAndQuit:
+            _ = termination.enterQuittingApp()
+            finishQuittingAppOnly()
+        case .stopComputersAndQuit:
+            beginStoppingComputersAndQuit()
+        }
+    }
+
+    private func beginStoppingComputersAndQuit() {
+        guard termination.enterStoppingComputers() else { return }
+        let model = QuitProgressModel(status: "Stopping computers…")
+        showQuitProgressPanel(model: model)
+        quitTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await QuitStopCoordinator.stopAllComputers(
+                in: self.store,
+                timeout: Self.computerStopLimit,
+                onProgress: { model.status = $0 }
+            )
+            self.dismissQuitProgressPanel()
+            switch outcome {
+            case .allStopped:
+                self.finishStoppingEngineAndQuit()
+            case .cancelled:
+                break
+            case .failed(let reason):
+                self.cancelQuitOnce()
+                self.presentStopFailureAlert(reason: reason)
+            }
+        }
+    }
+
+    private func presentStopFailureAlert(reason: String) {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Couldn't stop all computers."
+        alert.informativeText = reason
+        alert.addButton(withTitle: "Stay Open")
+        alert.addButton(withTitle: "Quit and Keep Running")
+        let response = alert.runModal()
+        if response == .alertSecondButtonReturn {
+            Task { @MainActor [weak self] in
+                self?.requestQuit(override: .keepRunning)
+            }
+        }
+    }
+
+    private func finishStoppingEngineAndQuit() {
+        guard termination.enterStoppingEngine() else {
+            finishQuittingAppOnly()
+            return
+        }
+        let store = store
+        let launcher = engineLauncher
+        // Prevent any reconnect loop in the store from respawning `ravine-engine` once it exits.
+        launcher.suppressAutoStart()
+        quitTask = Task { @MainActor [weak self] in
+            let stopError = await store.requestEngineStop(force: false, appManagedOnly: true)
+            await store.stop()
+            if stopError == nil {
+                _ = await launcher.waitForEngineExit(timeout: Self.engineExitLimit)
+            }
+            self?.replyOnce()
+        }
+        quitTimeoutTask?.cancel()
+        quitTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.stopLimit + Self.engineExitLimit + .milliseconds(500))
+            self?.replyOnce()
+        }
+    }
+
+    private func finishQuittingAppOnly() {
+        let store = store
+        engineLauncher.suppressAutoStart()
+        quitTask = Task { @MainActor [weak self] in
+            await store.stop()
+            self?.replyOnce()
+        }
+        quitTimeoutTask?.cancel()
+        quitTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.stopLimit)
+            self?.replyOnce()
+        }
+    }
+
+    private func showQuitProgressPanel(model: QuitProgressModel) {
+        dismissQuitProgressPanel()
+        let view = QuitProgressView(
+            model: model,
+            onCancel: { [weak self] in
+                guard let self else { return }
+                self.cleanupQuitWork()
+                self.cancelQuitOnce()
+            },
+            onKeepRunning: { [weak self] in
+                guard let self else { return }
+                self.cleanupQuitWork()
+                _ = self.termination.enterQuittingApp()
+                self.finishQuittingAppOnly()
+            }
+        )
+        let hosting = NSHostingView(rootView: view)
+        let size = hosting.fittingSize
+        let panel = NSPanel(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        panel.isReleasedWhenClosed = false
+        panel.isMovableByWindowBackground = true
+        panel.level = .floating
+        panel.contentView = hosting
+        panel.center()
+        NSApp.activate()
+        panel.makeKeyAndOrderFront(nil)
+        quitProgressPanel = panel
+    }
+
+    private func dismissQuitProgressPanel() {
+        quitProgressPanel?.orderOut(nil)
+        quitProgressPanel?.close()
+        quitProgressPanel = nil
+    }
+
+    private func cleanupQuitWork() {
+        quitTask?.cancel()
+        quitTask = nil
+        quitTimeoutTask?.cancel()
+        quitTimeoutTask = nil
+        dismissQuitProgressPanel()
+    }
+
+    private func cancelQuitOnce() {
+        guard termination.cancel() else { return }
+        NSApp.reply(toApplicationShouldTerminate: false)
+    }
+
     private func replyOnce() {
         guard termination.reply() else { return }
+        cleanupQuitWork()
         stopTracing()
         NSApp.reply(toApplicationShouldTerminate: true)
     }
@@ -148,14 +322,25 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-/// The app's scenes: its one window, its menu commands and its menu bar item. The program's
-/// `@main` type holds the delegate and shows these.
+/// The app's scenes: its one window, its Settings window, its menu commands and its menu bar item.
+/// The program's `@main` type holds the delegate and shows these.
 public struct RavineAppScenes: Scene {
     private let appDelegate: RavineAppDelegate
     @AppStorage(AppearanceChoice.storageKey) private var appearance: AppearanceChoice = .system
+    @AppStorage(QuitBehavior.storageKey) private var quitBehavior: QuitBehavior = .ask
 
     public init(delegate: RavineAppDelegate) {
         self.appDelegate = delegate
+    }
+
+    private var appearanceBinding: Binding<AppearanceChoice> {
+        Binding(
+            get: { appearance },
+            set: { choice in
+                appearance = choice
+                // Set at once, so the menu bar panel and Settings window follow even with the main window closed.
+                NSApp.appearance = choice.appearance
+            })
     }
 
     public var body: some Scene {
@@ -178,14 +363,19 @@ public struct RavineAppScenes: Scene {
         .defaultSize(width: 1260, height: 760)
         .commands {
             RavineCommands(
-                store: store, shell: shell,
-                appearance: Binding(
-                    get: { appearance },
-                    set: { choice in
-                        appearance = choice
-                        // Set at once, so the menu bar panel follows even with the window closed.
-                        NSApp.appearance = choice.appearance
-                    }))
+                appDelegate: appDelegate,
+                store: store,
+                shell: shell,
+                appearance: appearanceBinding,
+                quitBehavior: quitBehavior
+            )
+        }
+
+        Settings {
+            RavineSettingsView(
+                appearance: appearanceBinding,
+                quitBehavior: $quitBehavior
+            )
         }
 
         MenuBarExtra {
@@ -219,13 +409,34 @@ private struct MenuBarLabel: View {
 /// appearance. Each one that shows something brings the window forward, opening it when it was
 /// closed.
 private struct RavineCommands: Commands {
+    let appDelegate: RavineAppDelegate
     let store: RavineStore
     let shell: ShellState
     @Binding var appearance: AppearanceChoice
+    let quitBehavior: QuitBehavior
 
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
+        CommandGroup(replacing: .appTermination) {
+            Button("Quit Ravine") {
+                appDelegate.requestQuit(override: nil)
+            }
+            .keyboardShortcut("q", modifiers: .command)
+
+            if quitBehavior == .stopComputers {
+                Button("Quit and Keep Running") {
+                    appDelegate.requestQuit(override: .keepRunning)
+                }
+                .keyboardShortcut("q", modifiers: [.command, .option])
+            } else {
+                Button("Stop Computers and Quit") {
+                    appDelegate.requestQuit(override: .stopComputers)
+                }
+                .keyboardShortcut("q", modifiers: [.command, .option])
+            }
+        }
+
         // Ravine has one window: what is new here is a computer.
         CommandGroup(replacing: .newItem) {
             Button("New Computer…") { show(.newComputer) }

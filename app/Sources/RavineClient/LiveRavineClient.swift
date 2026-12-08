@@ -83,6 +83,15 @@ public final class LiveRavineClient: RavineClientProtocol {
         try RavineJSON.decode(EngineStatus.self, from: read { ravine_engine_status($0, $1) })
     }
 
+    public func engineStop(force: Bool = false, appManagedOnly: Bool = false) throws(RavineError) {
+        let raw = try handle.openRaw()
+        try RavineLibrary.withActiveCall { () throws(RavineError) in
+            let status = ravine_engine_stop(raw, force, appManagedOnly)
+            RavineLibrary.afterCall()
+            try checkStatus(status)
+        }
+    }
+
     /// The whole state. Handed out whole, it clears a `resync` this client owed before it
     /// began; one the library handed out and this client could not read leaves one owed, since
     /// the library counts it as handed out.
