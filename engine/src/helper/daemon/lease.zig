@@ -167,6 +167,42 @@ pub const Policy = struct {
     }
 };
 
+/// Whether `a` and `b` say the same thing, whatever their epochs: the same mode, hosts and read
+/// hosts, in any order.
+pub fn samePayload(a: *const Policy, b: *const Policy) bool {
+    return a.mode == b.mode and
+        a.hosts.within(&b.hosts) and b.hosts.within(&a.hosts) and
+        a.read_hosts.within(&b.read_hosts) and b.read_hosts.within(&a.read_hosts);
+}
+
+/// The policy that lets through and reads only what both `a` and `b` do, at `a`'s epoch: never
+/// wider than either.
+pub fn narrowest(a: *const Policy, b: *const Policy) Policy {
+    const mode = if (a.mode.width() <= b.mode.width()) a.mode else b.mode;
+    var out: Policy = .{ .epoch = a.epoch, .mode = mode };
+    switch (mode) {
+        .closed => return out,
+        .open => {},
+        .limited => out.hosts = if (a.mode != .limited) b.hosts else if (b.mode != .limited) a.hosts else bothOf(&a.hosts, &b.hosts),
+    }
+    out.read_hosts = bothOf(&a.read_hosts, &b.read_hosts);
+    return out;
+}
+
+/// The hosts of `a` that are also in `b`, in `a`'s order.
+fn bothOf(a: *const Hosts, b: *const Hosts) Hosts {
+    var out: Hosts = .{};
+    var i: usize = 0;
+    while (i < a.len) : (i += 1) {
+        const h = a.get(i);
+        if (!b.contains(h)) continue;
+        @memcpy(out.names[out.len][0..h.len], h);
+        out.lens[out.len] = @intCast(h.len);
+        out.len += 1;
+    }
+    return out;
+}
+
 /// The newer of two policies, by epoch: what a helper that starts gvproxy again gives it
 /// (`GvLease`: the newer of the epoch it applies and its lease file's).
 pub fn newer(a: *const Policy, b: *const Policy) *const Policy {
@@ -535,6 +571,45 @@ test "turning reading on for a host widens a policy, and turning it off narrows 
     try closed_read.read_hosts.add("a");
     const closed: Policy = .{ .epoch = 2, .mode = .closed };
     try testing.expect(!closed_read.widerThan(&closed));
+}
+
+test "the narrowest of two random policies lets through and reads exactly what both do, and a payload is the same in any order" {
+    const names = [_][]const u8{ "a", "b", "c", "d" };
+    const modes = [_]Mode{ .closed, .limited, .open };
+    var prng = std.Random.DefaultPrng.init(0x7a11);
+    const rand = prng.random();
+    var round: usize = 0;
+    while (round < 2000) : (round += 1) {
+        var ps: [2]Policy = undefined;
+        for (&ps, 0..) |*p, k| {
+            p.* = .{ .epoch = @intCast(1 + k), .mode = modes[rand.uintLessThan(usize, modes.len)] };
+            for (names) |h| {
+                if (rand.boolean()) try p.hosts.add(h);
+                if (rand.boolean()) try p.read_hosts.add(h);
+            }
+        }
+        const q = narrowest(&ps[0], &ps[1]);
+        try testing.expectEqual(ps[0].epoch, q.epoch);
+        try testing.expect(!q.widerThan(&ps[0]));
+        try testing.expect(!q.widerThan(&ps[1]));
+        for (names) |h| {
+            try testing.expectEqual(ps[0].allows(h) and ps[1].allows(h), q.allows(h));
+            try testing.expectEqual(ps[0].reads(h) and ps[1].reads(h), q.reads(h));
+        }
+        try testing.expect(samePayload(&ps[0], &ps[0]));
+        try testing.expect(samePayload(&q, &narrowest(&q, &ps[0])));
+        // Hosts added in another order are the same payload; one host more is not.
+        var reversed: Policy = .{ .epoch = 9, .mode = ps[0].mode };
+        var i: usize = ps[0].hosts.len;
+        while (i > 0) : (i -= 1) try reversed.hosts.add(ps[0].hosts.get(i - 1));
+        i = ps[0].read_hosts.len;
+        while (i > 0) : (i -= 1) try reversed.read_hosts.add(ps[0].read_hosts.get(i - 1));
+        try testing.expect(samePayload(&ps[0], &reversed));
+        if (!reversed.read_hosts.contains("e")) {
+            try reversed.read_hosts.add("e");
+            try testing.expect(!samePayload(&ps[0], &reversed));
+        }
+    }
 }
 
 test "a version 1 lease is refused, and so are too many or bad read hosts" {

@@ -143,6 +143,9 @@ pub const Net = struct {
     /// leave in time does.
     test_faults: u32 = 0,
     test_fault: ApplyError = error.Failed,
+    /// Tests only: faults the next boundary applies fail with, one each and in order, before
+    /// `test_faults` are counted.
+    test_fault_list: []const ApplyError = &.{},
 
     /// Starts the boundary with `policy` and `secrets`, Ravine's resolver and the hand-off socket
     /// in `dir`, and gvproxy when `gv` is given. `lifeline` is the engine's: without one, the
@@ -280,12 +283,19 @@ pub const Net = struct {
     pub fn applyBoundary(n: *Net, policy: *const lease.Policy, secrets: []const Secret) ApplyError!void {
         const shared = n.shared orelse return error.Failed;
         var planted: ?ApplyError = null;
-        if (builtin.is_test and n.test_faults > 0) {
-            n.test_faults -= 1;
-            switch (n.test_fault) {
-                error.TimedOut => planted = error.TimedOut,
-                error.OutOfMemory, error.Refused, error.Failed => return n.test_fault,
+        if (builtin.is_test) {
+            var fault: ?ApplyError = null;
+            if (n.test_fault_list.len > 0) {
+                fault = n.test_fault_list[0];
+                n.test_fault_list = n.test_fault_list[1..];
+            } else if (n.test_faults > 0) {
+                n.test_faults -= 1;
+                fault = n.test_fault;
             }
+            if (fault) |f| switch (f) {
+                error.TimedOut => planted = error.TimedOut,
+                error.OutOfMemory, error.Refused, error.Failed => return f,
+            };
         }
         // Older policies whose connections have left since are let go first.
         n.sweep();
