@@ -1,18 +1,16 @@
-// Ravine Workshop: interactive architecture sculpture, high-level capabilities,
-// technical guarantees & decisions, and community proposals backed by GitHub issues.
-import { useCallback, useEffect, useMemo, useState } from 'react';
+// Ravine Workshop: one concise public view of Ravine's features, progress,
+// and community feature proposals backed by GitHub issues.
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { repoAddress } from '../../../tools/workshop/model/index.js';
 import { loginUrl } from './api';
 import type { Me } from './api';
-import { buildPlan, pillarForPart } from './plan';
-import type { BuildData, Notes, ProposalKind } from './plan';
+import { buildPlan } from './plan';
+import type { BuildData, Notes } from './plan';
 import { ProductView } from './ProductView';
-import { ProposeSheet } from './ProposeSheet';
+import { ProposeSheet, REOPEN_PROPOSE_KEY } from './ProposeSheet';
 import { defaultRoute, parseRoute, toHash } from './routes';
-import type { DecisionFilter, FeatureLens, RouteState, Tab } from './routes';
-import { TechnicalView } from './TechnicalView';
-import type { GuaranteeFilter } from './TechnicalView';
+import type { FeatureLens, RouteState } from './routes';
 import { useWorkshop } from './useWorkshop';
 
 export interface AppProps {
@@ -28,6 +26,13 @@ export interface AppProps {
 
 const ACCOUNT_WIDTH = 'ravine-workshop-account-width';
 const noNotes = () => Promise.resolve({});
+
+function scrollBehavior(): ScrollBehavior {
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
+    return 'instant' as ScrollBehavior;
+  }
+  return 'smooth';
+}
 
 export function Account({
   me,
@@ -67,12 +72,7 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
     route.openKey ? new Set([route.openKey]) : new Set(),
   );
   const [proposeOpen, setProposeOpen] = useState(false);
-  const [proposeKind, setProposeKind] = useState<ProposalKind>('suggestion');
   const [featSearch, setFeatSearch] = useState('');
-  const [techSearch, setTechSearch] = useState('');
-  const [guarFilter, setGuarFilter] = useState<GuaranteeFilter>(() =>
-    data.properties.some((p) => p.at.length > 0) ? 'validated' : 'all',
-  );
 
   const workshop = useWorkshop(data, openRows, loadNotes);
   const { plan } = workshop;
@@ -90,10 +90,29 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
     else window.history.replaceState(null, '', target);
   }, []);
 
+  // Reopen the Propose dialog when returning from GitHub sign-in; clear stale key if auth resolved signed-out.
+  useEffect(() => {
+    if (typeof window === 'undefined' || workshop.me === undefined) return;
+    try {
+      const saved = sessionStorage.getItem(REOPEN_PROPOSE_KEY);
+      if (!saved) return;
+      sessionStorage.removeItem(REOPEN_PROPOSE_KEY);
+      if (workshop.me) setProposeOpen(true);
+    } catch {
+      // Storage is optional.
+    }
+  }, [workshop.me]);
+
+  // Scroll deep-linked rows (#area/<id>/<feature>, #suggested/<n>) or sections (#checked, #proposed) into view once per navigation.
+  const lastScrolledKeyRef = useRef<string | null>(null);
+  const lastScrolledTargetRef = useRef<string | null>(null);
+  const focusOpenKeyRef = useRef<string | null>(null);
+
   // Keep route synchronized with browser Back/Forward and hash changes.
   useEffect(() => {
     const sync = () => {
       const parsed = parseRoute(window.location.hash, plan);
+      lastScrolledTargetRef.current = null;
       setRoute(parsed);
       if (parsed.openKey) {
         setOpenRows((cur) => (cur.has(parsed.openKey!) ? cur : new Set(cur).add(parsed.openKey!)));
@@ -106,6 +125,41 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
       window.removeEventListener('popstate', sync);
     };
   }, [plan]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (route.openKey) {
+      if (lastScrolledKeyRef.current === route.openKey) return;
+      const key = route.openKey;
+      const id = requestAnimationFrame(() => {
+        const el = document.getElementById(key);
+        if (el) {
+          lastScrolledKeyRef.current = key;
+          el.scrollIntoView?.({ behavior: 'auto', block: 'center' });
+          if (focusOpenKeyRef.current === key) {
+            focusOpenKeyRef.current = null;
+            el.querySelector<HTMLElement>('.ws-row-btn')?.focus({ preventScroll: true });
+          }
+        }
+      });
+      return () => cancelAnimationFrame(id);
+    }
+    lastScrolledKeyRef.current = null;
+    if (route.scrollTo) {
+      const targetKey = route.scrollTo;
+      if (lastScrolledTargetRef.current === targetKey) return;
+      const target = route.scrollTo;
+      const id = requestAnimationFrame(() => {
+        lastScrolledTargetRef.current = targetKey;
+        const behavior = scrollBehavior();
+        if (target === 'proposals') {
+          document.getElementById('ws-proposals')?.scrollIntoView?.({ behavior, block: 'start' });
+        }
+      });
+      return () => cancelAnimationFrame(id);
+    }
+    lastScrolledTargetRef.current = null;
+  }, [route.openKey, route.scrollTo, route.area, plan.featureProposals.length]);
 
   // Keep account slot attributes and remembered width synchronized with site header.
   useEffect(() => {
@@ -129,31 +183,14 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
     }
   }, [accountSlot, workshop.me]);
 
-  const setTab = (tab: Tab) => {
-    updateRoute({ ...route, tab }, true);
-  };
-
   const selectArea = (areaId: string | null) => {
-    updateRoute({ ...route, tab: 'product', area: areaId, lens: areaId ? 'all' : route.lens }, true);
-  };
-
-  const openAreaForPart = (partId: string) => {
-    const pil = pillarForPart(plan, partId);
-    setFeatSearch('');
-    updateRoute({ ...route, tab: 'product', area: pil?.id ?? null, lens: 'all' }, true);
+    // Preserve status lens (All / Built / Planned) orthogonally across area transitions.
+    const nextLens = route.lens === 'proposed' ? 'all' : route.lens;
+    updateRoute({ area: areaId, lens: nextLens, scrollTo: null, openKey: null }, true);
   };
 
   const openLens = (lens: FeatureLens) => {
-    updateRoute({ ...route, tab: 'product', area: null, lens }, true);
-  };
-
-  const openFeatureInArea = (areaId: string, rowKey: string) => {
-    setOpenRows((cur) => new Set(cur).add(rowKey));
-    updateRoute({ ...route, tab: 'product', area: areaId, lens: 'all', openKey: rowKey }, true);
-  };
-
-  const openDecFilter = (decFilter: DecisionFilter) => {
-    updateRoute({ ...route, tab: 'technical', decFilter }, false);
+    updateRoute({ ...route, lens, scrollTo: lens === 'proposed' ? 'proposals' : null, openKey: null }, true);
   };
 
   const toggleRow = (key: string) => {
@@ -165,22 +202,13 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
     });
   };
 
-  const openPropose = (kind: ProposalKind) => {
-    setProposeKind(kind);
-    setProposeOpen(true);
-  };
-
-  const handleProposalSubmitted = (kind: ProposalKind, issueNumber: number) => {
+  const handleProposalSubmitted = (issueNumber: number) => {
     const key = `issue-${issueNumber}`;
+    focusOpenKeyRef.current = key;
     setProposeOpen(false);
     setOpenRows((cur) => new Set(cur).add(key));
-    if (kind === 'technical') {
-      setTechSearch('');
-      updateRoute({ ...route, tab: 'technical', decFilter: 'proposed', openKey: key }, true);
-    } else {
-      setFeatSearch('');
-      updateRoute({ ...route, tab: 'product', area: null, lens: 'proposed', openKey: key }, true);
-    }
+    setFeatSearch('');
+    updateRoute({ area: null, lens: 'all', scrollTo: 'proposals', openKey: key }, true);
   };
 
   const repoUrl = repoAddress(workshop.live.state?.repo ?? 'amontlabs/ravine');
@@ -199,92 +227,53 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
         <div className="ws-inline-account">{account}</div>
       )}
 
-      {/* Single flush Workshop bar inside the hairline frame */}
-      <header className="ws-head joint">
+      {/* Single calm Workshop bar: title, concise status counts, walkthrough link, and + Propose */}
+      <header className="ws-head">
         <div className="ws-head-left">
           <h1 className="ws-h1">Workshop</h1>
-          <div className="ws-telemetry">
-            <button
-              type="button"
-              className="ws-tel-btn"
-              onClick={() => { setFeatSearch(''); openLens('built'); }}
-            >
-              <i className="ws-dot is-ink" />
-              <span><strong>{plan.builtFeatures.length}</strong><span className="ws-tel-of"> / {plan.activeFeatures.length}</span> built</span>
-            </button>
-            {plan.guarantees.length > 0 ? (
-              <>
-                <span aria-hidden="true">·</span>
-                <button
-                  type="button"
-                  className="ws-tel-btn"
-                  onClick={() => setTab('technical')}
-                >
-                  <i className="ws-dot is-ok" />
-                  <span><strong>{plan.validatedCount}</strong><span className="ws-tel-of"> / {plan.guarantees.length}</span> checked</span>
-                </button>
-              </>
-            ) : null}
-          </div>
+          <p className="ws-telemetry">
+            <span><strong>{plan.builtFeatures.length}</strong><span className="ws-wide"> of </span><span className="ws-mob-only">/</span>{plan.activeFeatures.length} built</span>
+          </p>
         </div>
-
-        <div className="ws-controls">
-          <div className="ws-seg cal-track" role="tablist" aria-label="Workshop views">
-            <span className="cal-bar" aria-hidden="true" />
-            <button
-              type="button"
-              role="tab"
-              aria-selected={route.tab === 'product'}
-              aria-pressed={route.tab === 'product'}
-              onClick={() => setTab('product')}
-            >
-              Product
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={route.tab === 'technical'}
-              aria-pressed={route.tab === 'technical'}
-              onClick={() => setTab('technical')}
-            >
-              Technical
-            </button>
-          </div>
+        <div className="ws-head-actions">
+          <a className="ws-overview-link" href="/?watch=overview">
+            <svg className="ws-play-icon" viewBox="0 0 12 12" aria-hidden="true">
+              <path d="M3 2.2 10 6 3 9.8Z" fill="currentColor" />
+            </svg>
+            <span>Overview</span>
+            <span className="ws-overview-dur">2:40</span>
+          </a>
           <button
             type="button"
-            className="ws-btn-primary"
+            className="ws-btn-soft ws-propose-trigger"
+            aria-haspopup="dialog"
             aria-expanded={proposeOpen}
-            onClick={() => {
-              if (proposeOpen) setProposeOpen(false);
-              else openPropose(route.tab === 'technical' ? 'technical' : 'suggestion');
-            }}
+            onClick={() => setProposeOpen((open) => !open)}
           >
             + Propose
           </button>
         </div>
       </header>
 
-      {/* Flush status banners */}
+      {/* Quiet inline status banners */}
       {workshop.signinFailed ? (
-        <div className="ws-banner joint" role="status">
+        <div className="ws-banner" role="status">
           Sign-in did not complete. Try signing in again, or comment directly on GitHub.
         </div>
       ) : null}
       {workshop.notice ? (
-        <div className="ws-banner joint" role="status">{workshop.notice}</div>
+        <div className="ws-banner" role="status">{workshop.notice}</div>
       ) : null}
       {workshop.offline && !workshop.liveOk ? (
-        <div className="ws-banner joint" role="status">
+        <div className="ws-banner" role="status">
           <span>Showing the built plan without live GitHub counts.</span>
           <button type="button" className="ws-inline-link" onClick={workshop.retry}>Retry</button>
         </div>
       ) : null}
 
-      {/* Flush proposal drawer */}
+      {/* Accessible single-form proposal dialog */}
       {proposeOpen ? (
         <ProposeSheet
-          kind={proposeKind}
-          onKind={setProposeKind}
           onClose={() => setProposeOpen(false)}
           onSubmitted={handleProposalSubmitted}
           workshop={workshop}
@@ -292,54 +281,33 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
         />
       ) : null}
 
-      {/* Active view */}
       <div className="ws-body">
-        {route.tab === 'product' ? (
-          <ProductView
-            plan={plan}
-            areaId={route.area}
-            lens={route.lens}
-            search={featSearch}
-            openRows={openRows}
-            onSelectArea={selectArea}
-            onOpenFeature={openFeatureInArea}
-            onLens={openLens}
-            onSearch={setFeatSearch}
-            onToggleRow={toggleRow}
-            onOpenTechnical={() => setTab('technical')}
-            onOpenPropose={openPropose}
-            workshop={workshop}
-            returnHash={returnHash}
-          />
-        ) : (
-          <TechnicalView
-            plan={plan}
-            guarFilter={guarFilter}
-            decFilter={route.decFilter}
-            search={techSearch}
-            openRows={openRows}
-            onGuarFilter={setGuarFilter}
-            onDecFilter={openDecFilter}
-            onSearch={setTechSearch}
-            onToggleRow={toggleRow}
-            onOpenAreaForPart={openAreaForPart}
-            onOpenPropose={openPropose}
-            workshop={workshop}
-            returnHash={returnHash}
-          />
-        )}
+        <ProductView
+          plan={plan}
+          areaId={route.area}
+          lens={route.lens}
+          search={featSearch}
+          openRows={openRows}
+          onSelectArea={selectArea}
+          onLens={openLens}
+          onSearch={setFeatSearch}
+          onToggleRow={toggleRow}
+          onOpenPropose={() => setProposeOpen(true)}
+          workshop={workshop}
+          returnHash={returnHash}
+        />
       </div>
 
-      {/* Flush closing row above main.joint + site-footer */}
+      {/* Footer-register walkthroughs and full plan/decisions link directly above site-footer */}
       <div className="ws-bottom">
         <div className="ws-video-links">
-          <span>Watch:</span>
+          <span className="ws-video-label">Walkthroughs:</span>
           <a href="/?watch=overview">Product overview (2:40)</a>
-          <span aria-hidden="true">·</span>
+          <span className="ws-video-sep" aria-hidden="true">·</span>
           <a href="/?watch=architecture">Technical overview (4:19)</a>
         </div>
-        <a href={`${repoUrl}/tree/main/plan`} target="_blank" rel="noopener noreferrer">
-          Full plan &amp; vocabulary on GitHub ↗
+        <a className="ws-ext-link" href={`${repoUrl}/tree/main/plan`} target="_blank" rel="noopener noreferrer">
+          Full plan, properties &amp; decisions on GitHub<svg className="out" aria-hidden="true"><use href="#out" /></svg>
         </a>
       </div>
 

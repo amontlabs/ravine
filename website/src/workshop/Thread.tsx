@@ -1,4 +1,4 @@
-// Shared inline discussion thread: voting, GitHub issue/plan links, optional lazy notes, comments, and reply box.
+// Shared inline discussion thread: vote control, comments first, lazy-loaded capped notes, and reply box.
 import { useState } from 'react';
 import { repoAddress } from '../../../tools/workshop/model/index.js';
 import { loginUrl } from './api';
@@ -15,6 +15,13 @@ export function entryGitHubUrl(row: Row, repo: string): string | null {
   const folder = row.of === 'feature' ? 'features' : 'decisions';
   const dir = row.part ? `plan/${row.part}/${folder}` : `plan/${folder}`;
   return `${repoAddress(repo)}/blob/main/${dir}/${row.id}.json`;
+}
+
+export function entryNotesGitHubUrl(row: Row, repo: string): string | null {
+  if (row.kind !== 'entry' || !row.of || !row.notes) return null;
+  const folder = row.of === 'feature' ? 'features' : 'decisions';
+  const dir = row.part ? `plan/${row.part}/${folder}` : `plan/${folder}`;
+  return `${repoAddress(repo)}/blob/main/${dir}/${row.id}.md`;
 }
 
 export function issueGitHubUrl(n: number, repo: string): string {
@@ -49,7 +56,9 @@ export function Thread({
   const canWrite = Boolean(workshop.me) && workshop.liveOk && !row.closed;
   const issueUrl = row.issue !== null && row.issue > 0 ? issueGitHubUrl(row.issue, repo) : null;
   const planUrl = showPlanLink ? entryGitHubUrl(row, repo) : null;
+  const notesUrl = showPlanLink ? entryNotesGitHubUrl(row, repo) : null;
   const myCommentVotes = row.issue !== null ? (workshop.commentVotes[row.issue] ?? []) : [];
+  const commentInputId = `ws-comment-${row.key}`;
 
   const toggleNotes = () => {
     const next = !notesOpen;
@@ -74,6 +83,7 @@ export function Thread({
             className="ws-vote-btn"
             aria-label={`Vote (${voteCount ?? 0})`}
             aria-pressed={voteOn}
+            data-tip={voteOn ? 'Remove your upvote' : 'Upvote to help prioritize'}
             disabled={!workshop.liveOk || voting || row.closed}
             onClick={() => void workshop.toggleVote(row)}
           >
@@ -84,10 +94,12 @@ export function Thread({
           <a
             className="ws-vote-btn"
             href={loginUrl(returnHash)}
-            title="Sign in with GitHub to vote"
+            aria-label={`Sign in with GitHub to vote (${voteCount ?? 0})`}
+            data-tip="Sign in with GitHub to vote"
           >
             <UpMark />
             <span>{voteCount ?? '–'}</span>
+            <span className="ws-vote-hint">Sign in to vote</span>
           </a>
         )}
 
@@ -102,36 +114,23 @@ export function Thread({
         <div className="ws-action-links">
           {row.notes ? (
             <button type="button" className="ws-inline-link" onClick={toggleNotes} aria-expanded={notesOpen}>
-              {notesOpen ? 'Hide notes' : 'Read notes'}
+              {notesOpen ? 'Hide design notes' : 'Design notes'}
             </button>
           ) : null}
           {planUrl ? (
-            <a className="ws-inline-link" href={planUrl} target="_blank" rel="noopener noreferrer">
-              Plan file ↗
+            <a className="ws-inline-link ws-ext-link" href={planUrl} target="_blank" rel="noopener noreferrer">
+              Source spec<svg className="out" aria-hidden="true"><use href="#out" /></svg>
             </a>
           ) : null}
           {issueUrl ? (
-            <a className="ws-inline-link" href={issueUrl} target="_blank" rel="noopener noreferrer">
-              GitHub #{row.issue} ↗
+            <a className="ws-inline-link ws-ext-link" href={issueUrl} target="_blank" rel="noopener noreferrer">
+              GitHub #{row.issue}<svg className="out" aria-hidden="true"><use href="#out" /></svg>
             </a>
           ) : null}
         </div>
       </div>
 
-      {notesOpen ? (
-        <div className="ws-notes-box">
-          {workshop.notes === 'loading' ? (
-            <p className="ws-hint">Loading notes…</p>
-          ) : workshop.notes === 'error' || workshop.notes === 'changed' ? (
-            <p className="ws-hint">Notes could not load. Reload the page to try again.</p>
-          ) : noteText ? (
-            <Markdown text={noteText} />
-          ) : (
-            <p className="ws-hint">No additional notes.</p>
-          )}
-        </div>
-      ) : null}
-
+      {/* Comments come first so community discussion is never buried under long internal design notes. */}
       <div className="ws-comments">
         {detail === 'error' ? <p className="ws-hint">Comments could not load.</p> : null}
         {comments.map((comment) => {
@@ -170,14 +169,16 @@ export function Thread({
           <p className="ws-hint">This thread is closed on GitHub.</p>
         ) : workshop.me ? (
           <form className="ws-comment-form" onSubmit={(event) => void workshop.sendComment(row, event)}>
-            <input
-              className="ws-field"
+            <label className="sr-only" htmlFor={commentInputId}>{placeholder}</label>
+            <textarea
+              id={commentInputId}
+              className="ws-field ws-comment-area"
+              rows={2}
               value={draft}
               onChange={(event) => workshop.setDrafts((cur) => ({ ...cur, [row.key]: event.target.value }))}
               placeholder={placeholder}
               disabled={!canWrite}
               maxLength={5000}
-              aria-label={placeholder}
             />
             <button type="submit" className="ws-btn-soft" disabled={!canWrite || !draft.trim()}>
               Comment
@@ -191,6 +192,30 @@ export function Thread({
           </div>
         )}
       </div>
+
+      {notesOpen ? (
+        <div className="ws-notes-box">
+          <div className="ws-notes-hd">
+            <span className="ws-hint">Internal design notes</span>
+            {notesUrl ? (
+              <a className="ws-inline-link ws-ext-link" href={notesUrl} target="_blank" rel="noopener noreferrer">
+                Read full notes on GitHub<svg className="out" aria-hidden="true"><use href="#out" /></svg>
+              </a>
+            ) : null}
+          </div>
+          <div className="ws-notes-scroll" tabIndex={0} role="region" aria-label="Internal design notes">
+            {workshop.notes === 'loading' ? (
+              <p className="ws-hint">Loading notes…</p>
+            ) : workshop.notes === 'error' || workshop.notes === 'changed' ? (
+              <p className="ws-hint">Notes could not load. Reload the page to try again.</p>
+            ) : noteText ? (
+              <Markdown text={noteText} />
+            ) : (
+              <p className="ws-hint">No additional notes.</p>
+            )}
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

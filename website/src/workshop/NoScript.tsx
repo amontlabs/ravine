@@ -3,7 +3,7 @@
 import { buildPlan, featureBadge } from './plan';
 import type { BuildData, Row } from './plan';
 
-export const NOSCRIPT_LINE = 'Switching views, searching, reading notes, proposing features or technical ideas, voting, commenting, and choosing a color theme need JavaScript.';
+export const NOSCRIPT_LINE = 'Searching, reading notes, proposing features, voting, commenting, and choosing a color theme need JavaScript.';
 
 function plainStatus(row: Row): string {
   if (row.of === 'feature') return featureBadge(row);

@@ -1,7 +1,6 @@
 // Live interactive Ravine architecture sculpture built from the home page's shared
 // particle, membrane, pointer-physics, and Overhang r primitives (src/trilogy/sculpture/).
 import { useEffect, useRef } from 'react';
-import type { KeyboardEvent } from 'react';
 import type { StagePointer, ThemeMode } from '../trilogy/types';
 import { reactSwarmToPointer, SwarmPointerState } from '../trilogy/sculpture/interactive';
 import { paintMark } from '../trilogy/sculpture/mark';
@@ -15,8 +14,7 @@ import { evalSwarm, makeSeeds } from '../trilogy/sculpture/swarm';
 import type { SwarmSeeds } from '../trilogy/sculpture/swarm';
 import { css, mix, readPalette } from '../trilogy/sculpture/tokens';
 import type { SculpturePalette } from '../trilogy/sculpture/tokens';
-import { DotMeter } from './DotMeter';
-import type { PillarGroup, Plan, Row } from './plan';
+import type { Plan } from './plan';
 import type { FeatureLens } from './routes';
 
 const MAIN_N = 240;
@@ -56,35 +54,35 @@ interface SceneGeo {
 
 const DESK_PORT_ANG = -42 * DEG;
 const DESK_PORT_X = 450 + 152 * Math.cos(DESK_PORT_ANG);
-const DESK_PORT_Y = 312 + 152 * Math.sin(DESK_PORT_ANG);
+const DESK_PORT_Y = 276 + 152 * Math.sin(DESK_PORT_ANG);
 
 const DESKTOP_GEO: SceneGeo = {
   compact: false,
   w: 1440,
-  h: 620,
+  h: 540,
   pitch: 28,
   portAng: DESK_PORT_ANG,
-  vm: { x: 450, y: 312, R: 128 },
+  vm: { x: 450, y: 276, R: 128 },
   collarR: 152,
   port: { x: DESK_PORT_X, y: DESK_PORT_Y },
-  app: { x: 148, y: 312, markX: 148, markY: 250, markS: 21 },
-  rules: { x: 718, y: 312 },
-  hold: { x: 818, y: 312 },
-  vault: { x: DESK_PORT_X, y: 128 },
+  app: { x: 148, y: 276, markX: 148, markY: 214, markS: 21 },
+  rules: { x: 718, y: 276 },
+  hold: { x: 818, y: 276 },
+  vault: { x: DESK_PORT_X, y: 92 },
   api: { x: 866, y: DESK_PORT_Y },
-  ext: { x: 718, y: 454, R: 40 },
-  spine: { x: 1196, top: 134, bot: 278, tickYs: [168, 208, 248] },
-  ck: { y: 368, x0: 1138, x1: 1284, startX: 1150, step: 25.5, count: 5, ck1Idx: 1, ck2Idx: 4 },
-  fork: { x: 1252, y: 454, R: 32 },
-  core: { x: 972, y: 454, R: 42 },
+  ext: { x: 718, y: 418, R: 40 },
+  spine: { x: 1196, top: 98, bot: 242, tickYs: [132, 172, 212] },
+  ck: { y: 332, x0: 1138, x1: 1284, startX: 1150, step: 25.5, count: 5, ck1Idx: 1, ck2Idx: 4 },
+  fork: { x: 1252, y: 418, R: 32 },
+  core: { x: 972, y: 418, R: 42 },
   tags: {
-    compute: { x: 450, y: 502, size: 20 },
-    record: { x: 1246, y: 82, size: 20 },
-    rules: { x: 796, y: 82, size: 20 },
-    checkpoints: { x: 1252, y: 548, size: 20 },
-    extensions: { x: 718, y: 548, size: 20 },
-    surfaces: { x: 148, y: 426, size: 20 },
-    core: { x: 972, y: 548, size: 20 },
+    compute: { x: 450, y: 466, size: 20 },
+    record: { x: 1246, y: 46, size: 20 },
+    rules: { x: 796, y: 46, size: 20 },
+    checkpoints: { x: 1252, y: 512, size: 20 },
+    extensions: { x: 718, y: 512, size: 20 },
+    surfaces: { x: 148, y: 390, size: 20 },
+    core: { x: 972, y: 512, size: 20 },
   },
 };
 
@@ -112,13 +110,13 @@ const COMPACT_GEO: SceneGeo = {
   fork: { x: 590, y: 520, R: 23 },
   core: { x: 304, y: 504, R: 27 },
   tags: {
-    compute: { x: 170, y: 356, size: 18 },
-    record: { x: 100, y: 588, size: 16 },
-    rules: { x: 462, y: 50, size: 18 },
-    checkpoints: { x: 544, y: 588, size: 16 },
-    extensions: { x: 382, y: 396, size: 17 },
-    surfaces: { x: 86, y: 108, size: 16 },
-    core: { x: 304, y: 588, size: 16 },
+    compute: { x: 170, y: 356, size: 20.5 },
+    record: { x: 100, y: 588, size: 20 },
+    rules: { x: 462, y: 50, size: 20 },
+    checkpoints: { x: 562, y: 588, size: 20 },
+    extensions: { x: 382, y: 396, size: 20 },
+    surfaces: { x: 96, y: 112, size: 20 },
+    core: { x: 312, y: 588, size: 20 },
   },
 };
 
@@ -154,33 +152,33 @@ function hitTestZone(sx: number, sy: number, g: SceneGeo): ZoneId | null {
   }
 
   // 06 App & CLI (left outside field: mark + receipt + label)
-  if (inBox(sx, sy, 36, 170, 270, 470)) return 'surfaces';
+  if (inBox(sx, sy, 36, 134, 270, 434)) return 'surfaces';
 
   // 07 Engine & checks (verified header + engine ring + label)
-  if (Math.hypot(sx - g.core.x, sy - g.core.y) < 74 || inBox(sx, sy, 864, 348, 1084, 588)) {
+  if (Math.hypot(sx - g.core.x, sy - g.core.y) < 74 || inBox(sx, sy, 864, 312, 1084, 538)) {
     return 'core';
   }
 
   // 05 Extensions (opinion precaution drop + isolated extension vm + label)
-  if (Math.hypot(sx - g.ext.x, sy - g.ext.y) < 60 || inBox(sx, sy, 620, 344, 834, 588)) {
+  if (Math.hypot(sx - g.ext.x, sy - g.ext.y) < 60 || inBox(sx, sy, 620, 308, 834, 538)) {
     return 'extensions';
   }
 
   // 02 Record (top-right: label + record spine)
-  if (inBox(sx, sy, 1118, 46, 1396, 306)) return 'record';
+  if (inBox(sx, sy, 1118, 10, 1396, 270)) return 'record';
 
   // 04 Checkpoints & forks (bottom-right: checkpoint ruler + CoW fork + label)
-  if (inBox(sx, sy, 1106, 316, 1396, 588)) return 'checkpoints';
+  if (inBox(sx, sy, 1106, 280, 1396, 538)) return 'checkpoints';
 
   // 01 Computers (inner swarm + bottom label) checked before 03 rules/secrets collar
-  if (inBox(sx, sy, 348, 468, 552, 536)) return 'compute';
+  if (inBox(sx, sy, 348, 432, 552, 500)) return 'compute';
   const dVm = Math.hypot(sx - g.vm.x, sy - g.vm.y);
   if (dVm < g.vm.R - 4) return 'compute';
 
   // 03 Rules & secrets (collar + vault + LAN stop + api.anthropic.com + rules bead + hold gate)
   if (
-    inBox(sx, sy, 495, 46, 1075, 258)
-    || inBox(sx, sy, 608, 258, 896, 344)
+    inBox(sx, sy, 495, 10, 1075, 222)
+    || inBox(sx, sy, 608, 222, 896, 308)
     || dVm <= g.collarR + 20
   ) {
     return 'rules';
@@ -400,10 +398,8 @@ export interface SculptureMapProps {
   selectedArea: string | null;
   hoveredArea: string | null;
   lens: FeatureLens;
-  onSelectArea: (areaId: string | null) => void;
+  onSelectArea: (areaId: string | null, fromMap?: boolean) => void;
   onHoverArea: (areaId: string | null, immediate?: boolean) => void;
-  /** Opens one feature from its dot in an area's meter. */
-  onOpenFeature?: (areaId: string, rowKey: string) => void;
 }
 
 /** Where each area sits in the scene, for the chamber to lean toward it. */
@@ -433,13 +429,10 @@ export function SculptureMap({
   lens,
   onSelectArea,
   onHoverArea,
-  onOpenFeature,
 }: SculptureMapProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const opticsRef = useRef<HTMLCanvasElement | null>(null);
-  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
-  const lastCaptionRef = useRef<{ num: string; title: string; built: number; total: number } | null>(null);
 
   // Live reactive refs read by the animation loop without tearing down the canvas on state change.
   const stateRef = useRef({
@@ -503,16 +496,14 @@ export function SculptureMap({
     requestRedrawRef.current?.();
   }, [selectedArea, hoveredArea, lens, plan.validatedCount, plan.guarantees.length]);
 
-  // On mobile horizontal rail, smoothly keep the selected area tab visible when tapping the sculpture.
+  // Fire tactile ripple when an area is chosen from the directory below.
+  const prevSelectedRef = useRef<string | null>(selectedArea);
   useEffect(() => {
-    if (!selectedArea) return;
-    const idx = plan.pillars.findIndex((p) => p.id === selectedArea);
-    if (idx < 0) return;
-    const el = tabRefs.current[idx];
-    if (el && typeof el.scrollIntoView === 'function' && window.innerWidth <= COMPACT_BP) {
-      el.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+    if (selectedArea !== prevSelectedRef.current) {
+      prevSelectedRef.current = selectedArea;
+      if (isZoneId(selectedArea)) triggerZoneFeedback(selectedArea);
     }
-  }, [selectedArea, plan.pillars]);
+  }, [selectedArea]);
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -635,18 +626,22 @@ export function SculptureMap({
       const lblW = P.measure(label, size, 500, 'mono');
       const totalW = numW + lblW + gap;
       const x0 = x - totalW / 2;
-      const lblColor = mix(pal.muted, pal.ink, clamp(f));
+      const lineY = y + (g.compact ? 15 : 16);
+      const lblColor = mix(pal.ink, pal.muted, clamp(0.28 * (1 - f)));
       P.text(num, x0, y, {
-        size, weight: 500, align: 'left', color: mix(pal.muted, pal.ink, clamp(f)), alpha: a * lerp(0.86, 1, f),
+        size, weight: 500, align: 'left', color: mix(pal.muted, pal.ink, clamp(0.35 + 0.65 * f)), alpha: a * lerp(0.9, 1, f),
       });
       P.text(label, x0 + numW + gap, y, {
-        size, weight: 500, align: 'left', color: lblColor, alpha: a * lerp(0.86, 1, f),
+        size, weight: 500, align: 'left', color: lblColor, alpha: a * lerp(0.92, 1, f),
       });
+      // Rest-state link hairline signals clickability; Clay bar glides across on hover/select.
+      P.stroke(pal.wire, lerp(0.38, 0.12, clamp(f)) * a, g.compact ? 1.1 : 1.2);
+      P.line(x0, lineY, x0 + totalW, lineY);
       if (f > 0.005) {
         const span = totalW * eO(clamp(f));
         const cx = x0 + totalW / 2;
-        P.stroke(pal.accent, clamp(f) * 0.92 * a, g.compact ? 2.0 : 2.3);
-        P.line(cx - span / 2, y + (g.compact ? 14 : 16), cx + span / 2, y + (g.compact ? 14 : 16));
+        P.stroke(pal.accent, clamp(f) * 0.94 * a, g.compact ? 2.1 : 2.3);
+        P.line(cx - span / 2, lineY, cx + span / 2, lineY);
       }
     };
 
@@ -743,6 +738,7 @@ export function SculptureMap({
         const builtOnly = curLens === 'built';
         const byId = new Map(curPlan.pillars.map((p) => [p.id, p]));
 
+        const dimFloor = pal.mode === 'light' ? 0.4 : 0.32;
         for (const zId of ZONE_IDS) {
           const p = byId.get(zId);
           let targetA = 1;
@@ -752,10 +748,10 @@ export function SculptureMap({
               targetA = 1;
               targetF = 1;
             } else if (hovZone && zId === hovZone) {
-              targetA = 0.78;
+              targetA = 0.82;
               targetF = 0.52;
             } else {
-              targetA = 0.24;
+              targetA = dimFloor;
               targetF = 0;
             }
           } else if (hovZone) {
@@ -763,11 +759,11 @@ export function SculptureMap({
               targetA = 1;
               targetF = 1;
             } else {
-              targetA = 0.62;
+              targetA = 0.66;
               targetF = 0;
             }
           } else if (builtOnly && (!p || p.built === 0)) {
-            targetA = 0.24;
+            targetA = dimFloor;
           }
 
           if (reducedMotion || dt === 0) {
@@ -995,7 +991,7 @@ export function SculptureMap({
               P.stroke(acc ? pal.accent : pal.ink, (acc ? 0.92 : 0.56) * pulse * a, acc ? BW : HW);
               P.line(rx, ry0 + dy, rx + len, ry0 + dy);
             });
-            P.text('receipt', ax, ry0 + 74, { size: 15.5, align: 'center', color: mix(pal.muted, pal.ink, f * 0.5), alpha: 0.84 * a });
+            P.text('receipt', ax, ry0 + 74, { size: 15, align: 'center', color: mix(pal.muted, pal.ink, f * 0.5), alpha: lerp(0.5, 0.84, f) * a });
           }
           drawZoneTag('06', 'App & CLI', 'surfaces', g);
         }
@@ -1165,11 +1161,11 @@ export function SculptureMap({
               ctx.stroke();
             }
             P.text(lbl, sx + (g.compact ? 22 : 30), ty, {
-              size: g.compact ? 15.5 : 16, color: isWarn ? pal.bad : mix(pal.muted, pal.ink, f * 0.5), alpha: 0.88 * a,
+              size: g.compact ? 15 : 15.5, color: isWarn ? pal.bad : mix(pal.muted, pal.ink, f * 0.5), alpha: lerp(0.52, 0.88, f) * a,
             });
           });
 
-          drawZoneTag('02', 'Outside record', 'record', g);
+          drawZoneTag('02', g.compact ? 'Record' : 'Outside record', 'record', g);
         }
 
         // 04 Checkpoints & forks (checkpoint ruler + straight vertical 0 B CoW fork)
@@ -1189,8 +1185,8 @@ export function SculptureMap({
           }
           const ck1X = ck.startX + ck.ck1Idx * ck.step;
           const ck2X = ck.startX + ck.ck2Idx * ck.step;
-          P.text('ck-01', ck1X, ck.y - 21, { size: 15, align: 'center', color: pal.muted, alpha: 0.84 * a });
-          P.text('ck-02', ck2X, ck.y - 21, { size: 15, align: 'center', color: pal.ink, alpha: 0.9 * a });
+          P.text('ck-01', ck1X, ck.y - 21, { size: 14.5, align: 'center', color: pal.muted, alpha: lerp(0.48, 0.84, f) * a });
+          P.text('ck-02', ck2X, ck.y - 21, { size: 14.5, align: 'center', color: pal.ink, alpha: lerp(0.56, 0.9, f) * a });
 
           // Straight vertical dashed fork drop from ck-02 directly into 0 B fork
           ctx.setLineDash([2.5, 4]);
@@ -1203,9 +1199,9 @@ export function SculptureMap({
           P.ring(g.fork.x, g.fork.y, g.fork.R, 0, TAU, forkFlex);
           ctx.stroke();
           if (!g.compact) {
-            P.text('0 B fork', g.fork.x, g.fork.y + g.fork.R + 20, { size: 15, align: 'center', color: pal.muted, alpha: 0.84 * a });
+            P.text('0 B fork', g.fork.x, g.fork.y + g.fork.R + 20, { size: 14.5, align: 'center', color: pal.muted, alpha: lerp(0.48, 0.84, f) * a });
           }
-          drawZoneTag('04', 'Rewind & forks', 'checkpoints', g);
+          drawZoneTag('04', g.compact ? 'Rewind' : 'Rewind & forks', 'checkpoints', g);
         }
 
         // 05 Extensions (protective precaution stem + opinion diamond + isolated extension vm)
@@ -1242,7 +1238,7 @@ export function SculptureMap({
           ctx.stroke();
           if (!g.compact) {
             P.text('extension VM', g.ext.x, g.ext.y + g.ext.R + 20, {
-              size: 15, align: 'center', color: pal.opinion, alpha: 0.86 * a,
+              size: 14.5, align: 'center', color: pal.opinion, alpha: lerp(0.54, 0.88, f) * a,
             });
           }
           drawZoneTag('05', 'Extensions', 'extensions', g);
@@ -1265,26 +1261,16 @@ export function SculptureMap({
           P.disc(cx + (reducedMotion ? 0 : 1.5 * Math.sin(corePhase * 0.75)), cy, (g.compact ? 4 : 5) + 0.5 * f);
 
           const vR = cR + (g.compact ? 10 : 12);
-          const totalG = curPlan.guarantees.length;
-          const valG = curPlan.validatedCount;
-          const ratio = totalG > 0 ? valG / totalG : 0;
-
           P.stroke(pal.line, 0.72 * a, 2.2);
           P.circle(cx, cy, vR);
-          if (ratio > 0) {
-            const sweepStart = -Math.PI / 2 + (reducedMotion ? 0 : 0.06 * f * Math.sin(corePhase * 1.4));
-            P.stroke(pal.ok, (0.9 + 0.1 * f) * a, (g.compact ? 2.8 : 3.2) + 0.35 * f);
-            ctx.lineCap = 'round';
-            ctx.beginPath();
-            ctx.arc(cx, cy, vR, sweepStart, sweepStart + TAU * ratio);
-            ctx.stroke();
-            ctx.lineCap = 'butt';
-          }
-
-          P.text(`${valG} / ${totalG} checked`, cx, cy - vR - (g.compact ? 17 : 18), {
-            size: 15, align: 'center', color: pal.ok, alpha: 0.9 * a,
-          });
-          drawZoneTag('07', 'Engine & checks', 'core', g);
+          const sweepStart = -Math.PI / 2 + (reducedMotion ? 0 : 0.06 * f * Math.sin(corePhase * 1.4));
+          P.stroke(pal.ok, (0.78 + 0.2 * f) * a, (g.compact ? 2.4 : 2.8) + 0.35 * f);
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.arc(cx, cy, vR, sweepStart, sweepStart + TAU * 0.65);
+          ctx.stroke();
+          ctx.lineCap = 'butt';
+          drawZoneTag('07', g.compact ? 'Engine' : 'Engine & checks', 'core', g);
         }
 
         // 01 Computers & agents (main particle swarm + flexing membrane)
@@ -1415,7 +1401,6 @@ export function SculptureMap({
     };
 
     const onClick = (e: MouseEvent) => {
-      if ((e.target as HTMLElement | null)?.closest('.ws-map-reset')) return;
       const pt = toStage(e.clientX, e.clientY);
       const g = pt.g;
       const hit = hitTestZone(pt.x, pt.y, g);
@@ -1427,11 +1412,9 @@ export function SculptureMap({
             ? Math.atan2(pt.y - g.fork.y, pt.x - g.fork.x)
             : Math.atan2(pt.y - g.vm.y, pt.x - g.vm.x);
         triggerZoneFeedback(hit, angle);
-        stateRef.current.onSelectArea(next);
-      } else if (stateRef.current.selectedArea !== null) {
-        triggerZoneFeedback(null, Math.atan2(pt.y - g.vm.y, pt.x - g.vm.x));
-        stateRef.current.onSelectArea(null);
+        stateRef.current.onSelectArea(next, true);
       } else {
+        // Clicking blank canvas ripples particles without clearing an active area selection.
         triggerZoneFeedback(null, Math.atan2(pt.y - g.vm.y, pt.x - g.vm.x));
       }
     };
@@ -1487,42 +1470,8 @@ export function SculptureMap({
     };
   }, []);
 
-  const activeZoneId = hoveredArea ?? selectedArea;
-  const activePillar: PillarGroup | null = activeZoneId
-    ? plan.pillars.find((p) => p.id === activeZoneId) ?? null
-    : null;
-  if (activePillar) {
-    lastCaptionRef.current = {
-      num: activePillar.num,
-      title: activePillar.title,
-      built: activePillar.built,
-      total: activePillar.total,
-    };
-  }
-  const captionData = activePillar ?? lastCaptionRef.current;
-  const builtOnly = lens === 'built';
-
-  const onTabKeyDown = (index: number, e: KeyboardEvent<HTMLButtonElement>) => {
-    const count = plan.pillars.length;
-    if (!count) return;
-    let nextIdx: number | null = null;
-    if (e.key === 'ArrowRight') nextIdx = (index + 1) % count;
-    else if (e.key === 'ArrowLeft') nextIdx = (index - 1 + count) % count;
-    else if (e.key === 'Home') nextIdx = 0;
-    else if (e.key === 'End') nextIdx = count - 1;
-    else if (e.key === 'Escape' && selectedArea !== null) {
-      e.preventDefault();
-      onSelectArea(null);
-      return;
-    }
-    if (nextIdx !== null) {
-      e.preventDefault();
-      tabRefs.current[nextIdx]?.focus();
-    }
-  };
-
   return (
-    <section className="ws-map-band joint" aria-label="Ravine interactive architecture map">
+    <div className="ws-map-band" aria-hidden="true">
       <div className="ws-map-stage" ref={stageRef}>
         <canvas className="ws-map-optics" ref={opticsRef} aria-hidden="true" />
         <canvas
@@ -1530,77 +1479,7 @@ export function SculptureMap({
           ref={canvasRef}
           aria-hidden="true"
         />
-        <div className="ws-map-overlay">
-          <span
-            className={`ws-map-caption${activePillar ? ' is-visible' : ''}`}
-            aria-live="polite"
-            aria-hidden={!activePillar}
-          >
-            {captionData ? (
-              <>
-                <b>{captionData.num} {captionData.title}</b>
-                {' · '}
-                {captionData.built} / {captionData.total} built
-              </>
-            ) : null}
-          </span>
-          <button
-            type="button"
-            className={`ws-map-reset${selectedArea ? ' is-visible' : ''}`}
-            tabIndex={selectedArea ? 0 : -1}
-            aria-hidden={!selectedArea}
-            onClick={() => onSelectArea(null)}
-          >
-            All {plan.pillars.length} areas
-          </button>
-        </div>
       </div>
-
-      <div className="ws-zone-strip cal-track" role="tablist" aria-label="Ravine architecture areas">
-        <span className="cal-bar" aria-hidden="true" />
-        {plan.pillars.map((pillar, index) => {
-          const isSelected = selectedArea === pillar.id;
-          const isHovered = hoveredArea === pillar.id && !isSelected;
-          const isDim = !selectedArea && builtOnly && pillar.built === 0;
-          return (
-            <button
-              key={pillar.id}
-              ref={(el) => { tabRefs.current[index] = el; }}
-              type="button"
-              role="tab"
-              data-area={pillar.id}
-              className={`ws-zone-tab${isSelected ? ' is-active' : ''}${isHovered ? ' is-hovered' : ''}${isDim ? ' is-dim' : ''}`}
-              aria-selected={isSelected}
-              onMouseEnter={() => onHoverArea(pillar.id, true)}
-              onMouseLeave={() => onHoverArea(null, false)}
-              onFocus={() => onHoverArea(pillar.id, true)}
-              onBlur={() => onHoverArea(null, false)}
-              onKeyDown={(e) => onTabKeyDown(index, e)}
-              onClick={(event) => {
-                // A dot in the meter opens its own feature; anywhere else on the tab focuses the area.
-                const dot = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-feature]') : null;
-                const key = dot?.dataset.feature;
-                if (key && onOpenFeature) {
-                  onOpenFeature(pillar.id, key);
-                  return;
-                }
-                if (isZoneId(pillar.id)) triggerZoneFeedback(pillar.id);
-                onSelectArea(isSelected ? null : pillar.id);
-              }}
-            >
-              <span className="ws-zt-top">
-                <span className="ws-zt-num">{pillar.num}</span>
-                <span className={`ws-counter${pillar.built > 0 ? ' is-hot' : ''}`}>
-                  <b>{pillar.built}</b>
-                  <span>/{pillar.total}</span>
-                </span>
-              </span>
-              <span className="ws-zt-name">{pillar.short}</span>
-              <DotMeter rows={pillar.features as Row[]} label={`${pillar.built} of ${pillar.total} built`} />
-            </button>
-          );
-        })}
-      </div>
-    </section>
+    </div>
   );
 }

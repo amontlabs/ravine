@@ -71,6 +71,14 @@ export function toNotes(plan: RawPlan): Notes {
   return notes;
 }
 
+export function toClientNotes(plan: RawPlan): Notes {
+  const notes: Notes = {};
+  for (const raw of ordered(plan)) {
+    if (raw.kind === 'feature' && hasNotes(raw)) notes[raw.id] = raw.notes as string;
+  }
+  return notes;
+}
+
 export function toBuildData(plan: RawPlan): BuildData {
   const entries: Entry[] = ordered(plan).map((raw) => ({
     id: raw.id,
@@ -152,4 +160,8 @@ export function readBuildData(repository: string): BuildData {
 
 export function readNotes(repository: string): Notes {
   return notesFrom(planFilesIn(planDir(repository)));
+}
+
+export function readClientNotes(repository: string): Notes {
+  return toClientNotes(checkedPlan(planFilesIn(planDir(repository))));
 }

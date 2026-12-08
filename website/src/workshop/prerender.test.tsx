@@ -28,7 +28,6 @@ describe('prerender.tsx', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise(() => {}));
     const { container } = render(<App data={realData} accountSlot={false} />);
     expect(container.querySelector('.ws-map-stage')).not.toBeNull();
-    expect(container.querySelectorAll('.ws-zone-tab')).toHaveLength(7);
     expect(container.querySelectorAll('.ws-pillar-cell')).toHaveLength(7);
   });
 

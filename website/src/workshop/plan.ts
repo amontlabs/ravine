@@ -195,7 +195,7 @@ export const PILLAR_DEFS: readonly PillarDef[] = [
     num: '02',
     short: 'Outside record',
     title: 'Outside record',
-    desc: 'Disk writes and network calls, including model calls, logged outside the VM as untamperable facts. Inside process context and classifier notes stay separate.',
+    desc: 'Disk writes and network calls, including model calls, logged outside the VM so the agent cannot alter them. Inside process context stays separate.',
     parts: ['record', 'traffic', 'opinions'],
     highlights: ['record-of-a-computer', 'file-changes-in-the-record', 'model-calls-in-the-record', 'opinions-beside-the-record'],
   },
@@ -231,7 +231,7 @@ export const PILLAR_DEFS: readonly PillarDef[] = [
     num: '06',
     short: 'App & CLI',
     title: 'App & CLI',
-    desc: 'Native Swift Mac app, JSON-lines CLI, and run receipts built from the outside record and checkpoint diffs.',
+    desc: 'Native Mac app, command-line tool, and run receipts built from the outside record and checkpoint diffs.',
     parts: ['views'],
     highlights: ['mac-app', 'ravine-command', 'receipts-of-work', 'receipts-on-pull-requests'],
   },
@@ -240,7 +240,7 @@ export const PILLAR_DEFS: readonly PillarDef[] = [
     num: '07',
     short: 'Engine & checks',
     title: 'Engine & checks',
-    desc: 'Deterministic Zig core, per-VM isolation helpers, fault simulators and hostile boundary tests.',
+    desc: 'Small core engine, per-VM isolation helpers, fault simulators, and hostile boundary tests.',
     parts: ['engine', 'checking'],
     highlights: ['engine-program-and-clients', 'engine-outlived-by-computers', 'simulated-core-histories', 'hostile-tests-on-the-real-thing'],
   },
@@ -421,6 +421,15 @@ export function formatCheckMethod(checks: readonly string[]): string {
     if (c === 'bounded exhaustive test') return 'bounded exhaustive';
     return c;
   }).join(' + ');
+}
+
+/** Trims build data for the single-view browser bundle (features + properties; decisions live in plan/ on GitHub). */
+export function clientBuildData(data: BuildData): BuildData {
+  return {
+    ...data,
+    entries: data.entries.filter((entry) => entry.kind === 'feature'),
+    principles: [],
+  };
 }
 
 export function buildPlan(data: BuildData, live: LiveState | null, closedKeys: ReadonlySet<string> = new Set()): Plan {

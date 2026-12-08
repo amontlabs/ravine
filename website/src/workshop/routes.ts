@@ -1,20 +1,18 @@
-// Clean shareable URL hashes for the two Workshop views (Product & Technical),
-// preserving backward compatibility for legacy #map, #features, #v0.1, #suggested, #product, and #<part>/<id> links.
+// Clean shareable URL hashes for the single-view Workshop, preserving backward compatibility
+// for legacy #technical, #checked, #map, #features, #v0.1, #suggested, and #<part>/<id> links.
 import { PILLAR_DEFS, pillarForPart } from './plan';
 import type { Plan } from './plan';
 
-export type Tab = 'product' | 'technical';
-export type FeatureLens = 'all' | 'built' | 'proposed';
-export type DecisionFilter = 'open' | 'decided' | 'proposed';
+export type FeatureLens = 'all' | 'built' | 'planned' | 'proposed';
+export type ScrollTarget = 'proposals' | null;
 
 export interface RouteState {
-  tab: Tab;
-  /** Focused capability area (pillar id) in Product view, or null for the 6-area overview. */
+  /** Focused capability area (pillar id), or null for the 7-area overview. */
   area: string | null;
-  /** Active lens in Product view when no area is focused. */
+  /** Active status lens (orthogonal with area). */
   lens: FeatureLens;
-  /** Active filter in Technical decisions list. */
-  decFilter: DecisionFilter;
+  /** Section jump encoded in the URL (`#proposed`). */
+  scrollTo: ScrollTarget;
   /** Row key expanded from a deep link (`entry-<id>` or `issue-<n>`). */
   openKey: string | null;
 }
@@ -35,10 +33,9 @@ function resolveArea(id: string, plan: Plan): string | null {
 
 export function defaultRoute(): RouteState {
   return {
-    tab: 'product',
     area: null,
     lens: 'all',
-    decFilter: 'open',
+    scrollTo: null,
     openKey: null,
   };
 }
@@ -53,96 +50,85 @@ export function parseRoute(hash: string, plan: Plan): RouteState {
   const [first, second, third] = segments;
   if (!first) return base;
 
-  // Canonical Product lenses (plus legacy #v0.1 -> built)
-  if (first === 'built' || first === 'proposed') {
-    return { ...base, tab: 'product', lens: first };
+  // Canonical lenses (plus legacy #v0.1 -> built)
+  if (first === 'built' || first === 'planned') {
+    return { ...base, lens: first };
+  }
+  if (first === 'proposed') {
+    return { ...base, lens: 'proposed', scrollTo: 'proposals' };
   }
   if (first === 'v0.1') {
-    return { ...base, tab: 'product', lens: 'built' };
+    return { ...base, lens: 'built' };
   }
 
-  // Canonical focused area: #area/<pillarId> or #area/<pillarId>/<featureId>
+  // Canonical focused area: #area/<pillarId>, #area/<pillarId>/built|planned, or #area/<pillarId>/<featureId>
   if (first === 'area') {
     if (!second) return base;
     const area = resolveArea(second, plan);
     if (!area) return base;
+    if (third === 'built' || third === 'planned') {
+      return { ...base, area, lens: third };
+    }
     if (third) {
       const feat = plan.features.find((f) => f.id === third);
-      return { ...base, tab: 'product', area, openKey: feat ? feat.key : `entry-${third}` };
+      return { ...base, area, openKey: feat ? feat.key : `entry-${third}` };
     }
-    return { ...base, tab: 'product', area };
+    return { ...base, area };
   }
 
-  // Legacy addresses kept working cleanly
+  // Legacy addresses kept working gracefully on the single-view page
   if (first === 'suggested') {
-    return { ...base, tab: 'product', lens: 'proposed', openKey: second ? `issue-${second}` : null };
-  }
-  if (first === 'product') {
-    if (!second) return base;
-    const dec = plan.decisions.find((d) => d.id === second);
-    if (dec) return { ...base, tab: 'technical', decFilter: dec.status === 'decided' ? 'decided' : 'open', openKey: dec.key };
-    return { ...base, tab: 'technical', openKey: `entry-${second}` };
+    return { ...base, lens: 'proposed', scrollTo: 'proposals', openKey: second ? `issue-${second}` : null };
   }
 
-  if (first === 'map') {
-    if (!second) return base;
-    const area = resolveArea(second, plan);
-    return { ...base, tab: 'product', area };
+  if (first === 'checked') {
+    return second ? { ...base, area: resolveArea(second, plan) } : base;
   }
 
-  if (first === 'features') {
-    if (!second || second === 'full' || second === 'all') return base;
-    if (second === 'built' || second === 'proposed') {
-      return { ...base, tab: 'product', lens: second };
-    }
-    if (second === 'v0.1') {
-      return { ...base, tab: 'product', lens: 'built' };
-    }
-    const directArea = resolveArea(second, plan);
-    if (directArea) return { ...base, tab: 'product', area: directArea };
-    const feat = plan.features.find((f) => f.id === second);
-    if (feat) {
-      const pil = pillarForPart(plan, feat.part);
-      return { ...base, tab: 'product', area: pil?.id ?? null, openKey: feat.key };
+  if (first === 'technical') {
+    if (second === 'area' && third) {
+      return { ...base, area: resolveArea(third, plan) };
     }
     return base;
   }
 
-  if (first === 'technical') {
-    if (!second) return { ...base, tab: 'technical' };
-    if (second === 'open' || second === 'decided' || second === 'proposed') {
-      return { ...base, tab: 'technical', decFilter: second };
-    }
-    const dec = plan.decisions.find((d) => d.id === second);
-    if (dec) {
-      return { ...base, tab: 'technical', decFilter: dec.status === 'decided' ? 'decided' : 'open', openKey: dec.key };
-    }
-    return { ...base, tab: 'technical' };
+  if (first === 'map') {
+    if (!second) return base;
+    return { ...base, area: resolveArea(second, plan) };
   }
 
-  // Direct pillar id, legacy alias, or #<part>/<entryId>
+  if (first === 'features') {
+    if (!second || second === 'full' || second === 'all') return base;
+    if (second === 'built' || second === 'planned') return { ...base, lens: second };
+    if (second === 'proposed') return { ...base, lens: 'proposed', scrollTo: 'proposals' };
+    if (second === 'v0.1') return { ...base, lens: 'built' };
+    const directArea = resolveArea(second, plan);
+    if (directArea) return { ...base, area: directArea };
+    const feat = plan.features.find((f) => f.id === second);
+    if (feat) {
+      const pil = pillarForPart(plan, feat.part);
+      return { ...base, area: pil?.id ?? null, openKey: feat.key };
+    }
+    return base;
+  }
+
+  // Direct pillar id, legacy alias, or #<part>/<featureId>
   const directArea = resolveArea(first, plan);
   if (directArea) {
-    if (!second) return { ...base, tab: 'product', area: directArea };
-    const dec = plan.decisions.find((d) => d.id === second);
-    if (dec) {
-      return { ...base, tab: 'technical', decFilter: dec.status === 'decided' ? 'decided' : 'open', openKey: dec.key };
-    }
+    if (!second) return { ...base, area: directArea };
     const feat = plan.features.find((f) => f.id === second);
-    if (feat) return { ...base, tab: 'product', area: directArea, openKey: feat.key };
-    return { ...base, tab: 'product', area: directArea };
+    if (feat) return { ...base, area: directArea, openKey: feat.key };
+    return { ...base, area: directArea };
   }
 
   return base;
 }
 
 export function toHash(route: RouteState): string {
-  if (route.tab === 'product') {
-    if (route.area) return `#area/${route.area}`;
-    if (route.lens !== 'all') return `#${route.lens}`;
-    return '';
+  if (route.area) {
+    if (route.lens === 'built' || route.lens === 'planned') return `#area/${route.area}/${route.lens}`;
+    return `#area/${route.area}`;
   }
-  if (route.decFilter === 'proposed') return '#technical/proposed';
-  if (route.decFilter === 'decided') return '#technical/decided';
-  return '#technical';
+  if (route.lens !== 'all') return `#${route.lens}`;
+  return '';
 }

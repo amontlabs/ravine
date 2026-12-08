@@ -5,14 +5,15 @@ import { defineConfig } from 'vitest/config';
 import { createReadStream } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { extname, resolve, sep } from 'node:path';
-import { planDir, readBuildData, readNotes } from './src/workshop/data.ts';
+import { planDir, readBuildData, readClientNotes } from './src/workshop/data.ts';
+import { clientBuildData } from './src/workshop/plan.ts';
 import { FILMS_URL, filmFileFor, filmFiles, writeFilms } from './scripts/films.mjs';
 
 const repository = fileURLToPath(new URL('..', import.meta.url));
 // plan/, or the plan WORKSHOP_PLAN names: a fixture plan proves the page without the real one.
 const plan = planDir(repository);
 
-/** `virtual:workshop-data`: the plan, read with tools/plan/read and checked with tools/plan/check; any error stops the build. */
+/** `virtual:workshop-data`: features and properties validated by tools/plan/check; any error stops the build. */
 function workshopData(): Plugin {
   const id = 'virtual:workshop-data';
   return {
@@ -20,12 +21,12 @@ function workshopData(): Plugin {
     resolveId: (source) => (source === id ? `\0${id}` : null),
     load(source) {
       if (source !== `\0${id}`) return null;
-      return `export default ${JSON.stringify(readBuildData(repository))};`;
+      return `export default ${JSON.stringify(clientBuildData(readBuildData(repository)))};`;
     },
   };
 }
 
-/** `virtual:workshop-notes`: the notes of every entry, a chunk of their own that the page loads on demand. */
+/** `virtual:workshop-notes`: feature notes loaded on demand as a separate chunk. */
 function workshopNotes(): Plugin {
   const id = 'virtual:workshop-notes';
   return {
@@ -33,7 +34,7 @@ function workshopNotes(): Plugin {
     resolveId: (source) => (source === id ? `\0${id}` : null),
     load(source) {
       if (source !== `\0${id}`) return null;
-      return `export default ${JSON.stringify(readNotes(repository))};`;
+      return `export default ${JSON.stringify(readClientNotes(repository))};`;
     },
   };
 }

@@ -6,6 +6,7 @@ import { Account, App } from './App';
 import { loginUrl } from './api';
 import { Boundary } from './Boundary';
 import { NoScript } from './NoScript';
+import { clientBuildData } from './plan';
 import type { BuildData } from './plan';
 
 export interface Prerendered {
@@ -18,8 +19,9 @@ export interface Prerendered {
 }
 
 export function prerender(data: BuildData): Prerendered {
+  const client = clientBuildData(data);
   return {
-    root: renderToString(<Boundary data={data}><App data={data} accountSlot={false} /></Boundary>),
+    root: renderToString(<Boundary data={client}><App data={client} accountSlot={false} /></Boundary>),
     account: renderToString(<Account me={null} signIn={loginUrl('')} />),
     noscript: renderToString(<NoScript data={data} />),
   };

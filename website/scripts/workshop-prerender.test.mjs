@@ -37,13 +37,11 @@ await run(process.execPath, [join(website, 'scripts', 'prerender.mjs'), dist], {
 const html = await readFile(join(dist, 'workshop', 'index.html'), 'utf8');
 const between = (open, close) => html.slice(html.indexOf(open) + open.length, html.indexOf(close, html.indexOf(open)));
 
-test('the built page holds the Workshop header, views switch, propose button, and capability cells for the sample plan', () => {
+test('the built page holds the Workshop header, propose button, and capability cells for the sample plan', () => {
   const root = between('<div id="workshop-root" data-prerendered>', '<noscript');
   assert.match(root, /^<div class="ws">/);
   assert.match(root, /<h1 class="ws-h1">Workshop<\/h1>/);
-  assert.match(root, /role="tablist" aria-label="Workshop views"/);
-  assert.match(root, />Product<\/button>/);
-  assert.match(root, />Technical<\/button>/);
+  assert.doesNotMatch(root, /role="tablist"/);
   assert.match(root, /\+ Propose<\/button>/);
   // The sample plan lacks Ravine's 13 parts, so it skips the Ravine sculpture canvas and renders fallback cells.
   assert.doesNotMatch(root, /ws-map-stage/);
@@ -63,7 +61,7 @@ test('the header holds sign-in returning to /workshop', () => {
 
 test('without JavaScript every part shows its active entries and whole-product decisions inside noscript', async () => {
   const noscript = between('<noscript id="workshop-noscript">', '</noscript>');
-  assert.match(noscript, /^<div class="ws-noscript"><p class="ws-quiet">Switching views, searching, reading notes, proposing features or technical ideas, voting, commenting, and choosing a color theme need JavaScript\.<\/p>/);
+  assert.match(noscript, /^<div class="ws-noscript"><p class="ws-quiet">Searching, reading notes, proposing features, voting, commenting, and choosing a color theme need JavaScript\.<\/p>/);
   const section = (id) => noscript.slice(noscript.indexOf(`<section data-part="${id}">`), noscript.indexOf('</section>', noscript.indexOf(`<section data-part="${id}">`)));
   for (const part of parts) {
     const rows = section(part.id);

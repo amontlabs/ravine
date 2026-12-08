@@ -120,7 +120,7 @@ describe('the home page', () => {
     expect(links.map((link) => link.textContent?.trim())).toEqual(['Workshop', 'GitHub']);
     expect(links.map((link) => link.getAttribute('href'))).toEqual(['/workshop', 'https://github.com/amontlabs/ravine']);
     const wsDoc = parse(workshop);
-    expect(wsDoc.querySelector('main.workshop.joint')).not.toBeNull();
+    expect(wsDoc.querySelector('main.workshop:not(.joint)')).not.toBeNull();
     for (const pageDoc of [doc, wsDoc]) {
       expect(pageDoc.querySelector('footer.site-footer:not(.joint)')).not.toBeNull();
       expect(text('.site-footer .footer-meta a', pageDoc)).toEqual(['Amont Labs', 'Apache-2.0 License']);
