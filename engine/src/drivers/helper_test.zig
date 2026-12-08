@@ -1722,11 +1722,11 @@ test "a widening and a narrowing asked after it end without the widening in the 
     }
 }
 
-test "a narrowing that fails before it reaches the helper cuts its lifeline all the same" {
-    if (!sys.is_darwin) return error.SkipZigTest;
-    var b: Bench = undefined;
+/// A bench of a launchd helper for computer 1, started, whose fake hands a fresh lifeline each
+/// time its gvproxy starts again.
+fn launchdStarted(b: *Bench, f: *Fake) !void {
     try b.make(.{ .launch_mode = .launchd });
-    defer b.deinit();
+    errdefer b.deinit();
     var script_buf: sys.PathBuf = undefined;
     const script = try b.tmp.sub(&script_buf, "launchctl");
     try sys.writeFileAtomic(b.tmp.path(), "launchctl", "#!/bin/sh\nexit 0\n");
@@ -1734,16 +1734,56 @@ test "a narrowing that fails before it reaches the helper cuts its lifeline all 
     b.driver.config.launchctl_path = script;
     try b.setUp(1, "main", .open);
     b.computerRow(0).state = .starting;
-    var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true };
+    f.* = .{ .data = b.tmp.path(), .id = 1, .relaunch = true };
     try f.loop();
-    defer f.stop();
+    errdefer f.stop();
     try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
     try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
-    // The lease no longer reads: the narrowing fails before the helper is asked.
+}
+
+test "a narrowing that fails before its lease is written cuts gvproxy, and no gvproxy runs on that lease until a newer one is written" {
+    if (!sys.is_darwin) return error.SkipZigTest;
+    var b: Bench = undefined;
+    var f: Fake = undefined;
+    try launchdStarted(&b, &f);
+    defer b.deinit();
+    defer f.stop();
     var dir_buf: sys.PathBuf = undefined;
-    try sys.writeFileAtomic(try computerDir(&dir_buf, b.tmp.path(), 1), lease_mod.file_name, "not a lease");
-    try testing.expectEqual(failed, try b.run(.{ .unread_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("api.anthropic.com") }, .epoch = 2, .narrowing = true } }));
-    try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1000));
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+    var lease_buf: sys.PathBuf = undefined;
+    const lease_path = try sys.pathZ(&lease_buf, "{s}/{s}", .{ dir, lease_mod.file_name });
+    const good = try sys.readFileAlloc(testing.allocator, lease_path, lease_mod.encoded_max);
+    defer testing.allocator.free(good);
+    // The lease no longer reads: the narrowing fails before it is written.
+    try sys.writeFileAtomic(dir, lease_mod.file_name, "not a lease");
+    const unread: core.Effect = .{ .unread_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("api.anthropic.com") }, .epoch = 2, .narrowing = true } };
+    try testing.expectEqual(failed, try b.run(unread));
+    try testing.expect(f.linesEnded(1, 1000) >= 1);
+    // The gvproxy started again would run on the older lease: its fresh line is ended too.
+    try testing.expect(f.linesGiven(2, 2000) >= 2);
+    try testing.expect(f.linesEnded(2, 2000) >= 2);
+    // The lease reads again, and the narrowing asked again writes it: the fence is lifted, and
+    // the next gvproxy's line is held.
+    try sys.writeFileAtomic(dir, lease_mod.file_name, good);
+    try testing.expectEqual(ok, try b.run(.{ .unread_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("api.anthropic.com") }, .epoch = 2, .narrowing = true } }));
+    try testing.expectEqual(@as(u64, 2), (try b.leaseOf(1)).policy.epoch);
+    const given = f.linesGiven(f.linesGiven(0, 0) + 1, 2000);
+    const ended = f.linesEnded(given, 300);
+    try testing.expect(ended < given);
+}
+
+test "a narrowing that cannot be handed to a worker cuts gvproxy at once" {
+    if (!sys.is_darwin) return error.SkipZigTest;
+    var b: Bench = undefined;
+    var f: Fake = undefined;
+    try launchdStarted(&b, &f);
+    defer b.deinit();
+    defer f.stop();
+    // With no view of the engine's state, the narrowing's snapshot cannot be made.
+    b.driver.driver().setView(null);
+    defer b.driver.driver().setView(b.world.view());
+    try testing.expectEqual(failed, try b.run(.{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 2, .narrowing = true } }));
+    try testing.expect(f.linesEnded(1, 1000) >= 1);
 }
 
 test "B20b: failing delete_secret or detach_secret narrowing on a live helper cuts its lifeline" {

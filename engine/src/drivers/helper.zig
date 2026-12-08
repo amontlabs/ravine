@@ -137,6 +137,27 @@ const secret_value_max = @typeInfo(@FieldType(api.SecretValue, "bytes")).array.l
 /// The prefixes of login tokens a fork's disk is scrubbed of: the storage's one list.
 pub const scrub_tokens = storage.scrub.login_token_prefixes;
 
+/// A narrowing of `computer`'s policy, numbered `epoch`, that never reached its lease. Until a
+/// lease at or above it is written, every fresh lifeline of the computer's gvproxy is taken and
+/// closed at once: a gvproxy started again from the older, wider lease never runs.
+const Fence = struct {
+    used: bool = false,
+    computer: u64 = 0,
+    epoch: u64 = 0,
+};
+
+/// The computer and number of a narrowing `effect` asks for, when it asks for one.
+fn narrowingOf(effect: *const core.Effect) ?struct { computer: u64, epoch: u64 } {
+    return switch (effect.*) {
+        .update_network_mode => |e| if (e.narrowing) .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch } else null,
+        .revoke_host, .unread_host => |e| .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch },
+        .detach_secret => |e| .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch },
+        .allow_host, .read_host, .attach_secret, .delete_secret => null,
+        .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => null,
+        .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port => null,
+    };
+}
+
 /// A computer's mode, hosts and read hosts, as the engine holds them with an effect's change in.
 const PolicyCopy = struct {
     /// The number of the computer's last policy, as the engine holds it.
@@ -254,6 +275,9 @@ pub const HelperDriver = struct {
     /// Held while a lifeline is claimed; taken before `watch_mutex`, never after it.
     lifeline_mutex: sys.Mutex = .{},
     watched: [watch_max]Watched = @splat(.{}),
+    /// Computers a narrowing failed on before its lease was written: their lease still holds the
+    /// wider policy, which a gvproxy started again would read. Held under `lifeline_mutex`.
+    fences: [core.limits.computers]Fence = @splat(.{}),
     lines: [watch_max][line_max]u8 = undefined,
     scratch: [4 * line_max]u8 align(control_json.scratch_align) = undefined,
 
@@ -451,21 +475,70 @@ pub const HelperDriver = struct {
         const running = self.sink != null and !self.stopping.load(.acquire) and self.workers[0] != null;
         self.mutex.unlock();
         if (known) return;
-        if (!running) return self.completeNow(sink, row, .{ .failed = .failed });
+        if (!running) return self.notIssued(sink, row);
         const job = self.snapshot(row) catch |err| switch (err) {
-            error.OutOfMemory, error.NoView => return self.completeNow(sink, row, .{ .failed = .failed }),
+            error.OutOfMemory, error.NoView => return self.notIssued(sink, row),
         };
         self.mutex.lock();
         // Only the engine's thread issues: nothing made the effect busy since the look above.
         if (self.queue_len == queue_capacity or !self.markBusy(row.id)) {
             self.mutex.unlock();
             job.deinit(self.gpa);
-            return self.completeNow(sink, row, .{ .failed = .failed });
+            return self.notIssued(sink, row);
         }
         self.queue[(self.queue_head + self.queue_len) % queue_capacity] = job;
         self.queue_len += 1;
         _ = c.pthread_cond_signal(&self.cond);
         self.mutex.unlock();
+    }
+
+    /// A policy change that failed before its lease was written. A narrowing leaves the wider
+    /// policy in the lease: the computer is fenced until a lease at or above it is written.
+    fn unleased(self: *HelperDriver, id: u64, epoch: u64, narrowing: bool) Outcome {
+        if (narrowing) self.fence(id, epoch);
+        return failed;
+    }
+
+    /// Fences computer `id` below narrowing `epoch` (`Fence`).
+    fn fence(self: *HelperDriver, id: u64, epoch: u64) void {
+        self.lifeline_mutex.lock();
+        defer self.lifeline_mutex.unlock();
+        var free: ?*Fence = null;
+        for (&self.fences) |*f| {
+            if (f.used and f.computer == id) {
+                f.epoch = @max(f.epoch, epoch);
+                return;
+            }
+            if (!f.used and free == null) free = f;
+        }
+        // One per computer the engine holds: there is always room.
+        const f = free orelse return;
+        f.* = .{ .used = true, .computer = id, .epoch = epoch };
+    }
+
+    /// A lease numbered `written` was written for computer `id`: a fence at or below it is lifted.
+    fn unfence(self: *HelperDriver, id: u64, written: u64) void {
+        self.lifeline_mutex.lock();
+        defer self.lifeline_mutex.unlock();
+        for (&self.fences) |*f| if (f.used and f.computer == id and f.epoch <= written) {
+            f.* = .{};
+        };
+    }
+
+    /// Whether computer `id` is fenced. The caller holds `lifeline_mutex`.
+    fn fencedLocked(self: *const HelperDriver, id: u64) bool {
+        for (&self.fences) |*f| if (f.used and f.computer == id) return true;
+        return false;
+    }
+
+    /// An effect that could not be handed to a worker fails at once. A narrowing among them cuts
+    /// the computer's gvproxy now, and fences it: its lease still holds the wider policy.
+    fn notIssued(self: *HelperDriver, sink: *Sink, row: *const EffectRow) void {
+        if (narrowingOf(&row.effect)) |n| {
+            self.fence(n.computer, n.epoch);
+            self.cutLifeline(n.computer);
+        }
+        self.completeNow(sink, row, .{ .failed = .failed });
     }
 
     fn completeNow(self: *HelperDriver, sink: *Sink, row: *const EffectRow, outcome: Outcome) void {
@@ -905,6 +978,7 @@ pub const HelperDriver = struct {
         self.leasePolicy(&l, job, e.policy_epoch) catch return failed;
         self.leaseSecrets(&l, job.snap.secrets) catch return failed;
         lease_mod.write(dir, &l) catch return failed;
+        self.unfence(id, l.policy.epoch);
         return self.bootAndHand(client, job, dir, &l, @backingInt(job.row.id), .run);
     }
 
@@ -1155,12 +1229,15 @@ pub const HelperDriver = struct {
 
     fn applyPolicyLocked(self: *HelperDriver, client: *control.Client, job: *Job, id: u64, epoch: u64, narrowing: bool) Stopping!Outcome {
         var dir_buf: sys.PathBuf = undefined;
-        const dir = self.computerDir(&dir_buf, id) orelse return failed;
-        var l = readLease(dir) catch return failed;
+        const dir = self.computerDir(&dir_buf, id) orelse return self.unleased(id, epoch, narrowing);
+        var l = readLease(dir) catch return self.unleased(id, epoch, narrowing);
         if (!narrowing and epoch < l.policy.epoch) return failed;
-        self.leasePolicy(&l, job, epoch) catch return failed;
+        self.leasePolicy(&l, job, epoch) catch return self.unleased(id, epoch, narrowing);
         l.effect = @max(l.effect, @backingInt(job.row.id));
-        if (narrowing) lease_mod.write(dir, &l) catch return failed;
+        if (narrowing) {
+            lease_mod.write(dir, &l) catch return self.unleased(id, epoch, narrowing);
+            self.unfence(id, l.policy.epoch);
+        }
         var hosts: [lease_mod.hosts_max][]const u8 = undefined;
         for (0..l.policy.hosts.len) |i| hosts[i] = l.policy.hosts.get(i);
         var read_hosts: [lease_mod.hosts_max][]const u8 = undefined;
@@ -1253,7 +1330,12 @@ pub const HelperDriver = struct {
         };
         unleaseSecret(&l, secret);
         l.effect = @max(l.effect, @backingInt(effect));
-        lease_mod.write(dir, &l) catch return failed;
+        lease_mod.write(dir, &l) catch {
+            // The lease still hands the secret to a helper started again: cut and fenced.
+            self.fence(id, epoch);
+            self.cutLifeline(id);
+            return failed;
+        };
         const outcome: Outcome = switch (try self.ask(client, id, .{ .detach_secret = .{ .id = secret, .epoch = epoch } })) {
             .ok => return .ok,
             .err, .status => failed,
@@ -1711,6 +1793,11 @@ pub const HelperDriver = struct {
     fn ensureLifeline(self: *HelperDriver, id: u64, gen: u32) bool {
         self.lifeline_mutex.lock();
         defer self.lifeline_mutex.unlock();
+        // A fenced computer's gvproxy reads a lease wider than asked: its line is ended at once.
+        if (self.fencedLocked(id)) {
+            if (self.claimLifeline(id)) |line| sys.close(line);
+            return false;
+        }
         const held = self.lifelineOf(id, gen) orelse return false;
         if (held) return true;
         const line = self.claimLifeline(id) orelse return false;
