@@ -3,5 +3,6 @@
   "answer": "As files anyone can read, the same as for an extension someone else wrote: its manifest, its rules, its recipe and the source of the code its computer runs. The user can open each of them in Ravine before installing it.",
   "needs": [
     "what-ships-with-ravine"
-  ]
+  ],
+  "verdict": "take"
 }
