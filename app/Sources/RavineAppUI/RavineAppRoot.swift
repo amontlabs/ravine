@@ -65,13 +65,13 @@ enum TerminationPhase: Equatable, Sendable {
     }
 }
 
-/// Owns the store for the life of the process: it connects once the app has launched and
-/// closes the connection, waiting for every call in flight, before the app quits.
+/// Owns the store for the life of the process: it connects once the app has launched (starting
+/// the bundled `ravine-engine` alongside the app if none is running yet) and closes the
+/// connection, waiting for every call in flight, before the app quits.
 @MainActor
 public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
-    let store = RavineStore(
-        clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try LiveRavineClient.open() },
-        defaults: .standard, tracer: AppTracer.shared)
+    private let engineLauncher: EngineLauncher
+    let store: RavineStore
     let shell = ShellState()
     /// Drawn once for the life of the app, not each time the scenes are read.
     let menuBarIcon = RavineIconRenderer.menuBarTemplateImage(side: 18)
@@ -81,6 +81,11 @@ public final class RavineAppDelegate: NSObject, NSApplicationDelegate {
     private static let stopLimit: Duration = .seconds(2)
 
     override public init() {
+        let launcher = EngineLauncher(config: .bundledApp())
+        self.engineLauncher = launcher
+        self.store = RavineStore(
+            clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try launcher.open() },
+            defaults: .standard, tracer: AppTracer.shared)
         super.init()
     }
 

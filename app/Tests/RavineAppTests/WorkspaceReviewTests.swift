@@ -528,11 +528,21 @@ import Testing
         #expect(WorkspaceRecordText.width(of: ["中文"], advance: 7) >= 28)
     }
 
-    /// A record cut to its bounds that holds no line read, as when one line past 64 MiB took
-    /// the place of all, still says lines may be missing, in every lens.
-    @Test func aRecordCutToNoLineStillSaysItIsCut() {
+    /// Builds the two 64 MiB truncated logs off the main actor, which every other test shares.
+    @concurrent nonisolated private static func buildCutLogs() async -> (empty: RecordLog, unreadableOnly: RecordLog) {
         var log = RecordLog()
         log.merge([RecordLogBoundsTests.line(1, bytes: RecordLog.byteCapacity + 1)])
+        var unreadable = RecordLog()
+        unreadable.merge(entries: [.line(RecordLogBoundsTests.line(1, bytes: RecordLog.byteCapacity - 10)),
+                                   .unreadable(RecordLogBoundsTests.unreadable(2))])
+        unreadable.merge(entries: [.unreadable(RecordLogBoundsTests.unreadable(3))])
+        return (log, unreadable)
+    }
+
+    /// A record cut to its bounds that holds no line read, as when one line past 64 MiB took
+    /// the place of all, still says lines may be missing, in every lens.
+    @Test func aRecordCutToNoLineStillSaysItIsCut() async {
+        let (log, unreadable) = await Self.buildCutLogs()
         #expect(log.isTruncated && log.lines.isEmpty)
         #expect(WorkspaceScoping.isCut(own: log, window: .live, ancestors: []))
         #expect(WorkspaceScoping.isCut(own: log, window: .seq(after: 5, through: 9), ancestors: []))
@@ -544,10 +554,6 @@ import Testing
         let segment = ReceiptCut.Segment(computer: 2, afterSeq: 3, throughSeq: 8)
         #expect(WorkspaceScoping.isCut(own: RecordLog(), window: .seq(after: nil, through: 4), ancestors: [(segment, log)]))
         // Only unreadable lines left after the cut: still cut.
-        var unreadable = RecordLog()
-        unreadable.merge(entries: [.line(RecordLogBoundsTests.line(1, bytes: RecordLog.byteCapacity - 10)),
-                                   .unreadable(RecordLogBoundsTests.unreadable(2))])
-        unreadable.merge(entries: [.unreadable(RecordLogBoundsTests.unreadable(3))])
         #expect(unreadable.isTruncated && unreadable.lines.isEmpty && !unreadable.unreadable.isEmpty)
         #expect(WorkspaceScoping.isCut(own: unreadable, window: .live, ancestors: []))
     }

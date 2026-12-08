@@ -1,3 +1,4 @@
 .build/
 .swiftpm/
 .zig-out/
+.vm-out/

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds what the app links and runs from engine/: libravine_client.a, its header ravine_client.h,
-# and the ravine-engine program, into app/.zig-out.
+# and the ravine-engine, ravine-helper and ravine programs, into app/.zig-out.
 #
 #   Scripts/build-engine-lib.sh [safe|debug]    (default: safe)
 #
@@ -49,7 +49,7 @@ if [[ -f "$archive" ]]; then before="$(shasum -a 256 "$archive")"; fi
 
 (cd "$engine" && "$zig" build -Dtarget="$arch-macos.$macos_min" -Doptimize="$optimize" --prefix "$out")
 
-for made in lib/libravine_client.a include/ravine_client.h bin/ravine-engine bin/ravine-helper; do
+for made in lib/libravine_client.a include/ravine_client.h bin/ravine-engine bin/ravine-helper bin/ravine; do
   if [[ ! -f "$out/$made" ]]; then
     echo "build-engine-lib.sh: zig build made no app/.zig-out/$made" >&2
     exit 1

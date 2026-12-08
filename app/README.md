@@ -26,8 +26,15 @@ and let an agent drive it.
 app/Scripts/bundle-app.sh debug
 ```
 
-This builds `app/.build/Ravine.app`. It is signed ad hoc, and its bundle identifier is
-`com.amontlabs.ravine`.
+This builds `app/.build/Ravine.app` with `ravine-engine`, `ravine-helper` (signed with the
+hypervisor entitlement) and `ravine` bundled under `Contents/MacOS/`. It is signed ad hoc, and its
+bundle identifier is `com.amontlabs.ravine`.
+
+When `Ravine.app` opens and no engine listens on its data folder, it starts the bundled
+`ravine-engine` detached in its own session so running computers outlive the app (`processes`). If
+`ravine-helper` and a prepared base disk (`$RAVINE_BASE_DISK`, `<data>/base/disk.raw` or
+`Contents/Resources/disk.raw`) are present, it starts the engine with `--driver helper`. Set
+`RAVINE_NO_AUTOSTART_ENGINE=1` to disable automatic launch (as `launch-traced.sh` does).
 
 On a fresh checkout, `swift test` needs the engine's library first:
 

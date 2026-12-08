@@ -396,11 +396,16 @@ if [[ -n "$engine_exe" ]]; then
 fi
 
 app_log="$run_dir/app.log"
+# `launch-traced.sh` owns the engine choice (`none`, `mock` or `local`), so disable the app's
+# automatic bundled-engine launch here: `--engine none` waits for an external engine and `--engine
+# mock` never falls back to a real `ravine-engine`.
 if [[ $wait_app -eq 1 ]]; then
   env RAVINE_DATA="$data_dir" RAVINE_TRACE="$trace_mode" RAVINE_TRACE_FILE="$trace_file" \
+    RAVINE_NO_AUTOSTART_ENGINE=1 \
     "$app_exe" </dev/null >"$app_log" 2>&1 &
 else
   RAVINE_DATA="$data_dir" RAVINE_TRACE="$trace_mode" RAVINE_TRACE_FILE="$trace_file" \
+    RAVINE_NO_AUTOSTART_ENGINE=1 \
     /usr/bin/perl -MPOSIX=setsid -e 'POSIX::setsid(); $SIG{HUP} = "IGNORE"; exec { $ARGV[0] } @ARGV or die "exec $ARGV[0]: $!\n"' -- \
     "$app_exe" </dev/null >"$app_log" 2>&1 &
 fi

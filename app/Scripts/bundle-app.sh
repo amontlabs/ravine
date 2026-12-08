@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds the engine's client library and the app, and puts them together as app/.build/Ravine.app,
-# signed ad hoc so macOS opens it.
+# Builds the engine's client library, its companion binaries (ravine-engine, ravine-helper, ravine)
+# and the app, and puts them together as app/.build/Ravine.app, signed ad hoc so macOS opens it.
 #
 #   Scripts/bundle-app.sh [debug|release]    (default: debug)
 set -euo pipefail
@@ -16,10 +16,19 @@ esac
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 app="$(cd "$here/.." && pwd)"
+engine="$(cd "$app/../engine" && pwd)"
 
 if [[ "${RAVINE_SKIP_ENGINE_LIB:-0}" != "1" ]]; then
   "$here/build-engine-lib.sh" safe
 fi
+
+zig_bin="$app/.zig-out/bin"
+for required in ravine-engine ravine-helper ravine; do
+  if [[ ! -x "$zig_bin/$required" ]]; then
+    echo "bundle-app.sh: missing $zig_bin/$required (run Scripts/build-engine-lib.sh)" >&2
+    exit 1
+  fi
+done
 
 cd "$app"
 bin_dir="$(swift build -c "$config" --show-bin-path -Xswiftc -warnings-as-errors)"
@@ -36,6 +45,9 @@ bundle="$app/.build/Ravine.app"
 rm -rf "$bundle"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$bin_dir/RavineApp" "$bundle/Contents/MacOS/Ravine"
+cp "$zig_bin/ravine-engine" "$bundle/Contents/MacOS/ravine-engine"
+cp "$zig_bin/ravine-helper" "$bundle/Contents/MacOS/ravine-helper"
+cp "$zig_bin/ravine" "$bundle/Contents/MacOS/ravine"
 cp "$app/Resources/Info.plist" "$bundle/Contents/Info.plist"
 cp "$app/Resources/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
 ui_bundle="$bin_dir/Ravine_RavineAppUI.bundle"
@@ -44,5 +56,36 @@ if [[ ! -d "$ui_bundle" ]]; then
   exit 1
 fi
 cp -R "$ui_bundle" "$bundle/Contents/Resources/"
+
+# Optional VM runtime assets (built from vm/), staged in app/.vm-out or named via env vars.
+vm_out="$app/.vm-out"
+opt_gvproxy="${RAVINE_BUNDLE_GVPROXY:-$vm_out/gvproxy}"
+opt_libkrun="${RAVINE_BUNDLE_LIBKRUN:-$vm_out/libkrun.dylib}"
+opt_kernel="${RAVINE_BUNDLE_KERNEL:-$vm_out/Image}"
+opt_base_disk="${RAVINE_BUNDLE_BASE_DISK:-$vm_out/disk.raw}"
+
+if [[ -f "$opt_libkrun" ]]; then
+  mkdir -p "$bundle/Contents/Frameworks"
+  cp "$opt_libkrun" "$bundle/Contents/Frameworks/libkrun.dylib"
+  codesign --force --sign - "$bundle/Contents/Frameworks/libkrun.dylib"
+fi
+if [[ -x "$opt_gvproxy" ]]; then
+  cp "$opt_gvproxy" "$bundle/Contents/MacOS/gvproxy"
+  codesign --force --sign - "$bundle/Contents/MacOS/gvproxy"
+fi
+if [[ -f "$opt_kernel" ]]; then
+  cp "$opt_kernel" "$bundle/Contents/Resources/Image"
+fi
+if [[ -f "$opt_base_disk" ]]; then
+  cp -c "$opt_base_disk" "$bundle/Contents/Resources/disk.raw" 2>/dev/null ||
+    cp "$opt_base_disk" "$bundle/Contents/Resources/disk.raw"
+fi
+
+# Sign companion binaries before sealing the outer bundle so ravine-helper keeps its hypervisor
+# entitlement (`engine/entitlements/ravine-helper.plist`).
+codesign --force --sign - "$bundle/Contents/MacOS/ravine"
+codesign --force --sign - "$bundle/Contents/MacOS/ravine-engine"
+codesign --force --sign - --entitlements "$engine/entitlements/ravine-helper.plist" \
+  "$bundle/Contents/MacOS/ravine-helper"
 codesign --force --sign - "$bundle"
 echo "made $bundle"
