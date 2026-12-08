@@ -490,7 +490,7 @@ struct DiffGapItem: Identifiable, Equatable {
     /// The record's gap lines, newest first, then the gaps the receipt names.
     @MainActor
     static func of(lines: [RecordLine], receiptGaps: [PresentedFact], computer: UInt64, pin: VerifyPin?) -> [DiffGapItem] {
-        let recorded = lines.filter { $0.kind == .gap }.reversed().map { line in
+        let recorded = lines.filter { EpistemicClassifier.isGapKind($0.kind) }.reversed().map { line in
             DiffGapItem(
                 id: "line:\(line.computer):\(line.seq)",
                 text: WorkspaceRecordText.summary(line),

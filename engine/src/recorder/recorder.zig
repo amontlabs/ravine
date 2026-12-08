@@ -1127,6 +1127,7 @@ pub fn kindIndex(is_report: bool, kind: []const u8) KindIndex {
     inline for (.{ .model_call, .tool_call, .file_change, .host_reached, .gap }) |k| {
         if (std.mem.eql(u8, kind, @tagName(k))) return k;
     }
+    if (std.mem.eql(u8, kind, "disk_gap") or std.mem.eql(u8, kind, "silence")) return .gap;
     return .control;
 }
 
@@ -2388,4 +2389,12 @@ test "the source alone makes a line a fact or a report, and a source inside the 
     const facts = try queryWithSys(testing.allocator, &ops, "/rec/c1", 1, .{ .is = .fact }, &out);
     try testing.expectEqual(@as(u64, 5), facts.lines);
     try testing.expect(std.mem.indexOf(u8, out.items, "\"inside\"") == null);
+}
+
+test "B9: kindIndex classifies gap, disk_gap, and silence as gap for facts and report for reports" {
+    try testing.expectEqual(KindIndex.gap, kindIndex(false, "gap"));
+    try testing.expectEqual(KindIndex.gap, kindIndex(false, "disk_gap"));
+    try testing.expectEqual(KindIndex.gap, kindIndex(false, "silence"));
+    try testing.expectEqual(KindIndex.report, kindIndex(true, "disk_gap"));
+    try testing.expectEqual(KindIndex.report, kindIndex(true, "silence"));
 }

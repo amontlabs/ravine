@@ -389,7 +389,7 @@ fn sectionOf(kind: []const u8) Section {
     if (std.mem.eql(u8, kind, "tool_call")) return .tool_calls;
     if (std.mem.eql(u8, kind, "file_change")) return .file_diffs;
     if (std.mem.eql(u8, kind, "host_reached")) return .hosts;
-    if (std.mem.eql(u8, kind, "gap")) return .gaps;
+    if (std.mem.eql(u8, kind, "gap") or std.mem.eql(u8, kind, "disk_gap") or std.mem.eql(u8, kind, "silence")) return .gaps;
     return .engine;
 }
 
@@ -1548,4 +1548,10 @@ test "a count that closes between two checkpoints loses no line between their re
     try std.testing.expectEqualStrings("a", try hosts.of(arena, &try receiptAlong(arena, "c1", lines, all, null, 2)));
     try std.testing.expectEqualStrings("b", try hosts.of(arena, &try receiptAlong(arena, "c1", lines, all, null, 3)));
     try std.testing.expectEqualStrings("ab", try hosts.of(arena, &try receiptAlong(arena, "c1", lines, all, 1, 3)));
+}
+
+test "B9: receipt export places gap, disk_gap, and silence in gaps section" {
+    try std.testing.expectEqual(Section.gaps, sectionOf("gap"));
+    try std.testing.expectEqual(Section.gaps, sectionOf("disk_gap"));
+    try std.testing.expectEqual(Section.gaps, sectionOf("silence"));
 }

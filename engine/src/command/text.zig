@@ -314,7 +314,7 @@ pub fn markOf(is: ?[]const u8, kind: ?[]const u8) Mark {
     const said = is orelse return .report;
     if (std.mem.eql(u8, said, "fact")) {
         if (kind) |k| {
-            if (std.mem.eql(u8, k, "gap")) return .gap;
+            if (std.mem.eql(u8, k, "gap") or std.mem.eql(u8, k, "disk_gap") or std.mem.eql(u8, k, "silence")) return .gap;
         }
         return .fact;
     }
@@ -726,4 +726,12 @@ test "a row stays within its width where a terminal shows every character past A
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "B9: CLI text markOf marks gap, disk_gap, and silence facts as gap and reports as report" {
+    try testing.expectEqual(Mark.gap, markOf("fact", "gap"));
+    try testing.expectEqual(Mark.gap, markOf("fact", "disk_gap"));
+    try testing.expectEqual(Mark.gap, markOf("fact", "silence"));
+    try testing.expectEqual(Mark.report, markOf("report", "disk_gap"));
+    try testing.expectEqual(Mark.report, markOf("report", "silence"));
 }
