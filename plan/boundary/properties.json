@@ -78,5 +78,13 @@
       "engine/src/helper/boundary/swap.zig::a named header: the value goes in, every other byte stays",
       "engine/src/helper/boundary/swap.zig::another host, another computer, another place: forwarded as it is and noted"
     ]
+  },
+  {
+    "id": "ask-holds-only-its-request",
+    "says": "A pending ask holds only the requests it lists. The computer keeps running.",
+    "kind": "safety",
+    "check": [
+      "simulator"
+    ]
   }
 ]
