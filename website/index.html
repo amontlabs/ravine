@@ -42,8 +42,8 @@
       .skip-link { position: fixed; top: -80px; left: 20px; z-index: 20; }
       .skip-link:focus { top: 10px; }
       @media (max-width: 640px) {
-        .brand { font-size: 18px; gap: 6px; }
-        .brand svg { width: 18px; height: 18px; }
+        .site-header .brand { font-size: 18px; gap: 6px; }
+        .site-header .brand svg { width: 18px; height: 18px; }
       }
     </style>
     <link rel="preload" href="/fonts/ibm-plex-serif-400-italic.woff2" as="font" type="font/woff2" crossorigin />
@@ -78,8 +78,8 @@
       </defs>
     </svg>
     <a class="skip-link" href="#main">Skip to content</a>
-    <div class="page-shell">
-      <header class="site-header joint">
+    <div class="page-shell home-shell">
+      <header class="site-header">
         <a class="brand" href="/" aria-label="Ravine home"
           ><svg width="20" height="20" aria-hidden="true"><use href="#ravine" /></svg
           ><span>Ravine</span></a
@@ -102,7 +102,7 @@
         </div>
       </header>
       <main id="main">
-        <section class="hero joint" aria-labelledby="hero-title">
+        <section class="hero" aria-labelledby="hero-title">
           <div class="hero-copy">
             <h1 id="hero-title">Computers for agents, built on deterministic primitives.</h1>
             <p class="pitch">
@@ -112,6 +112,36 @@
           </div>
 
           <div class="stage is-idle" id="watch" data-video-stage data-active="overview">
+            <div class="reel-tabs cal-track" role="tablist" aria-label="Ravine walkthroughs">
+              <span class="cal-bar" aria-hidden="true"></span>
+              <button
+                class="reel-tab is-active"
+                type="button"
+                role="tab"
+                id="tab-overview"
+                aria-selected="true"
+                aria-controls="stage-panel"
+                tabindex="0"
+                data-video-tab="overview"
+              >
+                <span class="reel-name">Product overview</span>
+                <span class="reel-time">2:40</span>
+              </button>
+              <button
+                class="reel-tab"
+                type="button"
+                role="tab"
+                id="tab-architecture"
+                aria-selected="false"
+                aria-controls="stage-panel"
+                tabindex="-1"
+                data-video-tab="architecture"
+              >
+                <span class="reel-name">Technical overview</span>
+                <span class="reel-time">4:19</span>
+              </button>
+            </div>
+
             <figure class="stage-frame" id="stage-panel" role="tabpanel" aria-labelledby="tab-overview" aria-describedby="stage-caption">
               <figcaption class="sr-only" id="stage-caption">
                 Two interactive narrated walkthroughs introduce Ravine: Product overview (2:40) and Technical overview (4:19).
@@ -124,27 +154,6 @@
                   src="/audio/ravine-overview.m4a"
                   preload="none"
                 ></audio>
-                <button
-                  class="stage-play"
-                  type="button"
-                  data-video-play
-                  aria-label="Play Product overview, 2 minutes 40 seconds"
-                >
-                  <span class="stage-play-lens" aria-hidden="true">
-                    <svg class="stage-play-ring" viewBox="0 0 52 52">
-                      <circle class="ring-ticks" cx="26" cy="26" r="24.5" />
-                      <circle class="ring-bound" cx="26" cy="26" r="21.5" />
-                      <circle class="ring-arc" cx="26" cy="26" r="21.5" pathLength="100" />
-                    </svg>
-                    <span class="stage-play-disc">
-                      <svg class="stage-play-icon" viewBox="0 0 16 16"><use href="#play-mark" /></svg>
-                    </span>
-                  </span>
-                  <span class="stage-play-copy">
-                    <span class="stage-play-title" data-video-play-title>Play product overview</span>
-                    <span class="stage-play-meta" data-video-play-meta>2:40 · narrated</span>
-                  </span>
-                </button>
                 <div class="stage-ended" data-video-ended hidden>
                   <div class="stage-ended-actions">
                     <button class="button primary" type="button" data-video-next>
@@ -163,144 +172,120 @@
                 </div>
               </div>
               <div class="stage-sub" data-stage-subtitle></div>
-            </figure>
-            <div class="stage-controls" data-stage-controls>
-              <div
-                class="stage-scrub"
-                data-stage-scrub
-                role="slider"
-                tabindex="0"
-                aria-label="Playback position"
-                aria-valuemin="0"
-                aria-valuemax="160"
-                aria-valuenow="0"
-                aria-valuetext="0:00 of 2:40"
-              >
-                <div class="stage-scrub-track">
-                  <div class="stage-scrub-buffer" aria-hidden="true"></div>
-                  <div class="stage-scrub-hover" data-stage-scrub-hover aria-hidden="true"></div>
-                  <div class="stage-scrub-fill" data-stage-scrub-fill></div>
-                  <div class="stage-ticks" data-stage-ticks aria-hidden="true"></div>
-                  <span class="stage-scrub-thumb" data-stage-scrub-thumb aria-hidden="true"></span>
-                </div>
-                <span class="stage-tip" data-stage-tip aria-hidden="true"></span>
+              <div class="stage-play-wrap">
+                <button
+                  class="button primary stage-play"
+                  type="button"
+                  data-video-play
+                  aria-label="Play Product overview, 2 minutes 40 seconds"
+                >
+                  <svg class="stage-play-icon" viewBox="0 0 16 16" aria-hidden="true"><use href="#play-mark" /></svg>
+                  <span data-video-play-title>Play product overview</span>
+                </button>
               </div>
-              <div class="stage-bar">
-                <div class="stage-bar-left">
-                  <button
-                    class="stage-btn stage-toggle"
-                    type="button"
-                    data-stage-toggle
-                    aria-label="Play"
-                    title="Play (Space)"
-                  >
-                    <svg class="stage-btn-icon is-play" viewBox="0 0 16 16" aria-hidden="true"><use href="#play-mark" /></svg>
-                    <svg class="stage-btn-icon is-pause" viewBox="0 0 16 16" aria-hidden="true"><use href="#pause-mark" /></svg>
-                    <span class="stage-toggle-label" data-stage-toggle-label>Play</span>
-                  </button>
-                  <span class="stage-time" data-stage-time><span data-stage-time-now>2:40</span><span class="stage-time-total" data-stage-time-total></span></span>
-                  <div class="stage-chapter-wrap" data-stage-chapter-wrap>
-                    <button
-                      class="stage-chapter-btn"
-                      type="button"
-                      data-stage-chapter-btn
-                      aria-haspopup="menu"
-                      aria-expanded="false"
-                      aria-controls="stage-chapter-menu"
-                    >
-                      <span class="stage-chapter" data-stage-chapter></span>
-                      <svg class="stage-caret" viewBox="0 0 12 12" aria-hidden="true"><use href="#chevron-down" /></svg>
-                    </button>
-                    <div class="stage-chapter-menu" id="stage-chapter-menu" role="menu" aria-label="Chapters" data-stage-chapter-menu hidden></div>
+            </figure>
+
+            <div class="stage-dock">
+              <div class="stage-controls" data-stage-controls aria-hidden="true">
+                <div
+                  class="stage-scrub"
+                  data-stage-scrub
+                  role="slider"
+                  tabindex="0"
+                  aria-label="Playback position"
+                  aria-valuemin="0"
+                  aria-valuemax="160"
+                  aria-valuenow="0"
+                  aria-valuetext="0:00 of 2:40"
+                >
+                  <div class="stage-scrub-track">
+                    <div class="stage-scrub-buffer" aria-hidden="true"></div>
+                    <div class="stage-scrub-hover" data-stage-scrub-hover aria-hidden="true"></div>
+                    <div class="stage-scrub-fill" data-stage-scrub-fill></div>
+                    <div class="stage-ticks" data-stage-ticks aria-hidden="true"></div>
+                    <span class="stage-scrub-thumb" data-stage-scrub-thumb aria-hidden="true"></span>
                   </div>
+                  <span class="stage-tip" data-stage-tip aria-hidden="true"></span>
                 </div>
-                <div class="stage-bar-right">
-                  <button
-                    class="stage-btn stage-btn-text"
-                    type="button"
-                    data-stage-transcript-btn
-                    aria-expanded="false"
-                    aria-controls="stage-transcript"
-                    title="Toggle transcript"
-                  >Transcript</button>
-                  <button
-                    class="stage-btn stage-btn-text is-on"
-                    type="button"
-                    data-stage-cc
-                    aria-pressed="true"
-                    aria-label="Closed captions"
-                    title="Toggle subtitles (C)"
-                  >CC</button>
-                  <button
-                    class="stage-btn stage-btn-text"
-                    type="button"
-                    data-stage-speed
-                    aria-label="Playback speed 1x"
-                    title="Playback speed"
-                  >1x</button>
-                  <button
-                    class="stage-btn"
-                    type="button"
-                    data-stage-mute
-                    aria-pressed="false"
-                    aria-label="Mute"
-                    title="Mute (M)"
-                  >
-                    <svg class="stage-btn-icon is-vol-on" viewBox="0 0 16 16" aria-hidden="true"><use href="#vol-on" /></svg>
-                    <svg class="stage-btn-icon is-vol-off" viewBox="0 0 16 16" aria-hidden="true"><use href="#vol-off" /></svg>
-                  </button>
-                  <button
-                    class="stage-btn"
-                    type="button"
-                    data-stage-fullscreen
-                    aria-pressed="false"
-                    aria-label="Fullscreen"
-                    title="Fullscreen (F)"
-                  >
-                    <svg class="stage-btn-icon is-fs-enter" viewBox="0 0 16 16" aria-hidden="true"><use href="#fs-enter" /></svg>
-                    <svg class="stage-btn-icon is-fs-exit" viewBox="0 0 16 16" aria-hidden="true"><use href="#fs-exit" /></svg>
-                  </button>
+                <div class="stage-bar">
+                  <div class="stage-bar-left">
+                    <button
+                      class="stage-btn stage-toggle"
+                      type="button"
+                      data-stage-toggle
+                      aria-label="Play"
+                      title="Play (Space)"
+                    >
+                      <svg class="stage-btn-icon is-play" viewBox="0 0 16 16" aria-hidden="true"><use href="#play-mark" /></svg>
+                      <svg class="stage-btn-icon is-pause" viewBox="0 0 16 16" aria-hidden="true"><use href="#pause-mark" /></svg>
+                    </button>
+                    <span class="stage-time" data-stage-time><span data-stage-time-now>2:40</span><span class="stage-time-total" data-stage-time-total></span></span>
+                    <div class="stage-chapter-wrap" data-stage-chapter-wrap>
+                      <button
+                        class="stage-chapter-btn"
+                        type="button"
+                        data-stage-chapter-btn
+                        aria-haspopup="menu"
+                        aria-expanded="false"
+                        aria-controls="stage-chapter-menu"
+                      >
+                        <span class="stage-chapter" data-stage-chapter></span>
+                        <svg class="stage-caret" viewBox="0 0 12 12" aria-hidden="true"><use href="#chevron-down" /></svg>
+                      </button>
+                      <div class="stage-chapter-menu" id="stage-chapter-menu" role="menu" aria-label="Chapters" data-stage-chapter-menu hidden></div>
+                    </div>
+                  </div>
+                  <div class="stage-bar-right">
+                    <button
+                      class="stage-btn stage-btn-text"
+                      type="button"
+                      data-stage-transcript-btn
+                      aria-expanded="false"
+                      aria-controls="stage-transcript"
+                      title="Toggle transcript"
+                    >Transcript</button>
+                    <button
+                      class="stage-btn stage-btn-text is-on"
+                      type="button"
+                      data-stage-cc
+                      aria-pressed="true"
+                      aria-label="Closed captions"
+                      title="Toggle subtitles (C)"
+                    >CC</button>
+                    <button
+                      class="stage-btn stage-btn-text"
+                      type="button"
+                      data-stage-speed
+                      aria-label="Playback speed 1x"
+                      title="Playback speed"
+                    >1x</button>
+                    <button
+                      class="stage-btn"
+                      type="button"
+                      data-stage-mute
+                      aria-pressed="false"
+                      aria-label="Mute"
+                      title="Mute (M)"
+                    >
+                      <svg class="stage-btn-icon is-vol-on" viewBox="0 0 16 16" aria-hidden="true"><use href="#vol-on" /></svg>
+                      <svg class="stage-btn-icon is-vol-off" viewBox="0 0 16 16" aria-hidden="true"><use href="#vol-off" /></svg>
+                    </button>
+                    <button
+                      class="stage-btn"
+                      type="button"
+                      data-stage-fullscreen
+                      aria-pressed="false"
+                      aria-label="Fullscreen"
+                      title="Fullscreen (F)"
+                    >
+                      <svg class="stage-btn-icon is-fs-enter" viewBox="0 0 16 16" aria-hidden="true"><use href="#fs-enter" /></svg>
+                      <svg class="stage-btn-icon is-fs-exit" viewBox="0 0 16 16" aria-hidden="true"><use href="#fs-exit" /></svg>
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
 
-            <div class="reel-tabs cal-track" role="tablist" aria-label="Ravine walkthroughs">
-              <span class="cal-bar" aria-hidden="true"></span>
-              <button
-                class="reel-tab is-active"
-                type="button"
-                role="tab"
-                id="tab-overview"
-                aria-selected="true"
-                aria-controls="stage-panel"
-                tabindex="0"
-                data-video-tab="overview"
-              >
-                <span class="reel-head">
-                  <span class="reel-num">01</span>
-                  <span class="reel-name">Product overview</span>
-                  <span class="reel-time">2:40</span>
-                </span>
-                <span class="reel-desc">Why inside controls fail, and how Ravine works outside the VM</span>
-              </button>
-              <button
-                class="reel-tab"
-                type="button"
-                role="tab"
-                id="tab-architecture"
-                aria-selected="false"
-                aria-controls="stage-panel"
-                tabindex="-1"
-                data-video-tab="architecture"
-              >
-                <span class="reel-head">
-                  <span class="reel-num">02</span>
-                  <span class="reel-name">Technical overview</span>
-                  <span class="reel-time">4:19</span>
-                </span>
-                <span class="reel-desc">Process isolation, TLS, disk journal, Zig core and fault simulation</span>
-              </button>
-            </div>
             <div class="stage-transcript" id="stage-transcript" data-stage-transcript hidden></div>
             <noscript>
               <div class="stage-noscript">
@@ -314,85 +299,62 @@
           </div>
         </section>
 
-        <section class="control joint" id="model" aria-labelledby="control-title">
-          <div class="band-head">
-            <h2 class="band-title" id="control-title">Stop asking agents to police themselves</h2>
-          </div>
-          <div class="sides">
-            <article class="side is-today" aria-labelledby="side-today-title">
-              <div class="side-head">
-                <svg class="side-glyph" viewBox="0 0 22 22" aria-hidden="true">
-                  <circle class="g-dash" cx="11" cy="11" r="8.2" />
-                  <path class="g-cross" d="M11 6.5v2.2M11 13.3v2.2M6.5 11h2.2M13.3 11h2.2" />
-                  <circle class="g-guard" cx="11" cy="11" r="2" />
-                </svg>
-                <p class="side-tag">today · inside</p>
-              </div>
-              <h3 class="side-title" id="side-today-title">Guards and keys share the agent's machine</h3>
-              <p class="side-text">Prompt instructions rely on <b>self-policing</b>. Auto-mode classifiers <b>guess</b> what to allow, interrupt work and can still be <b>tricked</b>. Hooks, allowlists, logs and keys live in the system the agent controls, so it can <b>read, tamper with or bypass</b> them.</p>
-            </article>
-            <article class="side is-ravine" aria-labelledby="side-ravine-title">
-              <div class="side-head">
-                <svg class="side-glyph is-wide" viewBox="0 0 28 22" aria-hidden="true">
-                  <circle class="g-ring" cx="9" cy="11" r="6.8" />
-                  <circle class="g-speck" cx="7.4" cy="9.6" r="1" />
-                  <circle class="g-speck" cx="10.8" cy="12.4" r="1" />
-                  <path class="g-rail" d="M17.5 11h9M19.5 8.5v5M25.5 8.5v5" />
-                  <circle class="g-bead" cx="22.5" cy="11" r="2.2" />
-                </svg>
-                <p class="side-tag">with Ravine · outside</p>
-              </div>
-              <h3 class="side-title" id="side-ravine-title">Full autonomy inside a deterministic boundary</h3>
-              <p class="side-text">Agents get sudo in isolated <a class="prim-link" href="#prim-01">computers</a>. Ravine keeps the <a class="prim-link" href="#prim-02">record</a> of writes and calls, <a class="prim-link" href="#prim-03">rules and secrets</a>, and whole-computer <a class="prim-link" href="#prim-04">checkpoints</a> outside the VM, where nothing inside can read or tamper with them.</p>
-            </article>
-          </div>
+        <section class="band-two premise" id="model" aria-labelledby="premise-title">
+          <h2 class="band-title premise-title" id="premise-title">Stop asking agents to police themselves</h2>
+          <p class="prose premise-body">Prompt instructions rely on <b>self-policing</b>. Auto-mode classifiers <b>guess</b> what to allow, interrupt work and can still be <b>tricked</b>. Hooks, allowlists, logs and keys live in the system the agent controls, so it can <b>read, tamper with or bypass</b> them.</p>
         </section>
 
-        <section class="prims joint" id="features" aria-labelledby="prim-title">
-          <div class="band-head">
-            <h2 class="band-title" id="prim-title">The four primitives</h2>
-          </div>
-          <ol class="ledger">
-            <li class="ledger-row" id="prim-01">
-              <span class="ledger-num" aria-hidden="true"><svg class="prim-glyph" viewBox="0 0 16 16"><rect class="g-ink" x="1.75" y="2.5" width="12.5" height="8.5" rx="1.75" /><path class="g-wire" d="M8 11v2.5" /><path class="g-ink" d="M5.25 13.5h5.5" /></svg></span>
-              <h3 class="ledger-name">Computers</h3>
-              <p class="ledger-body">Isolated macOS and Linux VMs built from plain-text recipes. Agents get sudo and a dedicated display to run any software (like Docker, browsers or Xcode) without touching your host files, ports or local network.</p>
+        <section class="prims" id="features" aria-labelledby="prim-title">
+          <h2 class="band-title prims-title" id="prim-title">The four primitives</h2>
+          <ol class="prim-grid">
+            <li class="prim-cell" id="prim-01">
+              <div class="prim-head">
+                <span class="prim-glyph-wrap" aria-hidden="true"><svg class="prim-glyph" viewBox="0 0 16 16"><rect class="g-ink" x="1.75" y="2.5" width="12.5" height="8.5" rx="1.75" /><path class="g-wire" d="M8 11v2.5" /><path class="g-ink" d="M5.25 13.5h5.5" /></svg></span>
+                <h3 class="prim-name">Computers</h3>
+              </div>
+              <p class="prose">Isolated macOS and Linux VMs built from plain-text recipes. Agents get sudo and a dedicated display to run any software (like Docker, browsers or Xcode) without touching your host files, ports or local network.</p>
             </li>
-            <li class="ledger-row" id="prim-02">
-              <span class="ledger-num" aria-hidden="true"><svg class="prim-glyph" viewBox="0 0 16 16"><path class="g-wire" d="M3.25 2.5v11" /><path class="g-ink" d="M3.25 4.5h7.25M3.25 8h9.5M3.25 11.5h5.25" /></svg></span>
-              <h3 class="ledger-name">Outside record</h3>
-              <p class="ledger-body">Disk writes and network calls, including model calls, are logged outside the VM as untamperable facts. Extra context from inside, like processes and commands, helps explain and classify what happened, but stays separate because Ravine assumes it could be altered or spoofed.</p>
+            <li class="prim-cell" id="prim-02">
+              <div class="prim-head">
+                <span class="prim-glyph-wrap" aria-hidden="true"><svg class="prim-glyph" viewBox="0 0 16 16"><path class="g-wire" d="M3.25 2.5v11" /><path class="g-ink" d="M3.25 4.5h7.25M3.25 8h9.5M3.25 11.5h5.25" /></svg></span>
+                <h3 class="prim-name">Outside record</h3>
+              </div>
+              <p class="prose">Disk writes and network calls, including model calls, are logged outside the VM as untamperable facts. Extra context from inside, like processes and commands, helps explain and classify what happened, but stays separate because Ravine assumes it could be altered or spoofed.</p>
             </li>
-            <li class="ledger-row" id="prim-03">
-              <span class="ledger-num" aria-hidden="true"><svg class="prim-glyph" viewBox="0 0 16 16"><path class="g-wire" d="M2 8h2.75M11.25 8H14" /><path class="g-ink" d="M8 2v2.75M8 11.25V14" /><circle class="g-bead" cx="8" cy="8" r="1.85" /></svg></span>
-              <h3 class="ledger-name">Rules &amp; secrets</h3>
-              <p class="ledger-body">Rules match facts at the boundary to allow, hold for your approval or deny requests. Secrets never enter the VM; agents see only placeholders that Ravine swaps on the way out for permitted hosts and scrubs from replies.</p>
+            <li class="prim-cell" id="prim-03">
+              <div class="prim-head">
+                <span class="prim-glyph-wrap" aria-hidden="true"><svg class="prim-glyph" viewBox="0 0 16 16"><path class="g-wire" d="M2 8h2.75M11.25 8H14" /><path class="g-ink" d="M8 2v2.75M8 11.25V14" /><circle class="g-bead" cx="8" cy="8" r="1.85" /></svg></span>
+                <h3 class="prim-name">Rules &amp; secrets</h3>
+              </div>
+              <p class="prose">Rules match facts at the boundary to allow, hold for your approval or deny requests. Secrets never enter the VM; agents see only placeholders that Ravine swaps on the way out for permitted hosts and scrubs from replies.</p>
             </li>
-            <li class="ledger-row" id="prim-04">
-              <span class="ledger-num" aria-hidden="true"><svg class="prim-glyph" viewBox="0 0 16 16"><path class="g-wire" d="M4.75 5.5v5M4.75 10.25C4.75 7.4 6.6 5.75 9.75 5.75" /><circle class="g-ink" cx="4.75" cy="12.25" r="1.75" /><circle class="g-ink" cx="4.75" cy="3.75" r="1.75" /><circle class="g-ink" cx="11.5" cy="5.75" r="1.75" /></svg></span>
-              <h3 class="ledger-name">Rewind &amp; forks</h3>
-              <p class="ledger-body">Whole-computer checkpoints cover files, packages and local databases that Git leaves out. Rewind any time, or fork a checkpoint into parallel runs, each scoped to its own secrets.</p>
+            <li class="prim-cell" id="prim-04">
+              <div class="prim-head">
+                <span class="prim-glyph-wrap" aria-hidden="true"><svg class="prim-glyph" viewBox="0 0 16 16"><path class="g-wire" d="M4.75 5.5v5M4.75 10.25C4.75 7.4 6.6 5.75 9.75 5.75" /><circle class="g-ink" cx="4.75" cy="12.25" r="1.75" /><circle class="g-ink" cx="4.75" cy="3.75" r="1.75" /><circle class="g-ink" cx="11.5" cy="5.75" r="1.75" /></svg></span>
+                <h3 class="prim-name">Rewind &amp; forks</h3>
+              </div>
+              <p class="prose">Whole-computer checkpoints cover files, packages and local databases that Git leaves out. Rewind any time, or fork a checkpoint into parallel runs, each scoped to its own secrets.</p>
             </li>
           </ol>
-          <div class="core-row">
-            <span class="ledger-num core-num"><svg class="core-mark" width="18" height="18" aria-hidden="true"><use href="#ravine" /></svg></span>
-            <h3 class="core-title" id="core-title">Small composable core, isolated extensions</h3>
-            <p class="ledger-body">Ravine's core contains only these primitives. It includes built-in extensions, and anyone can build and share their own. They add rules or run code in a dedicated VM for any workflow, from spend budgets and package-age checks to auditing agent claims or testing deploys in a disposable fork. A scoped API lets them read the record and act on VMs so faulty code can't widen access or break state.</p>
-          </div>
         </section>
 
-        <section class="closing joint" id="deeper" aria-labelledby="deeper-title">
+        <section class="band-two core-band" id="core" aria-labelledby="core-title">
+          <h2 class="band-title core-title" id="core-title">Small composable core, isolated extensions</h2>
+          <p class="prose">Ravine's core contains only these primitives. It includes built-in extensions, and anyone can build and share their own. They add rules or run code in a dedicated VM for any workflow, from spend budgets and package-age checks to auditing agent claims or testing deploys in a disposable fork. A scoped API lets them read the record and act on VMs so faulty code can't widen access or break state.</p>
+        </section>
+
+        <section class="band-two closing" id="deeper" aria-labelledby="deeper-title">
+          <h2 class="band-title" id="deeper-title">Architecture and roadmap</h2>
           <div class="closing-copy">
-            <h2 class="band-title" id="deeper-title">Architecture and roadmap</h2>
-            <p class="closing-body">Browse built and planned features or propose your own. You can also comment on open decisions and check the tests behind each property.</p>
+            <p class="prose">Browse built and planned features or propose your own. You can also comment on open decisions and check the tests behind each property.</p>
+            <a class="button primary closing-cta" href="/workshop">
+              <span>Open Workshop</span>
+              <svg class="go" aria-hidden="true"><use href="#go" /></svg>
+            </a>
           </div>
-          <a class="button primary" href="/workshop">
-            <span>Open Workshop</span>
-            <svg class="go" aria-hidden="true"><use href="#go" /></svg>
-          </a>
         </section>
 
-        <div class="notice joint" role="note">
+        <div class="notice" role="note">
           <p class="notice-label"><i class="notice-dot" aria-hidden="true"></i>in heavy development</p>
           <p class="notice-body">Expect rough edges, breaking changes, no security guarantees and no migrations between versions. Back up anything you keep in Ravine.</p>
         </div>

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { VIDEO_ORDER, VIDEOS, formatClock, mountPrimitiveLinks, mountStage, videoFromQuery } from './home';
+import { VIDEO_ORDER, VIDEOS, formatClock, mountStage, videoFromQuery } from './home';
 
 const read = (file: string) => readFileSync(join(process.cwd(), file), 'utf8');
 const html = read('index.html');
@@ -42,12 +42,26 @@ describe('the home page', () => {
     expect(doc.querySelector('meta[property="og:title"]')?.getAttribute('content')).toBe('Ravine');
   });
 
-  it('sits in the hairline frame: hero, control, primitives, closing and notice as joint rows above a flush footer', () => {
-    expect(doc.querySelector('body > .page-shell > header.site-header.joint')).not.toBeNull();
-    expect(doc.querySelector('body > .page-shell > footer.site-footer:not(.joint)')).not.toBeNull();
+  it('uses an open editorial shell sharing the 1136px measure with Workshop and one two-column band rhythm', () => {
+    expect(doc.querySelector('body > .page-shell.home-shell > header.site-header:not(.joint)')).not.toBeNull();
+    expect(doc.querySelector('body > .page-shell.home-shell > footer.site-footer:not(.joint)')).not.toBeNull();
+    expect(css).not.toMatch(/\.home-shell\s*\{[^}]*(?:max-width|margin):/);
     const blocks = [...doc.querySelectorAll('main > *')].map((node) => `${node.tagName}.${node.className}`);
-    expect(blocks).toEqual(['SECTION.hero joint', 'SECTION.control joint', 'SECTION.prims joint', 'SECTION.closing joint', 'DIV.notice joint']);
-    expect(doc.querySelector('.strip, .band, .spec-strip, .explorer, [data-instrument], .axis, .steps, .compare-stage, .prim-deck, .core-canvas')).toBeNull();
+    expect(blocks).toEqual([
+      'SECTION.hero',
+      'SECTION.band-two premise',
+      'SECTION.prims',
+      'SECTION.band-two core-band',
+      'SECTION.band-two closing',
+      'DIV.notice',
+    ]);
+    expect(doc.querySelector('.strip, .band, .spec-strip, .explorer, [data-instrument], .axis, .steps, .compare-stage, .prim-deck, .core-canvas, .sides')).toBeNull();
+    // the walkthrough switcher sits above the stage viewport, and playback utilities start hidden on idle
+    const stageChildren = [...doc.querySelectorAll('[data-video-stage] > *')].map((node) => node.className);
+    expect(stageChildren[0]).toContain('reel-tabs');
+    expect(stageChildren[1]).toBe('stage-frame');
+    expect(stageChildren[2]).toBe('stage-dock');
+    expect(doc.querySelector('[data-stage-controls]')?.getAttribute('aria-hidden')).toBe('true');
     // the hero's stage keeps its own canvas; nothing below docks it
     expect(doc.querySelectorAll('[data-stage-canvas]')).toHaveLength(1);
     expect(doc.querySelector('[data-video-stage] [data-stage-viewport] [data-stage-canvas]')).not.toBeNull();
@@ -67,45 +81,30 @@ describe('the home page', () => {
     expect(text('[data-video-tab] .reel-time')).toEqual(['2:40', '4:19']);
   });
 
-  it('contrasts today inside with Ravine outside and links straight to the four primitive rows', () => {
-    expect(text('#control-title')).toEqual(['Stop asking agents to police themselves']);
-    expect(text('.side-tag')).toEqual(['today · inside', 'with Ravine · outside']);
-    expect(doc.querySelectorAll('.side')).toHaveLength(2);
-    expect(doc.querySelectorAll('.side.is-ravine')).toHaveLength(1);
-    const links = [...doc.querySelectorAll<HTMLAnchorElement>('.side.is-ravine a.prim-link')];
-    expect(links.map((a) => a.getAttribute('href'))).toEqual(['#prim-01', '#prim-02', '#prim-03', '#prim-04']);
+  it('frames why inside controls fail without repeating the primitives summary or eyebrow badges', () => {
+    expect(text('#premise-title')).toEqual(['Stop asking agents to police themselves']);
+    expect(text('#model .premise-body')).toEqual([
+      'Prompt instructions rely on self-policing. Auto-mode classifiers guess what to allow, interrupt work and can still be tricked. Hooks, allowlists, logs and keys live in the system the agent controls, so it can read, tamper with or bypass them.',
+    ]);
+    expect(text('#model .premise-body b')).toEqual(['self-policing', 'guess', 'tricked', 'read, tamper with or bypass']);
+    expect(doc.querySelector('#model a, .position-tag')).toBeNull();
   });
 
-  it('lists the four primitives in one ledger culminating in the core and extensions row', () => {
+  it('lists the four primitives in a 2x2 hairline grid followed by the peer core and extensions band', () => {
     expect(text('#prim-title')).toEqual(['The four primitives']);
-    // each primitive is marked on the spine by its own drawn glyph rather than a numeral
-    expect(doc.querySelectorAll('.ledger-row .ledger-num svg.prim-glyph')).toHaveLength(4);
-    expect(text('.ledger-row .ledger-num')).toEqual(['', '', '', '']);
-    expect(text('.ledger-row .ledger-name')).toEqual(['Computers', 'Outside record', 'Rules & secrets', 'Rewind & forks']);
+    expect(doc.querySelectorAll('.prim-cell .prim-glyph-wrap svg.prim-glyph')).toHaveLength(4);
+    expect(text('.prim-cell .prim-name')).toEqual(['Computers', 'Outside record', 'Rules & secrets', 'Rewind & forks']);
+    expect(doc.querySelectorAll('#features b')).toHaveLength(0);
     expect(text('#core-title')).toEqual(['Small composable core, isolated extensions']);
-    expect(doc.querySelector('.core-row svg.core-mark use')?.getAttribute('href')).toBe('#ravine');
-    const coreText = doc.querySelector('.core-row .ledger-body')?.textContent ?? '';
+    expect(doc.querySelector('#core svg')).toBeNull();
+    const coreText = doc.querySelector('#core .prose')?.textContent ?? '';
     expect(coreText).toMatch(/spend budgets/i);
     expect(coreText).toMatch(/testing deploys/i);
   });
 
-  it('pings the target primitive row on click without mutating the URL hash', () => {
-    document.body.innerHTML = parse(html).body.innerHTML;
-    const row = document.getElementById('prim-03')!;
-    row.getBoundingClientRect = () =>
-      ({ top: 100, bottom: 200, left: 0, right: 800, width: 800, height: 100, x: 0, y: 100, toJSON: () => ({}) }) as DOMRect;
-    const dispose = mountPrimitiveLinks(document);
-    document.querySelector<HTMLAnchorElement>('a.prim-link[href="#prim-03"]')!.click();
-    expect(row.classList.contains('is-ping')).toBe(true);
-    expect(window.location.hash).toBe('');
-    row.dispatchEvent(new Event('animationend'));
-    expect(row.classList.contains('is-ping')).toBe(false);
-    dispose();
-  });
-
   it('ends on one plain closing action and heavy-development notice with dark-safe shadows', () => {
     expect(text('#deeper-title')).toEqual(['Architecture and roadmap']);
-    expect(text('#deeper .closing-body')).toEqual([
+    expect(text('#deeper .prose')).toEqual([
       'Browse built and planned features or propose your own. You can also comment on open decisions and check the tests behind each property.',
     ]);
     expect(text('#deeper .button span')).toEqual(['Open Workshop']);
@@ -186,7 +185,7 @@ describe('the home page', () => {
     const faces = read('public/fonts/fonts.css');
     expect(faces).toMatch(/font-display: swap/);
     expect(faces).toMatch(/Plex Serif Fallback/);
-    expect(css).toMatch(/\.hero h1 \{\s*font: italic 400 38px\/1\.14 var\(--serif\);/);
+    expect(css).toMatch(/\.hero h1 \{\s*font: italic 400 clamp\(30px, 3\.4vw, 42px\)\/1\.12 var\(--serif\);/);
   });
 
   it('draws the Overhang r mark, with its inner core in the theme accent, on both pages and as the icon', () => {
@@ -280,6 +279,7 @@ describe('live trilogy stage', () => {
 
     document.querySelector<HTMLButtonElement>('[data-video-play]')!.click();
     expect(stage.classList.contains('is-playing')).toBe(true);
+    expect(document.querySelector('[data-stage-controls]')?.getAttribute('aria-hidden')).toBe('false');
     expect(playSpy).toHaveBeenCalledTimes(1);
 
     controller.seek(9.0);
@@ -339,11 +339,20 @@ describe('live trilogy stage', () => {
     nextBtn.click();
     expect(controller.active()).toBe('architecture');
     expect(stage.classList.contains('is-playing')).toBe(true);
+    expect(transcriptEl.hidden).toBe(false);
     // Speed persists across film switch (both playbackRate and defaultPlaybackRate)
     expect(audio.playbackRate).toBe(1.25);
     expect(audio.defaultPlaybackRate).toBe(1.25);
     expect(playSpy).toHaveBeenCalledTimes(2);
 
+    // Switching tabs manually back to idle closes the transcript and hides controls from assistive tech
+    document.querySelector<HTMLButtonElement>('#tab-overview')!.click();
+    expect(stage.classList.contains('is-idle')).toBe(true);
+    expect(transcriptEl.hidden).toBe(true);
+    expect(document.querySelector('[data-stage-controls]')?.getAttribute('aria-hidden')).toBe('true');
+
+    nextBtn.hidden = false;
+    controller.select('architecture', { autoplay: true });
     audio.dispatchEvent(new Event('ended'));
     expect(nextBtn.hidden).toBe(true);
     expect(workshopLink.hidden).toBe(false);
@@ -372,6 +381,37 @@ describe('live trilogy stage', () => {
     expect(stage.classList.contains('is-playing')).toBe(true);
     expect(ccBtn.getAttribute('aria-pressed')).toBe('true');
     expect(muteBtn.disabled).toBe(true);
+    controller.destroy();
+  });
+
+  it('preserves a seek position across play() while audio metadata has not loaded yet', () => {
+    const { controller, audio } = setup();
+    const sub = document.querySelector<HTMLElement>('[data-stage-subtitle]')!;
+    // Simulate Safari/WebKit where readyState is 0 before metadata loads and setting currentTime leaves it at 0
+    Object.defineProperty(audio, 'readyState', { configurable: true, get: () => 0 });
+    Object.defineProperty(audio, 'currentTime', {
+      configurable: true,
+      get: () => 0,
+      set: () => {},
+    });
+
+    controller.play();
+    controller.seek(40.0);
+    expect(sub.classList.contains('is-visible')).toBe(true);
+    expect(sub.textContent).toContain('isolated macOS or Linux computer');
+
+    // Resuming play(), toggling speed, or receiving an audio pause while metadata has not loaded
+    // must not snap visualTime back to audio.currentTime (0)
+    controller.play();
+    expect(sub.classList.contains('is-visible')).toBe(true);
+    expect(document.querySelector('[data-stage-scrub]')?.getAttribute('aria-valuenow')).toBe('40');
+
+    document.querySelector<HTMLButtonElement>('[data-stage-speed]')!.click();
+    expect(document.querySelector('[data-stage-scrub]')?.getAttribute('aria-valuenow')).toBe('40');
+
+    Object.defineProperty(audio, 'paused', { configurable: true, get: () => true });
+    audio.dispatchEvent(new Event('pause'));
+    expect(document.querySelector('[data-stage-scrub]')?.getAttribute('aria-valuenow')).toBe('40');
     controller.destroy();
   });
 });

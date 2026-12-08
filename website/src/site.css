@@ -676,19 +676,6 @@ svg.go {
   height: 2px;
   background: var(--accent);
 }
-.reel-tabs.cal-track:not(.has-cal) > .is-active::before {
-  top: -1px;
-  bottom: auto;
-}
-@media (max-width: 640px) {
-  .reel-tabs.cal-track:not(.has-cal) > .is-active::before {
-    top: 0;
-    bottom: 0;
-    right: auto;
-    width: 2px;
-    height: auto;
-  }
-}
 
 @media (max-width: 1220px) {
   .page-shell {
@@ -728,7 +715,7 @@ svg.go {
     gap: 20px;
   }
   .brand {
-    font-size: 17px;
+    font-size: 18px;
     gap: 6px;
   }
   .brand svg {
@@ -748,6 +735,25 @@ svg.go {
   }
   .site-header .small .icon {
     display: none;
+  }
+  .site-footer {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+  .footer-meta,
+  .site-footer nav {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(144px, 1fr);
+    gap: 8px 16px;
+    align-items: center;
+  }
+  .footer-meta > span {
+    display: none;
+  }
+  .footer-meta a,
+  .site-footer nav a {
+    justify-self: start;
   }
 }
 @media (max-width: 480px) {

@@ -234,18 +234,34 @@ try {
       }
     }
 
-    // Play overview and check layout stability + active tab click does not interrupt playback
+    // Play overview and check idle controls are hidden before play, revealed without layout shift on play, and active tab click does not interrupt playback
     await page.click('#tab-overview');
-    const beforeRect = await page.evaluate(() => document.querySelector('[data-stage-viewport]').getBoundingClientRect().toJSON());
+    const beforePlay = await page.evaluate(() => {
+      const controls = document.querySelector('[data-stage-controls]');
+      return {
+        controlsVisibility: controls ? getComputedStyle(controls).visibility : 'missing',
+        rect: document.querySelector('[data-stage-viewport]').getBoundingClientRect().toJSON(),
+      };
+    });
+    if (beforePlay.controlsVisibility !== 'hidden') {
+      problems.add(`stage controls were visible while idle (${beforePlay.controlsVisibility})`);
+    }
     await page.click('[data-video-play]');
     await page.waitForTimeout(220);
-    const afterPlay = await page.evaluate(() => ({
-      isPlaying: document.querySelector('[data-video-stage]').classList.contains('is-playing'),
-      rect: document.querySelector('[data-stage-viewport]').getBoundingClientRect().toJSON(),
-    }));
+    const afterPlay = await page.evaluate(() => {
+      const controls = document.querySelector('[data-stage-controls]');
+      return {
+        isPlaying: document.querySelector('[data-video-stage]').classList.contains('is-playing'),
+        controlsVisibility: controls ? getComputedStyle(controls).visibility : 'missing',
+        rect: document.querySelector('[data-stage-viewport]').getBoundingClientRect().toJSON(),
+      };
+    });
     if (!afterPlay.isPlaying) problems.add('play click did not enter playing state');
-    if (Math.abs(beforeRect.height - afterPlay.rect.height) > 1.5 || Math.abs(beforeRect.top - afterPlay.rect.top) > 1.5) {
-      problems.add(`stage shifted on play: before=${JSON.stringify(beforeRect)} after=${JSON.stringify(afterPlay.rect)}`);
+    if (afterPlay.controlsVisibility !== 'visible') {
+      problems.add(`stage controls stayed hidden on play (${afterPlay.controlsVisibility})`);
+    }
+    if (Math.abs(beforePlay.rect.height - afterPlay.rect.height) > 1.5 || Math.abs(beforePlay.rect.top - afterPlay.rect.top) > 1.5) {
+      problems.add(`stage shifted on play: before=${JSON.stringify(beforePlay.rect)} after=${JSON.stringify(afterPlay.rect)}`);
     }
 
     // Active tab click preserves playback
@@ -268,6 +284,8 @@ try {
 
     // Scrubbing updates timeline, renders subtitle, and chapter menu + transcript open cleanly
     await page.click('#tab-overview');
+    await page.click('[data-video-play]');
+    await page.waitForTimeout(120);
     const scrubBox = await page.locator('[data-stage-scrub]').boundingBox();
     await page.mouse.click(scrubBox.x + scrubBox.width * 0.25, scrubBox.y + scrubBox.height / 2);
     await page.mouse.move(10, 10);
@@ -297,10 +315,11 @@ try {
     const { page, close } = await open([1280, 720], { script: false });
     const ok = await page.evaluate(() => {
       const play = document.querySelector('[data-video-play]');
+      const playWrap = document.querySelector('.stage-play-wrap');
       const controls = document.querySelector('[data-stage-controls]');
       const noscript = document.querySelector('noscript');
       return {
-        playDisplay: play ? getComputedStyle(play).display : 'missing',
+        playDisplay: playWrap ? getComputedStyle(playWrap).display : play ? getComputedStyle(play).display : 'missing',
         controlsDisplay: controls ? getComputedStyle(controls).display : 'missing',
         hasNoscript: Boolean(noscript),
         overflow: document.documentElement.scrollWidth > innerWidth,
@@ -338,6 +357,8 @@ try {
     // Mid-playback frame with fully settled live HTML subtitle (and no stray hover tooltip) in Light and Dark
     for (const theme of ['light', 'dark']) {
       const { page, close } = await open([1440, 900], { theme });
+      await page.click('[data-video-play]');
+      await page.waitForTimeout(120);
       const scrubBox = await page.locator('[data-stage-scrub]').boundingBox();
       await page.mouse.click(scrubBox.x + scrubBox.width * 0.52, scrubBox.y + scrubBox.height / 2);
       await page.mouse.move(10, 10);
@@ -349,6 +370,8 @@ try {
     // Phone mid-playback frame to verify dedicated caption slot never overlaps the stage
     for (const theme of ['light', 'dark']) {
       const { page, close } = await open([390, 844], { theme });
+      await page.click('[data-video-play]');
+      await page.waitForTimeout(120);
       const scrubBox = await page.locator('[data-stage-scrub]').boundingBox();
       await page.mouse.click(scrubBox.x + scrubBox.width * 0.25, scrubBox.y + scrubBox.height / 2);
       await page.mouse.move(10, 10);

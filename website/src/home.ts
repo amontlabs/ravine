@@ -73,9 +73,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   const subtitleEl = stage?.querySelector<HTMLElement>('[data-stage-subtitle]');
   const playBtn = stage?.querySelector<HTMLButtonElement>('[data-video-play]');
   const playTitle = stage?.querySelector<HTMLElement>('[data-video-play-title]');
-  const playMeta = stage?.querySelector<HTMLElement>('[data-video-play-meta]');
+  const controlsEl = stage?.querySelector<HTMLElement>('[data-stage-controls]');
   const toggleBtn = stage?.querySelector<HTMLButtonElement>('[data-stage-toggle]');
-  const toggleLabel = stage?.querySelector<HTMLElement>('[data-stage-toggle-label]');
   const timeNowEl = stage?.querySelector<HTMLElement>('[data-stage-time-now]');
   const timeTotalEl = stage?.querySelector<HTMLElement>('[data-stage-time-total]');
   const chapterWrap = stage?.querySelector<HTMLElement>('[data-stage-chapter-wrap]');
@@ -121,6 +120,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   let rafId = 0;
   let seekFlushRaf = 0;
   let pendingAudioSeek: number | null = null;
+  let deferredAudioSeek: number | null = null;
   let destroyed = false;
   let inView = true;
 
@@ -303,6 +303,21 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     active?.focus();
   };
 
+  const setTranscriptOpen = (next: boolean) => {
+    if (!transcriptEl || transcriptOpen === next) return;
+    transcriptOpen = next;
+    if (transcriptOpen && stagePanel && hero) {
+      const currentH = stagePanel.getBoundingClientRect().height;
+      if (currentH > 0) hero.style.setProperty('--stage-open-h', `${Math.round(currentH)}px`);
+    }
+    transcriptEl.hidden = !transcriptOpen;
+    hero?.classList.toggle('is-transcript-open', transcriptOpen);
+    transcriptBtn?.setAttribute('aria-expanded', String(transcriptOpen));
+    transcriptBtn?.classList.toggle('is-on', transcriptOpen);
+    if (transcriptOpen) highlightTranscript(state === 'idle' ? 0 : visualTime);
+    requestAnimationFrame(updateScale);
+  };
+
   const setState = (next: 'idle' | 'playing' | 'paused' | 'ended') => {
     const focusInsideStage = stage.contains(document.activeElement);
     state = next;
@@ -311,13 +326,11 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     stage.classList.toggle('is-paused', next === 'paused');
     stage.classList.toggle('is-ended', next === 'ended');
     hero?.classList.toggle('is-playing', next === 'playing');
+    controlsEl?.setAttribute('aria-hidden', String(next === 'idle'));
     endedBox.hidden = next !== 'ended';
     if (toggleBtn) {
       toggleBtn.setAttribute('aria-label', next === 'playing' ? 'Pause' : 'Play');
       toggleBtn.title = next === 'playing' ? 'Pause (Space)' : 'Play (Space)';
-    }
-    if (toggleLabel) {
-      toggleLabel.textContent = next === 'playing' ? 'Pause' : 'Play';
     }
     if (next !== 'playing') {
       setBuffering(false);
@@ -534,6 +547,9 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     }
   };
 
+  const canTrustAudioTime = () =>
+    !fallbackClock && audio.readyState >= 2 && deferredAudioSeek === null && !audio.seeking && Number.isFinite(audio.currentTime);
+
   const syncAnchor = (t: number) => {
     visualTime = t;
     clock.reset(t);
@@ -618,7 +634,12 @@ export function mountStage(root: HTMLElement = document.body): StageController |
         return;
       }
 
-      const audioT = Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime;
+      const audioT =
+        deferredAudioSeek !== null || audio.seeking
+          ? null
+          : Number.isFinite(audio.currentTime)
+            ? audio.currentTime
+            : visualTime;
       if (startingFromIdle && audio.readyState < 2 && audioT === 0) {
         // Run the launch settle immediately and keep particles alive at t = 0 while initial audio buffers.
         if (!Number.isNaN(lastAmbientPerf)) {
@@ -631,15 +652,31 @@ export function mountStage(root: HTMLElement = document.body): StageController |
         return;
       }
 
+      if (deferredAudioSeek !== null || audio.seeking) {
+        setBuffering(true);
+        if (!Number.isNaN(lastAmbientPerf)) {
+          const dtSec = Math.min(0.05, Math.max(0, (now - lastAmbientPerf) / 1000));
+          ambientOffset += dtSec;
+        }
+        lastAmbientPerf = now;
+        clock.reset(visualTime);
+        engine.renderAt(visualTime, liveMotionT(visualTime));
+        updateChrome(visualTime);
+        updateSubtitle(visualTime);
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
+
       lastAmbientPerf = Number.NaN;
       if (startingFromIdle) {
         startingFromIdle = false;
         setBuffering(false);
-        syncAnchor(audioT);
+        if (audioT !== null) syncAnchor(audioT);
       }
 
       const audioAdvancing = !audio.paused && audio.readyState >= 2;
-      visualTime = clock.step(now, rate, audioT, audioAdvancing);
+      if (audioAdvancing) setBuffering(false);
+      visualTime = clock.step(now, rate, audioAdvancing ? audioT : null, audioAdvancing);
 
       const total = duration();
       if (visualTime >= total) visualTime = total;
@@ -664,16 +701,28 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     }
   };
 
+  const applyAudioSeek = (target: number) => {
+    if (audio.readyState < 2) {
+      deferredAudioSeek = target;
+      return;
+    }
+    deferredAudioSeek = null;
+    try {
+      audio.currentTime = target;
+      if (!audio.seeking && Math.abs(audio.currentTime - target) > 0.5) {
+        deferredAudioSeek = target;
+      }
+    } catch {
+      deferredAudioSeek = target;
+    }
+  };
+
   const flushAudioSeek = () => {
     seekFlushRaf = 0;
     if (pendingAudioSeek === null || fallbackClock) return;
     const target = pendingAudioSeek;
     pendingAudioSeek = null;
-    try {
-      audio.currentTime = target;
-    } catch {
-      /* Seeking before metadata is optional. */
-    }
+    applyAudioSeek(target);
   };
 
   const seek = (
@@ -698,11 +747,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
         if (!seekFlushRaf) seekFlushRaf = requestAnimationFrame(flushAudioSeek);
       } else {
         pendingAudioSeek = null;
-        try {
-          audio.currentTime = target;
-        } catch {
-          /* Seeking before metadata is optional. */
-        }
+        applyAudioSeek(target);
       }
     }
     syncAnchor(target);
@@ -723,6 +768,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     if (fromIdleOrEnded) {
       ambientOffset = 0;
       lastAmbientPerf = Number.NaN;
+      deferredAudioSeek = null;
       if (!fallbackClock) {
         try {
           audio.currentTime = 0;
@@ -733,7 +779,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       syncAnchor(0);
     } else {
       lastAmbientPerf = Number.NaN;
-      syncAnchor(fallbackClock ? visualTime : Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime);
+      syncAnchor(canTrustAudioTime() ? audio.currentTime : visualTime);
     }
 
     const rate = SPEEDS[speedIndex];
@@ -797,7 +843,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   const pause = () => {
     audio.pause?.();
     if (state === 'playing') {
-      const t = fallbackClock ? visualTime : Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime;
+      const t = canTrustAudioTime() ? audio.currentTime : visualTime;
       syncAnchor(t);
       lastAmbientPerf = performance.now();
       setState('paused');
@@ -845,7 +891,6 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
     playBtn.setAttribute('aria-label', `Play ${entry.title}, ${entry.durationSpoken}`);
     if (playTitle) playTitle.textContent = entry.playLabel;
-    if (playMeta) playMeta.textContent = `${entry.duration} · narrated`;
 
     if (nextBtn && workshopLink) {
       if (entry.nextId && entry.nextLabel) {
@@ -886,6 +931,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
     ambientOffset = 0;
     lastAmbientPerf = Number.NaN;
+    pendingAudioSeek = null;
+    deferredAudioSeek = null;
     lastClockText = '';
     lastChapterTitle = '';
     lastAriaNow = '';
@@ -910,6 +957,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       play();
     } else {
       syncAnchor(0);
+      setTranscriptOpen(false);
       setState('idle');
       updateChrome(0);
       ensureLoop();
@@ -956,10 +1004,17 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     engine.setIdlePointer(null);
   });
 
+  const flushDeferredAudioSeek = () => {
+    if (fallbackClock || deferredAudioSeek === null) return;
+    applyAudioSeek(deferredAudioSeek);
+  };
+  audio.addEventListener('loadedmetadata', flushDeferredAudioSeek);
+  audio.addEventListener('loadeddata', flushDeferredAudioSeek);
+
   audio.addEventListener('play', () => {
     if (fallbackClock) return;
     if (state !== 'playing') {
-      syncAnchor(Number.isFinite(audio.currentTime) ? audio.currentTime : 0);
+      syncAnchor(canTrustAudioTime() ? audio.currentTime : visualTime);
       setState('playing');
       ensureLoop();
     }
@@ -969,9 +1024,13 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     if (fallbackClock) return;
     const wasStarting = startingFromIdle;
     startingFromIdle = false;
-    setBuffering(false);
-    const t = Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime;
-    if (wasStarting || Math.abs(t - visualTime) > 0.15) {
+    if (deferredAudioSeek !== null && audio.readyState >= 2) {
+      applyAudioSeek(deferredAudioSeek);
+    }
+    const trusted = canTrustAudioTime();
+    if (trusted) setBuffering(false);
+    const t = trusted ? audio.currentTime : visualTime;
+    if (wasStarting || (trusted && Math.abs(t - visualTime) > 0.15)) {
       syncAnchor(t);
     }
     if (state === 'playing') {
@@ -983,7 +1042,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   audio.addEventListener('canplay', () => {
     if (fallbackClock) return;
-    setBuffering(false);
+    flushDeferredAudioSeek();
+    if (deferredAudioSeek === null && !audio.seeking) setBuffering(false);
   });
 
   audio.addEventListener('waiting', () => {
@@ -1010,7 +1070,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   audio.addEventListener('pause', () => {
     if (state === 'playing' && audio.paused && !scrubbing && !audio.ended && !fallbackClock) {
-      syncAnchor(Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime);
+      syncAnchor(canTrustAudioTime() ? audio.currentTime : visualTime);
       lastAmbientPerf = performance.now();
       setState('paused');
       if (canAnimateAmbient() && (engine.hasCanvasStage() || engine.isTransitioning())) {
@@ -1028,6 +1088,11 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   audio.addEventListener('seeked', () => {
     if (scrubbing || fallbackClock) return;
+    if (deferredAudioSeek !== null) {
+      flushDeferredAudioSeek();
+      return;
+    }
+    setBuffering(false);
     const t = Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime;
     syncAnchor(t);
     if (state !== 'idle') {
@@ -1067,7 +1132,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     writeStoredString(STORAGE_SPEED, String(rate));
     syncSpeedUi();
     if (state === 'playing') {
-      syncAnchor(fallbackClock ? visualTime : Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime);
+      syncAnchor(canTrustAudioTime() ? audio.currentTime : visualTime);
     }
   });
 
@@ -1149,18 +1214,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   // Transcript drawer toggle
   transcriptBtn?.addEventListener('click', () => {
-    if (!transcriptEl) return;
-    transcriptOpen = !transcriptOpen;
-    if (transcriptOpen && stagePanel && hero) {
-      const currentH = stagePanel.getBoundingClientRect().height;
-      if (currentH > 0) hero.style.setProperty('--stage-open-h', `${Math.round(currentH)}px`);
-    }
-    transcriptEl.hidden = !transcriptOpen;
-    hero?.classList.toggle('is-transcript-open', transcriptOpen);
-    transcriptBtn.setAttribute('aria-expanded', String(transcriptOpen));
-    transcriptBtn.classList.toggle('is-on', transcriptOpen);
-    if (transcriptOpen) highlightTranscript(state === 'idle' ? 0 : visualTime);
-    requestAnimationFrame(updateScale);
+    setTranscriptOpen(!transcriptOpen);
   });
 
   // Interactive chapter scrubber with snap, hover preview fill, thumb & pixel-clamped tooltip
@@ -1453,61 +1507,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   };
 }
 
-/**
- * Links from the comparison band to a primitive row scroll only when the row is not fully shown,
- * then mark the row once with a fading clay edge without changing the URL hash (so nothing stays
- * stuck in `:target`).
- */
-export function mountPrimitiveLinks(doc: Document = document): () => void {
-  const onClick = (event: MouseEvent) => {
-    const target = event.target;
-    const link = target instanceof Element ? target.closest<HTMLAnchorElement>('a[href^="#prim-"]') : null;
-    if (!link || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    const href = link.getAttribute('href');
-    if (!href) return;
-    const row = doc.getElementById(href.slice(1));
-    if (!row) return;
-    event.preventDefault();
-
-    const ping = () => {
-      row.classList.remove('is-ping');
-      void row.offsetWidth;
-      row.classList.add('is-ping');
-      row.addEventListener('animationend', () => row.classList.remove('is-ping'), { once: true });
-    };
-
-    const header = doc.querySelector('.site-header');
-    const top = header ? header.getBoundingClientRect().bottom : 0;
-    const box = row.getBoundingClientRect();
-    if (box.top >= top && box.bottom <= window.innerHeight) {
-      ping();
-      return;
-    }
-
-    const reduce = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-    row.scrollIntoView({ block: 'center', behavior: reduce ? 'instant' : 'smooth' });
-    if (reduce) {
-      ping();
-      return;
-    }
-
-    let started = false;
-    const start = () => {
-      if (started) return;
-      started = true;
-      window.removeEventListener('scrollend', start);
-      ping();
-    };
-    window.addEventListener('scrollend', start, { once: true });
-    window.setTimeout(start, 700);
-  };
-
-  doc.addEventListener('click', onClick);
-  return () => doc.removeEventListener('click', onClick);
-}
-
 if (typeof document !== 'undefined' && document.querySelector('[data-video-stage]')) {
   mountStage(document.body);
-  mountPrimitiveLinks(document);
   mountChrome(document);
 }
