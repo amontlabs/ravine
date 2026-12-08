@@ -10,10 +10,11 @@
 // stream into pieces that each decode on their own, as a host does for a stream of events; 0
 // compresses it in one piece. Returns the size, or 0 when `out` is too small.
 size_t ravine_bench_compress(int kind, const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap, size_t flush_every) {
-    if (kind == 1 || kind == 2) {
+    if (kind == 1 || kind == 2 || kind == 3) {
         z_stream z;
         memset(&z, 0, sizeof z);
-        if (deflateInit2(&z, 6, Z_DEFLATED, kind == 1 ? 15 + 16 : 15, 8, Z_DEFAULT_STRATEGY) != Z_OK) return 0;
+        int wbits = kind == 1 ? 15 + 16 : (kind == 2 ? 15 : -15);
+        if (deflateInit2(&z, 6, Z_DEFLATED, wbits, 8, Z_DEFAULT_STRATEGY) != Z_OK) return 0;
         z.next_out = out;
         z.avail_out = (uInt)out_cap;
         size_t at = 0;
@@ -22,14 +23,19 @@ size_t ravine_bench_compress(int kind, const uint8_t *in, size_t in_len, uint8_t
             z.next_in = (Bytef *)in + at;
             z.avail_in = (uInt)n;
             at += n;
-            if (deflate(&z, at == in_len ? Z_FINISH : Z_SYNC_FLUSH) == Z_STREAM_ERROR || z.avail_in != 0) {
+            int flush = (kind == 3) ? Z_SYNC_FLUSH : (at == in_len ? Z_FINISH : Z_SYNC_FLUSH);
+            if (deflate(&z, flush) == Z_STREAM_ERROR || z.avail_in != 0) {
                 deflateEnd(&z);
                 return 0;
             }
         }
-        if (in_len == 0) deflate(&z, Z_FINISH);
+        if (in_len == 0) deflate(&z, kind == 3 ? Z_SYNC_FLUSH : Z_FINISH);
         size_t made = out_cap - z.avail_out;
         deflateEnd(&z);
+        // RFC 7692 permessage-deflate strips the trailing 0x00 0x00 0xff 0xff sync-flush marker.
+        if (kind == 3 && made >= 4 && out[made - 4] == 0x00 && out[made - 3] == 0x00 && out[made - 2] == 0xff && out[made - 1] == 0xff) {
+            made -= 4;
+        }
         return made;
     }
     if (kind == 4) {

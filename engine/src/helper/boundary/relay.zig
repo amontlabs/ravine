@@ -59,6 +59,9 @@ const held_max = 1024 * 1024;
 const held_decode_max = 16 * 1024 * 1024;
 /// What a limited computer's request to a model host may hold, read whole before it is sent.
 const request_hold_max = 32 * 1024 * 1024;
+/// Bounds for in-place `permessage-deflate` WebSocket message decoding (`ending-the-encrypted-connection-v2`).
+const ws_decode_max = 16 * 1024 * 1024;
+const ws_hold_max = 4 * 1024 * 1024;
 
 const HostSet = struct {
     host: []const u8,
@@ -75,9 +78,10 @@ const Leaf = struct { host: []u8, der: []u8, made: i64, used_seq: u64 };
 pub const leaf_der_max = 2048;
 /// Maximum number of host leaf certificates kept in memory at once.
 pub const leaves_max: usize = 1024;
-/// How long a certificate made for a host lives, and how long it is used: a new one is made a
-/// week before the old one ends, so a helper that runs for months never presents an expired one.
-const leaf_days = 30;
+/// Short-lived per-computer CA (`ending-the-encrypted-connection-v2`, B19) and leaf lifetimes:
+/// a new leaf is minted a week before the old one ends, and the CA outlives every leaf it signs.
+pub const authority_days: u32 = 30;
+const leaf_days = 14;
 const leaf_used_days = leaf_days - 7;
 
 /// Whether a cached host leaf minted at `made` is still valid at wall-clock time `now`:
@@ -442,7 +446,7 @@ pub const Shared = struct {
             .gpa = gpa,
             .record = record,
             .policies = Policies.init(gpa, record, first),
-            .authority = try mint.Authority.create(gpa, authority_seed, "Ravine authority", now, 3650),
+            .authority = try mint.Authority.create(gpa, authority_seed, "Ravine authority", now, authority_days),
             .leaf_key = mint.KeyPair.generateDeterministic(leaf_seed) catch return error.KeyFailed,
             .server_ctx = server_ctx,
             .client_ctx = client_ctx,
@@ -578,8 +582,11 @@ pub const Way = enum {
 };
 
 /// Reads the PROXY protocol header the network stack puts before a connection it hands over,
-/// and returns the address the computer asked for, bounded by one monotonic deadline.
-fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?net.Address {
+/// and returns the address and protocol kind the computer asked for, bounded by one monotonic deadline.
+const HandoffKind = enum { tcp, udp, icmp };
+const Handoff = struct { kind: HandoffKind, address: net.Address };
+
+fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?Handoff {
     var s: net.Stream = .{ .fd = fd, .cancel = cancel };
     const deadline = net.deadlineIn(timeout_ms);
     var head: [16]u8 = undefined;
@@ -600,8 +607,12 @@ fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?net.Address {
         got += n;
     }
     return switch (head[13]) {
-        0x11 => if (len >= 12) .{ .ip = @bitCast(body[4..8].*), .port = std.mem.readInt(u16, body[10..12], .big) } else null,
-        0x21 => if (len >= 36) .{ .ip6 = body[16..32].*, .port = std.mem.readInt(u16, body[34..36], .big) } else null,
+        0x11 => if (len >= 12) .{ .kind = .tcp, .address = .{ .ip = @bitCast(body[4..8].*), .port = std.mem.readInt(u16, body[10..12], .big) } } else null,
+        0x21 => if (len >= 36) .{ .kind = .tcp, .address = .{ .ip6 = body[16..32].*, .port = std.mem.readInt(u16, body[34..36], .big) } } else null,
+        0x12 => if (len >= 12) .{ .kind = .udp, .address = .{ .ip = @bitCast(body[4..8].*), .port = std.mem.readInt(u16, body[10..12], .big) } } else null,
+        0x22 => if (len >= 36) .{ .kind = .udp, .address = .{ .ip6 = body[16..32].*, .port = std.mem.readInt(u16, body[34..36], .big) } } else null,
+        0x10 => if (len >= 12) .{ .kind = .icmp, .address = .{ .ip = @bitCast(body[4..8].*), .port = std.mem.readInt(u16, body[10..12], .big) } } else null,
+        0x20 => if (len >= 36) .{ .kind = .icmp, .address = .{ .ip6 = body[16..32].*, .port = std.mem.readInt(u16, body[34..36], .big) } } else null,
         else => null,
     };
 }
@@ -647,9 +658,28 @@ pub fn serveOr(shared: *Shared, fd: net.Fd, way: Way, cancel: net.Fd) void {
     var named: ?[]const u8 = null;
     var port: u16 = 443;
     switch (way) {
-        .handoff => asked = readHandoff(fd, cancel, shared.timeouts.handshake_ms) orelse {
-            net.close(fd);
-            return;
+        .handoff => {
+            const h = readHandoff(fd, cancel, shared.timeouts.handshake_ms) orelse {
+                net.close(fd);
+                return;
+            };
+            switch (h.kind) {
+                .tcp => asked = h.address,
+                .udp => {
+                    var addr_buf: [64]u8 = undefined;
+                    const id = shared.next_id.fetchAdd(1, .monotonic);
+                    shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"\",\"address\":\"{s}\",\"way\":\"refused\",\"why\":\"udp-refused\",\"ech\":false", .{ id, h.address.written(&addr_buf) });
+                    net.close(fd);
+                    return;
+                },
+                .icmp => {
+                    var addr_buf: [64]u8 = undefined;
+                    const id = shared.next_id.fetchAdd(1, .monotonic);
+                    shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"\",\"address\":\"{s}\",\"way\":\"refused\",\"why\":\"icmp-refused\",\"ech\":false", .{ id, h.address.written(&addr_buf) });
+                    net.close(fd);
+                    return;
+                },
+            }
         },
         .connect => named = readConnect(fd, &name_buf, &port, cancel, shared.timeouts.handshake_ms) orelse {
             net.close(fd);
@@ -772,6 +802,8 @@ const Connection = struct {
     /// computer asked for, a fact; the name in its hello is only what the program claims
     /// (`network-modes-v2`).
     dialed: ?net.Address = null,
+    /// Whether to write a TLS alert record on refusal (false for plain non-TLS TCP in open mode).
+    send_tls_alert: bool = true,
 
     /// The dialed address as the record writes it, empty before one is chosen.
     fn dialedText(self: *const Connection, buf: *[64]u8) []const u8 {
@@ -819,21 +851,28 @@ const Connection = struct {
         self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"refused\",\"why\":\"{s}\",\"ech\":{}", .{ self.id, rec.esc(&esc_buf, self.host), self.dialedText(&addr_buf), why, ech });
         // Refused at once and in TLS's own words, never left to time out. A connection a
         // narrowing cut may have its socket shut down already: nothing more can be said then.
-        const bytes = clienthello.alert(alert);
-        self.client.writeAll(&bytes, 1000) catch |err| switch (err) {
-            error.Closed, error.TimedOut => {},
-        };
+        if (self.send_tls_alert) {
+            const bytes = clienthello.alert(alert);
+            self.client.writeAll(&bytes, 1000) catch |err| switch (err) {
+                error.Closed, error.TimedOut => {},
+            };
+        }
         self.endClient(false);
     }
 
     fn run(self: *Connection) void {
-        switch (self.registry().mode()) {
+        const initial_mode = self.registry().mode();
+        switch (initial_mode) {
             .closed => {
                 self.refuse("network-closed", clienthello.alert_access_denied, null);
                 return;
             },
             .open, .limited => {},
         }
+        const allow_plain_tcp = self.named == null and switch (initial_mode) {
+            .open => true,
+            .limited, .closed => false,
+        };
         // The first TLS record, looked at and left in the socket.
         var peek_buf: [5 + clienthello.record_max]u8 = undefined;
         const deadline = net.deadlineIn(self.shared.timeouts.handshake_ms);
@@ -855,6 +894,10 @@ const Connection = struct {
                 return;
             }
             const need = clienthello.recordLength(peek_buf[0..n]) catch {
+                if (allow_plain_tcp) {
+                    self.send_tls_alert = false;
+                    break clienthello.Hello{};
+                }
                 self.refuse("no-tls-hello", clienthello.alert_handshake_failure, null);
                 return;
             };
@@ -865,10 +908,17 @@ const Connection = struct {
                         return;
                     };
                     break clienthello.parse(peek_buf[0..len]) catch |err| {
+                        switch (err) {
+                            error.NotTls, error.NotAClientHello => if (allow_plain_tcp) {
+                                self.send_tls_alert = false;
+                                break clienthello.Hello{};
+                            },
+                            error.SplitAcrossRecords, error.Malformed => {},
+                        }
                         self.refuse(switch (err) {
                             error.SplitAcrossRecords => "hello-in-several-records",
-                            error.NotAClientHello => "no-tls-hello",
-                            else => "hello-malformed",
+                            error.NotAClientHello, error.NotTls => "no-tls-hello",
+                            error.Malformed => "hello-malformed",
                         }, clienthello.alert_handshake_failure, null);
                         return;
                     };
@@ -1114,18 +1164,148 @@ fn tunnel(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*Tap, id
     }
 }
 
-/// The frames a host sends after `101`, searched: payloads of messages as content, a message's
-/// fragments as one, and each control frame's payload whole, before the frame goes on as framing.
+/// The frames a host sends after `101`, inspected frame by frame (`ending-the-encrypted-connection-v2`):
+/// uncompressed payloads are searched/redacted in place when secrets are attached, control frames
+/// are searched whole, and `permessage-deflate` compressed messages are held, decoded in place
+/// (bounded against decompression bombs) and searched for secrets before a single byte is forwarded.
 const HostFrames = struct {
-    r: *redact.Redactor,
-    set: *const match.Set,
+    r: ?*redact.Redactor,
+    set: ?*const match.Set,
     gpa: std.mem.Allocator,
     split: ws.Splitter = .{},
+    server_no_context_takeover: bool = false,
     control: [14 + 125]u8 = undefined,
     control_len: usize = 0,
     control_removals: redact.Removals = .{},
+    /// Buffered outbound bytes when `r == null` (read host without attached secrets).
+    plain_out: std.ArrayList(u8) = .empty,
+    /// Raw wire bytes held for the compressed message currently being decoded and searched.
+    comp_held: std.ArrayList(u8) = .empty,
+    comp_active: bool = false,
+    comp_dec: ?decode.Decoder = null,
+    comp_scratch: ?[]u8 = null,
+    comp_det: ?redact.Detector = null,
+    comp_raw: ?redact.Detector = null,
+    comp_esc: ?escaped.Detector = null,
+    comp_esc2: ?escaped.Detector = null,
+    comp_hex: ?escaped.Detector = null,
+    comp_hex_odd: ?escaped.Detector = null,
 
-    const FeedError = ws.Splitter.SplitError || redact.Redactor.Error || error{OutOfMemory};
+    const FeedError = ws.Splitter.SplitError || redact.Redactor.Error || decode.Error || error{ OutOfMemory, ValueInCompressedFrame };
+
+    const CompSink = struct {
+        f: *HostFrames,
+        pub fn plain(s: *CompSink, bytes: []const u8) void {
+            if (s.f.comp_det) |*d| d.feed(bytes);
+            if (s.f.comp_esc) |*d| d.feed(bytes);
+            if (s.f.comp_esc2) |*d| d.feed(bytes);
+            if (s.f.comp_hex) |*d| d.feed(bytes);
+            if (s.f.comp_hex_odd) |*d| d.feed(bytes);
+        }
+    };
+
+    fn deinitCompDetectors(f: *HostFrames) void {
+        if (f.comp_det) |*d| d.deinit(f.gpa);
+        f.comp_det = null;
+        if (f.comp_raw) |*d| d.deinit(f.gpa);
+        f.comp_raw = null;
+        if (f.comp_esc) |*d| d.deinit(f.gpa);
+        f.comp_esc = null;
+        if (f.comp_esc2) |*d| d.deinit(f.gpa);
+        f.comp_esc2 = null;
+        if (f.comp_hex) |*d| d.deinit(f.gpa);
+        f.comp_hex = null;
+        if (f.comp_hex_odd) |*d| d.deinit(f.gpa);
+        f.comp_hex_odd = null;
+    }
+
+    fn deinit(f: *HostFrames) void {
+        if (f.comp_scratch) |sc| {
+            std.crypto.secureZero(u8, sc);
+            f.gpa.free(sc);
+            f.comp_scratch = null;
+        }
+        std.crypto.secureZero(u8, f.comp_held.items);
+        f.comp_held.deinit(f.gpa);
+        f.plain_out.deinit(f.gpa);
+        if (f.comp_dec) |*d| d.deinit();
+        f.comp_dec = null;
+        f.deinitCompDetectors();
+    }
+
+    fn ensureComp(f: *HostFrames) (decode.Error || error{OutOfMemory})!void {
+        if (f.comp_scratch == null) {
+            f.comp_scratch = try f.gpa.alloc(u8, 16 * 1024);
+        }
+        if (f.comp_dec == null) {
+            f.comp_dec = try decode.Decoder.initRaw(ws_decode_max);
+        }
+        if (f.set) |set| {
+            if (f.comp_det == null) f.comp_det = try redact.Detector.init(f.gpa, set);
+            if (f.comp_raw == null) f.comp_raw = try redact.Detector.init(f.gpa, set);
+            if (f.comp_esc == null) f.comp_esc = try escaped.Detector.init(f.gpa, set, .{});
+            if (f.comp_esc2 == null) f.comp_esc2 = try escaped.Detector.init(f.gpa, set, .{ .nest = true });
+            if (f.comp_hex == null) f.comp_hex = try escaped.Detector.init(f.gpa, set, .{ .hex = true });
+            if (f.comp_hex_odd == null) f.comp_hex_odd = try escaped.Detector.init(f.gpa, set, .{ .hex = true, .hex_odd = true });
+        }
+    }
+
+    fn resetCompDetectors(f: *HostFrames) void {
+        f.deinitCompDetectors();
+    }
+
+    fn compFoundSecret(f: *const HostFrames) bool {
+        if (f.comp_det) |*d| if (d.found.count() > 0) return true;
+        if (f.comp_raw) |*d| if (d.found.count() > 0) return true;
+        if (f.comp_esc) |*d| if (d.foundAny()) return true;
+        if (f.comp_esc2) |*d| if (d.foundAny()) return true;
+        if (f.comp_hex) |*d| if (d.foundAny()) return true;
+        if (f.comp_hex_odd) |*d| if (d.foundAny()) return true;
+        return false;
+    }
+
+    fn emitFraming(f: *HostFrames, bytes: []const u8) FeedError!void {
+        if (f.r) |r| {
+            try r.framing(bytes);
+        } else {
+            try f.plain_out.appendSlice(f.gpa, bytes);
+        }
+    }
+
+    fn holdBytes(f: *HostFrames, bytes: []const u8) FeedError!void {
+        if (f.comp_held.items.len + bytes.len > ws_hold_max) return error.HeldTooMuch;
+        try f.comp_held.appendSlice(f.gpa, bytes);
+    }
+
+    fn finishCompressed(f: *HostFrames) FeedError!void {
+        const sc = f.comp_scratch orelse return error.BadCoding;
+        var sink: CompSink = .{ .f = f };
+        if (f.comp_dec) |*d| {
+            // RFC 7692 Section 7.2.2: append 0x00 0x00 0xff 0xff tail to finish the message.
+            try d.feed("\x00\x00\xff\xff", sc, &sink);
+            // Reset per-message decompression budget while keeping LZ77 dictionary if context takeover is active.
+            d.decoded = 0;
+        }
+        if (f.comp_esc) |*d| d.finish();
+        if (f.comp_esc2) |*d| d.finish();
+        if (f.comp_hex) |*d| d.finish();
+        if (f.comp_hex_odd) |*d| d.finish();
+        if (f.compFoundSecret()) {
+            std.crypto.secureZero(u8, f.comp_held.items);
+            f.comp_held.clearRetainingCapacity();
+            f.comp_active = false;
+            return error.ValueInCompressedFrame;
+        }
+        try f.emitFraming(f.comp_held.items);
+        std.crypto.secureZero(u8, f.comp_held.items);
+        f.comp_held.clearRetainingCapacity();
+        f.comp_active = false;
+        f.resetCompDetectors();
+        if (f.server_no_context_takeover) {
+            if (f.comp_dec) |*d| d.deinit();
+            f.comp_dec = null;
+        }
+    }
 
     fn feed(f: *HostFrames, bytes: []const u8) FeedError!void {
         var rest = bytes;
@@ -1141,13 +1321,42 @@ const HostFrames = struct {
                         @memcpy(f.control[0..h.len], h);
                         f.control_len = h.len;
                         if (seg.end) try f.controlDone(h.len);
-                    } else try f.r.framing(h);
+                    } else if (seg.compressed) {
+                        if (!f.comp_active) {
+                            f.resetCompDetectors();
+                            try f.ensureComp();
+                            f.comp_active = true;
+                        }
+                        try f.holdBytes(h);
+                        if (seg.message_end) try f.finishCompressed();
+                    } else {
+                        try f.emitFraming(h);
+                    }
                 },
-                .data => try f.r.content(b),
+                .data => {
+                    if (seg.compressed) {
+                        try f.holdBytes(b);
+                        if (f.comp_raw) |*d| d.feed(b);
+                        const sc = f.comp_scratch orelse return error.BadCoding;
+                        var sink: CompSink = .{ .f = f };
+                        if (f.comp_dec) |*d| try d.feed(b, sc, &sink);
+                        if (f.compFoundSecret()) {
+                            std.crypto.secureZero(u8, f.comp_held.items);
+                            f.comp_held.clearRetainingCapacity();
+                            f.comp_active = false;
+                            return error.ValueInCompressedFrame;
+                        }
+                        if (seg.message_end) try f.finishCompressed();
+                    } else if (f.r) |r| {
+                        try r.content(b);
+                    } else {
+                        try f.plain_out.appendSlice(f.gpa, b);
+                    }
+                },
                 .control => {
                     @memcpy(f.control[f.control_len..][0..b.len], b);
                     f.control_len += b.len;
-                    if (seg.end) try f.controlDone(f.control_len - f.split.header_len + f.split.header_len);
+                    if (seg.end) try f.controlDone(f.control_len);
                 },
             }
         }
@@ -1156,21 +1365,32 @@ const HostFrames = struct {
     /// A control frame is whole: its payload is searched whole, then the frame goes on.
     fn controlDone(f: *HostFrames, _: usize) FeedError!void {
         const payload = f.control[f.split.header_len..f.control_len];
-        try escaped.redactAll(f.gpa, f.set, payload, &f.control_removals, .{});
-        try f.r.framing(f.control[0..f.control_len]);
+        if (f.set) |set| {
+            try escaped.redactAll(f.gpa, set, payload, &f.control_removals, .{});
+        }
+        if (f.comp_active) {
+            try f.holdBytes(f.control[0..f.control_len]);
+        } else {
+            try f.emitFraming(f.control[0..f.control_len]);
+        }
         f.control_len = 0;
     }
 
     fn flush(f: *HostFrames, client: *net.Stream, idle_ms: i32) net.Error!void {
-        const ready = f.r.ready();
-        if (ready.len == 0) return;
-        try client.writeAll(ready, idle_ms);
-        f.r.consume(ready.len);
+        if (f.r) |r| {
+            const ready = r.ready();
+            if (ready.len == 0) return;
+            try client.writeAll(ready, idle_ms);
+            r.consume(ready.len);
+        } else if (f.plain_out.items.len > 0) {
+            try client.writeAll(f.plain_out.items, idle_ms);
+            f.plain_out.clearRetainingCapacity();
+        }
     }
 };
 
-/// `tunnel`, with the host's side searched by `frames`. Returns why the host's frames could not
-/// be searched, or null when the connection ended.
+/// `tunnel`, with the host's side inspected by `frames`. Returns why the host's frames could not
+/// be read or searched, or null when the connection ended.
 fn tunnelFrames(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*Tap, frames: *HostFrames, idle_ms: i32) ?HostFrames.FeedError {
     var buf: [read_max]u8 = undefined;
     while (true) {
@@ -1192,7 +1412,7 @@ fn tunnelFrames(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*T
             frames.flush(client, idle_ms) catch break;
         }
     }
-    frames.r.finish();
+    if (frames.r) |r| r.finish();
     bestEffort(frames.flush(client, idle_ms));
     return null;
 }
@@ -1305,29 +1525,103 @@ pub const RecordSink = struct {
     }
 };
 
-/// Reads the WebSocket frames of one direction and gives each text message to a parser.
+/// Reads the WebSocket frames of one direction and gives each text message to a parser, decoding
+/// `permessage-deflate` in place when negotiated (`ending-the-encrypted-connection-v2`).
 const Tap = struct {
     frames: ws.Reader = .{},
     body: *model.MaybeReader,
-    /// Messages that could not be read: compressed, or a frame that broke the format.
+    deflate: bool = false,
+    no_context_takeover: bool = false,
+    dec: ?decode.Decoder = null,
+    scratch: []u8,
+    msg_failed: bool = false,
+    /// Messages that could not be read: bad deflate, unnegotiated compression, or bad framing.
     unread: u64 = 0,
+
+    fn deinit(t: *Tap) void {
+        if (t.dec) |*d| d.deinit();
+        t.dec = null;
+    }
 
     fn bytes(t: *Tap, b: []const u8) void {
         t.frames.feed(b, t) catch {
             t.unread += 1;
         };
     }
+
     pub fn message(t: *Tap, b: []const u8, info: ws.Reader.Info) void {
-        if (info.text and !info.compressed) t.body.plain(b);
+        if (!info.text) return;
+        if (!info.compressed) {
+            t.body.plain(b);
+            return;
+        }
+        if (!t.deflate) {
+            t.msg_failed = true;
+            return;
+        }
+        if (t.msg_failed) return;
+        if (t.dec == null) {
+            t.dec = decode.Decoder.initRaw(ws_decode_max) catch {
+                t.msg_failed = true;
+                return;
+            };
+        }
+        var to_body: ToBody = .{ .body = t.body };
+        if (t.dec) |*d| {
+            d.feed(b, t.scratch, &to_body) catch {
+                t.msg_failed = true;
+            };
+        }
     }
+
     pub fn messageEnd(t: *Tap, info: ws.Reader.Info) void {
+        if (!info.text) return;
         if (info.compressed) {
-            t.unread += 1;
-        } else if (info.text) {
+            if (!t.deflate or t.msg_failed) {
+                t.unread += 1;
+                t.msg_failed = false;
+                if (t.dec) |*d| d.deinit();
+                t.dec = null;
+                return;
+            }
+            if (t.dec == null) {
+                t.dec = decode.Decoder.initRaw(ws_decode_max) catch {
+                    t.unread += 1;
+                    return;
+                };
+            }
+            var to_body: ToBody = .{ .body = t.body };
+            if (t.dec) |*d| {
+                d.feed("\x00\x00\xff\xff", t.scratch, &to_body) catch {
+                    t.unread += 1;
+                    t.msg_failed = false;
+                    d.deinit();
+                    t.dec = null;
+                    return;
+                };
+                d.decoded = 0;
+            }
+            t.body.endDocument();
+            if (t.no_context_takeover) {
+                if (t.dec) |*d| d.deinit();
+                t.dec = null;
+            }
+        } else {
             t.body.endDocument();
         }
     }
 };
+
+/// Parses every `Sec-WebSocket-Extensions` header in `headers` strictly (`ending-the-encrypted-connection-v2`).
+fn parseWsExtensions(head: []const u8, headers: []const http1.Header) ws.ExtensionError!ws.Extensions {
+    var out: ws.Extensions = .{};
+    for (headers) |h| {
+        if (!headerNameIs(h.name.of(head), "sec-websocket-extensions")) continue;
+        const parsed = try ws.parseExtensions(h.value.of(head));
+        out.merge(parsed);
+    }
+    return out;
+}
 
 /// Gives decoded bytes to a model call's parser, when there is one.
 const ToBody = struct {
@@ -1501,17 +1795,20 @@ const Exchange = struct {
         // (`tools-the-provider-runs`, `foreign-credential-on-a-secret-host`): a request to a model
         // host is read whole before any of it is sent, and refused when it turns on a tool the
         // provider runs, when it cannot be read, or when it carries a credential that is not
-        // this computer's.
-        const read_first = switch (mode) {
-            .limited => config.Config.inList(self.applied.cfg.model_hosts, self.conn.host),
+        // this computer's. In open mode, requests on a matched model route are also held and
+        // parsed before forwarding so unparseable model requests fail closed (`model-calls-in-the-record`, B20h).
+        const is_model_host = config.Config.inList(self.applied.cfg.model_hosts, self.conn.host);
+        const limited_model = switch (mode) {
+            .limited => is_model_host,
             .open, .closed => false,
         };
+        const hold_to_parse = limited_model or (is_model_host and route != null and !request.fields.upgrade_websocket);
         // A credential of the program's own is noted on every host Ravine reads
         // (`foreign-credential-on-a-secret-host`), and refused only on a limited computer's
         // model host.
         if (self.foreignCredential(head, &request)) |place| {
             var place_buf: [80]u8 = undefined;
-            if (read_first) {
+            if (limited_model) {
                 self.note("\"request-refused\",\"why\":\"foreign-credential\",\"place\":\"{s}\"", .{rec.esc(&place_buf, place)});
                 self.answer("403 Forbidden", "a limited computer sends a model host no credential but its own");
                 return false;
@@ -1542,12 +1839,17 @@ const Exchange = struct {
         }
         // Refuse any WebSocket upgrade attempt on a limited model host, even an incomplete one,
         // before it reaches the provider.
-        if (read_first and (upgrade or request.fields.upgrade_websocket)) {
+        if (limited_model and (upgrade or request.fields.upgrade_websocket)) {
             // Its messages would go on before they are read.
             self.note("\"request-refused\",\"why\":\"websocket-not-read-before-sending\"", .{});
             self.answer("403 Forbidden", "a limited computer's messages to a model host are read before they are sent, which a WebSocket does not allow");
             return false;
         }
+        const req_ws_ext: ws.Extensions = if (request.fields.upgrade_websocket) parseWsExtensions(head, request.headers()) catch {
+            self.note("\"request-refused\",\"why\":\"unknown-websocket-extension\"", .{});
+            self.answer("400 Bad Request", "an unknown WebSocket extension is not allowed");
+            return false;
+        } else .{};
 
         // The swap, and the placeholders left where they were.
         const swapped = swap.swap(head, &request, .{ .computer = self.applied.cfg.computer, .host = self.conn.host }, self.secrets, self.out, self.scratch) catch |err| {
@@ -1572,21 +1874,14 @@ const Exchange = struct {
             // record says how much there was.
             self.note("\"request\",\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"swaps\":{d},\"format\":\"{s}\"", .{ request.method.of(head), rec.esc(&path_buf, path), path.len, swapped.swaps().len, if (route) |r| r.name else "" });
         }
-        var out_head = swapped.head;
-        const searched = if (self.host_set) |_| true else false;
-        if (upgrade and searched) {
-            // A host Ravine searches is offered no WebSocket extension: `permessage-deflate` would
-            // compress what it sends back, which the frame search does not decode.
-            if (out_head.ptr != self.out.ptr) {
-                std.mem.copyForwards(u8, self.out[0..out_head.len], out_head);
-            }
-            out_head = self.out[0..http1.dropHeader(self.out[0..out_head.len], "sec-websocket-extensions")];
-        }
+        // `Sec-WebSocket-Extensions` is preserved rather than stripped; `permessage-deflate` is
+        // decoded in place (`ending-the-encrypted-connection-v2`, B19).
+        const out_head = swapped.head;
         // What held the values swapped in is wiped as soon as the head is sent, and when it is
         // not sent at all.
-        const swapped_len = @max(out_head.len, swapped.head.len);
+        const swapped_len = swapped.head.len;
         defer self.wipeHead(swapped_len);
-        if (!read_first) {
+        if (!hold_to_parse) {
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len);
             try sent;
@@ -1611,13 +1906,13 @@ const Exchange = struct {
             std.crypto.secureZero(u8, held.items);
             held.deinit(self.gpa);
         }
-        if (read_first and request.fields.expect_continue and !body.done()) {
+        if (hold_to_parse and request.fields.expect_continue and !body.done()) {
             // The program waits to be told to send its body, which the host cannot tell it
             // before it has the head: the boundary tells it. The host's own `100` follows, and
             // HTTP lets a program read several.
             try client.writeAll("HTTP/1.1 100 Continue\r\n\r\n", timeouts.idle_ms);
         }
-        const sent_body = try self.relayRequestBody(&body, &rest, request_coding, &self.request_body, if (read_first) &held else null);
+        const sent_body = try self.relayRequestBody(&body, &rest, request_coding, &self.request_body, if (hold_to_parse) &held else null);
         const early_reply = sent_body.early;
         var tools_past = false;
         var call_read = sent_body.read_whole;
@@ -1628,7 +1923,7 @@ const Exchange = struct {
                 if (read.lone_halves > 0) self.note("\"model\",\"side\":\"request\",\"documents\":{d},\"lone_utf16_halves\":{d}", .{ read.documents, read.lone_halves });
                 if (read.tools_past_boundary) {
                     tools_past = true;
-                    if (!read_first) self.note("\"model\",\"side\":\"request\",\"tools\":\"run-at-the-provider\"", .{});
+                    if (!limited_model) self.note("\"model\",\"side\":\"request\",\"tools\":\"run-at-the-provider\"", .{});
                 }
             } else |err| switch (err) {
                 error.Unreadable => {
@@ -1641,13 +1936,18 @@ const Exchange = struct {
         std.mem.copyForwards(u8, self.cbuf[0..rest.len], rest);
         self.clen = rest.len;
 
-        if (read_first) {
+        if (hold_to_parse) {
             // A request with no content turns nothing on. One with content goes on only when it
-            // was read whole and turns on no tool the provider runs.
-            const refused: ?[]const u8 = if (sent_body.content == 0) null else if (!call_read) "model-call-not-read" else if (tools_past) "tool-the-provider-runs" else null;
+            // was read whole (in both open and limited modes, `model-calls-in-the-record`), and
+            // in limited mode turns on no tool the provider runs (`tools-the-provider-runs`).
+            const refused: ?[]const u8 = if (sent_body.content == 0) null else if (!call_read) "model-call-not-read" else if (limited_model and tools_past) "tool-the-provider-runs" else null;
             if (refused) |why| {
                 self.note("\"request-refused\",\"why\":\"{s}\"", .{why});
-                self.answer("403 Forbidden", if (tools_past) "a limited computer's model call turns on no tool the model provider runs" else "a limited computer's model call is read before it is sent, and this one could not be");
+                if (limited_model) {
+                    self.answer("403 Forbidden", if (tools_past) "a limited computer's model call turns on no tool the model provider runs" else "a limited computer's model call is read before it is sent, and this one could not be");
+                } else {
+                    self.answer("400 Bad Request", "a model call request could not be parsed at the boundary");
+                }
                 return false;
             }
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
@@ -1695,10 +1995,16 @@ const Exchange = struct {
             }
             if (response.status < 200) try self.searchHead(self.ubuf[0..reply_head_len], &response);
             if (response.status == 101) {
+                const resp_ws_ext = parseWsExtensions(self.ubuf[0..reply_head_len], response.headers()) catch {
+                    return self.cut("unknown-websocket-extension");
+                };
+                if (resp_ws_ext.permessage_deflate and !req_ws_ext.permessage_deflate) {
+                    return self.cut("unknown-websocket-extension");
+                }
                 if (ws_offered_protos) |*p| p.deinit(self.gpa);
                 ws_offered_protos = null;
                 try client.writeAll(self.ubuf[0..reply_head_len], timeouts.idle_ms);
-                try self.relayUpgraded(route, reply_head_len);
+                try self.relayUpgraded(route, reply_head_len, resp_ws_ext);
                 return false;
             }
             if (response.status < 200) {
@@ -2308,13 +2614,18 @@ const Exchange = struct {
     }
 
     fn cutFrames(self: *Exchange, f: *HostFrames, err: HostFrames.FeedError) OneError {
-        self.noteRemovals(&f.r.removals, "websocket");
+        if (f.r) |r| self.noteRemovals(&r.removals, "websocket");
+        if (f.comp_det) |*d| self.noteRemovals(&d.found, "websocket");
+        if (f.comp_raw) |*d| self.noteRemovals(&d.found, "websocket-as-sent");
         self.noteRemovals(&f.control_removals, "websocket-control");
         return self.cut(switch (err) {
             error.MaskedByHost => "websocket-frame-masked-by-host",
             error.CompressedNotRead => "websocket-message-compressed",
             error.BadFrame, error.BadControlFrame, error.BadSequence => "websocket-frame-malformed",
             error.HeldTooMuch => "held-too-much",
+            error.ValueInCompressedFrame => "value-in-a-compressed-websocket",
+            error.TooLarge => "unpacks-past-the-limit",
+            error.BadCoding => "not-what-its-coding-says",
             error.OutOfMemory => "out-of-memory",
         });
     }
@@ -2349,15 +2660,18 @@ const Exchange = struct {
         return !response.fields.connection_close;
     }
 
-    /// After `101 Switching Protocols`: the connection is a WebSocket. Its frames pass as they
-    /// come, and on a model host each text message is read as a document of the format.
-    fn relayUpgraded(self: *Exchange, route: ?model.Route, head_len: usize) OneError!void {
+    /// After `101 Switching Protocols`: the connection is a WebSocket. Every read host's frames
+    /// are validated frame by frame, `permessage-deflate` is decoded in place, and when secrets
+    /// are attached every payload is searched before forwarding (`ending-the-encrypted-connection-v2`).
+    fn relayUpgraded(self: *Exchange, route: ?model.Route, head_len: usize, ws_ext: ws.Extensions) OneError!void {
         const shared = self.conn.shared;
         const idle_ms = self.idleMs();
         const client = &self.conn.client;
         const upstream = &self.conn.upstream;
         var up_tap: ?Tap = null;
         var down_tap: ?Tap = null;
+        defer if (up_tap) |*t| t.deinit();
+        defer if (down_tap) |*t| t.deinit();
         defer self.reply_body.release();
         defer self.request_body.release();
         if (route) |r| {
@@ -2365,25 +2679,35 @@ const Exchange = struct {
                 self.request_body.reader = d.open(r, .request, .messages, self.sink.sink());
                 self.reply_body.reader = d.open(r, .reply, .messages, self.sink.sink());
             }
-            up_tap = .{ .body = &self.request_body };
-            down_tap = .{ .body = &self.reply_body };
+            up_tap = .{ .body = &self.request_body, .deflate = ws_ext.permessage_deflate, .no_context_takeover = ws_ext.client_no_context_takeover, .scratch = self.dscratch };
+            down_tap = .{ .body = &self.reply_body, .deflate = ws_ext.permessage_deflate, .no_context_takeover = ws_ext.server_no_context_takeover, .scratch = self.dscratch };
         }
-        // What the host sends is searched frame by frame when a value went to it.
-        var frames: ?HostFrames = null;
+        // Every read host inspects host frames (validating framing/RSV bits/unmasked server frames
+        // and decoding `permessage-deflate` in place); when a secret is attached, payloads are also
+        // searched and redacted/cut before reaching the computer.
+        var r_ptr: ?*redact.Redactor = null;
+        var set_ptr: ?*const match.Set = null;
         if (self.redactor) |*r| {
             if (self.host_set) |hs| {
                 r.reset();
-                frames = .{ .r = r, .set = &hs.set, .gpa = self.gpa };
+                r_ptr = r;
+                set_ptr = &hs.set;
             }
         }
+        var frames: HostFrames = .{
+            .r = r_ptr,
+            .set = set_ptr,
+            .gpa = self.gpa,
+            .split = .{ .allow_deflate = ws_ext.permessage_deflate },
+            .server_no_context_takeover = ws_ext.server_no_context_takeover,
+        };
+        defer frames.deinit();
         // What already came after the two heads.
         if (self.ulen > head_len) {
             const early = self.ubuf[head_len..self.ulen];
             if (down_tap) |*t| t.bytes(early);
-            if (frames) |*f| {
-                f.feed(early) catch |err| return self.cutFrames(f, err);
-                try f.flush(client, idle_ms);
-            } else try client.writeAll(early, idle_ms);
+            frames.feed(early) catch |err| return self.cutFrames(&frames, err);
+            try frames.flush(client, idle_ms);
         }
         self.ulen = 0;
         if (self.clen > 0) {
@@ -2391,14 +2715,12 @@ const Exchange = struct {
             try upstream.writeAll(self.cbuf[0..self.clen], idle_ms);
             self.clen = 0;
         }
-        if (frames) |*f| {
-            const err = tunnelFrames(client, upstream, if (up_tap) |*t| t else null, if (down_tap) |*t| t else null, f, idle_ms);
-            if (err) |e| {
-                return self.cutFrames(f, e);
-            }
-            self.noteRemovals(&f.r.removals, "websocket");
-            self.noteRemovals(&f.control_removals, "websocket-control");
-        } else tunnel(client, upstream, if (up_tap) |*t| t else null, if (down_tap) |*t| t else null, idle_ms);
+        const err = tunnelFrames(client, upstream, if (up_tap) |*t| t else null, if (down_tap) |*t| t else null, &frames, idle_ms);
+        if (err) |e| {
+            return self.cutFrames(&frames, e);
+        }
+        if (frames.r) |r| self.noteRemovals(&r.removals, "websocket");
+        self.noteRemovals(&frames.control_removals, "websocket-control");
         if (up_tap) |up| if (down_tap) |down| {
             const replies: model.ReplyRead = if (self.reply_body.reader) |rd| rd.finishReply() else .{ .documents = 0, .unread = 0, .lone_halves = 0 };
             self.note("\"websocket\",\"sent_not_read\":{d},\"received_not_read\":{d}", .{ up.unread, down.unread + replies.unread });
@@ -2498,6 +2820,8 @@ const FakeDecoders = struct {
     fn endDocument(_: *anyopaque) void {}
     fn finishRequest(ptr: *anyopaque) model.Unreadable!model.RequestRead {
         const r: *Reader = @ptrCast(@alignCast(ptr));
+        const trimmed = std.mem.trim(u8, r.text.items, " \t\r\n");
+        if (trimmed.len == 0 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return error.Unreadable;
         return .{ .documents = 1, .lone_halves = 0, .tools_past_boundary = std.mem.find(u8, r.text.items, "\"type\":\"web_search") != null };
     }
     fn finishReply(_: *anyopaque) model.ReplyRead {
@@ -3404,6 +3728,183 @@ test "listeners started together on one path: one wins, and no other takes its p
         try testing.expectEqual(@as(usize, 1), winners);
         for (racers) |r| if (r.got) |l| l.close(path);
         try testing.expect(c.stat(pz, &st) != 0);
+    }
+}
+
+extern fn ravine_bench_compress(kind: c_int, in: [*]const u8, in_len: usize, out: [*]u8, out_cap: usize, flush_every: usize) usize;
+
+test "B4: open mode passes non-TLS TCP connections unread while limited mode refuses them" {
+    var host: MockHost = .{};
+    try host.start();
+    defer host.stop();
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "plain-open");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+
+    const fd = try connectUnix(path);
+    defer net.close(fd);
+    const p: Peer = .{ .fd = fd };
+    try p.write(&proxyHeader(net.Address.loopback(host.port)));
+    try p.write("GET /plain HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    var buf: [4096]u8 = undefined;
+    var n: usize = 0;
+    while (n < buf.len) {
+        const k = try p.readSome(buf[n..]);
+        if (k == 0) break;
+        n += k;
+    }
+    try testing.expect(std.mem.endsWith(u8, buf[0..n], "\r\n\r\nok"));
+    try testing.expectEqual(@as(u32, 1), host.served.load(.acquire));
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"way\":\"passed\"") != null);
+
+    // Narrow to limited: plain non-TLS TCP is refused.
+    try h.apply(
+        \\{"computer":"c1","epoch":2,"mode":"limited","allow":["example.com"],"roots":"r"}
+    , 2000);
+    const fd2 = try connectUnix(path);
+    defer net.close(fd2);
+    const p2: Peer = .{ .fd = fd2 };
+    try p2.write(&proxyHeader(net.Address.loopback(host.port)));
+    try p2.write("GET /plain HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    var buf2: [256]u8 = undefined;
+    _ = try p2.readSome(&buf2);
+    try testing.expectEqual(@as(u32, 1), host.served.load(.acquire));
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"no-tls-hello\"") != null);
+}
+
+test "B4: UDP and ICMP handoff notifications record denied-attempt facts" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
+    , null);
+    defer h.destroy();
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "udp-icmp");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+
+    for ([_]u8{ 0x12, 0x10 }) |proto| {
+        const fd = try connectUnix(path);
+        defer net.close(fd);
+        var head = proxyHeader(.{ .ip = @bitCast([4]u8{ 93, 184, 216, 34 }), .port = if (proto == 0x12) 443 else 0 });
+        head[13] = proto;
+        try (Peer{ .fd = fd }).write(&head);
+        var buf: [64]u8 = undefined;
+        try testing.expectEqual(@as(usize, 0), try (Peer{ .fd = fd }).readSome(&buf));
+    }
+    const lines = try h.lines();
+    try testing.expect(std.mem.find(u8, lines, "\"address\":\"93.184.216.34:443\",\"way\":\"refused\",\"why\":\"udp-refused\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "\"address\":\"93.184.216.34:0\",\"way\":\"refused\",\"why\":\"icmp-refused\"") != null);
+}
+
+test "B20h: an open computer's unparseable model request fails closed before reaching the host" {
+    const h = try Harness.create(modelPolicy("open"), FakeDecoders.decoders());
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.anthropic.com");
+    defer t.close();
+    const bad = modelCall("{not valid json");
+    const got = try t.once(bad, &hb, &pb);
+    try testing.expectEqual(@as(usize, 0), got.host.len);
+    try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 400 ") or std.mem.startsWith(u8, got.program, "HTTP/1.1 403 "));
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"model-call-not-read\"") != null);
+}
+
+test "B19: per-computer CA is short-lived (not 10 years)" {
+    const roots = testRoots() orelse return error.TestUnexpectedResult;
+    var cfg_buf: [256]u8 = undefined;
+    const cfg_text = try std.fmt.bufPrint(&cfg_buf, "{{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"open\",\"roots\":\"{s}\"}}", .{roots});
+    const cfg = try config.parse(testing.allocator, cfg_text);
+    var log: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&log));
+    defer _ = c.close(log[0]);
+    defer _ = c.close(log[1]);
+    var record: rec.Record = .{ .fd = log[1], .gpa = testing.allocator, .computer = "c1" };
+    const shared = try Shared.init(testing.allocator, cfg, &record, @splat(7));
+    defer {
+        tls.stls_ctx_free(shared.server_ctx);
+        tls.stls_ctx_free(shared.client_ctx);
+        shared.authority.deinit(testing.allocator);
+        shared.policies.deinit();
+        testing.allocator.destroy(shared);
+    }
+    const parsed = try std.crypto.Certificate.parse(.{ .buffer = shared.authority.cert, .index = 0 });
+    const span_days = @divTrunc(parsed.validity.not_after - parsed.validity.not_before, 24 * 60 * 60);
+    // Short-lived CA (<= 35 days including the 1-day backdate, never 3650 days).
+    try testing.expect(span_days <= 35);
+    try testing.expect(authority_days <= 30);
+}
+
+test "B19: WebSocket permessage-deflate is decoded in place, never stripped, secret leaks cut, unknown extensions refused" {
+    const key = "dGhlIHNhbXBsZSBub25jZQ==";
+    const accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+    ++ secret_k ++ "]}", null);
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+
+    // 1. Unknown WebSocket extension is refused before reaching the host.
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        const req =
+            "GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: x-unknown-ext\r\n\r\n";
+        const got = try t.once(req, &hb, &pb);
+        try testing.expectEqual(@as(usize, 0), got.host.len);
+        try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 400 "));
+        try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"unknown-websocket-extension\"") != null);
+    }
+
+    // 2. permessage-deflate is NOT stripped; clean compressed frames pass intact; compressed secret leaks are cut before reaching the client.
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        const req =
+            "GET /ws HTTP/1.1\r\nHost: api.example.com\r\nx-api-key: PH-k-0123456789abcdef\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n";
+        try t.program.write(req);
+        const at_host = try t.host.message(&hb);
+        // Header preserved, NOT stripped!
+        try testing.expect(std.mem.find(u8, at_host, "Sec-WebSocket-Extensions: permessage-deflate") != null);
+        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n");
+        const upgrade_reply = try t.program.message(&pb);
+        try testing.expect(std.mem.startsWith(u8, upgrade_reply, "HTTP/1.1 101 "));
+
+        // Clean compressed message passes intact.
+        var comp_clean: [256]u8 = undefined;
+        const clean_plain = "hello hello hello clean websocket payload";
+        const clean_len = ravine_bench_compress(3, clean_plain.ptr, clean_plain.len, &comp_clean, comp_clean.len, 0);
+        try testing.expect(clean_len > 0);
+        var clean_frame: std.ArrayList(u8) = .empty;
+        defer clean_frame.deinit(testing.allocator);
+        try ws.writeFrame(&clean_frame, testing.allocator, .text, true, true, null, comp_clean[0..clean_len]);
+        try t.host.write(clean_frame.items);
+        const got_clean = try t.program.readSome(&pb);
+        try testing.expectEqualSlices(u8, clean_frame.items, pb[0..got_clean]);
+
+        // Compressed message carrying the secret value (Huffman-compressed so raw bytes do not contain plaintext) is cut before any byte reaches the program.
+        var comp_leak: [256]u8 = undefined;
+        const leak_plain = "echo: VAL-k-0123456789abcdef VAL-k-0123456789abcdef";
+        const leak_len = ravine_bench_compress(3, leak_plain.ptr, leak_plain.len, &comp_leak, comp_leak.len, 0);
+        try testing.expect(leak_len > 0);
+        try testing.expect(std.mem.find(u8, comp_leak[0..leak_len], "VAL-k-0123456789abcdef") == null);
+        var leak_frame: std.ArrayList(u8) = .empty;
+        defer leak_frame.deinit(testing.allocator);
+        try ws.writeFrame(&leak_frame, testing.allocator, .text, true, true, null, comp_leak[0..leak_len]);
+        try t.host.write(leak_frame.items);
+        const got_after = try t.program.readSome(&pb);
+        try testing.expectEqual(@as(usize, 0), got_after);
+        try testing.expect(std.mem.find(u8, try h.lines(), "value-in-a-compressed-websocket") != null);
+        try testing.expect(std.mem.find(u8, try h.lines(), "VAL-k") == null);
     }
 }
 

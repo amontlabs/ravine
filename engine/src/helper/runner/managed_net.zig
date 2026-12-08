@@ -62,6 +62,22 @@ pub const Secret = struct {
     hosts: []const []const u8,
 };
 
+/// One known subscription sign-in for a computer on a model provider host (`B5`).
+pub const Subscription = config.Subscription;
+
+pub const subscriptions_max = 16;
+
+const OwnedSubscription = struct {
+    host_buf: [lease.host_len_max]u8 = undefined,
+    host_len: usize = 0,
+    account_buf: [adapters.decoders_adapter.account_max]u8 = undefined,
+    account_len: usize = 0,
+
+    fn view(s: *const OwnedSubscription) Subscription {
+        return .{ .host = s.host_buf[0..s.host_len], .account = s.account_buf[0..s.account_len] };
+    }
+};
+
 /// How gvproxy runs: its program, its guard, and a stand-in's arguments in tests.
 pub const Gvproxy = struct {
     program: [:0]const u8,
@@ -117,6 +133,9 @@ pub const Net = struct {
     handoff_path: sys.PathBuf = @splat(0),
     log_path: sys.PathBuf = @splat(0),
     mutex: sys.Mutex = .{},
+    /// Known subscription sign-ins for this computer, serialized into every boundary config (`B5`).
+    subscriptions: [subscriptions_max]OwnedSubscription = @splat(.{}),
+    subscription_count: usize = 0,
     /// Tests only: the next `test_faults` boundary applies fail with `test_fault`. A
     /// `TimedOut` puts the configuration in force first, as one whose cut connections did not
     /// leave in time does.
@@ -134,7 +153,9 @@ pub const Net = struct {
         n.record_open = true;
         n.epoch += 1;
         n.in_force = policy.*;
-        const cfg = configOf(n.gpa, &n.computer_text, n.roots, n.epoch, policy, secrets) catch |err| switch (err) {
+        var sub_buf: [subscriptions_max]Subscription = undefined;
+        const subs = n.subscriptionViews(&sub_buf);
+        const cfg = configOf(n.gpa, &n.computer_text, n.roots, n.epoch, policy, secrets, subs) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadConfig, error.BadPlace, error.BadAddress => return error.BoundaryFailed,
         };
@@ -267,7 +288,9 @@ pub const Net = struct {
         // Older policies whose connections have left since are let go first.
         n.sweep();
         n.epoch += 1;
-        const cfg = configOf(n.gpa, &n.computer_text, n.roots, n.epoch, policy, secrets) catch |err| switch (err) {
+        var sub_buf: [subscriptions_max]Subscription = undefined;
+        const subs = n.subscriptionViews(&sub_buf);
+        const cfg = configOf(n.gpa, &n.computer_text, n.roots, n.epoch, policy, secrets, subs) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadConfig, error.BadPlace, error.BadAddress => return error.Refused,
         };
@@ -291,6 +314,28 @@ pub const Net = struct {
         const sup = if (n.supervisor) |*s| s else return;
         n.freshenLifeline() catch return error.Failed;
         _ = sup.applyPolicy(applied, p) catch return error.Failed;
+    }
+
+    /// Records a known subscription sign-in for `(host, account)` on this computer so limited-mode
+    /// requests carrying rotating tokens of that account are allowed at the boundary (`B5`).
+    pub fn addSubscription(n: *Net, host: []const u8, account: []const u8) error{ Invalid, Full }!void {
+        if (host.len == 0 or host.len > lease.host_len_max or account.len == 0 or account.len > adapters.decoders_adapter.account_max) return error.Invalid;
+        for (n.subscriptions[0..n.subscription_count]) |*existing| {
+            const v = existing.view();
+            if (std.ascii.eqlIgnoreCase(v.host, host) and std.mem.eql(u8, v.account, account)) return;
+        }
+        if (n.subscription_count >= subscriptions_max) return error.Full;
+        var slot = &n.subscriptions[n.subscription_count];
+        @memcpy(slot.host_buf[0..host.len], host);
+        slot.host_len = host.len;
+        @memcpy(slot.account_buf[0..account.len], account);
+        slot.account_len = account.len;
+        n.subscription_count += 1;
+    }
+
+    fn subscriptionViews(n: *const Net, buf: *[subscriptions_max]Subscription) []const Subscription {
+        for (n.subscriptions[0..n.subscription_count], 0..) |*s, i| buf[i] = s.view();
+        return buf[0..n.subscription_count];
     }
 
     /// Lets go of every older policy the boundary holds that no connection holds any more.
@@ -572,7 +617,7 @@ const Out = struct {
     }
 };
 
-fn writeConfig(o: *Out, computer: []const u8, roots: []const u8, epoch: u64, policy: *const lease.Policy, secrets: []const Secret) void {
+fn writeConfig(o: *Out, computer: []const u8, roots: []const u8, epoch: u64, policy: *const lease.Policy, secrets: []const Secret, subscriptions: []const Subscription) void {
     o.put("{\"computer\":");
     o.str(computer);
     o.put(",\"epoch\":");
@@ -592,7 +637,16 @@ fn writeConfig(o: *Out, computer: []const u8, roots: []const u8, epoch: u64, pol
     o.strs(&model_hosts);
     o.put(",\"roots\":");
     o.str(roots);
-    o.put(",\"secrets\":[");
+    o.put(",\"subscriptions\":[");
+    for (subscriptions, 0..) |sub, i| {
+        if (i > 0) o.put(",");
+        o.put("{\"host\":");
+        o.str(sub.host);
+        o.put(",\"account\":");
+        o.str(sub.account);
+        o.put("}");
+    }
+    o.put("],\"secrets\":[");
     for (secrets, 0..) |s, i| {
         if (i > 0) o.put(",");
         o.put("{\"name\":");
@@ -612,30 +666,34 @@ fn writeConfig(o: *Out, computer: []const u8, roots: []const u8, epoch: u64, pol
     o.put("]}");
 }
 
-/// The boundary's configuration for `policy` and `secrets`. The text that held the values is
-/// wiped before it is freed.
-pub fn configOf(gpa: std.mem.Allocator, computer: []const u8, roots: []const u8, epoch: u64, policy: *const lease.Policy, secrets: []const Secret) config.Error!config.Config {
+/// The boundary's configuration for `policy`, `secrets`, and `subscriptions`. The text that held
+/// the values is wiped before it is freed.
+pub fn configOf(gpa: std.mem.Allocator, computer: []const u8, roots: []const u8, epoch: u64, policy: *const lease.Policy, secrets: []const Secret, subscriptions: []const Subscription) config.Error!config.Config {
     var count: Out = .{ .buf = null };
-    writeConfig(&count, computer, roots, epoch, policy, secrets);
+    writeConfig(&count, computer, roots, epoch, policy, secrets, subscriptions);
     const text = try gpa.alloc(u8, count.n);
     defer {
         std.crypto.secureZero(u8, text);
         gpa.free(text);
     }
     var o: Out = .{ .buf = text };
-    writeConfig(&o, computer, roots, epoch, policy, secrets);
+    writeConfig(&o, computer, roots, epoch, policy, secrets, subscriptions);
     return config.parse(gpa, text);
 }
 
 const testing = std.testing;
 
-test "a configuration holds the policy, the model hosts and each secret's places, and parses back" {
+test "a configuration holds the policy, the model hosts, subscriptions and each secret's places, and parses back" {
     var p: lease.Policy = .{ .epoch = 3, .mode = .limited };
     try p.hosts.add("github.com");
     try p.hosts.add("api.anthropic.com");
     const hosts = [_][]const u8{"api.anthropic.com"};
     const secrets = [_]Secret{.{ .id = 5, .name = "an \"anthropic\" key", .placeholder = "ravine-secret-0000000000000005", .value = "sk-ant-\\real\x01", .hosts = &hosts }};
-    var cfg = try configOf(testing.allocator, "00000000000000aa", "/etc/ssl/cert.pem", 9, &p, &secrets);
+    const subs = [_]Subscription{
+        .{ .host = "chatgpt.com", .account = "acct-openai-1" },
+        .{ .host = "api.anthropic.com", .account = "org-ant-42" },
+    };
+    var cfg = try configOf(testing.allocator, "00000000000000aa", "/etc/ssl/cert.pem", 9, &p, &secrets, &subs);
     defer cfg.deinit();
     try testing.expectEqual(@as(u64, 9), cfg.epoch);
     try testing.expectEqual(config.NetworkMode.limited, cfg.mode);
@@ -643,6 +701,11 @@ test "a configuration holds the policy, the model hosts and each secret's places
     try testing.expectEqualStrings("github.com", cfg.allow[0]);
     try testing.expectEqual(model_hosts.len, cfg.model_hosts.len);
     try testing.expectEqualStrings("/etc/ssl/cert.pem", cfg.roots);
+    try testing.expectEqual(@as(usize, 2), cfg.subscriptions.len);
+    try testing.expectEqualStrings("chatgpt.com", cfg.subscriptions[0].host);
+    try testing.expectEqualStrings("acct-openai-1", cfg.subscriptions[0].account);
+    try testing.expectEqualStrings("api.anthropic.com", cfg.subscriptions[1].host);
+    try testing.expectEqualStrings("org-ant-42", cfg.subscriptions[1].account);
     try testing.expectEqual(@as(usize, 1), cfg.secrets.len);
     try testing.expectEqualStrings("an \"anthropic\" key", cfg.secrets[0].name);
     try testing.expectEqualStrings("sk-ant-\\real\x01", cfg.secrets[0].value);
@@ -652,10 +715,11 @@ test "a configuration holds the policy, the model hosts and each secret's places
     try testing.expect(cfg.isRead("api.anthropic.com"));
     // Open and closed name no hosts.
     const open: lease.Policy = .{ .epoch = 4, .mode = .open };
-    var cfg2 = try configOf(testing.allocator, "00000000000000aa", "/r", 10, &open, &.{});
+    var cfg2 = try configOf(testing.allocator, "00000000000000aa", "/r", 10, &open, &.{}, &.{});
     defer cfg2.deinit();
     try testing.expectEqual(config.NetworkMode.open, cfg2.mode);
     try testing.expectEqual(@as(usize, 0), cfg2.allow.len);
+    try testing.expectEqual(@as(usize, 0), cfg2.subscriptions.len);
 }
 
 test "the authority's seed is made once and read back on every later start" {
