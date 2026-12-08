@@ -60,5 +60,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Proves the extension architecture on Ravine's real AI traffic immediately, removes all hardcoded provider code from core, and unlocks configurable provider-tool rules and custom data panels with zero VMs."
-  }
+  },
+  "verdict": "take"
 }
