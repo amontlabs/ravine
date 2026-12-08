@@ -1,0 +1,204 @@
+//! What comes back to a program when Ravine refuses its request (`refusal-says-so`,
+//! `reason-in-a-refusal`, `what-comes-back-to-an-agent`, `how-a-hold-ends`, `hold-sentence`).
+//!
+//! A refusal says so, in the terms of what the connection carries, and its words are always true:
+//!
+//! - a request Ravine reads gets the status 403 and a body that says what was refused;
+//! - a request to a model provider gets the status 400 in that provider's own error format, with
+//!   Ravine's words as its message, which every agent program shows and stops on;
+//! - a refusal by a rule names what the rule refused; a refusal by a precaution says only
+//!   "denied", because what a precaution rests on can be fooled, and the program is not told
+//!   what watches it;
+//! - a hold that ended without your answer says it was held and not answered, that the ask is
+//!   still open, and that the request passes if it is sent again once you allow it.
+//!
+//! A connection Ravine does not read is refused by the relay itself, with TLS's `access_denied`
+//! alert, and a name lookup with an answer of the lookup's own (`dns.zig`): neither carries words.
+
+const std = @import("std");
+
+/// Why a request was refused: each says only what is true and what the program may be told.
+pub const Why = union(enum) {
+    /// A rule denied it. `what` says what the rule refused: its own reason, or the host, method
+    /// and path it matched.
+    rule: Rule,
+    /// A limited computer's list does not name the host.
+    unlisted: []const u8,
+    /// You answered Deny, or Always deny, on its ask.
+    you_denied: []const u8,
+    /// It was held and the hold ended without your answer.
+    held_not_answered,
+    /// A precaution refused it: nothing more is said.
+    precaution,
+
+    pub const Rule = struct {
+        id: []const u8,
+        host: []const u8,
+        /// The rule's own words; empty when it has none.
+        reason: []const u8 = "",
+    };
+};
+
+/// The words a hold ended without an answer comes back with (`hold-sentence`).
+pub const held_sentence = "held and not answered: the ask is still open in Ravine; send the request again after it is allowed";
+
+/// The longest refusal text.
+pub const text_max = 512;
+
+/// The sentence a refusal says, without the HTTP around it.
+pub fn text(why: Why, buf: *[text_max]u8) []const u8 {
+    return switch (why) {
+        .rule => |r| if (r.reason.len > 0)
+            std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): {s}", .{ cut(r.id, 64), cut(r.reason, 200) }) catch "denied"
+        else
+            std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): requests to {s}", .{ cut(r.id, 64), cut(r.host, 253) }) catch "denied",
+        .unlisted => |host| std.fmt.bufPrint(buf, "denied: {s} is not on this computer's list of hosts", .{cut(host, 253)}) catch "denied",
+        .you_denied => |host| std.fmt.bufPrint(buf, "denied: the request to {s} was refused in Ravine", .{cut(host, 253)}) catch "denied",
+        .held_not_answered => held_sentence,
+        .precaution => "denied",
+    };
+}
+
+fn cut(s: []const u8, n: usize) []const u8 {
+    return s[0..@min(s.len, n)];
+}
+
+/// The status line a refusal of a read request takes.
+pub const Status = enum {
+    forbidden,
+    bad_request,
+
+    pub fn line(s: Status) []const u8 {
+        return switch (s) {
+            .forbidden => "403 Forbidden",
+            .bad_request => "400 Bad Request",
+        };
+    }
+};
+
+/// The error formats of the model providers the boundary reads.
+pub const Provider = enum {
+    anthropic,
+    openai,
+    google,
+
+    /// The provider whose format a route's name says, as the decoders name formats
+    /// (`anthropic-messages`, `openai-responses`, `gemini-...`). A name the boundary does not
+    /// know gets OpenAI's format, which most clients read.
+    pub fn ofRoute(name: []const u8) Provider {
+        if (std.mem.startsWith(u8, name, "anthropic")) return .anthropic;
+        if (std.mem.startsWith(u8, name, "gemini") or std.mem.startsWith(u8, name, "google")) return .google;
+        return .openai;
+    }
+};
+
+/// The longest whole HTTP refusal.
+pub const reply_max = 1024;
+
+/// A refusal of a request Ravine reads, not to a model provider: the status 403 and the words
+/// as plain text. The connection closes after it.
+pub fn plain(why: Why, buf: *[reply_max]u8) []const u8 {
+    var t: [text_max]u8 = undefined;
+    const words = text(why, &t);
+    // The words are at most `text_max` bytes, and the head around them well under the rest.
+    return std.fmt.bufPrint(buf, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}\n", .{ words.len + 1, words }) catch |err| switch (err) {
+        error.NoSpaceLeft => fallback,
+    };
+}
+
+/// What is sent should a refusal not fit its buffer, which its sizes never let happen.
+const fallback = "HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\nConnection: close\r\n\r\ndenied\n";
+
+/// A refusal of a model request: the status 400 in `provider`'s own error format, with Ravine's
+/// words as its message. The connection closes after it.
+pub fn model(provider: Provider, why: Why, buf: *[reply_max]u8) []const u8 {
+    var t: [text_max]u8 = undefined;
+    const words = text(why, &t);
+    var esc: [2 * text_max]u8 = undefined;
+    const message = jsonEscape(words, &esc);
+    var body_buf: [reply_max - 200]u8 = undefined;
+    const body = switch (provider) {
+        .anthropic => std.fmt.bufPrint(&body_buf, "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"Ravine: {s}\"}}}}", .{message}),
+        .openai => std.fmt.bufPrint(&body_buf, "{{\"error\":{{\"message\":\"Ravine: {s}\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"ravine_refused\"}}}}", .{message}),
+        .google => std.fmt.bufPrint(&body_buf, "{{\"error\":{{\"code\":400,\"message\":\"Ravine: {s}\",\"status\":\"INVALID_ARGUMENT\"}}}}", .{message}),
+    } catch |err| switch (err) {
+        error.NoSpaceLeft => return fallback,
+    };
+    return std.fmt.bufPrint(buf, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch |err| switch (err) {
+        error.NoSpaceLeft => fallback,
+    };
+}
+
+fn jsonEscape(s: []const u8, out: []u8) []const u8 {
+    var n: usize = 0;
+    for (s) |ch| {
+        if (ch == '"' or ch == '\\') {
+            out[n] = '\\';
+            n += 1;
+        }
+        out[n] = if (ch < 0x20) ' ' else ch;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+// Tests.
+
+const testing = std.testing;
+
+fn bodyOf(reply: []const u8) []const u8 {
+    const at = std.mem.find(u8, reply, "\r\n\r\n") orelse return "";
+    return reply[at + 4 ..];
+}
+
+test "a refusal by a rule names what it refused, with the status 403" {
+    var buf: [reply_max]u8 = undefined;
+    const r = plain(.{ .rule = .{ .id = "r7", .host = "registry.npmjs.org", .reason = "packages younger than seven days" } }, &buf);
+    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 403 Forbidden\r\n"));
+    try testing.expectEqualStrings("denied by a rule of this computer (r7): packages younger than seven days\n", bodyOf(r));
+    const bare = plain(.{ .rule = .{ .id = "r8", .host = "x.example" } }, &buf);
+    try testing.expectEqualStrings("denied by a rule of this computer (r8): requests to x.example\n", bodyOf(bare));
+    // The length the head says is the body's.
+    try testing.expect(std.mem.find(u8, bare, "Content-Length: 62\r\n") != null);
+}
+
+test "a hold that ended says held and not answered, and that the ask is still open" {
+    var buf: [reply_max]u8 = undefined;
+    const r = plain(.held_not_answered, &buf);
+    try testing.expect(std.mem.find(u8, bodyOf(r), "held and not answered") != null);
+    try testing.expect(std.mem.find(u8, bodyOf(r), "ask is still open") != null);
+}
+
+test "a refusal by a precaution says only denied: nothing of what watches the computer" {
+    var buf: [reply_max]u8 = undefined;
+    const r = plain(.precaution, &buf);
+    try testing.expectEqualStrings("denied\n", bodyOf(r));
+    for ([_][]const u8{ "classifier", "precaution", "watch", "opinion", "report" }) |word| {
+        try testing.expect(std.ascii.findIgnoreCase(r, word) == null);
+    }
+    var mbuf: [reply_max]u8 = undefined;
+    const m = model(.anthropic, .precaution, &mbuf);
+    try testing.expect(std.mem.find(u8, m, "\"message\":\"Ravine: denied\"") != null);
+}
+
+test "a model request is refused with the status 400 in its provider's error format" {
+    var buf: [reply_max]u8 = undefined;
+    const why: Why = .{ .rule = .{ .id = "r1", .host = "api.anthropic.com", .reason = "model \"x\" calls" } };
+    inline for (.{ Provider.anthropic, Provider.openai, Provider.google }) |p| {
+        const r = model(p, why, &buf);
+        try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 400 Bad Request\r\n"));
+        const body = bodyOf(r);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+        defer parsed.deinit();
+        const err = parsed.value.object.get("error").?.object;
+        try testing.expect(std.mem.find(u8, err.get("message").?.string, "model \"x\" calls") != null);
+        switch (p) {
+            .anthropic => try testing.expectEqualStrings("error", parsed.value.object.get("type").?.string),
+            .openai => try testing.expectEqualStrings("invalid_request_error", err.get("type").?.string),
+            .google => try testing.expectEqual(@as(i64, 400), err.get("code").?.integer),
+        }
+    }
+    try testing.expectEqual(Provider.anthropic, Provider.ofRoute("anthropic-messages"));
+    try testing.expectEqual(Provider.openai, Provider.ofRoute("openai-responses"));
+    try testing.expectEqual(Provider.google, Provider.ofRoute("gemini-generate"));
+}

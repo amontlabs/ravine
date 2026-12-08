@@ -37,6 +37,9 @@ pub const policy = @import("policy.zig");
 pub const relay = @import("relay.zig");
 pub const egress = @import("egress.zig");
 pub const dns = @import("dns.zig");
+pub const rules = @import("rules.zig");
+pub const refusal = @import("refusal.zig");
+pub const hold = @import("hold.zig");
 
 test {
     _ = forms;
@@ -64,6 +67,9 @@ test {
     _ = relay;
     _ = egress;
     _ = dns;
+    _ = rules;
+    _ = refusal;
+    _ = hold;
     _ = @import("fuzz_test.zig");
     _ = @import("test/track5_ported_test.zig");
     _ = @import("test/wave3d_test.zig");

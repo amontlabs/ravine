@@ -1,0 +1,449 @@
+//! The held-request table against the invariants of the protocol model
+//! (`research/2026-12-08-holds-and-unlisted-hosts-tla/`): fixed cases for each, and random
+//! histories checked after every step.
+
+const std = @import("std");
+const hold = @import("../hold.zig");
+const testing = std.testing;
+
+const Table = hold.Table;
+const Waiter = hold.Waiter;
+const Fingerprint = hold.Fingerprint;
+
+/// The rules in force, as the test sets them: a host denied, a host listed, anything else held.
+const Rules = struct {
+    denied: [4]?[]const u8 = @splat(null),
+    listed: [4]?[]const u8 = @splat(null),
+    /// What the engine was told.
+    held_n: usize = 0,
+    /// How many times the engine was told a yes was spent.
+    spent_told: usize = 0,
+
+    fn has(list: []const ?[]const u8, host: []const u8) bool {
+        for (list) |h| if (h) |x| if (std.mem.eql(u8, x, host)) return true;
+        return false;
+    }
+
+    fn action(r: *const Rules, host: []const u8) hold.Action {
+        if (has(&r.denied, host)) return .deny;
+        if (has(&r.listed, host)) return .allow;
+        return .hold;
+    }
+
+    fn hooks(r: *Rules) hold.Hooks {
+        return .{ .ctx = r, .held = held, .spent = spent, .decide = decide, .listed = listedFn };
+    }
+    fn held(ctx: *anyopaque, _: *const Fingerprint) void {
+        const r: *Rules = @ptrCast(@alignCast(ctx));
+        r.held_n += 1;
+    }
+    fn spent(ctx: *anyopaque, key: hold.Key, gen: u32) void {
+        const r: *Rules = @ptrCast(@alignCast(ctx));
+        _ = key;
+        _ = gen;
+        r.spent_told += 1;
+    }
+    fn decide(ctx: *anyopaque, fp: *const Fingerprint) ?hold.Action {
+        const r: *Rules = @ptrCast(@alignCast(ctx));
+        return r.action(fp.host());
+    }
+    fn listedFn(ctx: *anyopaque, host: []const u8) bool {
+        const r: *Rules = @ptrCast(@alignCast(ctx));
+        return has(&r.listed, host);
+    }
+    fn deinit(r: *Rules) void {
+        r.* = undefined;
+    }
+};
+
+fn never(_: void) bool {
+    return false;
+}
+fn always(_: void) bool {
+    return true;
+}
+fn flag(b: bool) bool {
+    return b;
+}
+
+/// A slot neither parked nor carrying a released request's yes.
+fn freeSlot(live: []const bool, carried: []const ?hold.Yes) ?usize {
+    for (live, carried, 0..) |l, cy, i| if (!l and cy == null) return i;
+    return null;
+}
+
+fn request(host: []const u8, body: []const u8) Fingerprint {
+    return Fingerprint.ofRequest(host, "POST", "/v1/upload", hold.bodyHash(body));
+}
+
+const TmpDir = struct {
+    buf: [256]u8 = undefined,
+    path: [:0]const u8 = undefined,
+
+    fn make(d: *TmpDir, name: []const u8) !void {
+        var rnd: [6]u8 = undefined;
+        @import("../net.zig").entropy(&rnd);
+        d.path = try std.mem.printSentinel(&d.buf, "/tmp/ravine-hold-{s}-{x}", .{ name, rnd }, 0);
+        if (std.c.mkdir(d.path.ptr, 0o700) != 0) return error.MkdirFailed;
+    }
+    fn remove(d: *const TmpDir) void {
+        var p: [300]u8 = undefined;
+        for ([_][]const u8{ hold.log_name, hold.log_name ++ ".new" }) |n| {
+            const f = std.mem.printSentinel(&p, "{s}/{s}", .{ d.path, n }, 0) catch continue;
+            _ = std.c.unlink(f.ptr);
+        }
+        _ = std.c.rmdir(d.path.ptr);
+    }
+};
+
+test "only the exact body a yes was given for passes: a copy with another body under the same request id stays held" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    // Two copies of one call, same client request id, different bodies: two fingerprints.
+    var a: Waiter = .{ .fp = request("new.example", "{\"amount\":1}") };
+    var b: Waiter = .{ .fp = request("new.example", "{\"amount\":1000}") };
+    try testing.expect(!std.mem.eql(u8, &a.fp.key, &b.fp.key));
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&a, .hold));
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&b, .hold));
+    try testing.expectEqual(@as(usize, 2), rules.held_n);
+    // Allow once on a's line.
+    try testing.expectEqual(Table.Applied.applied, try t.answer(.{ .key = a.fp.key, .gen = 1, .answer = .once, .version = 1 }));
+    const oa = t.wait(&a, hold.monotonicMs() + 1000, {}, never, 10);
+    try testing.expect(std.mem.eql(u8, &oa.go.?.key, &a.fp.key));
+    // b is still held, and ends at the limit.
+    try testing.expect(t.parked(&b));
+    try testing.expectEqual(hold.Outcome{ .refuse = .limit }, t.wait(&b, hold.monotonicMs() + 20, {}, never, 5));
+}
+
+test "a hold ends at Ravine's limit and when the program leaves; a late yes then lets the next exact copy pass, once" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    var w: Waiter = .{ .fp = request("new.example", "x") };
+    _ = try t.admit(&w, .hold);
+    try testing.expectEqual(hold.Outcome{ .refuse = .limit }, t.wait(&w, hold.monotonicMs() + 20, {}, never, 5));
+    var gone: Waiter = .{ .fp = request("new.example", "x") };
+    _ = try t.admit(&gone, .hold);
+    try testing.expectEqual(hold.Outcome{ .refuse = .closed }, t.wait(&gone, hold.monotonicMs() + 5000, {}, always, 5));
+    try testing.expectEqual(@as(usize, 0), t.counts().parked);
+    // The yes comes late: kept for the next exact copy.
+    _ = try t.answer(.{ .key = w.fp.key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expectEqual(@as(usize, 1), t.counts().late);
+    // Another body is not that copy: it is held again.
+    var other: Waiter = .{ .fp = request("new.example", "y") };
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&other, .hold));
+    t.endAll();
+    var copy: Waiter = .{ .fp = request("new.example", "x") };
+    const got = try t.admit(&copy, .hold);
+    try t.spend(got.go.?);
+    // Once: the copy after is held.
+    var again: Waiter = .{ .fp = request("new.example", "x") };
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&again, .hold));
+    t.endAll();
+    try testing.expectEqual(@as(usize, 1), rules.spent_told);
+}
+
+test "a deny rule wins at release and on a late yes, and uses the yes up" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    var w: Waiter = .{ .fp = request("new.example", "x") };
+    _ = try t.admit(&w, .hold);
+    // A deny rule comes in force without a new version reaching the table first: the recheck at
+    // release still refuses.
+    rules.denied[0] = "new.example";
+    _ = try t.answer(.{ .key = w.fp.key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expectEqual(hold.Outcome{ .refuse = .rule }, t.wait(&w, hold.monotonicMs() + 1000, {}, never, 5));
+    try testing.expect(t.spentYes(w.fp.key, 1));
+    // A late yes a denied copy matches is used up too.
+    rules.denied[0] = null;
+    _ = try t.answer(.{ .key = w.fp.key, .gen = 2, .answer = .once, .version = 1 });
+    try testing.expectEqual(@as(usize, 1), t.counts().late);
+    var copy: Waiter = .{ .fp = w.fp };
+    try testing.expectEqual(hold.Admitted{ .refuse = .rule }, try t.admit(&copy, .deny));
+    try testing.expectEqual(@as(usize, 0), t.counts().late);
+    try testing.expect(t.spentYes(w.fp.key, 2));
+}
+
+test "an answer waits until the helper holds its rule version, and a new version decides every parked request again" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    var w: Waiter = .{ .fp = Fingerprint.ofConnection("new.example", 443) };
+    var other: Waiter = .{ .fp = Fingerprint.ofConnection("other.example", 443) };
+    var third: Waiter = .{ .fp = Fingerprint.ofConnection("noisy.example", 443) };
+    _ = try t.admit(&w, .hold);
+    _ = try t.admit(&other, .hold);
+    _ = try t.admit(&third, .hold);
+    // Allow & add, given under version 2, reaches the helper before version 2 does.
+    try testing.expectEqual(Table.Applied.waiting, try t.answer(.{ .key = w.fp.key, .gen = 1, .answer = .add, .version = 2 }));
+    try testing.expect(t.parked(&w));
+    // Version 2 lists new.example and denies noisy.example.
+    rules.listed[0] = "new.example";
+    rules.denied[0] = "noisy.example";
+    try t.applyVersion(2);
+    // The new rule lets the request go; the yes then finds nothing parked and is spent.
+    try testing.expectEqual(hold.Outcome{ .go = null }, t.wait(&w, hold.monotonicMs() + 100, {}, never, 5));
+    try testing.expect(t.spentYes(w.fp.key, 1));
+    try testing.expectEqual(hold.Outcome{ .refuse = .rule }, t.wait(&third, hold.monotonicMs() + 100, {}, never, 5));
+    try testing.expect(t.parked(&other));
+    t.endAll();
+    try testing.expectEqual(hold.Outcome{ .refuse = .stopped }, t.wait(&other, hold.monotonicMs() + 100, {}, never, 5));
+}
+
+test "a yes lets pass only the newest parked copy; the others end" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    var first: Waiter = .{ .fp = request("new.example", "x") };
+    _ = try t.admit(&first, .hold);
+    var pause: std.c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
+    _ = std.c.nanosleep(&pause, null);
+    var second: Waiter = .{ .fp = request("new.example", "x") };
+    _ = try t.admit(&second, .hold);
+    _ = try t.answer(.{ .key = first.fp.key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expectEqual(hold.Outcome{ .refuse = .other_copy }, first.outcome.?);
+    try testing.expect(second.outcome.?.go != null);
+}
+
+test "a yes given back goes to the next exact copy, or is spent when the host is listed now" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    const fp = request("new.example", "x");
+    const y: hold.Yes = .{ .key = fp.key, .gen = 1, .version = 1 };
+    try t.giveBack(y, "new.example");
+    try testing.expectEqual(@as(usize, 1), t.counts().late);
+    var copy: Waiter = .{ .fp = fp };
+    const got = try t.admit(&copy, .hold);
+    try testing.expectEqual(@as(u32, 1), got.go.?.gen);
+    rules.listed[0] = "new.example";
+    try t.giveBack(got.go.?, "new.example");
+    try testing.expect(t.spentYes(fp.key, 1));
+    try testing.expectEqual(@as(usize, 0), t.counts().late);
+}
+
+test "YesSpentOnce and YesNeverLost across a helper crash: the log keeps spent yeses, late yeses and answers not yet used" {
+    var dir: TmpDir = .{};
+    try dir.make("crash");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    const spent_fp = request("a.example", "1");
+    const late_fp = request("b.example", "2");
+    const released_fp = request("c.example", "3");
+    {
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        // a: answered, released, spent before forwarding.
+        var a: Waiter = .{ .fp = spent_fp };
+        _ = try t.admit(&a, .hold);
+        _ = try t.answer(.{ .key = spent_fp.key, .gen = 1, .answer = .once, .version = 1 });
+        try t.spend(a.outcome.?.go.?);
+        // b: answered after its hold ended: a late yes.
+        _ = try t.answer(.{ .key = late_fp.key, .gen = 1, .answer = .once, .version = 1 });
+        // c: answered and released, and the helper crashes before it is forwarded.
+        var cw: Waiter = .{ .fp = released_fp };
+        _ = try t.admit(&cw, .hold);
+        _ = try t.answer(.{ .key = released_fp.key, .gen = 1, .answer = .once, .version = 1 });
+        try testing.expect(cw.outcome.?.go != null);
+        // An answer under a version the helper does not hold yet.
+        _ = try t.answer(.{ .key = late_fp.key, .gen = 2, .answer = .once, .version = 5 });
+    }
+    // The helper starts again.
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    // The spent yes is still spent: resent, it forwards nothing and is confirmed again.
+    try testing.expectEqual(Table.Applied.spent, try t.answer(.{ .key = spent_fp.key, .gen = 1, .answer = .once, .version = 1 }));
+    var again: Waiter = .{ .fp = spent_fp };
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&again, .hold));
+    t.endAll();
+    // The late yes and the yes the crash cut short both let their next copy through.
+    var b: Waiter = .{ .fp = late_fp };
+    try testing.expect((try t.admit(&b, .hold)).go != null);
+    var cw: Waiter = .{ .fp = released_fp };
+    try testing.expect((try t.admit(&cw, .hold)).go != null);
+    // The answer under version 5 still waits for it.
+    try testing.expectEqual(@as(usize, 1), t.counts().pending);
+}
+
+// A random history of requests, answers, rule versions, limits and crashes, checked after every
+// step against the model's safety invariants, and at the end against `YesNeverLost`.
+test "random histories keep YesSpentOnce, ApprovalBindsExactBody, AnswerVersionFence and DenyAlwaysWins, and lose no yes" {
+    var dir: TmpDir = .{};
+    try dir.make("model");
+    defer dir.remove();
+    const hosts = [_][]const u8{ "h1.example", "h2.example" };
+    const bodies = [_][]const u8{ "b1", "b2" };
+    var prng = std.Random.DefaultPrng.init(0x20261208);
+    const r = prng.random();
+
+    var seed_round: usize = 0;
+    while (seed_round < 12) : (seed_round += 1) {
+        var rules: Rules = .{};
+        defer rules.deinit();
+        // The log is the helper's for one computer: a new history starts from none.
+        dir.remove();
+        if (std.c.mkdir(dir.path.ptr, 0o700) != 0) return error.MkdirFailed;
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        var version: u64 = 1;
+        var issued: u64 = 1;
+        var waiters: [6]Waiter = undefined;
+        var live: [6]bool = @splat(false);
+        // Forwarded by a yes, per (fingerprint index, generation).
+        var forwarded: [4][8]u8 = @splat(@splat(0));
+        // Allow once answers given, per (fingerprint, generation), and the next generation.
+        var onces: [4][8]bool = @splat(@splat(false));
+        var gens: [4]u32 = @splat(1);
+        // Released requests still carrying their yes, as the relay would hold them.
+        var carried: [6]?hold.Yes = @splat(null);
+        var carried_fp: [6]usize = @splat(0);
+
+        const fpOf = struct {
+            fn f(i: usize) Fingerprint {
+                return request(hosts[i / 2], bodies[i % 2]);
+            }
+        }.f;
+        const indexOf = struct {
+            fn f(key: hold.Key) usize {
+                for (0..4) |i| if (std.mem.eql(u8, &fpOf(i).key, &key)) return i;
+                unreachable;
+            }
+        }.f;
+
+        var step: usize = 0;
+        while (step < 200) : (step += 1) {
+            switch (r.uintLessThan(u8, 9)) {
+                // A request arrives.
+                0, 1 => if (freeSlot(&live, &carried)) |s| {
+                    const fi = r.uintLessThan(usize, 4);
+                    waiters[s] = .{ .fp = fpOf(fi) };
+                    switch (try t.admit(&waiters[s], rules.action(hosts[fi / 2]))) {
+                        .go => |y| if (y) |yes| {
+                            carried[s] = yes;
+                            carried_fp[s] = fi;
+                        },
+                        .refuse => {},
+                        .parked => live[s] = true,
+                    }
+                },
+                // You answer the line of a fingerprint.
+                2, 3 => {
+                    const fi = r.uintLessThan(usize, 4);
+                    // Mostly Allow once, so that late yeses and copies meet often.
+                    const a: hold.Answer = switch (r.uintLessThan(u8, 10)) {
+                        0...4 => .once,
+                        5, 6 => .deny,
+                        7, 8 => .add,
+                        else => .always,
+                    };
+                    const g = gens[fi];
+                    gens[fi] += 1;
+                    if (g >= 8) continue;
+                    var va = issued;
+                    if (a == .add or a == .always) {
+                        issued += 1;
+                        va = issued;
+                        const host = hosts[fi / 2];
+                        if (a == .add) rules.listed[fi / 2] = host else rules.denied[fi / 2] = host;
+                    }
+                    if (a == .once) onces[fi][g] = true;
+                    _ = try t.answer(.{ .key = fpOf(fi).key, .gen = g, .answer = a, .version = va });
+                },
+                // A newer version reaches the helper.
+                4 => if (version < issued) {
+                    version += 1;
+                    try t.applyVersion(version);
+                },
+                // You add a deny rule outside an ask, or take a rule away.
+                5 => {
+                    issued += 1;
+                    switch (r.uintLessThan(u8, 3)) {
+                        0 => rules.denied[2 + r.uintLessThan(usize, 2)] = hosts[r.uintLessThan(usize, 2)],
+                        1 => rules.denied[r.uintLessThan(usize, 4)] = null,
+                        else => rules.listed[r.uintLessThan(usize, 2)] = null,
+                    }
+                },
+                // A parked request's limit passes, or its program leaves.
+                6 => if (std.mem.indexOfScalar(bool, &live, true)) |s| {
+                    const leave = r.boolean();
+                    _ = t.wait(&waiters[s], if (leave) hold.monotonicMs() + 1000 else 0, leave, flag, 1);
+                },
+                // A released request is forwarded (decided again first) or ends without it.
+                7 => for (&carried, 0..) |*cy, s| if (cy.*) |y| {
+                    const fi = carried_fp[s];
+                    const host = hosts[fi / 2];
+                    try testing.expect(std.mem.eql(u8, &y.key, &fpOf(fi).key));
+                    if (r.boolean()) {
+                        if (rules.action(host) == .deny) {
+                            // A deny before forwarding uses the yes up.
+                            try t.spend(y);
+                        } else {
+                            // AnswerVersionFence: forwarded only under rules at least as new.
+                            try testing.expect(t.version >= y.version);
+                            try t.spend(y);
+                            forwarded[fi][y.gen] += 1;
+                        }
+                    } else try t.giveBack(y, host);
+                    cy.* = null;
+                    break;
+                },
+                // The helper crashes and starts again: parked requests end, released ones end
+                // without their yes being spent, and the table is read back from its log.
+                8 => if (r.uintLessThan(u8, 6) == 0) {
+                    t.endAll();
+                    live = @splat(false);
+                    carried = @splat(null);
+                    const v = t.version;
+                    t.deinit();
+                    t = try Table.init(testing.allocator, rules.hooks(), v, dir.path);
+                },
+                else => unreachable,
+            }
+            // Collect what parked requests ended with.
+            for (&waiters, 0..) |*w, s| if (live[s] and w.outcome != null) {
+                live[s] = false;
+                switch (w.outcome.?) {
+                    .go => |y| if (y) |yes| {
+                        // ApprovalBindsExactBody: the yes is this exact request's.
+                        try testing.expect(std.mem.eql(u8, &yes.key, &w.fp.key));
+                        carried[s] = yes;
+                        carried_fp[s] = indexOf(w.fp.key);
+                    },
+                    .refuse => {},
+                }
+            };
+            // YesSpentOnce.
+            for (forwarded) |row| for (row) |n| try testing.expect(n <= 1);
+        }
+        // YesNeverLost: every Allow once given is spent, kept for the next copy, waiting for
+        // its version, or carried by a released request.
+        t.endAll();
+        for (&waiters, 0..) |*w, s| if (live[s] and w.outcome != null) {
+            switch (w.outcome.?) {
+                .go => |y| if (y) |yes| {
+                    carried[s] = yes;
+                },
+                .refuse => {},
+            }
+        };
+        for (0..4) |fi| for (1..8) |g| if (onces[fi][g]) {
+            const key = fpOf(fi).key;
+            const gen: u32 = @intCast(g);
+            var kept = t.spentYes(key, gen) or t.findLate(key, gen) != null;
+            for (t.pending.items) |p| kept = kept or (p.gen == gen and std.mem.eql(u8, &p.key, &key));
+            for (carried) |cy| if (cy) |y| {
+                kept = kept or (y.gen == gen and std.mem.eql(u8, &y.key, &key));
+            };
+            try testing.expect(kept);
+        };
+    }
+}
