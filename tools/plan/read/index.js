@@ -5,6 +5,7 @@
 //     words: [{ word, means, not?, id }],
 //     principles: [{ id, says, asks, known_as?, why }],
 //     properties: [{ id, says, kind, from?, check, at?, part }],   part: an id, or null for the root
+//     scenarios: [{ id, stage, kind, surfaces, covers, given, when, contrast?, then, at? }],
 //     stages: [{ id, title, line, entries: [ids] }],
 //     entries: { [id]: { id, kind, part, stage, position, notes?, ...the keys of its file } },
 //   }
@@ -181,6 +182,7 @@ export function parsePlan(files) {
     return value;
   };
   const [parts, order, words, principles] = REQUIRED_FILES.map(read);
+  const scenariosFile = files.has('scenarios.json') ? read('scenarios.json') : undefined;
 
   const stages = objects(order?.stages).map((stage) => ({ ...stage, entries: Array.isArray(stage.entries) ? stage.entries : [] }));
   /** @type {Map<string, { stage: string, position: number }>} */
@@ -224,6 +226,7 @@ export function parsePlan(files) {
     words: objects(words).map((word) => ({ ...word, id: typeof word.word === 'string' ? wordId(word.word) : null })),
     principles: objects(principles),
     properties,
+    scenarios: objects(scenariosFile),
     stages,
     entries,
   };

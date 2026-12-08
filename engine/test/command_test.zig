@@ -242,7 +242,8 @@ fn violation(schema: Value, value: Value) ?[]const u8 {
     }
     if (s.get("enum")) |e| {
         const found = for (e.array.items) |item| {
-            if (value == .string and std.mem.eql(u8, item.string, value.string)) break true;
+            if (value == .string and item == .string and std.mem.eql(u8, item.string, value.string)) break true;
+            if (value == .integer and item == .integer and item.integer == value.integer) break true;
         } else false;
         if (!found) return "a word not in the enum";
     }
@@ -629,7 +630,7 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try testing.expectEqualStrings("github", str(dataOf(added), "name"));
     const secret = num(&b2, int(dataOf(added), "secret"));
     const attached = try live.one("secrets", "attach", &.{ secret, m, "GITHUB_TOKEN" });
-    try testing.expectEqualStrings("ravine-secret-1", str(dataOf(attached), "placeholder"));
+    try testing.expectEqualStrings("ravine-secret-0000000000000001", str(dataOf(attached), "placeholder"));
     try support.waitIdle(d);
     const secrets = try live.lines("secrets", "list", &.{});
     try testing.expectEqual(@as(usize, 1), secrets.len);
@@ -715,22 +716,18 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try testing.expectEqualStrings("No link waits.\n", try live.text("links", "list_pending", &.{}));
     try live.refused("links", "approve", &.{num(&b2, int(links[0], "id"))}, .unknown_link);
 
-    // ports
-    const opened = try live.one("ports", "open", &.{ m, "8080", "oneshot_callback" });
-    try testing.expectEqualStrings("port", str(opened, "kind"));
-    const port = num(&b3, int(dataOf(opened), "port"));
-    try support.waitIdle(d);
-    try live.refused("ports", "open", &.{ m, "8080", "oneshot-callback" }, .port_busy);
+    // ports: manual ports.open is refused in MVP for both kinds (B13); sign-in callbacks open via links.approve.
+    try live.refused("ports", "open", &.{ m, "8080", "oneshot_callback" }, .not_supported_in_mvp);
     try live.refused("ports", "open", &.{ m, "8081", "forward" }, .not_supported_in_mvp);
-    try testing.expectEqual(@as(usize, 2), (try live.lines("ports", "list", &.{})).len);
-    try testing.expectEqual(@as(usize, 2), (try live.lines("ports", "list", &.{m})).len);
+    try testing.expectEqual(@as(usize, 1), (try live.lines("ports", "list", &.{})).len);
+    try testing.expectEqual(@as(usize, 1), (try live.lines("ports", "list", &.{m})).len);
     try testing.expectEqual(@as(usize, 0), (try live.lines("ports", "list", &.{num(&b2, fork)})).len);
     try expectHolds(try live.text("ports", "list", &.{}), "oneshot_callback");
-    _ = try live.one("ports", "close", &.{port});
-    _ = try live.one("ports", "close", &.{num(&b2, int(dataOf(callback), "port"))});
+    const cb_port = num(&b3, int(dataOf(callback), "port"));
+    _ = try live.one("ports", "close", &.{cb_port});
     try support.waitIdle(d);
     try testing.expectEqualStrings("No port is open.\n", try live.text("ports", "list", &.{}));
-    try live.refused("ports", "close", &.{port}, .unknown_port);
+    try live.refused("ports", "close", &.{cb_port}, .unknown_port);
 
     // A computer is dropped once it is stopped, a fork as any other.
     _ = try live.one("computers", "start", &.{num(&b2, fork)});
@@ -1272,8 +1269,13 @@ const PipeLines = struct {
 
     /// Reads until what came holds `needle`, for at most `ms`.
     fn waitFor(self: *PipeLines, needle: []const u8, ms: u32) !void {
+        return self.waitForAfter(0, needle, ms);
+    }
+
+    /// Reads until what came at or after `offset` holds `needle`, for at most `ms`.
+    fn waitForAfter(self: *PipeLines, offset: usize, needle: []const u8, ms: u32) !void {
         var waited: u32 = 0;
-        while (std.mem.indexOf(u8, self.got.items, needle) == null) {
+        while (offset > self.got.items.len or std.mem.indexOf(u8, self.got.items[offset..], needle) == null) {
             if (waited >= ms) {
                 std.debug.print("never came: {s}\nwhat came:\n{s}\n", .{ needle, self.got.items });
                 return error.Timeout;
@@ -1345,7 +1347,7 @@ test "engine follow prints the whole state, each event, and a resync and the sta
     stopped = false;
     try lines.waitFor("{\"v\":3,\"kind\":\"resync\",\"data\":{\"history\":", 20_000);
     const after_resync = std.mem.indexOf(u8, lines.got.items, "\"kind\":\"resync\"").?;
-    try lines.waitFor("\"kind\":\"state\"", 10_000);
+    try lines.waitForAfter(after_resync + 1, "\"kind\":\"state\"", 10_000);
     try testing.expect(std.mem.lastIndexOf(u8, lines.got.items, "\"kind\":\"state\"").? > after_resync);
 
     stop.store(true, .release);
@@ -1435,7 +1437,7 @@ test "a command line made from each action's schema reads, and one without a req
             try commandLineOf(a, action, form, &words);
             switch (command.parse.parse(words.items).what) {
                 .run => |p| try testing.expectEqual(action, p.action),
-                .help, .version, .llms, .schema, .usage, .proxy => {
+                .help, .version, .llms, .schema, .usage, .proxy, .ssh_install => {
                     for (words.items) |w| std.debug.print("{s} ", .{w});
                     std.debug.print("does not read\n", .{});
                     return error.TestUnexpectedResult;
@@ -1448,7 +1450,7 @@ test "a command line made from each action's schema reads, and one without a req
                 try fewer.appendSlice(a, words.items[drop + 1 ..]);
                 switch (command.parse.parse(fewer.items).what) {
                     .usage => {},
-                    .run, .help, .version, .llms, .schema, .proxy => {
+                    .run, .help, .version, .llms, .schema, .proxy, .ssh_install => {
                         for (fewer.items) |w| std.debug.print("{s} ", .{w});
                         std.debug.print("still reads\n", .{});
                         return error.TestUnexpectedResult;
@@ -1481,7 +1483,7 @@ test "a command line made from each action's schema reads, and one without a req
         }
         const reads = switch (command.parse.parse(case.args).what) {
             .run => true,
-            .usage, .help, .version, .llms, .schema, .proxy => false,
+            .usage, .help, .version, .llms, .schema, .proxy, .ssh_install => false,
         };
         try testing.expectEqual(case.holds, reads);
     }
@@ -1538,7 +1540,7 @@ test "every value of the protocol the command prints holds to the schema --llms 
     defer manifest.deinit();
     inline for (comptime std.enums.values(table.Action)) |action| {
         const T = table.Line(action);
-        const printed_whole = comptime !command.text.isList(T) and T != table.RecordLine and T != table.FollowLine and T != table.ExportLine and T != engine.core.projection.Projection;
+        const printed_whole = comptime !command.text.isList(T) and T != table.RecordLine and T != table.OpinionLine and T != table.FollowLine and T != table.ExportLine and T != engine.core.projection.Projection;
         if (printed_whole) {
             inline for (.{ false, true }) |alt| {
                 const v = try gpa.create(T);
@@ -1565,6 +1567,12 @@ test "every value of the protocol the command prints holds to the schema --llms 
     aw.clearRetainingCapacity();
     try command.jsonl.followState(&aw.writer, whole);
     try manifest.expectLinesHold("engine", "follow", aw.written());
+    try manifest.expectLinesHold(
+        "record",
+        "opinions",
+        "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"fact_index\":0,\"fact_line\":1,\"opinion\":{\"matched\":1}}\n" ++
+            "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"target\":\"report\",\"report_index\":1,\"report_count\":1,\"report_n\":2,\"opinion\":\"mismatch\"}\n",
+    );
 
     // Lines that do not hold are caught: the check catches what it is for.
     for ([_][]const u8{
@@ -1640,7 +1648,7 @@ test "a read registers no session: the engine's events and its record stay as th
         }) |read| _ = try live.lines(read[0], read[1], &.{});
         for ([_][2][]const u8{
             .{ "computers", "get" }, .{ "network", "list_hosts" }, .{ "checkpoints", "list" }, .{ "record", "query" },
-            .{ "record", "head" },   .{ "record", "verify" },      .{ "receipts", "list" },
+            .{ "record", "head" },   .{ "record", "verify" },      .{ "record", "opinions" },  .{ "receipts", "list" },
         }) |read| _ = try live.lines(read[0], read[1], &.{"1"});
         // The engine's own record, read whole.
         for ([_][2][]const u8{ .{ "record", "query" }, .{ "record", "head" }, .{ "record", "verify" } }) |read| _ = try live.lines(read[0], read[1], &.{});
@@ -2844,6 +2852,55 @@ test "W2B-1: a signal that stops engine follow while it prints leaves no line cu
         std.debug.print("exit 0, and the last line is cut: {s}\n", .{got.items[last + 1 ..]});
         return error.TestUnexpectedResult;
     }
+}
+
+test "B15: ravine record opinions reads matcher opinions in text and JSONL without mutating the record" {
+    var tmp = try support.TmpDir.make("cmd-opinions");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    defer r.stop(gpa) catch {};
+    var manifest = try Manifest.load();
+    defer manifest.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const live: Live = .{ .data = tmp.path(), .manifest = &manifest, .arena = arena_state.allocator() };
+    _ = try live.one("computers", "setup", &.{ "main", "limited" });
+    try support.waitIdle(tmp.path());
+
+    // Empty when no opinions file exists yet.
+    const empty_txt = try runArgs(&.{ "--data", tmp.path(), "record", "opinions", "1" }, .{});
+    defer empty_txt.deinit();
+    try empty_txt.expectCode(0);
+    try testing.expect(std.mem.indexOf(u8, empty_txt.out, "No opinion.") != null);
+
+    // Write fact + matched + mismatch report opinions to computers/c-0000000000000001/opinions.jsonl.
+    var comp_root_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&comp_root_buf, "computers"));
+    var comp_dir_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&comp_dir_buf, "computers/c-0000000000000001"));
+    var op_buf: sys.PathBuf = undefined;
+    const op_path = try tmp.sub(&op_buf, "computers/c-0000000000000001/opinions.jsonl");
+    const sample_ops =
+        "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"fact_index\":0,\"fact_line\":1,\"opinion\":{\"matched\":1}}\n" ++
+        "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"target\":\"report\",\"report_index\":0,\"report_count\":1,\"report_n\":1,\"opinion\":\"matched\"}\n" ++
+        "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"target\":\"report\",\"report_index\":1,\"report_count\":1,\"report_n\":2,\"opinion\":\"mismatch\"}\n";
+    const fd = try sys.open(op_path, .write_create);
+    defer sys.close(fd);
+    try sys.writeAll(fd, sample_ops);
+
+    const json_res = try runArgs(&.{ "--data", tmp.path(), "--json", "record", "opinions", "1" }, .{});
+    defer json_res.deinit();
+    try json_res.expectCode(0);
+    try manifest.expectLinesHold("record", "opinions", json_res.out);
+    try testing.expectEqualStrings(sample_ops, json_res.out);
+
+    const txt_res = try runArgs(&.{ "--data", tmp.path(), "record", "opinions", "1" }, .{});
+    defer txt_res.deinit();
+    try txt_res.expectCode(0);
+    try testing.expect(std.mem.indexOf(u8, txt_res.out, "opinion") != null);
+    try testing.expect(std.mem.indexOf(u8, txt_res.out, "matched (still unverified)") != null);
+    try testing.expect(std.mem.indexOf(u8, txt_res.out, "MISMATCH (disagrees with facts)") != null);
 }
 
 test "ravine engine stop refuses while a computer runs, stops when idle, and supports --force" {

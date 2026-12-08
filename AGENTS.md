@@ -53,6 +53,7 @@ Rules for every agent. Orchestrator: also read .atelier/rules/ORCHESTRATOR.md. W
 
 ## Ravine
 - Nothing is built without a feature the owner took (`"verdict": "take"` in its file). A trial is not built: it is never merged.
+- A feature is never marked `built` on `MockDriver`-only checks: every feature's `scenarios` (at least one `use` and one `failure` with a non-vacuous `contrast`), its `adds` and `keeps` properties, and applicable stage journeys in `plan/scenarios.json` must bind real-stack checks via `<file>::<test-name>` verified by `plan check` and `tools/ci/verify-checks.mjs` (`guides/engineering.md`).
 - Never write `verdict` by hand: `plan take` and `plan drop` do, on the owner's word. For an entry about how Ravine is built, agents use `--by agents`, as `owners-part-on-engine` allows: the entry promises nothing, changes nothing the user sees or pays, sets no principle, property or word, a second agent in the role `judge` agrees with it on its own, and a check can show it holds. Agents never write a verdict on an entry the owner ruled; they add a decision that replaces it.
 - Make a bug visible before fixing it: a test or a trace shows it failing first. No fix from a guess.
 - Separate what you observed from the cause you infer (mark any untested cause unverified), and never call a bug or regression fixed until the failing check or measurement passes after the change.

@@ -120,6 +120,10 @@ pub fn describe(w: *Writer, f: Failure) Writer.Error!void {
 pub const Streams = struct {
     stdin: Fd = c.STDIN_FILENO,
     stdout: Fd = c.STDOUT_FILENO,
+    /// How long to wait after `fdpass.send` for ssh to receive the descriptor and close `stdout`
+    /// before closing our copy of the passed socket. Single-threaded tests that call `fdpass.recv`
+    /// after `serve` returns pass 0.
+    fdpass_wait_ms: i32 = fdpass.peer_close_wait_ms,
 };
 
 /// Ignores SIGPIPE, so that a write to a connection or a pipe that closed is an error to read,
@@ -236,6 +240,7 @@ pub fn serve(gpa: std.mem.Allocator, parent: Parent, computer: u64, reach: Reach
         fdpass.send(streams.stdout, conn) catch |err| switch (err) {
             error.Failed, error.NoDescriptor => return .handoff_failed,
         };
+        fdpass.waitPeerClose(streams.stdout, streams.fdpass_wait_ms);
         return null;
     }
     relay(streams, conn) catch |err| switch (err) {
@@ -588,12 +593,24 @@ test "an allowed connection hands its socket to ssh with the descriptor passed" 
     const ssh_side = try pair();
     const computer = try pair();
     var fixed: FixedReach = .{ .fd = computer[0] };
-    try testing.expect(serve(testing.allocator, parent, 42, fixed.reach(), .{ .stdout = ssh_side[1] }, .{}) == null);
-    try testing.expectEqual(@as(u64, 42), fixed.asked);
-    // The proxy closed its own copy; ssh receives the descriptor.
+    const HandoffRun = struct {
+        parent: Parent,
+        fixed: *FixedReach,
+        stdout: Fd,
+        failure: ?Failure = null,
+        fn go(self: *@This()) void {
+            self.failure = serve(testing.allocator, self.parent, 42, self.fixed.reach(), .{ .stdout = self.stdout }, .{});
+        }
+    };
+    var run: HandoffRun = .{ .parent = parent, .fixed = &fixed, .stdout = ssh_side[1] };
+    const t = try std.Thread.spawn(.{}, HandoffRun.go, .{&run});
+    // ssh receives the descriptor and closes its end of the carrying socket, releasing the proxy.
     const got = try fdpass.recv(ssh_side[0]);
     sys.close(ssh_side[0]);
+    t.join();
     sys.close(ssh_side[1]);
+    try testing.expect(run.failure == null);
+    try testing.expectEqual(@as(u64, 42), fixed.asked);
     try sys.writeAll(computer[1], "SSH-2.0-test\r\n");
     var buf: [14]u8 = undefined;
     try testing.expectEqual(@as(usize, 14), try sys.readFull(got, &buf));
@@ -821,7 +838,7 @@ test "a jump hop, which forwards standard streams, is checked with the ssh that 
     const clean_args = [_][]const u8{ "ssh", "-F", setup.cfg, "-J", "main", "-L", "1:h:2", "localhost" };
     const clean: Parent = .{ .exe_path = "/usr/bin/ssh", .args = &clean_args };
     inner.outer = &clean;
-    try testing.expect(serve(testing.allocator, inner, 1, fixed.reach(), .{ .stdout = ssh_side[1] }, .{}) == null);
+    try testing.expect(serve(testing.allocator, inner, 1, fixed.reach(), .{ .stdout = ssh_side[1], .fdpass_wait_ms = 0 }, .{}) == null);
     try testing.expectEqual(@as(u64, 1), fixed.asked);
     const got = try fdpass.recv(ssh_side[0]);
     sys.close(got);
@@ -908,7 +925,7 @@ test "the settings are asked of the ssh that connects, not of the system's" {
 
     // The same program, saying nothing wrong, is allowed.
     const fine = try fakeSsh(td.path(), good_settings, 0o755, &path_buf);
-    try testing.expect(serve(testing.allocator, .{ .exe_path = fine, .args = &args }, 1, fixed.reach(), .{ .stdin = in[0], .stdout = ssh_side[1] }, .{}) == null);
+    try testing.expect(serve(testing.allocator, .{ .exe_path = fine, .args = &args }, 1, fixed.reach(), .{ .stdin = in[0], .stdout = ssh_side[1], .fdpass_wait_ms = 0 }, .{}) == null);
     sys.close(try fdpass.recv(ssh_side[0]));
 }
 
@@ -1040,7 +1057,7 @@ test "model: a connection through jumps is allowed exactly when every ssh of the
         const computer = try pair();
         const ssh_side = try pair();
         var fixed: FixedReach = .{ .fd = computer[0] };
-        const failure = serve(testing.allocator, parents[0], 1, fixed.reach(), .{ .stdout = ssh_side[1] }, .{});
+        const failure = serve(testing.allocator, parents[0], 1, fixed.reach(), .{ .stdout = ssh_side[1], .fdpass_wait_ms = 0 }, .{});
         if ((failure != null) != model_refused) {
             for (parents[0 .. outers + 1]) |p| std.debug.print("{any}\n  ", .{p.args});
             std.debug.print("failure {any}, model refuses {}\n", .{ failure, model_refused });

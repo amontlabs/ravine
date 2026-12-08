@@ -22,9 +22,9 @@ const sys = @import("sys.zig");
 
 /// The service of every item of Ravine's.
 pub const service = "com.amontlabs.ravine.engine.secret";
-/// The longest account name, and the most bytes an item holds.
+/// The longest account name, and the most bytes an item holds (matches `secret_vault.item_max`).
 pub const account_max = 96;
-pub const data_max = 4096;
+pub const data_max = 4130;
 
 pub const Error = error{ Locked, Unavailable };
 

@@ -1,0 +1,10 @@
+{
+  "asks": "How is a feature contracted and verified before it can be marked built?",
+  "answer": "Every feature carries structured end-to-end scenarios (at least one normal use scenario and one failure scenario with an explicit non-vacuous contrast), each listing atomic clause ids and binding its check via file::test_name in at. Whole-stage journeys live in plan/scenarios.json. Parametric contracts compare MockDriver against HelperDriver, check Swift UI action parity, and register every helper output file. plan check refuses built on any feature missing scenarios, scenario at links, or at links on its adds and keeps properties; verify-checks confirms every referenced test exists uncommented and, with a run manifest, that every clause and failure contrast executed and passed.",
+  "needs": [
+    "fakes-share-contract-tests",
+    "check-must-catch-a-fault",
+    "every-check-runs"
+  ],
+  "verdict": "take"
+}

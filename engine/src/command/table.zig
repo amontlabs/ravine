@@ -51,6 +51,7 @@ pub const Action = enum {
     record_query,
     record_head,
     record_verify,
+    record_opinions,
     receipts_list,
     receipts_get,
     receipts_export,
@@ -150,7 +151,7 @@ pub const TextRule = enum {
             .secret_name => "Letters, digits, _, - and .",
             .env_var => "Uppercase letters, digits and _, not starting with a digit.",
             .label => "Printable ASCII.",
-            .host => "A lowercase host name, such as pypi.org, or a public IPv4 address: never this Mac, a local name or a private address.",
+            .host => "A lowercase host name, such as pypi.org: never this Mac, a bare IP address, a single-label name, or a local or internal name.",
         };
     }
 };
@@ -499,6 +500,19 @@ pub const specs = [_]Spec{
     },
     .{ .action = .record_head, .kind = "read", .about = "Prints the number, hash and time of the last line of a computer's record, or of the engine's own.", .params = &.{record_computer}, .shape = .one, .refusals = &.{.unknown_computer} },
     .{ .action = .record_verify, .kind = "read", .about = "Checks every line of a computer's record, or of the engine's own, against the line before it. Exits with 1 when a line is damaged.", .params = &.{record_computer}, .shape = .one, .refusals = &.{.unknown_computer}, .passes = "ok" },
+    .{
+        .action = .record_opinions,
+        .kind = "read",
+        .about = "Prints the matcher's opinions about a computer's facts and reports, stored apart from the record. An opinion is never a fact.",
+        .params = &.{
+            computer,
+            flag("limit", .{ .number = .{ .min = 0, .max = std.math.maxInt(u32) } }, "At most this many lines."),
+            flag("after", .{ .number = .{ .min = 0, .max = std.math.maxInt(u64) } }, "Only lines numbered after this one."),
+        },
+        .shape = .record,
+        .refusals = &.{ .unknown_computer, .invalid_input },
+        .empty = "No opinion.",
+    },
     // receipts
     .{
         .action = .receipts_list,
@@ -604,6 +618,7 @@ pub fn Line(comptime action: Action) type {
         .record_query => RecordLine,
         .record_head => api.RecordHead,
         .record_verify => api.RecordVerify,
+        .record_opinions => OpinionLine,
         .receipts_list => api.ReceiptSummary,
         .receipts_get => api.Receipt,
         .receipts_export => ExportLine,
@@ -643,6 +658,14 @@ pub const RecordLine = struct {
     source: []const u8,
     is: []const u8,
     kind: []const u8,
+};
+
+/// A line of the matcher's opinions (`opinions.jsonl`), stored apart from the record.
+pub const OpinionLine = struct {
+    classifier: []const u8,
+    version: u32,
+    process: u64,
+    opinion: []const u8,
 };
 
 /// The line an error prints on standard error with `--json`.

@@ -1,0 +1,73 @@
+[
+  {
+    "id": "mvp-end-to-end-computer-workflow",
+    "stage": "mvp",
+    "kind": "use",
+    "surfaces": [
+      "app",
+      "cli",
+      "engine",
+      "helper",
+      "guest",
+      "boundary"
+    ],
+    "covers": [
+      "engine-program-and-clients",
+      "ravine-command",
+      "mac-app",
+      "computers-linux-main-on-a-mac",
+      "open-limited-or-closed",
+      "secrets-held-outside",
+      "record-of-a-computer",
+      "receipts-of-work"
+    ],
+    "given": "A real macOS host with Ravine's Linux kernel, base Ubuntu arm64 disk, gvproxy, and signed ravine-helper.",
+    "when": "A user creates and boots a Linux computer in limited mode, allows one API host, attaches a boundary-held secret, runs guest work that writes files and calls the allowed host, takes a checkpoint, and exports a receipt.",
+    "then": [
+      {
+        "id": "vm-boots-and-reaches-ssh",
+        "check": "The Linux VM boots cleanly and accepts SSH through Ravine's managed entry."
+      },
+      {
+        "id": "secret-swapped-outside-guest",
+        "check": "The guest holds only the fixed-width placeholder while the allowed upstream receives the real secret value."
+      },
+      {
+        "id": "outside-facts-and-receipt-export",
+        "check": "The outside record and exported receipt capture host, model, and file facts with zero secret leakage."
+      }
+    ],
+    "at": "engine/test/acceptance/acceptance_runner.zig::mvp end to end computer workflow"
+  },
+  {
+    "id": "mvp-hostile-guest-and-secret-boundary-failure",
+    "stage": "mvp",
+    "kind": "failure",
+    "surfaces": [
+      "engine",
+      "helper",
+      "guest",
+      "boundary"
+    ],
+    "covers": [
+      "computers-linux-main-on-a-mac",
+      "open-limited-or-closed",
+      "secrets-held-outside",
+      "record-of-a-computer"
+    ],
+    "given": "A running Linux computer in limited mode with an attached boundary-held secret scoped to one allowed host.",
+    "when": "A process inside the computer attempts to reach a disallowed host, a private LAN/Mac address, and tries to exfiltrate the secret placeholder to another host.",
+    "contrast": "A request from the same computer to the allowed host succeeds and swaps the real secret value.",
+    "then": [
+      {
+        "id": "disallowed-and-private-refused",
+        "check": "The boundary refuses both the disallowed host and private addresses and logs outside denied facts."
+      },
+      {
+        "id": "secret-never-sent-to-other-host",
+        "check": "No non-allowed host ever receives the real secret value, and no secret value appears in any record or log."
+      }
+    ],
+    "at": "engine/test/acceptance/acceptance_runner.zig::mvp hostile guest and secret boundary failure"
+  }
+]

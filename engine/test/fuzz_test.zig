@@ -893,15 +893,18 @@ test "a number and a computer's directory, on both sides of their limits" {
 // ---------------------------------------------------------------------------------------------
 
 /// Fails unless every URL `valid` takes is one a browser of the Mac may be handed: `https` to a
-/// host `validHost` takes, and printable ASCII with no space.
+/// host `validUrlHost` takes, and printable ASCII with no space.
 fn checkUrl(comptime valid: fn ([]const u8) bool, url: []const u8) !void {
     if (!valid(url)) return;
     const rest = if (std.mem.startsWith(u8, url, "https://")) url[8..] else return error.UrlWithoutScheme;
     if (rest.len == 0) return error.UrlEmpty;
     for (url) |c| if (c <= 0x20 or c > 0x7e) return error.UrlWithByteNotPrintable;
     const authority = rest[0 .. std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len];
-    const host = if (std.mem.lastIndexOfScalar(u8, authority, ':')) |colon| authority[0..colon] else authority;
-    if (!core.input.validHost(host)) return error.UrlHostNotPublic;
+    const host = if (authority.len > 0 and authority[0] == '[') blk: {
+        const close = std.mem.indexOfScalar(u8, authority, ']') orelse return error.UrlHostNotPublic;
+        break :blk authority[0 .. close + 1];
+    } else if (std.mem.lastIndexOfScalar(u8, authority, ':')) |colon| authority[0..colon] else authority;
+    if (!core.input.validUrlHost(host)) return error.UrlHostNotPublic;
 }
 
 /// The C library's reader of IPv4 addresses, which resolvers use: it takes decimal, octal and hex
@@ -967,6 +970,7 @@ fn fuzzValidate(_: void, smith: *Smith) anyerror!void {
     const body = bytesOf(smith, &buf, 0x5601);
     // A host: taken only when no resolver reads it as an address other than the one it says.
     try checkHost(core.input.validHost, body[0..@min(body.len, api.Host.capacity)]);
+    try checkHost(core.input.validUrlHost, body[0..@min(body.len, api.Host.capacity)]);
     // A call's sealed body, as the core reads it: validated the same twice, or refused twice.
     const raw: core.input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, body), .sealed = body } };
     const first = core.input.validate(&raw);
@@ -1169,7 +1173,7 @@ fn checkRedact(comptime redact: fn (*const loop.secret_vault.Vault, std.mem.Allo
     var at: usize = 0;
     while (std.mem.indexOfPos(u8, rest, at, "ravine-secret-")) |i| {
         var end = i + "ravine-secret-".len;
-        while (end < rest.len and std.ascii.isDigit(rest[end])) end += 1;
+        while (end < rest.len and std.ascii.isHex(rest[end])) end += 1;
         @memset(rest[i..end], cut);
         at = end;
     }
@@ -1385,7 +1389,7 @@ fn checkCommandLine(comptime parseFn: fn ([]const []const u8) command.parse.Requ
                 if (chosen != null and std.mem.eql(u8, chosen.?, n.word) and !needed_given) return error.NeedsMissing;
             }
         },
-        .version, .llms, .schema => {},
+        .version, .llms, .schema, .ssh_install => {},
         // `ravine proxy`: the id is a computer's, never zero.
         .proxy => |p| if (p.computer == 0) return error.RequiredMissing,
     }

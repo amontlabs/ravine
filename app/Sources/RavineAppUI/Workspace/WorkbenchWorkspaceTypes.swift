@@ -188,8 +188,8 @@ enum WorkbenchFormat {
                 return ""
             }
             var parts: [String] = []
-            if let ti = f["tokens_in"]?.uint64Value { parts.append("\(tokens(ti)) in") }
-            if let to = f["tokens_out"]?.uint64Value { parts.append("\(tokens(to)) out") }
+            if let ti = f["tokens_in"]?.uint64Value ?? TrafficFactParser.tokensIn(in: f) { parts.append("\(tokens(ti)) in") }
+            if let to = f["tokens_out"]?.uint64Value ?? TrafficFactParser.tokensOut(in: f) { parts.append("\(tokens(to)) out") }
             if let ms = f["ms"]?.uint64Value ?? f["duration_ms"]?.uint64Value { parts.append(durationMs(ms)) }
             return parts.joined(separator: " · ")
         case .toolCall:

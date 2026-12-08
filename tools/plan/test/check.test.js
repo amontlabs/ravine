@@ -623,3 +623,157 @@ test('rule 11: a verdict by the agents on an entry the owner ruled on before is 
   assert.deepEqual(changeOf((f) => { f['engine/decisions/engine-language.json'].by = 'agents'; }, { ownerRuledBefore: owned(['engine-language']) }).length, 1);
   assert.deepEqual(changeOf((f) => { Object.assign(f['engine/decisions/linux-vm-engine.json'], { verdict: 'take' }); }, { ruledByOwner: () => true, ownerRuledBefore: owned(['linux-vm-engine']) }), []);
 });
+
+test('scenarios: schema, non-vacuous failure contrast, clause ids, and file::test_name at references', () => {
+  const useScenario = {
+    id: 'boot-basic',
+    kind: 'use',
+    surfaces: ['cli', 'engine', 'helper', 'guest'],
+    given: 'A fresh store with base disk.',
+    when: 'ravine start boots a computer.',
+    then: [
+      { id: 'boots-clean', check: 'Computer reaches running state.' },
+      { id: 'no-channels', check: 'Zero open channels on start.' },
+    ],
+    at: 'engine/test/acceptance/acceptance_test.zig::boot basic',
+  };
+  const failScenario = {
+    id: 'boot-missing-image',
+    kind: 'failure',
+    surfaces: ['cli', 'engine'],
+    given: 'Base disk path is missing.',
+    when: 'ravine start is invoked.',
+    contrast: 'With the base disk present, ravine start boots the same computer.',
+    then: [{ id: 'refused-clearly', check: 'Command exits non-zero with a clear diagnostic.' }],
+    at: 'engine/test/acceptance/acceptance_test.zig::boot missing image',
+  };
+  const withScenarios = (scenarios, built = false) => variant((f) => {
+    f['engine/decisions/linux-vm-engine.json'].verdict = 'take';
+    f['engine/features/start-computer.json'].scenarios = scenarios;
+    if (built) f['engine/features/start-computer.json'].built = '2026-12-08';
+  });
+  const exists = (p) => p === 'engine/test/acceptance/acceptance_test.zig';
+
+  assert.deepEqual(errorsOf(withScenarios([useScenario, failScenario], true), { exists }), []);
+  // Failure scenario without contrast is rejected (anti-vacuity rule).
+  assert.deepEqual(errorsOf(withScenarios([{ ...failScenario, contrast: undefined }]), { exists }), [
+    'plan/engine/features/start-computer.json scenarios[0].contrast: a failure scenario must name its contrast',
+  ]);
+  // Unknown surface and bad scenario kind rejected.
+  assert.deepEqual(errorsOf(withScenarios([{ ...useScenario, kind: 'happy' }]), { exists }), [
+    'plan/engine/features/start-computer.json scenarios[0].kind: "happy" is not a scenario kind',
+  ]);
+  assert.deepEqual(errorsOf(withScenarios([{ ...useScenario, surfaces: ['browser'] }]), { exists }), [
+    'plan/engine/features/start-computer.json scenarios[0].surfaces: "browser" is not a surface',
+  ]);
+  // Duplicate clause id rejected.
+  assert.deepEqual(errorsOf(withScenarios([{ ...useScenario, then: [{ id: 'a', check: 'A' }, { id: 'a', check: 'B' }] }]), { exists }), [
+    'plan/engine/features/start-computer.json scenarios[0].then[1].id: "a" appears twice',
+  ]);
+  // Duplicate scenario id across scenarios rejected.
+  assert.deepEqual(errorsOf(withScenarios([useScenario, { ...failScenario, id: 'boot-basic' }]), { exists }), [
+    'plan/engine/features/start-computer.json scenarios[1].id: the scenario id "boot-basic" is also plan/engine/features/start-computer.json scenarios[0]',
+  ]);
+  // Scenario `at` must include `::test_name` and point to an existing repo file.
+  assert.deepEqual(errorsOf(withScenarios([{ ...useScenario, at: 'engine/test/acceptance/acceptance_test.zig' }]), { exists }), [
+    'plan/engine/features/start-computer.json scenarios[0].at: "engine/test/acceptance/acceptance_test.zig" must name a specific test (<file>::<test-name>)',
+  ]);
+  assert.deepEqual(errorsOf(withScenarios([{ ...useScenario, at: 'engine/test/missing.zig::boot basic' }]), { exists }), [
+    'plan/engine/features/start-computer.json scenarios[0].at: "engine/test/missing.zig" is not a regular file of the repository',
+  ]);
+  // Built feature with scenarios requires >=1 use, >=1 failure, and `at` on every scenario.
+  assert.deepEqual(errorsOf(withScenarios([useScenario], true), { exists }), [
+    'plan/engine/features/start-computer.json scenarios: built feature "start-computer" has no failure scenario',
+  ]);
+  assert.deepEqual(errorsOf(withScenarios([failScenario], true), { exists }), [
+    'plan/engine/features/start-computer.json scenarios: built feature "start-computer" has no use scenario',
+  ]);
+  assert.deepEqual(errorsOf(withScenarios([{ ...useScenario, at: undefined }, failScenario], true), { exists }), [
+    'plan/engine/features/start-computer.json scenarios[0].at: the scenario "boot-basic" of the built feature "start-computer" has no at',
+  ]);
+  // Property `at` accepts both `<file>` and `<file>::<test>` and rejects malformed `::`.
+  assert.deepEqual(errorsOf(variant((f) => { f['record/properties.json'][0].at = ['engine/test/acceptance/acceptance_test.zig::rule reads facts']; }), { exists }), []);
+  assert.deepEqual(errorsOf(variant((f) => { f['record/properties.json'][0].at = ['engine/test/acceptance/acceptance_test.zig::']; }), { exists }), [
+    'plan/record/properties.json [0].at[0]: "engine/test/acceptance/acceptance_test.zig::" has an empty test name after "::"',
+  ]);
+  // Stage journey in plan/scenarios.json: validates stage, covers, global uniqueness, and built gate.
+  const stagePlan = variant((f) => {
+    f['engine/decisions/linux-vm-engine.json'].verdict = 'take';
+    f['engine/features/start-computer.json'].built = '2026-12-08';
+    f['engine/features/start-computer.json'].scenarios = [useScenario, failScenario];
+    f['scenarios.json'] = [{
+      id: 'app-end-to-end',
+      stage: 'app',
+      kind: 'use',
+      surfaces: ['cli', 'engine', 'helper', 'guest'],
+      covers: ['start-computer'],
+      given: 'Fresh store.',
+      when: 'Boot and run.',
+      then: [{ id: 'runs', check: 'Runs cleanly.' }],
+    }];
+  });
+  assert.deepEqual(errorsOf(stagePlan, { exists }), [
+    'plan/scenarios.json [0].at: the stage scenario "app-end-to-end" covers all built features and has no at',
+  ]);
+  stagePlan['scenarios.json'][0].at = 'engine/test/acceptance/acceptance_test.zig::app e2e';
+  assert.deepEqual(errorsOf(stagePlan, { exists }), []);
+});
+
+test('strictContracts and feature-contracts-and-scenarios decision gate built features and kept properties', () => {
+  const builtNoScenarios = variant((f) => {
+    f['engine/decisions/linux-vm-engine.json'].verdict = 'take';
+    f['engine/features/start-computer.json'].built = '2026-12-08';
+    // start-computer keeps precaution-grants-nothing, which has no `at` in sample.
+  });
+  // Without strictContracts or decision, legacy sample passes.
+  assert.deepEqual(errorsOf(builtNoScenarios, { exists: () => true }), []);
+  // With strictContracts flag, both missing scenarios and unchecked kept property error!
+  assert.deepEqual(errorsOf(builtNoScenarios, { exists: () => true, strictContracts: true }), [
+    'plan/record/properties.json [2].at: the kept property "precaution-grants-nothing" of the built feature "start-computer" has no at',
+    'plan/engine/features/start-computer.json scenarios: built feature "start-computer" has no scenarios',
+  ]);
+  // Proposed decision emits notes while undecided, then automatically flips to errors when taken!
+  const withDecision = (verdict) => variant((f) => {
+    f['engine/decisions/linux-vm-engine.json'].verdict = 'take';
+    f['engine/features/start-computer.json'].built = '2026-12-08';
+    f['decisions/feature-contracts-and-scenarios.json'] = {
+      asks: 'How are features contracted?',
+      answer: 'With scenarios and verified at links.',
+      ...(verdict ? { verdict } : {}),
+    };
+    stage(f, 'later').entries.push('feature-contracts-and-scenarios');
+  });
+  const proposed = checkFiles(filesOf(withDecision(undefined)), { exists: () => true });
+  assert.deepEqual(proposed.errors, []);
+  assert.equal(proposed.notes.length, 2);
+  const taken = checkFiles(filesOf(withDecision('take')), { exists: () => true });
+  assert.equal(taken.errors.length, 2);
+});
+
+test('rule 11: scenarios text is locked under verdict, while scenario at may be added or moved', () => {
+  const s1 = {
+    id: 'boot-basic',
+    kind: 'use',
+    surfaces: ['cli', 'engine'],
+    given: 'Fresh store.',
+    when: 'ravine start.',
+    then: [{ id: 'boots', check: 'Boots.' }],
+  };
+  const base = filesOf(variant((f) => {
+    f['engine/features/start-computer.json'].scenarios = [s1];
+  }));
+  // Populating `at` after take is allowed.
+  const withAt = filesOf(variant((f) => {
+    f['engine/features/start-computer.json'].scenarios = [{ ...s1, at: 'engine/test/a.zig::boot' }];
+  }));
+  assert.deepEqual(checkChange(withAt, base).errors, []);
+  // Weakening `then` while verdict stayed `take` is blocked!
+  const weakened = filesOf(variant((f) => {
+    f['engine/features/start-computer.json'].scenarios = [{ ...s1, then: [{ id: 'boots', check: 'Does anything.' }] }];
+  }));
+  assert.deepEqual(checkChange(weakened, base).errors.map((e) => `${e.file} ${e.field}: ${e.message}`), [
+    'plan/engine/features/start-computer.json scenarios: "start-computer" changed its scenarios while its verdict stayed take',
+  ]);
+  assert.equal(ruledKeysDiffer(base.get('engine/features/start-computer.json'), withAt.get('engine/features/start-computer.json')), false);
+  assert.equal(ruledKeysDiffer(base.get('engine/features/start-computer.json'), weakened.get('engine/features/start-computer.json')), true);
+});

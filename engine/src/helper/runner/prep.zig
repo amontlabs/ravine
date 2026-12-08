@@ -76,7 +76,7 @@ const Prep = struct {
             .stop => if (p.stop()) .ok else .{ .err = .{ .code = .failed } },
             .ping => .ok,
             .status => .{ .status = .{ .generation = 0, .phase = if (p.stop_asked.load(.acquire)) .exited else .booted, .policy_epoch = 0 } },
-            .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .pause, .@"resume", .checkpoint, .restore, .fork, .open_port, .close_port, .connect, .lifeline => .{ .err = .{ .code = .refused } },
+            .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .pause, .@"resume", .checkpoint, .restore, .fork, .open_port, .close_port, .connect, .lifeline, .register_launch => .{ .err = .{ .code = .refused } },
         };
     }
 

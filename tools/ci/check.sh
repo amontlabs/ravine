@@ -2,7 +2,7 @@
 # The whole check of this repository. CI and the merge gate both run it.
 #
 #   check.sh          every part, in order
-#   check.sh PART     one part: deps, typecheck, tests, build, engine, app, plan, design, commits or links
+#   check.sh PART     one part: deps, typecheck, tests, build, engine, app, plan, design, commits, links or acceptance
 #
 # The links part needs lychee 0.24.2: $LYCHEE when set, otherwise lychee on PATH.
 # The engine and app parts need zig 0.17.1: $ZIG when set, otherwise zig on PATH.
@@ -46,15 +46,15 @@ run_step_bg() {
 }
 
 # Every test suite, run concurrently and reported in order: the verdict check, the website's
-# (node --test, then vitest), the plan tool's, and the Workshop tool's.
+# (node --test, then vitest), the plan tool's, the Workshop tool's, and the CI checks verifier's.
 tests() {
   prefer_direct_git
   setup_ramdisk
   local dir names pids logs i pid
-  names=(tests-verdict website-tests plan-tests workshop-tests)
+  names=(tests-verdict website-tests plan-tests workshop-tests ci-checks-tests)
   dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-tests-par.XXXXXX") || { failed+=(tests); return 1; }
   RAVINE_TEMP_DIRS+=("$dir")
-  logs=("$dir/0.log" "$dir/1.log" "$dir/2.log" "$dir/3.log")
+  logs=("$dir/0.log" "$dir/1.log" "$dir/2.log" "$dir/3.log" "$dir/4.log")
   pids=()
   run_step_bg tests-verdict "${logs[0]}" node_tests_selfcheck
   pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
@@ -64,7 +64,9 @@ tests() {
   pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
   run_step_bg workshop-tests "${logs[3]}" node_suite 1 "$ROOT/tools/workshop"
   pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
-  for i in 0 1 2 3; do
+  run_step_bg ci-checks-tests "${logs[4]}" ci_checks_suite
+  pid=$RAVINE_LAST_BG_PID; pids+=("$pid"); RAVINE_BG_PIDS+=("$pid")
+  for i in 0 1 2 3 4; do
     if wait "${pids[$i]}"; then
       cat "${logs[$i]}"
     else
@@ -74,6 +76,22 @@ tests() {
   done
   RAVINE_BG_PIDS=()
   rm -rf "$dir"
+}
+
+ci_checks_suite() {
+  (
+    local log log_q status
+    log=$(mktemp "${TMPDIR:-/tmp}/ravine-ci-checks-tests.XXXXXX") || exit 1
+    log_q=$(printf '%q' "$log")
+    trap "rm -f $log_q" EXIT
+    trap "rm -f $log_q; exit 143" TERM
+    node --test "$ROOT/tools/ci/verify-checks.test.mjs" 2>&1 | tee "$log"
+    status=${PIPESTATUS[0]}
+    if [ "$status" -eq 0 ] && ! node_tests_verdict "$log" 1 | sed 's|^|tools/ci: |'; then
+      status=1
+    fi
+    exit "$status"
+  )
 }
 
 # strip_colors FILE: FILE without the terminal's color codes, which runners print when told to.
@@ -578,10 +596,57 @@ mac_app() {
 
 app() { step app mac_app; }
 
-# The plan of this checkout: the command looks for plan/ from the directory it runs in.
-plan_check() { (cd "$ROOT" && "$ROOT/tools/plan/bin/plan" check); }
+# The plan of this checkout: the command looks for plan/ from the directory it runs in,
+# and verify-checks confirms every file::test_name check reference exists and is uncommented.
+plan_check() {
+  (cd "$ROOT" && "$ROOT/tools/plan/bin/plan" check) || return 1
+  node "$ROOT/tools/ci/verify-checks.mjs" --root "$ROOT"
+}
 
 plan() { step plan-check plan_check; }
+
+# Real-stack macOS VM acceptance scenarios and clause proof manifest verification.
+acceptance_check() {
+  if [ "$(uname -s)" != "Darwin" ]; then
+    echo "acceptance: skipped on $(uname -s) (macOS real-VM acceptance only)"
+    return 0
+  fi
+  local zig=${ZIG:-zig} manifest vm_out="$ROOT/app/.vm-out" cached_disk="$HOME/.cache/ravine/acceptance-base/disk.raw"
+  zig_present "$zig" || return 1
+  local base_disk=${RAVINE_BASE_DISK:-}
+  local kernel=${RAVINE_KERNEL:-}
+  local libkrun=${RAVINE_LIBKRUN:-}
+  local gvproxy=${RAVINE_GVPROXY:-}
+  [ -n "$kernel" ] || [ ! -f "$vm_out/Image" ] || kernel="$vm_out/Image"
+  [ -n "$libkrun" ] || [ ! -f "$vm_out/libkrun.dylib" ] || libkrun="$vm_out/libkrun.dylib"
+  [ -n "$gvproxy" ] || [ ! -x "$vm_out/gvproxy" ] || gvproxy="$vm_out/gvproxy"
+  [ -n "$base_disk" ] || [ ! -f "$cached_disk" ] || base_disk="$cached_disk"
+
+  # Build the live engine, CLI, and hypervisor-entitled helper binaries used by the acceptance runner.
+  (cd "$ENGINE" && "$zig" build) || return 1
+  codesign --force --sign - --entitlements "$ENGINE/entitlements/ravine-helper.plist" "$ENGINE/zig-out/bin/ravine-helper" || return 1
+
+  manifest=$(mktemp "${TMPDIR:-/tmp}/ravine-executed-checks.XXXXXX") || return 1
+  RAVINE_TEMP_DIRS+=("$manifest")
+  rm -f "$manifest"
+  (
+    cd "$ENGINE" &&
+      RAVINE_CHECKS_MANIFEST="$manifest" \
+      RAVINE_ACCEPTANCE_BIN_DIR="$ENGINE/zig-out/bin" \
+      RAVINE_BASE_DISK="$base_disk" \
+      RAVINE_KERNEL="$kernel" \
+      RAVINE_LIBKRUN="$libkrun" \
+      RAVINE_GVPROXY="$gvproxy" \
+      "$zig" build acceptance
+  ) || return 1
+  if [ -f "$manifest" ]; then
+    node "$ROOT/tools/ci/verify-checks.mjs" --root "$ROOT" --manifest "$manifest" --manifest-scope engine/test/acceptance/acceptance_runner.zig
+  else
+    node "$ROOT/tools/ci/verify-checks.mjs" --root "$ROOT"
+  fi
+}
+
+acceptance() { step acceptance acceptance_check; }
 
 # Shared design definitions: generated HTML workbench and Swift files must match design/*.json.
 design_check() {
@@ -641,10 +706,10 @@ lychee_links() {
 links() { step links lychee_links; }
 
 part=${1:-all}
-[ $# -le 1 ] || die "usage: check.sh [deps|typecheck|tests|build|engine|app|plan|design|commits|links]"
+[ $# -le 1 ] || die "usage: check.sh [deps|typecheck|tests|build|engine|app|plan|design|commits|links|acceptance]"
 case "$part" in
   all) deps; typecheck; tests; build; engine; app; plan; design; commits; links ;;
-  deps | typecheck | tests | build | engine | app | plan | design | commits | links) "$part" ;;
-  *) die "unknown part '$part' (deps, typecheck, tests, build, engine, app, plan, design, commits or links)" ;;
+  deps | typecheck | tests | build | engine | app | plan | design | commits | links | acceptance) "$part" ;;
+  *) die "unknown part '$part' (deps, typecheck, tests, build, engine, app, plan, design, commits, links or acceptance)" ;;
 esac
 finish

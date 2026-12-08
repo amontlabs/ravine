@@ -80,8 +80,17 @@ public enum EpistemicClassifier {
     /// word that lines are missing, and a program inside never speaks in it.
     public static func classify(recordLine line: RecordLine) -> EpistemicKind {
         if line.is == .report || line.kind == .report || line.kind == agentSummaryOfOldRecords { return .report }
-        if line.kind == .gap { return .gap }
+        if Self.isGapKind(line.kind) { return .gap }
         return .fact
+    }
+
+    /// Record line kinds written by the recorder, disk tap, or count watchdog to mark missing
+    /// observations: never shown as ordinary facts (`B9`).
+    public static let diskGapKind = RecordLineKind.other("disk_gap")
+    public static let silenceKind = RecordLineKind.other("silence")
+
+    public static func isGapKind(_ kind: RecordLineKind) -> Bool {
+        kind == .gap || kind == diskGapKind || kind == silenceKind
     }
 
     /// The kind of an agent's summary of itself, which records of before protocol v2 may hold.

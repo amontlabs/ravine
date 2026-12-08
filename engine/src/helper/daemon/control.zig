@@ -88,6 +88,8 @@ pub const AttachSecret = struct {
     /// The text the computer sees in place of the value; plain text of at most `label_max`
     /// bytes, empty when none.
     placeholder: []const u8 = "",
+    /// The guest environment variable name to populate with the placeholder (B2); empty when none.
+    env_var: []const u8 = "",
 };
 
 pub const SecretId = struct { id: u64 };
@@ -96,6 +98,13 @@ pub const DetachSecret = struct {
     id: u64,
     /// The epoch the engine detaches it in; 0 when it names none.
     epoch: u64 = 0,
+};
+
+/// Registers a one-time run launch token with the helper's matcher (`procs.zig`, `B15`).
+pub const RegisterLaunch = struct {
+    run: u32,
+    name: []const u8,
+    token: []const u8,
 };
 
 /// What the engine asks a helper. The slices of a command point into the frame, which is wiped
@@ -113,9 +122,10 @@ pub const Command = union(enum) {
     /// folder `dest_dir`. The helper clones the checkpoint's disk, lays its deltas over it and
     /// scrubs it of logins, and only then names it `dest_dir/disk.raw`: a fork stopped part way
     /// leaves no disk there, and one asked again once made is answered `ok` and made once.
-    fork: struct { target_id: u64, dest_dir: []const u8 },
+    fork: struct { target_id: u64, dest_dir: []const u8, fork_id: u64 = 0 },
     open_port: struct { port_id: u64, link_url: []const u8 },
     close_port: struct { port_id: u64 },
+    register_launch: RegisterLaunch,
     stop: void,
     status: void,
     ping: void,
@@ -129,7 +139,7 @@ pub const Command = union(enum) {
     pub fn valid(cmd: *const Command) bool {
         return switch (cmd.*) {
             .apply_policy => |a| a.policy() != null,
-            .attach_secret => |a| a.id != 0 and a.value.len <= secrets.value_max and hostsValid(a.hosts) and labelValid(a.name) and labelValid(a.placeholder),
+            .attach_secret => |a| a.id != 0 and a.value.len <= secrets.value_max and hostsValid(a.hosts) and labelValid(a.name) and labelValid(a.placeholder) and envVarValid(a.env_var),
             .detach_secret => |s| s.id != 0,
             .wipe_secret => |s| s.id != 0,
             .fork => |f| f.dest_dir.len > 0 and f.dest_dir[0] == '/' and plainText(f.dest_dir),
@@ -138,6 +148,7 @@ pub const Command = union(enum) {
             .restore => |r| r.checkpoint_id != 0,
             .close_port => |k| k.port_id != 0,
             .open_port => |o| o.port_id != 0 and o.link_url.len > 0 and plainText(o.link_url),
+            .register_launch => |l| l.run != 0 and l.name.len > 0 and l.token.len > 0 and labelValid(l.name) and labelValid(l.token),
             .pause, .@"resume", .stop, .status, .ping, .lifeline => true,
         };
     }
@@ -152,6 +163,17 @@ fn hostsValid(hosts: []const []const u8) bool {
 /// A secret's name or placeholder: plain text, short.
 fn labelValid(s: []const u8) bool {
     return s.len <= label_max and plainText(s);
+}
+
+/// An optional guest environment variable name: empty, or POSIX uppercase identifier `[A-Z_][A-Z0-9_]*`.
+fn envVarValid(s: []const u8) bool {
+    if (s.len == 0) return true;
+    if (s.len > label_max) return false;
+    if (!(std.ascii.isUpper(s[0]) or s[0] == '_')) return false;
+    for (s) |b| {
+        if (!(std.ascii.isUpper(b) or std.ascii.isDigit(b) or b == '_')) return false;
+    }
+    return true;
 }
 
 fn plainText(s: []const u8) bool {
@@ -182,6 +204,8 @@ pub const Reply = union(enum) {
     link_requested: struct { url: []const u8 },
     /// A sign-in's callback port is done: taken or closed.
     port_finished: struct { port_id: u64 },
+    /// The helper paused the computer after a storage copy/flush fault (`B20f`).
+    paused_by_fault: void,
 };
 
 /// What serves a helper's commands.
@@ -282,6 +306,7 @@ pub const Session = struct {
                 if (h.connect_fn(h.ctx, k.port)) |conn| {
                     defer sys.close(conn);
                     s.sendDescriptor(fd, conn) catch return .failed;
+                    io.fdpass.waitPeerClose(fd, io.fdpass.peer_close_wait_ms);
                 } else {
                     s.send(fd, "x") catch return .failed;
                 }
@@ -292,6 +317,7 @@ pub const Session = struct {
                 if (given) |write_end| {
                     defer sys.close(write_end);
                     s.sendDescriptor(fd, write_end) catch return .failed;
+                    io.fdpass.waitPeerClose(fd, io.fdpass.peer_close_wait_ms);
                 } else {
                     s.send(fd, "x") catch return .failed;
                 }

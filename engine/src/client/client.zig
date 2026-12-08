@@ -702,7 +702,7 @@ fn snapshotOn(gpa: std.mem.Allocator, got: Answer) Error!Result(*Projection) {
             // The whole state comes in `state` messages, never as the answer to another read.
             .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts => error.ProtocolViolation,
             .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => error.ProtocolViolation,
-            .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
+            .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
         },
         .bytes => |bytes| {
             const out = try gpa.create(Projection);
@@ -755,8 +755,8 @@ noinline fn encodeRequestInto(buf: []u8, history: api.HistoryId, c: *const api.M
 }
 
 /// How many bytes of the stack `scrubStack` writes over: more than encoding and validating a call
-/// take.
-const scrub_size = 32 * 1024;
+/// take, including debug-build stack frames for `api.Request` and `input.validate`.
+const scrub_size = 64 * 1024;
 
 /// Writes zeros over the stack below its caller's frame, where encoding or validating a call ran.
 /// Copying a secret's value into the encoding passes it through the stack in a debug build, and
@@ -814,7 +814,7 @@ fn exportPart(reply: *const api.ReadReply) ?*const api.Chunk {
         },
         .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts => null,
         .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => null,
-        .record_query, .record_head, .record_verify, .receipts_list, .receipts_get, .refused => null,
+        .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .refused => null,
     };
 }
 
@@ -937,7 +937,7 @@ pub fn PageOf(comptime tag: std.meta.Tag(api.ReadReply)) type {
         .refused => @compileError("a refusal is no answer to a read"),
         .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => {},
         .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => {},
-        .record_verify, .receipts_list, .receipts_get, .receipts_export => {},
+        .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => {},
     }
     return @FieldType(api.ReadReply, @tagName(tag));
 }
@@ -955,7 +955,7 @@ pub fn replyAs(comptime tag: std.meta.Tag(api.ReadReply), r: *api.ReadReply) Rep
         .refused => .{ .refused = api.caseOf(api.ReadReply, "refused", r).* },
         inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
         inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
-        inline .record_verify, .receipts_list, .receipts_get, .receipts_export => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
+        inline .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
     };
 }
 
@@ -984,7 +984,7 @@ fn cursorOf(comptime tag: std.meta.Tag(api.ReadReply), c: *api.ReadCall) *?NextO
         .links_list_pending => &c.links.list_pending.after,
         .receipts_list => &c.receipts.list.after,
         .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .ports_list => @compileError("not a read answered a page at a time: " ++ @tagName(tag)),
-        .record_query, .record_head, .record_verify, .receipts_get, .receipts_export, .refused => @compileError("not a read answered a page at a time: " ++ @tagName(tag)),
+        .record_query, .record_head, .record_verify, .record_opinions, .receipts_get, .receipts_export, .refused => @compileError("not a read answered a page at a time: " ++ @tagName(tag)),
     };
 }
 
@@ -1123,6 +1123,67 @@ pub const RecordPages = struct {
             if (n <= before) return error.ProtocolViolation;
         }
         q.after_seq = n;
+        if (self.limit) |lim| q.limit = lim - @as(u32, @intCast(self.lines));
+        return .{ .ok = text };
+    }
+};
+
+/// The lines of a matcher opinions query, page after page, each page going on after the last
+/// 1-based line number of the one before, until EOF or the query's limit is reached.
+pub const OpinionsPages = struct {
+    reads: *ReadClient,
+    call: api.ReadCall,
+    limit: ?u32,
+    lines: u64 = 0,
+    pages: usize = 0,
+    ended: bool = false,
+    reply: ?*api.ReadReply = null,
+
+    pub fn init(reads: *ReadClient, query: api.OpinionsQuery) OpinionsPages {
+        return .{ .reads = reads, .call = .{ .record = .{ .opinions = query } }, .limit = query.limit };
+    }
+
+    pub fn deinit(self: *OpinionsPages) void {
+        self.release();
+    }
+
+    fn release(self: *OpinionsPages) void {
+        if (self.reply) |r| self.reads.gpa.destroy(r);
+        self.reply = null;
+    }
+
+    pub fn next(self: *OpinionsPages) Error!?Result([]const u8) {
+        self.release();
+        if (self.ended) return null;
+        if (self.pages == pages_max) return error.ProtocolViolation;
+        self.pages += 1;
+        const r = try self.reads.readReply(&self.call);
+        self.reply = r;
+        const page = switch (replyAs(.record_opinions, r)) {
+            .answer => |p| p,
+            .refused => |code| {
+                self.ended = true;
+                return .{ .refused = code };
+            },
+            .other => return error.ProtocolViolation,
+        };
+        const text = page.lines.slice();
+        self.lines += std.mem.count(u8, text, "\n");
+        const q = &self.call.record.opinions;
+        const n = page.next_seq orelse {
+            self.ended = true;
+            return .{ .ok = text };
+        };
+        if (self.limit) |lim| {
+            if (self.lines >= lim) {
+                self.ended = true;
+                return .{ .ok = text };
+            }
+        }
+        if (q.after_line) |before| {
+            if (n <= before) return error.ProtocolViolation;
+        }
+        q.after_line = n;
         if (self.limit) |lim| q.limit = lim - @as(u32, @intCast(self.lines));
         return .{ .ok = text };
     }
@@ -2046,7 +2107,7 @@ fn statusHistory(c: anytype) Error!api.HistoryId {
         .engine_status => api.caseOf(api.ReadReply, "engine_status", r).history,
         .refused, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => error.ProtocolViolation,
         .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => error.ProtocolViolation,
-        .record_verify, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
+        .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
     };
 }
 

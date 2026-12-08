@@ -1,23 +1,102 @@
 {
   "name": "Linux computers on your Mac",
-  "what": "Ravine creates and runs Linux computers on your Mac: Ubuntu for arm64, booted with a locked-down kernel Ravine builds and the computer cannot replace. Nothing from your Mac is shared into a computer; files move between your Mac and a computer only through an explicit channel you grant.",
+  "what": "Ravine creates and runs Linux computers on your Mac: Ubuntu for arm64, booted with a locked-down kernel Ravine builds and the computer cannot replace. Nothing from your Mac is shared into a computer. Explicit Mac-to-computer file import comes after MVP (`files-imported-from-your-mac`).",
   "needs": [
     "computers-are-peers",
     "device-not-shared",
     "one-kind-of-computer",
     "main-on-macos-first",
     "linux-vm-engine",
-    "network-stack",
+    "network-stack-v2",
     "engine-program-and-clients"
   ],
   "keeps": [
     "nothing-shared-from-your-device"
+  ],
+  "scenarios": [
+    {
+      "id": "vm-setup-prepares-base-disk-and-pins-ssh",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "helper",
+        "guest"
+      ],
+      "given": "An engine running HelperDriver with base Linux image preparation configured.",
+      "when": "A new Linux computer is set up from the pinned Ubuntu arm64 base image.",
+      "then": [
+        {
+          "id": "base-disk-cloned",
+          "check": "The computer gets its own private folder and copy-on-write disk cloned from the prepared base image."
+        },
+        {
+          "id": "ssh-host-key-pinned",
+          "check": "The base SSH identity and host key are pinned inside the computer folder."
+        }
+      ],
+      "at": "engine/src/drivers/helper_test.zig::setup with auto_prepare_base_image downloads, preps offline, clones disk, and pins SSH keys"
+    },
+    {
+      "id": "vm-boots-locked-down-without-host-shares",
+      "kind": "use",
+      "surfaces": [
+        "helper",
+        "guest"
+      ],
+      "given": "A libkrun machine configured with Ravine's locked-down kernel command line, root disk, network fd, vsock ports, and ring.",
+      "when": "The helper builds, runs, and tears down the VM through the krun wrapper.",
+      "then": [
+        {
+          "id": "locked-down-devices-only",
+          "check": "Only block, virtio-net, vsock, console, and ring devices are attached with lockdown=integrity and zero host-share devices."
+        },
+        {
+          "id": "clean-teardown",
+          "check": "Every handle and file descriptor is freed when the VM stops."
+        }
+      ],
+      "at": "engine/src/helper/daemon/krun.zig::a machine with every device builds, runs until its event loop fails, and frees all it made"
+    },
+    {
+      "id": "vm-never-reuses-surviving-computer-id-after-state-loss",
+      "kind": "failure",
+      "surfaces": [
+        "engine",
+        "helper"
+      ],
+      "given": "A surviving computer folder already exists on disk while engine state starts fresh after state loss.",
+      "when": "The restarted engine allocates an ID for a new computer.",
+      "contrast": "Setting up a computer on a clean data directory creates its private folder and unique ID cleanly.",
+      "then": [
+        {
+          "id": "surviving-id-skipped",
+          "check": "The engine advances past existing computer IDs on disk instead of overwriting a surviving computer."
+        }
+      ],
+      "at": "engine/test/persistence_test.zig::B20a: fresh start after engine state loss never reuses surviving computer IDs on disk"
+    },
+    {
+      "id": "vm-refuses-invalid-krun-configuration",
+      "kind": "failure",
+      "surfaces": [
+        "helper"
+      ],
+      "given": "A libkrun configuration with invalid parameters and an open network file descriptor.",
+      "when": "The helper attempts to build the VM.",
+      "contrast": "A valid VM configuration builds and passes its descriptors cleanly to libkrun.",
+      "then": [
+        {
+          "id": "refused-before-boot",
+          "check": "The build fails before calling into libkrun and closes the network descriptor without leaking resources."
+        }
+      ],
+      "at": "engine/src/helper/daemon/krun.zig::a configuration libkrun cannot take is refused before any call, its descriptor closed"
+    }
   ],
   "suggest": {
     "verdict": "take",
     "why": "Linux computers on Apple Silicon are verified on polarzero's Mac (30 November 2026): Zig helper on libkrun, Ravine's initrd-free Linux 6.12 kernel, Docker and systemd working, idle memory returned, and the sealed network stack verified."
   },
   "verdict": "take",
-  "started": "2026-12-03",
-  "built": "2026-12-03"
+  "built": "2026-12-08"
 }

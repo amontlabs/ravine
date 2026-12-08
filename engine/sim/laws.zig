@@ -137,9 +137,13 @@ pub const bounds = struct {
     /// takes its save then does its work, and a bound callback port then opens its link, so
     /// each operation under way needs at most two.
     pub const drain_answers: usize = 2 * limits.operations;
-    /// Ticks of the clock until no link is pending: the jump past the links' time, then one per
-    /// `link_expiries_per_tick` links still due.
-    pub const expiry_ticks: usize = (limits.links + limits.link_expiries_per_tick - 1) / limits.link_expiries_per_tick + 1;
+    /// Ticks of the clock until no link is pending and no due one-shot port is still open: each
+    /// tick expires up to `link_expiries_per_tick` links and starts closing up to
+    /// `effects_per_input_max` due one-shot ports.
+    pub const expiry_ticks: usize = @max(
+        (limits.links + limits.link_expiries_per_tick - 1) / limits.link_expiries_per_tick,
+        (limits.ports + limits.effects_per_input_max - 1) / limits.effects_per_input_max,
+    ) + 1;
     /// Reads of the ring until a client holds the last event: a start from the whole state, then
     /// reads that each hand out at least one whole input.
     pub const follow_reads: usize = limits.events / (limits.read_events_max - limits.events_per_input_max + 1) + 2;
@@ -2516,11 +2520,8 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
             .ports_open => return false,
         },
         .not_supported_in_mvp => switch (call.*) {
-            // A kind of port the engine does not open yet.
-            .ports_open => |a| return switch (a.kind) {
-                .oneshot_callback => false,
-                .forward => true,
-            },
+            // Manual `ports.open` waits for `ports-reached-from-your-mac` after MVP (B13).
+            .ports_open => return true,
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => return false,
             .network_set_mode, .network_allow_host, .network_revoke_host, .secrets_add, .secrets_attach, .secrets_detach => return false,
             .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => return false,
@@ -2581,6 +2582,7 @@ const Change = struct {
     /// Of the checkpoint reached: whether it was just taken, and the label it was asked for with.
     checkpoint_taken: bool = false,
     checkpoint_label: ?api.Label = null,
+    checkpoint_trigger: ?api.CheckpointTrigger = null,
     network_mode: ?api.NetworkMode = null,
     host_allowed: ?*const api.Host = null,
     host_revoked: ?*const api.Host = null,
@@ -3126,7 +3128,7 @@ fn tells(t: *const Transition, c: *const Change) bool {
         if (c.checkpoint) |checkpoint| {
             // A fork that has no checkpoint of its own yet is at the one it was made from.
             const parent: ?ids.CheckpointId = if (rowOf(&t.before.computers, computer)) |was| was.last_checkpoint orelse was.parent_checkpoint else null;
-            told.next(.{ .computer_checkpoint = .{ .computer = computer, .checkpoint = checkpoint, .parent = parent, .taken = c.checkpoint_taken, .label = c.checkpoint_label } });
+            told.next(.{ .computer_checkpoint = .{ .computer = computer, .checkpoint = checkpoint, .parent = parent, .taken = c.checkpoint_taken, .label = c.checkpoint_label, .trigger = c.checkpoint_trigger } });
         }
         if (c.network_mode) |mode| told.next(.{ .network_mode = .{ .computer = computer, .mode = mode } });
     }
@@ -3530,6 +3532,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 c.computer = w.computer;
                 c.checkpoint = w.save.checkpoint;
                 c.checkpoint_taken = true;
+                c.checkpoint_trigger = .before_restore;
                 // A computer that ran comes back from the swap under a helper of its own, of a
                 // generation never given out; it takes it once the swap ran.
                 if (w.before == .running or w.before == .paused) {
@@ -3544,6 +3547,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 c.computer = w.computer;
                 c.checkpoint = save.checkpoint;
                 c.checkpoint_taken = true;
+                c.checkpoint_trigger = .before_drop;
             },
             // Asked again once its wait passed.
             .set_mode => |*w| waits(&w.retry, before.awake_ns),
@@ -3684,6 +3688,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 c.checkpoint = w.checkpoint;
                 c.checkpoint_taken = true;
                 c.checkpoint_label = w.label;
+                c.checkpoint_trigger = .asked;
             } else c.checkpoint_failed = w.checkpoint;
         },
         // The link left its table when it was approved.
@@ -4366,10 +4371,15 @@ pub fn reachFor(fault: Planted, b: *Bench) Bench.Error!void {
             _ = try b.call(.{ .checkpoints_fork = .{ .computer = computer, .checkpoint = ids.make(ids.CheckpointId, 1), .name = fork_name } });
             const fork = b.state.computers.items[1].id;
             try b.drive(.ok);
-            // The fork ran with a port, was stopped, and is dropped: its save, then its drop.
+            // The fork ran with a callback port, was stopped, and is dropped: its save, then its drop.
             _ = try b.call(.{ .computers_start = .{ .computer = fork } });
             try b.drive(.ok);
-            _ = try b.call(.{ .ports_open = .{ .computer = fork, .guest_port = 3000, .kind = .oneshot_callback } });
+            const cb_url = api.Url.init("https://example.com/auth?redirect_uri=http://127.0.0.1:3000/cb") catch |err| switch (err) {
+                error.TooLong => return error.InvalidInput,
+            };
+            try b.observe(.{ .link_requested = .{ .computer = fork, .helper_gen = 1, .url = cb_url } });
+            _ = try b.call(.{ .links_approve = .{ .link = b.state.links.items[0].id } });
+            try b.drive(.ok);
             try b.drive(.ok);
             _ = try b.call(.{ .computers_stop = .{ .computer = fork } });
             try b.drive(.ok);
@@ -4410,7 +4420,12 @@ pub fn reachFor(fault: Planted, b: *Bench) Bench.Error!void {
             const computer = try setUp(b, name);
             _ = try b.call(.{ .computers_start = .{ .computer = computer } });
             try b.drive(.ok);
-            _ = try b.call(.{ .ports_open = .{ .computer = computer, .guest_port = 3000, .kind = .oneshot_callback } });
+            const cb_url = api.Url.init("https://example.com/auth?redirect_uri=http://127.0.0.1:3000/cb") catch |err| switch (err) {
+                error.TooLong => return error.InvalidInput,
+            };
+            try b.observe(.{ .link_requested = .{ .computer = computer, .helper_gen = 1, .url = cb_url } });
+            _ = try b.call(.{ .links_approve = .{ .link = b.state.links.items[0].id } });
+            try b.drive(.ok);
             try b.drive(.ok);
         },
         // A stop of a computer that is stopped: the table refuses it.
@@ -4713,12 +4728,13 @@ fn startWork(b: *Bench, work: WorkKind) !void {
             try b.tick(b.state.awake_ns + limits.link_ttl_ns);
             break :blk reply;
         },
-        .open_port => try b.call(.{ .ports_open = .{ .computer = try running(b, name), .guest_port = 3000, .kind = .oneshot_callback } }),
+        .open_port => return error.TestUnexpectedResult,
         .close_port => blk: {
-            const computer = try running(b, name);
-            const opened = try acceptedOf(try b.call(.{ .ports_open = .{ .computer = computer, .guest_port = 3000, .kind = .oneshot_callback } }));
+            const computer = try setUp(b, name);
+            const opened = try acceptedOf(try b.call(.{ .links_approve = .{ .link = try linkOf(b, computer, 3000) } }));
             try b.drive(.ok);
-            break :blk try b.call(.{ .ports_close = .{ .port = opened.port.port } });
+            try b.drive(.ok);
+            break :blk try b.call(.{ .ports_close = .{ .port = opened.link_callback.port } });
         },
     };
     _ = try acceptedOf(started);
@@ -4761,6 +4777,7 @@ test "every work ends as it says, done and failed, and the state the other answe
     const answers = [_]core.effects.DriverOutcome{ .ok, .{ .failed = .failed } };
     var ended: usize = 0;
     for (std.enums.values(WorkKind)) |work| {
+        if (work == .open_port) continue;
         for (answers, 0..) |answer, i| {
             var b = try Bench.init(gpa);
             defer b.deinit();
@@ -4800,7 +4817,7 @@ test "every work ends as it says, done and failed, and the state the other answe
             try expectDetail(notAs(.last_event), holds(law, &b.transition()));
         }
     }
-    try testing.expectEqual(@as(usize, 30), ended);
+    try testing.expectEqual(@as(usize, 28), ended);
 }
 
 /// Runs a short history on `b` after which `kind` is accepted, and gives the call. `second`
@@ -4884,14 +4901,13 @@ fn acceptedCall(b: *Bench, kind: CallKind, second: bool) !?input.Call {
         .checkpoints_restore => return .{ .checkpoints_restore = .{ .computer = computer, .checkpoint = try checkpointOf(b, computer) } },
         .checkpoints_fork => return .{ .checkpoints_fork = .{ .computer = computer, .checkpoint = try checkpointOf(b, computer), .name = try api.ComputerName.init("fork") } },
         .links_deny => return .{ .links_deny = .{ .link = try linkOf(b, computer, null) } },
-        // A port forwards only into a computer that runs.
-        .ports_open, .ports_close => {
-            _ = try acceptedOf(try b.call(.{ .computers_start = .{ .computer = computer } }));
+        // Manual `ports.open` is not supported in MVP (B13); callback ports open via `links.approve`.
+        .ports_open => return null,
+        .ports_close => {
+            const opened = try acceptedOf(try b.call(.{ .links_approve = .{ .link = try linkOf(b, computer, 3000) } }));
             try b.drive(.ok);
-            if (kind == .ports_open) return .{ .ports_open = .{ .computer = computer, .guest_port = 3000, .kind = .oneshot_callback } };
-            const opened = try acceptedOf(try b.call(.{ .ports_open = .{ .computer = computer, .guest_port = 3000, .kind = .oneshot_callback } }));
             try b.drive(.ok);
-            return .{ .ports_close = .{ .port = opened.port.port } };
+            return .{ .ports_close = .{ .port = opened.link_callback.port } };
         },
         .computers_setup, .network_allow_host, .network_revoke_host, .secrets_add, .links_approve => return error.TestUnexpectedResult,
     }
@@ -4956,8 +4972,9 @@ test "every call is accepted as its call decides, in every way a call is accepte
             try expectDetail(notAs(.operations), holds(law, &b.transition()));
         }
     }
-    try testing.expectEqual(@as(usize, 23), accepted_calls);
+    try testing.expectEqual(@as(usize, 22), accepted_calls);
     for (std.enums.values(std.meta.Tag(api.Accepted))) |way| {
+        if (way == .port) continue;
         if (ways.get(way) == 0) {
             std.debug.print("never accepted as: {s}\n", .{@tagName(way)});
             return error.TestUnexpectedResult;

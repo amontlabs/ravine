@@ -16,6 +16,7 @@ plan/
   words.json            the words
   principles.json       the principles
   properties.json       the properties of the whole product
+  scenarios.json        whole-stage end-to-end journeys (optional)
   decisions/            the decisions about the whole product
     <id>.json
     <id>.md             the notes of that decision, optional
@@ -144,8 +145,9 @@ verdict sets it. The word then has the meaning that decision gives it.
 - When the owner says yes to part of an entry, split the entry first. One entry holds the part the
   owner agreed to, and is taken. The other holds the rest, and keeps no verdict.
 - A verdict is for the text the owner saw. When you change the question, answer, name,
-  description, `replaces`, `sets` or `removes` of an entry that has a verdict, remove the verdict
-  in the same edit, so that the owner answers the new text.
+  description, `replaces`, `sets`, `removes` or ruled `scenarios` fields of an entry that has a
+  verdict, remove the verdict in the same edit, so that the owner answers the new text. Updating
+  only a scenario's `at` link after taking a feature keeps the verdict.
 
 ## Changing what was taken
 
@@ -180,8 +182,13 @@ and a feature when it is built. A replaced decision still counts as done.
   that only when the feature is taken, everything it needs is done, and the day is not later than
   `built`.
 - A feature is built when `built` holds the date. The check accepts that only when the feature is
-  taken, everything it needs is done, and each property it added has an `at` that names an
-  existing file. `built` does not need `started`.
+  taken, everything it needs is done, each property it added has an `at` that names an existing
+  file (or `<file>::<test-name>`), and when `scenarios` are present (or once
+  `feature-contracts-and-scenarios` is taken, or under `plan check --strict-contracts`), every
+  `keeps` property has an `at`, the feature has at least one `use` and one `failure` scenario
+  (each `failure` with a non-vacuous `contrast`), and every scenario names its check in `at` as
+  `<repo-file>::<test-name>`. Stage scenarios in `plan/scenarios.json` require `at` once every
+  feature in `covers` is `built`. `built` does not need `started`.
 - Whoever starts the build of a feature writes `started` by hand, and whoever finishes it writes
   `built` by hand. The one command that touches either is `plan drop`: only a taken feature holds
   `started`, so on a feature being built it removes `started` in the same write as the verdict, and
@@ -248,7 +255,9 @@ Keys are written in this order. A key in brackets is optional: when it has no va
 | Principle | `id`, `says`, `asks`, [`known_as`], [`why`] |
 | Property | `id`, `says`, `kind`, [`from`], `check`, [`at`] |
 | Decision | `asks`, [`answer`], [`needs`], [`replaces`], [`sets`], [`removes`], [`adds`], [`suggest`], [`suggested_in`], [`verdict`], [`by`], [`replaced_by`] |
-| Feature | `name`, `what`, [`needs`], [`sets`], [`removes`], [`adds`], [`keeps`], [`surfaces`], [`suggest`], [`suggested_in`], [`verdict`], [`by`], [`started`], [`built`] |
+| Feature | `name`, `what`, [`needs`], [`sets`], [`removes`], [`adds`], [`keeps`], [`surfaces`], [`scenarios`], [`suggest`], [`suggested_in`], [`verdict`], [`by`], [`started`], [`built`] |
+| Scenario | `id`, `kind`, `surfaces`, `given`, `when`, [`contrast`], `then`, [`at`] |
+| Stage scenario (`plan/scenarios.json`) | `id`, `stage`, `kind`, `surfaces`, `covers`, `given`, `when`, [`contrast`], `then`, [`at`] |
 
 - `not`: the words not to write when you mean this word. A writer would naturally reach for them,
   and they would be wrong there. No check looks for them, so a listed word keeps its everyday
@@ -261,7 +270,14 @@ Keys are written in this order. A key in brackets is optional: when it has no va
   `live check`, `benchmark`, `test`, `assertion`. `bounded exhaustive test` is a test that runs the
   real code on every possible sequence of calls up to a length.
 - `surfaces`: where the feature shows, as `{ "app", "cli" }`: its place in the app and its
-  command.
+  command. On a scenario, a list of surfaces exercised (`app`, `cli`, `engine`, `helper`, `guest`,
+  `boundary`).
+- `scenarios`: concrete end-to-end journeys a feature must satisfy. Each scenario has a globally
+  unique `id`, `kind` (`use` or `failure`), `surfaces`, `given`, `when`, `contrast` (required for
+  `failure` to prove the check is not vacuous), `then` (a non-empty list of `{ "id", "check" }`
+  clauses with unique ids), and `at` (`<repo-file>::<test-name>`, populated by the builder and
+  verified by `tools/ci/verify-checks.mjs`). Stage scenarios in `plan/scenarios.json` add `stage`
+  and `covers` (feature ids).
 - `suggest`: what is recommended to the owner, as `{ "verdict", "why" }`. A recommended answer to
   a decision goes in `answer`.
 - `suggested_in`: the number of the visitor's suggestion the entry came from.
@@ -282,7 +298,7 @@ These keys hold ids of other items, or paths. The check refuses an id that does 
 | `adds` | a taken decision or feature | statements | The statements in force that its take wrote into the lists. |
 | `keeps` | a feature | properties | The properties it must not break. |
 | `from` | a property | one principle | The principle the property follows from. The check notes a property that has none. |
-| `at` | a property | paths of files | The files of its checks, once they exist. Ravine promises a property in public only when its checks pass. |
+| `at` | a property or scenario | repository paths or `<file>::<test-name>` | The files or named tests proving it (`<file>::<test-name>` is required on scenarios). `tools/ci/verify-checks.mjs` verifies that every named test exists uncommented and, with a manifest, that every clause ran and passed. Ravine promises a property in public only when its checks pass. |
 
 ### States
 
@@ -314,4 +330,4 @@ Building, or Planned; properties show as Checked or Not yet; and decisions show 
 | `plan show <id>` | Prints one entry or one statement, with what it links to and what applies to it. This is the brief for whoever works on it. With the id of a part, it prints what is next in that part. |
 | `plan take <id> [--by agents]` | Writes the owner's yes, which also confirms an entry the agents took; with `--by agents`, the agents' yes (commit `docs(plan): agents take <id>`), refused on an entry the owner ruled on and on one that sets statements. |
 | `plan drop <id> [--by agents]` | Writes the owner's no, which also confirms an entry the agents dropped; with `--by agents`, the agents' no (commit `docs(plan): agents drop <id>`), refused on an entry the owner ruled on and on one that sets, removes or adds statements. |
-| `plan check` | Checks that the plan's files fit together. The merge gate and the site's build run it. |
+| `plan check [--strict-contracts]` | Checks that the plan's files fit together. The merge gate and the site's build run it (`--strict-contracts` enforces feature scenarios and kept-property checks on every built feature). |

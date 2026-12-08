@@ -45,6 +45,7 @@ struct EngineLauncherTests {
         func recordEntries(_ query: RecordQuery) throws(RavineError) -> [RecordEntry] { [] }
         func recordHead(computer: UInt64?) throws(RavineError) -> RecordHead { throw .failed(.notSupportedInMvp, message: "stub") }
         func recordVerify(computer: UInt64?) throws(RavineError) -> RecordVerify { throw .failed(.notSupportedInMvp, message: "stub") }
+        func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> [MatcherOpinion] { [] }
         func receiptsList(computer: UInt64, sinceNs: Int64?, untilNs: Int64?) throws(RavineError) -> [ReceiptSummary] { [] }
         func receiptsGet(receipt: UInt64) throws(RavineError) -> ReceiptDetail { throw .failed(.notSupportedInMvp, message: "stub") }
         func receiptsGetBetween(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> ReceiptDetail { throw .failed(.notSupportedInMvp, message: "stub") }

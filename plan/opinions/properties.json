@@ -5,6 +5,13 @@
     "kind": "safety",
     "check": [
       "types"
+    ],
+    "at": [
+      "engine/src/helper/runner/managed_record.zig::B15: Opinions.catchUp writes both FactOpinion and ReportOpinion lines without mutating record",
+      "engine/src/helper/runner/runner_test.zig::the matcher's opinions are kept in the computer's folder, outside the record, and a helper with no engine runs",
+      "engine/src/helper/runner/runner_test.zig::B15: register_launch and boundary connection facts feed Matcher and persist opinions",
+      "engine/test/record_reads_test.zig::B15: record.opinions reads opinions.jsonl across pages, respects after_line and limit, and refuses leaked secrets",
+      "engine/test/command_test.zig::B15: ravine record opinions reads matcher opinions in text and JSONL without mutating the record"
     ]
   },
   {

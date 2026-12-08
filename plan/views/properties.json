@@ -7,8 +7,10 @@
       "test"
     ],
     "at": [
-      "app/Tests/RavineAppTests/EpistemicTests.swift",
-      "app/Tests/RavineE2ETests/MockEngineTests.swift"
+      "app/Tests/RavineAppTests/EpistemicTests.swift::onlyAFactIsShownAsAFact",
+      "app/Tests/RavineAppTests/UIContractParityTests.swift::epistemicClassifierMarksGapDiskGapAndSilenceAsGaps",
+      "app/Tests/RavineE2ETests/MockEngineTests.swift::recordReceiptsAndExports",
+      "engine/test/command_test.zig::reports and gaps, read live, are marked, wrapped and escaped; a damaged record fails its check"
     ]
   }
 ]

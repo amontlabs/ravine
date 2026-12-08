@@ -1,6 +1,6 @@
 {
   "name": "Model calls in the record",
-  "what": "Each model call is in the record with wire transmission, timing, answering model, effort and speed, token counts with cache reads and writes, provider plan-limit headers, and tool calls in the provider's reply recorded as facts, while request contents written inside the computer (user turns, system prompt and tool results) are kept apart as the program's unverified account, grouped into turns and conversations. Hidden reasoning is never opened; the record says that it passed and its size. Unparseable requests to a model host fail closed. For a program whose traffic cannot be read, the record still has the hosts, sizes and timing.",
+  "what": "Each model call is in the record with wire transmission, timing, answering model, effort and speed, token counts with cache reads and writes, provider plan-limit headers, and tool calls in the provider's reply recorded as facts, while the program's request account (turn counts, tool-result ids and sizes, and conversation tags) is kept apart as unverified reports, grouped into turns and conversations. Full conversation text comes after MVP (`conversation-text-kept`). Hidden reasoning is never opened; the record says that it passed and its size. Unparseable requests to a model host fail closed. For a program whose traffic cannot be read, the record still has the hosts, sizes and timing.",
   "needs": [
     "model-traffic-read",
     "record-of-a-computer",
@@ -9,13 +9,89 @@
     "hook-is-a-report"
   ],
   "keeps": [
-    "report-never-stored-as-fact"
+    "report-never-stored-as-fact",
+    "record-shows-what-was-sent"
+  ],
+  "scenarios": [
+    {
+      "id": "model-calls-decoded-across-json-sse-and-ws",
+      "kind": "use",
+      "surfaces": [
+        "helper",
+        "boundary"
+      ],
+      "given": "Model provider replies framed as JSON, Server-Sent Events, and WebSocket messages.",
+      "when": "The decoders adapter streams each reply into boundary facts.",
+      "then": [
+        {
+          "id": "facts-consistent-across-framings",
+          "check": "Answering model, token counts, and tool calls decode identically across JSON, SSE, and WebSocket framings."
+        }
+      ],
+      "at": "engine/src/helper/adapters/decoders_adapter.zig::a reply is read as JSON, as events and as WebSocket messages"
+    },
+    {
+      "id": "model-calls-rendered-from-one-fact-per-line-schema-in-app",
+      "kind": "use",
+      "surfaces": [
+        "app",
+        "boundary"
+      ],
+      "given": "Boundary-emitted one-fact-per-line model_call and tool_call record lines.",
+      "when": "TrafficLensView groups the lines into conversations and requests.",
+      "then": [
+        {
+          "id": "model-tokens-and-tools-populated",
+          "check": "Model name, provider host, input and output token counts, and tool call names render accurately."
+        }
+      ],
+      "at": "app/Tests/RavineAppTests/UIContractParityTests.swift::trafficLensParsesRealBoundaryOneFactPerLineModelAndToolCalls"
+    },
+    {
+      "id": "model-calls-keep-program-account-apart-from-facts",
+      "kind": "failure",
+      "surfaces": [
+        "helper",
+        "boundary"
+      ],
+      "given": "Boundary model lines mixing provider facts, tool_call entries, and program.* request account lines.",
+      "when": "managed_record classifies each line for the recorder.",
+      "contrast": "Provider-side model metadata and tool_call lines land as outside model_call and tool_call facts.",
+      "then": [
+        {
+          "id": "program-account-is-report",
+          "check": "Every program.* line routes as an unverified program_account report and never as a fact."
+        },
+        {
+          "id": "tool-calls-classified",
+          "check": "Tool calls from provider replies classify under kind tool_call."
+        }
+      ],
+      "at": "engine/src/helper/runner/managed_record.zig::B6 and B7: program.* accounts route as reports and tool_call facts classify as tool_call"
+    },
+    {
+      "id": "model-calls-fail-closed-on-unparseable-request",
+      "kind": "failure",
+      "surfaces": [
+        "helper",
+        "boundary"
+      ],
+      "given": "A computer in open mode sending malformed JSON to a model API endpoint.",
+      "when": "The boundary decoder parses the request before forwarding.",
+      "contrast": "A well-formed model request is decoded and forwarded to the provider.",
+      "then": [
+        {
+          "id": "unreadable-request-refused",
+          "check": "Zero bytes reach the upstream host and the boundary records model-call-not-read."
+        }
+      ],
+      "at": "engine/src/helper/boundary/relay.zig::B20h: an open computer's unparseable model request fails closed before reaching the host"
+    }
   ],
   "suggest": {
     "verdict": "take",
     "why": "It records why an agent acted and what tool results came back, from outside the computer rather than from the agent program's own log."
   },
   "verdict": "take",
-  "started": "2026-12-03",
-  "built": "2026-12-03"
+  "built": "2026-12-08"
 }

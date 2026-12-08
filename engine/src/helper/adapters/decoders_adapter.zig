@@ -61,10 +61,12 @@ pub const Adapter = struct {
     }
 
     fn accountOf(_: *anyopaque, host: []const u8, credential: []const u8) ?[]const u8 {
-        // A ChatGPT sign-in's token is sent to OpenAI's hosts alone: on any other host a token
-        // that reads as one names no sign-in of this computer.
-        if (!isOpenAiHost(host)) return null;
-        return chatgptAccount(credential, &account_buf);
+        // Each provider's subscription sign-in token is accepted strictly on that provider's own
+        // hosts (`foreign-credential-on-a-secret-host`, B5).
+        if (isOpenAiHost(host)) return chatgptAccount(credential, &account_buf);
+        if (isAnthropicHost(host)) return anthropicAccount(credential, &account_buf);
+        if (isGeminiHost(host)) return geminiAccount(credential, &account_buf);
+        return null;
     }
 };
 
@@ -276,8 +278,23 @@ fn tokenOf(credential: []const u8) []const u8 {
 /// Whether `host` is one of OpenAI's, where a ChatGPT sign-in's token goes: `openai.com`,
 /// `chatgpt.com` and the names under them, in any case, with or without the final dot.
 pub fn isOpenAiHost(host: []const u8) bool {
+    return hostInDomains(host, &.{ "openai.com", "chatgpt.com" });
+}
+
+/// Whether `host` is one of Anthropic's (`anthropic.com` and its subdomains).
+pub fn isAnthropicHost(host: []const u8) bool {
+    return hostInDomains(host, &.{"anthropic.com"});
+}
+
+/// Whether `host` is Google's Gemini API host (`generativelanguage.googleapis.com`).
+pub fn isGeminiHost(host: []const u8) bool {
     const h = if (std.mem.endsWith(u8, host, ".")) host[0 .. host.len - 1] else host;
-    for ([_][]const u8{ "openai.com", "chatgpt.com" }) |domain| {
+    return std.ascii.eqlIgnoreCase(h, "generativelanguage.googleapis.com");
+}
+
+fn hostInDomains(host: []const u8, domains: []const []const u8) bool {
+    const h = if (std.mem.endsWith(u8, host, ".")) host[0 .. host.len - 1] else host;
+    for (domains) |domain| {
         if (std.ascii.eqlIgnoreCase(h, domain)) return true;
         if (h.len > domain.len + 1 and h[h.len - domain.len - 1] == '.' and std.ascii.eqlIgnoreCase(h[h.len - domain.len ..], domain)) return true;
     }
@@ -399,7 +416,9 @@ fn signedHeader(json_text: []const u8) bool {
 /// token made up or changed inside the computer to name this computer's account fails there
 /// (401) and carries nothing out, and a real token of another account carries that account's
 /// id, signed, which matches no sign-in of this computer and is refused at the boundary.
-pub fn chatgptAccount(credential: []const u8, out: *[account_max]u8) ?[]const u8 {
+/// Decodes and validates a signed JWT's payload into `json_buf` under the strict rules shared
+/// across all providers (three canonical base64url segments, signed `alg != none`, valid UTF-8).
+fn jwtPayload(credential: []const u8, json_buf: *[token_max]u8) ?[]const u8 {
     const token = tokenOf(credential);
     if (token.len == 0 or token.len > token_max) return null;
     if (std.mem.count(u8, token, ".") != 2) return null;
@@ -408,13 +427,148 @@ pub fn chatgptAccount(credential: []const u8, out: *[account_max]u8) ?[]const u8
     const payload_seg = parts.next() orelse return null;
     const signature_seg = parts.next() orelse return null;
     if (!canonicalB64(signature_seg)) return null;
-    var json_buf: [token_max]u8 = undefined;
-    const header = decodeSegment(header_seg, &json_buf) orelse return null;
+    const header = decodeSegment(header_seg, json_buf) orelse return null;
     if (!std.unicode.utf8ValidateSlice(header) or !signedHeader(header)) return null;
-    const payload = decodeSegment(payload_seg, &json_buf) orelse return null;
+    const payload = decodeSegment(payload_seg, json_buf) orelse return null;
     if (!std.unicode.utf8ValidateSlice(payload)) return null;
+    return payload;
+}
+
+const AnthropicClaimKey = enum { unknown, org_uuid, account_uuid };
+
+const AnthropicClaimReader = struct {
+    w: Walker = undefined,
+    id: [account_max]u8 = undefined,
+    len: usize = 0,
+    taking: bool = false,
+    found: u32 = 0,
+    refused: bool = false,
+
+    const Walker = walk.Walker(AnthropicClaimKey, AnthropicClaimReader);
+
+    pub fn value(self: *AnthropicClaimReader, w: *Walker, v: walk.Value) void {
+        if (!walk.is(AnthropicClaimKey, w.path(), &.{.org_uuid}) and !walk.is(AnthropicClaimKey, w.path(), &.{.account_uuid})) return;
+        if (w.depth != 1) {
+            if (v.carries()) self.refused = true;
+            return;
+        }
+        switch (v) {
+            .string => |piece| {
+                if (!self.taking) {
+                    self.taking = true;
+                    self.found += 1;
+                    self.len = 0;
+                }
+                if (piece.bytes.len > account_max - self.len) {
+                    self.refused = true;
+                } else {
+                    @memcpy(self.id[self.len..][0..piece.bytes.len], piece.bytes);
+                    self.len += piece.bytes.len;
+                }
+                if (piece.last) self.taking = false;
+            },
+            .begin, .number, .bool => self.refused = true,
+            .end, .null => {},
+        }
+    }
+
+    pub fn raw(_: *AnthropicClaimReader, _: []const u8) void {}
+
+    pub fn twice(self: *AnthropicClaimReader, key: AnthropicClaimKey) void {
+        switch (key) {
+            .unknown => {},
+            .org_uuid, .account_uuid => self.refused = true,
+        }
+    }
+};
+
+const GeminiClaimKey = enum { unknown, sub };
+
+const GeminiClaimReader = struct {
+    w: Walker = undefined,
+    id: [account_max]u8 = undefined,
+    len: usize = 0,
+    taking: bool = false,
+    found: u32 = 0,
+    refused: bool = false,
+
+    const Walker = walk.Walker(GeminiClaimKey, GeminiClaimReader);
+
+    pub fn value(self: *GeminiClaimReader, w: *Walker, v: walk.Value) void {
+        if (!walk.is(GeminiClaimKey, w.path(), &.{.sub})) return;
+        if (w.depth != 1) {
+            if (v.carries()) self.refused = true;
+            return;
+        }
+        switch (v) {
+            .string => |piece| {
+                if (!self.taking) {
+                    self.taking = true;
+                    self.found += 1;
+                    self.len = 0;
+                }
+                if (piece.bytes.len > account_max - self.len) {
+                    self.refused = true;
+                } else {
+                    @memcpy(self.id[self.len..][0..piece.bytes.len], piece.bytes);
+                    self.len += piece.bytes.len;
+                }
+                if (piece.last) self.taking = false;
+            },
+            .begin, .number, .bool => self.refused = true,
+            .end, .null => {},
+        }
+    }
+
+    pub fn raw(_: *GeminiClaimReader, _: []const u8) void {}
+
+    pub fn twice(self: *GeminiClaimReader, key: GeminiClaimKey) void {
+        switch (key) {
+            .unknown => {},
+            .sub => self.refused = true,
+        }
+    }
+};
+
+pub fn chatgptAccount(credential: []const u8, out: *[account_max]u8) ?[]const u8 {
+    var json_buf: [token_max]u8 = undefined;
+    const payload = jwtPayload(credential, &json_buf) orelse return null;
     var claims: ClaimReader = .{};
     claims.w = ClaimReader.Walker.init(&claims);
+    claims.w.feed(payload) catch |err| switch (err) {
+        error.Syntax, error.TooDeep, error.NumberTooLong => return null,
+    };
+    claims.w.finish() catch |err| switch (err) {
+        error.Syntax, error.TooDeep, error.NumberTooLong => return null,
+    };
+    if (claims.refused or claims.found != 1 or claims.taking or claims.len == 0) return null;
+    if (claims.w.loneHalves() > 0) return null;
+    @memcpy(out[0..claims.len], claims.id[0..claims.len]);
+    return out[0..claims.len];
+}
+
+pub fn anthropicAccount(credential: []const u8, out: *[account_max]u8) ?[]const u8 {
+    var json_buf: [token_max]u8 = undefined;
+    const payload = jwtPayload(credential, &json_buf) orelse return null;
+    var claims: AnthropicClaimReader = .{};
+    claims.w = AnthropicClaimReader.Walker.init(&claims);
+    claims.w.feed(payload) catch |err| switch (err) {
+        error.Syntax, error.TooDeep, error.NumberTooLong => return null,
+    };
+    claims.w.finish() catch |err| switch (err) {
+        error.Syntax, error.TooDeep, error.NumberTooLong => return null,
+    };
+    if (claims.refused or claims.found != 1 or claims.taking or claims.len == 0) return null;
+    if (claims.w.loneHalves() > 0) return null;
+    @memcpy(out[0..claims.len], claims.id[0..claims.len]);
+    return out[0..claims.len];
+}
+
+pub fn geminiAccount(credential: []const u8, out: *[account_max]u8) ?[]const u8 {
+    var json_buf: [token_max]u8 = undefined;
+    const payload = jwtPayload(credential, &json_buf) orelse return null;
+    var claims: GeminiClaimReader = .{};
+    claims.w = GeminiClaimReader.Walker.init(&claims);
     claims.w.feed(payload) catch |err| switch (err) {
         error.Syntax, error.TooDeep, error.NumberTooLong => return null,
     };
@@ -841,4 +995,24 @@ test "a line at the sink's longest, of characters and backslashes, reaches the r
         else => return error.TestUnexpectedResult,
     }
     try testing.expect(prefix.len + 2000 <= line_max);
+}
+
+test "Anthropic and Gemini subscription JWTs extract account ids strictly on their own hosts" {
+    var adapter = Adapter.init(testing.allocator);
+    const d = adapter.decoders();
+    var b1: [1024]u8 = undefined;
+    var b2: [1024]u8 = undefined;
+    var b3: [1024]u8 = undefined;
+    const ant_org = makeToken(&b1, "{\"org_uuid\":\"org-ant-42\",\"exp\":9}");
+    const ant_acct = makeToken(&b2, "{\"account_uuid\":\"acct-ant-7\",\"exp\":9}");
+    const google_sub = makeToken(&b3, "{\"sub\":\"goog-sub-99\",\"exp\":9}");
+
+    try testing.expectEqualStrings("org-ant-42", d.accountOf("api.anthropic.com", ant_org) orelse return error.TestUnexpectedResult);
+    try testing.expectEqualStrings("acct-ant-7", d.accountOf("api.anthropic.com", ant_acct) orelse return error.TestUnexpectedResult);
+    try testing.expectEqual(@as(?[]const u8, null), d.accountOf("api.openai.com", ant_org));
+    try testing.expectEqual(@as(?[]const u8, null), d.accountOf("evil.example.com", ant_org));
+
+    try testing.expectEqualStrings("goog-sub-99", d.accountOf("generativelanguage.googleapis.com", google_sub) orelse return error.TestUnexpectedResult);
+    try testing.expectEqual(@as(?[]const u8, null), d.accountOf("api.anthropic.com", google_sub));
+    try testing.expectEqual(@as(?[]const u8, null), d.accountOf("api.openai.com", google_sub));
 }

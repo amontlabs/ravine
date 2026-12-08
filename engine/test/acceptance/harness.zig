@@ -1,0 +1,274 @@
+//! Scenario execution harness and clause proof manifest writer (`feature-contracts-and-scenarios`).
+//!
+//! Each real-stack acceptance scenario declares its `at` identifier (`<file>::<test-name>`),
+//! its kind (`use` or `failure`), and the exact list of `then[].id` clause IDs from `plan/`.
+//! At run time, the test records every clause assertion via `recordClause(id, ok)` and, for
+//! `failure` scenarios, its non-vacuous `contrast` via `recordContrast(ok)`.
+//!
+//! `verify()` refuses any scenario that skipped a declared clause, recorded an unknown or
+//! duplicate clause, or omitted the contrast on a `failure` scenario. When
+//! `RAVINE_CHECKS_MANIFEST` is set in the environment, `appendToEnvManifest()` appends a JSONL
+//! line `{ "at", "passed", "contrast_checked", "clauses" }` for `tools/ci/verify-checks.mjs`.
+
+const std = @import("std");
+const io = @import("io");
+
+const sys = io.sys;
+
+pub const ScenarioKind = enum {
+    use,
+    failure,
+};
+
+pub const ManifestError = error{
+    TooManyClauses,
+    MissingClause,
+    UnknownClause,
+    DuplicateClause,
+    MissingContrast,
+    ClauseFailed,
+    ContrastFailed,
+    WriteFailed,
+};
+
+pub const max_clauses = 32;
+
+const ClauseSlot = struct {
+    id: []const u8,
+    recorded: bool = false,
+    passed: bool = false,
+};
+
+pub const ScenarioRun = struct {
+    at: []const u8,
+    kind: ScenarioKind,
+    slots: [max_clauses]ClauseSlot = undefined,
+    len: usize = 0,
+    contrast_recorded: bool = false,
+    contrast_passed: bool = false,
+
+    pub fn init(at: []const u8, kind: ScenarioKind, declared_clauses: []const []const u8) ManifestError!ScenarioRun {
+        if (declared_clauses.len > max_clauses) return error.TooManyClauses;
+        var run: ScenarioRun = .{ .at = at, .kind = kind, .len = declared_clauses.len };
+        for (declared_clauses, 0..) |cid, i| {
+            for (declared_clauses[0..i]) |earlier| {
+                if (std.mem.eql(u8, earlier, cid)) return error.DuplicateClause;
+            }
+            run.slots[i] = .{ .id = cid };
+        }
+        return run;
+    }
+
+    pub fn recordClause(self: *ScenarioRun, clause_id: []const u8, passed: bool) ManifestError!void {
+        for (self.slots[0..self.len]) |*slot| {
+            if (std.mem.eql(u8, slot.id, clause_id)) {
+                if (slot.recorded) return error.DuplicateClause;
+                slot.recorded = true;
+                slot.passed = passed;
+                return;
+            }
+        }
+        return error.UnknownClause;
+    }
+
+    pub fn recordContrast(self: *ScenarioRun, passed: bool) void {
+        self.contrast_recorded = true;
+        self.contrast_passed = passed;
+    }
+
+    /// True iff every declared clause was recorded and passed, and any failure scenario also
+    /// recorded and passed its contrast.
+    pub fn allPassed(self: *const ScenarioRun) bool {
+        for (self.slots[0..self.len]) |slot| {
+            if (!slot.recorded or !slot.passed) return false;
+        }
+        if (self.kind == .failure and (!self.contrast_recorded or !self.contrast_passed)) return false;
+        return true;
+    }
+
+    /// Checks completeness and pass status, failing loudly on any missing or failed proof step.
+    pub fn verify(self: *const ScenarioRun) ManifestError!void {
+        for (self.slots[0..self.len]) |slot| {
+            if (!slot.recorded) return error.MissingClause;
+            if (!slot.passed) return error.ClauseFailed;
+        }
+        if (self.kind == .failure) {
+            if (!self.contrast_recorded) return error.MissingContrast;
+            if (!self.contrast_passed) return error.ContrastFailed;
+        }
+    }
+
+    /// Formats one JSONL record into `buf` and returns the written slice.
+    pub fn formatJsonLine(self: *const ScenarioRun, buf: []u8) ManifestError![]const u8 {
+        var w: BufWriter = .{ .buf = buf };
+        try w.writeAll("{\"at\":");
+        try writeJsonString(&w, self.at);
+        try w.writeAll(",\"passed\":");
+        try w.writeAll(if (self.allPassed()) "true" else "false");
+        try w.writeAll(",\"contrast_checked\":");
+        try w.writeAll(if (self.contrast_recorded and self.contrast_passed) "true" else "false");
+        try w.writeAll(",\"clauses\":[");
+        var wrote: usize = 0;
+        for (self.slots[0..self.len]) |slot| {
+            if (!slot.recorded or !slot.passed) continue;
+            if (wrote > 0) try w.writeByte(',');
+            try writeJsonString(&w, slot.id);
+            wrote += 1;
+        }
+        try w.writeAll("]}\n");
+        return w.written();
+    }
+
+    /// Appends the JSONL record to the file at `path`.
+    pub fn appendToFile(self: *const ScenarioRun, path: [:0]const u8) ManifestError!void {
+        var buf: [4096]u8 = undefined;
+        const line = try self.formatJsonLine(&buf);
+        const fd = sys.open(path, .append_create) catch return error.WriteFailed;
+        defer sys.close(fd);
+        sys.writeAll(fd, line) catch return error.WriteFailed;
+    }
+
+    /// Appends to `RAVINE_CHECKS_MANIFEST` when that environment variable is set.
+    pub fn appendToEnvManifest(self: *const ScenarioRun) ManifestError!void {
+        const path = sys.getenv("RAVINE_CHECKS_MANIFEST") orelse return;
+        if (path.len == 0) return;
+        var path_buf: sys.PathBuf = undefined;
+        const z = sys.pathZ(&path_buf, "{s}", .{path}) catch return error.WriteFailed;
+        try self.appendToFile(z);
+    }
+};
+
+const BufWriter = struct {
+    buf: []u8,
+    len: usize = 0,
+
+    fn writeAll(self: *BufWriter, bytes: []const u8) ManifestError!void {
+        if (self.len + bytes.len > self.buf.len) return error.WriteFailed;
+        @memcpy(self.buf[self.len .. self.len + bytes.len], bytes);
+        self.len += bytes.len;
+    }
+
+    fn writeByte(self: *BufWriter, b: u8) ManifestError!void {
+        if (self.len >= self.buf.len) return error.WriteFailed;
+        self.buf[self.len] = b;
+        self.len += 1;
+    }
+
+    fn written(self: *const BufWriter) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+fn writeJsonString(w: *BufWriter, s: []const u8) ManifestError!void {
+    try w.writeByte('"');
+    for (s) |ch| switch (ch) {
+        '"' => try w.writeAll("\\\""),
+        '\\' => try w.writeAll("\\\\"),
+        '\n' => try w.writeAll("\\n"),
+        '\r' => try w.writeAll("\\r"),
+        '\t' => try w.writeAll("\\t"),
+        else => if (ch < 0x20) {
+            var esc: [6]u8 = undefined;
+            const text = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{ch}) catch return error.WriteFailed;
+            try w.writeAll(text);
+        } else {
+            try w.writeByte(ch);
+        },
+    };
+    try w.writeByte('"');
+}
+
+/// Real VM runtime asset paths required to execute real-stack macOS acceptance scenarios.
+pub const RealVmAssets = struct {
+    base_disk: ?[:0]const u8 = null,
+    kernel: ?[:0]const u8 = null,
+    libkrun: ?[:0]const u8 = null,
+    gvproxy: ?[:0]const u8 = null,
+
+    pub const EnvStatus = struct {
+        base_disk_ok: bool,
+        kernel_ok: bool,
+        libkrun_ok: bool,
+        gvproxy_ok: bool,
+
+        pub fn ready(self: EnvStatus) bool {
+            return self.base_disk_ok and self.kernel_ok and self.libkrun_ok and self.gvproxy_ok;
+        }
+    };
+
+    pub fn checkPath(path_opt: ?[]const u8) bool {
+        const path = path_opt orelse return false;
+        if (path.len == 0) return false;
+        var buf: sys.PathBuf = undefined;
+        const z = sys.pathZ(&buf, "{s}", .{path}) catch return false;
+        _ = sys.stat(z) catch return false;
+        return true;
+    }
+
+    pub fn probeEnv() EnvStatus {
+        return .{
+            .base_disk_ok = checkPath(sys.getenv("RAVINE_BASE_DISK")),
+            .kernel_ok = checkPath(sys.getenv("RAVINE_KERNEL")),
+            .libkrun_ok = checkPath(sys.getenv("RAVINE_LIBKRUN")),
+            .gvproxy_ok = checkPath(sys.getenv("RAVINE_GVPROXY")),
+        };
+    }
+};
+
+test "scenario harness verifies complete use and failure runs and emits JSONL manifest" {
+    var run = try ScenarioRun.init(
+        "engine/test/acceptance/acceptance_runner.zig::sample failure scenario",
+        .failure,
+        &.{ "denied-by-boundary", "fact-recorded" },
+    );
+    try run.recordClause("denied-by-boundary", true);
+    try run.recordClause("fact-recorded", true);
+    run.recordContrast(true);
+    try run.verify();
+
+    var buf: [1024]u8 = undefined;
+    const line = try run.formatJsonLine(&buf);
+    try std.testing.expectEqualStrings(
+        "{\"at\":\"engine/test/acceptance/acceptance_runner.zig::sample failure scenario\",\"passed\":true,\"contrast_checked\":true,\"clauses\":[\"denied-by-boundary\",\"fact-recorded\"]}\n",
+        line,
+    );
+}
+
+test "planted fault: scenario harness catches missing clause, missing contrast, failed clause, and unknown/duplicate clauses" {
+    // Missing one declared clause fails verify() and marks passed=false.
+    var missing = try ScenarioRun.init("file.zig::t", .use, &.{ "c1", "c2" });
+    try missing.recordClause("c1", true);
+    try std.testing.expectError(error.MissingClause, missing.verify());
+    try std.testing.expect(!missing.allPassed());
+
+    // Failure scenario without contrast fails verify() even when all clauses pass.
+    var no_contrast = try ScenarioRun.init("file.zig::f", .failure, &.{"blocked"});
+    try no_contrast.recordClause("blocked", true);
+    try std.testing.expectError(error.MissingContrast, no_contrast.verify());
+    try std.testing.expect(!no_contrast.allPassed());
+
+    // Failed contrast fails verify().
+    no_contrast.recordContrast(false);
+    try std.testing.expectError(error.ContrastFailed, no_contrast.verify());
+
+    // Failed clause fails verify() and is excluded from verified clauses in JSONL.
+    var failed_clause = try ScenarioRun.init("file.zig::fc", .use, &.{ "ok-one", "bad-one" });
+    try failed_clause.recordClause("ok-one", true);
+    try failed_clause.recordClause("bad-one", false);
+    try std.testing.expectError(error.ClauseFailed, failed_clause.verify());
+    var buf: [512]u8 = undefined;
+    const line = try failed_clause.formatJsonLine(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, line, "\"passed\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "\"bad-one\"") == null);
+
+    // Unknown and duplicate clause IDs rejected.
+    try std.testing.expectError(error.UnknownClause, failed_clause.recordClause("not-declared", true));
+    try std.testing.expectError(error.DuplicateClause, failed_clause.recordClause("ok-one", true));
+    try std.testing.expectError(error.DuplicateClause, ScenarioRun.init("file.zig::d", .use, &.{ "a", "a" }));
+}
+
+test "planted fault: real VM asset probe rejects missing paths" {
+    try std.testing.expect(!RealVmAssets.checkPath(null));
+    try std.testing.expect(!RealVmAssets.checkPath(""));
+    try std.testing.expect(!RealVmAssets.checkPath("/nonexistent/ravine-base-disk.raw"));
+}

@@ -1,16 +1,93 @@
 {
   "name": "Processes and live inside reports in the record",
-  "what": "The processes a Linux computer ran, together with the live file mutations (including in-memory and short-lived files) and sockets they touched, are in the record as reports from Ravine's kernel ring: command, parent, sampled processor and memory use, exit status, and exact keys (`inode`, `generation` and journal transaction id) so Ravine can match them with outside facts (`matched`) to tie unverified context to each fact while keeping the report unverified. On macOS computers (after MVP), equivalent reports come from Endpoint Security (`processes-from-inside-macos`) once available (`macos-ships-facts-first`).",
+  "what": "The processes a Linux computer ran, together with the live file mutations (including in-memory and short-lived files) and sockets they touched, are in the record as reports from Ravine's kernel ring: command, parent, exit status, and exact keys (`inode`, `generation` and journal transaction id) so Ravine can match them with outside facts (`matched`) to tie unverified context to each fact while keeping the report unverified. Per-run processor and memory sampling comes later (`memory-and-cpu-per-run`), and macOS Endpoint Security reports come after MVP (`processes-from-inside-macos`, `macos-ships-facts-first`).",
   "needs": [
     "record-of-a-computer",
-    "processes-from-inside-linux",
-    "file-changes-from-outside"
+    "processes-from-inside-linux-v2",
+    "file-changes-from-outside-v2"
+  ],
+  "keeps": [
+    "report-never-stored-as-fact"
+  ],
+  "scenarios": [
+    {
+      "id": "processes-emit-exit-code-and-structured-rename-reports",
+      "kind": "use",
+      "surfaces": [
+        "helper",
+        "guest"
+      ],
+      "given": "Kernel ring process and file records drained from a Linux guest.",
+      "when": "managed_record encodes process exit and file rename records as inside reports.",
+      "then": [
+        {
+          "id": "exit-code-preserved",
+          "check": "Process exit reports carry exit_code from the kernel record."
+        },
+        {
+          "id": "rename-structured-fields",
+          "check": "Rename reports carry valid JSON name, old_name, and old_dir fields with no raw NUL or binary bytes."
+        }
+      ],
+      "at": "engine/src/helper/runner/managed_record.zig::B16: kernel exit emits exit_code and rename emits structured name, old_name, old_dir"
+    },
+    {
+      "id": "processes-drain-final-ring-reports-on-vm-exit",
+      "kind": "use",
+      "surfaces": [
+        "helper",
+        "guest"
+      ],
+      "given": "A running Linux guest writing final process reports into the shared kernel ring just before exit.",
+      "when": "libkrun ends its event loop and unmaps the guest ring.",
+      "then": [
+        {
+          "id": "tail-reports-preserved",
+          "check": "The helper drains and records the guest's final reports before closing."
+        }
+      ],
+      "at": "engine/src/helper/runner/runner_test.zig::the guest's last reports are read though libkrun unmaps the rings as its loop ends"
+    },
+    {
+      "id": "processes-file-report-flood-never-crowds-out-lifecycle",
+      "kind": "failure",
+      "surfaces": [
+        "helper",
+        "guest"
+      ],
+      "given": "A noisy guest generating a flood of kernel file-mutation reports alongside process exec and exit events.",
+      "when": "The helper queues report lines under backpressure.",
+      "contrast": "Under normal volume, all process and file reports stream with zero drops.",
+      "then": [
+        {
+          "id": "process-life-kept",
+          "check": "Process lifecycle reports retain reserved queue space and are never crowded out by ordinary file reports."
+        }
+      ],
+      "at": "engine/src/helper/runner/managed_record.zig::a flood of the kernel's file reports never crowds out a process's life, and the boundary's decisions keep their room"
+    },
+    {
+      "id": "processes-refuse-invalid-shared-ring-mapping",
+      "kind": "failure",
+      "surfaces": [
+        "helper"
+      ],
+      "given": "A shared report ring specification with a null, misaligned, undersized, or out-of-range address.",
+      "when": "The krun wrapper validates the ring configuration before VM start.",
+      "contrast": "A properly aligned shared ring region maps cleanly and drains kernel reports.",
+      "then": [
+        {
+          "id": "bad-ring-refused",
+          "check": "The invalid ring region is refused before booting the guest."
+        }
+      ],
+      "at": "engine/src/helper/daemon/krun.zig::a ring at no address, off its alignment, too small or past the address space is refused"
+    }
   ],
   "suggest": {
     "verdict": "take",
     "why": "Processes and live kernel reports fit Ravine's MVP receipts and record directly, catch in-memory and short-lived files, and supply unverified context matched to facts without a killable userspace daemon."
   },
   "verdict": "take",
-  "started": "2026-12-03",
-  "built": "2026-12-03"
+  "built": "2026-12-08"
 }

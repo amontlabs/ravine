@@ -422,6 +422,16 @@ pub const MockDriver = struct {
     /// What the driver answers to `effect`. Asked again about a checkpoint or a fork it made, it
     /// answers the same: a driver treats an effect it has seen as the same request.
     fn answer(self: *MockDriver, effect: *const core.Effect) core.effects.DriverOutcome {
+        // Persistent port forwarding is not supported in MVP (matches HelperDriver, B13).
+        switch (effect.*) {
+            .open_port => |e| switch (e.kind) {
+                .forward => return .{ .failed = .failed },
+                .oneshot_callback => {},
+            },
+            .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
+            .update_network_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => {},
+            .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .close_port => {},
+        }
         const faults = if (self.faults) |*f| f else return .ok;
         const random = faults.prng.random();
         switch (effect.*) {

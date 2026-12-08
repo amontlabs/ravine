@@ -144,6 +144,7 @@ const PolicyCopy = struct {
 const SecretCopy = struct {
     id: u64,
     name: api.SecretName,
+    env_var: api.EnvVar,
     hosts: api.SecretHosts,
     value: [secret_value_max]u8,
     len: usize,
@@ -262,6 +263,8 @@ pub const HelperDriver = struct {
     ssh_failures: std.atomic.Value(u64) = .init(0),
     /// Attached secrets a start could not hand its helper: the vault held no value of them.
     secrets_missing: std.atomic.Value(u64) = .init(0),
+    /// Helpers that reported pausing after a storage fault (`B20f`).
+    fault_pauses: std.atomic.Value(u64) = .init(0),
 
     pub fn init(gpa: std.mem.Allocator, config: Config) error{OutOfMemory}!*HelperDriver {
         const self = try gpa.create(HelperDriver);
@@ -524,7 +527,7 @@ pub const HelperDriver = struct {
             .attach_secret => |e| {
                 const one = try self.gpa.alloc(SecretCopy, 1);
                 job.snap.secrets = one;
-                fillSecret(&one[0], v, st, e.change.secret);
+                fillSecret(&one[0], v, st, e.change.secret, e.change.env_var);
                 if (one[0].missing) _ = self.secrets_missing.fetchAdd(1, .monotonic);
             },
             .restore_checkpoint => |e| {
@@ -566,7 +569,7 @@ pub const HelperDriver = struct {
         var i: usize = 0;
         for (st.attachments.constSlice()) |*a| {
             if (a.computer != computer) continue;
-            fillSecret(&secrets[i], v, st, a.secret);
+            fillSecret(&secrets[i], v, st, a.secret, a.env_var);
             if (secrets[i].missing) _ = self.secrets_missing.fetchAdd(1, .monotonic);
             i += 1;
         }
@@ -726,7 +729,12 @@ pub const HelperDriver = struct {
         const ssh_dir = try sys.pathZ(&ssh_buf, "{s}/ssh", .{self.config.data_dir});
         const text = try self.gpa.alloc(u8, ssh.config.text_max);
         defer self.gpa.free(text);
-        try ssh.config.writeManaged(self.gpa, ssh_dir, self.config.ssh_config_name, text, .{ .ravine = self.config.ravine_bin, .data_dir = self.config.data_dir }, entries[0..n], null);
+        var user_cfg_buf: sys.PathBuf = undefined;
+        const user_cfg: ?[:0]const u8 = if (self.config.user_ssh_config) |u|
+            sys.pathZ(&user_cfg_buf, "{s}", .{u}) catch return error.NameTooLong
+        else
+            null;
+        try ssh.config.writeManaged(self.gpa, ssh_dir, self.config.ssh_config_name, text, .{ .ravine = self.config.ravine_bin, .data_dir = self.config.data_dir }, entries[0..n], user_cfg);
     }
 
     fn stripe(self: *HelperDriver, computer: u64) *sys.Mutex {
@@ -1172,6 +1180,7 @@ pub const HelperDriver = struct {
             .epoch = epoch,
             .name = s.name.slice(),
             .placeholder = ph.slice(),
+            .env_var = s.env_var.slice(),
             .hosts = hosts[0..s.hosts.len],
             .value = s.value[0..s.len],
         } });
@@ -1190,14 +1199,17 @@ pub const HelperDriver = struct {
         unleaseSecret(&l, secret);
         l.effect = @max(l.effect, @backingInt(effect));
         lease_mod.write(dir, &l) catch return failed;
-        return switch (try self.ask(client, id, .{ .detach_secret = .{ .id = secret, .epoch = epoch } })) {
-            .ok => .ok,
+        const outcome: Outcome = switch (try self.ask(client, id, .{ .detach_secret = .{ .id = secret, .epoch = epoch } })) {
+            .ok => return .ok,
             .err, .status => failed,
             .absent, .lost => switch (self.life(id)) {
-                .gone => .ok,
+                .gone => return .ok,
                 .alive, .unknown => .gave_up,
             },
         };
+        // Detaching a secret is a narrowing: if the live helper failed to apply it, cut gvproxy (`GvKill`, B20b).
+        self.cutLifeline(id);
+        return outcome;
     }
 
     /// Wipes the secret from every holder: done only once each running holder confirmed, and a
@@ -1223,12 +1235,20 @@ pub const HelperDriver = struct {
                     error.Damaged => outcome = worse(outcome, failed),
                 }
             }
-            switch (try self.ask(client, id, .{ .wipe_secret = .{ .id = secret } })) {
-                .ok => {},
-                .err, .status => outcome = worse(outcome, failed),
+            const holder_outcome: Outcome = switch (try self.ask(client, id, .{ .wipe_secret = .{ .id = secret } })) {
+                .ok => .ok,
+                .err, .status => failed,
                 .absent, .lost => switch (self.life(id)) {
-                    .gone => {},
-                    .alive, .unknown => outcome = worse(outcome, .gave_up),
+                    .gone => .ok,
+                    .alive, .unknown => .gave_up,
+                },
+            };
+            switch (holder_outcome) {
+                .ok => {},
+                .failed, .gave_up => {
+                    // Deleting a secret is a narrowing on every live holder (`GvKill`, B20b).
+                    self.cutLifeline(id);
+                    outcome = worse(outcome, holder_outcome);
                 },
             }
         }
@@ -1361,7 +1381,7 @@ pub const HelperDriver = struct {
         if (!exists(disk)) {
             // A running or paused source's store is its helper's: the helper makes the fork's
             // disk in the fork's folder. A stopped source's is made here.
-            const by_helper: ?Outcome = switch (try self.askWithin(client, source, .{ .fork = .{ .target_id = @backingInt(e.checkpoint), .dest_dir = dst } }, self.config.fork_timeout_ms)) {
+            const by_helper: ?Outcome = switch (try self.askWithin(client, source, .{ .fork = .{ .target_id = @backingInt(e.checkpoint), .dest_dir = dst, .fork_id = fork } }, self.config.fork_timeout_ms)) {
                 .ok => null,
                 .err, .status => failed,
                 .absent, .lost => switch (self.life(source)) {
@@ -1395,7 +1415,9 @@ pub const HelperDriver = struct {
         const s = posix.storage();
         _ = storage.restore.recover(s) catch |err| return storageFailure(err);
         const chain = storage.chain.Chain.load(s) catch |err| return storageFailure(err);
-        if (std.mem.indexOfScalar(u64, chain.deltaIds(), checkpoint_id) == null) return .{ .failed = .unknown_checkpoint };
+        const known = std.mem.indexOfScalar(u64, chain.deltaIds(), checkpoint_id) != null or
+            std.mem.indexOfScalar(u64, chain.baseIds(), checkpoint_id) != null;
+        if (!known) return .{ .failed = .unknown_checkpoint };
         var name_buf: [storage.io.name_max]u8 = undefined;
         const made_name = storage.chain.fork_raw(&name_buf, fork);
         const made = s.exists(made_name) catch |err| return storageFailure(err);
@@ -1404,6 +1426,12 @@ pub const HelperDriver = struct {
             defer store.deinit();
             storage.fork.make(&store, .{ .checkpoint = checkpoint_id }, fork, &scrub_tokens) catch |err| return storageFailure(err);
         }
+        var raw_tok: [8]u8 = undefined;
+        sys.randomBytes(&raw_tok) catch return failed;
+        var token: [17]u8 = undefined;
+        lease_mod.hex16(token[0..16], std.mem.readInt(u64, &raw_tok, .little));
+        token[16] = '\n';
+        sys.writeFileAtomic(dst, "fork.token", &token) catch return failed;
         var from_buf: sys.PathBuf = undefined;
         const from = sys.pathZ(&from_buf, "{s}/{s}", .{ src, made_name }) catch return failed;
         var to_buf: sys.PathBuf = undefined;
@@ -1486,7 +1514,7 @@ pub const HelperDriver = struct {
                 .ok => return .ok,
                 .err => |e| return .{ .err = e.code },
                 .status => |s| return .{ .status = .{ .generation = s.generation, .phase = s.phase } },
-                .link_requested, .port_finished => self.unasked(id, r),
+                .link_requested, .port_finished, .paused_by_fault => self.unasked(id, r),
             }
         }
     }
@@ -1501,6 +1529,10 @@ pub const HelperDriver = struct {
                 break :blk .{ .link_requested = .{ .computer = @fromBackingInt(id), .helper_gen = gen, .url = url } };
             },
             .port_finished => |p| .{ .port_finished = .{ .port = @fromBackingInt(p.port_id) } },
+            .paused_by_fault => {
+                _ = self.fault_pauses.fetchAdd(1, .monotonic);
+                return;
+            },
             .ok, .err, .status => return,
         };
         sink.observe(observation) catch |err| switch (err) {
@@ -1882,6 +1914,10 @@ pub const HelperDriver = struct {
                 break :blk .{ .link_requested = .{ .computer = @fromBackingInt(w.computer), .helper_gen = w.generation, .url = url } };
             },
             .port_finished => |p| .{ .port_finished = .{ .port = @fromBackingInt(p.port_id) } },
+            .paused_by_fault => {
+                _ = self.fault_pauses.fetchAdd(1, .monotonic);
+                return;
+            },
             .ok, .err, .status => return,
         };
         sink.observe(observation) catch |err| switch (err) {
@@ -2027,8 +2063,8 @@ fn removeHost(p: *PolicyCopy, host: *const api.Host) void {
     }
 }
 
-fn fillSecret(out: *SecretCopy, v: EngineView, st: *const core.State, id: core.ids.SecretId) void {
-    out.* = .{ .id = @backingInt(id), .name = .{}, .hosts = .{}, .value = undefined, .len = 0, .missing = true };
+fn fillSecret(out: *SecretCopy, v: EngineView, st: *const core.State, id: core.ids.SecretId, env_var: api.EnvVar) void {
+    out.* = .{ .id = @backingInt(id), .name = .{}, .env_var = env_var, .hosts = .{}, .value = undefined, .len = 0, .missing = true };
     std.crypto.secureZero(u8, &out.value);
     for (st.secrets.constSlice()) |*s| if (s.id == id) {
         out.name = s.name;

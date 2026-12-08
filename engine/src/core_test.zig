@@ -173,7 +173,11 @@ fn withRunning(h: *Harness) !struct { session: ids.SessionId, base: ids.Computer
 
 /// A link a program inside `computer`'s helper of generation 1 asked to open.
 fn asked(computer: ids.ComputerId, url: []const u8) !input.Raw {
-    return .{ .observation = .{ .link_requested = .{ .computer = computer, .helper_gen = 1, .url = try api.Url.init(url) } } };
+    return askedGen(computer, 1, url);
+}
+
+fn askedGen(computer: ids.ComputerId, helper_gen: u32, url: []const u8) !input.Raw {
+    return .{ .observation = .{ .link_requested = .{ .computer = computer, .helper_gen = helper_gen, .url = try api.Url.init(url) } } };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -306,7 +310,7 @@ test "links, callback ports, secrets and hosts follow their events" {
         .computer = m.base,
         .env_var = try api.EnvVar.init("GITHUB_TOKEN"),
     } } }));
-    try testing.expectEqualStrings("ravine-secret-1", attached.attachment.placeholder.slice());
+    try testing.expectEqualStrings("ravine-secret-0000000000000001", attached.attachment.placeholder.slice());
     try h.driverOk();
     _ = try acceptedOf(try h.call(s, 5, try hostCall(.allow, m.base, "pypi.org")));
     try h.driverOk();
@@ -340,6 +344,7 @@ test "links, callback ports, secrets and hosts follow their events" {
     try h.run(.{ .observation = .{ .port_finished = .{ .port = approved.link_callback.port } } });
     try testing.expectEqual(@as(u16, 0), h.state.ports.len);
     try testing.expectEqual(refused(.not_supported_in_mvp), try h.call(s, 7, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 3000, .kind = .forward } } }));
+    try testing.expectEqual(refused(.not_supported_in_mvp), try h.call(s, 8, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 8080, .kind = .oneshot_callback } } }));
 
     // A link left unanswered expires with the clock, which the core asks for.
     try h.run(try asked(m.base, "https://example.com"));
@@ -379,7 +384,9 @@ test "a stop cancels its computer's links and closes its ports; an old helper's 
     defer h.deinit();
     const m = try withRunning(&h);
     try h.run(try asked(m.base, "https://example.com/a"));
-    _ = try acceptedOf(try h.call(m.session, m.next, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 8085, .kind = .oneshot_callback } } }));
+    try h.run(try asked(m.base, "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8085/cb"));
+    _ = try acceptedOf(try h.call(m.session, m.next, .{ .links = .{ .approve = .{ .link = h.state.links.items[1].id } } }));
+    try h.driverOk();
     try h.driverOk();
     try testing.expectEqual(@as(u16, 1), h.state.links.len);
     try testing.expectEqual(@as(u16, 1), h.state.ports.len);
@@ -540,20 +547,23 @@ test "a one-shot port that finishes before its opening is answered closes" {
     var h = try Harness.init();
     defer h.deinit();
     const m = try withRunning(&h);
-    const opened = try acceptedOf(try h.call(m.session, 3, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 8085, .kind = .oneshot_callback } } }));
+    try h.run(try asked(m.base, "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8085/cb"));
+    const opened = try acceptedOf(try h.call(m.session, 3, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
     const open_effect = h.lastEffect();
-    try h.run(.{ .observation = .{ .port_finished = .{ .port = opened.port.port } } });
+    try h.run(.{ .observation = .{ .port_finished = .{ .port = opened.link_callback.port } } });
     try testing.expect(h.out.changed);
     try h.finish(open_effect, .ok);
     try testing.expectEqual(@as(u16, 0), h.state.ports.len);
     try h.follow();
 
     // During a close, a finished port that fails to close still closes.
-    const again = try acceptedOf(try h.call(m.session, 4, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 8085, .kind = .oneshot_callback } } }));
+    try h.run(try asked(m.base, "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8085/cb"));
+    const again = try acceptedOf(try h.call(m.session, 4, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
     try h.driverOk();
-    _ = try acceptedOf(try h.call(m.session, 5, .{ .ports = .{ .close = .{ .port = again.port.port } } }));
+    try h.driverOk();
+    _ = try acceptedOf(try h.call(m.session, 5, .{ .ports = .{ .close = .{ .port = again.link_callback.port } } }));
     const close_effect = h.lastEffect();
-    try h.run(.{ .observation = .{ .port_finished = .{ .port = again.port.port } } });
+    try h.run(.{ .observation = .{ .port_finished = .{ .port = again.link_callback.port } } });
     try h.finish(close_effect, .{ .failed = .failed });
     try testing.expectEqual(@as(u16, 0), h.state.ports.len);
     try h.follow();
@@ -870,17 +880,22 @@ test "a slot or a state of another format is refused by name, and damage is neve
 // Validation
 // ---------------------------------------------------------------------------------------------
 
-test "hosts: public names and addresses pass, local ones are refused" {
-    for ([_][]const u8{ "api.example.com", "a.b", "x-1.example.org", "8.8.8.8", "1.1.1.1" }) |host| {
+test "hosts: public DNS names pass, local/internal names and bare IP addresses are refused" {
+    for ([_][]const u8{ "api.example.com", "a.b", "x-1.example.org" }) |host| {
         try testing.expect(input.validHost(host));
     }
     for ([_][]const u8{
         "",            "localhost",   "printer.local", "a.localhost", "127.0.0.1",  "10.1.2.3",
         "172.16.0.1",  "192.168.1.1", "169.254.1.1",   "0.0.0.0",     "100.64.0.1", "224.0.0.1",
         "Example.com", "a..b",        "-a.com",        "a.com.",      "*.a.com",    "a.com:443",
-        "1.2.3",       "1.2.3.4.5",   "01.2.3.4",      "a.123",       "256.1.1.1",
+        "1.2.3",       "1.2.3.4.5",   "01.2.3.4",      "a.123",       "256.1.1.1",  "8.8.8.8",
+        "1.1.1.1",     "a.home.arpa", "home.arpa",     "a.internal",  "internal",
     }) |host| {
         try testing.expect(!input.validHost(host));
+    }
+    // Public IPv4 addresses are allowed in sign-in link URLs (`validUrlHost`), not allowlist hosts.
+    for ([_][]const u8{ "8.8.8.8", "1.1.1.1" }) |host| {
+        try testing.expect(input.validUrlHost(host));
     }
 }
 
@@ -923,10 +938,12 @@ test "CLI-AUDIT-4: a name of one label and an address no one reaches from the in
             return error.TestUnexpectedResult;
         }
     }
-    // Their neighbours are public.
-    for ([_][]const u8{ "192.0.1.1", "192.0.3.1", "198.17.255.1", "198.20.0.1", "198.51.99.1", "203.0.112.1", "203.0.114.1", "a.b" }) |host| {
-        try testing.expect(input.validHost(host));
+    // Their neighbours are public URL hosts, while `validHost` refuses all bare IPv4 addresses.
+    for ([_][]const u8{ "192.0.1.1", "192.0.3.1", "198.17.255.1", "198.20.0.1", "198.51.99.1", "203.0.112.1", "203.0.114.1" }) |host| {
+        try testing.expect(input.validUrlHost(host));
+        try testing.expect(!input.validHost(host));
     }
+    try testing.expect(input.validHost("a.b"));
 }
 
 test "names, variables, labels and urls" {
@@ -938,6 +955,14 @@ test "names, variables, labels and urls" {
     try testing.expect(input.validUrl("https://example.com/auth?x=1"));
     try testing.expect(!input.validUrl("file:///etc/passwd"));
     try testing.expect(!input.validUrl("https://"));
+}
+
+test "B20e: validHost rejects .home.arpa, .internal, and bare IPv4 matching boundary limited mode" {
+    for ([_][]const u8{
+        "router.home.arpa", "home.arpa", "api.internal", "internal", "8.8.8.8", "1.1.1.1", "192.0.1.1",
+    }) |host| {
+        try testing.expect(!input.validHost(host));
+    }
 }
 
 test "reads, bad hosts, bad numbers, bad lengths and versions are refused" {
@@ -1462,7 +1487,8 @@ test "a saved state that reads and is not one the engine could be in is refused 
     var h = try Harness.init();
     defer h.deinit();
     const m = try withRunning(&h);
-    _ = try acceptedOf(try h.call(m.session, 3, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 8080, .kind = .oneshot_callback } } }));
+    try h.run(try asked(m.base, "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8080/cb"));
+    _ = try acceptedOf(try h.call(m.session, 3, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
     const back = try testing.allocator.create(State);
     defer testing.allocator.destroy(back);
     const saved_buf = try testing.allocator.alloc(u8, codec.state_size_max);
@@ -2260,13 +2286,18 @@ test "a close asked again while a stop or a swap held the computer ends with tha
             .stop => {
                 _ = try acceptedOf(try h.call(s, m.next + 2, .{ .computers = .{ .start = .{ .computer = m.base } } }));
                 try h.driverOk();
-                _ = try acceptedOf(try h.call(s, m.next + 3, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 8085, .kind = .oneshot_callback } } }));
+                try h.run(try askedGen(m.base, h.state.computers.items[0].helper_gen, "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8085/cb"));
+                _ = try acceptedOf(try h.call(s, m.next + 3, .{ .links = .{ .approve = .{ .link = h.state.links.items[h.state.links.len - 1].id } } }));
+                try h.driverOk();
                 try h.driverOk();
                 _ = try acceptedOf(try h.call(s, m.next + 4, .{ .computers = .{ .stop = .{ .computer = m.base } } }));
                 try h.driverOk();
                 _ = try acceptedOf(try h.call(s, m.next + 5, .{ .computers = .{ .drop = .{ .computer = m.base } } }));
             },
-            .swap => _ = try acceptedOf(try h.call(s, m.next + 3, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 8085, .kind = .oneshot_callback } } })),
+            .swap => {
+                try h.run(try askedGen(m.base, h.state.computers.items[0].helper_gen, "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8085/cb"));
+                _ = try acceptedOf(try h.call(s, m.next + 3, .{ .links = .{ .approve = .{ .link = h.state.links.items[h.state.links.len - 1].id } } }));
+            },
         }
         try h.follow();
     }

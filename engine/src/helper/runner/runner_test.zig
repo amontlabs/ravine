@@ -1430,7 +1430,7 @@ test "a callback port opened after the ports closed is refused, and holds nothin
     try testing.expectEqual(@as(c_int, 0), c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
 }
 
-test "the boundary's authority is written as PEM with no key, and ca.sock serves exactly that text and closes" {
+test "the boundary's authority is served on ca.sock as PEM with no key and writes no orphan authority.pem" {
     var w = try World.make(1, try limited(1, &.{"example.com"}));
     defer w.remove();
     var run: Running = undefined;
@@ -1442,11 +1442,15 @@ test "the boundary's authority is written as PEM with no key, and ca.sock serves
 
     var pb: sys.PathBuf = undefined;
     const pem_path = try sys.pathZ(&pb, "{s}/authority.pem", .{w.dir()});
-    var file: [8192]u8 = undefined;
-    const fd = try sys.open(pem_path, .read);
-    const n = try sys.readFull(fd, &file);
-    sys.close(fd);
-    const pem = file[0..n];
+    try testing.expectError(error.NotFound, sys.stat(pem_path));
+
+    var sb: sys.PathBuf = undefined;
+    const sock = try sys.pathZ(&sb, "{s}/ca.sock", .{w.dir()});
+    var first_buf: [8192]u8 = undefined;
+    const first_conn = try io.socket.connect(sock);
+    const n = try io.socket.recvFull(first_conn, &first_buf);
+    sys.close(first_conn);
+    const pem = first_buf[0..n];
     try testing.expect(std.mem.startsWith(u8, pem, "-----BEGIN CERTIFICATE-----\n"));
     try testing.expect(std.mem.endsWith(u8, pem, "-----END CERTIFICATE-----\n"));
     try testing.expect(std.mem.indexOf(u8, pem, "PRIVATE") == null);
@@ -1472,8 +1476,6 @@ test "the boundary's authority is written as PEM with no key, and ca.sock serves
     try testing.expect(std.mem.indexOf(u8, pem, &seed) == null);
 
     // Each connection gets the whole text, then its end, with nothing sent first.
-    var sb: sys.PathBuf = undefined;
-    const sock = try sys.pathZ(&sb, "{s}/ca.sock", .{w.dir()});
     for (0..2) |_| {
         const conn = try io.socket.connect(sock);
         defer sys.close(conn);
@@ -1911,4 +1913,124 @@ test "the guest's last reports are read though libkrun unmaps the rings as its l
     };
     try testing.expectEqual(@as(u32, 5), got);
     try run.finish();
+}
+
+test "B2: env.sock exposes placeholder env vars on vsock 2204 without leaking secret values" {
+    var w = try World.make(1, try limited(1, &.{"api.anthropic.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+
+    try testing.expect(std.mem.endsWith(u8, Fake.portPath(2204).?, "/env.sock"));
+    try testing.expect(!Fake.portListens(2204).?);
+
+    var sb: sys.PathBuf = undefined;
+    const sock = try sys.pathZ(&sb, "{s}/env.sock", .{w.dir()});
+
+    // Empty before any secret is attached.
+    {
+        const fd = try io.socket.connect(sock);
+        defer sys.close(fd);
+        var buf: [256]u8 = undefined;
+        try testing.expectEqual(@as(usize, 0), try io.socket.recvFull(fd, &buf));
+    }
+
+    try expectOk(try ask(run.r, .{ .attach_secret = .{
+        .id = 5,
+        .name = "anthropic",
+        .value = "sk-ant-top-secret-value-12345",
+        .placeholder = "ravine-secret-0000000000000005",
+        .env_var = "ANTHROPIC_API_KEY",
+        .hosts = &.{"api.anthropic.com"},
+        .epoch = 2,
+    } }));
+
+    {
+        const fd = try io.socket.connect(sock);
+        defer sys.close(fd);
+        var buf: [512]u8 = undefined;
+        const n = try io.socket.recvFull(fd, &buf);
+        try testing.expectEqualStrings("ANTHROPIC_API_KEY=ravine-secret-0000000000000005\n", buf[0..n]);
+        try testing.expect(std.mem.indexOf(u8, buf[0..n], "sk-ant-top-secret") == null);
+    }
+
+    // Detaching clears the placeholder from env.sock.
+    try expectOk(try ask(run.r, .{ .detach_secret = .{ .id = 5, .epoch = 3 } }));
+    {
+        const fd = try io.socket.connect(sock);
+        defer sys.close(fd);
+        var buf: [256]u8 = undefined;
+        try testing.expectEqual(@as(usize, 0), try io.socket.recvFull(fd, &buf));
+    }
+    try run.stop();
+}
+
+test "B10: fork uses fork_id rather than target_id when staging fork disk" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+
+    var dest_buf: sys.PathBuf = undefined;
+    const dest = try sys.pathZ(&dest_buf, "{s}/computers/c-000000000000002a", .{w.data()});
+    try sys.mkdirPrivate(dest);
+
+    try expectOk(try ask(run.r, .{ .fork = .{ .target_id = 1, .fork_id = 42, .dest_dir = dest } }));
+
+    var disk_buf: sys.PathBuf = undefined;
+    const disk = try sys.pathZ(&disk_buf, "{s}/{s}", .{ dest, storage.chain.disk_name });
+    _ = try sys.stat(disk);
+    try run.stop();
+}
+
+test "B20f: pauseOnFault pushes paused_by_fault to monitors and records disk_gap" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+
+    const mon = try monitor(run.r);
+    defer closeClient(mon);
+
+    run.r.hook.mutex.lock();
+    run.r.hook.paused_by_fault = true;
+    run.r.hook.mutex.unlock();
+    run.r.pauseOnFault();
+    switch (try mon.next()) {
+        .paused_by_fault => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(daemon.control.Phase.paused, run.r.phase);
+    try run.stop();
+}
+
+test "B15: register_launch and boundary connection facts feed Matcher and persist opinions" {
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+
+    try expectOk(try ask(run.r, .{ .register_launch = .{ .run = 7, .name = "claude", .token = "tok-run-7" } }));
+    const m = run.r.matcher orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 1), m.procs.launch_len);
+    try testing.expectEqual(@as(u32, 7), m.procs.launches[0].run);
+
+    // Feed a boundary connection line through the real LineHook into Matcher.connection.
+    const hook = run.r.net.lines orelse return error.TestUnexpectedResult;
+    hook.line_fn(hook.ctx, "{\"t\":10,\"computer\":\"0000000000000001\",\"kind\":\"connection\",\"id\":1,\"host\":\"example.com\",\"address\":\"93.184.216.34:443\",\"way\":\"passed\",\"ech\":false,\"sent\":10,\"received\":20}\n");
+    try testing.expectEqual(@as(u32, 1), m.fact_len);
+    switch (m.facts[0].body) {
+        .connection => |conn| {
+            try testing.expectEqual(@as(u16, 443), conn.flow.dport);
+            try testing.expectEqual(@as(u64, 1), conn.boundary_n);
+        },
+        .file => return error.TestUnexpectedResult,
+    }
+    try run.stop();
 }

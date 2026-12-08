@@ -173,10 +173,18 @@ if [[ -f "$opt_kernel" ]]; then
 fi
 # Never bundle an ~800 MB Ubuntu disk.raw in release builds; ravine-engine downloads and prepares
 # <data>/base/disk.raw on first Linux computer setup. Debug builds allow an explicit opt-in via
-# RAVINE_BUNDLE_BASE_DISK for offline development.
+# RAVINE_BUNDLE_BASE_DISK for offline development, including sibling SSH base keys when present.
 if [[ "$config" == "debug" && -n "${RAVINE_BUNDLE_BASE_DISK:-}" && -f "${RAVINE_BUNDLE_BASE_DISK}" ]]; then
   cp -c "$RAVINE_BUNDLE_BASE_DISK" "$bundle/Contents/Resources/disk.raw" 2>/dev/null ||
     cp "$RAVINE_BUNDLE_BASE_DISK" "$bundle/Contents/Resources/disk.raw"
+  base_dir="$(dirname "$RAVINE_BUNDLE_BASE_DISK")"
+  if [[ -f "$base_dir/id_ed25519" ]]; then
+    cp "$base_dir/id_ed25519" "$bundle/Contents/Resources/id_ed25519"
+    chmod 600 "$bundle/Contents/Resources/id_ed25519"
+  fi
+  if [[ -f "$base_dir/ssh_host_ed25519_key.pub" ]]; then
+    cp "$base_dir/ssh_host_ed25519_key.pub" "$bundle/Contents/Resources/ssh_host_ed25519_key.pub"
+  fi
 fi
 
 # Sign companion binaries and nested RavineEngine.app inside-out before sealing the outer bundle

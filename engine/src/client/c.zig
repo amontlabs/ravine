@@ -465,7 +465,7 @@ const Details = struct {
     link: ?api.LinkId = null,
     port: ?api.PortId = null,
     host_port: ?u16 = null,
-    secret_name: ?api.SecretName = null,
+    name: ?api.SecretName = null,
     allowed_hosts: ?api.SecretHosts = null,
     placeholder: ?api.Placeholder = null,
 };
@@ -475,7 +475,7 @@ fn detailsOf(a: *const api.Accepted) Details {
         .unchanged => .{},
         .op => |op| .{ .op = op },
         .computer => |x| .{ .op = x.op, .computer = x.computer },
-        .secret => |*x| .{ .secret = x.secret, .secret_name = x.name, .allowed_hosts = x.allowed_hosts },
+        .secret => |*x| .{ .secret = x.secret, .name = x.name, .allowed_hosts = x.allowed_hosts },
         .attachment => |x| .{ .op = x.op, .secret = x.secret, .computer = x.computer, .placeholder = x.placeholder },
         .checkpoint => |x| .{ .op = x.op, .checkpoint = x.checkpoint },
         .link => |x| .{ .op = x.op, .link = x.link },
@@ -580,7 +580,7 @@ fn readJson(h: RavineClient, out: ?*RavineBuf, c: *const api.ReadCall) RavineSta
         .refused => refused(api.caseOf(api.ReadReply, "refused", r).*),
         inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => |tag| replyOut(o, r, tag),
         inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |tag| replyOut(o, r, tag),
-        inline .record_verify, .receipts_list, .receipts_get, .receipts_export => |tag| replyOut(o, r, tag),
+        inline .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => |tag| replyOut(o, r, tag),
     };
 }
 
@@ -1143,6 +1143,32 @@ pub export fn ravine_record_verify(h: RavineClient, computer: u64, out: ?*Ravine
     return readJson(h, out, &c);
 }
 
+pub export fn ravine_record_opinions(h: RavineClient, computer: u64, limit: RavineOptU32, after_line: RavineOptU64, out: ?*RavineBuf) RavineStatus {
+    const o = out orelse return invalidArg("out is NULL");
+    o.* = empty_buf;
+    var st: RavineStatus = undefined;
+    const e = acquire(h, &st) orelse return st;
+    defer release(e);
+    lockCall(e) catch |err| return fromError(err);
+    defer e.call_mutex.unlock();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(g.gpa);
+    const query: api.OpinionsQuery = .{
+        .computer = idOf(api.ComputerId, computer),
+        .limit = if (limit.present) limit.value else null,
+        .after_line = if (after_line.present) after_line.value else null,
+    };
+    var pages = client_mod.OpinionsPages.init(&e.client.reads, query);
+    defer pages.deinit();
+    while (pages.next() catch |err| return fromError(err)) |got| switch (got) {
+        .ok => |lines| text.appendSlice(g.gpa, lines) catch |err| switch (err) {
+            error.OutOfMemory => return noMemory(),
+        },
+        .refused => |code| return refused(code),
+    };
+    return handOutText(o, text.items);
+}
+
 // receipts -------------------------------------------------------------------------------------
 
 pub export fn ravine_receipts_list(h: RavineClient, computer: u64, since_ns: RavineOptI64, until_ns: RavineOptI64, out: ?*RavineBuf) RavineStatus {
@@ -1204,7 +1230,7 @@ fn exportReceipt(h: RavineClient, target: api.ReceiptGet, format: i32, include_r
             // No other reply answers an export.
             .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts => return failCode(.protocol_violation, "protocol_violation"),
             .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return failCode(.protocol_violation, "protocol_violation"),
-            .record_query, .record_head, .record_verify, .receipts_list, .receipts_get => return failCode(.protocol_violation, "protocol_violation"),
+            .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get => return failCode(.protocol_violation, "protocol_violation"),
         },
     }
 }
@@ -1349,7 +1375,7 @@ test "an accepted reply fills the fields its call names, and no other" {
     const details = detailsOf(&cases[3].accepted);
     var buf = try jsonBuf(Details, &details);
     try testing.expectEqualStrings(
-        "{\"v\":3,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"secret_name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
+        "{\"v\":3,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
         buf.ptr.?[0..buf.len],
     );
     try testing.expectEqual(@as(i32, 0), ravine_buf_free(&buf).code);

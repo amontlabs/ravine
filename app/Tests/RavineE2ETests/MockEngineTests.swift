@@ -120,7 +120,7 @@ extension RavineE2ETests {
                 #expect(attached.envVar == "API_KEY")
                 let notice = try #require(store.toasts.items.first { !before.contains($0.id) && $0.detail != nil })
                 #expect(notice.kind == .success)
-                #expect(notice.detail?.text == "ravine-secret-\(secret.id)")
+                #expect(notice.detail?.text == String(format: "ravine-secret-%016llx", secret.id))
                 for toast in store.toasts.items {
                     #expect(!toast.message.contains(secretValue))
                     #expect(toast.detail?.text.contains(secretValue) != true)
@@ -933,6 +933,9 @@ final class GatedFollowClient: RavineClientProtocol, @unchecked Sendable {
     }
     func recordHead(computer: UInt64?) throws(RavineError) -> RecordHead { try inner.recordHead(computer: computer) }
     func recordVerify(computer: UInt64?) throws(RavineError) -> RecordVerify { try inner.recordVerify(computer: computer) }
+    func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> [MatcherOpinion] {
+        try inner.recordOpinions(computer: computer, limit: limit, afterLine: afterLine)
+    }
     func receiptsList(computer: UInt64, sinceNs: Int64?, untilNs: Int64?) throws(RavineError) -> [ReceiptSummary] {
         try inner.receiptsList(computer: computer, sinceNs: sinceNs, untilNs: untilNs)
     }

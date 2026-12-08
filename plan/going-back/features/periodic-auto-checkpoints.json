@@ -1,0 +1,12 @@
+{
+  "name": "Periodic automatic checkpoints",
+  "what": "While a computer runs, Ravine takes checkpoints on a time interval in addition to manual checkpoints and checkpoints taken before restore or drop. Each periodic checkpoint uses the same outside copy-before-write deltas and feeds into checkpoint thinning.",
+  "needs": [
+    "checkpoints-taken-on-their-own",
+    "automatic-checkpoints"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "MVP already covers manual, before-restore, and before-drop checkpoints; adding a timer lets you rewind to a recent point during long unattended runs."
+  }
+}

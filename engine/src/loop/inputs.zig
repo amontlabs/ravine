@@ -42,13 +42,13 @@ pub fn seal(
     return .{ .ok = .{ .frame = .{ .origin = origin, .header = header, .sealed = sealed.body }, .secret_value = sealed.secret_value } };
 }
 
-/// The refusal of a `secrets.add` whose value is empty, or whose name or hosts hold its value in
-/// any form the vault looks for: a name may hold the value's URL-safe base64, which the vault
-/// does not know yet when the name enters the state and the log. A client checks the value as it
-/// is before it sends, so a refusal here is for a client that did not, or for another form.
+/// The refusal of a `secrets.add` whose value cannot be held by the boundary (`swap.validate` /
+/// `match.Set.init`), or whose name or hosts hold its value in any form the vault looks for: a name
+/// may hold the value's URL-safe base64, which the vault does not know yet when the name enters the
+/// state and the log.
 fn guardSecrets(sealed: api.Sealed) ?api.ErrorCode {
     const value = sealed.secret_value orelse return null;
-    if (value.len == 0) return .invalid_input;
+    if (!validSecretValue(value)) return .invalid_input;
     var req: api.SealedRequest = undefined;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&req));
     api.decodeAll(api.SealedRequest, sealed.body, &req) catch |err| switch (err) {
@@ -70,6 +70,22 @@ fn guardSecrets(sealed: api.Sealed) ?api.ErrorCode {
         .computers, .network, .checkpoints, .links, .ports => {},
     }
     return null;
+}
+
+/// Whether `value` satisfies the boundary's secret constraints (`swap.validate` + `forms.build`
+/// `window_min = 8`), so a secret accepted by `secrets.add` never fails later at attach with
+/// `BadSecrets` (`B20d`).
+pub fn validSecretValue(value: []const u8) bool {
+    if (value.len < 8) return false;
+    for (value) |c| {
+        switch (c) {
+            '\t', ' '...0x7e, 0x80...0xff => {},
+            else => return false,
+        }
+    }
+    if (std.mem.indexOf(u8, value, "ravine-secret-") != null) return false;
+    if (std.mem.indexOf(u8, "ravine-secret-", value) != null) return false;
+    return true;
 }
 
 /// Whether a validated request must be refused before the core sees it: text it carries that
@@ -263,36 +279,17 @@ pub fn dropWhileGated(raw: *input.Raw) bool {
     }
 }
 
-/// Replaces a secret's value in a URL a program inside asked to open by the secret's placeholder,
-/// before it enters the state, the log or an event: the URL is text the program chose. The
-/// observation is dropped when there is no memory to take the value out, when the URL with its
-/// placeholders is longer than `api.Url.capacity`, or when the URL with its `%XX` escapes undone
-/// still holds a value: a library that puts a value in a query escapes the bytes a URL reserves,
-/// and a browser undoes them. A dropped observation's URL is wiped, so the value is left in no
-/// byte of it.
+/// Drops and wipes any link observation whose raw or percent-decoded URL holds a secret value,
+/// without letting it enter state or the record (`link-channel-rule`).
 pub fn redactObservation(gpa: std.mem.Allocator, vault: *const Vault, raw: *input.Raw) Taken {
+    _ = gpa;
     switch (raw.*) {
         .observation => |*o| switch (o.*) {
             .link_requested => |*l| if (l.url.checkedSlice()) |text| {
-                var taken: Taken = .keep;
-                if (vault.appearsIn(text)) {
-                    const redacted = vault.redact(gpa, text) catch |err| switch (err) {
-                        error.OutOfMemory => return wipeAndDrop(&l.url),
-                    };
-                    defer {
-                        std.crypto.secureZero(u8, redacted);
-                        gpa.free(redacted);
-                    }
-                    // A placeholder is longer than some values: a URL that no longer fits a link
-                    // is dropped whole, never cut, which would end it inside a placeholder and
-                    // send the browser where the program never asked.
-                    l.url = api.Url.init(redacted) catch |err| switch (err) {
-                        error.TooLong => return wipeAndDrop(&l.url),
-                    };
-                    taken = .redacted;
+                if (vault.appearsIn(text) or escapedHoldsValue(vault, text)) {
+                    return wipeAndDrop(&l.url);
                 }
-                if (escapedHoldsValue(vault, l.url.slice())) return wipeAndDrop(&l.url);
-                return taken;
+                return .keep;
             },
             .port_finished, .computer_exited => {},
         },
@@ -446,35 +443,31 @@ fn linkRequested(url: []const u8) !input.Raw {
     return .{ .observation = .{ .link_requested = .{ .computer = @fromBackingInt(1), .helper_gen = 1, .url = try api.Url.init(url) } } };
 }
 
-test "AUDIT-L: a URL that grows past its bound once a value is taken out is dropped, never cut" {
+test "AUDIT-L: any link URL holding a secret value is dropped and wiped, never kept or cut" {
     var vault = try Vault.init(testing.allocator);
     defer vault.deinit();
-    try vault.put(@fromBackingInt(1), "hunter2");
-    // Each `hunter2` becomes `ravine-secret-1`, six bytes longer: the URL fits as it came, and
-    // would not once its values are taken out.
+    try vault.put(@fromBackingInt(1), "hunter22");
     var url: [api.Url.capacity]u8 = undefined;
     var w: std.Io.Writer = .fixed(&url);
     try w.writeAll("https://x.example/?");
-    while (w.end + "hunter2&".len <= url.len) try w.writeAll("hunter2&");
+    while (w.end + "hunter22&".len <= url.len) try w.writeAll("hunter22&");
     var raw = try linkRequested(w.buffered());
-    const taken = redactObservation(testing.allocator, &vault, &raw);
-    if (taken != .drop) {
-        const kept = raw.observation.link_requested.url.slice();
-        std.debug.print("{t}: a URL of {d} bytes, ending {s}\n", .{ taken, kept.len, kept[kept.len - 16 ..] });
-        return error.TestUnexpectedResult;
-    }
+    try testing.expectEqual(Taken.drop, redactObservation(testing.allocator, &vault, &raw));
     try expectWiped(&raw);
 
-    // One that still fits is kept, with its value taken out whole.
-    var short = try linkRequested("https://x.example/?code=hunter2");
-    try testing.expectEqual(Taken.redacted, redactObservation(testing.allocator, &vault, &short));
-    try testing.expectEqualStrings("https://x.example/?code=ravine-secret-1", short.observation.link_requested.url.slice());
+    var short = try linkRequested("https://x.example/?code=hunter22");
+    try testing.expectEqual(Taken.drop, redactObservation(testing.allocator, &vault, &short));
+    try expectWiped(&short);
+
+    var clean = try linkRequested("https://x.example/?code=clean_oauth_state");
+    try testing.expectEqual(Taken.keep, redactObservation(testing.allocator, &vault, &clean));
+    try testing.expectEqualStrings("https://x.example/?code=clean_oauth_state", clean.observation.link_requested.url.slice());
 }
 
-/// A URL of `len` bytes, `https://x.example/?` then `a`s, ending in `hunter2`.
+/// A URL of `len` bytes, `https://x.example/?` then `a`s, ending in `hunter22`.
 fn paddedToSecret(buf: *[api.Url.capacity]u8, len: usize) []const u8 {
     const head = "https://x.example/?";
-    const tail = "hunter2";
+    const tail = "hunter22";
     @memcpy(buf[0..head.len], head);
     @memset(buf[head.len .. len - tail.len], 'a');
     @memcpy(buf[len - tail.len .. len], tail);
@@ -488,43 +481,85 @@ fn expectWiped(raw: *const input.Raw) !void {
     try testing.expect(std.mem.allEqual(u8, &url.bytes, 0));
 }
 
-test "AUDIT-L: a URL redacted to exactly its bound is kept, one byte past it is dropped and wiped" {
+test "AUDIT-L: a URL holding a secret at the end of its buffer is dropped and wiped" {
     var vault = try Vault.init(testing.allocator);
     defer vault.deinit();
-    try vault.put(@fromBackingInt(1), "hunter2");
-    const grows = "ravine-secret-1".len - "hunter2".len;
+    try vault.put(@fromBackingInt(1), "hunter22");
     var buf: [api.Url.capacity]u8 = undefined;
 
-    var fits = try linkRequested(paddedToSecret(&buf, api.Url.capacity - grows));
-    try testing.expectEqual(Taken.redacted, redactObservation(testing.allocator, &vault, &fits));
-    const kept = fits.observation.link_requested.url.slice();
-    try testing.expectEqual(api.Url.capacity, kept.len);
-    try testing.expect(std.mem.endsWith(u8, kept, "a" ++ "ravine-secret-1"));
-
-    var past = try linkRequested(paddedToSecret(&buf, api.Url.capacity - grows + 1));
-    try testing.expectEqual(Taken.drop, redactObservation(testing.allocator, &vault, &past));
-    try expectWiped(&past);
+    var full = try linkRequested(paddedToSecret(&buf, api.Url.capacity));
+    try testing.expectEqual(Taken.drop, redactObservation(testing.allocator, &vault, &full));
+    try expectWiped(&full);
 }
 
-test "AUDIT-L: a URL dropped for want of memory is wiped" {
+test "AUDIT-L: dropping a secret-bearing URL needs no allocation and wipes every byte" {
     var vault = try Vault.init(testing.allocator);
     defer vault.deinit();
-    try vault.put(@fromBackingInt(1), "hunter2");
+    try vault.put(@fromBackingInt(1), "hunter22");
     var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
-    var raw = try linkRequested("https://x.example/?code=hunter2");
+    var raw = try linkRequested("https://x.example/?code=hunter22");
     try testing.expectEqual(Taken.drop, redactObservation(failing.allocator(), &vault, &raw));
     try expectWiped(&raw);
 }
 
-test "AUDIT-L: every secret in one URL is taken out, each by its own placeholder" {
+test "AUDIT-L: a URL holding multiple secrets is dropped and wiped" {
     var vault = try Vault.init(testing.allocator);
     defer vault.deinit();
-    try vault.put(@fromBackingInt(1), "hunter2");
-    try vault.put(@fromBackingInt(2), "s3cr3t");
-    var raw = try linkRequested("https://x.example/?a=hunter2&b=s3cr3t&c=hunter2");
-    try testing.expectEqual(Taken.redacted, redactObservation(testing.allocator, &vault, &raw));
-    try testing.expectEqualStrings(
-        "https://x.example/?a=ravine-secret-1&b=ravine-secret-2&c=ravine-secret-1",
-        raw.observation.link_requested.url.slice(),
-    );
+    try vault.put(@fromBackingInt(1), "hunter22");
+    try vault.put(@fromBackingInt(2), "s3cr3t99");
+    var raw = try linkRequested("https://x.example/?a=hunter22&b=s3cr3t99&c=hunter22");
+    try testing.expectEqual(Taken.drop, redactObservation(testing.allocator, &vault, &raw));
+    try expectWiped(&raw);
+}
+
+test "B14: secret-bearing link URL is dropped and wiped without entering state" {
+    var vault = try Vault.init(testing.allocator);
+    defer vault.deinit();
+    try vault.put(@fromBackingInt(1), "hunter22");
+    var raw = try linkRequested("https://x.example/?code=hunter22");
+    try testing.expectEqual(Taken.drop, redactObservation(testing.allocator, &vault, &raw));
+    try expectWiped(&raw);
+}
+
+test "B20d: guardSecrets rejects values boundary swap and match refuse" {
+    const seal_key: [32]u8 = @splat(7);
+    var hosts: api.SecretHosts = .{};
+    try hosts.append(try api.Host.init("api.example.com"));
+    const bad_values = [_][]const u8{
+        "short77", // < 8 bytes (forms.build -> ValueTooShort -> BadSecrets)
+        "line1\nline2_secret", // newline (swap.validate -> ValueNotSendable -> BadSecrets)
+        "line1\r\nline2_secret", // CRLF (swap.validate -> ValueNotSendable -> BadSecrets)
+        "null\x00byte_secret", // NUL byte (swap.validate -> ValueNotSendable -> BadSecrets)
+        "ravine-secret-0000000000000001", // overlaps placeholder (PlaceholderHoldsValue -> BadSecrets)
+        "ravine-s", // substring of placeholder (PlaceholderHoldsValue -> BadSecrets)
+    };
+    for (bad_values) |v| {
+        const req: api.Request = .{
+            .history = @fromBackingInt(1),
+            .call = .{ .secrets = .{ .add = .{
+                .name = try api.SecretName.init("tok"),
+                .allowed_hosts = hosts,
+                .value = try api.SecretValue.init(v),
+            } } },
+        };
+        var wire: [api.body_size_max]u8 = undefined;
+        const body = try api.encodeToBuffer(api.Request, &req, &wire);
+        const hdr: api.Header = .{
+            .version = api.version,
+            .kind = .request,
+            .session = 1,
+            .number = 1,
+            .body_size = @intCast(body.len),
+            .body_crc = api.crc32c(body),
+        };
+        var sealed_buf: [api.body_size_max]u8 = undefined;
+        var scratch: api.Request = undefined;
+        switch (seal(&seal_key, .host, hdr, body, &sealed_buf, &scratch)) {
+            .refused => |code| try testing.expectEqual(api.ErrorCode.invalid_input, code),
+            .ok => {
+                std.debug.print("accepted bad secret value: {s}\n", .{v});
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
 }

@@ -273,6 +273,8 @@ const Action = union(enum) {
     /// A program inside `main` asks to open a URL that holds no secret's value, with the browser
     /// sent back to `callback_port`: approving it opens that port.
     link_requested_plain,
+    /// A second plain callback link on another port (`3001`) so two callback ports can be open at once.
+    link_requested_plain_second,
     /// The program behind the first port the engine holds says it is done with.
     port_finished,
     /// The awake clock moves on, and the engine reads it.
@@ -502,7 +504,7 @@ pub const World = struct {
 
     fn closeProcess(w: *World, p: *Runtime, how: enum { clean, crash }) void {
         w.stats.saves += p.stats.saves;
-        w.stats.secrets_redacted += p.stats.redacted;
+        w.stats.secrets_redacted += p.stats.redacted + p.stats.dropped;
         switch (how) {
             .clean => p.close(.clean),
             .crash => p.close(.crash),
@@ -1060,6 +1062,10 @@ pub const World = struct {
                 const main_id = computerNamed(p.state(), "main") orelse return;
                 try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .helper_gen = helperGenOf(p.state(), main_id), .url = try api.Url.init("https://login.example.com/cb?x=1&redirect_uri=http://localhost:3000/cb") } } }, Sink{ .w = w });
             },
+            .link_requested_plain_second => {
+                const main_id = computerNamed(p.state(), "main") orelse return;
+                try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .helper_gen = helperGenOf(p.state(), main_id), .url = try api.Url.init("https://login.example.com/cb?x=2&redirect_uri=http://localhost:3001/cb") } } }, Sink{ .w = w });
+            },
             .link_requested => {
                 const main_id = computerNamed(p.state(), "main") orelse return;
                 var url_buf: [1024]u8 = undefined;
@@ -1180,7 +1186,7 @@ pub const World = struct {
                 std.mem.swap(std.AutoHashMapUnmanaged(u64, void), &w.made, &w.made_aside);
                 w.stats.engines_put_back += 1;
             },
-            .register, .call, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any => {},
+            .register, .call, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any => {},
         }
         w.history = null;
         w.acked = 0;
@@ -1207,7 +1213,7 @@ pub const World = struct {
                 if (w.violation != null) return error.Stopped;
                 return;
             },
-            .register, .call, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any => {},
+            .register, .call, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any => {},
         }
         // A call is made once: after a stop it is sent again as it was, with the same number.
         var made: ?api.MutationCall = null;
@@ -1228,7 +1234,7 @@ pub const World = struct {
                     }
                     break :blk if (made) |c| w.call(p, c) else {};
                 },
-                .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .lose_engine, .put_back => w.act(p, action),
+                .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .lose_engine, .put_back => w.act(p, action),
             };
             done catch |err| {
                 if (stops and err == error.Crashed) {
@@ -1247,7 +1253,7 @@ pub const World = struct {
                             w.session = started.state().next.session - 1;
                             w.next_number = 1;
                         },
-                        .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .call, .drive, .wall, .save, .source_line, .link_requested_any, .lose_engine, .put_back => {},
+                        .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .call, .drive, .wall, .save, .source_line, .link_requested_any, .lose_engine, .put_back => {},
                     }
                     return;
                 }
@@ -1273,7 +1279,7 @@ pub const World = struct {
     fn stopsBeforeLines(w: *const World, action: Action) bool {
         return switch (action) {
             .call => w.session != null,
-            .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .link_requested_any => true,
+            .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .link_requested_any => true,
             // None is an input.
             .wall, .save, .source_line, .lose_engine, .put_back => false,
         };
@@ -1286,7 +1292,7 @@ pub const World = struct {
     fn repeatsAfterStop(action: Action) bool {
         return switch (action) {
             .call, .drive => true,
-            .register, .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .lose_engine, .put_back => false,
+            .register, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .lose_engine, .put_back => false,
         };
     }
 
@@ -1295,7 +1301,7 @@ pub const World = struct {
         w.stats.stops_before_lines += 1;
         switch (action) {
             .register => w.stats.stops_before_register += 1,
-            .link_requested, .link_requested_escaped, .link_requested_plain, .port_finished, .link_requested_any => w.stats.stops_before_observation += 1,
+            .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .link_requested_any => w.stats.stops_before_observation += 1,
             .tick => w.stats.stops_before_expiry += @intFromBool(expiredLink(p)),
             .call, .drive, .wall, .save, .source_line, .lose_engine, .put_back => {},
         }
@@ -1611,9 +1617,13 @@ const scenario = [_]Action{
     .{ .call = script.forkSecretName },
     .{ .call = script.forkSecond },
     .{ .drive = .{} },
-    .{ .call = script.openPort },
+    .link_requested_plain,
+    .{ .call = script.approveLink },
     .{ .drive = .{} },
-    .{ .call = script.openSecondPort },
+    .{ .drive = .{} },
+    .link_requested_plain_second,
+    .{ .call = script.approveLink },
+    .{ .drive = .{} },
     .{ .drive = .{} },
     .port_finished,
     .{ .call = script.closePort },
@@ -1653,9 +1663,13 @@ const stop_scenario = [_]Action{
     .{ .call = script.checkpointFirst },
     .{ .drive = .{} },
     .{ .call = script.checkpointSecond },
-    .{ .call = script.openPort },
+    .link_requested_plain,
+    .{ .call = script.approveLink },
     .{ .drive = .{} },
-    .{ .call = script.openSecondPort },
+    .{ .drive = .{} },
+    .link_requested_plain_second,
+    .{ .call = script.approveLink },
+    .{ .drive = .{} },
     .{ .drive = .{} },
     .port_finished,
     .{ .call = script.closePort },
@@ -2683,10 +2697,10 @@ test "every check catches the fault planted for it, and no other check does firs
     }
 }
 
-test "after a restart the vault holds every value again, from the Keychain: a URL with a value given before is taken out" {
-    // Before the restart, every form of both values is taken out of the URL. After it, the
-    // vault holds both again before any word of a driver is applied, and the same URL enters
-    // the state with no value in it (`SecretNeverRecorded`, `VaultRefills`).
+test "after a restart the vault holds every value again, from the Keychain: a URL with a value given before is dropped" {
+    // Before the restart, a link URL holding either value is dropped and wiped (`link-channel-rule`).
+    // After it, the vault holds both again before any word of a driver is applied, and the same URL
+    // is dropped again without entering state or the record (`SecretNeverRecorded`, `VaultRefills`).
     var machine: SimSys = .init(testing.allocator, .{ .seed = 1 });
     defer machine.deinit();
     var w: World = try .init(testing.allocator, &machine, .{ .seed = 1 });
@@ -2695,13 +2709,15 @@ test "after a restart the vault holds every value again, from the Keychain: a UR
     for ([_]Action{ .register, .{ .call = script.setupMain }, .{ .drive = .{} }, .{ .call = script.startMain }, .{ .drive = .{} }, .{ .call = script.addFirst }, .{ .call = script.addSecond }, .link_requested }) |a| try w.run(a);
     try expectNone(w.violation);
     try testing.expectEqual(@as(usize, 2), w.proc.?.vault.count());
+    try testing.expectEqual(@as(u64, 1), w.proc.?.stats.dropped);
+    try testing.expectEqual(@as(usize, 0), w.proc.?.state().links.len);
     w.crash(.lose_all);
     try w.run(.link_requested);
     try expectNone(w.violation);
     const st = w.proc.?.state();
     try testing.expectEqual(@as(usize, 2), w.proc.?.vault.count());
-    try testing.expectEqual(@as(usize, 2), st.links.len);
-    for (st.links.constSlice()) |*l| for (w.forms) |fs| for (fs) |f| try testing.expect(std.mem.indexOf(u8, l.url.slice(), f) == null);
+    try testing.expectEqual(@as(u64, 1), w.proc.?.stats.dropped);
+    try testing.expectEqual(@as(usize, 0), st.links.len);
 }
 
 test "an engine/ lost and put back: each secret only ever gets its own value, and no value is written in either history" {

@@ -1107,6 +1107,7 @@ private struct WaitingAskRow: View {
     var body: some View {
         let live = store.connectionState.isLive
         let host = LinkHost.plain(of: link.url)
+        let query = LinkHost.querySummary(of: link.url)
         let answer = LinkAnswer(store: store, link: link.id)
         let pinnedHistory = store.projection?.history
         let askedText = Self.askedClockText(for: link, in: store)
@@ -1137,6 +1138,22 @@ private struct WaitingAskRow: View {
                             .foregroundStyle(palette.ink3)
                             .lineLimit(1)
                     }
+                    if let query {
+                        Text(verbatim: "query · \(query.byteLength) B")
+                            .font(RavineFonts.monoFont(size: 11.5))
+                            .foregroundStyle(palette.ink3)
+                            .lineLimit(1)
+                    }
+                }
+
+                if let query, !query.decoded.isEmpty {
+                    Text(verbatim: query.decoded)
+                        .font(RavineFonts.monoFont(size: 11.5))
+                        .foregroundStyle(palette.ink2)
+                        .lineLimit(expanded || host == nil ? nil : 2)
+                        .truncationMode(.tail)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 HStack(alignment: .top, spacing: 4) {

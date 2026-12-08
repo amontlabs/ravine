@@ -567,20 +567,15 @@ private struct BoundaryPortsSection: View {
     let ports: [PortRow]
     let ghosts: BoundaryGhosts
 
-    @State private var guestPort = ""
-    @State private var kind: PortKind = .forward
-    /// The port this form opened, until the field is edited again.
-    @State private var mine: Submission?
     @Environment(\.palette) private var palette
 
     var body: some View {
         let history = store.projection?.history
-        let sent = store.sent(mine)
         VStack(alignment: .leading, spacing: 6) {
-            BoundarySectionTitle("Ports", count: ports.count)
+            BoundarySectionTitle("Sign-in callbacks", count: ports.count)
             VStack(alignment: .leading, spacing: 0) {
                 if ports.isEmpty && ghosts.opening.isEmpty {
-                    Text("None open")
+                    Text("None active — opened automatically when you approve a sign-in link")
                         .font(.ravine(.small))
                         .foregroundStyle(palette.ink3)
                         .padding(.vertical, 2)
@@ -630,53 +625,7 @@ private struct BoundaryPortsSection: View {
                         .padding(.top, 2)
                 }
             }
-            HStack(spacing: 6) {
-                RavineTextField(placeholder: "port", text: $guestPort, compact: false, monospaced: true, blurOnEscape: true) {
-                    open(history: history)
-                }
-                .frame(minWidth: 58)
-                SegmentedGhostControl(
-                    options: [PortKind.forward, .oneshotCallback], active: kind, title: \.boundaryTitle, compact: true
-                ) { kind = $0 }
-                .fixedSize()
-                .accessibilityLabel("Port kind")
-                ActionButton(title: "Open port", role: .secondary, size: .regular, isBusy: busy) {
-                    open(history: history)
-                }
-                .disabled(port == nil || !store.connectionState.isLive)
-            }
-            if let text = sent?.text {
-                WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
-            }
         }
-        // The field is cleared once the port is open, and only if it still holds that port and
-        // kind; on a refusal it keeps the number.
-        .onChange(of: sent?.isDone == true) { _, done in
-            guard done, case .started(let id)? = mine, case .ended(let ended)? = store.actions[id],
-                  case .newPort(let c, let sentPort) = ended.key
-            else { return }
-            let opened = store.projection?.ports.first { $0.computer == c && $0.guestPort == sentPort }
-            if port == sentPort, opened?.kind == kind { guestPort = "" }
-            mine = nil
-        }
-        .onChange(of: guestPort) { mine = nil }
-        .onChange(of: kind) { mine = nil }
-    }
-
-    private var port: UInt16? {
-        guard let value = UInt16(guestPort.trimmingCharacters(in: .whitespaces)), value > 0 else { return nil }
-        return value
-    }
-
-    /// Busy while this form's port is being opened, or the port typed is.
-    private var busy: Bool {
-        store.sent(mine)?.isBusy == true || port.map { store.actions[.newPort(computer: computer.id, guestPort: $0)] != nil } == true
-    }
-
-    private func open(history: String?) {
-        guard !busy, let port else { return }
-        mine.record(store.submit(
-            .openPort(computer: computer.id, guestPort: port, kind: kind), history: history))
     }
 }
 

@@ -970,19 +970,32 @@ pub fn World(comptime core_fault: core.Planted) type {
             }
         }
 
-        /// The first effect from `from` on that a driver answers once the faults stop: under a
-        /// planted fault, a driver that never answers one kind of effect leaves it unanswered.
-        fn nextToAnswer(w: *const Self, from: usize) ?usize {
-            var i = from;
-            while (i < w.asked.items.len) : (i += 1) {
-                const effect = &w.asked.items[i].row.effect;
-                const skipped = switch (effect.*) {
-                    .create_checkpoint, .restore_checkpoint => w.plants(.checkpoint_never_answered) and w.makesOrRestoresACheckpoint(w.asked.items[i].row.op),
-                    .update_network_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret => w.plants(.policy_never_answered),
-                    .open_port => w.plants(.bind_never_answered) and w.bindsAWantedLink(w.asked.items[i].row.op),
+        /// The first effect that a driver answers once the faults stop: under a planted fault, a
+        /// driver that never answers one kind of effect leaves it unanswered.
+        fn nextToAnswer(w: *const Self) ?usize {
+            var stuck_generic = false;
+            for (w.asked.items, 0..) |*item, i| {
+                const effect = &item.row.effect;
+                const is_checkpoint = switch (effect.*) {
+                    .create_checkpoint, .restore_checkpoint => w.makesOrRestoresACheckpoint(item.row.op),
                     else => false,
                 };
-                if (!skipped) return i;
+                const is_policy = switch (effect.*) {
+                    .update_network_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret => true,
+                    else => false,
+                };
+                const is_bind = switch (effect.*) {
+                    .open_port => w.bindsAWantedLink(item.row.op),
+                    else => false,
+                };
+                if (w.plants(.checkpoint_never_answered) and is_checkpoint) continue;
+                if (w.plants(.policy_never_answered) and is_policy) continue;
+                if (w.plants(.bind_never_answered) and is_bind) continue;
+                if (w.plants(.driver_never_answers) and !is_checkpoint and !is_policy and !is_bind and !stuck_generic) {
+                    stuck_generic = true;
+                    continue;
+                }
+                return i;
             }
             return null;
         }
@@ -1360,9 +1373,8 @@ pub fn World(comptime core_fault: core.Planted) type {
                 else => {},
             };
             var answers: usize = 0;
-            const stuck: usize = if (w.plants(.driver_never_answers)) 1 else 0;
             while (answers < laws.bounds.drain_answers) : (answers += 1) {
-                if (w.nextToAnswer(stuck)) |index| {
+                if (w.nextToAnswer()) |index| {
                     const asked = w.asked.items[index].row;
                     const last = w.state.ring.last;
                     // Planted: a driver says it failed to make a checkpoint, a restore or a fork.

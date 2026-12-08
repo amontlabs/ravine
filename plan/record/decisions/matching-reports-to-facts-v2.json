@@ -4,7 +4,7 @@
   "needs": [
     "file-changes-from-outside-v2",
     "processes-from-inside-linux-v2",
-    "sources-number-their-lines"
+    "sources-number-their-lines-v2"
   ],
   "replaces": [
     "matching-reports-to-facts"

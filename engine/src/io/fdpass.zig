@@ -86,6 +86,21 @@ pub fn send(sock: Fd, fd: Fd) SendError!void {
     }
 }
 
+/// How long `waitPeerClose` waits for the peer to finish `recvmsg` and close the carrying socket
+/// before the sender closes its own copy of a handed-off descriptor (normally microseconds).
+pub const peer_close_wait_ms: i32 = 1000;
+
+/// Waits up to `timeout_ms` for the peer of `sock` to close its end after receiving a descriptor
+/// passed with `send`. On macOS, closing the handed-off Unix stream socket and the carrying
+/// socket before the peer's `recvmsg` finishes races with XNU's in-flight `SCM_RIGHTS` teardown
+/// and can disconnect the handed-off socket (the receiver reads immediate EOF while the remote
+/// peer is still open). Keeping both descriptors open until the peer closes `sock` avoids the
+/// race while staying bounded if a peer never closes.
+pub fn waitPeerClose(sock: Fd, timeout_ms: i32) void {
+    if (!sys.is_darwin or timeout_ms <= 0) return;
+    _ = socket.pollReadable(sock, timeout_ms) catch return;
+}
+
 /// Receives the descriptor sent over `sock`, the caller's to close, close-on-exec. One byte with
 /// none is `Refused`, and so is a message with anything but exactly one descriptor or one cut
 /// short: every descriptor it carried is closed.
@@ -288,4 +303,18 @@ test "a message with the most descriptors the kernel passes is refused and not o
     p.closeWrites();
     try testing.expectError(error.Refused, recv(sock[1]));
     try testing.expect(p.allEnded());
+}
+
+test "waitPeerClose returns at once when the peer closes and is bounded when it does not" {
+    const sock = try pair();
+    defer sys.close(sock[0]);
+    const t0 = try sys.tryAwakeNs();
+    waitPeerClose(sock[0], 30);
+    const waited_ms = ((try sys.tryAwakeNs()) - t0) / std.time.ns_per_ms;
+    if (sys.is_darwin) try testing.expect(waited_ms >= 20 and waited_ms < 500);
+    sys.close(sock[1]);
+    const t1 = try sys.tryAwakeNs();
+    waitPeerClose(sock[0], 5000);
+    const closed_ms = ((try sys.tryAwakeNs()) - t1) / std.time.ns_per_ms;
+    try testing.expect(closed_ms < 200);
 }

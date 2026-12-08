@@ -667,6 +667,57 @@ enum WorkbenchRecordFormatter {
         case .inside(let name): name
         }
     }
+
+    /// Formats matcher opinions stored apart in `opinions.jsonl` for one inspected record line
+    /// (`reports-matched-to-facts`, `never-shown-as-a-fact`). Always labeled as an opinion; never
+    /// promotes an inside report into a fact.
+    static func opinionFields(for row: PresentedRecordLine, opinions: [MatcherOpinion]) -> [InspectorField] {
+        guard !opinions.isEmpty else { return [] }
+        let line = row.line
+        guard case .object(let countObj)? = line.fields["count"],
+              let lineN = countObj["n"]?.uint64Value
+        else { return [] }
+
+        switch row.kind {
+        case .report:
+            guard let opinion = opinions.last(where: { op in
+                if case .report(_, _, let number) = op.target { return number == lineN }
+                return false
+            }) else { return [] }
+            switch opinion.verdict {
+            case .reportMatched:
+                return [InspectorField(key: "matcher", value: "matched · still unverified", isSans: true)]
+            case .reportMismatch:
+                return [InspectorField(key: "matcher", value: "MISMATCH · disagrees with facts", isAlert: true, isSans: true)]
+            case .reportUnverified(let reason):
+                return [InspectorField(key: "matcher", value: "unverified · \(reason)", isSans: true)]
+            case .other(let raw):
+                return [InspectorField(key: "matcher", value: raw, isSans: true)]
+            case .factMatched, .factUnattributed, .factUnverifiedTouched:
+                return []
+            }
+        case .fact:
+            guard case .outside(let src) = line.source, src == "disk_tap" || src == "boundary" else { return [] }
+            guard let opinion = opinions.last(where: { op in
+                if case .fact(_, let factLine) = op.target { return factLine == lineN }
+                return false
+            }) else { return [] }
+            switch opinion.verdict {
+            case .factMatched(let run):
+                return [InspectorField(key: "matcher", value: "attributed to run \(run) · opinion, not fact", isSans: true)]
+            case .factUnattributed(let reason):
+                return [InspectorField(key: "matcher", value: "unattributed · \(reason)", isSans: true)]
+            case .factUnverifiedTouched:
+                return [InspectorField(key: "matcher", value: "unverified process touched", isAlert: true, isSans: true)]
+            case .other(let raw):
+                return [InspectorField(key: "matcher", value: raw, isSans: true)]
+            case .reportMatched, .reportMismatch, .reportUnverified:
+                return []
+            }
+        case .gap, .opinion, .unreadable:
+            return []
+        }
+    }
 }
 
 // MARK: - Record lens
@@ -1812,6 +1863,9 @@ private struct RecordInspector: View {
             copiedJSON = false
             copiedHash = false
         }
+        .task(id: computerId) {
+            _ = await store.loadOpinions(computer: computerId)
+        }
         .task(id: copiedJSON) {
             guard copiedJSON else { return }
             try? await Task.sleep(for: .seconds(1.5))
@@ -1934,6 +1988,15 @@ private struct RecordInspector: View {
             VStack(alignment: .leading, spacing: 8) {
                 inspectorSectionHeader("Fields")
                 kvGrid(fields.map { ($0.key, $0.value, $0.isAlert, $0.isSans, nil) })
+            }
+        }
+
+        let opinions = store.opinionsByComputer[computerId]?.value ?? []
+        let opinionFields = WorkbenchRecordFormatter.opinionFields(for: item.row, opinions: opinions)
+        if !opinionFields.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                inspectorSectionHeader("Opinion · unverified")
+                kvGrid(opinionFields.map { ($0.key, $0.value, $0.isAlert, $0.isSans, nil) })
             }
         }
 

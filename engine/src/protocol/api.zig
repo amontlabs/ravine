@@ -39,7 +39,7 @@ pub const versions_read = [_]u16{3};
 
 pub const magic = "RAVN".*;
 pub const header_size = 64;
-pub const body_size_max = 65536;
+pub const body_size_max = 131072;
 
 pub const Kind = enum(u16) {
     hello = 1,
@@ -378,7 +378,7 @@ pub const SecretName = Text(63, .secret_name);
 pub const Host = Text(253, .host);
 pub const EnvVar = Text(63, .env_var);
 pub const Label = Text(63, .label);
-pub const Url = Text(1024, .url);
+pub const Url = Text(3072, .url);
 pub const Path = Text(1024, .path);
 pub const SecretValue = Text(4096, .secret_value);
 /// What a computer sees in place of an attached secret.
@@ -568,6 +568,13 @@ pub const RecordQuery = struct {
     /// The line to continue after, from the previous page.
     after_seq: ?u64,
 };
+/// Reads the matcher's opinions for one computer, stored apart from its record (`opinions.jsonl`).
+pub const OpinionsQuery = struct {
+    computer: ComputerId,
+    limit: ?u32,
+    /// The 1-based line number in `opinions.jsonl` to continue after, from the previous page.
+    after_line: ?u64,
+};
 pub const ReceiptsList = struct { computer: ComputerId, since_ns: ?i64, until_ns: ?i64, after: ?ReceiptId };
 /// The span from `from` to `to`, a checkpoint taken of `computer`. `from` is a checkpoint taken
 /// of `computer` before `to`, or one taken of a computer `computer` was forked from, at any
@@ -610,7 +617,7 @@ pub const LinksRead = union(enum(u8)) { list_pending: LinksQuery = 1 };
 pub const PortsMutation = union(enum(u8)) { open: PortOpen = 2, close: PortRef = 3 };
 pub const PortsRead = union(enum(u8)) { list: ComputerFilter = 1 };
 /// A null computer reads the engine's own record, which holds every event.
-pub const RecordRead = union(enum(u8)) { query: RecordQuery = 1, head: ComputerFilter = 2, verify: ComputerFilter = 3 };
+pub const RecordRead = union(enum(u8)) { query: RecordQuery = 1, head: ComputerFilter = 2, verify: ComputerFilter = 3, opinions: OpinionsQuery = 4 };
 pub const ReceiptsRead = union(enum(u8)) {
     list: ReceiptsList = 1,
     get: ReceiptGet = 2,
@@ -730,12 +737,13 @@ pub const Reply = union(enum(u8)) {
     refused: ErrorCode = 2,
 };
 
-/// The placeholder a computer sees in place of an attached secret. It names the secret and is not
-/// secret itself.
+/// The placeholder a computer sees in place of an attached secret. It names the secret with a
+/// fixed 16-hex-digit width so no placeholder is ever a substring of another (`swap.zig`) and is
+/// not secret itself.
 pub fn placeholder(secret: SecretId) Placeholder {
     var out: Placeholder = .{};
-    const written = std.fmt.bufPrint(&out.bytes, "ravine-secret-{d}", .{@backingInt(secret)}) catch |err| switch (err) {
-        // 40 bytes hold the prefix and any u64.
+    const written = std.fmt.bufPrint(&out.bytes, "ravine-secret-{x:0>16}", .{@backingInt(secret)}) catch |err| switch (err) {
+        // 40 bytes hold the 14-byte prefix and 16 hex digits.
         error.NoSpaceLeft => return out,
     };
     out.len = @intCast(written.len);
@@ -845,6 +853,7 @@ pub const ComputerCheckpoint = struct {
     parent: ?CheckpointId,
     taken: bool,
     label: ?Label,
+    trigger: ?CheckpointTrigger = null,
 };
 pub const SecretAdded = struct { secret: SecretId, name: SecretName };
 pub const SecretHost = struct { secret: SecretId, host: Host };
@@ -901,7 +910,7 @@ pub const EventRecord = struct {
     event: Event,
 };
 
-pub const events_per_message_max = 48;
+pub const events_per_message_max = 40;
 
 // ---------------------------------------------------------------------------------------------
 // Replies to reads
@@ -1009,6 +1018,7 @@ pub const ReadReply = union(enum(u8)) {
     receipts_get: Receipt = 15,
     receipts_export: ExportResult = 16,
     refused: ErrorCode = 17,
+    record_opinions: RecordLines = 18,
 };
 
 /// Asks the engine process to stop cleanly (`quitting-the-mac-app`).

@@ -1028,19 +1028,6 @@ fn hostPortTaken(state: *const State, host_port: u16) bool {
     return false;
 }
 
-/// The lowest host port no port holds. There is one while the table of ports is not full.
-fn freeHostPort(state: *const State) Error!u16 {
-    var candidate: u16 = limits.host_port_first;
-    var tries: usize = 0;
-    while (tries <= limits.ports) : (tries += 1) {
-        if (!hostPortTaken(state, candidate)) return candidate;
-        candidate = checked.add(u16, candidate, 1) catch |err| switch (err) {
-            error.Overflow => return error.CountersExhausted,
-        };
-    }
-    return error.CountersExhausted;
-}
-
 /// Adds the row of a port being opened. The caller checked the table has room.
 fn addPort(ctx: *Ctx, computer: ids.ComputerId, guest_port: u16, host_port: u16, kind: api.PortKind, expires_awake_ns: u64) Error!effects.OpenPort {
     const state = ctx.state;
@@ -1124,19 +1111,10 @@ fn openPort(ctx: *Ctx, a: api.PortOpen) Error!api.Reply {
     const i = state_mod.indexOf(&state.computers, a.computer) orelse return refuse(.unknown_computer);
     const c = &state.computers.items[i];
     if (moves.beingMadeOrDropped(c.state)) return refuse(.operation_under_way);
-    switch (a.kind) {
-        .oneshot_callback => {},
-        // Persistent ports wait for isolated browser previews, after MVP (`mvp-api`).
-        .forward => return refuse(.not_supported_in_mvp),
-    }
-    // A port forwards into the computer's run: none is opened while it does not run.
-    if (!moves.listens(c.state)) return refuse(.invalid_state);
-    if (portBusy(state, a.computer, a.guest_port)) return refuse(.port_busy);
-    if (state.ports.isFull() or countOf(&state.ports, a.computer) >= limits.ports_per_computer or !roomForOperation(ctx)) return refuse(.table_full);
-    // A one-shot port waits for its one response as long as a link does.
-    const port = try addPort(ctx, a.computer, a.guest_port, try freeHostPort(state), a.kind, checked.addClamped(state.awake_ns, limits.link_ttl_ns));
-    const op = try startOperation(ctx, .{ .open_port = .{ .port = port, .port_finished = false, .helper_gen = c.helper_gen } });
-    return accept(.{ .port = .{ .op = op, .port = port.port, .host_port = port.host_port } });
+    // Manual port opening waits for `ports-reached-from-your-mac` after MVP; one-shot sign-in
+    // callback ports open automatically on `links.approve` (`BindFirst`, B13).
+    _ = a.kind;
+    return refuse(.not_supported_in_mvp);
 }
 
 fn closePort(ctx: *Ctx, id: ids.PortId) Error!api.Reply {
@@ -1369,7 +1347,7 @@ fn advance(ctx: *Ctx, index: usize, outcome: moves.Outcome) Error!bool {
         .restore => |*w| if (!w.save.taken) switch (outcome) {
             .done => {
                 w.save.taken = true;
-                try reachCheckpoint(ctx, w.computer, w.save.checkpoint, .{ .taken = null });
+                try reachCheckpoint(ctx, w.computer, w.save.checkpoint, .{ .taken = .{ .label = null, .trigger = .before_restore } });
                 // A computer that ran comes back from the swap under a helper of its own, of a
                 // generation never given before. The computer takes it once the swap ran: until
                 // then the helper it ran under is the one heard (`StaleAnswerIgnored`).
@@ -1390,7 +1368,7 @@ fn advance(ctx: *Ctx, index: usize, outcome: moves.Outcome) Error!bool {
             switch (outcome) {
                 .done => {
                     save.taken = true;
-                    try reachCheckpoint(ctx, w.computer, save.checkpoint, .{ .taken = null });
+                    try reachCheckpoint(ctx, w.computer, save.checkpoint, .{ .taken = .{ .label = null, .trigger = .before_drop } });
                 },
                 .failed, .gave_up => return false,
             }
@@ -1473,7 +1451,7 @@ fn setPortState(ctx: *Ctx, id: ids.PortId, to: api.PortState) Error!void {
 /// How a computer reached a checkpoint: it was taken, asked for with a label or none, or the
 /// computer went back to it.
 const Reached = union(enum) {
-    taken: ?api.Label,
+    taken: struct { label: ?api.Label, trigger: api.CheckpointTrigger },
     gone_back,
 };
 
@@ -1484,8 +1462,8 @@ fn reachCheckpoint(ctx: *Ctx, computer: ids.ComputerId, checkpoint: ids.Checkpoi
     const parent = c.last_checkpoint orelse c.parent_checkpoint;
     c.last_checkpoint = checkpoint;
     const reached: api.ComputerCheckpoint = switch (how) {
-        .taken => |label| .{ .computer = computer, .checkpoint = checkpoint, .parent = parent, .taken = true, .label = label },
-        .gone_back => .{ .computer = computer, .checkpoint = checkpoint, .parent = parent, .taken = false, .label = null },
+        .taken => |t| .{ .computer = computer, .checkpoint = checkpoint, .parent = parent, .taken = true, .label = t.label, .trigger = t.trigger },
+        .gone_back => .{ .computer = computer, .checkpoint = checkpoint, .parent = parent, .taken = false, .label = null, .trigger = null },
     };
     try emit(ctx, .{ .computer_checkpoint = reached });
 }
@@ -1640,7 +1618,7 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
         .create_checkpoint => |*w| {
             if (ctx.exited and showsAHelper(rowOf(&state.computers, w.computer).state)) try setComputerState(ctx, w.computer, .stopped);
             switch (outcome) {
-                .done => try reachCheckpoint(ctx, w.computer, w.checkpoint, .{ .taken = w.label }),
+                .done => try reachCheckpoint(ctx, w.computer, w.checkpoint, .{ .taken = .{ .label = w.label, .trigger = .asked } }),
                 .failed, .gave_up => checkpointFailed(state, w.checkpoint),
             }
             try endExited(ctx, w.computer);

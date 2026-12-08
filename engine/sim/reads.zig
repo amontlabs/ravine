@@ -56,7 +56,7 @@ pub fn answeredBy(call: *const api.ReadCall) Answerer {
             .list => .core,
         },
         .record => |*r| switch (r.*) {
-            .query, .head, .verify => .server_only,
+            .query, .head, .verify, .opinions => .server_only,
         },
         .receipts => |*r| switch (r.*) {
             .list, .get, .@"export" => .server_only,
@@ -201,7 +201,7 @@ pub fn answer(comptime Root: type, root: *const Root, call: *const api.ReadCall,
             },
         },
         .record => |r| switch (r) {
-            .query, .head, .verify => out.* = .outside_the_core,
+            .query, .head, .verify, .opinions => out.* = .outside_the_core,
         },
         .receipts => |r| switch (r) {
             .list, .get, .@"export" => out.* = .outside_the_core,
@@ -354,5 +354,5 @@ test "every read is answered from the tables exactly when it is classed as the c
         }
     }
     try testing.expectEqual(@as(usize, 7), of_the_core);
-    try testing.expectEqual(@as(usize, 10), of_the_loop);
+    try testing.expectEqual(@as(usize, 11), of_the_loop);
 }

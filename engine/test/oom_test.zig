@@ -396,11 +396,10 @@ fn runtimeWork(gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
     // A checkpoint with a label, still being made when the engine stops.
     try c.call(.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("first") } } });
     try c.call(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi.org") } } });
-    // A URL that holds the value: the vault takes it out. A word the runtime drops for want of
-    // memory to do it is its way of saying so.
+    // A URL that holds the value is dropped without entering state or the record (`link-channel-rule`).
     try rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .helper_gen = 1, .url = try api.Url.init("https://login.example.com/?code=" ++ value) } } }, &c.sink);
-    if (rt.stats.dropped != 0) return error.OutOfMemory;
-    try testing.expectEqual(@as(u64, 1), rt.stats.redacted);
+    try testing.expectEqual(@as(u64, 1), rt.stats.dropped);
+    try testing.expectEqual(@as(usize, 0), rt.state().links.len);
     try rt.tick(try ops.awakeNs(), &c.sink);
     // Made after the start that follows a clean stop: its event carries its label, which its
     // line is made from.

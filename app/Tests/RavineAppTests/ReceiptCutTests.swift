@@ -14,6 +14,7 @@ import Testing
     struct Builder {
         let computer: UInt64
         var lines: [RecordLine] = []
+        var lastCheckpoint: UInt64?
 
         init(_ computer: UInt64) {
             self.computer = computer
@@ -29,6 +30,7 @@ import Testing
         }
 
         mutating func added(parentComputer: UInt64? = nil, parentCheckpoint: UInt64? = nil) {
+            lastCheckpoint = parentCheckpoint
             add("computer_added", [
                 "name": "c\(computer)", "state": "setting_up", "network_mode": "open",
                 "parent_computer": Wire.null(parentComputer), "parent_checkpoint": Wire.null(parentCheckpoint), "op": NSNull(),
@@ -36,11 +38,17 @@ import Testing
         }
 
         mutating func taken(_ cp: UInt64) {
-            add("computer_checkpoint", ["checkpoint": cp, "parent": NSNull(), "taken": true])
+            add("computer_checkpoint", ["checkpoint": cp, "parent": Wire.null(lastCheckpoint), "taken": true])
+            lastCheckpoint = cp
         }
 
         mutating func wentBack(_ cp: UInt64) {
-            add("computer_checkpoint", ["checkpoint": cp, "parent": NSNull(), "taken": false])
+            add("computer_checkpoint", ["checkpoint": cp, "parent": Wire.null(lastCheckpoint), "taken": false])
+            lastCheckpoint = cp
+        }
+
+        mutating func addCheckpoint(_ cp: UInt64, parent: UInt64?, taken: Bool) {
+            add("computer_checkpoint", ["checkpoint": cp, "parent": Wire.null(parent), "taken": taken])
         }
 
         mutating func work() {
@@ -68,14 +76,15 @@ import Testing
         a.taken(11)
         let logs = [UInt64(1): a.log]
         let origins: [UInt64: ReceiptCut.Origin] = [1: .setUp]
-        // The first receipt runs from the record's first line; a checkpoint gone back to bounds
-        // nothing.
+        // The first receipt runs from the record's first line; after wentBack(10) at seq 5,
+        // the rolled-back seq 4 is excluded so receipt 11 begins at seq 5 (afterSeq 4), matching
+        // `server.zig`'s `causalPieces`.
         #expect(Self.cut(ReceiptSpan(endingAt: 10), of: 1, logs: logs, origins: origins)
             == .cut(ReceiptCut(segments: [.init(computer: 1, afterSeq: nil, throughSeq: 3)])))
         #expect(Self.cut(ReceiptSpan(endingAt: 11), of: 1, logs: logs, origins: origins)
-            == .cut(ReceiptCut(segments: [.init(computer: 1, afterSeq: 3, throughSeq: 7)])))
+            == .cut(ReceiptCut(segments: [.init(computer: 1, afterSeq: 4, throughSeq: 7)])))
         #expect(Self.cut(ReceiptSpan(from: 10, to: 11), of: 1, logs: logs, origins: origins)
-            == .cut(ReceiptCut(segments: [.init(computer: 1, afterSeq: 3, throughSeq: 7)])))
+            == .cut(ReceiptCut(segments: [.init(computer: 1, afterSeq: 4, throughSeq: 7)])))
         // Backwards, or of a checkpoint not taken here.
         #expect(Self.cut(ReceiptSpan(from: 11, to: 10), of: 1, logs: logs, origins: origins) == .notOnTheWay)
         #expect(Self.cut(ReceiptSpan(endingAt: 99), of: 1, logs: logs, origins: origins) == .unknown)
@@ -313,5 +322,27 @@ import Testing
         #expect(origin(with(["parent_computer": "1", "parent_checkpoint": 11])) == .unknown)
         #expect(origin(with(["parent_computer": 0, "parent_checkpoint": 11])) == .unknown)
         #expect(origin(with(["parent_computer": 1, "parent_checkpoint": 11])) == .fork(computer: 1, checkpoint: 11))
+    }
+
+    @Test func b17c_receiptCutFollowsParentAndExcludesRolledBackStretchesAfterRestore() {
+        var a = Builder(1)
+        a.added() // seq 1
+        a.work() // seq 2
+        a.addCheckpoint(10, parent: nil, taken: true) // seq 3
+        a.work() // seq 4 (rolled back later)
+        a.addCheckpoint(11, parent: 10, taken: true) // seq 5 (branch A)
+        a.work() // seq 6 (rolled back later)
+        a.addCheckpoint(10, parent: 11, taken: false) // seq 7 (restore to 10)
+        a.work() // seq 8 (branch B)
+        a.addCheckpoint(12, parent: 10, taken: true) // seq 9 (branch B, parent = 10)
+        let logs = [UInt64(1): a.log]
+        let origins: [UInt64: ReceiptCut.Origin] = [1: .setUp]
+
+        // Receipt ending at #12 has parent #10 and starts at the restore line (seq 7, i.e. afterSeq 6),
+        // excluding rolled-back work on branch A (#11) — matching server.zig causalPieces.
+        #expect(Self.cut(ReceiptSpan(endingAt: 12), of: 1, logs: logs, origins: origins)
+            == .cut(ReceiptCut(segments: [.init(computer: 1, afterSeq: 6, throughSeq: 9)])))
+        // #11 is on the rolled-back sibling branch, not on the causal path to #12.
+        #expect(Self.cut(ReceiptSpan(from: 11, to: 12), of: 1, logs: logs, origins: origins) == .notOnTheWay)
     }
 }

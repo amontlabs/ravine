@@ -3,12 +3,96 @@
   "what": "Every MVP feature is reached from the `ravine` command on your Mac through the same client API the Swift app uses. It prints plain text for a person and one JSON line per item with `--json`, and exports a receipt with its record and file diffs so you or a script can inspect it or hand it to an agent. Scoped `ravine` tools inside a computer come after MVP.",
   "needs": [
     "engine-program-and-clients",
-    "mvp-api-v2",
+    "mvp-api-v3",
     "ravine-command-reads-the-app",
     "record-queried-with-ordinary-tools"
   ],
   "keeps": [
     "never-shown-as-a-fact"
+  ],
+  "scenarios": [
+    {
+      "id": "cli-all-nine-groups-json-and-text",
+      "kind": "use",
+      "surfaces": [
+        "cli",
+        "engine"
+      ],
+      "given": "A live engine daemon is reachable by the built ravine command.",
+      "when": "Every action across the nine command groups runs in plain text and --json modes.",
+      "then": [
+        {
+          "id": "valid-json-and-text",
+          "check": "Every action exits 0 and emits valid text or schema-conforming JSON lines."
+        },
+        {
+          "id": "fixed-width-placeholder",
+          "check": "Attaching a secret prints its fixed-width 16-hex placeholder and never prints the real value."
+        }
+      ],
+      "at": "engine/test/command_test.zig::every action of the nine groups, as JSON lines and as text, with its exit code"
+    },
+    {
+      "id": "cli-receipt-export-matches-c-client",
+      "kind": "use",
+      "surfaces": [
+        "cli",
+        "engine"
+      ],
+      "given": "A live engine holds a computer with checkpoints and recorded facts.",
+      "when": "ravine receipts export runs on a checkpoint span alongside libravine_client.",
+      "then": [
+        {
+          "id": "byte-identical-export",
+          "check": "The CLI writes the exact same export bytes that libravine_client hands to the Swift app."
+        }
+      ],
+      "at": "engine/test/command_test.zig::receipts export prints the bytes libravine_client hands the app"
+    },
+    {
+      "id": "cli-epistemic-marks-and-tampered-record-failure",
+      "kind": "failure",
+      "surfaces": [
+        "cli",
+        "engine"
+      ],
+      "given": "A computer record contains facts, unverified reports, gaps, and a tampered hash-chained line.",
+      "when": "ravine record query formats the lines and ravine record verify checks the damaged chain.",
+      "contrast": "An intact record passes ravine record verify with exit 0 while marking facts, reports, and gaps apart.",
+      "then": [
+        {
+          "id": "reports-and-gaps-marked",
+          "check": "Reports and gaps carry distinct non-fact marks with unsafe control bytes escaped."
+        },
+        {
+          "id": "damaged-chain-exits-nonzero",
+          "check": "ravine record verify rejects the damaged record with exit 1."
+        }
+      ],
+      "at": "engine/test/command_test.zig::reports and gaps, read live, are marked, wrapped and escaped; a damaged record fails its check"
+    },
+    {
+      "id": "cli-refuses-overwriting-non-bundle-directory",
+      "kind": "failure",
+      "surfaces": [
+        "cli",
+        "engine"
+      ],
+      "given": "A destination directory already exists on disk holding user files without a .ravine-bundle marker.",
+      "when": "ravine receipts export targets that directory for a bundle export.",
+      "contrast": "Exporting a bundle into a new path or an existing .ravine-bundle directory succeeds with exit 0.",
+      "then": [
+        {
+          "id": "refuses-overwrite",
+          "check": "The command refuses the export with a non-zero exit code."
+        },
+        {
+          "id": "user-files-intact",
+          "check": "Existing user files inside the directory remain untouched."
+        }
+      ],
+      "at": "engine/test/command_test.zig::a bundle is never written over a directory that holds files of yours"
+    }
   ],
   "suggest": {
     "verdict": "take",

@@ -86,6 +86,10 @@ const modules = [_]Mod{
     .{ .name = "test_command", .root = "test/command_test.zig", .imports = &suite_imports, .ravine_bin = true, .step = "test-command", .about = "The ravine command against a live engine: every group, its JSON lines, its exit codes and its secrets" },
     .{ .name = "test_persistence", .root = "test/persistence_test.zig", .imports = &suite_imports, .step = "test-persistence", .about = "Secrets, the record and the data directory in the cases the simulators do not generate" },
     .{ .name = "test_record_stream", .root = "test/record_stream_test.zig", .imports = &(suite_imports ++ [_][]const u8{ "helper_runner", "helper_daemon", "storage", "matcher" }), .step = "test-record-stream", .about = "A helper's lines sent over record.sock to a live engine, and read back through its reads" },
+    .{ .name = "test_driver_contract", .root = "test/driver_contract_test.zig", .imports = &.{ "engine", "io", "drivers", "helper_daemon", "storage", "signin" }, .step = "test-driver-contract", .about = "Parametric contract matrix over every API call, effect, and MockDriver vs HelperDriver parity" },
+    .{ .name = "acceptance_harness", .root = "test/acceptance/harness.zig", .imports = &.{"io"}, .tiny = false, .step = "test-acceptance-harness", .about = "Scenario clause tracker, contrast non-vacuity checks, and executed-checks JSONL manifest writer" },
+    // Real-VM acceptance runner: compiled by `zig build test` and run by `zig build acceptance`; holds no `test` blocks.
+    .{ .name = "acceptance", .root = "test/acceptance/acceptance_runner.zig", .imports = &.{ "io", "acceptance_harness" }, .tested = false },
     .{ .name = "e2e_engine", .root = "test/e2e_engine.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "loop", "client", "support" }, .step = "test-e2e-engine", .about = "The test-only E2E engine harness: its command line, its commands and its lifecycle" },
     // What reads of a large record cost the engine: a program that measures, and holds no test.
     .{ .name = "bench", .root = "test/read_bench.zig", .imports = &suite_imports, .tested = false },
@@ -289,6 +293,20 @@ pub fn build(b: *std.Build) void {
     // `zig build test` compiles it, its `main` among it, and installs nothing.
     test_step.dependOn(&e2e_exe.step);
     b.step("e2e-engine", "Build the test-only E2E engine harness, the engine with a mock driver").dependOn(&install_e2e.step);
+
+    // `acceptance`, the real-stack macOS VM acceptance runner. `zig build test` compiles it so it
+    // never bitrots; `zig build acceptance` runs it (or `-Dacceptance_mode=list|self-check`).
+    const acceptance_exe = b.addExecutable(.{ .name = "ravine-acceptance", .root_module = moduleOf(made, "acceptance") });
+    test_step.dependOn(&acceptance_exe.step);
+    const run_acceptance = b.addRunArtifact(acceptance_exe);
+    const acceptance_mode = b.option([]const u8, "acceptance_mode", "Mode for `zig build acceptance`: run (default), list, or self-check") orelse "run";
+    if (std.mem.eql(u8, acceptance_mode, "list")) {
+        run_acceptance.addArg("--list");
+    } else if (std.mem.eql(u8, acceptance_mode, "self-check")) {
+        run_acceptance.addArg("--self-check");
+    }
+    run_acceptance.has_side_effects = true;
+    b.step("acceptance", "Run real-stack macOS VM acceptance scenarios and emit executed-checks JSONL manifest").dependOn(&run_acceptance.step);
 
     // `bench`, which measures what reads of a large record cost the engine. `zig build test`
     // compiles it and runs nothing; `zig build bench -Dbench=reads -Dbench_n=20000` runs it.

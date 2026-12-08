@@ -1,0 +1,320 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ravine <ravine@localhost>
+Date: Tue, 8 Dec 2026 18:53:34 +0100
+Subject: [PATCH] outbound: notify handoff socket of denied TCP attempts
+
+When -outbound-handoff is set alongside -outbound-deny (such as -sealed), gvproxy previously dropped TCP attempts to private, LAN, host, and link-local cloud metadata addresses before reaching handoff.sock without recording them, violating denied-attempts-are-recorded.
+
+Add ProxyHeaderV2DeniedTCP (PROXY v2 LOCAL 0x20 with IPv4/IPv6 STREAM) and NotifyDenied wrapping the full dial filter chain in virtualnetwork.addServices, and evaluate the dial filter before the ec2MetadataAccess link-local early return in the TCP, UDP, and ICMP forwarders so denied link-local attempts are also reported while still immediately refused with zero host sockets opened.
+---
+ pkg/outbound/handoff.go        | 57 +++++++++++++++++++++++++-------
+ pkg/outbound/handoff_test.go   | 60 ++++++++++++++++++++++++++++++++++
+ pkg/services/forwarder/icmp.go | 18 +++++-----
+ pkg/services/forwarder/tcp.go  | 14 ++++----
+ pkg/services/forwarder/udp.go  | 10 ++++--
+ pkg/virtualnetwork/services.go |  2 +-
+ 6 files changed, 129 insertions(+), 32 deletions(-)
+
+diff --git a/pkg/outbound/handoff.go b/pkg/outbound/handoff.go
+index 61f29f35..5c106dc7 100644
+--- a/pkg/outbound/handoff.go
++++ b/pkg/outbound/handoff.go
+@@ -29,6 +29,17 @@ func ProxyHeaderV2(src, dst netip.AddrPort) []byte {
+ // ("tcp" -> STREAM 0x1, "udp" -> DGRAM 0x2, "icmp" -> UNSPEC 0x0) from src
+ // to dst.
+ func ProxyHeaderV2Proto(network string, src, dst netip.AddrPort) []byte {
++	return proxyHeaderV2(0x21, network, src, dst)
++}
++
++// ProxyHeaderV2DeniedTCP is a header-only PROXY protocol version 2 LOCAL
++// (0x20) notice carrying a denied TCP destination so the boundary recorder
++// logs refused private/LAN/metadata attempts without opening a stream.
++func ProxyHeaderV2DeniedTCP(src, dst netip.AddrPort) []byte {
++	return proxyHeaderV2(0x20, "tcp", src, dst)
++}
++
++func proxyHeaderV2(verCmd byte, network string, src, dst netip.AddrPort) []byte {
+ 	var proto byte
+ 	switch network {
+ 	case "tcp":
+@@ -42,11 +53,11 @@ func ProxyHeaderV2Proto(network string, src, dst netip.AddrPort) []byte {
+ 	s, d := src.Addr().Unmap(), dst.Addr().Unmap()
+ 	var addrs []byte
+ 	if s.Is4() && d.Is4() {
+-		h = append(h, 0x21, 0x10|proto, 0x00, 12) // version 2, PROXY; IPv4; 12 bytes follow
++		h = append(h, verCmd, 0x10|proto, 0x00, 12) // version 2; IPv4; 12 bytes follow
+ 		a, b := s.As4(), d.As4()
+ 		addrs = append(append(addrs, a[:]...), b[:]...)
+ 	} else {
+-		h = append(h, 0x21, 0x20|proto, 0x00, 36) // version 2, PROXY; IPv6; 36 bytes follow
++		h = append(h, verCmd, 0x20|proto, 0x00, 36) // version 2; IPv6; 36 bytes follow
+ 		a, b := src.Addr().As16(), dst.Addr().As16()
+ 		addrs = append(append(addrs, a[:]...), b[:]...)
+ 	}
+@@ -199,7 +210,13 @@ func (n *denialNotifier) sendOne(notice denialNotice) {
+ 	}
+ 	defer conn.Close()
+ 	_ = conn.SetWriteDeadline(time.Now().Add(denialNotifyTimeout))
+-	_, _ = conn.Write(ProxyHeaderV2Proto(notice.network, zeroSourceFor(notice.dst), notice.dst))
++	var header []byte
++	if notice.network == "tcp" {
++		header = ProxyHeaderV2DeniedTCP(zeroSourceFor(notice.dst), notice.dst)
++	} else {
++		header = ProxyHeaderV2Proto(notice.network, zeroSourceFor(notice.dst), notice.dst)
++	}
++	_, _ = conn.Write(header)
+ }
+ 
+ func zeroSourceFor(dst netip.AddrPort) netip.AddrPort {
+@@ -209,19 +226,35 @@ func zeroSourceFor(dst netip.AddrPort) netip.AddrPort {
+ 	return netip.AddrPortFrom(netip.IPv6Unspecified(), 0)
+ }
+ 
+-// NewHandoffFilter returns a dial filter for OutboundHandoff: TCP is allowed
+-// through to Handoff, while UDP and ICMP are refused with ErrHandoffTCPOnly
+-// and asynchronously reported to path as header-only PROXY v2 notices so the
+-// boundary recorder sees every denied attempt.
+-func NewHandoffFilter(path string) func(types.DialRequest) error {
++// NotifyDenied wraps inner so every refused TCP, UDP, or ICMP dial request is
++// asynchronously reported to the handoff socket at path as a header-only
++// PROXY v2 notice while returning inner's refusal immediately without opening
++// any host socket.
++func NotifyDenied(path string, inner func(types.DialRequest) error) func(types.DialRequest) error {
+ 	notifier := &denialNotifier{path: path}
+ 	return func(req types.DialRequest) error {
+-		if req.Network == "tcp" {
++		if inner == nil {
+ 			return nil
+ 		}
+-		if req.Network == "udp" || req.Network == "icmp" {
+-			notifier.enqueue(req.Network, req.DialAddress)
++		err := inner(req)
++		if err == nil {
++			return nil
+ 		}
+-		return ErrHandoffTCPOnly
++		dst := req.DialAddress
++		if !dst.IsValid() {
++			dst = req.Destination
++		}
++		if req.Network == "tcp" || req.Network == "udp" || req.Network == "icmp" {
++			notifier.enqueue(req.Network, dst)
++		}
++		return err
+ 	}
+ }
++
++// NewHandoffFilter returns a dial filter for OutboundHandoff: TCP is allowed
++// through to Handoff, while UDP and ICMP are refused with ErrHandoffTCPOnly
++// and asynchronously reported to path as header-only PROXY v2 notices so the
++// boundary recorder sees every denied attempt.
++func NewHandoffFilter(path string) func(types.DialRequest) error {
++	return NotifyDenied(path, HandoffFilter)
++}
+diff --git a/pkg/outbound/handoff_test.go b/pkg/outbound/handoff_test.go
+index 3c897bdf..8a21a1a6 100644
+--- a/pkg/outbound/handoff_test.go
++++ b/pkg/outbound/handoff_test.go
+@@ -57,6 +57,14 @@ var _ = ginkgo.Describe("PROXY protocol v2 header", func() {
+ 		i6 := ProxyHeaderV2Proto("icmp", netip.MustParseAddrPort("[::]:0"), netip.MustParseAddrPort("[2001:4860:4860::8888]:0"))
+ 		gomega.Expect(i6[12:16]).To(gomega.Equal([]byte{0x21, 0x20, 0x00, 0x24}))
+ 		gomega.Expect(i6).To(gomega.HaveLen(16 + 36))
++
++		t4 := ProxyHeaderV2DeniedTCP(netip.MustParseAddrPort("0.0.0.0:0"), netip.MustParseAddrPort("169.254.169.254:80"))
++		gomega.Expect(t4[12:16]).To(gomega.Equal([]byte{0x20, 0x11, 0x00, 0x0c}))
++		gomega.Expect(t4).To(gomega.HaveLen(16 + 12))
++
++		t6 := ProxyHeaderV2DeniedTCP(netip.MustParseAddrPort("[::]:0"), netip.MustParseAddrPort("[fe80::1]:80"))
++		gomega.Expect(t6[12:16]).To(gomega.Equal([]byte{0x20, 0x21, 0x00, 0x24}))
++		gomega.Expect(t6).To(gomega.HaveLen(16 + 36))
+ 	})
+ })
+ 
+@@ -234,4 +242,56 @@ var _ = ginkgo.Describe("Handoff", func() {
+ 		}
+ 		gomega.Expect(time.Since(start)).To(gomega.BeNumerically("<", time.Second))
+ 	})
++
++	ginkgo.It("notifies the handoff socket of denied TCP attempts without allowing them through", func() {
++		path := filepath.Join(ginkgo.GinkgoT().TempDir(), "handoff-tcp.sock")
++		ln, err := net.Listen("unix", path)
++		gomega.Expect(err).ToNot(gomega.HaveOccurred())
++		defer ln.Close()
++
++		got := make(chan []byte, 4)
++		go func() {
++			for {
++				c, err := ln.Accept()
++				if err != nil {
++					return
++				}
++				buf, _ := io.ReadAll(c)
++				c.Close()
++				got <- buf
++			}
++		}()
++
++		deny, err := ParseDenyList([]string{"private"})
++		gomega.Expect(err).ToNot(gomega.HaveOccurred())
++		filter := NotifyDenied(path, Chain(HandoffFilter, deny.Filter))
++
++		allowedReq := types.DialRequest{
++			Network:     "tcp",
++			Destination: netip.MustParseAddrPort("1.1.1.1:443"),
++			DialAddress: netip.MustParseAddrPort("1.1.1.1:443"),
++		}
++		gomega.Expect(filter(allowedReq)).To(gomega.Succeed())
++
++		metaReq := types.DialRequest{
++			Network:     "tcp",
++			Destination: netip.MustParseAddrPort("169.254.169.254:80"),
++			DialAddress: netip.MustParseAddrPort("169.254.169.254:80"),
++		}
++		gomega.Expect(filter(metaReq)).To(gomega.HaveOccurred())
++
++		lanReq := types.DialRequest{
++			Network:     "tcp",
++			Destination: netip.MustParseAddrPort("192.168.1.1:80"),
++			DialAddress: netip.MustParseAddrPort("192.168.1.1:80"),
++		}
++		gomega.Expect(filter(lanReq)).To(gomega.HaveOccurred())
++
++		var first, second []byte
++		gomega.Eventually(got, 5*time.Second).Should(gomega.Receive(&first))
++		gomega.Eventually(got, 5*time.Second).Should(gomega.Receive(&second))
++		gomega.Expect(first).To(gomega.Equal(ProxyHeaderV2DeniedTCP(netip.MustParseAddrPort("0.0.0.0:0"), metaReq.DialAddress)))
++		gomega.Expect(second).To(gomega.Equal(ProxyHeaderV2DeniedTCP(netip.MustParseAddrPort("0.0.0.0:0"), lanReq.DialAddress)))
++		gomega.Expect(HandoffLargeBuffers.Used()).To(gomega.Equal(0))
++	})
+ })
+diff --git a/pkg/services/forwarder/icmp.go b/pkg/services/forwarder/icmp.go
+index e5e04776..8d72d982 100644
+--- a/pkg/services/forwarder/icmp.go
++++ b/pkg/services/forwarder/icmp.go
+@@ -26,14 +26,8 @@ var PingsInFlight = limit.New(DefaultMaxPingsInFlight)
+ 
+ func ICMP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, ec2MetadataAccess bool, filter func(types.DialRequest) error) *Forwarder {
+ 	return NewForwarder(s, func(r *ICMPForwarderRequest) {
+-		localAddress := r.ID().LocalAddress
+-
+-		if !ec2MetadataAccess && linkLocal().Contains(localAddress) {
+-			if pkt := r.Packet(); pkt != nil {
+-				pkt.DecRef()
+-			}
+-			return
+-		}
++		origAddress := r.ID().LocalAddress
++		localAddress := origAddress
+ 
+ 		// Apply NAT translation if needed
+ 		natLock.Lock()
+@@ -43,7 +37,7 @@ func ICMP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mut
+ 		natLock.Unlock()
+ 
+ 		if filter != nil {
+-			if err := filter(dialRequest("icmp", r.ID().LocalAddress, localAddress, 0)); err != nil {
++			if err := filter(dialRequest("icmp", origAddress, localAddress, 0)); err != nil {
+ 				log.Debugf("dial filter refused icmp %s: %v", localAddress, err)
+ 				if pkt := r.Packet(); pkt != nil {
+ 					pkt.DecRef()
+@@ -51,6 +45,12 @@ func ICMP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mut
+ 				return
+ 			}
+ 		}
++		if !ec2MetadataAccess && linkLocal().Contains(origAddress) {
++			if pkt := r.Packet(); pkt != nil {
++				pkt.DecRef()
++			}
++			return
++		}
+ 
+ 		if EgressCheck != nil {
+ 			if dst, ok := netip.AddrFromSlice(localAddress.AsSlice()); ok {
+diff --git a/pkg/services/forwarder/tcp.go b/pkg/services/forwarder/tcp.go
+index 1583a101..d79f7764 100644
+--- a/pkg/services/forwarder/tcp.go
++++ b/pkg/services/forwarder/tcp.go
+@@ -42,12 +42,8 @@ func TCP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
+ 		connectTimeout = defaultTCPConnectTimeout
+ 	}
+ 	return tcp.NewForwarder(s, 0, maxInFlight, func(r *tcp.ForwarderRequest) {
+-		localAddress := r.ID().LocalAddress
+-
+-		if (!ec2MetadataAccess) && linkLocal().Contains(localAddress) {
+-			r.Complete(true)
+-			return
+-		}
++		origAddress := r.ID().LocalAddress
++		localAddress := origAddress
+ 
+ 		natLock.Lock()
+ 		if replaced, ok := nat[localAddress]; ok {
+@@ -55,7 +51,7 @@ func TCP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
+ 		}
+ 		natLock.Unlock()
+ 		address := net.JoinHostPort(localAddress.String(), fmt.Sprint(r.ID().LocalPort))
+-		req := dialRequest("tcp", r.ID().LocalAddress, localAddress, r.ID().LocalPort)
++		req := dialRequest("tcp", origAddress, localAddress, r.ID().LocalPort)
+ 		if filter != nil {
+ 			if err := filter(req); err != nil {
+ 				log.Debugf("dial filter refused tcp %s: %v", address, err)
+@@ -63,6 +59,10 @@ func TCP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
+ 				return
+ 			}
+ 		}
++		if (!ec2MetadataAccess) && linkLocal().Contains(origAddress) {
++			r.Complete(true)
++			return
++		}
+ 		if !TCPRelays.Take() {
+ 			log.Debugf("tcp %s reset: %d connections already relayed", address, TCPRelays.Max())
+ 			r.Complete(true)
+diff --git a/pkg/services/forwarder/udp.go b/pkg/services/forwarder/udp.go
+index bc666c2d..69c65bdf 100644
+--- a/pkg/services/forwarder/udp.go
++++ b/pkg/services/forwarder/udp.go
+@@ -27,9 +27,10 @@ var UDPFlows = limit.New(DefaultMaxUDPFlows)
+ 
+ func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, ec2MetadataAccess bool, filter func(types.DialRequest) error) *udp.Forwarder {
+ 	return udp.NewForwarder(s, func(r *udp.ForwarderRequest) bool {
+-		localAddress := r.ID().LocalAddress
++		origAddress := r.ID().LocalAddress
++		localAddress := origAddress
+ 
+-		if (!ec2MetadataAccess) && linkLocal().Contains(localAddress) || (localAddress == header.IPv4Broadcast) {
++		if origAddress == header.IPv4Broadcast {
+ 			return true
+ 		}
+ 
+@@ -41,11 +42,14 @@ func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mute
+ 
+ 		address := net.JoinHostPort(localAddress.String(), strconv.Itoa(int(r.ID().LocalPort)))
+ 		if filter != nil {
+-			if err := filter(dialRequest("udp", r.ID().LocalAddress, localAddress, r.ID().LocalPort)); err != nil {
++			if err := filter(dialRequest("udp", origAddress, localAddress, r.ID().LocalPort)); err != nil {
+ 				log.Debugf("dial filter refused udp %s: %v", address, err)
+ 				return true
+ 			}
+ 		}
++		if (!ec2MetadataAccess) && linkLocal().Contains(origAddress) {
++			return true
++		}
+ 
+ 		if !UDPFlows.Take() {
+ 			log.Debugf("udp %s dropped: %d flows already hold a host socket", address, UDPFlows.Max())
+diff --git a/pkg/virtualnetwork/services.go b/pkg/virtualnetwork/services.go
+index d29c2e48..a41b96c5 100644
+--- a/pkg/virtualnetwork/services.go
++++ b/pkg/virtualnetwork/services.go
+@@ -51,7 +51,7 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
+ 			return nil, errors.New("outbound handoff and DialTCP cannot both be set")
+ 		}
+ 		dialTCP = outbound.Handoff(configuration.OutboundHandoff)
+-		dialFilter = outbound.Chain(outbound.NewHandoffFilter(configuration.OutboundHandoff), dialFilter)
++		dialFilter = outbound.NotifyDenied(configuration.OutboundHandoff, outbound.Chain(outbound.HandoffFilter, dialFilter))
+ 	}
+ 
+ 	tcpForwarder := forwarder.TCP(s, translation, &natLock, configuration.Ec2MetadataAccess,
+-- 
+2.50.1 (Apple Git-155)
+

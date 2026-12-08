@@ -257,6 +257,8 @@ pub const Problem = union(enum) {
     path_too_long,
     /// `ravine proxy` is given anything but one computer id, with or without `--data`.
     proxy_usage,
+    /// `ravine ssh-install` is given an unknown flag or extra arguments.
+    ssh_install_usage,
 };
 
 pub const Usage = struct {
@@ -271,7 +273,7 @@ pub const Usage = struct {
             .refused_value => |r| r.code,
             .no_group, .unknown_group, .no_action, .unknown_action, .unknown_flag, .secret_value_flag, .global_value => null,
             .missing, .extra_argument, .no_value, .takes_no_value, .bad_value, .too_many, .exclusive, .form => null,
-            .needs, .closed_fd, .closed_stdin, .no_such_dir, .path_too_long, .proxy_usage => null,
+            .needs, .closed_fd, .closed_stdin, .no_such_dir, .path_too_long, .proxy_usage, .ssh_install_usage => null,
         };
     }
 };
@@ -285,6 +287,14 @@ pub const What = union(enum) {
     usage: Usage,
     /// `ravine proxy <computer>`, the `ProxyCommand` of the SSH entries: not an action of the API.
     proxy: ProxyArgs,
+    /// `ravine ssh-install`, adds or removes Ravine's `Include` in the user's SSH config.
+    ssh_install: SshInstallArgs,
+};
+
+/// What `ravine ssh-install` is given.
+pub const SshInstallArgs = struct {
+    ssh_config: ?[]const u8 = null,
+    uninstall: bool = false,
 };
 
 /// The most `--allow-env` patterns `ravine proxy` takes.
@@ -478,9 +488,50 @@ fn parseProxy(args: []const []const u8) Request {
     return withWhat(req, .{ .proxy = given });
 }
 
+/// `ravine ssh-install [--data <dir>] [--ssh-config <path>] [--uninstall]`.
+fn parseSshInstall(args: []const []const u8) Request {
+    var req: Request = .{ .json = false, .data = null, .what = .version };
+    var given: SshInstallArgs = .{};
+    var bad = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return withWhat(req, .{ .help = .{} });
+        if (std.mem.eql(u8, a, "--uninstall")) {
+            if (given.uninstall) bad = true else given.uninstall = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--data") or std.mem.startsWith(u8, a, "--data=")) {
+            const value = if (std.mem.startsWith(u8, a, "--data=")) a["--data=".len..] else blk: {
+                if (i + 1 == args.len) break :blk "";
+                i += 1;
+                break :blk args[i];
+            };
+            if (value.len == 0 or req.data != null) bad = true else req.data = value;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--ssh-config") or std.mem.startsWith(u8, a, "--ssh-config=") or
+            std.mem.eql(u8, a, "--ssh_config") or std.mem.startsWith(u8, a, "--ssh_config="))
+        {
+            const eq = std.mem.indexOfScalar(u8, a, '=');
+            const value = if (eq) |pos| a[pos + 1 ..] else blk: {
+                if (i + 1 == args.len) break :blk "";
+                i += 1;
+                break :blk args[i];
+            };
+            if (value.len == 0 or given.ssh_config != null) bad = true else given.ssh_config = value;
+            continue;
+        }
+        bad = true;
+    }
+    if (bad) return withWhat(req, .{ .usage = .{ .scope = .{}, .problem = .ssh_install_usage } });
+    return withWhat(req, .{ .ssh_install = given });
+}
+
 /// Reads the command line, without the program's name.
 pub fn parse(args: []const []const u8) Request {
     if (args.len > 0 and std.mem.eql(u8, args[0], "proxy")) return parseProxy(args[1..]);
+    if (args.len > 0 and sameName(args[0], "ssh_install")) return parseSshInstall(args[1..]);
     var req: Request = .{ .json = false, .data = null, .what = .version };
     var help = false;
     var llms = false;
@@ -726,14 +777,14 @@ fn run(args: []const []const u8) !Parsed {
     const req = parse(args);
     return switch (req.what) {
         .run => |p| p,
-        .help, .version, .llms, .schema, .usage, .proxy => error.TestUnexpectedResult,
+        .help, .version, .llms, .schema, .usage, .proxy, .ssh_install => error.TestUnexpectedResult,
     };
 }
 
 fn problemOf(args: []const []const u8) !Problem {
     return switch (parse(args).what) {
         .usage => |u| u.problem,
-        .run, .help, .version, .llms, .schema, .proxy => error.TestUnexpectedResult,
+        .run, .help, .version, .llms, .schema, .proxy, .ssh_install => error.TestUnexpectedResult,
     };
 }
 
@@ -883,7 +934,7 @@ test "a secret's value is never taken from the command line, and the word after 
     }) |args| {
         const u = switch (parse(args).what) {
             .usage => |u| u,
-            .run, .help, .version, .llms, .schema, .proxy => return error.TestUnexpectedResult,
+            .run, .help, .version, .llms, .schema, .proxy, .ssh_install => return error.TestUnexpectedResult,
         };
         try testing.expect(std.meta.activeTag(u.problem) == .secret_value_flag);
     }

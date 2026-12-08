@@ -11,13 +11,85 @@
     "foreign-credential-on-a-secret-host"
   ],
   "keeps": [
-    "no-silent-change-to-traffic"
+    "no-silent-change-to-traffic",
+    "record-shows-what-was-sent"
+  ],
+  "scenarios": [
+    {
+      "id": "model-traffic-extracts-subscription-accounts-per-provider",
+      "kind": "use",
+      "surfaces": [
+        "helper",
+        "boundary"
+      ],
+      "given": "Subscription JWT credentials sent toward Anthropic, OpenAI, and Gemini API hosts.",
+      "when": "The decoders adapter extracts the account identifier for boundary subscription matching.",
+      "then": [
+        {
+          "id": "provider-host-scoped-extraction",
+          "check": "Each provider's subscription token extracts its account identifier strictly on that provider's own hosts."
+        }
+      ],
+      "at": "engine/src/helper/adapters/decoders_adapter.zig::Anthropic and Gemini subscription JWTs extract account ids strictly on their own hosts"
+    },
+    {
+      "id": "model-traffic-decodes-ws-permessage-deflate-in-place",
+      "kind": "use",
+      "surfaces": [
+        "helper",
+        "boundary"
+      ],
+      "given": "A WebSocket connection to an allowed host negotiating permessage-deflate.",
+      "when": "Compressed frames pass through the boundary relay.",
+      "then": [
+        {
+          "id": "no-silent-header-strip",
+          "check": "permessage-deflate is decoded in place without silently stripping Sec-WebSocket-Extensions, while unknown extensions are refused."
+        }
+      ],
+      "at": "engine/src/helper/boundary/relay.zig::B19: WebSocket permessage-deflate is decoded in place, never stripped, secret leaks cut, unknown extensions refused"
+    },
+    {
+      "id": "model-traffic-refuses-foreign-credential-in-limited",
+      "kind": "failure",
+      "surfaces": [
+        "helper",
+        "boundary"
+      ],
+      "given": "A computer in limited mode calling an allowed model host.",
+      "when": "The request carries a credential belonging to another account or an unattached key.",
+      "contrast": "A request carrying the computer's own attached secret or matched subscription account succeeds.",
+      "then": [
+        {
+          "id": "foreign-credential-refused",
+          "check": "The boundary refuses the request before forwarding to the model host and records the denial."
+        }
+      ],
+      "at": "engine/src/helper/boundary/relay.zig::a limited computer sends a model host no credential but its own"
+    },
+    {
+      "id": "model-traffic-refuses-provider-run-tools-in-limited",
+      "kind": "failure",
+      "surfaces": [
+        "helper",
+        "boundary"
+      ],
+      "given": "A computer in limited mode sending a model API request.",
+      "when": "The request turns on a provider-run tool such as web_search.",
+      "contrast": "The same request in open mode is forwarded and recorded with runs=provider.",
+      "then": [
+        {
+          "id": "provider-tool-refused",
+          "check": "The boundary refuses the request before sending it to the provider."
+        }
+      ],
+      "at": "engine/src/helper/boundary/relay.zig::a limited computer's model call that turns on a tool the provider runs is never sent"
+    }
   ],
   "suggest": {
     "verdict": "take",
     "why": "Reading model calls from outside is what lets Ravine verify what an agent asked and received without trusting the program inside."
   },
   "verdict": "take",
-  "started": "2026-12-03",
-  "built": "2026-12-03"
+  "built": "2026-12-08"
 }

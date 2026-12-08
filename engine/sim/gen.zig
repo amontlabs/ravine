@@ -29,7 +29,7 @@ const meta = core.meta;
 const Action = actions.Action;
 const Pick = actions.Pick;
 
-const host_pool = [_][]const u8{ "api.github.com", "pypi.org", "registry.npmjs.org", "8.8.8.8", "api.anthropic.com", "crates.io" };
+const host_pool = [_][]const u8{ "api.github.com", "pypi.org", "registry.npmjs.org", "dns.google", "api.anthropic.com", "crates.io" };
 const env_pool = [_][]const u8{ "GITHUB_TOKEN", "NPM_TOKEN", "API_KEY" };
 pub const port_pool = [_]u16{ 3000, 8080, 8085, 5173 };
 pub const url = "https://accounts.example.com/o/oauth2/auth?redirect_uri=http://127.0.0.1:8085/";
@@ -142,11 +142,20 @@ const Pressure = struct {
                 call(.{ .computers = .{ .setup = .{ .name = numbered(api.ComputerName, "load-", p.left / 2), .network_mode = .open } } })
             else
                 .{ .driver = .{ .pick = actions.asked_last, .outcome = .ok, .around = actions.calm } },
-            .fill_ports => out.* = call(.{ .ports = .{ .open = .{
-                .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId),
-                .guest_port = 4000 + @as(u16, @intCast(p.left)),
-                .kind = .oneshot_callback,
-            } } }),
+            .fill_ports => {
+                // Fill computer 0's port table via approved callback links (`BindFirst`), one port
+                // past the limit: request, approve, bind ok, open_link ok.
+                const port_num: u16 = 4000 + @as(u16, @intCast((p.left - 1) / 4));
+                switch (@as(u2, @truncate(p.left))) {
+                    0 => {
+                        var buf: [128]u8 = undefined;
+                        const cb = std.fmt.bufPrint(&buf, "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:{d}/cb", .{port_num}) catch plain_url;
+                        out.* = linkRequestOf(0, cb);
+                    },
+                    3 => out.* = call(.{ .links = .{ .approve = .{ .link = (Pick{ .held = true, .index = 0 }).as(ids.LinkId) } } }),
+                    2, 1 => out.* = .{ .driver = .{ .pick = actions.asked_last, .outcome = .ok, .around = actions.calm } },
+                }
+            },
             // Each computer holds its share of links: the table fills from all of them, each
             // started first so that it asks.
             .fill_links => out.* = switch (p.left % 3) {
@@ -180,8 +189,7 @@ const Pressure = struct {
             .set_up => p.* = .{ .stage = .answer, .left = 1 },
             .answer => p.* = .{ .stage = .start_main, .left = 1 },
             .start_main => p.* = .{ .stage = .answer_start, .left = 1 },
-            .answer_start => p.* = .{ .stage = .fill_ports, .left = limits.ports_per_computer + 1 },
-            .fill_ports => p.* = .{ .stage = .grow, .left = 2 * (limits.links / limits.links_per_computer + 1) },
+            .answer_start => p.* = .{ .stage = .grow, .left = 2 * (limits.links / limits.links_per_computer + 1) },
             .grow => p.* = .{ .stage = .fill_links, .left = 3 * (limits.links + 2) },
             .fill_links => p.* = .{ .stage = .jump, .left = 1 },
             .jump => p.* = .{ .stage = .approve_expired, .left = slack },
@@ -189,7 +197,8 @@ const Pressure = struct {
             .clear => p.* = .{ .stage = .sign_in_request, .left = 1 },
             .sign_in_request => p.* = .{ .stage = .sign_in_approve, .left = 1 },
             .sign_in_approve => p.* = .{ .stage = .sign_in_settle, .left = 1 },
-            .sign_in_settle => p.* = .{ .stage = .request, .left = limits.links, .round = 0 },
+            .sign_in_settle => p.* = .{ .stage = .fill_ports, .left = 4 * (limits.ports_per_computer + 1) },
+            .fill_ports => p.* = .{ .stage = .request, .left = limits.links, .round = 0 },
             .request => p.* = .{ .stage = .approve, .left = limits.links, .round = p.round },
             .approve => p.* = if (p.round + 1 < rounds)
                 .{ .stage = .request, .left = limits.links, .round = p.round + 1 }

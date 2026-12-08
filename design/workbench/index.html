@@ -2849,7 +2849,6 @@ function boundaryHTML(cid) {
     + S.ui.attGhosts.filter(g => g.cid === cid).map(g => `<div class="hr ghost"><span class="h">${esc(g.name)} <span class="m">→</span> ${esc(g.env)}</span>${ghostStat(PROGRESS.attach)}</div>`).join('');
   const free = S.W.secrets.filter(s => !s.attached.some(a => a.cid === cid) && !S.ui.attGhosts.some(g => g.cid === cid && g.name === s.name));
   if (w.attPick && !free.some(s => s.name === w.attPick)) w.attPick = null;
-  const pk = w.portKind || 'forward';
   return `<div class="ph"><span class="t">Boundary<span class="m">${esc(cid)}</span></span><button class="btn ghost icon sm" data-act="dock-close" title="Close (B)" aria-label="Close">${ic('x')}</button></div>
   <div class="pb">
     <div class="sec"><div class="sh">Network mode</div>
@@ -2858,14 +2857,13 @@ function boundaryHTML(cid) {
     <div class="sec"><div class="sh">Allowed hosts <span class="n">${c.hosts.allowed.length}</span></div><div class="hl">${allowed}${gh}</div>
       <div class="addrow"><label class="inp${w.err.allow ? ' bad' : ''}"><input id="allowIn" placeholder="host.example.com" autocomplete="off" spellcheck="false" aria-label="Host to allow"></label><button class="btn" data-act="allow" data-mut>Allow host</button></div>${ferr(w.err.allow)}</div>
     <div class="sec"><div class="sh">Seen, not on the list</div><div class="hl">${seen}</div></div>
-    <div class="sec"><div class="sh">Ports <span class="n">${c.ports.length}</span></div><div class="hl">${ports || ''}</div>
-      <div class="addrow"><label class="inp${w.err.port ? ' bad' : ''}"><input id="portIn" placeholder="port" inputmode="numeric" autocomplete="off" aria-label="Port to open"></label><span class="seg2" role="radiogroup" aria-label="Port kind"><button role="radio" aria-checked="${pk === 'forward'}" data-act="port-kind" data-pk="forward">Forward</button><button role="radio" aria-checked="${pk === 'oneshot_callback'}" data-act="port-kind" data-pk="oneshot_callback" title="One-shot callback">Callback</button></span><button class="btn" data-act="open-port" data-mut>Open port</button></div>${ferr(w.err.port)}</div>
+    <div class="sec"><div class="sh">Sign-in callbacks <span class="n">${c.ports.length}</span></div><div class="hl">${ports || '<div class="note" style="color:var(--ink3)">None active — opened automatically on sign-in link approval</div>'}</div></div>
     <div class="sec"><div class="sh">Secrets attached <span class="n">${attOf(cid).length}</span><span class="grow"></span><button class="btn ghost sm" data-act="secrets" style="letter-spacing:0;text-transform:none">All secrets <span class="kbd">⌘5</span></button></div><div class="hl">${att}</div>
       ${free.length ? `<div class="addrow">${pickBtn('b-secret', w.attPick, 'Secret')}<label class="inp${w.err.attach ? ' bad' : ''}"><input id="attEnv" placeholder="ENV_VAR" autocomplete="off" spellcheck="false" aria-label="ENV_VAR on ${esc(cid)}"></label><button class="btn" data-act="attach" data-mut>Attach</button></div>${ferr(w.err.attach)}` : ''}</div>
   </div>`;
 }
 function secretRow(s) {
-  const conf = S.ui.delConf === s.name, busy = S.busy['delsec:' + s.name], ph = 'ravine-secret-' + s.id, pk = 'ph:' + s.id, cw = copiedW(pk);
+  const conf = S.ui.delConf === s.name, busy = S.busy['delsec:' + s.name], ph = 'ravine-secret-' + Number(s.id).toString(16).padStart(16, '0'), pk = 'ph:' + s.id, cw = copiedW(pk);
   const phb = cw ? `<span class="phb ok" style="${cw}" aria-live="polite">${ic('check', 's12')}Copied</span>`
     : `<button class="phb" data-act="ph-copy" data-name="${esc(s.name)}" title="Copy placeholder"><span class="pt">${ph}</span>${ic('copy', 's12')}</button>`;
   const del = busy ? `<span class="stat"><span class="spin"></span>${PROGRESS.deleteSecret}</span>` : `<button class="btn ghost icon sm" data-act="sec-del" data-name="${esc(s.name)}" aria-pressed="${conf}" title="Delete secret" aria-label="Delete ${esc(s.name)}" data-mut>${ic('trash', 's12')}</button>`;

@@ -149,7 +149,7 @@ fn fileFact(ino: u64, size: u64) storage.observer.Event {
     return .{ .fact = .{ .commit = 7, .fact = .{ .op = .create, .file = .{ .dev = 1, .ino = ino, .gen = 1 }, .size = size }, .checksum_unchecked = false } };
 }
 
-const all_streams = [_]rec.Stream{ .boundary, .disk_tap, .kernel_ring };
+const all_streams = [_]rec.Stream{ .boundary, .disk_tap, .kernel_ring, .program_account };
 
 test "a helper's lines reach the record over record.sock: facts, reports, gaps, a secret's value replaced, cutoffs, receipts and hosts" {
     var b: Bench = .{ .tmp = undefined };
@@ -173,6 +173,8 @@ test "a helper's lines reach the record over record.sock: facts, reports, gaps, 
     boundary(link, "\"kind\":\"connection\",\"id\":2,\"host\":\"evil.example\",\"address\":\"10.0.0.9:443\",\"way\":\"refused\",\"why\":\"not-allowed\",\"ech\":false");
     boundary(link, "\"kind\":\"model\",\"id\":3,\"request\":1,\"side\":\"reply\",\"fact\":\"tool_use Bash ls\"");
     boundary(link, "\"kind\":\"model\",\"id\":3,\"request\":1,\"side\":\"request\",\"fact\":\"model claude-x tokens 12\"");
+    // Unverified program account (B6): must land as a report on its own inside stream, never a fact.
+    boundary(link, "\"kind\":\"model\",\"id\":3,\"request\":1,\"side\":\"request\",\"fact\":\"program.messages=3\"");
     // The value of a secret the boundary did not know of: the recorder's filter takes it out.
     boundary(link, "\"kind\":\"first-seen-host\",\"host\":\"" ++ secret_value ++ ".example\"");
     link.diskEvent(fileFact(12, 5), null);
@@ -200,6 +202,8 @@ test "a helper's lines reach the record over record.sock: facts, reports, gaps, 
     try testing.expectEqual(@as(usize, 1), linesWith(text, &.{ "\"kind\":\"host_reached\"", "\"host\":\"files.pythonhosted.org\"", "\"way\":\"closed\"", "\"requests\":2" }));
     try testing.expectEqual(@as(usize, 1), linesWith(text, &.{ "\"kind\":\"tool_call\"", "\"fact\":\"tool_use Bash ls\"" }));
     try testing.expectEqual(@as(usize, 1), linesWith(text, &.{ "\"kind\":\"model_call\"", "\"side\":\"request\"" }));
+    try testing.expectEqual(@as(usize, 1), linesWith(text, &.{ "\"kind\":\"program_account\"", "\"is\":\"report\"", "\"inside\":\"cli_report\"" }));
+    try testing.expectEqual(@as(usize, 0), linesWith(text, &.{ "\"kind\":\"program_account\"", "\"is\":\"fact\"" }));
     try testing.expectEqual(@as(usize, 1), linesWith(text, &.{ "\"kind\":\"first_seen_host\"", "\"outside\":\"boundary\"" }));
     // The disk tap's.
     try testing.expectEqual(@as(usize, 2), linesWith(text, &.{ "\"kind\":\"file_change\"", "\"outside\":\"disk_tap\"", "\"op\":\"create\"", "\"is\":\"fact\"" }));
@@ -209,7 +213,7 @@ test "a helper's lines reach the record over record.sock: facts, reports, gaps, 
     try testing.expectEqual(@as(usize, 1), linesWith(text, &.{ "\"kind\":\"process\"", "\"is\":\"report\"", "\"op\":\"exit\"" }));
     try testing.expectEqual(@as(usize, 1), linesWith(text, &.{ "\"kind\":\"gap\"", "\"first\":2", "\"missing\":2" }));
     // Every count opened with a mark naming its source.
-    try testing.expectEqual(@as(usize, 3), linesWith(text, &.{ "\"mark\":\"count_open\"", "\"source_version\":1" }));
+    try testing.expectEqual(@as(usize, 4), linesWith(text, &.{ "\"mark\":\"count_open\"", "\"source_version\":1" }));
     // The secret's value never reached the record.
     try testing.expect(std.mem.indexOf(u8, text, secret_value) == null);
     // Each checkpoint names the last line of each count before its moment.
@@ -266,7 +270,7 @@ test "a helper's lines reach the record over record.sock: facts, reports, gaps, 
     link.destroy();
     link_alive = false;
     const ended = try b.record(arena, main);
-    try testing.expectEqual(@as(usize, 3), linesWith(ended, &.{"\"mark\":\"count_end\""}));
+    try testing.expectEqual(@as(usize, all_streams.len), linesWith(ended, &.{"\"mark\":\"count_end\""}));
     try testing.expectEqual(@as(usize, 0), linesWith(ended, &.{"\"cause\":\"source_died\""}));
 }
 

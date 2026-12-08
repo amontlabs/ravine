@@ -1,17 +1,87 @@
 {
   "name": "File changes in the record",
-  "what": "The files a computer created, changed, renamed or deleted as they reach its disk are in the record as facts, seen from outside between two disk marks or commits without waiting for a checkpoint, keyed by inode and generation. Retained checkpoints reconcile and backstop the stream. A file created and deleted before the disk saves it is not in the facts, and appears only as an unverified report from inside.",
+  "what": "The files a computer created, changed, renamed or deleted as they reach its disk are in the record as facts, seen from outside from the ext4 journal without waiting for a checkpoint, keyed by inode and generation, with explicit `disk_gap` facts whenever the stream misses or sees writes outside the journal. A file created and deleted before the disk saves it is not in the facts, and appears only as an unverified report from inside. Reconciling gaps from retained checkpoint images comes after MVP (`checkpoint-image-reconciler`).",
   "needs": [
     "record-of-a-computer",
     "checkpoints-taken-on-their-own",
     "file-reads",
-    "file-changes-from-outside"
+    "file-changes-from-outside-v2"
+  ],
+  "keeps": [
+    "report-never-stored-as-fact"
+  ],
+  "scenarios": [
+    {
+      "id": "file-changes-observed-live-from-ext4-journal",
+      "kind": "use",
+      "surfaces": [
+        "helper"
+      ],
+      "given": "An outside disk observer watching writes to a computer's ext4 image.",
+      "when": "The guest creates, writes, and renames a file in committed ext4 journal transactions.",
+      "then": [
+        {
+          "id": "outside-file-facts-emitted",
+          "check": "Each committed mutation is emitted as an outside file_change fact keyed by inode, generation, and transaction."
+        }
+      ],
+      "at": "engine/src/helper/storage/observer.zig::a file made, written and renamed is said as facts of its transaction"
+    },
+    {
+      "id": "file-changes-emit-unowned-block-ranges",
+      "kind": "use",
+      "surfaces": [
+        "helper"
+      ],
+      "given": "An outside file_change observation whose block ranges have no resolved inode owner.",
+      "when": "managed_record serializes the file_change fact line.",
+      "then": [
+        {
+          "id": "ranges-serialized",
+          "check": "The emitted file_change fact includes its block ranges so unowned disk writes stay visible in the record."
+        }
+      ],
+      "at": "engine/src/helper/runner/managed_record.zig::B20j: unowned file_change emits its block ranges"
+    },
+    {
+      "id": "file-changes-emit-disk-gap-on-torn-transaction",
+      "kind": "failure",
+      "surfaces": [
+        "helper"
+      ],
+      "given": "An outside disk observer following the ext4 journal.",
+      "when": "A torn or incomplete journal transaction appears followed by a valid transaction.",
+      "contrast": "Well-formed committed journal transactions emit file_change facts with zero disk_gap lines.",
+      "then": [
+        {
+          "id": "disk-gap-and-recovery",
+          "check": "The observer emits an explicit gap for the torn transaction and resumes following subsequent valid transactions."
+        }
+      ],
+      "at": "engine/src/helper/storage/observer.zig::a torn transaction is a gap, and the log is followed again"
+    },
+    {
+      "id": "file-changes-emit-gap-on-unaligned-write",
+      "kind": "failure",
+      "surfaces": [
+        "helper"
+      ],
+      "given": "A block write hook feeding landed guest writes into the outside observer.",
+      "when": "A guest write does not start or end on a filesystem block boundary.",
+      "contrast": "Block-aligned writes feed directly into the journal observer without emitting gaps.",
+      "then": [
+        {
+          "id": "unaligned-parts-reported-as-gap",
+          "check": "Each unaligned edge is reported as a gap rather than misattributed to an adjacent block."
+        }
+      ],
+      "at": "engine/src/helper/adapters/block_hook_test.zig::a write that does not start or end on a block says each part as a gap, never as another block"
+    }
   ],
   "suggest": {
     "verdict": "take",
     "why": "Receipts and disk inspection rest on file changes observed from outside that an agent cannot hide."
   },
   "verdict": "take",
-  "started": "2026-12-03",
-  "built": "2026-12-03"
+  "built": "2026-12-08"
 }

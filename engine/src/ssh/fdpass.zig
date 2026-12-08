@@ -29,6 +29,15 @@ pub fn send(sock: Fd, fd: Fd) Error!void {
     io.fdpass.send(sock, fd) catch return error.Failed;
 }
 
+/// How long `waitPeerClose` waits for the peer to finish `recvmsg` and close its carrying socket.
+pub const peer_close_wait_ms: i32 = io.fdpass.peer_close_wait_ms;
+
+/// Waits up to `timeout_ms` for the peer of `sock` to close its end after `send`, avoiding the
+/// macOS XNU `SCM_RIGHTS` teardown race when the sender closes the passed socket immediately.
+pub fn waitPeerClose(sock: Fd, timeout_ms: i32) void {
+    io.fdpass.waitPeerClose(sock, timeout_ms);
+}
+
 /// Receives one descriptor from `sock`, which is the caller's to close. A message that carries
 /// none, or a second one, is refused, and any descriptor it carried is closed.
 pub fn recv(sock: Fd) Error!Fd {

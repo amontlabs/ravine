@@ -1,7 +1,7 @@
 // The canonical form of the plan's JSON: keys in the order of their kind, two spaces, a final newline.
 
 import {
-  DECISION_KEYS, FEATURE_KEYS, ORDER_KEYS, PART_KEYS, PRINCIPLE_KEYS, PROPERTY_KEYS, STAGE_KEYS, SUGGEST_KEYS, SURFACES_KEYS, WORD_KEYS, listKind,
+  CLAUSE_KEYS, DECISION_KEYS, FEATURE_KEYS, ORDER_KEYS, PART_KEYS, PRINCIPLE_KEYS, PROPERTY_KEYS, SCENARIO_KEYS, STAGE_KEYS, STAGE_SCENARIO_KEYS, SUGGEST_KEYS, SURFACES_KEYS, WORD_KEYS, listKind,
 } from './names.js';
 
 /** @param {unknown} value @returns {string} the file's text. */
@@ -40,6 +40,12 @@ export const canonicalPrinciple = (principle) => ordered(principle, PRINCIPLE_KE
 export const canonicalProperty = (property) => ordered(property, PROPERTY_KEYS);
 /** @param {any} part */
 export const canonicalPart = (part) => ordered(part, PART_KEYS);
+/** @param {any} clause */
+export const canonicalClause = (clause) => ordered(clause, CLAUSE_KEYS);
+/** @param {any} scenario */
+export const canonicalScenario = (scenario) => within(ordered(scenario, SCENARIO_KEYS), 'then', each(canonicalClause));
+/** @param {any} scenario */
+export const canonicalStageScenario = (scenario) => within(ordered(scenario, STAGE_SCENARIO_KEYS), 'then', each(canonicalClause));
 
 const STATEMENT_KEYS = { word: WORD_KEYS, principle: PRINCIPLE_KEYS, property: PROPERTY_KEYS };
 
@@ -59,6 +65,7 @@ function canonicalEntry(entry, keys) {
   within(out, 'sets', each(canonicalSetItem));
   within(out, 'suggest', (suggest) => ordered(suggest, SUGGEST_KEYS));
   within(out, 'surfaces', (surfaces) => ordered(surfaces, SURFACES_KEYS));
+  within(out, 'scenarios', each(canonicalScenario));
   return out;
 }
 

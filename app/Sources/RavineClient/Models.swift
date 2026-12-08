@@ -444,6 +444,12 @@ public struct SecretAcceptedDetails: Hashable, Sendable, Decodable {
     public let secretName: String?
     public let allowedHosts: [String]?
     public let placeholder: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case op, computer, secret
+        case secretName = "name"
+        case allowedHosts, placeholder
+    }
 }
 
 /// What an accepted mutating call returns. A field the call does not fill is nil.

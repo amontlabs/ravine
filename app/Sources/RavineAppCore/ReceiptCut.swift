@@ -53,20 +53,80 @@ public struct ReceiptCut: Hashable, Sendable {
         case unknown
     }
 
-    /// A checkpoint taken, and the line of the record that says so. A line that says a computer
-    /// went back to a checkpoint bounds no receipt.
+    /// A checkpoint taken, its parent checkpoint (when known), and any restore line that
+    /// directly preceded resuming from that parent (mirroring `receipt_index.zig` & `server.zig`).
     struct Mark {
         let checkpoint: UInt64
         let seq: UInt64
+        let parent: UInt64?
+        let restoredAt: UInt64
     }
 
     static func takenMarks(_ log: RecordLog) -> [Mark] {
-        log.lines.compactMap { line in
-            guard line.is == .fact, line.kind == .event(.computerCheckpoint), line.taken == true,
+        var marks: [Mark] = []
+        var restoredAt: UInt64 = 0
+        var restoredTo: UInt64?
+        for line in log.lines {
+            guard line.is == .fact, line.kind == .event(.computerCheckpoint),
                   let cp = line.fields["checkpoint"]?.uint64Value
-            else { return nil }
-            return Mark(checkpoint: cp, seq: line.seq)
+            else { continue }
+            if line.taken == true {
+                let parent: UInt64?
+                if let rawParent = line.fields["parent"] {
+                    switch rawParent {
+                    case .null:
+                        parent = nil
+                    default:
+                        parent = rawParent.uint64Value
+                    }
+                } else {
+                    parent = marks.last?.checkpoint
+                }
+                let markRestoredAt = (parent != nil && parent == restoredTo) ? restoredAt : 0
+                marks.append(Mark(checkpoint: cp, seq: line.seq, parent: parent, restoredAt: markRestoredAt))
+            } else if line.taken == false {
+                restoredAt = line.seq
+                restoredTo = cp
+            }
         }
+        return marks
+    }
+
+    /// Walks causal checkpoint parents on one computer from `to` back to `from` (or start of the
+    /// computer when `from == nil`), excluding rolled-back stretches after restores, mirroring
+    /// `Engine.causalPieces` in `engine/src/loop/server.zig`. Returns nil if `from` is not on
+    /// `to`'s causal ancestry.
+    private static func causalSegments(
+        computer: UInt64, marks: [Mark], from: Mark?, to: Mark
+    ) -> [Segment]? {
+        let startSeq = from?.seq ?? 0
+        var end = to
+        var segments: [Segment] = []
+        var steps = 0
+        while end.seq != startSeq {
+            if end.seq < startSeq { return nil }
+            steps += 1
+            if steps > marks.count { return nil }
+            let previous = end.parent.flatMap { p in marks.first(where: { $0.checkpoint == p }) }
+            let previousSeq = previous?.seq ?? 0
+            if previousSeq >= end.seq { return nil }
+            if previousSeq < startSeq { return nil }
+            let restoreAfter = end.restoredAt > 0 ? end.restoredAt - 1 : 0
+            let after = max(previousSeq, restoreAfter)
+            let afterOpt: UInt64? = after == 0 ? nil : after
+            if let last = segments.last, last.afterSeq == end.seq {
+                segments[segments.count - 1] = Segment(computer: computer, afterSeq: afterOpt, throughSeq: last.throughSeq)
+            } else {
+                segments.append(Segment(computer: computer, afterSeq: afterOpt, throughSeq: end.seq))
+            }
+            if let prev = previous {
+                end = prev
+            } else {
+                break
+            }
+        }
+        if from != nil && end.seq != startSeq { return nil }
+        return segments.reversed()
     }
 
     /// Cuts `span` of `computer`. `log` gives a computer's record when it is held; `origin` where
@@ -79,11 +139,14 @@ public struct ReceiptCut: Hashable, Sendable {
         guard let toIndex = marks.firstIndex(where: { $0.checkpoint == span.to }) else { return .unknown }
         let toMark = marks[toIndex]
         guard let from = span.from else {
-            // With older lines cut, a first mark held may not be the record's first. A line the
-            // app cannot read between the mark before and this one may be a mark itself, which
-            // the receipt would start at; one before the mark before cannot change where it starts.
-            if toIndex == 0 && target.isTruncated { return .unknown }
-            let after = toIndex > 0 ? marks[toIndex - 1].seq : nil
+            let parentMark = toMark.parent.flatMap { p in marks.first(where: { $0.checkpoint == p }) }
+            // With older lines cut, a first mark held may not be the record's first, or its
+            // parent may have been trimmed out. A line the app cannot read between the start and
+            // this mark may be a checkpoint or restore itself.
+            if parentMark == nil && target.isTruncated { return .unknown }
+            let restoreAfter = toMark.restoredAt > 0 ? toMark.restoredAt - 1 : 0
+            let afterVal = max(parentMark?.seq ?? 0, restoreAfter)
+            let after: UInt64? = afterVal == 0 ? nil : afterVal
             let start = after.map { RecordPosition(seq: $0, sub: 0) }
             let end = RecordPosition(seq: toMark.seq, sub: 0)
             if target.unreadable.contains(where: { u in (start.map { u.position > $0 } ?? true) && u.position < end }) {
@@ -92,13 +155,18 @@ public struct ReceiptCut: Hashable, Sendable {
             return .cut(ReceiptCut(segments: [Segment(computer: computer, afterSeq: after, throughSeq: toMark.seq)]))
         }
         if let f = marks.first(where: { $0.checkpoint == from }) {
-            guard f.seq <= toMark.seq else { return .notOnTheWay }
-            return .cut(ReceiptCut(segments: [Segment(computer: computer, afterSeq: f.seq, throughSeq: toMark.seq)]))
+            guard let segments = causalSegments(computer: computer, marks: marks, from: f, to: toMark) else {
+                return .notOnTheWay
+            }
+            return .cut(ReceiptCut(segments: segments))
         }
         // `from` may be on a computer this one was forked from. A record cut short, or holding a
         // line the app cannot read, may have lost its line.
         if target.mayLackLines { return .unknown }
-        var segments = [Segment(computer: computer, afterSeq: nil, throughSeq: toMark.seq)]
+        guard let ownSegments = causalSegments(computer: computer, marks: marks, from: nil, to: toMark) else {
+            return .unknown
+        }
+        var segments = Array(ownSegments.reversed())
         var child = computer
         var walked: Set<UInt64> = [computer]
         // The checkpoint the child was forked at when its parent did not take it: the parent
@@ -126,13 +194,17 @@ public struct ReceiptCut: Hashable, Sendable {
             if let forkMark = parentMarks.first(where: { $0.checkpoint == held }) {
                 if held == from { break }
                 if let f = fromMark {
-                    // Taken after the fork: the fork never had what came after it.
-                    guard f.seq <= forkMark.seq else { return .notOnTheWay }
-                    segments.append(Segment(computer: parentId, afterSeq: f.seq, throughSeq: forkMark.seq))
+                    guard let parentSegs = causalSegments(computer: parentId, marks: parentMarks, from: f, to: forkMark) else {
+                        return .notOnTheWay
+                    }
+                    segments.append(contentsOf: parentSegs.reversed())
                     break
                 }
                 if parent.mayLackLines { return .unknown }
-                segments.append(Segment(computer: parentId, afterSeq: nil, throughSeq: forkMark.seq))
+                guard let parentSegs = causalSegments(computer: parentId, marks: parentMarks, from: nil, to: forkMark) else {
+                    return .unknown
+                }
+                segments.append(contentsOf: parentSegs.reversed())
                 through = nil
             } else {
                 if parent.mayLackLines { return .unknown }

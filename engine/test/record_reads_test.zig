@@ -737,3 +737,427 @@ test "a page of a long record, its checkpoints and a receipt cost the engine a f
     }
     try testing.expect(!failed);
 }
+
+test "B15: record.opinions reads opinions.jsonl across pages, respects after_line and limit, and refuses leaked secrets" {
+    var tmp = try support.TmpDir.make("reads-opinions");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    defer r.stop(testing.allocator) catch {};
+
+    const c = try client.Client.open(testing.allocator, tmp.path(), .{});
+    defer c.close();
+    const setup: api.MutationCall = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("box"), .network_mode = .limited } } };
+    _ = try c.call(&setup);
+    try support.waitIdle(tmp.path());
+
+    // Unknown computer refused.
+    {
+        var pages = client.OpinionsPages.init(&c.reads, .{ .computer = @fromBackingInt(99), .limit = null, .after_line = null });
+        defer pages.deinit();
+        const first = (try pages.next()) orelse return error.TestUnexpectedResult;
+        switch (first) {
+            .refused => |code| try testing.expectEqual(api.ErrorCode.unknown_computer, code),
+            .ok => return error.TestUnexpectedResult,
+        }
+    }
+
+    // Absent opinions.jsonl -> empty success.
+    {
+        var pages = client.OpinionsPages.init(&c.reads, .{ .computer = @fromBackingInt(1), .limit = null, .after_line = null });
+        defer pages.deinit();
+        const first = (try pages.next()) orelse return error.TestUnexpectedResult;
+        switch (first) {
+            .ok => |txt| try testing.expectEqualStrings("", txt),
+            .refused => return error.TestUnexpectedResult,
+        }
+        try testing.expect((try pages.next()) == null);
+    }
+
+    // Populate many opinion lines spanning multiple RecordText pages (RecordText.capacity = 32768).
+    var comp_root_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&comp_root_buf, "computers"));
+    var comp_dir_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&comp_dir_buf, "computers/c-0000000000000001"));
+    var op_buf: sys.PathBuf = undefined;
+    const op_path = try tmp.sub(&op_buf, "computers/c-0000000000000001/opinions.jsonl");
+    var expected_all: std.ArrayList(u8) = .empty;
+    defer expected_all.deinit(testing.allocator);
+    {
+        const fd = try sys.open(op_path, .write_create);
+        defer sys.close(fd);
+        for (0..450) |i| {
+            var line_buf: [256]u8 = undefined;
+            const kind = if (i % 2 == 0) "matched" else "mismatch";
+            const line = try std.fmt.bufPrint(
+                &line_buf,
+                "{{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"target\":\"report\",\"report_index\":{d},\"report_count\":1,\"report_n\":{d},\"opinion\":\"{s}\"}}\n",
+                .{ i, i + 1, kind },
+            );
+            try sys.writeAll(fd, line);
+            try expected_all.appendSlice(testing.allocator, line);
+        }
+    }
+
+    // Full multi-page read equals file bytes verbatim.
+    {
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(testing.allocator);
+        var page_count: usize = 0;
+        var pages = client.OpinionsPages.init(&c.reads, .{ .computer = @fromBackingInt(1), .limit = null, .after_line = null });
+        defer pages.deinit();
+        while (try pages.next()) |res| {
+            switch (res) {
+                .ok => |txt| {
+                    page_count += 1;
+                    try got.appendSlice(testing.allocator, txt);
+                },
+                .refused => return error.TestUnexpectedResult,
+            }
+        }
+        try testing.expect(page_count >= 2);
+        try testing.expectEqualStrings(expected_all.items, got.items);
+    }
+
+    // after_line + limit returns exact slice.
+    {
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(testing.allocator);
+        var pages = client.OpinionsPages.init(&c.reads, .{ .computer = @fromBackingInt(1), .limit = 3, .after_line = 445 });
+        defer pages.deinit();
+        while (try pages.next()) |res| {
+            switch (res) {
+                .ok => |txt| try got.appendSlice(testing.allocator, txt),
+                .refused => return error.TestUnexpectedResult,
+            }
+        }
+        try testing.expectEqual(@as(usize, 3), std.mem.count(u8, got.items, "\n"));
+        try testing.expect(std.mem.indexOf(u8, got.items, "\"report_index\":445") != null);
+        try testing.expect(std.mem.indexOf(u8, got.items, "\"report_index\":447") != null);
+    }
+
+    // A secret's value appearing in opinions.jsonl is refused (VaultGate).
+    var hosts: api.SecretHosts = .{};
+    try hosts.append(try api.Host.init("api.openai.com"));
+    const add_secret: api.MutationCall = .{ .secrets = .{ .add = .{
+        .name = try api.SecretName.init("tok"),
+        .allowed_hosts = hosts,
+        .value = try api.SecretValue.init("sk-live-secret-token-9999"),
+    } } };
+    _ = try c.call(&add_secret);
+    try support.waitIdle(tmp.path());
+    {
+        const fd = try sys.open(op_path, .write_create);
+        defer sys.close(fd);
+        try sys.writeAll(fd, "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"opinion\":\"sk-live-secret-token-9999\"}\n");
+    }
+    {
+        var pages = client.OpinionsPages.init(&c.reads, .{ .computer = @fromBackingInt(1), .limit = null, .after_line = null });
+        defer pages.deinit();
+        const first = (try pages.next()) orelse return error.TestUnexpectedResult;
+        switch (first) {
+            .refused => |code| try testing.expectEqual(api.ErrorCode.not_allowed, code),
+            .ok => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+const RawJsonFields = struct {
+    raw: []const u8,
+    pub fn writeFields(self: RawJsonFields, jw: *json.Stringify) json.Error!void {
+        var parsed = std.json.parseFromSlice(std.json.Value, testing.allocator, self.raw, .{}) catch return error.WriteFailed;
+        defer parsed.deinit();
+        var it = parsed.value.object.iterator();
+        while (it.next()) |kv| {
+            try jw.objectField(kv.key_ptr.*);
+            try jw.write(kv.value_ptr.*);
+        }
+    }
+};
+
+fn scopeDirFor(buf: *sys.PathBuf, data: []const u8, history: api.HistoryId, computer: u64) ![:0]const u8 {
+    return sys.pathZ(buf, "{s}/record/h{x:0>32}/c{d}", .{ data, @backingInt(history), computer });
+}
+
+test "B17a: receipts.get and receipts.export agree on post-restore stretch with source cutoffs" {
+    var tmp = try support.TmpDir.make("b17a-cutoffs");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    var history: api.HistoryId = undefined;
+    {
+        const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+        defer r.stop(testing.allocator) catch {};
+        const c = try client.Client.open(testing.allocator, tmp.path(), .{});
+        defer c.close();
+        const setup: api.MutationCall = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("box"), .network_mode = .limited } } };
+        _ = try c.call(&setup);
+        try support.waitIdle(tmp.path());
+        history = c.history();
+    }
+
+    // Append a post-restore sequence with source_counts cutoffs:
+    //   cp101 (source count 1, last 1)
+    //   fact count=1 n=2 (on rolled-back branch A, BEFORE restore)
+    //   cp102 (parent 101, source count 1, last 2)
+    //   restore to cp101 (taken=false)
+    //   fact count=1 n=1 (late-arriving line from BEFORE cp101, n <= cp101.last=1 — MUST be excluded!)
+    //   fact count=1 n=3 (new work AFTER restore — MUST be included!)
+    //   cp103 (parent 101, source count 1, last 3)
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try scopeDirFor(&dir_buf, tmp.path(), history, 1);
+    {
+        var scope = try recorder.Scope.open(gpa, dir, 1);
+        defer scope.close();
+        var t = (scope.last_time_ns orelse t0) + 1_000_000_000;
+        const rec: recorder.Source = .{ .outside_fact = .recorder };
+        const bnd: recorder.Source = .{ .outside_fact = .boundary };
+        try scope.append(t, "computer_checkpoint", rec, RawJsonFields{ .raw = "{\"computer_id\":1,\"checkpoint\":101,\"parent\":null,\"taken\":true,\"source_counts\":[{\"count\":1,\"last\":1}]}" });
+        t += 1_000_000_000;
+        try scope.append(t, "host_reached", bnd, RawJsonFields{ .raw = "{\"host\":\"rolled-back.example\",\"count\":{\"id\":1,\"n\":2}}" });
+        t += 1_000_000_000;
+        try scope.append(t, "computer_checkpoint", rec, RawJsonFields{ .raw = "{\"computer_id\":1,\"checkpoint\":102,\"parent\":101,\"taken\":true,\"source_counts\":[{\"count\":1,\"last\":2}]}" });
+        t += 1_000_000_000;
+        try scope.append(t, "computer_checkpoint", rec, RawJsonFields{ .raw = "{\"computer_id\":1,\"checkpoint\":101,\"parent\":102,\"taken\":false}" });
+        t += 1_000_000_000;
+        // Late-arriving line from before cp101 (n=1 <= cp101 cutoff 1) written AFTER the restore line!
+        try scope.append(t, "host_reached", bnd, RawJsonFields{ .raw = "{\"host\":\"stale-before-cp101.example\",\"count\":{\"id\":1,\"n\":1}}" });
+        t += 1_000_000_000;
+        try scope.append(t, "host_reached", bnd, RawJsonFields{ .raw = "{\"host\":\"kept-after-restore.example\",\"count\":{\"id\":1,\"n\":3}}" });
+        t += 1_000_000_000;
+        try scope.append(t, "computer_checkpoint", rec, RawJsonFields{ .raw = "{\"computer_id\":1,\"checkpoint\":103,\"parent\":101,\"taken\":true,\"source_counts\":[{\"count\":1,\"last\":3}]}" });
+        try scope.commit();
+    }
+
+    const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    defer r.stop(testing.allocator) catch {};
+    const c = try client.Client.open(testing.allocator, tmp.path(), .{});
+    defer c.close();
+
+    // receipts.export (via PieceSource.begin -> cutsAt) excludes stale-before-cp101.example.
+    const exp_got = try c.reads.read(&.{ .receipts = .{ .@"export" = .{
+        .target = .{ .by_id = @fromBackingInt(103) },
+        .format = .markdown,
+        .include_record = false,
+        .include_diffs = false,
+        .dest_path = null,
+    } } });
+    defer exp_got.deinit(gpa);
+    const md = switch (exp_got) {
+        .bytes => |b| b,
+        .reply => return error.TestUnexpectedResult,
+    };
+    try testing.expect(std.mem.indexOf(u8, md, "kept-after-restore.example") != null);
+    try testing.expect(std.mem.indexOf(u8, md, "stale-before-cp101.example") == null);
+
+    // receipts.get (via linesOf) MUST agree 100% with receipts.export!
+    const get_reply = try c.reads.readReply(&.{ .receipts = .{ .get = .{ .by_id = @fromBackingInt(103) } } });
+    defer gpa.destroy(get_reply);
+    const rec_out = switch (client.replyAs(.receipts_get, get_reply)) {
+        .answer => |a| a,
+        .refused, .other => return error.TestUnexpectedResult,
+    };
+    var saw_kept = false;
+    for (rec_out.facts.constSlice()) |f| {
+        if (std.mem.indexOf(u8, f.text.slice(), "kept-after-restore.example") != null) saw_kept = true;
+        try testing.expect(std.mem.indexOf(u8, f.text.slice(), "stale-before-cp101.example") == null);
+    }
+    try testing.expect(saw_kept);
+}
+
+fn appendFileChange(data: []const u8, history: api.HistoryId, computer: u64, raw: []const u8) !void {
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try scopeDirFor(&dir_buf, data, history, computer);
+    var scope = try recorder.Scope.open(gpa, dir, computer);
+    defer scope.close();
+    const t = (scope.last_time_ns orelse t0) + 1_000_000_000;
+    try scope.append(t, "file_change", .{ .outside_fact = .disk_tap }, RawJsonFields{ .raw = raw });
+    try scope.commit();
+}
+
+test "B17b: checkpoints.diff compares sibling branches after restore and checkpoints across forks" {
+    var tmp = try support.TmpDir.make("b17b-diffs");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    var drv = mock.driver();
+    drv.supports_diff = true;
+    var history: api.HistoryId = undefined;
+    var fork_id: u64 = 0;
+
+    // 1. Create c1, take cp1, fork c2 at cp1.
+    {
+        const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = drv, .clock_interval_ms = 3_600_000 });
+        defer r.stop(testing.allocator) catch {};
+        const c = try client.Client.open(testing.allocator, tmp.path(), .{});
+        defer c.close();
+        _ = try c.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+        try support.waitIdle(tmp.path());
+        _ = try c.call(&.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = null } } });
+        try support.waitIdle(tmp.path());
+        const fork_reply = try c.call(&.{ .checkpoints = .{ .fork = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(1), .name = try api.ComputerName.init("child") } } });
+        fork_id = switch (fork_reply) {
+            .accepted => |acc| switch (acc) {
+                .computer => |co| @backingInt(co.computer),
+                else => return error.TestUnexpectedResult,
+            },
+            .refused => return error.TestUnexpectedResult,
+        };
+        try support.waitIdle(tmp.path());
+        history = c.history();
+    }
+
+    // 2. On c1: create /shared.txt (10B) -> cp2.
+    try appendFileChange(tmp.path(), history, 1, "{\"op\":\"create\",\"path\":\"/shared.txt\",\"size\":10}");
+    {
+        const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = drv, .clock_interval_ms = 3_600_000 });
+        defer r.stop(testing.allocator) catch {};
+        const c = try client.Client.open(testing.allocator, tmp.path(), .{});
+        defer c.close();
+        _ = try c.call(&.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = null } } });
+        try support.waitIdle(tmp.path());
+    }
+
+    // 3. Branch A on c1: create /branch-a.txt (11B) -> cp3, then restore to cp2 (takes before_restore cp4).
+    try appendFileChange(tmp.path(), history, 1, "{\"op\":\"create\",\"path\":\"/branch-a.txt\",\"size\":11}");
+    {
+        const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = drv, .clock_interval_ms = 3_600_000 });
+        defer r.stop(testing.allocator) catch {};
+        const c = try client.Client.open(testing.allocator, tmp.path(), .{});
+        defer c.close();
+        _ = try c.call(&.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = null } } });
+        try support.waitIdle(tmp.path());
+        _ = try c.call(&.{ .checkpoints = .{ .restore = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(2) } } });
+        try support.waitIdle(tmp.path());
+    }
+
+    // 4. Branch B on c1: modify /shared.txt (20B) + create /branch-b.txt (22B) -> cp5; on fork c2: create /fork-only.txt (33B) -> cp6.
+    try appendFileChange(tmp.path(), history, 1, "{\"op\":\"write\",\"path\":\"/shared.txt\",\"size\":20}");
+    try appendFileChange(tmp.path(), history, 1, "{\"op\":\"create\",\"path\":\"/branch-b.txt\",\"size\":22}");
+    try appendFileChange(tmp.path(), history, fork_id, "{\"op\":\"create\",\"path\":\"/fork-only.txt\",\"size\":33}");
+
+    const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = drv, .clock_interval_ms = 3_600_000 });
+    defer r.stop(testing.allocator) catch {};
+    const c = try client.Client.open(testing.allocator, tmp.path(), .{});
+    defer c.close();
+    _ = try c.call(&.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = null } } });
+    try support.waitIdle(tmp.path());
+    _ = try c.call(&.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(fork_id), .label = null } } });
+    try support.waitIdle(tmp.path());
+
+    // 1. Sibling diff on c1: cp3 (branch A) -> cp5 (branch B) after restore to cp2.
+    const sib_reply = try c.reads.readReply(&.{ .checkpoints = .{ .diff = .{
+        .computer = @fromBackingInt(1),
+        .from = @fromBackingInt(3),
+        .to = @fromBackingInt(5),
+        .after = null,
+    } } });
+    defer gpa.destroy(sib_reply);
+    const sib = switch (client.replyAs(.checkpoints_diff, sib_reply)) {
+        .answer => |a| a,
+        .refused => |code| {
+            std.debug.print("sibling diff refused: {t}\n", .{code});
+            return error.TestUnexpectedResult;
+        },
+        .other => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(usize, 3), sib.rows.len);
+    try testing.expectEqualStrings("/branch-a.txt", sib.rows.items[0].path.slice());
+    try testing.expectEqual(api.DiffKind.removed, sib.rows.items[0].kind);
+    try testing.expectEqual(@as(?u64, 11), sib.rows.items[0].size_before);
+    try testing.expectEqual(@as(?u64, null), sib.rows.items[0].size_after);
+    try testing.expectEqualStrings("/branch-b.txt", sib.rows.items[1].path.slice());
+    try testing.expectEqual(api.DiffKind.added, sib.rows.items[1].kind);
+    try testing.expectEqual(@as(?u64, null), sib.rows.items[1].size_before);
+    try testing.expectEqual(@as(?u64, 22), sib.rows.items[1].size_after);
+    try testing.expectEqualStrings("/shared.txt", sib.rows.items[2].path.slice());
+    try testing.expectEqual(api.DiffKind.changed, sib.rows.items[2].kind);
+    try testing.expectEqual(@as(?u64, 10), sib.rows.items[2].size_before);
+    try testing.expectEqual(@as(?u64, 20), sib.rows.items[2].size_after);
+
+    // 2. Reverse sibling diff: cp5 -> cp3 swaps added/removed and before/after sizes.
+    const rev_reply = try c.reads.readReply(&.{ .checkpoints = .{ .diff = .{
+        .computer = @fromBackingInt(1),
+        .from = @fromBackingInt(5),
+        .to = @fromBackingInt(3),
+        .after = null,
+    } } });
+    defer gpa.destroy(rev_reply);
+    const rev = switch (client.replyAs(.checkpoints_diff, rev_reply)) {
+        .answer => |a| a,
+        .refused, .other => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(usize, 3), rev.rows.len);
+    try testing.expectEqual(api.DiffKind.added, rev.rows.items[0].kind);
+    try testing.expectEqual(@as(?u64, 11), rev.rows.items[0].size_after);
+    try testing.expectEqual(api.DiffKind.removed, rev.rows.items[1].kind);
+    try testing.expectEqual(@as(?u64, 22), rev.rows.items[1].size_before);
+    try testing.expectEqual(api.DiffKind.changed, rev.rows.items[2].kind);
+    try testing.expectEqual(@as(?u64, 20), rev.rows.items[2].size_before);
+    try testing.expectEqual(@as(?u64, 10), rev.rows.items[2].size_after);
+
+    // 3. Cross-fork diff: from parent's cp1 to fork's cp6.
+    const fork_diff_reply = try c.reads.readReply(&.{ .checkpoints = .{ .diff = .{
+        .computer = @fromBackingInt(fork_id),
+        .from = @fromBackingInt(1),
+        .to = @fromBackingInt(6),
+        .after = null,
+    } } });
+    defer gpa.destroy(fork_diff_reply);
+    const fd = switch (client.replyAs(.checkpoints_diff, fork_diff_reply)) {
+        .answer => |a| a,
+        .refused => |code| {
+            std.debug.print("cross-fork diff refused: {t}\n", .{code});
+            return error.TestUnexpectedResult;
+        },
+        .other => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(usize, 1), fd.rows.len);
+    try testing.expectEqualStrings("/fork-only.txt", fd.rows.items[0].path.slice());
+    try testing.expectEqual(api.DiffKind.added, fd.rows.items[0].kind);
+    try testing.expectEqual(@as(?u64, 33), fd.rows.items[0].size_after);
+
+    // 4. Ancestor checkpoint taken AFTER the fork point (cp2 on c1) is still refused on c2.
+    const bad_reply = try c.reads.readReply(&.{ .checkpoints = .{ .diff = .{
+        .computer = @fromBackingInt(fork_id),
+        .from = @fromBackingInt(2),
+        .to = @fromBackingInt(6),
+        .after = null,
+    } } });
+    defer gpa.destroy(bad_reply);
+    switch (client.replyAs(.checkpoints_diff, bad_reply)) {
+        .refused => |code| try testing.expectEqual(api.ErrorCode.unknown_checkpoint, code),
+        .answer, .other => return error.TestUnexpectedResult,
+    }
+}
+
+test "B18a: checkpoints.list returns real before_restore and before_drop triggers" {
+    var tmp = try support.TmpDir.make("b18a-triggers");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(testing.allocator, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    defer r.stop(testing.allocator) catch {};
+    const c = try client.Client.open(testing.allocator, tmp.path(), .{});
+    defer c.close();
+
+    const setup: api.MutationCall = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("box"), .network_mode = .limited } } };
+    _ = try c.call(&setup);
+    try support.waitIdle(tmp.path());
+
+    const cp1: api.MutationCall = .{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(1), .label = try api.Label.init("manual") } } };
+    _ = try c.call(&cp1);
+    try support.waitIdle(tmp.path());
+
+    // Restoring to cp1 takes an automatic before_restore checkpoint first.
+    const restore: api.MutationCall = .{ .checkpoints = .{ .restore = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(1) } } };
+    _ = try c.call(&restore);
+    try support.waitIdle(tmp.path());
+
+    const list_reply = try c.reads.readReply(&.{ .checkpoints = .{ .list = .{ .computer = @fromBackingInt(1), .after = null } } });
+    defer gpa.destroy(list_reply);
+    const list = switch (client.replyAs(.checkpoints_list, list_reply)) {
+        .answer => |a| a,
+        .refused, .other => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(usize, 2), list.rows.len);
+    try testing.expectEqual(api.CheckpointTrigger.asked, list.rows.items[0].trigger);
+    try testing.expectEqual(api.CheckpointTrigger.before_restore, list.rows.items[1].trigger);
+}

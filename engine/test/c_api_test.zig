@@ -1070,7 +1070,7 @@ test "ravine_secrets_add wipes the caller's copy of the value" {
     var acc: ravine.RavineAccepted = undefined;
     try expectOk(ravine.ravine_secrets_add(a, str("github"), &hosts, hosts.len, &value, value.len, &acc));
     try testing.expect(acc.secret != 0);
-    try testing.expect(std.mem.indexOf(u8, bufText(&acc.details_json), "\"secret_name\":\"github\"") != null);
+    try testing.expect(std.mem.indexOf(u8, bufText(&acc.details_json), "\"name\":\"github\"") != null);
     try expectOk(ravine.ravine_buf_free(&acc.details_json));
     for (value) |byte| try testing.expectEqual(@as(u8, 0), byte);
 
@@ -1311,7 +1311,7 @@ test "a follow after a snapshot hands out the next event, never one past it" {
             try expectOk(ravine.ravine_computers_setup(b, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
         } else {
             // A host not yet allowed, so that the call changes the state.
-            const hosts = [_][]const u8{ "", "pypi.org", "crates.io", "8.8.8.8", "registry.npmjs.org" };
+            const hosts = [_][]const u8{ "", "pypi.org", "crates.io", "dns.google", "registry.npmjs.org" };
             try expectOk(ravine.ravine_network_allow_host(b, 1, str(hosts[round]), &acc));
         }
         var f: ravine.RavineFollow = undefined;
@@ -2132,18 +2132,18 @@ test "W2B-5: a call woken by ravine_client_deinit returns a status whose message
 
 /// Every function the library exports, as the header declares them.
 const exported = [_][]const u8{
-    "ravine_client_init",          "ravine_client_deinit",       "ravine_buf_free",                "ravine_client_open",
-    "ravine_client_close",         "ravine_engine_status",       "ravine_engine_snapshot",         "ravine_engine_follow",
-    "ravine_engine_stop",          "ravine_computers_setup",     "ravine_computers_list",          "ravine_computers_get",
-    "ravine_computers_start",      "ravine_computers_stop",      "ravine_computers_pause",         "ravine_computers_resume",
-    "ravine_computers_drop",       "ravine_computers_ssh_info",  "ravine_network_set_mode",        "ravine_network_allow_host",
-    "ravine_network_revoke_host",  "ravine_network_list_hosts",  "ravine_secrets_add",             "ravine_secrets_list",
-    "ravine_secrets_attach",       "ravine_secrets_detach",      "ravine_secrets_delete",          "ravine_checkpoints_create",
-    "ravine_checkpoints_list",     "ravine_checkpoints_restore", "ravine_checkpoints_fork",        "ravine_checkpoints_diff",
-    "ravine_links_list_pending",   "ravine_links_approve",       "ravine_links_deny",              "ravine_ports_list",
-    "ravine_ports_open",           "ravine_ports_close",         "ravine_record_query",            "ravine_record_query_pages",
-    "ravine_record_head",          "ravine_record_verify",       "ravine_receipts_list",           "ravine_receipts_get",
-    "ravine_receipts_get_between", "ravine_receipts_export",     "ravine_receipts_export_between",
+    "ravine_client_init",         "ravine_client_deinit",        "ravine_buf_free",         "ravine_client_open",
+    "ravine_client_close",        "ravine_engine_status",        "ravine_engine_snapshot",  "ravine_engine_follow",
+    "ravine_engine_stop",         "ravine_computers_setup",      "ravine_computers_list",   "ravine_computers_get",
+    "ravine_computers_start",     "ravine_computers_stop",       "ravine_computers_pause",  "ravine_computers_resume",
+    "ravine_computers_drop",      "ravine_computers_ssh_info",   "ravine_network_set_mode", "ravine_network_allow_host",
+    "ravine_network_revoke_host", "ravine_network_list_hosts",   "ravine_secrets_add",      "ravine_secrets_list",
+    "ravine_secrets_attach",      "ravine_secrets_detach",       "ravine_secrets_delete",   "ravine_checkpoints_create",
+    "ravine_checkpoints_list",    "ravine_checkpoints_restore",  "ravine_checkpoints_fork", "ravine_checkpoints_diff",
+    "ravine_links_list_pending",  "ravine_links_approve",        "ravine_links_deny",       "ravine_ports_list",
+    "ravine_ports_open",          "ravine_ports_close",          "ravine_record_query",     "ravine_record_query_pages",
+    "ravine_record_head",         "ravine_record_verify",        "ravine_record_opinions",  "ravine_receipts_list",
+    "ravine_receipts_get",        "ravine_receipts_get_between", "ravine_receipts_export",  "ravine_receipts_export_between",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2168,7 +2168,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 47), exported.len);
+    try testing.expectEqual(@as(usize, 48), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -2492,11 +2492,11 @@ fn everyFunction() !void {
     try expectOk(lib("ravine_secrets_add")(a, str("github"), &secret_hosts, secret_hosts.len, &value, value.len, &acc));
     const secret = acc.secret;
     try testing.expect(secret != 0 and acc.op == 0);
-    try expectHolds(bufText(&acc.details_json), "\"secret_name\":\"github\",\"allowed_hosts\":[\"api.github.com\"]");
+    try expectHolds(bufText(&acc.details_json), "\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"]");
     try expectOk(lib("ravine_buf_free")(&acc.details_json));
     try expectOk(lib("ravine_secrets_attach")(a, secret, main, str("GITHUB_TOKEN"), &acc));
     try testing.expect(acc.op != 0 and acc.secret == secret and acc.computer == main);
-    try expectHolds(bufText(&acc.details_json), "\"placeholder\":\"ravine-secret-1\"");
+    try expectHolds(bufText(&acc.details_json), "\"placeholder\":\"ravine-secret-0000000000000001\"");
     try expectOk(lib("ravine_buf_free")(&acc.details_json));
     try support.waitIdle(data);
     {
@@ -2608,19 +2608,14 @@ fn everyFunction() !void {
     try expectCode(@backingInt(api.ErrorCode.unknown_link), lib("ravine_links_approve")(a, link1, &acc));
     try expectCode(@backingInt(api.ErrorCode.unknown_link), lib("ravine_links_deny")(a, link2, &acc));
 
-    // ports
-    try expectOk(lib("ravine_ports_open")(a, main, 8080, h.RAVINE_PORT_ONESHOT_CALLBACK, &acc));
-    const port = acc.port;
-    try testing.expect(port != 0 and acc.op != 0);
-    try testing.expectEqual(engine.core.limits.host_port_first, acc.host_port);
-    try support.waitIdle(data);
-    try expectCode(@backingInt(api.ErrorCode.port_busy), lib("ravine_ports_open")(a, main, 8080, h.RAVINE_PORT_ONESHOT_CALLBACK, &acc));
+    // ports: manual ports.open is not supported in MVP (both kinds); one-shot callback ports open
+    // atomically via links.approve (already opened as `callback_port` above, B13).
+    try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), lib("ravine_ports_open")(a, main, 8080, h.RAVINE_PORT_ONESHOT_CALLBACK, &acc));
     try expectCode(@backingInt(api.ErrorCode.not_supported_in_mvp), lib("ravine_ports_open")(a, main, 8081, h.RAVINE_PORT_FORWARD, &acc));
     {
         const of_main = try takeText(lib("ravine_ports_list")(a, main, &out), &out);
         defer gpa.free(of_main);
-        try expectHolds(of_main, "\"guest_port\":8080,\"host_port\":49152,\"kind\":\"oneshot_callback\",\"state\":\"open\"");
-        try expectHolds(of_main, "\"guest_port\":50946,\"host_port\":50946");
+        try expectHolds(of_main, "\"guest_port\":50946,\"host_port\":50946,\"kind\":\"oneshot_callback\",\"state\":\"open\"");
         const of_fork = try takeText(lib("ravine_ports_list")(a, fork, &out), &out);
         defer gpa.free(of_fork);
         try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", of_fork);
@@ -2628,16 +2623,15 @@ fn everyFunction() !void {
         defer gpa.free(of_all);
         try testing.expectEqualStrings(of_main, of_all);
     }
-    try expectOk(lib("ravine_ports_close")(a, port, &acc));
-    try testing.expect(acc.op != 0);
     try expectOk(lib("ravine_ports_close")(a, callback_port, &acc));
+    try testing.expect(acc.op != 0);
     try support.waitIdle(data);
     {
         const of_all = try takeText(lib("ravine_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
         try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", of_all);
     }
-    try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("ravine_ports_close")(a, port, &acc));
+    try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("ravine_ports_close")(a, callback_port, &acc));
 
     // A computer is dropped once nothing is under way on it, whatever it was made from.
     try expectOk(lib("ravine_computers_drop")(a, fork, &acc));
@@ -2691,6 +2685,38 @@ fn everyFunction() !void {
     }
     try expectCode(unknown_computer, lib("ravine_record_head")(a, 99, &out));
     try expectCode(unknown_computer, lib("ravine_record_verify")(a, 99, &out));
+    // record_opinions: empty when no opinions.jsonl exists yet, unknown_computer for 99, and reads
+    // fact + report opinions written to computers/c-<hex16>/opinions.jsonl apart from the record.
+    {
+        const empty_ops = try takeText(lib("ravine_record_opinions")(a, main, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
+        defer gpa.free(empty_ops);
+        try testing.expectEqualStrings("", empty_ops);
+        try expectCode(unknown_computer, lib("ravine_record_opinions")(a, 99, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out));
+
+        var comp_root_buf: sys.PathBuf = undefined;
+        const comp_root = try sys.pathZ(&comp_root_buf, "{s}/computers", .{tmp.path()});
+        sys.mkdirPrivate(comp_root) catch {};
+        var comp_dir_buf: sys.PathBuf = undefined;
+        const comp_dir = try sys.pathZ(&comp_dir_buf, "{s}/computers/c-{x:0>16}", .{ tmp.path(), main });
+        sys.mkdirPrivate(comp_dir) catch {};
+        var op_buf: sys.PathBuf = undefined;
+        const op_path = try sys.pathZ(&op_buf, "{s}/opinions.jsonl", .{comp_dir});
+        const sample_ops =
+            "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"fact_index\":0,\"fact_line\":1,\"opinion\":{\"matched\":1}}\n" ++
+            "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"target\":\"report\",\"report_index\":0,\"report_count\":1,\"report_n\":1,\"opinion\":\"matched\"}\n" ++
+            "{\"classifier\":\"matcher\",\"version\":1,\"process\":1,\"target\":\"report\",\"report_index\":1,\"report_count\":1,\"report_n\":2,\"opinion\":\"mismatch\"}\n";
+        const op_fd = try sys.open(op_path, .write_create);
+        defer sys.close(op_fd);
+        try sys.writeAll(op_fd, sample_ops);
+
+        const all_ops = try takeText(lib("ravine_record_opinions")(a, main, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
+        defer gpa.free(all_ops);
+        try testing.expectEqualStrings(sample_ops, all_ops);
+        const page2 = try takeText(lib("ravine_record_opinions")(a, main, .{ .present = true, .value = 1 }, .{ .present = true, .value = 2 }, &out), &out);
+        defer gpa.free(page2);
+        try expectHolds(page2, "\"opinion\":\"mismatch\"");
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, page2, "\n"));
+    }
     // Computer 0: the engine's own record, which holds the events of every computer.
     {
         const lines = try takeText(lib("ravine_record_query")(a, 0, none, none, .{ .present = false, .value = 0 }, h.RAVINE_RECORD_ALL, .{ .present = false, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
@@ -2892,6 +2918,29 @@ test "W3-2: a close wakes a snapshot, and a stop a follow, whose follower is sti
         std.debug.print("W3-2: the snapshot returned {d} ms after the close, the stop took {d} ms\n", .{ close_ms, stop_ms });
         return error.TestUnexpectedResult;
     }
+}
+
+test "B18b: secrets.add details_json uses name per mvp-api-v3" {
+    try begin();
+    var tmp = try support.TmpDir.make("c-b18b-name");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    defer r.stop(gpa) catch {};
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    const hosts = [_]ravine.RavineStr{str("api.github.com")};
+    var val = "ghp_valid_secret_value_123456".*;
+    var acc: ravine.RavineAccepted = undefined;
+    try expectOk(ravine.ravine_secrets_add(a, str("github"), &hosts, hosts.len, &val, val.len, &acc));
+    defer _ = ravine.ravine_buf_free(&acc.details_json);
+    const details = try gpa.dupe(u8, bufText(&acc.details_json));
+    defer gpa.free(details);
+    try expectOk(ravine.ravine_buf_free(&acc.details_json));
+    try expectOk(ravine.ravine_client_close(a));
+    try end();
+    try expectHolds(details, "\"name\":\"github\"");
+    try expectLacks(details, "\"secret_name\"");
 }
 
 test "ravine_engine_stop enforces idle, managed-by-app, history pinning, and closed handle" {

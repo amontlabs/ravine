@@ -5,6 +5,10 @@
     "kind": "safety",
     "check": [
       "hostile test"
+    ],
+    "at": [
+      "engine/src/helper/boundary/relay.zig::B19: WebSocket permessage-deflate is decoded in place, never stripped, secret leaks cut, unknown extensions refused",
+      "engine/src/helper/boundary/swap.zig::a named header: the value goes in, every other byte stays"
     ]
   }
 ]

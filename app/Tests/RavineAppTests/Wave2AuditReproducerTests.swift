@@ -3,6 +3,7 @@ import RavineClient
 import Testing
 
 @testable import RavineAppCore
+@testable import RavineAppUI
 
 // The reproducers of the report `research/2026-12-01-mac-app-wave2-deep-audit/README.md`, kept on
 // the branch `audit/mac-app-wave2-deep-audit`: one per confirmed bug, each named by its letter
@@ -184,5 +185,68 @@ import Testing
             "http:github.com", "http:/github.com/", "http:///github.com/", "http://github.com%2e/", "http://XN--abc.example/",
         ]
         for url in not { #expect(LinkHost.plain(of: url) == nil, "\(url) is shown as leading to \(LinkHost.plain(of: url) ?? "")") }
+    }
+
+    @Test func linkHostQuerySummaryDecodesQueryAndMeasuresByteLength() {
+        #expect(LinkHost.querySummary(of: "https://auth.example.com/authorize") == nil)
+        #expect(LinkHost.querySummary(of: "https://auth.example.com/authorize#frag?x=1") == nil)
+        let summary = LinkHost.querySummary(
+            of: "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A8085%2Fcb&scope=read+write#ignored"
+        )
+        #expect(summary?.decoded == "redirect_uri=http://127.0.0.1:8085/cb&scope=read write")
+        #expect(summary?.byteLength == "redirect_uri=http://127.0.0.1:8085/cb&scope=read write".utf8.count)
+    }
+
+    @Test func b15_matcherOpinionsDecodeAndSurfaceReportMismatchWithoutPromotingReportsToFacts() async throws {
+        let jsonl = """
+        {"classifier":"matcher","version":1,"process":7,"fact_index":0,"fact_line":4,"opinion":{"matched":2}}
+        {"classifier":"matcher","version":1,"process":7,"target":"report","report_index":0,"report_count":1,"report_n":11,"opinion":"matched"}
+        {"classifier":"matcher","version":1,"process":7,"target":"report","report_index":1,"report_count":1,"report_n":12,"opinion":"mismatch"}
+        {"classifier":"matcher","version":1,"process":7,"target":"report","report_index":2,"report_count":1,"report_n":13,"opinion":{"unverified":"ring_gap"}}
+        """
+        let decoded = MatcherOpinion.decodeLines(Data(jsonl.utf8))
+        #expect(decoded.count == 4)
+        #expect(decoded[0].target == .fact(index: 0, line: 4))
+        #expect(decoded[0].verdict == .factMatched(run: 2))
+        #expect(decoded[1].target == .report(index: 0, count: 1, number: 11))
+        #expect(decoded[1].verdict == .reportMatched)
+        #expect(decoded[2].target == .report(index: 1, count: 1, number: 12))
+        #expect(decoded[2].verdict == .reportMismatch)
+        #expect(decoded[3].target == .report(index: 2, count: 1, number: 13))
+        #expect(decoded[3].verdict == .reportUnverified(reason: "ring_gap"))
+
+        let h = Harness()
+        try await h.start()
+        let c = try await computer(h)
+        #expect(await h.store.loadRecords(computer: c))
+        let recordsBefore = h.store.recordsByComputer[c]?.value
+        h.engine.locked { h.engine.opinionsByComputer[c] = decoded }
+        #expect(await h.store.loadOpinions(computer: c))
+        #expect(h.store.opinionsByComputer[c]?.value == decoded)
+        // Opinions live strictly apart from the computer's record: loading them never mutates recordsByComputer.
+        #expect(h.store.recordsByComputer[c]?.value == recordsBefore)
+        await h.stop()
+
+        let matchedReport = PresentedRecordLine(Wire.recordLine(
+            seq: 20, history: Self.h, eventSeq: 20, computer: c, timeNs: 1_764_000_000_000_000_020,
+            kind: "file", is: "report", fields: ["op": "create", "count": ["id": 1, "n": 11]], outside: "kernel_ring"
+        ))
+        let mismatchReport = PresentedRecordLine(Wire.recordLine(
+            seq: 21, history: Self.h, eventSeq: 21, computer: c, timeNs: 1_764_000_000_000_000_021,
+            kind: "file", is: "report", fields: ["op": "create", "count": ["id": 1, "n": 12]], outside: "kernel_ring"
+        ))
+        let outsideFact = PresentedRecordLine(Wire.recordLine(
+            seq: 22, history: Self.h, eventSeq: 22, computer: c, timeNs: 1_764_000_000_000_000_022,
+            kind: "file_change", is: "fact", fields: ["op": "create", "path": "/ok.txt", "count": ["id": 1, "n": 4]], outside: "disk_tap"
+        ))
+
+        // Matched report stays unverified; mismatch report is flagged as an alert.
+        #expect(matchedReport.kind == .report)
+        let matchedFields = WorkbenchRecordFormatter.opinionFields(for: matchedReport, opinions: decoded)
+        #expect(matchedFields == [.init(key: "matcher", value: "matched · still unverified", isAlert: false, isSans: true)])
+        let mismatchFields = WorkbenchRecordFormatter.opinionFields(for: mismatchReport, opinions: decoded)
+        #expect(mismatchFields == [.init(key: "matcher", value: "MISMATCH · disagrees with facts", isAlert: true, isSans: true)])
+        let factFields = WorkbenchRecordFormatter.opinionFields(for: outsideFact, opinions: decoded)
+        #expect(factFields == [.init(key: "matcher", value: "attributed to run 2 · opinion, not fact", isAlert: false, isSans: true)])
     }
 }

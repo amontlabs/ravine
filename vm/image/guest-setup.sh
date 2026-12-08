@@ -19,6 +19,17 @@ f=$(sed -n 's/.*ravine\.fork=\([0-9a-f]*\).*/\1/p' /proc/cmdline)
 [ "$(cat /var/lib/ravine-fork 2>/dev/null)" = "$f" ] && exit 0
 rm -f /etc/ssh/ssh_host_*
 ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key
+# Rotate machine-id and hostname so a fork has its own identity (`B10`).
+rm -f /etc/machine-id /var/lib/dbus/machine-id
+systemd-machine-id-setup >/dev/null 2>&1 || true
+short=$(printf '%s' "$f" | cut -c1-8)
+if [ -n "$short" ]; then
+  printf 'ravine-%s\n' "$short" > /etc/hostname
+  hostname "ravine-$short" 2>/dev/null || true
+fi
+# Clear inherited user crontabs and disable user systemd timers so parent schedules never run in a fork.
+rm -f /var/spool/cron/crontabs/* 2>/dev/null || true
+rm -f /home/*/.config/systemd/user/timers.target.wants/*.timer /root/.config/systemd/user/timers.target.wants/*.timer 2>/dev/null || true
 echo "$f" > /var/lib/ravine-fork
 S
 chmod 755 /usr/local/sbin/ravine-fork-identity
@@ -59,7 +70,7 @@ import sys
 
 HOST_CID = 2
 PORT = 2201
-LINK_MAX = 8192
+LINK_MAX = 3072
 TIMEOUT = 5
 
 
@@ -568,9 +579,107 @@ NoNewPrivileges=yes
 WantedBy=sysinit.target
 U
 
-# The environment of every login and every program started over SSH: the BROWSER command, and the
+# Syncs attached secret placeholder environment variables from the Mac on vsock port 2204 (`B2`).
+# Only strictly validated `VAR=ravine-secret-<16hex>` lines are ever written to `/run/ravine/secrets.env`.
+cat > /usr/local/bin/ravine-env-sync <<'S'
+#!/usr/bin/python3 -I
+import os
+import re
+import socket
+import sys
+
+HOST_CID = 2
+PORT = 2204
+TIMEOUT = 3
+MAX = 32768
+DIR = "/run/ravine"
+DEST = "/run/ravine/secrets.env"
+LINE = re.compile(r"^([A-Z_][A-Z0-9_]*)=(ravine-secret-[0-9a-f]{16})$")
+
+
+def fetch():
+    s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+    try:
+        s.settimeout(TIMEOUT)
+        s.connect((HOST_CID, PORT))
+        buf = bytearray()
+        while len(buf) < MAX:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        return bytes(buf)
+    finally:
+        s.close()
+
+
+def main(argv):
+    export_stdout = len(argv) >= 2 and argv[1] == "--export"
+    try:
+        raw = fetch()
+    except OSError:
+        return 1 if export_stdout else 0
+    lines = []
+    for entry in raw.decode("ascii", errors="ignore").splitlines():
+        m = LINE.match(entry.strip())
+        if m:
+            lines.append(f"export {m.group(1)}='{m.group(2)}'\n")
+    content = "".join(lines).encode("ascii")
+    if export_stdout:
+        sys.stdout.buffer.write(content)
+        return 0
+    try:
+        os.makedirs(DIR, mode=0o755, exist_ok=True)
+        tmp = f"{DEST}.tmp.{os.getpid()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            os.write(fd, content)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, DEST)
+    except OSError:
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+S
+cat > /usr/local/bin/ravine-run <<'R'
+#!/bin/sh
+# Minimal run-launch wrapper recognized by Ravine's kernel exec probe (`procs.zig`):
+#   /usr/local/bin/ravine-run --token <TOKEN> <NAME> <command> [args...]
+if [ "$1" = "--token" ] && [ $# -ge 4 ]; then
+  shift 3
+  exec "$@"
+fi
+echo "usage: ravine-run --token <token> <name> <command> [args...]" >&2
+exit 2
+R
+chmod 755 /usr/local/bin/ravine-run
+
+chmod 755 /usr/local/bin/ravine-env-sync
+cat > /etc/systemd/system/ravine-env-sync.service <<'U'
+[Unit]
+Description=Sync attached secret placeholder environment variables from Ravine
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target ssh.service sshd-vsock.socket shutdown.target
+Conflicts=shutdown.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=10
+ExecStart=/usr/local/bin/ravine-env-sync
+NoNewPrivileges=yes
+[Install]
+WantedBy=sysinit.target
+U
+
+# The environment of every login and every program started over SSH: the BROWSER command, the
 # system's certificate bundle (which holds the computer's CA once installed) for Node.js, Python
-# and curl. /etc/environment is edited line by line; /etc/profile.d/ravine.sh is written whole.
+# and curl, and the computer's attached secret placeholders synced from host vsock port 2204.
 set_env() {
   { grep -v "^$1=" /etc/environment 2> /dev/null || true; echo "$1=$2"; } > /etc/environment.ravine
   chmod 644 /etc/environment.ravine
@@ -581,15 +690,37 @@ set_env BROWSER /usr/local/bin/ravine-browser
 set_env NODE_EXTRA_CA_CERTS "$bundle"
 set_env SSL_CERT_FILE "$bundle"
 set_env REQUESTS_CA_BUNDLE "$bundle"
+set_env BASH_ENV /etc/profile.d/ravine.sh
 cat > /etc/profile.d/ravine.sh <<P
 export BROWSER=/usr/local/bin/ravine-browser
 export NODE_EXTRA_CA_CERTS=$bundle
 export SSL_CERT_FILE=$bundle
 export REQUESTS_CA_BUNDLE=$bundle
+if _ravine_env="\$(/usr/local/bin/ravine-env-sync --export 2>/dev/null)"; then
+  [ -n "\$_ravine_env" ] && eval "\$_ravine_env"
+elif [ -r /run/ravine/secrets.env ]; then
+  . /run/ravine/secrets.env
+fi
+unset _ravine_env
 P
 chmod 644 /etc/profile.d/ravine.sh
 
+# Ubuntu's bash reads ~/.bashrc (not BASH_ENV) for non-interactive remote SSH commands, and
+# Debian's default ~/.bashrc returns early when non-interactive. Prepend /etc/profile.d/ravine.sh
+# before that guard so `ssh <computer> '<cmd>'` sees live attached secret placeholders too.
+for rc in /home/ravine/.bashrc /etc/skel/.bashrc /root/.bashrc; do
+  if [ -f "$rc" ] && ! grep -q '/etc/profile.d/ravine.sh' "$rc"; then
+    {
+      printf '[ -r /etc/profile.d/ravine.sh ] && . /etc/profile.d/ravine.sh\n'
+      cat "$rc"
+    } > "${rc}.ravine"
+    chmod --reference="$rc" "${rc}.ravine"
+    chown --reference="$rc" "${rc}.ravine"
+    mv "${rc}.ravine" "$rc"
+  fi
+done
+
 systemctl daemon-reload
-systemctl enable ravine-callback.service ravine-ca-install.service > /dev/null 2>&1
-systemctl is-enabled sshd-vsock.socket ravine-fork-identity.service ravine-callback.service ravine-ca-install.service
+systemctl enable ravine-callback.service ravine-ca-install.service ravine-env-sync.service > /dev/null 2>&1
+systemctl is-enabled sshd-vsock.socket ravine-fork-identity.service ravine-callback.service ravine-ca-install.service ravine-env-sync.service
 echo setup-done

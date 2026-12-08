@@ -369,10 +369,18 @@ pub const Engine = struct {
     }
 
     /// The awake time `now` passed for every count open: a source silent past its interval gets
-    /// a silence. What it wrote is made durable and answered.
+    /// a silence. Paused computers are skipped so pausing never fabricates silence gaps (`B20g`).
     fn tickCounts(self: *Engine, now: u64) void {
+        const st = self.rt.store.state;
         var it = self.rt.recording.counts.iterator();
         while (it.next()) |kv| {
+            const comp_id: core.ids.ComputerId = @fromBackingInt(kv.key_ptr.*);
+            if (indexOf(&st.computers, comp_id)) |idx| {
+                switch (st.computers.items[idx].state) {
+                    .paused => continue,
+                    .setting_up, .stopped, .starting, .running, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => {},
+                }
+            }
             kv.value_ptr.*.counts.tick(now) catch |err| switch (err) {
                 // The silence is written at the next tick.
                 else => continue,
@@ -1184,12 +1192,15 @@ pub const Engine = struct {
         switch (call_value.*) {
             .engine => |e| switch (e) {
                 .status => {
+                    const last_event = st.lastEvent();
+                    const acked: core.ids.EventSeq = @fromBackingInt(recording.Recording.lastEngineEvent(&self.rt.recording.engine_scope));
+                    const rec_state: api.RecorderState = if (@backingInt(acked) < @backingInt(last_event)) .behind else .running;
                     self.reply.* = .{ .read = .{ .engine_status = .{
                         .version = api.version,
                         .history = st.history,
-                        .event_seq = st.lastEvent(),
-                        .recorder_acked_seq = @fromBackingInt(recording.Recording.lastEngineEvent(&self.rt.recording.engine_scope)),
-                        .recorder_state = .running,
+                        .event_seq = last_event,
+                        .recorder_acked_seq = acked,
+                        .recorder_state = rec_state,
                         .computers_count = st.computers.len,
                     } } };
                     return .reply;
@@ -1329,6 +1340,10 @@ pub const Engine = struct {
                     self.reply.* = .{ .read = .{ .record_verify = .{ .ok = ok, .checked_lines = rep.lines, .first_bad_seq = if (ok) null else rep.lines + 1 } } };
                     return .reply;
                 },
+                .opinions => |q| {
+                    if (!self.rt.vaultComplete()) return self.refuse(.not_allowed);
+                    return self.recordOpinions(&q);
+                },
             },
             // While a secret of the state has no value in the vault, record text is not handed
             // out: what to take out of it is not known (`VaultGate`).
@@ -1400,6 +1415,159 @@ pub const Engine = struct {
                         error.TooLong => return self.refuse(.source_full),
                     },
                     .next_seq = page.next_seq,
+                },
+            },
+        };
+        return .reply;
+    }
+
+    fn jsonValueLeaks(self: *const Engine, v: std.json.Value) bool {
+        return switch (v) {
+            .string => |s| self.rt.vault.appearsIn(s),
+            .array => |arr| blk: {
+                for (arr.items) |item| if (self.jsonValueLeaks(item)) break :blk true;
+                break :blk false;
+            },
+            .object => |obj| blk: {
+                var it = obj.iterator();
+                while (it.next()) |kv| {
+                    if (self.rt.vault.appearsIn(kv.key_ptr.*) or self.jsonValueLeaks(kv.value_ptr.*)) break :blk true;
+                }
+                break :blk false;
+            },
+            .null, .bool, .integer, .float, .number_string => false,
+        };
+    }
+
+    fn opinionLineCheck(self: *const Engine, line: []const u8) error{ OutOfMemory, Damaged, Leaked }!void {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), line, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SyntaxError,
+            error.UnexpectedEndOfInput,
+            error.BufferUnderrun,
+            error.ValueTooLong,
+            error.Overflow,
+            error.InvalidCharacter,
+            error.InvalidNumber,
+            error.InvalidEnumTag,
+            error.DuplicateField,
+            error.UnknownField,
+            error.MissingField,
+            error.LengthMismatch,
+            error.UnexpectedToken,
+            => return error.Damaged,
+        };
+        switch (parsed.value) {
+            .object => {},
+            .null, .bool, .integer, .float, .number_string, .string, .array => return error.Damaged,
+        }
+        if (self.jsonValueLeaks(parsed.value)) return error.Leaked;
+    }
+
+    /// Reads matcher opinions for `q.computer` from `{data}/computers/c-<hex16>/opinions.jsonl`,
+    /// strictly separate from the computer's record (`opinion-stored-apart`). Paginates by 1-based
+    /// line number using `q.after_line` and `q.limit`, bounded by `api.RecordText.capacity`.
+    fn recordOpinions(self: *Engine, q: *const api.OpinionsQuery) error{OutOfMemory}!Answered {
+        if (indexOf(&self.rt.store.state.computers, q.computer) == null) return self.refuse(.unknown_computer);
+        if (q.limit) |lim| if (lim == 0) {
+            self.reply.* = .{ .read = .{ .record_opinions = .{ .lines = .{}, .next_seq = null } } };
+            return .reply;
+        };
+        var path_buf: sys.PathBuf = undefined;
+        const path = sys.pathZ(&path_buf, "{s}/computers/c-{x:0>16}/opinions.jsonl", .{ self.rt.dir.path(), @backingInt(q.computer) }) catch |err| switch (err) {
+            error.NameTooLong => return self.refuse(.log_damaged),
+        };
+        const ops = self.rt.dir.ops;
+        const fd = ops.open(path, .read) catch |err| switch (err) {
+            error.NotFound => {
+                self.reply.* = .{ .read = .{ .record_opinions = .{ .lines = .{}, .next_seq = null } } };
+                return .reply;
+            },
+            error.AccessDenied, error.OpenFailed, error.AlreadyExists, error.NameTooLong => return self.refuse(.log_damaged),
+        };
+        defer ops.close(fd);
+        const info = ops.fstat(fd) catch |err| switch (err) {
+            error.ReadFailed => return self.refuse(.log_damaged),
+        };
+        switch (info.kind) {
+            .file => {},
+            .directory, .socket, .symlink, .other => return self.refuse(.log_damaged),
+        }
+
+        const after: u64 = q.after_line orelse 0;
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.gpa);
+        var pending: std.ArrayList(u8) = .empty;
+        defer pending.deinit(self.gpa);
+
+        var line_no: u64 = 0;
+        var emitted: u32 = 0;
+        var last_emitted: u64 = 0;
+        var more_lines = false;
+        var chunk: [8192]u8 = undefined;
+
+        read_loop: while (true) {
+            const n = ops.readFull(fd, &chunk) catch |err| switch (err) {
+                error.ReadFailed => return self.refuse(.log_damaged),
+            };
+            if (n == 0) break;
+            var pos: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, chunk[0..n], pos, '\n')) |nl| {
+                const seg = chunk[pos..nl];
+                pos = nl + 1;
+                if (pending.items.len + seg.len > api.RecordText.capacity) {
+                    if (line_no + 1 <= after) {
+                        // Skipped oversized line before cursor.
+                        pending.clearRetainingCapacity();
+                        line_no += 1;
+                        continue;
+                    }
+                    return self.refuse(.source_full);
+                }
+                try pending.appendSlice(self.gpa, seg);
+                const line = pending.items;
+                line_no += 1;
+                if (line_no > after and line.len > 0) {
+                    if (q.limit) |lim| {
+                        if (emitted >= lim) {
+                            more_lines = true;
+                            break :read_loop;
+                        }
+                    }
+                    if (out.items.len + line.len + 1 > api.RecordText.capacity) {
+                        if (emitted == 0) return self.refuse(.source_full);
+                        more_lines = true;
+                        break :read_loop;
+                    }
+                    self.opinionLineCheck(line) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.Damaged => return self.refuse(.log_damaged),
+                        error.Leaked => return self.refuse(.not_allowed),
+                    };
+                    try out.appendSlice(self.gpa, line);
+                    try out.append(self.gpa, '\n');
+                    emitted += 1;
+                    last_emitted = line_no;
+                }
+                pending.clearRetainingCapacity();
+            }
+            if (pos < n) {
+                const rem = chunk[pos..n];
+                if (pending.items.len + rem.len <= api.RecordText.capacity + 1) {
+                    try pending.appendSlice(self.gpa, rem);
+                }
+            }
+        }
+
+        self.reply.* = .{
+            .read = .{
+                .record_opinions = .{
+                    .lines = api.RecordText.init(out.items) catch |err| switch (err) {
+                        error.TooLong => return self.refuse(.source_full),
+                    },
+                    .next_seq = if (more_lines) last_emitted else null,
                 },
             },
         };
@@ -1526,7 +1694,7 @@ pub const Engine = struct {
             out.rows.append(.{
                 .id = @fromBackingInt(m.checkpoint),
                 .created_at_ns = m.time_ns,
-                .trigger = .asked,
+                .trigger = triggerOf(line),
                 .label = labelOf(line),
                 .parent = switch (parentOf(line) catch |err| switch (err) {
                     error.Damaged => return self.refuse(.log_damaged),
@@ -1574,47 +1742,299 @@ pub const Engine = struct {
         return .reply;
     }
 
+    const LineageNode = struct {
+        computer_id: u64,
+        p: Indexed,
+        mark: receipt_index.Taken,
+    };
+    const LineageRead = union(enum) { ok: []const LineageNode, refused: api.ErrorCode };
+
+    /// Resolves the causal checkpoint chain from the root of `computer`'s lineage down to
+    /// `target_cp` (oldest first). `target_cp` may be any checkpoint taken on `computer` itself
+    /// (including sibling branches after restores), or a checkpoint on the causal ancestry of a
+    /// fork ancestor at or before the fork point.
+    fn lineageOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, computer: api.ComputerId, target_cp: u64) error{OutOfMemory}!LineageRead {
+        if (target_cp == 0) return .{ .refused = .unknown_checkpoint };
+        const start_p = switch (try self.indexed(arena, computer)) {
+            .refused => |code| return .{ .refused = code },
+            .ok => |p| p,
+        };
+        var walked: std.ArrayList(u64) = .empty;
+        try walked.append(arena, @backingInt(computer));
+
+        var holder_id: api.ComputerId = computer;
+        var holder_p: Indexed = start_p;
+        var target_mark: receipt_index.Taken = undefined;
+
+        if (start_p.index.takenOf(target_cp)) |at| {
+            target_mark = start_p.taken()[at];
+        } else {
+            var child_id = computer;
+            var child = start_p;
+            var through: ?u64 = null;
+            while (true) {
+                const fork = switch (try self.originOf(arena, loaded, child_id, &child)) {
+                    .refused => |code| return .{ .refused = code },
+                    .ok => |origin| switch (origin) {
+                        .none => return .{ .refused = .unknown_checkpoint },
+                        .fork => |f| f,
+                    },
+                };
+                const held = if (through) |cp| blk: {
+                    if (cp > fork.checkpoint) return .{ .refused = .unknown_checkpoint };
+                    break :blk cp;
+                } else fork.checkpoint;
+                const parent_id: u64 = @backingInt(fork.computer);
+                for (walked.items) |w| if (w == parent_id) return .{ .refused = .log_damaged };
+                try walked.append(arena, parent_id);
+                if (self.rt.recording.existingScope(parent_id) == null) return .{ .refused = .log_damaged };
+                const parent = switch (try self.indexed(arena, fork.computer)) {
+                    .refused => |code| return .{ .refused = code },
+                    .ok => |p| p,
+                };
+                if (parent.index.takenOf(held)) |fork_at| {
+                    const fork_mark = parent.taken()[fork_at];
+                    var cur: ?receipt_index.Taken = fork_mark;
+                    var found: ?receipt_index.Taken = null;
+                    var steps: usize = 0;
+                    while (cur) |m| {
+                        if (m.checkpoint == target_cp) {
+                            found = m;
+                            break;
+                        }
+                        steps += 1;
+                        if (steps > parent.taken().len) return .{ .refused = .log_damaged };
+                        const prev = parent.parentOfTaken(m);
+                        if (prev) |pv| if (pv.at.seq >= m.at.seq) return .{ .refused = .log_damaged };
+                        cur = prev;
+                    }
+                    if (found) |m| {
+                        holder_id = fork.computer;
+                        holder_p = parent;
+                        target_mark = m;
+                        break;
+                    }
+                    if (parent.index.takenOf(target_cp) != null) return .{ .refused = .unknown_checkpoint };
+                    through = null;
+                } else {
+                    if (parent.index.takenOf(target_cp) != null) return .{ .refused = .unknown_checkpoint };
+                    through = held;
+                }
+                child_id = fork.computer;
+                child = parent;
+            }
+        }
+
+        var rev: std.ArrayList(LineageNode) = .empty;
+        var cur_id = holder_id;
+        var cur_p = holder_p;
+        var cur_mark: ?receipt_index.Taken = target_mark;
+        var through: ?u64 = null;
+        var origin_walked: std.ArrayList(u64) = .empty;
+        try origin_walked.append(arena, @backingInt(holder_id));
+
+        while (true) {
+            if (cur_mark) |start_mark| {
+                var m: ?receipt_index.Taken = start_mark;
+                var steps: usize = 0;
+                while (m) |node| {
+                    try rev.append(arena, .{ .computer_id = @backingInt(cur_id), .p = cur_p, .mark = node });
+                    steps += 1;
+                    if (steps > cur_p.taken().len) return .{ .refused = .log_damaged };
+                    const prev = cur_p.parentOfTaken(node);
+                    if (prev) |pv| if (pv.at.seq >= node.at.seq) return .{ .refused = .log_damaged };
+                    m = prev;
+                }
+            }
+            const fork = switch (try self.originOf(arena, loaded, cur_id, &cur_p)) {
+                .refused => |code| return .{ .refused = code },
+                .ok => |origin| switch (origin) {
+                    .none => break,
+                    .fork => |f| f,
+                },
+            };
+            const held = if (through) |cp| blk: {
+                if (cp > fork.checkpoint) return .{ .refused = .log_damaged };
+                break :blk cp;
+            } else fork.checkpoint;
+            const parent_id: u64 = @backingInt(fork.computer);
+            for (origin_walked.items) |w| if (w == parent_id) return .{ .refused = .log_damaged };
+            try origin_walked.append(arena, parent_id);
+            if (self.rt.recording.existingScope(parent_id) == null) return .{ .refused = .log_damaged };
+            const parent = switch (try self.indexed(arena, fork.computer)) {
+                .refused => |code| return .{ .refused = code },
+                .ok => |p| p,
+            };
+            if (parent.index.takenOf(held)) |fork_at| {
+                cur_id = fork.computer;
+                cur_p = parent;
+                cur_mark = parent.taken()[fork_at];
+                through = null;
+            } else {
+                cur_id = fork.computer;
+                cur_p = parent;
+                cur_mark = null;
+                through = held;
+            }
+        }
+
+        std.mem.reverse(LineageNode, rev.items);
+        return .{ .ok = rev.items };
+    }
+
+    fn piecesForRange(self: *Engine, arena: std.mem.Allocator, chain: []const LineageNode, lo: usize, hi: usize) error{OutOfMemory}!PiecesRead {
+        var pieces: std.ArrayList(Piece) = .empty;
+        var idx = lo;
+        while (idx < hi) {
+            const comp = chain[idx].computer_id;
+            var end_idx = idx + 1;
+            while (end_idx < hi and chain[end_idx].computer_id == comp) : (end_idx += 1) {}
+            const prev_mark: ?receipt_index.Taken = if (idx > 0 and chain[idx - 1].computer_id == comp) chain[idx - 1].mark else null;
+            const part = switch (try self.causalPieces(arena, &chain[idx].p, prev_mark, chain[end_idx - 1].mark)) {
+                .refused => |code| return .{ .refused = code },
+                .ok => |pp| pp,
+            };
+            try pieces.appendSlice(arena, part);
+            idx = end_idx;
+        }
+        return .{ .ok = pieces.items };
+    }
+
+    fn branchDiffRows(arena: std.mem.Allocator, base: *const DiffFolder, from_side: *const DiffFolder, to_side: *const DiffFolder) error{OutOfMemory}![]const DiffFold {
+        var paths: std.StringArrayHashMapUnmanaged(void) = .empty;
+        for (from_side.folds.keys()) |k| try paths.put(arena, k, {});
+        for (to_side.folds.keys()) |k| try paths.put(arena, k, {});
+
+        var out: std.ArrayList(DiffFold) = .empty;
+        for (paths.keys()) |path| {
+            const base_size = base.sizes.get(path);
+            const present_base = base_size != null;
+
+            const present_from, const size_from = if (from_side.folds.get(path)) |pf|
+                if (pf.gone) .{ false, @as(?u64, null) } else .{ true, pf.size orelse base_size }
+            else
+                .{ present_base, base_size };
+
+            const present_to, const size_to = if (to_side.folds.get(path)) |pf|
+                if (pf.gone) .{ false, @as(?u64, null) } else .{ true, pf.size orelse base_size }
+            else
+                .{ present_base, base_size };
+
+            if (!present_from and !present_to) continue;
+            const kind: api.DiffKind = if (!present_from and present_to)
+                .added
+            else if (present_from and !present_to)
+                .removed
+            else
+                .changed;
+            try out.append(arena, .{
+                .path = path,
+                .kind = kind,
+                .size_before = switch (kind) {
+                    .added => null,
+                    .removed, .changed => size_from,
+                },
+                .size_after = switch (kind) {
+                    .removed => null,
+                    .added, .changed => size_to,
+                },
+            });
+        }
+        std.mem.sort(DiffFold, out.items, {}, struct {
+            fn lessThan(_: void, a: DiffFold, b: DiffFold) bool {
+                return std.mem.lessThan(u8, a.path, b.path);
+            }
+        }.lessThan);
+        return out.items;
+    }
+
     /// The files that changed from checkpoint `d.from` to `d.to`, as the disk tap's
-    /// `file_change` facts between them say, a page from row `d.after` on. The engine reads no
-    /// disk: it folds the facts of the record, read a line at a time, and keeps only what each
-    /// path did.
+    /// `file_change` facts between them say, a page from row `d.after` on. Compares any two
+    /// checkpoints in `d.computer`'s lineage (ancestor-descendant, sibling branches after a
+    /// restore, reverse order, or across forks; `mvp-api-v3`).
     fn checkpointDiff(self: *Engine, d: *const api.Diff) error{OutOfMemory}!Answered {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const p = switch (try self.indexed(arena, d.computer)) {
+        var loaded: Loaded = .{};
+        defer loaded.deinit(self.gpa);
+
+        const from_chain = switch (try self.lineageOf(arena, &loaded, d.computer, @backingInt(d.from))) {
             .refused => |code| return self.refuse(code),
-            .ok => |p| p,
+            .ok => |chain| chain,
         };
-        const taken = p.taken();
-        const from = taken[p.index.takenOf(@backingInt(d.from)) orelse return self.refuse(.unknown_checkpoint)];
-        const to = taken[p.index.takenOf(@backingInt(d.to)) orelse return self.refuse(.unknown_checkpoint)];
-        const span_pieces = switch (try self.causalPieces(arena, &p, from, to)) {
+        const to_chain = switch (try self.lineageOf(arena, &loaded, d.computer, @backingInt(d.to))) {
+            .refused => |code| return self.refuse(code),
+            .ok => |chain| chain,
+        };
+
+        var lca_len: usize = 0;
+        while (lca_len < from_chain.len and lca_len < to_chain.len and
+            from_chain[lca_len].computer_id == to_chain[lca_len].computer_id and
+            from_chain[lca_len].mark.checkpoint == to_chain[lca_len].mark.checkpoint)
+        {
+            lca_len += 1;
+        }
+
+        const base_pieces = switch (try self.piecesForRange(arena, from_chain, 0, lca_len)) {
             .refused => |code| return self.refuse(code),
             .ok => |pieces| pieces,
         };
-        const before_pieces = switch (try self.causalPieces(arena, &p, null, from)) {
+        const from_pieces = switch (try self.piecesForRange(arena, from_chain, lca_len, from_chain.len)) {
             .refused => |code| return self.refuse(code),
             .ok => |pieces| pieces,
         };
-        var fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
-        defer fold.deinit();
-        for ([_]struct { []const Piece, bool }{ .{ before_pieces, false }, .{ span_pieces, true } }) |part| {
-            var src: PieceSource = .{ .engine = self, .pieces = part[0] };
+        const to_pieces = switch (try self.piecesForRange(arena, to_chain, lca_len, to_chain.len)) {
+            .refused => |code| return self.refuse(code),
+            .ok => |pieces| pieces,
+        };
+
+        var base_fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
+        defer base_fold.deinit();
+        {
+            var src: PieceSource = .{ .engine = self, .pieces = base_pieces };
             defer src.deinit();
             while (src.next() catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Damaged => return self.refuse(.log_damaged),
             }) |l| {
                 if (!isFileChange(l)) continue;
-                if (part[1]) {
-                    // A path recorded before a secret whose value it holds was added.
-                    if (self.linesLeak(@as(*const [1]receipts.Line, l))) return self.refuse(.not_allowed);
-                    try fold.inSpan(l);
-                } else try fold.before(l);
+                try base_fold.before(l);
             }
         }
-        const rows = try fold.rows();
+
+        const rows: []const DiffFold = if (from_pieces.len == 0) blk: {
+            var src: PieceSource = .{ .engine = self, .pieces = to_pieces };
+            defer src.deinit();
+            while (src.next() catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Damaged => return self.refuse(.log_damaged),
+            }) |l| {
+                if (!isFileChange(l)) continue;
+                if (self.linesLeak(@as(*const [1]receipts.Line, l))) return self.refuse(.not_allowed);
+                try base_fold.inSpan(l);
+            }
+            break :blk try base_fold.rows();
+        } else blk: {
+            var from_side: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
+            defer from_side.deinit();
+            var to_side: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
+            defer to_side.deinit();
+            for ([_]struct { []const Piece, *DiffFolder }{ .{ from_pieces, &from_side }, .{ to_pieces, &to_side } }) |branch| {
+                var src: PieceSource = .{ .engine = self, .pieces = branch[0] };
+                defer src.deinit();
+                while (src.next() catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Damaged => return self.refuse(.log_damaged),
+                }) |l| {
+                    if (!isFileChange(l)) continue;
+                    if (self.linesLeak(@as(*const [1]receipts.Line, l))) return self.refuse(.not_allowed);
+                    try branch[1].inSpan(l);
+                }
+            }
+            break :blk try branchDiffRows(arena, &base_fold, &from_side, &to_side);
+        };
+
         self.reply.* = .{ .read = .{ .checkpoints_diff = .{ .rows = .{}, .next = null } } };
         const out = &self.reply.read.checkpoints_diff;
         var at: usize = if (d.after) |a| @as(usize, a) else 0;
@@ -1828,13 +2248,14 @@ pub const Engine = struct {
                 .ok => |lines| lines,
             };
             const lines = if (pc.cut) |c| blk: {
-                if (window.len == 0) return .{ .refused = .log_damaged };
-                const end_cuts: receipts.Cutoffs = .of(&window[window.len - 1]);
-                var from_cuts: receipts.Cutoffs = .{};
-                if (c.from) |f| for (window) |*l| if (l.seq == f.seq) {
-                    from_cuts = .of(l);
-                    break;
+                const end_cuts = switch (try self.cutsAt(&pc.p, c.end)) {
+                    .refused => |code| return .{ .refused = code },
+                    .ok => |cuts| cuts,
                 };
+                const from_cuts: receipts.Cutoffs = if (c.from) |f| switch (try self.cutsAt(&pc.p, f)) {
+                    .refused => |code| return .{ .refused = code },
+                    .ok => |cuts| cuts,
+                } else .{};
                 var kept: std.ArrayList(receipts.Line) = .empty;
                 for (window) |*l| if (receipts.inStretch(l, pc.after, &from_cuts, &end_cuts)) try kept.append(arena, l.*);
                 break :blk kept.items;
@@ -2507,6 +2928,15 @@ const DiffFolder = struct {
 
 fn isFileChange(l: *const receipts.Line) bool {
     return l.is_fact and std.mem.eql(u8, l.kind, "file_change");
+}
+
+fn triggerOf(line: *const receipts.Line) api.CheckpointTrigger {
+    const raw = receipts.strField(line.object, "trigger") orelse return .asked;
+    if (std.mem.eql(u8, raw, "asked")) return .asked;
+    if (std.mem.eql(u8, raw, "scheduled")) return .scheduled;
+    if (std.mem.eql(u8, raw, "before_restore")) return .before_restore;
+    if (std.mem.eql(u8, raw, "before_drop")) return .before_drop;
+    return .asked;
 }
 
 fn summaryOfReceipt(r: *const receipts.Receipt, computer: api.ComputerId) api.ReceiptSummary {

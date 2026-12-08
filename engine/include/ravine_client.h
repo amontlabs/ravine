@@ -303,6 +303,9 @@ RavineStatus ravine_record_query_pages(RavineClient client, uint64_t computer, R
                                    RavineRecordPageFn on_page, void *ctx);
 RavineStatus ravine_record_head(RavineClient client, uint64_t computer, RavineBuf *out_json);
 RavineStatus ravine_record_verify(RavineClient client, uint64_t computer, RavineBuf *out_json);
+/* Matcher opinions for one computer, stored apart from its record (opinions.jsonl), one JSON
+ * object per line. An opinion is never a fact. after_line is 1-based. */
+RavineStatus ravine_record_opinions(RavineClient client, uint64_t computer, RavineOptU32 limit, RavineOptU64 after_line, RavineBuf *out_jsonl);
 
 /* receipts. A receipt is named by the checkpoint that ends it.
  *

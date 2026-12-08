@@ -25,8 +25,8 @@
 
 const std = @import("std");
 
-/// The longest link: what a program may ask the browser to open.
-pub const link_len_max = 8192;
+/// The longest link: what a program may ask the browser to open, aligned with `api.Url.capacity`.
+pub const link_len_max = 3072;
 /// The longest decoded `redirect_uri`.
 pub const redirect_len_max = 1024;
 /// The longest path of the callback.

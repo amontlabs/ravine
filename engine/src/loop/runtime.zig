@@ -735,18 +735,18 @@ test "a call whose text holds a secret's value is refused before the core sees i
     defer c.close();
     const main = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } })).computer.computer;
     try c.drive();
-    const tok = (try c.accepted(try addSecret("tok", &.{"api.example.com"}, "hunter2"))).secret.secret;
+    const tok = (try c.accepted(try addSecret("tok", &.{"api.example.com"}, "hunter22"))).secret.secret;
     _ = try c.accepted(try addSecret("env", &.{"api.example.com"}, "HUNTER_ENV"));
     const checkpoint: api.CheckpointId = @fromBackingInt(1);
     for ([_]api.MutationCall{
-        .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("hunter2"), .network_mode = .closed } } },
-        .{ .checkpoints = .{ .fork = .{ .computer = main, .checkpoint = checkpoint, .name = try api.ComputerName.init("x-hunter2") } } },
-        .{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("hunter2.example.com") } } },
-        .{ .network = .{ .revoke_host = .{ .computer = main, .host = try api.Host.init("hunter2.example.com") } } },
+        .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("hunter22"), .network_mode = .closed } } },
+        .{ .checkpoints = .{ .fork = .{ .computer = main, .checkpoint = checkpoint, .name = try api.ComputerName.init("x-hunter22") } } },
+        .{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("hunter22.example.com") } } },
+        .{ .network = .{ .revoke_host = .{ .computer = main, .host = try api.Host.init("hunter22.example.com") } } },
         .{ .secrets = .{ .attach = .{ .secret = tok, .computer = main, .env_var = try api.EnvVar.init("HUNTER_ENV") } } },
-        .{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("before hunter2") } } },
-        try addSecret("hunter2", &.{"api.example.com"}, "another"),
-        try addSecret("other", &.{"hunter2.example.com"}, "another"),
+        .{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("before hunter22") } } },
+        try addSecret("hunter22", &.{"api.example.com"}, "another1"),
+        try addSecret("other", &.{"hunter22.example.com"}, "another1"),
     }) |call| try c.expectRefused(call);
     // The same calls with no value in them reach the core.
     _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi.org") } } });
@@ -757,29 +757,29 @@ test "a secret whose value is already in text the state holds is refused" {
     defer testing.allocator.destroy(c);
     try c.open();
     defer c.close();
-    const main = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("hunter2"), .network_mode = .limited } } })).computer.computer;
+    const main = (try c.accepted(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("hunter22"), .network_mode = .limited } } })).computer.computer;
     try c.drive();
-    _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi-hunter3.org") } } });
+    _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi-hunter33.org") } } });
     try c.drive();
-    const s4 = (try c.accepted(try addSecret("name-hunter4", &.{"hunter5.example.com"}, "first-value"))).secret.secret;
+    const s4 = (try c.accepted(try addSecret("name-hunter44", &.{"hunter55.example.com"}, "first-value"))).secret.secret;
     _ = try c.accepted(.{ .secrets = .{ .attach = .{ .secret = s4, .computer = main, .env_var = try api.EnvVar.init("HUNTER_SIX") } } });
     try c.drive();
-    try askToOpen(c, main, "https://login.example.com/?code=hunter7");
+    try askToOpen(c, main, "https://login.example.com/?code=hunter77");
     try testing.expectEqual(@as(usize, 1), c.rt.state().links.len);
     // A host allowed and revoked since: gone from the computer, still in the ring's events.
-    _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("hunter9.example.com") } } });
+    _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("hunter99.example.com") } } });
     try c.drive();
-    _ = try c.accepted(.{ .network = .{ .revoke_host = .{ .computer = main, .host = try api.Host.init("hunter9.example.com") } } });
+    _ = try c.accepted(.{ .network = .{ .revoke_host = .{ .computer = main, .host = try api.Host.init("hunter99.example.com") } } });
     try c.drive();
-    for ([_][]const u8{ "hunter2", "hunter3", "hunter4", "hunter5", "HUNTER_SIX", "hunter7", "hunter9" }) |value| {
+    for ([_][]const u8{ "hunter22", "hunter33", "hunter44", "hunter55", "HUNTER_SIX", "hunter77", "hunter99" }) |value| {
         try c.expectRefused(try addSecret("s", &.{"api.example.com"}, value));
     }
     // A value in no text of the state is kept.
-    _ = try c.accepted(try addSecret("s", &.{"api.example.com"}, "hunter8"));
+    _ = try c.accepted(try addSecret("s", &.{"api.example.com"}, "hunter88"));
     try testing.expectEqual(@as(usize, 2), c.rt.vault.count());
 }
 
-test "a short value only the engine's own words hold is kept" {
+test "a value only the engine's own words hold is kept" {
     const c = try testing.allocator.create(Caller);
     defer testing.allocator.destroy(c);
     try c.open();
@@ -789,7 +789,7 @@ test "a short value only the engine's own words hold is kept" {
     const tok = (try c.accepted(try addSecret("github", &.{"api.github.com"}, "a-long-secret-value"))).secret.secret;
     _ = try c.accepted(.{ .secrets = .{ .attach = .{ .secret = tok, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } });
     try c.drive();
-    for ([_][2][]const u8{ .{ "digit", "1" }, .{ "word", "fact" } }) |sv| _ = try c.accepted(try addSecret(sv[0], &.{"pypi.org"}, sv[1]));
+    for ([_][2][]const u8{ .{ "kind", "computer_added" }, .{ "state", "setting_up" } }) |sv| _ = try c.accepted(try addSecret(sv[0], &.{"pypi.org"}, sv[1]));
     try testing.expectEqual(@as(usize, 3), c.rt.vault.count());
 }
 
@@ -831,7 +831,7 @@ test "a checkpoint taken keeps its label when the engine stops between its slot 
     crashAfterNextFlush(c);
     try testing.expectError(error.Crashed, c.drive());
     try restartAfterCrash(c);
-    const want = "\"kind\":\"computer_checkpoint\",\"computer_id\":1,\"checkpoint\":1,\"parent\":null,\"taken\":true,\"label\":\"before tests\"";
+    const want = "\"kind\":\"computer_checkpoint\",\"computer_id\":1,\"checkpoint\":1,\"parent\":null,\"taken\":true,\"label\":\"before tests\",\"trigger\":\"asked\"";
     if (try countLines(c, main, want) != 1) {
         std.debug.print("no line `{s}` in the record of main\n", .{want});
         return error.TestUnexpectedResult;
@@ -1106,9 +1106,8 @@ test "a secret's value is kept in the Keychain, named by its history, and comes 
     try testing.expectEqualStrings("kc-value-0042", c.rt.vault.value(id).?);
     try testing.expect(c.rt.vaultComplete());
     try askToOpen(c, main, "https://x.example.com/?t=kc-value-0042");
-    const links = c.rt.state().links.constSlice();
-    try testing.expectEqual(@as(usize, 1), links.len);
-    try testing.expect(std.mem.indexOf(u8, links[0].url.slice(), "kc-value-0042") == null);
+    try testing.expectEqual(@as(usize, 0), c.rt.state().links.len);
+    try testing.expectEqual(@as(u64, 1), c.rt.stats.dropped);
 }
 
 test "a Keychain item whose value is not the one the core recorded is only searched for, never handed out" {
@@ -1176,7 +1175,8 @@ test "an add whose item is written and whose slot is lost leaves the value searc
     // The value is searched for, though no secret holds it.
     try testing.expectEqual(@as(usize, 1), c.rt.vault.searched());
     try askToOpen(c, main, "https://x.example.com/?t=half-added-77");
-    try testing.expect(std.mem.indexOf(u8, c.rt.state().links.constSlice()[0].url.slice(), "half-added-77") == null);
+    try testing.expectEqual(@as(usize, 0), c.rt.state().links.len);
+    try testing.expectEqual(@as(u64, 1), c.rt.stats.dropped);
     const id = (try c.accepted(call)).secret.secret;
     try testing.expectEqualStrings("half-added-77", c.rt.vault.value(id).?);
     try testing.expectEqual(secret_vault.ItemKind.live, itemOf(c, id).?.kind);
@@ -1246,7 +1246,8 @@ test "a value of another history is searched for and never handed out (KcUnique,
     try testing.expectEqualStrings("this-history-1", c.rt.vault.value(id).?);
     try testing.expect(c.rt.vaultComplete());
     try askToOpen(c, main, "https://x.example.com/?t=lost-history-2");
-    try testing.expect(std.mem.indexOf(u8, c.rt.state().links.constSlice()[0].url.slice(), "lost-history-2") == null);
+    try testing.expectEqual(@as(usize, 0), c.rt.state().links.len);
+    try testing.expectEqual(@as(u64, 1), c.rt.stats.dropped);
 }
 
 test "a locked or refusing Keychain at start: the engine does not start" {
@@ -1287,9 +1288,8 @@ test "an add whose slot was lost leaves no tombstone under the number the next s
     try testing.expect(c.rt.vault.appearsIn("x kept-value-2 y"));
     try testing.expect(c.rt.vault.appearsIn("x lost-add-value-1 y"));
     try askToOpen(c, main, "https://x.example.com/?a=kept-value-2&b=lost-add-value-1");
-    const url = c.rt.state().links.constSlice()[0].url.slice();
-    try testing.expect(std.mem.indexOf(u8, url, "kept-value-2") == null);
-    try testing.expect(std.mem.indexOf(u8, url, "lost-add-value-1") == null);
+    try testing.expectEqual(@as(usize, 0), c.rt.state().links.len);
+    try testing.expectEqual(@as(u64, 1), c.rt.stats.dropped);
 }
 
 test "an item moved to another secret's name is not that secret's value, though its digest was made with the seal key" {

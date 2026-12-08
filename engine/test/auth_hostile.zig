@@ -529,15 +529,15 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     } } }))).secret.secret;
     _ = try accepted(try cl.call(&.{ .secrets = .{ .attach = .{ .secret = secret, .computer = main, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } }));
     try support.waitIdle(tmp.path());
-    // Short values, such as a digit or a word of the record's own, are taken out of text from
-    // outside and never out of a line's keys, numbers, words or hashes.
-    for ([_][2][]const u8{ .{ "digit", "1" }, .{ "word", "fact" } }) |sv| {
+    // Engine/record words are taken out of text from outside and never out of a line's keys,
+    // numbers, words or hashes.
+    for ([_][2][]const u8{ .{ "kind", "computer_added" }, .{ "state", "setting_up" } }) |sv| {
         var h2: api.SecretHosts = .{};
         try h2.append(try api.Host.init("pypi.org"));
         _ = try accepted(try cl.call(&.{ .secrets = .{ .add = .{ .name = try api.SecretName.init(sv[0]), .allowed_hosts = h2, .value = try api.SecretValue.init(sv[1]) } } }));
     }
-    // A program inside asks to open a link holding the canary: the URL enters the state with
-    // the secret's placeholder in its place.
+    // A program inside asks to open a link holding the canary: per `link-channel-rule`, the URL
+    // is dropped and wiped without entering state or the record.
     // Only a computer that runs asks: it is started first, its helper of generation 1.
     _ = try accepted(try cl.call(&.{ .computers = .{ .start = .{ .computer = main } } }));
     try support.waitIdle(tmp.path());
@@ -545,8 +545,7 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     try support.waitIdle(tmp.path());
     const pending_links = try cl.readReply(&.{ .links = .{ .list_pending = .{ .after = null } } });
     defer gpa.destroy(pending_links);
-    try testing.expectEqual(@as(u16, 1), pending_links.links_list_pending.rows.len);
-    try testing.expect(std.mem.indexOf(u8, pending_links.links_list_pending.rows.items[0].url.slice(), "ravine-secret-") != null);
+    try testing.expectEqual(@as(u16, 0), pending_links.links_list_pending.rows.len);
     // A label holding the canary is refused before the core sees it, and takes no number of
     // the session: the next call is carried out.
     try testing.expectEqual(api.Reply{ .refused = .invalid_input }, try cl.call(&.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("one " ++ canary) } } }));

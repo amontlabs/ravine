@@ -43,6 +43,7 @@ enum ReadKey: Hashable, Sendable {
     case records(UInt64)
     case recordHead(UInt64)
     case recordVerify(UInt64)
+    case opinions(UInt64)
     case hosts(UInt64)
     case sshInfo(UInt64)
     case receipts(ReceiptQueryKey)
@@ -54,7 +55,7 @@ enum ReadKey: Hashable, Sendable {
     var computer: UInt64? {
         switch self {
         case .engineStatus, .engineRecord: nil
-        case .checkpoints(let c), .records(let c), .recordHead(let c), .recordVerify(let c), .hosts(let c), .sshInfo(let c): c
+        case .checkpoints(let c), .records(let c), .recordHead(let c), .recordVerify(let c), .opinions(let c), .hosts(let c), .sshInfo(let c): c
         case .receipts(let query): query.computer
         case .receipt(.receipt): nil
         case .receipt(.between(let c, _, _)): c
@@ -66,7 +67,7 @@ enum ReadKey: Hashable, Sendable {
     var feedsHistory: Bool {
         switch self {
         case .engineRecord, .records: true
-        case .engineStatus, .checkpoints, .recordHead, .recordVerify, .hosts, .sshInfo, .receipts, .receipt, .diff: false
+        case .engineStatus, .checkpoints, .recordHead, .recordVerify, .opinions, .hosts, .sshInfo, .receipts, .receipt, .diff: false
         }
     }
 
@@ -79,6 +80,7 @@ enum ReadKey: Hashable, Sendable {
         case .records: "records"
         case .recordHead: "recordHead"
         case .recordVerify: "recordVerify"
+        case .opinions: "opinions"
         case .hosts: "hosts"
         case .sshInfo: "sshInfo"
         case .receipts: "receipts"
@@ -161,6 +163,9 @@ public final class RavineStore {
     public private(set) var engineRecord: LoadState<RecordLog> = .idle
     public private(set) var recordVerifyByComputer: [UInt64: LoadState<RecordVerify>] = [:]
     public private(set) var recordHeadByComputer: [UInt64: LoadState<RecordHead>] = [:]
+    /// Matcher opinions read from `opinions.jsonl`, kept strictly apart from `recordsByComputer`
+    /// (`opinion-stored-apart`).
+    public private(set) var opinionsByComputer: [UInt64: LoadState<[MatcherOpinion]>] = [:]
     public private(set) var hostsByComputer: [UInt64: LoadState<HostLists>] = [:]
     public private(set) var sshInfoByComputer: [UInt64: LoadState<SshInfo>] = [:]
     public private(set) var receiptsByQuery: [ReceiptQueryKey: LoadState<[ReceiptSummary]>] = [:]
@@ -626,6 +631,7 @@ public final class RavineStore {
         keep(&recordVersionByComputer, recordsKept)
         drop(&recordVerifyByComputer) { !present.contains($0) }
         drop(&recordHeadByComputer) { !present.contains($0) }
+        drop(&opinionsByComputer) { !present.contains($0) }
         drop(&hostsByComputer) { !present.contains($0) }
         drop(&sshInfoByComputer) { !present.contains($0) }
         keep(&scopeByComputer)
@@ -695,6 +701,7 @@ public final class RavineStore {
         engineRecord = .idle
         recordVerifyByComputer = [:]
         recordHeadByComputer = [:]
+        opinionsByComputer = [:]
         hostsByComputer = [:]
         sshInfoByComputer = [:]
         receiptsByQuery = [:]
@@ -732,6 +739,7 @@ public final class RavineStore {
         idle(&recordsByComputer)
         idle(&recordVerifyByComputer)
         idle(&recordHeadByComputer)
+        idle(&opinionsByComputer)
         idle(&hostsByComputer)
         idle(&sshInfoByComputer)
         idle(&receiptsByQuery)
@@ -1216,6 +1224,9 @@ public final class RavineStore {
     public func verifyRecord(computer c: UInt64) async -> Bool { await read(.recordVerify(c)) }
 
     @discardableResult
+    public func loadOpinions(computer c: UInt64) async -> Bool { await read(.opinions(c)) }
+
+    @discardableResult
     public func loadHosts(computer c: UInt64) async -> Bool { await read(.hosts(c)) }
 
     @discardableResult
@@ -1266,6 +1277,7 @@ public final class RavineStore {
         case .records(let id): asked = ask(recordSlot(id), full)
         case .recordHead(let id): asked = ask(slot(\.recordHeadByComputer, id), full)
         case .recordVerify(let id): asked = ask(slot(\.recordVerifyByComputer, id), full)
+        case .opinions(let id): asked = ask(slot(\.opinionsByComputer, id), full)
         case .hosts(let id): asked = ask(slot(\.hostsByComputer, id), full)
         case .sshInfo(let id): asked = ask(slot(\.sshInfoByComputer, id), full)
         case .receipts(let query): asked = ask(slot(\.receiptsByQuery, query), full)
@@ -1322,6 +1334,10 @@ public final class RavineStore {
             carry(key, n, c, slot(\.recordVerifyByComputer, id), kept: { result in
                 self.recordVerifySettled(result, computer: id)
             }) { client throws(RavineError) in try client.recordVerify(computer: id) }
+        case .opinions(let id):
+            carry(key, n, c, slot(\.opinionsByComputer, id)) { client throws(RavineError) in
+                try client.recordOpinions(computer: id, limit: nil, afterLine: nil)
+            }
         case .hosts(let id):
             carry(key, n, c, slot(\.hostsByComputer, id)) { client throws(RavineError) in try client.networkListHosts(computer: id) }
         case .sshInfo(let id):
@@ -1509,6 +1525,7 @@ public final class RavineStore {
         for (c, s) in recordsByComputer { note("records:\(c)", s) }
         for (c, s) in recordVerifyByComputer { note("verify:\(c)", s) }
         for (c, s) in recordHeadByComputer { note("head:\(c)", s) }
+        for (c, s) in opinionsByComputer { note("opinions:\(c)", s) }
         for (c, s) in hostsByComputer { note("hosts:\(c)", s) }
         for (c, s) in sshInfoByComputer { note("ssh:\(c)", s) }
         for (q, s) in receiptsByQuery { note("receipts:\(q)", s) }

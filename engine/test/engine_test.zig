@@ -477,7 +477,7 @@ test "a stalled peer, a follower that does not read and idle peers never hold up
         while (opened < loop.conns_max) : (opened += 1) idle[opened] = try RawPeer.open(tmp.path());
         const late = try client_mod.Client.open(gpa, tmp.path(), .{ .retries = 0 });
         defer late.close();
-        _ = try accepted(try late.call(&.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("8.8.8.8") } } }));
+        _ = try accepted(try late.call(&.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("dns.google") } } }));
     }
     stopped = true;
     try r.stop(gpa);
@@ -618,7 +618,7 @@ test "a secrets.add sent again after the engine stopped mid-call is the same cal
 // Random histories
 // ---------------------------------------------------------------------------------------------
 
-const hosts_pool = [_][]const u8{ "pypi.org", "api.github.com", "registry.npmjs.org", "crates.io", "8.8.8.8" };
+const hosts_pool = [_][]const u8{ "pypi.org", "api.github.com", "registry.npmjs.org", "crates.io", "dns.google" };
 
 const World = struct {
     rng: std.Random,
@@ -715,7 +715,7 @@ const World = struct {
                 call = .{ .secrets = .{ .add = .{
                     .name = try api.SecretName.init(try std.fmt.bufPrint(&name_buf, "s{d}", .{w.secrets_named % 6})),
                     .allowed_hosts = hosts,
-                    .value = try api.SecretValue.init("value"),
+                    .value = try api.SecretValue.init("value_0123"),
                 } } };
             },
             5, 6 => {

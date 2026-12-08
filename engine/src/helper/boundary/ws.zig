@@ -18,6 +18,70 @@ pub const Error = error{
     BadSequence,
 };
 
+pub const ExtensionError = error{
+    /// A WebSocket extension other than `permessage-deflate`, or malformed parameters.
+    UnknownExtension,
+};
+
+/// WebSocket extensions negotiated on an upgrade (`ending-the-encrypted-connection-v2`).
+pub const Extensions = struct {
+    permessage_deflate: bool = false,
+    client_no_context_takeover: bool = false,
+    server_no_context_takeover: bool = false,
+
+    pub fn merge(a: *Extensions, b: Extensions) void {
+        if (b.permessage_deflate) a.permessage_deflate = true;
+        if (b.client_no_context_takeover) a.client_no_context_takeover = true;
+        if (b.server_no_context_takeover) a.server_no_context_takeover = true;
+    }
+};
+
+fn validWindowBits(raw: []const u8) bool {
+    var v = raw;
+    if (v.len >= 2 and v[0] == '"' and v[v.len - 1] == '"') v = v[1 .. v.len - 1];
+    const bits = std.fmt.parseInt(u8, v, 10) catch return false;
+    return bits >= 8 and bits <= 15;
+}
+
+/// Parses one `Sec-WebSocket-Extensions` header value strictly. Accepts only
+/// `permessage-deflate` (RFC 7692) with valid parameters; refuses every unknown extension.
+pub fn parseExtensions(value: []const u8) ExtensionError!Extensions {
+    var out: Extensions = .{};
+    var offers = std.mem.splitScalar(u8, value, ',');
+    while (offers.next()) |raw_offer| {
+        const offer = std.mem.trim(u8, raw_offer, " \t");
+        if (offer.len == 0) return error.UnknownExtension;
+        var parts = std.mem.splitScalar(u8, offer, ';');
+        const ext_name = std.mem.trim(u8, parts.next() orelse return error.UnknownExtension, " \t");
+        if (!std.ascii.eqlIgnoreCase(ext_name, "permessage-deflate")) return error.UnknownExtension;
+        out.permessage_deflate = true;
+        while (parts.next()) |raw_param| {
+            const param = std.mem.trim(u8, raw_param, " \t");
+            if (param.len == 0) return error.UnknownExtension;
+            if (std.mem.findScalar(u8, param, '=')) |eq| {
+                const k = std.mem.trim(u8, param[0..eq], " \t");
+                const v = std.mem.trim(u8, param[eq + 1 ..], " \t");
+                if (std.ascii.eqlIgnoreCase(k, "client_max_window_bits") or std.ascii.eqlIgnoreCase(k, "server_max_window_bits")) {
+                    if (!validWindowBits(v)) return error.UnknownExtension;
+                } else {
+                    return error.UnknownExtension;
+                }
+            } else {
+                if (std.ascii.eqlIgnoreCase(param, "client_no_context_takeover")) {
+                    out.client_no_context_takeover = true;
+                } else if (std.ascii.eqlIgnoreCase(param, "server_no_context_takeover")) {
+                    out.server_no_context_takeover = true;
+                } else if (std.ascii.eqlIgnoreCase(param, "client_max_window_bits")) {
+                    // Client offer without a value is valid per RFC 7692 Section 7.1.2.2.
+                } else {
+                    return error.UnknownExtension;
+                }
+            }
+        }
+    }
+    return out;
+}
+
 pub const Opcode = enum(u4) {
     continuation = 0,
     text = 1,
@@ -180,8 +244,10 @@ pub const Reader = struct {
 /// frames are never masked, so a value replaced in a payload keeps the frame's length.
 ///
 /// What cannot be searched as it is, is refused: a masked frame (which a host must not send),
-/// any reserved bit (a compressed message, `permessage-deflate`, is not decoded here), a control
-/// frame longer than 125 bytes or cut in several frames, a reserved opcode.
+/// RSV2/RSV3, unnegotiated RSV1 (when `allow_deflate` is false), a control frame longer than
+/// 125 bytes or cut in several frames, or a reserved opcode. When `allow_deflate` is true,
+/// `RSV1` on an initial data frame marks the message as compressed (`permessage-deflate`), so
+/// the caller holds and decodes it before forwarding (`ending-the-encrypted-connection-v2`).
 pub const Splitter = struct {
     state: enum { header, payload } = .header,
     header: [14]u8 = undefined,
@@ -189,9 +255,12 @@ pub const Splitter = struct {
     remaining: u64 = 0,
     control: bool = false,
     in_message: bool = false,
+    allow_deflate: bool = false,
+    compressed: bool = false,
+    fin: bool = false,
 
     pub const SplitError = Error || error{
-        /// A frame from the host with a mask, or a reserved bit set.
+        /// A frame from the host with a mask, or an unnegotiated RSV1 bit.
         MaskedByHost,
         CompressedNotRead,
     };
@@ -207,7 +276,15 @@ pub const Splitter = struct {
         control,
     };
 
-    pub const Seg = struct { kind: Kind, len: usize, end: bool = false };
+    pub const Seg = struct {
+        kind: Kind,
+        len: usize,
+        end: bool = false,
+        /// Whether this data frame/payload belongs to a `permessage-deflate` compressed message.
+        compressed: bool = false,
+        /// Whether this segment ends the current data message (`fin` and `end`).
+        message_end: bool = false,
+    };
 
     /// The next segment at the start of `in`, which is not empty.
     pub fn next(s: *Splitter, in: []const u8) SplitError!Seg {
@@ -221,19 +298,26 @@ pub const Splitter = struct {
                 // Refused as soon as the first two bytes say so.
                 if (s.header_len >= 2) {
                     if (s.header[1] & 0x80 != 0) return error.MaskedByHost;
-                    if (s.header[0] & 0x40 != 0) return error.CompressedNotRead;
+                    if (s.header[0] & 0x40 != 0 and !s.allow_deflate) return error.CompressedNotRead;
                     if (s.header[0] & 0x30 != 0) return error.BadFrame;
                 }
                 if (s.header_len < 2 or s.header_len < Reader.headerLen(s.header[1])) return .{ .kind = .partial, .len = take };
                 try s.start();
-                return .{ .kind = .header, .len = take, .end = s.remaining == 0 };
+                const end = s.remaining == 0;
+                const msg_comp = !s.control and s.compressed;
+                const msg_end = !s.control and s.fin and end;
+                if (msg_end) s.compressed = false;
+                return .{ .kind = .header, .len = take, .end = end, .compressed = msg_comp, .message_end = msg_end };
             },
             .payload => {
                 const n: usize = @intCast(@min(in.len, s.remaining));
                 s.remaining -= n;
                 const end = s.remaining == 0;
                 if (end) s.state = .header;
-                return .{ .kind = if (s.control) .control else .data, .len = n, .end = end };
+                const msg_comp = !s.control and s.compressed;
+                const msg_end = !s.control and s.fin and end;
+                if (msg_end) s.compressed = false;
+                return .{ .kind = if (s.control) .control else .data, .len = n, .end = end, .compressed = msg_comp, .message_end = msg_end };
             },
         }
     }
@@ -242,7 +326,8 @@ pub const Splitter = struct {
         const b0 = s.header[0];
         const b1 = s.header[1];
         if (b1 & 0x80 != 0) return error.MaskedByHost;
-        if (b0 & 0x40 != 0) return error.CompressedNotRead;
+        const rsv1 = b0 & 0x40 != 0;
+        if (rsv1 and !s.allow_deflate) return error.CompressedNotRead;
         if (b0 & 0x30 != 0) return error.BadFrame;
         const fin = b0 & 0x80 != 0;
         const len7 = b1 & 0x7f;
@@ -258,17 +343,21 @@ pub const Splitter = struct {
         const opcode: Opcode = @fromBackingInt(@intCast(@as(u4, @truncate(b0))));
         switch (opcode) {
             .close, .ping, .pong => {
-                if (!fin or len7 > 125) return error.BadControlFrame;
+                if (!fin or len7 > 125 or rsv1) return error.BadControlFrame;
                 s.control = true;
             },
             .text, .binary => {
                 if (s.in_message) return error.BadSequence;
                 s.control = false;
+                s.fin = fin;
+                s.compressed = rsv1;
                 s.in_message = !fin;
             },
             .continuation => {
                 if (!s.in_message) return error.BadSequence;
+                if (rsv1) return error.BadFrame;
                 s.control = false;
+                s.fin = fin;
                 s.in_message = !fin;
             },
             _ => return error.BadFrame,

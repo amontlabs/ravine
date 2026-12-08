@@ -95,6 +95,8 @@ final class FakeEngine: @unchecked Sendable {
     private(set) var checkpoints: [UInt64: [Checkpoint]] = [:]
     /// Extra record lines injected by tests, keyed by computer id.
     var extraRecordLines: [UInt64: [RecordLine]] = [:]
+    /// Matcher opinions injected by tests, keyed by computer id.
+    var opinionsByComputer: [UInt64: [MatcherOpinion]] = [:]
     /// The seqs of the lines each record read handed out, in order, by the read's key.
     var recordAnswers: [String: [[UInt64]]] = [:]
     private var callNumber: UInt64 = 0
@@ -760,8 +762,8 @@ final class FakeEngine: @unchecked Sendable {
         state.secrets.append(.init(id: s, name: name, hosts: hosts))
         input([(.secretAdded, ["secret": s, "name": name])] + hosts.map { (.secretHost, ["secret": s, "host": $0]) })
         let details = Wire.decode(SecretAcceptedDetails.self, [
-            "v": 1, "op": NSNull(), "computer": NSNull(), "secret": s, "secret_name": name, "allowed_hosts": hosts,
-            "placeholder": "ravine-secret-\(s)",
+            "v": 1, "op": NSNull(), "computer": NSNull(), "secret": s, "name": name, "allowed_hosts": hosts,
+            "placeholder": String(format: "ravine-secret-%016llx", s),
         ] as [String: Any])
         return RavineAcceptedResult(secret: s, secretDetails: details)
     }
@@ -781,8 +783,8 @@ final class FakeEngine: @unchecked Sendable {
         }
         // As the engine's `secrets.attach`: the placeholder, without the secret's name.
         let details = Wire.decode(SecretAcceptedDetails.self, [
-            "v": 1, "op": op, "computer": c, "secret": s, "secret_name": NSNull(), "allowed_hosts": NSNull(),
-            "placeholder": "ravine-secret-\(s)",
+            "v": 1, "op": op, "computer": c, "secret": s, "name": NSNull(), "allowed_hosts": NSNull(),
+            "placeholder": String(format: "ravine-secret-%016llx", s),
         ] as [String: Any])
         return RavineAcceptedResult(op: op, computer: c, secret: s, secretDetails: details)
     }
@@ -1267,6 +1269,15 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
     }
     func recordVerify(computer: UInt64?) throws(RavineError) -> RecordVerify {
         try engine.read(self, key: "verify:\(computer ?? 0)") { _ in Wire.decode(RecordVerify.self, ["ok": true, "checked_lines": 1, "first_bad_seq": NSNull()] as [String: Any]) }
+    }
+    func recordOpinions(computer: UInt64, limit: UInt32?, afterLine: UInt64?) throws(RavineError) -> [MatcherOpinion] {
+        try engine.read(self, key: "opinions:\(computer)") { e in
+            let all = e.opinionsByComputer[computer] ?? []
+            let start = Int(min(UInt64(all.count), afterLine ?? 0))
+            let tail = Array(all[start...])
+            if let lim = limit { return Array(tail.prefix(Int(lim))) }
+            return tail
+        }
     }
 
     func receiptsList(computer: UInt64, sinceNs: Int64?, untilNs: Int64?) throws(RavineError) -> [ReceiptSummary] {

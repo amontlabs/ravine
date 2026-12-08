@@ -241,7 +241,7 @@ const Bench = struct {
                 .record_verify => std.fmt.bufPrint(&buf, "ok {}, {d} lines", .{ api.caseOf(api.ReadReply, "record_verify", r).ok, api.caseOf(api.ReadReply, "record_verify", r).checked_lines }) catch "",
                 .receipts_export => "written",
                 .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => "",
-                .checkpoints_diff, .links_list_pending, .ports_list, .record_head => "",
+                .checkpoints_diff, .links_list_pending, .ports_list, .record_head, .record_opinions => "",
             },
         };
         say(name, m, extra);

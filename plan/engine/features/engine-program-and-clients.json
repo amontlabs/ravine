@@ -13,9 +13,96 @@
     "engine-inputs",
     "numbered-events",
     "call-ids",
-    "who-can-call-the-engine",
+    "who-can-call-the-engine-v2",
     "formats-carry-versions",
-    "mvp-api"
+    "mvp-api-v3"
+  ],
+  "keeps": [
+    "app-shows-only-real-states",
+    "repeated-call-does-nothing-twice",
+    "every-call-authenticated"
+  ],
+  "scenarios": [
+    {
+      "id": "engine-clients-lockstep-and-resync",
+      "kind": "use",
+      "surfaces": [
+        "engine",
+        "cli",
+        "app"
+      ],
+      "given": "A live engine daemon runs on its Unix socket with two independent C clients following its numbered event stream.",
+      "when": "Mutating calls advance engine state and trigger a follower resync.",
+      "then": [
+        {
+          "id": "lockstep-projection",
+          "check": "Both followers observe the same sequence of whole engine states and never a state the engine never had."
+        },
+        {
+          "id": "resync-recovers",
+          "check": "After ring eviction or reconnect, followers resync cleanly and resume lockstep updates."
+        }
+      ],
+      "at": "engine/test/c_api_test.zig::two clients follow a live engine in lockstep, through a resync"
+    },
+    {
+      "id": "engine-duplicate-call-idempotent-across-restart",
+      "kind": "use",
+      "surfaces": [
+        "engine"
+      ],
+      "given": "A live engine stops mid-call after durably logging an accepted request.",
+      "when": "The client retries the same call id against the restarted engine.",
+      "then": [
+        {
+          "id": "executed-once",
+          "check": "The restarted engine returns the original acceptance without executing the mutation twice."
+        }
+      ],
+      "at": "engine/test/engine_test.zig::a secrets.add sent again after the engine stopped mid-call is the same call"
+    },
+    {
+      "id": "engine-refuses-foreign-uid-peer",
+      "kind": "failure",
+      "surfaces": [
+        "engine"
+      ],
+      "given": "A live engine checks Unix peer credentials on its control socket.",
+      "when": "A peer running under a different UID connects and sends a well-formed hello frame.",
+      "contrast": "An authenticated peer running under the engine's own UID completes the handshake and has its calls accepted.",
+      "then": [
+        {
+          "id": "closed-before-read",
+          "check": "The engine closes the peer before reading a single frame byte."
+        },
+        {
+          "id": "zero-state-mutation",
+          "check": "No session is registered and last_input stays unchanged."
+        }
+      ],
+      "at": "engine/test/auth_hostile.zig::a peer of another user is closed before one byte of it is read"
+    },
+    {
+      "id": "engine-refuses-forged-origin-and-computer-socket",
+      "kind": "failure",
+      "surfaces": [
+        "engine"
+      ],
+      "given": "A live engine derives caller origin from the socket and welcome nonce rather than client payload.",
+      "when": "A peer tampers with frame origin bytes or connects on a computer-origin socket.",
+      "contrast": "A client using its welcome nonce on the user socket registers and executes calls.",
+      "then": [
+        {
+          "id": "refused-unauthenticated",
+          "check": "The tampered frame returns unauthenticated and closes the connection."
+        },
+        {
+          "id": "computer-socket-closed",
+          "check": "Every frame kind on a computer-origin socket is refused with zero state change."
+        }
+      ],
+      "at": "engine/test/auth_hostile.zig::a frame that claims another origin is refused, and a socket of computers refuses every call"
+    }
   ],
   "suggest": {
     "verdict": "take",

@@ -207,15 +207,45 @@ enum NetworkHostTally {
     /// Most reached first, then most refused, then by name.
     static func of(_ lines: [RecordLine]) -> [Entry] {
         var byHost: [String: Entry] = [:]
+        // A boundary-terminated TLS connection emits both `way: "ended"` (open) and `way: "closed"`
+        // (close with byte counts) for the same connection id. Deduplicate them so one connection
+        // is counted as one reach, while a lone `closed` (opened before the span) still counts (B20i).
+        var endedIds: [String: Set<UInt64>] = [:]
+        var endedNoId: [String: Int] = [:]
         for line in lines where line.kind == .hostReached && line.is == .fact {
             guard let host = line.fields["host"]?.stringValue else { continue }
             var entry = byHost[host] ?? Entry(host: host)
             if line.fields["denied"]?.boolValue == true {
                 entry.refused += 1
             } else {
-                entry.reaches += 1
-                entry.bytesOut &+= line.fields["bytes_out"]?.uint64Value ?? 0
-                entry.bytesIn &+= line.fields["bytes_in"]?.uint64Value ?? 0
+                let way = line.fields["way"]?.stringValue
+                if way == "ended" {
+                    entry.reaches += 1
+                    if let cid = line.fields["id"]?.uint64Value {
+                        endedIds[host, default: []].insert(cid)
+                    } else {
+                        endedNoId[host, default: 0] += 1
+                    }
+                } else if way == "closed" {
+                    let matchedOpen: Bool
+                    if let cid = line.fields["id"]?.uint64Value {
+                        matchedOpen = endedIds[host]?.remove(cid) != nil
+                    } else if let open = endedNoId[host], open > 0 {
+                        endedNoId[host] = open - 1
+                        matchedOpen = true
+                    } else {
+                        matchedOpen = false
+                    }
+                    if !matchedOpen {
+                        entry.reaches += 1
+                    }
+                    entry.bytesOut &+= line.fields["bytes_out"]?.uint64Value ?? 0
+                    entry.bytesIn &+= line.fields["bytes_in"]?.uint64Value ?? 0
+                } else {
+                    entry.reaches += 1
+                    entry.bytesOut &+= line.fields["bytes_out"]?.uint64Value ?? 0
+                    entry.bytesIn &+= line.fields["bytes_in"]?.uint64Value ?? 0
+                }
             }
             entry.lines.append(line)
             byHost[host] = entry

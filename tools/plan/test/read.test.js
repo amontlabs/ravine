@@ -29,6 +29,7 @@ function expectedSample() {
     words: sample('words.json').map((word) => ({ ...word, id: word.word })),
     principles: sample('principles.json'),
     properties: sample('record/properties.json').map((property) => ({ ...property, part: 'record' })),
+    scenarios: [],
     stages: sample('order.json').stages,
     entries,
   };
@@ -134,6 +135,11 @@ test('parsePlan: where each file goes, as far as the files parse', () => {
   assert.deepEqual(json.get('words.json'), files['words.json']);
   assert.equal(json.has('engine/notes.json'), false);
   assert.equal(json.has('README.md'), false);
+  // Optional root scenarios.json is parsed into plan.scenarios.
+  const withScenarios = { ...files, 'scenarios.json': [{ id: 'stage-one', stage: 'app', kind: 'use', surfaces: ['cli'], covers: ['start-computer'], given: 'G', when: 'W', then: [{ id: 'ok', check: 'C' }] }] };
+  const parsedWith = parsePlan(filesOf(withScenarios));
+  assert.deepEqual(parsedWith.problems, []);
+  assert.deepEqual(parsedWith.plan.scenarios.map((s) => s.id), ['stage-one']);
 });
 
 test('parsePlan: the same entry id twice keeps the first by path; keys of the file never replace the reader\'s', () => {

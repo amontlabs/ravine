@@ -18,8 +18,10 @@
       "test"
     ],
     "at": [
-      "engine/src/recorder/recorder.zig",
-      "engine/test/record_stream_test.zig",
+      "engine/src/recorder/recorder.zig::the source alone makes a line a fact or a report, and a source inside the computer is written as one",
+      "engine/src/recorder/recorder.zig::B9: kindIndex classifies gap, disk_gap, and silence as gap for facts and report for reports",
+      "engine/src/helper/runner/managed_record.zig::B6 and B7: program.* accounts route as reports and tool_call facts classify as tool_call",
+      "engine/test/record_stream_test.zig::a helper's lines reach the record over record.sock: facts, reports, gaps, a secret's value replaced, cutoffs, receipts and hosts",
       "engine/src/helper/decoders/decoders_test.zig",
       "engine/src/helper/runner/runner_test.zig"
     ]
@@ -42,6 +44,11 @@
     "check": [
       "bounded exhaustive test",
       "simulator"
+    ],
+    "at": [
+      "engine/src/core_test.zig::a call from inside a computer never reads or uses a session of your Mac",
+      "engine/test/auth_hostile.zig::a frame that claims another origin is refused, and a socket of computers refuses every call",
+      "engine/sim/sim.zig::fixed seeds: every law holds, and every bucket the gate tracks is met"
     ]
   },
   {

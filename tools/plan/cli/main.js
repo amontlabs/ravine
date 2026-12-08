@@ -16,7 +16,7 @@ export const COMMANDS = [
   { name: 'show', usage: 'plan show <id>', what: 'One entry, part or statement. An entry with what it links to and what binds it (--all: the whole product\'s decisions in full); a part with what is next in it.' },
   { name: 'take', usage: 'plan take <id> [--by agents]', what: "The owner's yes: writes what the entry sets into the lists and commits \"docs(plan): owner take <id>\". On an entry the agents took, it is the owner's confirmation. --by agents: the agents' yes, for an entry about how Ravine is built, never on what the owner ruled or on words, principles and properties; commits \"docs(plan): agents take <id>\"." },
   { name: 'drop', usage: 'plan drop <id> [--by agents]', what: "The owner's no: commits \"docs(plan): owner drop <id>\". On an entry the agents dropped, it is the owner's confirmation. --by agents: the agents' no, never on what the owner ruled; commits \"docs(plan): agents drop <id>\"." },
-  { name: 'check', usage: 'plan check', what: 'The plan holds together. The merge gate and the site\'s build run it.' },
+  { name: 'check', usage: 'plan check', what: 'The plan holds together. The merge gate and the site\'s build run it (--strict-contracts: enforce feature scenarios and kept-property checks on every built feature).' },
 ];
 
 /** @typedef {{ cwd: string, out: (text: string) => void, err: (text: string) => void }} Context */
@@ -269,6 +269,23 @@ function showEntry(plan, entry, all) {
     if (key === 'replaces' && replaces) {
       text.push('replaces:');
       for (const summary of replaces) text.push(`  ${replacedText(summary)}`);
+    } else if (key === 'scenarios' && Array.isArray(value)) {
+      text.push('scenarios:');
+      for (const s of value) {
+        if (!s || typeof s !== 'object') {
+          text.push(`  ${JSON.stringify(s)}`);
+          continue;
+        }
+        text.push(`  [${s.kind ?? '?'}] ${s.id ?? '?'} (${Array.isArray(s.surfaces) ? s.surfaces.join(', ') : ''})`);
+        if (s.given) text.push(`    given: ${s.given}`);
+        if (s.when) text.push(`    when: ${s.when}`);
+        if (s.contrast) text.push(`    contrast: ${s.contrast}`);
+        if (Array.isArray(s.then)) {
+          text.push('    then:');
+          for (const clause of s.then) text.push(`      - ${clause?.id ?? '?'}: ${clause?.check ?? ''}`);
+        }
+        if (s.at) text.push(`    at: ${s.at}`);
+      }
     } else if (Array.isArray(value) && value.some((item) => typeof item !== 'string')) {
       text.push(`${key}:`);
       for (const item of value) text.push(`  ${JSON.stringify(item)}`);
@@ -357,11 +374,11 @@ function showStatement(plan, id) {
 
 /** @param {Context} ctx @param {string[]} argv */
 function check(ctx, argv) {
-  const { flags, positional } = parseArgs(argv, {});
-  if (positional.length) throw new UsageError('usage: plan check');
+  const { flags, positional } = parseArgs(argv, { 'strict-contracts': 'flag' });
+  if (positional.length) throw new UsageError('usage: plan check [--strict-contracts]');
   const root = findRoot(ctx.cwd);
   const files = planFiles(root);
-  const { errors, notes } = checkFiles(files, { exists: existsIn(root) });
+  const { errors, notes } = checkFiles(files, { exists: existsIn(root), strictContracts: flags.has('strict-contracts') });
   const base = baseFiles(root);
   if (base) {
     const ownerRuledBefore = ownerRuledIn(root, base.ref);

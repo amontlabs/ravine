@@ -270,6 +270,7 @@ const Fake = struct {
     wipe_reply: control.Reply = .ok,
     pause_reply: control.Reply = .ok,
     fork_reply: control.Reply = .ok,
+    detach_reply: control.Reply = .ok,
     /// Whether it hands the engine its lifeline, once per run, keeping the read end as
     /// gvproxy's guard does.
     gives_lifeline: bool = true,
@@ -290,6 +291,8 @@ const Fake = struct {
     secret_name_len: usize = 0,
     secret_placeholder: [64]u8 = undefined,
     secret_placeholder_len: usize = 0,
+    secret_env_var: [128]u8 = undefined,
+    secret_env_var_len: usize = 0,
     secret_epoch: u64 = 0,
     detached: ?control.DetachSecret = null,
     wiped: u64 = 0,
@@ -298,6 +301,7 @@ const Fake = struct {
     port_url: [256]u8 = undefined,
     port_url_len: usize = 0,
     fork_checkpoint: u64 = 0,
+    fork_id: u64 = 0,
     fork_dir: [256]u8 = undefined,
     fork_dir_len: usize = 0,
 
@@ -574,7 +578,7 @@ const Fake = struct {
                 r = f.apply_reply;
                 switch (r) {
                     .ok => f.policy = a.policy(),
-                    .err, .status, .link_requested, .port_finished => {},
+                    .err, .status, .link_requested, .port_finished, .paused_by_fault => {},
                 }
             },
             .attach_secret => |a| {
@@ -586,8 +590,13 @@ const Fake = struct {
                 f.secret_name_len = a.name.len;
                 @memcpy(f.secret_placeholder[0..a.placeholder.len], a.placeholder);
                 f.secret_placeholder_len = a.placeholder.len;
+                @memcpy(f.secret_env_var[0..a.env_var.len], a.env_var);
+                f.secret_env_var_len = a.env_var.len;
             },
-            .detach_secret => |d| f.detached = d,
+            .detach_secret => |d| {
+                r = f.detach_reply;
+                f.detached = d;
+            },
             .wipe_secret => |w| {
                 r = f.wipe_reply;
                 f.wiped = w.id;
@@ -606,11 +615,12 @@ const Fake = struct {
             .fork => |k| {
                 r = f.fork_reply;
                 f.fork_checkpoint = k.target_id;
+                f.fork_id = k.fork_id;
                 @memcpy(f.fork_dir[0..k.dest_dir.len], k.dest_dir);
                 f.fork_dir_len = k.dest_dir.len;
             },
             .pause => r = f.pause_reply,
-            .@"resume", .restore, .connect, .stop, .lifeline => {},
+            .@"resume", .restore, .connect, .stop, .lifeline, .register_launch => {},
         }
         var out: [1024]u8 = undefined;
         const line = control_json.writeLine(&out, r) catch |err| switch (err) {
@@ -625,7 +635,7 @@ const Fake = struct {
         return switch (cmd) {
             .stop => true,
             .ping, .status, .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .checkpoint => false,
-            .open_port, .close_port, .pause, .@"resume", .restore, .fork, .connect, .lifeline => false,
+            .open_port, .close_port, .pause, .@"resume", .restore, .fork, .connect, .lifeline, .register_launch => false,
         };
     }
 
@@ -840,7 +850,7 @@ test "a start leases the generation and its policy, finds its helper booted, and
     try testing.expectEqual(@as(u64, 5), f.secret_id);
     try testing.expectEqualStrings("ghp_value", f.secret_value[0..f.secret_len]);
     try testing.expectEqualStrings("gh", f.secret_name[0..f.secret_name_len]);
-    try testing.expectEqualStrings("ravine-secret-5", f.secret_placeholder[0..f.secret_placeholder_len]);
+    try testing.expectEqualStrings("ravine-secret-0000000000000005", f.secret_placeholder[0..f.secret_placeholder_len]);
     try testing.expectEqual(@as(?u32, 4), b.driver.watching(3));
 }
 
@@ -1630,6 +1640,83 @@ test "a fork gets its source's SSH key and no pinned host key: it makes its own 
     try testing.expectEqual(@as(u32, 0o600), (try sys.stat(id_path)).mode & 0o777);
     var kh_buf: sys.PathBuf = undefined;
     try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 2, "known_hosts")));
+}
+
+test "B12: writeSsh checks user_ssh_config for AliasCollision before overwriting managed entries" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var user_cfg_buf: sys.PathBuf = undefined;
+    const user_cfg = try b.tmp.sub(&user_cfg_buf, "user_ssh_config");
+    try sys.writeFileAtomic(b.tmp.path(), "user_ssh_config", "Host main\n  HostName prod.example.com\n");
+    try sys.chmod(user_cfg, 0o600);
+    b.driver.config.user_ssh_config = user_cfg;
+    try b.setUp(1, "main", .limited);
+    try testing.expect(b.driver.ssh_failures.load(.acquire) > 0);
+}
+
+test "B20b: failing delete_secret or detach_secret narrowing on a live helper cuts its lifeline" {
+    if (!sys.is_darwin) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .launch_mode = .launchd });
+    defer b.deinit();
+    var script_buf: sys.PathBuf = undefined;
+    const script = try b.tmp.sub(&script_buf, "launchctl");
+    try sys.writeFileAtomic(b.tmp.path(), "launchctl", "#!/bin/sh\nexit 0\n");
+    try sys.chmod(script, 0o700);
+    b.driver.config.launchctl_path = script;
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .starting;
+    var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true };
+    try f.loop();
+    defer f.stop();
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
+    f.wipe_reply = .{ .err = .{ .code = .failed } };
+    var holders: @FieldType(core.effects.DeleteSecret, "holders") = .{};
+    try holders.append(cid(1));
+    try testing.expectEqual(failed, try b.run(.{ .delete_secret = .{ .secret = @fromBackingInt(2), .holders = holders } }));
+    try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1000));
+
+    // Also verify detach_secret failure cuts the lifeline once a fresh lifeline is handed over.
+    f.wipe_reply = .ok;
+    f.detach_reply = .{ .err = .{ .code = .failed } };
+    try testing.expectEqual(@as(usize, 2), f.linesGiven(2, 1000));
+    try testing.expectEqual(failed, try b.run(.{ .detach_secret = .{ .change = .{ .computer = cid(1), .secret = @fromBackingInt(2) }, .epoch = 2 } }));
+    try testing.expectEqual(@as(usize, 2), f.linesEnded(2, 1000));
+}
+
+test "B2/B10/B20f: HelperDriver forwards env_var and fork_id and tracks paused_by_fault" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .starting;
+    b.sink.setLive(&.{cid(1)});
+    try b.world.secret(5, "anthropic", "sk-ant-test-value-1234", "api.anthropic.com");
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    var waited_ping: u32 = 0;
+    while (!f.pinged() and waited_ping < 5_000) : (waited_ping += 5) sys.sleepMs(5);
+    try testing.expect(f.pinged());
+
+    try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{
+        .change = .{ .computer = cid(1), .secret = @fromBackingInt(5), .env_var = try api.EnvVar.init("ANTHROPIC_API_KEY") },
+        .epoch = 2,
+    } }));
+    try testing.expectEqualStrings("ANTHROPIC_API_KEY", f.secret_env_var[0..f.secret_env_var_len]);
+
+    try b.world.computer(2, "fork", .setting_up, .open, 0);
+    try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(2), .name = try api.ComputerName.init("fork") } }));
+    try testing.expectEqual(@as(u64, 7), f.fork_checkpoint);
+    try testing.expectEqual(@as(u64, 2), f.fork_id);
+
+    try f.emit(.paused_by_fault);
+    var waited: u32 = 0;
+    while (b.driver.fault_pauses.load(.acquire) == 0 and waited < 2000) : (waited += 5) sys.sleepMs(5);
+    try testing.expectEqual(@as(usize, 1), b.driver.fault_pauses.load(.acquire));
 }
 
 test "setup with auto_prepare_base_image downloads, preps offline, clones disk, and pins SSH keys" {

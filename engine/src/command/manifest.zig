@@ -87,7 +87,7 @@ fn isStructOrUnion(comptime T: type) bool {
 /// Whether `T` has a definition of its own in the manifest's `$defs`, which every other schema
 /// that holds it names: a struct or a union of the protocol, but a text or a list.
 fn isNamed(comptime T: type) bool {
-    if (T == api.HistoryId or T == []const u8 or T == table.RecordLine) return false;
+    if (T == api.HistoryId or T == []const u8 or T == table.RecordLine or T == table.OpinionLine) return false;
     return isStructOrUnion(T) and !isText(T) and !isList(T);
 }
 
@@ -347,7 +347,7 @@ fn writeDefs(jw: *Stringify) Error!void {
     }
     inline for (line_types) |T| {
         try jw.objectField("line." ++ comptime defName(T));
-        if (T == table.RecordLine) try writeRecordLineSchema(jw) else try writeTypeSchema(jw, T, true);
+        if (T == table.RecordLine) try writeRecordLineSchema(jw) else if (T == table.OpinionLine) try writeOpinionLineSchema(jw) else try writeTypeSchema(jw, T, true);
     }
     try jw.endObject();
 }
@@ -361,9 +361,18 @@ fn writeVersion(jw: *Stringify, version_of: u16) Error!void {
     try jw.endObject();
 }
 
-/// The version a line of the record carries: the record's own, which old records keep
-/// (`old-records-stay-readable`), whatever the version of the form of the command's other lines.
-const record_line_version: u16 = 1;
+/// The versions a line of the record carries: v1 for engine events and outside facts, v2 for
+/// inside reports (`old-records-stay-readable`, B18).
+fn writeRecordLineVersion(jw: *Stringify) Error!void {
+    try jw.objectField("v");
+    try jw.beginObject();
+    try jw.objectField("enum");
+    try jw.beginArray();
+    try jw.write(@as(u16, 1));
+    try jw.write(@as(u16, 2));
+    try jw.endArray();
+    try jw.endObject();
+}
 
 /// The schema of a line of the record: its fields every line has; the others depend on its
 /// kind, and the recorder writes them.
@@ -372,10 +381,10 @@ fn writeRecordLineSchema(jw: *Stringify) Error!void {
     try jw.objectField("type");
     try jw.write("object");
     try jw.objectField("description");
-    try jw.write("A line of the record, as the recorder writes it. is says whether it is a fact, which Ravine saw from outside the computer, or a report, which a program inside told Ravine and which is unverified; a fact of the kind gap is what the record is missing. The fields after kind depend on the kind.");
+    try jw.write("A line of the record, as the recorder writes it. is says whether it is a fact, which Ravine saw from outside the computer, or a report, which a program inside told Ravine and which is unverified; a fact of the kind gap, disk_gap or silence is what the record is missing. The fields after kind depend on the kind.");
     try jw.objectField("properties");
     try jw.beginObject();
-    try writeVersion(jw, record_line_version);
+    try writeRecordLineVersion(jw);
     inline for (.{ .{ "seq", "integer" }, .{ "prev", "string" }, .{ "time", "string" }, .{ "computer", "string" }, .{ "source", "object" }, .{ "kind", "string" } }) |f| {
         try jw.objectField(f[0]);
         try jw.beginObject();
@@ -397,6 +406,35 @@ fn writeRecordLineSchema(jw: *Stringify) Error!void {
     try jw.objectField("required");
     try jw.beginArray();
     inline for (.{ "v", "seq", "prev", "time", "computer", "source", "is", "kind" }) |name| try jw.write(name);
+    try jw.endArray();
+    try jw.objectField("additionalProperties");
+    try jw.write(true);
+    try jw.endObject();
+}
+
+/// The schema of one matcher opinion line stored in `opinions.jsonl`, apart from the record.
+fn writeOpinionLineSchema(jw: *Stringify) Error!void {
+    try jw.beginObject();
+    try jw.objectField("type");
+    try jw.write("object");
+    try jw.objectField("description");
+    try jw.write("One opinion written by the matcher in opinions.jsonl, stored apart from the record. An opinion is never a fact.");
+    try jw.objectField("properties");
+    try jw.beginObject();
+    inline for (.{ .{ "classifier", "string" }, .{ "version", "integer" }, .{ "process", "integer" } }) |f| {
+        try jw.objectField(f[0]);
+        try jw.beginObject();
+        try jw.objectField("type");
+        try jw.write(f[1]);
+        try jw.endObject();
+    }
+    try jw.objectField("opinion");
+    try jw.beginObject();
+    try jw.endObject();
+    try jw.endObject();
+    try jw.objectField("required");
+    try jw.beginArray();
+    inline for (.{ "classifier", "version", "process", "opinion" }) |name| try jw.write(name);
     try jw.endArray();
     try jw.objectField("additionalProperties");
     try jw.write(true);
