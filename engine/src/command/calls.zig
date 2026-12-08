@@ -762,7 +762,10 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
     // An unknown secret or computer: the engine refuses the attach by its name.
     const hosts = if (secretRow(f.view(), secret)) |row| row.hosts else return mutate(s, .secrets_attach, &attach);
     const before = computerRow(f.view(), computer) orelse return mutate(s, .secrets_attach, &attach);
-    const limited = before.network_mode == .limited;
+    const limited = switch (before.network_mode) {
+        .limited => true,
+        .open, .closed => false,
+    };
     if (p.isOn(.secrets_attach, "allow") and limited) for (hosts.constSlice()) |*h| {
         if (listed(&before.hosts, h)) continue;
         if (try inForce(s, f, &.{ .network = .{ .allow_host = .{ .computer = computer, .host = h.* } } })) |bad| return bad;
@@ -779,8 +782,12 @@ fn secretsAttach(s: *Session, p: *const Parsed) RunError!?Failure {
         .closed => try world.err.print("Computer {d}'s network is closed: the secret is sent to no host until you open or limit it.\n", .{id}),
         .open, .limited => {},
     }
+    const now_limited = switch (now.network_mode) {
+        .limited => true,
+        .open, .closed => false,
+    };
     for (hosts.constSlice()) |*h| {
-        if (now.network_mode == .limited and !listed(&now.hosts, h)) {
+        if (now_limited and !listed(&now.hosts, h)) {
             try world.err.print("Computer {d} does not allow {s}: run `ravine network allow-host {d} {s}`, or attach with --allow.\n", .{ id, h.slice(), id, h.slice() });
         }
         if (!listed(&now.read_hosts, h)) {
@@ -816,17 +823,27 @@ fn inForce(s: *Session, f: *Follower, c: *const api.MutationCall) RunError!?Fail
         if (now - start >= in_force_ms * std.time.ns_per_ms) return .outcome_unknown;
         switch (try f.poll(@intCast(look_ms))) {
             .none => {},
-            .events => for (f.applied.items) |*record| switch (record.event) {
-                .operation_finished => |e| if (e.op == op) return switch (e.outcome) {
+            .events => for (f.applied.items) |*record| {
+                const e = endOf(&record.event) orelse continue;
+                if (e.op == op) return switch (e.outcome) {
                     .done => null,
                     .failed => |code| .{ .refused = code },
-                },
-                else => {},
+                };
             },
             // What happened meanwhile is not known: whether it ended is read from the state.
             .resynced => if (!operationUnderWay(f.view(), op)) return .outcome_unknown,
         }
     }
+}
+
+/// The end of an operation `event` tells, when it tells one.
+fn endOf(event: *const api.Event) ?api.OperationFinished {
+    return switch (event.*) {
+        .operation_finished => |e| e,
+        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => null,
+        .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => null,
+        .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .computer_epochs => null,
+    };
 }
 
 fn secretRow(view: *const Projection, id: api.SecretId) ?*const api.SecretRow {
