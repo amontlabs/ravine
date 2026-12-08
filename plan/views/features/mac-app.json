@@ -1,6 +1,6 @@
 {
   "name": "The Swift Mac app for MVP",
-  "what": "A native Swift Mac app, views only, linked to the Zig client through its C interface. Overview shows live blocking asks only (such as browser sign-in links with one-shot callbacks) above two modes: Timeline (a shared branching timeline of all peer computers, their checkpoints, forks, pre-restore saves and activity) and History (a chronological log of checkpoints, forks, restores and user-initiated boundary/lifecycle changes across all computers, filterable by computer, with explicit revert and restore actions). Opening a computer shows a unified workspace in one of two modes — Live by default, or a clearly non-live Receipt span (clicking a checkpoint opens the receipt ending at it; spans can also run from an ancestor checkpoint on a base computer to a fork) — scoping Record, Diff, Network and Traffic plus copy and export for any receipt, while extensions add their own lenses (such as Audit) beside them. From the app you also set up, start, stop, pause, resume and drop computers, copy SSH access, approve browser links and one-shot callbacks, switch network modes and allowed hosts, enter and attach secrets outside any chat, take and restore checkpoints, and fork from any checkpoint without touching the command line.",
+  "what": "A native Swift Mac app, views only, linked to the Zig client through its C interface. Overview shows a collapsible strip of live blocking asks (such as browser sign-in links with one-shot callbacks) above a branching peer timeline of all computers with a linked, resizable, collapsible History pane below it on the same screen. Opening a computer shows a unified workspace in either Live mode or a clearly non-live Receipt span (selecting a checkpoint or sweeping a span scopes Record, Diff, Network and Traffic to that receipt, including across fork ancestors, with Copy and Export). A single right dock holds live Boundary controls and global Secrets outside any chat. From the app you set up, start, stop, pause, resume and drop computers, copy SSH access, approve browser links, switch network modes and allowed hosts, enter and attach secrets, take and restore checkpoints, and fork from any checkpoint without touching the command line. Extension lenses come after MVP (`panels-from-an-extension`).",
   "needs": [
     "engine-program-and-clients",
     "mvp-api",
@@ -9,13 +9,93 @@
     "mac-app-design"
   ],
   "keeps": [
-    "never-shown-as-a-fact"
+    "never-shown-as-a-fact",
+    "app-shows-only-real-states"
+  ],
+  "scenarios": [
+    {
+      "id": "app-lifecycle-network-and-projection-over-c-ffi",
+      "kind": "use",
+      "surfaces": [
+        "app",
+        "engine"
+      ],
+      "given": "RavineStore connects to a live engine process through libravine_client.",
+      "when": "The app sets up a computer, drives start/pause/resume/stop, switches network modes, and allows and revokes hosts.",
+      "then": [
+        {
+          "id": "store-converges-real-states",
+          "check": "Every displayed state comes from the engine projection and converges after each mutation."
+        },
+        {
+          "id": "unsupported-surfaces-explicit",
+          "check": "Unsupported read surfaces display the engine's explicit unsupported reason."
+        }
+      ],
+      "at": "app/Tests/RavineE2ETests/MockEngineTests.swift::lifecycleAndNetwork"
+    },
+    {
+      "id": "app-lenses-parse-real-boundary-traffic-and-mitm-lines",
+      "kind": "use",
+      "surfaces": [
+        "app"
+      ],
+      "given": "Real one-fact-per-line boundary JSONL lines arrive for model calls and tool calls.",
+      "when": "TrafficConversation and TrafficFactParser build conversation and request entries.",
+      "then": [
+        {
+          "id": "real-model-and-tokens-parsed",
+          "check": "Model name, provider host, input and output token counts, and tool names render from real boundary fact lines."
+        }
+      ],
+      "at": "app/Tests/RavineAppTests/UIContractParityTests.swift::trafficLensParsesRealBoundaryOneFactPerLineModelAndToolCalls"
+    },
+    {
+      "id": "app-pinned-handle-blocks-cross-history-mutation",
+      "kind": "failure",
+      "surfaces": [
+        "app",
+        "engine"
+      ],
+      "given": "RavineStore holds an open handle pinned to history H1 while the engine rebuilds into history H2 reusing computer id 1.",
+      "when": "An action and a read submitted under H1 reach the rebuilt H2 engine on the old handle.",
+      "contrast": "Actions submitted after RavineStore opens a fresh handle on H2 execute normally against H2.",
+      "then": [
+        {
+          "id": "no-cross-history-mutation",
+          "check": "Neither the stale mutation nor the stale read applies to history H2."
+        },
+        {
+          "id": "store-resyncs-to-new-history",
+          "check": "RavineStore closes the latched handle, clears H1 caches, and converges to H2."
+        }
+      ],
+      "at": "app/Tests/RavineE2ETests/MockEngineTests.swift::aPinnedHandleNeverActsOnARebuiltEngine"
+    },
+    {
+      "id": "app-epistemic-never-shows-report-or-gap-as-fact",
+      "kind": "failure",
+      "surfaces": [
+        "app"
+      ],
+      "given": "Record lines include gap, disk_gap, silence, and a spoofed report line claiming kind disk_gap.",
+      "when": "EpistemicClassifier classifies each line for workspace lenses.",
+      "contrast": "An outside fact line (is: fact, kind: host_reached) classifies as .fact.",
+      "then": [
+        {
+          "id": "all-outside-gaps-classified-gap",
+          "check": "gap, disk_gap, and silence outside facts all classify as .gap rather than .fact."
+        },
+        {
+          "id": "spoofed-report-stays-report",
+          "check": "A report line claiming disk_gap remains .report and never promotes to .fact or .gap."
+        }
+      ],
+      "at": "app/Tests/RavineAppTests/UIContractParityTests.swift::epistemicClassifierMarksGapDiskGapAndSilenceAsGaps"
+    }
   ],
   "suggest": {
     "verdict": "take",
     "why": "You can handle every MVP action and view from the Swift app without touching the command line, exercising the C interface from the first build."
-  },
-  "verdict": "take",
-  "started": "2026-11-30",
-  "built": "2026-12-01"
+  }
 }

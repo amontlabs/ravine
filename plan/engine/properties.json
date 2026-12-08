@@ -19,7 +19,9 @@
       "simulator"
     ],
     "at": [
-      "engine/sim/sim.zig"
+      "engine/sim/sim.zig",
+      "engine/test/engine_test.zig::random calls, driver results that fail and restarts: followers hold only states the engine had",
+      "app/Tests/RavineE2ETests/MockEngineTests.swift::crashRecoveryAndRebuildNewHistory"
     ]
   },
   {
@@ -30,7 +32,8 @@
       "simulator"
     ],
     "at": [
-      "engine/sim/sim.zig"
+      "engine/sim/sim.zig",
+      "engine/test/engine_test.zig::a secrets.add sent again after the engine stopped mid-call is the same call"
     ]
   },
   {
@@ -41,7 +44,8 @@
       "hostile test"
     ],
     "at": [
-      "engine/test/auth_hostile.zig"
+      "engine/test/auth_hostile.zig::a peer of another user is closed before one byte of it is read",
+      "engine/test/auth_hostile.zig::a frame that claims another origin is refused, and a socket of computers refuses every call"
     ]
   },
   {
