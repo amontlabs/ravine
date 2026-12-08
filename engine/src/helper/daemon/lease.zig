@@ -183,7 +183,14 @@ pub fn narrowest(a: *const Policy, b: *const Policy) Policy {
     switch (mode) {
         .closed => return out,
         .open => {},
-        .limited => out.hosts = if (a.mode != .limited) b.hosts else if (b.mode != .limited) a.hosts else bothOf(&a.hosts, &b.hosts),
+        // Each of `a` and `b` is limited or open: an open one lets every host of the other's list.
+        .limited => out.hosts = switch (a.mode) {
+            .limited => switch (b.mode) {
+                .limited => bothOf(&a.hosts, &b.hosts),
+                .closed, .open => a.hosts,
+            },
+            .closed, .open => b.hosts,
+        },
     }
     out.read_hosts = bothOf(&a.read_hosts, &b.read_hosts);
     return out;

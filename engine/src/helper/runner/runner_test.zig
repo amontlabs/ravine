@@ -1207,10 +1207,11 @@ test "a read-host widening whose apply timed out is rolled back: nothing is read
 }
 
 /// Whether the boundary's configuration in force reads `host`, and whether it lets it through.
-fn boundaryReads(r: *managed.Runner, host: []const u8) struct { read: bool, allowed: bool } {
+fn boundaryReads(r: *managed.Runner, host: []const u8) !struct { read: bool, allowed: bool } {
     r.mutex.lock();
     defer r.mutex.unlock();
-    const cfg = &r.net.shared.?.policies.current.cfg;
+    const shared = r.net.shared orelse return error.TestUnexpectedResult;
+    const cfg = &shared.policies.current.cfg;
     return .{ .read = cfg.isRead(host), .allowed = @import("boundary").config.Config.inList(cfg.allow, host) };
 }
 
@@ -1251,10 +1252,10 @@ test "a widening whose rollback fails before it is in force never comes back wit
         run.r.net.test_faults = 0;
         run.r.mutex.unlock();
         _ = gvproxyOtherThan(run.r, first) orelse return error.TestUnexpectedResult;
-        const other = boundaryReads(run.r, "api.other.com");
+        const other = try boundaryReads(run.r, "api.other.com");
         try testing.expect(!other.read);
         try testing.expect(!other.allowed);
-        try testing.expect(boundaryReads(run.r, "api.example.com").allowed);
+        try testing.expect((try boundaryReads(run.r, "api.example.com")).allowed);
         try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
         run.r.mutex.lock();
         const in_force = run.r.net.in_force;
@@ -1282,7 +1283,7 @@ test "an apply at the epoch applied with another payload is no no-op: a widening
     // A widening at the epoch applied that reads a host more: never an ok with the host unread.
     const read_a: control.Command = .{ .apply_policy = .{ .epoch = 4, .mode = .limited, .hosts = &.{ "api.example.com", "api.keep.com" }, .read_hosts = &.{ "api.keep.com", "api.example.com" }, .narrowing = false } };
     const reply = try ask(run.r, read_a);
-    const now = boundaryReads(run.r, "api.example.com");
+    const now = try boundaryReads(run.r, "api.example.com");
     switch (reply) {
         .ok => try testing.expect(now.read),
         else => {
@@ -1293,14 +1294,14 @@ test "an apply at the epoch applied with another payload is no no-op: a widening
     }
     // A widening older than the epoch applied is never answered ok.
     try expectErr(.failed, try ask(run.r, .{ .apply_policy = .{ .epoch = 3, .mode = .open, .read_hosts = &.{"api.example.com"}, .narrowing = false } }));
-    try testing.expect(!boundaryReads(run.r, "api.example.com").read);
+    try testing.expect(!(try boundaryReads(run.r, "api.example.com")).read);
     // A narrowing at the epoch applied that also adds a host: the boundary ends with neither
     // what it took away nor what it added, and the answer is no ok.
     try expectErr(.failed, try ask(run.r, .{ .apply_policy = .{ .epoch = 4, .mode = .limited, .hosts = &.{ "api.example.com", "api.new.com" } } }));
-    try testing.expect(!boundaryReads(run.r, "api.keep.com").allowed);
-    try testing.expect(!boundaryReads(run.r, "api.keep.com").read);
-    try testing.expect(!boundaryReads(run.r, "api.new.com").allowed);
-    try testing.expect(boundaryReads(run.r, "api.example.com").allowed);
+    try testing.expect(!(try boundaryReads(run.r, "api.keep.com")).allowed);
+    try testing.expect(!(try boundaryReads(run.r, "api.keep.com")).read);
+    try testing.expect(!(try boundaryReads(run.r, "api.new.com")).allowed);
+    try testing.expect((try boundaryReads(run.r, "api.example.com")).allowed);
     try testing.expect(!run.r.helper.applied.hosts.contains("api.new.com"));
     try testing.expect(!run.r.helper.applied.hosts.contains("api.keep.com"));
     // A narrowing at the epoch applied that only takes away: applied, and answered ok.
