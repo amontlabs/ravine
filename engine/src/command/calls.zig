@@ -815,11 +815,21 @@ fn warn(s: *Session, comptime what: Warning, computer: u64, host: ?*const api.Ho
 
 /// Whether the engine would take `a` in the state `view` shows, as `secrets.attach` refuses: an
 /// unknown secret or computer, a computer being made or dropped, an attachment or a deletion of
-/// the secret under way on it, the same secret or variable attached there already.
+/// the secret under way on it, the same secret or variable attached there already, or no room
+/// for the attachment or for its operation.
 fn attachTaken(view: *const Projection, a: *const api.Attach) bool {
     if (secretRow(view, a.secret) == null) return false;
     const c = computerRow(view, a.computer) orelse return false;
     if (engine.core.moves.beingMadeOrDropped(c.state)) return false;
+    if (view.operations.len >= engine.core.limits.operations) return false;
+    var attaches: usize = 0;
+    for (view.operations.constSlice()) |*op| switch (op.kind) {
+        .attach_secret => attaches += 1,
+        .setup, .start, .stop, .pause, .@"resume", .drop, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
+        .detach_secret, .delete_secret, .create_checkpoint, .restore_checkpoint, .fork, .open_link, .open_port, .close_port => {},
+    };
+    // Attachments under way count against the table, as the engine counts them.
+    if (view.attachments.len + attaches >= engine.core.limits.secret_attachments) return false;
     for (view.operations.constSlice()) |*op| switch (op.kind) {
         // The view names an operation's kind and computer, not its secret: any of these may race.
         .attach_secret, .detach_secret => if (op.computer) |on| if (on == a.computer) return false,
@@ -1029,4 +1039,45 @@ test "every read the command prints whole is answered by the reply named as its 
             .accepted, .record, .follow, .export_text => {},
         }
     }
+}
+
+test "an attach the engine would refuse for want of room is never taken: no host is allowed or read for it" {
+    const gpa = testing.allocator;
+    const view = try gpa.create(Projection);
+    defer gpa.destroy(view);
+    view.computers = .{};
+    view.secrets = .{};
+    view.attachments = .{};
+    view.operations = .{};
+    const main: api.ComputerId = @fromBackingInt(1);
+    const secret: api.SecretId = @fromBackingInt(1);
+    view.computers.appendAssumeCapacity(.{
+        .id = main,
+        .name = try api.ComputerName.init("main"),
+        .state = .stopped,
+        .network_mode = .limited,
+        .last_checkpoint = null,
+        .parent_computer = null,
+        .parent_checkpoint = null,
+        .op = null,
+        .hosts = .{},
+        .read_hosts = .{},
+        .helper_gen = 0,
+        .policy_epoch = 0,
+        .acked_epoch = 0,
+    });
+    view.secrets.appendAssumeCapacity(.{ .id = secret, .name = try api.SecretName.init("token"), .hosts = .{} });
+    const a: api.Attach = .{ .secret = secret, .computer = main, .env_var = try api.EnvVar.init("TOKEN") };
+    try testing.expect(attachTaken(view, &a));
+    // The table of attachments, full but for one, and an attach of another computer under way.
+    for (0..engine.core.limits.secret_attachments - 1) |i| {
+        view.attachments.appendAssumeCapacity(.{ .secret = @fromBackingInt(i + 2), .computer = @fromBackingInt(2), .env_var = try api.EnvVar.init("OTHER") });
+    }
+    try testing.expect(attachTaken(view, &a));
+    view.operations.appendAssumeCapacity(.{ .id = @fromBackingInt(1), .computer = @fromBackingInt(2), .kind = .attach_secret });
+    try testing.expect(!attachTaken(view, &a));
+    // A full table of operations: nothing more starts.
+    view.attachments.len = 0;
+    while (!view.operations.isFull()) view.operations.appendAssumeCapacity(.{ .id = @fromBackingInt(view.operations.len + 1), .computer = @fromBackingInt(2), .kind = .create_checkpoint });
+    try testing.expect(!attachTaken(view, &a));
 }
