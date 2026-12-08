@@ -7,6 +7,7 @@ import { ruledKeysDiffer } from '../check/index.js';
 import { HISTORY_ENV, decidedVerdicts, ownerVerdicts, readVersions } from '../history/index.js';
 import { ID_PATTERN } from '../model/names.js';
 import { isHidden, loadDir, loadRef } from '../read/index.js';
+import { verdictSubject } from '../write/index.js';
 import { Refused } from './args.js';
 
 /**
@@ -104,26 +105,26 @@ export function unwatched(root) {
 /**
  * Whether the entry's file holds what the owner ruled on. Among the commits since the base, on any
  * branch that was merged, the latest whose subject is exactly a verdict on the entry, the owner's
- * (`Owner: take <id>` or `Owner: drop <id>`) or the agents' (`Agents: take <id>` or `Agents: drop <id>`;
+ * (`docs(plan): owner take <id>` or `docs(plan): owner drop <id>`) or the agents' (`docs(plan): agents take <id>` or `docs(plan): agents drop <id>`;
  * with a `verdict`, only that kind) is found; no commit
  * comes before a descendant of it. In it the entry's file is found by its id, among the files the
  * commit wrote (not those it deleted), wherever it was then. The answer is yes when that version and
  * the working file, committed or not, agree on the verdict and on the text keys (asks, answer,
  * name, what, replaces, sets, removes): so a merge, a move or an edit of other keys, such as the
  * `adds` a take of another entry rewrites, changes nothing, and neither does an edit that was put
- * back. The commit's own file says who wrote the verdict (`by`) as the subject does: `Agents:` with
- * `"by": "agents"`, `Owner:` with no `by`. No such commit, or a difference: no. Rule 11 does not apply to an entry for which it is yes.
+ * back. The commit's own file says who wrote the verdict (`by`) as the subject does: `docs(plan): agents` with
+ * `"by": "agents"`, `docs(plan): owner` with no `by`. No such commit, or a difference: no. Rule 11 does not apply to an entry for which it is yes.
  * @param {string} root @param {string} ref the base @returns {(id: string, file: string, verdict?: string) => boolean} file: `plan/…`
  */
 export const ruledByOwner = (root, ref) => (id, file, verdict) => {
-  const kinds = verdict ? [verdict] : ['take', 'drop'];
-  const subjects = ['Owner', 'Agents'].flatMap((who) => kinds.map((kind) => `${who}: ${kind} ${id}`));
+  const kinds = verdict ? [/** @type {'take' | 'drop'} */ (verdict)] : /** @type {const} */ (['take', 'drop']);
+  const subjects = [undefined, /** @type {const} */ ('agents')].flatMap((by) => kinds.map((kind) => verdictSubject(kind, id, by)));
   const log = git(root, ['log', '-z', '--date-order', '--format=%H %s', `${ref}..HEAD`]);
   if (log === null) return false;
   const found = log.split('\0').filter(Boolean).find((record) => subjects.includes(record.slice(record.indexOf(' ') + 1)));
   if (found === undefined) return false;
   const commit = found.slice(0, found.indexOf(' '));
-  const byAgents = found.slice(found.indexOf(' ') + 1).startsWith('Agents: ');
+  const byAgents = found.slice(found.indexOf(' ') + 1).startsWith('docs(plan): agents ');
   const changed = git(root, ['diff-tree', '-r', '--root', '--no-renames', '--diff-filter=d', '--name-only', '-z', '--no-commit-id', commit]);
   // plan/decisions/<id>.json, plan/<part>/decisions/<id>.json or plan/<part>/features/<id>.json
   const isEntryFile = (name) => {
@@ -199,7 +200,7 @@ export const ownerRuledIn = (root, ref) => {
 };
 
 /**
- * The plan before and after each commit since the base `ref` named `Owner: take <id>`, on any
+ * The plan before and after each commit since the base `ref` named `docs(plan): owner take <id>`, on any
  * merged branch, parents before children: what each of the owner's takes changed in the lists.
  * "Before" is the commit's first parent; a root commit's is empty. A plan that cannot be read at
  * one of them, or git failing, gives no take, so every change since the base reads as made by hand.
@@ -210,11 +211,12 @@ export function ownerTakesSince(root, ref) {
   const log = git(root, ['log', '-z', '--reverse', '--topo-order', '--format=%H %P%x09%s', `${ref}..HEAD`]);
   if (log === null) return [];
   const takes = [];
+  const prefix = 'docs(plan): owner take ';
   for (const record of log.split('\0').filter(Boolean)) {
     const tab = record.indexOf('\t');
     const [commit, parent] = record.slice(0, tab).split(' ');
     const subject = record.slice(tab + 1);
-    if (!subject.startsWith('Owner: take ') || !ID_PATTERN.test(subject.slice('Owner: take '.length))) continue;
+    if (!subject.startsWith(prefix) || !ID_PATTERN.test(subject.slice(prefix.length))) continue;
     try {
       takes.push({ commit, before: parent ? loadRef(root, parent) : new Map(), after: loadRef(root, commit) });
     } catch {

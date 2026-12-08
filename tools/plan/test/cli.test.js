@@ -292,14 +292,14 @@ test('check: 0 on the sample, 1 with errors, --json, and an entry changed under 
   });
 });
 
-test('take commits only the changed files as "Owner: take <id>", and the check passes after', async () => {
+test('take commits only the changed files as "docs(plan): owner take <id>", and the check passes after', async () => {
   await withRepo(async (root) => {
     // A file staged outside plan/ stays staged and out of the verdict's commit.
     writeFileSync(join(root, 'NOTES.md'), 'unrelated\n');
     git(root, 'add', 'NOTES.md');
     const { code, out } = await run(root, ['take', 'losses-show']);
     assert.equal(code, 0, out);
-    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'Owner: take losses-show');
+    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'docs(plan): owner take losses-show');
     assert.deepEqual(git(root, 'show', '--name-only', '--format=', 'HEAD').trim().split('\n').sort(), ['plan/record/decisions/losses-show.json', 'plan/record/properties.json']);
     assert.equal(git(root, 'status', '--porcelain'), 'A  NOTES.md\n');
     git(root, 'rm', '-q', '--cached', 'NOTES.md');
@@ -311,7 +311,7 @@ test('take commits only the changed files as "Owner: take <id>", and the check p
     const again = await run(root, ['take', 'losses-show']);
     assert.equal(again.code, 0);
     assert.match(again.out, /already taken/);
-    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'Owner: take losses-show');
+    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'docs(plan): owner take losses-show');
   });
 });
 
@@ -335,7 +335,7 @@ test('a take that replaces a decision commits the changed files only: the decisi
     git(root, 'commit', '-qm', 'Plan: gap-reworded');
     const { code, out, err } = await run(root, ['take', 'gap-reworded']);
     assert.equal(code, 0, `${out}${err}`);
-    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'Owner: take gap-reworded');
+    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'docs(plan): owner take gap-reworded');
     assert.deepEqual(git(root, 'show', '--name-status', '--format=', 'HEAD').trim().split('\n').sort(), [
       'M\tplan/record/decisions/gap-reworded.json',
       'M\tplan/record/decisions/losses-show.json',
@@ -455,11 +455,11 @@ test('a refused take writes and commits nothing: no answer, uncommitted changes 
   });
 });
 
-test('drop commits "Owner: drop <id>"; dropping a taken entry that brought statements is refused', async () => {
+test('drop commits "docs(plan): owner drop <id>"; dropping a taken entry that brought statements is refused', async () => {
   await withRepo(async (root) => {
     const { code } = await run(root, ['drop', 'no-detour']);
     assert.equal(code, 0);
-    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'Owner: drop no-detour');
+    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'docs(plan): owner drop no-detour');
     assert.equal(readJson(root, 'record/decisions/no-detour.json').verdict, 'drop');
     const before = head(root);
     assert.equal((await run(root, ['drop', 'the-design'])).code, 1);
@@ -697,7 +697,7 @@ test('rule 11: a take that moves a statement out of an entry the owner re-ruled 
     writeJson(root, design, { ...open, answer: `${taken.answer} Revised.` });
     git(root, 'commit', '-q', '-am', 'Revise the-design');
     writeJson(root, design, { ...taken, answer: `${taken.answer} Revised.` });
-    git(root, 'commit', '-q', '-am', 'Owner: take the-design');
+    git(root, 'commit', '-q', '-am', 'docs(plan): owner take the-design');
     const before = await run(root, ['check']);
     assert.equal(before.code, 0, before.out + before.err);
     // Entry A, linux-vm-engine, moves one of the-design's properties to the engine part.
@@ -732,7 +732,7 @@ test('a verdict that the command did not write fails the check, naming the file,
     git(root, 'commit', '-q', '-am', 'Plan: take linux-vm-engine');
     assert.deepEqual(await problems(root), [`plan/${name} verdict`]);
     // Even under the other verdict's subject.
-    git(root, 'commit', '-q', '--amend', '-m', 'Owner: drop linux-vm-engine');
+    git(root, 'commit', '-q', '--amend', '-m', 'docs(plan): owner drop linux-vm-engine');
     assert.deepEqual(await problems(root), [`plan/${name} verdict`]);
     // Taken away by hand: not decided again, which passes.
     const { verdict: _verdict, ...open } = readJson(root, name);
@@ -959,7 +959,7 @@ test('evidence: a take squashed with the move of the entry to another part still
     git(root, 'mv', 'plan/engine/decisions/linux-vm-engine.md', 'plan/record/decisions/linux-vm-engine.md');
     writeJson(root, 'record/decisions/linux-vm-engine.json', { ...JSON.parse(git(root, 'show', 'HEAD:plan/engine/decisions/linux-vm-engine.json')), verdict: 'take' });
     git(root, 'add', 'plan');
-    git(root, 'commit', '-q', '-m', 'Owner: take linux-vm-engine');
+    git(root, 'commit', '-q', '-m', 'docs(plan): owner take linux-vm-engine');
     assert.deepEqual(await problems(root), []);
   });
 });
@@ -969,7 +969,7 @@ test('evidence: an id with a character of a regular expression gives the file\'s
     git(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
     writeJson(root, 'engine/decisions/odd(.json', { asks: 'Which?', answer: 'This.', verdict: 'take' });
     git(root, 'add', 'plan');
-    git(root, 'commit', '-q', '-m', 'Owner: take odd(');
+    git(root, 'commit', '-q', '-m', 'docs(plan): owner take odd(');
     const checked = await run(root, ['check', '--json']);
     const listed = JSON.parse(checked.out);
     assert.equal(listed.ok, false);
@@ -977,13 +977,13 @@ test('evidence: an id with a character of a regular expression gives the file\'s
   });
 });
 
-test('take --by agents writes the key after the verdict and commits "Agents: take <id>"; drop --by agents "Agents: drop <id>"; the check passes after', async () => {
+test('take --by agents writes the key after the verdict and commits "docs(plan): agents take <id>"; drop --by agents "docs(plan): agents drop <id>"; the check passes after', async () => {
   await withRepo(async (root) => {
     git(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
     const taken = await run(root, ['take', 'linux-vm-engine', '--by', 'agents']);
     assert.equal(taken.code, 0, taken.out + taken.err);
-    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'Agents: take linux-vm-engine');
-    assert.match(taken.out, /^Agents: take linux-vm-engine/);
+    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'docs(plan): agents take linux-vm-engine');
+    assert.match(taken.out, /^docs\(plan\): agents take linux-vm-engine/);
     assert.deepEqual(git(root, 'show', '--name-only', '--format=', 'HEAD').trim().split('\n').sort(), ['plan/engine/decisions/linux-vm-engine.json']);
     const file = readJson(root, 'engine/decisions/linux-vm-engine.json');
     const keys = Object.keys(file);
@@ -995,25 +995,25 @@ test('take --by agents writes the key after the verdict and commits "Agents: tak
 
     const dropped = await run(root, ['drop', 'no-detour', '--by=agents']);
     assert.equal(dropped.code, 0, dropped.out + dropped.err);
-    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'Agents: drop no-detour');
+    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'docs(plan): agents drop no-detour');
     assert.equal(readJson(root, 'record/decisions/no-detour.json').by, 'agents');
     assert.equal((await run(root, ['check'])).code, 0);
     // Without --by, both are the owner's as ever.
     assert.equal((await run(root, ['take', 'losses-show'])).code, 0);
-    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'Owner: take losses-show');
+    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'docs(plan): owner take losses-show');
     assert.equal(Object.hasOwn(readJson(root, 'record/decisions/losses-show.json'), 'by'), false);
   });
 });
 
-test('the owner\'s plain take confirms what the agents took, and the plain drop what they dropped: "Owner: take <id>", by gone, the check passes', async () => {
+test('the owner\'s plain take confirms what the agents took, and the plain drop what they dropped: "docs(plan): owner take <id>", by gone, the check passes', async () => {
   await withRepo(async (root) => {
     git(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
     assert.equal((await run(root, ['take', 'linux-vm-engine', '--by', 'agents'])).code, 0);
     assert.equal((await run(root, ['drop', 'no-detour', '--by', 'agents'])).code, 0);
     const confirmed = await run(root, ['take', 'linux-vm-engine']);
     assert.equal(confirmed.code, 0, confirmed.out + confirmed.err);
-    assert.match(confirmed.out, /^Owner: take linux-vm-engine/);
-    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'Owner: take linux-vm-engine');
+    assert.match(confirmed.out, /^docs\(plan\): owner take linux-vm-engine/);
+    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'docs(plan): owner take linux-vm-engine');
     assert.deepEqual(git(root, 'show', '--name-only', '--format=', 'HEAD').trim().split('\n'), ['plan/engine/decisions/linux-vm-engine.json']);
     const file = readJson(root, 'engine/decisions/linux-vm-engine.json');
     assert.equal(file.verdict, 'take');
@@ -1021,7 +1021,7 @@ test('the owner\'s plain take confirms what the agents took, and the plain drop 
     assert.equal((await run(root, ['check'])).code, 0);
     const reversed = await run(root, ['drop', 'no-detour']);
     assert.equal(reversed.code, 0, reversed.out + reversed.err);
-    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'Owner: drop no-detour');
+    assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'docs(plan): owner drop no-detour');
     assert.deepEqual(readJson(root, 'record/decisions/no-detour.json').verdict, 'drop');
     assert.equal(Object.hasOwn(readJson(root, 'record/decisions/no-detour.json'), 'by'), false);
     assert.equal((await run(root, ['check'])).code, 0);
@@ -1057,7 +1057,7 @@ test('--by agents refuses an entry the owner ever ruled on, even after its verdi
     }
     // The same by hand, under the agents' subject: the check refuses it.
     writeJson(root, name, { ...bare, verdict: 'take', by: 'agents' });
-    git(root, 'commit', '-q', '-am', 'Agents: take linux-vm-engine');
+    git(root, 'commit', '-q', '-am', 'docs(plan): agents take linux-vm-engine');
     const checked = JSON.parse((await run(root, ['check', '--json'])).out);
     assert.equal(checked.ok, false);
     assert.ok(checked.errors.some((e) => e.field === 'by' && /the owner ruled on it before/.test(e.message)), JSON.stringify(checked.errors));
@@ -1095,7 +1095,7 @@ test('a shallow clone: --by agents refuses and the check refuses an agents\' ver
       // The full clone accepts it.
       const accepted = await run(full, ['drop', 'no-detour', '--by', 'agents']);
       assert.equal(accepted.code, 0, accepted.out + accepted.err);
-      assert.equal(git(full, 'log', '-1', '--format=%s').trim(), 'Agents: drop no-detour');
+      assert.equal(git(full, 'log', '-1', '--format=%s').trim(), 'docs(plan): agents drop no-detour');
 
       // The check refuses an agents' verdict on a shallow clone, and accepts it on a full one.
       assert.equal((await run(root, ['take', 'linux-vm-engine', '--by', 'agents'])).code, 0);
@@ -1128,7 +1128,7 @@ test('--by agents refuses a feature, and the check refuses a hand-written agents
     }
     const name = 'engine/features/start-computer.json';
     writeJson(root, name, { ...readJson(root, name), verdict: 'take', by: 'agents' });
-    git(root, 'commit', '-q', '-am', 'Agents: take start-computer');
+    git(root, 'commit', '-q', '-am', 'docs(plan): agents take start-computer');
     const checked = JSON.parse((await run(root, ['check', '--json'])).out);
     assert.ok(checked.errors.some((e) => e.file === `plan/${name}` && e.field === 'by' && /on a feature/.test(e.message)), JSON.stringify(checked.errors));
   });
@@ -1148,7 +1148,7 @@ test('--by agents refuses an entry that sets a principle, a property or a word, 
     // A drop the agents wrote by hand keeps the sets: the check refuses it.
     const name = 'record/decisions/losses-show.json';
     writeJson(root, name, { ...readJson(root, name), verdict: 'drop', by: 'agents' });
-    git(root, 'commit', '-q', '-am', 'Agents: drop losses-show');
+    git(root, 'commit', '-q', '-am', 'docs(plan): agents drop losses-show');
     const checked = JSON.parse((await run(root, ['check', '--json'])).out);
     assert.ok(checked.errors.some((e) => e.file === `plan/${name}` && e.field === 'by' && /principles, properties or words/.test(e.message)), JSON.stringify(checked.errors));
     // The owner may.
@@ -1173,7 +1173,7 @@ test('drop --by agents on an entry the owner took is refused and writes nothing;
   });
 });
 
-test('the check reads "Agents: take" as the evidence of a verdict with by agents, and nothing else: a by typed in, or a subject that does not match, fails', async () => {
+test('the check reads "docs(plan): agents take" as the evidence of a verdict with by agents, and nothing else: a by typed in, or a subject that does not match, fails', async () => {
   await withRepo(async (root) => {
     git(root, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
     assert.equal((await run(root, ['take', 'linux-vm-engine', '--by', 'agents'])).code, 0);
@@ -1181,14 +1181,14 @@ test('the check reads "Agents: take" as the evidence of a verdict with by agents
     const name = 'engine/decisions/linux-vm-engine.json';
     const file = readJson(root, name);
     // The same file under the owner's subject: who wrote it is not the owner.
-    git(root, 'commit', '-q', '--amend', '-m', 'Owner: take linux-vm-engine');
+    git(root, 'commit', '-q', '--amend', '-m', 'docs(plan): owner take linux-vm-engine');
     assert.equal((await run(root, ['check'])).code, 1);
-    git(root, 'commit', '-q', '--amend', '-m', 'Agents: take linux-vm-engine');
+    git(root, 'commit', '-q', '--amend', '-m', 'docs(plan): agents take linux-vm-engine');
     assert.equal((await run(root, ['check'])).code, 0);
     // A file without by under the agents' subject.
     const { by: _by, ...owner } = file;
     writeJson(root, name, owner);
-    git(root, 'commit', '-q', '-am', 'Agents: take linux-vm-engine');
+    git(root, 'commit', '-q', '-am', 'docs(plan): agents take linux-vm-engine');
     assert.equal((await run(root, ['check'])).code, 1);
   });
   await withRepo(async (root) => {

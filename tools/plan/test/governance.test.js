@@ -52,7 +52,7 @@ async function agentsKeptOut(root, message) {
     assert.equal(head(root), before);
   }
   writeJson(root, NAME, { ...readJson(root, NAME), verdict: 'take', by: 'agents' });
-  git(root, 'commit', '-q', '-am', 'Agents: take linux-vm-engine');
+  git(root, 'commit', '-q', '-am', 'docs(plan): agents take linux-vm-engine');
   const checked = JSON.parse((await run(root, ['check', '--json'])).out);
   assert.equal(checked.ok, false, 'the check accepted an agents\' verdict on an entry the owner ruled on');
   assert.ok(checked.errors.some((e) => e.field === 'by'), JSON.stringify(checked.errors));
@@ -93,7 +93,7 @@ test('a replace ref or a graft that hides the owner\'s commit does not let the a
     const base = head(root);
     const owner = await ownerTakesThenClears(root);
     // A stand-in for the owner's commit, with the same subject and the base's tree.
-    const fake = git(root, 'commit-tree', `${base}^{tree}`, '-p', base, '-m', 'Owner: take linux-vm-engine').trim();
+    const fake = git(root, 'commit-tree', `${base}^{tree}`, '-p', base, '-m', 'docs(plan): owner take linux-vm-engine').trim();
     git(root, 'replace', owner, fake);
     await agentsKeptOut(root, /linux-vm-engine was ruled on by the owner/);
     git(root, 'replace', '-d', owner);

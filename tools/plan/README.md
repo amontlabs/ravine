@@ -13,8 +13,8 @@ Node 26, no dependency, no network call. `npm test` runs the tests, which use th
 |---|---|
 | `plan` | Shows the first entry in the order with no verdict (its kind, its question or its name, and `suggest`; for a decision its `answer`, or when it has none the statements it sets, and each decision it names in `replaces` with its `answer`, or the ids it adds when it has none), the features being built, the features ready to build, and the features that wait and for what. |
 | `plan show <id>` | For an entry: first its state, then the entry whole (its keys, its `sets` in full, its stage and position, each need with its status, what needs it, its notes), then what binds it, compact: every principle and the properties of the root, of its part and in `keeps` (id and `says`); the taken decisions in force of its part and in `needs` (id and `answer`, or the ids it adds when it has none); the other taken decisions in force of the root as ids only, which `--all` prints in full. A decision in force is taken and not replaced. A replaced decision, one that has `replaced_by`, prints `Replaced by: <id>` first. A need that is replaced prints `replaced by <id>`. Each decision named in `replaces` prints with its `answer`, or the ids it adds. For a part: its title and line (and the word of the same id with its meaning, when there is one), its taken entries in force (and its replaced and dropped ones) as a count and their ids, then each entry with no verdict in the order of `order.json` (id, kind, status, and its `asks` or `name`), the first marked `next`, then its properties (id and `says`). For a statement: the statement, the entry whose `adds` brought it, the features that keep it, and the entries that would replace or remove it. `--json` gives everything, whatever `--all`. |
-| `plan take <id> [--by agents]` | The owner's yes. It writes what is listed under the table, in one commit named `Owner: take <id>`. On an entry the agents took, it is the owner's confirmation: it removes `by` and nothing else. With `--by agents` it is the agents' yes: the same write plus `"by": "agents"`, in a commit named `Agents: take <id>`. |
-| `plan drop <id> [--by agents]` | The owner's no. Writes `"verdict": "drop"`, keeps `sets`, `removes` and `replaces`, and commits `Owner: drop <id>`. On an entry the agents dropped, it is the owner's confirmation: it removes `by` and nothing else. With `--by agents` it is the agents' no: it also writes `"by": "agents"` and commits `Agents: drop <id>`. On a feature being built it removes `started` in the same write, since only a taken feature holds `started`, and its message says so. |
+| `plan take <id> [--by agents]` | The owner's yes. It writes what is listed under the table, in one commit named `docs(plan): owner take <id>`. On an entry the agents took, it is the owner's confirmation: it removes `by` and nothing else. With `--by agents` it is the agents' yes: the same write plus `"by": "agents"`, in a commit named `docs(plan): agents take <id>`. |
+| `plan drop <id> [--by agents]` | The owner's no. Writes `"verdict": "drop"`, keeps `sets`, `removes` and `replaces`, and commits `docs(plan): owner drop <id>`. On an entry the agents dropped, it is the owner's confirmation: it removes `by` and nothing else. With `--by agents` it is the agents' no: it also writes `"by": "agents"` and commits `docs(plan): agents drop <id>`. On a feature being built it removes `started` in the same write, since only a taken feature holds `started`, and its message says so. |
 | `plan check` | Checks the plan. The merge gate and the site's build run it. |
 
 What `plan take <id>` writes:
@@ -32,8 +32,8 @@ It commits only the files it changed, and deletes none.
 
 - an entry the owner ruled on: any commit reachable from `HEAD` or the base (`origin/main`, else `HEAD`), on the first-parent chain or on a branch merged into it, wrote it a verdict whose `by` is not `agents`, so an edit that took the verdict away changes nothing, before or after a merge. The message names the way: a new decision that names it in `replaces`;
 - an entry whose `sets` or `removes` (or `adds`) hold a principle, a property or a word, which are the owner's;
-- a feature: a feature is the owner's to decide, and `plan check` refuses an `Agents:` verdict on one;
-- a history that is not whole: the repository is shallow (`git rev-parse --is-shallow-repository`) or a partial clone (an object of the history is missing: `--filter=blob:none` or `tree:0`), or the history of `HEAD` or the base cannot be read. Replace refs and grafts are not followed: the history read is the one committed. The message says the full history is needed (`git fetch --unshallow`); `plan check` refuses an `Agents:` verdict it cannot verify the same way. CI checks out with `fetch-depth: 0`. A verdict with no `by` behaves as before;
+- a feature: a feature is the owner's to decide, and `plan check` refuses a `docs(plan): agents` verdict on one;
+- a history that is not whole: the repository is shallow (`git rev-parse --is-shallow-repository`) or a partial clone (an object of the history is missing: `--filter=blob:none` or `tree:0`), or the history of `HEAD` or the base cannot be read. Replace refs and grafts are not followed: the history read is the one committed. The message says the full history is needed (`git fetch --unshallow`); `plan check` refuses a `docs(plan): agents` verdict it cannot verify the same way. CI checks out with `fetch-depth: 0`. A verdict with no `by` behaves as before;
 - a verdict the owner wrote (no `by`) that the history does not know, such as one in a plan with no history.
 
 The pure `take` and `drop` need `ownerRuled(id)` in their options with `by: 'agents'`, and refuse without it. It answers true or false, or null when the history is not whole, which refuses too.
@@ -123,7 +123,7 @@ Each problem names the file, the field, what is wrong and the fix.
     file may move to another part;
   - a statement of `words.json`, `principles.json` or a `properties.json` that is not as the
     owner's takes left it. The check starts from the merged plan's statements. Then, for each
-    commit since the base named `Owner: take <id>`, on any merged branch, parents before children,
+    commit since the base named `docs(plan): owner take <id>`, on any merged branch, parents before children,
     every statement that commit added, removed, moved to another list, changed in what the owner's
     yes covers (a word's `word` and `means`, a principle's `says` and `asks`, a property's `says`),
     or gave to another entry's `adds` takes the state it left it in, compared with its first
@@ -131,17 +131,17 @@ Each problem names the file, the field, what is wrong and the fix.
     a property's `kind`, `from`, `check` and `at` are edited in the list freely.
 
   Neither applies to an entry whose file holds what the owner ruled on. The evidence is the latest
-  commit since the base, on any merged branch, named `Owner: take <id>` or `Owner: drop <id>`, or
-  `Agents: take <id>` or `Agents: drop <id>` (for a verdict typed in, the one of its kind). The
-  commit's file and its subject agree on who wrote the verdict: `Agents:` with `"by": "agents"`,
-  `Owner:` with no `by`. A `by` added or removed by hand while the verdict stayed is refused too. An entry with `"by": "agents"` is refused when it is a feature, when the history cannot be read whole (`ownerRuledBefore` answers null), when the history of `HEAD` or the base ever gave it a verdict with no `by` (`ownerRuledBefore`), whatever the commit subjects say, and when it sets, removes or adds statements. Of two such commits, one made on top of the other is
+  commit since the base, on any merged branch, named `docs(plan): owner take <id>` or `docs(plan): owner drop <id>`, or
+  `docs(plan): agents take <id>` or `docs(plan): agents drop <id>` (for a verdict typed in, the one of its kind). The
+  commit's file and its subject agree on who wrote the verdict: `docs(plan): agents` with `"by": "agents"`,
+  `docs(plan): owner` with no `by`. A `by` added or removed by hand while the verdict stayed is refused too. An entry with `"by": "agents"` is refused when it is a feature, when the history cannot be read whole (`ownerRuledBefore` answers null), when the history of `HEAD` or the base ever gave it a verdict with no `by` (`ownerRuledBefore`), whatever the commit subjects say, and when it sets, removes or adds statements. Of two such commits, one made on top of the other is
   the later, whatever their dates. That commit must have written the entry's file, found in it by its id
   wherever the file was then. The entry's file now, committed or not, must agree with that version
   on the verdict and on the keys above. A merge, a move, a change of other keys (`adds`,
   `replaced_by`, `suggest`, as a take of another entry or a suggestion does) or a change that was
   put back come between without effect; a later ruling replaces an earlier one. The check does not
-  catch `plan take` run without the owner's word, a commit named `Owner: take <id>` or
-  `Agents: take <id>` written by hand, or an owner's commit amended or squashed with another change.
+  catch `plan take` run without the owner's word, a commit named `docs(plan): owner take <id>` or
+  `docs(plan): agents take <id>` written by hand, or an owner's commit amended or squashed with another change.
 
 A malformed value is a problem like any other: the check never throws on one.
 

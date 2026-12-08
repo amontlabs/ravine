@@ -120,22 +120,22 @@ verdict sets it. The word then has the meaning that decision gives it.
 - A verdict is written only by these two commands, and only when the owner said so. The one exception is an
   entry about how Ravine is built: agents decide those, as `owners-part-on-engine` says, and write
   the verdict with `plan take <id> --by agents` or `plan drop <id> --by agents`. The entry then
-  holds `"by": "agents"` beside its verdict, and the commit is named `Agents: take <id>` or
-  `Agents: drop <id>`. Only agents use `--by agents`, and only for such an entry.
+  holds `"by": "agents"` beside its verdict, and the commit is named `docs(plan): agents take <id>` or
+  `docs(plan): agents drop <id>`. Only agents use `--by agents`, and only for such an entry.
   - Agents never write a verdict on an entry the owner ruled on: one that, in any commit of the
     merged history, held a verdict with no `by`, whether it still holds it or an edit took it away.
-    `--by agents` refuses it and `plan check` refuses an `Agents:` verdict on it. The way is a new
+    `--by agents` refuses it and `plan check` refuses a `docs(plan): agents` verdict on it. The way is a new
     decision that names it in `replaces`; such a decision may be taken `--by agents`.
   - Agents never write a verdict on an entry that sets, removes or adds a principle, a property or
     a word. Those are the owner's, and a property's sentence is written by a person.
-  - Agents never decide a feature: `--by agents` refuses it and `plan check` refuses an `Agents:`
+  - Agents never decide a feature: `--by agents` refuses it and `plan check` refuses a `docs(plan): agents`
     verdict on it. A feature is the owner's to decide.
   - Agents write a verdict only where the whole history can be read. In a shallow clone, or when
-    the integration branch cannot be read, `--by agents` refuses and `plan check` refuses an
-    `Agents:` verdict it cannot verify; CI checks out the full history.
+    the integration branch cannot be read, `--by agents` refuses and `plan check` refuses a
+    `docs(plan): agents` verdict it cannot verify; CI checks out the full history.
   - The owner confirms what agents decided with the plain command: `plan take <id>` on an entry
     agents took, `plan drop <id>` on one they dropped. It removes `by` and commits
-    `Owner: take <id>` or `Owner: drop <id>`; the Workshop then shows the verdict as the
+    `docs(plan): owner take <id>` or `docs(plan): owner drop <id>`; the Workshop then shows the verdict as the
     owner's, and its History shows the confirmation.
 - An answer in an entry with no verdict is a proposal, and nobody has to follow it. When the
   owner leans towards an answer without saying yes, write it as the entry's answer and say in the
@@ -312,6 +312,6 @@ Building, or Planned; properties show as Checked or Not yet; and decisions show 
 |---|---|
 | `plan` | Prints what is next: the first entry with no verdict, the features being built, the features ready to build, and the features that wait, each with what it waits for. |
 | `plan show <id>` | Prints one entry or one statement, with what it links to and what applies to it. This is the brief for whoever works on it. With the id of a part, it prints what is next in that part. |
-| `plan take <id> [--by agents]` | Writes the owner's yes, which also confirms an entry the agents took; with `--by agents`, the agents' yes (commit `Agents: take <id>`), refused on an entry the owner ruled on and on one that sets statements. |
-| `plan drop <id> [--by agents]` | Writes the owner's no, which also confirms an entry the agents dropped; with `--by agents`, the agents' no (commit `Agents: drop <id>`), refused on an entry the owner ruled on and on one that sets, removes or adds statements. |
+| `plan take <id> [--by agents]` | Writes the owner's yes, which also confirms an entry the agents took; with `--by agents`, the agents' yes (commit `docs(plan): agents take <id>`), refused on an entry the owner ruled on and on one that sets statements. |
+| `plan drop <id> [--by agents]` | Writes the owner's no, which also confirms an entry the agents dropped; with `--by agents`, the agents' no (commit `docs(plan): agents drop <id>`), refused on an entry the owner ruled on and on one that sets, removes or adds statements. |
 | `plan check` | Checks that the plan's files fit together. The merge gate and the site's build run it. |

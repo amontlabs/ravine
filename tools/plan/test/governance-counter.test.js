@@ -68,7 +68,7 @@ test('a revert of the owner\'s take since the base still keeps an agents\' verdi
     assert.equal((await run(root, ['take', 'linux-vm-engine'])).code, 0);
     git(root, 'revert', '--no-edit', 'HEAD');
     writeJson(root, LINUX, { ...readJson(root, LINUX), verdict: 'take', by: 'agents' });
-    commit(root, 'Agents: take linux-vm-engine');
+    commit(root, 'docs(plan): agents take linux-vm-engine');
     await refused(root, 'revert then agents', 'by');
   });
 });
@@ -76,8 +76,8 @@ test('a revert of the owner\'s take since the base still keeps an agents\' verdi
 test('an answer edited under a verdict the owner wrote, in a commit named as the agents\' verdict, is refused', async () => {
   await withRepo(async (root) => {
     writeJson(root, DESIGN, { ...readJson(root, DESIGN), answer: 'Another design.' });
-    commit(root, 'Agents: take the-design');
-    await refused(root, 'Agents: subject over the owner\'s verdict', 'answer');
+    commit(root, 'docs(plan): agents take the-design');
+    await refused(root, 'docs(plan): agents subject over the owner\'s verdict', 'answer');
   });
 });
 

@@ -14,8 +14,8 @@ import { baseFiles, existsIn, findRoot, git, planFiles, ownerRuledIn, ownerTakes
 export const COMMANDS = [
   { name: '', usage: 'plan', what: 'What is next: the first entry with no verdict, the features being built, those ready to build, the features that wait and for what.' },
   { name: 'show', usage: 'plan show <id>', what: 'One entry, part or statement. An entry with what it links to and what binds it (--all: the whole product\'s decisions in full); a part with what is next in it.' },
-  { name: 'take', usage: 'plan take <id> [--by agents]', what: "The owner's yes: writes what the entry sets into the lists and commits \"Owner: take <id>\". On an entry the agents took, it is the owner's confirmation. --by agents: the agents' yes, for an entry about how Ravine is built, never on what the owner ruled or on words, principles and properties; commits \"Agents: take <id>\"." },
-  { name: 'drop', usage: 'plan drop <id> [--by agents]', what: "The owner's no: commits \"Owner: drop <id>\". On an entry the agents dropped, it is the owner's confirmation. --by agents: the agents' no, never on what the owner ruled; commits \"Agents: drop <id>\"." },
+  { name: 'take', usage: 'plan take <id> [--by agents]', what: "The owner's yes: writes what the entry sets into the lists and commits \"docs(plan): owner take <id>\". On an entry the agents took, it is the owner's confirmation. --by agents: the agents' yes, for an entry about how Ravine is built, never on what the owner ruled or on words, principles and properties; commits \"docs(plan): agents take <id>\"." },
+  { name: 'drop', usage: 'plan drop <id> [--by agents]', what: "The owner's no: commits \"docs(plan): owner drop <id>\". On an entry the agents dropped, it is the owner's confirmation. --by agents: the agents' no, never on what the owner ruled; commits \"docs(plan): agents drop <id>\"." },
   { name: 'check', usage: 'plan check', what: 'The plan holds together. The merge gate and the site\'s build run it.' },
 ];
 
@@ -379,7 +379,7 @@ function check(ctx, argv) {
 
 /**
  * `plan take <id>` and `plan drop <id>`: the pure function on the files, then the changed files
- * written and committed alone, subject `Owner: <verdict> <id>`, or `Agents: <verdict> <id>` with
+ * written and committed alone, subject `docs(plan): owner <verdict> <id>`, or `docs(plan): agents <verdict> <id>` with
  * `--by agents`.
  * @param {Context} ctx @param {string[]} argv @param {'take' | 'drop'} kind
  */
