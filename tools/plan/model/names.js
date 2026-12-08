@@ -27,14 +27,23 @@ export const PROPERTY_KINDS = Object.freeze(['safety', 'liveness', 'measured']);
 /** A property's `check`: what proves it. A property lists one or more, each once. */
 export const CHECKS = Object.freeze(['types', 'bounded exhaustive test', 'simulator', 'hostile test', 'live check', 'benchmark', 'test', 'assertion']);
 
+/** A scenario's `kind`: a normal end-to-end journey (`use`) or an adversarial/error journey (`failure`). */
+export const SCENARIO_KINDS = Object.freeze(['use', 'failure']);
+
+/** The surfaces a scenario exercises end-to-end. */
+export const SCENARIO_SURFACES = Object.freeze(['app', 'cli', 'engine', 'helper', 'guest', 'boundary']);
+
 /** Key orders of the canonical form. */
 export const WORD_KEYS = Object.freeze(['word', 'means', 'not']);
 export const PRINCIPLE_KEYS = Object.freeze(['id', 'says', 'asks', 'known_as', 'why']);
 export const PROPERTY_KEYS = Object.freeze(['id', 'says', 'kind', 'from', 'check', 'at']);
 export const DECISION_KEYS = Object.freeze(['asks', 'answer', 'needs', 'replaces', 'sets', 'removes', 'adds', 'suggest', 'suggested_in', 'verdict', 'by', 'replaced_by']);
-export const FEATURE_KEYS = Object.freeze(['name', 'what', 'needs', 'sets', 'removes', 'adds', 'keeps', 'surfaces', 'suggest', 'suggested_in', 'verdict', 'by', 'started', 'built']);
+export const FEATURE_KEYS = Object.freeze(['name', 'what', 'needs', 'sets', 'removes', 'adds', 'keeps', 'surfaces', 'scenarios', 'suggest', 'suggested_in', 'verdict', 'by', 'started', 'built']);
 export const SUGGEST_KEYS = Object.freeze(['verdict', 'why']);
 export const SURFACES_KEYS = Object.freeze(['app', 'cli']);
+export const CLAUSE_KEYS = Object.freeze(['id', 'check']);
+export const SCENARIO_KEYS = Object.freeze(['id', 'kind', 'surfaces', 'given', 'when', 'contrast', 'then', 'at']);
+export const STAGE_SCENARIO_KEYS = Object.freeze(['id', 'stage', 'kind', 'surfaces', 'covers', 'given', 'when', 'contrast', 'then', 'at']);
 export const PART_KEYS = Object.freeze(['id', 'title', 'line']);
 export const ORDER_KEYS = Object.freeze(['stages']);
 export const STAGE_KEYS = Object.freeze(['id', 'title', 'line', 'entries']);
@@ -46,6 +55,9 @@ export const REQUIRED_KEYS = Object.freeze({
   property: Object.freeze(['id', 'says', 'kind', 'check']),
   decision: Object.freeze(['asks']),
   feature: Object.freeze(['name', 'what']),
+  clause: Object.freeze(['id', 'check']),
+  scenario: Object.freeze(['id', 'kind', 'surfaces', 'given', 'when', 'then']),
+  stageScenario: Object.freeze(['id', 'stage', 'kind', 'surfaces', 'covers', 'given', 'when', 'then']),
 });
 
 /**
@@ -77,4 +89,21 @@ export function isDate(text) {
   const date = new Date(0);
   date.setUTCFullYear(y, m - 1, d);
   return date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
+}
+
+/**
+ * Splits an `at` reference into its repository file path and optional test name (`<file>` or `<file>::<test>`).
+ * Returns `{ path, test }` (`test: null` when no `::`) or `{ error }` when malformed.
+ * @param {string} ref
+ * @returns {{ path: string, test: string | null } | { error: string }}
+ */
+export function parseAt(ref) {
+  const first = ref.indexOf('::');
+  if (first === -1) return { path: ref, test: null };
+  const path = ref.slice(0, first);
+  const rest = ref.slice(first + 2);
+  if (path.trim() === '') return { error: 'has an empty file path before "::"' };
+  if (rest.includes('::')) return { error: 'has more than one "::"' };
+  if (rest.trim() === '') return { error: 'has an empty test name after "::"' };
+  return { path, test: rest };
 }

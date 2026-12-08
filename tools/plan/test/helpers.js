@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  canonicalDecision, canonicalFeature, canonicalOrder, canonicalPart, canonicalPrinciple, canonicalProperty, canonicalText, canonicalWord,
+  canonicalDecision, canonicalFeature, canonicalOrder, canonicalPart, canonicalPrinciple, canonicalProperty, canonicalStageScenario, canonicalText, canonicalWord,
 } from '../model/canonical.js';
 import { loadDir } from '../read/index.js';
 
@@ -31,6 +31,7 @@ export function canonicalFile(name) {
   if (name === 'order.json') return canonicalOrder;
   if (name === 'words.json') return each(canonicalWord);
   if (name === 'principles.json') return each(canonicalPrinciple);
+  if (name === 'scenarios.json') return each(canonicalStageScenario);
   if (/^(?:[^/]+\/)?properties\.json$/.test(name)) return each(canonicalProperty);
   if (/^(?:[^/]+\/)?decisions\/[^/]+\.json$/.test(name)) return canonicalDecision;
   if (/^[^/]+\/features\/[^/]+\.json$/.test(name)) return canonicalFeature;

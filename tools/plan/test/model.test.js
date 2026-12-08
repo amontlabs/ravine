@@ -4,9 +4,9 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as model from '../model/index.js';
 import {
-  CHECKS, DECISION_KEYS, DECISION_STATUSES, ENTRY_KINDS, FEATURE_KEYS, FEATURE_STATUSES, ID_PATTERN, PROPERTY_KINDS, STATEMENT_KINDS, VERDICTS,
-  canonicalDecision, canonicalFeature, canonicalOrder, canonicalPart, canonicalProperty, canonicalSetItem, canonicalText, canonicalWord,
-  entryStatus, isDate, isDone, listKind, replacedBy, waitingFor, wordId,
+  CHECKS, DECISION_KEYS, DECISION_STATUSES, ENTRY_KINDS, FEATURE_KEYS, FEATURE_STATUSES, ID_PATTERN, PROPERTY_KINDS, SCENARIO_KINDS, SCENARIO_SURFACES, STATEMENT_KINDS, VERDICTS,
+  canonicalDecision, canonicalFeature, canonicalOrder, canonicalPart, canonicalProperty, canonicalScenario, canonicalSetItem, canonicalStageScenario, canonicalText, canonicalWord,
+  entryStatus, isDate, isDone, listKind, parseAt, replacedBy, waitingFor, wordId,
 } from '../model/index.js';
 import { basePlan, canonicalFile } from './helpers.js';
 
@@ -16,6 +16,8 @@ test('the names of the model', () => {
   assert.deepEqual(STATEMENT_KINDS, ['word', 'principle', 'property']);
   assert.deepEqual(PROPERTY_KINDS, ['safety', 'liveness', 'measured']);
   assert.deepEqual(CHECKS, ['types', 'bounded exhaustive test', 'simulator', 'hostile test', 'live check', 'benchmark', 'test', 'assertion']);
+  assert.deepEqual(SCENARIO_KINDS, ['use', 'failure']);
+  assert.deepEqual(SCENARIO_SURFACES, ['app', 'cli', 'engine', 'helper', 'guest', 'boundary']);
   for (const id of ['a', '0', 'linux-vm-engine', 'a'.repeat(63)]) assert.match(id, ID_PATTERN);
   for (const id of ['', '-a', 'A', 'a_b', 'a b', 'a'.repeat(64), 'a/b']) assert.doesNotMatch(id, ID_PATTERN);
   // Nothing of the old model or of GitHub is left.
@@ -147,6 +149,16 @@ test('canonical form: key order of each kind, two spaces, final newline', () => 
   assert.deepEqual(Object.keys(canonicalDecision({ verdict: 'take', adds: ['a'], replaces: ['r'], needs: ['n'], answer: 'A', asks: 'Q' })), ['asks', 'answer', 'needs', 'replaces', 'adds', 'verdict']);
   assert.deepEqual(Object.keys(canonicalDecision({ removes: ['x'], sets: [], replaces: ['r'], asks: 'Q' })), ['asks', 'replaces', 'sets', 'removes']);
   assert.deepEqual(FEATURE_KEYS.at(-1), 'built');
+  const scenario = canonicalScenario({ at: 'a.zig::t', then: [{ check: 'C', id: 'c1' }], contrast: 'K', when: 'W', given: 'G', surfaces: ['cli'], kind: 'failure', id: 's1' });
+  assert.deepEqual(Object.keys(scenario), ['id', 'kind', 'surfaces', 'given', 'when', 'contrast', 'then', 'at']);
+  assert.deepEqual(Object.keys(scenario.then[0]), ['id', 'check']);
+  const stageScenario = canonicalStageScenario({ at: 'a.zig::t', then: [{ check: 'C', id: 'c1' }], when: 'W', given: 'G', covers: ['start-computer'], surfaces: ['cli'], kind: 'use', stage: 'app', id: 'j1' });
+  assert.deepEqual(Object.keys(stageScenario), ['id', 'stage', 'kind', 'surfaces', 'covers', 'given', 'when', 'then', 'at']);
+  assert.deepEqual(parseAt('engine/test/a.zig'), { path: 'engine/test/a.zig', test: null });
+  assert.deepEqual(parseAt('engine/test/a.zig::my test'), { path: 'engine/test/a.zig', test: 'my test' });
+  assert.ok('error' in parseAt('::my test'));
+  assert.ok('error' in parseAt('engine/test/a.zig::'));
+  assert.ok('error' in parseAt('engine/test/a.zig::a::b'));
 });
 
 test('canonical form of a sets item: in, then the keys of the kind its list holds', () => {

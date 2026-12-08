@@ -6,11 +6,11 @@
 // A problem, error or note, is { file, field, message, fix }. `field` is `-` for the whole file.
 
 import {
-  CHECKS, DECISION_KEYS, FEATURE_KEYS, ID_PATTERN, ORDER_KEYS, PART_KEYS, PRINCIPLE_KEYS, PROPERTY_KEYS, PROPERTY_KINDS,
-  REQUIRED_KEYS, STAGE_KEYS, SUGGEST_KEYS, SURFACES_KEYS, VERDICTS, BYS, WORD_KEYS, isDate, listKind, wordId,
+  CHECKS, CLAUSE_KEYS, DECISION_KEYS, FEATURE_KEYS, ID_PATTERN, ORDER_KEYS, PART_KEYS, PRINCIPLE_KEYS, PROPERTY_KEYS, PROPERTY_KINDS,
+  REQUIRED_KEYS, SCENARIO_KEYS, SCENARIO_KINDS, SCENARIO_SURFACES, STAGE_KEYS, STAGE_SCENARIO_KEYS, SUGGEST_KEYS, SURFACES_KEYS, VERDICTS, BYS, WORD_KEYS, isDate, listKind, parseAt, wordId,
 } from '../model/names.js';
 import {
-  canonicalDecision, canonicalFeature, canonicalOrder, canonicalPart, canonicalPrinciple, canonicalProperty, canonicalText, canonicalWord,
+  canonicalDecision, canonicalFeature, canonicalOrder, canonicalPart, canonicalPrinciple, canonicalProperty, canonicalStageScenario, canonicalText, canonicalWord,
 } from '../model/canonical.js';
 import { isDone } from '../model/status.js';
 import { isHidden } from '../read/index.js';
@@ -39,7 +39,7 @@ function badPath(path) {
 }
 
 /** The files at the root of `plan/` that are not entries. */
-const ROOT_FILES = new Set(['README.md', 'PRODUCT.md', 'parts.json', 'order.json', 'words.json', 'principles.json', 'properties.json']);
+const ROOT_FILES = new Set(['README.md', 'PRODUCT.md', 'parts.json', 'order.json', 'words.json', 'principles.json', 'properties.json', 'scenarios.json']);
 const LISTS = ['parts.json', 'order.json', 'words.json', 'principles.json'];
 /** `decisions/<id>.json|md` at the root, `<part>/decisions/…` or `<part>/features/…` in a part. */
 const ENTRY_FILE = /^(?:([^/]+)\/)?(decisions|features)\/([^/]+)\.(json|md)$/;
@@ -54,6 +54,7 @@ function canonicalOf(name) {
   if (name === 'order.json') return canonicalOrder;
   if (name === 'words.json') return each(canonicalWord);
   if (name === 'principles.json') return each(canonicalPrinciple);
+  if (name === 'scenarios.json') return each(canonicalStageScenario);
   if (/^(?:[^/]+\/)?properties\.json$/.test(name)) return each(canonicalProperty);
   if (/(?:^|\/)decisions\/[^/]+\.json$/.test(name)) return canonicalDecision;
   return canonicalFeature;
@@ -70,10 +71,10 @@ const idField = (kind) => (kind === 'word' ? 'word' : 'id');
 /**
  * Rules 1 to 10 on a tree of files.
  * @param {Map<string, string>} files the files of `plan/`, by path relative to it
- * @param {{ exists?: (path: string) => boolean }} [options] `exists` says whether a repository path exists (rule 9's file test)
+ * @param {{ exists?: (path: string) => boolean, strictContracts?: boolean }} [options] `exists` says whether a repository path exists (rule 9's file test); `strictContracts` enforces built-feature scenarios and kept-property proof regardless of whether `feature-contracts-and-scenarios` is taken
  * @returns {{ errors: Problem[], notes: Problem[] }}
  */
-export function checkFiles(files, { exists } = {}) {
+export function checkFiles(files, { exists, strictContracts: forceStrictContracts = false } = {}) {
   /** @type {Problem[]} */
   const errors = [];
   /** @type {Problem[]} */
@@ -484,6 +485,8 @@ export function checkFiles(files, { exists } = {}) {
   // Rule 8: order.json.
   const orderFile = 'plan/order.json';
   const order = json.get('order.json');
+  /** @type {Set<string>} */
+  const stageIds = new Set();
   if (order !== undefined) {
     /** @type {Map<string, number>} position of each entry, from 1 across the flattened order */
     const position = new Map();
@@ -492,7 +495,6 @@ export function checkFiles(files, { exists } = {}) {
       unknownKeys(orderFile, '', order, ORDER_KEYS);
       if (!Array.isArray(order.stages)) add(orderFile, 'stages', 'not a list', 'write a list of { id, title, line, entries }');
       else {
-        const stageIds = new Set();
         let count = 0;
         order.stages.forEach((stage, index) => {
           const field = `stages[${index}]`;
@@ -528,8 +530,85 @@ export function checkFiles(files, { exists } = {}) {
     }
   }
 
+  // Scenarios: feature `scenarios` and optional root `plan/scenarios.json`.
+  /** @type {Map<string, string>} global uniqueness of scenario ids across features and stage scenarios */
+  const scenarioOwners = new Map();
+  /** @type {[string, string, string, boolean][]} file, field, ref, requireTest */
+  const atRefs = [];
+
+  /** @param {string} file @param {string} field @param {unknown} scenario @param {boolean} isStage */
+  function checkScenario(file, field, scenario, isStage) {
+    if (!isObject(scenario)) return add(file, field, 'not an object', 'write a scenario as an object');
+    unknownKeys(file, field, scenario, isStage ? STAGE_SCENARIO_KEYS : SCENARIO_KEYS);
+    present(file, field, scenario, isStage ? REQUIRED_KEYS.stageScenario : REQUIRED_KEYS.scenario);
+    for (const key of ['id', 'kind', 'given', 'when', 'contrast', 'at', ...(isStage ? ['stage'] : [])]) {
+      textKey(file, field, scenario, key);
+    }
+    if (typeof scenario.id === 'string' && scenario.id !== '') {
+      if (!ID_PATTERN.test(scenario.id)) add(file, at(field, 'id'), `"${scenario.id}" is not an id`, 'use lowercase letters, digits and dashes');
+      else if (scenarioOwners.has(scenario.id)) add(file, at(field, 'id'), `the scenario id "${scenario.id}" is also ${scenarioOwners.get(scenario.id)}`, 'give each scenario its own id');
+      else scenarioOwners.set(scenario.id, `${file} ${field}`);
+    }
+    if (Object.hasOwn(scenario, 'kind') && !isEmpty(scenario.kind) && !SCENARIO_KINDS.includes(scenario.kind)) {
+      add(file, at(field, 'kind'), `"${shown(scenario.kind)}" is not a scenario kind`, `write one of ${SCENARIO_KINDS.join(', ')}`);
+    }
+    if (scenario.kind === 'failure' && (!Object.hasOwn(scenario, 'contrast') || isEmpty(scenario.contrast))) {
+      add(file, at(field, 'contrast'), 'a failure scenario must name its contrast', 'write contrast: the matching permitted or healthy case proving this check is not vacuous');
+    }
+    for (const surface of textList(file, at(field, 'surfaces'), scenario.surfaces, 'surfaces')) {
+      if (!SCENARIO_SURFACES.includes(surface)) add(file, at(field, 'surfaces'), `"${surface}" is not a surface`, `write one or more of ${SCENARIO_SURFACES.join(', ')}`);
+    }
+    if (isStage) {
+      if (typeof scenario.stage === 'string' && scenario.stage !== '' && stageIds.size && !stageIds.has(scenario.stage)) {
+        add(file, at(field, 'stage'), `"${scenario.stage}" is not a stage`, 'name a stage of order.json');
+      }
+      for (const covered of textList(file, at(field, 'covers'), scenario.covers, 'feature ids')) {
+        const target = entries.get(covered);
+        if (!target || target.kind !== 'feature') add(file, at(field, 'covers'), `"${covered}" is not a feature`, 'name a feature of the plan');
+      }
+    }
+    if (Object.hasOwn(scenario, 'then') && !isEmpty(scenario.then)) {
+      if (!Array.isArray(scenario.then)) add(file, at(field, 'then'), 'not a list', 'write a list of { id, check }');
+      else {
+        const clauseIds = new Set();
+        scenario.then.forEach((clause, cIndex) => {
+          const cField = `${at(field, 'then')}[${cIndex}]`;
+          if (!isObject(clause)) return add(file, cField, 'not an object', 'write { id, check }');
+          unknownKeys(file, cField, clause, CLAUSE_KEYS);
+          present(file, cField, clause, REQUIRED_KEYS.clause);
+          textKey(file, cField, clause, 'id');
+          textKey(file, cField, clause, 'check');
+          if (typeof clause.id === 'string' && clause.id !== '') {
+            if (!ID_PATTERN.test(clause.id)) add(file, at(cField, 'id'), `"${clause.id}" is not an id`, 'use lowercase letters, digits and dashes');
+            else if (clauseIds.has(clause.id)) add(file, at(cField, 'id'), `"${clause.id}" appears twice`, 'give each clause in a scenario its own id');
+            clauseIds.add(clause.id);
+          }
+        });
+      }
+    }
+    if (isText(scenario.at)) atRefs.push([file, at(field, 'at'), scenario.at, true]);
+  }
+
+  for (const entry of entries.values()) {
+    if (entry.kind !== 'feature' || !Object.hasOwn(entry, 'scenarios') || isEmpty(entry.scenarios)) continue;
+    if (!Array.isArray(entry.scenarios)) add(entry.file, 'scenarios', 'not a list', 'write a list of scenarios');
+    else entry.scenarios.forEach((scenario, index) => checkScenario(entry.file, `scenarios[${index}]`, scenario, false));
+  }
+
+  const stageScenarios = json.get('scenarios.json');
+  if (stageScenarios !== undefined) {
+    const scenariosFile = 'plan/scenarios.json';
+    if (!Array.isArray(stageScenarios)) add(scenariosFile, '-', 'not an array', 'write an array of stage scenarios');
+    else stageScenarios.forEach((scenario, index) => checkScenario(scenariosFile, `[${index}]`, scenario, true));
+  }
+
   // Rule 9: started, built, and the files of every at. A build starts on a taken feature whose
   // needs are all done; `built` does not need `started`.
+  const contractDecision = entries.get('feature-contracts-and-scenarios');
+  const contractTaken = contractDecision?.kind === 'decision' && contractDecision.verdict === 'take' && !replacedBy.has('feature-contracts-and-scenarios');
+  const strictContracts = Boolean(forceStrictContracts || contractTaken);
+  const contractProposed = Boolean(contractDecision && !contractTaken && contractDecision.verdict !== 'drop');
+
   for (const entry of entries.values()) {
     if (entry.kind !== 'feature' || !Object.hasOwn(entry, 'started')) continue;
     if (entry.verdict !== 'take') add(entry.file, 'started', 'started without the verdict take', 'take the feature first, or remove started');
@@ -546,19 +625,73 @@ export function checkFiles(files, { exists } = {}) {
       const statement = statementById.get(id);
       if (statement?.kind === 'property' && !Object.hasOwn(statement.value, 'at')) add(statement.file, at(statement.field, 'at'), `the property "${id}" of the built feature "${entry.id}" has no at`, 'name the files of its checks in at');
     }
+    if (Array.isArray(entry.keeps)) for (const id of entry.keeps) {
+      const statement = statementById.get(id);
+      if (statement?.kind === 'property' && !Object.hasOwn(statement.value, 'at')) {
+        const problem = {
+          file: statement.file,
+          field: at(statement.field, 'at'),
+          message: `the kept property "${id}" of the built feature "${entry.id}" has no at`,
+          fix: 'name the files or tests proving it in at',
+        };
+        if (strictContracts) errors.push(problem);
+        else if (contractProposed) notes.push(problem);
+      }
+    }
+    if (Array.isArray(entry.scenarios)) {
+      const items = entry.scenarios.filter(isObject);
+      if (!items.some((s) => s.kind === 'use')) add(entry.file, 'scenarios', `built feature "${entry.id}" has no use scenario`, 'add a scenario with kind "use" that proves the feature works end-to-end');
+      if (!items.some((s) => s.kind === 'failure')) add(entry.file, 'scenarios', `built feature "${entry.id}" has no failure scenario`, 'add a scenario with kind "failure" and contrast that proves the boundary or error path');
+      entry.scenarios.forEach((scenario, index) => {
+        if (isObject(scenario) && !isText(scenario.at)) {
+          add(entry.file, `scenarios[${index}].at`, `the scenario "${shown(scenario.id)}" of the built feature "${entry.id}" has no at`, 'name the test proving this scenario in at as <repo-file>::<test-name>');
+        }
+      });
+    } else if (!Object.hasOwn(entry, 'scenarios')) {
+      const problem = {
+        file: entry.file,
+        field: 'scenarios',
+        message: `built feature "${entry.id}" has no scenarios`,
+        fix: 'add scenarios (at least one use and one failure with contrast and at) covering this feature end-to-end',
+      };
+      if (strictContracts) errors.push(problem);
+      else if (contractProposed) notes.push(problem);
+    }
   }
+  if (Array.isArray(stageScenarios)) {
+    stageScenarios.forEach((scenario, index) => {
+      if (!isObject(scenario) || !Array.isArray(scenario.covers) || !scenario.covers.length) return;
+      const allBuilt = scenario.covers.every((cid) => typeof cid === 'string' && entries.get(cid)?.kind === 'feature' && Object.hasOwn(entries.get(cid), 'built'));
+      if (allBuilt && !isText(scenario.at)) {
+        add('plan/scenarios.json', `[${index}].at`, `the stage scenario "${shown(scenario.id)}" covers all built features and has no at`, 'name the test proving this stage journey in at as <repo-file>::<test-name>');
+      }
+    });
+  }
+
   /** @type {[string, string, unknown][]} file, field, the at */
   const ats = statements.filter((s) => s.kind === 'property').map((s) => [s.file, at(s.field, 'at'), s.value.at]);
   for (const entry of entries.values()) {
     if (Array.isArray(entry.sets)) entry.sets.forEach((item, index) => { if (isObject(item) && listKind(item.in) === 'property') ats.push([entry.file, `sets[${index}].at`, item.at]); });
   }
   for (const [file, field, paths] of ats) {
-    if (Array.isArray(paths)) paths.forEach((path, index) => {
-      if (!isText(path)) return;
-      const bad = badPath(path);
-      if (bad) add(file, `${field}[${index}]`, `"${path}" ${bad}`, 'name a file of the repository by its path from the top, such as engine/test/rule.zig');
-      else if (exists && !exists(path)) add(file, `${field}[${index}]`, `"${path}" is not a regular file of the repository`, 'name a file, not a directory nor a link that leads outside, by its path from the top');
+    if (Array.isArray(paths)) paths.forEach((ref, index) => {
+      if (!isText(ref)) return;
+      atRefs.push([file, `${field}[${index}]`, ref, false]);
     });
+  }
+  for (const [file, field, ref, requireTest] of atRefs) {
+    const parsed = parseAt(ref);
+    if ('error' in parsed) {
+      add(file, field, `"${ref}" ${parsed.error}`, 'name a file of the repository, optionally followed by ::<test-name>');
+      continue;
+    }
+    if (requireTest && parsed.test === null) {
+      add(file, field, `"${ref}" must name a specific test (<file>::<test-name>)`, 'append ::<test-name>, such as engine/test/acceptance/acceptance_test.zig::open mode blocks lan');
+      continue;
+    }
+    const bad = badPath(parsed.path);
+    if (bad) add(file, field, `"${ref}" ${bad}`, 'name a file of the repository by its path from the top, such as engine/test/rule.zig');
+    else if (exists && !exists(parsed.path)) add(file, field, `"${parsed.path}" is not a regular file of the repository`, 'name a file, not a directory nor a link that leads outside, by its path from the top');
   }
   if (!exists) notes.push({ file: 'plan/', field: '-', message: 'the files named by at were not looked for', fix: 'run plan check in the repository' });
 
@@ -568,7 +701,23 @@ export function checkFiles(files, { exists } = {}) {
 }
 
 /** The keys whose change, with the verdict unchanged, is an error (rule 11). */
-const ENTRY_TEXT_KEYS = ['asks', 'answer', 'name', 'what', 'replaces', 'sets', 'removes'];
+const ENTRY_TEXT_KEYS = ['asks', 'answer', 'name', 'what', 'replaces', 'sets', 'removes', 'scenarios'];
+
+/**
+ * The owner-ruled view of an entry key: for `scenarios`, `at` is stripped so builders can record
+ * or move check links after a feature is taken while keeping scenario ids, kinds, surfaces, given,
+ * when, contrast and then locked under the verdict.
+ * @param {string} key @param {unknown} value
+ */
+function ruledValue(key, value) {
+  if (key !== 'scenarios' || !Array.isArray(value)) return value;
+  return value.map((item) => {
+    if (!isObject(item)) return item;
+    const copy = { ...item };
+    delete copy.at;
+    return copy;
+  });
+}
 
 /**
  * Whether two versions of an entry file differ in what the owner rules on: the verdict, who wrote it
@@ -588,7 +737,7 @@ export function ruledKeysDiffer(before, after) {
   };
   const [a, b] = [parse(before), parse(after)];
   if (a === null || b === null) return a !== b;
-  return ['verdict', 'by', ...ENTRY_TEXT_KEYS].some((key) => JSON.stringify(a[key]) !== JSON.stringify(b[key]));
+  return ['verdict', 'by', ...ENTRY_TEXT_KEYS].some((key) => JSON.stringify(ruledValue(key, a[key])) !== JSON.stringify(ruledValue(key, b[key])));
 }
 
 /** The keys of a statement that the owner's yes covers. The others (a word's `not`, a principle's `known_as` and `why`, a property's `kind`, `from`, `check` and `at`) are edited in the list. */
@@ -727,7 +876,7 @@ export function checkChange(files, baseFiles, { ruledByOwner, ownerRuledBefore, 
     if (before.by !== value.by && !ownerRuledIt && !ruledByOwner?.(id, file, value.verdict)) {
       errors.push({ file, field: 'by', message: `"${id}" changed its by while its verdict stayed ${shown(before.verdict)}`, fix: 'undo the change: who wrote a verdict is written with it, by plan take or plan drop' });
     }
-    const changed = ENTRY_TEXT_KEYS.filter((key) => JSON.stringify(before[key]) !== JSON.stringify(value[key]));
+    const changed = ENTRY_TEXT_KEYS.filter((key) => JSON.stringify(ruledValue(key, before[key])) !== JSON.stringify(ruledValue(key, value[key])));
     if (changed.length && ruledByOwner?.(id, file)) continue;
     for (const key of changed) {
       errors.push({ file, field: key, message: `"${id}" changed its ${key} while its verdict stayed ${shown(before.verdict)}`, fix: 'remove the verdict, so the owner rules on the new text, or undo the change' });
