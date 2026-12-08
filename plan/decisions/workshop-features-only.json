@@ -5,5 +5,6 @@
     "workshop-single-view",
     "workshop-property-words"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "workshop-features-only-v2"
 }
