@@ -4,5 +4,6 @@
   "needs": [
     "hold-limit",
     "hold-sentence"
-  ]
+  ],
+  "verdict": "take"
 }
