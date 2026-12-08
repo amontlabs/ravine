@@ -371,9 +371,43 @@ pub const Request = struct {
             !r.fields.ws_header_invalid;
     }
 
-    /// Copies every comma-separated `Sec-WebSocket-Protocol` token offered by `r` into `out`,
-    /// separated by `'\n'`. Returns null if an offered protocol is empty/non-token or exceeds `out`.
-    pub fn copyOfferedWebSocketProtocols(r: *const Request, head: []const u8, out: []u8) ?[]const u8 {
+    /// Validated `Sec-WebSocket-Protocol` tokens offered by a request, joined by `'\n'`.
+    pub const OfferedProtocols = struct {
+        buf: []u8 = &.{},
+        len: usize = 0,
+
+        pub fn items(p: OfferedProtocols) []const u8 {
+            return p.buf[0..p.len];
+        }
+
+        pub fn deinit(p: *OfferedProtocols, gpa: std.mem.Allocator) void {
+            if (p.buf.len > 0) {
+                std.crypto.secureZero(u8, p.buf);
+                gpa.free(p.buf);
+            }
+            p.* = .{};
+        }
+    };
+
+    /// Copies every comma-separated `Sec-WebSocket-Protocol` token offered by `r`, bounded only
+    /// by `head_max`, and checks RFC 6455 section 4.1 token validity and uniqueness. Allocates
+    /// nothing when no `Sec-WebSocket-Protocol` header is present.
+    pub fn copyOfferedWebSocketProtocols(r: *const Request, gpa: std.mem.Allocator, head: []const u8) error{ Invalid, OutOfMemory }!OfferedProtocols {
+        var total: usize = 0;
+        var count: usize = 0;
+        for (r.headers()) |h| {
+            if (!eqlIgnoreCase(h.name.of(head), "sec-websocket-protocol")) continue;
+            count += 1;
+            total += h.value.len() + 1;
+        }
+        if (count == 0) return .{};
+        const out = try gpa.alloc(u8, total);
+        errdefer {
+            std.crypto.secureZero(u8, out);
+            gpa.free(out);
+        }
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(gpa);
         var n: usize = 0;
         for (r.headers()) |h| {
             if (!eqlIgnoreCase(h.name.of(head), "sec-websocket-protocol")) continue;
@@ -381,20 +415,20 @@ pub const Request = struct {
             var any = false;
             while (it.next()) |raw| {
                 const tok = std.mem.trim(u8, raw, " \t");
-                if (!isToken(tok)) return null;
+                if (!isToken(tok)) return error.Invalid;
+                const gop = try seen.getOrPut(gpa, tok);
+                if (gop.found_existing) return error.Invalid;
                 any = true;
                 if (n > 0) {
-                    if (n >= out.len) return null;
                     out[n] = '\n';
                     n += 1;
                 }
-                if (n + tok.len > out.len) return null;
                 @memcpy(out[n..][0..tok.len], tok);
                 n += tok.len;
             }
-            if (!any) return null;
+            if (!any) return error.Invalid;
         }
-        return out[0..n];
+        return .{ .buf = out, .len = n };
     }
 
     /// Reads a request head, `head`, which ends with its empty line. `host` and `port` are those
@@ -927,17 +961,29 @@ test "websocket upgrade requires GET, Upgrade: websocket and a Connection upgrad
         try testing.expect(!resp.matchesWebSocketKey(raw, "AAAAAAAAAAAAAAAAAAAAAA=="));
         try testing.expect(resp.matchesWebSocketProtocol(raw, ""));
     }
-    // Subprotocol negotiation: response may only select a token the client offered.
+    // Subprotocol negotiation: response may only select a token the client offered, duplicate
+    // offers are rejected (RFC 6455 section 4.1), and long (>512 B) offers within head_max work.
     const req_proto = "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, superchat\r\n\r\n";
     const parsed_proto = try parseReq(req_proto);
-    var pbuf: [128]u8 = undefined;
-    const offered = parsed_proto.copyOfferedWebSocketProtocols(req_proto, &pbuf) orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings("chat\nsuperchat", offered);
+    var offered = try parsed_proto.copyOfferedWebSocketProtocols(testing.allocator, req_proto);
+    defer offered.deinit(testing.allocator);
+    try testing.expectEqualStrings("chat\nsuperchat", offered.items());
     var sel_ok: Response = undefined;
     const sel_ok_raw = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nSec-WebSocket-Protocol: superchat\r\n\r\n";
     try sel_ok.parse(sel_ok_raw);
     try testing.expect(sel_ok.isWebSocketUpgrade());
-    try testing.expect(sel_ok.matchesWebSocketProtocol(sel_ok_raw, offered));
+    try testing.expect(sel_ok.matchesWebSocketProtocol(sel_ok_raw, offered.items()));
     try testing.expect(!sel_ok.matchesWebSocketProtocol(sel_ok_raw, ""));
     try testing.expect(!sel_ok.matchesWebSocketProtocol(sel_ok_raw, "other"));
+
+    const dup_proto = "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, chat\r\n\r\n";
+    const parsed_dup = try parseReq(dup_proto);
+    try testing.expectError(error.Invalid, parsed_dup.copyOfferedWebSocketProtocols(testing.allocator, dup_proto));
+
+    const long_tok: [600]u8 = @splat('p');
+    const long_proto = "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: " ++ long_tok ++ "\r\n\r\n";
+    const parsed_long = try parseReq(long_proto);
+    var long_offered = try parsed_long.copyOfferedWebSocketProtocols(testing.allocator, long_proto);
+    defer long_offered.deinit(testing.allocator);
+    try testing.expectEqualStrings(&long_tok, long_offered.items());
 }

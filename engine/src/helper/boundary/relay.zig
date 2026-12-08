@@ -1521,8 +1521,8 @@ const Exchange = struct {
         const upgrade = request.isWebSocketUpgrade(head);
         var ws_key_buf: [24]u8 = undefined;
         var ws_key: ?[]const u8 = null;
-        var ws_proto_buf: [512]u8 = undefined;
-        var ws_offered_protos: ?[]const u8 = null;
+        var ws_offered_protos: ?http1.Request.OfferedProtocols = null;
+        defer if (ws_offered_protos) |*p| p.deinit(self.gpa);
         if (upgrade) {
             if (request.fields.sec_websocket_key) |k| {
                 const kb = k.of(head);
@@ -1531,7 +1531,7 @@ const Exchange = struct {
                     ws_key = &ws_key_buf;
                 }
             }
-            ws_offered_protos = request.copyOfferedWebSocketProtocols(head, &ws_proto_buf);
+            ws_offered_protos = request.copyOfferedWebSocketProtocols(self.gpa, head) catch null;
         }
         // Refuse any WebSocket upgrade attempt on a limited model host, even an incomplete one,
         // before it reaches the provider.
@@ -1678,7 +1678,7 @@ const Exchange = struct {
                 const reply_head = self.ubuf[0..reply_head_len];
                 if (!upgrade or early_reply or !response.isWebSocketUpgrade() or
                     !response.matchesWebSocketKey(reply_head, key) or
-                    !response.matchesWebSocketProtocol(reply_head, offered))
+                    !response.matchesWebSocketProtocol(reply_head, offered.items()))
                 {
                     // A switch the boundary did not ask for, an early 101 before the request body
                     // finished, or a 101 that does not confirm the WebSocket handshake: what
@@ -3499,13 +3499,14 @@ test "a 101 reply that does not confirm WebSocket upgrade is cut instead of rela
         try testing.expect(std.mem.find(u8, try hm.lines(), "\"why\":\"websocket-not-read-before-sending\"") != null);
     }
 
-    // Case 7: Valid RFC 6455 handshake with negotiated subprotocol confirmed by matching 101 relays frames.
+    // Case 7: Valid RFC 6455 handshake with >512B subprotocol offer confirmed by matching 101 relays frames.
     {
         const t = try TestConn.open(h, "api.example.com");
         defer t.close();
         var hb: [4096]u8 = undefined;
         var pb: [4096]u8 = undefined;
-        try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, realtime\r\n\r\n");
+        const long_offer: [600]u8 = @splat('p');
+        try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: " ++ long_offer ++ ", realtime\r\n\r\n");
         try testing.expect((try t.host.message(&hb)).len > 0);
         try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nSec-WebSocket-Protocol: realtime\r\n\r\n");
         const reply = try t.program.readSome(&pb);
@@ -3514,6 +3515,18 @@ test "a 101 reply that does not confirm WebSocket upgrade is cut instead of rela
         try t.host.write(&.{ 0x81, 0x02, 'h', 'i' });
         const frame = try t.program.readSome(&pb);
         try testing.expectEqualStrings(&[_]u8{ 0x81, 0x02, 'h', 'i' }, pb[0..frame]);
+    }
+
+    // Case 8: Duplicate Sec-WebSocket-Protocol offers in request are rejected (RFC 6455 section 4.1).
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var hb: [4096]u8 = undefined;
+        var pb: [4096]u8 = undefined;
+        try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, chat\r\n\r\n");
+        try testing.expect((try t.host.message(&hb)).len > 0);
+        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nSec-WebSocket-Protocol: chat\r\n\r\n");
+        try testing.expectEqual(@as(usize, 0), (try t.program.message(&pb)).len);
     }
 }
 
