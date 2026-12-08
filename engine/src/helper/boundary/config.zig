@@ -29,6 +29,9 @@ const File = struct {
     mode: NetworkMode = .open,
     allow: []const []const u8 = &.{},
     read: []const []const u8 = &.{},
+    /// Hosts whose read requests are held to a model provider's rules (a foreign credential
+    /// refused, a whole request parsed before it goes on). Never a reason to reach or read a
+    /// host: `allow` and `read` decide that.
     model_hosts: []const []const u8 = &.{},
     resolve: []const struct { host: []const u8, address: []const u8 } = &.{},
     roots: []const u8,
@@ -89,7 +92,8 @@ pub const Config = struct {
         return false;
     }
 
-    /// Whether a secret of this computer may go to `host`: such a host is always read.
+    /// Whether a secret of this computer may go to `host`. It is swapped in only when the host
+    /// is also read: attaching a secret never turns reading on.
     pub fn hostGetsSecret(self: *const Config, host: []const u8) bool {
         for (self.secrets) |s| {
             if (!self.holds(s)) continue;
@@ -98,8 +102,11 @@ pub const Config = struct {
         return false;
     }
 
+    /// Whether the boundary ends the encrypted connection to `host`: only a host explicitly
+    /// marked read, in every mode (`ending-the-encrypted-connection-v3`). Neither a model host
+    /// nor a host an attached secret goes to is read unless it is marked read.
     pub fn isRead(self: *const Config, host: []const u8) bool {
-        return inList(self.read, host) or inList(self.model_hosts, host) or self.hostGetsSecret(host);
+        return inList(self.read, host);
     }
 
     pub fn addressOf(self: *const Config, host: []const u8) ?net.Address {
@@ -185,7 +192,9 @@ test "a configuration is read, with its secrets' places" {
     try std.testing.expectEqual(match.Mode.whole, cfg.removal);
     try std.testing.expectEqual(@as(usize, 6), cfg.secrets[0].places.len);
     try std.testing.expectEqualStrings("x-api-key", cfg.secrets[0].places[0].header);
-    try std.testing.expect(cfg.isRead("api.anthropic.com") and cfg.isRead("registry.npmjs.org") and !cfg.isRead("github.com"));
+    // Only the host marked read is read: neither a model host nor a host a secret goes to is.
+    try std.testing.expect(cfg.isRead("registry.npmjs.org") and !cfg.isRead("github.com"));
+    try std.testing.expect(cfg.hostGetsSecret("api.anthropic.com") and !cfg.isRead("api.anthropic.com"));
     try std.testing.expectEqual(@as(u16, 9443), cfg.addressOf("API.anthropic.com").?.port);
     try std.testing.expectError(error.BadConfig, parse(std.testing.allocator, "{\"computer\":1}"));
     try std.testing.expectError(error.BadPlace, parse(std.testing.allocator, "{\"computer\":\"c\",\"roots\":\"r\",\"secrets\":[{\"name\":\"n\",\"computer\":\"c\",\"placeholder\":\"p\",\"places\":[\"body\"]}]}"));
