@@ -1777,38 +1777,69 @@ fn launchdStarted(b: *Bench, f: *Fake) !void {
     try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
 }
 
-test "a narrowing that fails before its lease is written cuts gvproxy, and no gvproxy runs on that lease until a newer one is written" {
+/// Waits up to `ms` for the fake helper to have been asked to stop, and to be down.
+fn stoppedWithin(f: *Fake, ms: u32) bool {
+    var waited: u32 = 0;
+    while (waited < ms) : (waited += 5) {
+        if (f.asked(.stop) >= 1 and !f.isUp()) return true;
+        sys.sleepMs(5);
+    }
+    return false;
+}
+
+/// Lets nothing new be written in computer `id`'s folder, or everything again.
+fn lockFolder(b: *Bench, id: u64, locked: bool) !void {
+    var dir_buf: sys.PathBuf = undefined;
+    try sys.chmod(try computerDir(&dir_buf, b.tmp.path(), id), if (locked) 0o500 else 0o700);
+}
+
+test "a narrowing whose lease is not written is applied by the running helper all the same, and asked again until its lease is" {
     if (!sys.is_darwin) return error.SkipZigTest;
     var b: Bench = undefined;
     var f: Fake = undefined;
     try launchdStarted(&b, &f);
     defer b.deinit();
     defer f.stop();
-    var dir_buf: sys.PathBuf = undefined;
-    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
-    var lease_buf: sys.PathBuf = undefined;
-    const lease_path = try sys.pathZ(&lease_buf, "{s}/{s}", .{ dir, lease_mod.file_name });
-    const good = try sys.readFileAlloc(testing.allocator, lease_path, lease_mod.encoded_max);
-    defer testing.allocator.free(good);
-    // The lease no longer reads: the narrowing fails before it is written.
-    try sys.writeFileAtomic(dir, lease_mod.file_name, "not a lease");
+    try lockFolder(&b, 1, true);
+    const unread: core.Effect = .{ .unread_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("api.anthropic.com") }, .epoch = 2, .narrowing = true } };
+    try testing.expectEqual(failed, try b.run(unread));
+    // The helper applies the narrowing, so a gvproxy it starts again takes it, not the lease's.
+    try testing.expectEqual(@as(usize, 1), f.asked(.apply_policy));
+    try testing.expectEqual(@as(u64, 2), f.policy.?.epoch);
+    try testing.expectEqual(@as(u64, 1), (try b.leaseOf(1)).policy.epoch);
+    // Nothing runs wider than asked: the helper and its gvproxy run on.
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 200));
+    try testing.expect(f.isUp());
+    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+    try testing.expect(!b.driver.leaseStale(1));
+    // Asked again once the folder takes writes: the lease holds it.
+    try lockFolder(&b, 1, false);
+    try testing.expectEqual(ok, try b.run(unread));
+    try testing.expectEqual(@as(u64, 2), (try b.leaseOf(1)).policy.epoch);
+}
+
+test "a narrowing that reaches neither its lease nor the running helper stops the helper, whose gvproxy runs on that lease no more" {
+    if (!sys.is_darwin) return error.SkipZigTest;
+    var b: Bench = undefined;
+    var f: Fake = undefined;
+    try launchdStarted(&b, &f);
+    defer b.deinit();
+    defer f.stop();
+    try lockFolder(&b, 1, true);
+    f.apply_reply = .{ .err = .{ .code = .failed } };
     const unread: core.Effect = .{ .unread_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("api.anthropic.com") }, .epoch = 2, .narrowing = true } };
     try testing.expectEqual(failed, try b.run(unread));
     try testing.expect(f.linesEnded(1, 1000) >= 1);
-    // The gvproxy started again would run on the older lease: its fresh line is ended too.
-    try testing.expect(f.linesGiven(2, 2000) >= 2);
-    try testing.expect(f.linesEnded(2, 2000) >= 2);
-    // The lease reads again, and the narrowing asked again writes it: the fence is lifted, and
-    // the next gvproxy's line is held.
-    try sys.writeFileAtomic(dir, lease_mod.file_name, good);
-    try testing.expectEqual(ok, try b.run(.{ .unread_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("api.anthropic.com") }, .epoch = 2, .narrowing = true } }));
+    try testing.expect(stoppedWithin(&f, 3000));
+    try testing.expect(b.driver.leaseStale(1));
+    // Asked again once the folder takes writes: the lease holds it, and the mark is lifted.
+    try lockFolder(&b, 1, false);
+    try testing.expectEqual(ok, try b.run(unread));
     try testing.expectEqual(@as(u64, 2), (try b.leaseOf(1)).policy.epoch);
-    const given = f.linesGiven(f.linesGiven(0, 0) + 1, 2000);
-    const ended = f.linesEnded(given, 300);
-    try testing.expect(ended < given);
+    try testing.expect(!b.driver.leaseStale(1));
 }
 
-test "a narrowing that cannot be handed to a worker cuts gvproxy at once" {
+test "a narrowing that cannot be handed to a worker cuts gvproxy at once and stops the helper" {
     if (!sys.is_darwin) return error.SkipZigTest;
     var b: Bench = undefined;
     var f: Fake = undefined;
@@ -1820,6 +1851,77 @@ test "a narrowing that cannot be handed to a worker cuts gvproxy at once" {
     defer b.driver.driver().setView(b.world.view());
     try testing.expectEqual(failed, try b.run(.{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 2, .narrowing = true } }));
     try testing.expect(f.linesEnded(1, 1000) >= 1);
+    try testing.expect(stoppedWithin(&f, 3000));
+}
+
+test "a helper adopted after a restart whose lease is behind a narrowing, or holds a secret detached, is stopped; one whose lease holds the row runs on" {
+    const Case = enum { holds_the_row, behind_a_narrowing, holds_a_secret_detached };
+    for ([_]Case{ .holds_the_row, .behind_a_narrowing, .holds_a_secret_detached }) |case| {
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        try b.world.state.computer_marks.append(core.ComputerMark.init(cid(1)));
+        switch (case) {
+            .holds_the_row => {},
+            .behind_a_narrowing => b.world.state.computer_marks.items[0].last_narrowing = (try b.leaseOf(1)).policy.epoch + 1,
+            .holds_a_secret_detached => {
+                try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } }));
+                try testing.expect((try b.leaseOf(1)).attaches(9));
+            },
+        }
+        // The engine starts again, holding the computer as running.
+        b.driver.driver().setView(null);
+        b.computerRow(0).state = .running;
+        b.computerRow(0).helper_gen = 1;
+        b.driver.driver().setView(b.world.view());
+        switch (case) {
+            .holds_the_row => {
+                sys.sleepMs(300);
+                try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+                try testing.expect(f.isUp());
+            },
+            .behind_a_narrowing, .holds_a_secret_detached => try testing.expect(stoppedWithin(&f, 3000)),
+        }
+    }
+}
+
+test "a mark on a computer's lease is lifted by any lease written past it, and goes with the computer" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+    // No helper runs: what is attached and allowed reaches the lease alone.
+    try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } }));
+    // A narrowing that cannot be handed to a worker marks the lease.
+    b.driver.driver().setView(null);
+    try testing.expectEqual(failed, try b.run(.{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 3, .narrowing = true } }));
+    b.driver.driver().setView(b.world.view());
+    try testing.expect(b.driver.leaseStale(1));
+    // A widening written past it lifts it.
+    try testing.expectEqual(ok, try b.run(.{ .allow_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("crates.io") }, .epoch = 4 } }));
+    try testing.expect(!b.driver.leaseStale(1));
+    // A detach that cannot be handed over, the driver let go, marks it; the deletion written
+    // without the secret lifts it.
+    b.driver.driver().attach(null);
+    try testing.expectEqual(failed, try b.run(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 5, .narrowing = true } }));
+    b.driver.driver().attach(b.sink);
+    try testing.expect(b.driver.leaseStale(1));
+    var holders: @FieldType(core.effects.DeleteSecret, "holders") = .{};
+    try holders.append(cid(1));
+    try testing.expectEqual(ok, try b.run(.{ .delete_secret = .{ .secret = @fromBackingInt(9), .holders = holders } }));
+    try testing.expect(!b.driver.leaseStale(1));
+    // A mark goes with its computer when it is dropped.
+    b.driver.driver().setView(null);
+    try testing.expectEqual(failed, try b.run(.{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 6, .narrowing = true } }));
+    b.driver.driver().setView(b.world.view());
+    try testing.expectEqual(ok, try b.run(.{ .drop_computer = .{ .computer = cid(1) } }));
+    try testing.expect(!b.driver.leaseStale(1));
 }
 
 test "B20b: failing delete_secret or detach_secret narrowing on a live helper cuts its lifeline" {
