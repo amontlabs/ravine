@@ -135,7 +135,7 @@ import Testing
                     #expect(FFI.code { try call(client) } == .handleClosed, "\(name) on closed \(raw)")
                 }
             }
-            #expect(FFI.everyCall.count == 43)
+            #expect(FFI.everyCall.count == 44)
             FFI.stopClean()
         }
 
