@@ -73,5 +73,6 @@ Rules for every agent. Orchestrator: also read .atelier/rules/ORCHESTRATOR.md. W
 - A test that fails and then passes is a fix item, not a retry.
 - A doc that no longer describes the code is deleted, not moved to an archive.
 - No time estimates and no plans built from dates.
+- Every non-merge commit uses Conventional Commits (`<type>(<scope>): <description>` or `<type>: <description>`) with the standard types (`feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `style`, `revert`); plan entries use `docs(plan):` (`plan take`/`drop` commits `docs(plan): owner|agents take|drop <id>`) and research uses `docs(research):`.
 - Agents may push to this repository's remote. The old history stays on the branch `legacy`.
 <!-- atelier:end -->

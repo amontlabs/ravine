@@ -2,7 +2,7 @@
 # The whole check of this repository. CI and the merge gate both run it.
 #
 #   check.sh          every part, in order
-#   check.sh PART     one part: deps, typecheck, tests, build, engine, app, plan, design or links
+#   check.sh PART     one part: deps, typecheck, tests, build, engine, app, plan, design, commits or links
 #
 # The links part needs lychee 0.24.2: $LYCHEE when set, otherwise lychee on PATH.
 # The engine and app parts need zig 0.17.1: $ZIG when set, otherwise zig on PATH.
@@ -591,6 +591,32 @@ design_check() {
 
 design() { step design-check design_check; }
 
+# Every non-merge commit on HEAD must follow Conventional Commits with the 11 standard types.
+commits_check() {
+  local pat='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-zA-Z0-9._,/-]+\))?!?: [^[:space:]]'
+  local total=0 bad=0 sha subj
+  while IFS=$'\t' read -r sha subj; do
+    total=$((total + 1))
+    if ! [[ "$subj" =~ $pat ]]; then
+      if [ "$bad" -lt 20 ]; then
+        echo "non-conventional commit: $sha $subj" >&2
+      fi
+      bad=$((bad + 1))
+    fi
+  done < <(git -C "$ROOT" log --no-merges --format='%h%x09%s' HEAD)
+  if [ "$total" -eq 0 ]; then
+    echo "commits check scanned 0 commits" >&2
+    return 1
+  fi
+  if [ "$bad" -ne 0 ]; then
+    echo "$bad non-conventional commit(s) found (expected <type>[(<scope>)][!]: <description>)" >&2
+    return 1
+  fi
+  echo "commits check: $total non-merge commits ok"
+}
+
+commits() { step commits commits_check; }
+
 # Relative links in every tracked Markdown file, offline so web links never
 # make the check flaky.
 lychee_links() {
@@ -615,10 +641,10 @@ lychee_links() {
 links() { step links lychee_links; }
 
 part=${1:-all}
-[ $# -le 1 ] || die "usage: check.sh [deps|typecheck|tests|build|engine|app|plan|design|links]"
+[ $# -le 1 ] || die "usage: check.sh [deps|typecheck|tests|build|engine|app|plan|design|commits|links]"
 case "$part" in
-  all) deps; typecheck; tests; build; engine; app; plan; design; links ;;
-  deps | typecheck | tests | build | engine | app | plan | design | links) "$part" ;;
-  *) die "unknown part '$part' (deps, typecheck, tests, build, engine, app, plan, design or links)" ;;
+  all) deps; typecheck; tests; build; engine; app; plan; design; commits; links ;;
+  deps | typecheck | tests | build | engine | app | plan | design | commits | links) "$part" ;;
+  *) die "unknown part '$part' (deps, typecheck, tests, build, engine, app, plan, design, commits or links)" ;;
 esac
 finish
