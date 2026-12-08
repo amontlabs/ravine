@@ -9,5 +9,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Keeps extension-ships-a-computer intact while avoiding a Linux VM or WebAssembly runtime for presets, traffic decoding, request rules and UI panels."
-  }
+  },
+  "verdict": "take"
 }
