@@ -3,5 +3,6 @@
   "answer": "Ravine answers every name lookup a computer makes, whatever server the lookup was sent to, and each lookup is a fact in the record. In a limited computer, Ravine never asks any upstream server about a name not on the list: with immediate refusal it answers NXDOMAIN locally, and with ask-on-unlisted-hosts it returns a local placeholder address mapped to that name and resolves the real host upstream only if you approve. A connection goes only to an address Ravine gave for that host, and the name in its handshake must match that host. Ravine's answers never carry the keys that let a program hide that name. In a closed computer, no lookup is answered. In an open one, every lookup is answered and recorded.",
   "needs": [
     "network-modes-v4"
-  ]
+  ],
+  "verdict": "take"
 }
