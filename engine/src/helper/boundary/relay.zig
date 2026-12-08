@@ -35,9 +35,17 @@ const ws = @import("ws.zig");
 const rec = @import("record.zig");
 const escaped = @import("escaped.zig");
 
-const handshake_ms = 10_000;
-const connect_ms = 10_000;
-const idle_ms = 120_000;
+/// Limits on each phase of a connection, in milliseconds on the monotonic clock.
+pub const Timeouts = struct {
+    handshake_ms: i32 = 10_000,
+    connect_ms: i32 = 10_000,
+    /// Total time for the program to finish sending one request head once it begins.
+    request_head_ms: i32 = 15_000,
+    /// Total time for the host to finish sending its reply head after the request is sent.
+    response_header_ms: i32 = 300_000,
+    /// Idle limit between keep-alive requests, during streaming bodies, and on tunnels.
+    idle_ms: i32 = 120_000,
+};
 const read_max = 64 * 1024;
 /// What a request's body may decode to, for reading. Past it the body is forwarded unread.
 const request_decode_max = 256 * 1024 * 1024;
@@ -61,7 +69,11 @@ const HostSet = struct {
     live: bool = true,
 };
 
-const Leaf = struct { host: []u8, der: []u8, made: i64 };
+const Leaf = struct { host: []u8, der: []u8, made: i64, used_seq: u64 };
+/// Maximum DER length of a minted host leaf certificate (ECDSA P-256 + <=253B DNS SAN).
+pub const leaf_der_max = 2048;
+/// Maximum number of host leaf certificates kept in memory at once.
+pub const leaves_max: usize = 1024;
 /// How long a certificate made for a host lives, and how long it is used: a new one is made a
 /// week before the old one ends, so a helper that runs for months never presents an expired one.
 const leaf_days = 30;
@@ -384,6 +396,8 @@ pub const Shared = struct {
     client_ctx: *tls.Ctx,
     leaves: std.ArrayList(Leaf) = .empty,
     leaves_mutex: c.pthread_mutex_t = .{},
+    leaves_cap: usize = leaves_max,
+    leaf_seq: u64 = 0,
     next_id: std.atomic.Value(u64) = .init(1),
     /// The format decoders of model calls, as the helper hands them over.
     decoders: ?model.Decoders = null,
@@ -397,6 +411,8 @@ pub const Shared = struct {
     /// Tests only: a limited computer's connection handed over to an address on loopback is not
     /// held to `resolved`, which no test fixture's address is in.
     test_any_resolved: bool = false,
+    /// Limits on each phase of a connection.
+    timeouts: Timeouts = .{},
 
     pub const InitError = error{ OutOfMemory, TlsSetupFailed, BadSecrets, KeyFailed, TooLong, BadHost };
 
@@ -461,29 +477,87 @@ pub const Shared = struct {
         return self.resolved.allows(a, host);
     }
 
-    /// The certificate for `host`: made at the first connection to it, and kept.
-    fn leafFor(self: *Shared, host: []const u8) ![]const u8 {
-        _ = c.pthread_mutex_lock(&self.leaves_mutex);
-        defer _ = c.pthread_mutex_unlock(&self.leaves_mutex);
-        const now = @divTrunc(net.nowMs(), 1000);
-        for (self.leaves.items, 0..) |leaf, i| {
-            if (!std.mem.eql(u8, leaf.host, host)) continue;
-            if (now - leaf.made < leaf_used_days * 86400) return leaf.der;
-            // Old: a new one in its place. The old one may still be in use by a connection
-            // under way, and is kept, behind it, until the helper stops.
-            var serial: [16]u8 = undefined;
-            net.entropy(&serial);
-            const der = try mint.leafCertificate(self.gpa, &self.authority, self.leaf_key.public_key, host, serial, now, leaf_days);
-            try self.leaves.append(self.gpa, .{ .host = leaf.host, .der = leaf.der, .made = std.math.minInt(i64) });
-            self.leaves.items[i].der = der;
-            self.leaves.items[i].made = now;
-            return der;
+    /// Frees every cached host certificate. Called once no connection is served.
+    pub fn deinitLeaves(self: *Shared) void {
+        for (self.leaves.items) |leaf| {
+            self.gpa.free(leaf.der);
+            self.gpa.free(leaf.host);
         }
+        self.leaves.deinit(self.gpa);
+    }
+
+    /// The certificate for `host`: made at the first connection to it, copied into `out`, and
+    /// cached up to `leaves_cap` entries (evicting expired entries first, then least recently
+    /// used). Signing runs outside `leaves_mutex` so one host never stalls another.
+    fn leafFor(self: *Shared, host: []const u8, out: *[leaf_der_max]u8) ![]const u8 {
+        const now = @divTrunc(net.nowMs(), 1000);
+        {
+            _ = c.pthread_mutex_lock(&self.leaves_mutex);
+            defer _ = c.pthread_mutex_unlock(&self.leaves_mutex);
+            for (self.leaves.items) |*leaf| {
+                if (!std.mem.eql(u8, leaf.host, host)) continue;
+                if (now - leaf.made < leaf_used_days * 86400 and leaf.der.len <= out.len) {
+                    self.leaf_seq += 1;
+                    leaf.used_seq = self.leaf_seq;
+                    @memcpy(out[0..leaf.der.len], leaf.der);
+                    return out[0..leaf.der.len];
+                }
+                break;
+            }
+        }
+
         var serial: [16]u8 = undefined;
         net.entropy(&serial);
         const der = try mint.leafCertificate(self.gpa, &self.authority, self.leaf_key.public_key, host, serial, now, leaf_days);
-        try self.leaves.append(self.gpa, .{ .host = try self.gpa.dupe(u8, host), .der = der, .made = now });
-        return der;
+        if (der.len > out.len) {
+            self.gpa.free(der);
+            return error.TooLong;
+        }
+        errdefer self.gpa.free(der);
+
+        _ = c.pthread_mutex_lock(&self.leaves_mutex);
+        defer _ = c.pthread_mutex_unlock(&self.leaves_mutex);
+        self.leaf_seq += 1;
+        const seq = self.leaf_seq;
+
+        for (self.leaves.items) |*leaf| {
+            if (!std.mem.eql(u8, leaf.host, host)) continue;
+            if (now - leaf.made < leaf_used_days * 86400 and leaf.der.len <= out.len) {
+                self.gpa.free(der);
+                leaf.used_seq = seq;
+                @memcpy(out[0..leaf.der.len], leaf.der);
+                return out[0..leaf.der.len];
+            }
+            self.gpa.free(leaf.der);
+            leaf.der = der;
+            leaf.made = now;
+            leaf.used_seq = seq;
+            @memcpy(out[0..der.len], der);
+            return out[0..der.len];
+        }
+
+        const cap = @max(self.leaves_cap, 1);
+        const host_copy = try self.gpa.dupe(u8, host);
+        errdefer self.gpa.free(host_copy);
+        if (self.leaves.items.len >= cap) {
+            var victim: usize = 0;
+            for (self.leaves.items, 0..) |leaf, i| {
+                if (now - leaf.made >= leaf_used_days * 86400) {
+                    victim = i;
+                    break;
+                }
+                if (leaf.used_seq < self.leaves.items[victim].used_seq) {
+                    victim = i;
+                }
+            }
+            self.gpa.free(self.leaves.items[victim].host);
+            self.gpa.free(self.leaves.items[victim].der);
+            self.leaves.items[victim] = .{ .host = host_copy, .der = der, .made = now, .used_seq = seq };
+        } else {
+            try self.leaves.append(self.gpa, .{ .host = host_copy, .der = der, .made = now, .used_seq = seq });
+        }
+        @memcpy(out[0..der.len], der);
+        return out[0..der.len];
     }
 };
 
@@ -496,13 +570,14 @@ pub const Way = enum {
 };
 
 /// Reads the PROXY protocol header the network stack puts before a connection it hands over,
-/// and returns the address the computer asked for.
-fn readHandoff(fd: net.Fd, cancel: net.Fd) ?net.Address {
+/// and returns the address the computer asked for, bounded by one monotonic deadline.
+fn readHandoffTimeout(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?net.Address {
     var s: net.Stream = .{ .fd = fd, .cancel = cancel };
+    const deadline = net.deadlineIn(timeout_ms);
     var head: [16]u8 = undefined;
     var got: usize = 0;
     while (got < head.len) {
-        const n = s.read(head[got..], handshake_ms) catch return null;
+        const n = s.readUntil(head[got..], deadline) catch return null;
         if (n == 0) return null;
         got += n;
     }
@@ -512,7 +587,7 @@ fn readHandoff(fd: net.Fd, cancel: net.Fd) ?net.Address {
     if (len > body.len) return null;
     got = 0;
     while (got < len) {
-        const n = s.read(body[got..len], handshake_ms) catch return null;
+        const n = s.readUntil(body[got..len], deadline) catch return null;
         if (n == 0) return null;
         got += n;
     }
@@ -523,19 +598,18 @@ fn readHandoff(fd: net.Fd, cancel: net.Fd) ?net.Address {
     };
 }
 
-/// Reads `CONNECT host:port`, answers it, and returns the name and the port it gave.
-fn readConnect(fd: net.Fd, name_buf: []u8, port: *u16, cancel: net.Fd) ?[]const u8 {
+/// Reads `CONNECT host:port`, answers it, and returns the name and the port it gave, bounded by
+/// one monotonic deadline across the whole request and reply.
+fn readConnectTimeout(fd: net.Fd, name_buf: []u8, port: *u16, cancel: net.Fd, timeout_ms: i32) ?[]const u8 {
     var s: net.Stream = .{ .fd = fd, .cancel = cancel };
     var buf: [4096]u8 = undefined;
     var got: usize = 0;
-    // One deadline for the whole head, not one per byte.
-    const deadline = net.nowMs() + handshake_ms;
+    // One monotonic deadline for the whole head and answer, not one per byte.
+    const deadline = net.deadlineIn(timeout_ms);
     const end = while (true) {
         if (got == buf.len) return null;
-        const left = deadline - net.nowMs();
-        if (left <= 0) return null;
         // One byte at a time near the end, so nothing after the head is taken from the socket.
-        const n = s.read(buf[got..][0..1], @intCast(left)) catch return null;
+        const n = s.readUntil(buf[got..][0..1], deadline) catch return null;
         if (n == 0) return null;
         got += n;
         if (std.mem.endsWith(u8, buf[0..got], "\r\n\r\n")) break got;
@@ -548,7 +622,7 @@ fn readConnect(fd: net.Fd, name_buf: []u8, port: *u16, cancel: net.Fd) ?[]const 
     if (colon > name_buf.len) return null;
     port.* = std.fmt.parseInt(u16, target[colon + 1 ..], 10) catch return null;
     if (port.* == 0) return null;
-    s.writeAll("HTTP/1.1 200 Connection established\r\n\r\n", handshake_ms) catch return null;
+    s.writeAllUntil("HTTP/1.1 200 Connection established\r\n\r\n", deadline) catch return null;
     @memcpy(name_buf[0..colon], target[0..colon]);
     return name_buf[0..colon];
 }
@@ -565,11 +639,11 @@ pub fn serveOr(shared: *Shared, fd: net.Fd, way: Way, cancel: net.Fd) void {
     var named: ?[]const u8 = null;
     var port: u16 = 443;
     switch (way) {
-        .handoff => asked = readHandoff(fd, cancel) orelse {
+        .handoff => asked = readHandoffTimeout(fd, cancel, shared.timeouts.handshake_ms) orelse {
             net.close(fd);
             return;
         },
-        .connect => named = readConnect(fd, &name_buf, &port, cancel) orelse {
+        .connect => named = readConnectTimeout(fd, &name_buf, &port, cancel, shared.timeouts.handshake_ms) orelse {
             net.close(fd);
             return;
         },
@@ -754,11 +828,14 @@ const Connection = struct {
         }
         // The first TLS record, looked at and left in the socket.
         var peek_buf: [5 + clienthello.record_max]u8 = undefined;
-        const deadline = net.nowMs() + handshake_ms;
+        const deadline = net.deadlineIn(self.shared.timeouts.handshake_ms);
         var have: usize = 0;
         const hello = while (true) {
-            const left: i32 = @intCast(@max(1, deadline - net.nowMs()));
-            const n = net.peek(self.client.fd, &peek_buf, left, self.cancel) catch |err| {
+            _ = net.leftMs(deadline) catch {
+                self.refuse("no-hello-in-time", clienthello.alert_handshake_failure, null);
+                return;
+            };
+            const n = net.peekUntil(self.client.fd, &peek_buf, deadline, self.cancel) catch |err| {
                 self.refuse(switch (err) {
                     error.TimedOut => "no-hello-in-time",
                     error.Closed => "closed-before-hello",
@@ -786,11 +863,11 @@ const Connection = struct {
                 }
             }
             if (n == have) {
-                // Nothing new although the socket was readable: the program closed mid-message.
-                if (net.nowMs() >= deadline) {
+                // Nothing new although the socket was readable: wait briefly, or fail at the deadline.
+                _ = net.leftMs(deadline) catch {
                     self.refuse("no-hello-in-time", clienthello.alert_handshake_failure, null);
                     return;
-                }
+                };
                 var ts: c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
                 _ = c.nanosleep(&ts, null);
             }
@@ -856,7 +933,7 @@ const Connection = struct {
         }
         var dial = self.shared.dial;
         dial.cancel = self.cancel;
-        const up_fd = net.connectTcpWith(address, connect_ms, dial) catch |err| {
+        const up_fd = net.connectTcpWith(address, self.shared.timeouts.connect_ms, dial) catch |err| {
             switch (err) {
                 error.Denied => self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, &hello),
                 error.TunnelDefault => self.refuse("default-route-is-a-tunnel", clienthello.alert_internal_error, &hello),
@@ -906,7 +983,7 @@ const Connection = struct {
     /// Passes the connection unread: the bytes go both ways as they come.
     fn pass(self: *Connection, hello: *const clienthello.Hello) void {
         var esc_buf: [300]u8 = undefined;
-        tunnel(&self.client, &self.upstream, null, null);
+        tunnel(&self.client, &self.upstream, null, null, self.shared.timeouts.idle_ms);
         var addr_buf: [64]u8 = undefined;
         self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"passed\",\"ech\":{},\"sent\":{d},\"received\":{d}", .{
             self.id, rec.esc(&esc_buf, self.host), self.dialedText(&addr_buf), hello.has_ech, self.upstream.written_total, self.client.written_total,
@@ -930,7 +1007,7 @@ const Connection = struct {
             return;
         };
         self.upstream.conn = up_conn;
-        self.upstream.handshake(handshake_ms) catch {
+        self.upstream.handshake(shared.timeouts.handshake_ms) catch {
             var f: tls.Fail = undefined;
             tls.stls_failure(up_conn, &f);
             var detail: [260]u8 = undefined;
@@ -947,7 +1024,8 @@ const Connection = struct {
             return;
         };
 
-        const leaf = shared.leafFor(self.host) catch {
+        var leaf_buf: [leaf_der_max]u8 = undefined;
+        const leaf = shared.leafFor(self.host, &leaf_buf) catch {
             self.endUpstream(true);
             self.refuse("certificate-not-made", clienthello.alert_internal_error, hello);
             return;
@@ -959,7 +1037,7 @@ const Connection = struct {
             return;
         };
         self.client.conn = client_conn;
-        self.client.handshake(handshake_ms) catch {
+        self.client.handshake(shared.timeouts.handshake_ms) catch {
             var f: tls.Fail = undefined;
             tls.stls_failure(client_conn, &f);
             var detail: [260]u8 = undefined;
@@ -1009,7 +1087,7 @@ const Connection = struct {
 
 /// Copies bytes both ways until one side ends. `up` and `down`, when given, are told the bytes
 /// of each direction.
-fn tunnel(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*Tap) void {
+fn tunnel(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*Tap, idle_ms: i32) void {
     var buf: [read_max]u8 = undefined;
     while (true) {
         const ready = net.waitEither(client, upstream, idle_ms) catch return;
@@ -1071,7 +1149,7 @@ const HostFrames = struct {
         f.control_len = 0;
     }
 
-    fn flush(f: *HostFrames, client: *net.Stream) net.Error!void {
+    fn flush(f: *HostFrames, client: *net.Stream, idle_ms: i32) net.Error!void {
         const ready = f.r.ready();
         if (ready.len == 0) return;
         try client.writeAll(ready, idle_ms);
@@ -1081,7 +1159,7 @@ const HostFrames = struct {
 
 /// `tunnel`, with the host's side searched by `frames`. Returns why the host's frames could not
 /// be searched, or null when the connection ended.
-fn tunnelFrames(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*Tap, frames: *HostFrames) ?HostFrames.FeedError {
+fn tunnelFrames(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*Tap, frames: *HostFrames, idle_ms: i32) ?HostFrames.FeedError {
     var buf: [read_max]u8 = undefined;
     while (true) {
         const ready = net.waitEither(client, upstream, idle_ms) catch break;
@@ -1099,11 +1177,11 @@ fn tunnelFrames(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*T
             if (n == 0) break;
             if (down) |t| t.bytes(buf[0..n]);
             frames.feed(buf[0..n]) catch |err| return err;
-            frames.flush(client) catch break;
+            frames.flush(client, idle_ms) catch break;
         }
     }
     frames.r.finish();
-    bestEffort(frames.flush(client));
+    bestEffort(frames.flush(client, idle_ms));
     return null;
 }
 
@@ -1335,13 +1413,17 @@ const Exchange = struct {
         self.conn.shared.record.write("\"kind\":" ++ fmt ++ ",\"id\":{d},\"request\":{d},\"host\":\"{s}\"", args ++ .{ self.conn.id, self.requests, rec.esc(&esc_buf, self.conn.host) });
     }
 
+    fn idleMs(self: *const Exchange) i32 {
+        return self.conn.shared.timeouts.idle_ms;
+    }
+
     /// Answers the program itself, in place of the host, and ends the connection.
     fn answer(self: *Exchange, status: []const u8, why: []const u8) void {
         var buf: [512]u8 = undefined;
         var body_buf: [200]u8 = undefined;
         const body = std.fmt.bufPrint(&body_buf, "Ravine did not forward this: {s}.\n", .{why}) catch return;
         const text = std.fmt.bufPrint(&buf, "HTTP/1.1 {s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, body.len, body }) catch return;
-        bestEffort(self.conn.client.writeAll(text, idle_ms));
+        bestEffort(self.conn.client.writeAll(text, self.idleMs()));
     }
 
     /// Runs requests until the connection ends. Returns whether it ended as HTTP says it may:
@@ -1362,10 +1444,19 @@ const Exchange = struct {
     /// One request and its reply. Returns whether the connection can carry another.
     fn one(self: *Exchange) OneError!bool {
         const shared = self.conn.shared;
+        const timeouts = shared.timeouts;
         const client = &self.conn.client;
         const upstream = &self.conn.upstream;
 
-        // The request's head.
+        // Between keep-alive requests (after the first, with nothing buffered yet), wait up to
+        // `idle_ms` for the next request to begin. Once bytes of a request head start arriving
+        // (or on the first request), finish reading the head within one monotonic `request_head_ms`.
+        if (self.requests > 0 and self.clen == 0) {
+            const n = try client.read(self.cbuf[0..], timeouts.idle_ms);
+            if (n == 0) return false;
+            self.clen += n;
+        }
+        const head_deadline = net.deadlineIn(timeouts.request_head_ms);
         const head_len = while (true) {
             const end = http1.headEnd(self.cbuf[0..self.clen]) catch |err| {
                 self.note("\"request-refused\",\"why\":\"{s}\"", .{http1.refusalName(err)});
@@ -1373,7 +1464,7 @@ const Exchange = struct {
                 return false;
             };
             if (end) |e| break e;
-            const n = try client.read(self.cbuf[self.clen..], idle_ms);
+            const n = try client.readUntil(self.cbuf[self.clen..], head_deadline);
             if (n == 0) return false;
             self.clen += n;
         };
@@ -1415,7 +1506,8 @@ const Exchange = struct {
             }
             self.note("\"foreign-credential\",\"place\":\"{s}\"", .{rec.esc(&place_buf, place)});
         }
-        if (read_first and request.fields.upgrade_websocket) {
+        const upgrade = request.isWebSocketUpgrade(head);
+        if (read_first and upgrade) {
             // Its messages would go on before they are read.
             self.note("\"request-refused\",\"why\":\"websocket-not-read-before-sending\"", .{});
             self.answer("403 Forbidden", "a limited computer's messages to a model host are read before they are sent, which a WebSocket does not allow");
@@ -1447,7 +1539,7 @@ const Exchange = struct {
         }
         var out_head = swapped.head;
         const searched = if (self.host_set) |_| true else false;
-        if (request.fields.upgrade_websocket and searched) {
+        if (upgrade and searched) {
             // A host Ravine searches is offered no WebSocket extension: `permessage-deflate` would
             // compress what it sends back, which the frame search does not decode.
             if (out_head.ptr != self.out.ptr) {
@@ -1460,7 +1552,7 @@ const Exchange = struct {
         const swapped_len = @max(out_head.len, swapped.head.len);
         defer self.wipeHead(swapped_len);
         if (!read_first) {
-            const sent = upstream.writeAll(out_head, idle_ms);
+            const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len);
             try sent;
         }
@@ -1476,7 +1568,6 @@ const Exchange = struct {
             }
         }
         const request_coding = decode.codingOf(if (request.fields.content_encoding) |s| s.of(head) else null);
-        const upgrade = request.fields.upgrade_websocket;
         var rest = self.cbuf[head_len..self.clen];
         var body = http1.Body.init(request.body);
         // A request read before it is sent is held here, as it came, until it is.
@@ -1489,7 +1580,7 @@ const Exchange = struct {
             // The program waits to be told to send its body, which the host cannot tell it
             // before it has the head: the boundary tells it. The host's own `100` follows, and
             // HTTP lets a program read several.
-            try client.writeAll("HTTP/1.1 100 Continue\r\n\r\n", idle_ms);
+            try client.writeAll("HTTP/1.1 100 Continue\r\n\r\n", timeouts.idle_ms);
         }
         const sent_body = try self.relayRequestBody(&body, &rest, request_coding, &self.request_body, if (read_first) &held else null);
         const early_reply = sent_body.early;
@@ -1524,13 +1615,14 @@ const Exchange = struct {
                 self.answer("403 Forbidden", if (tools_past) "a limited computer's model call turns on no tool the model provider runs" else "a limited computer's model call is read before it is sent, and this one could not be");
                 return false;
             }
-            const sent = upstream.writeAll(out_head, idle_ms);
+            const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len);
             try sent;
-            try upstream.writeAll(held.items, idle_ms);
+            try upstream.writeAll(held.items, timeouts.idle_ms);
         }
 
-        // The reply.
+        // The reply: one monotonic `response_header_ms` limit across interim 1xx and final head.
+        const reply_deadline = net.deadlineIn(timeouts.response_header_ms);
         while (true) {
             const reply_head_len = while (true) {
                 const end = http1.headEnd(self.ubuf[0..self.ulen]) catch |err| {
@@ -1539,7 +1631,7 @@ const Exchange = struct {
                     return false;
                 };
                 if (end) |e| break e;
-                const n = try upstream.read(self.ubuf[self.ulen..], idle_ms);
+                const n = try upstream.readUntil(self.ubuf[self.ulen..], reply_deadline);
                 if (n == 0) {
                     self.note("\"reply-refused\",\"why\":\"host-closed-before-reply\"", .{});
                     return false;
@@ -1552,19 +1644,20 @@ const Exchange = struct {
                 self.answer("502 Bad Gateway", "the host's reply could not be read");
                 return false;
             };
-            if (response.status == 101 and !upgrade) {
-                // A switch the boundary did not ask for, such as `h2c`: what follows is not read.
+            if (response.status == 101 and (!upgrade or !response.isWebSocketUpgrade())) {
+                // A switch the boundary did not ask for, or a 101 that does not confirm WebSocket:
+                // what follows is not read.
                 return self.cut("upgrade-not-read");
             }
             if (response.status < 200) try self.searchHead(self.ubuf[0..reply_head_len], &response);
             if (response.status == 101) {
-                try client.writeAll(self.ubuf[0..reply_head_len], idle_ms);
+                try client.writeAll(self.ubuf[0..reply_head_len], timeouts.idle_ms);
                 try self.relayUpgraded(route, reply_head_len);
                 return false;
             }
             if (response.status < 200) {
                 // An interim reply, such as 100 Continue: forwarded, and the reply is still to come.
-                try client.writeAll(self.ubuf[0..reply_head_len], idle_ms);
+                try client.writeAll(self.ubuf[0..reply_head_len], timeouts.idle_ms);
                 std.mem.copyForwards(u8, self.ubuf[0 .. self.ulen - reply_head_len], self.ubuf[reply_head_len..self.ulen]);
                 self.ulen -= reply_head_len;
                 continue;
@@ -1594,6 +1687,7 @@ const Exchange = struct {
     /// Forwards the request's body, or, with `hold`, keeps it there, as it came, for the caller
     /// to send once it has read it.
     fn relayRequestBody(self: *Exchange, body: *http1.Body, rest: *[]u8, coding: decode.Coding, reader: *model.MaybeReader, hold: ?*std.ArrayList(u8)) OneError!BodyEnd {
+        const idle_ms = self.idleMs();
         const client = &self.conn.client;
         const upstream = &self.conn.upstream;
         if (self.detector) |*d| d.reset();
@@ -1806,6 +1900,7 @@ const Exchange = struct {
     /// The host sent something while the request's body was still coming. An interim reply is
     /// forwarded; anything else is a reply ahead of time, left for the caller.
     fn interimOrEarly(self: *Exchange) OneError!bool {
+        const idle_ms = self.idleMs();
         const upstream = &self.conn.upstream;
         const n = try upstream.read(self.ubuf[self.ulen..], idle_ms);
         if (n == 0) return error.Closed;
@@ -1831,7 +1926,7 @@ const Exchange = struct {
         self.noteRemovals(&removals, "header");
         var again: http1.Response = undefined;
         again.parse(head) catch return self.cut("value-in-the-framing");
-        if (again.status != response.status or again.fields.upgrade_websocket != response.fields.upgrade_websocket) return self.cut("value-in-the-framing");
+        if (again.status != response.status or again.isWebSocketUpgrade() != response.isWebSocketUpgrade()) return self.cut("value-in-the-framing");
     }
 
     fn cut(self: *Exchange, why: []const u8) OneError {
@@ -1850,6 +1945,7 @@ const Exchange = struct {
     /// Forwards one reply. Returns whether the connection can carry another request.
     fn relayReply(self: *Exchange, response: *const http1.Response, head_len: usize, is_head: bool, route: ?model.Route) OneError!bool {
         const shared = self.conn.shared;
+        const idle_ms = self.idleMs();
         const client = &self.conn.client;
         const upstream = &self.conn.upstream;
         const head = self.ubuf[0..head_len];
@@ -2078,6 +2174,7 @@ const Exchange = struct {
     /// in the same coding, uncompressed, with its new length: the one change this boundary makes
     /// to a reply's framing, and it is recorded.
     fn relayHeldWhole(self: *Exchange, response: *const http1.Response, head: []u8, length: u64, coding: decode.Coding, rest: *[]u8, to_body: *ToBody) OneError!bool {
+        const idle_ms = self.idleMs();
         const client = &self.conn.client;
         const upstream = &self.conn.upstream;
         const hs = self.host_set orelse return self.cut("not-searched");
@@ -2172,6 +2269,7 @@ const Exchange = struct {
     /// A reply held whole whose decoded body is too large to hold: the bytes held go through
     /// the streaming guard, which keeps at most 64 KiB of what they decode to.
     fn relayHeldStreaming(self: *Exchange, response: *const http1.Response, head: []u8, wire: []const u8, coding: decode.Coding, to_body: *ToBody) OneError!bool {
+        const idle_ms = self.idleMs();
         const client = &self.conn.client;
         const hs = self.host_set orelse return self.cut("not-searched");
         var relay = guard.Relay.init(self.gpa, &hs.set, coding, reply_decode_max, held_max) catch return self.cut("out-of-memory");
@@ -2202,6 +2300,7 @@ const Exchange = struct {
     /// come, and on a model host each text message is read as a document of the format.
     fn relayUpgraded(self: *Exchange, route: ?model.Route, head_len: usize) OneError!void {
         const shared = self.conn.shared;
+        const idle_ms = self.idleMs();
         const client = &self.conn.client;
         const upstream = &self.conn.upstream;
         var up_tap: ?Tap = null;
@@ -2230,7 +2329,7 @@ const Exchange = struct {
             if (down_tap) |*t| t.bytes(early);
             if (frames) |*f| {
                 f.feed(early) catch |err| return self.cutFrames(f, err);
-                try f.flush(client);
+                try f.flush(client, idle_ms);
             } else try client.writeAll(early, idle_ms);
         }
         self.ulen = 0;
@@ -2240,13 +2339,13 @@ const Exchange = struct {
             self.clen = 0;
         }
         if (frames) |*f| {
-            const err = tunnelFrames(client, upstream, if (up_tap) |*t| t else null, if (down_tap) |*t| t else null, f);
+            const err = tunnelFrames(client, upstream, if (up_tap) |*t| t else null, if (down_tap) |*t| t else null, f, idle_ms);
             if (err) |e| {
                 return self.cutFrames(f, e);
             }
             self.noteRemovals(&f.r.removals, "websocket");
             self.noteRemovals(&f.control_removals, "websocket-control");
-        } else tunnel(client, upstream, if (up_tap) |*t| t else null, if (down_tap) |*t| t else null);
+        } else tunnel(client, upstream, if (up_tap) |*t| t else null, if (down_tap) |*t| t else null, idle_ms);
         if (up_tap) |up| if (down_tap) |down| {
             const replies: model.ReplyRead = if (self.reply_body.reader) |rd| rd.finishReply() else .{ .documents = 0, .unread = 0, .lone_halves = 0 };
             self.note("\"websocket\",\"sent_not_read\":{d},\"received_not_read\":{d}", .{ up.unread, down.unread + replies.unread });
@@ -2397,6 +2496,7 @@ const Harness = struct {
     fn destroy(h: *Harness) void {
         const gpa = testing.allocator;
         h.shared.policies.deinit();
+        h.shared.deinitLeaves();
         gpa.destroy(h.shared);
         _ = c.close(h.log[0]);
         _ = c.close(h.log[1]);
@@ -3252,4 +3352,331 @@ test "listeners started together on one path: one wins, and no other takes its p
         for (racers) |r| if (r.got) |l| l.close(path);
         try testing.expect(c.stat(pz, &st) != 0);
     }
+}
+
+test "a 101 reply that does not confirm WebSocket upgrade is cut instead of relayed" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","read":["api.example.com"],"roots":"r"}
+    , null);
+    defer h.destroy();
+
+    // Case 1: 101 confirming a different protocol (h2c) is cut.
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var hb: [4096]u8 = undefined;
+        var pb: [4096]u8 = undefined;
+        try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+        try testing.expect((try t.host.message(&hb)).len > 0);
+        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n");
+        try testing.expectEqual(@as(usize, 0), (try t.program.message(&pb)).len);
+        try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"upgrade-not-read\"") != null);
+    }
+
+    // Case 2: 101 missing Connection: upgrade is cut.
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var hb: [4096]u8 = undefined;
+        var pb: [4096]u8 = undefined;
+        try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+        try testing.expect((try t.host.message(&hb)).len > 0);
+        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n");
+        try testing.expectEqual(@as(usize, 0), (try t.program.message(&pb)).len);
+    }
+
+    // Case 3: POST with Upgrade: websocket is not a WebSocket upgrade; a 101 reply is cut.
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var hb: [4096]u8 = undefined;
+        var pb: [4096]u8 = undefined;
+        try t.program.write("POST /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+        try testing.expect((try t.host.message(&hb)).len > 0);
+        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+        try testing.expectEqual(@as(usize, 0), (try t.program.message(&pb)).len);
+    }
+
+    // Case 4: Valid GET + Upgrade: websocket + Connection: Upgrade confirmed by 101 relays frames.
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var hb: [4096]u8 = undefined;
+        var pb: [4096]u8 = undefined;
+        try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n\r\n");
+        try testing.expect((try t.host.message(&hb)).len > 0);
+        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+        const reply = try t.program.readSome(&pb);
+        try testing.expect(std.mem.startsWith(u8, pb[0..reply], "HTTP/1.1 101 Switching Protocols\r\n"));
+        // Unmasked text frame from host ("hi"): 0x81, 0x02, 'h', 'i'.
+        try t.host.write(&.{ 0x81, 0x02, 'h', 'i' });
+        const frame = try t.program.readSome(&pb);
+        try testing.expectEqualStrings(&[_]u8{ 0x81, 0x02, 'h', 'i' }, pb[0..frame]);
+    }
+}
+
+test "leaf certificate cache stays bounded and frees rotated certificates in place" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
+    , null);
+    defer h.destroy();
+    const seed: [32]u8 = @splat(0x42);
+    const now = @divTrunc(net.nowMs(), 1000);
+    h.shared.authority = try mint.Authority.create(testing.allocator, seed, "Ravine test CA", now, 3650);
+    defer h.shared.authority.deinit(testing.allocator);
+    h.shared.leaf_key = try mint.KeyPair.generateDeterministic(@splat(0x24));
+    h.shared.leaves_cap = 3;
+
+    var buf1: [leaf_der_max]u8 = undefined;
+    var buf2: [leaf_der_max]u8 = undefined;
+
+    // Rotating an expired certificate replaces it in place without growing the list.
+    const first = try h.shared.leafFor("rotate.example.com", &buf1);
+    try testing.expect(first.len > 0);
+    try testing.expectEqual(@as(usize, 1), h.shared.leaves.items.len);
+    h.shared.leaves.items[0].made = now - (leaf_used_days + 1) * 86400;
+    const rotated = try h.shared.leafFor("rotate.example.com", &buf2);
+    try testing.expect(rotated.len > 0);
+    try testing.expect(!std.mem.eql(u8, first, rotated));
+    try testing.expectEqual(@as(usize, 1), h.shared.leaves.items.len);
+
+    // LRU eviction past leaves_cap keeps recently used hosts and evicts the oldest.
+    _ = try h.shared.leafFor("b.example.com", &buf1);
+    _ = try h.shared.leafFor("c.example.com", &buf1);
+    try testing.expectEqual(@as(usize, 3), h.shared.leaves.items.len);
+    // Touch rotate.example.com so b.example.com becomes least recently used.
+    _ = try h.shared.leafFor("rotate.example.com", &buf1);
+    _ = try h.shared.leafFor("d.example.com", &buf1);
+    try testing.expectEqual(@as(usize, 3), h.shared.leaves.items.len);
+    var saw_b = false;
+    var saw_rotate = false;
+    var saw_d = false;
+    for (h.shared.leaves.items) |leaf| {
+        if (std.mem.eql(u8, leaf.host, "b.example.com")) saw_b = true;
+        if (std.mem.eql(u8, leaf.host, "rotate.example.com")) saw_rotate = true;
+        if (std.mem.eql(u8, leaf.host, "d.example.com")) saw_d = true;
+    }
+    try testing.expect(!saw_b);
+    try testing.expect(saw_rotate);
+    try testing.expect(saw_d);
+
+    // Concurrent lookups and evictions across threads never leak or exceed leaves_cap.
+    const Worker = struct {
+        shared: *Shared,
+        id: usize,
+        ok: bool = false,
+        fn run(w: *@This()) void {
+            var der_buf: [leaf_der_max]u8 = undefined;
+            var name_buf: [64]u8 = undefined;
+            for (0..8) |i| {
+                const name = std.fmt.bufPrint(&name_buf, "h{d}.example.com", .{(w.id + i) % 6}) catch return;
+                const der = w.shared.leafFor(name, &der_buf) catch return;
+                if (der.len == 0) return;
+            }
+            w.ok = true;
+        }
+    };
+    var workers: [4]Worker = undefined;
+    var threads: [4]std.Thread = undefined;
+    for (&workers, &threads, 0..) |*w, *th, idx| {
+        w.* = .{ .shared = h.shared, .id = idx };
+        th.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+    }
+    for (threads) |th| th.join();
+    for (workers) |w| try testing.expect(w.ok);
+    try testing.expect(h.shared.leaves.items.len <= h.shared.leaves_cap);
+}
+
+test "handoff header enforces one monotonic total deadline across slow trickle" {
+    var pair: [2]net.Fd = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    defer net.close(pair[0]);
+    try net.setNonBlocking(pair[0]);
+    if (@hasDecl(c.SO, "NOSIGPIPE")) {
+        const one: c_int = 1;
+        _ = c.setsockopt(pair[1], c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    }
+    const hdr = proxyHeader(net.Address.loopback(443));
+    const Trickle = struct {
+        fd: net.Fd,
+        bytes: [28]u8,
+        fn run(self: *@This()) void {
+            defer net.close(self.fd);
+            for (self.bytes) |b| {
+                var ts: c.timespec = .{ .sec = 0, .nsec = 20_000_000 };
+                _ = c.nanosleep(&ts, null);
+                const rc = c.send(self.fd, &b, 1, if (@hasDecl(c.MSG, "NOSIGNAL")) c.MSG.NOSIGNAL else 0);
+                if (rc <= 0) return;
+            }
+        }
+    };
+    var trick: Trickle = .{ .fd = pair[1], .bytes = hdr };
+    const th = try std.Thread.spawn(.{}, Trickle.run, .{&trick});
+    defer th.join();
+    const t0 = net.monotonicMs();
+    const got = readHandoffTimeout(pair[0], -1, 180);
+    const elapsed = net.monotonicMs() - t0;
+    try testing.expect(got == null);
+    try testing.expect(elapsed < 450);
+}
+
+test "CONNECT handshake enforces one monotonic total deadline across slow trickle" {
+    var pair: [2]net.Fd = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    defer net.close(pair[0]);
+    try net.setNonBlocking(pair[0]);
+    if (@hasDecl(c.SO, "NOSIGPIPE")) {
+        const one: c_int = 1;
+        _ = c.setsockopt(pair[1], c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    }
+    const req = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
+    const Trickle = struct {
+        fd: net.Fd,
+        bytes: []const u8,
+        fn run(self: *@This()) void {
+            defer net.close(self.fd);
+            for (self.bytes) |b| {
+                var ts: c.timespec = .{ .sec = 0, .nsec = 15_000_000 };
+                _ = c.nanosleep(&ts, null);
+                const rc = c.send(self.fd, &b, 1, if (@hasDecl(c.MSG, "NOSIGNAL")) c.MSG.NOSIGNAL else 0);
+                if (rc <= 0) return;
+            }
+        }
+    };
+    var trick: Trickle = .{ .fd = pair[1], .bytes = req };
+    const th = try std.Thread.spawn(.{}, Trickle.run, .{&trick});
+    defer th.join();
+    var name_buf: [256]u8 = undefined;
+    var port: u16 = 0;
+    const t0 = net.monotonicMs();
+    const got = readConnectTimeout(pair[0], &name_buf, &port, -1, 180);
+    const elapsed = net.monotonicMs() - t0;
+    try testing.expect(got == null);
+    try testing.expect(elapsed < 450);
+}
+
+test "client hello peek enforces one monotonic total deadline across slow trickle" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.timeouts.handshake_ms = 180;
+    var pair: [2]net.Fd = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    try net.setNonBlocking(pair[0]);
+    if (@hasDecl(c.SO, "NOSIGPIPE")) {
+        const one: c_int = 1;
+        _ = c.setsockopt(pair[1], c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    }
+    var hello: std.ArrayList(u8) = .empty;
+    defer hello.deinit(testing.allocator);
+    try clienthello.build(testing.allocator, &hello, .{ .server_name = "slow.example.com" });
+
+    const Server = struct {
+        shared: *Shared,
+        fd: net.Fd,
+        fn run(s: *@This()) void {
+            var conn: Connection = .{ .shared = s.shared, .id = s.shared.next_id.fetchAdd(1, .monotonic), .client = .{ .fd = s.fd }, .asked = null, .named = null, .port = 443 };
+            conn.run();
+            conn.leave();
+        }
+    };
+    var srv: Server = .{ .shared = h.shared, .fd = pair[0] };
+    const t0 = net.monotonicMs();
+    const th = try std.Thread.spawn(.{}, Server.run, .{&srv});
+    var joined = false;
+    defer {
+        net.close(pair[1]);
+        if (!joined) th.join();
+    }
+    for (hello.items) |b| {
+        var ts: c.timespec = .{ .sec = 0, .nsec = 15_000_000 };
+        _ = c.nanosleep(&ts, null);
+        const rc = c.send(pair[1], &b, 1, if (@hasDecl(c.MSG, "NOSIGNAL")) c.MSG.NOSIGNAL else 0);
+        if (rc <= 0) break;
+    }
+    var pb: [64]u8 = undefined;
+    _ = (Peer{ .fd = pair[1] }).readSome(&pb) catch 0;
+    th.join();
+    joined = true;
+    const elapsed = net.monotonicMs() - t0;
+    try testing.expect(elapsed < 600);
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"no-hello-in-time\"") != null);
+}
+
+test "request head times out under request_head_ms even when idle_ms is longer and bytes trickle" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","read":["api.example.com"],"roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.timeouts = .{ .request_head_ms = 200, .idle_ms = 2000, .response_header_ms = 2000 };
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+
+    const t0 = net.monotonicMs();
+    try t.program.write("GET /slowloris HTTP/1.1\r\nHost: api.example.com\r\n");
+    var sent_all = true;
+    for (0..12) |_| {
+        var ts: c.timespec = .{ .sec = 0, .nsec = 40_000_000 };
+        _ = c.nanosleep(&ts, null);
+        const line = "X-Pad: a\r\n";
+        const flags: c_int = if (@hasDecl(c.MSG, "NOSIGPIPE")) 0 else if (@hasDecl(c.MSG, "NOSIGNAL")) c.MSG.NOSIGNAL else 0;
+        const rc = c.send(t.program.fd, line.ptr, line.len, flags);
+        if (rc <= 0) {
+            sent_all = false;
+            break;
+        }
+    }
+    var pb: [64]u8 = undefined;
+    const got = try t.program.readSome(&pb);
+    const elapsed = net.monotonicMs() - t0;
+    try testing.expectEqual(@as(usize, 0), got);
+    try testing.expect(!sent_all or elapsed < 450);
+}
+
+test "keep-alive connection waits up to idle_ms between requests even when request_head_ms is shorter" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","read":["api.example.com"],"roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.timeouts = .{ .request_head_ms = 150, .idle_ms = 1000, .response_header_ms = 1000 };
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    try t.program.write("GET /first HTTP/1.1\r\nHost: api.example.com\r\n\r\n");
+    _ = try t.host.message(&hb);
+    try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1");
+    try testing.expect(std.mem.endsWith(u8, try t.program.message(&pb), "\r\n\r\n1"));
+
+    // Pause longer than request_head_ms (150ms) but well within idle_ms (1000ms).
+    var ts: c.timespec = .{ .sec = 0, .nsec = 300_000_000 };
+    _ = c.nanosleep(&ts, null);
+
+    try t.program.write("GET /second HTTP/1.1\r\nHost: api.example.com\r\n\r\n");
+    _ = try t.host.message(&hb);
+    try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n2");
+    try testing.expect(std.mem.endsWith(u8, try t.program.message(&pb), "\r\n\r\n2"));
+}
+
+test "slow upstream reply header succeeds within response_header_ms even when it exceeds idle_ms" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","read":["api.example.com"],"roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.timeouts = .{ .request_head_ms = 500, .idle_ms = 150, .response_header_ms = 1000 };
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    try t.program.write("GET /slow-llm HTTP/1.1\r\nHost: api.example.com\r\n\r\n");
+    _ = try t.host.message(&hb);
+    // Delay longer than idle_ms (150ms) but well within response_header_ms (1000ms).
+    var ts: c.timespec = .{ .sec = 0, .nsec = 320_000_000 };
+    _ = c.nanosleep(&ts, null);
+    try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    const got = try t.program.message(&pb);
+    try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nok"));
 }

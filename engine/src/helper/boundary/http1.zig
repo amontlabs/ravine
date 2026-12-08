@@ -180,7 +180,9 @@ const Fields = struct {
     content_encoding: ?Span = null,
     content_type: ?Span = null,
     connection_close: bool = false,
+    connection_upgrade: bool = false,
     upgrade_websocket: bool = false,
+    upgrade_other: bool = false,
     expect_continue: bool = false,
 
     fn parse(f: *Fields, head: []const u8, first_line_end: usize) Refusal!void {
@@ -247,12 +249,23 @@ const Fields = struct {
                 if (f.content_type != null) return error.TwoContentTypes;
                 f.content_type = value;
             } else if (eqlIgnoreCase(name, "connection")) {
-                var it = std.mem.tokenizeAny(u8, v, ", \t");
-                while (it.next()) |token| {
+                var it = std.mem.splitScalar(u8, v, ',');
+                while (it.next()) |raw_token| {
+                    const token = std.mem.trim(u8, raw_token, " \t");
                     if (eqlIgnoreCase(token, "close")) f.connection_close = true;
+                    if (eqlIgnoreCase(token, "upgrade")) f.connection_upgrade = true;
                 }
             } else if (eqlIgnoreCase(name, "upgrade")) {
-                if (eqlIgnoreCase(v, "websocket")) f.upgrade_websocket = true;
+                var it = std.mem.splitScalar(u8, v, ',');
+                while (it.next()) |raw_proto| {
+                    const proto = std.mem.trim(u8, raw_proto, " \t");
+                    if (proto.len == 0) continue;
+                    if (eqlIgnoreCase(proto, "websocket")) {
+                        f.upgrade_websocket = true;
+                    } else {
+                        f.upgrade_other = true;
+                    }
+                }
             } else if (eqlIgnoreCase(name, "expect")) {
                 if (eqlIgnoreCase(v, "100-continue")) f.expect_continue = true;
             }
@@ -284,6 +297,12 @@ pub const Request = struct {
 
     pub fn headers(r: *const Request) []const Header {
         return r.fields.headers[0..r.fields.count];
+    }
+
+    /// Whether this request asks to upgrade the connection to WebSocket (RFC 6455 section 4.1):
+    /// `GET`, `Upgrade: websocket`, and an `upgrade` token in `Connection`.
+    pub fn isWebSocketUpgrade(r: *const Request, head: []const u8) bool {
+        return std.mem.eql(u8, r.method.of(head), "GET") and r.fields.upgrade_websocket and r.fields.connection_upgrade;
     }
 
     /// Reads a request head, `head`, which ends with its empty line. `host` and `port` are those
@@ -362,6 +381,12 @@ pub const Response = struct {
 
     pub fn headers(r: *const Response) []const Header {
         return r.fields.headers[0..r.fields.count];
+    }
+
+    /// Whether this reply confirms a switch to WebSocket: status `101`, `Upgrade: websocket`
+    /// (and no other protocol), and an `upgrade` token in `Connection`.
+    pub fn isWebSocketUpgrade(r: *const Response) bool {
+        return r.status == 101 and r.fields.upgrade_websocket and !r.fields.upgrade_other and r.fields.connection_upgrade;
     }
 
     pub fn parse(r: *Response, head: []const u8) Refusal!void {
@@ -715,4 +740,50 @@ test "a chunk larger than a terabyte is refused, as soon as its size says so" {
     try std.testing.expectError(error.BadChunkSize, c.next("10000000001\r\n"));
     var ok = Body.init(.chunked);
     _ = try ok.next("10000000000\r\n");
+}
+
+test "websocket upgrade requires GET, Upgrade: websocket and a Connection upgrade token" {
+    // Missing Connection: upgrade, non-token substring, wrong method: none is a WebSocket upgrade.
+    const not_ws = [_][]const u8{
+        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: keep-alive\r\n\r\n",
+        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: notupgrade\r\n\r\n",
+        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: keep-alive upgrade\r\n\r\n",
+        "POST /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n",
+    };
+    for (not_ws) |raw| {
+        const r = try parseReq(raw);
+        try testing.expect(!r.isWebSocketUpgrade(raw));
+    }
+    const ok_ws = [_][]const u8{
+        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: WebSocket\r\nConnection: keep-alive, upgrade\r\n\r\n",
+        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nConnection: Upgrade\r\n\r\n",
+    };
+    for (ok_ws) |raw| {
+        const r = try parseReq(raw);
+        try testing.expect(r.isWebSocketUpgrade(raw));
+    }
+    const bad_resp = [_][]const u8{
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket, h2c\r\nConnection: Upgrade\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+    };
+    for (bad_resp) |raw| {
+        var resp: Response = undefined;
+        try resp.parse(raw);
+        try testing.expect(!resp.isWebSocketUpgrade());
+    }
+    const ok_resp = [_][]const u8{
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: keep-alive, upgrade\r\n\r\n",
+    };
+    for (ok_resp) |raw| {
+        var resp: Response = undefined;
+        try resp.parse(raw);
+        try testing.expect(resp.isWebSocketUpgrade());
+    }
 }

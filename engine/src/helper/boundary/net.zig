@@ -685,7 +685,7 @@ pub fn deadlineIn(timeout_ms: i32) i64 {
 
 /// What `poll` is given for `deadline`: the milliseconds left, read again at every call, so that
 /// neither an interrupted wait nor progress made since can stretch it.
-fn pollLeft(deadline: i64) Error!i32 {
+pub fn leftMs(deadline: i64) Error!i32 {
     if (deadline == std.math.maxInt(i64)) return -1;
     const left = deadline - monotonicMs();
     if (left <= 0) return error.TimedOut;
@@ -699,7 +699,7 @@ pub fn waitUntil(fd: Fd, for_read: bool, deadline: i64, cancel: Fd) Error!void {
         .{ .fd = cancel, .events = c.POLL.IN, .revents = 0 },
     };
     while (true) {
-        const rc = c.poll(&fds, 2, try pollLeft(deadline));
+        const rc = c.poll(&fds, 2, try leftMs(deadline));
         if (rc > 0) {
             if (fds[1].revents != 0) return error.Closed;
             return;
@@ -715,7 +715,12 @@ pub fn waitUntil(fd: Fd, for_read: bool, deadline: i64, cancel: Fd) Error!void {
 /// Looks at the first bytes a socket holds without taking them, until `need` says how many it
 /// wants or the limit passes. Returns how many of `buf` are filled.
 pub fn peek(fd: Fd, buf: []u8, timeout_ms: i32, cancel: Fd) Error!usize {
-    try waitOr(fd, true, timeout_ms, cancel);
+    return peekUntil(fd, buf, deadlineIn(timeout_ms), cancel);
+}
+
+/// `peek`, bounded by an absolute monotonic `deadline`.
+pub fn peekUntil(fd: Fd, buf: []u8, deadline: i64, cancel: Fd) Error!usize {
+    try waitUntil(fd, true, deadline, cancel);
     const rc = c.recv(fd, buf.ptr, buf.len, c.MSG.PEEK);
     if (rc > 0) return @intCast(rc);
     if (rc == 0) return 0;
@@ -741,7 +746,11 @@ pub const Stream = struct {
 
     /// Reads at most `buf.len` bytes. 0 says the other side ended the stream.
     pub fn read(s: *Stream, buf: []u8, timeout_ms: i32) Error!usize {
-        const deadline = deadlineIn(timeout_ms);
+        return s.readUntil(buf, deadlineIn(timeout_ms));
+    }
+
+    /// `read`, bounded by an absolute monotonic `deadline`.
+    pub fn readUntil(s: *Stream, buf: []u8, deadline: i64) Error!usize {
         while (true) {
             if (s.conn) |conn| {
                 const rc = tls.stls_read(conn, buf.ptr, @intCast(@min(buf.len, 1 << 30)));
@@ -779,7 +788,11 @@ pub const Stream = struct {
 
     /// Writes all of `bytes` within `timeout_ms` in all, however much each wait lets through.
     pub fn writeAll(s: *Stream, bytes: []const u8, timeout_ms: i32) Error!void {
-        const deadline = deadlineIn(timeout_ms);
+        return s.writeAllUntil(bytes, deadlineIn(timeout_ms));
+    }
+
+    /// `writeAll`, bounded by an absolute monotonic `deadline`.
+    pub fn writeAllUntil(s: *Stream, bytes: []const u8, deadline: i64) Error!void {
         var done: usize = 0;
         while (done < bytes.len) {
             if (s.conn) |conn| {
@@ -849,7 +862,7 @@ pub fn waitEither(a: *const Stream, b: *const Stream, timeout_ms: i32) Error!Rea
     };
     const deadline = deadlineIn(timeout_ms);
     while (true) {
-        const rc = c.poll(&fds, 3, try pollLeft(deadline));
+        const rc = c.poll(&fds, 3, try leftMs(deadline));
         if (rc > 0) {
             if (fds[2].revents != 0) return error.Closed;
             return if (fds[0].revents != 0) .first else .second;

@@ -19,6 +19,10 @@ pub const LineHook = struct {
     line_fn: *const fn (ctx: *anyopaque, line: []const u8) void,
 };
 
+/// Largest line `Record.write` will allocate on the heap when a formatted line outgrows its 8 KiB
+/// stack buffer. Past this, a compact `record-truncated` line is written instead of dropping.
+pub const max_line_bytes = 64 * 1024;
+
 pub const Record = struct {
     fd: c.fd_t,
     gpa: std.mem.Allocator,
@@ -31,6 +35,9 @@ pub const Record = struct {
     lines: u64 = 0,
     /// Lines in which the last search found a value.
     scrubbed: u64 = 0,
+    /// Lines whose formatted text exceeded `max_line_bytes` (or could not be allocated) and were
+    /// replaced with a `record-truncated` notice instead of being dropped silently.
+    truncated: u64 = 0,
     /// Where each line goes besides the file, once searched.
     on_line: ?LineHook = null,
 
@@ -43,10 +50,37 @@ pub const Record = struct {
     /// Writes one line: `fields` is the inside of a JSON object, after the time and the computer.
     pub fn write(r: *Record, comptime fmt: []const u8, args: anytype) void {
         var buf: [8192]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buf);
         var ts: c.timespec = undefined;
         _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
         const ms = @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
-        const text = std.fmt.bufPrint(&buf, "{{\"t\":{d},\"computer\":\"{s}\"," ++ fmt ++ "}}\n", .{ ms, r.computer } ++ args) catch return;
+        const full_fmt = "{{\"t\":{d},\"computer\":\"{s}\"," ++ fmt ++ "}}\n";
+        const full_args = .{ ms, r.computer } ++ args;
+
+        var heap: ?[]u8 = null;
+        defer if (heap) |h| {
+            std.crypto.secureZero(u8, h);
+            r.gpa.free(h);
+        };
+        var was_truncated = false;
+        const text: []u8 = std.fmt.bufPrint(&buf, full_fmt, full_args) catch |err| switch (err) {
+            error.NoSpaceLeft => blk: {
+                const need = std.fmt.count(full_fmt, full_args);
+                if (need <= max_line_bytes) {
+                    if (std.fmt.allocPrint(r.gpa, full_fmt, full_args)) |allocated| {
+                        heap = allocated;
+                        break :blk allocated;
+                    } else |_| {
+                        was_truncated = true;
+                    }
+                } else {
+                    was_truncated = true;
+                }
+                var comp_buf: [128]u8 = undefined;
+                break :blk std.fmt.bufPrint(&buf, "{{\"t\":{d},\"computer\":\"{s}\",\"kind\":\"record-truncated\",\"bytes\":{d}}}\n", .{ ms, esc(&comp_buf, r.computer), need }) catch return;
+            },
+        };
+
         // Under the lock: the sets are changed, and the older one freed, only under it.
         _ = c.pthread_mutex_lock(&r.mutex);
         defer _ = c.pthread_mutex_unlock(&r.mutex);
@@ -54,8 +88,10 @@ pub const Record = struct {
         if (r.values) |set| found = (r.scrub(set, text) catch return) or found;
         for (r.values_older) |set| found = (r.scrub(set, text) catch return) or found;
         if (found) r.scrubbed += 1;
+        if (was_truncated) r.truncated += 1;
         r.lines += 1;
         if (r.on_line) |hook| hook.line_fn(hook.ctx, text);
+        if (r.fd < 0) return;
         var done: usize = 0;
         while (done < text.len) {
             const rc = c.write(r.fd, text[done..].ptr, text.len - done);
@@ -161,4 +197,59 @@ test "a line reaches its hook only once the values of secrets are taken out" {
     try std.testing.expect(std.mem.indexOf(u8, line, "first-seen-host") != null);
     try std.testing.expect(std.mem.indexOf(u8, line, "hook-secret-41") == null);
     try std.testing.expectEqual(@as(u64, 1), r.scrubbed);
+}
+
+test "a line longer than the stack buffer is never dropped silently, and is still scrubbed" {
+    const Seen = struct {
+        buf: [16384]u8 = undefined,
+        len: usize = 0,
+        count: usize = 0,
+        fn take(ctx: *anyopaque, line: []const u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            const n = @min(line.len, s.buf.len);
+            @memcpy(s.buf[0..n], line[0..n]);
+            s.len = n;
+            s.count += 1;
+        }
+    };
+    var set = try redact.Set.init(std.testing.allocator, &.{.{ .value = "oversize-secret-99", .mask = "XXXXXXXXXXXXXXXXXX" }}, .{ .mode = .runs });
+    defer set.deinit(std.testing.allocator);
+    var r: Record = .{ .fd = -1, .gpa = std.testing.allocator, .computer = "00aa" };
+    r.setValues(&set, &.{});
+    var seen: Seen = .{};
+    r.on_line = .{ .ctx = &seen, .line_fn = Seen.take };
+    var big: [9000]u8 = @splat('a');
+    @memcpy(big[4500..][0..18], "oversize-secret-99");
+    r.write("\"kind\":\"model\",\"fact\":\"{s}\"", .{&big});
+    try std.testing.expectEqual(@as(u64, 1), r.lines);
+    try std.testing.expectEqual(@as(u64, 0), r.truncated);
+    try std.testing.expectEqual(@as(u64, 1), r.scrubbed);
+    try std.testing.expectEqual(@as(usize, 1), seen.count);
+    const line = seen.buf[0..seen.len];
+    try std.testing.expect(line.len > 9000 and line[line.len - 1] == '\n');
+    try std.testing.expect(std.mem.indexOf(u8, line, "oversize-secret-99") == null);
+
+    // Past max_line_bytes: never dropped silently, writes a valid record-truncated marker instead.
+    const huge = try std.testing.allocator.alloc(u8, max_line_bytes + 1024);
+    defer std.testing.allocator.free(huge);
+    @memset(huge, 'b');
+    @memcpy(huge[1000..][0..18], "oversize-secret-99");
+    r.write("\"kind\":\"model\",\"fact\":\"{s}\"", .{huge});
+    try std.testing.expectEqual(@as(u64, 2), r.lines);
+    try std.testing.expectEqual(@as(u64, 1), r.truncated);
+    try std.testing.expectEqual(@as(usize, 2), seen.count);
+    const marker = seen.buf[0..seen.len];
+    try std.testing.expect(std.mem.indexOf(u8, marker, "\"kind\":\"record-truncated\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, marker, "oversize-secret-99") == null);
+
+    // Even when heap allocation fails for an >8 KiB line, the record-truncated marker is written.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var r_oom: Record = .{ .fd = -1, .gpa = failing.allocator(), .computer = "00aa" };
+    var seen_oom: Seen = .{};
+    r_oom.on_line = .{ .ctx = &seen_oom, .line_fn = Seen.take };
+    r_oom.write("\"kind\":\"model\",\"fact\":\"{s}\"", .{&big});
+    try std.testing.expectEqual(@as(u64, 1), r_oom.lines);
+    try std.testing.expectEqual(@as(u64, 1), r_oom.truncated);
+    try std.testing.expectEqual(@as(usize, 1), seen_oom.count);
+    try std.testing.expect(std.mem.indexOf(u8, seen_oom.buf[0..seen_oom.len], "\"kind\":\"record-truncated\"") != null);
 }
