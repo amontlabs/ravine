@@ -21,8 +21,8 @@ function mountShell(initialPage: 'home' | 'workshop' = 'home'): {
     <meta name="description" content="initial" />
     <meta property="og:title" content="initial" />
     <meta property="og:description" content="initial" />
-    <meta property="og:url" content="https://ravine.amontlabs.com/" />
-    <link rel="canonical" href="https://ravine.amontlabs.com/" />
+    <meta property="og:url" content="https://ravine.sh/" />
+    <link rel="canonical" href="https://ravine.sh/" />
   `;
   document.body.innerHTML = `
     <svg class="symbols" xmlns="http://www.w3.org/2000/svg"><defs><symbol id="theme-auto" viewBox="0 0 24 24"></symbol></defs></svg>
@@ -84,7 +84,7 @@ function makeController(page: 'home' | 'workshop', existingMain?: HTMLElement): 
       meta: {
         title: page === 'home' ? 'Ravine' : 'Workshop — Ravine',
         description: `${page} description`,
-        canonical: page === 'home' ? 'https://ravine.amontlabs.com/' : 'https://ravine.amontlabs.com/workshop',
+        canonical: page === 'home' ? 'https://ravine.sh/' : 'https://ravine.sh/workshop',
       },
       activate(nextUrl, ctx) {
         events.push(`activate:${page}`);
@@ -188,7 +188,7 @@ describe('persistent shell router (nav.ts)', () => {
     expect(dom.workshopLink.getAttribute('aria-current')).toBe('page');
     expect(dom.githubLink.classList.contains('source-nav')).toBe(true);
     expect(document.title).toBe('Workshop — Ravine');
-    expect(document.querySelector('link[rel="canonical"]')?.getAttribute('href')).toBe('https://ravine.amontlabs.com/workshop');
+    expect(document.querySelector('link[rel="canonical"]')?.getAttribute('href')).toBe('https://ravine.sh/workshop');
     expect(dom.shell.querySelector('main')).toBe(workshop.controller.main);
     expect(dom.themeMenu.hidden).toBe(true);
     expect(dom.themeTrigger.getAttribute('aria-expanded')).toBe('false');

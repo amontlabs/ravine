@@ -24,7 +24,7 @@ export const LABELS = Object.freeze([
 export const SET_LABELS = LABELS;
 
 export const DEFAULT_REPO = 'amontlabs/ravine';
-export const DEFAULT_SITE = 'https://ravine.amontlabs.com';
+export const DEFAULT_SITE = 'https://ravine.sh';
 export const DEFAULT_WEB = 'https://github.com';
 
 /** The public https address of a repository on GitHub: the page's links to its commits and issues, and the build's fetch of its history, start from it. */

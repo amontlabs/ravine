@@ -141,7 +141,7 @@ function homeTemplate(): Plugin {
       const symbols = html.match(/<svg class="symbols"[\s\S]*?<\/svg>/)?.[0];
       const title = html.match(/<title>([^<]*)<\/title>/)?.[1] ?? 'Ravine';
       const description = html.match(/<meta\s+name="description"\s+content="([^"]*)"/s)?.[1] ?? '';
-      const canonical = html.match(/<link\s+rel="canonical"\s+href="([^"]*)"/)?.[1] ?? 'https://ravine.amontlabs.com/';
+      const canonical = html.match(/<link\s+rel="canonical"\s+href="([^"]*)"/)?.[1] ?? 'https://ravine.sh/';
       if (!main || !symbols) throw new Error('index.html must contain <main> and <svg class="symbols">');
       return `export default ${JSON.stringify({ title, description, canonical, symbols, main })};`;
     },

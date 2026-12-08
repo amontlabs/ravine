@@ -4,7 +4,7 @@ Thank you for contributing to Ravine.
 
 ## Before you open a pull request
 
-For a bug fix or small improvement, open a pull request directly. For a new feature or a change to Ravine's design, check the [Workshop](https://ravine.amontlabs.com/workshop) or open an issue first so your work fits the plan ([`plan/README.md`](plan/README.md)).
+For a bug fix or small improvement, open a pull request directly. For a new feature or a change to Ravine's design, check the [Workshop](https://ravine.sh/workshop) or open an issue first so your work fits the plan ([`plan/README.md`](plan/README.md)).
 
 To report a security vulnerability, follow [`SECURITY.md`](SECURITY.md) instead of opening a public issue or pull request.
 

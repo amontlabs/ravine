@@ -14,7 +14,7 @@ You do not need permission to use the Ravine Marks in plain text for accurate, n
 
 - **Compatibility and extensions:** saying your extension, integration or recipe works with Ravine, such as *"Built for Ravine"*, *"Extension for Ravine"* or *"Compatible with Ravine"*.
 - **Attribution and forks:** crediting Ravine when redistributing or forking the code as required by Apache-2.0 and [`NOTICE`](NOTICE), such as *"Forked from Ravine"* or *"Powered by Ravine's engine"*.
-- **Discussion and documentation:** naming Ravine in articles, talks, benchmarks, issues and links to [ravine.amontlabs.com](https://ravine.amontlabs.com) or [github.com/amontlabs/ravine](https://github.com/amontlabs/ravine).
+- **Discussion and documentation:** naming Ravine in articles, talks, benchmarks, issues and links to [ravine.sh](https://ravine.sh) or [github.com/amontlabs/ravine](https://github.com/amontlabs/ravine).
 - **Private builds from source:** compiling unmodified source from this repository for your own personal or internal use.
 
 ## Needs written permission

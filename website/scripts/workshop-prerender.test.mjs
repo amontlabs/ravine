@@ -93,10 +93,10 @@ test('prepare-vercel takes the new build output and writes canonical-host redire
   const { config } = await prepareVercel({ siteDir: website, distDir: dist, outputDir });
   const served = await readFile(join(outputDir, 'static', 'workshop', 'index.html'), 'utf8');
   assert.equal(served, html);
-  for (const host of ['www.ravine.amontlabs.com']) {
+  for (const host of ['www.ravine.sh']) {
     const rule = config.routes.find((r) => r.status === 308 && r.has?.some((h) => h.type === 'host' && h.value === host));
     assert.ok(rule, `308 redirect for ${host}`);
-    assert.equal(rule.headers.Location, 'https://ravine.amontlabs.com/$1');
+    assert.equal(rule.headers.Location, 'https://ravine.sh/$1');
   }
 });
 

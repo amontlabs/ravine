@@ -6,7 +6,7 @@ Give your agents full autonomy in isolated macOS and Linux computers you can rew
 
 https://github.com/user-attachments/assets/0bf6ae2b-795c-490a-8985-52c551e2cca6
 
-[Website](https://ravine.amontlabs.com) · [Workshop](https://ravine.amontlabs.com/workshop) · [Product overview (2:40)](https://ravine.amontlabs.com/?watch=overview) · [Technical overview (4:19)](https://ravine.amontlabs.com/?watch=architecture)
+[Website](https://ravine.sh) · [Workshop](https://ravine.sh/workshop) · [Product overview (2:40)](https://ravine.sh/?watch=overview) · [Technical overview (4:19)](https://ravine.sh/?watch=architecture)
 
 ## Why Ravine
 
@@ -51,7 +51,7 @@ Verification runs alongside the code:
 Ravine is in **heavy development**. Expect rough edges, breaking changes, no security guarantees and no data migration between versions — do not keep anything in Ravine that is not backed up.
 
 - **Built (MVP, 18 features):** Linux VMs on Apple Silicon Macs (`libkrun` + arm64 Linux 6.12 + `gvproxy`), `ravine-engine`, `ravine-helper`, `ravine` CLI, native Swift `Ravine.app`, open/limited/closed network modes, off-computer secret placeholders, automatic copy-on-write checkpoints/restore/forks, outside disk & model-traffic recording, probe report matching, and JSON-lines receipts.
-- **Planned next:** macOS guest VMs, plain-text recipes, boundary rules & held calls, classifiers & precautions, isolated extensions. Track every item in the [Workshop](https://ravine.amontlabs.com/workshop#built).
+- **Planned next:** macOS guest VMs, plain-text recipes, boundary rules & held calls, classifiers & precautions, isolated extensions. Track every item in the [Workshop](https://ravine.sh/workshop#built).
 
 ```sh
 # Build the Zig engine, helper, CLI and C client library
@@ -77,13 +77,13 @@ To prepare the Linux VM kernel, `libkrun`, `gvproxy` and Ubuntu arm64 base image
 | [`vm/`](vm/README.md) | Arm64 Linux 6.12 kernel patches, patched `libkrun` & `gvproxy`, and base image scripts |
 | [`design/`](design/README.md) | Single-source UI tokens, optical geometry, copy fixtures and HTML workbench synced to Swift |
 | [`plan/`](plan/README.md) | Public design: [product thesis](plan/PRODUCT.md), vocabulary, principles, properties, decisions and roadmap |
-| [`website/`](website/README.md) | Public site at [ravine.amontlabs.com](https://ravine.amontlabs.com), walkthroughs and [Workshop](https://ravine.amontlabs.com/workshop) |
+| [`website/`](website/README.md) | Public site at [ravine.sh](https://ravine.sh), walkthroughs and [Workshop](https://ravine.sh/workshop) |
 | [`films/`](films/README.md) | Narrated explainer recordings for entries of the plan |
 | [`guides/`](guides/) | Engineering, writing and interface guides |
 | [`tools/`](tools/) | `plan` CLI, Workshop GitHub tooling, design sync, TLC wrapper and CI checks |
 | [`research/`](research/README.md) | Dated engineering reports, TLA+ trial logs, audits and prototypes cited by the plan |
 
-Follow what is [built](https://ravine.amontlabs.com/workshop#built), [planned](https://ravine.amontlabs.com/workshop#planned), and [proposed by the community](https://ravine.amontlabs.com/workshop#proposed) in the Workshop (signed-in visitors can upvote, comment and propose ideas); full properties, verification links and architecture decisions live in [`plan/`](plan/README.md).
+Follow what is [built](https://ravine.sh/workshop#built), [planned](https://ravine.sh/workshop#planned), and [proposed by the community](https://ravine.sh/workshop#proposed) in the Workshop (signed-in visitors can upvote, comment and propose ideas); full properties, verification links and architecture decisions live in [`plan/`](plan/README.md).
 
 ## Contributing, security & license
 

@@ -1,11 +1,11 @@
 # Ravine website
 
-The public site at [ravine.amontlabs.com](https://ravine.amontlabs.com), built with Vite. It has two pages:
+The public site at [ravine.sh](https://ravine.sh), built with Vite. It has two pages:
 
 - **Home** (`index.html`, `src/style.css`, `src/home.ts`, `src/trilogy/`): open layout sharing the site's 1136 px measure, tokens, sticky header and inset-hairline footer with the Workshop; leads with the headline and pitch above the walkthrough switcher (`Product overview` 2:40, `Technical overview` 4:19), live sculpture stage with a `.button.primary` Play action in its idle caption zone, and playback utilities revealed on play (zero viewport shift on desktop); below the fold, one shared two-column hairline grid holds the premise, the four primitives (`Computers`, `Outside record`, `Rules & secrets`, `Rewind & forks`) with flat glyphs, the peer `Small composable core, isolated extensions` band, the Workshop closing action, and the development notice. Nothing on the home page is read from the plan.
   - The hero walkthroughs render as live Light/Dark geometric sculpture canvases synced to stereo audio in `public/audio/`, shareable via `?watch=overview` and `?watch=architecture`. A standalone 1:03 `announcement` cut lives alongside them for offline export. Regenerate narration audio and exact timings from `scripts/trilogy-scripts.json` via `ELEVENLABS_API_KEY=... npm --prefix website run build-audio -- overview --sync-ts`, and export standalone 1080p MP4s with `npm --prefix website run export-video -- <overview|architecture|announcement>`.
   - After changing the home page, with the dev server running, run `npm --prefix website run home-check` (`npm test` does not run it). It checks that the hero stage (`[data-video-stage]`) fits above the fold across Firefox, Chromium, and WebKit.
-- **Workshop** (`workshop/index.html`, `src/workshop/`), at [ravine.amontlabs.com/workshop](https://ravine.amontlabs.com/workshop): single-view open editorial page sharing the home page's 1136 px measure, tokens, sticky header, and inset-hairline cadence:
+- **Workshop** (`workshop/index.html`, `src/workshop/`), at [ravine.sh/workshop](https://ravine.sh/workshop): single-view open editorial page sharing the home page's 1136 px measure, tokens, sticky header, and inset-hairline cadence:
   - Live interactive particle sculpture (`SculptureMap.tsx`, reusing the home page's `src/trilogy/sculpture/` engine, with a `1440×540` desktop layout and a `680×620` compact mobile layout) linked to the searchable 7-area Capabilities directory (`01 Computers`, `02 Outside record`, `03 Rules & secrets`, `04 Rewind & forks`, `05 Extensions`, `06 App & CLI`, `07 Engine & checks`) with orthogonal `Area × Status` (`All`, `Built`, `Planned`) filtering and inline upvote controls on planned and proposed rows. On phones (`<=640px`), the Capabilities directory leads above the fold ahead of the sculpture.
   - **Community proposals** (`workshop:suggestion`) directly below Capabilities, followed by walkthrough links and a link to `plan/` on GitHub for full specs, properties, and architecture decisions.
   - Anyone signed in with GitHub can upvote, comment, and submit feature proposals via the accessible `+ Propose` modal dialog. Decisions are taken by the owner outside the browser (`plan take` / `plan drop`); the Workshop never commits to the repository.
@@ -109,7 +109,7 @@ npm --prefix website run build:vercel   # static site + API function in .vercel/
 
 ## The GitHub App
 
-Create a public GitHub App ("Ravine Workshop") with callback `https://ravine.amontlabs.com/api/workshop/callback`, expiring user authorization tokens enabled, webhooks inactive, and repository permissions:
+Create a public GitHub App ("Ravine Workshop") with callback `https://ravine.sh/api/workshop/callback`, expiring user authorization tokens enabled, webhooks inactive, and repository permissions:
 - **Issues**: Read and write
 - **Metadata**: Read-only
 - Nothing else (`Contents` write is not needed).
@@ -128,7 +128,7 @@ Set in Vercel (**Production** only, marked Sensitive):
 | `WORKSHOP_PRIVATE_KEY` | App PEM private key (`\n` escapes allowed). |
 | `WORKSHOP_SESSION_SECRET` | 32 random bytes in standard base64 (`openssl rand -base64 32`). |
 | `WORKSHOP_REPO` | Optional, default `amontlabs/ravine`. |
-| `WORKSHOP_SITE_ORIGIN` | Optional, default `https://ravine.amontlabs.com`. |
+| `WORKSHOP_SITE_ORIGIN` | Optional, default `https://ravine.sh`. |
 
 ## Security properties
 

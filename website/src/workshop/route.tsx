@@ -18,7 +18,7 @@ const WORKSHOP_SYMBOLS = `<svg class="symbols" xmlns="http://www.w3.org/2000/svg
 export const WORKSHOP_META: RouteMetadata = {
   title: 'Workshop — Ravine',
   description: "Explore Ravine's features, what is built and planned, properties checked in code, and community feature proposals.",
-  canonical: 'https://ravine.amontlabs.com/workshop',
+  canonical: 'https://ravine.sh/workshop',
 };
 
 export interface WorkshopRouteOptions {

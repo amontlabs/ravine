@@ -3,7 +3,7 @@
 import { createPrivateKey } from 'node:crypto';
 
 export const DEFAULT_REPO = 'amontlabs/ravine';
-export const DEFAULT_ORIGIN = 'https://ravine.amontlabs.com';
+export const DEFAULT_ORIGIN = 'https://ravine.sh';
 
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SECRET_PATTERN = /^[A-Za-z0-9+/]{43}=$/;

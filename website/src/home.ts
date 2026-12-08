@@ -1557,7 +1557,7 @@ if (typeof document !== 'undefined' && document.querySelector('[data-video-stage
       meta: {
         title: document.title || 'Ravine',
         description: document.querySelector('meta[name="description"]')?.getAttribute('content') ?? '',
-        canonical: document.querySelector('link[rel="canonical"]')?.getAttribute('href') ?? 'https://ravine.amontlabs.com/',
+        canonical: document.querySelector('link[rel="canonical"]')?.getAttribute('href') ?? 'https://ravine.sh/',
       },
       main,
       activate(url) {

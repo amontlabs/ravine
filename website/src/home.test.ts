@@ -163,7 +163,7 @@ describe('the home page', () => {
 
   it('gives a shared link a valid 1200 x 630 PNG share image', () => {
     const content = (selector: string) => doc.querySelector(selector)?.getAttribute('content');
-    expect(content('meta[property="og:image"]')).toBe('https://ravine.amontlabs.com/og.png');
+    expect(content('meta[property="og:image"]')).toBe('https://ravine.sh/og.png');
     expect(content('meta[name="twitter:card"]')).toBe('summary_large_image');
     const image = readFileSync(join(process.cwd(), 'public/og.png'));
     expect(image.subarray(1, 4).toString('latin1')).toBe('PNG');

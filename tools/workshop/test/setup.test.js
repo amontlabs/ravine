@@ -46,10 +46,10 @@ test('setup registers the App from a manifest, stores the credentials and writes
 
   assert.deepEqual(manifest, {
     name: 'Ravine Workshop',
-    url: 'https://ravine.amontlabs.com/workshop',
+    url: 'https://ravine.sh/workshop',
     description: manifest.description,
     redirect_url: `${new URL(local).origin}/callback`,
-    callback_urls: ['https://ravine.amontlabs.com/api/workshop/callback'],
+    callback_urls: ['https://ravine.sh/api/workshop/callback'],
     public: true,
     default_permissions: { issues: 'write', metadata: 'read' },
     default_events: [],
@@ -76,7 +76,7 @@ test('setup registers the App from a manifest, stores the credentials and writes
   assert.equal(env.WORKSHOP_PRIVATE_KEY, fake.createdApp.pem);
   assert.equal(Buffer.from(env.WORKSHOP_SESSION_SECRET, 'base64').length, 32);
   assert.equal(env.WORKSHOP_REPO, 'amontlabs/ravine');
-  assert.equal(env.WORKSHOP_SITE_ORIGIN, 'https://ravine.amontlabs.com');
+  assert.equal(env.WORKSHOP_SITE_ORIGIN, 'https://ravine.sh');
 
   assert.match(result.stdout, new RegExp(`${fake.url}/apps/ravine-workshop/installations/new`));
   assert.match(page, /installations\/new/);

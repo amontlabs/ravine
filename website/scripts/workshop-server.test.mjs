@@ -779,7 +779,7 @@ test('Build Output layout: static site, one Node.js function at every endpoint, 
     await prepareVercel({ siteDir: website, distDir: join(site, 'dist'), outputDir });
     const config = JSON.parse(await readFile(join(outputDir, 'config.json'), 'utf8'));
     assert.deepEqual(config, { version: 3, routes: [
-      { src: '^/(.*)$', has: [{ type: 'host', value: 'www.ravine.amontlabs.com' }], status: 308, headers: { Location: 'https://ravine.amontlabs.com/$1' } },
+      { src: '^/(.*)$', has: [{ type: 'host', value: 'www.ravine.sh' }], status: 308, headers: { Location: 'https://ravine.sh/$1' } },
       { src: '^/(?!films/).*$', caseSensitive: true, headers: { 'Content-Security-Policy': "frame-ancestors 'none'", 'X-Frame-Options': 'DENY' }, continue: true },
       { src: '^/films/.*$', caseSensitive: true, headers: { 'Content-Security-Policy': "frame-ancestors 'self'", 'X-Frame-Options': 'SAMEORIGIN' }, continue: true },
       { src: '^/workshop/?$', dest: '/workshop/index.html' },

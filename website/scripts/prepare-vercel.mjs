@@ -128,7 +128,7 @@ export async function prepareVercel({ siteDir = website, distDir = join(siteDir,
     version: 3,
     routes: [
       // Permanent redirect from www to the canonical domain.
-      { src: '^/(.*)$', has: [{ type: 'host', value: 'www.ravine.amontlabs.com' }], status: 308, headers: { Location: 'https://ravine.amontlabs.com/$1' } },
+      { src: '^/(.*)$', has: [{ type: 'host', value: 'www.ravine.sh' }], status: 308, headers: { Location: 'https://ravine.sh/$1' } },
       // A route's src matches without regard to case unless caseSensitive is set: /FILMS/ must not get the looser rule.
       { src: '^/(?!films/).*$', caseSensitive: true, headers: FRAME_HEADERS, continue: true },
       { src: '^/films/.*$', caseSensitive: true, headers: FILM_FRAME_HEADERS, continue: true },
