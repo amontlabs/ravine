@@ -27,6 +27,14 @@ pub const shipped = [_]struct { id: []const u8, bytes: []const u8 }{
 
 pub const Origin = enum { shipped, imported };
 
+/// Whether `id` is the id of an extension Ravine ships, whether or not the registry read it.
+pub fn isShippedId(id: []const u8) bool {
+    for (shipped) |s| {
+        if (std.mem.eql(u8, s.id, id)) return true;
+    }
+    return false;
+}
+
 pub const Entry = struct {
     manifest: Manifest,
     origin: Origin,
@@ -38,7 +46,8 @@ pub const Error = manifest.Error || error{
     /// The registry holds `max_extensions` already.
     RegistryFull,
     NotImported,
-    /// An extension shipped with Ravine is not removed: it is part of Ravine.
+    /// An extension shipped with Ravine is not removed, and its id is never another's: it is
+    /// part of Ravine.
     ShippedWithRavine,
     /// The manifest is not the one whose grants were shown: what was shown is shown again.
     ChangedSinceShown,
@@ -97,6 +106,7 @@ pub const Registry = struct {
         if (self.len == max_extensions) return error.RegistryFull;
         var m = try manifest.parseAndValidate(self.gpa, bytes, diag);
         errdefer m.deinit();
+        if (isShippedId(m.id)) return error.ShippedWithRavine;
         if (self.find(m.id) != null) return error.AlreadyImported;
         if (self.store) |s| try save(s, &m);
         try self.add(m, .imported);
@@ -125,6 +135,8 @@ pub const Registry = struct {
             errdefer m.deinit();
             // A file holds the manifest its name says, so a file renamed by hand is refused.
             if (!std.mem.eql(u8, item.name[0 .. item.name.len - ".json".len], m.id)) return error.BadId;
+            // A file of the store never stands in for an extension Ravine ships.
+            if (isShippedId(m.id)) return error.ShippedWithRavine;
             if (self.find(m.id) != null) return error.AlreadyImported;
             if (self.len == max_extensions) return error.RegistryFull;
             try self.add(m, .imported);
@@ -138,23 +150,38 @@ pub const Registry = struct {
     }
 
     /// What enabling the extension on a computer with `policy` would change: the hosts it would
-    /// allow and read, and the rules it would add, that the computer does not have yet. `shown`
-    /// is the digest of the manifest whose grants the user saw: a manifest changed since is
-    /// refused, so what is enabled is what was shown.
+    /// allow and read, and the rules it would add, that the computer does not have yet, and the
+    /// computer's rules of an earlier version of this extension that its rules of the same id
+    /// replace. `shown` is the digest of the manifest whose grants the user saw
+    /// (`GrantSummary.digest`): a manifest changed since is refused, so what is enabled is what
+    /// was shown. The plan holds copies of everything it names, so it outlives the extension.
     pub fn planEnable(self: *const Registry, gpa: std.mem.Allocator, id: []const u8, shown: [32]u8, policy: Policy) Error!EnablePlan {
         const e = self.find(id) orelse return error.NotImported;
         const m = &e.manifest;
         if (!std.mem.eql(u8, &m.digest, &shown)) return error.ChangedSinceShown;
-        var plan: EnablePlan = .{ .arena = std.heap.ArenaAllocator.init(gpa), .id = m.id, .digest = m.digest };
+        var plan: EnablePlan = .{ .arena = std.heap.ArenaAllocator.init(gpa), .id = "", .digest = m.digest };
         errdefer plan.deinit();
         const a = plan.arena.allocator();
+        plan.id = try a.dupe(u8, m.id);
         plan.hosts_to_allow = try missing(a, m.hosts, policy.hosts);
         plan.hosts_to_read = try missing(a, m.read, policy.read);
         var rules: std.ArrayList(manifest.Rule) = .empty;
         for (m.rules) |r| {
-            if (!policy.hasRule(m.id, r.id)) try rules.append(a, r);
+            if (!policy.hasRule(m.id, r.id, r.digest)) try rules.append(a, try copyRule(a, r));
         }
         plan.rules_to_add = rules.items;
+        var replaced: std.ArrayList(RuleRef) = .empty;
+        for (policy.rules) |old| {
+            if (!std.mem.eql(u8, old.extension, m.id)) continue;
+            const kept = for (m.rules) |r| {
+                if (std.mem.eql(u8, r.id, old.rule) and std.mem.eql(u8, &r.digest, &old.digest)) break true;
+            } else false;
+            const same_id = for (m.rules) |r| {
+                if (std.mem.eql(u8, r.id, old.rule)) break true;
+            } else false;
+            if (same_id and !kept) try replaced.append(a, try copyRef(a, old));
+        }
+        plan.rules_replaced = replaced.items;
         return plan;
     }
 
@@ -188,22 +215,40 @@ pub const Registry = struct {
 };
 
 pub const StoreError = std.Io.Dir.WriteFileError || std.Io.Dir.RenameError || std.Io.Dir.DeleteFileError ||
-    std.Io.Dir.ReadFileAllocError || std.Io.Dir.Iterator.Error;
+    std.Io.Dir.ReadFileAllocError || std.Io.Dir.Iterator.Error || std.Io.File.SyncError;
 
-/// Writes the manifest's exact bytes to `<id>.json`, through a file of its own renamed over it,
-/// so the store never holds half a manifest.
+/// Writes the manifest's exact bytes to `<id>.json`, through a file of its own synced and then
+/// renamed over it, and syncs the directory after: a crash leaves the old file or the new one,
+/// never an empty or a cut one.
 fn save(s: Store, m: *const Manifest) StoreError!void {
     var tmp_buf: [file_name_bytes]u8 = undefined;
     var name_buf: [file_name_bytes]u8 = undefined;
     const tmp = fileName(&tmp_buf, m.id, ".json.tmp");
     const name = fileName(&name_buf, m.id, ".json");
-    try s.dir.writeFile(s.io, .{ .sub_path = tmp, .data = m.source });
+    {
+        const file = try s.dir.createFile(s.io, tmp, .{});
+        defer file.close(s.io);
+        errdefer s.dir.deleteFile(s.io, tmp) catch |err| switch (err) {
+            // Writing already failed and says so. A `.tmp` file left beside the manifests is
+            // never read: `loadStore` reads only `.json` files.
+            else => {},
+        };
+        try file.writeStreamingAll(s.io, m.source);
+        try file.sync(s.io);
+    }
     errdefer s.dir.deleteFile(s.io, tmp) catch |err| switch (err) {
-        // The rename already failed and says so. A `.tmp` file left beside the manifests is
-        // never read: `loadStore` reads only `.json` files.
+        // The rename already failed and says so; see above.
         else => {},
     };
     try s.dir.rename(tmp, s.dir, name, s.io);
+    try syncDir(s);
+}
+
+/// Syncs the store's directory, so a rename or a removal in it survives a crash.
+fn syncDir(s: Store) StoreError!void {
+    const dir = try s.dir.openFile(s.io, ".", .{});
+    defer dir.close(s.io);
+    try dir.sync(s.io);
 }
 
 fn unsave(s: Store, id: []const u8) StoreError!void {
@@ -213,6 +258,7 @@ fn unsave(s: Store, id: []const u8) StoreError!void {
         error.FileNotFound => {},
         else => |e| return e,
     };
+    try syncDir(s);
 }
 
 const file_name_bytes = manifest.limits.id_bytes + ".json.tmp".len;
@@ -226,19 +272,58 @@ fn fileName(buf: *[file_name_bytes]u8, id: []const u8, comptime suffix: []const 
     return buf[0 .. id.len + suffix.len];
 }
 
+/// The hosts of `wanted` not in `have`, copied into `a`.
 fn missing(a: std.mem.Allocator, wanted: []const []const u8, have: []const []const u8) error{OutOfMemory}![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     for (wanted) |w| {
         const present = for (have) |h| {
             if (std.ascii.eqlIgnoreCase(h, w)) break true;
         } else false;
-        if (!present) try out.append(a, w);
+        if (!present) try out.append(a, try a.dupe(u8, w));
     }
     return out.items;
 }
 
-/// A rule of an extension, by the extension's id and its own.
-pub const RuleRef = struct { extension: []const u8, rule: []const u8 };
+fn copyRule(a: std.mem.Allocator, r: manifest.Rule) error{OutOfMemory}!manifest.Rule {
+    return .{
+        .id = try a.dupe(u8, r.id),
+        .host = try a.dupe(u8, r.host),
+        .fact = try a.dupe(u8, r.fact),
+        .match = switch (r.match) {
+            .any => .any,
+            .versioned_prefix => |p| .{ .versioned_prefix = try a.dupe(u8, p) },
+            .equals => |e| .{ .equals = try a.dupe(u8, e) },
+        },
+        .action = r.action,
+        .ask = if (r.ask) |ask| try a.dupe(u8, ask) else null,
+        .digest = r.digest,
+    };
+}
+
+fn copyRef(a: std.mem.Allocator, r: RuleRef) error{OutOfMemory}!RuleRef {
+    return .{ .extension = try a.dupe(u8, r.extension), .rule = try a.dupe(u8, r.rule), .action = r.action, .digest = r.digest };
+}
+
+fn copyAll(a: std.mem.Allocator, lists: []const []const []const u8) error{OutOfMemory}![]const []const u8 {
+    var n: usize = 0;
+    for (lists) |l| n += l.len;
+    const out = try a.alloc([]const u8, n);
+    var i: usize = 0;
+    for (lists) |l| for (l) |item| {
+        out[i] = try a.dupe(u8, item);
+        i += 1;
+    };
+    return out;
+}
+
+/// A rule of an extension on a computer: the extension's id, the rule's own, what it does and
+/// the digest of the version of it that was enabled (`Rule.digest`).
+pub const RuleRef = struct {
+    extension: []const u8,
+    rule: []const u8,
+    action: manifest.Action,
+    digest: [32]u8,
+};
 
 /// A computer's boundary policy, as far as enabling an extension reads and changes it.
 pub const Policy = struct {
@@ -246,16 +331,19 @@ pub const Policy = struct {
     read: []const []const u8 = &.{},
     rules: []const RuleRef = &.{},
 
-    pub fn hasRule(self: Policy, extension: []const u8, rule: []const u8) bool {
+    /// Whether this exact version of the rule is on the computer: the same id with another
+    /// digest is another rule.
+    pub fn hasRule(self: Policy, extension: []const u8, rule: []const u8, digest: [32]u8) bool {
         for (self.rules) |r| {
-            if (std.mem.eql(u8, r.extension, extension) and std.mem.eql(u8, r.rule, rule)) return true;
+            if (std.mem.eql(u8, r.extension, extension) and std.mem.eql(u8, r.rule, rule) and std.mem.eql(u8, &r.digest, &digest)) return true;
         }
         return false;
     }
 };
 
 /// What enabling one extension on one computer would change, shown before it changes. Secret
-/// templates are not part of it: a template only fills the Add Secret form.
+/// templates are not part of it: a template only fills the Add Secret form. It holds copies of
+/// everything it names, in its own memory.
 pub const EnablePlan = struct {
     arena: std.heap.ArenaAllocator,
     id: []const u8,
@@ -263,28 +351,50 @@ pub const EnablePlan = struct {
     hosts_to_allow: []const []const u8 = &.{},
     hosts_to_read: []const []const u8 = &.{},
     rules_to_add: []const manifest.Rule = &.{},
+    /// The computer's rules of an earlier version of this extension that rules of the same id
+    /// in `rules_to_add` replace.
+    rules_replaced: []const RuleRef = &.{},
 
     pub fn deinit(self: *EnablePlan) void {
         self.arena.deinit();
     }
 
     /// Whether enabling grants nothing the computer cannot do now: then it takes one step and
-    /// shows nothing (`rule-set-shows-grants`).
+    /// shows nothing (`rule-set-shows-grants`). A host allowed or read grants, and so does a
+    /// rule that allows. A rule that holds or denies only takes away, but replacing one takes
+    /// its hold or deny away, which grants.
     pub fn grantsNothing(self: *const EnablePlan) bool {
-        return self.hosts_to_allow.len == 0 and self.hosts_to_read.len == 0 and self.rules_to_add.len == 0;
+        if (self.hosts_to_allow.len > 0 or self.hosts_to_read.len > 0) return false;
+        for (self.rules_to_add) |r| switch (r.action) {
+            .allow => return false,
+            .hold, .deny => {},
+        };
+        for (self.rules_replaced) |r| switch (r.action) {
+            .hold, .deny => return false,
+            .allow => {},
+        };
+        return true;
     }
 
-    /// The policy once the plan is applied: `policy` with exactly what the plan shows added.
+    /// The policy once the plan is applied: `policy` with exactly what the plan shows added and
+    /// the rules it replaces taken out. It holds copies of everything, in its own memory.
     pub fn applyTo(self: *const EnablePlan, gpa: std.mem.Allocator, policy: Policy) error{OutOfMemory}!OwnedPolicy {
         var out: OwnedPolicy = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
         errdefer out.deinit();
         const a = out.arena.allocator();
-        out.policy.hosts = try std.mem.concat(a, []const u8, &.{ policy.hosts, self.hosts_to_allow });
-        out.policy.read = try std.mem.concat(a, []const u8, &.{ policy.read, self.hosts_to_read });
-        const rules = try a.alloc(RuleRef, policy.rules.len + self.rules_to_add.len);
-        @memcpy(rules[0..policy.rules.len], policy.rules);
-        for (self.rules_to_add, rules[policy.rules.len..]) |r, *ref| ref.* = .{ .extension = self.id, .rule = r.id };
-        out.policy.rules = rules;
+        out.policy.hosts = try copyAll(a, &.{ policy.hosts, self.hosts_to_allow });
+        out.policy.read = try copyAll(a, &.{ policy.read, self.hosts_to_read });
+        var rules: std.ArrayList(RuleRef) = .empty;
+        for (policy.rules) |r| {
+            const replaced = for (self.rules_replaced) |old| {
+                if (std.mem.eql(u8, old.extension, r.extension) and std.mem.eql(u8, old.rule, r.rule) and std.mem.eql(u8, &old.digest, &r.digest)) break true;
+            } else false;
+            if (!replaced) try rules.append(a, try copyRef(a, r));
+        }
+        for (self.rules_to_add) |r| {
+            try rules.append(a, .{ .extension = try a.dupe(u8, self.id), .rule = try a.dupe(u8, r.id), .action = r.action, .digest = r.digest });
+        }
+        out.policy.rules = rules.items;
         return out;
     }
 };

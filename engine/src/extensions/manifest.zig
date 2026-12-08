@@ -70,7 +70,8 @@ pub const Error = error{
     /// A host that is not a public DNS name: an address, a single label, a wildcard, upper case,
     /// or a name of a private or reserved zone.
     BadHost,
-    /// A host read by default, or one a secret goes to, that the manifest does not allow.
+    /// A host read by default, one a secret goes to, or one a rule applies to, that the manifest
+    /// does not allow.
     HostNotListed,
     BadEnvVar,
     /// A secret's place outside those the boundary swaps a secret into.
@@ -124,6 +125,8 @@ pub const Rule = struct {
     action: Action,
     /// The question a hold asks; only a hold has one.
     ask: ?[]const u8,
+    /// The SHA-256 of all of the above (`ruleDigest`): a changed rule is a new one.
+    digest: [32]u8,
 };
 
 /// A secret template: what the Add Secret form is filled with. It holds no value.
@@ -183,6 +186,7 @@ pub const Manifest = struct {
         return .{
             .id = self.id,
             .name = self.name,
+            .digest = self.digest,
             .needs_computer = false,
             .hosts_to_allow = self.hosts,
             .hosts_to_read = self.read,
@@ -203,6 +207,9 @@ pub const RuleCounts = struct { allow: usize = 0, hold: usize = 0, deny: usize =
 pub const GrantSummary = struct {
     id: []const u8,
     name: []const u8,
+    /// The SHA-256 of the manifest shown: enabling takes it back, so that what is enabled is
+    /// what was shown (`Registry.planEnable`).
+    digest: [32]u8,
     /// Always false: a data-only extension runs in Ravine and makes no computer.
     needs_computer: bool,
     hosts_to_allow: []const []const u8,
@@ -223,6 +230,8 @@ pub const GrantSummary = struct {
         try s.write(self.id);
         try s.objectField("name");
         try s.write(self.name);
+        try s.objectField("digest");
+        try s.write(&digestHex(self.digest));
         try s.objectField("kind");
         try s.write("declarative");
         try s.objectField("needs_computer");
@@ -333,8 +342,24 @@ pub const GrantSummary = struct {
         }
         try w.writeAll("\n");
         try writeList(w, "Tools", self.tools);
+        try w.print("Digest: {s}\n", .{&digestHex(self.digest)});
     }
 };
+
+/// A digest as the grants write it: 64 lower-case hex digits.
+pub fn digestHex(digest: [32]u8) [64]u8 {
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// A digest written as `digestHex` writes it, or null.
+pub fn parseDigest(hex: []const u8) ?[32]u8 {
+    if (hex.len != 64) return null;
+    var out: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, hex) catch |err| switch (err) {
+        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return null,
+    };
+    return out;
+}
 
 fn writeList(w: *std.Io.Writer, label: []const u8, items: []const []const u8) std.Io.Writer.Error!void {
     try w.print("{s}: ", .{label});
@@ -351,18 +376,23 @@ fn writeJoined(w: *std.Io.Writer, items: []const []const u8) std.Io.Writer.Error
 }
 
 /// Reads `bytes` as a manifest and holds it to every rule of this file. A refusal names its
-/// error, and `diag`, when given, says where.
+/// error, and `diag`, when given, says where. The bytes are copied first: what is checked,
+/// hashed and kept is one copy, whatever the caller does with its buffer.
 pub fn parseAndValidate(gpa: std.mem.Allocator, bytes: []const u8, diag: ?*Diagnostic) Error!Manifest {
     var r: Reader = .{ .diag = diag };
     if (bytes.len > limits.manifest_bytes) return r.fail(error.TooLarge, "", .{});
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    r.a = arena.allocator();
+    const source = try r.a.dupe(u8, bytes);
     // Nesting and the number of values are bounded before the tree is built, so that the tree
     // of any bytes takes memory in proportion to what a manifest's parts can hold.
-    const shape = shapeOf(bytes);
+    const shape = shapeOf(source);
     if (shape.depth > limits.depth or shape.values > limits.values) return r.fail(error.TooMany, "", .{});
     // The JSON tree is read into memory of its own, and only what is kept is copied out of it.
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
-    const root = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), bytes, .{
+    const root = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), source, .{
         .duplicate_field_behavior = .@"error",
         .allocate = .alloc_if_needed,
         .max_value_len = limits.manifest_bytes,
@@ -372,14 +402,9 @@ pub fn parseAndValidate(gpa: std.mem.Allocator, bytes: []const u8, diag: ?*Diagn
         else => return r.fail(error.NotJson, "", .{}),
     };
 
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    r.a = arena.allocator();
-
-    const top = try r.object(root, "manifest");
-    try r.only(top, &.{ "v", "kind", "id", "name", "about", "presets", "rules", "decoders", "panels", "tools" }, "");
-    const v = try r.need(top, "v");
-    switch (v) {
+    const top = try r.object(root, "");
+    try r.only(top, &.{ "v", "kind", "id", "name", "about", "presets", "rules", "decoders", "panels", "tools" });
+    switch (try r.need(top, "v")) {
         .integer => |n| if (n != version) return r.fail(error.BadVersion, "v", .{}),
         else => return r.fail(error.BadVersion, "v", .{}),
     }
@@ -394,28 +419,26 @@ pub fn parseAndValidate(gpa: std.mem.Allocator, bytes: []const u8, diag: ?*Diagn
     var secrets: []const SecretTemplate = &.{};
     if (top.get("presets")) |p| {
         const presets = try r.object(p, "presets");
-        try r.only(presets, &.{ "hosts", "read", "secrets" }, "presets.");
-        hosts = try r.hostList(presets.get("hosts"), limits.hosts, "presets.hosts");
-        read = try r.hostList(presets.get("read"), limits.hosts, "presets.read");
-        for (read, 0..) |h, i| {
-            if (!listed(hosts, h)) return r.fail(error.HostNotListed, "presets.read[{d}]", .{i});
-        }
+        const mark = r.enter("presets.", .{});
+        try r.only(presets, &.{ "hosts", "read", "secrets" });
+        hosts = try r.hostList(presets.get("hosts"), limits.hosts, "hosts", null);
+        read = try r.hostList(presets.get("read"), limits.hosts, "read", hosts);
         secrets = try r.secretList(presets.get("secrets"), hosts);
+        r.leave(mark);
     }
-    const rules = try r.ruleList(top.get("rules"));
+    const rules = try r.ruleList(top.get("rules"), hosts);
     const decoders = try r.fileList(top.get("decoders"), limits.decoders, ".rvn", "decoders");
     const panels = try r.panelList(top.get("panels"));
     if (top.get("tools")) |t| {
         const tools = try r.array(t, limits.decoders, "tools");
         for (tools, 0..) |tool, i| {
-            _ = try r.string(tool, "tools");
+            _ = try r.itemString(tool, "tools", i);
             return r.fail(error.UnknownTool, "tools[{d}]", .{i});
         }
     }
 
     var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    const source = try r.a.dupe(u8, bytes);
+    std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
     return .{
         .arena = arena,
         .id = id,
@@ -473,18 +496,71 @@ fn listed(list: []const []const u8, item: []const u8) bool {
     return false;
 }
 
-/// Reads the parts of a manifest out of its JSON tree, copying what it keeps into `a`.
+/// Whether two places name the same place: a header's name and an authorization's scheme are
+/// read by HTTP whatever their case, a query's or a cookie's name is not.
+pub fn samePlace(a: []const u8, b: []const u8) bool {
+    const folded = [_][]const u8{ "header:", "authorization:" };
+    for (folded) |kind| {
+        if (std.mem.startsWith(u8, a, kind) and std.mem.startsWith(u8, b, kind)) return std.ascii.eqlIgnoreCase(a, b);
+    }
+    return std.mem.eql(u8, a, b);
+}
+
+/// The SHA-256 of what a rule does: its id, host, fact, match, action and question. A rule
+/// whose digest differs is another rule, even under the same id.
+fn ruleDigest(r: Rule) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    const match_tag: []const u8, const match_text: []const u8 = switch (r.match) {
+        .any => .{ "any", "" },
+        .versioned_prefix => |p| .{ "versioned_prefix", p },
+        .equals => |e| .{ "equals", e },
+    };
+    for ([_][]const u8{ r.id, r.host, r.fact, match_tag, match_text, @tagName(r.action), r.ask orelse "" }) |part| {
+        var len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len, part.len, .little);
+        h.update(&len);
+        h.update(part);
+    }
+    h.update(if (r.ask == null) "\x00" else "\x01");
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// Reads the parts of a manifest out of its JSON tree, copying what it keeps into `a`, and
+/// keeps the path of the part it reads, such as `rules[3].when.`, for a refusal to name.
 const Reader = struct {
     diag: ?*Diagnostic,
     a: std.mem.Allocator = undefined,
+    path: [48]u8 = undefined,
+    path_len: usize = 0,
+
+    /// Adds to the path, and returns what `leave` takes to restore it.
+    fn enter(self: *Reader, comptime fmt: []const u8, args: anytype) usize {
+        const mark = self.path_len;
+        const written = std.fmt.bufPrint(self.path[self.path_len..], fmt, args) catch |e| switch (e) {
+            // A path longer than the buffer is cut to it.
+            error.NoSpaceLeft => self.path[self.path_len..],
+        };
+        self.path_len += written.len;
+        return mark;
+    }
+
+    fn leave(self: *Reader, mark: usize) void {
+        self.path_len = mark;
+    }
 
     fn fail(self: *const Reader, err: Error, comptime fmt: []const u8, args: anytype) Error {
         if (self.diag) |d| {
-            const written = std.fmt.bufPrint(&d.buf, fmt, args) catch |e| switch (e) {
-                // A path longer than the buffer is cut to it.
-                error.NoSpaceLeft => d.buf[0..],
+            const n = @min(self.path_len, d.buf.len);
+            @memcpy(d.buf[0..n], self.path[0..n]);
+            const written = std.fmt.bufPrint(d.buf[n..], fmt, args) catch |e| switch (e) {
+                error.NoSpaceLeft => d.buf[n..],
             };
-            d.len = written.len;
+            d.len = n + written.len;
+            // A path that ends at an object, such as `presets.` for the manifest's own key, is
+            // named without its dot.
+            if (d.len > 0 and d.buf[d.len - 1] == '.') d.len -= 1;
         }
         return err;
     }
@@ -512,17 +588,25 @@ const Reader = struct {
         };
     }
 
+    /// Item `i` of the list `at` as a string.
+    fn itemString(self: *const Reader, v: std.json.Value, comptime at: []const u8, i: usize) Error![]const u8 {
+        return switch (v) {
+            .string => |s| s,
+            else => self.fail(error.WrongType, at ++ "[{d}]", .{i}),
+        };
+    }
+
     fn need(self: *const Reader, o: std.json.ObjectMap, comptime key: []const u8) Error!std.json.Value {
         return o.get(key) orelse self.fail(error.MissingField, key, .{});
     }
 
     /// Refuses a key of `o` that is not in `keys`.
-    fn only(self: *const Reader, o: std.json.ObjectMap, comptime keys: []const []const u8, comptime prefix: []const u8) Error!void {
+    fn only(self: *const Reader, o: std.json.ObjectMap, comptime keys: []const []const u8) Error!void {
         for (o.keys()) |k| {
             const known = inline for (keys) |key| {
                 if (std.mem.eql(u8, k, key)) break true;
             } else false;
-            if (!known) return self.fail(error.UnknownField, prefix ++ "{s}", .{printablePrefix(k)});
+            if (!known) return self.fail(error.UnknownField, "{s}", .{printablePrefix(k)});
         }
     }
 
@@ -538,46 +622,53 @@ const Reader = struct {
         return self.a.dupe(u8, s);
     }
 
-    fn hostList(self: *const Reader, v: ?std.json.Value, max: usize, comptime at: []const u8) Error![]const []const u8 {
+    /// A list of hosts, each one in `allowed` when that is given.
+    fn hostList(self: *const Reader, v: ?std.json.Value, max: usize, comptime at: []const u8, allowed: ?[]const []const u8) Error![]const []const u8 {
         const items = try self.array(v orelse return &.{}, max, at);
         const out = try self.a.alloc([]const u8, items.len);
         for (items, out, 0..) |item, *o, i| {
-            const h = try self.string(item, at);
+            const h = try self.itemString(item, at, i);
             if (!validHost(h)) return self.fail(error.BadHost, at ++ "[{d}]", .{i});
             if (listed(out[0..i], h)) return self.fail(error.DuplicateEntry, at ++ "[{d}]", .{i});
+            if (allowed) |list| {
+                if (!listed(list, h)) return self.fail(error.HostNotListed, at ++ "[{d}]", .{i});
+            }
             o.* = try self.a.dupe(u8, h);
         }
         return out;
     }
 
-    fn secretList(self: *const Reader, v: ?std.json.Value, allowed: []const []const u8) Error![]const SecretTemplate {
-        const items = try self.array(v orelse return &.{}, limits.secrets, "presets.secrets");
+    fn secretList(self: *Reader, v: ?std.json.Value, allowed: []const []const u8) Error![]const SecretTemplate {
+        const items = try self.array(v orelse return &.{}, limits.secrets, "secrets");
         const out = try self.a.alloc(SecretTemplate, items.len);
         for (items, out, 0..) |item, *o, i| {
-            const s = try self.object(item, "presets.secrets");
-            try self.only(s, &.{ "template", "env_var", "hosts", "places", "known_prefix" }, "presets.secrets.");
-            const template = try self.ident(try self.need(s, "template"), "presets.secrets.template");
+            const mark = self.enter("secrets[{d}].", .{i});
+            const s = try self.object(item, "");
+            try self.only(s, &.{ "template", "env_var", "hosts", "places", "known_prefix" });
+            const template = try self.ident(try self.need(s, "template"), "template");
             for (out[0..i]) |earlier| {
-                if (std.mem.eql(u8, earlier.template, template)) return self.fail(error.DuplicateEntry, "presets.secrets[{d}].template", .{i});
+                if (std.mem.eql(u8, earlier.template, template)) return self.fail(error.DuplicateEntry, "template", .{});
             }
-            const env_var = try self.string(try self.need(s, "env_var"), "presets.secrets.env_var");
-            if (!validEnvVar(env_var)) return self.fail(error.BadEnvVar, "presets.secrets[{d}].env_var", .{i});
-            const hosts = try self.hostList(try self.need(s, "hosts"), limits.secret_hosts, "presets.secrets.hosts");
-            if (hosts.len == 0) return self.fail(error.MissingField, "presets.secrets[{d}].hosts", .{i});
-            for (hosts, 0..) |h, j| {
-                if (!listed(allowed, h)) return self.fail(error.HostNotListed, "presets.secrets[{d}].hosts[{d}]", .{ i, j });
-            }
-            const place_items = try self.array(try self.need(s, "places"), limits.places, "presets.secrets.places");
-            if (place_items.len == 0) return self.fail(error.MissingField, "presets.secrets[{d}].places", .{i});
+            const env_var = try self.string(try self.need(s, "env_var"), "env_var");
+            if (!validEnvVar(env_var)) return self.fail(error.BadEnvVar, "env_var", .{});
+            const hosts = try self.hostList(try self.need(s, "hosts"), limits.secret_hosts, "hosts", allowed);
+            if (hosts.len == 0) return self.fail(error.MissingField, "hosts", .{});
+            const place_items = try self.array(try self.need(s, "places"), limits.places, "places");
+            if (place_items.len == 0) return self.fail(error.MissingField, "places", .{});
             const places = try self.a.alloc([]const u8, place_items.len);
             for (place_items, places, 0..) |p, *place, j| {
-                const t = try self.string(p, "presets.secrets.places");
-                if (!validPlace(t)) return self.fail(error.BadPlace, "presets.secrets[{d}].places[{d}]", .{ i, j });
-                if (listed(places[0..j], t)) return self.fail(error.DuplicateEntry, "presets.secrets[{d}].places[{d}]", .{ i, j });
+                const t = try self.itemString(p, "places", j);
+                if (!validPlace(t)) return self.fail(error.BadPlace, "places[{d}]", .{j});
+                for (places[0..j]) |earlier| {
+                    if (samePlace(earlier, t)) return self.fail(error.DuplicateEntry, "places[{d}]", .{j});
+                }
                 place.* = try self.a.dupe(u8, t);
             }
-            const prefix = if (s.get("known_prefix")) |p| try self.string(p, "presets.secrets.known_prefix") else "";
-            if (s.get("known_prefix") != null and !validPrefix(prefix)) return self.fail(error.BadPrefix, "presets.secrets[{d}].known_prefix", .{i});
+            var prefix: []const u8 = "";
+            if (s.get("known_prefix")) |p| {
+                prefix = try self.string(p, "known_prefix");
+                if (!validPrefix(prefix)) return self.fail(error.BadPrefix, "known_prefix", .{});
+            }
             o.* = .{
                 .template = template,
                 .env_var = try self.a.dupe(u8, env_var),
@@ -585,45 +676,53 @@ const Reader = struct {
                 .places = places,
                 .known_prefix = try self.a.dupe(u8, prefix),
             };
+            self.leave(mark);
         }
         return out;
     }
 
-    fn ruleList(self: *const Reader, v: ?std.json.Value) Error![]const Rule {
+    /// The rules, each on a host the manifest allows: a rule never reaches a host the grants
+    /// do not list.
+    fn ruleList(self: *Reader, v: ?std.json.Value, allowed: []const []const u8) Error![]const Rule {
         const items = try self.array(v orelse return &.{}, limits.rules, "rules");
         const out = try self.a.alloc(Rule, items.len);
         for (items, out, 0..) |item, *o, i| {
-            const r = try self.object(item, "rules");
-            try self.only(r, &.{ "id", "when", "action", "ask" }, "rules.");
-            const id = try self.ident(try self.need(r, "id"), "rules.id");
+            const mark = self.enter("rules[{d}].", .{i});
+            const r = try self.object(item, "");
+            try self.only(r, &.{ "id", "when", "action", "ask" });
+            const id = try self.ident(try self.need(r, "id"), "id");
             for (out[0..i]) |earlier| {
-                if (std.mem.eql(u8, earlier.id, id)) return self.fail(error.DuplicateEntry, "rules[{d}].id", .{i});
+                if (std.mem.eql(u8, earlier.id, id)) return self.fail(error.DuplicateEntry, "id", .{});
             }
-            const action_text = try self.string(try self.need(r, "action"), "rules.action");
-            const action = std.meta.stringToEnum(Action, action_text) orelse return self.fail(error.BadAction, "rules[{d}].action", .{i});
-            const ask: ?[]const u8 = if (r.get("ask")) |x| try self.text(x, limits.ask_bytes, "rules.ask") else null;
+            const action_text = try self.string(try self.need(r, "action"), "action");
+            const action = std.meta.stringToEnum(Action, action_text) orelse return self.fail(error.BadAction, "action", .{});
+            const ask: ?[]const u8 = if (r.get("ask")) |x| try self.text(x, limits.ask_bytes, "ask") else null;
             const holds = switch (action) {
                 .hold => true,
                 .allow, .deny => false,
             };
-            if (holds != (ask != null)) return self.fail(error.BadAsk, "rules[{d}].ask", .{i});
-            const when = try self.object(try self.need(r, "when"), "rules.when");
-            try self.only(when, &.{ "host", "fact", "kind" }, "rules.when.");
-            const host = try self.string(try self.need(when, "host"), "rules.when.host");
-            if (!validHost(host)) return self.fail(error.BadHost, "rules[{d}].when.host", .{i});
-            const fact = try self.string(try self.need(when, "fact"), "rules.when.fact");
-            if (!validFact(fact)) return self.fail(error.BadRule, "rules[{d}].when.fact", .{i});
+            if (holds != (ask != null)) return self.fail(error.BadAsk, "ask", .{});
+            const when = try self.object(try self.need(r, "when"), "when");
+            const when_mark = self.enter("when.", .{});
+            try self.only(when, &.{ "host", "fact", "kind" });
+            const host = try self.string(try self.need(when, "host"), "host");
+            if (!validHost(host)) return self.fail(error.BadHost, "host", .{});
+            if (!listed(allowed, host)) return self.fail(error.HostNotListed, "host", .{});
+            const fact = try self.string(try self.need(when, "fact"), "fact");
+            if (!validFact(fact)) return self.fail(error.BadRule, "fact", .{});
             var match: Match = .any;
             if (when.get("kind")) |k| {
-                const kind = try self.object(k, "rules.when.kind");
-                if (kind.count() != 1) return self.fail(error.BadRule, "rules[{d}].when.kind", .{i});
-                try self.only(kind, &.{ "versioned_prefix", "equals" }, "rules.when.kind.");
-                const key = kind.keys()[0];
-                const value = try self.string(kind.values()[0], "rules.when.kind");
-                if (!validMatch(value)) return self.fail(error.BadRule, "rules[{d}].when.kind", .{i});
+                const kind = try self.object(k, "kind");
+                if (kind.count() != 1) return self.fail(error.BadRule, "kind", .{});
+                const kind_mark = self.enter("kind.", .{});
+                try self.only(kind, &.{ "versioned_prefix", "equals" });
+                self.leave(kind_mark);
+                const value = try self.string(kind.values()[0], "kind");
+                if (!validMatch(value)) return self.fail(error.BadRule, "kind", .{});
                 const copy = try self.a.dupe(u8, value);
-                match = if (std.mem.eql(u8, key, "equals")) .{ .equals = copy } else .{ .versioned_prefix = copy };
+                match = if (std.mem.eql(u8, kind.keys()[0], "equals")) .{ .equals = copy } else .{ .versioned_prefix = copy };
             }
+            self.leave(when_mark);
             o.* = .{
                 .id = id,
                 .host = try self.a.dupe(u8, host),
@@ -631,7 +730,10 @@ const Reader = struct {
                 .match = match,
                 .action = action,
                 .ask = ask,
+                .digest = undefined,
             };
+            o.digest = ruleDigest(o.*);
+            self.leave(mark);
         }
         return out;
     }
@@ -640,7 +742,7 @@ const Reader = struct {
         const items = try self.array(v orelse return &.{}, max, at);
         const out = try self.a.alloc([]const u8, items.len);
         for (items, out, 0..) |item, *o, i| {
-            const f = try self.string(item, at);
+            const f = try self.itemString(item, at, i);
             if (!validFile(f, ext)) return self.fail(error.BadPath, at ++ "[{d}]", .{i});
             if (listed(out[0..i], f)) return self.fail(error.DuplicateEntry, at ++ "[{d}]", .{i});
             o.* = try self.a.dupe(u8, f);
@@ -648,26 +750,30 @@ const Reader = struct {
         return out;
     }
 
-    fn panelList(self: *const Reader, v: ?std.json.Value) Error![]const Panel {
+    fn panelList(self: *Reader, v: ?std.json.Value) Error![]const Panel {
         const items = try self.array(v orelse return &.{}, limits.panels, "panels");
         const out = try self.a.alloc(Panel, items.len);
         for (items, out, 0..) |item, *o, i| {
+            const mark = self.enter("panels[{d}]", .{i});
             o.* = switch (item) {
                 .string => |f| file: {
-                    if (!validFile(f, ".json")) return self.fail(error.BadPath, "panels[{d}]", .{i});
+                    if (!validFile(f, ".json")) return self.fail(error.BadPath, "", .{});
                     break :file .{ .file = try self.a.dupe(u8, f) };
                 },
                 .object => |p| spec: {
-                    const id = try self.ident(try self.need(p, "id"), "panels.id");
-                    const title = try self.text(try self.need(p, "title"), limits.name_bytes, "panels.title");
-                    if (!withinDepth(item, limits.panel_depth)) return self.fail(error.TooMany, "panels[{d}]", .{i});
+                    const field_mark = self.enter(".", .{});
+                    const id = try self.ident(try self.need(p, "id"), "id");
+                    const title = try self.text(try self.need(p, "title"), limits.name_bytes, "title");
+                    self.leave(field_mark);
+                    if (!withinDepth(item, limits.panel_depth)) return self.fail(error.TooMany, "", .{});
                     break :spec .{ .spec = .{ .id = id, .title = title } };
                 },
-                else => return self.fail(error.BadPanel, "panels[{d}]", .{i}),
+                else => return self.fail(error.BadPanel, "", .{}),
             };
             for (out[0..i]) |earlier| {
-                if (std.mem.eql(u8, earlier.name(), o.name())) return self.fail(error.DuplicateEntry, "panels[{d}]", .{i});
+                if (std.mem.eql(u8, earlier.name(), o.name())) return self.fail(error.DuplicateEntry, "", .{});
             }
+            self.leave(mark);
         }
         return out;
     }
@@ -717,10 +823,27 @@ pub fn validText(s: []const u8, max: usize) bool {
     var it = view.iterator();
     while (it.nextCodepoint()) |cp| {
         if (cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)) return false;
-        if (cp == 0x00ad or cp == 0x061c or cp == 0xfeff) return false;
-        if ((cp >= 0x200b and cp <= 0x200f) or (cp >= 0x2028 and cp <= 0x202e) or (cp >= 0x2060 and cp <= 0x206f)) return false;
+        if (invisible(cp)) return false;
     }
     return true;
+}
+
+/// A code point that shows nothing or changes how the text around it reads: soft hyphen,
+/// combining grapheme joiner, Arabic letter mark, Mongolian vowel separator, Hangul fillers,
+/// zero-width and direction marks, line and paragraph separators, direction embeddings and
+/// isolates, word joiner and invisible operators, variation selectors, the byte order mark,
+/// interlinear annotations and tag characters.
+pub fn invisible(cp: u21) bool {
+    const ranges = [_][2]u21{
+        .{ 0x00ad, 0x00ad }, .{ 0x034f, 0x034f },   .{ 0x061c, 0x061c }, .{ 0x115f, 0x1160 },
+        .{ 0x180e, 0x180e }, .{ 0x200b, 0x200f },   .{ 0x2028, 0x202e }, .{ 0x2060, 0x206f },
+        .{ 0x3164, 0x3164 }, .{ 0xfe00, 0xfe0f },   .{ 0xfeff, 0xfeff }, .{ 0xffa0, 0xffa0 },
+        .{ 0xfff9, 0xfffb }, .{ 0xe0000, 0xe007f },
+    };
+    for (ranges) |r| {
+        if (cp >= r[0] and cp <= r[1]) return true;
+    }
+    return false;
 }
 
 /// Zones that never name a public host: names of one machine or one network, and reserved ones.
@@ -758,8 +881,18 @@ pub fn validHost(h: []const u8) bool {
     return true;
 }
 
-/// A variable that carries a secret: `[A-Z_][A-Z0-9_]*`, and never one the system reads to find
-/// or load programs, or to know the user.
+/// Variables a program, a shell or an interpreter reads to find, load or start code, to know
+/// the user, or to choose where its connections go and which certificates it trusts. A secret
+/// put in one would change how programs run rather than be read by the one that wants it.
+pub const system_env_vars = [_][]const u8{
+    "PATH",          "HOME",                "USER",            "SHELL",       "TMPDIR",        "PWD",
+    "ENV",           "BASH_ENV",            "NODE_OPTIONS",    "PYTHONPATH",  "PYTHONSTARTUP", "PERL5OPT",
+    "PERL5LIB",      "RUBYOPT",             "HTTP_PROXY",      "HTTPS_PROXY", "ALL_PROXY",     "NO_PROXY",
+    "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "GIT_SSH_COMMAND",
+};
+
+/// A variable that carries a secret: `[A-Z_][A-Z0-9_]*`, and none of `system_env_vars` or of
+/// the dynamic loader's (`LD_`, `DYLD_`).
 pub fn validEnvVar(s: []const u8) bool {
     if (s.len == 0 or s.len > limits.env_var_bytes) return false;
     if (s[0] >= '0' and s[0] <= '9') return false;
@@ -767,8 +900,7 @@ pub fn validEnvVar(s: []const u8) bool {
         const ok = (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
         if (!ok) return false;
     }
-    const system = [_][]const u8{ "PATH", "HOME", "USER", "SHELL", "TMPDIR", "PWD" };
-    for (system) |name| {
+    for (system_env_vars) |name| {
         if (std.mem.eql(u8, s, name)) return false;
     }
     if (std.mem.startsWith(u8, s, "LD_") or std.mem.startsWith(u8, s, "DYLD_")) return false;

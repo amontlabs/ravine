@@ -41,10 +41,11 @@ import Testing
         let github = try #require(try Self.catalog().manifest(id: "github"))
         let rows = ExtensionPresetCatalog.prefillAddHost(from: github, existingHosts: ["GitHub.com"])
         #expect(rows.map(\.host) == [
-            "github.com", "api.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com",
+            "github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com",
+            "raw.githubusercontent.com",
         ])
-        #expect(rows.map(\.readByDefault) == [false, true, false, false])
-        #expect(rows.map(\.alreadyPresent) == [true, false, false, false])
+        #expect(rows.map(\.readByDefault) == [false, true, false, false, false])
+        #expect(rows.map(\.alreadyPresent) == [true, false, false, false, false])
     }
 
     @Test func addSecretIsFilledWithNoValue() throws {
@@ -55,7 +56,11 @@ import Testing
         #expect(draft.hosts == ["api.github.com", "github.com"])
         #expect(draft.readSuggested == ["api.github.com", "github.com"])
         #expect(draft.places == ["authorization:Bearer", "basic-password"])
-        #expect(draft.knownPrefix == "ghp_")
+        // GitHub's tokens begin in several ways, so the template names none.
+        #expect(draft.knownPrefix == nil)
+        let pypi = try #require(try Self.catalog().manifest(id: "pypi"))
+        let upload = ExtensionPresetCatalog.prefillAddSecret(from: pypi.presets.secrets[0])
+        #expect(upload.hosts == ["pypi.org", "upload.pypi.org"])
     }
 
     /// The app shows a grant preview line for line as the engine writes it.
@@ -73,7 +78,11 @@ import Testing
             "Decoders: none",
             "Panels: none",
             "Tools: none",
+            "Digest: \(anthropic.digest)",
         ])
+        // The digest is the SHA-256 of the file, as the engine writes it.
+        #expect(anthropic.digest.count == 64)
+        #expect(anthropic.digest.allSatisfy { "0123456789abcdef".contains($0) })
     }
 
     static let acme = """
@@ -114,11 +123,60 @@ import Testing
         (",\"ask\":\"Allow a delete call?\"", "", .badAsk("hold-acme-delete")),
         ("\"acme.rvn\"", "\"../acme.rvn\"", .badPath("../acme.rvn")),
         ("\"acme-calls.json\"", "\"/etc/acme-calls.json\"", .badPath("/etc/acme-calls.json")),
+        // Keys named twice, however written.
+        ("{\"v\":1,", "{\"v\":1,\"v\":1,", .duplicateKey("v")),
+        ("\"read\":[\"api.acme.dev\"]", "\"read\":[\"api.acme.dev\"],\"ho\\u0073ts\":[]", .duplicateKey("hosts")),
+        ("\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\",\"kind\":{\"equals\"", "\"host\":\"api.acme.dev\",\"h\\u006fst\":\"x.acme.dev\",\"fact\":\"tool_declared\",\"kind\":{\"equals\"", .duplicateKey("host")),
+        // A version other than the integer 1, even one equal to it, and a byte order mark.
+        ("\"v\":1", "\"v\":1.0", .badVersion),
+        ("\"v\":1", "\"v\":1e0", .badVersion),
+        ("\"v\":1", "\"v\":10e-1", .badVersion),
+        ("{\"v\":1,", "\u{FEFF}{\"v\":1,", .malformed),
+        // Text that hides or reorders what it says, or is empty.
+        ("\"name\":\"Acme API\"", "\"name\":\"Acme\\u2066API\"", .badText("name")),
+        ("\"name\":\"Acme API\"", "\"name\":\"Acme\\udb40\\udc41API\"", .badText("name")),
+        ("\"name\":\"Acme API\"", "\"name\":\"Acme\\nAPI\"", .badText("name")),
+        ("\"Allow a delete call?\"", "\"\"", .badText("ask")),
+        ("\"title\":\"Acme calls\"", "\"title\":\"Acme\\u202ecalls\"", .badText("panels.title")),
+        // Facts, matches, prefixes, places, variables, panels and rule hosts.
+        ("\"fact\":\"tool_declared\",\"kind\":{\"equals\"", "\"fact\":\"Tool-Declared\",\"kind\":{\"equals\"", .badFact("Tool-Declared")),
+        ("{\"equals\":\"admin\"}", "{\"equals\":\"ad min\"}", .badMatch("ad min")),
+        ("\"places\":[\"header:x-acme-key\"]", "\"places\":[\"header:x-acme-key\"],\"known_prefix\":\"\"", .badPrefix("")),
+        ("\"places\":[\"header:x-acme-key\"]", "\"places\":[\"header:x-acme-key\"],\"known_prefix\":\"ac me\"", .badPrefix("ac me")),
+        ("[\"header:x-acme-key\"]", "[\"header:x-acme-key\",\"header:X-Acme-Key\"]", .duplicateEntry("header:X-Acme-Key")),
+        ("\"ACME_API_KEY\"", "\"NODE_OPTIONS\"", .badEnvVar("NODE_OPTIONS")),
+        ("[\"acme.rvn\"]", "[\"acme.rvn\",\"acme.rvn\"]", .duplicateEntry("acme.rvn")),
+        ("[\"acme-calls.json\",", "[\"acme-calls.json\",\"acme-calls.json\",", .duplicateEntry("acme-calls.json")),
+        ("{\"id\":\"acme-summary\"", "{\"id\":\"../x\"", .badId("../x")),
+        ("\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\",\"kind\":{\"equals\"", "\"host\":\"other.acme.io\",\"fact\":\"tool_declared\",\"kind\":{\"equals\"", .hostNotListed("other.acme.io")),
     ])
     func malformedManifestsAreRefused(from: String, to: String, error: ExtensionManifestError) throws {
         let bad = Self.acme.replacingOccurrences(of: from, with: to)
         #expect(bad != Self.acme, "the case changes the manifest")
         #expect(throws: error) { try ExtensionManifest.read(Data(bad.utf8)) }
+    }
+
+    /// Every list is held to the engine's limit, and the manifest to its depth and values.
+    @Test func limitsAreHeldOnBothSides() throws {
+        func manifest(hosts n: Int) -> String {
+            let hosts = (0..<n).map { "\"h\($0).example.org\"" }.joined(separator: ",")
+            return "{\"v\":1,\"kind\":\"declarative\",\"id\":\"many\",\"name\":\"Many\",\"presets\":{\"hosts\":[\(hosts)]}}"
+        }
+        #expect(try ExtensionManifest.read(Data(manifest(hosts: 32).utf8)).presets.hosts.count == 32)
+        #expect(throws: ExtensionManifestError.tooMany("presets.hosts")) {
+            try ExtensionManifest.read(Data(manifest(hosts: 33).utf8))
+        }
+        let deep = "{\"v\":1,\"kind\":\"declarative\",\"id\":\"deep\",\"name\":\"Deep\",\"panels\":[{\"id\":\"p\",\"title\":\"P\",\"x\":"
+        func panel(_ k: Int) -> Data { Data((deep + String(repeating: "[", count: k) + String(repeating: "]", count: k) + "}]}").utf8) }
+        #expect(try ExtensionManifest.read(panel(7)).panels.count == 1)
+        #expect(throws: ExtensionManifestError.tooMany("panels")) { try ExtensionManifest.read(panel(8)) }
+        let wide = "[" + Array(repeating: "0", count: 4097).joined(separator: ",") + "]"
+        #expect(throws: ExtensionManifestError.tooMany("manifest")) { try ExtensionManifest.read(Data(wide.utf8)) }
+        let tooDeep = String(repeating: "[", count: 13) + String(repeating: "]", count: 13)
+        #expect(throws: ExtensionManifestError.tooMany("manifest")) { try ExtensionManifest.read(Data(tooDeep.utf8)) }
+        #expect(throws: ExtensionManifestError.tooLarge) {
+            try ExtensionManifest.read(Data(repeating: 0x20, count: ExtensionManifest.maxBytes + 1))
+        }
     }
 
     @Test func aCatalogWithOneBadManifestIsRefused() throws {

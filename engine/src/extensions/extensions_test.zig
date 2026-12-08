@@ -28,9 +28,9 @@ const expected = [_]Expected{
     .{ .id = "anthropic", .name = "Anthropic", .hosts = &.{"api.anthropic.com"}, .read = &.{"api.anthropic.com"}, .template = "anthropic-api-key", .env_var = "ANTHROPIC_API_KEY", .secret_hosts = &.{"api.anthropic.com"}, .places = &.{ "header:x-api-key", "authorization:Bearer" }, .prefix = "sk-ant-" },
     .{ .id = "openai", .name = "OpenAI", .hosts = &.{ "api.openai.com", "chatgpt.com" }, .read = &.{ "api.openai.com", "chatgpt.com" }, .template = "openai-api-key", .env_var = "OPENAI_API_KEY", .secret_hosts = &.{"api.openai.com"}, .places = &.{"authorization:Bearer"}, .prefix = "sk-" },
     .{ .id = "google", .name = "Google Gemini", .hosts = &.{"generativelanguage.googleapis.com"}, .read = &.{"generativelanguage.googleapis.com"}, .template = "google-ai-api-key", .env_var = "GEMINI_API_KEY", .secret_hosts = &.{"generativelanguage.googleapis.com"}, .places = &.{ "header:x-goog-api-key", "query:key" }, .prefix = "AIza" },
-    .{ .id = "github", .name = "GitHub", .hosts = &.{ "github.com", "api.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com" }, .read = &.{"api.github.com"}, .template = "github-token", .env_var = "GITHUB_TOKEN", .secret_hosts = &.{ "api.github.com", "github.com" }, .places = &.{ "authorization:Bearer", "basic-password" }, .prefix = "ghp_" },
+    .{ .id = "github", .name = "GitHub", .hosts = &.{ "github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com" }, .read = &.{"api.github.com"}, .template = "github-token", .env_var = "GITHUB_TOKEN", .secret_hosts = &.{ "api.github.com", "github.com" }, .places = &.{ "authorization:Bearer", "basic-password" }, .prefix = "" },
     .{ .id = "npm", .name = "npm", .hosts = &.{"registry.npmjs.org"}, .read = &.{}, .template = "npm-token", .env_var = "NPM_TOKEN", .secret_hosts = &.{"registry.npmjs.org"}, .places = &.{"authorization:Bearer"}, .prefix = "npm_" },
-    .{ .id = "pypi", .name = "PyPI", .hosts = &.{ "pypi.org", "files.pythonhosted.org" }, .read = &.{}, .template = "pypi-token", .env_var = "PYPI_TOKEN", .secret_hosts = &.{"pypi.org"}, .places = &.{ "authorization:Bearer", "basic-password" }, .prefix = "pypi-" },
+    .{ .id = "pypi", .name = "PyPI", .hosts = &.{ "pypi.org", "upload.pypi.org", "files.pythonhosted.org" }, .read = &.{}, .template = "pypi-token", .env_var = "PYPI_TOKEN", .secret_hosts = &.{ "pypi.org", "upload.pypi.org" }, .places = &.{ "authorization:Bearer", "basic-password" }, .prefix = "pypi-" },
 };
 
 fn expectStrings(want: []const []const u8, got: []const []const u8) !void {
@@ -87,9 +87,10 @@ test "every shipped extension is read, makes no computer, and brings exactly its
 test "a shipped extension's grants read the same every time, as text and as JSON" {
     var m = try manifest.parseAndValidate(gpa, registry.shipped[0].bytes, null);
     defer m.deinit();
+    const hex = manifest.digestHex(m.digest);
     const text = try textOf(m.grants());
     defer gpa.free(text);
-    try testing.expectEqualStrings(
+    const want_text = try std.mem.concat(gpa, u8, &.{
         \\Anthropic (anthropic): data only, makes no computer
         \\Hosts allowed: api.anthropic.com
         \\Hosts read: api.anthropic.com
@@ -99,13 +100,26 @@ test "a shipped extension's grants read the same every time, as text and as JSON
         \\Decoders: none
         \\Panels: none
         \\Tools: none
-        \\
-    , text);
+        \\Digest:
+        ,
+        " ",
+        &hex,
+        "\n",
+    });
+    defer gpa.free(want_text);
+    try testing.expectEqualStrings(want_text, text);
     const json = try jsonOf(m.grants());
     defer gpa.free(json);
-    try testing.expectEqualStrings(
-        \\{"id":"anthropic","name":"Anthropic","kind":"declarative","needs_computer":false,"hosts_to_allow":["api.anthropic.com"],"hosts_to_read":["api.anthropic.com"],"secret_templates":[{"template":"anthropic-api-key","env_var":"ANTHROPIC_API_KEY","hosts":["api.anthropic.com"],"places":["header:x-api-key","authorization:Bearer"],"known_prefix":"sk-ant-"}],"rules":{"allow":0,"hold":0,"deny":0,"list":[]},"decoders":[],"panels":[],"tools":[]}
-    , json);
+    const want_json = try std.mem.concat(gpa, u8, &.{
+        \\{"id":"anthropic","name":"Anthropic","digest":"
+        ,
+        &hex,
+        \\","kind":"declarative","needs_computer":false,"hosts_to_allow":["api.anthropic.com"],"hosts_to_read":["api.anthropic.com"],"secret_templates":[{"template":"anthropic-api-key","env_var":"ANTHROPIC_API_KEY","hosts":["api.anthropic.com"],"places":["header:x-api-key","authorization:Bearer"],"known_prefix":"sk-ant-"}],"rules":{"allow":0,"hold":0,"deny":0,"list":[]},"decoders":[],"panels":[],"tools":[]}
+    });
+    defer gpa.free(want_json);
+    try testing.expectEqualStrings(want_json, json);
+    // The digest the summary shows reads back to the manifest's own.
+    try testing.expectEqualSlices(u8, &m.digest, &manifest.parseDigest(&hex).?);
 }
 
 /// A valid extension of someone else's, with every part a manifest can hold.
@@ -143,16 +157,17 @@ test "extension-manifest-inspect-enable-and-prefill" {
     // in the summary before anything is enabled. The secret template is what fills the Add
     // Secret form; the hosts and their reading defaults fill the Add Host form.
     const github = try reg.inspect("github");
-    try expectStrings(&.{ "github.com", "api.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com" }, github.hosts_to_allow);
+    try expectStrings(&.{ "github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com" }, github.hosts_to_allow);
     try expectStrings(&.{"api.github.com"}, github.hosts_to_read);
     try testing.expectEqualStrings("GITHUB_TOKEN", github.secret_templates[0].env_var);
 
     // Enabling is a plan shown first: only what the computer cannot do yet, and no secret, as a
     // template only fills a form and is never applied on its own.
-    const shown = reg.find("github").?.manifest.digest;
+    // The digest passed back is the one the summary showed.
+    const shown = github.digest;
     var plan = try reg.planEnable(gpa, "github", shown, before);
     defer plan.deinit();
-    try expectStrings(&.{ "api.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com" }, plan.hosts_to_allow);
+    try expectStrings(&.{ "api.github.com", "codeload.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com" }, plan.hosts_to_allow);
     try expectStrings(&.{"api.github.com"}, plan.hosts_to_read);
     try testing.expectEqual(@as(usize, 0), plan.rules_to_add.len);
     try testing.expect(!plan.grantsNothing());
@@ -162,7 +177,7 @@ test "extension-manifest-inspect-enable-and-prefill" {
 
     var after = try plan.applyTo(gpa, before);
     defer after.deinit();
-    try expectStrings(&.{ "github.com", "api.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com" }, after.policy.hosts);
+    try expectStrings(&.{ "github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com" }, after.policy.hosts);
     try expectStrings(&.{"api.github.com"}, after.policy.read);
 
     // Enabling it again grants nothing new: one step, nothing to show.
@@ -248,6 +263,35 @@ const refused = [_]struct { from: []const u8, to: []const u8, err: anyerror }{
     .{ .from = "\"id\":\"acme\"", .to = "\"id\":\"Acme/../x\"", .err = error.BadId },
     .{ .from = "\"name\":\"Acme API\"", .to = "\"name\":\"Acme\\u202eIPA\"", .err = error.BadText },
     .{ .from = "\"name\":\"Acme API\"", .to = "\"name\":7", .err = error.WrongType },
+    // A version that is a number other than the integer 1, even one equal to it.
+    .{ .from = "\"v\":1", .to = "\"v\":1.0", .err = error.BadVersion },
+    .{ .from = "\"v\":1", .to = "\"v\":1e0", .err = error.BadVersion },
+    .{ .from = "\"v\":1", .to = "\"v\":10e-1", .err = error.BadVersion },
+    .{ .from = "\"v\":1", .to = "\"v\":\"1\"", .err = error.BadVersion },
+    // A key written with escapes is the key it spells, and named twice is refused.
+    .{ .from = "\"read\":[\"api.acme.dev\"]", .to = "\"read\":[\"api.acme.dev\"],\"ho\\u0073ts\":[]", .err = error.DuplicateKey },
+    // A byte order mark is not JSON.
+    .{ .from = "{\"v\":1,", .to = "\xef\xbb\xbf{\"v\":1,", .err = error.NotJson },
+    // Text a person reads holds nothing that hides or reorders what it says.
+    .{ .from = "\"name\":\"Acme API\"", .to = "\"name\":\"Acme\\u2066API\"", .err = error.BadText },
+    .{ .from = "\"name\":\"Acme API\"", .to = "\"name\":\"Acme\\udb40\\udc41API\"", .err = error.BadText },
+    .{ .from = "\"name\":\"Acme API\"", .to = "\"name\":\"Acme\\nAPI\"", .err = error.BadText },
+    .{ .from = "\"name\":\"Acme API\"", .to = "\"name\":\"Acme\\ufe0fAPI\"", .err = error.BadText },
+    .{ .from = "\"Allow a delete call on api.acme.dev?\"", .to = "\"\"", .err = error.BadText },
+    // A rule applies only to a host the extension allows.
+    .{ .from = "{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\"}", .to = "{\"host\":\"other.acme.io\",\"fact\":\"tool_declared\"}", .err = error.HostNotListed },
+    .{ .from = "\"fact\":\"tool_declared\"}", .to = "\"fact\":\"Tool-Declared\"}", .err = error.BadRule },
+    .{ .from = "{\"equals\":\"admin\"}", .to = "{\"equals\":\"ad min\"}", .err = error.BadRule },
+    // Known prefixes, places, variables, decoders and panels.
+    .{ .from = "\"known_prefix\":\"acme_\"", .to = "\"known_prefix\":\"\"", .err = error.BadPrefix },
+    .{ .from = "\"known_prefix\":\"acme_\"", .to = "\"known_prefix\":\"acme \"", .err = error.BadPrefix },
+    .{ .from = "[\"header:x-acme-key\"]", .to = "[\"header:x-acme-key\",\"header:X-Acme-Key\"]", .err = error.DuplicateEntry },
+    .{ .from = "\"ACME_API_KEY\"", .to = "\"NODE_OPTIONS\"", .err = error.BadEnvVar },
+    .{ .from = "\"ACME_API_KEY\"", .to = "\"HTTPS_PROXY\"", .err = error.BadEnvVar },
+    .{ .from = "[\"acme.rvn\"]", .to = "[\"acme.rvn\",\"acme.rvn\"]", .err = error.DuplicateEntry },
+    .{ .from = "[\"acme-calls.json\",", .to = "[\"acme-calls.json\",\"acme-calls.json\",", .err = error.DuplicateEntry },
+    .{ .from = "{\"id\":\"acme-summary\"", .to = "{\"id\":\"../x\"", .err = error.BadId },
+    .{ .from = "\"title\":\"Acme calls\"", .to = "\"title\":\"Acme\\u202ecalls\"", .err = error.BadText },
 };
 
 test "extension-import-inert-and-invalid-rejected" {
@@ -261,7 +305,7 @@ test "extension-import-inert-and-invalid-rejected" {
     try reg.loadShipped();
 
     // A computer with a boundary policy of its own.
-    const policy: registry.Policy = .{ .hosts = &.{"github.com"}, .read = &.{"github.com"}, .rules = &.{.{ .extension = "team", .rule = "deny-push" }} };
+    const policy: registry.Policy = .{ .hosts = &.{"github.com"}, .read = &.{"github.com"}, .rules = &.{.{ .extension = "team", .rule = "deny-push", .action = .deny, .digest = @splat(7) }} };
 
     // import-changes-nothing: a valid extension imported is kept, enabled nowhere. The policy
     // gains zero hosts, zero reading defaults and zero rules; only its file is written.
@@ -270,7 +314,7 @@ test "extension-import-inert-and-invalid-rejected" {
     try testing.expectEqual(@as(usize, 1), policy.hosts.len);
     try testing.expectEqual(@as(usize, 1), policy.read.len);
     try testing.expectEqual(@as(usize, 1), policy.rules.len);
-    try testing.expect(!policy.hasRule("acme", "hold-acme-delete"));
+    for (entry.manifest.rules) |r| try testing.expect(!policy.hasRule("acme", r.id, r.digest));
     const stored = try tmp.dir.readFileAlloc(io, "acme.json", gpa, .unlimited);
     defer gpa.free(stored);
     try testing.expectEqualStrings(acme, stored);
@@ -298,7 +342,8 @@ test "extension-import-inert-and-invalid-rejected" {
     }
     // One id twice, a manifest too large, and a full registry are refused the same way.
     try testing.expectError(error.AlreadyImported, reg.importManifest(acme, null));
-    try testing.expectError(error.AlreadyImported, reg.importManifest(registry.shipped[0].bytes, null));
+    // An id Ravine ships is never imported, so nothing stands in for a shipped extension.
+    try testing.expectError(error.ShippedWithRavine, reg.importManifest(registry.shipped[0].bytes, null));
     const large = try gpa.alloc(u8, manifest.limits.manifest_bytes + 1);
     defer gpa.free(large);
     @memset(large, ' ');
@@ -329,8 +374,8 @@ test "extension-import-inert-and-invalid-rejected" {
     try expectStrings(&.{ "github.com", "api.acme.dev", "cdn.acme.dev" }, enabled.policy.hosts);
     try expectStrings(&.{ "github.com", "api.acme.dev" }, enabled.policy.read);
     try testing.expectEqual(@as(usize, 4), enabled.policy.rules.len);
-    for (shown.rules) |r| try testing.expect(enabled.policy.hasRule("acme", r.id));
-    try testing.expect(enabled.policy.hasRule("team", "deny-push"));
+    for (shown.rules) |r| try testing.expect(enabled.policy.hasRule("acme", r.id, r.digest));
+    try testing.expect(enabled.policy.hasRule("team", "deny-push", @splat(7)));
 
     // Removing it removes its file; a registry read from the store again finds it gone.
     try reg.remove("acme");
@@ -508,4 +553,192 @@ test "the deepest and the widest JSON a manifest's size allows are read in bound
     const end = 2 * manifest.limits.values;
     input[end] = ']';
     try testing.expectError(error.WrongType, manifest.parseAndValidate(fixed.allocator(), input[0 .. end + 1], null));
+}
+
+/// An allocator that writes over what it frees, so that a read of freed memory reads garbage
+/// and fails the test, rather than reading what was there.
+const Poisoning = struct {
+    child: std.mem.Allocator,
+
+    fn allocator(self: *Poisoning) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const self: *Poisoning = @ptrCast(@alignCast(ctx));
+        return self.child.rawAlloc(len, alignment, ret);
+    }
+
+    fn resize(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
+        const self: *Poisoning = @ptrCast(@alignCast(ctx));
+        return self.child.rawResize(buf, alignment, new_len, ret);
+    }
+
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn free(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const self: *Poisoning = @ptrCast(@alignCast(ctx));
+        @memset(buf, 0xaa);
+        self.child.rawFree(buf, alignment, ret);
+    }
+};
+
+test "a plan and a policy outlive the extension they came from" {
+    var poisoning: Poisoning = .{ .child = gpa };
+    var reg = Registry.init(poisoning.allocator());
+    defer reg.deinit();
+    _ = try reg.importManifest(acme, null);
+    const shown = (try reg.inspect("acme")).digest;
+    var plan = try reg.planEnable(gpa, "acme", shown, .{});
+    var plan_live = true;
+    defer if (plan_live) plan.deinit();
+    // The extension is removed while its plan is still shown: every part of the plan is read
+    // after, from the plan's own memory.
+    try reg.remove("acme");
+    try testing.expectEqualStrings("acme", plan.id);
+    try expectStrings(&.{ "api.acme.dev", "cdn.acme.dev" }, plan.hosts_to_allow);
+    try expectStrings(&.{"api.acme.dev"}, plan.hosts_to_read);
+    try testing.expectEqual(@as(usize, 3), plan.rules_to_add.len);
+    try testing.expectEqualStrings("hold-acme-delete", plan.rules_to_add[0].id);
+    try testing.expectEqualStrings("api.acme.dev", plan.rules_to_add[0].host);
+    try testing.expectEqualStrings("tool_declared", plan.rules_to_add[0].fact);
+    try testing.expectEqualStrings("delete_", plan.rules_to_add[0].match.versioned_prefix);
+    try testing.expectEqualStrings("Allow a delete call on api.acme.dev?", plan.rules_to_add[0].ask.?);
+    var after = try plan.applyTo(gpa, .{});
+    defer after.deinit();
+    // The policy outlives the plan too.
+    plan.deinit();
+    plan_live = false;
+    try expectStrings(&.{ "api.acme.dev", "cdn.acme.dev" }, after.policy.hosts);
+    try testing.expectEqualStrings("acme", after.policy.rules[0].extension);
+    try testing.expectEqualStrings("hold-acme-delete", after.policy.rules[0].rule);
+}
+
+/// `acme` with one rule's action changed: the same id, another rule.
+fn acmeWith(from: []const u8, to: []const u8) ![]u8 {
+    const out = try std.mem.replaceOwned(u8, gpa, acme, from, to);
+    try testing.expect(!std.mem.eql(u8, out, acme));
+    return out;
+}
+
+test "a digest shown is the digest enabled, and a changed rule of one id is a new rule" {
+    var reg = Registry.init(gpa);
+    defer reg.deinit();
+    _ = try reg.importManifest(acme, null);
+
+    // The digest is read from the grants as the command line and the app get them, as JSON.
+    const json = try jsonOf(try reg.inspect("acme"));
+    defer gpa.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json, .{});
+    defer parsed.deinit();
+    const shown = manifest.parseDigest(parsed.value.object.get("digest").?.string).?;
+    var v1_plan = try reg.planEnable(gpa, "acme", shown, .{});
+    defer v1_plan.deinit();
+    var v1 = try v1_plan.applyTo(gpa, .{});
+    defer v1.deinit();
+
+    // acme v2 replaces v1 between the inspection and the click: what was shown is not enabled.
+    const v2_bytes = try acmeWith("\"action\":\"hold\",\"ask\":\"Allow a delete call on api.acme.dev?\"", "\"action\":\"allow\"");
+    defer gpa.free(v2_bytes);
+    try reg.remove("acme");
+    _ = try reg.importManifest(v2_bytes, null);
+    try testing.expectError(error.ChangedSinceShown, reg.planEnable(gpa, "acme", shown, v1.policy));
+
+    // Shown again, v2 is planned against the computer with v1: its `hold-acme-delete` is
+    // another rule, which replaces v1's, and taking a hold away grants.
+    const v2_shown = (try reg.inspect("acme")).digest;
+    var plan = try reg.planEnable(gpa, "acme", v2_shown, v1.policy);
+    defer plan.deinit();
+    try testing.expectEqual(@as(usize, 1), plan.rules_to_add.len);
+    try testing.expectEqualStrings("hold-acme-delete", plan.rules_to_add[0].id);
+    try testing.expectEqual(manifest.Action.allow, plan.rules_to_add[0].action);
+    try testing.expectEqual(@as(usize, 1), plan.rules_replaced.len);
+    try testing.expectEqual(manifest.Action.hold, plan.rules_replaced[0].action);
+    try testing.expect(!plan.grantsNothing());
+    var v2 = try plan.applyTo(gpa, v1.policy);
+    defer v2.deinit();
+    try testing.expectEqual(@as(usize, 3), v2.policy.rules.len);
+    for (v2.policy.rules) |r| {
+        if (std.mem.eql(u8, r.rule, "hold-acme-delete")) try testing.expectEqual(manifest.Action.allow, r.action);
+    }
+}
+
+test "an extension that only holds and denies grants nothing" {
+    const restrict =
+        \\{"v":1,"kind":"declarative","id":"guard","name":"Guard","presets":{"hosts":["api.acme.dev"]},
+        \\ "rules":[{"id":"deny-admin","when":{"host":"api.acme.dev","fact":"tool_declared","kind":{"equals":"admin"}},"action":"deny"},
+        \\  {"id":"hold-delete","when":{"host":"api.acme.dev","fact":"tool_declared"},"action":"hold","ask":"Allow it?"}]}
+    ;
+    var reg = Registry.init(gpa);
+    defer reg.deinit();
+    _ = try reg.importManifest(restrict, null);
+    const policy: registry.Policy = .{ .hosts = &.{"api.acme.dev"} };
+    var plan = try reg.planEnable(gpa, "guard", (try reg.inspect("guard")).digest, policy);
+    defer plan.deinit();
+    try testing.expectEqual(@as(usize, 2), plan.rules_to_add.len);
+    try testing.expect(plan.grantsNothing());
+
+    // Contrast: the same extension with an allow grants.
+    const granting = try std.mem.replaceOwned(u8, gpa, restrict, "\"action\":\"deny\"", "\"action\":\"allow\"");
+    defer gpa.free(granting);
+    const renamed = try std.mem.replaceOwned(u8, gpa, granting, "\"id\":\"guard\"", "\"id\":\"guard2\"");
+    defer gpa.free(renamed);
+    _ = try reg.importManifest(renamed, null);
+    var allows = try reg.planEnable(gpa, "guard2", (try reg.inspect("guard2")).digest, policy);
+    defer allows.deinit();
+    try testing.expect(!allows.grantsNothing());
+}
+
+test "a refusal names its place, with every index" {
+    const cases = [_]struct { from: []const u8, to: []const u8, at: []const u8 }{
+        .{ .from = "{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\"}", .to = "{\"host\":\"other.acme.io\",\"fact\":\"tool_declared\"}", .at = "rules[2].when.host" },
+        .{ .from = "\"fact\":\"tool_declared\",\"kind\":{\"equals\"", .to = "\"kind\":{\"equals\"", .at = "rules[1].when.fact" },
+        .{ .from = "\"template\":\"acme-key\",", .to = "", .at = "presets.secrets[0].template" },
+        .{ .from = "\"header:x-acme-key\"", .to = "\"header:x-acme-key\",\"body\"", .at = "presets.secrets[0].places[1]" },
+        .{ .from = "\"ACME_API_KEY\"", .to = "\"PATH\"", .at = "presets.secrets[0].env_var" },
+        .{ .from = "{\"id\":\"acme-summary\",", .to = "{", .at = "panels[1].id" },
+        .{ .from = "\"tools\":[]", .to = "\"tools\":[7]", .at = "tools[0]" },
+        .{ .from = "\"read\":[", .to = "\"reads\":[", .at = "presets.reads" },
+    };
+    for (cases) |case| {
+        const bad = try acmeWith(case.from, case.to);
+        defer gpa.free(bad);
+        var diag: manifest.Diagnostic = .{};
+        if (manifest.parseAndValidate(gpa, bad, &diag)) |m| {
+            var kept = m;
+            kept.deinit();
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        try testing.expectEqualStrings(case.at, diag.field());
+    }
+}
+
+test "a manifest is read from its own copy of the bytes" {
+    const buf = try gpa.dupe(u8, acme);
+    defer gpa.free(buf);
+    var m = try manifest.parseAndValidate(gpa, buf, null);
+    defer m.deinit();
+    @memset(buf, 'x');
+    try testing.expectEqualStrings(acme, m.source);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(acme, &digest, .{});
+    try testing.expectEqualSlices(u8, &digest, &m.digest);
+    try testing.expectEqualStrings("api.acme.dev", m.hosts[0]);
+}
+
+test "an id Ravine ships is never read from the store, whether or not the shipped ones are" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = testing.io;
+    const shadow = try std.mem.replaceOwned(u8, gpa, acme, "\"id\":\"acme\"", "\"id\":\"anthropic\"");
+    defer gpa.free(shadow);
+    try tmp.dir.writeFile(io, .{ .sub_path = "anthropic.json", .data = shadow });
+    var reg = Registry.init(gpa);
+    defer reg.deinit();
+    reg.store = .{ .io = io, .dir = tmp.dir };
+    try testing.expectError(error.ShippedWithRavine, reg.loadStore());
+    try testing.expectError(error.ShippedWithRavine, reg.importManifest(shadow, null));
+    try testing.expectEqual(@as(usize, 0), reg.list().len);
 }

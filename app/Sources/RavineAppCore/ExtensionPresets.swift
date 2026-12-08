@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// The manifest of a data-only extension, as the files of `extensions/` hold it
@@ -16,6 +17,9 @@ public struct ExtensionManifest: Decodable, Equatable, Sendable {
     public let decoders: [String]
     public let panels: [Panel]
     public let tools: [String]
+    /// The SHA-256 of the bytes the manifest was read from, as the engine's grants write it:
+    /// 64 lower-case hex digits. Enabling passes it back, so what is enabled is what was shown.
+    public private(set) var digest = ""
 
     public struct Presets: Decodable, Equatable, Sendable {
         public let hosts: [String]
@@ -188,12 +192,19 @@ public struct ExtensionManifest: Decodable, Equatable, Sendable {
         }
     }
 
-    /// Reads a manifest and holds it to what the engine's reader holds it to that the app can
-    /// see: its version and kind, no unknown key, no tool, ids, hosts, places and file names
-    /// written as the engine takes them, and reading and secrets only on hosts it allows.
+    /// Reads a manifest and holds it to every rule the engine's reader
+    /// (`engine/src/extensions/manifest.zig`) holds it to: its size, nesting and number of values,
+    /// no key named twice, the integer version 1, its kind, no unknown key, no tool, and every
+    /// id, text, host, place, variable, prefix, fact, match and file name as the engine takes
+    /// it, within every list's limit, with no entry twice, and reading, secrets and rules only on
+    /// hosts it allows.
     public static func read(_ data: Data) throws -> ExtensionManifest {
-        guard data.count <= maxBytes else { throw ExtensionManifestError.tooLarge }
-        let manifest: ExtensionManifest
+        guard data.count <= Limits.manifestBytes else { throw ExtensionManifestError.tooLarge }
+        let scan = try ManifestScan(Array(data))
+        guard scan.depth <= Limits.depth, scan.values <= Limits.values else { throw ExtensionManifestError.tooMany("manifest") }
+        // The engine reads `v` as JSON's integer 1 only: `1.0` or `1e0` decode as 1 in Swift.
+        if let v = scan.topLevelV, v != "1" { throw ExtensionManifestError.badVersion }
+        var manifest: ExtensionManifest
         do {
             manifest = try JSONDecoder().decode(ExtensionManifest.self, from: data)
         } catch let error as ExtensionManifestError {
@@ -202,62 +213,188 @@ public struct ExtensionManifest: Decodable, Equatable, Sendable {
             throw ExtensionManifestError.malformed
         }
         try manifest.validate()
+        try Self.validatePanelDepth(data)
+        manifest.digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         return manifest
     }
 
-    /// The largest manifest read, in bytes (`limits.manifest_bytes`).
-    public static let maxBytes = 64 * 1024
+    /// The limits of the engine's reader (`limits` in `engine/src/extensions/manifest.zig`).
+    public enum Limits {
+        public static let manifestBytes = 64 * 1024
+        public static let idBytes = 64
+        public static let nameBytes = 80
+        public static let aboutBytes = 200
+        public static let hosts = 32
+        public static let secrets = 8
+        public static let secretHosts = 8
+        public static let places = 8
+        public static let prefixBytes = 32
+        public static let rules = 64
+        public static let askBytes = 200
+        public static let factBytes = 64
+        public static let matchBytes = 128
+        public static let decoders = 16
+        public static let panels = 16
+        public static let fileBytes = 64
+        public static let panelDepth = 8
+        public static let depth = panelDepth + 4
+        public static let values = 4096
+    }
+
+    /// The largest manifest read, in bytes.
+    public static let maxBytes = Limits.manifestBytes
 
     func validate() throws {
         guard Self.validId(id) else { throw ExtensionManifestError.badId(id) }
+        try Self.text(name, max: Limits.nameBytes, field: "name")
+        if let about { try Self.text(about, max: Limits.aboutBytes, field: "about") }
         if let tool = tools.first { throw ExtensionManifestError.unknownTool(tool) }
-        try Self.validateHosts(presets.hosts)
-        try Self.validateHosts(presets.read)
+        try Self.validateHosts(presets.hosts, max: Limits.hosts, field: "presets.hosts")
+        try Self.validateHosts(presets.read, max: Limits.hosts, field: "presets.read")
         let allowed = Set(presets.hosts)
         if let host = presets.read.first(where: { !allowed.contains($0) }) {
             throw ExtensionManifestError.hostNotListed(host)
         }
+        guard presets.secrets.count <= Limits.secrets else { throw ExtensionManifestError.tooMany("presets.secrets") }
         var templates = Set<String>()
         for secret in presets.secrets {
-            guard Self.validId(secret.template), templates.insert(secret.template).inserted else {
-                throw ExtensionManifestError.badId(secret.template)
+            guard Self.validId(secret.template) else { throw ExtensionManifestError.badId(secret.template) }
+            guard templates.insert(secret.template).inserted else {
+                throw ExtensionManifestError.duplicateEntry(secret.template)
             }
             guard ExtensionPresetCatalog.validSecretEnvVar(secret.envVar) else {
                 throw ExtensionManifestError.badEnvVar(secret.envVar)
             }
             guard !secret.hosts.isEmpty, !secret.places.isEmpty else { throw ExtensionManifestError.malformed }
-            try Self.validateHosts(secret.hosts)
+            try Self.validateHosts(secret.hosts, max: Limits.secretHosts, field: "presets.secrets.hosts")
             if let host = secret.hosts.first(where: { !allowed.contains($0) }) {
                 throw ExtensionManifestError.hostNotListed(host)
             }
-            if let place = secret.places.first(where: { !Self.validPlace($0) }) {
-                throw ExtensionManifestError.badPlace(place)
+            guard secret.places.count <= Limits.places else { throw ExtensionManifestError.tooMany("presets.secrets.places") }
+            for (i, place) in secret.places.enumerated() {
+                guard Self.validPlace(place) else { throw ExtensionManifestError.badPlace(place) }
+                if secret.places[..<i].contains(where: { Self.samePlace($0, place) }) {
+                    throw ExtensionManifestError.duplicateEntry(place)
+                }
+            }
+            if let prefix = secret.knownPrefix, !Self.validPrefix(prefix) {
+                throw ExtensionManifestError.badPrefix(prefix)
             }
         }
+        guard rules.count <= Limits.rules else { throw ExtensionManifestError.tooMany("rules") }
         var ruleIds = Set<String>()
         for rule in rules {
-            guard Self.validId(rule.id), ruleIds.insert(rule.id).inserted else {
-                throw ExtensionManifestError.badId(rule.id)
-            }
-            guard Self.validHost(rule.when.host) else { throw ExtensionManifestError.badHost(rule.when.host) }
+            guard Self.validId(rule.id) else { throw ExtensionManifestError.badId(rule.id) }
+            guard ruleIds.insert(rule.id).inserted else { throw ExtensionManifestError.duplicateEntry(rule.id) }
+            if let ask = rule.ask { try Self.text(ask, max: Limits.askBytes, field: "ask") }
             guard (rule.action == .hold) == (rule.ask != nil) else { throw ExtensionManifestError.badAsk(rule.id) }
-        }
-        for file in decoders where !Self.validFile(file, ext: ".rvn") {
-            throw ExtensionManifestError.badPath(file)
-        }
-        for panel in panels {
-            if case .file(let file) = panel, !Self.validFile(file, ext: ".json") {
-                throw ExtensionManifestError.badPath(file)
+            guard Self.validHost(rule.when.host) else { throw ExtensionManifestError.badHost(rule.when.host) }
+            guard allowed.contains(rule.when.host) else { throw ExtensionManifestError.hostNotListed(rule.when.host) }
+            guard Self.validFact(rule.when.fact) else { throw ExtensionManifestError.badFact(rule.when.fact) }
+            if let kind = rule.when.kind, let match = kind.versionedPrefix ?? kind.equals, !Self.validMatch(match) {
+                throw ExtensionManifestError.badMatch(match)
             }
+        }
+        guard decoders.count <= Limits.decoders else { throw ExtensionManifestError.tooMany("decoders") }
+        var files = Set<String>()
+        for file in decoders {
+            guard Self.validFile(file, ext: ".rvn") else { throw ExtensionManifestError.badPath(file) }
+            guard files.insert(file).inserted else { throw ExtensionManifestError.duplicateEntry(file) }
+        }
+        guard panels.count <= Limits.panels else { throw ExtensionManifestError.tooMany("panels") }
+        var panelNames = Set<String>()
+        for panel in panels {
+            switch panel {
+            case .file(let file):
+                guard Self.validFile(file, ext: ".json") else { throw ExtensionManifestError.badPath(file) }
+            case .spec(let id, let title):
+                guard Self.validId(id) else { throw ExtensionManifestError.badId(id) }
+                try Self.text(title, max: Limits.nameBytes, field: "panels.title")
+            }
+            guard panelNames.insert(panel.name).inserted else { throw ExtensionManifestError.duplicateEntry(panel.name) }
         }
     }
 
-    static func validateHosts(_ hosts: [String]) throws {
+    static func validateHosts(_ hosts: [String], max: Int, field: String) throws {
+        guard hosts.count <= max else { throw ExtensionManifestError.tooMany(field) }
         var seen = Set<String>()
         for host in hosts {
             guard Self.validHost(host) else { throw ExtensionManifestError.badHost(host) }
             guard seen.insert(host).inserted else { throw ExtensionManifestError.duplicateEntry(host) }
         }
+    }
+
+    static func text(_ s: String, max: Int, field: String) throws {
+        guard Self.validText(s, max: max) else { throw ExtensionManifestError.badText(field) }
+    }
+
+    /// A panel written in the manifest nests no deeper than `Limits.panelDepth`, itself counted.
+    static func validatePanelDepth(_ data: Data) throws {
+        guard let top = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let panels = top["panels"] as? [Any]
+        else { return }
+        func within(_ v: Any, _ depth: Int) -> Bool {
+            if depth == 0 { return false }
+            if let o = v as? [String: Any] { return o.values.allSatisfy { within($0, depth - 1) } }
+            if let a = v as? [Any] { return a.allSatisfy { within($0, depth - 1) } }
+            return true
+        }
+        for panel in panels where panel is [String: Any] && !within(panel, Limits.panelDepth) {
+            throw ExtensionManifestError.tooMany("panels")
+        }
+    }
+
+    /// A text a person reads, as the engine's `validText` takes it: 1 to `max` bytes of UTF-8,
+    /// with no control character and no invisible or direction-changing one.
+    public static func validText(_ s: String, max: Int) -> Bool {
+        let count = s.utf8.count
+        guard count > 0, count <= max else { return false }
+        return s.unicodeScalars.allSatisfy { scalar in
+            let cp = scalar.value
+            if cp < 0x20 || (cp >= 0x7f && cp <= 0x9f) { return false }
+            return !invisibleRanges.contains { cp >= $0.0 && cp <= $0.1 }
+        }
+    }
+
+    /// The engine's `invisible`: soft hyphen, combining grapheme joiner, Arabic letter mark,
+    /// Hangul fillers, Mongolian vowel separator, zero-width and direction marks, line and
+    /// paragraph separators, embeddings and isolates, word joiner and invisible operators,
+    /// variation selectors, the byte order mark, interlinear annotations and tag characters.
+    static let invisibleRanges: [(UInt32, UInt32)] = [
+        (0x00ad, 0x00ad), (0x034f, 0x034f), (0x061c, 0x061c), (0x115f, 0x1160), (0x180e, 0x180e),
+        (0x200b, 0x200f), (0x2028, 0x202e), (0x2060, 0x206f), (0x3164, 0x3164), (0xfe00, 0xfe0f),
+        (0xfeff, 0xfeff), (0xffa0, 0xffa0), (0xfff9, 0xfffb), (0xe0000, 0xe007f),
+    ]
+
+    /// The known beginning of a secret's values: printable ASCII with no space.
+    public static func validPrefix(_ s: String) -> Bool {
+        let bytes = Array(s.utf8)
+        return !bytes.isEmpty && bytes.count <= Limits.prefixBytes && bytes.allSatisfy { $0 >= 0x21 && $0 <= 0x7e }
+    }
+
+    /// A fact a rule reads: a lower-case letter, then `[a-z0-9_]`.
+    public static func validFact(_ s: String) -> Bool {
+        let bytes = Array(s.utf8)
+        guard let first = bytes.first, lower(first), bytes.count <= Limits.factBytes else { return false }
+        return bytes.allSatisfy { lower($0) || digit($0) || $0 == UInt8(ascii: "_") }
+    }
+
+    /// The kind a rule matches: `[A-Za-z0-9._:/-]`.
+    public static func validMatch(_ s: String) -> Bool {
+        let bytes = Array(s.utf8)
+        guard !bytes.isEmpty, bytes.count <= Limits.matchBytes else { return false }
+        return bytes.allSatisfy { b in
+            lower(b) || upper(b) || digit(b) || [UInt8(ascii: "-"), UInt8(ascii: "_"), UInt8(ascii: "."), UInt8(ascii: ":"), UInt8(ascii: "/")].contains(b)
+        }
+    }
+
+    /// Whether two places name the same place: a header's name and an authorization's scheme
+    /// are read whatever their case, a query's or a cookie's name is not (`samePlace`).
+    public static func samePlace(_ a: String, _ b: String) -> Bool {
+        for kind in ["header:", "authorization:"] where a.hasPrefix(kind) && b.hasPrefix(kind) {
+            return a.lowercased() == b.lowercased()
+        }
+        return a == b
     }
 
     /// An id: `[a-z0-9]` with `-` between, up to 64 bytes (`validId` in the engine's reader).
@@ -325,6 +462,14 @@ private func digit(_ b: UInt8) -> Bool { b >= UInt8(ascii: "0") && b <= UInt8(as
 public enum ExtensionManifestError: Error, Equatable, Sendable {
     case tooLarge
     case malformed
+    /// An object that names one key twice, however the key is written.
+    case duplicateKey(String)
+    /// A list over its limit, or a manifest nested too deep or holding too many values.
+    case tooMany(String)
+    case badText(String)
+    case badPrefix(String)
+    case badFact(String)
+    case badMatch(String)
     case unknownField(String)
     case badVersion
     case unsupportedKind
@@ -375,6 +520,7 @@ public struct ExtensionGrantPreview: Equatable, Sendable {
     public let rules: [ExtensionManifest.Rule]
     public let decoders: [String]
     public let panels: [String]
+    public let digest: String
 
     public var allowCount: Int { rules.filter { $0.action == .allow }.count }
     public var holdCount: Int { rules.filter { $0.action == .hold }.count }
@@ -407,6 +553,7 @@ public struct ExtensionGrantPreview: Equatable, Sendable {
         out.append("Decoders: \(list(decoders))")
         out.append("Panels: \(list(panels))")
         out.append("Tools: none")
+        out.append("Digest: \(digest)")
         return out
     }
 }
@@ -465,14 +612,124 @@ public struct ExtensionPresetCatalog: Equatable, Sendable {
         ExtensionGrantPreview(
             id: manifest.id, name: manifest.name, needsComputer: false, hostsToAllow: manifest.presets.hosts,
             hostsToRead: manifest.presets.read, secretTemplates: manifest.presets.secrets, rules: manifest.rules,
-            decoders: manifest.decoders, panels: manifest.panels.map(\.name))
+            decoders: manifest.decoders, panels: manifest.panels.map(\.name), digest: manifest.digest)
     }
 
-    /// A variable a secret template may name: one the engine attaches a secret under, and never
-    /// one the system reads to find or load programs, or to know the user.
+    /// Variables a program, a shell or an interpreter reads to find, load or start code, to know
+    /// the user, or to choose where its connections go and which certificates it trusts
+    /// (`system_env_vars` in the engine's reader).
+    public static let systemEnvVars: Set<String> = [
+        "PATH", "HOME", "USER", "SHELL", "TMPDIR", "PWD", "ENV", "BASH_ENV", "NODE_OPTIONS", "PYTHONPATH",
+        "PYTHONSTARTUP", "PERL5OPT", "PERL5LIB", "RUBYOPT", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "GIT_SSH_COMMAND",
+    ]
+
+    /// A variable a secret template may name: one the engine attaches a secret under, and none
+    /// of `systemEnvVars` or the dynamic loader's.
     public static func validSecretEnvVar(_ name: String) -> Bool {
-        guard AttachNeeds.validEnvVar(name) else { return false }
-        if ["PATH", "HOME", "USER", "SHELL", "TMPDIR", "PWD"].contains(name) { return false }
+        guard AttachNeeds.validEnvVar(name), !systemEnvVars.contains(name) else { return false }
         return !name.hasPrefix("LD_") && !name.hasPrefix("DYLD_")
+    }
+}
+
+/// A pass over a manifest's bytes before they are decoded: how deeply they nest, how many
+/// values they hold (each `,`, `[` and `{`, as the engine's `shapeOf` counts), every object's
+/// keys as they decode, so a key named twice is refused however it is escaped, and the raw text
+/// of the top-level `v`. A byte order mark is refused, as the engine's JSON reader refuses it.
+/// Other malformed JSON is left to the decoder that follows.
+struct ManifestScan {
+    private(set) var depth = 0
+    private(set) var values = 0
+    private(set) var topLevelV: String?
+
+    private enum Frame {
+        case object(keys: Set<String>, expectingKey: Bool, lastKey: String?)
+        case array
+    }
+
+    init(_ bytes: [UInt8]) throws {
+        if bytes.starts(with: [0xef, 0xbb, 0xbf]) { throw ExtensionManifestError.malformed }
+        var stack: [Frame] = []
+        var i = 0
+        func readString() throws -> String {
+            // `bytes[i]` is the opening quote.
+            i += 1
+            var out: [UInt8] = []
+            var units: [UInt16] = []
+            func flushUnits() {
+                if !units.isEmpty {
+                    out += Array(String(decoding: units, as: UTF16.self).utf8)
+                    units.removeAll()
+                }
+            }
+            while i < bytes.count {
+                let c = bytes[i]
+                if c == UInt8(ascii: "\"") {
+                    i += 1
+                    flushUnits()
+                    return String(decoding: out, as: UTF8.self)
+                }
+                if c == UInt8(ascii: "\\"), i + 1 < bytes.count {
+                    let e = bytes[i + 1]
+                    if e == UInt8(ascii: "u"), i + 5 < bytes.count,
+                        let unit = UInt16(String(decoding: bytes[(i + 2)...(i + 5)], as: UTF8.self), radix: 16)
+                    {
+                        units.append(unit)
+                        i += 6
+                        continue
+                    }
+                    flushUnits()
+                    let simple: [UInt8: UInt8] = [
+                        UInt8(ascii: "n"): 0x0a, UInt8(ascii: "t"): 0x09, UInt8(ascii: "r"): 0x0d,
+                        UInt8(ascii: "b"): 0x08, UInt8(ascii: "f"): 0x0c,
+                    ]
+                    out.append(simple[e] ?? e)
+                    i += 2
+                    continue
+                }
+                flushUnits()
+                out.append(c)
+                i += 1
+            }
+            throw ExtensionManifestError.malformed
+        }
+        while i < bytes.count {
+            let c = bytes[i]
+            switch c {
+            case UInt8(ascii: "\""):
+                let s = try readString()
+                if case .object(var keys, let expectingKey, _) = stack.last, expectingKey {
+                    guard keys.insert(s).inserted else { throw ExtensionManifestError.duplicateKey(s) }
+                    stack[stack.count - 1] = .object(keys: keys, expectingKey: false, lastKey: s)
+                } else if stack.count == 1, case .object(_, _, "v") = stack.last {
+                    topLevelV = "\"" + s + "\""
+                }
+                continue
+            case UInt8(ascii: "{"), UInt8(ascii: "["):
+                values += 1
+                stack.append(c == UInt8(ascii: "{") ? .object(keys: [], expectingKey: true, lastKey: nil) : .array)
+                depth = max(depth, stack.count)
+                if stack.count == 2, case .object(_, _, "v") = stack[0] { topLevelV = "[" }
+            case UInt8(ascii: "}"), UInt8(ascii: "]"):
+                if !stack.isEmpty { stack.removeLast() }
+            case UInt8(ascii: ","):
+                values += 1
+                if case .object(let keys, _, _) = stack.last {
+                    stack[stack.count - 1] = .object(keys: keys, expectingKey: true, lastKey: nil)
+                }
+            case UInt8(ascii: " "), 0x0a, 0x0d, 0x09, UInt8(ascii: ":"):
+                break
+            default:
+                // A number or a literal: its raw text, read whole.
+                var end = i
+                while end < bytes.count, !" \n\r\t,]}:".utf8.contains(bytes[end]) { end += 1 }
+                if stack.count == 1, case .object(_, _, "v") = stack.last {
+                    topLevelV = String(decoding: bytes[i..<end], as: UTF8.self)
+                }
+                i = end
+                continue
+            }
+            i += 1
+        }
     }
 }
