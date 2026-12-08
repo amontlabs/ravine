@@ -35,6 +35,7 @@ export function ProductView({
   lens,
   search,
   openRows,
+  active = true,
   onSelectArea,
   onLens,
   onSearch,
@@ -48,6 +49,7 @@ export function ProductView({
   lens: FeatureLens;
   search: string;
   openRows: ReadonlySet<string>;
+  active?: boolean;
   onSelectArea: (areaId: string | null) => void;
   onLens: (lens: FeatureLens) => void;
   onSearch: (q: string) => void;
@@ -200,6 +202,7 @@ export function ProductView({
             selectedArea={areaId}
             hoveredArea={hoveredArea}
             lens={statusLens}
+            active={active}
             onSelectArea={handleSelectArea}
             onHoverArea={handleHoverArea}
           />

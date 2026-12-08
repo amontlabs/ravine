@@ -13,3 +13,15 @@ declare module 'virtual:workshop-notes' {
   const notes: Notes;
   export default notes;
 }
+
+declare module 'virtual:home-main' {
+  export interface HomeTemplate {
+    title: string;
+    description: string;
+    canonical: string;
+    symbols: string;
+    main: string;
+  }
+  const template: HomeTemplate;
+  export default template;
+}

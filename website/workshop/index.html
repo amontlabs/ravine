@@ -1,7 +1,23 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <script src="/theme.js"></script>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f5f5f3" />
+    <script>
+      (() => {
+        let p = 'system';
+        try { const v = localStorage.getItem('ravine-website-theme'); if (v === 'light' || v === 'dark') p = v; } catch {}
+        const d = p === 'dark' || (p === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+        const r = document.documentElement;
+        r.dataset.theme = d ? 'dark' : 'light';
+        r.classList.toggle('dark', d);
+        r.style.colorScheme = d ? 'dark' : 'light';
+        r.classList.add('has-js');
+        document.querySelector('meta[name="theme-color"]')?.setAttribute('content', d ? '#0b0c0e' : '#f5f5f3');
+      })();
+    </script>
+    <script src="/theme.js" defer></script>
     <script>
       // A readable marker beside the session cookie: the header keeps the signed-in width from first paint.
       // The width it took last time on this browser, when there was one.
@@ -28,9 +44,6 @@
         addEventListener('error', (event) => { if (event.target instanceof HTMLScriptElement) bare(); }, true);
       })();
     </script>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#f5f5f3" />
     <meta name="description" content="Explore Ravine's features, what is built and planned, properties checked in code, and community feature proposals." />
     <meta property="og:title" content="Workshop — Ravine" />
     <meta property="og:description" content="Explore Ravine's features, what is built and planned, properties checked in code, and community feature proposals." />
@@ -69,6 +82,7 @@
     <link rel="preload" href="/fonts/ibm-plex-mono-400-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/fonts/fonts.css" />
     <link rel="stylesheet" href="/src/site.css" />
+    <link rel="stylesheet" href="/src/workshop/workshop.css" />
     <script type="module" src="/src/workshop/main.tsx"></script>
   </head>
   <body>
@@ -99,6 +113,7 @@
           <a class="source-nav" href="https://github.com/amontlabs/ravine">GitHub<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
         </nav>
         <div class="header-actions">
+          <div class="ws-account-slot" id="workshop-account"></div>
           <div class="theme-switch" data-theme-picker>
             <button class="theme-trigger" type="button" data-theme-trigger aria-label="Color theme" title="Color theme: System" aria-haspopup="menu" aria-expanded="false" aria-controls="theme-menu">
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" /><path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor" stroke="none" /></svg>
@@ -109,7 +124,6 @@
               <button type="button" role="menuitemradio" aria-checked="false" data-theme-option="dark" tabindex="-1"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 15.5A8.5 8.5 0 0 1 8.5 4 8.5 8.5 0 1 0 20 15.5Z" /></svg><span>Dark</span><span class="theme-check" aria-hidden="true">✓</span></button>
             </div>
           </div>
-          <div class="ws-account-slot" id="workshop-account"></div>
         </div>
       </header>
       <main id="main" class="workshop">

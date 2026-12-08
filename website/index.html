@@ -1,13 +1,23 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <script src="/theme.js"></script>
-    <script>
-      document.documentElement.classList.add('has-js');
-    </script>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#f5f5f3" />
+    <script>
+      (() => {
+        let p = 'system';
+        try { const v = localStorage.getItem('ravine-website-theme'); if (v === 'light' || v === 'dark') p = v; } catch {}
+        const d = p === 'dark' || (p === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+        const r = document.documentElement;
+        r.dataset.theme = d ? 'dark' : 'light';
+        r.classList.toggle('dark', d);
+        r.style.colorScheme = d ? 'dark' : 'light';
+        r.classList.add('has-js');
+        document.querySelector('meta[name="theme-color"]')?.setAttribute('content', d ? '#0b0c0e' : '#f5f5f3');
+      })();
+    </script>
+    <script src="/theme.js" defer></script>
     <meta
       name="description"
       content="Give your agents full autonomy in isolated macOS and Linux computers you can rewind and fork, while Ravine controls traffic and secrets, keeps untamperable logs and lets you build any workflow on top."

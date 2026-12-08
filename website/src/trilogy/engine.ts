@@ -701,6 +701,14 @@ export class TrilogyEngine {
     this.stage?.clearLaunchContinuity?.();
   }
 
+  suspend() {
+    this.stage?.suspend?.();
+  }
+
+  resume() {
+    this.stage?.resume?.();
+  }
+
   destroy() {
     this.cancelPrewarm();
     this.disposeStage();

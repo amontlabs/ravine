@@ -2,7 +2,7 @@ import { fileURLToPath, URL } from 'node:url';
 import react from '@vitejs/plugin-react';
 import type { Plugin } from 'vite';
 import { defineConfig } from 'vitest/config';
-import { createReadStream } from 'node:fs';
+import { createReadStream, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { extname, resolve, sep } from 'node:path';
 import { planDir, readBuildData, readClientNotes } from './src/workshop/data.ts';
@@ -127,10 +127,80 @@ function films(): Plugin {
   };
 }
 
+/** `virtual:home-main`: extracts Home's <main> and SVG symbols from index.html as one source of truth for client nav. */
+function homeTemplate(): Plugin {
+  const id = 'virtual:home-main';
+  const indexPath = fileURLToPath(new URL('./index.html', import.meta.url));
+  return {
+    name: 'home-template',
+    resolveId: (source) => (source === id ? `\0${id}` : null),
+    load(source) {
+      if (source !== `\0${id}`) return null;
+      const html = readFileSync(indexPath, 'utf8');
+      const main = html.match(/<main\b[^>]*>[\s\S]*?<\/main>/)?.[0];
+      const symbols = html.match(/<svg class="symbols"[\s\S]*?<\/svg>/)?.[0];
+      const title = html.match(/<title>([^<]*)<\/title>/)?.[1] ?? 'Ravine';
+      const description = html.match(/<meta\s+name="description"\s+content="([^"]*)"/s)?.[1] ?? '';
+      const canonical = html.match(/<link\s+rel="canonical"\s+href="([^"]*)"/)?.[1] ?? 'https://ravine.amontlabs.com/';
+      if (!main || !symbols) throw new Error('index.html must contain <main> and <svg class="symbols">');
+      return `export default ${JSON.stringify({ title, description, canonical, symbols, main })};`;
+    },
+    configureServer(server) {
+      server.watcher.on('change', (file) => {
+        if (file !== indexPath) return;
+        const mod = server.moduleGraph.getModuleById(`\0${id}`);
+        if (mod) server.moduleGraph.invalidateModule(mod);
+      });
+    },
+  };
+}
+
+/**
+ * Inlines public/fonts/fonts.css into built HTML (rewriting relative font URLs to /fonts/) so initial
+ * cold loads never wait on an extra uncached blocking stylesheet round-trip before discovering @font-face.
+ * Also rewrites /workshop in dev server to /workshop/index.html, matching Vercel's clean-URL route.
+ */
+function siteHtml(): Plugin {
+  const fontsCssPath = fileURLToPath(new URL('./public/fonts/fonts.css', import.meta.url));
+  let building = false;
+  return {
+    name: 'site-html',
+    config: (_config, env) => {
+      building = env.command === 'build';
+    },
+    transformIndexHtml: {
+      order: 'pre',
+      handler(html) {
+        if (!building) return html;
+        const link = '<link rel="stylesheet" href="/fonts/fonts.css" />';
+        if (!html.includes(link)) return html;
+        const raw = readFileSync(fontsCssPath, 'utf8')
+          .replace(/\/\*[\s\S]*?\*\//g, '')
+          .replace(/url\(\.\/([^)]+)\)/g, 'url(/fonts/$1)')
+          .replace(/\s+/g, ' ')
+          .replace(/\s*([{}:;,])\s*/g, '$1')
+          .trim();
+        return html.replace(link, `<style>${raw}</style>`);
+      },
+    },
+    configureServer(server) {
+      server.middlewares.use((request, _response, next) => {
+        if (request.url) {
+          const [pathname, query] = request.url.split('?');
+          if (pathname === '/workshop' || pathname === '/workshop/') {
+            request.url = `/workshop/index.html${query ? `?${query}` : ''}`;
+          }
+        }
+        next();
+      });
+    },
+  };
+}
+
 export default defineConfig({
   // website/, wherever Vite is started from: films/ is found beside it.
   root: fileURLToPath(new URL('.', import.meta.url)),
-  plugins: [react(), workshopBuild(), workshopData(), workshopNotes(), planWatch(), films()],
+  plugins: [react(), workshopBuild(), workshopData(), workshopNotes(), homeTemplate(), siteHtml(), planWatch(), films()],
   // The page imports the plan's model from tools/plan/model, outside website/.
   server: { fs: { allow: [repository] } },
   build: {

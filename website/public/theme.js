@@ -18,7 +18,10 @@
   addEventListener('storage', event => {
     if (event.key === key || event.key === null) { preference = valid(event.newValue); apply(); }
   });
-  document.addEventListener('DOMContentLoaded', () => {
+  let bound = false;
+  function init() {
+    if (bound) return;
+    bound = true;
     document.querySelectorAll('[data-theme-picker]').forEach(picker => {
       const trigger = picker.querySelector('[data-theme-trigger]');
       const menu = picker.querySelector('[role="menu"]');
@@ -54,6 +57,8 @@
       }));
     });
     apply();
-  });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
   apply();
 })();

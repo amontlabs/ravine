@@ -1,6 +1,6 @@
 // Ravine Workshop: one concise public view of Ravine's features, progress,
 // and community feature proposals backed by GitHub issues.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { repoAddress } from '../../../tools/workshop/model/index.js';
 import { loginUrl } from './api';
@@ -22,7 +22,13 @@ export interface AppProps {
    * `false` during build-time prerender (prerender.tsx renders Account into the header separately).
    */
   accountSlot?: Element | null | false;
+  /** False while the Workshop route is parked off-DOM during client navigation. */
+  active?: boolean;
+  /** Monotonic counter bumped by the shell router when re-activating Workshop at a URL. */
+  navTick?: number;
 }
+
+const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 const ACCOUNT_WIDTH = 'ravine-workshop-account-width';
 const noNotes = () => Promise.resolve({});
@@ -61,7 +67,7 @@ export function Account({
   );
 }
 
-export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
+export function App({ data, loadNotes = noNotes, accountSlot, active = true, navTick = 0 }: AppProps) {
   const [route, setRoute] = useState<RouteState>(() => {
     const initialPlan = buildPlan(data, null);
     if (typeof window === 'undefined') return defaultRoute();
@@ -108,9 +114,29 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
   const lastScrolledTargetRef = useRef<string | null>(null);
   const focusOpenKeyRef = useRef<string | null>(null);
 
-  // Keep route synchronized with browser Back/Forward and hash changes.
+  // Re-sync route state synchronously when returning to Workshop via client navigation.
+  const prevNavTickRef = useRef(navTick);
+  useIsoLayoutEffect(() => {
+    if (!active) {
+      setProposeOpen(false);
+      return;
+    }
+    if (navTick === prevNavTickRef.current) return;
+    prevNavTickRef.current = navTick;
+    if (typeof window === 'undefined') return;
+    const parsed = parseRoute(window.location.hash, plan);
+    lastScrolledTargetRef.current = null;
+    setRoute(parsed);
+    if (parsed.openKey) {
+      setOpenRows((cur) => (cur.has(parsed.openKey!) ? cur : new Set(cur).add(parsed.openKey!)));
+    }
+  }, [active, navTick, plan]);
+
+  // Keep route synchronized with browser Back/Forward and hash changes while active.
   useEffect(() => {
+    if (!active) return;
     const sync = () => {
+      if (window.location.pathname === '/' && document.querySelector('.page-shell')) return;
       const parsed = parseRoute(window.location.hash, plan);
       lastScrolledTargetRef.current = null;
       setRoute(parsed);
@@ -124,10 +150,10 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
       window.removeEventListener('hashchange', sync);
       window.removeEventListener('popstate', sync);
     };
-  }, [plan]);
+  }, [active, plan]);
 
   useEffect(() => {
-    if (typeof document === 'undefined') return;
+    if (!active || typeof document === 'undefined') return;
     if (route.openKey) {
       if (lastScrolledKeyRef.current === route.openKey) return;
       const key = route.openKey;
@@ -159,11 +185,11 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
       return () => cancelAnimationFrame(id);
     }
     lastScrolledTargetRef.current = null;
-  }, [route.openKey, route.scrollTo, route.area, plan.featureProposals.length]);
+  }, [active, route.openKey, route.scrollTo, route.area, plan.featureProposals.length]);
 
   // Keep account slot attributes and remembered width synchronized with site header.
   useEffect(() => {
-    if (!accountSlot) return;
+    if (!active || !accountSlot) return;
     if (workshop.me === undefined) {
       accountSlot.removeAttribute('data-account');
       accountSlot.setAttribute('aria-busy', 'true');
@@ -174,14 +200,14 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
     if (!workshop.me) return;
     const login = accountSlot.querySelector<HTMLElement>('.ws-login');
     const out = accountSlot.querySelector<HTMLElement>('.ws-link');
-    if (!login || !out) return;
+    if (!login || !out || login.scrollWidth <= 0 || out.offsetWidth <= 0) return;
     const width = Math.min(200, Math.ceil(login.scrollWidth + 12 + out.offsetWidth));
     try {
       localStorage.setItem(ACCOUNT_WIDTH, String(width));
     } catch {
       // Storage is optional.
     }
-  }, [accountSlot, workshop.me]);
+  }, [active, accountSlot, workshop.me]);
 
   const selectArea = (areaId: string | null) => {
     // Preserve status lens (All / Built / Planned) orthogonally across area transitions.
@@ -288,6 +314,7 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
           lens={route.lens}
           search={featSearch}
           openRows={openRows}
+          active={active}
           onSelectArea={selectArea}
           onLens={openLens}
           onSearch={setFeatSearch}

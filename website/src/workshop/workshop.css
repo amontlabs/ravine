@@ -83,17 +83,22 @@
 .ws-signin-wrap { position: relative; display: inline-flex; }
 .ws-inline-account { display: flex; justify-content: flex-end; padding: 12px var(--gutter) 0; }
 
-/* First-paint stability for prerendered page (takeover.ts + workshop/index.html) */
+/* First-paint stability for prerendered page (takeover.ts + workshop/index.html).
+   Delay skeleton reveal briefly so warm cached visits hydrate straight into real content without flashing grey bars. */
 .ws-ph {
   display: block;
   border-radius: 3px;
   background: color-mix(in srgb, var(--line) 48%, transparent);
-  animation: ws-pulse 1.6s ease-in-out infinite;
+  animation: ws-ph-in 180ms var(--ease) 180ms both, ws-pulse 1.6s ease-in-out 360ms infinite;
 }
 .ws-ph-account { width: 100%; height: 22px; }
 .ws-ph-list { display: grid; gap: 10px; padding: 14px 0; border-top: 1px solid var(--line); }
 .ws-ph-row { width: 72%; height: 18px; }
 .ws-ph-row.is-short { width: 48%; }
+@keyframes ws-ph-in {
+  from { opacity: 0; }
+  to { opacity: 0.45; }
+}
 @keyframes ws-pulse {
   0%, 100% { opacity: 0.45; }
   50% { opacity: 0.95; }
@@ -106,7 +111,7 @@
   height: 22px;
   border-radius: 3px;
   background: color-mix(in srgb, var(--line) 48%, transparent);
-  animation: ws-pulse 1.6s ease-in-out infinite;
+  animation: ws-ph-in 180ms var(--ease) 180ms both, ws-pulse 1.6s ease-in-out 360ms infinite;
 }
 .ws-hold #workshop-root[data-prerendered] .ws-body { visibility: hidden; }
 

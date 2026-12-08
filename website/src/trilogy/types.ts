@@ -159,6 +159,10 @@ export interface StageCanvasController {
   setReducedMotion(reduced: boolean): void;
   /** On-screen size of the 1920 x 1080 stage, as a fraction of it, so the canvas matches real pixels. */
   setViewScale(scale: number): void;
+  /** Releases shared GPU resources while the page is parked off-DOM during client navigation. */
+  suspend?(): void;
+  /** Re-acquires shared GPU resources and paints synchronously when the page becomes active again. */
+  resume?(): void;
   dispose(): void;
 }
 
