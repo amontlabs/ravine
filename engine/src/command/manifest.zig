@@ -361,9 +361,18 @@ fn writeVersion(jw: *Stringify, version_of: u16) Error!void {
     try jw.endObject();
 }
 
-/// The version a line of the record carries: the record's own, which old records keep
-/// (`old-records-stay-readable`), whatever the version of the form of the command's other lines.
-const record_line_version: u16 = 1;
+/// The versions a line of the record carries: v1 for engine events and outside facts, v2 for
+/// inside reports (`old-records-stay-readable`, B18).
+fn writeRecordLineVersion(jw: *Stringify) Error!void {
+    try jw.objectField("v");
+    try jw.beginObject();
+    try jw.objectField("enum");
+    try jw.beginArray();
+    try jw.write(@as(u16, 1));
+    try jw.write(@as(u16, 2));
+    try jw.endArray();
+    try jw.endObject();
+}
 
 /// The schema of a line of the record: its fields every line has; the others depend on its
 /// kind, and the recorder writes them.
@@ -372,10 +381,10 @@ fn writeRecordLineSchema(jw: *Stringify) Error!void {
     try jw.objectField("type");
     try jw.write("object");
     try jw.objectField("description");
-    try jw.write("A line of the record, as the recorder writes it. is says whether it is a fact, which Ravine saw from outside the computer, or a report, which a program inside told Ravine and which is unverified; a fact of the kind gap is what the record is missing. The fields after kind depend on the kind.");
+    try jw.write("A line of the record, as the recorder writes it. is says whether it is a fact, which Ravine saw from outside the computer, or a report, which a program inside told Ravine and which is unverified; a fact of the kind gap, disk_gap or silence is what the record is missing. The fields after kind depend on the kind.");
     try jw.objectField("properties");
     try jw.beginObject();
-    try writeVersion(jw, record_line_version);
+    try writeRecordLineVersion(jw);
     inline for (.{ .{ "seq", "integer" }, .{ "prev", "string" }, .{ "time", "string" }, .{ "computer", "string" }, .{ "source", "object" }, .{ "kind", "string" } }) |f| {
         try jw.objectField(f[0]);
         try jw.beginObject();

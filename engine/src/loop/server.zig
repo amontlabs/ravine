@@ -369,10 +369,18 @@ pub const Engine = struct {
     }
 
     /// The awake time `now` passed for every count open: a source silent past its interval gets
-    /// a silence. What it wrote is made durable and answered.
+    /// a silence. Paused computers are skipped so pausing never fabricates silence gaps (`B20g`).
     fn tickCounts(self: *Engine, now: u64) void {
+        const st = self.rt.store.state;
         var it = self.rt.recording.counts.iterator();
         while (it.next()) |kv| {
+            const comp_id: core.ids.ComputerId = @fromBackingInt(kv.key_ptr.*);
+            if (indexOf(&st.computers, comp_id)) |idx| {
+                switch (st.computers.items[idx].state) {
+                    .paused => continue,
+                    .setting_up, .stopped, .starting, .running, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => {},
+                }
+            }
             kv.value_ptr.*.counts.tick(now) catch |err| switch (err) {
                 // The silence is written at the next tick.
                 else => continue,
@@ -1184,12 +1192,15 @@ pub const Engine = struct {
         switch (call_value.*) {
             .engine => |e| switch (e) {
                 .status => {
+                    const last_event = st.lastEvent();
+                    const acked: core.ids.EventSeq = @fromBackingInt(recording.Recording.lastEngineEvent(&self.rt.recording.engine_scope));
+                    const rec_state: api.RecorderState = if (@backingInt(acked) < @backingInt(last_event)) .behind else .running;
                     self.reply.* = .{ .read = .{ .engine_status = .{
                         .version = api.version,
                         .history = st.history,
-                        .event_seq = st.lastEvent(),
-                        .recorder_acked_seq = @fromBackingInt(recording.Recording.lastEngineEvent(&self.rt.recording.engine_scope)),
-                        .recorder_state = .running,
+                        .event_seq = last_event,
+                        .recorder_acked_seq = acked,
+                        .recorder_state = rec_state,
                         .computers_count = st.computers.len,
                     } } };
                     return .reply;

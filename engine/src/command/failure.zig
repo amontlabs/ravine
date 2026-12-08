@@ -147,7 +147,7 @@ pub fn about(f: Failure) []const u8 {
         .version_unsupported => "The engine speaks no protocol version this command speaks.",
         .unauthenticated => "The socket's other end is not an engine of your user: nothing was sent to it.",
         .outcome_unknown => "The call was sent and the engine went away before it answered: it may or may not have been carried out. Look before you send it again.",
-        .protocol_violation => "The engine sent something protocol 2 does not allow.",
+        .protocol_violation => "The engine sent something protocol 3 does not allow.",
         .history_changed => "The engine was rebuilt with a new history while the command ran: nothing was read or carried out there. Run the command again.",
         .socket_path_too_long => "The data directory's path is too long for its socket.",
         .out_of_memory => "The command ran out of memory.",
