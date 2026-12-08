@@ -583,7 +583,7 @@ pub const Way = enum {
 
 /// Reads the PROXY protocol header the network stack puts before a connection it hands over,
 /// and returns the address and protocol kind the computer asked for, bounded by one monotonic deadline.
-const HandoffKind = enum { tcp, udp, icmp };
+const HandoffKind = enum { tcp, tcp_denied, udp, icmp };
 const Handoff = struct { kind: HandoffKind, address: net.Address };
 
 fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?Handoff {
@@ -596,7 +596,8 @@ fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?Handoff {
         if (n == 0) return null;
         got += n;
     }
-    if (!std.mem.eql(u8, head[0..12], "\r\n\r\n\x00\r\nQUIT\n") or head[12] != 0x21) return null;
+    if (!std.mem.eql(u8, head[0..12], "\r\n\r\n\x00\r\nQUIT\n")) return null;
+    if (head[12] != 0x21 and head[12] != 0x20) return null;
     const len = std.mem.readInt(u16, head[14..16], .big);
     var body: [216]u8 = undefined;
     if (len > body.len) return null;
@@ -605,6 +606,13 @@ fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?Handoff {
         const n = s.readUntil(body[got..len], deadline) catch return null;
         if (n == 0) return null;
         got += n;
+    }
+    if (head[12] == 0x20) {
+        return switch (head[13]) {
+            0x11 => if (len >= 12) .{ .kind = .tcp_denied, .address = .{ .ip = @bitCast(body[4..8].*), .port = std.mem.readInt(u16, body[10..12], .big) } } else null,
+            0x21 => if (len >= 36) .{ .kind = .tcp_denied, .address = .{ .ip6 = body[16..32].*, .port = std.mem.readInt(u16, body[34..36], .big) } } else null,
+            else => null,
+        };
     }
     return switch (head[13]) {
         0x11 => if (len >= 12) .{ .kind = .tcp, .address = .{ .ip = @bitCast(body[4..8].*), .port = std.mem.readInt(u16, body[10..12], .big) } } else null,
@@ -665,6 +673,14 @@ pub fn serveOr(shared: *Shared, fd: net.Fd, way: Way, cancel: net.Fd) void {
             };
             switch (h.kind) {
                 .tcp => asked = h.address,
+                .tcp_denied => {
+                    var addr_buf: [64]u8 = undefined;
+                    const id = shared.next_id.fetchAdd(1, .monotonic);
+                    const why = if (egress.isDeniedIp(h.address)) "destination-is-a-private-address" else "outbound-denied";
+                    shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"\",\"address\":\"{s}\",\"way\":\"refused\",\"why\":\"{s}\",\"ech\":false", .{ id, h.address.written(&addr_buf), why });
+                    net.close(fd);
+                    return;
+                },
                 .udp => {
                     var addr_buf: [64]u8 = undefined;
                     const id = shared.next_id.fetchAdd(1, .monotonic);
@@ -3802,6 +3818,37 @@ test "B4: UDP and ICMP handoff notifications record denied-attempt facts" {
     const lines = try h.lines();
     try testing.expect(std.mem.find(u8, lines, "\"address\":\"93.184.216.34:443\",\"way\":\"refused\",\"why\":\"udp-refused\"") != null);
     try testing.expect(std.mem.find(u8, lines, "\"address\":\"93.184.216.34:0\",\"way\":\"refused\",\"why\":\"icmp-refused\"") != null);
+}
+
+test "denied TCP handoff notifications record refused private and outbound attempts" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.anthropic.com"],"roots":"r"}
+    , null);
+    defer h.destroy();
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "tcp-denied");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+
+    const cases = [_]net.Address{
+        .{ .ip = @bitCast([4]u8{ 169, 254, 169, 254 }), .port = 80 },
+        .{ .ip = @bitCast([4]u8{ 192, 168, 1, 1 }), .port = 80 },
+        .{ .ip = @bitCast([4]u8{ 93, 184, 216, 34 }), .port = 443 },
+    };
+    for (cases) |addr| {
+        const fd = try connectUnix(path);
+        defer net.close(fd);
+        var head = proxyHeader(addr);
+        head[12] = 0x20; // PROXY v2 LOCAL: header-only denied TCP notification
+        try (Peer{ .fd = fd }).write(&head);
+        var buf: [64]u8 = undefined;
+        try testing.expectEqual(@as(usize, 0), try (Peer{ .fd = fd }).readSome(&buf));
+    }
+    const lines = try h.lines();
+    try testing.expect(std.mem.find(u8, lines, "\"address\":\"169.254.169.254:80\",\"way\":\"refused\",\"why\":\"destination-is-a-private-address\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "\"address\":\"192.168.1.1:80\",\"way\":\"refused\",\"why\":\"destination-is-a-private-address\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "\"address\":\"93.184.216.34:443\",\"way\":\"refused\",\"why\":\"outbound-denied\"") != null);
 }
 
 test "B20h: an open computer's unparseable model request fails closed before reaching the host" {

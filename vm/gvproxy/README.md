@@ -9,7 +9,7 @@ computer's virtual network, its DNS server and the connections it opens on the M
 - `gvisor-tap-vsock` at `3711fba6d1383bfb3be5d600ae17ea9cd3ffd31b`,
 - merged with the head of PR 750, `4f8f102b33d7d18cdb713deee3e415e462b65dd7` (an observer of the
   DNS server's upstream answers),
-- then `patches/0001` to `0024` with `git am`, in order.
+- then `patches/0001` to `0025` with `git am`, in order.
 
 `./verify-patches.sh --test` does exactly that in a temporary clone, builds gvproxy for macOS and
 Linux, and runs the tests of every package the series touches and of `egress/`. `--keep DIR`
@@ -43,12 +43,13 @@ leaves the patched tree in `DIR` for a build: `go build ./cmd/gvproxy`.
 | 0022 | `-sealed` drops IPv4 fragments and takes its link only as `fd://N` |
 | 0023 | An `fd://N` link always has addresses: the switch no longer stops on a socketpair end with none |
 | 0024 | Denied UDP and ICMP attempts notify the `-outbound-handoff` socket with a header-only PROXY v2 notice (DGRAM/UNSPEC) so the boundary records them without opening any host socket |
+| 0025 | Denied TCP attempts (including private/LAN/host/link-local metadata refused by `-outbound-deny`) notify `-outbound-handoff` with a header-only PROXY v2 LOCAL notice (`0x20`) without opening any host socket |
 
 0001 to 0014 are the series of `research/2026-11-30-vsock-soak-and-patches`, unchanged. 0015
 to 0022 fix what `research/2026-12-01-vm-kernel-patches-exploit-audit` and
 `research/2026-12-01-vm-kernel-wave2-counter-audit` found. 0023 fixes a startup panic seen when
-running gvproxy on a real socketpair. 0024 feeds denied UDP/ICMP attempts to `relay.zig` so
-`denied-attempts-are-recorded` holds end-to-end.
+running gvproxy on a real socketpair. 0024 and 0025 feed denied UDP/ICMP and denied TCP attempts
+to `relay.zig` so `denied-attempts-are-recorded` holds end-to-end.
 
 ## What `-sealed` does
 
