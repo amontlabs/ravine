@@ -1,0 +1,223 @@
+name: VM Runtime
+
+# Builds and publishes one versioned archive of Ravine's patched VM runtime
+# (libkrun.dylib, gvproxy, arm64 Linux Image + config + THIRD_PARTY_NOTICES.txt)
+# plus the GPL-2.0-only corresponding source archive for Linux 6.12.119.
+#
+# Tag format: vm-runtime-<16-hex-vm-tree-hash>
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'vm/kernel/**'
+      - 'vm/libkrun/**'
+      - 'vm/gvproxy/**'
+      - 'vm/stage.sh'
+      - 'app/Resources/THIRD_PARTY_NOTICES.txt'
+      - '.github/workflows/vm-runtime.yml'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Rebuild and overwrite an existing release for this vm/ tree hash'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vm-runtime-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Compute VM tree hash
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      hash: ${{ steps.hash.outputs.hash }}
+      tag: ${{ steps.hash.outputs.tag }}
+      needed: ${{ steps.check.outputs.needed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compute deterministic hash
+        id: hash
+        run: |
+          hash="$(vm/stage.sh --print-hash)"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+          echo "tag=vm-runtime-$hash" >> "$GITHUB_OUTPUT"
+          echo "VM tree hash: $hash"
+      - name: Check whether release already exists
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.hash.outputs.tag }}
+          FORCE: ${{ inputs.force_rebuild == true && 'true' || 'false' }}
+        run: |
+          if [[ "$FORCE" == "true" ]]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          elif gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; skipping build."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-macos:
+    name: Build libkrun and gvproxy (macOS arm64)
+    needs: meta
+    if: needs.meta.outputs.needed == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.25'
+      - name: Verify host architecture and toolchains
+        run: |
+          test "$(uname -m)" = "arm64"
+          rustc --version
+          cargo --version
+          go version
+      - name: Patch, test and build libkrun.dylib
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          vm/libkrun/verify-patches.sh --test --keep "$RUNNER_TEMP/libkrun"
+          (cd "$RUNNER_TEMP/libkrun" && cargo build --release -p libkrun --features blk,net,ffi)
+          cp "$RUNNER_TEMP/libkrun/target/release/libkrun.dylib" "$RUNNER_TEMP/out/libkrun.dylib"
+          chmod 0755 "$RUNNER_TEMP/out/libkrun.dylib"
+          install_name_tool -id @executable_path/../Frameworks/libkrun.dylib \
+            "$RUNNER_TEMP/out/libkrun.dylib"
+          codesign --force --sign - "$RUNNER_TEMP/out/libkrun.dylib"
+      - name: Patch, test and build gvproxy
+        run: |
+          vm/gvproxy/verify-patches.sh --test --keep "$RUNNER_TEMP/gvproxy"
+          (cd "$RUNNER_TEMP/gvproxy" && GOOS=darwin GOARCH=arm64 go build -o "$RUNNER_TEMP/out/gvproxy" ./cmd/gvproxy)
+          chmod 0755 "$RUNNER_TEMP/out/gvproxy"
+          codesign --force --sign - "$RUNNER_TEMP/out/gvproxy"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vm-runtime-macos-${{ needs.meta.outputs.hash }}
+          path: |
+            ${{ runner.temp }}/out/libkrun.dylib
+            ${{ runner.temp }}/out/gvproxy
+          if-no-files-found: error
+          retention-days: 7
+
+  build-kernel:
+    name: Build arm64 Linux kernel (6.12.119)
+    needs: meta
+    if: needs.meta.outputs.needed == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev curl patch xz-utils
+      - name: Build arm64 Linux Image and package GPLv2 corresponding source
+        env:
+          VM_HASH: ${{ needs.meta.outputs.hash }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/out"
+          vm/kernel/build.sh "$RUNNER_TEMP/kernel"
+          cp "$RUNNER_TEMP/kernel/Image" "$RUNNER_TEMP/out/Image"
+          cp "$RUNNER_TEMP/kernel/config" "$RUNNER_TEMP/out/config"
+
+          # Bundle complete GPL-2.0-only corresponding source archive alongside the binary release.
+          src_pkg="$RUNNER_TEMP/kernel-source"
+          mkdir -p "$src_pkg/patches"
+          cp "$RUNNER_TEMP/kernel/linux-6.12.119.tar.xz" "$src_pkg/"
+          cp "$RUNNER_TEMP/kernel/config" "$src_pkg/config"
+          cp vm/kernel/ravine-arm64.config vm/kernel/build.sh vm/kernel/check-config.sh "$src_pkg/"
+          cp vm/kernel/patches/*.patch "$src_pkg/patches/"
+          cp app/Resources/THIRD_PARTY_NOTICES.txt "$src_pkg/"
+          tar -C "$src_pkg" -cf "$RUNNER_TEMP/out/ravine-linux-kernel-source-$VM_HASH.tar" .
+          (cd "$RUNNER_TEMP/out" && sha256sum "ravine-linux-kernel-source-$VM_HASH.tar" > "ravine-linux-kernel-source-$VM_HASH.tar.sha256")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vm-runtime-kernel-${{ needs.meta.outputs.hash }}
+          path: |
+            ${{ runner.temp }}/out/Image
+            ${{ runner.temp }}/out/config
+            ${{ runner.temp }}/out/ravine-linux-kernel-source-${{ needs.meta.outputs.hash }}.tar
+            ${{ runner.temp }}/out/ravine-linux-kernel-source-${{ needs.meta.outputs.hash }}.tar.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Package and publish VM runtime release
+    needs: [meta, build-macos, build-kernel]
+    if: needs.meta.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vm-runtime-macos-${{ needs.meta.outputs.hash }}
+          path: ${{ runner.temp }}/staged
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vm-runtime-kernel-${{ needs.meta.outputs.hash }}
+          path: ${{ runner.temp }}/staged
+      - name: Package versioned VM runtime archive
+        env:
+          VM_HASH: ${{ needs.meta.outputs.hash }}
+        run: |
+          chmod 0755 "$RUNNER_TEMP/staged/gvproxy" "$RUNNER_TEMP/staged/libkrun.dylib"
+          vm/stage.sh --package "$RUNNER_TEMP/staged" "$RUNNER_TEMP/release"
+          cp "$RUNNER_TEMP/staged/ravine-linux-kernel-source-$VM_HASH.tar" "$RUNNER_TEMP/release/"
+          cp "$RUNNER_TEMP/staged/ravine-linux-kernel-source-$VM_HASH.tar.sha256" "$RUNNER_TEMP/release/"
+          # Smoke-test staging back from the packaged archive before publishing.
+          RAVINE_VM_RUNTIME_BASE_URL="file://$RUNNER_TEMP/release" \
+          RAVINE_VM_RUNTIME_CACHE="$RUNNER_TEMP/cache" \
+            vm/stage.sh --out "$RUNNER_TEMP/verify-out"
+          vm/stage.sh --check --out "$RUNNER_TEMP/verify-out"
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VM_HASH: ${{ needs.meta.outputs.hash }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          FORCE: ${{ inputs.force_rebuild == true && 'true' || 'false' }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [[ "$FORCE" == "true" ]]; then
+              gh release upload "$TAG" --clobber \
+                "$RUNNER_TEMP/release/ravine-vm-runtime-$VM_HASH.tar.xz" \
+                "$RUNNER_TEMP/release/ravine-vm-runtime-$VM_HASH.tar.xz.sha256" \
+                "$RUNNER_TEMP/release/MANIFEST.json" \
+                "$RUNNER_TEMP/release/SHA256SUMS" \
+                "$RUNNER_TEMP/release/THIRD_PARTY_NOTICES.txt" \
+                "$RUNNER_TEMP/release/ravine-linux-kernel-source-$VM_HASH.tar" \
+                "$RUNNER_TEMP/release/ravine-linux-kernel-source-$VM_HASH.tar.sha256"
+            else
+              echo "Release $TAG already published."
+            fi
+          else
+            gh release create "$TAG" \
+              --title "VM Runtime ($VM_HASH)" \
+              --notes "Pinned Ravine VM runtime assets (\`libkrun.dylib\`, \`gvproxy\`, arm64 Linux 6.12.119 \`Image\`, kernel \`config\`, and \`THIRD_PARTY_NOTICES.txt\`) plus the complete GPL-2.0-only corresponding kernel source archive for \`vm/\` hash \`$VM_HASH\`." \
+              "$RUNNER_TEMP/release/ravine-vm-runtime-$VM_HASH.tar.xz" \
+              "$RUNNER_TEMP/release/ravine-vm-runtime-$VM_HASH.tar.xz.sha256" \
+              "$RUNNER_TEMP/release/MANIFEST.json" \
+              "$RUNNER_TEMP/release/SHA256SUMS" \
+              "$RUNNER_TEMP/release/THIRD_PARTY_NOTICES.txt" \
+              "$RUNNER_TEMP/release/ravine-linux-kernel-source-$VM_HASH.tar" \
+              "$RUNNER_TEMP/release/ravine-linux-kernel-source-$VM_HASH.tar.sha256"
+          fi
