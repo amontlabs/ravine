@@ -4,5 +4,6 @@
   "replaces": [
     "adapters-follow-providers"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "grammars-in-core-vocabularies-in-extensions"
 }

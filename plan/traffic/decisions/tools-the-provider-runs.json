@@ -5,5 +5,6 @@
     "network-modes-v2",
     "ending-the-encrypted-connection-v2"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "grammars-in-core-vocabularies-in-extensions"
 }

@@ -12,5 +12,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Moves all provider-specific hosts, tool lists and format vocabularies out of core into readable extensions with zero untrusted code on the traffic path and configurable rules per provider tool."
-  }
+  },
+  "verdict": "take"
 }
