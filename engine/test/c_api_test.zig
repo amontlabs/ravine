@@ -1311,7 +1311,7 @@ test "a follow after a snapshot hands out the next event, never one past it" {
             try expectOk(ravine.ravine_computers_setup(b, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
         } else {
             // A host not yet allowed, so that the call changes the state.
-            const hosts = [_][]const u8{ "", "pypi.org", "crates.io", "8.8.8.8", "registry.npmjs.org" };
+            const hosts = [_][]const u8{ "", "pypi.org", "crates.io", "dns.google", "registry.npmjs.org" };
             try expectOk(ravine.ravine_network_allow_host(b, 1, str(hosts[round]), &acc));
         }
         var f: ravine.RavineFollow = undefined;

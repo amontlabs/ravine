@@ -353,7 +353,8 @@ pub fn validLabel(label: []const u8) bool {
 }
 
 /// A URL to open in your Mac's browser (`link-channel-rule`): `https` to a public host, printable
-/// ASCII with no space. The host is a name or address `validHost` takes, with an optional port.
+/// ASCII with no space. The host is a name or public IPv4/IPv6 address `validUrlHost` takes, with
+/// an optional port.
 pub fn validUrl(url: []const u8) bool {
     for (url) |c| {
         if (c <= 0x20 or c > 0x7e) return false;
@@ -362,13 +363,22 @@ pub fn validUrl(url: []const u8) bool {
     const rest = url["https://".len..];
     const authority_end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
     const authority = rest[0..authority_end];
+    if (authority.len == 0) return false;
     // Credentials in the URL are refused: they would be shown as part of the host.
     if (std.mem.indexOfScalar(u8, authority, '@') != null) return false;
-    const host = if (std.mem.lastIndexOfScalar(u8, authority, ':')) |colon| blk: {
+    const host = if (authority[0] == '[') blk: {
+        const close = std.mem.indexOfScalar(u8, authority, ']') orelse return false;
+        const after = authority[close + 1 ..];
+        if (after.len > 0) {
+            if (after[0] != ':') return false;
+            _ = parsePort(after[1..]) orelse return false;
+        }
+        break :blk authority[0 .. close + 1];
+    } else if (std.mem.lastIndexOfScalar(u8, authority, ':')) |colon| blk: {
         _ = parsePort(authority[colon + 1 ..]) orelse return false;
         break :blk authority[0..colon];
     } else authority;
-    return validHost(host);
+    return validUrlHost(host);
 }
 
 /// The lowest callback port a link may name: below it are ports only a privileged program binds.
@@ -449,11 +459,7 @@ fn loopbackPort(uri: []const u8) ValidationError!?u16 {
     }
     // Any other host is a public one, or one that names this Mac or a machine near it in another
     // spelling: refused, never taken for another machine's.
-    if (std.mem.startsWith(u8, host, "[")) return error.InvalidInput;
-    var lower_buf: [api.Host.capacity]u8 = undefined;
-    if (host.len > lower_buf.len) return error.InvalidInput;
-    const lower = std.ascii.lowerString(&lower_buf, host);
-    if (!validHost(lower)) return error.InvalidInput;
+    if (!validUrlHost(host)) return error.InvalidInput;
     return null;
 }
 
@@ -492,17 +498,13 @@ fn percentDecode(text_in: []const u8, buf: []u8) ?[]const u8 {
     return buf[0..len];
 }
 
-/// A host a computer may reach: a lowercase DNS name or a public IPv4 address. Loopback,
-/// private, link-local and other local names and addresses are refused, and so is anything with
-/// a port, a wildcard or a trailing dot. An address is four decimal parts: a name's last label
-/// starts with a letter, as every top-level domain does, so no form `inet_aton` reads as an
-/// address (hex `0x7f.0x1`, octal `0177.1`, or fewer parts) passes as a name. A name has at
-/// least two labels: one label is found by the Mac's search domains or its hosts file, never by
-/// a public resolver, so it names this Mac or a machine near it (`router`, `broadcasthost`).
+/// A host a computer may reach on its allowlist or secret host list (`network-modes-v3`,
+/// `boundary/policy.zig`): a lowercase public DNS name with at least two labels. Bare IP
+/// addresses, single-label names, `.localhost`, `.local`, `.home.arpa`, `.internal`, ports,
+/// wildcards and trailing dots are refused to match limited mode at the boundary.
 pub fn validHost(host: []const u8) bool {
     if (host.len == 0 or host.len > api.Host.capacity) return false;
-    if (std.mem.eql(u8, host, "localhost")) return false;
-    if (std.mem.endsWith(u8, host, ".localhost") or std.mem.endsWith(u8, host, ".local")) return false;
+    if (isInsideName(host)) return false;
     var all_numeric = true;
     var labels: usize = 0;
     var it = std.mem.splitScalar(u8, host, '.');
@@ -517,13 +519,95 @@ pub fn validHost(host: []const u8) bool {
         }
         if (!numeric) all_numeric = false;
     }
-    if (all_numeric) return publicIpv4(host);
+    if (all_numeric) return false;
     if (labels < 2) return false;
     // A last label that starts with a digit reads as a number to `inet_aton` and the resolvers
     // built on it, in decimal, octal or hex: the name would be an address no check above saw.
     // Every label has a first byte: an empty one is refused above.
     const last_start = if (std.mem.lastIndexOfScalar(u8, host, '.')) |dot| dot + 1 else 0;
     return std.ascii.isLower(host[last_start]);
+}
+
+/// A host allowed in a sign-in link URL (`link-channel-rule`, aligned with `signin/url.zig`):
+/// a public DNS name (case-insensitive), a public IPv4 dotted quad, or a bracketed public IPv6
+/// literal.
+pub fn validUrlHost(host: []const u8) bool {
+    if (host.len == 0) return false;
+    if (host[0] == '[') {
+        if (host.len < 3 or host[host.len - 1] != ']') return false;
+        const groups = parseIpv6(host[1 .. host.len - 1]) orelse return false;
+        return ipv6IsPublic(groups);
+    }
+    if (host.len > api.Host.capacity) return false;
+    var lower_buf: [api.Host.capacity]u8 = undefined;
+    const lower = std.ascii.lowerString(&lower_buf, host);
+    if (publicIpv4(lower)) return true;
+    if (!validHost(lower)) return false;
+    const last_start = if (std.mem.lastIndexOfScalar(u8, lower, '.')) |dot| dot + 1 else 0;
+    const last = lower[last_start..];
+    for ([_][]const u8{ "localdomain", "lan", "home", "corp", "intranet", "arpa" }) |tail| {
+        if (std.mem.eql(u8, last, tail)) return false;
+    }
+    return true;
+}
+
+fn isInsideName(host: []const u8) bool {
+    for ([_][]const u8{ ".local", ".home.arpa", ".internal", ".localhost" }) |suffix| {
+        if (std.mem.endsWith(u8, host, suffix)) return true;
+        if (std.mem.eql(u8, host, suffix[1..])) return true;
+    }
+    return false;
+}
+
+fn parseIpv6(raw: []const u8) ?[8]u16 {
+    if (raw.len < 2 or raw.len > 39) return null;
+    var head: [8]u16 = undefined;
+    var tail: [8]u16 = undefined;
+    var head_len: usize = 0;
+    var tail_len: usize = 0;
+    const gap = std.mem.indexOf(u8, raw, "::");
+    if (gap) |at| {
+        if (std.mem.indexOf(u8, raw[at + 1 ..], "::") != null) return null;
+        head_len = readIpv6Groups(raw[0..at], &head) orelse return null;
+        tail_len = readIpv6Groups(raw[at + 2 ..], &tail) orelse return null;
+        if (head_len + tail_len > 7) return null;
+    } else {
+        head_len = readIpv6Groups(raw, &head) orelse return null;
+        if (head_len != 8) return null;
+    }
+    var groups: [8]u16 = @splat(0);
+    @memcpy(groups[0..head_len], head[0..head_len]);
+    @memcpy(groups[8 - tail_len ..], tail[0..tail_len]);
+    return groups;
+}
+
+fn readIpv6Groups(raw: []const u8, out: *[8]u16) ?usize {
+    if (raw.len == 0) return 0;
+    var count: usize = 0;
+    var parts = std.mem.splitScalar(u8, raw, ':');
+    while (parts.next()) |part| {
+        if (count == 8 or part.len == 0 or part.len > 4) return null;
+        var value: u16 = 0;
+        for (part) |byte| {
+            const digit = std.fmt.charToDigit(byte, 16) catch |err| switch (err) {
+                error.InvalidCharacter => return null,
+            };
+            value = value * 16 + digit;
+        }
+        out[count] = value;
+        count += 1;
+    }
+    return count;
+}
+
+/// Global unicast (2000::/3) outside special-purpose prefixes (Teredo, documentation, 6to4).
+fn ipv6IsPublic(g: [8]u16) bool {
+    if (g[0] & 0xe000 != 0x2000) return false;
+    if (g[0] == 0x2001 and g[1] == 0) return false;
+    if (g[0] == 0x2001 and g[1] == 0x0db8) return false;
+    if (g[0] == 0x2002) return false;
+    if (g[0] == 0x3fff and g[1] & 0xf000 == 0) return false;
+    return true;
 }
 
 /// Whether `host` is four decimal parts naming an address IANA's special-purpose registry does
@@ -580,6 +664,19 @@ test "a link opens only https to a public host" {
     try std.testing.expect(!validUrl("https://user@auth.example.com/"));
     try std.testing.expect(!validUrl("https://auth.example.com:0/"));
     try std.testing.expect(!validUrl("file:///etc/passwd"));
+}
+
+test "B14: validUrl accepts mixed-case hosts, public IPv6 literals, and OAuth URLs over 1024 bytes" {
+    try std.testing.expect(validUrl("https://Auth.Example.COM/oauth2/authorize?client_id=abc"));
+    try std.testing.expect(validUrl("https://[2001:4860:4860::8888]/oauth2/authorize"));
+    try std.testing.expect(validUrl("https://[2001:4860:4860::8888]:8443/oauth2/authorize"));
+    try std.testing.expect(!validUrl("https://[::1]/oauth"));
+    try std.testing.expect(!validUrl("https://[fe80::1]/oauth"));
+    try std.testing.expect(!validUrl("https://[fc00::1]/oauth"));
+    try std.testing.expect(!validUrl("https://[::ffff:127.0.0.1]/oauth"));
+    try std.testing.expect(!validUrl("https://[64:ff9b::808:808]/oauth"));
+    try std.testing.expect(!validUrl("https://[2002:7f00:1::]/oauth"));
+    try std.testing.expect(api.Url.capacity >= 3072);
 }
 
 test "a callback port is read only from the query, by the decoded name, and only of a canonical loopback" {

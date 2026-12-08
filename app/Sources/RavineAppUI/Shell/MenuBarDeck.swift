@@ -176,6 +176,20 @@ private struct DeckLinkRow: View {
                     } else {
                         StatusBadge(text: DesignCopy.EpistemicBadge.noPlainHost, tone: .attention, mono: false)
                     }
+                    if let query = LinkHost.querySummary(of: link.url) {
+                        Text(verbatim: "\(query.byteLength) B")
+                            .font(.ravineMono(.micro))
+                            .foregroundStyle(palette.ink3)
+                            .lineLimit(1)
+                    }
+                }
+                if let query = LinkHost.querySummary(of: link.url), !query.decoded.isEmpty {
+                    Text(verbatim: query.decoded)
+                        .font(.ravineMono(.small))
+                        .foregroundStyle(palette.ink2)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .help(query.decoded)
                 }
                 if host == nil {
                     Text(verbatim: link.url)

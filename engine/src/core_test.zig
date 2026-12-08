@@ -173,7 +173,11 @@ fn withRunning(h: *Harness) !struct { session: ids.SessionId, base: ids.Computer
 
 /// A link a program inside `computer`'s helper of generation 1 asked to open.
 fn asked(computer: ids.ComputerId, url: []const u8) !input.Raw {
-    return .{ .observation = .{ .link_requested = .{ .computer = computer, .helper_gen = 1, .url = try api.Url.init(url) } } };
+    return askedGen(computer, 1, url);
+}
+
+fn askedGen(computer: ids.ComputerId, helper_gen: u32, url: []const u8) !input.Raw {
+    return .{ .observation = .{ .link_requested = .{ .computer = computer, .helper_gen = helper_gen, .url = try api.Url.init(url) } } };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -549,7 +553,6 @@ test "a one-shot port that finishes before its opening is answered closes" {
     try h.run(.{ .observation = .{ .port_finished = .{ .port = opened.link_callback.port } } });
     try testing.expect(h.out.changed);
     try h.finish(open_effect, .ok);
-    try h.driverOk();
     try testing.expectEqual(@as(u16, 0), h.state.ports.len);
     try h.follow();
 
@@ -877,17 +880,22 @@ test "a slot or a state of another format is refused by name, and damage is neve
 // Validation
 // ---------------------------------------------------------------------------------------------
 
-test "hosts: public names and addresses pass, local ones are refused" {
-    for ([_][]const u8{ "api.example.com", "a.b", "x-1.example.org", "8.8.8.8", "1.1.1.1" }) |host| {
+test "hosts: public DNS names pass, local/internal names and bare IP addresses are refused" {
+    for ([_][]const u8{ "api.example.com", "a.b", "x-1.example.org" }) |host| {
         try testing.expect(input.validHost(host));
     }
     for ([_][]const u8{
         "",            "localhost",   "printer.local", "a.localhost", "127.0.0.1",  "10.1.2.3",
         "172.16.0.1",  "192.168.1.1", "169.254.1.1",   "0.0.0.0",     "100.64.0.1", "224.0.0.1",
         "Example.com", "a..b",        "-a.com",        "a.com.",      "*.a.com",    "a.com:443",
-        "1.2.3",       "1.2.3.4.5",   "01.2.3.4",      "a.123",       "256.1.1.1",
+        "1.2.3",       "1.2.3.4.5",   "01.2.3.4",      "a.123",       "256.1.1.1",  "8.8.8.8",
+        "1.1.1.1",     "a.home.arpa", "home.arpa",     "a.internal",  "internal",
     }) |host| {
         try testing.expect(!input.validHost(host));
+    }
+    // Public IPv4 addresses are allowed in sign-in link URLs (`validUrlHost`), not allowlist hosts.
+    for ([_][]const u8{ "8.8.8.8", "1.1.1.1" }) |host| {
+        try testing.expect(input.validUrlHost(host));
     }
 }
 
@@ -930,10 +938,12 @@ test "CLI-AUDIT-4: a name of one label and an address no one reaches from the in
             return error.TestUnexpectedResult;
         }
     }
-    // Their neighbours are public.
-    for ([_][]const u8{ "192.0.1.1", "192.0.3.1", "198.17.255.1", "198.20.0.1", "198.51.99.1", "203.0.112.1", "203.0.114.1", "a.b" }) |host| {
-        try testing.expect(input.validHost(host));
+    // Their neighbours are public URL hosts, while `validHost` refuses all bare IPv4 addresses.
+    for ([_][]const u8{ "192.0.1.1", "192.0.3.1", "198.17.255.1", "198.20.0.1", "198.51.99.1", "203.0.112.1", "203.0.114.1" }) |host| {
+        try testing.expect(input.validUrlHost(host));
+        try testing.expect(!input.validHost(host));
     }
+    try testing.expect(input.validHost("a.b"));
 }
 
 test "names, variables, labels and urls" {
@@ -945,6 +955,14 @@ test "names, variables, labels and urls" {
     try testing.expect(input.validUrl("https://example.com/auth?x=1"));
     try testing.expect(!input.validUrl("file:///etc/passwd"));
     try testing.expect(!input.validUrl("https://"));
+}
+
+test "B20e: validHost rejects .home.arpa, .internal, and bare IPv4 matching boundary limited mode" {
+    for ([_][]const u8{
+        "router.home.arpa", "home.arpa", "api.internal", "internal", "8.8.8.8", "1.1.1.1", "192.0.1.1",
+    }) |host| {
+        try testing.expect(!input.validHost(host));
+    }
 }
 
 test "reads, bad hosts, bad numbers, bad lengths and versions are refused" {
@@ -2268,7 +2286,7 @@ test "a close asked again while a stop or a swap held the computer ends with tha
             .stop => {
                 _ = try acceptedOf(try h.call(s, m.next + 2, .{ .computers = .{ .start = .{ .computer = m.base } } }));
                 try h.driverOk();
-                try h.run(try asked(m.base, "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8085/cb"));
+                try h.run(try askedGen(m.base, h.state.computers.items[0].helper_gen, "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8085/cb"));
                 _ = try acceptedOf(try h.call(s, m.next + 3, .{ .links = .{ .approve = .{ .link = h.state.links.items[h.state.links.len - 1].id } } }));
                 try h.driverOk();
                 try h.driverOk();
@@ -2277,7 +2295,7 @@ test "a close asked again while a stop or a swap held the computer ends with tha
                 _ = try acceptedOf(try h.call(s, m.next + 5, .{ .computers = .{ .drop = .{ .computer = m.base } } }));
             },
             .swap => {
-                try h.run(try asked(m.base, "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8085/cb"));
+                try h.run(try askedGen(m.base, h.state.computers.items[0].helper_gen, "https://accounts.example.com/auth?redirect_uri=http://127.0.0.1:8085/cb"));
                 _ = try acceptedOf(try h.call(s, m.next + 3, .{ .links = .{ .approve = .{ .link = h.state.links.items[h.state.links.len - 1].id } } }));
             },
         }

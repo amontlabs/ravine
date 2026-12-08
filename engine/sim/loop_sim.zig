@@ -504,7 +504,7 @@ pub const World = struct {
 
     fn closeProcess(w: *World, p: *Runtime, how: enum { clean, crash }) void {
         w.stats.saves += p.stats.saves;
-        w.stats.secrets_redacted += p.stats.redacted;
+        w.stats.secrets_redacted += p.stats.redacted + p.stats.dropped;
         switch (how) {
             .clean => p.close(.clean),
             .crash => p.close(.crash),
@@ -2697,10 +2697,10 @@ test "every check catches the fault planted for it, and no other check does firs
     }
 }
 
-test "after a restart the vault holds every value again, from the Keychain: a URL with a value given before is taken out" {
-    // Before the restart, every form of both values is taken out of the URL. After it, the
-    // vault holds both again before any word of a driver is applied, and the same URL enters
-    // the state with no value in it (`SecretNeverRecorded`, `VaultRefills`).
+test "after a restart the vault holds every value again, from the Keychain: a URL with a value given before is dropped" {
+    // Before the restart, a link URL holding either value is dropped and wiped (`link-channel-rule`).
+    // After it, the vault holds both again before any word of a driver is applied, and the same URL
+    // is dropped again without entering state or the record (`SecretNeverRecorded`, `VaultRefills`).
     var machine: SimSys = .init(testing.allocator, .{ .seed = 1 });
     defer machine.deinit();
     var w: World = try .init(testing.allocator, &machine, .{ .seed = 1 });
@@ -2709,13 +2709,15 @@ test "after a restart the vault holds every value again, from the Keychain: a UR
     for ([_]Action{ .register, .{ .call = script.setupMain }, .{ .drive = .{} }, .{ .call = script.startMain }, .{ .drive = .{} }, .{ .call = script.addFirst }, .{ .call = script.addSecond }, .link_requested }) |a| try w.run(a);
     try expectNone(w.violation);
     try testing.expectEqual(@as(usize, 2), w.proc.?.vault.count());
+    try testing.expectEqual(@as(u64, 1), w.proc.?.stats.dropped);
+    try testing.expectEqual(@as(usize, 0), w.proc.?.state().links.len);
     w.crash(.lose_all);
     try w.run(.link_requested);
     try expectNone(w.violation);
     const st = w.proc.?.state();
     try testing.expectEqual(@as(usize, 2), w.proc.?.vault.count());
-    try testing.expectEqual(@as(usize, 2), st.links.len);
-    for (st.links.constSlice()) |*l| for (w.forms) |fs| for (fs) |f| try testing.expect(std.mem.indexOf(u8, l.url.slice(), f) == null);
+    try testing.expectEqual(@as(u64, 1), w.proc.?.stats.dropped);
+    try testing.expectEqual(@as(usize, 0), st.links.len);
 }
 
 test "an engine/ lost and put back: each secret only ever gets its own value, and no value is written in either history" {

@@ -315,10 +315,65 @@ pub const Store = struct {
         var id: [16]u8 = undefined;
         try self.ops.randomBytes(&id);
         self.state.init(@fromBackingInt(std.mem.readInt(u128, &id, .little)));
+        // Never reuse a computer ID that already has a surviving folder or record scope on disk
+        // after engine state loss/rebuild (`B20a`).
+        const max_seen = try self.maxExistingComputerId();
+        if (max_seen >= self.state.next.computer) {
+            self.state.next.computer = std.math.add(u64, max_seen, 1) catch return error.CountersExhausted;
+        }
         // The first save is written to `a`: `newest` names `b` so that the save goes to `a`.
         self.newest = .b;
         self.save = 0;
         try self.saveNow();
+    }
+
+    fn maxExistingComputerId(self: *const Store) OpenError!u64 {
+        var max_id: u64 = 0;
+        // Scan `{data}/computers/c-<16hex>`.
+        var dir_buf: sys.PathBuf = undefined;
+        const computers_dir = try self.dir.sub(&dir_buf, "computers");
+        if (self.ops.listDir(self.gpa, computers_dir)) |names| {
+            defer {
+                for (names) |n| self.gpa.free(n);
+                self.gpa.free(names);
+            }
+            for (names) |name| {
+                if (parseHexComputerFolder(name)) |cid| max_id = @max(max_id, cid);
+            }
+        } else |err| switch (err) {
+            error.NotFound => {},
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NameTooLong => return error.NameTooLong,
+            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+        }
+        // Also scan `{data}/record/c<decimal>` so rebuilt state does not collide with surviving records.
+        const record_dir = try self.dir.sub(&dir_buf, "record");
+        if (self.ops.listDir(self.gpa, record_dir)) |names| {
+            defer {
+                for (names) |n| self.gpa.free(n);
+                self.gpa.free(names);
+            }
+            for (names) |name| {
+                if (parseRecordComputerScope(name)) |cid| max_id = @max(max_id, cid);
+            }
+        } else |err| switch (err) {
+            error.NotFound => {},
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NameTooLong => return error.NameTooLong,
+            error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+        }
+        return max_id;
+    }
+
+    fn parseHexComputerFolder(name: []const u8) ?u64 {
+        if (name.len != 18 or !std.mem.startsWith(u8, name, "c-")) return null;
+        return std.fmt.parseInt(u64, name[2..], 16) catch null;
+    }
+
+    fn parseRecordComputerScope(name: []const u8) ?u64 {
+        if (name.len < 2 or name[0] != 'c' or name[1] == '0') return null;
+        for (name[1..]) |ch| if (ch < '0' or ch > '9') return null;
+        return std.fmt.parseInt(u64, name[1..], 10) catch null;
     }
 
     /// Writes the input `body`, which `apply` just carried out, to its slot, and flushes it.

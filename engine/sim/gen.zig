@@ -29,7 +29,7 @@ const meta = core.meta;
 const Action = actions.Action;
 const Pick = actions.Pick;
 
-const host_pool = [_][]const u8{ "api.github.com", "pypi.org", "registry.npmjs.org", "8.8.8.8", "api.anthropic.com", "crates.io" };
+const host_pool = [_][]const u8{ "api.github.com", "pypi.org", "registry.npmjs.org", "dns.google", "api.anthropic.com", "crates.io" };
 const env_pool = [_][]const u8{ "GITHUB_TOKEN", "NPM_TOKEN", "API_KEY" };
 pub const port_pool = [_]u16{ 3000, 8080, 8085, 5173 };
 pub const url = "https://accounts.example.com/o/oauth2/auth?redirect_uri=http://127.0.0.1:8085/";

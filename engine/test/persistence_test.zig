@@ -386,3 +386,27 @@ test "W3-P2: the forms Track 6 claims are each dropped" {
     }
     try testing.expectEqual(@as(usize, 0), kept);
 }
+
+test "B20a: fresh start after engine state loss never reuses surviving computer IDs on disk" {
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    try e.start();
+    defer e.stop();
+    try e.ops.mkdirPrivate("/data/computers");
+    try e.ops.mkdirPrivate("/data/computers/c-0000000000000003");
+    e.rt.close(.clean);
+    try e.ops.unlink("/data/engine/state.a");
+    try e.ops.unlink("/data/engine/state.b");
+    try e.ops.unlink("/data/engine/log");
+    try e.rt.open(gpa, &e.ops, .{ .data = "/data" });
+    try e.register();
+    const added = try e.send(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("fresh"), .network_mode = .limited } } });
+    const cid: u64 = switch (added) {
+        .reply => |r| switch (r) {
+            .accepted => |a| @backingInt(a.computer.computer),
+            .refused => return error.TestUnexpectedResult,
+        },
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expect(cid >= 4);
+}

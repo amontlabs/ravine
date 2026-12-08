@@ -39,7 +39,7 @@ pub const versions_read = [_]u16{3};
 
 pub const magic = "RAVN".*;
 pub const header_size = 64;
-pub const body_size_max = 65536;
+pub const body_size_max = 131072;
 
 pub const Kind = enum(u16) {
     hello = 1,
@@ -378,7 +378,7 @@ pub const SecretName = Text(63, .secret_name);
 pub const Host = Text(253, .host);
 pub const EnvVar = Text(63, .env_var);
 pub const Label = Text(63, .label);
-pub const Url = Text(1024, .url);
+pub const Url = Text(3072, .url);
 pub const Path = Text(1024, .path);
 pub const SecretValue = Text(4096, .secret_value);
 /// What a computer sees in place of an attached secret.
@@ -902,7 +902,7 @@ pub const EventRecord = struct {
     event: Event,
 };
 
-pub const events_per_message_max = 48;
+pub const events_per_message_max = 40;
 
 // ---------------------------------------------------------------------------------------------
 // Replies to reads

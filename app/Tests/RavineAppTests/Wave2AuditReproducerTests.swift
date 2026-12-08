@@ -185,4 +185,14 @@ import Testing
         ]
         for url in not { #expect(LinkHost.plain(of: url) == nil, "\(url) is shown as leading to \(LinkHost.plain(of: url) ?? "")") }
     }
+
+    @Test func linkHostQuerySummaryDecodesQueryAndMeasuresByteLength() {
+        #expect(LinkHost.querySummary(of: "https://auth.example.com/authorize") == nil)
+        #expect(LinkHost.querySummary(of: "https://auth.example.com/authorize#frag?x=1") == nil)
+        let summary = LinkHost.querySummary(
+            of: "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A8085%2Fcb&scope=read+write#ignored"
+        )
+        #expect(summary?.decoded == "redirect_uri=http://127.0.0.1:8085/cb&scope=read write")
+        #expect(summary?.byteLength == "redirect_uri=http://127.0.0.1:8085/cb&scope=read write".utf8.count)
+    }
 }

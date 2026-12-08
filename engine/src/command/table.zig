@@ -150,7 +150,7 @@ pub const TextRule = enum {
             .secret_name => "Letters, digits, _, - and .",
             .env_var => "Uppercase letters, digits and _, not starting with a digit.",
             .label => "Printable ASCII.",
-            .host => "A lowercase host name, such as pypi.org, or a public IPv4 address: never this Mac, a local name or a private address.",
+            .host => "A lowercase host name, such as pypi.org: never this Mac, a bare IP address, a single-label name, or a local or internal name.",
         };
     }
 };
