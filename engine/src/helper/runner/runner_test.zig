@@ -808,6 +808,8 @@ test "a secret attached reaches the boundary with its placeholder, and is wiped 
         try testing.expectEqualStrings("anthropic", cfg.secrets[0].name);
         try testing.expectEqual(@as(usize, 6), cfg.secrets[0].places.len);
         try testing.expect(cfg.hostGetsSecret("api.anthropic.com"));
+        // Attaching a secret never turns reading on for its host.
+        try testing.expect(!cfg.isRead("api.anthropic.com"));
     }
     // A placeholder the engine names is kept as given.
     try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 6, .hosts = &.{"api.openai.com"}, .value = "sk-proj-also-not-real", .placeholder = "sk-proj-PLACEHOLDER" } }));

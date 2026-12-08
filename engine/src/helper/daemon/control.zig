@@ -63,11 +63,16 @@ pub const ApplyPolicy = struct {
     epoch: u64,
     mode: lease.Mode,
     hosts: []const []const u8 = &.{},
+    /// The hosts whose encrypted traffic the boundary reads (`lease.Policy.read_hosts`); none
+    /// when the engine names none, so a frame without it reads nothing.
+    read_hosts: []const []const u8 = &.{},
 
-    /// The policy it names; null when a host is not a host name or there are too many.
+    /// The policy it names; null when a host or read host is not a host name or there are too
+    /// many.
     pub fn policy(a: *const ApplyPolicy) ?lease.Policy {
         var p: lease.Policy = .{ .epoch = a.epoch, .mode = a.mode };
         for (a.hosts) |h| p.hosts.add(h) catch return null;
+        for (a.read_hosts) |h| p.read_hosts.add(h) catch return null;
         return p;
     }
 };
@@ -795,7 +800,8 @@ test "commands round-trip as one line each, and every reply comes back" {
     try served.start();
     const cl = clientOn(pair.fds[0]);
     const hosts = [_][]const u8{ "example.com", "api.example.com" };
-    try cl.send(.{ .apply_policy = .{ .epoch = 3, .mode = .limited, .hosts = &hosts } });
+    const read_hosts = [_][]const u8{"api.example.com"};
+    try cl.send(.{ .apply_policy = .{ .epoch = 3, .mode = .limited, .hosts = &hosts, .read_hosts = &read_hosts } });
     try testing.expectEqual(Reply.ok, try cl.next());
     try cl.send(.status);
     const st = try cl.next();
@@ -816,6 +822,9 @@ test "commands round-trip as one line each, and every reply comes back" {
     // Out of bounds, or not a command: refused, and the connection goes on.
     try socket.sendAll(pair.fds[0], "{\"apply_policy\":{\"epoch\":4,\"mode\":\"limited\",\"hosts\":[\"Not A Host\"]}}\n");
     try testing.expectEqual(ErrCode.bad_command, (try cl.next()).err.code);
+    // A read host that is not a host name is refused the same way.
+    try socket.sendAll(pair.fds[0], "{\"apply_policy\":{\"epoch\":4,\"mode\":\"open\",\"read_hosts\":[\"Not A Host\"]}}\n");
+    try testing.expectEqual(ErrCode.bad_command, (try cl.next()).err.code);
     try socket.sendAll(pair.fds[0], "{\"fork\":{\"target_id\":4,\"dest_dir\":\"/a\\u0000b\"}}\n{\"launch\":{}}\nnot json\n{\"ping\":{},\"pause\":{}}\n");
     var k: usize = 0;
     while (k < 4) : (k += 1) try testing.expectEqual(ErrCode.bad_command, (try cl.next()).err.code);
@@ -825,6 +834,8 @@ test "commands round-trip as one line each, and every reply comes back" {
     try testing.expectEqual(@as(u64, 3), fake.policy.?.epoch);
     try testing.expect(fake.policy.?.allows("api.example.com"));
     try testing.expect(!fake.policy.?.allows("other.com"));
+    try testing.expectEqual(@as(u8, 1), fake.policy.?.read_hosts.len);
+    try testing.expectEqualStrings("api.example.com", fake.policy.?.read_hosts.get(0));
     try testing.expectEqual(std.meta.Tag(Command).stop, fake.got[fake.n - 1]);
     // The rejected policy never reached the helper.
     try testing.expectEqual(@as(usize, 3 + all.len + 1), fake.n);
@@ -1271,6 +1282,12 @@ test "a command with no optional field is written as before, and one with them i
     try testing.expectEqual(@as(u64, 9), got.epoch);
     try testing.expectEqualStrings("N", got.name);
     try testing.expectEqualStrings("P", got.placeholder);
+    const read_hosts = [_][]const u8{"api.example.com"};
+    const ap = try json.writeLine(&out, Command{ .apply_policy = .{ .epoch = 3, .mode = .open, .read_hosts = &read_hosts } });
+    try testing.expectEqualStrings("{\"apply_policy\":{\"epoch\":3,\"mode\":\"open\",\"read_hosts\":[\"api.example.com\"]}}\n", ap);
+    const ap_back = (try json.parse(Command, ap[0 .. ap.len - 1], &scratch)).apply_policy;
+    try testing.expectEqual(@as(usize, 1), ap_back.read_hosts.len);
+    try testing.expectEqualStrings("api.example.com", ap_back.read_hosts[0]);
     const d = try json.writeLine(&out, Command{ .detach_secret = .{ .id = 4, .epoch = 2 } });
     try testing.expectEqual(@as(u64, 2), (try json.parse(Command, d[0 .. d.len - 1], &scratch)).detach_secret.epoch);
 }
