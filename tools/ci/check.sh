@@ -611,14 +611,36 @@ acceptance_check() {
     echo "acceptance: skipped on $(uname -s) (macOS real-VM acceptance only)"
     return 0
   fi
-  local zig=${ZIG:-zig} manifest
+  local zig=${ZIG:-zig} manifest vm_out="$ROOT/app/.vm-out" cached_disk="$HOME/.cache/ravine/acceptance-base/disk.raw"
   zig_present "$zig" || return 1
+  local base_disk=${RAVINE_BASE_DISK:-}
+  local kernel=${RAVINE_KERNEL:-}
+  local libkrun=${RAVINE_LIBKRUN:-}
+  local gvproxy=${RAVINE_GVPROXY:-}
+  [ -n "$kernel" ] || [ ! -f "$vm_out/Image" ] || kernel="$vm_out/Image"
+  [ -n "$libkrun" ] || [ ! -f "$vm_out/libkrun.dylib" ] || libkrun="$vm_out/libkrun.dylib"
+  [ -n "$gvproxy" ] || [ ! -x "$vm_out/gvproxy" ] || gvproxy="$vm_out/gvproxy"
+  [ -n "$base_disk" ] || [ ! -f "$cached_disk" ] || base_disk="$cached_disk"
+
+  # Build the live engine, CLI, and hypervisor-entitled helper binaries used by the acceptance runner.
+  (cd "$ENGINE" && "$zig" build) || return 1
+  codesign --force --sign - --entitlements "$ENGINE/entitlements/ravine-helper.plist" "$ENGINE/zig-out/bin/ravine-helper" || return 1
+
   manifest=$(mktemp "${TMPDIR:-/tmp}/ravine-executed-checks.XXXXXX") || return 1
   RAVINE_TEMP_DIRS+=("$manifest")
   rm -f "$manifest"
-  (cd "$ENGINE" && RAVINE_CHECKS_MANIFEST="$manifest" "$zig" build acceptance) || return 1
+  (
+    cd "$ENGINE" &&
+      RAVINE_CHECKS_MANIFEST="$manifest" \
+      RAVINE_ACCEPTANCE_BIN_DIR="$ENGINE/zig-out/bin" \
+      RAVINE_BASE_DISK="$base_disk" \
+      RAVINE_KERNEL="$kernel" \
+      RAVINE_LIBKRUN="$libkrun" \
+      RAVINE_GVPROXY="$gvproxy" \
+      "$zig" build acceptance
+  ) || return 1
   if [ -f "$manifest" ]; then
-    node "$ROOT/tools/ci/verify-checks.mjs" --root "$ROOT" --manifest "$manifest"
+    node "$ROOT/tools/ci/verify-checks.mjs" --root "$ROOT" --manifest "$manifest" --manifest-scope engine/test/acceptance/acceptance_runner.zig
   else
     node "$ROOT/tools/ci/verify-checks.mjs" --root "$ROOT"
   fi

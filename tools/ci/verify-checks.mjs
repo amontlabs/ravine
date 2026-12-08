@@ -212,10 +212,13 @@ export function parseManifest(text) {
 
 /**
  * Verifies every `file::test_name` reference in `plan` against files under `repoRoot`,
- * and optionally against an executed-checks manifest text.
+ * and optionally against an executed-checks manifest text. When `manifestScope` is given,
+ * manifest execution/clause verification applies to references whose file equals or sits under
+ * `manifestScope` (failing loudly if zero references match the scope), while static declaration
+ * verification still covers every reference in the plan.
  * @param {string} repoRoot
  * @param {any} plan
- * @param {{ manifestText?: string }} [options]
+ * @param {{ manifestText?: string, manifestScope?: string }} [options]
  * @returns {{ ok: boolean, checked: number, errors: VerificationError[] }}
  */
 export function verifyChecks(repoRoot, plan, options = {}) {
@@ -263,7 +266,19 @@ export function verifyChecks(repoRoot, plan, options = {}) {
   if (options.manifestText !== undefined) {
     const parsed = parseManifest(options.manifestText);
     errors.push(...parsed.errors);
-    for (const ref of refs) {
+    const scope = options.manifestScope?.replace(/\/+$/, '');
+    const manifestRefs = scope
+      ? refs.filter((ref) => ref.file === scope || ref.file.startsWith(`${scope}/`))
+      : refs;
+    if (scope && manifestRefs.length === 0) {
+      errors.push({
+        source: 'manifest',
+        at: scope,
+        message: `manifest scope "${scope}" matched zero check references in plan/`,
+        fix: 'pass a valid repository file or directory prefix referenced by plan/ at fields',
+      });
+    }
+    for (const ref of manifestRefs) {
       const rec = parsed.entries.get(ref.at);
       if (!rec) {
         errors.push({
@@ -310,15 +325,18 @@ function cli(argv) {
   let root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
   /** @type {string | undefined} */
   let manifestPath;
+  /** @type {string | undefined} */
+  let manifestScope;
   let jsonOut = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--root') root = resolve(argv[++i] ?? '');
     else if (arg === '--manifest') manifestPath = argv[++i];
+    else if (arg === '--manifest-scope') manifestScope = argv[++i];
     else if (arg === '--json') jsonOut = true;
     else {
-      process.stderr.write(`usage: verify-checks.mjs [--root <dir>] [--manifest <file>] [--json]\n`);
+      process.stderr.write(`usage: verify-checks.mjs [--root <dir>] [--manifest <file>] [--manifest-scope <path>] [--json]\n`);
       return 2;
     }
   }
@@ -330,7 +348,7 @@ function cli(argv) {
     return 1;
   }
   const manifestText = manifestPath !== undefined ? readFileSync(manifestPath, 'utf8') : undefined;
-  const result = verifyChecks(root, plan, { manifestText });
+  const result = verifyChecks(root, plan, { manifestText, manifestScope });
   if (jsonOut) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } else if (result.ok) {

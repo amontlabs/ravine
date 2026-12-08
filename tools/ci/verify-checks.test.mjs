@@ -176,3 +176,38 @@ test('planted fault: dynamic manifest catches missing test, failed test, missing
     assert.match(r5.errors[0].message, /invalid JSON/);
   });
 });
+
+test('manifestScope enforces manifest proof on scoped runner refs while statically checking all refs', () => {
+  withTempRepo((root) => {
+    writeValidFiles(root);
+    const scopedManifest = JSON.stringify({
+      at: 'engine/test/acceptance/acceptance_runner.zig::limited blocks unlisted',
+      passed: true,
+      contrast_checked: true,
+      clauses: ['connection-refused', 'fact-logged'],
+    });
+    const okRes = verifyChecks(root, samplePlan(), {
+      manifestText: scopedManifest,
+      manifestScope: 'engine/test/acceptance/acceptance_runner.zig',
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.checked, 4);
+
+    // Planted fault: missing contrast inside the scoped file still fails.
+    const badContrast = scopedManifest.replace('"contrast_checked":true', '"contrast_checked":false');
+    const badRes = verifyChecks(root, samplePlan(), {
+      manifestText: badContrast,
+      manifestScope: 'engine/test/acceptance/acceptance_runner.zig',
+    });
+    assert.equal(badRes.ok, false);
+    assert.match(badRes.errors[0].message, /did not verify its non-vacuous contrast/);
+
+    // Planted fault: an empty scope matching zero refs fails loudly.
+    const emptyRes = verifyChecks(root, samplePlan(), {
+      manifestText: scopedManifest,
+      manifestScope: 'engine/test/acceptance/nonexistent.zig',
+    });
+    assert.equal(emptyRes.ok, false);
+    assert.match(emptyRes.errors[0].message, /matched zero check references/);
+  });
+});
