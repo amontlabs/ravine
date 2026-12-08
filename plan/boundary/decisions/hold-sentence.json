@@ -7,5 +7,6 @@
   "suggest": {
     "verdict": "take",
     "why": "It covers polarzero's two cases: a hold that times out, and one cancelled from inside the computer."
-  }
+  },
+  "verdict": "take"
 }
