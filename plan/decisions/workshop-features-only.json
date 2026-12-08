@@ -4,5 +4,6 @@
   "replaces": [
     "workshop-single-view",
     "workshop-property-words"
-  ]
+  ],
+  "verdict": "take"
 }
