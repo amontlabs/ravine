@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "kind": "declarative",
+  "id": "npm",
+  "name": "npm",
+  "about": "The npm registry, with a token template for publishing and private packages.",
+  "presets": {
+    "hosts": ["registry.npmjs.org"],
+    "read": [],
+    "secrets": [
+      {
+        "template": "npm-token",
+        "env_var": "NPM_TOKEN",
+        "hosts": ["registry.npmjs.org"],
+        "places": ["authorization:Bearer"],
+        "known_prefix": "npm_"
+      }
+    ]
+  },
+  "rules": [],
+  "decoders": [],
+  "panels": [],
+  "tools": []
+}

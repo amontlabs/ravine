@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "kind": "declarative",
+  "id": "anthropic",
+  "name": "Anthropic",
+  "about": "The Anthropic API: its host and an API key template.",
+  "presets": {
+    "hosts": ["api.anthropic.com"],
+    "read": ["api.anthropic.com"],
+    "secrets": [
+      {
+        "template": "anthropic-api-key",
+        "env_var": "ANTHROPIC_API_KEY",
+        "hosts": ["api.anthropic.com"],
+        "places": ["header:x-api-key", "authorization:Bearer"],
+        "known_prefix": "sk-ant-"
+      }
+    ]
+  },
+  "rules": [],
+  "decoders": [],
+  "panels": [],
+  "tools": []
+}
