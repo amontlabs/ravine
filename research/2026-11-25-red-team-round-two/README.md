@@ -132,4 +132,4 @@ cp cardend/attack_test.go <#402's cardend>/ && (cd <#402's cardend> && go test -
 python3 cardend/flood.py <cardend binary> 1000000
 ```
 
-Drafts tested: #402 at `fbc9606`, #409 at `a86ae61`, gvisor-tap-vsock at `v0.9.0`.
+Drafts tested: #402 at `ba8ee77`, #409 at `489e54f`, gvisor-tap-vsock at `v0.9.0`.

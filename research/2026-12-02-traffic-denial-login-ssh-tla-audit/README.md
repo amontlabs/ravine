@@ -1,6 +1,6 @@
 # Denied tool calls, logins in forks and the way in over SSH: two TLA+ models and a hostile audit (2 December 2026)
 
-An agent's part, 2 December 2026, read against `main` at `2b847a3b7`. It looks at three parts of
+An agent's part, 2 December 2026, read against `main` at `c05f66134`. It looks at three parts of
 the plan the way a hostile agent would use them:
 
 - how a tool call is denied in a streamed reply (`plan/traffic/`, with `denied-tool-call-mechanism`

@@ -1,6 +1,6 @@
 """A small APFS reader for the kit: metadata only, read only, no decryption.
 
-(Copied from #390, mac-test-kit/py/apfs/apfsread.py at 15820da, with two changes: child() refuses
+(Copied from #390, mac-test-kit/py/apfs/apfsread.py at b50dfe1, with two changes: child() refuses
 an index value shorter than 8 bytes, and the object map an entry not of 16 and 16 bytes; fuzz_reader.py
 found both crashing the probe.)
 

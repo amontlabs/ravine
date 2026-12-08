@@ -26,7 +26,7 @@ Read `formats.md` first: the steps point to it and repeat none of it.
 
 ## What these specs rest on
 
-- The plan at `1b8f191` and the drafts of 24 November: #348 (the first build and its new entries),
+- The plan at `cf20b45` and the drafts of 24 November: #348 (the first build and its new entries),
   #352 (second opinions on the 56 decisions, with the proposed text this spec follows), #359 (the
   Mac kit, whose test numbers are used everywhere here), #362 (the record's hash chain and person),
   #364 (the reconciliation of the drafts), #365 (the checkpoint engine's prototype and catalog),

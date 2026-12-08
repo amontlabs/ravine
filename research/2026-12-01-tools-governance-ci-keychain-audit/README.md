@@ -5,7 +5,7 @@ OpenJDK 25.0.1, TLC 2.19 from tla2tools 1.7.4). An adversarial read of `tools/pl
 `tools/ci/`, `tools/tla/tlc`, `tools/workshop/` and `.github/workflows/`, with the question: can
 an agent, buggy or hostile, get past what these tools promise? Every bug below was made visible
 first, by a test under `tools/plan/test/` or `tools/workshop/test/` or by a script in
-[`repro/`](repro/), failing on the tree of `main` at `5b246ee49`.
+[`repro/`](repro/), failing on the tree of `main` at `8e4a81e65`.
 
 ## Verdict
 
@@ -79,10 +79,10 @@ branch is merged with `--no-ff`. The merge, compared with `main`, shows an entry
 The plan's rule is "any commit of the merged history".
 
 This happened in the repository. On 20 November, the migration branch `mig/content` created four
-decisions with `"verdict": "take"` and no `by` (`e9cd1fd20` "Plan: the part traffic", and three
-like it), then removed those verdicts on the same branch (`fb37c4d7d`, "four verdicts are
+decisions with `"verdict": "take"` and no `by` (`734b18fe1` "Plan: the part traffic", and three
+like it), then removed those verdicts on the same branch (`c570d3043`, "four verdicts are
 removed") before it was merged. On 22 November the agents took one of them,
-`no-hook-for-a-denial` (`a4b35aa17`). The first-parent walk never saw the migration's verdict, so
+`no-hook-for-a-denial` (`693ae5d93`). The first-parent walk never saw the migration's verdict, so
 `--by agents` and `plan check` let it through. Read by the rule as the plan words it, the owner
 ruled on that entry. The other three, `heat-is-built-in`, `package-age-at-the-boundary` and
 `partial-checkpoint-says-so`, hold no verdict today.
@@ -199,7 +199,7 @@ Testing warning (`Issue.record(…, severity: .warning)`) is refused, since its 
 
 `doctor` (`tools/workshop/github/doctor.js:37`) reports a problem when the installation cannot
 write issues. It says nothing when it holds more. The App asked for Contents write from
-`9c8a6724d` (22 November) until `f4fa5919d` (30 November), and the README now says the App never
+`7b764888e` (22 November) until `8fe4dfb5a` (30 November), and the README now says the App never
 requests Contents write.
 An installation made before keeps it until the App's settings drop it, and the site's server
 holds the App's key. The fake GitHub of the tests installs the App with Contents write, and the
@@ -325,8 +325,8 @@ first plan challenge below. From then on, `heat-is-built-in`, `package-age-at-th
 
 - **Do the verdicts the migration wrote, and removed, count as the owner's?** The rule says an
   entry is the owner's once any commit of the merged history gave it a verdict with no `by`. The
-  migration of 20 November wrote verdicts with no `by` two days before `by` existed (`4e8d84d53`,
-  22 November), then removed four of them in `fb37c4d7d`, whose subject says nothing stays in force
+  migration of 20 November wrote verdicts with no `by` two days before `by` existed (`97b3c9033`,
+  22 November), then removed four of them in `c570d3043`, whose subject says nothing stays in force
   unless a marked line holds it. Read literally, those four entries are the
   owner's, and the agents' take of `no-hook-for-a-denial` breaks the rule. Recommended: keep the
   rule as written, and polarzero settles `no-hook-for-a-denial` with the plain command
@@ -353,7 +353,7 @@ first plan challenge below. From then on, `heat-is-built-in`, `package-age-at-th
 
 ## What was verified, and what was not
 
-Verified on this Mac: every reproducer above, against the tree of `main` at `5b246ee49`, and the
+Verified on this Mac: every reproducer above, against the tree of `main` at `8e4a81e65`, and the
 existing suites (`tools/plan`: 177 tests pass; `tools/workshop`: 29 tests pass). The Swift lines
 come from a real `swift test` of a package built for this audit. TLC was run on every case quoted.
 

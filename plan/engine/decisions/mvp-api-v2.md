@@ -145,9 +145,9 @@ and `research/2026-12-01-unified-engine-torture-test`.
   browser. The port forwards the one request to the `redirect_uri` path that carries the link's
   `state`, never records its query, answers every other request without forwarding it, and closes
   at its time limit or when the computer stops."
-- **`record.query` by line number.** `after_seq` is now on `ravine_record_query` (`1d33f4754`); add
+- **`record.query` by line number.** `after_seq` is now on `ravine_record_query` (`9ea91f2f7`); add
   it to the operations table above when `mvp-api-v2` is next revised.
-- **A line the client cannot decode:** replaced by `mvp-api-v3` and shipped on `main` (`0e5f808e3`),
+- **A line the client cannot decode:** replaced by `mvp-api-v3` and shipped on `main` (`def6c7e11`),
   handed on in place as its stored text and number, shown apart (`mac-app`'s audit notes).
 - **A close and a follower.** The header says a close wakes a call under way; `c.zig` cannot wake a
   follower that is still connecting. Either the header says so, or the follower is made cancellable

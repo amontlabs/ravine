@@ -1,6 +1,6 @@
 # The engine's lock on its data directory, and the engine on Linux
 
-2 December 2026, on `main` at `2b847a3b7`, on polarzero's Mac (Zig 0.17.1) and on the Linux test
+2 December 2026, on `main` at `c05f66134`, on polarzero's Mac (Zig 0.17.1) and on the Linux test
 machine (Ubuntu 26.04, x86_64, glibc 2.43, Zig 0.17.1). Branch `fix/engine-dir-flock-and-linux-ci`.
 Its first commit holds the failing tests and what was found; the second, the fixes.
 

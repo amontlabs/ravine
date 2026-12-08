@@ -6,8 +6,8 @@ their new heads. See "Second pass" below.
 Third pass, 19:00 UTC: #397 to #412 are merged too. See "Third pass" below. #376 to #396 had
 not moved since the second pass.
 
-For polarzero, 25 November 2026, by an agent. This branch is #375's branch (`b567132`, every draft
-up to #374 merged into `main` at `1b8f191`) with every draft from #376 to #389 merged into it.
+For polarzero, 25 November 2026, by an agent. This branch is #375's branch (`3591436`, every draft
+up to #374 merged into `main` at `cf20b45`) with every draft from #376 to #389 merged into it.
 `plan check` passed after each merge. Nothing here is new research. The only changes made on this
 branch are this page, one heading, notes on the entries where two drafts disagree, three notes or
 `needs` that drafts asked for once their base landed, and the merges themselves.
@@ -27,20 +27,20 @@ Stacked drafts come after their base: #379 and #383 on #375, #385 on #374, #387 
 
 | PR | Head | Fix-up on merge |
 |---|---|---|
-| #376 | `459e9b0` | `order.json`: keep #348's layout, then place #376's twelve new ids each after the id it follows in #376 (`agents-may-do-and-who-answers`, `where-computers-run`, `core-and-its-loop-simulated`, `model-of-access-on-real-grants`, `idle-memory-by-kind`, `message-identity-keyed`, `going-back-on-a-shared-main`, `what-a-computer-sees-of-opinions`, `foreign-credential-refused`, `adapters-follow-formats`, `budgets-in-dollars-or-a-window`, `parsers-fuzzed-and-compared`). `secret-placeholder.json`: both sides edited the open answer. #376's answer kept, with #356's two last sentences added ("A secret is bound to the hosts you allowed for it. Whether it can also be bound to a method and a path on such a host is to find out."). `the-chain.md`: #371's note and #376's section say the same challenge; both kept, #371's first |
-| #377 | `41ca9dd` | none |
-| #378 | `08e74ee` | six notes files, each side adding sections at the end: `network-stack`, `fork-identity`, `budget-as-a-rate`, `how-spend-is-shown`, `program-that-cannot-be-read`, `what-a-budget-promises`. All kept, the merged ones first |
-| #379 | `906846f` | none |
-| #380 | `df198ec` | `network-stack.md`: added sections, all kept |
-| #381 | `3f0dcd6` | seven notes files by added sections (`computer-image`, `main-on-linux`, `main-on-macos-first`, `linux-vm-engine`, `checkpoint-per-system`, `file-changes-from-outside`, `processes-from-inside-linux`), all kept. Then `computers-linux-main-on-a-mac` needs `mac-silo-needs` and `network-before-rules`, which #381 asks for "on #348's tree" |
-| #382 | `1e5c169` | four notes files by added sections (`reading-each-agent-program`, `agent-summary-beside-receipt`, `network-place`, `what-a-receipt-holds`), all kept |
-| #383 | `6afc7cf` | none |
-| #384 | `4b6cf69` | `ports-reached-from-your-mac.md`, `program-that-cannot-be-read.md`: added sections, all kept |
-| #385 | `f1f3a32` | `program-that-cannot-be-read.md`, `what-a-budget-promises.md`: added sections, all kept |
+| #376 | `07e7a9a` | `order.json`: keep #348's layout, then place #376's twelve new ids each after the id it follows in #376 (`agents-may-do-and-who-answers`, `where-computers-run`, `core-and-its-loop-simulated`, `model-of-access-on-real-grants`, `idle-memory-by-kind`, `message-identity-keyed`, `going-back-on-a-shared-main`, `what-a-computer-sees-of-opinions`, `foreign-credential-refused`, `adapters-follow-formats`, `budgets-in-dollars-or-a-window`, `parsers-fuzzed-and-compared`). `secret-placeholder.json`: both sides edited the open answer. #376's answer kept, with #356's two last sentences added ("A secret is bound to the hosts you allowed for it. Whether it can also be bound to a method and a path on such a host is to find out."). `the-chain.md`: #371's note and #376's section say the same challenge; both kept, #371's first |
+| #377 | `7ad8eaf` | none |
+| #378 | `f4a7e92` | six notes files, each side adding sections at the end: `network-stack`, `fork-identity`, `budget-as-a-rate`, `how-spend-is-shown`, `program-that-cannot-be-read`, `what-a-budget-promises`. All kept, the merged ones first |
+| #379 | `bf0bbab` | none |
+| #380 | `fc8c298` | `network-stack.md`: added sections, all kept |
+| #381 | `b60afd2` | seven notes files by added sections (`computer-image`, `main-on-linux`, `main-on-macos-first`, `linux-vm-engine`, `checkpoint-per-system`, `file-changes-from-outside`, `processes-from-inside-linux`), all kept. Then `computers-linux-main-on-a-mac` needs `mac-silo-needs` and `network-before-rules`, which #381 asks for "on #348's tree" |
+| #382 | `b360870` | four notes files by added sections (`reading-each-agent-program`, `agent-summary-beside-receipt`, `network-place`, `what-a-receipt-holds`), all kept |
+| #383 | `1bb5ce6` | none |
+| #384 | `4128499` | `ports-reached-from-your-mac.md`, `program-that-cannot-be-read.md`: added sections, all kept |
+| #385 | `872bd0a` | `program-that-cannot-be-read.md`, `what-a-budget-promises.md`: added sections, all kept |
 | #386 | `9861826` | five notes files by added sections (`kinds-of-lines`, `store-messages-once`, `the-chain`, `what-a-fact-carries`, `who-made-each-change`), all kept. Then #386's note for `record-edits-show`, which it kept in its README because #362 had not landed, added to that entry |
-| #387 | `b0fc2b4` | `agent-summary-beside-receipt.md`: #387's paragraph has no heading, so merged after #382 it fell under #382's heading. It gets one of its own, "The catch rate on new claims" |
-| #388 | `31302e3` | `what-a-budget-promises.md`: added sections, all kept |
-| #389 | `e2c98b0` | `low-disk`, `sizing-target`, `thinning-checkpoints`: added sections, all kept. Then #389's note for `simulators-for-parallel-agents`, which it kept in its README because #361 had not landed, added to that entry |
+| #387 | `53c7bd4` | `agent-summary-beside-receipt.md`: #387's paragraph has no heading, so merged after #382 it fell under #382's heading. It gets one of its own, "The catch rate on new claims" |
+| #388 | `efe827d` | `what-a-budget-promises.md`: added sections, all kept |
+| #389 | `65bfea3` | `low-disk`, `sizing-target`, `thinning-checkpoints`: added sections, all kept. Then #389's note for `simulators-for-parallel-agents`, which it kept in its README because #361 had not landed, added to that entry |
 
 Every other clash was two drafts each adding sections at the end of one notes file. In each,
 neither side removed a line the other changed, so keeping both is the whole fix. Only #376 touches
@@ -108,15 +108,15 @@ branch, and #394 and #395 on #386.
 
 | PR | Head | Fix-up on merge |
 |---|---|---|
-| #380 | `3576a41` | none (two new commits: `host-networks` in the deny list, and a helper that owns the link) |
-| #388 | `1947c16` | `what-a-budget-promises.md`: #388's new paragraph has no heading and fell under this branch's note on that entry. It gets its own, "A cut at the budget over a team" |
-| #389 | `a22c808` | none |
-| #390 | `15820da` | none |
-| #392 | `6b7471f` | `linux-server-host.md`, `teams.md`: added sections, all kept |
-| #393 | `1ef9497` | none |
-| #394 | `ceb068d` | none. Then #394's note for `record-edits-show`, kept in its README because #362 had not landed, added to that entry |
-| #395 | `9b5715f` | `secret-placeholder.md`, `network-stack.md`, `ending-the-encrypted-connection.md`: added sections. #395's paragraphs in the first two have no heading; each gets "The boundary end to end" |
-| #396 | `7a89929` | `budget-and-work-out-of-sight.md`, `how-spend-is-shown.md`, `what-a-budget-promises.md`: added sections, all kept |
+| #380 | `42e7ebc` | none (two new commits: `host-networks` in the deny list, and a helper that owns the link) |
+| #388 | `092715d` | `what-a-budget-promises.md`: #388's new paragraph has no heading and fell under this branch's note on that entry. It gets its own, "A cut at the budget over a team" |
+| #389 | `a4df4f9` | none |
+| #390 | `b50dfe1` | none |
+| #392 | `5121cd6` | `linux-server-host.md`, `teams.md`: added sections, all kept |
+| #393 | `93351c0` | none |
+| #394 | `5ec44fe` | none. Then #394's note for `record-edits-show`, kept in its README because #362 had not landed, added to that entry |
+| #395 | `0cc1cc7` | `secret-placeholder.md`, `network-stack.md`, `ending-the-encrypted-connection.md`: added sections. #395's paragraphs in the first two have no heading; each gets "The boundary end to end" |
+| #396 | `842357e` | `budget-and-work-out-of-sight.md`, `how-spend-is-shown.md`, `what-a-budget-promises.md`: added sections, all kept |
 
 ### Where they disagree
 
@@ -149,22 +149,22 @@ Heads of 25 November, 19:00 UTC. `plan check` passed after each merge. #397, #39
 
 | PR | Head | Fix-up on merge |
 |---|---|---|
-| #397 | `b07c934` | none |
-| #398 | `ca459ee` | none |
-| #399 | `14e7cf6` | none |
-| #400 | `7fe457b` | `agent-summary-checked.md`: #400's paragraph has no heading and fell under #387's section. It gets its own, "The reader under injected lines" |
-| #401 | `e403125` | `fuzz-untrusted-parsers`, `program-that-cannot-be-read`, `what-a-budget-promises`: added sections, all kept |
-| #402 | `fbc9606` | none |
+| #397 | `4979938` | none |
+| #398 | `4b1585b` | none |
+| #399 | `347f08e` | none |
+| #400 | `7b9b102` | `agent-summary-checked.md`: #400's paragraph has no heading and fell under #387's section. It gets its own, "The reader under injected lines" |
+| #401 | `4fd1f5f` | `fuzz-untrusted-parsers`, `program-that-cannot-be-read`, `what-a-budget-promises`: added sections, all kept |
+| #402 | `ba8ee77` | none |
 | #403 | `1175139` | `program-that-cannot-be-read`, `reading-each-agent-program`: added sections, all kept |
-| #404 | `cf914ad` | none |
-| #405 | `90954dc` | none |
-| #406 | `84a0344` | `alert-only-on-a-change`: added sections, all kept. Stacked on #402 |
-| #407 | `0f9cfc0` | `how-spend-is-shown`, `program-that-cannot-be-read`, `subscription-and-key-alike`: added sections, all kept. Then #407's notes for `budgets-in-dollars-or-a-window` (#376) and `claude-key-or-plan` (#393), kept in its README until those landed, added to those entries |
-| #408 | `82df9d2` | none |
-| #409 | `a86ae61` | none |
-| #410 | `0fe8678` | `program-that-cannot-be-read`: #410's branch merges #378 and #384 itself, so git saw a criss-cross clash. Every line of #410's version is already on this branch, which is kept |
-| #411 | `2192ba3` | `checkpoint-per-system`, `checkpoint-storage`: added sections, all kept. Stacked on #389 |
-| #412 | `37604dd` | none |
+| #404 | `9148a77` | none |
+| #405 | `ccbff58` | none |
+| #406 | `2a7ae47` | `alert-only-on-a-change`: added sections, all kept. Stacked on #402 |
+| #407 | `3317fbf` | `how-spend-is-shown`, `program-that-cannot-be-read`, `subscription-and-key-alike`: added sections, all kept. Then #407's notes for `budgets-in-dollars-or-a-window` (#376) and `claude-key-or-plan` (#393), kept in its README until those landed, added to those entries |
+| #408 | `7e5d25d` | none |
+| #409 | `489e54f` | none |
+| #410 | `433b8a4` | `program-that-cannot-be-read`: #410's branch merges #378 and #384 itself, so git saw a criss-cross clash. Every line of #410's version is already on this branch, which is kept |
+| #411 | `ebc1e59` | `checkpoint-per-system`, `checkpoint-storage`: added sections, all kept. Stacked on #389 |
+| #412 | `276cb75` | none |
 
 ### Where they disagree
 

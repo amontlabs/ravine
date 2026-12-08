@@ -1,6 +1,6 @@
 # What scp, sftp and rsync write when the computer is hostile, and a fork's disk scrubbed on APFS (2 December 2026)
 
-An agent's part, 2 December 2026, run on polarzero's Mac and read against `main` at `6a4680290`.
+An agent's part, 2 December 2026, run on polarzero's Mac and read against `main` at `91007d89d`.
 It measures the two things the reports of 1 and 2 December left unmeasured:
 
 - **Probe A.** What this Mac's `scp`, `sftp` and `rsync` write on the Mac when the computer they

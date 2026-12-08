@@ -1,7 +1,7 @@
 # The engine's hardening on one branch, and a secret's value a repeated add gave back to the server's answers
 
 2 December 2026, on polarzero's Mac (macOS 26, Zig 0.17.1). Branch `fix/engine-hardening-v2`, on
-`main` at `6a4680290`. That commit changes nothing under `engine/` since `2b847a3b7`, the base of
+`main` at `91007d89d`. That commit changes nothing under `engine/` since `c05f66134`, the base of
 every branch combined here.
 
 This branch puts every engine fix of the audits of 1 and 2 December on one tree, in five commits

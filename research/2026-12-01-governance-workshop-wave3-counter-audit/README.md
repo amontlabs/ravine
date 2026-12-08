@@ -12,7 +12,7 @@ two bugs they left open:
   (`tools/ci/check.sh tests`).
 
 Neither branch is merged. Their fixes were tested in scratch worktrees of each branch. Everything
-that fails on `main` (`d83c1a5c0`) has a reproducer in this folder or a test beside the code, and
+that fails on `main` (`92c45ed24`) has a reproducer in this folder or a test beside the code, and
 the commit after this report fixes it.
 
 ## Verdict

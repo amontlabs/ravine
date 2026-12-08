@@ -37,7 +37,7 @@ After the fixes, in `engine/`:
 | `zig build sim -Dseeds=4 -Dsteps=20000`, and `sim-tiny` the same | every law held |
 | Live, the rebuilt `silo` | `secrets add` with the engine killed during the wait exits 3, `engine_unreachable`; `engine follow` behind a stalled reader ends on SIGTERM with 0 |
 
-- **Audited commit:** `4f4592326` (`main` after the merge of `feat/silo-command-v2`), on the
+- **Audited commit:** `bd38e7255` (`main` after the merge of `feat/silo-command-v2`), on the
   branch `audit/silo-cli-hardening`.
 - **Machine:** arm64 Mac, Darwin 25.5.0, Zig 0.17.1.
 - **Method:** the code of `engine/src/command/`, `client/client.zig`, `loop/server.zig`,
@@ -179,7 +179,7 @@ away.
 
 ## The 30 November hardening items still open
 
-| Item | State on `4f4592326` | Needs |
+| Item | State on `bd38e7255` | Needs |
 |---|---|---|
 | 1. Reads cost the whole record | Unchanged: `recorder.queryWithSys` (`recorder.zig:745-826`) reads every segment from the first for each page. `silo record query` reads every page through the read client, so reading a record whole costs its square | An index or a resumable position (owner's order) |
 | 5. Callback port any but 0 | Unchanged. Live: `link 1 https://example.com/login?redirect_uri=http://127.0.0.1:22/cb 22` is pending, and approving it opens port 22 on the Mac | A decision: a `redirect_uri` with no port means port 80, so refusing ports below 1024 refuses real sign-ins |
@@ -289,7 +289,7 @@ Verified, live against `silo-e2e-engine` unless said otherwise:
 - **The prompt.** Code read: paste marks, the drain, `TCSAFLUSH` throwing away what is left, the
   buffers wiped on every way out, SIGPIPE putting the terminal back. Live: a value given through
   a descriptor while the engine was killed reached no file of the engine.
-- **The four bugs**, each by a test that fails on `4f4592326`.
+- **The four bugs**, each by a test that fails on `bd38e7255`.
 
 Not verified:
 

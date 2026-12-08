@@ -1,5 +1,5 @@
 // W4C-2, deferred: paste at the end of `engine/test/engine_test.zig` to run it with
-// `zig build test-engine -Dtest-filter=W4C-2`. It fails on main at 2b847a3b7.
+// `zig build test-engine -Dtest-filter=W4C-2`. It fails on main at c05f66134.
 
 test "W4C-2: a data directory whose lock file was removed while an engine holds it takes no second engine" {
     var tmp = try support.TmpDir.make("lock-removed");

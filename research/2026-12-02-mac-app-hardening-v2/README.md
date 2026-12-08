@@ -17,7 +17,7 @@ Three findings are not fixed in the app:
 - **W3-2**, `close()` does not wake a snapshot whose follower is still connecting. The fix is in
   the engine's client library on `chore/unify-engine-hardening` (`d06b90227`). Its test is
   [`w3-2-test-for-engine-v2.patch`](w3-2-test-for-engine-v2.patch), and passes there. `main` has
-  taken the fix since (`d47c38118`), and the test is in `app/Tests`.
+  taken the fix since (`5a347d05b`), and the test is in `app/Tests`.
 
 `app/Tests` holds no `withKnownIssue`, and no test is skipped. No type, invariant or test of
 `bcbdd258f` was weakened: [What changed in `bcbdd258f`'s own code](#what-changed-in-bcbdd258fs-own-code)
@@ -158,7 +158,7 @@ closes the client 0.2 s after the follower connects, and expects the snapshot to
 |---|---|
 | This branch, with the patch | Fails: the snapshot returns 29.8 s after the close |
 | This branch merged with `d06b90227`, with the patch | Passes: the whole test, its own 0.2 s wait included, takes 0.231 s. All 354 tests in 62 suites pass, no `withKnownIssue`, and `swift_tests_verdict` passes |
-| `main` at `d47c38118`, which holds the fix, with the test in `app/Tests` | Passes: the whole test takes 0.231 s, in each of two runs. All 396 tests in 69 suites pass, no `withKnownIssue`, and `swift_tests_verdict` passes |
+| `main` at `5a347d05b`, which holds the fix, with the test in `app/Tests` | Passes: the whole test takes 0.231 s, in each of two runs. All 396 tests in 69 suites pass, no `withKnownIssue`, and `swift_tests_verdict` passes |
 
 ## What changed in `bcbdd258f`'s own code
 
@@ -217,8 +217,8 @@ started or written. Give it the script to check:
 
 ## Putting this branch on `main`
 
-This branch is built on `bcbdd258f`, as asked. `main` (`87c684e59` today) does not hold
-`bcbdd258f` itself. It holds a rebased copy (`cbc95c60e`) with the same `app/` tree. So a plain
+This branch is built on `bcbdd258f`, as asked. `main` (`53fad8733` today) does not hold
+`bcbdd258f` itself. It holds a rebased copy (`ec797f84a`) with the same `app/` tree. So a plain
 merge into `main` goes back to an older common commit, and conflicts in eight files.
 
 Replaying the branch onto `main` works better:

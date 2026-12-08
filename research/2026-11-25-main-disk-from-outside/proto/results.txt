@@ -21,7 +21,7 @@ PAD=0: AddressSanitizer, a read of 8 bytes, 1 byte past a 1,800-byte input, in f
 PAD=8: 36373000 inputs run, 71 seeds, corpus 87, 295 decoder blocks reached, no fault (900 s)
 
 == 3. The APFS content reader fuzzed with a crafted disk (fuzz_reader.py, dissect.apfs case_sensitive.bin, -seed=1, 900 s each)
-#390's probe at 15820da: 87,847 inputs, 10 faults at 8 places:
+#390's probe at b50dfe1: 87,847 inputs, 10 faults at 8 places:
   error at apfscontent.py:144	return struct.unpack_from("<Q", k)[0] & OID_MASK	unpack_from requires a buffer of at least 8 bytes for unpacking 8 bytes at offset 0 (actual buffer size is 0)
   error at apfscontent.py:206	child, _added, flags = struct.unpack_from("<QQH", v, 0)	unpack_from requires a buffer of at least 18 bytes for unpacking 18 bytes at offset 0 (actual buffer size is 2)
   OverflowError at apfscontent.py:246	parts.append(b"\0" * (logical - at))	cannot fit 'int' into an index-sized integer

@@ -201,10 +201,10 @@ An agent's part, 2 December 2026, from `research/2026-12-01-mac-app-adversarial-
 are tests kept in the app's suite as known issues, which fail the day the bug is gone.
 
 - **Reading the record by line number** (originally `auditA_aRecordReadAfterTheClockWasSetBackHoldsEveryLine`).
-  Resolved on `main` (`1d33f4754` and `0e5f808e3`): `ravine_record_query` takes `after_seq`, and the
+  Resolved on `main` (`9ea91f2f7` and `def6c7e11`): `ravine_record_query` takes `after_seq`, and the
   app streams records page-by-page through `ravine_record_query_pages` directly into the bounded
   `RecordLog` so peak read memory stays bounded to ~64 MiB + 1 page.
-- **A line the app cannot read.** Resolved on `main` (`0e5f808e3`): an undecodable line no longer
+- **A line the app cannot read.** Resolved on `main` (`def6c7e11`): an undecodable line no longer
   fails the whole record read. It is preserved in place as an `unreadable` entry (never a fact,
   report, opinion, or gap), displayed as "A line this app cannot read" with safe escaping matching
   `printable.zig`, and marks the record incomplete (`mayLackLines`) so History never offers a
@@ -213,7 +213,7 @@ are tests kept in the app's suite as known issues, which fail the day the bug is
   `wave3_2_aCloseWakesASnapshotWhoseFollowerIsConnecting`, marked as a known issue). The C header says a
   close wakes a call under way; `c.zig` cannot wake a follower that is still connecting. Either the
   header says so, or the follower is made cancellable before it connects.
-- **Memory is bounded by lines and bytes.** Resolved on `main` (`0e5f808e3`): `RecordLog` enforces
+- **Memory is bounded by lines and bytes.** Resolved on `main` (`def6c7e11`): `RecordLog` enforces
   both the 10,000-line bound and a 64 MiB byte cap per computer (counting stored UTF-8 bytes after
   replacement), shown in the Record lens and across all workspace lenses even when no readable line
   remains.

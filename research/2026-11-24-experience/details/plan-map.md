@@ -4,7 +4,7 @@ Research of 24 November 2026, by an agent, for polarzero. Every step of the firs
 loop, with the plan entries it rests on, and what this research proposes for each. Nothing under
 `plan/` was edited. "Taken" means polarzero gave the entry a verdict, so a recommendation against
 it is a challenge. "Open" means it has an answer and no verdict, so a recommendation is a proposal.
-"New" is an entry the plan does not have. The states were read from `plan/` at `1b8f1917a`.
+"New" is an entry the plan does not have. The states were read from `plan/` at `cf20b4579`.
 
 ## Step by step
 

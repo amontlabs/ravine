@@ -95,7 +95,7 @@ claims), the claim, and the record an outside observer would have held, with the
 where the issue shows it. `corpus/fresh-log.md` lists the queries.
 
 It was gathered by an agent told not to open any checker, after the approaches were committed
-(commit `b6144c358` before the corpus's commit). Each approach was run on it once, in the version
+(commit `b61fe38f8` before the corpus's commit). Each approach was run on it once, in the version
 committed before it was read (`fresh-first-read.txt`). Nothing was tuned after.
 
 `corpus/old-asked.json` adds to #377's 60 cases the ask (36) and the order of events (19), read

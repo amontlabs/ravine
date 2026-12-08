@@ -370,7 +370,7 @@ loop-sim 6000001 48 2000 1
   designed. Standard encoders that read `+` one way at one level and the other way at the next
   were caught every time (156,675 URLs).
 - **The engine does not compile for Linux with Zig 0.17.1.** `zig build install
-  -Dtarget=x86_64-linux-gnu` fails on `main` (`2b847a3b7`) with 4 errors in `src/io/sys.zig`:
+  -Dtarget=x86_64-linux-gnu` fails on `main` (`c05f66134`) with 4 errors in `src/io/sys.zig`:
   `std.c.fstat`, `std.c.fstatat` and `std.c.getentropy` are `void` for that target. This branch adds
   a fifth, the `fstat` of `regularFile` (`sys.zig:108`, Track 6's P4). `aarch64-linux-gnu` fails the
   same way. No error comes from the W5C-1 patch's `FIONREAD`.

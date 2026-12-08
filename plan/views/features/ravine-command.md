@@ -111,12 +111,12 @@ its next changes have to handle.
 - **A repeated call in a new session runs twice.** Each `ravine` command opens its own client, so
   `ravine checkpoints restore` run again after a timeout restores twice, and saves first twice.
 - **Numbers past 2^53** lose precision in `jq` 1.6 and in every JavaScript reader
-  (`record-of-a-computer`'s audit notes). Resolved on `main` (`0e5f808e3`): `--json` prints a
+  (`record-of-a-computer`'s audit notes). Resolved on `main` (`def6c7e11`): `--json` prints a
   companion RFC 3339 text field alongside every wall-clock `*_ns` field, documented in `--llms`.
 - **One value, two names.** An accepted call's details name the secret `secret_name` in the C
   interface and `name` in the protocol and in `ravine --json`. `mvp-api-v2` should say which a program
   reads, or both become `name` at the next version of the C interface's JSON.
-- **`engine follow` after a signal.** Resolved on `main` (`0e5f808e3`): `engine follow` exits 4
+- **`engine follow` after a signal.** Resolved on `main` (`def6c7e11`): `engine follow` exits 4
   (`cut_line`) when stdout ends mid-line or a write is held, and exits 0 only on a clean stop/EOF.
 - **Under a full engine.** With 156 peers, the engine closed 277,223 connections in 120 seconds, and
   31 healthy calls failed: 26 with `EngineUnreachable` and 5 with `OutcomeUnknown`. Closing a busy

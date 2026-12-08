@@ -41,7 +41,7 @@ driver's result for an operation no longer under way changes nothing. It is also
 | Low | W3-P4: a socket where a file goes is refused as `read_failed`, not `insecure_permissions` | Track 6's fix of P4 | reproducer only |
 | No bug today | `report-never-stored-as-fact`: the type allows a probe's line as a fact, and nothing that ships writes one | `main` | reproducer as a patch against `main`; plan challenge |
 
-- **Branch:** `audit/engine-wave3b-counter-audit`, from `main` at `d83c1a5c0`.
+- **Branch:** `audit/engine-wave3b-counter-audit`, from `main` at `92c45ed24`.
 - **Machine:** arm64 Mac, Darwin 25.5.0, Zig 0.17.1.
 - **Commits:** the first adds the reproducer of L1 and this report; the second fixes L1. The L1
   reproducer fails on the first and passes on the second.
@@ -61,7 +61,7 @@ The trial ran in a throwaway clone. Each step started from the result of the one
 
 | Step | Result |
 |---|---|
-| `main` at `d83c1a5c0` | |
+| `main` at `92c45ed24` | |
 | merge `audit/silo-cli-hardening` (`ae3df11df`) | clean |
 | merge `audit/wave2b-security-resilience` (`f1b610751`) | clean. Both branches change `Client.send` in `client/client.zig`, in different lines, and git joins them: a reconnect that fails after a try wrote the call whole is `OutcomeUnknown` in both |
 | `git apply` of `after-ae3df11df.patch` from Wave 2B's folder | applies cleanly to `command/command.zig` and `test/command_test.zig` |

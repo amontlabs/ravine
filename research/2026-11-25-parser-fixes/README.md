@@ -140,9 +140,9 @@ Linux, as root for the ext4 test (loop mounts). Python 3.13 and e2fsprogs. To se
 put the drafts' code back first:
 
 ```
-git checkout ca459ee -- research/2026-11-25-linux-main research/2026-11-25-write-log   # #381, #398
-git checkout 4b6cf69 -- research/2026-11-25-port-previews                              # #384
-git checkout 08e74ee -- research/2026-11-25-techniques-from-two-tools/closed-network   # #378
+git checkout 4b1585b -- research/2026-11-25-linux-main research/2026-11-25-write-log   # #381, #398
+git checkout 4128499 -- research/2026-11-25-port-previews                              # #384
+git checkout f4a7e92 -- research/2026-11-25-techniques-from-two-tools/closed-network   # #378
 ```
 
 ## The research at a glance

@@ -60,7 +60,7 @@ Nothing here is a decision. Under `plan/` it changes the open entry `pooled-budg
 | `test_ledger_live.py` | The server's new parts and the client, against a real server: bound refused and held, a bound bigger than a slice asked for, a recall, an expiry, a cut |
 
 #385's stand-in provider is not copied: `run.py` takes it from #385's commit
-`f1f3a320` with `git show`. The team is #388's: two heavy members, one medium, one light, one idle
+`872bd0a6` with `git show`. The team is #388's: two heavy members, one medium, one light, one idle
 (no process, since it never calls), $15, Opus 5.5's prices. The stand-in streams at 500 tokens a
 second, so a run takes 2 to 4 minutes; the round trip to the ledger is 30 ms.
 

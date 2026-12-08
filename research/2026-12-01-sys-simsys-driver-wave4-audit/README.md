@@ -1,6 +1,6 @@
 # The engine's system calls, its simulated machine, its program and its drivers (Wave 4C)
 
-Agent, 1–2 December 2026, on `main` at `2b847a3b7`, on polarzero's Mac (macOS 26, APFS). A line
+Agent, 1–2 December 2026, on `main` at `c05f66134`, on polarzero's Mac (macOS 26, APFS). A line
 by line read of `engine/src/io/sys.zig`, `engine/src/io/sim_sys.zig`, `engine/src/main_engine.zig`
 and `engine/src/drivers/driver.zig`, with the code of `loop/` that calls them, and a patch for
 Wave 3's W3-2 against Wave 2B (`f1b610751`).
@@ -201,7 +201,7 @@ it is set. `running` becomes an atomic. Whether SIGHUP stops the engine is the o
 
 Audit P4 (`audit/engine-persistence-verification`,
 `research/2026-12-01-engine-crypto-sim-sourcecheck-audit`) is still on `main`. Shown again on
-`2b847a3b7`, each file replaced by a FIFO of mode 0600:
+`c05f66134`, each file replaced by a FIFO of mode 0600:
 
 ```
 LAYOUT as a FIFO: engine still starting after 1.5 s (hung); output: ''

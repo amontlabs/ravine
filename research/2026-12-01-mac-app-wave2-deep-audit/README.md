@@ -42,7 +42,7 @@ never reads its source. The engine trusts `is` in the same places, so the app ag
 `silo record query`. The fix belongs where lines are written (Plan challenges).
 
 - **Audited commit:** `011377f7a`, the tip of `audit/mac-app-security-races` (Track 2's fixes on
-  `4f4592326`), on the branch `audit/mac-app-wave2-deep-audit`.
+  `bd38e7255`), on the branch `audit/mac-app-wave2-deep-audit`.
 - **Scope:** `app/`. `engine/src` was read only to settle what the app can receive.
 - **Machine:** arm64 Mac, macOS 26.5, Swift 6.3.2, Zig 0.17.1.
 - **Reading coverage:** every file of `Sources/SiloAppCore`, and in `Sources/SiloApp`:

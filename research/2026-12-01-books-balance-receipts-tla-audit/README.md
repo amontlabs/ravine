@@ -455,7 +455,7 @@ Verified:
   checking on and zero dead actions, at the bounds given with the results.
 - Both planted faults (five traces) and six faults found while designing (eight traces) are
   TLC's own, from runs of the final specs, quoted above.
-- The three engine tests and two app tests in `repro/` fail on the tree at `d83c1a5c0`; only
+- The three engine tests and two app tests in `repro/` fail on the tree at `92c45ed24`; only
   test code was added to run them.
 - The `ReceiptCut` fix: its test failed before and passes after, with the seven `ReceiptCutTests`,
   `aDroppedAncestorsRecordIsKeptForReceiptsAcrossIt`, and the E2E `peersAndReceiptsAcrossAFork`

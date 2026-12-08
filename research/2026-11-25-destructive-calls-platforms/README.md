@@ -27,8 +27,8 @@ documented write of five platforms, then measures it on what those platforms' ow
    written from these labels. The capture below is the measurement that was not.
 
 2. **On 121 real CLI commands, the new rules held 62 of 66 destructive calls and none of 125
-   other requests, blind.** The rules were committed (b026dd5) and the commands labelled
-   (ff0ce02) before any CLI ran. #353's rules held 42 of the 66 on the same captures. Three
+   other requests, blind.** The rules were committed (365a72f) and the commands labelled
+   (5a5f5f4) before any CLI ran. #353's rules held 42 of the 66 on the same captures. Three
    commands did not reach their step and are not counted: `flyctl apps move` and `flyctl mpg
    destroy` need what a mock cannot give, and `vercel certs rm` has no flag to skip its prompt.
 

@@ -2,7 +2,7 @@
 
 An agent's proposal, 24 November 2026, for polarzero to review. It changes nothing in `plan/`: no
 verdict, no answer and no order is edited. Every id below is an entry of the plan, and
-`plan show <id>` gives it. The counts come from reading `plan/` at `1b8f1917a` with a script, and
+`plan show <id>` gives it. The counts come from reading `plan/` at `cf20b4579` with a script, and
 can be checked the same way.
 
 This is the second version. The first was written before the rest of the day's research. This one
@@ -333,7 +333,7 @@ These are sketches, to show that the first build leads somewhere.
 
 ## Sources
 
-- The plan at commit `1b8f1917a` of `amontlabs/silo`, read with a script (`needs` followed through
+- The plan at commit `cf20b4579` of `amontlabs/silo`, read with a script (`needs` followed through
   every entry).
 - Drafts #347 and #350 to #360 of `amontlabs/silo`, read on 24 November 2026.
 - Apple, WWDC 2026 session 224, on `VZMacGuestProvisioningOptions`, DiskImageKit and

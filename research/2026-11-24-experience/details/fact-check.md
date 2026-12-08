@@ -1,7 +1,7 @@
 # Fact check
 
 This checks `first-run.md`, `daily-loop.md`, `cli.md` and `plan-map.md`. A script listed every
-backticked id in the four files and looked each one up under `plan/` at `1b8f191`, reading its
+backticked id in the four files and looked each one up under `plan/` at `cf20b45`, reading its
 answer and verdict. Each claim about an entry was then read against that entry's JSON. Numbers,
 quotes and product claims were traced to `onboarding.md`, `complaints.md`, `notify-review-cli.md`
 and `macos-first-run.md`, and to the prior research named in the brief (`2026-11-24-first-build.md`,

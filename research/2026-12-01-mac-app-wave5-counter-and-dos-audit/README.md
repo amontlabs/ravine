@@ -224,7 +224,7 @@ The patch:
   other text with `memcmp`;
 - the model and the table use the same comparison.
 
-The byte-for-byte rule of `2abcaa3d4` and `98e1bdf5f` stays: a line read again with other bytes
+The byte-for-byte rule of `1c6910010` and `1aa6e746c` stays: a line read again with other bytes
 is a change. `RecordBytesTests` checks it, including `é` written in one and in two code points,
 and text bridged from `NSString`. AddressSanitizer reports nothing.
 

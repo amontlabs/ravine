@@ -39,7 +39,7 @@ the toolchain on the same Mac.
 
 | Command | Tree | Result |
 |---|---|---|
-| `SILO_OOM_TALLY=1 zig build test-server-oom -Drerun=true --summary all` | `main` `2b847a3b7` + the new suite | Fails: S1 and S2, nothing else. 61.7 s with the compile |
+| `SILO_OOM_TALLY=1 zig build test-server-oom -Drerun=true --summary all` | `main` `c05f66134` + the new suite | Fails: S1 and S2, nothing else. 61.7 s with the compile |
 | The same | + the fix | 1/1 passed. The test ran 34 s, peak RSS 1 GB |
 | `zig build check-source` | `main` + the suite | Passed |
 | `zig build test-server-oom` | `chore/unify-engine-hardening` `d06b90227` + the suite | Fails with the same S1 and S2 |
@@ -108,7 +108,7 @@ counts below.
 
 ### S1. Low: a connection the engine cannot take for lack of memory is closed, and no counter says so
 
-- **Where:** `engine/src/loop/server.zig:418-424` on `main` `2b847a3b7`, in `acceptOne`. It is the
+- **Where:** `engine/src/loop/server.zig:418-424` on `main` `c05f66134`, in `acceptOne`. It is the
   same code on `chore/unify-engine-hardening`.
 - **Which allocation:** request 0 of the `hello` step and of the `full_house` step, in both modes.
   This is the connection's frame buffer (`gpa.create(socket.FrameBuf)`).
@@ -144,7 +144,7 @@ means the spike and the drought at request 0.
 
 ## Every step, every allocation
 
-The counts are from the run on `main` `2b847a3b7`. "Requests" is the number of requests for memory
+The counts are from the run on `main` `c05f66134`. "Requests" is the number of requests for memory
 the step made, each failed in turn. A **stop** is a run in which the loop returned `OutOfMemory`.
 **Closed** counts connections closed without the answer they waited for, all counted by the
 engine except S1's.

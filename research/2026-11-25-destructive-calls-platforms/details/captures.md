@@ -1,6 +1,6 @@
 # The 121 commands, and what each sent
 
-Each command below was written and labelled in `proto/capture/commands.tsv` (commit ff0ce02)
+Each command below was written and labelled in `proto/capture/commands.tsv` (commit 5a5f5f4)
 before any CLI ran. After that, only the syntax of nine commands was fixed (a flag the CLI wanted,
 `--confirm-name` for Vercel); no label changed. Each CLI ran against `proto/capture/server2.py`, a
 local server with a test certificate authority, `/etc/hosts` pointing the provider's API hosts at

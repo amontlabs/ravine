@@ -16,7 +16,7 @@ low severity. All six are fixed in the commit that follows this report's first o
 | Medium | 2 | L1 (mock engine on the owner's absent data), L2 (`--data` reaches the owner's engine) |
 | Low | 4 | L3 (`dump_cmd` that ends the app), L4 (`$ATELIER_TMP` counted in characters), T1 (hard link taken as the trace file), T2 (punctuation in a secret's field name) |
 
-- **Audited range:** `4f4592326..2b847a3b7`, 27 commits that add `AppTracer.swift`,
+- **Audited range:** `bd38e7255..c05f66134`, 27 commits that add `AppTracer.swift`,
   `AppKitTracerBridge.swift`, `launch-traced.sh`, `SiloAppRoot.swift` and the branches
   `feat/mac-app-ui-liquid-glass`, `fix/store-dropped-read-race`, `fix/secrets-escape-topbar` and
   `fix/restore-traffic-lens`.
@@ -245,17 +245,17 @@ field has the keyboard; and a `SIGUSR1` dump.
 
 ### The store and the views
 
-- **Reads answered after a computer is dropped** (`4f9b24e6b`). Every read kept per computer goes
+- **Reads answered after a computer is dropped** (`b8f13e4ea`). Every read kept per computer goes
   through `keepsReads` or `keepsRecord`: checkpoints, the record, the record's head, verify,
   hosts, SSH details, receipt lists, receipts between two checkpoints and diffs. `abandon` uses
   optional chaining and brings nothing back. A record's History items are kept for a dropped
   computer on purpose, as the store's comment says. Links and ports come with the engine's state
   and need no read.
-- **Record versions** (`98e1bdf5f`, `2abcaa3d4`). A version is never given twice, even after a
+- **Record versions** (`1aa6e746c`, `1c6910010`). A version is never given twice, even after a
   drop, a re-read or a new history. Two reads that overlap give the later answer a new version
   whether or not its lines differ from those it started from. `sameBytes` compares raw UTF-8, so
   a line that changes only in its Unicode form counts as a change.
-- **History filters** (`93bceea7e`). They live in the store, so they survive opening a computer.
+- **History filters** (`018177649`). They live in the store, so they survive opening a computer.
   The computers picked are cleared with a new history; dropped computers stay listed by name.
 - **Verify record** reads and checks only. A failed check is shown first and never as intact; the
   head hash is named only when the check ended at it.

@@ -35,7 +35,7 @@ one of them, `core.zig:820`. The other two are `core.zig:1024` and `core.zig:104
 | None | the binary codec, the frame header, `api.digest`, `json.zig` and `printable.zig` | `core/codec.zig`, `protocol/api.zig`, `io/` | read line by line, and a new property checked over 36,000 changed messages |
 | Plan challenge | times in nanoseconds are JSON numbers past 2^53, which `jq` 1.6 and any JavaScript reader round | `record-queried-with-ordinary-tools` | for the owner |
 
-- **Branch:** `audit/wire-abi-codec`, from `main` at `b12568396`.
+- **Branch:** `audit/wire-abi-codec`, from `main` at `4881cd8ab`.
 - **Machine:** arm64 Mac, Darwin 25.5.0, Zig 0.17.1, Apple clang, Swift of Xcode on macOS 26.
 - **Commits:** the first adds this report, the reproducers and the patch. The second fixes W4A-J1
   and W4A-C1. Each reproducer fails on the first and passes on the second.

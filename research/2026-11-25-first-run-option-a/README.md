@@ -107,7 +107,7 @@ change to #373's spec page, not to an entry. Gap 12's fix is one line in #373's 
 
 ## Sources
 
-- The plan at `1b8f191`.
+- The plan at `cf20b45`.
 - Drafts #348, #354, #370, #373, #374, #377 and #378 of this repository, read at their heads of
   25 November 2026.
 - #377's `corpus/catch_rate.py` and `proto/claims.py`, run unchanged apart from the processes taken

@@ -13,19 +13,19 @@ listed as not run, not as confirmed.
 | #386 | | Fuzzing finds nothing it misses | 300,000 runs, seed 44: 299,124 found, 876 unchanged, 0 missed; every count identical to `results/fuzz.txt` | **Reproduced** (300,000 of the 700,000) |
 | #386 | | Model-call lines 49.6 MB with full lists, 5.5 MB with deltas (heavy night) | Same `night` output as `results/night.jsonl`, byte counts identical | **Reproduced** |
 | #386 | | A night is 1.55 MB (268 KB zstd) | Needs #371's recorded night converted; not run | Not run |
-| #387 catch rate | `b0fc2b4` | On 57 false claims: #377's checker 13, best fixed stack 17 | 6 + 7 = 13 and 10 + 7 = 17 | **Reproduced** |
+| #387 catch rate | `53c7bd4` | On 57 false claims: #377's checker 13, best fixed stack 17 | 6 + 7 = 13 and 10 + 7 = 17 | **Reproduced** |
 | #387 | | Small model 43, large 49, neither wrong on 16 true claims | 13 + 30 = 43 and 20 + 29 = 49; 0 mismatches on the true claims for both | **Reproduced from the recorded answers** |
 | #387 | | An injected line weakened 5 of 13 answers, none became matched | 5 of 13 weaker, 0 matched | **Reproduced from the recorded answers** |
 | #387 | | `test_narrowed.py` passes | `0 wrong`, exit 0 | **Reproduced** |
-| #402 way in before the relay | `fbc9606` | Mac end of the card: SSH gets in, 2 MB intact, 13 of 13 blocked, no port open | Same on two full runs | **Reproduced**, after two fixes to the run below |
+| #402 way in before the relay | `ba8ee77` | Mac end of the card: SSH gets in, 2 MB intact, 13 of 13 blocked, no port open | Same on two full runs | **Reproduced**, after two fixes to the run below |
 | #402 | | 2 MB copied in 0.26 s by the one connection | 0.23 s, 35.29 s and 12.06 s on three runs | **Not stable**: up to 135 times slower |
 | #402 | | Apple's NAT opens the Mac, the local network, the internet; the Mac's resolver sees the name | Same, every row | **Reproduced** |
 | #402 | | gvproxy `-closed` opens only port 53 | Same | **Reproduced** |
 | #402 | | Serial console: 2 MB in 37 s | 35.3 s and 37.0 s | **Reproduced** |
-| #374 spend budgets | `803783a` | $8.465880 counted against $8.465877 billed over 134 calls; overshoot table | | Not run |
-| #385 budget edges | `f1f3a32` | $2.99 to $3.03 on $3 when cut | | Not run |
-| #399 attribution | `14e7cf6` | 453 of 461 file changes, none wrong | | Not run |
-| #401 parsers fuzzed | `e403125` | 10 calls served under $50, 3 counted; 5.4 GB from 64 KiB | | Not run |
+| #374 spend budgets | `1448576` | $8.465880 counted against $8.465877 billed over 134 calls; overshoot table | | Not run |
+| #385 budget edges | `872bd0a` | $2.99 to $3.03 on $3 when cut | | Not run |
+| #399 attribution | `347f08e` | 453 of 461 file changes, none wrong | | Not run |
+| #401 parsers fuzzed | `4fd1f5f` | 10 calls served under $50, 3 counted; 5.4 GB from 64 KiB | | Not run |
 
 ## What the re-runs found besides the numbers
 

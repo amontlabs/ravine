@@ -14,7 +14,7 @@ import json, os, signal, socket, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 LEDGER = os.path.join(HERE, "..", "2026-11-25-team-ledger", "ledger", "server.py")
 # #385's stand-in provider, at the commit of amontlabs/silo#385 it was measured with.
-PROVIDER_REV = "f1f3a320352cf0c37df9ca139de385a815af727c"
+PROVIDER_REV = "872bd0a6cf2458c6da076aad64698599f695d723"
 PROVIDER_PATH = "research/2026-11-24-spend-budgets/fake/provider.py"
 OUT = os.environ.get("LIVE_OUT", os.path.join(HERE, "out"))
 

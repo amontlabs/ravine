@@ -37,7 +37,7 @@ After the fixes, in `engine/`:
 | `git merge-tree --write-tree audit/silo-cli-hardening` and this branch, then the patch with `git apply`: `zig build test-auth test-c-api test-command test-oom -Dtest-filter=W2B -Dtest-filter=CLI-AUDIT`, and `zig build check-source` | The merge has no conflict, and the patch applies to it. 8/8 tests passed, every reproducer of both waves but CLI-AUDIT-4, which is in the core's tests; the source check passed |
 
 - **Audited:** the first wave's branch `audit/silo-cli-hardening` (`d8f03aa3e`, `ae3df11df`),
-  and `main` at `22e7a1e67` for everything else. This branch starts from `main`: merging the
+  and `main` at `b350f9876` for everything else. This branch starts from `main`: merging the
   first wave's branch into it was refused here. So W2B-1, which exists only once `ae3df11df` is
   merged, comes as a patch beside this report, `after-ae3df11df.patch`: its reproducer, and,
   from the commit that fixes the bugs, its fix. W2B-2, W2B-3 and W2B-5 fail the same way on both
@@ -85,7 +85,7 @@ Why CLI-AUDIT-4 holds:
 
 ## Confirmed bugs
 
-Each reproducer is a test named `W2B-n`. On `main` (`22e7a1e67`), with the tests of this branch:
+Each reproducer is a test named `W2B-n`. On `main` (`b350f9876`), with the tests of this branch:
 
 ```
 $ cd engine && zig build test-auth test-c-api -Dtest-filter=W2B --summary all

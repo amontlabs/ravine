@@ -181,7 +181,7 @@ Needs root, iproute2, iptables, sshd, socat, arping, curl and Python 3.
 
 ## Sources
 
-- The plan at #391's head (`354b89c`).
+- The plan at #391's head (`93cd51b`).
 - #378's `closed-network/` and README, #380's suite and `fwdgram`, #382's README and transcript,
   #352 file 10 (Apple's provisioning, Lume and cove), #391's README.
 - Apple's forum thread 758354 (virtio serial ports in a macOS guest appear as `/dev/cu.virtio`);

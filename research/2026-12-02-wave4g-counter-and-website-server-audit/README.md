@@ -4,7 +4,7 @@ Run on 2 December 2026, on polarzero's Mac (macOS 26.5, bash 3.2, Node v26.10.0,
 2.19 from tla2tools 1.7.4, Vitest 5.1.1).
 
 The branch `audit/wave6e-counter-wave4g-website-server` starts at `chore/unified-hardening-audit`
-(`9c9fc890c`), the branch that merged three audits' fixes
+(`7cabf6a5c`), the branch that merged three audits' fixes
 ([`2026-12-01-tools-ci-workshop-unified-hardening/`](../2026-12-01-tools-ci-workshop-unified-hardening/)).
 This audit did two things:
 

@@ -12,7 +12,7 @@ No simulator seed failed in 2,600 seeds of `sim`, 4,200 of `sim-tiny` and four l
 | Low | 4 | P4 (FIFO hangs the start), L1 (`.new-*` files left by a crash, a copy of the seal key among them), L2 (a short value that its own placeholder holds makes record reads refused), L3 (segment names stop at 999,999) |
 | Verifier blind spots | 5 | V1 to V5 |
 
-- **Audited commit:** `4f4592326` (`audit/engine-persistence-verification`, equal to `main`).
+- **Audited commit:** `bd38e7255` (`audit/engine-persistence-verification`, equal to `main`).
 - **Machine:** 16-core arm64 Mac, Darwin 25.5.0, Zig 0.17.1.
 - **Scope:** `recorder/`, `loop/` (store, vault, data directory, runtime, record, inputs), `io/sys.zig`, `io/socket.zig`, `check/source_check.zig`, `sim/`, `test/fuzz_test.zig`. The CLI, the client's read path and the fixes of 30 November were audited by another agent at the same time and are not covered here.
 - **Commits:** the first adds the reproducers and this report; the second fixes what is listed under "Fixed in follow-up commit". Every reproducer fails on the first and passes on the second.
@@ -35,7 +35,7 @@ No simulator seed failed in 2,600 seeds of `sim`, 4,200 of `sim-tiny` and four l
 
 ### P1. High: a secret whose name is its own value in base64 is accepted, and the log and the saved state hold it
 
-`inputs.guardSecrets` (`engine/src/loop/inputs.zig:47-68` at `4f4592326`) refuses a `secrets.add` whose name or hosts hold its value, but only as it is (`Vault.holdsValue`, a plain `indexOf`). Every other check of the engine looks for every form the vault knows: JSON-escaped, and base64 of both alphabets, padded or not. The vault does not know this value yet when the call is checked, so `refused()` does not catch it either.
+`inputs.guardSecrets` (`engine/src/loop/inputs.zig:47-68` at `bd38e7255`) refuses a `secrets.add` whose name or hosts hold its value, but only as it is (`Vault.holdsValue`, a plain `indexOf`). Every other check of the engine looks for every form the vault knows: JSON-escaped, and base64 of both alphabets, padded or not. The vault does not know this value yet when the call is checked, so `refused()` does not catch it either.
 
 A secret's name allows letters, digits, `-`, `_` and `.`, which is the URL-safe base64 alphabet without padding. So `secrets.add name=aHVudGVyMi10b2tlbg value=hunter2-token` is accepted. The name goes into the core's state, the slot of the log and the next saved state as it came. The record redacts it, since the vault holds the value by the time lines are written, but `engine/log` and `engine/state.*` keep it.
 
@@ -193,7 +193,7 @@ error: 'secret_vault.test.a value in base64 of every alphabet, padded or not, is
 
 ## What was run
 
-All of it on `4f4592326` or on the first commit, which changes no engine code.
+All of it on `bd38e7255` or on the first commit, which changes no engine code.
 
 | Command | Result |
 |---|---|
@@ -202,7 +202,7 @@ All of it on `4f4592326` or on the first commit, which changes no engine code.
 | `sim <first> 400 120000`, first = 40001, 40401, 40801, 41201 | 4/4 exit 0; 1,600 seeds, 137,323,945 inputs |
 | `sim-tiny <first> 800 120000`, first = 50001, 50801, 51601, 52401 | 4/4 exit 0; 3,200 seeds, 212,959,920 inputs |
 | `loop-sim 30001 24 4000 1`, `31001 24 4000 3`, `32001 8 20000 7`, `33001 200 2000 97` | 4/4 exit 0; 17,109 runs, 15,813 faults struck, 2,247,843 actions, 1,560,186 inputs acknowledged, 185,690 crashes |
-| `zig build test-fuzz --fuzz=20M` on a copy of `4f4592326` | 21,323,542 runs over every target, 24,502 inputs kept, no failure, no crash file; stopped by me after 75 minutes (see "Fuzzing") |
+| `zig build test-fuzz --fuzz=20M` on a copy of `bd38e7255` | 21,323,542 runs over every target, 24,502 inputs kept, no failure, no crash file; stopped by me after 75 minutes (see "Fuzzing") |
 | `zig build check-source` on the first commit | fails: 84 planted files, 76 missed |
 | `zig build test-persistence` on the first commit | 0 of 4 pass |
 | `zig build loop-sim -Dseeds=4` on the first commit | fails: `secret_never_written` |
@@ -211,7 +211,7 @@ Simulator totals: 4,800 seeds of the core's two simulators, 413,746,466 inputs, 
 
 ### Fuzzing
 
-The fuzzer ran every target of `test/fuzz_test.zig` on a copy of `4f4592326` made with `git archive`, with its own cache, for 75 minutes beside the sweeps. Its coverage file read 21,323,542 runs, 24,502 inputs kept for new coverage and 27,581 instrumented program counters. No target failed and no crash input was saved. `--fuzz=20M` did not stop at 20 million runs, so I stopped it; the limit is not a total over the targets.
+The fuzzer ran every target of `test/fuzz_test.zig` on a copy of `bd38e7255` made with `git archive`, with its own cache, for 75 minutes beside the sweeps. Its coverage file read 21,323,542 runs, 24,502 inputs kept for new coverage and 27,581 instrumented program counters. No target failed and no crash input was saved. `--fuzz=20M` did not stop at 20 million runs, so I stopped it; the limit is not a total over the targets.
 
 The targets already cover the formats this audit attacked: the saved state and the log's slots replayed, a segment's header, frames and lines, a scope's head, a scope opened, verified and queried over any bytes, and the vault's redaction. No new target was needed. The bugs found here are in what the engine accepts as valid, which fuzzing for crashes does not judge.
 

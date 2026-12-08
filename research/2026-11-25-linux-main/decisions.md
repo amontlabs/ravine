@@ -3,7 +3,7 @@
 An agent's second opinion, 25 November 2026, for polarzero. Option B's first build needs 96 open
 decisions, counted below. #352 gave a second opinion on 56 of them and #373 on 19. This page gives
 one on the rest, and on the entries whose answer has to change, or gains something, when main is a
-Linux computer. Each answer is read from `plan show <id>` on #348's tree (`b45be1c`), which holds
+Linux computer. Each answer is read from `plan show <id>` on #348's tree (`af3f99e`), which holds
 #348's new entries. Nothing under `plan/` changes here, apart from agents' notes, and no verdict is
 written.
 

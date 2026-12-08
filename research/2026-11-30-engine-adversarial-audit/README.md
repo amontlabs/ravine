@@ -11,7 +11,7 @@ No simulator seed failed, and the core state machine, the store's crash consiste
 | Medium | 7 | B1, B2, M, G, F, H, C |
 | Low | 4 | D, K, N, L |
 
-- **Audited commit:** `3a2d4772ff6b0a06e99f4b70d3a5615b2afab6bb`. `main` moved to `778618d27` during the audit; `engine/src`, `sim`, `check` and `include` are unchanged between the two, so every line number below still holds.
+- **Audited commit:** `9e8a22cbcf5ffcf9dc84f63591ba65144ae98a9c`. `main` moved to `28c922bd4` during the audit; `engine/src`, `sim`, `check` and `include` are unchanged between the two, so every line number below still holds.
 - **Method:** the repository was only read. All builds and runs happened on a `git archive` copy under `/tmp/silo-engine-audit/` with its own Zig cache, removed at the end.
 - **Machine:** 16-core arm64 Mac, Darwin 25.5.0, Zig 0.17.1.
 - **Reading coverage:** I read all of `engine/src` except `core/invariants.zig`, `core_test.zig`, the body of `io/sim_sys.zig` (header and API only) and the test half of `recorder.zig`. For `sim/`, `test/` and `check/` I read headers, test lists and the parts the findings touch, and ran all of them.

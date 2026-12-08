@@ -22,7 +22,7 @@ The audit confirmed 4 bugs in `app/`, each with a failing reproducer. None lets 
 
 After the fixes, `swift test` in `app/`: 154 tests in 26 suites passed, with 1 known issue (A). Run twice, same result.
 
-- **Audited commit:** `4f4592326` (`main`, 1 December 2026), on the branch `audit/mac-app-security-races`.
+- **Audited commit:** `bd38e7255` (`main`, 1 December 2026), on the branch `audit/mac-app-security-races`.
 - **Scope:** `app/` and the Swift side of `engine/include/silo_client.h`. `engine/src` was audited on 30 November ([`../2026-11-30-engine-adversarial-audit/`](../2026-11-30-engine-adversarial-audit/README.md)) and was read here only to settle what the app can receive.
 - **Machine:** arm64 Mac, macOS 26.5, Swift 6.3.2, Zig 0.17.1.
 - **Reading coverage:** all of `Sources/SiloClient`, `Sources/CSiloClient` and `Sources/SiloAppCore`. In `Sources/SiloApp`: `SecureSecretField.swift`, `SecretsPanel.swift`, the link rows of `OverviewContainerView.swift` and `MenuBarDeck.swift`, `OverviewHistoryView.swift`, and the parts of `ComputerWorkspaceView.swift` and `FlightRecorderView.swift` that send an action, copy, export or lay out a record line. The other views (`OverviewTimelineView.swift`, `CheckpointSpineView.swift`, `DiffPaneView.swift`, `NetworkLensView.swift`, `TrafficLensView.swift`, the design system) were searched for what they send, open and copy, not read whole.
@@ -33,7 +33,7 @@ After the fixes, `swift test` in `app/`: 154 tests in 26 suites passed, with 1 k
 |---|---|
 | `Scripts/build-engine-lib.sh safe` | built `libsilo_client.a`, `silo-engine`, `silo` |
 | `(cd ../engine && zig build e2e-engine --prefix ../app/.zig-out)` | built `silo-e2e-engine` |
-| `swift test`, tree of `4f4592326` | 149 tests in 25 suites passed |
+| `swift test`, tree of `bd38e7255` | 149 tests in 25 suites passed |
 | `swift test`, with the reproducers of this report | 154 tests in 26 suites: the 149 pass, the control test passes, the 4 reproducers fail with 17 issues |
 | `swift test --filter AuditReproducerTests` | 4 of 5 fail, as quoted under each bug |
 

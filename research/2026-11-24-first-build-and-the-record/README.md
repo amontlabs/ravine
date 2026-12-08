@@ -213,7 +213,7 @@ whole night, with its conversations recognised and its plan's headers read.
 
 ## Sources
 
-- The plan at `1b8f191`, and #348's tree at `b45be1c`, read with a script that follows `needs`.
+- The plan at `cf20b45`, and #348's tree at `af3f99e`, read with a script that follows `needs`.
 - Drafts #347, #348, #350, #351, #352, #358, #359, #364, #365, #366, #367, #369, #370 and #371 of
   this repository.
 - The competitor survey and the providers' terms, in polarzero's private research of the same day.

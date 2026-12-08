@@ -4,7 +4,7 @@ Run on 2 December 2026, on polarzero's Mac (macOS 26.5, bash 3.2, Node v26.10.0,
 2.19 from tla2tools 1.7.4), with the shell parts also run on the Linux test machine (Ubuntu
 x86_64, mawk 1.3.4, GNU sed 4.9, bash 5.3, Node v26.13.1).
 
-The branch `chore/unified-hardening-audit` starts at `main` (`2b847a3b7`) and holds, in four
+The branch `chore/unified-hardening-audit` starts at `main` (`c05f66134`) and holds, in four
 commits, the fixes of three audits that were never merged:
 
 | Audit | Branch | Commits taken |

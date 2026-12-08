@@ -1,7 +1,7 @@
 # The engine's six hardening branches of 1 December on one branch, and Waves 4A and 4C checked again
 
 Agent, 2 December 2026, on polarzero's Mac (arm64, Darwin 25.5.0, Zig 0.17.1). Branch
-`chore/unify-engine-hardening`, from `main` at `2b847a3b7`.
+`chore/unify-engine-hardening`, from `main` at `c05f66134`.
 
 This branch puts the engine fixes of six audit branches, and the four patches their reports
 hold, on `main` in four commits, one per topic. The reports themselves stay on their branches.

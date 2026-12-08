@@ -31,7 +31,7 @@ Taken by agents; ground stage.
 
 - **Case.** The migration of 20 November gave this entry a verdict with no `by`, two days before
   `by` existed. The rule counts an entry as polarzero's once any commit gave it a verdict with no
-  `by`. The agents' take that followed breaks that rule. On `main` at `6a4680290`, `plan check`
+  `by`. The agents' take that followed breaks that rule. On `main` at `91007d89d`, `plan check`
   passes. On the branches that carry the governance fixes, `audit/governance-security` and
   `chore/unified-hardening-audit`, it reports one error: a verdict by the agents on an entry
   polarzero ruled on before.
@@ -54,7 +54,7 @@ as it is. Each one needs its own disposition:
   `fix/mac-app-unified-hardening`.
 - **`auditA_aRecordReadAfterTheClockWasSetBackHoldsEveryLine`.** The app read the record "since a
   time", and missed lines after the Mac's clock went back. It needed `after_seq` on
-  `silo_record_query`. `main` has had it since `1d33f4754`, merged after the audit. Ruling
+  `silo_record_query`. `main` has had it since `9ea91f2f7`, merged after the audit. Ruling
   proposed: remove the mark in the merge, and run the test against `main`'s store.
 - **`wave2H_aRecordWithOneUnreadableLineStillShowsTheLinesAfterIt`.** A line the app cannot decode
   is dropped without a word. Its fix needs a ruling on how the app shows such a line: 2.12. Ruling
@@ -272,7 +272,7 @@ Taken; MVP. Its text needs replacing in four places.
   engine closes the new connection, not a busy one: the newcomer has sent nothing, and
   `engine_unreachable` is safe to retry. The secret's name gets one name, `name`, in the C
   interface's JSON at its next version. `after_seq` on `silo_record_query` is on `main` since
-  `1d33f4754`.
+  `9ea91f2f7`.
 - **From.** `2026-12-01-boundary-secrets-links-tla-and-audit`,
   `2026-12-01-server-capi-export-wave2-audit`, `2026-12-01-unified-engine-torture-test`,
   `2026-12-01-wire-abi-codec-wave4-audit`, `2026-12-01-mac-app-adversarial-audit`.

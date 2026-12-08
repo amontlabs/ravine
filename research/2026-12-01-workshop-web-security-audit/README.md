@@ -18,7 +18,7 @@ page, where it reads what any GitHub account can write. The third is in sign-in.
 | Medium | 2 | W1 (a visitor marks their own proposal Built), W3 (anyone can stop sign-ins on an instance) |
 | Low | 1 | W2 (hostile comments freeze the page) |
 
-- **Audited commit:** `2ecac432cab0934278533b3fdc571d7f24c8987e`, on the branch
+- **Audited commit:** `1453aff9ab6451a5442f885a2cd032f0a0d92f97`, on the branch
   `audit/workshop-web-security`.
 - **Scope:** `website/server/`, `website/api/`, `website/src/workshop/`, `website/src/home.ts`,
   `website/index.html`, `website/workshop/index.html`, `website/scripts/prepare-vercel.mjs`,

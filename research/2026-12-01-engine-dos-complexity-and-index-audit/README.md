@@ -1,7 +1,7 @@
 # What a read costs the engine, and an index of the record (1–2 December 2026)
 
 The engine answers every read on its one thread. This report measures what reads cost on
-`main` at `2b847a3b7`, lists every place in `engine/src/` where a client or a program inside a
+`main` at `c05f66134`, lists every place in `engine/src/` where a client or a program inside a
 computer can make the engine work or hold memory out of proportion to what it asks, and sets out
 an index of the record kept in memory only, which changes no byte of the record's files. The
 first hardening item of the audit of 30 November
@@ -290,7 +290,7 @@ files alone found it intact. `record.verify` and the next start still find damag
 
 ## What was verified and what was not
 
-Verified, on polarzero's Mac, before on `main` at `2b847a3b7` and after on the branch:
+Verified, on polarzero's Mac, before on `main` at `c05f66134` and after on the branch:
 
 - Every number above, from `zig build bench`, with the outputs beside this page.
 - The test of what a read may hold, in `engine/test/record_reads_test.zig`, fails on `main` as

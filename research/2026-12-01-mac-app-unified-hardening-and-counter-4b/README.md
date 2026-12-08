@@ -3,7 +3,7 @@
 ## Verdict
 
 The branch `fix/mac-app-unified-hardening` puts the fixes of the four Mac app audits of
-1 December on `main` (`2b847a3b7`), in three commits that each build and pass on their own, and
+1 December on `main` (`c05f66134`), in three commits that each build and pass on their own, and
 adds this note. Wave 4B's six fixes hold for the cases its report names. The counter-audit found
 seven more faults, all fixed on this branch: four ways past the launcher's guard of the owner's
 data, names that hide a secret from the trace's redaction, and two views whose pick outlived a new
@@ -22,7 +22,7 @@ The four audit reports stay on their branches: `audit/mac-app-security-races`,
 
 ## How each fix landed on `main`
 
-Track 2 and Wave 2A were written on `4f4592326`, before `main` moved the views to
+Track 2 and Wave 2A were written on `bd38e7255`, before `main` moved the views to
 `app/Sources/SiloAppUI/`. Their patch applied with the paths renamed. Four files needed a hand
 merge.
 

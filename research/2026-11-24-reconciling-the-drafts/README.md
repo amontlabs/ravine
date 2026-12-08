@@ -582,7 +582,7 @@ These need no ruling between drafts. Each is named so it is said in one place.
 
 ## Merge conflicts and an order to merge in
 
-Every draft was merged with every other on a copy of `main` (`1b8f191`), at the heads they had in
+Every draft was merged with every other on a copy of `main` (`cf20b45`), at the heads they had in
 the evening of 24 November, and `plan check` was run on the result. The research-only drafts (#350,
 #351, #352, #354, #355, #358, #359, #363, #365, #366) conflict with nothing: where several add notes
 to one entry (`network-stack`, `checkpoint-per-system`, `logins`, `hold-limit-length`,

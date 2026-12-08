@@ -2,7 +2,7 @@
 
 An agent's second opinion, 24 November 2026, for polarzero. Option A of [the comparison](README.md)
 adds the record of model traffic, spend and a first receipt to #348's first build. That needs these
-19 open decisions on top of #348's 70. Each answer below is read from `plan show <id>` at `1b8f191`.
+19 open decisions on top of #348's 70. Each answer below is read from `plan show <id>` at `cf20b45`.
 The evidence is in the notes that the drafts of the same day add to these entries: #347 (trials on
 Linux and the boundary spike), #351 (the record and budgets), #358 (red team), #364 (the
 reconciliation), #368 (the providers' terms), #369 (every other agent program) and #371 (the

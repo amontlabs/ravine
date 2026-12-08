@@ -43,7 +43,7 @@ paths whatever this branch does.
 | Command, in `app/` | Result |
 |---|---|
 | `Scripts/build-engine-lib.sh safe` and `(cd ../engine && zig build e2e-engine --prefix ../app/.zig-out)` | built `libsilo_client.a`, `silo-engine`, `silo`, `silo-e2e-engine` |
-| `swift test`, at `b12568396` | 266 tests in 49 suites passed |
+| `swift test`, at `4881cd8ab` | 266 tests in 49 suites passed |
 | `swift test --filter Wave3`, at commit 1 | the attacks pass; W3-1 fails with 5 issues, W3-2 with 1 |
 | `swift build --product SiloApp` with a field added to the source header, at commit 1 | built and linked the old archive (W3-3) |
 | `Scripts/bundle-app.sh debug`, then `codesign`, `otool -L`, `otool -l` | the bundle facts below |
@@ -57,7 +57,7 @@ this audit. Its worker took a checkpoint of the same computer between the test's
 and its check of it. That was the test's race, not the app's. The worker now waits while the test
 acts itself, and the test then passed 6 times in a row and in both full runs.
 
-- **Audited commit:** `b12568396`, the tip of `main`, on the branch `audit/swift-ffi-bundle-wave3`.
+- **Audited commit:** `4881cd8ab`, the tip of `main`, on the branch `audit/swift-ffi-bundle-wave3`.
   `main` holds neither Track 2's fixes nor Wave 2A's, nor Wave 2B's changes to `c.zig`.
 - **Machine:** arm64 Mac, macOS 26.5, Swift 6.3.2, Zig 0.17.1.
 - **Read in full:** every file of `Sources/SiloClient` and `Sources/CSiloClient`,
@@ -126,7 +126,7 @@ from a record line.
 ### W3-1. Medium: an action asked in one history is carried out in the next
 
 **Where.** `SiloStore.perform(_:)`, `app/Sources/SiloAppCore/SiloStore.swift:488-520` at
-`b12568396`, and the views above that call it.
+`4881cd8ab`, and the views above that call it.
 
 **Root cause.** A rebuilt engine starts a new history, and the numbers of its computers, links,
 checkpoints and ports start again from 1. The store's connection is pinned to the history it
@@ -165,7 +165,7 @@ because that computer was running.
 
 ### W3-2. Low: `close()` does not wake a call whose follower is still connecting
 
-**Where.** `followerOf`, `engine/src/client/c.zig:621-637` at `b12568396`.
+**Where.** `followerOf`, `engine/src/client/c.zig:621-637` at `4881cd8ab`.
 
 **Root cause.** The header says `silo_client_close` may be called while another thread is in a
 call, and that the call is woken. `close` wakes the handle's client and its follower once the

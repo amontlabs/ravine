@@ -1118,7 +1118,7 @@ Read only, with `git`. `4b37a5d5d` (`ReceiptCut.swift` and `ReceiptCutTests.swif
 `main` nor `fix/mac-app-unified-hardening` (its head is `23764b5ad`). `git merge-tree --write-tree
 --merge-base=4b37a5d5d^ fix/mac-app-unified-hardening 4b37a5d5d` exits 0 with no conflict, and both
 files in the tree it writes are byte for byte the ones of `4b37a5d5d`. Since their common base
-`d83c1a5c0`, Wave 4D changes neither file; its nearest change is a label in `History.swift`
+`92c45ed24`, Wave 4D changes neither file; its nearest change is a label in `History.swift`
 ("Computers" to "Lifecycle"), which `ReceiptCut` does not use. The app was not built or tested on the
 merged tree.
 
