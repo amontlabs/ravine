@@ -3454,6 +3454,11 @@ fn connectUnix(path: []const u8) !net.Fd {
     @memcpy(sa.path[0..path.len], path);
     const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
     if (fd < 0) return error.NoSocket;
+    // A write after the other end closed returns an error and raises no signal.
+    if (@hasDecl(c.SO, "NOSIGPIPE")) {
+        const one: c_int = 1;
+        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    }
     if (c.connect(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.un)) != 0) {
         net.close(fd);
         return error.ConnectFailed;
@@ -3464,24 +3469,18 @@ fn connectUnix(path: []const u8) !net.Fd {
 /// The network stack's handoff of a connection to `dst`: a PROXY v2 header, a TLS hello naming
 /// `name`, and an HTTP request after it. Returns what came back, until the end.
 fn handOff(path: []const u8, dst: net.Address, name: []const u8, buf: []u8) ![]const u8 {
-    const fd = try connectUnix(path);
+    const fd = try handOffAndHold(path, dst, name);
     defer net.close(fd);
-    const p: Peer = .{ .fd = fd };
-    var head: [28]u8 = undefined;
-    @memcpy(head[0..12], "\r\n\r\n\x00\r\nQUIT\n");
-    head[12] = 0x21;
-    head[13] = 0x11;
-    std.mem.writeInt(u16, head[14..16], 12, .big);
-    head[16..20].* = .{ 10, 0, 2, 15 };
-    head[20..24].* = @bitCast(dst.ip);
-    std.mem.writeInt(u16, head[24..26], 50000, .big);
-    std.mem.writeInt(u16, head[26..28], dst.port, .big);
-    try p.write(&head);
-    var hello: std.ArrayList(u8) = .empty;
-    defer hello.deinit(testing.allocator);
-    try clienthello.build(testing.allocator, &hello, .{ .server_name = name });
-    try p.write(hello.items);
-    try p.write("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    return requestAfterHello(.{ .fd = fd }, buf);
+}
+
+/// Sends an HTTP request after a handoff's hello. Returns what came back, until the end.
+fn requestAfterHello(p: Peer, buf: []u8) ![]const u8 {
+    // The boundary can refuse on the hello alone and close before this write, which then fails.
+    // Its answer is still there to read, and is what the caller judges.
+    p.write("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n") catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
     var n: usize = 0;
     while (n < buf.len) {
         const k = try p.readSome(buf[n..]);
@@ -3489,6 +3488,32 @@ fn handOff(path: []const u8, dst: net.Address, name: []const u8, buf: []u8) ![]c
         n += k;
     }
     return buf[0..n];
+}
+
+test "a handoff refused and closed before its request is sent still reads the refusal" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["example.com"],"roots":"r"}
+    , null);
+    defer h.destroy();
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "early-close");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    var stopped = false;
+    defer if (!stopped) l.stop();
+    const fd = try handOffAndHold(path, net.Address.loopback(443), "example.com");
+    defer net.close(fd);
+    const denied = clienthello.alert(clienthello.alert_access_denied);
+    // The alert has arrived, and is left to be read.
+    var pfd = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(c_int, 1), c.poll(&pfd, 1, 5000));
+    var peeked: [denied.len]u8 = undefined;
+    try testing.expectEqual(@as(isize, denied.len), c.recv(fd, &peeked, peeked.len, c.MSG.PEEK));
+    // `stop` returns once every connection has ended: the boundary's end is closed.
+    l.stop();
+    stopped = true;
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualSlices(u8, &denied, try requestAfterHello(.{ .fd = fd }, &buf));
 }
 
 test "a connection handed over on the Unix socket reaches the host the computer asked for" {
