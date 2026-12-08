@@ -77,3 +77,21 @@ swapped placeholders on the clouds' hosts. Stand-ins played Google and Microsoft
 An agent's part, 27 November 2026. These reports bear on this entry, and its notes did not point to them. The answer is unchanged.
 
 - `research/2026-11-25-red-team-round-two/` (#435), finding 3, read in the code and not run: an Azure placeholder was swapped on `*.azure.com`, which takes in names anyone with an Azure account can register, and a Google ID token was made for whatever audience main asked. The fix it calls for is the exact host of the token's audience, and ID tokens only for the audiences you listed.
+
+## Lessons from `iron-proxy` (8 December 2026)
+
+An agent's part, 8 December 2026, from
+[`research/2026-12-08-iron-proxy-audit/README.md`](../../../research/2026-12-08-iron-proxy-audit/README.md).
+`paradigmxyz/iron-proxy` (`v0.62.0`, `78b5833`) confirms three practical details for Google Cloud
+brokering: stubbing both metadata paths (`/computeMetadata/v1/instance/service-accounts/*/token`
+and `.../identity?audience=...`) and `oauth2.googleapis.com/token` (disambiguated by `gcpjwt`),
+supporting `x-serverless-authorization` alongside `Authorization` for Cloud Run services that keep
+`Authorization` for application auth, and negotiating HTTP/2 (`h2`) with `TE: trailers` and
+response-trailer forwarding for gRPC clients (Ravine currently forces `http/1.1` ALPN on ended
+hosts).
+
+Pitfalls in `iron-proxy` to avoid: never allow empty host rules that inject cloud tokens onto every
+allowlisted host (`gcpauth.go:197`), detach token-source refresh contexts from the first request,
+handle chunked request bodies in the JWT-bearer disambiguator, and keep response secret scrubbing on
+every minted token.
+

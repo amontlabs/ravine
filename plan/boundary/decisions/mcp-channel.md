@@ -42,3 +42,28 @@ Recommended: a boundary MCP channel.
 - **Crashes, timeouts and schema changes:** if an MCP server crashes, hangs or changes its advertised
   tool list (tool-definition poisoning), the boundary fails the waiting call cleanly, records the
   change as a fact, and holds calls to newly added or modified tool definitions until approved.
+
+## Streamable HTTP parsing and filtering from `iron-proxy` (8 December 2026)
+
+An agent's part, 8 December 2026, from
+[`research/2026-12-08-iron-proxy-audit/README.md`](../../../research/2026-12-08-iron-proxy-audit/README.md).
+`paradigmxyz/iron-proxy` (`v0.62.0`, `78b5833`, `internal/mcp/` and `internal/mcpgateway/`) adds
+concrete wire-level defenses for MCP Streamable HTTP mediation:
+
+- Inspect every `POST` regardless of `Content-Type` so a client cannot bypass policy by omitting or
+  spoofing the media type.
+- Reject duplicate and Unicode-folded JSON object keys at every nesting depth before decoding
+  (catching `method` vs `METHOD` and `params` vs `param\u017f`), and reject `null`, empty batches,
+  and chunked oversize bodies.
+- Preserve exact integer precision in argument matching (`int64`/`uint64` and arbitrary-precision
+  decimals for values above `2^53`, never rounding through `float64`).
+- Correlate `tools/list` request IDs before filtering `result.tools` so an unrelated `tools/call`
+  output containing a `tools` array is untouched, filter SSE streams event by event while leaving
+  heartbeats intact, return JSON-RPC error envelopes matching single or batch request IDs, and pin
+  gateway upstream paths so the client cannot path-pivot.
+
+Pitfalls in `iron-proxy` to avoid: evaluate MCP policy before secret injection so swapped secrets do
+not enter MCP argument logs, decompress or refuse compressed `tools/list` replies instead of failing
+open on `gzip`, handle JSON-RPC batches inside SSE events, correlate `tools/list` IDs across `GET`
+SSE listener streams by session, and cover `resources/*` and `prompts/*` alongside `tools/*`.
+

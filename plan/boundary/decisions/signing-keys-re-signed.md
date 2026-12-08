@@ -43,3 +43,27 @@ recorded, as `secret-placeholder` says of a placeholder value: the placeholder k
 anywhere else, so sending it harms nothing. The other option is to refuse it by default, which
 closes nothing more and makes Ravine refuse a request by itself. A rule can still refuse it.
 
+## Lessons from `iron-proxy` (8 December 2026)
+
+An agent's part, 8 December 2026, from
+[`research/2026-12-08-iron-proxy-audit/README.md`](../../../research/2026-12-08-iron-proxy-audit/README.md).
+`paradigmxyz/iron-proxy` (`v0.62.0`, `78b5833`) adds two concrete patterns that fit
+`mechanism-not-use` alongside App Store Connect and AWS SigV4:
+
+- **One declarative HMAC signer (`hmac_sign`).** Parameterizing algorithm (`sha256`, `sha512`,
+  `sha1`), key encoding (`raw`, `base64`, `hex`), output encoding (`base64`, `hex`), timestamp
+  format, message template and ordered output headers covers custom HMAC APIs and exchanges without
+  per-vendor code in the core.
+- **Intact-body signing checks and AWS scope gates (`aws_auth`).** Both `hmac_sign` and `aws_auth`
+  refuse truncated bodies (`413`) and chunked bodies (`400`, unless opted in) at the boundary rather
+  than forwarding requests that fail upstream with opaque signature-mismatch errors. `aws_auth`
+  extracts `(region, service)` from the inbound placeholder `Credential=` scope, enforces
+  `allowed_regions` and `allowed_services`, supports `unsigned_payload` for streaming uploads, and
+  validates region strings against `^[a-z]+(-[a-z0-9]+)+-[0-9]+$` so configuration cannot pivot AWS
+  SDK endpoints.
+
+Pitfalls in `iron-proxy` to avoid: sign the raw wire path (`RawPath`) rather than the decoded path,
+strip query `X-Amz-*` parameters when re-signing presigned URLs, and verify the inbound placeholder
+signature as this entry already specifies.
+
+

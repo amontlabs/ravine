@@ -171,3 +171,25 @@ An agent's part, 3 December 2026, from
   state does not drift mid-simulation. Building Guillotine from source currently requires Rust
   stable for its BN254 and BLS12-381 static crypto wrappers, which the extension's recipe or
   prebuilt binary has to account for.
+
+## External response-retry contract from `iron-proxy` (8 December 2026)
+
+An agent's part, 8 December 2026, from
+[`research/2026-12-08-iron-proxy-audit/README.md`](../../../research/2026-12-08-iron-proxy-audit/README.md).
+`paradigmxyz/iron-proxy` (`v0.62.0`, `78b5833`, `internal/responseretry/handler.go`) implements a
+two-phase `Decide` / `Complete` hook for HTTP 402 flows that maps cleanly onto x402 cap reservation
+and uncertain-settlement reconciliation here:
+
+- `Decide` receives only scheme, host, method, path, `replayable`, status, and response headers (no
+  request or response bodies) and returns at most one replay with validated headers plus an
+  `attempt_id`. Non-replayable requests (oversized, chunked, WebSocket, gRPC) bypass replay cleanly
+  rather than failing the original call, and 11 framing/routing/hop-by-hop headers (`Host`,
+  `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `Proxy-*`, `Te`, `Trailer`) plus
+  duplicate canonical headers are rejected.
+- `Complete` runs under a detached timeout (`WithoutCancel`) so `Payment-Receipt` headers or
+  `transport_error` reach the settlement tracker even if the caller disconnects mid-replay.
+- When adapted to Ravine: never pass post-swap query/path secrets or unredacted response headers to
+  `Decide`, re-sign if a request signer is active, record every retry attempt and outcome as a fact
+  (`no-silent-change-to-traffic`), and require a deterministic rule or your approval before any
+  payment authorization is granted (`less-sure-less-power`).
+

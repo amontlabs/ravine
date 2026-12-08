@@ -40,3 +40,17 @@ the key in a wallet computer closes that gap too: an EVM x402 payment signs a ty
 authorization (`eth_signTypedData_v4`, such as EIP-3009) across the wallet channel before sending it
 in a `PAYMENT-SIGNATURE` header, so boundary rules and `transaction-guard` see and can hold it
 before the key signs.
+
+## Protocol-neutral response-retry hook from `iron-proxy` (8 December 2026)
+
+An agent's part, 8 December 2026, from
+[`research/2026-12-08-iron-proxy-audit/README.md`](../../../research/2026-12-08-iron-proxy-audit/README.md).
+`paradigmxyz/iron-proxy` (`v0.62.0`, `78b5833`, `internal/responseretry/`) separates HTTP 402
+handling from payment logic through one protocol-neutral boundary hook: on a configured response
+status (such as `402`), the boundary sends request metadata and response headers (no bodies) to an
+external decider, replays the exact immutable request at most once with validated non-framing
+headers, and delivers the replay status and allowlisted completion headers (`Payment-Receipt`) or
+transport error back to the decider under a detached timeout. Paired with the wallet computer here,
+that mechanism keeps chain and x402 payment logic out of Ravine's core (`mechanism-not-use`) while
+keeping signing decisions gated by deterministic rules or your approval (`less-sure-less-power`).
+
