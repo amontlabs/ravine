@@ -613,17 +613,21 @@ def fetch():
         s.close()
 
 
-def main():
+def main(argv):
+    export_stdout = len(argv) >= 2 and argv[1] == "--export"
     try:
         raw = fetch()
     except OSError:
-        return 0
+        return 1 if export_stdout else 0
     lines = []
     for entry in raw.decode("ascii", errors="ignore").splitlines():
         m = LINE.match(entry.strip())
         if m:
             lines.append(f"export {m.group(1)}='{m.group(2)}'\n")
     content = "".join(lines).encode("ascii")
+    if export_stdout:
+        sys.stdout.buffer.write(content)
+        return 0
     try:
         os.makedirs(DIR, mode=0o755, exist_ok=True)
         tmp = f"{DEST}.tmp.{os.getpid()}"
@@ -640,7 +644,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv))
 S
 cat > /usr/local/bin/ravine-run <<'R'
 #!/bin/sh
@@ -686,17 +690,35 @@ set_env BROWSER /usr/local/bin/ravine-browser
 set_env NODE_EXTRA_CA_CERTS "$bundle"
 set_env SSL_CERT_FILE "$bundle"
 set_env REQUESTS_CA_BUNDLE "$bundle"
+set_env BASH_ENV /etc/profile.d/ravine.sh
 cat > /etc/profile.d/ravine.sh <<P
 export BROWSER=/usr/local/bin/ravine-browser
 export NODE_EXTRA_CA_CERTS=$bundle
 export SSL_CERT_FILE=$bundle
 export REQUESTS_CA_BUNDLE=$bundle
-/usr/local/bin/ravine-env-sync 2>/dev/null || true
-if [ -r /run/ravine/secrets.env ]; then
+if _ravine_env="\$(/usr/local/bin/ravine-env-sync --export 2>/dev/null)"; then
+  [ -n "\$_ravine_env" ] && eval "\$_ravine_env"
+elif [ -r /run/ravine/secrets.env ]; then
   . /run/ravine/secrets.env
 fi
+unset _ravine_env
 P
 chmod 644 /etc/profile.d/ravine.sh
+
+# Ubuntu's bash reads ~/.bashrc (not BASH_ENV) for non-interactive remote SSH commands, and
+# Debian's default ~/.bashrc returns early when non-interactive. Prepend /etc/profile.d/ravine.sh
+# before that guard so `ssh <computer> '<cmd>'` sees live attached secret placeholders too.
+for rc in /home/ravine/.bashrc /etc/skel/.bashrc /root/.bashrc; do
+  if [ -f "$rc" ] && ! grep -q '/etc/profile.d/ravine.sh' "$rc"; then
+    {
+      printf '[ -r /etc/profile.d/ravine.sh ] && . /etc/profile.d/ravine.sh\n'
+      cat "$rc"
+    } > "${rc}.ravine"
+    chmod --reference="$rc" "${rc}.ravine"
+    chown --reference="$rc" "${rc}.ravine"
+    mv "${rc}.ravine" "$rc"
+  fi
+done
 
 systemctl daemon-reload
 systemctl enable ravine-callback.service ravine-ca-install.service ravine-env-sync.service > /dev/null 2>&1
