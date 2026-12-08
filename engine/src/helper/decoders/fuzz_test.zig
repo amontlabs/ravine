@@ -233,7 +233,7 @@ fn fuzzFormats(_: void, smith: *Smith) anyerror!void {
     try checkFormats(in.data, in.knob, feedAsTheyCome);
 }
 
-const format_seeds = [_][]const u8{
+pub const format_seeds = [_][]const u8{
     anthropic.sample_request,
     anthropic.sample_reply,
     responses.sample_request,
@@ -603,4 +603,192 @@ test "planted: a reader that loses a byte where the bytes were cut is caught" {
         }
     }
     try testing.expect(caught);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading maps
+// ---------------------------------------------------------------------------------------------
+
+const rmap = decoders.rmap;
+const lockstep = @import("rmap/lockstep.zig");
+
+fn loadMaps() anyerror!*rmap.providers.Set {
+    const set = try gpa.create(rmap.providers.Set);
+    errdefer gpa.destroy(set);
+    var which: usize = 0;
+    var diag: rmap.compiler.Diag = .{};
+    try set.load(&which, &diag);
+    return set;
+}
+
+/// Reads any bytes with a format's decoder and with its map, in lockstep, whole and in random
+/// pieces: the knob picks the format, the side and the framing. WebSocket messages are the bytes
+/// split at each line feed, the last one ended or not.
+fn checkLockstep(set: *const rmap.providers.Set, data: []const u8, knob: u64, fault: lockstep.Fault) anyerror!void {
+    const format: Format = switch ((knob >> 56) & 3) {
+        0 => .anthropic_messages,
+        1 => .openai_responses,
+        2 => .openai_chat,
+        else => .gemini,
+    };
+    const side: decoders.Side = if ((knob >> 58) & 1 == 0) .request else .reply;
+    const framing: decoders.Framing = switch ((knob >> 59) & 3) {
+        0 => .json,
+        1 => .events,
+        else => .messages,
+    };
+    var docs: [16][]const u8 = undefined;
+    var n: usize = 0;
+    var rest = data;
+    while (n < docs.len - 1) {
+        const at = std.mem.findScalar(u8, rest, '\n') orelse break;
+        docs[n] = rest[0..at];
+        n += 1;
+        rest = rest[at + 1 ..];
+    }
+    const ended = (knob >> 61) & 1 == 0;
+    if (ended) {
+        docs[n] = rest;
+        n += 1;
+    }
+    const input: lockstep.Input = switch (framing) {
+        .json, .events => .{ .body = data },
+        .messages => .{ .messages = .{ .docs = docs[0..n], .unended = if (ended) null else rest } },
+    };
+    try lockstep.run(gpa, set, format, side, framing, input, .whole, fault);
+    try lockstep.run(gpa, set, format, side, framing, input, .{ .random = knob }, fault);
+}
+
+fn fuzzLockstep(set: *const rmap.providers.Set, smith: *Smith) anyerror!void {
+    var buf: [8192]u8 = undefined;
+    const in = take(smith, &buf);
+    try checkLockstep(set, in.data, in.knob, .{});
+}
+
+/// Every seed of the formats, once for each of the 32 variants the knob's high bits pick.
+fn lockstepCorpus(list: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
+    for (format_seeds, 0..) |seed, i| {
+        for (0..32) |variant| {
+            const knob = (@as(u64, variant) << 56) | (0x9E3779B97F4A7C15 *% @as(u64, i + 1));
+            try entry(list, seed, knob);
+        }
+    }
+}
+
+test "fuzz: the decoders and the maps in lockstep" {
+    const set = try loadMaps();
+    defer gpa.destroy(set);
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer freeCorpus(&corpus);
+    try lockstepCorpus(&corpus);
+    try testing.fuzz(@as(*const rmap.providers.Set, set), fuzzLockstep, .{ .corpus = corpus.items });
+}
+
+test "planted: the lockstep target catches a map that drops one fact" {
+    const set = try loadMaps();
+    defer gpa.destroy(set);
+    var caught: usize = 0;
+    for (format_seeds, 0..) |seed, i| {
+        for (0..32) |variant| {
+            const knob = (@as(u64, variant) << 56) | (0x9E3779B97F4A7C15 *% @as(u64, i + 1));
+            checkLockstep(set, seed, knob, .{}) catch |err| return err;
+            checkLockstep(set, seed, knob, .{ .drop_fact = 0 }) catch |err| switch (err) {
+                error.LogDiffers => caught += 1,
+                else => return err,
+            };
+        }
+    }
+    try testing.expect(caught > 0);
+}
+
+/// Takes facts and accounts and holds nothing.
+const Discard = struct {
+    pub fn fact(_: *Discard, _: decoders.Fact) void {}
+    pub fn account(_: *Discard, _: decoders.Account) void {}
+};
+
+/// Compiles any text as a map. A map that compiles is then followed over every sample of the
+/// formats, on both sides and in every framing it declares: any program `verify` accepts reads
+/// any bytes without a crash.
+fn checkCompile(p: *rmap.Program, text: []const u8) anyerror!void {
+    var diag: rmap.compiler.Diag = .{};
+    rmap.compile(text, p, &diag) catch return;
+    try rmap.verify(p);
+    const MapBody = rmap.Body(Discard);
+    const b = try gpa.create(MapBody);
+    defer gpa.destroy(b);
+    var sink: Discard = .{};
+    for ([_]decoders.Side{ .request, .reply }) |side| {
+        for ([_]decoders.Framing{ .json, .events, .messages }) |framing| {
+            for (format_seeds) |seed| {
+                b.init(p, side, framing, &sink) catch continue;
+                b.plain(seed);
+                b.endDocument();
+                b.finish();
+                const read = b.reply();
+                try testing.expect(read.unread <= read.documents);
+                if (b.request()) |r| try testing.expect(r.documents > 0) else |err| switch (err) {
+                    error.NotJson, error.TooDeep, error.NumberTooLong, error.CutShort, error.NoDocument => {},
+                }
+            }
+        }
+    }
+}
+
+fn fuzzCompile(p: *rmap.Program, smith: *Smith) anyerror!void {
+    var buf: [8192]u8 = undefined;
+    const in = take(smith, &buf);
+    try checkCompile(p, in.data);
+}
+
+const compile_seeds = [_][]const u8{
+    "reading t\nroute ends \"/t\"\nframing json\nrequest {\n  scratch 16\n  doc counter n\n  on string model { whole { fact model_asked text } }\n  on begin items if array { add n 1 }\n  on document end { account messages n }\n}\n",
+    "reading t route ends \"/t\" framing json, events request { doc slot k 8 declared name k reset k classify c of k { == \"a\" -> program else -> unknown } }",
+    "reading t route ends \"/t\" framing json reply { u32 i body bits open proc p { set open[i] } on string a.(b|c).* { do p } on body end { fact tool_call_end each open } }",
+};
+
+test "fuzz: the reading-map compiler" {
+    const p = try gpa.create(rmap.Program);
+    defer gpa.destroy(p);
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer freeCorpus(&corpus);
+    for (rmap.providers.texts, 0..) |t, i| try entry(&corpus, t[1], i);
+    for (compile_seeds, 0..) |s, i| try entry(&corpus, s, i);
+    try testing.fuzz(p, fuzzCompile, .{ .corpus = corpus.items });
+}
+
+test "who runs each tool, through the maps, on random lists of tools, against the model and the decoders" {
+    const set = try loadMaps();
+    defer gpa.destroy(set);
+    var prng = std.Random.DefaultPrng.init(20261208);
+    const rnd = prng.random();
+    var request: std.ArrayList(u8) = .empty;
+    defer request.deinit(gpa);
+    var list: [10]Written = undefined;
+    const MapBody = rmap.Body(lockstep.Log);
+    const b = try gpa.create(MapBody);
+    defer gpa.destroy(b);
+    for (0..300) |round| {
+        const format: Format = switch (rnd.uintLessThan(u8, 4)) {
+            0 => .anthropic_messages,
+            1 => .openai_responses,
+            2 => .openai_chat,
+            else => .gemini,
+        };
+        const written = writtenOf(format);
+        const n = rnd.uintAtMost(usize, list.len);
+        for (list[0..n]) |*w| w.* = written[rnd.uintLessThan(usize, written.len)];
+        for (0..n + 1) |step| {
+            const split = rnd.uintAtMost(usize, step);
+            try writeRequest(format, list[0..step], split, &request);
+            try lockstep.run(gpa, set, format, .request, .json, .{ .body = request.items }, .{ .random = round *% 977 + step }, .{});
+            var log: lockstep.Log = .{ .gpa = gpa };
+            defer log.deinit();
+            try b.init(set.of(format), .request, .json, &log);
+            b.plain(request.items);
+            b.finish();
+            const got = (try b.request()).tools;
+            try testing.expectEqual(modelCount(list[0..step]), got);
+        }
+    }
 }

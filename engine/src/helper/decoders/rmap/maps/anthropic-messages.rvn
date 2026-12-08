@@ -1,0 +1,193 @@
+# Anthropic's Messages: a request to a path ending in /v1/messages, and its reply as one JSON
+# document or as a stream of events. In a stream, `message_start` wraps the message, a
+# `content_block_start` opens a block, its deltas fill it, and `content_block_stop` closes it.
+# Hidden reasoning is counted in bytes and never passed on.
+
+reading anthropic-messages
+route ends "/v1/messages"
+framing json, events, messages
+
+request {
+  scratch 256
+  twice model, stream, max_tokens, thinking, output_config, effort, speed, service_tier,
+    messages, tools, budget_tokens, mcp_servers, plugins
+
+  doc counter messages
+  # The content block being read: its type, the call it answers, and its size.
+  doc text kind 32
+  doc text id 128
+  doc counter bytes
+  # The tool, the MCP server or the plugin being read.
+  doc slot tool.kind 64
+  doc text tool.name 128
+  declared name tool.name reset tool.kind, tool.name
+
+  classify tool_kind of tool.kind {
+    absent -> program
+    == "custom" -> program
+    versioned "bash_" "text_editor_" "computer_" "memory_" -> program
+    starts "web_search_" "web_fetch_" "code_execution_" "mcp_toolset" "tool_search_tool_" -> provider
+    else -> unknown
+  }
+  classify plugin of tool.kind {
+    == "web" -> provider
+    else -> unknown
+  }
+
+  # A tool is an object of `tools`, read to its end. Anything else there is no tool a reader
+  # agrees on.
+  on begin tools if object and at(1) { reset tool.kind, tool.name }
+  on begin tools if at(1) or object { declare unknown "" }
+  on end tools if object and at(1) { declare tool_kind tool.kind }
+  on string tools if last { declare unknown "" }
+  on number bool tools { declare unknown "" }
+  on null tools if at(1) { declare unknown "" }
+  on string begin number bool null tools.type { take tool.kind }
+  on string tools.name { add tool.name piece }
+
+  # An MCP server Anthropic connects to itself.
+  on begin mcp_servers if object and at(1) { reset tool.kind, tool.name }
+  on begin mcp_servers if at(1) or object { declare provider "mcp_servers" }
+  on end mcp_servers if object and at(1) { declare provider "mcp_servers" }
+  on string mcp_servers if last { declare provider "mcp_servers" }
+  on number bool mcp_servers { declare provider "mcp_servers" }
+  on null mcp_servers if at(1) { declare provider "mcp_servers" }
+  on string mcp_servers.name { add tool.name piece }
+
+  # A gateway's plugins: the web plugin searches the web for the model.
+  on begin plugins if object and at(1) { reset tool.kind, tool.name }
+  on begin plugins if at(1) or object { declare unknown "plugin" }
+  on end plugins if object and at(1) { declare plugin "plugin" }
+  on string plugins if last { declare unknown "plugin" }
+  on number bool plugins { declare unknown "plugin" }
+  on null plugins if at(1) { declare unknown "plugin" }
+  on string plugins.id { take tool.kind  add tool.name piece }
+  on begin number bool null plugins.id { take tool.kind }
+
+  on begin messages if object and at(1) { add messages 1 }
+  on begin messages.content if object and at(2) { reset kind, id, bytes }
+  on begin messages.content.content { capture }
+  on end messages.content if object and at(2) {
+    if kind == "tool_result" { account tool_result id=id bytes=bytes cut=id.cut }
+  }
+
+  on string model {
+    whole {
+      fact model_asked text
+      # A model that searches the web is a tool the provider runs; one whose name was cut may be.
+      if cut { declare unknown "model" }
+      else if text contains_ci "-search" or text ends_ci ":online" or text basename_starts_ci "sonar" {
+        declare provider "search_model"
+      }
+    }
+  }
+  on string thinking.type { whole { fact thinking text } }
+  on string output_config.effort { whole { fact effort text } }
+  on string speed, service_tier { whole { fact speed text } }
+  on string metadata.user_id { whole { account client_tag text } }
+  on string messages.content.type { add kind piece }
+  on string messages.content.tool_use_id { add id piece }
+  on string messages.content.content { add bytes len }
+  on number max_tokens { fact max_output count }
+  on number thinking.budget_tokens { fact thinking_budget count }
+  on bool stream { fact stream value }
+
+  on raw { add bytes len }
+  on document end {
+    account messages messages
+    fact tools declared
+  }
+}
+
+reply {
+  envelope message
+  scratch 160
+  twice model, id, stop_reason, usage, input_tokens, output_tokens, content, type, name, input
+
+  # Of the document being read: the event's type, its index, and the block it describes.
+  doc text event 40
+  doc index index
+  doc text kind 32
+  doc text id 128
+  doc text name 128
+  doc flag told
+  # Of the whole reply.
+  body bits open
+  body counter reasoning
+  u32 i
+
+  classify call of kind {
+    == "tool_use" -> program
+    == "server_tool_use" "mcp_tool_use" -> provider
+    else -> unknown
+  }
+
+  # Tells the block's call once, as call `i`, and marks it open.
+  proc tell {
+    if not told {
+      set told
+      set open[i]
+      fact tool_call index=i kind=kind id=id name=name runs=call cut=id.cut or name.cut
+    }
+  }
+
+  on begin content if object and at(1) { reset kind, id, name, told }
+  on begin content.input {
+    set i = at(1) or 0
+    do tell
+    capture
+  }
+  on begin content_block if object { reset kind, id, name, told }
+  on end content if object and at(1) {
+    if kind ends "tool_use" {
+      set i = at(1) or 0
+      do tell
+      unset open[i]
+      fact tool_call_end i
+    }
+  }
+
+  on string model { whole { fact model_answered text } }
+  on string id { whole { fact reply_id text } }
+  on string stop_reason, delta.stop_reason { whole { fact stop text } }
+  on string usage.service_tier { whole { fact tier_answered text } }
+  on string error.type { whole { fact failure text } }
+  on string ^type { add event piece }
+  on string (content_block|content).type { add kind piece }
+  on string (content_block|content).id { add id piece }
+  on string (content_block|content).name { add name piece }
+  on string delta.partial_json { if not empty { fact tool_input index or 0 piece } }
+  on string delta.(thinking|signature), content_block.(thinking|signature|data),
+      content.(thinking|signature|data) {
+    add reasoning len
+  }
+
+  on number ^index { set index = count }
+  on number usage.input_tokens { fact tokens input count }
+  on number usage.output_tokens { fact tokens output count }
+  on number usage.cache_read_input_tokens { fact tokens cache_read count }
+  on number usage.cache_creation_input_tokens { fact tokens cache_write count }
+  on number usage.cache_creation.ephemeral_5m_input_tokens { fact tokens cache_write_5m count }
+  on number usage.cache_creation.ephemeral_1h_input_tokens { fact tokens cache_write_1h count }
+
+  # The input of a block of a reply read whole.
+  on raw { fact tool_input at_root(1) or 0 raw }
+
+  on document end {
+    if event == "content_block_start" and kind ends "tool_use" {
+      set i = index or 0
+      do tell
+    } else if event == "content_block_stop" {
+      if open[index or 0] {
+        unset open[index or 0]
+        fact tool_call_end index or 0
+      }
+    }
+  }
+  on body end {
+    if reasoning {
+      fact reasoning_bytes reasoning
+      set reasoning = 0
+    }
+  }
+}

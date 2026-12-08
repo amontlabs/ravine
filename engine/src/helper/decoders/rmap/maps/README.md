@@ -1,0 +1,163 @@
+# Reading maps
+
+A reading map says what Ravine reads from one model format: which keys of the JSON it looks at,
+what it keeps of them, and which facts it writes into the record. Ravine compiles a map when it
+loads it (`../compiler.zig`) and follows it over its own JSON and event readers (`../vm.zig`).
+Nothing in a map runs: it names keys, registers and facts.
+
+The four maps here read the formats Ravine reads today. Until they replace the hand-written
+decoders in `engine/src/helper/decoders/`, `../parity_test.zig` reads every sample, test case and
+fuzz seed of those decoders with both and checks that the facts are the same, byte for byte.
+
+## A map, line by line
+
+A short map that reads a model's name and counts the items of a request:
+
+```text
+reading demo
+route ends "/v1/demo"
+framing json, events, messages
+
+request {
+  scratch 256
+  twice model
+  doc counter items
+
+  on string model { whole { fact model_asked text } }
+  on begin items if object and at(1) { add items 1 }
+  on document end { account messages items }
+}
+```
+
+For `{"model":"m","items":[{},{}]}` it writes `model_asked=m` and the account line
+`messages=2`. Written `{"model":"a","model":"b"}`, it also writes `twice=model` between the two
+model facts, because a key written twice may be read differently by two readers.
+
+- `reading` names the format, as the record writes it.
+- `route ends` lists the endings of the paths the map reads. `model between "/models/" and ":"`
+  takes the model from the path: the text between the last `/models/` and the last `:` after it.
+- `framing` lists how a body may come: one JSON document, server-sent events with one document
+  each, or WebSocket messages with one document each.
+- `request { … }` and `reply { … }` read each side of a call. A side starts with its
+  declarations, then its rules.
+
+## Declarations
+
+| Line | What it declares |
+|---|---|
+| `envelope response` | A key whose object holds what is read at the root, when the path starts with it. A path in a rule is matched with the envelope taken off. |
+| `scratch 256` | How many bytes of a string read whole are kept (`whole`). |
+| `twice a, b` | The keys for which a key written twice in one object writes a `twice` fact. |
+| `doc KIND NAME [BYTES]` | A register set back at the end of each document. |
+| `body KIND NAME [BYTES]` | A register kept for the whole body. |
+| `u32 NAME` | A number the map sets to hand an index to a procedure. |
+| `declared name R reset A, B` | Where a tool declared with `declare` takes its name, and the registers it sets back after. |
+| `classify NAME [of SOURCE] { … }` | A table of choices that says who runs a tool. |
+| `proc NAME { … }` | Operations written once and used with `do NAME`. |
+| `when NAME = CONDITION` | A condition written once and used by its name. |
+
+The kinds of register:
+
+| Kind | Holds |
+|---|---|
+| `counter` | A count that only grows, until set back. |
+| `flag` | Yes or no. |
+| `text` | A short text. Pieces written to it are joined; what does not fit its bytes is cut, and it says so. |
+| `slot` | A text with four states: `absent` until written, `one` once written with a string that fits, `cut` when that string did not fit, and `unclear` once written twice, or written with anything but a string. |
+| `index` | A number of the document that fits in 32 bits, or nothing. |
+| `bits` | 64 bits, one for each call under way. |
+
+A `slot` is how a map reads a field that decides what a request may do, such as the `type` of a
+tool. `{"type":"custom","type":"web_search_20250305"}` makes the slot `unclear`, and an unclear
+slot matches no arm of a table but `else`, which must say `unknown`. A map cannot be written that
+lets a duplicate key, a number in place of a string or a cut text pass as a known kind.
+
+## Rules
+
+```text
+on EVENTS PATH [, PATH …] [if CONDITION] { OPERATIONS }
+```
+
+The events are `begin` and `end` of an object or an array, `string` (each piece of a string, as it
+arrives), `number`, `bool` and `null`. A path is the keys from the root to the value, with the
+levels of arrays left out: in `{"tools":[{"type":"x"}]}` the string `x` is at `tools.type`.
+
+| In a path | Matches |
+|---|---|
+| `usage.input_tokens` | Those keys, in that order. |
+| `(content_block\|content).type` | Either key at that place. |
+| `tools.*` | Any key at that place. |
+| `^type` | From the root, with the envelope not taken off. |
+
+For each value the rules of the side are tried in order, and the first whose event, path and
+condition match runs. `on raw { … }` runs for each piece of a value taken whole with `capture`,
+`on document end { … }` after a document was read whole, and `on body end { … }` once the body
+ended.
+
+## Conditions
+
+`and`, `or`, `not` and parentheses join these:
+
+| Condition | Holds when |
+|---|---|
+| `object`, `array` | The container that begins or ends is one. |
+| `last`, `empty` | The piece of the string is its last, or is empty. |
+| `cut` | Inside `whole`: the string did not fit. |
+| `wrapped` | The path starts with the envelope. |
+| `key` | The text of the key was short enough to keep (48 bytes). |
+| `at(N)` | The value is inside an array that N keys after the envelope lead to. `at_root(N)` counts from the root. |
+| `R` | A flag is set, a text or a slot was written, a counter is not 0, an index is present. |
+| `R.set`, `R.cut` | A text was written, or was cut. |
+| `R absent` (`one`, `cut`, `unclear`) | The slot is in that state. |
+| `R == "a" "b"`, `text == …`, `key == …` | The text is one of them. A text that was cut equals none. |
+| `starts`, `ends`, `versioned` | It starts or ends with one of them, or is one of them followed by digits only. |
+| `contains_ci`, `starts_ci`, `ends_ci`, `basename_starts_ci` | The same in any case; the last reads the part after the last `/`. |
+| `R == text` | The text register holds exactly the string read whole. |
+| `R[INDEX]` | The bit of that index is set. |
+| `under PATH` | The path from the root starts with that path. |
+
+## Operations
+
+| Operation | Does |
+|---|---|
+| `whole { … }` | Keeps the string's pieces in the scratch, and runs its operations once the last piece came, with the string as `text`. |
+| `add R VALUE` | Adds text to a text register (`piece`, `text`, `key`, a string or a register), or a number to a counter (`len`, `count`, a number or a counter). |
+| `set R`, `unset R`, `set R = VALUE` | Sets a flag, a text, a counter, a `u32`, or an index from the number read (`count`). `set open[i]` and `unset open[i]` set and clear a bit. |
+| `reset A, B` | Sets registers back. |
+| `take S`, `other S`, `mark S` | Writes a slot: the value read (a string's piece, or any other value as no string), a value that is no string, or one write with no text. |
+| `capture` | On `begin`: the value's bytes, as written, go to `on raw`. |
+| `fact …`, `account …` | Writes a fact, or a line of the program's account (`../../facts.zig`). A fact of `text` that was cut is followed by `cut=` and its name. |
+| `declare RUNNER KIND` | Writes a `tool_declared` fact and counts the tool: `program`, `provider`, `unknown`, or a table's answer. |
+| `if … { } else if … { } else { }` | Runs one of them. |
+| `do NAME` | Runs a procedure declared before. |
+
+An index is a list tried in turn: `output_index or at_root(1) or 0` takes the index read, else the
+element of the array under the first key, else 0. The last one must always be present.
+
+## Tables of choices
+
+```text
+classify tool_kind of tool.kind {
+  absent -> program
+  == "custom" -> program
+  versioned "bash_" "text_editor_" "computer_" "memory_" -> program
+  starts "web_search_" "web_fetch_" "code_execution_" -> provider
+  else -> unknown
+}
+```
+
+The arms are tried in order. An arm with a match holds only when the slot is `one`. The last arm is
+`else -> unknown`; a table without it is refused when the map is compiled.
+
+## Bounds
+
+A map is refused when it is compiled if it breaks one of these:
+
+- at most 127 keys, and 2048 bytes of text registers on each side;
+- no loop: every jump goes forward, a procedure or a condition names only those declared before
+  it, and a table names only tables before it;
+- one value read costs at most 256 steps: every rule tried for it and the longest body run whole;
+- every register, key, string and table it names exists, and is of the kind it is used as.
+
+A stream read with a map holds the same fixed state whatever it reads: about 3 KiB of registers and
+text, beside the walker of the JSON reader. Nothing is allocated while it reads.

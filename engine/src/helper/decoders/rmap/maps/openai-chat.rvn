@@ -1,0 +1,218 @@
+# OpenAI's Chat Completions: a request to a path ending in /chat/completions, and its reply as
+# one JSON document or as a stream of chunks.
+#
+# In a stream a tool call comes in pieces: its first piece carries its id and name, each later one
+# a few more bytes of its arguments, tied to the call by its `index`. Several calls can be under
+# way at once. Each piece is passed on with its call's index as it comes, and the calls end when
+# the choice gives its finish reason.
+
+reading openai-chat
+route ends "/chat/completions"
+framing json, events, messages
+
+request {
+  scratch 256
+  twice model, stream, reasoning_effort, service_tier, messages, tools, max_tokens,
+    max_completion_tokens, web_search_options, plugins
+
+  doc counter messages
+  doc text role 16
+  doc text id 128
+  doc counter bytes
+  doc slot tool.kind 64
+  doc text tool.name 128
+  declared name tool.name reset tool.kind, tool.name
+
+  classify tool_kind of tool.kind {
+    == "function" "custom" -> program
+    else -> unknown
+  }
+  classify plugin of tool.kind {
+    == "web" -> provider
+    else -> unknown
+  }
+
+  on begin tools if object and at(1) { reset tool.kind, tool.name }
+  on begin tools if at(1) or object { declare unknown "" }
+  on end tools if object and at(1) { declare tool_kind tool.kind }
+  on string tools if last { declare unknown "" }
+  on number bool tools { declare unknown "" }
+  on null tools if at(1) { declare unknown "" }
+  on string begin number bool null tools.type { take tool.kind }
+  on string tools.function.name, tools.name { add tool.name piece }
+
+  on begin plugins if object and at(1) { reset tool.kind, tool.name }
+  on begin plugins if at(1) or object { declare unknown "plugin" }
+  on end plugins if object and at(1) { declare plugin "plugin" }
+  on string plugins if last { declare unknown "plugin" }
+  on number bool plugins { declare unknown "plugin" }
+  on null plugins if at(1) { declare unknown "plugin" }
+  on string plugins.id { take tool.kind  add tool.name piece }
+  on begin number bool null plugins.id { take tool.kind }
+
+  # Any value but `null` asks the provider to search the web for the model.
+  on begin number bool web_search_options { declare provider "web_search_options" }
+  on string web_search_options if last { declare provider "web_search_options" }
+
+  on begin messages if object and at(1) {
+    add messages 1
+    reset role, id, bytes
+  }
+  on begin messages.content { capture }
+  on end messages if object and at(1) {
+    if role == "tool" { account tool_result id=id bytes=bytes cut=id.cut }
+  }
+
+  on string model {
+    whole {
+      fact model_asked text
+      if cut { declare unknown "model" }
+      else if text contains_ci "-search" or text ends_ci ":online" or text basename_starts_ci "sonar" {
+        declare provider "search_model"
+      }
+    }
+  }
+  on string reasoning_effort { whole { fact effort text } }
+  on string service_tier { whole { fact speed text } }
+  on string prompt_cache_key { whole { account client_tag text } }
+  on string messages.role { add role piece }
+  on string messages.tool_call_id { add id piece }
+  on string messages.content { add bytes len }
+  on number max_completion_tokens, max_tokens { fact max_output count }
+  on bool stream { fact stream value }
+
+  on raw { add bytes len }
+  on document end {
+    account messages messages
+    fact tools declared
+  }
+}
+
+reply {
+  scratch 160
+  twice model, id, usage, choices, tool_calls, function, custom, name, arguments, input,
+    finish_reason, prompt_tokens, completion_tokens
+
+  # Of the tool call element being read: its index, id, name and type, and whether its name or
+  # input sit under `custom`.
+  body index call_index
+  body text call_id 128
+  body text call_name 128
+  body text call_kind 32
+  body flag call_custom
+  body flag told
+  # The kind told: its type, or the kind its name and input sit under.
+  body text said_kind 32
+  # What was already said, so that a stream says it once.
+  body text said_id 128
+  body text said_model 128
+  body text said_tier 32
+  body bits open
+  u32 i
+
+  classify call of call_kind {
+    absent -> program
+    == "function" "custom" -> program
+    else -> unknown
+  }
+
+  proc tell {
+    if not told {
+      set told
+      set open[i]
+      if call_kind.set { set said_kind = call_kind }
+      else if call_custom { set said_kind = "custom" }
+      else { set said_kind = "function" }
+      fact tool_call index=i kind=said_kind id=call_id name=call_name runs=call
+        cut=call_id.cut or call_name.cut or call_kind.cut
+    }
+  }
+
+  on begin choices.(message|delta).tool_calls if object {
+    reset call_index, call_id, call_name, call_kind, call_custom, told
+  }
+  # The piece that names the call tells it, even with no arguments yet; a whole message ends
+  # its calls.
+  on end choices.message.tool_calls if object {
+    if call_id.set or call_name.set {
+      set i = call_index or at(3) or 0
+      do tell
+    }
+    fact tool_call_end each open
+  }
+  on end choices.delta.tool_calls if object {
+    if call_id.set or call_name.set {
+      set i = call_index or at(3) or 0
+      do tell
+    }
+  }
+  on string choices.(message|delta).tool_calls.id { add call_id piece }
+  on string choices.(message|delta).tool_calls.type { add call_kind piece }
+  on string choices.(message|delta).tool_calls.function.name { add call_name piece }
+  on string choices.(message|delta).tool_calls.custom.name {
+    set call_custom
+    add call_name piece
+  }
+  on string choices.(message|delta).tool_calls.function.arguments {
+    if call_id.set or call_name.set {
+      set i = call_index or at(3) or 0
+      do tell
+    }
+    if not empty {
+      set i = call_index or at(3) or 0
+      fact tool_input i piece
+    }
+  }
+  on string choices.(message|delta).tool_calls.custom.input {
+    set call_custom
+    if call_id.set or call_name.set {
+      set i = call_index or at(3) or 0
+      do tell
+    }
+    if not empty {
+      set i = call_index or at(3) or 0
+      fact tool_input i piece
+    }
+  }
+  on number choices.(message|delta).tool_calls.index { set call_index = count }
+
+  on string id {
+    whole {
+      if not said_id == text {
+        set said_id = text
+        fact reply_id text
+      }
+    }
+  }
+  on string model {
+    whole {
+      if not said_model == text {
+        set said_model = text
+        fact model_answered text
+      }
+    }
+  }
+  on string service_tier {
+    whole {
+      if not said_tier == text {
+        set said_tier = text
+        fact tier_answered text
+      }
+    }
+  }
+  on string choices.finish_reason {
+    whole {
+      fact tool_call_end each open
+      fact stop text
+    }
+  }
+  on string error.(type|code) { whole { fact failure text } }
+
+  on number usage.prompt_tokens { fact tokens input count }
+  on number usage.completion_tokens { fact tokens output count }
+  on number usage.total_tokens { fact tokens total count }
+  on number usage.prompt_tokens_details.cached_tokens { fact tokens cache_read count }
+  on number usage.completion_tokens_details.reasoning_tokens { fact tokens reasoning count }
+
+  on body end { fact tool_call_end each open }
+}
