@@ -68,6 +68,8 @@ final class FakeEngine: @unchecked Sendable {
     struct Running {
         let kind: OperationKind
         let computer: UInt64?
+        /// The host a read or unread turns reading on or off for.
+        var host: String? = nil
         /// A change of policy that widens what the computer may reach or read: an allow, a
         /// read, or a mode that opens it further.
         var widening = false
@@ -620,15 +622,16 @@ final class FakeEngine: @unchecked Sendable {
 
     /// Starts an operation: its row, and the computer it holds.
     private func start(
-        _ kind: OperationKind, computer: UInt64?, holds: Bool, first: [(RavineEventKind, [String: Any])] = [],
-        after: [(RavineEventKind, [String: Any])] = [], widening: Bool = false,
+        _ kind: OperationKind, computer: UInt64?, holds: Bool, host: String? = nil,
+        first: [(RavineEventKind, [String: Any])] = [], after: [(RavineEventKind, [String: Any])] = [],
+        widening: Bool = false,
         finish: @escaping (FakeEngine, OperationOutcome) -> [(RavineEventKind, [String: Any])]
     ) -> UInt64 {
         let op = id()
         startedKinds.append(kind)
         state.operations.append(.init(id: op, computer: computer, kind: kind))
         if holds, let computer, let i = index(computer) { state.computers[i].op = op }
-        running[op] = Running(kind: kind, computer: computer, widening: widening, finish: finish)
+        running[op] = Running(kind: kind, computer: computer, host: host, widening: widening, finish: finish)
         let started: (RavineEventKind, [String: Any]) = (.operationStarted, [
             "op": op, "computer": Wire.null(computer), "kind": kind.rawValue, "holds_computer": holds,
         ])
@@ -729,6 +732,11 @@ final class FakeEngine: @unchecked Sendable {
         running.values.contains { $0.widening && $0.computer == c }
     }
 
+    /// Whether `host` is being read or unread on `c` (`pendingReadHost` in the core).
+    private func readingUnderWay(_ c: UInt64, _ host: String) -> Bool {
+        running.values.contains { ($0.kind == .readHost || $0.kind == .unreadHost) && $0.computer == c && $0.host == host }
+    }
+
     /// Whether going from mode `from` to `to` reaches less.
     private static func narrows(_ from: NetworkMode, _ to: NetworkMode) -> Bool {
         switch (from, to) {
@@ -778,9 +786,10 @@ final class FakeEngine: @unchecked Sendable {
     func readHost(_ c: UInt64, _ host: String) throws(RavineError) -> RavineAcceptedResult {
         let row = try computer(c)
         guard host.contains(".") else { throw .failed(.invalidHost, message: "") }
+        if readingUnderWay(c, host) { throw .failed(.operationUnderWay, message: "") }
         if row.readHosts.contains(host) { return RavineAcceptedResult() }
         if wideningUnderWay(c) { throw .failed(.operationUnderWay, message: "") }
-        let op = start(.readHost, computer: c, holds: false, widening: true) { e, outcome in
+        let op = start(.readHost, computer: c, holds: false, host: host, widening: true) { e, outcome in
             guard outcome == .done, let i = e.index(c), !e.state.computers[i].readHosts.contains(host) else { return [] }
             e.state.computers[i].readHosts.append(host)
             return [(.hostRead, ["computer": c, "host": host])]
@@ -792,9 +801,10 @@ final class FakeEngine: @unchecked Sendable {
     /// `host_unread` is written when it is called; the operation's end changes nothing more.
     func unreadHost(_ c: UInt64, _ host: String) throws(RavineError) -> RavineAcceptedResult {
         let row = try computer(c)
+        if readingUnderWay(c, host) { throw .failed(.operationUnderWay, message: "") }
         guard let at = row.readHosts.firstIndex(of: host), let i = index(c) else { return RavineAcceptedResult() }
         state.computers[i].readHosts.remove(at: at)
-        let op = start(.unreadHost, computer: c, holds: false, first: [(.hostUnread, ["computer": c, "host": host])]) { _, _ in [] }
+        let op = start(.unreadHost, computer: c, holds: false, host: host, first: [(.hostUnread, ["computer": c, "host": host])]) { _, _ in [] }
         return RavineAcceptedResult(op: op, computer: c)
     }
 
@@ -824,6 +834,10 @@ final class FakeEngine: @unchecked Sendable {
         }
         if state.attachments.contains(where: { $0.computer == c && ($0.secret == s || $0.envVar == env) }) {
             throw .failed(.invalidInput, message: "")
+        }
+        // As the core: attaches under way count against the table, so their end always has room.
+        if state.attachments.count + running.values.filter({ $0.kind == .attachSecret }).count >= AttachNeeds.attachmentsMax {
+            throw .failed(.tableFull, message: "")
         }
         let op = start(.attachSecret, computer: c, holds: false) { e, outcome in
             guard outcome == .done, e.index(c) != nil, e.state.secrets.contains(where: { $0.id == s }) else { return [] }

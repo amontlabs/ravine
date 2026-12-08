@@ -443,6 +443,30 @@ import Testing
         await h.stop()
     }
 
+    /// As the core (`pendingReadHost`): while a host is being read or unread on a computer,
+    /// reading or unreading that same host there is refused; another host is not held by it.
+    @Test func aHostBeingReadOrUnreadTakesNoOtherReadingChange() async throws {
+        let (h, c, client) = try await setup()
+        h.engine.autoFinish = true
+        _ = try client.networkReadHost(computer: c, host: "a.example")
+        h.engine.autoFinish = false
+
+        #expect(try client.networkUnreadHost(computer: c, host: "a.example").op != nil)
+        #expect(refused { () throws(RavineError) in try client.networkReadHost(computer: c, host: "a.example") })
+        #expect(try client.networkReadHost(computer: c, host: "b.example").op != nil)
+        #expect(refused { () throws(RavineError) in try client.networkUnreadHost(computer: c, host: "b.example") })
+
+        h.engine.finishAll()
+        #expect(row(h, c)?.readHosts == ["b.example"])
+        #expect(try client.networkReadHost(computer: c, host: "a.example").op != nil)
+        h.engine.finishAll()
+        #expect(try client.networkUnreadHost(computer: c, host: "b.example").op != nil)
+        h.engine.finishAll()
+        #expect(row(h, c)?.readHosts == ["a.example"])
+        client.close()
+        await h.stop()
+    }
+
     /// While one widening of a computer's policy is under way, another is refused; a narrowing
     /// never is.
     @Test func aSecondWideningWaitsAndNarrowingsNever() async throws {
