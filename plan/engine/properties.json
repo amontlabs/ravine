@@ -50,6 +50,10 @@
     "kind": "safety",
     "check": [
       "hostile test"
+    ],
+    "at": [
+      "engine/src/helper/daemon/gvproxy.zig",
+      "vm/gvproxy/verify-patches.sh"
     ]
   }
 ]
