@@ -3,6 +3,7 @@ import RavineClient
 import Testing
 
 @testable import RavineAppCore
+@testable import RavineAppUI
 
 // Parametric Swift UI-to-engine contract parity tests (`feature-contracts-and-scenarios`).
 //
@@ -68,7 +69,7 @@ import Testing
         }
     }
 
-    @Test func epistemicClassifierQuarantinesKnownDiskGapAndSilenceMisclassification() {
+    @Test func epistemicClassifierMarksGapDiskGapAndSilenceAsGaps() {
         let h = Wire.historyHex(7)
         let diskGap = Wire.recordLine(
             seq: 1, history: h, eventSeq: 1, computer: 1, timeNs: 1_764_000_000_000_000_001,
@@ -79,16 +80,78 @@ import Testing
         let realGap = Wire.recordLine(
             seq: 3, history: h, eventSeq: 3, computer: 1, timeNs: 1_764_000_000_000_000_003,
             kind: "gap", is: "fact", fields: ["dropped": 4], outside: "record")
+        let reportDiskGap = Wire.recordLine(
+            seq: 4, history: h, eventSeq: 4, computer: 1, timeNs: 1_764_000_000_000_000_004,
+            kind: "disk_gap", is: "report", fields: ["reason": "spoofed"], outside: "probe")
 
-        // Contrast: `kind: "gap"` IS classified as `.gap`.
+        // All three outside gap kinds classify as `.gap` (B9 fixed); reports stay `.report`.
         #expect(EpistemicClassifier.classify(recordLine: realGap) == .gap)
+        #expect(EpistemicClassifier.classify(recordLine: diskGap) == .gap)
+        #expect(EpistemicClassifier.classify(recordLine: silence) == .gap)
+        #expect(EpistemicClassifier.classify(recordLine: reportDiskGap) == .report)
+    }
 
-        // Audited Bug B9 (`research/2026-12-08-mvp-contract-audit/README.md`):
-        // `EpistemicClassifier` currently only checks `kind == "gap"`, so `disk_gap` and `silence`
-        // emitted by the helper are currently misclassified as `.fact`.
-        // Self-expiring quarantine: once B9 is fixed, these two lines fail to force flipping them to `.gap`.
-        #expect(EpistemicClassifier.classify(recordLine: diskGap) == .fact)
-        #expect(EpistemicClassifier.classify(recordLine: silence) == .fact)
+    @Test func trafficLensParsesRealBoundaryOneFactPerLineModelAndToolCalls() {
+        let h = Wire.historyHex(9)
+        let lines: [PresentedRecordLine] = [
+            Wire.recordLine(
+                seq: 1, history: h, eventSeq: 1, computer: 1, timeNs: 1_764_000_000_000_000_001,
+                kind: "model_call", is: "fact",
+                fields: ["request": 1, "side": "request", "host": "api.anthropic.com", "fact": "model_asked=\"claude-sonnet-4\""],
+                outside: "boundary"),
+            Wire.recordLine(
+                seq: 2, history: h, eventSeq: 2, computer: 1, timeNs: 1_764_000_000_000_000_002,
+                kind: "model_call", is: "fact",
+                fields: ["request": 1, "side": "reply", "fact": "tokens.input=1500"],
+                outside: "boundary"),
+            Wire.recordLine(
+                seq: 3, history: h, eventSeq: 3, computer: 1, timeNs: 1_764_000_000_000_000_003,
+                kind: "model_call", is: "fact",
+                fields: ["request": 1, "side": "reply", "fact": "tokens.output=320"],
+                outside: "boundary"),
+            Wire.recordLine(
+                seq: 4, history: h, eventSeq: 4, computer: 1, timeNs: 1_764_000_000_000_000_004,
+                kind: "tool_call", is: "fact",
+                fields: ["request": 1, "side": "reply", "fact": "tool_call index=0 runs=client kind=\"function\" id=\"c1\" name=\"bash\""],
+                outside: "boundary"),
+        ].map(PresentedRecordLine.init)
+
+        let conversations = TrafficConversation.build(lines)
+        #expect(conversations.count == 1)
+        #expect(conversations[0].model == "claude-sonnet-4")
+        #expect(conversations[0].provider == "api.anthropic.com")
+        #expect(conversations[0].requests.count == 1)
+        #expect(conversations[0].requests[0].tokensIn == 1500)
+        #expect(conversations[0].requests[0].tokensOut == 320)
+        #expect(conversations[0].requests[0].toolLines.count == 1)
+        #expect(TrafficFactParser.tool(in: lines[3].line.fields) == "bash")
+    }
+
+    @Test func networkLensDoesNotDoubleCountMitmEndedAndClosedLines() {
+        let h = Wire.historyHex(10)
+        let lines = [
+            Wire.recordLine(
+                seq: 1, history: h, eventSeq: 1, computer: 1, timeNs: 1_764_000_000_000_000_001,
+                kind: "host_reached", is: "fact",
+                fields: ["id": 7, "host": "api.anthropic.com", "way": "ended"],
+                outside: "boundary"),
+            Wire.recordLine(
+                seq: 2, history: h, eventSeq: 2, computer: 1, timeNs: 1_764_000_000_000_000_002,
+                kind: "host_reached", is: "fact",
+                fields: ["id": 7, "host": "api.anthropic.com", "way": "closed", "bytes_out": 400, "bytes_in": 900],
+                outside: "boundary"),
+            // A connection opened before the span that only closes inside it still counts once.
+            Wire.recordLine(
+                seq: 3, history: h, eventSeq: 3, computer: 1, timeNs: 1_764_000_000_000_000_003,
+                kind: "host_reached", is: "fact",
+                fields: ["id": 4, "host": "api.anthropic.com", "way": "closed", "bytes_out": 100, "bytes_in": 200],
+                outside: "boundary"),
+        ]
+        let entries = NetworkHostTally.of(lines)
+        #expect(entries.count == 1)
+        #expect(entries[0].reaches == 2)
+        #expect(entries[0].bytesOut == 500)
+        #expect(entries[0].bytesIn == 1100)
     }
 
     @Test func plantedFaultDetectsUnclassifiedActionMismatch() {

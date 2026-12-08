@@ -221,6 +221,74 @@ struct TrafficGroup: Identifiable {
     }
 }
 
+/// Parses one-fact-per-line strings emitted by the real boundary decoder
+/// (`engine/src/helper/decoders/facts.zig`), such as `model_asked="claude-sonnet-4"`,
+/// `tokens.input=120`, `conversation="conv_1"`, or `tool_call ... name="bash"`, so TrafficLens
+/// renders real engine traffic alongside direct fixture fields (`B8`).
+enum TrafficFactParser {
+    static func stringValue(prefix: String, in fact: String) -> String? {
+        guard fact.hasPrefix(prefix) else { return nil }
+        let rest = fact.dropFirst(prefix.count)
+        if rest.first == "\"", let close = rest.dropFirst().firstIndex(of: "\"") {
+            return String(rest[rest.index(after: rest.startIndex)..<close])
+        }
+        return String(rest.prefix { !$0.isWhitespace })
+    }
+
+    static func uintValue(prefix: String, in fact: String) -> UInt64? {
+        guard fact.hasPrefix(prefix) else { return nil }
+        let digits = fact.dropFirst(prefix.count).prefix { $0.isNumber }
+        return UInt64(digits)
+    }
+
+    static func toolName(in fact: String) -> String? {
+        guard let range = fact.range(of: "name=\"") else { return nil }
+        let tail = fact[range.upperBound...]
+        guard let end = tail.firstIndex(of: "\"") else { return nil }
+        return String(tail[..<end])
+    }
+
+    static func conversation(in fields: [String: JSONValue]) -> String? {
+        if let direct = TrafficGroup.conversationKeys.lazy.compactMap({ fields[$0].map(WorkspaceRecordText.scalar) }).first {
+            return direct
+        }
+        guard let fact = fields["fact"]?.stringValue else { return nil }
+        return stringValue(prefix: "conversation=", in: fact)
+            ?? stringValue(prefix: "reply_id=", in: fact)
+    }
+
+    static func model(in fields: [String: JSONValue]) -> String? {
+        if let m = fields["model"]?.stringValue { return m }
+        guard let fact = fields["fact"]?.stringValue else { return nil }
+        return stringValue(prefix: "model_asked=", in: fact)
+            ?? stringValue(prefix: "model_answered=", in: fact)
+    }
+
+    static func provider(in fields: [String: JSONValue]) -> String? {
+        fields["provider"]?.stringValue ?? fields["host"]?.stringValue
+    }
+
+    static func tokensIn(in fields: [String: JSONValue]) -> UInt64? {
+        if let direct = fields["tokens_in"]?.uint64Value { return direct }
+        guard let fact = fields["fact"]?.stringValue else { return nil }
+        return uintValue(prefix: "tokens.input=", in: fact)
+            ?? uintValue(prefix: "tokens.in=", in: fact)
+    }
+
+    static func tokensOut(in fields: [String: JSONValue]) -> UInt64? {
+        if let direct = fields["tokens_out"]?.uint64Value { return direct }
+        guard let fact = fields["fact"]?.stringValue else { return nil }
+        return uintValue(prefix: "tokens.output=", in: fact)
+            ?? uintValue(prefix: "tokens.out=", in: fact)
+    }
+
+    static func tool(in fields: [String: JSONValue]) -> String? {
+        if let direct = fields["tool"]?.stringValue { return direct }
+        guard let fact = fields["fact"]?.stringValue else { return nil }
+        return toolName(in: fact)
+    }
+}
+
 /// One request within a conversation (`model_call` request/reply pair + its `tool_call` lines).
 struct TrafficRequestEntry: Identifiable {
     let id: String
@@ -233,6 +301,10 @@ struct TrafficRequestEntry: Identifiable {
     var toolRequestCount: Int
     var lines: [PresentedRecordLine]
     var newestOrder: Int
+    var model: String? = nil
+    var provider: String? = nil
+    var tokensIn: UInt64? = nil
+    var tokensOut: UInt64? = nil
 }
 
 /// One conversation segment in the Traffic lens, holding its requests newest-first.
@@ -262,9 +334,7 @@ struct TrafficConversation: Identifiable {
         for (index, presented) in calls.enumerated() {
             let line = presented.line
             let f = line.fields
-            let convName = TrafficGroup.conversationKeys.lazy
-                .compactMap { f[$0].map(WorkspaceRecordText.scalar) }
-                .first ?? "—"
+            let convName = TrafficFactParser.conversation(in: f) ?? "—"
             let convKey = "\(line.computer)|\(convName)"
             if convs[convKey] == nil {
                 convOrder.append(convKey)
@@ -296,10 +366,18 @@ struct TrafficConversation: Identifiable {
 
             if line.kind == .modelCall {
                 let side = f["side"]?.stringValue ?? ""
+                if let m = TrafficFactParser.model(in: f) {
+                    conv.model = m
+                    entry.model = m
+                }
+                if let p = TrafficFactParser.provider(in: f) {
+                    conv.provider = p
+                    entry.provider = p
+                }
+                if let ti = TrafficFactParser.tokensIn(in: f) { entry.tokensIn = ti }
+                if let to = TrafficFactParser.tokensOut(in: f) { entry.tokensOut = to }
                 if side == "request" || (side.isEmpty && f["status"] == nil) {
                     entry.reqLine = presented
-                    if let m = f["model"]?.stringValue { conv.model = m }
-                    if let p = f["provider"]?.stringValue { conv.provider = p }
                 } else {
                     entry.repLine = presented
                 }
@@ -595,8 +673,8 @@ private struct TrafficRequestInspector: View {
                 let f = rq.line.fields
                 VStack(alignment: .leading, spacing: 5) {
                     seqLinkRow("seq", seq: rq.line.seq)
-                    kvRow("provider", f["provider"]?.stringValue ?? "—")
-                    kvRow("model", f["model"]?.stringValue ?? "—")
+                    kvRow("provider", request.provider ?? f["provider"]?.stringValue ?? "—")
+                    kvRow("model", request.model ?? f["model"]?.stringValue ?? "—")
                     kvRow("↑ out", f["bytes_out"]?.uint64Value.map(WorkbenchFormat.bytes) ?? "—")
                     kvRow("time", RecorderModel.clock(ns: rq.line.timeNs), help: rq.line.timeString)
                 }
@@ -614,8 +692,8 @@ private struct TrafficRequestInspector: View {
                 VStack(alignment: .leading, spacing: 5) {
                     seqLinkRow("seq", seq: rp.line.seq)
                     kvRow("status", f["status"].map(WorkspaceRecordText.scalar) ?? "—")
-                    kvRow("tokens in", f["tokens_in"]?.uint64Value.map(WorkbenchFormat.number) ?? "—")
-                    kvRow("tokens out", f["tokens_out"]?.uint64Value.map(WorkbenchFormat.number) ?? "—")
+                    kvRow("tokens in", (request.tokensIn ?? f["tokens_in"]?.uint64Value).map(WorkbenchFormat.number) ?? "—")
+                    kvRow("tokens out", (request.tokensOut ?? f["tokens_out"]?.uint64Value).map(WorkbenchFormat.number) ?? "—")
                     kvRow("took", (f["ms"]?.uint64Value ?? f["duration_ms"]?.uint64Value).map(WorkbenchFormat.durationMs) ?? "—")
                 }
             } else {
@@ -647,7 +725,7 @@ private struct TrafficRequestInspector: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(recentCalls) { other in
                         let f = other.line.fields
-                        let tool = f["tool"]?.stringValue ?? "tool"
+                        let tool = TrafficFactParser.tool(in: f) ?? "tool"
                         let side = f["side"]?.stringValue ?? ""
                         let target = f["command"]?.stringValue ?? f["path"]?.stringValue ?? ""
                         let detail: String = if side == "reply" || f["exit"] != nil {
