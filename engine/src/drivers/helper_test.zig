@@ -11,6 +11,7 @@ const storage = @import("storage");
 const signin = @import("signin");
 const driver_mod = @import("driver.zig");
 const helper = @import("helper.zig");
+const base_image = @import("base_image.zig");
 
 const core = engine.core;
 const api = engine.api;
@@ -1629,4 +1630,92 @@ test "a fork gets its source's SSH key and no pinned host key: it makes its own 
     try testing.expectEqual(@as(u32, 0o600), (try sys.stat(id_path)).mode & 0o777);
     var kh_buf: sys.PathBuf = undefined;
     try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 2, "known_hosts")));
+}
+
+test "setup with auto_prepare_base_image downloads, preps offline, clones disk, and pins SSH keys" {
+    const tf = base_image.test_fixtures;
+    const ext4_bytes = try tf.makeExt4(testing.allocator);
+    defer testing.allocator.free(ext4_bytes);
+    const qcow2_bytes = try tf.wrapQcow2(testing.allocator, ext4_bytes);
+    defer testing.allocator.free(qcow2_bytes);
+    const qcow_hex = tf.sha256(qcow2_bytes);
+
+    const srv = try tf.LocalHttp.start(qcow2_bytes);
+    defer srv.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/ubuntu.img", .{srv.port});
+
+    var base_tmp = try Tmp.make();
+    defer base_tmp.remove();
+    var base_disk_buf: sys.PathBuf = undefined;
+    const base_disk = try sys.pathZ(&base_disk_buf, "{s}/base/disk.raw", .{base_tmp.path()});
+
+    var fake_prep: tf.FakePrep = .{ .gpa = testing.allocator };
+    var b: Bench = undefined;
+    try b.make(.{
+        .base_disk_path = base_disk,
+        .kernel_path = "/fake/Image",
+        .auto_prepare_base_image = true,
+        .base_image_spec = base_image.ImageSpec{
+            .primary_url = url,
+            .mirror_url = null,
+            .sha256_hex = &qcow_hex,
+            .expected_bytes = qcow2_bytes.len,
+            .prepared_disk_bytes = ext4_bytes.len,
+            .allow_http_loopback = true,
+        },
+        .base_prep_runner = fake_prep.runner(),
+    });
+    defer b.deinit();
+
+    try b.setUp(9, "first", .limited);
+    try testing.expectEqual(@as(u32, 1), srv.hits.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), fake_prep.spawns.load(.acquire));
+    try testing.expect(exists(base_disk));
+
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 9);
+    var disk_buf: sys.PathBuf = undefined;
+    try testing.expect(exists(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir})));
+
+    var id_buf: sys.PathBuf = undefined;
+    const id_text = try readAll(try sshFile(&id_buf, b.tmp.path(), 9, "id_ed25519"));
+    defer testing.allocator.free(id_text);
+    try testing.expect(std.mem.startsWith(u8, id_text, "-----BEGIN OPENSSH PRIVATE KEY-----\n"));
+
+    var kh_buf: sys.PathBuf = undefined;
+    const kh_text = try readAll(try sshFile(&kh_buf, b.tmp.path(), 9, "known_hosts"));
+    defer testing.allocator.free(kh_text);
+    try testing.expect(std.mem.startsWith(u8, kh_text, "ravine-9 ssh-ed25519 "));
+}
+
+test "setup with auto_prepare_base_image reports offline status when unreachable" {
+    var base_tmp = try Tmp.make();
+    defer base_tmp.remove();
+    var base_disk_buf: sys.PathBuf = undefined;
+    const base_disk = try sys.pathZ(&base_disk_buf, "{s}/base/disk.raw", .{base_tmp.path()});
+
+    var b: Bench = undefined;
+    try b.make(.{
+        .base_disk_path = base_disk,
+        .kernel_path = "/fake/Image",
+        .auto_prepare_base_image = true,
+        .base_image_spec = base_image.ImageSpec{
+            .primary_url = "http://127.0.0.1:1/ubuntu.img",
+            .mirror_url = null,
+            .expected_bytes = 943_232_000,
+            .allow_http_loopback = true,
+        },
+    });
+    defer b.deinit();
+
+    try b.world.computer(4, "offline", .setting_up, .open, 0);
+    try testing.expectEqual(failed, try b.run(.{ .setup_computer = .{ .computer = cid(4), .name = try api.ComputerName.init("offline"), .network_mode = .open } }));
+    try testing.expect(!exists(base_disk));
+
+    var status_buf: sys.PathBuf = undefined;
+    const status_text = try readAll(try sys.pathZ(&status_buf, "{s}/base/status.json", .{base_tmp.path()}));
+    defer testing.allocator.free(status_text);
+    try testing.expect(holds(status_text, "\"state\":\"offline\""));
+    try testing.expect(holds(status_text, "943 MB"));
 }

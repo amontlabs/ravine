@@ -36,6 +36,7 @@ const storage = @import("storage");
 const ssh = @import("ssh");
 const signin = @import("signin");
 const driver_mod = @import("driver.zig");
+const base_image = @import("base_image.zig");
 
 const core = engine.core;
 const api = engine.api;
@@ -76,6 +77,15 @@ pub const Config = struct {
     kernel_path: []const u8 = "",
     /// The disk every computer set up from nothing starts from.
     base_disk_path: []const u8,
+    /// When true and `base_disk_path` is absent during setup, download and prepare the pinned
+    /// Ubuntu arm64 base image offline (`base_image.ensureReady`). Defaults to false so tests
+    /// passing a nonexistent base path continue to fail fast without touching the network.
+    auto_prepare_base_image: bool = false,
+    /// Optional image specification override when `auto_prepare_base_image` is true; null uses
+    /// the pinned default plus any `RAVINE_BASE_IMAGE_*` environment overrides.
+    base_image_spec: ?base_image.ImageSpec = null,
+    /// Optional offline prep helper runner override for tests.
+    base_prep_runner: ?base_image.PrepRunner = null,
     launch_mode: LaunchMode = .direct,
     /// The program launchd jobs are asked through.
     launchctl_path: []const u8 = launchd.launchctl,
@@ -616,7 +626,7 @@ pub const HelperDriver = struct {
     fn run(self: *HelperDriver, client: *control.Client, job: *Job) Stopping!Outcome {
         const row = &job.row;
         return switch (row.effect) {
-            .setup_computer => |*e| self.setup(job, e),
+            .setup_computer => |*e| try self.setup(job, e),
             .start_computer => |e| self.startComputer(client, job, e),
             .stop_computer => |e| self.stopComputer(client, @backingInt(e.computer), row.id),
             .pause_computer => |e| self.simple(client, @backingInt(e.computer), .pause),
@@ -725,7 +735,7 @@ pub const HelperDriver = struct {
 
     // --- setup and drop
 
-    fn setup(self: *HelperDriver, job: *Job, e: *const core.effects.SetupComputer) Outcome {
+    fn setup(self: *HelperDriver, job: *Job, e: *const core.effects.SetupComputer) Stopping!Outcome {
         const id: u64 = @backingInt(e.computer);
         const m = self.stripe(id);
         m.lock();
@@ -738,6 +748,29 @@ pub const HelperDriver = struct {
         if (!exists(disk)) {
             var base_buf: sys.PathBuf = undefined;
             const base = sys.pathZ(&base_buf, "{s}", .{self.config.base_disk_path}) catch return failed;
+            if (!exists(base) and self.config.auto_prepare_base_image) {
+                base_image.ensureReady(self.gpa, .{
+                    .base_disk_path = self.config.base_disk_path,
+                    .helper_bin = self.config.helper_bin,
+                    .kernel_path = self.config.kernel_path,
+                    .libkrun_path = self.config.libkrun_path,
+                    .spec = self.config.base_image_spec orelse .{},
+                    .read_env_overrides = self.config.base_image_spec == null,
+                    .stopping = &self.stopping,
+                    .prep_runner = self.config.base_prep_runner,
+                }) catch |err| switch (err) {
+                    error.NoSpace => return .{ .failed = .disk_too_small },
+                    error.Cancelled => return error.Stopping,
+                    error.Offline,
+                    error.ChecksumMismatch,
+                    error.ImageRefused,
+                    error.PrepFailed,
+                    error.RuntimeMissing,
+                    error.IoFailed,
+                    error.OutOfMemory,
+                    => return failed,
+                };
+            }
             var tmp_buf: sys.PathBuf = undefined;
             const tmp = sys.pathZ(&tmp_buf, "{s}/disk.raw.tmp", .{dir}) catch return failed;
             cloneFile(base, tmp) catch |err| return switch (err) {

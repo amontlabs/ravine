@@ -67,7 +67,7 @@ const modules = [_]Mod{
     .{ .name = "helper_adapters", .root = "src/helper/adapters/adapters.zig", .imports = &.{ "decoders", "boundary", "helper_daemon", "matcher", "storage", "io" }, .tiny = false, .step = "test-helper-adapters", .about = "The helper's adapters: decoders for the boundary, report rings and the observer into the matcher, and the write hook over the delta store" },
     // `ravine-helper`'s runs: the prep boot, a computer's managed helper, the control socket served
     // to every connection, and the process's own path, libkrun, signals and pty.
-    .{ .name = "helper_runner", .root = "src/helper/runner.zig", .imports = &.{ "io", "helper_daemon", "helper_adapters", "boundary", "decoders", "storage", "matcher", "signin" }, .tiny = false, .step = "test-helper-runner", .about = "ravine-helper's runs: the prep boot, the managed helper against a stand-in libkrun, its control socket, boundary, storage and gvproxy" },
+    .{ .name = "helper_runner", .root = "src/helper/runner.zig", .imports = &.{ "io", "helper_daemon", "helper_adapters", "boundary", "decoders", "storage", "matcher", "signin", "ssh" }, .tiny = false, .step = "test-helper-runner", .about = "ravine-helper's runs: the prep boot, the managed helper against a stand-in libkrun, its control socket, boundary, storage and gvproxy" },
     // `ravine-helper`, the helper's program: its command line and its three ways of running.
     .{ .name = "main_helper", .root = "src/main_helper.zig", .imports = &.{ "io", "helper_daemon", "helper_runner" }, .tiny = false, .step = "test-main-helper", .about = "ravine-helper's command line: the guard, the prep boot and run" },
     .{ .name = "storage_sim", .root = "sim/storage_sim.zig", .imports = &.{"storage"}, .tiny = false, .step = "test-storage-sim", .about = "The storage's simulator's fixed seeds and planted faults" },
@@ -334,6 +334,9 @@ fn makeModules(
         if (m.header) mod.addImport("ravine_client_h", header);
         if (m.native) linkBoundary(b, mod, target, native, false);
         if (std.mem.eql(u8, m.name, "source_check")) mod.addOptions("paths", paths);
+        if (std.mem.eql(u8, m.name, "drivers")) {
+            mod.addAnonymousImport("guest_setup_sh", .{ .root_source_file = b.path("../vm/image/guest-setup.sh") });
+        }
         if (std.mem.eql(u8, m.name, "command")) {
             const info = b.addOptions();
             info.addOption([]const u8, "version", package.version);

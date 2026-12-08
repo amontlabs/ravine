@@ -14,6 +14,7 @@ pub const fdpass = @import("fdpass.zig");
 pub const reach = @import("reach.zig");
 pub const proxy = @import("proxy.zig");
 pub const ancestry = @import("ancestry.zig");
+pub const hostkey = @import("hostkey.zig");
 
 const std = @import("std");
 const sys = @import("io").sys;
@@ -77,4 +78,5 @@ test {
     _ = reach;
     _ = proxy;
     _ = ancestry;
+    _ = hostkey;
 }

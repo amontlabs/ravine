@@ -154,6 +154,19 @@ fn ravineBesideOf(buf: *sys.PathBuf, exe: []const u8) ?[]const u8 {
     return p;
 }
 
+/// The bundled arm64 Linux kernel at `../Resources/Image` relative to `ravine-engine` inside
+/// `Ravine.app/Contents/MacOS/`, or null when absent on disk.
+fn bundledKernel(buf: *sys.PathBuf, argv0: []const u8) ?[]const u8 {
+    var exe_buf: sys.PathBuf = undefined;
+    const exe = selfPath(&exe_buf) orelse argv0;
+    const macos_dir = std.fs.path.dirname(exe) orelse return null;
+    if (!std.fs.path.isAbsolute(macos_dir)) return null;
+    const contents_dir = std.fs.path.dirname(macos_dir) orelse return null;
+    const p = sys.pathZ(buf, "{s}/Resources/Image", .{contents_dir}) catch return null;
+    _ = sys.stat(p) catch return null;
+    return p;
+}
+
 /// The path of this program as the system names it, links resolved; null when it cannot say.
 fn selfPath(buf: *sys.PathBuf) ?[]const u8 {
     var raw: sys.PathBuf = undefined;
@@ -238,6 +251,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const user_ssh: ?[]const u8 = if (default_data.Env.process.get("HOME")) |home| sys.pathZ(&user_ssh_buf, "{s}/.ssh/config", .{home}) catch |err| switch (err) {
         error.NameTooLong => null,
     } else null;
+    var bundled_kernel_buf: sys.PathBuf = undefined;
+    const kernel_path: []const u8 = run.kernel orelse bundledKernel(&bundled_kernel_buf, argv0) orelse "";
     const helper: ?*drivers.HelperDriver = switch (run.driver) {
         .local => null,
         .helper => drivers.HelperDriver.init(gpa, .{
@@ -246,7 +261,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             .base_disk_path = run.base_disk orelse "",
             .libkrun_path = run.libkrun orelse "",
             .gvproxy_path = run.gvproxy orelse "",
-            .kernel_path = run.kernel orelse "",
+            .kernel_path = kernel_path,
+            .auto_prepare_base_image = kernel_path.len > 0,
             .launch_mode = if (run.launchd) .launchd else .direct,
             .ravine_bin = ravineBeside(&ravine_buf, argv0) orelse "/usr/local/bin/ravine",
             .user_ssh_config = user_ssh,

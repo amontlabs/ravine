@@ -22,6 +22,7 @@ pub const scrub = @import("scrub.zig");
 pub const scrub_files = @import("scrub_files.zig");
 pub const fork = @import("fork.zig");
 pub const observer = @import("observer.zig");
+pub const diskprep = @import("diskprep.zig");
 
 pub const Store = delta.Store;
 pub const Planted = delta.Planted;
@@ -59,5 +60,6 @@ test {
     _ = scrub_files;
     _ = fork;
     _ = observer;
+    _ = diskprep;
     _ = @import("fuzz_test.zig");
 }

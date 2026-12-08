@@ -1,0 +1,536 @@
+//! Pure-Zig ISO 9660 + Rock Ridge (`RRIP_1991A`) + Joliet (`%/E`) builder for cloud-init's
+//! `cidata` NoCloud seed volume (`computer-image`, `computers-linux-main-on-a-mac`), plus the
+//! `user-data` and `meta-data` generator that embeds `vm/image/guest-setup.sh`.
+//!
+//! Zero external tools (`hdiutil`, `mkisofs`, `genisoimage`, `python3`) are needed on a user's
+//! Mac. Both Rock Ridge (`NM`/`PX`) and Joliet (`UCS-2BE`) directory trees are emitted so Linux
+//! `CONFIG_ISO9660_FS=y` always sees exact lowercase `user-data` and `meta-data` filenames.
+
+const std = @import("std");
+
+/// Embedded single source of truth for the guest setup script (`vm/image/guest-setup.sh`).
+pub const guest_setup_sh = @embedFile("guest_setup_sh");
+
+pub const sector_size: usize = 2048;
+
+pub const Error = error{
+    InvalidName,
+    InvalidInput,
+    OutOfMemory,
+};
+
+pub const SeedFile = struct {
+    /// Lowercase ASCII name (e.g. `"user-data"`, `"meta-data"`), <= 30 bytes.
+    name: []const u8,
+    /// Uppercase ISO 9660 Level-1 8.3-compatible name without `;1` (e.g. `"USER_DAT"`).
+    iso_name: []const u8,
+    data: []const u8,
+};
+
+/// Builds the cloud-init `#cloud-config` `user-data` for the offline base-disk prep boot.
+///
+/// Crucially, `sshd-vsock.socket` is enabled ONLY at the end of `runcmd`, AFTER `resize_rootfs`,
+/// `guest-setup.sh`, and the `/dev/vda` whole-disk write-refusal layout verification have all
+/// succeeded. The host can therefore treat the guest's SSH host-key handshake on `ssh.sock` as
+/// proof that preparation succeeded and capture the exact host key without invoking `ssh`.
+pub fn buildPrepUserData(gpa: std.mem.Allocator, ssh_pubkey_line: []const u8) Error![]u8 {
+    const pubkey = std.mem.trim(u8, ssh_pubkey_line, " \t\r\n");
+    if (pubkey.len == 0) return error.InvalidInput;
+    for (pubkey) |ch| {
+        if (ch < 0x20 or ch > 0x7e or ch == '"' or ch == '\\') return error.InvalidInput;
+    }
+
+    const b64_len = std.base64.standard.Encoder.calcSize(guest_setup_sh.len);
+    const b64 = try gpa.alloc(u8, b64_len);
+    defer gpa.free(b64);
+    _ = std.base64.standard.Encoder.encode(b64, guest_setup_sh);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+
+    try out.appendSlice(gpa,
+        \\#cloud-config
+        \\users:
+        \\  - name: ravine
+        \\    shell: /bin/bash
+        \\    lock_passwd: true
+        \\    sudo: "ALL=(ALL) NOPASSWD:ALL"
+        \\    ssh_authorized_keys: ["
+    );
+    try out.appendSlice(gpa, pubkey);
+    try out.appendSlice(gpa,
+        \\"]
+        \\ssh_pwauth: false
+        \\growpart: {mode: "off"}
+        \\resize_rootfs: true
+        \\write_files:
+        \\  - path: /etc/systemd/system/sshd-vsock.socket
+        \\    content: |
+        \\      [Socket]
+        \\      ListenStream=vsock::22
+        \\      Accept=yes
+        \\      [Install]
+        \\      WantedBy=sockets.target
+        \\  - path: /etc/systemd/system/sshd-vsock@.service
+        \\    content: |
+        \\      [Service]
+        \\      ExecStart=-/usr/sbin/sshd -i
+        \\      StandardInput=socket
+        \\  - path: /run/ravine-guest-setup.sh
+        \\    permissions: "0700"
+        \\    encoding: b64
+        \\    content: "
+    );
+    try out.appendSlice(gpa, b64);
+    try out.appendSlice(gpa,
+        \\"
+        \\  - path: /run/ravine-layout-check.sh
+        \\    permissions: "0700"
+        \\    content: |
+        \\      #!/bin/bash
+        \\      set -eu
+        \\      src="$(findmnt -no SOURCE /)"
+        \\      [ "$src" = /dev/vda ] || exit 1
+        \\      if ls /sys/block/vda/ | grep -q '^vda[0-9]'; then exit 1; fi
+        \\      if sh -c 'exec 3>>/dev/vda' 2>/dev/null; then exit 1; fi
+        \\      if losetup -f --show /dev/vda >/dev/null 2>&1; then exit 1; fi
+        \\      if [ -e /proc/config.gz ] && zcat /proc/config.gz | grep -q '^CONFIG_BLK_DEV_WRITE_MOUNTED=y'; then exit 1; fi
+        \\      [ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key
+        \\runcmd:
+        \\  - [/bin/bash, /run/ravine-guest-setup.sh]
+        \\  - [/bin/bash, /run/ravine-layout-check.sh]
+        \\  - [/bin/rm, -f, /run/ravine-guest-setup.sh, /run/ravine-layout-check.sh]
+        \\  - [/bin/sync]
+        \\  - [systemctl, enable, --now, sshd-vsock.socket]
+        \\
+    );
+
+    return out.toOwnedSlice(gpa);
+}
+
+/// Builds the cloud-init `meta-data` YAML using a unique hex instance id.
+pub fn buildPrepMetaData(gpa: std.mem.Allocator, instance_hex: []const u8) Error![]u8 {
+    if (instance_hex.len == 0 or instance_hex.len > 64) return error.InvalidInput;
+    return std.fmt.allocPrint(gpa, "instance-id: ravine-base-{s}\nlocal-hostname: ravine\n", .{instance_hex});
+}
+
+/// Builds a complete ISO 9660 + Rock Ridge + Joliet `cidata` volume containing `user-data` and
+/// `meta-data`.
+pub fn buildCidIso(gpa: std.mem.Allocator, user_data: []const u8, meta_data: []const u8) Error![]u8 {
+    const files = [_]SeedFile{
+        .{ .name = "meta-data", .iso_name = "META_DAT", .data = meta_data },
+        .{ .name = "user-data", .iso_name = "USER_DAT", .data = user_data },
+    };
+    return buildIso(gpa, "cidata", &files);
+}
+
+/// Builds an ISO 9660 image with volume label `volume_id` holding `files` in its root directory.
+/// Sector map:
+///   0..15 : System Area (zeroed)
+///   16    : Primary Volume Descriptor (ISO 9660 + Rock Ridge root dir at sector 21)
+///   17    : Supplementary Volume Descriptor (Joliet UCS-2BE root dir at sector 22)
+///   18    : Volume Descriptor Set Terminator
+///   19    : Primary L-Path Table
+///   20    : Primary M-Path Table
+///   21    : Primary + Rock Ridge Root Directory (1 sector)
+///   22    : Joliet Root Directory (1 sector)
+///   23    : Joliet L-Path Table
+///   24    : Joliet M-Path Table
+///   25..  : File extents, each padded to 2048-byte sector boundary
+pub fn buildIso(gpa: std.mem.Allocator, volume_id: []const u8, files: []const SeedFile) Error![]u8 {
+    if (volume_id.len == 0 or volume_id.len > 16) return error.InvalidName;
+    if (files.len == 0 or files.len > 16) return error.InvalidInput;
+
+    const pvd_lba: u32 = 16;
+    const svd_lba: u32 = 17;
+    const term_lba: u32 = 18;
+    const pt_l_lba: u32 = 19;
+    const pt_m_lba: u32 = 20;
+    const root_lba: u32 = 21;
+    const j_root_lba: u32 = 22;
+    const j_pt_l_lba: u32 = 23;
+    const j_pt_m_lba: u32 = 24;
+    const first_file_lba: u32 = 25;
+
+    var file_lbas: [16]u32 = undefined;
+    var cur_lba: u32 = first_file_lba;
+    for (files, 0..) |f, i| {
+        if (f.name.len == 0 or f.name.len > 64 or f.iso_name.len == 0 or f.iso_name.len > 12) return error.InvalidName;
+        file_lbas[i] = cur_lba;
+        const sectors: u32 = @intCast(@max((f.data.len + sector_size - 1) / sector_size, 1));
+        cur_lba += sectors;
+    }
+    const total_sectors: u32 = cur_lba;
+    const total_bytes: usize = @as(usize, total_sectors) * sector_size;
+
+    const img = try gpa.alloc(u8, total_bytes);
+    errdefer gpa.free(img);
+    @memset(img, 0);
+
+    // Build Primary + Rock Ridge root directory sector first to know its exact byte size.
+    var rr_root_len: usize = 0;
+    {
+        const sec = sectorSlice(img, root_lba);
+        rr_root_len = try writePrimaryRootDir(sec, root_lba, files, file_lbas[0..files.len]);
+    }
+    // Build Joliet root directory sector.
+    var j_root_len: usize = 0;
+    {
+        const sec = sectorSlice(img, j_root_lba);
+        j_root_len = try writeJolietRootDir(sec, j_root_lba, files, file_lbas[0..files.len]);
+    }
+
+    // Write Primary L-Path and M-Path tables (root entry alone = 10 bytes).
+    writePathTable(sectorSlice(img, pt_l_lba), root_lba, false);
+    writePathTable(sectorSlice(img, pt_m_lba), root_lba, true);
+
+    // Write Joliet L-Path and M-Path tables.
+    writePathTable(sectorSlice(img, j_pt_l_lba), j_root_lba, false);
+    writePathTable(sectorSlice(img, j_pt_m_lba), j_root_lba, true);
+
+    // Write PVD (sector 16), SVD (sector 17), Terminator (sector 18).
+    writePvd(sectorSlice(img, pvd_lba), volume_id, total_sectors, pt_l_lba, pt_m_lba, root_lba, @intCast(rr_root_len));
+    writeJolietSvd(sectorSlice(img, svd_lba), volume_id, total_sectors, j_pt_l_lba, j_pt_m_lba, j_root_lba, @intCast(j_root_len));
+    {
+        const term = sectorSlice(img, term_lba);
+        term[0] = 255;
+        @memcpy(term[1..6], "CD001");
+        term[6] = 1;
+    }
+
+    // Copy file payloads into their sector extents.
+    for (files, 0..) |f, i| {
+        const off = @as(usize, file_lbas[i]) * sector_size;
+        @memcpy(img[off..][0..f.data.len], f.data);
+    }
+
+    return img;
+}
+
+fn sectorSlice(img: []u8, lba: u32) *[sector_size]u8 {
+    return img[@as(usize, lba) * sector_size ..][0..sector_size];
+}
+
+fn writeBoth16(dst: []u8, off: usize, v: u16) void {
+    std.mem.writeInt(u16, dst[off..][0..2], v, .little);
+    std.mem.writeInt(u16, dst[off + 2 ..][0..2], v, .big);
+}
+
+fn writeBoth32(dst: []u8, off: usize, v: u32) void {
+    std.mem.writeInt(u32, dst[off..][0..4], v, .little);
+    std.mem.writeInt(u32, dst[off + 4 ..][0..4], v, .big);
+}
+
+fn writePaddedAscii(dst: []u8, text: []const u8) void {
+    @memset(dst, ' ');
+    const n = @min(dst.len, text.len);
+    @memcpy(dst[0..n], text[0..n]);
+}
+
+fn writePaddedUcs2Be(dst: []u8, ascii: []const u8) void {
+    var i: usize = 0;
+    while (i + 1 < dst.len) : (i += 2) {
+        const ch: u16 = if (i / 2 < ascii.len) ascii[i / 2] else ' ';
+        std.mem.writeInt(u16, dst[i..][0..2], ch, .big);
+    }
+}
+
+fn writeDate17(dst: []u8) void {
+    @memcpy(dst[0..16], "2026120800000000");
+    dst[16] = 0;
+}
+
+fn writeDirDate7(dst: []u8) void {
+    // 2026-12-08 00:00:00 UTC (years since 1900 = 126).
+    dst[0] = 126;
+    dst[1] = 12;
+    dst[2] = 8;
+    dst[3] = 0;
+    dst[4] = 0;
+    dst[5] = 0;
+    dst[6] = 0;
+}
+
+fn writeRootDirRecord(dst: []u8, root_lba: u32, root_len: u32) void {
+    @memset(dst[0..34], 0);
+    dst[0] = 34; // record length
+    writeBoth32(dst, 2, root_lba);
+    writeBoth32(dst, 10, root_len);
+    writeDirDate7(dst[18..25]);
+    dst[25] = 0x02; // directory
+    writeBoth16(dst, 28, 1); // volume sequence number
+    dst[32] = 1; // identifier length
+    dst[33] = 0x00; // root identifier
+}
+
+fn writePvd(sec: *[sector_size]u8, vol_id: []const u8, total_sectors: u32, pt_l: u32, pt_m: u32, root_lba: u32, root_len: u32) void {
+    sec[0] = 1; // Primary Volume Descriptor
+    @memcpy(sec[1..6], "CD001");
+    sec[6] = 1;
+    writePaddedAscii(sec[8..40], "LINUX");
+    writePaddedAscii(sec[40..72], vol_id);
+    writeBoth32(sec, 80, total_sectors);
+    writeBoth16(sec, 120, 1); // volume set size
+    writeBoth16(sec, 124, 1); // volume sequence number
+    writeBoth16(sec, 128, sector_size);
+    writeBoth32(sec, 132, 10); // path table size (root entry only)
+    std.mem.writeInt(u32, sec[140..144], pt_l, .little);
+    std.mem.writeInt(u32, sec[148..152], pt_m, .big);
+    writeRootDirRecord(sec[156..190], root_lba, root_len);
+    writePaddedAscii(sec[190..318], "");
+    writePaddedAscii(sec[318..446], "RAVINE");
+    writePaddedAscii(sec[446..574], "RAVINE");
+    writePaddedAscii(sec[574..702], "RAVINE");
+    writePaddedAscii(sec[702..739], "");
+    writePaddedAscii(sec[739..776], "");
+    writePaddedAscii(sec[776..813], "");
+    writeDate17(sec[813..830]);
+    writeDate17(sec[830..847]);
+    @memset(sec[847..864], '0');
+    sec[863] = 0;
+    @memset(sec[864..881], '0');
+    sec[880] = 0;
+    sec[881] = 1; // file structure version
+}
+
+fn writeJolietSvd(sec: *[sector_size]u8, vol_id: []const u8, total_sectors: u32, pt_l: u32, pt_m: u32, root_lba: u32, root_len: u32) void {
+    sec[0] = 2; // Supplementary Volume Descriptor
+    @memcpy(sec[1..6], "CD001");
+    sec[6] = 1;
+    writePaddedUcs2Be(sec[8..40], "LINUX");
+    writePaddedUcs2Be(sec[40..72], vol_id);
+    writeBoth32(sec, 80, total_sectors);
+    // Joliet Level 3 UCS-2 escape sequence: "%/E".
+    sec[88] = '%';
+    sec[89] = '/';
+    sec[90] = 'E';
+    writeBoth16(sec, 120, 1);
+    writeBoth16(sec, 124, 1);
+    writeBoth16(sec, 128, sector_size);
+    writeBoth32(sec, 132, 10);
+    std.mem.writeInt(u32, sec[140..144], pt_l, .little);
+    std.mem.writeInt(u32, sec[148..152], pt_m, .big);
+    writeRootDirRecord(sec[156..190], root_lba, root_len);
+    writePaddedUcs2Be(sec[190..318], "");
+    writePaddedUcs2Be(sec[318..446], "RAVINE");
+    writePaddedUcs2Be(sec[446..574], "RAVINE");
+    writePaddedUcs2Be(sec[574..702], "RAVINE");
+    writePaddedUcs2Be(sec[702..739], "");
+    writePaddedUcs2Be(sec[739..776], "");
+    writePaddedUcs2Be(sec[776..813], "");
+    writeDate17(sec[813..830]);
+    writeDate17(sec[830..847]);
+    @memset(sec[847..864], '0');
+    sec[863] = 0;
+    @memset(sec[864..881], '0');
+    sec[880] = 0;
+    sec[881] = 1;
+}
+
+fn writePathTable(sec: *[sector_size]u8, root_lba: u32, big_endian: bool) void {
+    sec[0] = 1; // length of dir identifier
+    sec[1] = 0; // extended attribute record length
+    if (big_endian) {
+        std.mem.writeInt(u32, sec[2..6], root_lba, .big);
+        std.mem.writeInt(u16, sec[6..8], 1, .big);
+    } else {
+        std.mem.writeInt(u32, sec[2..6], root_lba, .little);
+        std.mem.writeInt(u16, sec[6..8], 1, .little);
+    }
+    sec[8] = 0x00; // root name
+    sec[9] = 0x00; // pad to even length
+}
+
+/// Writes the Primary + Rock Ridge root directory records (`.`, `..`, and each file with SUSP
+/// `PX` + `NM` entries so Linux `isofs` sees exact lowercase names).
+fn writePrimaryRootDir(sec: *[sector_size]u8, root_lba: u32, files: []const SeedFile, lbas: []const u32) Error!usize {
+    var pos: usize = 0;
+    // `.` entry with SUSP SP + RR + PX + ER ("RRIP_1991A").
+    var dot_su: [160]u8 = undefined;
+    var su_len: usize = 0;
+    // SP (System Use Sharing Protocol Indicator)
+    dot_su[su_len..][0..7].* = .{ 'S', 'P', 7, 1, 0xBE, 0xEF, 0 };
+    su_len += 7;
+    // PX (POSIX attributes: 040555 dir, nlink=2, uid=0, gid=0)
+    su_len += writePx(dot_su[su_len..], 0o040555, 2, 1);
+    // ER (Extension Reference: RRIP_1991A)
+    const id = "RRIP_1991A";
+    const desc = "THE ROCK RIDGE INTERCHANGE PROTOCOL PROVIDES SUPPORT FOR POSIX FILE SYSTEM SEMANTICS";
+    const src_txt = "PLEASE CONTACT DISC PUBLISHER FOR SPECIFICATION SOURCE.";
+    _ = src_txt;
+    // Keep ER concise so `.` record fits comfortably under 255 bytes!
+    const short_desc = "ROCK RIDGE";
+    const short_src = "IEEE P1282";
+    const er_len: usize = 8 + id.len + short_desc.len + short_src.len;
+    dot_su[su_len] = 'E';
+    dot_su[su_len + 1] = 'R';
+    dot_su[su_len + 2] = @intCast(er_len);
+    dot_su[su_len + 3] = 1;
+    dot_su[su_len + 4] = @intCast(id.len);
+    dot_su[su_len + 5] = @intCast(short_desc.len);
+    dot_su[su_len + 6] = @intCast(short_src.len);
+    dot_su[su_len + 7] = 1;
+    @memcpy(dot_su[su_len + 8 ..][0..id.len], id);
+    @memcpy(dot_su[su_len + 8 + id.len ..][0..short_desc.len], short_desc);
+    @memcpy(dot_su[su_len + 8 + id.len + short_desc.len ..][0..short_src.len], short_src);
+    su_len += er_len;
+    _ = desc;
+
+    pos += try appendDirRecord(sec[pos..], root_lba, sector_size, 0x02, &.{0x00}, dot_su[0..su_len]);
+
+    // `..` entry with PX.
+    var ddot_su: [48]u8 = undefined;
+    const ddot_su_len = writePx(&ddot_su, 0o040555, 2, 1);
+    pos += try appendDirRecord(sec[pos..], root_lba, sector_size, 0x02, &.{0x01}, ddot_su[0..ddot_su_len]);
+
+    // File entries (with ISO 9660 `NAME;1` plus Rock Ridge `PX` + `NM` for exact lowercase name).
+    for (files, 0..) |f, i| {
+        var iso_id: [16]u8 = undefined;
+        const iso_len = f.iso_name.len + 2;
+        @memcpy(iso_id[0..f.iso_name.len], f.iso_name);
+        iso_id[f.iso_name.len] = ';';
+        iso_id[f.iso_name.len + 1] = '1';
+
+        var su: [128]u8 = undefined;
+        var sl: usize = 0;
+        sl += writePx(su[sl..], 0o100444, 1, @intCast(i + 2));
+        // NM (Alternate Name)
+        const nm_len = 5 + f.name.len;
+        su[sl] = 'N';
+        su[sl + 1] = 'M';
+        su[sl + 2] = @intCast(nm_len);
+        su[sl + 3] = 1; // version
+        su[sl + 4] = 0; // flags
+        @memcpy(su[sl + 5 ..][0..f.name.len], f.name);
+        sl += nm_len;
+
+        pos += try appendDirRecord(sec[pos..], lbas[i], @intCast(f.data.len), 0x00, iso_id[0..iso_len], su[0..sl]);
+    }
+    return sector_size;
+}
+
+fn writePx(dst: []u8, mode: u32, nlink: u32, ino: u32) usize {
+    // RRIP 1.12 PX entry = 44 bytes (with inode serial number).
+    dst[0] = 'P';
+    dst[1] = 'X';
+    dst[2] = 44;
+    dst[3] = 1;
+    writeBoth32(dst, 4, mode);
+    writeBoth32(dst, 12, nlink);
+    writeBoth32(dst, 20, 0); // uid
+    writeBoth32(dst, 28, 0); // gid
+    writeBoth32(dst, 36, ino);
+    return 44;
+}
+
+/// Writes the Joliet root directory records (`.`, `..`, and each file encoded in UCS-2BE).
+fn writeJolietRootDir(sec: *[sector_size]u8, root_lba: u32, files: []const SeedFile, lbas: []const u32) Error!usize {
+    var pos: usize = 0;
+    pos += try appendDirRecord(sec[pos..], root_lba, sector_size, 0x02, &.{0x00}, &.{});
+    pos += try appendDirRecord(sec[pos..], root_lba, sector_size, 0x02, &.{0x01}, &.{});
+    for (files, 0..) |f, i| {
+        var ucs: [132]u8 = undefined;
+        const ulen = (f.name.len + 2) * 2;
+        for (f.name, 0..) |ch, k| {
+            std.mem.writeInt(u16, ucs[k * 2 ..][0..2], ch, .big);
+        }
+        std.mem.writeInt(u16, ucs[f.name.len * 2 ..][0..2], ';', .big);
+        std.mem.writeInt(u16, ucs[(f.name.len + 1) * 2 ..][0..2], '1', .big);
+        pos += try appendDirRecord(sec[pos..], lbas[i], @intCast(f.data.len), 0x00, ucs[0..ulen], &.{});
+    }
+    return sector_size;
+}
+
+fn appendDirRecord(dst: []u8, lba: u32, data_len: u32, flags: u8, name: []const u8, su: []const u8) Error!usize {
+    const pad_after_name: usize = if (name.len % 2 == 0) 1 else 0;
+    var rec_len = 33 + name.len + pad_after_name + su.len;
+    if (rec_len % 2 != 0) rec_len += 1;
+    if (rec_len > 255 or rec_len > dst.len) return error.InvalidInput;
+    @memset(dst[0..rec_len], 0);
+    dst[0] = @intCast(rec_len);
+    writeBoth32(dst, 2, lba);
+    writeBoth32(dst, 10, data_len);
+    writeDirDate7(dst[18..25]);
+    dst[25] = flags;
+    writeBoth16(dst, 28, 1);
+    dst[32] = @intCast(name.len);
+    @memcpy(dst[33..][0..name.len], name);
+    @memcpy(dst[33 + name.len + pad_after_name ..][0..su.len], su);
+    return rec_len;
+}
+
+const testing = std.testing;
+
+test "cidata ISO 9660 image carries valid PVD, Joliet SVD, Rock Ridge NM entries and exact payloads" {
+    const gpa = testing.allocator;
+    const ud = try buildPrepUserData(gpa, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey ravine-base\n");
+    defer gpa.free(ud);
+    const md = try buildPrepMetaData(gpa, "0123456789abcdef");
+    defer gpa.free(md);
+
+    try testing.expect(std.mem.startsWith(u8, ud, "#cloud-config\n"));
+    try testing.expect(std.mem.indexOf(u8, ud, "/run/ravine-guest-setup.sh") != null);
+    try testing.expect(std.mem.indexOf(u8, ud, "/run/ravine-layout-check.sh") != null);
+    // sshd-vsock.socket must come after guest-setup and layout-check in runcmd.
+    const setup_pos = std.mem.indexOf(u8, ud, "[/bin/bash, /run/ravine-guest-setup.sh]").?;
+    const layout_pos = std.mem.indexOf(u8, ud, "[/bin/bash, /run/ravine-layout-check.sh]").?;
+    const sshd_pos = std.mem.indexOf(u8, ud, "[systemctl, enable, --now, sshd-vsock.socket]").?;
+    try testing.expect(setup_pos < layout_pos and layout_pos < sshd_pos);
+
+    const iso = try buildCidIso(gpa, ud, md);
+    defer gpa.free(iso);
+    try testing.expectEqual(@as(usize, 0), iso.len % sector_size);
+
+    // Verify PVD at sector 16.
+    const pvd = iso[16 * sector_size ..][0..sector_size];
+    try testing.expectEqual(@as(u8, 1), pvd[0]);
+    try testing.expectEqualStrings("CD001", pvd[1..6]);
+    try testing.expectEqualStrings("cidata", std.mem.trimEnd(u8, pvd[40..72], " "));
+
+    // Verify Joliet SVD at sector 17.
+    const svd = iso[17 * sector_size ..][0..sector_size];
+    try testing.expectEqual(@as(u8, 2), svd[0]);
+    try testing.expectEqualStrings("CD001", svd[1..6]);
+    try testing.expectEqualStrings("%/E", svd[88..91]);
+
+    // Verify Terminator at sector 18.
+    const term = iso[18 * sector_size ..][0..sector_size];
+    try testing.expectEqual(@as(u8, 255), term[0]);
+    try testing.expectEqualStrings("CD001", term[1..6]);
+
+    // Walk Primary + Rock Ridge root dir (sector 21) and verify exact file bytes for meta-data & user-data.
+    const rr = iso[21 * sector_size ..][0..sector_size];
+    var off: usize = 0;
+    var found_ud = false;
+    var found_md = false;
+    while (off < sector_size and rr[off] != 0) {
+        const rec_len = rr[off];
+        const rec = rr[off..][0..rec_len];
+        const lba = std.mem.readInt(u32, rec[2..6], .little);
+        const size = std.mem.readInt(u32, rec[10..14], .little);
+        const id_len = rec[32];
+        const su_off = 33 + id_len + (if (id_len % 2 == 0) @as(usize, 1) else 0);
+        // Scan SUSP entries for NM.
+        var sp = su_off;
+        while (sp + 4 <= rec_len) {
+            const sig = rec[sp..][0..2];
+            const elen = rec[sp + 2];
+            if (elen < 4 or sp + elen > rec_len) break;
+            if (std.mem.eql(u8, sig, "NM") and elen >= 5) {
+                const nm = rec[sp + 5 .. sp + elen];
+                const payload = iso[@as(usize, lba) * sector_size ..][0..size];
+                if (std.mem.eql(u8, nm, "user-data")) {
+                    try testing.expectEqualSlices(u8, ud, payload);
+                    found_ud = true;
+                } else if (std.mem.eql(u8, nm, "meta-data")) {
+                    try testing.expectEqualSlices(u8, md, payload);
+                    found_md = true;
+                }
+            }
+            sp += elen;
+        }
+        off += rec_len;
+    }
+    try testing.expect(found_ud);
+    try testing.expect(found_md);
+}

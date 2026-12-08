@@ -280,9 +280,17 @@ pub const Driver = struct {
 /// The driver that carries effects out with the helpers of the Mac.
 pub const helper = @import("helper.zig");
 pub const HelperDriver = helper.HelperDriver;
+pub const ssh_keygen = @import("ssh_keygen.zig");
+pub const seed_iso = @import("seed_iso.zig");
+pub const download = @import("download.zig");
+pub const base_image = @import("base_image.zig");
 
 test {
     _ = helper;
+    _ = ssh_keygen;
+    _ = seed_iso;
+    _ = download;
+    _ = base_image;
 }
 
 /// What a driver can do with an effect today.
