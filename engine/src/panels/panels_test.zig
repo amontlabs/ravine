@@ -1,0 +1,488 @@
+//! Panels over lines written as the record writes them (`recorder/recorder.zig`, with the fields
+//! `helper/runner/managed_record.zig` gives the boundary's lines): Anthropic's panel of the
+//! research (`research/2026-12-08-declarative-reading-maps/carbon.md`), every operation and its
+//! edge cases, every spec refused, lines that are not the record's, and fuzz targets.
+
+const std = @import("std");
+const spec = @import("spec.zig");
+const eval = @import("eval.zig");
+
+const testing = std.testing;
+const gpa = testing.allocator;
+
+/// Lines of a record, written as the recorder writes them.
+const Record = struct {
+    text: std.ArrayList(u8) = .empty,
+    seq: u64 = 0,
+
+    fn deinit(r: *Record) void {
+        r.text.deinit(gpa);
+    }
+
+    fn head(r: *Record, computer: []const u8, kind: []const u8) !void {
+        r.seq += 1;
+        try r.text.print(gpa, "{{\"v\":1,\"seq\":{d},\"prev\":\"{s}\",\"time\":\"2026-12-08T10:00:{d:0>2}.000000000Z\",\"computer\":\"{s}\",\"source\":{{\"outside\":\"boundary\"}},\"is\":\"fact\",\"kind\":\"{s}\"", .{ r.seq, "0000000000000000000000000000000000000000000000000000000000000000", r.seq % 60, computer, kind });
+    }
+
+    /// A fact the boundary read of a call, as `facts.asText` writes it.
+    fn fact(r: *Record, computer: []const u8, id: u64, request: u64, side: []const u8, text: []const u8) !void {
+        const tool = std.mem.startsWith(u8, text, "tool_call") or std.mem.startsWith(u8, text, "tool_use");
+        try r.head(computer, if (tool) "tool_call" else "model_call");
+        try r.text.print(gpa, ",\"id\":{d},\"request\":{d},\"side\":\"{s}\",\"fact\":\"{s}\"}}\n", .{ id, request, side, text });
+    }
+
+    /// The connection's line, written when it ends.
+    fn host(r: *Record, computer: []const u8, id: u64, name: []const u8) !void {
+        try r.head(computer, "host_reached");
+        try r.text.print(gpa, ",\"id\":{d},\"host\":\"{s}\",\"address\":\"160.79.104.10:443\",\"way\":\"passed\",\"ech\":false,\"bytes_out\":2048,\"bytes_in\":9000}}\n", .{ id, name });
+    }
+
+    fn line(r: *Record, text: []const u8) !void {
+        try r.text.appendSlice(gpa, text);
+        try r.text.append(gpa, '\n');
+    }
+};
+
+/// Three calls to Anthropic over two connections, one to OpenAI, and other lines of the record.
+fn traffic(r: *Record) !void {
+    // Connection 1, request 1: a streamed reply whose output count comes twice, and a web search
+    // the provider ran.
+    try r.fact("c1", 1, 1, "request", "model_asked=claude-fable-5-2");
+    try r.fact("c1", 1, 1, "request", "stream=true");
+    try r.fact("c1", 1, 1, "request", "tool_declared index=0 runs=provider kind=web_search_20250305 name=web_search");
+    try r.fact("c1", 1, 1, "reply", "model_answered=claude-fable-5-2-20261101");
+    try r.fact("c1", 1, 1, "reply", "tokens.input=1200");
+    try r.fact("c1", 1, 1, "reply", "tokens.cache_read=800");
+    try r.fact("c1", 1, 1, "reply", "tokens.output=1");
+    try r.fact("c1", 1, 1, "reply", "tool_call index=1 runs=provider kind=server_tool_use id=srvtoolu_01 name=web_search");
+    // Connection 2 begins while connection 1 is still under way.
+    try r.fact("c1", 2, 1, "reply", "model_answered=claude-sonnet-5-5");
+    try r.fact("c1", 1, 1, "reply", "tokens.output=340");
+    try r.fact("c1", 1, 1, "reply", "stop=end_turn");
+    try r.fact("c1", 2, 1, "reply", "tokens.input=100");
+    try r.fact("c1", 2, 1, "reply", "tokens.output=20");
+    try r.line("{\"v\":1,\"seq\":99,\"kind\":\"file_change\",\"path\":\"/work/a.txt\"}");
+    // Connection 1, request 2: a program's tool, and no cache read.
+    try r.fact("c1", 1, 2, "reply", "model_answered=claude-fable-5-2-20261101");
+    try r.fact("c1", 1, 2, "reply", "tokens.input=500");
+    try r.fact("c1", 1, 2, "reply", "tokens.output=50");
+    try r.fact("c1", 1, 2, "reply", "tool_call index=0 runs=program kind=tool_use id=toolu_01 name=read file");
+    // Connection 3: OpenAI.
+    try r.fact("c1", 3, 1, "reply", "model_answered=gpt-6");
+    try r.fact("c1", 3, 1, "reply", "tokens.output=999");
+    try r.host("c1", 1, "api.anthropic.com");
+    try r.host("c1", 2, "api.anthropic.com");
+    try r.host("c1", 3, "api.openai.com");
+}
+
+/// The Anthropic panel of `carbon.md`, with its `from` as given.
+const carbon_panel =
+    \\{
+    \\  "id": "anthropic-traffic",
+    \\  "title": "Anthropic Calls",
+    \\  "where": "traffic",
+    \\  "from": { "format": "anthropic-messages" },
+    \\  "widgets": [
+    \\    {
+    \\      "kind": "summary",
+    \\      "items": [
+    \\        { "label": "Calls", "value": { "op": "count" } },
+    \\        { "label": "Input", "value": { "op": "sum", "field": "tokens.input" } },
+    \\        { "label": "Cache Read", "value": { "op": "sum", "field": "tokens.cache_read" } },
+    \\        { "label": "Output", "value": { "op": "sum", "field": "tokens.output" } }
+    \\      ]
+    \\    },
+    \\    {
+    \\      "kind": "table",
+    \\      "group_by": "model_answered",
+    \\      "order_by": { "column": "output_tokens", "dir": "desc" },
+    \\      "columns": [
+    \\        { "id": "model", "label": "Model", "value": { "op": "key" } },
+    \\        { "id": "calls", "label": "Calls", "value": { "op": "count" } },
+    \\        { "id": "cached", "label": "Cached", "value": { "op": "sum", "field": "tokens.cache_read" } },
+    \\        { "id": "output_tokens", "label": "Output", "value": { "op": "sum", "field": "tokens.output" } },
+    \\        { "id": "provider_tools", "label": "Provider Tools", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "provider" } }
+    \\      ]
+    \\    }
+    \\  ]
+    \\}
+;
+
+/// The panel's spec checked, and the record folded into it: its output.
+fn show(spec_text: []const u8, lines: []const u8) ![]u8 {
+    const panel = try gpa.create(spec.Panel);
+    defer gpa.destroy(panel);
+    const scratch = try gpa.alloc(u8, spec.scratch_min);
+    defer gpa.free(scratch);
+    try spec.parse(spec_text, scratch, panel);
+    const ev = try gpa.create(eval.Evaluator);
+    defer gpa.destroy(ev);
+    ev.init(panel);
+    var it = std.mem.splitScalar(u8, lines, '\n');
+    while (it.next()) |l| ev.line(l);
+    ev.finish();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try ev.write(&out.writer);
+    try testing.expect(try std.json.validate(gpa, out.written()));
+    return gpa.dupe(u8, out.written());
+}
+
+fn expectShows(spec_text: []const u8, lines: []const u8, want: []const u8) !void {
+    const got = try show(spec_text, lines);
+    defer gpa.free(got);
+    try testing.expectEqualStrings(want, got);
+}
+
+/// `carbon_panel` with its `from` replaced.
+fn carbonFrom(buf: []u8, from: []const u8) ![]const u8 {
+    const at = std.mem.indexOf(u8, carbon_panel, "{ \"format\": \"anthropic-messages\" }") orelse return error.TestUnexpectedResult;
+    return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ carbon_panel[0..at], from, carbon_panel[at + "{ \"format\": \"anthropic-messages\" }".len ..] });
+}
+
+test "the Anthropic panel of the research, over the record's lines, by host" {
+    var r: Record = .{};
+    defer r.deinit();
+    try traffic(&r);
+    var buf: [4096]u8 = undefined;
+    try expectShows(try carbonFrom(&buf, "{ \"host\": \"api.anthropic.com\" }"), r.text.items,
+        \\{"id":"anthropic-traffic","title":"Anthropic Calls","where":"traffic","rows":"calls","read":23,"skipped":0,"counted":3,"calls_split":0,"widgets":[{"kind":"summary","items":[{"label":"Calls","value":3},{"label":"Input","value":1800},{"label":"Cache Read","value":800},{"label":"Output","value":410}]},{"kind":"table","columns":[{"id":"model","label":"Model"},{"id":"calls","label":"Calls"},{"id":"cached","label":"Cached"},{"id":"output_tokens","label":"Output"},{"id":"provider_tools","label":"Provider Tools"}],"rows":[["claude-fable-5-2-20261101",2,800,390,1],["claude-sonnet-5-5",1,0,20,0]],"groups":2,"truncated":false}]}
+    );
+}
+
+test "the Anthropic panel as the research writes it reads no row: the record names no format" {
+    // `from.format` names a field no line of the record holds today, so every call fails it.
+    var r: Record = .{};
+    defer r.deinit();
+    try traffic(&r);
+    const got = try show(carbon_panel, r.text.items);
+    defer gpa.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "\"counted\":0,") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "{\"label\":\"Calls\",\"value\":0}") != null);
+}
+
+test "the same lines give the same output, byte for byte" {
+    var r: Record = .{};
+    defer r.deinit();
+    try traffic(&r);
+    var buf: [4096]u8 = undefined;
+    const text = try carbonFrom(&buf, "{ \"host\": \"api.anthropic.com\" }");
+    const a = try show(text, r.text.items);
+    defer gpa.free(a);
+    const b = try show(text, r.text.items);
+    defer gpa.free(b);
+    try testing.expectEqualStrings(a, b);
+}
+
+test "a ratio over nothing is null, and count_where counts the rows that hold a value" {
+    var r: Record = .{};
+    defer r.deinit();
+    try traffic(&r);
+    try expectShows(
+        \\{"id":"p","title":"T","where":"overview","widgets":[{"kind":"summary","items":[
+        \\ {"label":"Cache share","value":{"op":"ratio","num":"tokens.cache_read","den":"tokens.input"}},
+        \\ {"label":"Over nothing","value":{"op":"ratio","num":"tokens.input","den":"tokens.cache_write"}},
+        \\ {"label":"Streamed","value":{"op":"count_where","field":"stream","eq":true}},
+        \\ {"label":"Program tools","value":{"op":"count_where","field":"tool_call.runs","eq":"program"}},
+        \\ {"label":"Last stop","value":{"op":"last","field":"stop"}},
+        \\ {"label":"Last tool name","value":{"op":"last","field":"tool_call.name"}}]}]}
+    , r.text.items,
+        \\{"id":"p","title":"T","where":"overview","rows":"calls","read":23,"skipped":0,"counted":4,"calls_split":0,"widgets":[{"kind":"summary","items":[{"label":"Cache share","value":0.4444444444444444},{"label":"Over nothing","value":null},{"label":"Streamed","value":1},{"label":"Program tools","value":1},{"label":"Last stop","value":"end_turn"},{"label":"Last tool name","value":"read file"}]}]}
+    );
+}
+
+const priced =
+    \\{"id":"cost","title":"Cost","where":"traffic","from":{"host":"api.anthropic.com"},
+    \\ "lookups":{"price":{"claude-fable-5-2-20261101":{"input":5,"output":25,"tier":"top"},
+    \\                     "claude-haiku-5-5":{"input":1,"output":5,"tier":"small"}}},
+    \\ "widgets":[
+    \\  {"kind":"summary","items":[
+    \\    {"label":"Output cost","value":{"op":"sum","field":"tokens.output","mul_lookup":{"table":"price","key":"model_answered","column":"output"}}}]},
+    \\  {"kind":"table","group_by":"model_answered","columns":[
+    \\    {"id":"model","label":"Model","value":{"op":"key"}},
+    \\    {"id":"tier","label":"Tier","value":{"op":"lookup","table":"price","key":"model_answered","column":"tier"}},
+    \\    {"id":"cost","label":"Cost","value":{"op":"sum","field":"tokens.output","mul_lookup":{"table":"price","key":"model_answered","column":"output"}}}]}]}
+;
+
+test "a lookup finds a model's price, and a model it does not know is left out and counted" {
+    var r: Record = .{};
+    defer r.deinit();
+    try traffic(&r);
+    // Fable: 340 + 50 output tokens at 25 each; Sonnet is not in the table.
+    try expectShows(priced, r.text.items,
+        \\{"id":"cost","title":"Cost","where":"traffic","rows":"calls","read":23,"skipped":0,"counted":3,"calls_split":0,"widgets":[{"kind":"summary","items":[{"label":"Output cost","value":9750,"unpriced":1}]},{"kind":"table","columns":[{"id":"model","label":"Model"},{"id":"tier","label":"Tier"},{"id":"cost","label":"Cost"}],"rows":[["claude-fable-5-2-20261101","top",9750],["claude-sonnet-5-5",null,null]],"groups":2,"truncated":false}]}
+    );
+}
+
+test "a table sorts by its column either way, ties by the group's key, and nothing last" {
+    var r: Record = .{};
+    defer r.deinit();
+    for ([_][]const u8{ "b", "a", "c", "d" }, 0..) |m, i| {
+        var buf: [64]u8 = undefined;
+        try r.fact("c1", i + 1, 1, "reply", try std.fmt.bufPrint(&buf, "model_answered={s}", .{m}));
+        // a, b and c tie on 10; d has no count at all.
+        if (!std.mem.eql(u8, m, "d")) try r.fact("c1", i + 1, 1, "reply", "tokens.output=10");
+    }
+    try r.fact("c1", 9, 1, "reply", "model_answered=e");
+    try r.fact("c1", 9, 1, "reply", "tokens.output=30");
+    const table =
+        \\{"id":"t","title":"T","where":"traffic","widgets":[{"kind":"table","group_by":"model_answered","order_by":{"column":"out","dir":"DIR"},"columns":[
+        \\ {"id":"m","label":"M","value":{"op":"key"}},{"id":"out","label":"Out","value":{"op":"last","field":"tokens.output"}}]}]}
+    ;
+    var desc_text: [1024]u8 = undefined;
+    const n_desc = std.mem.replacementSize(u8, table, "DIR", "desc");
+    _ = std.mem.replace(u8, table, "DIR", "desc", desc_text[0..n_desc]);
+    var asc_text: [1024]u8 = undefined;
+    const n_asc = std.mem.replacementSize(u8, table, "DIR", "asc");
+    _ = std.mem.replace(u8, table, "DIR", "asc", asc_text[0..n_asc]);
+    const head = "{\"id\":\"t\",\"title\":\"T\",\"where\":\"traffic\",\"rows\":\"calls\",\"read\":9,\"skipped\":0,\"counted\":5,\"calls_split\":0,\"widgets\":[{\"kind\":\"table\",\"columns\":[{\"id\":\"m\",\"label\":\"M\"},{\"id\":\"out\",\"label\":\"Out\"}],\"rows\":";
+    const tail = ",\"groups\":5,\"truncated\":false}]}";
+    try expectShows(desc_text[0..n_desc], r.text.items, head ++ "[[\"e\",30],[\"a\",10],[\"b\",10],[\"c\",10],[\"d\",null]]" ++ tail);
+    try expectShows(asc_text[0..n_asc], r.text.items, head ++ "[[\"a\",10],[\"b\",10],[\"c\",10],[\"e\",30],[\"d\",null]]" ++ tail);
+}
+
+test "a table full past its groups says it is truncated, and shows its limit" {
+    var r: Record = .{};
+    defer r.deinit();
+    for (0..spec.groups_max + 40) |i| {
+        var buf: [64]u8 = undefined;
+        try r.line(try std.fmt.bufPrint(&buf, "{{\"kind\":\"x\",\"key\":\"k{d:0>4}\"}}", .{i}));
+    }
+    const got = try show(
+        \\{"id":"t","title":"T","where":"overview","rows":"lines","widgets":[{"kind":"table","group_by":"key","limit":3,"columns":[
+        \\ {"id":"k","label":"K","value":{"op":"key"}},{"id":"n","label":"N","value":{"op":"count"}}]}]}
+    , r.text.items);
+    defer gpa.free(got);
+    try testing.expect(std.mem.endsWith(u8, got, "\"rows\":[[\"k0000\",1],[\"k0001\",1],[\"k0002\",1]],\"groups\":256,\"truncated\":true}]}"));
+}
+
+test "a list keeps the last rows, oldest first, and says how many it saw" {
+    var r: Record = .{};
+    defer r.deinit();
+    try traffic(&r);
+    try expectShows(
+        \\{"id":"l","title":"L","where":"computer","rows":"lines","from":{"kind":"tool_call"},"widgets":[{"kind":"list","limit":1,"fields":[
+        \\ {"label":"Runs","field":"tool_call.runs"},{"label":"Name","field":"tool_call.name"},{"label":"Computer","field":"computer"}]}]}
+    , r.text.items,
+        \\{"id":"l","title":"L","where":"computer","rows":"lines","read":23,"skipped":0,"counted":2,"calls_split":0,"widgets":[{"kind":"list","columns":[{"label":"Runs"},{"label":"Name"},{"label":"Computer"}],"rows":[["program","read file","c1"]],"seen":2,"truncated":true}]}
+    );
+}
+
+test "lines that are not the record's are skipped and counted, and never stop the panel" {
+    var r: Record = .{};
+    defer r.deinit();
+    try r.line("not json");
+    try r.line("[1,2]");
+    try r.line("{\"kind\":\"model_call\",\"kind\":\"tool_call\",\"id\":1,\"request\":1}");
+    try r.line("{\"kind\":\"model_call\",\"id\":1,\"request\":1,\"fact\":\"tokens.output=");
+    try r.line("{\"kind\":\"model_call\",\"id\":\"1\",\"request\":1,\"fact\":\"tokens.output=5\"}");
+    try r.line("{\"kind\":\"model_call\",\"id\":1,\"fact\":\"tokens.output=5\"}");
+    try r.line("");
+    const long = try gpa.alloc(u8, eval.line_max + 1);
+    defer gpa.free(long);
+    @memset(long, ' ');
+    long[0] = '{';
+    long[long.len - 1] = '}';
+    try r.line(long);
+    try r.fact("c1", 1, 1, "reply", "tokens.output=7");
+    try expectShows(
+        \\{"id":"p","title":"T","where":"overview","widgets":[{"kind":"summary","items":[{"label":"Out","value":{"op":"sum","field":"tokens.output"}}]}]}
+    , r.text.items,
+        \\{"id":"p","title":"T","where":"overview","rows":"calls","read":8,"skipped":5,"counted":1,"calls_split":0,"widgets":[{"kind":"summary","items":[{"label":"Out","value":7}]}]}
+    );
+}
+
+test "more calls open at once than are kept: the oldest is folded, and its late lines counted" {
+    var r: Record = .{};
+    defer r.deinit();
+    for (0..eval.calls_open_max + 1) |i| try r.fact("c1", i + 1, 1, "reply", "tokens.output=1");
+    // The first call's line comes after it was folded to make room.
+    try r.fact("c1", 1, 1, "reply", "tokens.input=5");
+    const got = try show(
+        \\{"id":"p","title":"T","where":"overview","widgets":[{"kind":"summary","items":[{"label":"Calls","value":{"op":"count"}},{"label":"Out","value":{"op":"sum","field":"tokens.output"}}]}]}
+    , r.text.items);
+    defer gpa.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "\"counted\":66,\"calls_split\":1,") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "{\"label\":\"Out\",\"value\":65}") != null);
+}
+
+test "every spec that breaks a rule or a limit is refused with the rule's name" {
+    const w = "\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"N\",\"value\":{\"op\":\"count\"}}]}]";
+    const Case = struct { []const u8, spec.Error };
+    const cases = [_]Case{
+        .{ "{", error.NotJson },
+        .{ "{\"id\":\"a\",\"id\":\"b\"}", error.NotJson },
+        .{ "[]", error.WrongType },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"color\":\"red\"," ++ w ++ "}", error.UnknownMember },
+        .{ "{\"title\":\"T\",\"where\":\"traffic\"," ++ w ++ "}", error.MissingMember },
+        .{ "{\"id\":\"Bad Id\",\"title\":\"T\",\"where\":\"traffic\"," ++ w ++ "}", error.BadId },
+        .{ "{\"id\":\"p\",\"title\":\"\",\"where\":\"traffic\"," ++ w ++ "}", error.BadString },
+        .{ "{\"id\":\"p\",\"title\":\"" ++ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++ "\",\"where\":\"traffic\"," ++ w ++ "}", error.BadString },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"sidebar\"," ++ w ++ "}", error.BadWhere },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"rows\":\"bytes\"," ++ w ++ "}", error.BadRows },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"a..b\":1}," ++ w ++ "}", error.BadPath },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"a.b.c.d.e\":1}," ++ w ++ "}", error.BadPath },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"a\":[1]}," ++ w ++ "}", error.BadValue },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"a\":1,\"b\":1,\"c\":1,\"d\":1,\"e\":1,\"f\":1,\"g\":1,\"h\":1,\"i\":1}," ++ w ++ "}", error.TooManyFilters },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[]}", error.BadWidgetCount },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"chart\"}]}", error.BadKind },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"summary\",\"items\":[]}]}", error.BadItemCount },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"N\",\"value\":{\"op\":\"median\",\"field\":\"x\"}}]}]}", error.BadOp },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"N\",\"value\":{\"op\":\"count\",\"field\":\"x\"}}]}]}", error.UnknownMember },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"N\",\"value\":{\"op\":\"sum\"}}]}]}", error.MissingMember },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"N\",\"value\":{\"op\":\"key\"}}]}]}", error.KeyOutsideTable },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"N\",\"value\":{\"op\":\"count_where\",\"field\":\"x\",\"eq\":null}}]}]}", error.BadValue },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"N\",\"value\":{\"op\":\"lookup\",\"table\":\"price\",\"key\":\"m\",\"column\":\"in\"}}]}]}", error.UnknownLookup },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"lookups\":{\"price\":{\"m\":{\"in\":1}}},\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"N\",\"value\":{\"op\":\"lookup\",\"table\":\"price\",\"key\":\"m\",\"column\":\"out\"}}]}]}", error.UnknownLookup },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"lookups\":{\"price\":{\"m\":{\"in\":1},\"n\":{\"out\":2}}}," ++ w ++ "}", error.LookupColumnsDiffer },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"lookups\":{\"price\":{\"m\":{\"in\":1},\"n\":{\"in\":2,\"out\":2}}}," ++ w ++ "}", error.LookupColumnsDiffer },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"lookups\":{\"price\":{}}," ++ w ++ "}", error.BadLookupSize },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"lookups\":{\"a\":{\"m\":{\"c\":1}},\"b\":{\"m\":{\"c\":1}},\"c\":{\"m\":{\"c\":1}},\"d\":{\"m\":{\"c\":1}},\"e\":{\"m\":{\"c\":1}}}," ++ w ++ "}", error.BadLookupSize },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"table\",\"group_by\":\"m\",\"columns\":[{\"label\":\"M\",\"value\":{\"op\":\"key\"}}]}]}", error.MissingMember },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"table\",\"group_by\":\"m\",\"columns\":[{\"id\":\"a\",\"label\":\"M\",\"value\":{\"op\":\"key\"}},{\"id\":\"a\",\"label\":\"N\",\"value\":{\"op\":\"count\"}}]}]}", error.DuplicateId },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"table\",\"group_by\":\"m\",\"order_by\":{\"column\":\"zz\"},\"columns\":[{\"id\":\"a\",\"label\":\"M\",\"value\":{\"op\":\"key\"}}]}]}", error.BadOrder },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"table\",\"group_by\":\"m\",\"order_by\":{\"column\":\"a\",\"dir\":\"up\"},\"columns\":[{\"id\":\"a\",\"label\":\"M\",\"value\":{\"op\":\"key\"}}]}]}", error.BadOrder },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"table\",\"group_by\":\"m\",\"limit\":0,\"columns\":[{\"id\":\"a\",\"label\":\"M\",\"value\":{\"op\":\"key\"}}]}]}", error.BadLimit },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"table\",\"group_by\":\"m\",\"limit\":257,\"columns\":[{\"id\":\"a\",\"label\":\"M\",\"value\":{\"op\":\"key\"}}]}]}", error.BadLimit },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"list\",\"limit\":101,\"fields\":[{\"label\":\"M\",\"field\":\"m\"}]}]}", error.BadLimit },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"list\",\"fields\":[]}]}", error.BadColumnCount },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"list\",\"fields\":[{\"label\":\"M\",\"field\":\"m\",\"value\":1}]}]}", error.UnknownMember },
+    };
+    const panel = try gpa.create(spec.Panel);
+    defer gpa.destroy(panel);
+    const scratch = try gpa.alloc(u8, spec.scratch_min);
+    defer gpa.free(scratch);
+    for (cases) |case| try testing.expectError(case[1], spec.parse(case[0], scratch, panel));
+    try testing.expectError(error.ScratchTooSmall, spec.parse("{}", scratch[0..16], panel));
+}
+
+test "the limits of a spec: one past each is refused" {
+    const panel = try gpa.create(spec.Panel);
+    defer gpa.destroy(panel);
+    const scratch = try gpa.alloc(u8, spec.scratch_min);
+    defer gpa.free(scratch);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+
+    // Widgets.
+    for ([_]usize{ spec.widgets_max, spec.widgets_max + 1 }) |n| {
+        text.clearRetainingCapacity();
+        try text.appendSlice(gpa, "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[");
+        for (0..n) |i| try text.print(gpa, "{s}{{\"kind\":\"summary\",\"items\":[{{\"label\":\"N\",\"value\":{{\"op\":\"count\"}}}}]}}", .{if (i == 0) "" else ","});
+        try text.appendSlice(gpa, "]}");
+        if (n > spec.widgets_max) try testing.expectError(error.BadWidgetCount, spec.parse(text.items, scratch, panel)) else try spec.parse(text.items, scratch, panel);
+    }
+    // Items of a summary, and the fields they name.
+    for ([_]usize{ spec.items_max, spec.items_max + 1 }) |n| {
+        text.clearRetainingCapacity();
+        try text.appendSlice(gpa, "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"summary\",\"items\":[");
+        for (0..n) |i| try text.print(gpa, "{s}{{\"label\":\"N\",\"value\":{{\"op\":\"sum\",\"field\":\"f{d}\"}}}}", .{ if (i == 0) "" else ",", i });
+        try text.appendSlice(gpa, "]}]}");
+        if (n > spec.items_max) try testing.expectError(error.BadItemCount, spec.parse(text.items, scratch, panel)) else try spec.parse(text.items, scratch, panel);
+    }
+    // Fields named, across widgets.
+    text.clearRetainingCapacity();
+    try text.appendSlice(gpa, "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[");
+    for (0..3) |wi| {
+        try text.print(gpa, "{s}{{\"kind\":\"summary\",\"items\":[", .{if (wi == 0) "" else ","});
+        for (0..12) |i| try text.print(gpa, "{s}{{\"label\":\"N\",\"value\":{{\"op\":\"last\",\"field\":\"f{d}\"}}}}", .{ if (i == 0) "" else ",", wi * 12 + i });
+        try text.appendSlice(gpa, "]}");
+    }
+    try text.appendSlice(gpa, "]}");
+    try testing.expectError(error.TooManyFields, spec.parse(text.items, scratch, panel));
+    // Keys of a table of values.
+    for ([_]usize{ spec.lookup_entries_max, spec.lookup_entries_max + 1 }) |n| {
+        text.clearRetainingCapacity();
+        try text.appendSlice(gpa, "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"lookups\":{\"price\":{");
+        for (0..n) |i| try text.print(gpa, "{s}\"m{d}\":{{\"in\":{d}}}", .{ if (i == 0) "" else ",", i, i });
+        try text.appendSlice(gpa, "}},\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"N\",\"value\":{\"op\":\"count\"}}]}]}");
+        if (n > spec.lookup_entries_max) try testing.expectError(error.BadLookupSize, spec.parse(text.items, scratch, panel)) else try spec.parse(text.items, scratch, panel);
+    }
+    // The spec's size.
+    text.clearRetainingCapacity();
+    try text.appendNTimes(gpa, ' ', spec.spec_max + 1);
+    try testing.expectError(error.SpecTooLarge, spec.parse(text.items, scratch, panel));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fuzz targets
+// ---------------------------------------------------------------------------------------------
+
+const Smith = std.testing.Smith;
+
+/// Takes a spec, refused or checked, and when it is checked folds the rest of the bytes into it
+/// as lines: never a crash, and always one JSON output.
+fn checkPanel(panel: *spec.Panel, ev: *eval.Evaluator, scratch: []u8, data: []const u8) anyerror!void {
+    const split = std.mem.indexOfScalar(u8, data, 0) orelse data.len;
+    spec.parse(data[0..split], scratch, panel) catch return;
+    ev.init(panel);
+    var it = std.mem.splitScalar(u8, data[@min(split + 1, data.len)..], '\n');
+    while (it.next()) |l| ev.line(l);
+    ev.finish();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try ev.write(&out.writer);
+    try testing.expect(try std.json.validate(gpa, out.written()));
+}
+
+const Fuzzed = struct { panel: *spec.Panel, ev: *eval.Evaluator, scratch: []u8 };
+
+fn fuzzPanel(f: Fuzzed, smith: *Smith) anyerror!void {
+    var buf: [8192]u8 = undefined;
+    const n = smith.sliceWithHash(&buf, 0x9a1e);
+    try checkPanel(f.panel, f.ev, f.scratch, buf[0..n]);
+}
+
+/// A corpus entry as `Smith.sliceWithHash` reads it.
+fn entry(list: *std.ArrayList([]const u8), data: []const u8) !void {
+    const out = try gpa.alloc(u8, 4 + data.len);
+    std.mem.writeInt(u32, out[0..4], @intCast(data.len), .little);
+    @memcpy(out[4..], data);
+    try list.append(gpa, out);
+}
+
+test "fuzz: any spec and any lines, refused or shown, in fixed memory" {
+    const panel = try gpa.create(spec.Panel);
+    defer gpa.destroy(panel);
+    const ev = try gpa.create(eval.Evaluator);
+    defer gpa.destroy(ev);
+    const scratch = try gpa.alloc(u8, spec.scratch_min);
+    defer gpa.free(scratch);
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (corpus.items) |e| gpa.free(e);
+        corpus.deinit(gpa);
+    }
+    var r: Record = .{};
+    defer r.deinit();
+    try traffic(&r);
+    var buf: [4096]u8 = undefined;
+    for ([_][]const u8{ carbon_panel, try carbonFrom(&buf, "{ \"host\": \"api.anthropic.com\" }"), priced }) |s| {
+        var seed: std.ArrayList(u8) = .empty;
+        defer seed.deinit(gpa);
+        try seed.appendSlice(gpa, s);
+        try seed.append(gpa, 0);
+        try seed.appendSlice(gpa, r.text.items[0..@min(r.text.items.len, 3000)]);
+        try entry(&corpus, seed.items);
+    }
+    try testing.fuzz(Fuzzed{ .panel = panel, .ev = ev, .scratch = scratch }, fuzzPanel, .{ .corpus = corpus.items });
+    // The same, on random edits of the seeds.
+    var prng = std.Random.DefaultPrng.init(20261208);
+    const rnd = prng.random();
+    var work: std.ArrayList(u8) = .empty;
+    defer work.deinit(gpa);
+    for (0..300) |round| {
+        const base = corpus.items[round % corpus.items.len][4..];
+        work.clearRetainingCapacity();
+        try work.appendSlice(gpa, base);
+        for (0..1 + rnd.uintLessThan(usize, 8)) |_| {
+            const at = rnd.uintLessThan(usize, work.items.len);
+            switch (rnd.uintLessThan(u8, 3)) {
+                0 => work.items[at] = rnd.int(u8),
+                1 => _ = work.orderedRemove(at),
+                else => try work.insert(gpa, at, "{}[]\":,.0\n"[rnd.uintLessThan(usize, 11)]),
+            }
+        }
+        try checkPanel(panel, ev, scratch, work.items);
+    }
+}

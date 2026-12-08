@@ -52,6 +52,8 @@ const modules = [_]Mod{
     .{ .name = "main_engine", .root = "src/main_engine.zig", .imports = &.{ "io", "loop", "drivers" } },
     // `ravine`, the command, on the client.
     .{ .name = "command", .root = "src/command/command.zig", .imports = &.{ "engine", "io", "client", "ssh" } },
+    // Panels: an extension's declarative views of the record, folded by the engine. No libc, no system, no other module.
+    .{ .name = "panels", .root = "src/panels/panels.zig", .imports = &.{}, .libc = false, .tiny = false, .step = "test-panels", .about = "Panels: their specs checked against fixed limits, the record folded into them, and their fuzz targets" },
     // The helper's decoders of model calls: no libc, no system, no other module.
     .{ .name = "decoders", .root = "src/helper/decoders/decoders.zig", .imports = &.{}, .libc = false, .tiny = false, .step = "test-decoders", .about = "The decoders of model calls: their facts, the program's account, the tools the provider runs, and their fuzz targets" },
     // The helper's network boundary: TLS, HTTP/1.1, WebSocket, the secret swap and the search of
