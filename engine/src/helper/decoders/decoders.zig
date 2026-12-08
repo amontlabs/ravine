@@ -32,6 +32,8 @@ pub const responses = @import("responses.zig");
 pub const chat = @import("chat.zig");
 pub const gemini = @import("gemini.zig");
 pub const unescape = @import("unescape.zig");
+/// Reading maps: the same decoding written as readable tables, compiled at load time.
+pub const rmap = @import("rmap/rmap.zig");
 
 pub const Format = facts.Format;
 pub const Side = facts.Side;
@@ -368,6 +370,7 @@ test {
     _ = chat;
     _ = gemini;
     _ = unescape;
+    _ = rmap;
     _ = @import("shown.zig");
     _ = @import("trace.zig");
     _ = @import("decoders_test.zig");

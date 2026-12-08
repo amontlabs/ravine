@@ -1,0 +1,200 @@
+# Google's generateContent: a request to a path ending in :generateContent or
+# :streamGenerateContent, and its reply as one JSON document, as a stream of events, or as one
+# JSON array that grows.
+#
+# The model asked for is in the request's path. A reply's parts hold text, calls (`functionCall`,
+# whole in one part) and thoughts; a thought's text and its signature are counted in bytes and
+# never passed on. Google's code-assist service wraps the same request under `request` and the
+# same reply under `response`: both are read the same way.
+
+reading gemini
+route ends ":generateContent", ":streamGenerateContent" model between "/models/" and ":"
+framing json, events, messages
+
+request {
+  envelope request
+  scratch 256
+  twice model, generationConfig, thinkingConfig, thinkingBudget, thinkingLevel, contents, tools,
+    request, cachedContent, cached_content
+
+  doc counter contents
+  # Of the part being read: whether it is a tool's result, the call it answers, and its size.
+  doc flag has_result
+  doc text id 128
+  doc text name 128
+  doc counter bytes
+  # The function declared being read.
+  doc text tool.name 128
+  declared name tool.name reset tool.name
+
+  # Each key of an element of `tools` turns on one kind of tool, as Google writes it or in the
+  # snake case its readers take too.
+  classify tool_key of key {
+    == "functionDeclarations" "function_declarations" "computerUse" "computer_use" -> program
+    == "googleSearch" "google_search" "googleSearchRetrieval" "google_search_retrieval"
+       "codeExecution" "code_execution" "urlContext" "url_context" "fileSearch" "file_search"
+       "googleMaps" "google_maps" "enterpriseWebSearch" "enterprise_web_search"
+       "mcpServers" "mcp_servers" "retrieval" -> provider
+    else -> unknown
+  }
+
+  proc declare_key {
+    if key { declare tool_key key } else { declare unknown "" }
+  }
+
+  # An element of `tools` that is not an object is no tool a reader agrees on.
+  on begin tools if at(1) and not object or not at(1) and object { declare unknown "" }
+  on string tools if last { declare unknown "" }
+  on number bool tools { declare unknown "" }
+  on null tools if at(1) { declare unknown "" }
+
+  # A function the request declares: the program runs it.
+  on begin tools.(functionDeclarations|function_declarations) if at(2) {
+    if object { reset tool.name } else { declare unknown "" }
+  }
+  on end tools.(functionDeclarations|function_declarations) if at(2) and object { declare program "" }
+  on string tools.(functionDeclarations|function_declarations) if at(2) and last { declare unknown "" }
+  on number bool null tools.(functionDeclarations|function_declarations) if at(2) { declare unknown "" }
+  on string tools.(functionDeclarations|function_declarations).name { add tool.name piece }
+  on begin end string number bool null tools.(functionDeclarations|function_declarations) { }
+  # Any other key of a tool turns on the kind it names, once: an element of a list under it sits
+  # at the same path, and is not another tool.
+  on begin number bool null tools.* if not at(2) { do declare_key }
+  on string tools.* if not at(2) and last { do declare_key }
+
+  # Cached content holds what a request cached before, tools among them, which this request does
+  # not write.
+  on begin number bool cachedContent, cached_content { declare unknown "cachedContent" }
+  on string cachedContent, cached_content if last { declare unknown "cachedContent" }
+
+  on begin contents if object and at(1) { add contents 1 }
+  on begin contents.parts if object and at(2) { reset has_result, id, name, bytes }
+  on begin contents.parts.functionResponse { set has_result }
+  on begin contents.parts.functionResponse.response { capture }
+  # A result names its call by id, or by the function's name when it has none.
+  on end contents.parts if object and at(2) {
+    if has_result {
+      if id.set { account tool_result id=id bytes=bytes cut=id.cut }
+      else { account tool_result id=name bytes=bytes cut=name.cut }
+    }
+  }
+
+  on string ^model { whole { fact model_asked text } }
+  on string session_id { whole { account client_tag text } }
+  on string generationConfig.thinkingConfig.thinkingLevel { whole { fact effort text } }
+  on string contents.parts.functionResponse.name { add name piece }
+  on string contents.parts.functionResponse.id { add id piece }
+  on number generationConfig.thinkingConfig.thinkingBudget { fact thinking_budget count }
+  on number generationConfig.maxOutputTokens { fact max_output count }
+
+  on raw { add bytes len }
+  on document end {
+    account messages contents
+    fact tools declared
+  }
+}
+
+reply {
+  envelope response
+  scratch 160
+  twice modelVersion, candidates, usageMetadata, functionCall, executableCode, name, args,
+    finishReason, promptTokenCount, candidatesTokenCount
+
+  # Of the part being read.
+  body flag is_thought
+  body counter text_bytes
+  body flag has_call
+  # Code the provider ran, in its container.
+  body flag has_code
+  body text call_id 128
+  body text call_name 128
+  body flag told
+  # Of the whole reply.
+  body counter calls
+  body counter reasoning
+  body text said_id 128
+  body text said_model 128
+
+  # A part holds one call: one that names both a function and code is no call a reader agrees on.
+  classify part {
+    if not has_code -> program
+    if not has_call -> provider
+    else -> unknown
+  }
+
+  proc tell {
+    if not told {
+      set told
+      if has_code and not has_call {
+        fact tool_call index=calls kind="executableCode" id=call_id name=call_name runs=part
+          cut=call_id.cut or call_name.cut
+      } else {
+        fact tool_call index=calls kind="functionCall" id=call_id name=call_name runs=part
+          cut=call_id.cut or call_name.cut
+      }
+    }
+  }
+
+  on begin candidates.content.parts if object {
+    reset is_thought, text_bytes, has_call, has_code, call_id, call_name, told
+  }
+  on begin candidates.content.parts.functionCall { set has_call }
+  on begin candidates.content.parts.executableCode {
+    set has_code
+    do tell
+    capture
+  }
+  # The name usually comes first: the call is told before its input.
+  on begin candidates.content.parts.functionCall.args {
+    if call_name.set { do tell }
+    capture
+  }
+  on end candidates.content.parts if object {
+    if has_call or has_code {
+      do tell
+      fact tool_call_end calls
+      add calls 1
+    }
+    if is_thought { add reasoning text_bytes }
+  }
+  on string candidates.content.parts.text { add text_bytes len }
+  on string candidates.content.parts.thoughtSignature { add reasoning len }
+  on string candidates.content.parts.functionCall.name { add call_name piece }
+  on string candidates.content.parts.functionCall.id { add call_id piece }
+  on bool candidates.content.parts.thought { set is_thought = value }
+
+  on string modelVersion {
+    whole {
+      if not said_model == text {
+        set said_model = text
+        fact model_answered text
+      }
+    }
+  }
+  on string responseId {
+    whole {
+      if not said_id == text {
+        set said_id = text
+        fact reply_id text
+      }
+    }
+  }
+  on string candidates.finishReason { whole { fact stop text } }
+  on string error.status { whole { fact failure text } }
+
+  on number usageMetadata.promptTokenCount { fact tokens input count }
+  on number usageMetadata.candidatesTokenCount { fact tokens output count }
+  on number usageMetadata.totalTokenCount { fact tokens total count }
+  on number usageMetadata.cachedContentTokenCount { fact tokens cache_read count }
+  on number usageMetadata.thoughtsTokenCount { fact tokens reasoning count }
+  on number usageMetadata.toolUsePromptTokenCount { fact tokens tool_prompt count }
+
+  on raw { fact tool_input calls raw }
+
+  on body end {
+    if reasoning {
+      fact reasoning_bytes reasoning
+      set reasoning = 0
+    }
+  }
+}

@@ -62,7 +62,7 @@ fn freeCorpus(list: *std.ArrayList([]const u8)) void {
 fn corpusOf(list: *std.ArrayList([]const u8), seeds: []const []const u8) error{OutOfMemory}!void {
     for (seeds, 0..) |seed, i| {
         for (0..16) |variant| {
-            const knob = (@as(u64, variant) << 56) | (0x9E3779B97F4A7C15 *% @as(u64, i + 1));
+            const knob = (@as(u64, variant) << 56) | ((0x9E3779B97F4A7C15 *% @as(u64, i + 1)) & 0x00FF_FFFF_FFFF_FFFF);
             try entry(list, seed, knob);
         }
     }
@@ -233,7 +233,7 @@ fn fuzzFormats(_: void, smith: *Smith) anyerror!void {
     try checkFormats(in.data, in.knob, feedAsTheyCome);
 }
 
-const format_seeds = [_][]const u8{
+pub const format_seeds = [_][]const u8{
     anthropic.sample_request,
     anthropic.sample_reply,
     responses.sample_request,
@@ -595,7 +595,7 @@ test "planted: a reader that loses a byte where the bytes were cut is caught" {
     var caught = false;
     for (format_seeds, 0..) |seed, i| {
         for (0..16) |variant| {
-            const knob = (@as(u64, variant) << 56) | (0x9E3779B97F4A7C15 *% @as(u64, i + 1));
+            const knob = (@as(u64, variant) << 56) | ((0x9E3779B97F4A7C15 *% @as(u64, i + 1)) & 0x00FF_FFFF_FFFF_FFFF);
             checkFormats(seed, knob, dropping) catch |err| switch (err) {
                 error.TestExpectedEqual, error.VerdictDependsOnPieces, error.TestExpectedError, error.TestUnexpectedError => caught = true,
                 else => return err,
@@ -603,4 +603,540 @@ test "planted: a reader that loses a byte where the bytes were cut is caught" {
         }
     }
     try testing.expect(caught);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading maps
+// ---------------------------------------------------------------------------------------------
+
+const rmap = decoders.rmap;
+const lockstep = @import("rmap/lockstep.zig");
+
+fn loadMaps() anyerror!*rmap.providers.Set {
+    const set = try gpa.create(rmap.providers.Set);
+    errdefer gpa.destroy(set);
+    var which: usize = 0;
+    var diag: rmap.compiler.Diag = .{};
+    try set.load(&which, &diag);
+    return set;
+}
+
+/// What the knob's high bits pick for a reading in lockstep: one of the 48 variants of format,
+/// side, framing, and whether the last WebSocket message was ended.
+const Variant = struct {
+    format: Format,
+    side: decoders.Side,
+    framing: decoders.Framing,
+    ended: bool,
+
+    const count = 48;
+
+    fn of(knob: u64) Variant {
+        const v = (knob >> 56) % count;
+        return .{
+            .format = switch (v % 4) {
+                0 => .anthropic_messages,
+                1 => .openai_responses,
+                2 => .openai_chat,
+                else => .gemini,
+            },
+            .side = if ((v / 4) % 2 == 0) .request else .reply,
+            .framing = switch ((v / 8) % 3) {
+                0 => .json,
+                1 => .events,
+                else => .messages,
+            },
+            .ended = (v / 24) % 2 == 0,
+        };
+    }
+};
+
+/// WebSocket messages: `data` split at each line feed, the last one ended or not.
+const Messages = struct {
+    docs: [16][]const u8 = undefined,
+    n: usize = 0,
+    rest: []const u8 = "",
+
+    fn split(m: *Messages, data: []const u8, ended: bool) lockstep.Input {
+        var rest = data;
+        while (m.n < m.docs.len - 1) {
+            const at = std.mem.findScalar(u8, rest, '\n') orelse break;
+            m.docs[m.n] = rest[0..at];
+            m.n += 1;
+            rest = rest[at + 1 ..];
+        }
+        if (ended) {
+            m.docs[m.n] = rest;
+            m.n += 1;
+        }
+        m.rest = rest;
+        return .{ .messages = .{ .docs = m.docs[0..m.n], .unended = if (ended) null else m.rest } };
+    }
+};
+
+fn inputOf(data: []const u8, v: Variant, m: *Messages) lockstep.Input {
+    return switch (v.framing) {
+        .json, .events => .{ .body = data },
+        .messages => m.split(data, v.ended),
+    };
+}
+
+/// Reads any bytes with a format's decoder and with its map, in lockstep, whole and in random
+/// pieces: the knob picks the variant.
+fn checkLockstep(set: *const rmap.providers.Set, data: []const u8, knob: u64, fault: lockstep.Fault) anyerror!void {
+    const v = Variant.of(knob);
+    var m: Messages = .{};
+    const input = inputOf(data, v, &m);
+    try lockstep.run(gpa, set, v.format, v.side, v.framing, input, .whole, fault);
+    try lockstep.run(gpa, set, v.format, v.side, v.framing, input, .{ .random = knob }, fault);
+}
+
+fn fuzzLockstep(set: *const rmap.providers.Set, smith: *Smith) anyerror!void {
+    var buf: [8192]u8 = undefined;
+    const in = take(smith, &buf);
+    try checkLockstep(set, in.data, in.knob, .{});
+}
+
+fn variantKnob(seed: usize, variant: usize) u64 {
+    return (@as(u64, variant) << 56) | ((0x9E3779B97F4A7C15 *% @as(u64, seed + 1)) & 0x00FF_FFFF_FFFF_FFFF);
+}
+
+/// Every seed of the formats, once for each variant.
+fn lockstepCorpus(list: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
+    for (format_seeds, 0..) |seed, i| {
+        for (0..Variant.count) |variant| try entry(list, seed, variantKnob(i, variant));
+    }
+}
+
+test "fuzz: the decoders and the maps in lockstep" {
+    const set = try loadMaps();
+    defer gpa.destroy(set);
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer freeCorpus(&corpus);
+    try lockstepCorpus(&corpus);
+    try testing.fuzz(@as(*const rmap.providers.Set, set), fuzzLockstep, .{ .corpus = corpus.items });
+}
+
+test "the knob of the lockstep target reaches every format, side, framing and ending" {
+    var seen: [Variant.count]bool = @splat(false);
+    for (0..Variant.count) |variant| {
+        const v = Variant.of(variantKnob(0, variant));
+        const at = @backingInt(v.format) + 4 * @as(usize, @backingInt(v.side)) + 8 * @as(usize, @backingInt(v.framing)) + 24 * @as(usize, @intFromBool(!v.ended));
+        try testing.expect(!seen[at]);
+        seen[at] = true;
+    }
+    for (seen) |s| try testing.expect(s);
+}
+
+test "planted: the lockstep target catches a map that drops one fact, each time a fact was given" {
+    const set = try loadMaps();
+    defer gpa.destroy(set);
+    var caught: usize = 0;
+    var droppable: usize = 0;
+    for (format_seeds, 0..) |seed, i| {
+        for (0..Variant.count) |variant| {
+            const knob = variantKnob(i, variant);
+            try checkLockstep(set, seed, knob, .{});
+            const v = Variant.of(knob);
+            var m: Messages = .{};
+            const input = inputOf(seed, v, &m);
+            if (try lockstep.factsOf(gpa, v.format, v.side, v.framing, input, .whole) > 0) droppable += 1;
+            lockstep.run(gpa, set, v.format, v.side, v.framing, input, .whole, .{ .drop_fact = 0 }) catch |err| switch (err) {
+                error.LogDiffers => caught += 1,
+                else => return err,
+            };
+        }
+    }
+    try testing.expect(droppable > 0);
+    try testing.expectEqual(droppable, caught);
+}
+
+/// Takes facts and accounts and holds nothing.
+const Discard = struct {
+    pub fn fact(_: *Discard, _: decoders.Fact) void {}
+    pub fn account(_: *Discard, _: decoders.Account) void {}
+};
+
+/// Follows `p` over `data`, on both sides and every framing it declares, cut as the knob says:
+/// any program `verify` accepts reads any bytes without a crash.
+fn followAnywhere(p: *const rmap.Program, data: []const u8, knob: u64) anyerror!void {
+    const MapBody = rmap.Body(Discard);
+    const b = try gpa.create(MapBody);
+    defer gpa.destroy(b);
+    var sink: Discard = .{};
+    var prng = std.Random.DefaultPrng.init(knob);
+    const size = 1 + knob % 7;
+    for ([_]decoders.Side{ .request, .reply }) |side| {
+        for ([_]decoders.Framing{ .json, .events, .messages }) |framing| {
+            for (0..2) |round| {
+                b.init(p, side, framing, &sink) catch |err| switch (err) {
+                    error.SideNotRead, error.FramingNotDeclared => continue,
+                    error.Unverified => return err,
+                };
+                var at: usize = 0;
+                while (at < data.len) {
+                    const n = if (round == 0) @min(data.len - at, size) else piece(prng.random(), data.len - at, 9);
+                    b.plain(data[at..][0..n]);
+                    at += n;
+                    switch (framing) {
+                        .messages => if (prng.random().boolean()) b.endDocument(),
+                        .json, .events => {},
+                    }
+                }
+                b.finish();
+                const read = b.reply();
+                try testing.expect(read.unread <= read.documents);
+                if (b.request()) |r| try testing.expect(r.documents > 0) else |err| switch (err) {
+                    error.NotJson, error.TooDeep, error.NumberTooLong, error.CutShort, error.NoDocument => {},
+                }
+            }
+        }
+    }
+}
+
+/// Compiles the bytes before the first zero byte as a map, and follows any map that compiles
+/// over the bytes after it, cut as the knob says, and over every seed of the formats.
+fn checkCompile(p: *rmap.Program, data: []const u8, knob: u64) anyerror!void {
+    const split = std.mem.findScalar(u8, data, 0) orelse data.len;
+    var diag: rmap.compiler.Diag = .{};
+    // Text that is no map is refused by name, which is all asked of it here.
+    rmap.compile(data[0..split], p, &diag) catch return;
+    try rmap.verify(p);
+    const input = if (split < data.len) data[split + 1 ..] else "";
+    try followAnywhere(p, input, knob);
+    for (format_seeds) |seed| try followAnywhere(p, seed, knob);
+}
+
+fn fuzzCompile(p: *rmap.Program, smith: *Smith) anyerror!void {
+    var buf: [8192]u8 = undefined;
+    const in = take(smith, &buf);
+    try checkCompile(p, in.data, in.knob);
+}
+
+const compile_seeds = [_][]const u8{
+    "reading t\nroute ends \"/t\"\nframing json\nrequest {\n  scratch 16\n  doc counter n\n  on string model { whole { fact model_asked text } }\n  on begin items if array { add n 1 }\n  on document end { account messages n }\n}\n\x00{\"model\":\"m\",\"items\":[[],{}]}",
+    "reading t route ends \"/t\" framing json, events request { doc slot k 8 doc text n 8 declared name n reset k, n classify c of k { == \"a\" -> program else -> unknown } on string begin number bool null tools.type { take k } on end tools if object { declare c k } }\x00{\"tools\":[{\"type\":\"a\"},{\"type\":7}]}",
+    "reading t route ends \"/t\" framing json, messages reply { u32 i body bits open proc p { set open[i] } on string a.(b|c).* { do p } on begin x { capture } on raw { fact tool_input 0 raw } on body end { fact tool_call_end each open } }\x00{\"a\":{\"b\":{\"z\":\"v\"}},\"x\":{\"q\":[1,2]}}",
+};
+
+test "fuzz: the reading-map compiler, and what a map it compiles reads" {
+    const p = try gpa.create(rmap.Program);
+    defer gpa.destroy(p);
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer freeCorpus(&corpus);
+    for (rmap.providers.texts, 0..) |t, i| {
+        const with = try std.mem.concat(gpa, u8, &.{ t[1], "\x00", format_seeds[i] });
+        defer gpa.free(with);
+        try entry(&corpus, with, i);
+    }
+    for (compile_seeds, 0..) |s, i| try entry(&corpus, s, i);
+    try testing.fuzz(p, fuzzCompile, .{ .corpus = corpus.items });
+}
+
+// A compiled program broken at random: `verify` refuses it, or it reads any bytes safely.
+
+const Mutable = struct {
+    base: *rmap.Program,
+    work: *rmap.Program,
+};
+
+fn wide(x: u8, y: u8) u16 {
+    return (@as(u16, x) << 8) | y;
+}
+
+fn randomText(x: u8, y: u8) rmap.program.Text {
+    return switch (x % 5) {
+        0 => .{ .reg = y % 70 },
+        1 => .{ .lit = y },
+        2 => .whole,
+        3 => .piece,
+        else => .key,
+    };
+}
+
+fn randomNum(x: u8, y: u8) rmap.program.Num {
+    return switch (x % 5) {
+        0 => .{ .lit = y },
+        1 => .{ .reg = y % 70 },
+        2 => .len,
+        3 => .count,
+        else => .declared,
+    };
+}
+
+fn randomOp(t: u8, x: u8, y: u8) rmap.program.Op {
+    const P = rmap.program;
+    const reg: P.Reg = y % 70;
+    return switch (t % 27) {
+        0 => .{ .jump = wide(x, y) % 300 },
+        1 => .{ .jump_unless = .{ .cond = .{ .from = x, .n = y % 5 }, .to = wide(x, y) % 300 } },
+        2 => .{ .text_add = .{ .reg = x % 70, .src = randomText(x, y) } },
+        3 => .{ .text_set = .{ .reg = x % 70, .src = randomText(x, y) } },
+        4 => .{ .take = reg },
+        5 => .{ .other = reg },
+        6 => .{ .mark = reg },
+        7 => .{ .reset = .{ .from = x, .n = y % 9 } },
+        8 => .{ .num_add = .{ .reg = x % 70, .src = randomNum(x, y) } },
+        9 => .{ .num_set = .{ .reg = x % 70, .src = randomNum(x, y) } },
+        10 => .{ .flag = .{ .reg = reg, .to = @fromBackingInt(@intCast(x % 3)) } },
+        11 => .{ .index_count = reg },
+        12 => .{ .temp_set = .{ .reg = reg, .at = x } },
+        13 => .{ .bit = .{ .reg = reg, .on = x & 1 == 0, .at = x } },
+        14 => .{ .close_all = reg },
+        15 => .capture,
+        16 => .{ .fact_text = .{ .kind = @fromBackingInt(@intCast(x % 11)), .src = randomText(x, y) } },
+        17 => .{ .fact_num = .{ .kind = @fromBackingInt(@intCast(x % 4)), .src = randomNum(x, y) } },
+        18 => .fact_stream,
+        19 => .{ .fact_tokens = .{ .kind = @fromBackingInt(@intCast(x % 9)), .src = randomNum(x, y) } },
+        20 => .{ .fact_call = y % 70 },
+        21 => .{ .fact_input = .{ .at = x, .raw = y & 1 == 0 } },
+        22 => .{ .fact_end = x },
+        23 => .{ .account_text = .{ .kind = @fromBackingInt(@intCast(x % 3)), .src = randomText(x, y) } },
+        24 => .{ .account_messages = randomNum(x, y) },
+        25 => .{ .account_result = .{ .id = randomText(x, y), .bytes = randomNum(y, x), .cut = .{ .from = x, .n = 1 + y % 3 } } },
+        else => .{ .declare = .{ .runs = if (x & 1 == 0) .{ .lit = @fromBackingInt(@intCast(y % 3)) } else .{ .table = y % 40 }, .kind = randomText(y, x) } },
+    };
+}
+
+fn randomAtom(t: u8, x: u8, y: u8) rmap.program.Atom {
+    return switch (t % 16) {
+        0 => .object,
+        1 => .array,
+        2 => .last,
+        3 => .empty,
+        4 => .first,
+        5 => .wrapped,
+        6 => .key,
+        7 => .cut,
+        8 => .{ .at = .{ .root = x & 1 == 0, .n = y % 20 } },
+        9 => .{ .reg = y % 70 },
+        10 => .{ .reg_cut = y % 70 },
+        11 => .{ .state = .{ .reg = y % 70, .state = @fromBackingInt(@intCast(x % 4)) } },
+        12 => .{ .match = .{ .src = switch (x % 3) {
+            0 => .{ .reg = y % 70 },
+            1 => .whole,
+            else => .key,
+        }, .how = @fromBackingInt(@intCast(x % 8)), .strs = .{ .from = y, .n = x % 4 } } },
+        13 => .{ .same = y % 70 },
+        14 => .{ .bit = .{ .reg = y % 70, .at = x } },
+        else => .{ .under = wide(x, y) % 600 },
+    };
+}
+
+/// Edits `p` as `bytes` say, four bytes an edit: each edit writes one field of one of its arrays
+/// or sides with a value of the field's own type, in range or past it.
+fn mutateProgram(p: *rmap.Program, bytes: []const u8) void {
+    var i: usize = 0;
+    while (i + 4 <= bytes.len) : (i += 4) {
+        const what = bytes[i];
+        const a = bytes[i + 1];
+        const b = bytes[i + 2];
+        const c = bytes[i + 3];
+        const side = if (a & 1 == 0) &p.request else &p.reply;
+        switch (what % 14) {
+            0 => if (p.n_ops > 0) {
+                p.ops[wide(a, b) % p.n_ops] = randomOp(c, a, b);
+            },
+            1 => if (p.n_ops > 0) switch (p.ops[wide(a, b) % p.n_ops]) {
+                .jump => p.ops[wide(a, b) % p.n_ops] = .{ .jump = wide(b, c) % (p.n_ops + 3) },
+                .jump_unless => |j| p.ops[wide(a, b) % p.n_ops] = .{ .jump_unless = .{ .cond = j.cond, .to = wide(b, c) % (p.n_ops + 3) } },
+                else => {},
+            },
+            2 => if (p.n_regs > 0) {
+                const r = &p.regs[a % p.n_regs];
+                switch (b % 4) {
+                    0 => r.kind = @fromBackingInt(@intCast(c % 7)),
+                    1 => r.cap = @as(u16, c) * 9,
+                    2 => r.off = @as(u16, c) * 9,
+                    else => r.life = @fromBackingInt(@intCast(c % 2)),
+                }
+            },
+            3 => if (p.n_rules > 0) {
+                const r = &p.rules[a % p.n_rules];
+                switch (b % 5) {
+                    0 => r.events = c,
+                    1 => r.body.from = wide(b, c) % (p.n_ops + 2),
+                    2 => r.body.n = c,
+                    3 => r.guard = if (c & 1 == 0) null else .{ .from = c, .n = 1 + b % 4 },
+                    else => r.pats = .{ .from = wide(b, c) % (p.n_patterns + 2), .n = c % 4 },
+                }
+            },
+            4 => if (p.n_conds > 0) {
+                p.conds[wide(a, b) % p.n_conds] = switch (c % 5) {
+                    0 => .not_,
+                    1 => .and_,
+                    2 => .or_,
+                    else => .{ .atom = randomAtom(c, a, b) },
+                };
+            },
+            5 => if (p.n_indexes > 0) {
+                const ix = &p.indexes[a % p.n_indexes];
+                ix.sources[b % 3] = switch (c % 4) {
+                    0 => .{ .reg = b % 70 },
+                    1 => .{ .at = c % 20 },
+                    2 => .{ .at_root = c % 20 },
+                    else => .{ .lit = c },
+                };
+                if (c & 0x80 != 0) ix.n = b % 5;
+            },
+            6 => switch (b % 10) {
+                0 => side.scratch = c % 70,
+                1 => side.envelope = c,
+                2 => side.declare_name = if (c & 1 == 0) null else c % 70,
+                3 => side.pool = @as(u16, c) * 9,
+                4 => side.regs = .{ .from = c % 70, .n = a % 30 },
+                5 => side.rules = .{ .from = wide(a, c) % 200, .n = b },
+                6 => side.raw = .{ .from = wide(a, c) % (p.n_ops + 2), .n = c % 9 },
+                7 => side.doc_end = .{ .from = wide(a, c) % (p.n_ops + 2), .n = c % 9 },
+                8 => side.twice ^= @as(u128, 1) << @intCast(c % 128),
+                else => side.declare_reset = .{ .from = wide(a, c) % 600, .n = b % 5 },
+            },
+            7 => if (p.n_arms > 0) {
+                const arm = &p.arms[a % p.n_arms];
+                switch (b % 5) {
+                    0 => arm.result = if (c & 1 == 0) .{ .lit = @fromBackingInt(@intCast(c % 3)) } else .{ .table = c % 40 },
+                    1 => arm.how = if (c & 1 == 0) null else @fromBackingInt(@intCast(c % 8)),
+                    2 => arm.when = @fromBackingInt(@intCast(c % 3)),
+                    3 => arm.guard = if (c & 1 == 0) null else .{ .from = c, .n = 1 + b % 3 },
+                    else => arm.strs = .{ .from = c, .n = b % 4 },
+                }
+            },
+            8 => if (p.n_tables > 0) {
+                const t = &p.tables[a % p.n_tables];
+                switch (b % 3) {
+                    0 => t.src = switch (c % 4) {
+                        0 => null,
+                        1 => .whole,
+                        2 => .key,
+                        else => .{ .reg = c % 70 },
+                    },
+                    1 => t.arms = .{ .from = c, .n = b % 8 },
+                    else => t.name = c,
+                }
+            },
+            9 => if (p.n_resets > 0) {
+                p.resets[wide(a, b) % p.n_resets] = c % 70;
+            },
+            10 => if (p.n_calls > 0) {
+                const call = &p.calls[a % p.n_calls];
+                switch (b % 4) {
+                    0 => call.index = c,
+                    1 => call.kind = randomText(b, c),
+                    2 => call.runs = if (c & 1 == 0) .{ .lit = @fromBackingInt(@intCast(c % 3)) } else .{ .table = c % 40 },
+                    else => call.cut = .{ .from = c, .n = 1 + b % 3 },
+                }
+            },
+            11 => if (p.n_patterns > 0) {
+                const pat = &p.patterns[a % p.n_patterns];
+                switch (b % 3) {
+                    0 => pat.segs.n = c % 20,
+                    1 => pat.root = c & 1 == 0,
+                    else => if (p.n_segments > 0) {
+                        p.segments[wide(b, c) % p.n_segments] ^= @as(u128, 1) << @intCast(c % 128);
+                    },
+                }
+            },
+            12 => switch (b % 6) {
+                0 => p.n_ops = @min(rmap.program.ops_max, p.n_ops + c % 4),
+                1 => p.n_conds = p.n_conds -| (c % 4),
+                2 => p.n_regs = @min(rmap.program.regs_max, p.n_regs + c % 3),
+                3 => p.n_keys = @min(rmap.program.keys_max + 1, p.n_keys + c % 3),
+                4 => p.n_tables = p.n_tables -| (c % 2),
+                else => p.n_indexes = p.n_indexes -| (c % 3),
+            },
+            else => if (p.n_strs > 0) {
+                p.strs[wide(a, b) % p.n_strs] = .{ .off = wide(b, c), .len = c };
+            },
+        }
+    }
+}
+
+/// Breaks a compiled map as the first half of `data` says; when `verify` still accepts it, reads
+/// the second half with it in every way it can.
+fn checkMutated(m: Mutable, data: []const u8, knob: u64) anyerror!void {
+    const half = data.len / 2;
+    m.work.* = m.base.*;
+    mutateProgram(m.work, data[0..half]);
+    rmap.verify(m.work) catch return;
+    try followAnywhere(m.work, data[half..], knob);
+    for (format_seeds[0..4]) |seed| try followAnywhere(m.work, seed, knob);
+}
+
+fn fuzzMutated(m: Mutable, smith: *Smith) anyerror!void {
+    var buf: [4096]u8 = undefined;
+    const in = take(smith, &buf);
+    try checkMutated(m, in.data, in.knob);
+}
+
+test "fuzz: compiled maps broken at random are refused, or read safely" {
+    const base = try gpa.create(rmap.Program);
+    defer gpa.destroy(base);
+    const work = try gpa.create(rmap.Program);
+    defer gpa.destroy(work);
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer freeCorpus(&corpus);
+    var prng = std.Random.DefaultPrng.init(20261208);
+    var seed: [64]u8 = undefined;
+    for (0..64) |i| {
+        prng.random().bytes(&seed);
+        try entry(&corpus, seed[0 .. 8 + i % 56], i);
+    }
+    var diag: rmap.compiler.Diag = .{};
+    try rmap.compile(rmap.providers.texts[0][1], base, &diag);
+    try testing.fuzz(Mutable{ .base = base, .work = work }, fuzzMutated, .{ .corpus = corpus.items });
+    // The same edits, on many more random inputs, to each of the four maps.
+    for (rmap.providers.texts, 0..) |t, i| {
+        try rmap.compile(t[1], base, &diag);
+        var r = std.Random.DefaultPrng.init(i);
+        var bytes: [96]u8 = undefined;
+        var refused: usize = 0;
+        for (0..2000) |round| {
+            r.random().bytes(&bytes);
+            const n = 8 + r.random().uintLessThan(usize, 40);
+            work.* = base.*;
+            mutateProgram(work, bytes[0..n]);
+            rmap.verify(work) catch {
+                refused += 1;
+                continue;
+            };
+            try followAnywhere(work, format_seeds[round % format_seeds.len], round);
+        }
+        try testing.expect(refused > 0);
+    }
+}
+
+test "who runs each tool, through the maps, on random lists of tools, against the model and the decoders" {
+    const set = try loadMaps();
+    defer gpa.destroy(set);
+    var prng = std.Random.DefaultPrng.init(20261208);
+    const rnd = prng.random();
+    var request: std.ArrayList(u8) = .empty;
+    defer request.deinit(gpa);
+    var list: [10]Written = undefined;
+    const MapBody = rmap.Body(lockstep.Log);
+    const b = try gpa.create(MapBody);
+    defer gpa.destroy(b);
+    for (0..300) |round| {
+        const format: Format = switch (rnd.uintLessThan(u8, 4)) {
+            0 => .anthropic_messages,
+            1 => .openai_responses,
+            2 => .openai_chat,
+            else => .gemini,
+        };
+        const written = writtenOf(format);
+        const n = rnd.uintAtMost(usize, list.len);
+        for (list[0..n]) |*w| w.* = written[rnd.uintLessThan(usize, written.len)];
+        for (0..n + 1) |step| {
+            const split = rnd.uintAtMost(usize, step);
+            try writeRequest(format, list[0..step], split, &request);
+            try lockstep.run(gpa, set, format, .request, .json, .{ .body = request.items }, .{ .random = round *% 977 + step }, .{});
+            var log: lockstep.Log = .{ .gpa = gpa };
+            defer log.deinit();
+            try b.init(set.of(format), .request, .json, &log);
+            b.plain(request.items);
+            b.finish();
+            const got = (try b.request()).tools;
+            try testing.expectEqual(modelCount(list[0..step]), got);
+        }
+    }
 }

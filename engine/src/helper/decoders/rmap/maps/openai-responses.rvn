@@ -1,0 +1,249 @@
+# OpenAI's Responses: a request to a path ending in /responses, and its reply as one JSON
+# document, as a stream of events, or as the same events in WebSocket messages.
+#
+# A stream says most things several times: an item is opened, filled by deltas, closed, and given
+# once more in `response.completed`. Each fact is taken from one place: an item from the event that
+# closes it (`response.output_item.done`), the counts, the model and the status from the response
+# object. Encrypted reasoning is counted in bytes and never passed on.
+
+reading openai-responses
+route ends "/responses"
+framing json, events, messages
+
+request {
+  # Some clients nest the request under `response`.
+  envelope response
+  scratch 256
+  twice model, stream, reasoning, effort, service_tier, previous_response_id, conversation,
+    tools, input
+
+  doc counter items
+  body text kind 40
+  body text id 128
+  body counter bytes
+  # A WebSocket message of another type than `response.create` is no request.
+  doc flag other_message
+  # The tool being read, with where it runs: `environment` must be one object, holding one
+  # `type`, for a reader to agree on it.
+  body slot tool.kind 64
+  body text tool.name 128
+  body slot tool.env 32
+  body slot tool.envc 0
+  declared name tool.name reset tool.kind, tool.name, tool.env, tool.envc
+
+  # Who runs a `shell`: the program, when it names no environment or the `local` one; OpenAI, in
+  # the container it hosts. Anything else, or anything written unclearly, is unknown.
+  classify shell of tool.env {
+    absent if tool.envc absent -> program
+    == "local" if tool.envc one -> program
+    starts "container_" if tool.envc one -> provider
+    else -> unknown
+  }
+  classify tool_kind of tool.kind {
+    == "shell" -> shell
+    == "function" "custom" "local_shell" "apply_patch" "computer_use_preview" -> program
+    starts "web_search" "file_search" "mcp" "code_interpreter" "image_generation" -> provider
+    else -> unknown
+  }
+  classify plugin of tool.kind {
+    == "web" -> provider
+    else -> unknown
+  }
+
+  on begin tools if object and at(1) { reset tool.kind, tool.name, tool.env, tool.envc }
+  on begin tools if at(1) or object { declare unknown "" }
+  on end tools if object and at(1) { declare tool_kind tool.kind }
+  on string tools if last { declare unknown "" }
+  on number bool tools { declare unknown "" }
+  on null tools if at(1) { declare unknown "" }
+  on string begin number bool null tools.type { take tool.kind }
+  on begin tools.environment if object { mark tool.envc }
+  on begin string number bool null tools.environment { other tool.envc }
+  on string begin number bool null tools.environment.type { take tool.env }
+  on string tools.name, tools.server_label { add tool.name piece }
+
+  on begin plugins if object and at(1) { reset tool.kind, tool.name, tool.env, tool.envc }
+  on begin plugins if at(1) or object { declare unknown "plugin" }
+  on end plugins if object and at(1) { declare plugin "plugin" }
+  on string plugins if last { declare unknown "plugin" }
+  on number bool plugins { declare unknown "plugin" }
+  on null plugins if at(1) { declare unknown "plugin" }
+  on string plugins.id { take tool.kind  add tool.name piece }
+  on begin number bool null plugins.id { take tool.kind }
+
+  # A saved prompt may turn on tools of its own, which this request does not write.
+  on begin number bool prompt { declare unknown "prompt" }
+  on string prompt if last { declare unknown "prompt" }
+
+  on begin input if at(1) {
+    add items 1
+    if object { reset kind, id, bytes }
+  }
+  on begin input.output { capture }
+  on end input if object and at(1) {
+    if kind ends "_output" { account tool_result id=id bytes=bytes cut=id.cut }
+  }
+
+  on string ^type { whole { if not text == "response.create" { set other_message } } }
+  on string model {
+    whole {
+      fact model_asked text
+      if cut { declare unknown "model" }
+      else if text contains_ci "-search" or text ends_ci ":online" or text basename_starts_ci "sonar" {
+        declare provider "search_model"
+      }
+    }
+  }
+  on string reasoning.effort { whole { fact effort text } }
+  on string service_tier { whole { fact speed text } }
+  on string previous_response_id { whole { account previous_reply text } }
+  on string conversation, conversation.id { whole { account conversation text } }
+  on string prompt_cache_key { whole { account client_tag text } }
+  on string input.type { add kind piece }
+  on string input.call_id { add id piece }
+  on string input.output { add bytes len }
+  on number max_output_tokens { fact max_output count }
+  on bool stream { fact stream value }
+
+  on raw { add bytes len }
+  on document end {
+    if not other_message {
+      account messages items
+      fact tools declared
+    }
+  }
+}
+
+reply {
+  envelope response
+  scratch 160
+  twice model, id, status, usage, output, item, call_id, name, arguments, input, input_tokens,
+    output_tokens
+
+  doc text event 64
+  doc index output_index
+  doc text kind 40
+  doc text item_id 128
+  doc text call_id 128
+  doc text name 128
+  doc flag told
+  # What was already said, so that a stream says it once.
+  body text said_id 128
+  body text said_model 128
+  body text said_stop 40
+  body counter reasoning
+  u32 i
+
+  # An item: `item` in the event that closes it, an element of `output` in a reply read whole.
+  # The copy of the items in a stream's last event is left out.
+  when done = event == "response.output_item.done"
+  when item = under item and done or under output and not event.set
+  # The response object: at the root of a reply read whole, under `response` in an event.
+  when whole_response = wrapped or not event.set
+
+  classify call of kind {
+    # A shell call does not say where the shell ran.
+    == "shell_call" -> unknown
+    == "function_call" "custom_tool_call" "local_shell_call" "apply_patch_call" "computer_call" -> program
+    == "web_search_call" "file_search_call" "mcp_call" "code_interpreter_call" "image_generation_call" -> provider
+    else -> unknown
+  }
+
+  proc tell {
+    if not told {
+      set told
+      if call_id.set {
+        fact tool_call index=i kind=kind id=call_id name=name runs=call cut=call_id.cut or item_id.cut or name.cut
+      } else {
+        fact tool_call index=i kind=kind id=item_id name=name runs=call cut=call_id.cut or item_id.cut or name.cut
+      }
+    }
+  }
+
+  on begin ^(item|output) if item and object { reset kind, item_id, call_id, name, told }
+  on begin ^(item|output).action if item {
+    set i = output_index or at_root(1) or 0
+    do tell
+    capture
+  }
+  on end ^output if item and object and kind ends "_call" {
+    set i = output_index or at_root(1) or 0
+    do tell
+    fact tool_call_end i
+  }
+  on string ^(item|output).type if item { add kind piece }
+  on string ^(item|output).id if item { add item_id piece }
+  on string ^(item|output).call_id if item { add call_id piece }
+  on string ^(item|output).name if item { add name piece }
+  on string ^(item|output).(arguments|input) if item {
+    set i = output_index or at_root(1) or 0
+    do tell
+    if not empty { fact tool_input i piece }
+  }
+  on string ^(item|output).encrypted_content if item { add reasoning len }
+
+  # The root's `type`: an event's name in a stream.
+  on string ^type {
+    whole { if text starts "response." or text == "error" { add event text } }
+  }
+  on string id if whole_response {
+    whole {
+      if not said_id == text {
+        set said_id = text
+        fact reply_id text
+      }
+    }
+  }
+  on string model if whole_response {
+    whole {
+      if not said_model == text {
+        set said_model = text
+        fact model_answered text
+      }
+    }
+  }
+  on string status, incomplete_details.reason if whole_response {
+    whole {
+      # A reply under way has no outcome yet.
+      if not text == "in_progress" "queued" and not said_stop == text {
+        set said_stop = text
+        fact stop text
+      }
+    }
+  }
+  on string previous_response_id if whole_response {
+    whole { if not wrapped or event == "response.created" { fact previous_reply text } }
+  }
+  on string conversation.id if whole_response {
+    whole { if not wrapped or event == "response.created" { fact conversation text } }
+  }
+  on string service_tier if whole_response {
+    whole { if not wrapped or event == "response.completed" { fact tier_answered text } }
+  }
+  on string error.(code|type) if whole_response { whole { fact failure text } }
+  on string ^code if not wrapped and event == "error" { whole { fact failure text } }
+
+  on number ^output_index { set output_index = count }
+  on number usage.input_tokens if whole_response { fact tokens input count }
+  on number usage.output_tokens if whole_response { fact tokens output count }
+  on number usage.total_tokens if whole_response { fact tokens total count }
+  on number usage.input_tokens_details.cached_tokens if whole_response { fact tokens cache_read count }
+  on number usage.output_tokens_details.reasoning_tokens if whole_response { fact tokens reasoning count }
+
+  on raw { fact tool_input output_index or at_root(1) or 0 raw }
+
+  on document end {
+    # An item closed by its event: the call is told if its input did not tell it already.
+    if done and kind ends "_call" {
+      set i = output_index or 0
+      do tell
+      fact tool_call_end i
+    }
+  }
+  on body end {
+    if reasoning {
+      fact reasoning_bytes reasoning
+      set reasoning = 0
+    }
+  }
+}
