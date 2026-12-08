@@ -161,7 +161,7 @@ pub fn run(gpa: std.mem.Allocator, set: *const providers.Set, format: facts.Form
     defer gpa.destroy(b);
     a.init(format, side, framing, &a_log);
     b.init(set.of(format), side, framing, &b_log) catch |err| switch (err) {
-        error.SideNotRead, error.FramingNotDeclared => return error.MapRefused,
+        error.SideNotRead, error.FramingNotDeclared, error.Unverified => return error.MapRefused,
     };
     readInto(a, input, cuts);
     readInto(b, input, cuts);
@@ -206,7 +206,7 @@ pub fn explain(gpa: std.mem.Allocator, set: *const providers.Set, format: facts.
     defer gpa.destroy(b);
     a.init(format, side, framing, &a_log);
     b.init(set.of(format), side, framing, &b_log) catch |err| switch (err) {
-        error.SideNotRead, error.FramingNotDeclared => return error.MapRefused,
+        error.SideNotRead, error.FramingNotDeclared, error.Unverified => return error.MapRefused,
     };
     readInto(a, input, cuts);
     readInto(b, input, cuts);

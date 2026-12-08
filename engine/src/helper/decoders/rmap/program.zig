@@ -38,6 +38,19 @@ pub const stack_max = 16;
 pub const sources_max = 3;
 /// What `fact tool_call_end each REG` costs: one step for each bit of the set.
 pub const close_all_steps = 64;
+/// The most bytes one event may read or write, compared, copied or written into a fact: what
+/// bounds the time an event takes, beside its steps.
+pub const work_max = 32 * 1024;
+/// The longest string a text is matched against.
+pub const match_lit_max = 64;
+/// The most bytes a text matched against strings may hold.
+pub const match_src_max = 256;
+/// The bytes of a key's text the walker keeps.
+pub const key_text_max = 48;
+/// The bit of an event mask that stands for raw bytes taken with `capture`.
+pub const raw_bit: u8 = 1 << 6;
+/// Every value event of the walker.
+pub const value_events: u8 = 0x3f;
 
 pub const Reg = u8;
 pub const Str = u16;
@@ -186,6 +199,8 @@ pub const Atom = union(enum) {
     last,
     /// The string piece is empty.
     empty,
+    /// The string piece is the string's first.
+    first,
     /// The path starts with the side's envelope.
     wrapped,
     /// The key's text was short enough to keep.
@@ -422,15 +437,27 @@ pub const VerifyError = error{
     OutOfBounds,
     /// A register used as a kind it is not.
     WrongRegister,
+    /// A register of one side named by the other.
+    OtherSide,
+    /// An operation or a condition that reads what one of the events its block runs on does not
+    /// give: a container's kind, a string's piece, a number, a boolean, raw bytes, or a `capture`
+    /// on anything but the beginning of a container.
+    WrongEvent,
+    /// A text written from itself.
+    Alias,
     /// A condition that leaves its stack empty, or holds more than one value at its end, or
     /// needs a deeper stack than `stack_max`.
     BadCondition,
     /// A table of choices that names a table after it, or itself.
     TableCycle,
-    /// A table whose last arm is not `else -> unknown`.
+    /// A table whose last arm is not `else -> unknown`, an arm that matches a text in a table
+    /// that reads none, or a table of the request that reads a text instead of a slot.
     FailOpen,
-    /// One event could cost more than `steps_max` steps.
+    /// One event could cost more than `steps_max` steps, or more than `work_max` bytes.
     TooManySteps,
+    /// A text matched against strings longer than `match_lit_max`, or holding more than
+    /// `match_src_max` bytes.
+    MatchTooLong,
     /// The text registers of a side hold more than `pool_max` bytes, or overlap.
     PoolTooLarge,
     /// An index tried in turn that may end with nothing present.
@@ -439,10 +466,63 @@ pub const VerifyError = error{
     BadKey,
 };
 
+/// What a side's code is checked against: the side, the events the block runs on, and what the
+/// block costs so far.
+const Check = struct {
+    p: *const Program,
+    s: *const SideProgram,
+    which: facts.Side,
+    /// A rule's events, `raw_bit` for `on raw`, 0 for the end of a document or of a body and for
+    /// a table of choices.
+    mask: u8,
+    steps: usize = 0,
+    work: usize = 0,
+
+    /// Every event the block runs on is one of `allowed`, and it runs on one at least.
+    fn only(c: *const Check, allowed: u8) VerifyError!void {
+        if (c.mask == 0 or c.mask & ~allowed != 0) return error.WrongEvent;
+    }
+
+    fn reg(c: *const Check, r: Reg) VerifyError!RegKind {
+        if (r >= c.p.n_regs) return error.OutOfBounds;
+        if (r < c.s.regs.from or r >= c.s.regs.end()) return error.OtherSide;
+        return c.p.regs[r].kind;
+    }
+
+    fn text(c: *const Check, r: Reg) VerifyError!void {
+        if (!(try c.reg(r)).holdsText()) return error.WrongRegister;
+    }
+
+    fn capOf(c: *const Check, r: Reg) usize {
+        return c.p.regs[r].cap;
+    }
+};
+
 /// Checks that a program is one the evaluator may follow: every index within its arrays, every
-/// register used as its kind, every jump forward within its block, every table acyclic and
-/// failing closed, and each event's cost and each stream's memory within their bounds.
+/// register used as its kind and by its own side, every operation and condition reading only
+/// what its events give, every jump forward within its block, every table acyclic and failing
+/// closed, and each event's steps and bytes and each stream's memory within their bounds.
 pub fn verify(p: *const Program) VerifyError!void {
+    _ = try worstSteps(p);
+}
+
+/// The most steps one event of either side may cost, for a program `verify` accepts.
+pub fn worstSteps(p: *const Program) VerifyError!usize {
+    try verifyTables(p);
+    const a = try verifySide(p, &p.request, .request);
+    const b = try verifySide(p, &p.reply, .reply);
+    return @max(a.steps, b.steps);
+}
+
+/// The most bytes one event of either side may read or write, for a program `verify` accepts.
+pub fn worstWork(p: *const Program) VerifyError!usize {
+    try verifyTables(p);
+    const a = try verifySide(p, &p.request, .request);
+    const b = try verifySide(p, &p.reply, .reply);
+    return @max(a.work, b.work);
+}
+
+fn verifyTables(p: *const Program) VerifyError!void {
     if (p.n_keys == 0 or p.n_keys > keys_max + 1) return error.OutOfBounds;
     if (p.n_regs > regs_max or p.n_ops > ops_max or p.n_conds > cond_items_max or p.n_strs > strings_max or
         p.n_rules > rules_max or p.n_patterns > patterns_max or p.n_segments > segments_max or p.n_tables > tables_max or
@@ -458,60 +538,20 @@ pub fn verify(p: *const Program) VerifyError!void {
     if (p.model_to) |s| try strIn(p, s);
     for (p.regs[0..p.n_regs]) |r| {
         try strIn(p, r.name);
-        // Whatever side a register is of, its bytes lie within a stream's pool.
         if (r.kind.holdsText() and @as(usize, r.off) + r.cap > pool_max) return error.PoolTooLarge;
     }
     for (p.patterns[0..p.n_patterns]) |pat| {
         try rangeIn(pat.segs, p.n_segments);
         if (pat.segs.n == 0 or pat.segs.n > segments_per_pattern) return error.OutOfBounds;
     }
-    for (p.indexes[0..p.n_indexes]) |ix| try checkIndex(p, ix);
-    for (p.resets[0..p.n_resets]) |r| {
-        if (r >= p.n_regs) return error.OutOfBounds;
+    for (p.indexes[0..p.n_indexes]) |ix| {
+        if (ix.n == 0 or ix.n > sources_max) return error.OutOfBounds;
     }
-    for (p.tables[0..p.n_tables], 0..) |t, ti| {
+    for (p.tables[0..p.n_tables]) |t| {
         try strIn(p, t.name);
         try rangeIn(t.arms, p.n_arms);
-        if (t.arms.n == 0) return error.FailOpen;
-        if (t.src) |src| try checkTextSrc(p, src);
-        for (p.arms[t.arms.from..t.arms.end()], 0..) |arm, ai| {
-            const is_last = ai + 1 == t.arms.n;
-            if (arm.how != null) try rangeIn(arm.strs, p.n_strs);
-            if (arm.guard) |g| try checkCond(p, g);
-            switch (arm.result) {
-                .lit => {},
-                .table => |next| if (next >= ti) return error.TableCycle,
-            }
-            if (is_last) {
-                const fails_closed = arm.how == null and arm.guard == null and switch (arm.when) {
-                    .any => true,
-                    .absent, .one => false,
-                } and switch (arm.result) {
-                    .lit => |r| switch (r) {
-                        .unknown => true,
-                        .program, .provider => false,
-                    },
-                    .table => false,
-                };
-                if (!fails_closed) return error.FailOpen;
-            }
-        }
     }
-    for (p.calls[0..p.n_calls]) |c| {
-        if (c.index >= p.n_indexes) return error.OutOfBounds;
-        try checkText(p, c.kind);
-        try checkText(p, c.id);
-        try checkText(p, c.name);
-        try checkRunner(p, c.runs);
-        try checkCond(p, c.cut);
-    }
-    _ = try verifySide(p, &p.request);
-    _ = try verifySide(p, &p.reply);
-}
-
-/// The most steps one event of either side may cost, for a program `verify` accepts.
-pub fn worstSteps(p: *const Program) VerifyError!usize {
-    return @max(try verifySide(p, &p.request), try verifySide(p, &p.reply));
+    for (p.arms[0..p.n_arms]) |arm| try rangeIn(arm.strs, p.n_strs);
 }
 
 fn strIn(p: *const Program, s: Str) VerifyError!void {
@@ -522,52 +562,56 @@ fn rangeIn(r: Range, n: u16) VerifyError!void {
     if (r.end() > n) return error.OutOfBounds;
 }
 
-fn regOf(p: *const Program, r: Reg) VerifyError!RegKind {
-    if (r >= p.n_regs) return error.OutOfBounds;
-    return p.regs[r].kind;
-}
-
-fn needText(p: *const Program, r: Reg) VerifyError!void {
-    if (!(try regOf(p, r)).holdsText()) return error.WrongRegister;
-}
-
-fn checkText(p: *const Program, t: Text) VerifyError!void {
+fn checkText(c: *Check, t: Text) VerifyError!void {
     switch (t) {
-        .reg => |r| try needText(p, r),
-        .lit => |s| try strIn(p, s),
-        .whole, .piece, .key => {},
+        .reg => |r| {
+            try c.text(r);
+            c.work += c.capOf(r);
+        },
+        .lit => |s| {
+            try strIn(c.p, s);
+            c.work += c.p.strs[s].len;
+        },
+        .whole => c.work += c.capOf(c.s.scratch),
+        .piece => {
+            try c.only(Event.string.bit());
+            c.work += 1;
+        },
+        .key => c.work += key_text_max,
     }
 }
 
-fn checkTextSrc(p: *const Program, t: TextSrc) VerifyError!void {
-    switch (t) {
-        .reg => |r| try needText(p, r),
-        .whole, .key => {},
-    }
+/// A text matched against strings: its bytes, which bound what a match reads.
+fn checkTextSrc(c: *const Check, t: TextSrc) VerifyError!usize {
+    return switch (t) {
+        .reg => |r| blk: {
+            try c.text(r);
+            break :blk c.capOf(r);
+        },
+        .whole => c.capOf(c.s.scratch),
+        .key => key_text_max,
+    };
 }
 
-fn checkNum(p: *const Program, n: Num) VerifyError!void {
+fn checkNum(c: *Check, n: Num) VerifyError!void {
     switch (n) {
-        .reg => |r| switch (try regOf(p, r)) {
+        .reg => |r| switch (try c.reg(r)) {
             .counter => {},
             .flag, .text, .slot, .index, .temp, .bits => return error.WrongRegister,
         },
-        .lit, .len, .count, .declared => {},
+        .len => if (c.mask != raw_bit) try c.only(Event.string.bit()),
+        .count => try c.only(Event.number.bit()),
+        .lit, .declared => {},
     }
+    c.work += 1;
 }
 
-fn checkRunner(p: *const Program, r: RunnerExpr) VerifyError!void {
-    switch (r) {
-        .lit => {},
-        .table => |t| if (t >= p.n_tables) return error.OutOfBounds,
-    }
-}
-
-fn checkIndex(p: *const Program, ix: IndexExpr) VerifyError!void {
-    if (ix.n == 0 or ix.n > sources_max) return error.OutOfBounds;
-    for (ix.sources[0..ix.n], 0..) |s, i| {
-        const total = switch (s) {
-            .reg => |r| switch (try regOf(p, r)) {
+fn checkIndex(c: *Check, at: u16) VerifyError!void {
+    if (at >= c.p.n_indexes) return error.OutOfBounds;
+    const ix = c.p.indexes[at];
+    for (ix.sources[0..ix.n], 0..) |src, i| {
+        const total = switch (src) {
+            .reg => |r| switch (try c.reg(r)) {
                 .temp, .counter => true,
                 .index => false,
                 .flag, .text, .slot, .bits => return error.WrongRegister,
@@ -577,20 +621,34 @@ fn checkIndex(p: *const Program, ix: IndexExpr) VerifyError!void {
         };
         if (i + 1 == ix.n and !total) return error.IndexMayBeAbsent;
     }
+    c.work += ix.n;
 }
 
-fn indexIn(p: *const Program, at: u16) VerifyError!void {
-    if (at >= p.n_indexes) return error.OutOfBounds;
+/// The bytes matching `src` against `strs` reads at most.
+fn matchWork(c: *const Check, src_bytes: usize, how: Match, strs: Range) VerifyError!usize {
+    if (src_bytes > match_src_max) return error.MatchTooLong;
+    if (strs.n == 0) return error.OutOfBounds;
+    var work: usize = 0;
+    for (strs.from..strs.end()) |s| {
+        const len = c.p.strs[s].len;
+        if (len > match_lit_max) return error.MatchTooLong;
+        work += switch (how) {
+            // A search for a string anywhere may compare it at every byte.
+            .contains_ci => src_bytes * @max(len, 1),
+            .eq, .starts, .ends, .versioned, .starts_ci, .ends_ci, .basename_starts_ci => src_bytes + len,
+        };
+    }
+    return work;
 }
 
-/// A condition's cost in steps, once checked: one for each item.
-fn checkCond(p: *const Program, c: Cond) VerifyError!void {
-    if (@as(usize, c.from) + c.n > p.n_conds or c.n == 0) return error.BadCondition;
+fn checkCond(c: *Check, cond: Cond) VerifyError!void {
+    if (@as(usize, cond.from) + cond.n > c.p.n_conds or cond.n == 0) return error.BadCondition;
     var depth: usize = 0;
-    for (p.conds[c.from..][0..c.n]) |item| {
+    for (c.p.conds[cond.from..][0..cond.n]) |item| {
+        c.steps += 1;
         switch (item) {
             .atom => |a| {
-                try checkAtom(p, a);
+                try checkAtom(c, a);
                 depth += 1;
                 if (depth > stack_max) return error.BadCondition;
             },
@@ -604,193 +662,302 @@ fn checkCond(p: *const Program, c: Cond) VerifyError!void {
     if (depth != 1) return error.BadCondition;
 }
 
-fn checkAtom(p: *const Program, a: Atom) VerifyError!void {
+fn checkAtom(c: *Check, a: Atom) VerifyError!void {
+    c.work += 1;
     switch (a) {
-        .object, .array, .last, .empty, .wrapped, .key, .cut, .at => {},
-        .reg => |r| switch (try regOf(p, r)) {
+        .object, .array => try c.only(Event.begin.bit() | Event.end.bit()),
+        .last, .empty, .first => try c.only(Event.string.bit()),
+        .wrapped, .key, .at => {},
+        .cut => _ = try c.reg(c.s.scratch),
+        .reg => |r| switch (try c.reg(r)) {
             .flag, .text, .slot, .counter, .index => {},
             .temp, .bits => return error.WrongRegister,
         },
-        .reg_cut => |r| try needText(p, r),
-        .state => |s| switch (try regOf(p, s.reg)) {
-            .slot, .text => {},
-            .counter, .flag, .index, .temp, .bits => return error.WrongRegister,
-        },
+        .reg_cut => |r| try c.text(r),
+        .state => |s| try c.text(s.reg),
         .match => |m| {
-            try checkTextSrc(p, m.src);
-            try rangeIn(m.strs, p.n_strs);
-            if (m.strs.n == 0) return error.OutOfBounds;
+            try rangeIn(m.strs, c.p.n_strs);
+            c.work += try matchWork(c, try checkTextSrc(c, m.src), m.how, m.strs);
         },
-        .same => |r| try needText(p, r),
+        .same => |r| {
+            try c.text(r);
+            c.work += c.capOf(r);
+        },
         .bit => |b| {
-            switch (try regOf(p, b.reg)) {
+            switch (try c.reg(b.reg)) {
                 .bits => {},
                 .counter, .flag, .text, .slot, .index, .temp => return error.WrongRegister,
             }
-            try indexIn(p, b.at);
+            try checkIndex(c, b.at);
         },
-        .under => |u| if (u >= p.n_patterns) return error.OutOfBounds,
+        .under => |u| {
+            if (u >= c.p.n_patterns) return error.OutOfBounds;
+            c.work += c.p.patterns[u].segs.n;
+        },
     }
 }
 
-/// The steps a table may cost, counted high: each arm of it and of every table before it, which
-/// are the only tables it can lead to, their guards included.
-fn tableSteps(p: *const Program, t: u8) usize {
-    var steps: usize = 0;
-    for (p.tables[0 .. @as(usize, t) + 1]) |table| {
-        for (p.arms[table.arms.from..table.arms.end()]) |arm| {
-            steps += 1 + if (arm.guard) |g| g.n else 0;
+/// Checks a table of choices and every table it leads to, for the side that uses it, and counts
+/// what evaluating them may cost.
+fn checkRunner(c: *Check, r: RunnerExpr) VerifyError!void {
+    const first = switch (r) {
+        .lit => return,
+        .table => |t| t,
+    };
+    if (first >= c.p.n_tables) return error.OutOfBounds;
+    // The tables to check, one bit each: a table leads only to tables before it.
+    var todo: u64 = @as(u64, 1) << @intCast(first);
+    var t: usize = first + 1;
+    while (t > 0) {
+        t -= 1;
+        if (todo & (@as(u64, 1) << @intCast(t)) == 0) continue;
+        const table = c.p.tables[t];
+        if (table.arms.n == 0) return error.FailOpen;
+        const src_bytes: usize = if (table.src) |src| try checkTextSrc(c, src) else 0;
+        if (table.src) |src| switch (src) {
+            // A request's table reads a slot, which a key written twice, a value that is no
+            // string or a text cut makes unclear: never a text, whose pieces are joined.
+            .reg => |reg| switch (c.which) {
+                .request => switch (c.p.regs[reg].kind) {
+                    .slot => {},
+                    .counter, .flag, .text, .index, .temp, .bits => return error.FailOpen,
+                },
+                .reply => {},
+            },
+            .whole, .key => {},
+        };
+        for (c.p.arms[table.arms.from..table.arms.end()], 0..) |arm, ai| {
+            c.steps += 1;
+            if (table.src == null) {
+                // A table that reads no text holds arms of conditions only.
+                if (arm.how != null) return error.FailOpen;
+                switch (arm.when) {
+                    .any => {},
+                    .absent, .one => return error.FailOpen,
+                }
+            }
+            if (arm.how) |how| c.work += try matchWork(c, src_bytes, how, arm.strs);
+            if (arm.guard) |g| try checkCond(c, g);
+            switch (arm.result) {
+                .lit => {},
+                .table => |next| {
+                    if (next >= t) return error.TableCycle;
+                    todo |= @as(u64, 1) << @intCast(next);
+                },
+            }
+            if (ai + 1 == table.arms.n) {
+                const fails_closed = arm.how == null and arm.guard == null and switch (arm.when) {
+                    .any => true,
+                    .absent, .one => false,
+                } and switch (arm.result) {
+                    .lit => |lit| switch (lit) {
+                        .unknown => true,
+                        .program, .provider => false,
+                    },
+                    .table => false,
+                };
+                if (!fails_closed) return error.FailOpen;
+            }
         }
     }
-    return steps;
 }
 
-fn runnerSteps(p: *const Program, r: RunnerExpr) usize {
-    return switch (r) {
-        .lit => 1,
-        .table => |t| tableSteps(p, t),
-    };
+fn checkTextWrite(c: *Check, w: TextWrite) VerifyError!void {
+    switch (try c.reg(w.reg)) {
+        .text => {},
+        .slot, .counter, .flag, .index, .temp, .bits => return error.WrongRegister,
+    }
+    switch (w.src) {
+        .reg => |from| if (from == w.reg) return error.Alias,
+        .whole => if (w.reg == c.s.scratch) return error.Alias,
+        .lit, .piece, .key => {},
+    }
+    try checkText(c, w.src);
+    c.work += c.capOf(w.reg);
 }
 
-/// Checks the operations of a block and returns their cost in steps, every one of them run.
-fn checkBlock(p: *const Program, side: *const SideProgram, b: Range) VerifyError!usize {
+fn checkResets(c: *Check, r: Range) VerifyError!void {
+    try rangeIn(r, c.p.n_resets);
+    for (c.p.resets[r.from..r.end()]) |reg| {
+        _ = try c.reg(reg);
+        c.work += 1;
+    }
+}
+
+/// Checks the operations of a block, counting their steps and bytes as if every one ran.
+fn checkBlock(c: *Check, b: Range) VerifyError!void {
+    const p = c.p;
     if (b.end() > p.n_ops) return error.OutOfBounds;
-    var steps: usize = 0;
     for (p.ops[b.from..b.end()], b.from..) |op, pc| {
-        steps += 1;
+        c.steps += 1;
         switch (op) {
             .jump => |to| if (to <= pc or to > b.end()) return error.BackwardJump,
             .jump_unless => |j| {
                 if (j.to <= pc or j.to > b.end()) return error.BackwardJump;
-                try checkCond(p, j.cond);
-                steps += j.cond.n;
+                try checkCond(c, j.cond);
             },
-            .text_add, .text_set => |t| {
-                try needText(p, t.reg);
-                switch (p.regs[t.reg].kind) {
-                    .text => {},
-                    .slot, .counter, .flag, .index, .temp, .bits => return error.WrongRegister,
+            .text_add, .text_set => |w| try checkTextWrite(c, w),
+            .take, .other, .mark => |r| {
+                try c.only(value_events);
+                switch (try c.reg(r)) {
+                    .slot => {},
+                    .counter, .flag, .text, .index, .temp, .bits => return error.WrongRegister,
                 }
-                try checkText(p, t.src);
+                c.work += c.capOf(r);
             },
-            .take, .other, .mark => |r| switch (try regOf(p, r)) {
-                .slot => {},
-                .counter, .flag, .text, .index, .temp, .bits => return error.WrongRegister,
-            },
-            .reset => |r| try rangeIn(r, p.n_resets),
+            .reset => |r| try checkResets(c, r),
             .num_add, .num_set => |n| {
-                switch (try regOf(p, n.reg)) {
+                switch (try c.reg(n.reg)) {
                     .counter => {},
                     .flag, .text, .slot, .index, .temp, .bits => return error.WrongRegister,
                 }
-                try checkNum(p, n.src);
+                try checkNum(c, n.src);
             },
-            .flag => |f| switch (try regOf(p, f.reg)) {
-                .flag => {},
-                .counter, .text, .slot, .index, .temp, .bits => return error.WrongRegister,
+            .flag => |f| {
+                switch (try c.reg(f.reg)) {
+                    .flag => {},
+                    .counter, .text, .slot, .index, .temp, .bits => return error.WrongRegister,
+                }
+                switch (f.to) {
+                    .value => try c.only(Event.bool.bit()),
+                    .on, .off => {},
+                }
             },
-            .index_count => |r| switch (try regOf(p, r)) {
-                .index => {},
-                .counter, .flag, .text, .slot, .temp, .bits => return error.WrongRegister,
+            .index_count => |r| {
+                try c.only(Event.number.bit());
+                switch (try c.reg(r)) {
+                    .index => {},
+                    .counter, .flag, .text, .slot, .temp, .bits => return error.WrongRegister,
+                }
             },
             .temp_set => |t| {
-                switch (try regOf(p, t.reg)) {
+                switch (try c.reg(t.reg)) {
                     .temp => {},
                     .counter, .flag, .text, .slot, .index, .bits => return error.WrongRegister,
                 }
-                try indexIn(p, t.at);
+                try checkIndex(c, t.at);
             },
             .bit => |b2| {
-                switch (try regOf(p, b2.reg)) {
+                switch (try c.reg(b2.reg)) {
                     .bits => {},
                     .counter, .flag, .text, .slot, .index, .temp => return error.WrongRegister,
                 }
-                try indexIn(p, b2.at);
+                try checkIndex(c, b2.at);
             },
             .close_all => |r| {
-                switch (try regOf(p, r)) {
+                switch (try c.reg(r)) {
                     .bits => {},
                     .counter, .flag, .text, .slot, .index, .temp => return error.WrongRegister,
                 }
-                steps += close_all_steps;
+                c.steps += close_all_steps;
+                c.work += close_all_steps;
             },
-            .capture, .fact_stream => {},
-            .fact_text => |f| try checkText(p, f.src),
-            .fact_num => |f| try checkNum(p, f.src),
-            .fact_tokens => |f| try checkNum(p, f.src),
-            .fact_call => |c| {
-                if (c >= p.n_calls) return error.OutOfBounds;
-                const call = p.calls[c];
-                steps += call.cut.n + runnerSteps(p, call.runs);
+            // A container's bytes are taken from its opening byte, which only its beginning
+            // knows.
+            .capture => try c.only(Event.begin.bit()),
+            .fact_stream => try c.only(Event.bool.bit()),
+            .fact_text => |f| try checkText(c, f.src),
+            .fact_num => |f| try checkNum(c, f.src),
+            .fact_tokens => |f| try checkNum(c, f.src),
+            .fact_call => |at| {
+                if (at >= p.n_calls) return error.OutOfBounds;
+                const call = p.calls[at];
+                try checkIndex(c, call.index);
+                try checkText(c, call.kind);
+                try checkText(c, call.id);
+                try checkText(c, call.name);
+                try checkRunner(c, call.runs);
+                try checkCond(c, call.cut);
             },
-            .fact_input => |f| try indexIn(p, f.at),
-            .fact_end => |at| try indexIn(p, at),
-            .account_text => |a| try checkText(p, a.src),
-            .account_messages => |n| try checkNum(p, n),
+            .fact_input => |f| {
+                if (f.raw) {
+                    if (c.mask != raw_bit) return error.WrongEvent;
+                } else try c.only(Event.string.bit());
+                try checkIndex(c, f.at);
+            },
+            .fact_end => |at| try checkIndex(c, at),
+            .account_text => |a| try checkText(c, a.src),
+            .account_messages => |n| try checkNum(c, n),
             .account_result => |a| {
-                try checkText(p, a.id);
-                try checkNum(p, a.bytes);
-                try checkCond(p, a.cut);
-                steps += a.cut.n;
+                try checkText(c, a.id);
+                try checkNum(c, a.bytes);
+                try checkCond(c, a.cut);
             },
             .declare => |d| {
-                try checkRunner(p, d.runs);
-                try checkText(p, d.kind);
-                if (side.declare_name == null) return error.WrongRegister;
-                steps += runnerSteps(p, d.runs);
+                const name = c.s.declare_name orelse return error.WrongRegister;
+                try checkRunner(c, d.runs);
+                try checkText(c, d.kind);
+                c.work += c.capOf(name);
+                try checkResets(c, c.s.declare_reset);
             },
         }
     }
-    return steps;
 }
 
-fn verifySide(p: *const Program, s: *const SideProgram) VerifyError!usize {
-    if (!s.present) return 0;
+const Cost = struct { steps: usize = 0, work: usize = 0 };
+
+fn verifySide(p: *const Program, s: *const SideProgram, which: facts.Side) VerifyError!Cost {
+    if (!s.present) return .{};
     if (s.envelope >= p.n_keys) return error.BadKey;
     try rangeIn(s.regs, p.n_regs);
-    switch (try regOf(p, s.scratch)) {
+    var base: Check = .{ .p = p, .s = s, .which = which, .mask = 0 };
+    switch (try base.reg(s.scratch)) {
         .text => {},
         .counter, .flag, .slot, .index, .temp, .bits => return error.WrongRegister,
     }
-    if (s.declare_name) |r| try needText(p, r);
-    try rangeIn(s.declare_reset, p.n_resets);
+    if (s.declare_name) |r| switch (try base.reg(r)) {
+        .text => {},
+        .counter, .flag, .slot, .index, .temp, .bits => return error.WrongRegister,
+    };
+    try checkResets(&base, s.declare_reset);
     // The twice mask names only keys the program holds, and never `unknown`.
     if (s.twice & 1 != 0) return error.BadKey;
     if (p.n_keys <= 127 and (s.twice >> @intCast(p.n_keys)) != 0) return error.BadKey;
     // The text registers of the side fit the pool, each in its own bytes.
-    var used: usize = 0;
     var end: usize = 0;
     for (p.regs[s.regs.from..s.regs.end()]) |r| {
         if (!r.kind.holdsText()) continue;
         if (r.off != end) return error.PoolTooLarge;
         end += r.cap;
-        used += r.cap;
     }
-    if (used > pool_max or used != s.pool) return error.PoolTooLarge;
+    if (end > pool_max or end != s.pool) return error.PoolTooLarge;
     try rangeIn(s.rules, p.n_rules);
     // The rules tried for one event: each pattern checked and each guard evaluated, and the
     // longest body run whole.
-    var events_steps: [6]usize = @splat(0);
-    var events_body: [6]usize = @splat(0);
+    var tried: [6]Cost = @splat(.{});
+    var body: [6]Cost = @splat(.{});
     for (p.rules[s.rules.from..s.rules.end()]) |rule| {
         try rangeIn(rule.pats, p.n_patterns);
         if (rule.pats.n == 0) return error.OutOfBounds;
-        if (rule.guard) |g| try checkCond(p, g);
-        const body = try checkBlock(p, s, rule.body);
-        const tried = rule.pats.n + if (rule.guard) |g| g.n else 0;
+        const mask = rule.events & value_events;
+        if (mask == 0) return error.WrongEvent;
+        var c: Check = .{ .p = p, .s = s, .which = which, .mask = mask };
+        for (p.patterns[rule.pats.from..rule.pats.end()]) |pat| {
+            c.steps += 1;
+            c.work += pat.segs.n;
+        }
+        if (rule.guard) |g| try checkCond(&c, g);
+        var b: Check = .{ .p = p, .s = s, .which = which, .mask = mask };
+        try checkBlock(&b, rule.body);
         for (0..6) |e| {
-            if (rule.events & (@as(u8, 1) << @intCast(e)) == 0) continue;
-            events_steps[e] += tried;
-            events_body[e] = @max(events_body[e], body);
+            if (mask & (@as(u8, 1) << @intCast(e)) == 0) continue;
+            tried[e].steps += c.steps;
+            tried[e].work += c.work;
+            body[e].steps = @max(body[e].steps, b.steps);
+            body[e].work = @max(body[e].work, b.work);
         }
     }
-    var worst: usize = 0;
-    for (events_steps, events_body) |tried, body| {
-        worst = @max(worst, tried + body);
+    var worst: Cost = .{};
+    for (tried, body) |t, b| {
+        worst.steps = @max(worst.steps, t.steps + b.steps);
+        worst.work = @max(worst.work, t.work + b.work);
     }
-    for ([_]Range{ s.raw, s.doc_end, s.body_end }) |b| {
-        worst = @max(worst, try checkBlock(p, s, b));
+    for ([_]struct { Range, u8 }{ .{ s.raw, raw_bit }, .{ s.doc_end, 0 }, .{ s.body_end, 0 } }) |blk| {
+        var c: Check = .{ .p = p, .s = s, .which = which, .mask = blk[1] };
+        try checkBlock(&c, blk[0]);
+        worst.steps = @max(worst.steps, c.steps);
+        worst.work = @max(worst.work, c.work);
     }
-    if (worst > steps_max) return error.TooManySteps;
+    if (worst.steps > steps_max or worst.work > work_max) return error.TooManySteps;
     return worst;
 }

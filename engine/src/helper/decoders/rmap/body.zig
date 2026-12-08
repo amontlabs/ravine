@@ -45,6 +45,8 @@ pub const InitError = error{
     SideNotRead,
     /// The map does not declare this framing.
     FramingNotDeclared,
+    /// The program is not one `program.verify` accepts: it is never followed.
+    Unverified,
 };
 
 pub fn Body(comptime Sink: type) type {
@@ -65,6 +67,9 @@ pub fn Body(comptime Sink: type) type {
 
         /// Sets the reader up in place: it holds pointers to itself and must not move after.
         pub fn init(self: *Self, prog: *const program.Program, side: facts.Side, framing: Framing, sink: *Sink) InitError!void {
+            program.verify(prog) catch |err| switch (err) {
+                error.BackwardJump, error.OutOfBounds, error.WrongRegister, error.OtherSide, error.WrongEvent, error.Alias, error.BadCondition, error.TableCycle, error.FailOpen, error.TooManySteps, error.MatchTooLong, error.PoolTooLarge, error.IndexMayBeAbsent, error.BadKey => return error.Unverified,
+            };
             if (!prog.side(side).present) return error.SideNotRead;
             const declared = switch (framing) {
                 .json => prog.framings.json,

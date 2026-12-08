@@ -49,6 +49,8 @@ const Ctx = struct {
     /// The value event being read; null for raw bytes and the ends of a document or a body.
     event: ?program.Event = null,
     piece: json.Piece = .{ .bytes = "", .last = false },
+    /// The piece is the string's first.
+    first: bool = false,
     number: []const u8 = "",
     boolean: bool = false,
     container: rwalk.Container = .object,
@@ -66,6 +68,8 @@ pub fn Reader(comptime Sink: type) type {
         sink: *Sink,
         w: W,
         st: State,
+        /// Whether a string's pieces are under way, so that the next piece is not its first.
+        in_string: bool = false,
 
         const Self = @This();
         pub const W = rwalk.Walker(Self);
@@ -76,6 +80,7 @@ pub fn Reader(comptime Sink: type) type {
             self.side = prog.side(side);
             self.sink = sink;
             self.st = .{};
+            self.in_string = false;
             self.w = W.init(self);
         }
 
@@ -101,6 +106,7 @@ pub fn Reader(comptime Sink: type) type {
 
         fn resetDocument(self: *Self) void {
             self.w.reset();
+            self.in_string = false;
             const s = self.side;
             for (s.regs.from..s.regs.end()) |r| {
                 switch (self.prog.regs[r].life) {
@@ -148,6 +154,8 @@ pub fn Reader(comptime Sink: type) type {
                 },
                 .string => |p| blk: {
                     ctx.piece = p;
+                    ctx.first = !self.in_string;
+                    self.in_string = !p.last;
                     break :blk .string;
                 },
                 .number => |n| blk: {
@@ -305,11 +313,18 @@ pub fn Reader(comptime Sink: type) type {
             };
         }
 
-        /// The text a source reads and whether it was cut, or null when it has none (a key too
-        /// long to keep).
+        /// The text a source reads and whether it was cut, or null when it has none: a key too
+        /// long to keep, or a slot in any state but `one`, which matches nothing, so that a key
+        /// written twice, a value that is no string or a text cut fails closed in every match.
         fn srcText(self: *const Self, src: program.TextSrc) ?struct { []const u8, bool } {
             return switch (src) {
-                .reg => |r| .{ self.textOf(r), self.st.regs[r].cut },
+                .reg => |r| switch (self.prog.regs[r].kind) {
+                    .slot => switch (self.slotState(r)) {
+                        .one => .{ self.textOf(r), false },
+                        .absent, .cut, .unclear => null,
+                    },
+                    .text, .counter, .flag, .index, .temp, .bits => .{ self.textOf(r), self.st.regs[r].cut },
+                },
                 .whole => .{ self.textOf(self.side.scratch), self.st.regs[self.side.scratch].cut },
                 .key => if (self.w.keyText()) |k| .{ k, false } else null,
             };
@@ -328,6 +343,7 @@ pub fn Reader(comptime Sink: type) type {
                 .object => ctx.container.isObject(),
                 .array => !ctx.container.isObject(),
                 .last => ctx.piece.last,
+                .first => ctx.first,
                 .empty => ctx.piece.bytes.len == 0,
                 .wrapped => ctx.nested == 1,
                 .key => self.w.keyText() != null,
@@ -361,7 +377,7 @@ pub fn Reader(comptime Sink: type) type {
                     },
                 },
                 .match => |m| self.matches(m.src, m.how, m.strs),
-                .same => |r| !self.st.regs[r].cut and std.mem.eql(u8, self.textOf(r), self.textOf(self.side.scratch)),
+                .same => |r| if (self.srcText(.{ .reg = r })) |t| !t[1] and std.mem.eql(u8, t[0], self.textOf(self.side.scratch)) else false,
                 .bit => |b| if (bitOf(self.indexValue(b.at, ctx))) |bit| self.st.regs[b.reg].n & bit != 0 else false,
                 .under => |u| self.patternMatches(self.prog.patterns[u], ctx.full, true),
             };

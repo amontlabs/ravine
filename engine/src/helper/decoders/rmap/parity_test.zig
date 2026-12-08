@@ -247,7 +247,7 @@ fn decoderCases(a: std.mem.Allocator, list: *std.ArrayList(Case)) !void {
     };
     for (samples) |s| {
         try list.append(a, .{ .format = s[0], .side = .request, .framing = .json, .input = .{ .body = s[1] } });
-        try list.append(a, .{ .format = s[0], .side = .request, .framing = .messages, .input = .{ .messages = .{ .docs = &.{ s[1], s[1] } } } });
+        try list.append(a, .{ .format = s[0], .side = .request, .framing = .messages, .input = .{ .messages = .{ .docs = try a.dupe([]const u8, &.{ s[1], s[1] }) } } });
         try list.append(a, .{ .format = s[0], .side = .reply, .framing = .json, .input = .{ .body = s[2] } });
         try list.append(a, .{ .format = s[0], .side = .reply, .framing = .events, .input = .{ .body = try asEvents(a, s[3], s[4]) } });
         try list.append(a, .{ .format = s[0], .side = .reply, .framing = .messages, .input = .{ .messages = .{ .docs = s[3] } } });
@@ -263,16 +263,16 @@ fn decoderCases(a: std.mem.Allocator, list: *std.ArrayList(Case)) !void {
     }
     try array.append(a, ']');
     try list.append(a, .{ .format = .gemini, .side = .reply, .framing = .json, .input = .{ .body = array.items } });
-    try list.append(a, .{ .format = .openai_responses, .side = .request, .framing = .messages, .input = .{ .messages = .{ .docs = &.{
+    try list.append(a, .{ .format = .openai_responses, .side = .request, .framing = .messages, .input = .{ .messages = .{ .docs = try a.dupe([]const u8, &.{
         responses.sample_request,
         "{\"type\":\"response.cancel\",\"response_id\":\"resp_1\"}",
         "{\"type\":\"response.create\",\"model\":\"gpt-6.2-sol\",\"previous_response_id\":\"resp_9\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"ok\"}]}",
-    } } } });
+    }) } } });
     try list.append(a, .{ .format = .anthropic_messages, .side = .request, .framing = .json, .input = .{ .body = "{\"model\":\"cheap\",\"mod\\u0065l\":\"dear\",\"messages\":[]}" } });
-    try list.append(a, .{ .format = .anthropic_messages, .side = .reply, .framing = .messages, .input = .{ .messages = .{ .docs = &.{
+    try list.append(a, .{ .format = .anthropic_messages, .side = .reply, .framing = .messages, .input = .{ .messages = .{ .docs = try a.dupe([]const u8, &.{
         "{\"type\":\"message_delta\",oops",
         "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}",
-    } } } });
+    }) } } });
     for (requests) |r| try list.append(a, .{ .format = r[0], .side = .request, .framing = .json, .input = .{ .body = r[1] } });
     for (formats) |f| {
         for (unreadable) |u| try list.append(a, .{ .format = f, .side = .request, .framing = .json, .input = .{ .body = u } });
@@ -370,10 +370,11 @@ test "every body of the tests and every fuzz seed reads the same in every format
     defer why.deinit(gpa);
     errdefer std.debug.print("{s}", .{why.items});
     for (list.items, 0..) |b, i| {
+        const one = [_][]const u8{b};
         for (formats) |f| for (sides) |s| for (framings) |fr| {
             const input: lockstep.Input = switch (fr) {
                 .json, .events => .{ .body = b },
-                .messages => .{ .messages = .{ .docs = &.{b} } },
+                .messages => .{ .messages = .{ .docs = &one } },
             };
             const c: Case = .{ .format = f, .side = s, .framing = fr, .input = input };
             try check(set, c, .whole, &tally, &why);
@@ -449,9 +450,10 @@ test "bodies broken at random read the same with the maps in every format, side 
         const from = list.items[r.uintLessThan(usize, list.items.len)];
         const b = mutate(r, from, &buf);
         const fr = framings[r.uintLessThan(usize, framings.len)];
+        const two = [_][]const u8{ b, b };
         const input: lockstep.Input = switch (fr) {
             .json, .events => .{ .body = b },
-            .messages => .{ .messages = .{ .docs = &.{ b, b } } },
+            .messages => .{ .messages = .{ .docs = &two } },
         };
         const c: Case = .{ .format = formats[r.uintLessThan(usize, 4)], .side = sides[r.uintLessThan(usize, 2)], .framing = fr, .input = input };
         try check(set, c, if (i % 2 == 0) .whole else .{ .random = i }, &tally, &why);

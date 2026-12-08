@@ -45,6 +45,13 @@ pub const Error = error{
     Cycle,
     /// A procedure no rule uses: its text is read only where it is used, so it is never checked.
     Unused,
+    /// A slot written by `take` at a path where some value that is no string is never written
+    /// to it: such a value would leave the slot `absent` instead of `unclear`.
+    UncoveredSlot,
+    /// Procedures or named conditions read in place more often than `tokens_max` tokens allow.
+    TooMuchWork,
+    /// A map that reads neither side.
+    NothingRead,
     /// An operation used where its event gives it nothing to read.
     WrongPlace,
 } || program.VerifyError;
@@ -56,6 +63,23 @@ pub const Diag = struct {
 
 const nest_max = 8;
 const macros_max = 32;
+/// The tokens one compile reads, procedures and named conditions read again included: what
+/// bounds a compile's time, whatever the text.
+pub const tokens_max = 64 * 1024;
+const takes_max = 64;
+/// The value events a slot must be written on at a path it takes: a string's piece, and every
+/// value that is no string.
+const take_events: u8 = program.Event.string.bit() | program.Event.begin.bit() | program.Event.number.bit() |
+    program.Event.bool.bit() | program.Event.null.bit();
+
+/// A `take` of a slot: which rule's paths it writes on, on which events, and whether it always
+/// runs when its rule does.
+const Take = struct {
+    reg: Reg,
+    pats: program.Range,
+    events: u8,
+    always: bool,
+};
 
 const TokKind = enum { word, str, punct, eof };
 
@@ -160,10 +184,24 @@ const Parser = struct {
     events: u8 = 0,
     in_whole: bool = false,
     place: Place = .value,
+    /// Tokens read so far, against `tokens_max`.
+    tokens: usize = 0,
+    /// While a named condition is checked where it is declared, before any event is known.
+    lenient: bool = false,
+    /// The rule being read: its paths, whether it has a guard, and how deep in `if` the
+    /// operation being read is.
+    rule_pats: program.Range = .{},
+    rule_guarded: bool = false,
+    branch_depth: usize = 0,
+    takes: [takes_max]Take = undefined,
+    which: facts.Side = .request,
+    n_takes: usize = 0,
 
     const Place = enum { value, raw, doc_end, body_end, table };
 
     fn advance(ps: *Parser) Error!void {
+        ps.tokens += 1;
+        if (ps.tokens > tokens_max) return error.TooMuchWork;
         ps.tok = ps.lx.next() catch |err| {
             ps.diag.line = ps.lx.line;
             return err;
@@ -422,11 +460,18 @@ const Parser = struct {
 
     // Values.
 
-    fn needEvent(ps: *const Parser, ev: program.Event) Error!void {
+    /// Every event of the rule being read gives what the operation reads: its events are some of
+    /// `allowed`, and at least one.
+    fn needOnly(ps: *const Parser, allowed: u8) Error!void {
+        if (ps.lenient) return;
         switch (ps.place) {
-            .value => if (ps.events & ev.bit() == 0) return error.WrongPlace,
+            .value => if (ps.events == 0 or ps.events & ~allowed != 0) return error.WrongPlace,
             .raw, .doc_end, .body_end, .table => return error.WrongPlace,
         }
+    }
+
+    fn needEvent(ps: *const Parser, ev: program.Event) Error!void {
+        return ps.needOnly(ev.bit());
     }
 
     fn textArg(ps: *Parser) Error!program.Text {
@@ -559,7 +604,7 @@ const Parser = struct {
             if (std.mem.eql(u8, w, s[0])) {
                 switch (s[1]) {
                     .object, .array => try ps.needContainer(),
-                    .last, .empty => try ps.needEvent(.string),
+                    .last, .empty, .first => try ps.needEvent(.string),
                     .cut => if (!ps.in_whole) return error.WrongPlace,
                     .wrapped, .key, .at, .reg, .reg_cut, .state, .match, .same, .bit, .under => {},
                 }
@@ -656,10 +701,7 @@ const Parser = struct {
     }
 
     fn needContainer(ps: *const Parser) Error!void {
-        switch (ps.place) {
-            .value => if (ps.events & (program.Event.begin.bit() | program.Event.end.bit()) == 0) return error.WrongPlace,
-            .raw, .doc_end, .body_end, .table => return error.WrongPlace,
-        }
+        return ps.needOnly(program.Event.begin.bit() | program.Event.end.bit());
     }
 
     fn nest(ps: *Parser) Error!void {
@@ -741,6 +783,12 @@ const Parser = struct {
             try ps.needEvent(.string);
             if (ps.in_whole) return error.NestedTooDeep;
             const scratch = ps.side.scratch;
+            // A string's first piece starts the text again, whatever an earlier string left.
+            const first_from = ps.p.n_conds;
+            try ps.atom(.first);
+            const not_first = try ps.emit(.{ .jump_unless = .{ .cond = .{ .from = first_from, .n = 1 }, .to = 0 } });
+            _ = try ps.emit(.{ .reset = try ps.resetList(&.{scratch}) });
+            ps.patch(not_first, ps.p.n_ops);
             _ = try ps.emit(.{ .text_add = .{ .reg = scratch, .src = .piece } });
             const from = ps.p.n_conds;
             try ps.atom(.last);
@@ -842,9 +890,11 @@ const Parser = struct {
                 .slot => {},
                 .counter, .flag, .text, .index, .temp, .bits => return error.WrongKind,
             }
-            switch (ps.place) {
-                .value => {},
-                .raw, .doc_end, .body_end, .table => return error.WrongPlace,
+            try ps.needOnly(program.value_events);
+            if (std.mem.eql(u8, w, "take")) {
+                if (ps.n_takes >= ps.takes.len) return error.ProgramTooLarge;
+                ps.takes[ps.n_takes] = .{ .reg = r, .pats = ps.rule_pats, .events = ps.events, .always = !ps.rule_guarded and ps.branch_depth == 0 };
+                ps.n_takes += 1;
             }
             _ = try ps.emit(if (std.mem.eql(u8, w, "take")) .{ .take = r } else if (std.mem.eql(u8, w, "other")) .{ .other = r } else .{ .mark = r });
             return;
@@ -883,6 +933,8 @@ const Parser = struct {
     }
 
     fn ifChain(ps: *Parser) Error!void {
+        ps.branch_depth += 1;
+        defer ps.branch_depth -= 1;
         var ends: [nest_max * 4]u16 = undefined;
         var n_ends: usize = 0;
         while (true) {
@@ -1044,9 +1096,22 @@ const Parser = struct {
             if (ps.isWord("key")) {
                 try ps.advance();
                 t.src = .key;
+            } else if (ps.isWord("text")) {
+                try ps.advance();
+                t.src = .whole;
             } else {
                 const r = try ps.takeReg();
-                if (!ps.kindOf(r).holdsText()) return error.WrongKind;
+                switch (ps.kindOf(r)) {
+                    .slot => {},
+                    // A request's table reads a slot, never a text whose pieces are joined: a
+                    // reply's may read one while its decoder does, until the reply's maps move
+                    // to slots too.
+                    .text => switch (ps.which) {
+                        .request => return error.FailOpen,
+                        .reply => {},
+                    },
+                    .counter, .flag, .index, .temp, .bits => return error.WrongKind,
+                }
                 t.src = .{ .reg = r };
             }
         }
@@ -1128,19 +1193,20 @@ const Parser = struct {
         } else {
             // Read once here so a broken condition is refused where it is written; what it
             // wrote is dropped, and written again where it is used.
-            const conds = ps.p.n_conds;
+            const p = ps.p;
+            const saved = .{ p.n_conds, p.n_strs, p.n_str_bytes, p.n_patterns, p.n_segments, p.n_indexes, p.n_keys };
             const saved_limit = ps.when_limit;
             ps.when_limit = n.* - 1;
             const saved_place = ps.place;
             ps.place = .value;
-            ps.events = 0xff;
+            ps.lenient = true;
             ps.in_whole = true;
             try ps.condOr();
             ps.in_whole = false;
-            ps.events = 0;
+            ps.lenient = false;
             ps.place = saved_place;
             ps.when_limit = saved_limit;
-            ps.p.n_conds = conds;
+            p.n_conds, p.n_strs, p.n_str_bytes, p.n_patterns, p.n_segments, p.n_indexes, p.n_keys = saved;
         }
     }
 
@@ -1188,12 +1254,39 @@ const Parser = struct {
             try ps.advance();
             r.guard = try ps.cond();
         }
+        ps.rule_pats = r.pats;
+        ps.rule_guarded = r.guard != null;
+        ps.branch_depth = 0;
         const from = p.n_ops;
         try ps.block();
         r.body = .{ .from = from, .n = p.n_ops - from };
         if (p.n_rules >= program.rules_max) return error.ProgramTooLarge;
         p.rules[p.n_rules] = r;
         p.n_rules += 1;
+    }
+
+    fn samePatterns(ps: *const Parser, a: program.Range, b: program.Range) bool {
+        const p = ps.p;
+        if (a.n != b.n) return false;
+        for (p.patterns[a.from..a.end()], p.patterns[b.from..b.end()]) |x, y| {
+            if (x.root != y.root or x.segs.n != y.segs.n) return false;
+            const xs = p.segments[x.segs.from..x.segs.end()];
+            const ys = p.segments[y.segs.from..y.segs.end()];
+            if (!std.mem.eql(u128, xs, ys)) return false;
+        }
+        return true;
+    }
+
+    /// Every path a slot is taken at has it written on every value event, by rules that always
+    /// write it: a value that is no string makes it unclear, and never leaves it absent.
+    fn takesCovered(ps: *const Parser) Error!void {
+        for (ps.takes[0..ps.n_takes]) |t| {
+            var events: u8 = 0;
+            for (ps.takes[0..ps.n_takes]) |u| {
+                if (u.reg == t.reg and u.always and ps.samePatterns(t.pats, u.pats)) events |= u.events;
+            }
+            if (events & take_events != take_events) return error.UncoveredSlot;
+        }
     }
 
     fn sideBody(ps: *Parser, which: facts.Side) Error!void {
@@ -1205,6 +1298,8 @@ const Parser = struct {
         if (side.present) return error.Duplicate;
         side.* = .{ .present = true, .regs = .{ .from = p.n_regs } };
         ps.side = side;
+        ps.which = which;
+        ps.n_takes = 0;
         ps.side_regs_from = p.n_regs;
         ps.side_tables_from = p.n_tables;
         ps.n_procs = 0;
@@ -1284,6 +1379,7 @@ const Parser = struct {
         for (ps.procs[0..ps.n_procs]) |m| {
             if (!m.used) return error.Unused;
         }
+        try ps.takesCovered();
         if (!scratch_declared) side.scratch = try ps.declareReg(.text, .doc, "(scratch)", 0);
         if (!rules_started) side.rules.from = p.n_rules;
         side.rules.n = p.n_rules - side.rules.from;
@@ -1320,6 +1416,7 @@ const Parser = struct {
             if (ps.isPunct(',')) try ps.advance();
         }
         if (!any) return error.Syntax;
+        if (ps.atEof()) return error.NothingRead;
         while (!ps.atEof()) {
             const w = try ps.takeWord();
             if (std.mem.eql(u8, w, "request")) {

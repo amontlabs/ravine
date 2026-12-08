@@ -100,12 +100,8 @@ test "a loop through names is refused" {
         \\request { proc p { do p } on string a { do p } }
     ));
     try testing.expectError(error.Cycle, compileText(head ++
-        \\request { proc p { do q } proc q { add n 1 } doc counter n on string a { do p } }
-    ) catch |err| switch (err) {
-        // `n` is declared after the procedures that name it; either error names the fault.
-        error.UnknownName => error.Cycle,
-        else => err,
-    });
+        \\request { doc counter n proc p { do q } proc q { add n 1 } on string a { do p } }
+    ));
     // A condition may name only those declared before it.
     try testing.expectError(error.UnknownName, compileText(head ++
         \\request { when a = b when b = last on string x if a { } }
@@ -257,8 +253,8 @@ test "planted: a compiled program broken on purpose is refused by verify" {
             struct {
                 fn f(p: *program.Program) void {
                     // A condition that leaves two values on its stack.
-                    p.conds[p.n_conds] = .{ .atom = .last };
-                    p.conds[p.n_conds + 1] = .{ .atom = .last };
+                    p.conds[p.n_conds] = .{ .atom = .wrapped };
+                    p.conds[p.n_conds + 1] = .{ .atom = .wrapped };
                     p.n_conds += 2;
                     const at = firstOp(p, .jump_unless) orelse return;
                     p.ops[at].jump_unless.cond = .{ .from = p.n_conds - 2, .n = 2 };
@@ -333,14 +329,14 @@ test "every prefix of every shipped map, and random bytes, end in a program or a
     var compiled: usize = 0;
     for (providers.texts) |t| {
         var n: usize = 0;
-        while (n < t[1].len) : (n += 5) {
+        while (n < t[1].len) : (n += 1) {
             var diag: compiler.Diag = .{};
             if (compiler.compile(t[1][0..n], p, &diag)) |_| {
                 compiled += 1;
             } else |_| {}
         }
     }
-    // A map cut before its first side still compiles, as a map that reads nothing.
+    // A map cut right after its request compiles, as a map that reads only requests.
     try testing.expect(compiled > 0);
     var prng = std.Random.DefaultPrng.init(8);
     const r = prng.random();
@@ -394,4 +390,349 @@ test "the map of maps/README.md reads what the page says" {
         b.finish();
         try testing.expectEqualStrings(case[1], log.out.items);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Regressions of the first review of the reading maps
+// ---------------------------------------------------------------------------------------------
+
+/// Compiles `text` into a program on the heap, for a test to break or to read with.
+fn compiledOf(text: []const u8) !*program.Program {
+    const p = try gpa.create(program.Program);
+    errdefer gpa.destroy(p);
+    var diag: compiler.Diag = .{};
+    try compiler.compile(text, p, &diag);
+    return p;
+}
+
+test "an operation is refused unless every event of its rule gives what it reads" {
+    // The review's crash: `capture` on a string's piece took a container's bytes from a place
+    // the string never set.
+    try testing.expectError(error.WrongPlace, compileText(head ++ "request { on begin string x { capture } }"));
+    try testing.expectError(error.WrongPlace, compileText(head ++ "request { on begin end x { capture } }"));
+    try testing.expectError(error.WrongPlace, compileText(head ++ "request { on begin string x { if object { } } }"));
+    try testing.expectError(error.WrongPlace, compileText(head ++ "request { doc flag f on bool null x { set f = value } }"));
+    try testing.expectError(error.WrongPlace, compileText(head ++ "request { on string number x { fact tool_call_end 0 } on number string y { fact max_output count } }"));
+    try testing.expectError(error.WrongPlace, compileText(head ++ "reply { on string null x { if last { } } }"));
+    try testing.expectError(error.WrongPlace, compileText(head ++ "reply { u32 i on string bool x { fact tool_input i piece } }"));
+    // On `begin` alone, it compiles.
+    try compileText(head ++ "request { on begin x { capture } }");
+
+    // The verifier refuses the same program, its rule widened after the compiler checked it, and
+    // a body refuses to follow it.
+    const p = try compiledOf(head ++ "request { on begin x { capture } }");
+    defer gpa.destroy(p);
+    p.rules[p.request.rules.from].events |= program.Event.string.bit();
+    try testing.expectError(error.WrongEvent, program.verify(p));
+    const lockstep = @import("lockstep.zig");
+    const body = @import("body.zig");
+    const b = try gpa.create(body.Body(lockstep.Log));
+    defer gpa.destroy(b);
+    var log: lockstep.Log = .{ .gpa = gpa };
+    defer log.deinit();
+    try testing.expectError(error.Unverified, b.init(p, .request, .json, &log));
+    // Unbroken, the same program reads the review's input.
+    p.rules[p.request.rules.from].events = program.Event.begin.bit();
+    try b.init(p, .request, .json, &log);
+    b.plain("{\"pad\":{" ++ @as([200]u8, @splat(' ')) ++ "}");
+    b.plain(",\"x\":\"v\"}");
+    b.finish();
+    _ = try b.request();
+}
+
+/// Reads `doc` as a request with a map that matches a slot's text, and returns how many of its
+/// two matches held.
+fn slotMatches(p: *const program.Program, doc: []const u8) !u64 {
+    const lockstep = @import("lockstep.zig");
+    const body = @import("body.zig");
+    const b = try gpa.create(body.Body(lockstep.Log));
+    defer gpa.destroy(b);
+    var log: lockstep.Log = .{ .gpa = gpa };
+    defer log.deinit();
+    try b.init(p, .request, .json, &log);
+    b.plain(doc);
+    b.finish();
+    _ = try b.request();
+    const prefix = "program.messages=";
+    const at = std.mem.find(u8, log.out.items, prefix) orelse return error.TestUnexpectedResult;
+    const end = std.mem.findScalarPos(u8, log.out.items, at, '\n') orelse return error.TestUnexpectedResult;
+    return std.fmt.parseInt(u64, log.out.items[at + prefix.len .. end], 10);
+}
+
+test "a slot's text matches only while the slot holds one value kept whole" {
+    const p = try compiledOf(head ++
+        \\request {
+        \\  doc slot kind 64
+        \\  doc counter held
+        \\  on string begin number bool null tools.type { take kind }
+        \\  on begin tools if object { reset kind }
+        \\  on end tools if object {
+        \\    if kind == "custom" { add held 1 }
+        \\    if kind starts "custom" { add held 1 }
+        \\  }
+        \\  on document end { account messages held }
+        \\}
+    );
+    defer gpa.destroy(p);
+    // The matches can hold: the same text written once.
+    try testing.expectEqual(@as(u64, 2), try slotMatches(p, "{\"tools\":[{\"type\":\"custom\"}]}"));
+    // The review's fail-open: each of these left a slot whose text started with `custom`.
+    for ([_][]const u8{
+        "{\"tools\":[{\"type\":\"custom\",\"type\":\"web_search_20250305\"}]}",
+        "{\"tools\":[{\"type\":\"custom\",\"type\":7}]}",
+        "{\"tools\":[{\"type\":\"custom\",\"type\":{\"x\":1}}]}",
+        "{\"tools\":[{\"type\":\"custom" ++ @as([70]u8, @splat('x')) ++ "\"}]}",
+        "{\"tools\":[{\"type\":{\"a\":1}}]}",
+    }) |doc| {
+        errdefer std.log.err("{s}", .{doc});
+        try testing.expectEqual(@as(u64, 0), try slotMatches(p, doc));
+    }
+}
+
+test "a request's table reads a slot, and a slot taken is written on every value event" {
+    try testing.expectError(error.FailOpen, compileText(head ++
+        \\request { doc text k 8 classify c of k { == "a" -> program  else -> unknown } }
+    ));
+    // A reply's table may still read a text, as the reply decoders do.
+    try compileText(head ++
+        \\reply { doc text k 8 classify c of k { == "a" -> program  else -> unknown } }
+    );
+    try testing.expectError(error.UncoveredSlot, compileText(head ++
+        \\request { doc slot k 8 on string tools.type { take k } }
+    ));
+    try testing.expectError(error.UncoveredSlot, compileText(head ++
+        \\request { doc slot k 8 on string begin number bool null tools.type if wrapped { take k } }
+    ));
+    try testing.expectError(error.UncoveredSlot, compileText(head ++
+        \\request { doc slot k 8 on string begin number bool null tools.type { if wrapped { take k } } }
+    ));
+    try testing.expectError(error.UncoveredSlot, compileText(head ++
+        \\request { doc slot k 8 on string tools.type { take k } on begin number bool null tools.kind { take k } }
+    ));
+    // Split over two rules of the same path, every value event is covered.
+    try compileText(head ++
+        \\request { doc slot k 8 on string tools.type { take k } on begin number bool null tools.type { take k } }
+    );
+
+    // A tool whose type is an object is unknown, through the shipped map.
+    const set = try gpa.create(providers.Set);
+    defer gpa.destroy(set);
+    var which: usize = 0;
+    var diag: compiler.Diag = .{};
+    try set.load(&which, &diag);
+    const lockstep = @import("lockstep.zig");
+    const body = @import("body.zig");
+    const b = try gpa.create(body.Body(lockstep.Log));
+    defer gpa.destroy(b);
+    var log: lockstep.Log = .{ .gpa = gpa };
+    defer log.deinit();
+    try b.init(set.of(.anthropic_messages), .request, .json, &log);
+    b.plain("{\"tools\":[{\"type\":{\"a\":1}}]}");
+    b.finish();
+    const read = try b.request();
+    errdefer std.debug.print("{s}\n", .{log.out.items});
+    try testing.expectEqual(@as(u32, 1), read.tools.unknown);
+    try testing.expect(std.mem.find(u8, log.out.items, "tool_declared index=0 runs=unknown") != null);
+}
+
+test "procedures read in place again and again stop at a bound of tokens" {
+    // The review's map: each procedure runs the one before four times, 4^15 times in all.
+    var buf: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.writeAll(head ++ "request { proc p0 { }");
+    for (1..16) |i| try w.print(" proc p{d} {{ do p{d} do p{d} do p{d} do p{d} }}", .{ i, i - 1, i - 1, i - 1, i - 1 });
+    try w.writeAll(" on string x { do p15 } }");
+    try testing.expectError(error.TooMuchWork, compileText(w.buffered()));
+    // The same with named conditions.
+    w = .fixed(&buf);
+    try w.writeAll(head ++ "request { when c0 = wrapped");
+    for (1..16) |i| try w.print(" when c{d} = c{d} and c{d} and c{d} and c{d}", .{ i, i - 1, i - 1, i - 1, i - 1 });
+    try w.writeAll(" on string x if c15 { } }");
+    // What a condition writes fills the program's items first.
+    try testing.expectError(error.ProgramTooLarge, compileText(w.buffered()));
+}
+
+test "planted: a program that aliases, reads the other side or lets a table fail open is refused" {
+    const Plant = struct { *const fn (*program.Program) void, program.VerifyError };
+    const plants = [_]Plant{
+        .{
+            struct {
+                fn f(p: *program.Program) void {
+                    // A text set from itself.
+                    for (p.ops[0..p.n_ops]) |*op| switch (op.*) {
+                        .text_add => |t| {
+                            op.* = .{ .text_set = .{ .reg = t.reg, .src = .{ .reg = t.reg } } };
+                            return;
+                        },
+                        else => {},
+                    };
+                }
+            }.f,
+            error.Alias,
+        },
+        .{
+            struct {
+                fn f(p: *program.Program) void {
+                    // The string read whole written into the text it is read into.
+                    const at = firstOp(p, .num_add) orelse return;
+                    p.ops[at] = .{ .text_set = .{ .reg = p.request.scratch, .src = .whole } };
+                }
+            }.f,
+            error.Alias,
+        },
+        .{
+            struct {
+                fn f(p: *program.Program) void {
+                    // A table that reads no text, with an arm that matches one.
+                    p.tables[0].src = null;
+                }
+            }.f,
+            error.FailOpen,
+        },
+        .{
+            struct {
+                fn f(p: *program.Program) void {
+                    // A request's operation that counts in a register of the reply.
+                    const at = firstOp(p, .num_add) orelse return;
+                    p.ops[at].num_add.reg = @intCast(p.reply.regs.end() - 1);
+                }
+            }.f,
+            error.OtherSide,
+        },
+        .{
+            struct {
+                fn f(p: *program.Program) void {
+                    // The request reads its strings whole into the reply's text.
+                    p.request.scratch = @intCast(p.reply.regs.from);
+                }
+            }.f,
+            error.OtherSide,
+        },
+        .{
+            struct {
+                fn f(p: *program.Program) void {
+                    // A `capture` on a rule of strings.
+                    for (p.rules[p.request.rules.from..p.request.rules.end()]) |r| {
+                        for (p.ops[r.body.from..r.body.end()]) |op| switch (op) {
+                            .capture => {
+                                p.rules[p.request.rules.from].events = program.Event.string.bit();
+                                p.ops[p.rules[p.request.rules.from].body.from] = .capture;
+                                return;
+                            },
+                            else => {},
+                        };
+                    }
+                }
+            }.f,
+            error.WrongEvent,
+        },
+        .{
+            struct {
+                fn f(p: *program.Program) void {
+                    // A request's table that reads a text.
+                    p.regs[p.tables[0].src.?.reg].kind = .text;
+                }
+            }.f,
+            error.FailOpen,
+        },
+    };
+    var caught: usize = 0;
+    for (plants, 0..) |plant, i| {
+        errdefer std.log.err("plant {d}", .{i});
+        try testing.expectError(plant[1], plantedVerify(plant[0]));
+        caught += 1;
+    }
+    try testing.expectEqual(plants.len, caught);
+}
+
+test "an event that could read too many bytes is refused" {
+    // The review's map: a 16 KB string searched for, by each of 84 tools declared.
+    var buf: [40 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.writeAll(head ++ "request { scratch 256 doc text n 8 declared name n reset n classify c of text { contains_ci \"");
+    for (0..16 * 1024 - 200) |_| try w.writeByte('a');
+    try w.writeAll("\" -> provider else -> unknown } on string x { whole {");
+    for (0..84) |_| try w.writeAll(" declare c \"\"");
+    try w.writeAll(" } } }");
+    try testing.expectError(error.MatchTooLong, compileText(w.buffered()));
+    // Strings each short enough, but too many bytes read for one event.
+    w = .fixed(&buf);
+    try w.writeAll(head ++ "request { scratch 256 doc text n 8 declared name n reset n classify c of text { contains_ci \"");
+    for (0..program.match_lit_max) |_| try w.writeByte('a');
+    try w.writeAll("\" -> provider else -> unknown } on string x { whole {");
+    for (0..84) |_| try w.writeAll(" declare c \"\"");
+    try w.writeAll(" } } }");
+    try testing.expectError(error.TooManySteps, compileText(w.buffered()));
+    // A text matched that holds more than a match may read.
+    try testing.expectError(error.MatchTooLong, compileText(head ++
+        \\request { doc text t 300 on string x { if t contains_ci "a" { } } }
+    ));
+    // One such search fits.
+    try compileText(head ++ "request { scratch 256 doc text n 8 declared name n reset n classify c of text { contains_ci \"aaaa\" -> provider else -> unknown } on string x { whole { declare c \"\" } } }");
+}
+
+/// Compiles `inner` as the body of a request and of a reply, and expects `err` of both.
+fn bothSides(comptime inner: []const u8, err: compiler.Error) !void {
+    try testing.expectError(err, compileText(head ++ "request { " ++ inner ++ " }"));
+    try testing.expectError(err, compileText(head ++ "reply { " ++ inner ++ " }"));
+}
+
+fn bothSidesCompile(comptime inner: []const u8) !void {
+    try compileText(head ++ "request { " ++ inner ++ " }");
+    try compileText(head ++ "reply { " ++ inner ++ " }");
+}
+
+/// `n` copies of `piece`, joined by `sep`.
+fn repeat(comptime piece: []const u8, comptime sep: []const u8, comptime n: usize) []const u8 {
+    comptime {
+        var out: []const u8 = piece;
+        for (1..n) |_| out = out ++ sep ++ piece;
+        return out;
+    }
+}
+
+test "every limit of the compiler holds on both sides, one past it refused" {
+    @setEvalBranchQuota(100_000);
+    // The steps of one event.
+    try bothSides("doc counter n on string a { " ++ repeat("add n 1", " ", program.steps_max) ++ " }", error.TooManySteps);
+    try bothSidesCompile("doc counter n on string a { " ++ repeat("add n 1", " ", program.steps_max - 2) ++ " }");
+    // The stack of a condition.
+    try bothSides("on string a if " ++ repeat("wrapped or (", "", program.stack_max) ++ "wrapped" ++ repeat(")", "", program.stack_max) ++ " { }", error.BadCondition);
+    try bothSidesCompile("on string a if " ++ repeat("wrapped or (", "", program.stack_max - 2) ++ "wrapped" ++ repeat(")", "", program.stack_max - 2) ++ " { }");
+    // Blocks nested.
+    try bothSides("on string a { " ++ repeat("if wrapped {", " ", 33) ++ repeat("}", " ", 33) ++ " }", error.NestedTooDeep);
+    try bothSidesCompile("on string a { " ++ repeat("if wrapped {", " ", 20) ++ repeat("}", " ", 20) ++ " }");
+    // Procedures declared.
+    comptime var procs: []const u8 = "";
+    comptime var uses: []const u8 = "";
+    inline for (0..33) |i| {
+        procs = procs ++ std.fmt.comptimePrint(" proc p{d} {{ }}", .{i});
+        uses = uses ++ std.fmt.comptimePrint(" do p{d}", .{i});
+    }
+    try bothSides(procs ++ " on string a {" ++ uses ++ " }", error.ProgramTooLarge);
+    // Sources of an index.
+    try bothSides("u32 i on string a { set i = at(1) or at(2) or at(3) or 0 }", error.NestedTooDeep);
+    try bothSidesCompile("u32 i on string a { set i = at(1) or at(2) or 0 }");
+    // Keys of a path.
+    try bothSides("on string " ++ repeat("k", ".", program.segments_per_pattern + 1) ++ " { }", error.ProgramTooLarge);
+    try bothSidesCompile("on string " ++ repeat("k", ".", program.segments_per_pattern) ++ " { }");
+    // A key's length: the walker keeps 48 bytes of a key.
+    try bothSides("on string " ++ @as([program.key_text_max + 1]u8, @splat('k')) ++ " { }", error.Syntax);
+    try bothSidesCompile("on string " ++ @as([program.key_text_max]u8, @splat('k')) ++ " { }");
+    // A path's text.
+    try bothSides("on string " ++ repeat("kkkkkkkkkkkkkkk", ".", 17) ++ " { }", error.Syntax);
+    // A map that reads neither side.
+    try testing.expectError(error.NothingRead, compileText(head));
+}
+
+test "a named condition writes its strings once for each use" {
+    const p = try compiledOf(head ++
+        \\request { scratch 8 when w = text == "only" on string a { whole { if w { } } } }
+    );
+    defer gpa.destroy(p);
+    var count: usize = 0;
+    for (0..p.n_strs) |s| {
+        if (std.mem.eql(u8, p.str(@intCast(s)), "only")) count += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), count);
 }
