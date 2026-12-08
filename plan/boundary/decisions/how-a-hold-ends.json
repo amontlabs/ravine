@@ -4,5 +4,6 @@
   "needs": [
     "hold-sentence",
     "refusal-says-so"
-  ]
+  ],
+  "verdict": "take"
 }
