@@ -81,6 +81,15 @@ import Testing
         ]
         texts += calls.map { HistoryRevertAction(history: Wire.historyHex(1), call: $0).title }
         texts += sampleHistory().map(\.title)
+        let baseStatuses = [
+            BaseImageStatus(state: .downloading, downloadedBytes: 412_000_000, totalBytes: 928_380_928, image: "Ubuntu 26.04 LTS arm64", message: ""),
+            BaseImageStatus(state: .converting, downloadedBytes: 1_200_000_000, totalBytes: 2_684_354_560, image: "Ubuntu 26.04 LTS arm64", message: ""),
+            BaseImageStatus(state: .preparing, downloadedBytes: 1, totalBytes: 3, image: "Ubuntu 26.04 LTS arm64", message: "Starting offline Linux setup."),
+            BaseImageStatus(state: .ready, downloadedBytes: 1, totalBytes: 1, image: "Ubuntu 26.04 LTS arm64", message: "Base Linux image is ready."),
+            BaseImageStatus(state: .offline, downloadedBytes: 0, totalBytes: 928_380_928, image: "Ubuntu 26.04 LTS arm64", message: "No internet connection."),
+            BaseImageStatus(state: .failed, downloadedBytes: 0, totalBytes: 928_380_928, image: "Ubuntu 26.04 LTS arm64", message: "Failed."),
+        ]
+        texts += baseStatuses.flatMap { [$0.phaseTitle, $0.detailText, $0.captionText] + [$0.compactSubtitle].compactMap { $0 } }
         return texts
     }
 

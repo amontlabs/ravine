@@ -427,13 +427,7 @@ struct CheckpointSpineView: View {
         forkStatusView(activeFork: activeFork, forkedRow: forkedRow, narrow: narrow)
 
         if isBusy {
-            HStack(spacing: 7) {
-                BusySpinner(size: 11, color: palette.ink2)
-                Text(computer.state.workbenchWord)
-                    .font(.ravine(.small, weight: .medium))
-                    .foregroundStyle(palette.ink2)
-            }
-            .padding(.horizontal, 2)
+            SpineBusyStatusView(store: store, computer: computer)
         } else if computer.state == .stopped {
             SpineMachinedButton(disabled: offline || held, help: "Start") {
                 _ = store.submit(.start(computer: computer.id), history: pinnedHistory)
@@ -1577,6 +1571,33 @@ struct BoundaryGateIcon: View {
             context.stroke(gate, with: .foreground, style: style)
         }
         .accessibilityHidden(true)
+    }
+}
+
+/// Busy status shown in the right cap of the optical spine. Isolated so `CheckpointSpineView`
+/// only observes `store.baseImageStatus` while a fresh computer is setting up.
+private struct SpineBusyStatusView: View {
+    let store: RavineStore
+    let computer: ComputerRow
+
+    @Environment(\.palette) private var palette
+
+    private var title: String {
+        if computer.state == .settingUp, computer.parentComputer == nil, let live = store.baseImageStatus?.compactSubtitle {
+            return live
+        }
+        return computer.state.workbenchWord
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            BusySpinner(size: 11, color: palette.ink2)
+            Text(title)
+                .font(.ravine(.small, weight: .medium))
+                .foregroundStyle(palette.ink2)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 2)
     }
 }
 

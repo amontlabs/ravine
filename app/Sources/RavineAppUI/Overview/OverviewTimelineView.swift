@@ -331,10 +331,24 @@ private struct OverviewLaneRowView: View {
 
     private var hovered: Bool { interaction.hoveredLaneIndex == laneIndex }
 
+    private var rowSubtitle: String? {
+        if lane.state == .settingUp, lane.parentComputerId == nil, let live = store.baseImageStatus?.compactSubtitle {
+            return live
+        }
+        if let ghostSubtitle = lane.ghostSubtitle {
+            return ghostSubtitle
+        }
+        if lane.state == .settingUp {
+            return DesignCopy.StateWord.settingUp
+        }
+        return nil
+    }
+
     var body: some View {
         let summary = lane.computerId.flatMap { cid in store.fleetSummary.computers.first { $0.id == cid } }
         let alerts = OverviewLaneAlerts(summary: summary).alerts
         let stopped = lane.state == .stopped
+        let subtitle = rowSubtitle
 
         HStack(alignment: .center, spacing: 10) {
             if let cid = lane.computerId, let summary {
@@ -360,8 +374,8 @@ private struct OverviewLaneRowView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                if let ghostSubtitle = lane.ghostSubtitle {
-                    Text(verbatim: ghostSubtitle)
+                if let subtitle {
+                    Text(verbatim: subtitle)
                         .font(RavineFonts.font(size: 11.5))
                         .foregroundStyle(palette.ink3)
                         .lineLimit(1)
@@ -394,7 +408,7 @@ private struct OverviewLaneRowView: View {
     }
 
     private func accessibilityText(alerts: [OverviewLaneAlerts.Alert]) -> String {
-        var parts = [lane.name, lane.state.workbenchTitle]
+        var parts = [lane.name, rowSubtitle ?? lane.state.workbenchTitle]
         parts += alerts.map(\.text)
         return parts.joined(separator: ", ")
     }
@@ -711,9 +725,14 @@ struct OverviewWorkbenchModel: Equatable {
             ))
         }
 
-        // Append ghost lanes for in-flight setups and forks.
+        // Append ghost lanes for in-flight setups and forks whose computer has not landed yet.
         for action in store.actions.underWay {
             guard let intent = action.intent else { continue }
+            let acceptedComputer: UInt64? = switch action.phase {
+            case .waitingOp(_, let accepted, _), .waitingState(let accepted, _): accepted.computer
+            case .sending, .unknownOutcome: nil
+            }
+            if let cid = acceptedComputer, presentIds.contains(cid) { continue }
             switch intent {
             case .setUpComputer(let name, _):
                 lanes.append(Lane(

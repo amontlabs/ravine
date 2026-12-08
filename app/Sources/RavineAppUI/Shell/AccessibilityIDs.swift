@@ -30,6 +30,7 @@ enum RavineAccessibilityID {
     static let panelNewComputerNameField = "ravine.panel.newComputer.nameField"
     static let panelNewComputerCancel = "ravine.panel.newComputer.cancel"
     static let panelNewComputerCreate = "ravine.panel.newComputer.create"
+    static let panelNewComputerProgress = "ravine.panel.newComputer.progress"
     static let panelJumpTo = "ravine.panel.jumpTo"
     static let panelJumpToField = "ravine.panel.jumpTo.field"
 
@@ -45,7 +46,7 @@ enum RavineAccessibilityID {
         dockSecrets, dockBoundary, panelSecretsAdd, panelSecretsClose, panelSecretsNameField, panelSecretsValueField,
         panelSecretsHostsField, panelSecretsCancelAdd, panelSecretsSubmitAdd,
         panelNewComputer, panelNewComputerClose, panelNewComputerNameField, panelNewComputerCancel,
-        panelNewComputerCreate,
+        panelNewComputerCreate, panelNewComputerProgress,
         panelJumpTo, panelJumpToField,
         switcherList, toastOverlay, menuBarDeck,
     ]

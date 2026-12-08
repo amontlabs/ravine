@@ -32,13 +32,14 @@ final class Harness {
         backoff: ReconnectPolicy = ReconnectPolicy(initial: .milliseconds(2), maximum: .milliseconds(20)),
         defaults: UserDefaults? = nil,
         tracer: AppTracer? = nil,
-        dataDirectory: String? = nil
+        dataDirectory: String? = nil,
+        baseImagePollInterval: Duration = .milliseconds(250)
     ) {
         self.engine = engine
         store = RavineStore(
             clientFactory: { () throws(RavineError) -> any RavineClientProtocol in try engine.connect() },
             followTimeoutMs: followTimeoutMs, reconnectBackoff: backoff, defaults: defaults,
-            tracer: tracer, dataDirectory: dataDirectory)
+            tracer: tracer, dataDirectory: dataDirectory, baseImagePollInterval: baseImagePollInterval)
         store.projectionObserver = { [unowned self] p in
             shownCount += 1
             engine.noteShown(p)
@@ -299,6 +300,61 @@ final class Harness {
         }
         await h.store.submitAnswered(.setUpComputer(name: "first-box", networkMode: .limited))
         #expect(h.store.toasts.items.last?.message == msg)
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// Base-image progress is polled from `<data>/base/status.json` ONLY while a computer setup is
+    /// in flight: idle at rest, reflects live `downloading -> converting -> preparing` transitions,
+    /// ignores `ready`, and clears as soon as setup ends.
+    @Test func setupComputerPollsBaseImageProgressAndClearsWhenDone() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ravine-store-progress-\(UUID().uuidString)")
+        let baseDir = dir.appendingPathComponent("base")
+        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let statusFile = baseDir.appendingPathComponent("status.json")
+
+        try """
+        {"state":"downloading","downloaded_bytes":412000000,"total_bytes":928380928,"image":"Ubuntu 26.04 LTS arm64","message":"Downloading Ubuntu 26.04 arm64 cloud image."}
+        """.write(to: statusFile, atomically: true, encoding: .utf8)
+
+        let h = Harness(dataDirectory: dir.path, baseImagePollInterval: .milliseconds(15))
+        try await h.start()
+        // At rest (no setup in flight), the store does not poll or expose base-image status.
+        try await Task.sleep(for: .milliseconds(45))
+        #expect(h.store.baseImageStatus == nil)
+
+        h.engine.autoFinish = false
+        let setupId = try started(h.store.submit(.setUpComputer(name: "first-box", networkMode: .limited)))
+        try await h.eventually("downloading status observed") {
+            h.store.baseImageStatus?.state == .downloading && h.store.baseImageStatus?.percent == 44
+        }
+
+        try """
+        {"state":"converting","downloaded_bytes":1200000000,"total_bytes":2684354560,"image":"Ubuntu 26.04 LTS arm64","message":"Converting Ubuntu image to whole-disk ext4."}
+        """.write(to: statusFile, atomically: true, encoding: .utf8)
+        try await h.eventually("converting status observed") {
+            h.store.baseImageStatus?.state == .converting && h.store.baseImageStatus?.percent == 45
+        }
+
+        try """
+        {"state":"preparing","downloaded_bytes":1,"total_bytes":3,"image":"Ubuntu 26.04 LTS arm64","message":"Shutting down offline setup VM."}
+        """.write(to: statusFile, atomically: true, encoding: .utf8)
+        try await h.eventually("preparing status observed") {
+            h.store.baseImageStatus?.state == .preparing && h.store.baseImageStatus?.detailText == "Step 2 of 3"
+        }
+
+        try """
+        {"state":"ready","downloaded_bytes":928380928,"total_bytes":928380928,"image":"Ubuntu 26.04 LTS arm64","message":"Base Linux image is ready."}
+        """.write(to: statusFile, atomically: true, encoding: .utf8)
+        try await h.eventually("ready clears active status") {
+            h.store.baseImageStatus == nil
+        }
+
+        h.engine.finishAll()
+        try await h.eventually("setup ended") { endOf(h, setupId)?.isDone == true }
+        #expect(h.store.baseImageStatus == nil)
         h.checkConverged()
         await h.stop()
     }

@@ -282,6 +282,7 @@ LCU finds the app's controls by their accessibility identifiers:
 | `ravine.panel.newComputer.nameField` | The new computer's name field |
 | `ravine.panel.newComputer.cancel` | The new computer panel's cancel button |
 | `ravine.panel.newComputer.create` | The new computer panel's create button |
+| `ravine.panel.newComputer.progress` | The new computer panel's base Linux image setup progress |
 | `ravine.panel.jumpTo` | The jump to panel |
 | `ravine.panel.jumpTo.field` | The jump to panel's search field |
 | `ravine.switcher.list` | The list of the computer switcher |

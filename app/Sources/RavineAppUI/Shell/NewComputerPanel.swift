@@ -32,6 +32,11 @@ struct NewComputerPanel: View {
         sendingOwn || store.actions[.newComputer(name: trimmedName)] != nil
     }
 
+    private var activeBaseImageStatus: BaseImageStatus? {
+        guard busy, let status = store.baseImageStatus, status.isActive else { return nil }
+        return status
+    }
+
     var body: some View {
         FloatingPanelLayer(
             width: Self.width, onDismiss: close, accessibilityIdentifier: RavineAccessibilityID.panelNewComputer,
@@ -116,7 +121,9 @@ struct NewComputerPanel: View {
                 }
                 .foregroundStyle(palette.ink2)
             }
-            if let text = store.sent(mine)?.text {
+            if let status = activeBaseImageStatus {
+                baseImageProgressCard(status)
+            } else if let text = store.sent(mine)?.text {
                 Text(text)
                     .font(.ravine(.small))
                     .foregroundStyle(store.sent(mine)?.isBusy == true ? palette.ink2 : palette.carmine)
@@ -132,9 +139,45 @@ struct NewComputerPanel: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private func baseImageProgressCard(_ status: BaseImageStatus) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
+                BusySpinner(size: 11, color: palette.clay)
+                Text(status.phaseTitle)
+                    .font(.ravine(.small, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text(verbatim: status.detailText)
+                    .font(.ravineMono(.caption))
+                    .monospacedDigit()
+                    .foregroundStyle(palette.ink2)
+                    .lineLimit(1)
+            }
+            BaseImageProgressBar(fraction: status.fraction)
+            Text(status.captionText)
+                .font(.ravine(.caption))
+                .foregroundStyle(palette.ink3)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.e2, in: RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+                .strokeBorder(palette.line, lineWidth: 1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerProgress)
+        .accessibilityLabel(status.phaseTitle)
+        .accessibilityValue(status.detailText)
+    }
+
     private var footer: some View {
-        HStack(spacing: 8) {
-            if busy, store.sent(mine)?.text == nil {
+        let buttonBusy = busy && activeBaseImageStatus == nil
+        return HStack(spacing: 8) {
+            if busy, store.sent(mine)?.text == nil, activeBaseImageStatus == nil {
                 HStack(spacing: 6) {
                     BusySpinner(size: 11, color: palette.ink2)
                     Text(UserAction.Kind.setUpComputer.progressText)
@@ -146,9 +189,9 @@ struct NewComputerPanel: View {
             Spacer(minLength: 0)
             ActionButton(title: "Cancel") { close() }
                 .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerCancel)
-            ActionButton(title: "Set up", role: .primary, isBusy: busy) { create() }
+            ActionButton(title: "Set up", role: .primary, isBusy: buttonBusy) { create() }
                 .accessibilityIdentifier(RavineAccessibilityID.panelNewComputerCreate)
-                .disabled(!busy && (trimmedName.isEmpty || !store.connectionState.isLive))
+                .disabled(!buttonBusy && (busy || trimmedName.isEmpty || !store.connectionState.isLive))
         }
         .padding(.horizontal, 14)
         .frame(height: 46)
@@ -191,5 +234,51 @@ struct NewComputerPanel: View {
         let made = asked.flatMap { Self.computerToOpen(after: accepted, name: $0.name, askedIn: $0.history, store: store) }
         close()
         if let made { store.openComputer(made) }
+    }
+}
+
+/// Thin 4pt machined progress bar (`e4` track, `clay` fill) used during one-time base Linux image
+/// acquisition. Shows a determinate bar when `fraction` is known, and a smooth glide (or static
+/// centered bar under Reduce Motion) while offline Linux prep runs.
+private struct BaseImageProgressBar: View {
+    let fraction: Double?
+
+    @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var gliding = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(0, geo.size.width)
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(palette.e4)
+                if let fraction {
+                    let clamped = min(1, max(0, fraction))
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(palette.clay)
+                        .frame(width: clamped > 0 ? max(4, width * clamped) : 0)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: clamped)
+                } else {
+                    let barWidth = max(24, width * 0.32)
+                    let travel = max(0, width - barWidth)
+                    let offsetX: CGFloat = reduceMotion ? travel * 0.5 : (gliding ? travel : 0)
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(palette.clay.opacity(0.85))
+                        .frame(width: barWidth)
+                        .offset(x: offsetX)
+                        .animation(
+                            (!reduceMotion && gliding) ? .easeInOut(duration: 1.1).repeatForever(autoreverses: true) : nil,
+                            value: gliding
+                        )
+                        .onAppear { gliding = !reduceMotion }
+                        .onDisappear { gliding = false }
+                        .onChange(of: reduceMotion) { _, reduce in gliding = !reduce }
+                }
+            }
+        }
+        .frame(height: 4)
+        .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
+        .accessibilityHidden(true)
     }
 }

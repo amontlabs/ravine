@@ -405,6 +405,28 @@ struct ShellStateTests {
         await h.stop()
     }
 
+    /// Once a computer setup has been accepted and the real `.settingUp` computer row is present in
+    /// the projection, Overview renders one lane for it rather than duplicating a ghost lane.
+    @Test func overviewDeduplicatesGhostLaneOnceSettingUpComputerLands() async throws {
+        let h = Harness()
+        try await h.start()
+        h.engine.autoFinish = false
+        let setupId = try started(h.store.submit(.setUpComputer(name: "first-box", networkMode: .limited)))
+        try await h.eventually("settingUp computer landed") {
+            h.store.projection?.computers.contains { $0.name == "first-box" && $0.state == .settingUp } == true
+                && underWayOf(h, setupId)?.phase != .sending
+        }
+        let model = OverviewWorkbenchModel.build(store: h.store, nowNs: 100_000_000_000)
+        #expect(model.lanes.count == 1)
+        #expect(model.lanes.first?.isGhost == false)
+        #expect(model.lanes.first?.name == "first-box")
+        #expect(model.lanes.first?.state == .settingUp)
+
+        h.engine.finishAll()
+        try await h.eventually("setup done") { endOf(h, setupId)?.isDone == true }
+        await h.stop()
+    }
+
     func started(_ submission: Submission) throws -> ActionID {
         guard case .started(let id) = submission else { throw TimedOut(description: "not started: \(submission)") }
         return id

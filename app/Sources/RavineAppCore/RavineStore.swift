@@ -140,6 +140,9 @@ public final class RavineStore {
     public private(set) var actions = ActionStates()
     /// How each operation of this history ended, as `follow` said.
     public private(set) var completedOpsInHistory = CompletedOps()
+    /// Live base-image acquisition progress read from `<dataDirectory>/base/status.json` while a
+    /// computer setup is in flight; `nil` whenever idle or once the image is ready.
+    public private(set) var baseImageStatus: BaseImageStatus?
 
     // -----------------------------------------------------------------------------------------
     // Reads of this history
@@ -253,6 +256,8 @@ public final class RavineStore {
     @ObservationIgnored private let peerTabOrderKey: String
     /// Engine data directory when known (for reading `<data>/base/status.json` diagnostics).
     @ObservationIgnored private let dataDirectory: String?
+    @ObservationIgnored private let baseImagePollInterval: Duration
+    @ObservationIgnored private var baseImagePollTask: Task<Void, Never>?
     /// Told of every projection the store shows, and of every connection state, in order: for
     /// the tests of the protocol.
     @ObservationIgnored var projectionObserver: ((RavineProjection) -> Void)?
@@ -268,7 +273,8 @@ public final class RavineStore {
         defaults: UserDefaults? = nil,
         peerTabOrderKey: String = "ravine.peerTabOrder",
         tracer: AppTracer? = nil,
-        dataDirectory: String? = nil
+        dataDirectory: String? = nil,
+        baseImagePollInterval: Duration = .milliseconds(250)
     ) {
         session = EngineSessionController(
             clientFactory: clientFactory, followTimeoutMs: followTimeoutMs, reconnectBackoff: reconnectBackoff)
@@ -276,6 +282,7 @@ public final class RavineStore {
         self.peerTabOrderKey = peerTabOrderKey
         self.tracer = tracer
         self.dataDirectory = dataDirectory
+        self.baseImagePollInterval = baseImagePollInterval
         if let tracer, tracer.isEnabled {
             // Held weakly: a store that is gone is left out of every snapshot.
             tracer.registerStateDumper(name: "store") { [weak self] in self?.traceState() }
@@ -283,6 +290,7 @@ public final class RavineStore {
     }
 
     deinit {
+        baseImagePollTask?.cancel()
         session.shutDown()
     }
 
@@ -299,8 +307,11 @@ public final class RavineStore {
         // Everything that stops the run happens here, on the main actor, before any wait: a
         // `start` that comes while this waits starts a new run that nothing below touches.
         let retiring = session.shutDown()
+        let pollTask = baseImagePollTask
+        stopBaseImagePolling()
         markDisconnected(nil)
         for loop in retiring { await loop.value }
+        await pollTask?.value
         guard lifecycle == mine else { return }
         while let (id, task) = tasks.first {
             await task.value
@@ -313,6 +324,53 @@ public final class RavineStore {
         while let build = historyBuild {
             await build.value
             guard lifecycle == mine else { return }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Base-image progress polling (active only while first-start computer setup is under way)
+    // -----------------------------------------------------------------------------------------
+
+    private var shouldPollBaseImageStatus: Bool {
+        guard session.isRunning, let dir = dataDirectory, !dir.isEmpty else { return false }
+        if actions.underWay.contains(where: { $0.kind == .setUpComputer }) { return true }
+        if projection?.computers.contains(where: { $0.state == .settingUp && $0.parentComputer == nil }) == true {
+            return true
+        }
+        return false
+    }
+
+    private func syncBaseImagePolling() {
+        guard shouldPollBaseImageStatus, let dir = dataDirectory else {
+            stopBaseImagePolling()
+            return
+        }
+        guard baseImagePollTask == nil else { return }
+        let interval = baseImagePollInterval
+        baseImagePollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                let next = await Task.detached(priority: .utility) {
+                    BaseImageStatus.read(dataDirectory: dir)
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                let active = next?.isActive == true ? next : nil
+                if self.baseImageStatus != active {
+                    self.baseImageStatus = active
+                }
+                do {
+                    try await Task.sleep(for: interval)
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    private func stopBaseImagePolling() {
+        baseImagePollTask?.cancel()
+        baseImagePollTask = nil
+        if baseImageStatus != nil {
+            baseImageStatus = nil
         }
     }
 
@@ -531,6 +589,7 @@ public final class RavineStore {
         pruneComputers(keeping: present)
         updateFleetSummary()
         rebuildHistory()
+        syncBaseImagePolling()
     }
 
     /// Drops what was read of computers that are gone, and every read of them under way. Their
@@ -753,6 +812,7 @@ public final class RavineStore {
             intent = action.ghostIntent
         }
         actions.start(ActionUnderWay(id: id, key: key, kind: kind, connectionId: c.id, phase: .sending, intent: intent))
+        syncBaseImagePolling()
         traceAction("store.action.start", id, kind, key)
         let client = c.client
         let call = c.calls.enqueue(.action) { () throws(RavineError) -> ActionAnswer in
@@ -892,6 +952,7 @@ public final class RavineStore {
     /// Ends action `id` as `end`, if it is under way.
     private func end(_ id: ActionID, _ end: ActionEnd) {
         guard case .underWay(let action) = actions[id], let ended = actions.end(id, end) else { return }
+        syncBaseImagePolling()
         if actionEnded(ended, from: action.phase) { toasts.push(.warning, UserText.unknownActionOutcome) }
     }
 
@@ -901,6 +962,7 @@ public final class RavineStore {
         // A new history forgets every key's last end even when nothing is under way.
         let phases = Dictionary(uniqueKeysWithValues: actions.underWay.map { ($0.id, $0.phase) })
         let ended = newHistory ? actions.newHistory() : actions.endAll(.unknown)
+        syncBaseImagePolling()
         var untold = false
         for e in ended {
             if let phase = phases[e.id], actionEnded(e, from: phase) { untold = true }

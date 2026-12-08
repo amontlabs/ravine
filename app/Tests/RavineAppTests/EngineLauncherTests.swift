@@ -216,6 +216,64 @@ struct EngineLauncherTests {
         let ready = try #require(BaseImageStatus.read(dataDirectory: dir.path))
         #expect(ready.state == .ready)
         #expect(ready.failureDiagnostic == nil)
+        #expect(!ready.isActive)
+        #expect(ready.compactSubtitle == nil)
+    }
+
+    @Test func baseImageStatusFormatsDownloadConversionAndPrepStages() {
+        let downloading = BaseImageStatus(
+            state: .downloading,
+            downloadedBytes: 412_000_000,
+            totalBytes: 928_380_928,
+            image: "Ubuntu 26.04 LTS arm64 cloud image",
+            message: "Downloading Ubuntu 26.04 arm64 cloud image."
+        )
+        #expect(downloading.isActive)
+        #expect(downloading.shortImageName == "Ubuntu 26.04")
+        #expect(downloading.phaseTitle == "Downloading Ubuntu 26.04")
+        #expect(downloading.percent == 44)
+        #expect(downloading.detailText == "412 / 928 MB · 44%")
+        #expect(downloading.captionText == "One-time setup for Linux computers.")
+        #expect(downloading.compactSubtitle == "Downloading · 44%")
+
+        let converting = BaseImageStatus(
+            state: .converting,
+            downloadedBytes: 1_200_000_000,
+            totalBytes: 2_684_354_560,
+            image: "Ubuntu 26.04 LTS arm64",
+            message: "Converting Ubuntu image to whole-disk ext4."
+        )
+        #expect(converting.isActive)
+        #expect(converting.phaseTitle == "Converting disk image")
+        #expect(converting.percent == 45)
+        #expect(converting.detailText == "1.2 / 2.7 GB · 45%")
+        #expect(converting.compactSubtitle == "Converting · 45%")
+
+        let convertingStart = BaseImageStatus(
+            state: .converting,
+            downloadedBytes: 0,
+            totalBytes: 0,
+            image: "Ubuntu 26.04 LTS arm64",
+            message: "Converting Ubuntu image to whole-disk ext4."
+        )
+        #expect(convertingStart.isActive)
+        #expect(convertingStart.fraction == nil)
+        #expect(convertingStart.detailText == "Starting…")
+        #expect(convertingStart.compactSubtitle == "Converting…")
+
+        let preparing = BaseImageStatus(
+            state: .preparing,
+            downloadedBytes: 1,
+            totalBytes: 3,
+            image: "Ubuntu 26.04 LTS arm64",
+            message: "Shutting down offline setup VM."
+        )
+        #expect(preparing.isActive)
+        #expect(preparing.fraction == nil)
+        #expect(preparing.phaseTitle == "Preparing Linux image")
+        #expect(preparing.detailText == "Step 2 of 3")
+        #expect(preparing.captionText == "Shutting down offline setup VM.")
+        #expect(preparing.compactSubtitle == "Preparing · 2/3")
     }
 
     @Test func respectsOptOutAndRejectsMissingOrFlagLikePaths() {
