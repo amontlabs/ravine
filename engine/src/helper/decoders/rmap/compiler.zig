@@ -1525,6 +1525,12 @@ const Parser = struct {
                 p.framings.events = true;
             } else if (ps.isWord("messages")) {
                 p.framings.messages = true;
+            } else if (ps.isWord("git_pktline")) {
+                p.framings.git_pktline = true;
+            } else if (ps.isWord("form_urlencoded")) {
+                p.framings.form_urlencoded = true;
+            } else if (ps.isWord("jwt_claim")) {
+                p.framings.jwt_claim = true;
             } else break;
             any = true;
             try ps.advance();

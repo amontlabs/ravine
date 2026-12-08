@@ -349,6 +349,10 @@ pub const Framings = struct {
     json: bool = false,
     events: bool = false,
     messages: bool = false,
+    /// The wire readers: a body that is no JSON, read as the events of one JSON document.
+    git_pktline: bool = false,
+    form_urlencoded: bool = false,
+    jwt_claim: bool = false,
 };
 
 pub const Program = struct {

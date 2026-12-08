@@ -8,7 +8,8 @@
 //!   event's steps and each stream's bytes bounded;
 //! - `vm.zig` follows a program over one side of a call, with `walk.zig`, the walker of the
 //!   decoders with the map's keys known at load time, and `body.zig` frames a body as the
-//!   decoders' `Body` does;
+//!   decoders' `Body` does, or through a wire reader for a body that is no JSON (Git's
+//!   pkt-lines, a form, a JSON Web Token), read as JSON's events (`wire_test.zig`);
 //! - `providers.zig` holds the four maps of the formats Ravine reads today, and
 //!   `parity_test.zig` reads every sample, test case and fuzz seed of the decoders with both, in
 //!   lockstep, byte for byte.
@@ -37,4 +38,5 @@ test {
     _ = providers;
     _ = @import("parity_test.zig");
     _ = @import("compiler_test.zig");
+    _ = @import("wire_test.zig");
 }

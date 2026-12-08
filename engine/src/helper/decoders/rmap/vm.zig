@@ -102,6 +102,19 @@ pub fn Reader(comptime Sink: type) type {
             self.run(self.side.doc_end, .{});
         }
 
+        /// One event of a document a wire reader gives (`git_pktline.zig`, `form_urlencoded.zig`,
+        /// `jwt_claim.zig`) in place of JSON's bytes: the walker reads it as the tokenizer's.
+        pub fn event(self: *Self, ev: json.Event) void {
+            self.w.event(ev);
+        }
+
+        /// The document a wire reader gave ended: its end runs only when the reader read it
+        /// whole.
+        pub fn endEvents(self: *Self, whole: bool) void {
+            defer self.resetDocument();
+            if (whole) self.run(self.side.doc_end, .{});
+        }
+
         /// Nothing more comes of this body.
         pub fn finish(self: *Self) void {
             self.run(self.side.body_end, .{});
@@ -461,8 +474,8 @@ pub fn Reader(comptime Sink: type) type {
         /// Whether the scratch holds the whole string: every piece of it, from the first, and
         /// nothing cut.
         fn wholeIsComplete(self: *const Self, ctx: *const Ctx) bool {
-            const event = ctx.event orelse return false;
-            return switch (event) {
+            const ev = ctx.event orelse return false;
+            return switch (ev) {
                 .string => ctx.piece.last and self.scratch_ok and !self.st.regs[self.side.scratch].cut and
                     self.scratch_next_piece == self.string_piece_idx + 1,
                 .begin, .end, .number, .bool, .null => false,

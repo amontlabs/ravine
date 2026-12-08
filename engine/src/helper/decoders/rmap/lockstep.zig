@@ -164,8 +164,8 @@ pub fn run(gpa: std.mem.Allocator, set: *const providers.Set, format: facts.Form
     const b = try gpa.create(Mapped);
     defer gpa.destroy(b);
     a.init(format, side, framing, &a_log);
-    b.init(set.of(format), side, framing, &b_log) catch |err| switch (err) {
-        error.SideNotRead, error.FramingNotDeclared, error.Unverified => return error.MapRefused,
+    b.init(set.of(format), side, .of(framing), &b_log) catch |err| switch (err) {
+        error.SideNotRead, error.FramingNotDeclared, error.Unverified, error.RawNotRead => return error.MapRefused,
     };
     readInto(a, input, cuts);
     readInto(b, input, cuts);
@@ -181,7 +181,7 @@ pub fn run(gpa: std.mem.Allocator, set: *const providers.Set, format: facts.Form
             read.tools.unknown += 1;
         } else |err| switch (err) {
             // A request the map refused has no tools to count one more of.
-            error.NotJson, error.TooDeep, error.NumberTooLong, error.CutShort, error.NoDocument => {},
+            error.NotJson, error.TooDeep, error.NumberTooLong, error.CutShort, error.NoDocument, error.Malformed, error.TooLong => {},
         }
     }
     if (ra) |x| {
@@ -219,8 +219,8 @@ pub fn explain(gpa: std.mem.Allocator, set: *const providers.Set, format: facts.
     const b = try gpa.create(Mapped);
     defer gpa.destroy(b);
     a.init(format, side, framing, &a_log);
-    b.init(set.of(format), side, framing, &b_log) catch |err| switch (err) {
-        error.SideNotRead, error.FramingNotDeclared, error.Unverified => return error.MapRefused,
+    b.init(set.of(format), side, .of(framing), &b_log) catch |err| switch (err) {
+        error.SideNotRead, error.FramingNotDeclared, error.Unverified, error.RawNotRead => return error.MapRefused,
     };
     readInto(a, input, cuts);
     readInto(b, input, cuts);
