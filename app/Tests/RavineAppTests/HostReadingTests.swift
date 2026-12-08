@@ -240,3 +240,84 @@ import Testing
         await h.stop()
     }
 }
+
+/// `FakeEngine` answers read, unread and the other policy changes as the core does, so the
+/// store's tests run against the engine's rules.
+@Suite @MainActor struct FakeEnginePolicyParityTests {
+    func setup() async throws -> (Harness, UInt64, any RavineClientProtocol) {
+        let h = Harness()
+        try await h.start()
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.setUpComputer(name: "dev-box", networkMode: .limited))
+        h.engine.autoFinish = false
+        try await h.converge("set up")
+        let c = try #require(h.store.projection?.computers.first { $0.name == "dev-box" }?.id)
+        return (h, c, try h.engine.connect())
+    }
+
+    func row(_ h: Harness, _ c: UInt64) -> FakeState.Computer? {
+        h.engine.locked { h.engine.state.computers.first { $0.id == c } }
+    }
+
+    func refused(_ call: () throws(RavineError) -> RavineAcceptedResult) -> Bool {
+        do {
+            _ = try call()
+            return false
+        } catch {
+            if case .failed(.operationUnderWay, _) = error { return true }
+            return false
+        }
+    }
+
+    /// As the core: the host leaves the read list and `host_unread` is written when unread is
+    /// called, before its operation starts; the operation's end adds nothing.
+    @Test func unreadTakesTheHostOffAtCallTime() async throws {
+        let (h, c, client) = try await setup()
+        h.engine.autoFinish = true
+        _ = try client.networkReadHost(computer: c, host: "a.example")
+        h.engine.autoFinish = false
+        #expect(row(h, c)?.readHosts == ["a.example"])
+
+        let before = h.engine.locked { h.engine.eventKinds.count }
+        let unread = try client.networkUnreadHost(computer: c, host: "a.example")
+        #expect(unread.op != nil)
+        #expect(h.engine.runningOps.count == 1, "the operation is still under way")
+        #expect(row(h, c)?.readHosts == [], "off the list at call time")
+        #expect(h.engine.locked { Array(h.engine.eventKinds.dropFirst(before)) } == [.hostUnread, .operationStarted])
+
+        h.engine.finishAll()
+        #expect(h.engine.locked { Array(h.engine.eventKinds.dropFirst(before)) } == [.hostUnread, .operationStarted, .operationFinished])
+        // A second unread finds nothing to take off.
+        #expect(try client.networkUnreadHost(computer: c, host: "a.example").op == nil)
+        client.close()
+        await h.stop()
+    }
+
+    /// While one widening of a computer's policy is under way, another is refused; a narrowing
+    /// never is.
+    @Test func aSecondWideningWaitsAndNarrowingsNever() async throws {
+        let (h, c, client) = try await setup()
+        h.engine.autoFinish = true
+        _ = try client.networkAllowHost(computer: c, host: "x.example")
+        _ = try client.networkReadHost(computer: c, host: "x.example")
+        _ = try client.networkReadHost(computer: c, host: "y.example")
+        h.engine.autoFinish = false
+
+        #expect(try client.networkAllowHost(computer: c, host: "a.example").op != nil)
+        #expect(refused { () throws(RavineError) in try client.networkAllowHost(computer: c, host: "b.example") })
+        #expect(refused { () throws(RavineError) in try client.networkReadHost(computer: c, host: "b.example") })
+        #expect(refused { () throws(RavineError) in try client.networkSetMode(computer: c, mode: .open) })
+
+        #expect(try client.networkUnreadHost(computer: c, host: "x.example").op != nil)
+        #expect(try client.networkRevokeHost(computer: c, host: "x.example").op != nil)
+        #expect(try client.networkUnreadHost(computer: c, host: "y.example").op != nil)
+        #expect(try client.networkSetMode(computer: c, mode: .closed).op != nil)
+
+        h.engine.finishAll()
+        // With nothing under way, a widening is taken again.
+        #expect(try client.networkReadHost(computer: c, host: "b.example").op != nil)
+        h.engine.finishAll()
+        client.close()
+        await h.stop()
+    }
+}
