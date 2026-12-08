@@ -1,7 +1,15 @@
 Ravine — Third-Party Software Notices and Licenses
 ==================================================
 
-Ravine itself is licensed under the MIT License (see LICENSE in the repository).
+Ravine
+Copyright 2026 Amont Labs
+
+This product includes software developed by Amont Labs (https://amontlabs.com).
+Ravine itself is licensed under the Apache License, Version 2.0 (see LICENSE and
+NOTICE in the repository). The Ravine name, wordmark, logo and Amont Labs name
+are trademarks of Amont Labs and are not licensed under the Apache License,
+Version 2.0 (see TRADEMARK.md).
+
 Ravine.app bundles and/or statically links the following third-party components:
 
 --------------------------------------------------------------------------------
@@ -69,7 +77,14 @@ License at http://www.apache.org/licenses/LICENSE-2.0.
 - zlib — zlib License (https://zlib.net/)
 
 --------------------------------------------------------------------------------
-5. Guest OS System Image (Downloaded on First Start)
+5. IBM Plex Fonts (Contents/Resources/Ravine_RavineAppUI.bundle)
+--------------------------------------------------------------------------------
+License: SIL Open Font License 1.1 (OFL-1.1)
+Upstream repository: https://github.com/IBM/plex
+Full license text: app/Sources/RavineAppUI/Resources/Fonts/OFL.txt (bundled)
+
+--------------------------------------------------------------------------------
+6. Guest OS System Image (Downloaded on First Start)
 --------------------------------------------------------------------------------
 Ravine.app does not bundle Ubuntu. On first Linux computer creation, Ravine
 downloads the official unmodified Ubuntu 26.04 LTS arm64 cloud image directly
