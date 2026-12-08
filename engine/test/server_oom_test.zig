@@ -321,7 +321,7 @@ fn complete(want: Want, msg: *const socket.Message) !bool {
                         },
                         else => true,
                     },
-                    .call => true,
+                    .call, .stop_engine => true,
                 };
             },
             .state => {
@@ -330,7 +330,7 @@ fn complete(want: Want, msg: *const socket.Message) !bool {
                 try socket.decodeBody(.state, msg, chunk);
                 return chunk.index + 1 == chunk.count;
             },
-            .hello, .welcome, .register, .registered, .request, .read, .follow, .events, .resync, .error_msg => return true,
+            .hello, .welcome, .register, .registered, .request, .read, .follow, .events, .resync, .error_msg, .stop_engine => return true,
         },
         .events_to => |target| switch (msg.header.kind) {
             .events => {
@@ -340,7 +340,7 @@ fn complete(want: Want, msg: *const socket.Message) !bool {
                 const records = ev.records.constSlice();
                 return records.len > 0 and @backingInt(records[records.len - 1].seq) >= target;
             },
-            .hello, .welcome, .register, .registered, .request, .reply, .read, .state, .follow, .resync, .error_msg => return true,
+            .hello, .welcome, .register, .registered, .request, .reply, .read, .state, .follow, .resync, .error_msg, .stop_engine => return true,
         },
     }
 }

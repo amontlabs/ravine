@@ -167,7 +167,7 @@ const Conn = struct {
                     if (std.meta.eql(e.code, api.ErrorCode.version_unsupported)) return error.VersionUnsupported;
                     return error.ProtocolViolation;
                 },
-                .hello, .register, .registered, .request, .reply, .read, .state, .follow, .events, .resync => return error.ProtocolViolation,
+                .hello, .register, .registered, .request, .reply, .read, .state, .follow, .events, .resync, .stop_engine => return error.ProtocolViolation,
             },
             .closed, .bad => return error.EngineUnreachable,
             .refuse => return error.ProtocolViolation,
@@ -329,6 +329,38 @@ pub const ReadClient = struct {
     pub fn snapshot(self: *ReadClient) Error!Result(*Projection) {
         return snapshotOn(self.gpa, try self.read(&.{ .engine = .snapshot }));
     }
+
+    /// Asks the engine process to stop cleanly (`quitting-the-mac-app`). Pinned to `self.pinned`:
+    /// a rebuilt engine refuses with `session_evicted`, latching `HistoryChanged`. Never resent
+    /// after the frame was written whole, so a post-send drop yields `OutcomeUnknown`.
+    pub fn stopEngine(self: *ReadClient, force: bool, app_managed_only: bool) Error!api.EngineStopReply {
+        if (self.history_changed) return error.HistoryChanged;
+        var sent = false;
+        var attempt: u32 = 0;
+        while (attempt <= self.opts.retries) : (attempt += 1) {
+            if (sent) return error.OutcomeUnknown;
+            if (self.conn.fd < 0) try self.reconnect();
+            const reply = stopEngineOn(self.gpa, &self.conn, self.pinned, force, app_managed_only, &sent) catch |err| switch (err) {
+                error.EngineUnreachable => {
+                    self.conn.close();
+                    continue;
+                },
+                error.OutOfMemory, error.ProtocolViolation => {
+                    self.conn.close();
+                    return err;
+                },
+                error.VersionUnsupported, error.OutcomeUnknown, error.SocketPathTooLong, error.Unauthenticated, error.HistoryChanged => return err,
+            };
+            switch (reply) {
+                .stopping => return reply,
+                .refused => |code| {
+                    if (std.meta.eql(code, api.ErrorCode.session_evicted)) return self.historyChanged();
+                    return reply;
+                },
+            }
+        }
+        return if (sent) error.OutcomeUnknown else error.EngineUnreachable;
+    }
 };
 
 // A read client carries out no call: it has no session, and offers nothing that would open one
@@ -406,6 +438,11 @@ pub const Client = struct {
     /// The history the client opened on: the only one it ever works in.
     pub fn history(self: *const Client) api.HistoryId {
         return self.reads.history();
+    }
+
+    /// Asks the engine process to stop cleanly (`quitting-the-mac-app`).
+    pub fn stopEngine(self: *Client, force: bool, app_managed_only: bool) Error!api.EngineStopReply {
+        return self.reads.stopEngine(force, app_managed_only);
     }
 
     /// Opens a session on the connection, which is of the history the client opened on. A
@@ -589,7 +626,7 @@ pub const Client = struct {
                         try decode(.reply, &msg, r);
                         const reply = switch (api.tagOf(api.ReplyBody, r)) {
                             .call => api.caseOf(api.ReplyBody, "call", r).*,
-                            .read => return error.ProtocolViolation,
+                            .read, .stop_engine => return error.ProtocolViolation,
                         };
                         self.number_taken = msg.header.number != 0;
                         switch (reply) {
@@ -598,7 +635,7 @@ pub const Client = struct {
                         }
                         return reply;
                     },
-                    .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .events, .resync, .error_msg => return error.ProtocolViolation,
+                    .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => return error.ProtocolViolation,
                 },
                 .closed, .bad => {
                     conn.close();
@@ -807,7 +844,7 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, c: *const
                     try decode(.reply, &msg, r);
                     const rr = switch (api.tagOf(api.ReplyBody, r)) {
                         .read => api.caseOf(api.ReplyBody, "read", r),
-                        .call => return error.ProtocolViolation,
+                        .call, .stop_engine => return error.ProtocolViolation,
                     };
                     // An export's text comes in parts, each a reply.
                     if (exportPart(rr)) |chunk| {
@@ -841,12 +878,49 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, c: *const
                     index += 1;
                     if (index == expected) return .{ .bytes = try out.toOwnedSlice(gpa) };
                 },
-                .hello, .welcome, .register, .registered, .request, .read, .follow, .events, .resync, .error_msg => return error.ProtocolViolation,
+                .hello, .welcome, .register, .registered, .request, .read, .follow, .events, .resync, .error_msg, .stop_engine => return error.ProtocolViolation,
             },
             .closed, .bad => return error.EngineUnreachable,
             .refuse => return error.ProtocolViolation,
         }
     }
+}
+
+/// Sends a `stop_engine` request pinned to `history` on `conn`. Sets `sent.*` once the whole
+/// frame has been written to the socket.
+fn stopEngineOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, force: bool, app_managed_only: bool, sent: *bool) Error!api.EngineStopReply {
+    const req: api.EngineStop = .{ .history = history, .force = force, .app_managed_only = app_managed_only };
+    const body = api.encodeToBuffer(api.EngineStop, &req, conn.buf[api.header_size..]) catch |err| switch (err) {
+        error.NoSpace => return error.ProtocolViolation,
+    };
+    socket.sendRaw(conn.fd, conn.buf, .stop_engine, 0, 0, &conn.nonce, body.len) catch |err| switch (err) {
+        error.SendFailed => return error.EngineUnreachable,
+    };
+    sent.* = true;
+    var count: u64 = 0;
+    return switch (socket.readFrame(conn.fd, conn.buf, &count)) {
+        .message => |msg| switch (msg.header.kind) {
+            .reply => {
+                const r = try gpa.create(api.ReplyBody);
+                defer gpa.destroy(r);
+                try decode(.reply, &msg, r);
+                return switch (api.tagOf(api.ReplyBody, r)) {
+                    .stop_engine => api.caseOf(api.ReplyBody, "stop_engine", r).*,
+                    .call, .read => error.ProtocolViolation,
+                };
+            },
+            .error_msg => {
+                var e: api.ErrorMsg = undefined;
+                try decode(.error_msg, &msg, &e);
+                if (std.meta.eql(e.code, api.ErrorCode.unauthenticated)) return error.Unauthenticated;
+                if (std.meta.eql(e.code, api.ErrorCode.version_unsupported)) return error.VersionUnsupported;
+                return error.ProtocolViolation;
+            },
+            .hello, .welcome, .register, .registered, .request, .read, .state, .follow, .events, .resync, .stop_engine => error.ProtocolViolation,
+        },
+        .closed, .bad => error.EngineUnreachable,
+        .refuse => error.ProtocolViolation,
+    };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1215,7 +1289,7 @@ pub const Follower = struct {
                         try self.resync();
                         return .resynced;
                     },
-                    .hello, .welcome, .register, .registered, .request, .reply, .read, .state, .follow, .error_msg => return self.lost(),
+                    .hello, .welcome, .register, .registered, .request, .reply, .read, .state, .follow, .error_msg, .stop_engine => return self.lost(),
                 },
                 .closed, .bad => {
                     // The engine went away: start again from its state when it is back.
@@ -1749,7 +1823,7 @@ const RebuiltEngine = struct {
         switch (socket.readFrame(fd, self.buf, &count)) {
             .message => |msg| switch (msg.header.kind) {
                 .hello => {},
-                .welcome, .register, .registered, .request, .read, .reply, .state, .follow, .events, .resync, .error_msg => return,
+                .welcome, .register, .registered, .request, .read, .reply, .state, .follow, .events, .resync, .error_msg, .stop_engine => return,
             },
             .closed, .bad, .refuse => return,
         }
@@ -1768,7 +1842,7 @@ const RebuiltEngine = struct {
                 .register => self.onRegister(fd),
                 .request => self.onRequest(fd, &msg),
                 .read => self.onRead(fd, &msg),
-                .hello, .welcome, .registered, .reply, .state, .follow, .events, .resync, .error_msg => false,
+                .hello, .welcome, .registered, .reply, .state, .follow, .events, .resync, .error_msg, .stop_engine => false,
             };
             if (!go_on) return;
         }

@@ -1092,3 +1092,75 @@ test "a connection that cannot be taken pauses taking them, and the loop waits r
     stopped = true;
     try r.stop(gpa);
 }
+
+test "engine.stop enforces idle, managed-by-app, force, and pinned-history invariants" {
+    // 1. Unmanaged engine refuses app_managed_only, refuses non-force while a computer runs,
+    //    and stops cleanly when idle or with force.
+    {
+        var tmp = try support.TmpDir.make("eng-stop-unmanaged");
+        defer tmp.remove();
+        var mock: drivers.MockDriver = .{};
+        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .managed_by_app = false });
+        var stopped = false;
+        errdefer if (!stopped) r.stop(gpa) catch {};
+
+        const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
+        defer cl.close();
+        try testing.expectEqual(api.EngineStopReply{ .refused = .not_allowed }, try cl.stopEngine(false, true));
+
+        const created = try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .closed } } }));
+        try support.waitIdle(tmp.path());
+        _ = try accepted(try cl.call(&.{ .computers = .{ .start = .{ .computer = created.computer.computer } } }));
+        try support.waitIdle(tmp.path());
+
+        // Active computer: non-force stop refused.
+        try testing.expectEqual(api.EngineStopReply{ .refused = .computer_running }, try cl.stopEngine(false, false));
+
+        // Force stop succeeds even with a running computer.
+        try testing.expectEqual(api.EngineStopReply.stopping, try cl.stopEngine(true, false));
+        stopped = true;
+        try r.stop(gpa);
+    }
+
+    // 2. App-managed engine allows app_managed_only once all computers are stopped, and
+    //    refuses a pinned handle from an older history after rebuild.
+    {
+        var tmp = try support.TmpDir.make("eng-stop-managed");
+        defer tmp.remove();
+        var mock: drivers.MockDriver = .{};
+        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .managed_by_app = true });
+        var stopped = false;
+        errdefer if (!stopped) r.stop(gpa) catch {};
+
+        const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
+        defer cl.close();
+        const created = try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .closed } } }));
+        try support.waitIdle(tmp.path());
+        _ = try accepted(try cl.call(&.{ .computers = .{ .start = .{ .computer = created.computer.computer } } }));
+        try support.waitIdle(tmp.path());
+
+        try testing.expectEqual(api.EngineStopReply{ .refused = .computer_running }, try cl.stopEngine(false, true));
+
+        _ = try accepted(try cl.call(&.{ .computers = .{ .stop = .{ .computer = created.computer.computer } } }));
+        try support.waitIdle(tmp.path());
+
+        // Idle and app-managed: stops cleanly.
+        try testing.expectEqual(api.EngineStopReply.stopping, try cl.stopEngine(false, true));
+        stopped = true;
+        try r.stop(gpa);
+
+        // Rebuilt engine with a fresh data dir (new history): the old pinned handle gets HistoryChanged.
+        var engine_path_buf: sys.PathBuf = undefined;
+        const engine_dir = try sys.pathZ(&engine_path_buf, "{s}/engine", .{tmp.path()});
+        try std.Io.Dir.cwd().deleteTree(testing.io, engine_dir);
+        const r2 = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = no_clock, .managed_by_app = true });
+        defer r2.stop(gpa) catch {};
+        try testing.expectError(error.HistoryChanged, cl.stopEngine(true, false));
+        // Second engine was NOT stopped by the stale handle.
+        const fresh = try client_mod.Client.open(gpa, tmp.path(), .{});
+        defer fresh.close();
+        const st = try fresh.readReply(&.{ .engine = .status });
+        defer gpa.destroy(st);
+        try testing.expect(std.meta.activeTag(st.*) == .engine_status);
+    }
+}

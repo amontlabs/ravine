@@ -95,6 +95,9 @@ pub const Options = struct {
     /// Keychain, which only `ravine-engine` gives, or, when null, a Keychain in the engine's memory
     /// that lives as long as it does. So no test ever reaches the Keychain of the Mac it runs on.
     keychain: ?*const io.keychain.Keychain = null,
+    /// Set when `Ravine.app` launched this engine (`--managed-by-app`), allowing the app to stop
+    /// it cleanly when idle on quit while leaving manually started engines alone.
+    managed_by_app: bool = false,
 };
 
 pub const StartError = runtime.OpenError || error{ ListenFailed, OutOfMemory, OpenFailed };
@@ -485,6 +488,7 @@ pub const Engine = struct {
             if (fds[1].revents & socket.poll_in != 0) try self.acceptAll();
             self.records.onPoll(fds[callers_end..n], self.now_ns);
             for (fds[2..callers_end], owners[2..callers_end]) |pfd, owner| {
+                if (self.stop_requested.load(.acquire)) break;
                 if (pfd.revents == 0) continue;
                 const c = &self.conns[owner.?];
                 if (!c.live()) continue;
@@ -706,7 +710,7 @@ pub const Engine = struct {
     /// frames; the rest waits for the next turn of the loop, still in the socket.
     fn onReadable(self: *Engine, c: *Conn) RunError!void {
         var frames: usize = 0;
-        while (c.live() and frames < per_tick_max) {
+        while (c.live() and frames < per_tick_max and !self.stop_requested.load(.acquire)) {
             const buf = c.in.?;
             const got = socket.recvSome(c.fd, buf[c.in_len..c.need]) catch |err| switch (err) {
                 error.RecvFailed => {
@@ -788,15 +792,49 @@ pub const Engine = struct {
             .register, .request => try self.call(c, &msg),
             .read => self.read(c, &msg),
             .follow => self.startFollow(c, &msg),
+            .stop_engine => self.stopEngine(c, &msg),
             .hello, .welcome, .registered, .reply, .state, .events, .resync, .error_msg => self.closeWith(c, .invalid_input),
         }
+    }
+
+    /// Handles an authenticated `stop_engine` request atomically on the event loop thread:
+    /// checks pinned history, `--managed-by-app` ownership when requested, and idle state when
+    /// `force` is false, flushes the reply, and stops the loop before any later frame runs.
+    fn stopEngine(self: *Engine, c: *Conn, msg: *const socket.Message) void {
+        var req: api.EngineStop = undefined;
+        api.decodeAll(api.EngineStop, msg.body, &req) catch |err| switch (err) {
+            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return self.stopEngineRefused(c, msg, .invalid_input),
+        };
+        if (req.history != self.rt.store.state.history) return self.stopEngineRefused(c, msg, .session_evicted);
+        if (req.app_managed_only and !self.opts.managed_by_app) return self.stopEngineRefused(c, msg, .not_allowed);
+        if (!req.force) {
+            const st = self.rt.store.state;
+            for (st.computers.constSlice()) |*row| {
+                switch (row.state) {
+                    .stopped => {},
+                    .setting_up, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => {
+                        return self.stopEngineRefused(c, msg, .computer_running);
+                    },
+                }
+            }
+            if (st.operations.len > 0) return self.stopEngineRefused(c, msg, .operation_under_way);
+        }
+        self.reply.* = .{ .stop_engine = .stopping };
+        self.sendReply(c, msg);
+        if (c.live()) self.flushOut(c);
+        self.requestStop();
+    }
+
+    fn stopEngineRefused(self: *Engine, c: *Conn, msg: *const socket.Message, code: api.ErrorCode) void {
+        self.reply.* = .{ .stop_engine = .{ .refused = code } };
+        self.sendReply(c, msg);
     }
 
     fn hello(self: *Engine, c: *Conn, msg: *const socket.Message) void {
         var h: api.Hello = undefined;
         switch (msg.header.kind) {
             .hello => {},
-            .welcome, .register, .registered, .request, .reply, .read, .state, .follow, .events, .resync, .error_msg => return self.closeWith(c, .invalid_input),
+            .welcome, .register, .registered, .request, .reply, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => return self.closeWith(c, .invalid_input),
         }
         socket.decodeBody(.hello, msg, &h) catch |err| switch (err) {
             error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return self.closeWith(c, .invalid_input),
@@ -2998,7 +3036,7 @@ fn readsLife(gpa: std.mem.Allocator) !void {
                 },
                 else => {},
             },
-            .call => return error.TestUnexpectedResult,
+            .call, .stop_engine => return error.TestUnexpectedResult,
         }
     }
 }
@@ -3974,7 +4012,7 @@ test "a checkpoint's label that holds a secret's value is refused by the lists, 
                 .refused => |code| code == .not_allowed,
                 else => false,
             },
-            .call => false,
+            .call, .stop_engine => false,
         };
         std.testing.expect(!leaked and refused == case.holds) catch |err| {
             std.debug.print("{any}: the value handed out {}, refused {}\n", .{ case.call, leaked, refused });

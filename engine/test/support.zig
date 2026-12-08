@@ -425,7 +425,7 @@ pub const FakeEngine = struct {
                     },
                 }
             },
-            .welcome, .registered, .reply, .state, .events, .resync, .error_msg => return error.Closed,
+            .welcome, .registered, .reply, .state, .events, .resync, .error_msg, .stop_engine => return error.Closed,
         }
     }
 

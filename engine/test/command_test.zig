@@ -2845,3 +2845,55 @@ test "W2B-1: a signal that stops engine follow while it prints leaves no line cu
         return error.TestUnexpectedResult;
     }
 }
+
+test "ravine engine stop refuses while a computer runs, stops when idle, and supports --force" {
+    var tmp = try support.TmpDir.make("cmd-engine-stop");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+
+    // Start a computer via client.
+    {
+        const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
+        defer cl.close();
+        const created = (try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .closed } } })).accepted.computer;
+        try support.waitIdle(tmp.path());
+        _ = (try cl.call(&.{ .computers = .{ .start = .{ .computer = created.computer } } })).accepted.op;
+        try support.waitIdle(tmp.path());
+    }
+
+    // Without --force: refused with computer_running (exit 1).
+    {
+        const ran = try runProgram(&.{ "--data", tmp.path(), "engine", "stop", "--json" }, null);
+        defer ran.deinit();
+        try ran.expectCode(1);
+        try expectHolds(ran.err, "\"error\":\"computer_running\",\"exit\":1");
+    }
+
+    // With --force: stops immediately and prints JSON line.
+    {
+        const ran = try runProgram(&.{ "--data", tmp.path(), "engine", "stop", "--force", "--json" }, null);
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try expectHolds(ran.out, "\"stopping\":true");
+    }
+    stopped = true;
+    try r.stop(gpa);
+
+    // Idle engine stops cleanly without --force and prints plain text.
+    var tmp2 = try support.TmpDir.make("cmd-engine-stop-idle");
+    defer tmp2.remove();
+    const r2 = try support.Running.start(gpa, .{ .data = tmp2.path(), .driver = mock.driver() });
+    var stopped2 = false;
+    errdefer if (!stopped2) r2.stop(gpa) catch {};
+    {
+        const ran = try runProgram(&.{ "--data", tmp2.path(), "engine", "stop" }, null);
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try expectHolds(ran.out, "Stopping Ravine's engine.");
+    }
+    stopped2 = true;
+    try r2.stop(gpa);
+}

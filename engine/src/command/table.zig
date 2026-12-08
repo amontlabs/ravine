@@ -18,6 +18,7 @@ pub const Action = enum {
     engine_status,
     engine_snapshot,
     engine_follow,
+    engine_stop,
     computers_setup,
     computers_list,
     computers_get,
@@ -303,6 +304,14 @@ pub const specs = [_]Spec{
         .shape = .follow,
         .refusals = &.{.version_unsupported},
     },
+    .{
+        .action = .engine_stop,
+        .kind = "protective / control",
+        .about = "Stops the engine cleanly when no computer is active and no operation is under way. Pass --force to stop the engine while computers keep running in their helpers.",
+        .params = &.{on("force", "Stops the engine even when computers are active or operations are under way; running computers keep running in their helpers.")},
+        .shape = .one,
+        .refusals = &.{ .computer_running, .operation_under_way, .version_unsupported },
+    },
     // computers
     .{
         .action = .computers_setup,
@@ -565,7 +574,7 @@ pub fn specOf(action: Action) *const Spec {
 
 pub fn groupAbout(group: api.Group) []const u8 {
     return switch (group) {
-        .engine => "The engine's status, its whole state, and its events as they happen.",
+        .engine => "The engine's status, its whole state, its events as they happen, and stopping it.",
         .computers => "Set up computers, list them, start, stop, pause, resume and drop them.",
         .network => "What a computer's network reaches: its mode and the hosts it may reach.",
         .secrets => "Secrets, added from your Mac and attached to computers, which see only placeholders.",
@@ -583,6 +592,7 @@ pub fn Line(comptime action: Action) type {
         .engine_status => api.EngineStatus,
         .engine_snapshot => Projection,
         .engine_follow => FollowLine,
+        .engine_stop => EngineStopLine,
         .computers_list, .computers_get => api.ComputerSummary,
         .computers_ssh_info => api.SshInfo,
         .network_list_hosts => api.HostLists,
@@ -611,6 +621,11 @@ pub const FollowLine = union(enum) {
     state: Projection,
     event: api.EventRecord,
     resync: api.Resync,
+};
+
+/// The line of `engine stop --json`.
+pub const EngineStopLine = struct {
+    stopping: bool,
 };
 
 /// A line of `receipts export --json`: the export's text, or where the engine wrote it.
@@ -656,9 +671,9 @@ pub const Exit = enum(u8) {
     }
 };
 
-/// Which half of the protocol an action's call is in: a mutating call, a read, or neither:
-/// `engine follow`, which has messages of its own.
-pub const Half = enum { mutation, read, follow };
+/// Which half of the protocol an action's call is in: a mutating call, a read, or an engine
+/// control/stream message of its own (`engine follow`, `engine stop`).
+pub const Half = enum { mutation, read, follow, control };
 
 pub fn halfOf(comptime action: Action) Half {
     const group = @tagName(groupOf(action));
@@ -669,7 +684,9 @@ pub fn halfOf(comptime action: Action) Half {
     if (@hasField(api.ReadCall, group)) {
         if (@hasField(@FieldType(api.ReadCall, group), name)) return .read;
     }
-    return .follow;
+    if (std.mem.eql(u8, group, "engine") and std.mem.eql(u8, name, "follow")) return .follow;
+    if (std.mem.eql(u8, group, "engine") and std.mem.eql(u8, name, "stop")) return .control;
+    @compileError("not a call of the protocol: " ++ @tagName(action));
 }
 
 /// The actions of `group`, in the order of `Action`.
@@ -703,6 +720,7 @@ comptime {
     // Every action is a call of the protocol, or the one stream; a read is said to be one, and
     // the stream too.
     var streams: usize = 0;
+    var controls: usize = 0;
     for (specs) |s| {
         const read = std.mem.eql(u8, s.kind, "read");
         const stream = std.mem.eql(u8, s.kind, "stream");
@@ -713,9 +731,14 @@ comptime {
                 if (!stream) @compileError("not a call of the protocol: " ++ @tagName(s.action));
                 streams += 1;
             },
+            .control => {
+                if (read or stream) @compileError("a control action said to be a read or a stream: " ++ @tagName(s.action));
+                controls += 1;
+            },
         }
     }
     if (streams != 1) @compileError("the command follows the engine in one action");
+    if (controls != 1) @compileError("the command stops the engine in one action");
     for (specs) |s| {
         // Arguments come before the optional ones, and every name is used once in an action.
         var optional_seen = false;

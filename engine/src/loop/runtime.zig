@@ -424,7 +424,7 @@ pub const Runtime = struct {
         const is_request = switch (header.kind) {
             .request => true,
             .register => false,
-            .hello, .welcome, .registered, .reply, .read, .state, .follow, .events, .resync, .error_msg => false,
+            .hello, .welcome, .registered, .reply, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => false,
         };
         defer std.crypto.secureZero(u8, rt.body_buf);
         defer std.crypto.secureZero(u8, std.mem.asBytes(rt.request));

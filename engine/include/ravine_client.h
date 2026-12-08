@@ -234,6 +234,11 @@ RavineStatus ravine_engine_snapshot(RavineClient client, RavineBuf *out_json);
  * client's state is not the one last handed out (the first follow before any snapshot, a rebuilt
  * engine, events that could not be handed out): read it again with ravine_engine_snapshot. */
 RavineStatus ravine_engine_follow(RavineClient client, int32_t timeout_ms, RavineFollow *out);
+/* Asks the engine process to stop cleanly. When force is false, refuses with
+ * RAVINE_COMPUTER_RUNNING or RAVINE_OPERATION_UNDER_WAY if any computer is not stopped or an
+ * operation is under way. When app_managed_only is true, refuses with RAVINE_NOT_ALLOWED unless
+ * the engine was started with --managed-by-app. Pinned to the handle's history. */
+RavineStatus ravine_engine_stop(RavineClient client, bool force, bool app_managed_only);
 
 /* computers */
 RavineStatus ravine_computers_setup(RavineClient client, RavineStr name, int32_t network_mode, RavineAccepted *out);

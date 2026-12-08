@@ -54,6 +54,7 @@ pub const Kind = enum(u16) {
     events = 10,
     resync = 11,
     error_msg = 12,
+    stop_engine = 13,
 };
 
 pub const Header = struct {
@@ -1010,8 +1011,24 @@ pub const ReadReply = union(enum(u8)) {
     refused: ErrorCode = 17,
 };
 
-/// The body of a `reply`: the reply to a mutating call, or the answer to a read.
-pub const ReplyBody = union(enum(u8)) { call: Reply = 1, read: ReadReply = 2 };
+/// Asks the engine process to stop cleanly (`quitting-the-mac-app`).
+/// When `force` is false, the engine refuses unless every computer is stopped and no operation is
+/// under way. When `app_managed_only` is true, the engine also refuses unless it was started with
+/// `--managed-by-app`.
+pub const EngineStop = struct {
+    history: HistoryId,
+    force: bool = false,
+    app_managed_only: bool = false,
+};
+
+pub const EngineStopReply = union(enum(u8)) {
+    stopping: void = 1,
+    refused: ErrorCode = 2,
+};
+
+/// The body of a `reply`: the reply to a mutating call, the answer to a read, or the reply to
+/// `stop_engine`.
+pub const ReplyBody = union(enum(u8)) { call: Reply = 1, read: ReadReply = 2, stop_engine: EngineStopReply = 3 };
 
 pub const Hello = struct { versions: List(u16, 8), role: ClientRole };
 /// `nonce`: what every later message of the connection echoes in its header. The engine takes
@@ -1044,6 +1061,7 @@ pub fn Body(comptime kind: Kind) type {
         .events => Events,
         .resync => Resync,
         .error_msg => ErrorMsg,
+        .stop_engine => EngineStop,
     };
 }
 

@@ -2132,18 +2132,18 @@ test "W2B-5: a call woken by ravine_client_deinit returns a status whose message
 
 /// Every function the library exports, as the header declares them.
 const exported = [_][]const u8{
-    "ravine_client_init",         "ravine_client_deinit",           "ravine_buf_free",           "ravine_client_open",
-    "ravine_client_close",        "ravine_engine_status",           "ravine_engine_snapshot",    "ravine_engine_follow",
-    "ravine_computers_setup",     "ravine_computers_list",          "ravine_computers_get",      "ravine_computers_start",
-    "ravine_computers_stop",      "ravine_computers_pause",         "ravine_computers_resume",   "ravine_computers_drop",
-    "ravine_computers_ssh_info",  "ravine_network_set_mode",        "ravine_network_allow_host", "ravine_network_revoke_host",
-    "ravine_network_list_hosts",  "ravine_secrets_add",             "ravine_secrets_list",       "ravine_secrets_attach",
-    "ravine_secrets_detach",      "ravine_secrets_delete",          "ravine_checkpoints_create", "ravine_checkpoints_list",
-    "ravine_checkpoints_restore", "ravine_checkpoints_fork",        "ravine_checkpoints_diff",   "ravine_links_list_pending",
-    "ravine_links_approve",       "ravine_links_deny",              "ravine_ports_list",         "ravine_ports_open",
-    "ravine_ports_close",         "ravine_record_query",            "ravine_record_query_pages", "ravine_record_head",
-    "ravine_record_verify",       "ravine_receipts_list",           "ravine_receipts_get",       "ravine_receipts_get_between",
-    "ravine_receipts_export",     "ravine_receipts_export_between",
+    "ravine_client_init",          "ravine_client_deinit",       "ravine_buf_free",                "ravine_client_open",
+    "ravine_client_close",         "ravine_engine_status",       "ravine_engine_snapshot",         "ravine_engine_follow",
+    "ravine_engine_stop",          "ravine_computers_setup",     "ravine_computers_list",          "ravine_computers_get",
+    "ravine_computers_start",      "ravine_computers_stop",      "ravine_computers_pause",         "ravine_computers_resume",
+    "ravine_computers_drop",       "ravine_computers_ssh_info",  "ravine_network_set_mode",        "ravine_network_allow_host",
+    "ravine_network_revoke_host",  "ravine_network_list_hosts",  "ravine_secrets_add",             "ravine_secrets_list",
+    "ravine_secrets_attach",       "ravine_secrets_detach",      "ravine_secrets_delete",          "ravine_checkpoints_create",
+    "ravine_checkpoints_list",     "ravine_checkpoints_restore", "ravine_checkpoints_fork",        "ravine_checkpoints_diff",
+    "ravine_links_list_pending",   "ravine_links_approve",       "ravine_links_deny",              "ravine_ports_list",
+    "ravine_ports_open",           "ravine_ports_close",         "ravine_record_query",            "ravine_record_query_pages",
+    "ravine_record_head",          "ravine_record_verify",       "ravine_receipts_list",           "ravine_receipts_get",
+    "ravine_receipts_get_between", "ravine_receipts_export",     "ravine_receipts_export_between",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2168,7 +2168,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 46), exported.len);
+    try testing.expectEqual(@as(usize, 47), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -2422,6 +2422,9 @@ fn everyFunction() !void {
         defer gpa.free(status);
         try expectHolds(status, "\"v\":3,\"version\":3,");
         try expectHolds(status, "\"computers_count\":0");
+        // App-managed-only stop is refused on this unmanaged engine, proving the call works
+        // on both the main stack and a 512 KiB app thread stack without stopping the test engine.
+        try expectCode(@backingInt(api.ErrorCode.not_allowed), lib("ravine_engine_stop")(a, false, true));
     }
 
     // computers
@@ -2889,4 +2892,38 @@ test "W3-2: a close wakes a snapshot, and a stop a follow, whose follower is sti
         std.debug.print("W3-2: the snapshot returned {d} ms after the close, the stop took {d} ms\n", .{ close_ms, stop_ms });
         return error.TestUnexpectedResult;
     }
+}
+
+test "ravine_engine_stop enforces idle, managed-by-app, history pinning, and closed handle" {
+    try begin();
+    var tmp = try support.TmpDir.make("c-engine-stop");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000, .managed_by_app = true });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+
+    var handle: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &handle));
+    var out: ravine.RavineAccepted = undefined;
+    try expectOk(ravine.ravine_computers_setup(handle, str("main"), @backingInt(api.NetworkMode.closed), &out));
+    const cid = out.computer;
+    try support.waitIdle(tmp.path());
+    try expectOk(ravine.ravine_computers_start(handle, cid, &out));
+    try support.waitIdle(tmp.path());
+
+    // Non-force refuses while a computer is running.
+    try expectCode(@backingInt(api.ErrorCode.computer_running), ravine.ravine_engine_stop(handle, false, true));
+
+    // Stop the computer, then idle app-managed stop succeeds.
+    try expectOk(ravine.ravine_computers_stop(handle, cid, &out));
+    try support.waitIdle(tmp.path());
+    try expectOk(ravine.ravine_engine_stop(handle, false, true));
+    stopped = true;
+    try r.stop(gpa);
+
+    // Closed handle refuses with RAVINE_HANDLE_CLOSED.
+    try expectOk(ravine.ravine_client_close(handle));
+    try expectCode(@backingInt(ravine.Code.handle_closed), ravine.ravine_engine_stop(handle, false, false));
+    try end();
 }

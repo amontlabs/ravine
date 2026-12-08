@@ -109,6 +109,7 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
     return switch (p.action) {
         .engine_snapshot => snapshot(s),
         .engine_follow => follow(s, p),
+        .engine_stop => stopEngine(s, p),
         .secrets_add => secretsAdd(s, p),
         .record_query => recordQuery(s, p),
         .receipts_get => receiptsGet(s, p),
@@ -159,6 +160,7 @@ fn CallOf(comptime action: Action) type {
         .mutation => api.MutationCall,
         .read => api.ReadCall,
         .follow => @compileError("engine follow is no call: it has messages of its own"),
+        .control => @compileError("engine stop is no call: it has messages of its own"),
     };
 }
 
@@ -324,6 +326,7 @@ fn derived(s: *Session, comptime action: Action, p: *const Parsed) RunError!?Fai
             .accepted, .record, .follow, .export_text => @compileError(@tagName(action) ++ " is no read printed by its shape"),
         },
         .follow => @compileError("engine follow is no call"),
+        .control => @compileError("engine stop is no call"),
     };
 }
 
@@ -436,6 +439,24 @@ fn snapshot(s: *Session) RunError!?Failure {
     defer s.world.gpa.destroy(p);
     try showOne(s, .engine_snapshot, p);
     return null;
+}
+
+/// `engine stop`: stops the engine cleanly when idle, or immediately with `--force`.
+fn stopEngine(s: *Session, p: *const Parsed) RunError!?Failure {
+    const force = p.isOn(.engine_stop, "force");
+    const reply = try (try s.reads()).stopEngine(force, false);
+    switch (reply) {
+        .stopping => {
+            const out_line: table.EngineStopLine = .{ .stopping = true };
+            if (s.json) {
+                try jsonl.line(s.world.out, table.EngineStopLine, &out_line);
+            } else {
+                try s.world.out.writeAll("Stopping Ravine's engine.\n");
+            }
+            return null;
+        },
+        .refused => |code| return .{ .refused = code },
+    }
 }
 
 /// `secrets add`: the value is read, sent once, and wiped, whatever happens. It is never
@@ -788,7 +809,7 @@ test "every read the command prints whole is answered by the reply named as its 
     inline for (comptime std.enums.values(Action)) |action| {
         switch (comptime table.specOf(action).shape) {
             .one => switch (action) {
-                .engine_snapshot => {},
+                .engine_snapshot, .engine_stop => {},
                 inline else => try testing.expect(client_mod.PageOf(replyOf(action)) == table.Line(action)),
             },
             .rows => try testing.expect(@FieldType(client_mod.PageOf(replyOf(action)), "rows").Item == table.Line(action)),

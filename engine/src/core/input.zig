@@ -196,7 +196,7 @@ fn fromFrame(frame: *const Frame) ValidationError!Body {
                 .call = call,
             } };
         },
-        .hello, .welcome, .registered, .reply, .read, .state, .follow, .events, .resync, .error_msg => return error.InvalidInput,
+        .hello, .welcome, .registered, .reply, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => return error.InvalidInput,
     }
 }
 

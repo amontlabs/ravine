@@ -646,6 +646,19 @@ pub export fn ravine_engine_status(h: RavineClient, out: ?*RavineBuf) RavineStat
     return readJson(h, out, &c);
 }
 
+pub export fn ravine_engine_stop(h: RavineClient, force: bool, app_managed_only: bool) RavineStatus {
+    var st: RavineStatus = undefined;
+    const e = acquire(h, &st) orelse return st;
+    defer release(e);
+    lockCall(e) catch |err| return fromError(err);
+    defer e.call_mutex.unlock();
+    const reply = e.client.stopEngine(force, app_managed_only) catch |err| return fromError(err);
+    return switch (reply) {
+        .stopping => ok(),
+        .refused => |code| refused(code),
+    };
+}
+
 /// The follower of `e`, made at once if it has none: it reads the whole state and follows from
 /// its number. It is made without `e.follow_mutex`, which a snapshot takes: making it waits for
 /// the engine. A follower another call made meanwhile is the one kept.

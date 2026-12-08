@@ -2,7 +2,7 @@
 //! the server of its clients and the recorder, in one process, until it is told to stop.
 //!
 //! ```
-//! ravine-engine [--data <dir>] [--keychain-in-memory]
+//! ravine-engine [--data <dir>] [--keychain-in-memory] [--managed-by-app]
 //!             [--driver local|helper] [--helper <path>] [--base-disk <path>]
 //!             [--libkrun <path>] [--gvproxy <path>] [--kernel <path>] [--launchd]
 //! ```
@@ -74,6 +74,7 @@ const Args = union(enum) {
 const Run = struct {
     data: ?[]const u8 = null,
     keychain_in_memory: bool = false,
+    managed_by_app: bool = false,
     driver: DriverKind = .local,
     helper: ?[]const u8 = null,
     base_disk: ?[]const u8 = null,
@@ -106,6 +107,8 @@ fn parseArgs(it: anytype) Args {
             run.data = dir;
         } else if (std.mem.eql(u8, arg, "--keychain-in-memory")) {
             run.keychain_in_memory = true;
+        } else if (std.mem.eql(u8, arg, "--managed-by-app")) {
+            run.managed_by_app = true;
         } else if (std.mem.eql(u8, arg, "--driver")) {
             const name = it.next() orelse return .{ .missing_value = arg };
             if (std.mem.startsWith(u8, name, "--")) return .{ .missing_value = arg };
@@ -136,7 +139,7 @@ fn parseArgs(it: anytype) Args {
     return .{ .run = run };
 }
 
-const usage = "usage: ravine-engine [--data <dir>] [--keychain-in-memory] [--driver local|helper] [--helper <path>] [--base-disk <path>] [--libkrun <path>] [--gvproxy <path>] [--kernel <path>] [--launchd]";
+const usage = "usage: ravine-engine [--data <dir>] [--keychain-in-memory] [--managed-by-app] [--driver local|helper] [--helper <path>] [--base-disk <path>] [--libkrun <path>] [--gvproxy <path>] [--kernel <path>] [--launchd]";
 
 /// The `ravine` program beside `ravine-engine`, for the SSH entries' proxy: beside the program as the
 /// system names it, whatever path it was started by, else beside `argv0` when that names it by an
@@ -286,7 +289,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const chosen = if (helper) |h| h.driver() else local.driver();
     // In memory: null, the engine's own Keychain in its memory.
     const kc: ?*const io.keychain.Keychain = if (run.keychain_in_memory) null else &io.keychain.system;
-    const engine = loop.Engine.start(gpa, .{ .data = dir, .driver = chosen, .keychain = kc }) catch |err| {
+    const engine = loop.Engine.start(gpa, .{ .data = dir, .driver = chosen, .keychain = kc, .managed_by_app = run.managed_by_app }) catch |err| {
         say("ravine-engine: {s}", .{failureName(err)});
         return 1;
     };
@@ -382,6 +385,8 @@ test "the arguments: --data and its directory, nothing, a missing directory, an 
     try testing.expectEqualDeep(Args{ .run = .{ .data = "/e" } }, parsed(&.{ "--data", "/d", "--data", "/e" }));
     try testing.expectEqualDeep(Args{ .run = .{ .data = "/d", .keychain_in_memory = true } }, parsed(&.{ "--keychain-in-memory", "--data", "/d" }));
     try testing.expectEqualDeep(Args{ .run = .{ .keychain_in_memory = true } }, parsed(&.{"--keychain-in-memory"}));
+    try testing.expectEqualDeep(Args{ .run = .{ .managed_by_app = true } }, parsed(&.{"--managed-by-app"}));
+    try testing.expectEqualDeep(Args{ .run = .{ .data = "/d", .managed_by_app = true } }, parsed(&.{ "--managed-by-app", "--data", "/d" }));
     // A flag where the directory should be is no directory: refused, never taken as one, so
     // `--data --keychain-in-memory` cannot run on the Keychain of the Mac.
     try testing.expectEqualDeep(Args.data_without_dir, parsed(&.{ "--data", "--keychain-in-memory" }));

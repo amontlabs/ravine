@@ -33,7 +33,7 @@ fn callReply(msg: *const socket.Message) !api.Reply {
     try socket.decodeBody(.reply, msg, &body);
     return switch (body) {
         .call => |r| r,
-        .read => error.TestUnexpectedResult,
+        .read, .stop_engine => error.TestUnexpectedResult,
     };
 }
 
@@ -164,7 +164,7 @@ test "a frame that claims another origin is refused, and a socket of computers r
         const before = r.engine.state().ring.last;
         for (std.enums.values(api.Kind)) |kind| {
             switch (kind) {
-                .hello, .register, .request, .read, .follow => {},
+                .hello, .register, .request, .read, .follow, .stop_engine => {},
                 .welcome, .registered, .reply, .state, .events, .resync, .error_msg => continue,
             }
             var raw = try Raw.open(tmp.path());
@@ -186,6 +186,10 @@ test "a frame that claims another origin is refused, and a socket of computers r
                 .follow => blk: {
                     const f: api.Follow = .{ .history = history, .after = @fromBackingInt(0) };
                     break :blk (try api.encodeToBuffer(api.Follow, &f, raw.buf[api.header_size..])).len;
+                },
+                .stop_engine => blk: {
+                    const st: api.EngineStop = .{ .history = history, .force = false, .app_managed_only = false };
+                    break :blk (try api.encodeToBuffer(api.EngineStop, &st, raw.buf[api.header_size..])).len;
                 },
                 else => 0,
             };
@@ -654,7 +658,7 @@ fn drain(raw: *Raw) !void {
     while (try raw.next()) |kind| switch (kind) {
         .registered, .reply, .state => return,
         .error_msg, .welcome => {},
-        .hello, .register, .request, .read, .follow, .events, .resync => return error.TestUnexpectedResult,
+        .hello, .register, .request, .read, .follow, .events, .resync, .stop_engine => return error.TestUnexpectedResult,
     };
 }
 
