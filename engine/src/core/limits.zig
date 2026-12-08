@@ -66,6 +66,8 @@ pub const sessions: comptime_int = sizes.sessions;
 pub const computers: comptime_int = sizes.computers;
 /// The protocol's own bound: a computer's row travels with its hosts.
 pub const allowed_hosts_per_computer = 64;
+/// Hosts whose traffic is read, per computer: as many as may be allowed.
+pub const read_hosts_per_computer = allowed_hosts_per_computer;
 pub const secrets: comptime_int = sizes.secrets;
 pub const secret_attachments: comptime_int = sizes.secret_attachments;
 pub const links: comptime_int = sizes.links;
@@ -138,6 +140,9 @@ pub const log_slot_size = 4096;
 comptime {
     if (@FieldType(api.ComputerRow, "hosts").capacity != allowed_hosts_per_computer) {
         @compileError("the protocol's host list and the core's limit differ");
+    }
+    if (@FieldType(api.ComputerRow, "read_hosts").capacity != read_hosts_per_computer) {
+        @compileError("the protocol's read host list and the core's limit differ");
     }
     if (events < 2 * events_per_input_max) @compileError("the ring must hold two inputs' events");
     if (events_per_input_max > api.events_per_message_max) @compileError("one input's events must fit in one message");

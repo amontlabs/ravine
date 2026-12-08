@@ -107,9 +107,18 @@ pub const ComputerMark = struct {
     /// The last helper generation given out for the computer: never given again, even by a swap
     /// that failed, so what a helper says is always of one generation alone.
     last_helper_gen: u32,
+    /// The number of the last narrowing of the computer's policy asked for. A widening numbered
+    /// below it was asked before it, and the narrowing's policy, built from the computer's hosts,
+    /// left it out: it is never taken in.
+    last_narrowing: u64,
 
     pub fn init(id: ids.ComputerId) ComputerMark {
-        return .{ .id = id, .done_max = 0, .whole = 0, .failed = .{}, .failed_beyond = null, .helper_exited = false, .swap_exited = false, .last_helper_gen = 0 };
+        return .{ .id = id, .done_max = 0, .whole = 0, .failed = .{}, .failed_beyond = null, .helper_exited = false, .swap_exited = false, .last_helper_gen = 0, .last_narrowing = 0 };
+    }
+
+    /// Whether a widening numbered `epoch` was passed by a narrowing asked after it.
+    pub fn passed(m: *const ComputerMark, epoch: u64) bool {
+        return m.last_narrowing > epoch;
     }
 
     /// Gives out the next helper generation.
@@ -226,6 +235,8 @@ pub const Work = union(enum(u8)) {
     bind_callback: Binding = 13,
     open_port: OpeningPort = 14,
     close_port: ClosingPort = 15,
+    read_host: effects.Policy(api.HostChange) = 16,
+    unread_host: effects.Policy(api.HostChange) = 17,
 };
 
 /// An operation under way, and the one effect it issued. One row holds both, so there is never
@@ -250,6 +261,8 @@ pub const Operation = struct {
             .set_mode => .set_mode,
             .allow_host => .allow_host,
             .revoke_host => .revoke_host,
+            .read_host => .read_host,
+            .unread_host => .unread_host,
             .attach_secret => .attach_secret,
             .detach_secret => .detach_secret,
             .delete_secret => .delete_secret,
@@ -268,7 +281,7 @@ pub const Operation = struct {
             .control => |w| w.computer,
             .restore => |w| w.computer,
             .set_mode => |w| w.change.computer,
-            .allow_host, .revoke_host => |*w| w.change.computer,
+            .allow_host, .revoke_host, .read_host, .unread_host => |*w| w.change.computer,
             .attach_secret => |*w| w.change.computer,
             .detach_secret => |w| w.change.computer,
             .delete_secret => null,
@@ -289,7 +302,7 @@ pub const Operation = struct {
             .control => |w| w.computer,
             .restore => |w| w.computer,
             .create_checkpoint => |*w| w.computer,
-            .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => null,
+            .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => null,
             .open_link, .bind_callback, .open_port, .close_port => null,
         };
     }
@@ -301,7 +314,7 @@ pub const Operation = struct {
             .create_checkpoint => |*w| w.checkpoint,
             .restore => |*w| if (w.save.taken) null else w.save.checkpoint,
             .control => |*w| if (w.save) |save| (if (save.taken) null else save.checkpoint) else null,
-            .setup, .fork, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => null,
+            .setup, .fork, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => null,
             .open_link, .bind_callback, .open_port, .close_port => null,
         };
     }
@@ -312,11 +325,12 @@ pub const Operation = struct {
         return switch (self.work) {
             .set_mode => |*w| &w.retry,
             .revoke_host => |*w| &w.retry,
+            .unread_host => |*w| &w.retry,
             .detach_secret => |*w| &w.retry,
             .delete_secret => |*w| &w.retry,
             .bind_callback => |*w| &w.retry,
             .close_port => |*w| &w.retry,
-            .setup, .fork, .control, .restore, .allow_host, .attach_secret, .create_checkpoint => null,
+            .setup, .fork, .control, .restore, .allow_host, .read_host, .attach_secret, .create_checkpoint => null,
             .open_link, .open_port => null,
         };
     }
@@ -350,6 +364,8 @@ fn effectOf(work: *const Work) effects.Effect {
         .set_mode => |w| .{ .update_network_mode = w },
         .allow_host => |w| .{ .allow_host = w },
         .revoke_host => |w| .{ .revoke_host = w },
+        .read_host => |w| .{ .read_host = w },
+        .unread_host => |w| .{ .unread_host = w },
         .attach_secret => |w| .{ .attach_secret = w },
         .detach_secret => |w| .{ .detach_secret = w },
         .delete_secret => |w| .{ .delete_secret = w },
@@ -377,7 +393,7 @@ fn controlEffect(w: Controlling) effects.Effect {
 pub fn holdsComputer(kind: api.OperationKind) bool {
     return switch (kind) {
         .setup, .start, .stop, .pause, .@"resume", .drop, .create_checkpoint, .restore_checkpoint, .fork => true,
-        .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => false,
+        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => false,
         .open_link, .open_port, .close_port => false,
     };
 }
@@ -390,6 +406,8 @@ pub const Touch = union(enum) {
     fork: struct { fork: ids.ComputerId, source: ids.ComputerId },
     network_mode: ids.ComputerId,
     host: struct { computer: ids.ComputerId, host: *const api.Host, allows: bool },
+    /// Reading of a host's traffic being turned on (`reads`) or off.
+    read: struct { computer: ids.ComputerId, host: *const api.Host, reads: bool },
     attach: struct { computer: ids.ComputerId, secret: ids.SecretId, env_var: *const api.EnvVar },
     detach: struct { computer: ids.ComputerId, secret: ids.SecretId },
     /// A secret being deleted.
@@ -409,6 +427,8 @@ pub fn touches(work: *const Work) Touch {
         .set_mode => |w| .{ .network_mode = w.change.computer },
         .allow_host => |*w| .{ .host = .{ .computer = w.change.computer, .host = &w.change.host, .allows = true } },
         .revoke_host => |*w| .{ .host = .{ .computer = w.change.computer, .host = &w.change.host, .allows = false } },
+        .read_host => |*w| .{ .read = .{ .computer = w.change.computer, .host = &w.change.host, .reads = true } },
+        .unread_host => |*w| .{ .read = .{ .computer = w.change.computer, .host = &w.change.host, .reads = false } },
         .attach_secret => |*w| .{ .attach = .{ .computer = w.change.computer, .secret = w.change.secret, .env_var = &w.change.env_var } },
         .detach_secret => |w| .{ .detach = .{ .computer = w.change.computer, .secret = w.change.secret } },
         .delete_secret => |w| .{ .secret = w.secret },
@@ -464,6 +484,27 @@ pub const State = struct {
     /// Every computer that may hold a secret's value.
     holders: api.List(Holder, limits.holders),
     ring: events.Ring,
+
+    /// The number of the newest policy of `computer` its row holds whole: its last number, or
+    /// the one before a widening still under way that no narrowing passed, whose host or mode
+    /// the row takes in only once it is applied. A helper launched from the row is given this
+    /// number, so that the widening's own policy, numbered above it, is still applied to it.
+    pub fn rowPolicyEpoch(self: *const State, computer: ids.ComputerId) u64 {
+        const c = self.computers.items[indexOf(&self.computers, computer) orelse return 0];
+        const mark = self.computer_marks.items[indexOf(&self.computer_marks, computer) orelse return c.policy_epoch];
+        var epoch = c.policy_epoch;
+        for (self.operations.constSlice()) |*op| {
+            const on, const widening = switch (op.work) {
+                .allow_host, .read_host => |*w| .{ w.change.computer, w.epoch },
+                .set_mode => |w| if (w.narrowing) continue else .{ w.change.computer, w.epoch },
+                .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => continue,
+                .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => continue,
+            };
+            if (on != computer or mark.passed(widening)) continue;
+            epoch = @min(epoch, widening - 1);
+        }
+        return epoch;
+    }
 
     /// Sets up the state of a new history, in place: the state is too large for the stack.
     pub fn init(self: *State, history: ids.HistoryId) void {

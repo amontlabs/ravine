@@ -1550,9 +1550,10 @@ test "a limited computer's names not on its lists never leave the Mac" {
     try testing.expect(!cache.allows(.{ .ip = net.ipv4(93, 184, 216, 34), .port = 443 }, "example.com"));
     try testing.expect(!cache.allows(.{ .ip = net.ipv4(10, 0, 0, 5), .port = 443 }, "github.com"));
     try testing.expect(!cache.allows(.{ .ip = net.ipv4(1, 2, 3, 4), .port = 443 }, "github.com"));
-    // Read hosts are listed too.
-    _ = r.answer(testQuery(12, "registry.npmjs.org", type_a, false, &qbuf), false, &out).?;
-    try testing.expectEqual(@as(usize, 2), mock.count());
+    // A host marked read but not on the list is not looked up: reading never reaches past it.
+    const read_only = try Read.of(r.answer(testQuery(12, "registry.npmjs.org", type_a, false, &qbuf), false, &out).?);
+    try testing.expectEqual(rcode_nxdomain, read_only.rcode);
+    try testing.expectEqual(@as(usize, 1), mock.count());
 }
 
 test "an open computer's public names are asked, names inside and private reverse lookups are not" {

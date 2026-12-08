@@ -16,6 +16,8 @@ window.RAVINE_COPY = Object.freeze({
     "mode": "Changing network mode",
     "allow": "Allowing host",
     "revoke": "Revoking host",
+    "read": "Turning reading on",
+    "unread": "Turning reading off",
     "addSecret": "Adding secret",
     "attach": "Attaching secret",
     "detach": "Detaching secret",
@@ -38,6 +40,23 @@ window.RAVINE_COPY = Object.freeze({
     "stopping": "Stopping…",
     "dropping": "Dropping…",
     "notObserved": "Not observed"
+  },
+  "hosts": {
+    "title": "Hosts",
+    "readColumn": "Read traffic",
+    "readToggle": "Read traffic for",
+    "readClosed": "Closed: no traffic to read",
+    "notAllowed": "not allowed",
+    "allow": "Allow",
+    "allowHost": "Allow host",
+    "readHost": "Read traffic",
+    "emptyLimited": "None: the computer reaches nothing",
+    "empty": "None",
+    "attachRead": "Read traffic on",
+    "attachReadWhy": "Ravine swaps the secret in only on traffic it reads.",
+    "attachAllow": "Allow",
+    "attachAllowWhy": "Limited mode refuses every host not on the list.",
+    "attachClosed": "The network is closed, so the secret reaches no host until you change the mode."
   },
   "portKinds": {
     "forward": "forward",

@@ -241,6 +241,8 @@ fn execute(ctx: *Ctx, call: *const input.Call) Error!api.Reply {
         .network_set_mode => |a| setMode(ctx, a),
         .network_allow_host => |*a| allowHost(ctx, a),
         .network_revoke_host => |*a| revokeHost(ctx, a),
+        .network_read_host => |*a| readHost(ctx, a),
+        .network_unread_host => |*a| unreadHost(ctx, a),
         .secrets_add => |*a| addSecret(ctx, a),
         .secrets_attach => |*a| attachSecret(ctx, a),
         .secrets_detach => |a| detachSecret(ctx, a),
@@ -345,7 +347,7 @@ fn confirm(ctx: *Ctx, computer: ids.ComputerId) Error!void {
 fn policyEpoch(op: *const Operation, computer: ids.ComputerId) ?u64 {
     const on, const epoch = switch (op.work) {
         .set_mode => |w| .{ w.change.computer, w.epoch },
-        .allow_host, .revoke_host => |*w| .{ w.change.computer, w.epoch },
+        .allow_host, .revoke_host, .read_host, .unread_host => |*w| .{ w.change.computer, w.epoch },
         .attach_secret => |*w| .{ w.change.computer, w.epoch },
         .detach_secret => |w| .{ w.change.computer, w.epoch },
         .setup, .fork, .control, .restore, .delete_secret, .create_checkpoint => return null,
@@ -366,7 +368,7 @@ fn dropHolders(state: *State, computer: ids.ComputerId) void {
     removeWhere(&state.holders, computer);
     for (state.operations.slice()) |*op| switch (op.work) {
         .delete_secret => |*w| removeId(&w.holders, computer),
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
         .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
     };
 }
@@ -393,7 +395,7 @@ fn holdAttached(state: *State, computer: ids.ComputerId) void {
     }
     for (state.operations.constSlice()) |*op| switch (op.work) {
         .attach_secret => |*w| if (w.change.computer == computer) hold(state, w.change.secret, computer),
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .detach_secret => {},
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret => {},
         .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
     };
 }
@@ -407,7 +409,7 @@ fn hold(state: *State, secret: ids.SecretId, computer: ids.ComputerId) void {
             // At most one per computer: `holders` holds no pair twice.
             w.holders.appendAssumeCapacity(computer);
         },
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
         .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
     };
 }
@@ -502,17 +504,65 @@ fn pendingHost(state: *const State, computer: ids.ComputerId, host: *const api.H
                 if (h.allows) allows += 1;
                 if (h.host.eql(host)) same = true;
             },
-            .computer, .fork, .network_mode, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port => {},
+            .computer, .fork, .network_mode, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port => {},
         }
     }
     return .{ .same = same, .allows = allows };
+}
+
+/// Operations under way on reading host `host` of `computer`, and how many of them turn reading
+/// on for a host.
+fn pendingReadHost(state: *const State, computer: ids.ComputerId, host: *const api.Host) struct { same: bool, reads: usize } {
+    var same = false;
+    var reads: usize = 0;
+    for (state.operations.constSlice()) |*op| {
+        switch (state_mod.touches(&op.work)) {
+            .read => |r| if (r.computer == computer) {
+                if (r.reads) reads += 1;
+                if (r.host.eql(host)) same = true;
+            },
+            .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port => {},
+        }
+    }
+    return .{ .same = same, .reads = reads };
+}
+
+/// Whether a widening of `computer`'s policy is under way: an allow, a read, or a mode that
+/// narrows nothing. A change of policy reaches the helper whole, built from the hosts the
+/// computer has when it is asked; a second widening asked meanwhile would be built without the
+/// first and, applied after it, take it back out. So one waits for the other. A narrowing never
+/// waits: it is wanted from its call on.
+fn pendingPolicyWidening(state: *const State, computer: ids.ComputerId) bool {
+    for (state.operations.constSlice()) |*op| {
+        const on = switch (op.work) {
+            .allow_host, .read_host => |*w| w.change.computer,
+            .set_mode => |w| if (w.narrowing) continue else w.change.computer,
+            .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => continue,
+            .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => continue,
+        };
+        if (on == computer) return true;
+    }
+    return false;
+}
+
+/// Whether `work` widens a computer's policy and a narrowing asked after it passed it: the
+/// narrowing's policy left out what the widening adds, so it is never taken in
+/// (`ComputerMark.last_narrowing`).
+fn passedWidening(state: *State, work: *const Work) bool {
+    const computer, const epoch = switch (work.*) {
+        .allow_host, .read_host => |*w| .{ w.change.computer, w.epoch },
+        .set_mode => |w| if (w.narrowing) return false else .{ w.change.computer, w.epoch },
+        .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => return false,
+        .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => return false,
+    };
+    return markOf(state, computer).passed(epoch);
 }
 
 fn pendingMode(state: *const State, computer: ids.ComputerId) bool {
     for (state.operations.constSlice()) |*op| {
         switch (state_mod.touches(&op.work)) {
             .network_mode => |id| if (id == computer) return true,
-            .computer, .fork, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port => {},
+            .computer, .fork, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port => {},
         }
     }
     return false;
@@ -562,7 +612,7 @@ fn pendingSecret(state: *const State, change: SecretChange) struct { conflict: b
             .detach => |d| if (attachmentRaces(change, d.secret, d.computer, null)) {
                 conflict = true;
             },
-            .computer, .fork, .network_mode, .host, .checkpoint_being_made, .restore, .link, .port => {},
+            .computer, .fork, .network_mode, .host, .read, .checkpoint_being_made, .restore, .link, .port => {},
         }
     }
     return .{ .conflict = conflict, .attaches = attaches };
@@ -576,6 +626,7 @@ fn pendingOnComputer(state: *const State, computer: ids.ComputerId) bool {
             .computer, .network_mode, .restore, .link => |id| id == computer,
             .fork => |f| f.fork == computer or f.source == computer,
             .host => |h| h.computer == computer,
+            .read => |r| r.computer == computer,
             .attach => |a| a.computer == computer,
             .detach => |d| d.computer == computer,
             .checkpoint_being_made => |c| c.computer == computer,
@@ -609,6 +660,7 @@ fn setup(ctx: *Ctx, a: *const api.Setup) Error!api.Reply {
         .parent_checkpoint = null,
         .op = null,
         .hosts = .{},
+        .read_hosts = .{},
         .helper_gen = 0,
         .policy_epoch = 0,
         .acked_epoch = 0,
@@ -676,14 +728,18 @@ fn control(ctx: *Ctx, id: ids.ComputerId, control_kind: moves.Control) Error!api
         .drop => save = .{ .checkpoint = try nextId(ids.CheckpointId, &state.next.checkpoint), .taken = false },
         .pause, .@"resume" => {},
     }
-    const op = try startOperation(ctx, .{ .control = .{
-        .control = control_kind,
-        .computer = id,
-        .before = before,
-        .helper_gen = c.helper_gen,
-        .policy_epoch = c.policy_epoch,
-        .save = save,
-    } });
+    const op = try startOperation(ctx, .{
+        .control = .{
+            .control = control_kind,
+            .computer = id,
+            .before = before,
+            .helper_gen = c.helper_gen,
+            // A widening under way is not in the row: the helper launched is given the policy the
+            // row holds, and the widening applied to it after.
+            .policy_epoch = ctx.state.rowPolicyEpoch(id),
+            .save = save,
+        },
+    });
     return accept(.{ .op = op });
 }
 
@@ -699,8 +755,9 @@ fn setMode(ctx: *Ctx, a: api.SetMode) Error!api.Reply {
     const c = &ctx.state.computers.items[i];
     if (moves.beingMadeOrDropped(c.state)) return refuse(.operation_under_way);
     if (pendingMode(ctx.state, a.computer)) return refuse(.operation_under_way);
-    if (!roomForOperation(ctx)) return refuse(.table_full);
     const narrowing = narrows(c.network_mode, a.mode);
+    if (!narrowing and pendingPolicyWidening(ctx.state, a.computer)) return refuse(.operation_under_way);
+    if (!roomForOperation(ctx)) return refuse(.table_full);
     if (narrowing) {
         c.network_mode = a.mode;
         try emit(ctx, .{ .network_mode = a });
@@ -711,6 +768,7 @@ fn setMode(ctx: *Ctx, a: api.SetMode) Error!api.Reply {
         }
     }
     const epoch = try nextEpoch(ctx, a.computer);
+    if (narrowing) markOf(ctx.state, a.computer).last_narrowing = epoch;
     const op = try startOperation(ctx, .{ .set_mode = .{ .change = a, .epoch = epoch, .narrowing = narrowing } });
     return accept(.{ .op = op });
 }
@@ -729,10 +787,51 @@ fn allowHost(ctx: *Ctx, a: *const api.HostChange) Error!api.Reply {
     const pending = pendingHost(ctx.state, a.computer, &a.host);
     if (pending.same) return refuse(.operation_under_way);
     if (hostIndex(c, &a.host) != null) return accept(.unchanged);
+    if (pendingPolicyWidening(ctx.state, a.computer)) return refuse(.operation_under_way);
     // Hosts being allowed count against the table, so their completion always has room.
     if (c.hosts.len + pending.allows >= limits.allowed_hosts_per_computer or !roomForOperation(ctx)) return refuse(.table_full);
     const epoch = try nextEpoch(ctx, a.computer);
     const op = try startOperation(ctx, .{ .allow_host = .{ .change = a.*, .epoch = epoch } });
+    return accept(.{ .op = op });
+}
+
+fn readIndex(c: *const api.ComputerRow, host: *const api.Host) ?usize {
+    for (c.read_hosts.constSlice(), 0..) |*h, i| {
+        if (h.eql(host)) return i;
+    }
+    return null;
+}
+
+/// Turns reading on for `a.host`: a widening, in force once the helper confirms its epoch. In
+/// limited mode reading does not allow the host: that stays `allowHost`'s.
+fn readHost(ctx: *Ctx, a: *const api.HostChange) Error!api.Reply {
+    const i = state_mod.indexOf(&ctx.state.computers, a.computer) orelse return refuse(.unknown_computer);
+    const c = &ctx.state.computers.items[i];
+    if (moves.beingMadeOrDropped(c.state)) return refuse(.operation_under_way);
+    const pending = pendingReadHost(ctx.state, a.computer, &a.host);
+    if (pending.same) return refuse(.operation_under_way);
+    if (readIndex(c, &a.host) != null) return accept(.unchanged);
+    if (pendingPolicyWidening(ctx.state, a.computer)) return refuse(.operation_under_way);
+    // Hosts being read count against the table, so their completion always has room.
+    if (c.read_hosts.len + pending.reads >= limits.read_hosts_per_computer or !roomForOperation(ctx)) return refuse(.table_full);
+    const epoch = try nextEpoch(ctx, a.computer);
+    const op = try startOperation(ctx, .{ .read_host = .{ .change = a.*, .epoch = epoch } });
+    return accept(.{ .op = op });
+}
+
+/// Turns reading off for `a.host`: a narrowing, wanted from the call on (`network-modes-v4`).
+fn unreadHost(ctx: *Ctx, a: *const api.HostChange) Error!api.Reply {
+    const i = state_mod.indexOf(&ctx.state.computers, a.computer) orelse return refuse(.unknown_computer);
+    const c = &ctx.state.computers.items[i];
+    if (moves.beingMadeOrDropped(c.state)) return refuse(.operation_under_way);
+    if (pendingReadHost(ctx.state, a.computer, &a.host).same) return refuse(.operation_under_way);
+    const at = readIndex(c, &a.host) orelse return accept(.unchanged);
+    if (!roomForOperation(ctx)) return refuse(.table_full);
+    c.read_hosts.orderedRemove(at);
+    try emit(ctx, .{ .host_unread = a.* });
+    const epoch = try nextEpoch(ctx, a.computer);
+    markOf(ctx.state, a.computer).last_narrowing = epoch;
+    const op = try startOperation(ctx, .{ .unread_host = .{ .change = a.*, .epoch = epoch, .narrowing = true } });
     return accept(.{ .op = op });
 }
 
@@ -746,6 +845,7 @@ fn revokeHost(ctx: *Ctx, a: *const api.HostChange) Error!api.Reply {
     c.hosts.orderedRemove(at);
     try emit(ctx, .{ .host_revoked = a.* });
     const epoch = try nextEpoch(ctx, a.computer);
+    markOf(ctx.state, a.computer).last_narrowing = epoch;
     const op = try startOperation(ctx, .{ .revoke_host = .{ .change = a.*, .epoch = epoch, .narrowing = true } });
     return accept(.{ .op = op });
 }
@@ -809,6 +909,8 @@ fn detachSecret(ctx: *Ctx, a: api.Detach) Error!api.Reply {
     if (!roomForOperation(ctx)) return refuse(.table_full);
     state.attachments.orderedRemove(at);
     try emit(ctx, .{ .secret_detached = a });
+    // A detach takes the secret out and leaves the policy as it is: a widening under way stays
+    // in the policy the lease and the helper apply, so it is not passed.
     const epoch = try nextEpoch(ctx, a.computer);
     const op = try startOperation(ctx, .{ .detach_secret = .{ .change = a, .epoch = epoch, .narrowing = true } });
     return accept(.{ .op = op });
@@ -911,6 +1013,7 @@ const fork_inherits: std.enums.EnumFieldStruct(std.meta.FieldEnum(api.ComputerRo
     .parent_checkpoint = .fresh,
     .op = .reset,
     .hosts = .reset,
+    .read_hosts = .reset,
     // A fork has helpers of its own, and its policy numbers count from its own start.
     .helper_gen = .reset,
     .policy_epoch = .reset,
@@ -1090,7 +1193,7 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
 fn bindingOf(state: *const State, link: ids.LinkId) ?usize {
     for (state.operations.constSlice(), 0..) |*op, i| switch (op.work) {
         .bind_callback => |*w| if (w.link.link == link) return i,
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
         .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => {},
     };
     return null;
@@ -1176,9 +1279,11 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
                 },
                 .done, .gave_up => {},
             },
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => {},
         }
+        // A widening a narrowing passed is not taken in, however its driver answered.
+        if (passedWidening(state, &state.operations.items[i].work)) finished = .{ .failed = .operation_under_way };
         try endOperation(ctx, i, ending, finished);
     } else {
         // A result for an effect no longer under way changes nothing: a driver may answer
@@ -1230,7 +1335,7 @@ fn retireCloses(ctx: *Ctx, computer: ids.ComputerId) Error!void {
         const op = &state.operations.items[i];
         const gone = switch (op.work) {
             .close_port => |*w| w.computer == computer and op.waitingUntil() != null and !helperMayHold(state, computer, w.helper_gen),
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => false,
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => false,
             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port => false,
         };
         if (gone) {
@@ -1301,6 +1406,7 @@ fn retried(state: *const State, op: *const Operation) bool {
     switch (op.work) {
         .set_mode => |w| if (!w.narrowing or !mayRun(state, w.change.computer)) return false,
         .revoke_host => |*w| if (!mayRun(state, w.change.computer)) return false,
+        .unread_host => |*w| if (!mayRun(state, w.change.computer)) return false,
         .detach_secret => |w| if (!mayRun(state, w.change.computer)) return false,
         .delete_secret => {},
         // A close while a stop or a restore holds the computer, whose helper may outlive it: the
@@ -1316,7 +1422,7 @@ fn retried(state: *const State, op: *const Operation) bool {
             if (w.retry.tries >= limits.retries_max or w.port_finished) return false;
             if (!bindStillWanted(state, w)) return false;
         },
-        .setup, .fork, .control, .restore, .allow_host, .attach_secret, .create_checkpoint => return false,
+        .setup, .fork, .control, .restore, .allow_host, .read_host, .attach_secret, .create_checkpoint => return false,
         .open_link, .open_port => return false,
     }
     return true;
@@ -1373,7 +1479,7 @@ fn advance(ctx: *Ctx, index: usize, outcome: moves.Outcome) Error!bool {
                 .failed, .gave_up => return false,
             }
         },
-        .set_mode, .revoke_host, .detach_secret, .delete_secret, .bind_callback, .close_port => {
+        .set_mode, .revoke_host, .unread_host, .detach_secret, .delete_secret, .bind_callback, .close_port => {
             switch (outcome) {
                 .done => return false,
                 .failed, .gave_up => if (!retried(state, op)) return false,
@@ -1383,7 +1489,7 @@ fn advance(ctx: *Ctx, index: usize, outcome: moves.Outcome) Error!bool {
                     .gave_up => w.maybe_bound = true,
                     .done, .failed => {},
                 },
-                .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
+                .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
                 .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => {},
             }
             const r = checked.present(op.retry());
@@ -1396,7 +1502,7 @@ fn advance(ctx: *Ctx, index: usize, outcome: moves.Outcome) Error!bool {
             ctx.out.changed = true;
             return true;
         },
-        .setup, .fork, .allow_host, .attach_secret => return false,
+        .setup, .fork, .allow_host, .read_host, .attach_secret => return false,
         .create_checkpoint, .open_link, .open_port => return false,
     }
     // The row's effect is replaced: the answer to the step before no longer finds it.
@@ -1556,7 +1662,7 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
         .set_mode => |w| switch (outcome) {
             .done => {
                 const c = rowOf(&state.computers, w.change.computer);
-                if (c.network_mode != w.change.mode) {
+                if (!markOf(state, w.change.computer).passed(w.epoch) and c.network_mode != w.change.mode) {
                     c.network_mode = w.change.mode;
                     try emit(ctx, .{ .network_mode = w.change });
                 }
@@ -1568,9 +1674,12 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
             .done => {
                 const c = rowOf(&state.computers, w.change.computer);
                 std.debug.assert(hostIndex(c, &w.change.host) == null);
-                // Room was kept when the call was accepted.
-                c.hosts.appendAssumeCapacity(w.change.host);
-                try emit(ctx, .{ .host_allowed = w.change });
+                // Room was kept when the call was accepted. A narrowing that passed it applied a
+                // policy without the host after it: the host stays out.
+                if (!markOf(state, w.change.computer).passed(w.epoch)) {
+                    c.hosts.appendAssumeCapacity(w.change.host);
+                    try emit(ctx, .{ .host_allowed = w.change });
+                }
                 try policyAnswered(ctx, w.change.computer, w.epoch, true);
             },
             .failed, .gave_up => try policyAnswered(ctx, w.change.computer, w.epoch, false),
@@ -1578,6 +1687,25 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
         // A narrowing is asked again while a helper may run: one that failed once none runs
         // holds the computer's confirmed number below it until a helper is launched with it.
         .revoke_host => |*w| try policyAnswered(ctx, w.change.computer, w.epoch, switch (outcome) {
+            .done => true,
+            .failed, .gave_up => false,
+        }),
+        .read_host => |*w| switch (outcome) {
+            .done => {
+                const c = rowOf(&state.computers, w.change.computer);
+                std.debug.assert(readIndex(c, &w.change.host) == null);
+                // Room was kept when the call was accepted. A narrowing that passed it applied a
+                // policy without the host after it: the host stays unread.
+                if (!markOf(state, w.change.computer).passed(w.epoch)) {
+                    c.read_hosts.appendAssumeCapacity(w.change.host);
+                    try emit(ctx, .{ .host_read = w.change });
+                }
+                try policyAnswered(ctx, w.change.computer, w.epoch, true);
+            },
+            .failed, .gave_up => try policyAnswered(ctx, w.change.computer, w.epoch, false),
+        },
+        // Turning reading off is a narrowing, asked again like a revoke.
+        .unread_host => |*w| try policyAnswered(ctx, w.change.computer, w.epoch, switch (outcome) {
             .done => true,
             .failed, .gave_up => false,
         }),
@@ -1814,7 +1942,7 @@ fn swapLaunches(state: *const State, computer: ids.ComputerId, gen: u32) bool {
             .running, .paused => return w.helper_gen == gen,
             .stopped, .setting_up, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => return false,
         },
-        .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret => {},
+        .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => {},
         .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
     };
     return false;
@@ -1841,7 +1969,7 @@ fn portFinished(state: *State, port: ids.PortId) ?*bool {
             .bind_callback => |*w| if (w.port.port == port) return &w.port_finished,
             .open_port => |*w| if (w.port.port == port) return &w.port_finished,
             .close_port => |*w| if (w.port == port) return &w.port_finished,
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host => {},
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
             .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link => {},
         }
     }
@@ -1891,7 +2019,7 @@ fn clock(ctx: *Ctx, c: input.Clock) Error!void {
         const unwanted: ?moves.Outcome = switch (op.work) {
             .bind_callback => |*w| if (bindStillWanted(state, w)) null else if (w.maybe_bound) .gave_up else .failed,
             .close_port => |*w| if (helperMayHold(state, w.computer, w.helper_gen)) null else .failed,
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => null,
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => null,
             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port => null,
         };
         if (unwanted) |outcome| {

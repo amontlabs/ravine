@@ -127,7 +127,7 @@ const Canon = struct {
                 .fork => |*w| c.name(w.checkpoint),
                 .restore => |w| c.name(w.checkpoint),
                 .create_checkpoint => |*w| c.name(w.checkpoint),
-                .setup, .control, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret => {},
+                .setup, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => {},
                 .delete_secret, .open_link, .bind_callback, .open_port, .close_port => {},
             }
         }
@@ -365,11 +365,15 @@ fn build(root: Root, b: *Bench) BuildError!void {
             _ = try accepted(try b.call(.{ .computers_start = .{ .computer = base } }));
             try b.drive(.ok);
             const secret = try addSecret(b);
+            // The host is allowed first, and revoked beside the mode's widening: two widenings of
+            // one computer are never under way at once.
+            _ = try accepted(try b.call(.{ .network_allow_host = .{ .computer = base, .host = text(api.Host, host) } }));
+            try b.drive(.ok);
             try b.observe(.{ .link_requested = .{ .computer = base, .helper_gen = 1, .url = text(api.Url, callback_url) } });
             const cb_link = b.state.links.items[0].id;
             const calls = [_]input.Call{
                 .{ .network_set_mode = .{ .computer = base, .mode = .open } },
-                .{ .network_allow_host = .{ .computer = base, .host = text(api.Host, host) } },
+                .{ .network_revoke_host = .{ .computer = base, .host = text(api.Host, host) } },
                 .{ .links_approve = .{ .link = cb_link } },
                 .{ .secrets_attach = .{ .secret = secret, .computer = base, .env_var = text(api.EnvVar, env_vars[0]) } },
                 .{ .checkpoints_create = .{ .computer = base, .label = null } },
@@ -506,7 +510,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
             .open_port => |*w| if (w.port_finished and !failed) met(races, .port_finished_before_it_opened),
             .bind_callback => |*w| if (w.port_finished and !failed) met(races, .port_finished_before_it_opened),
             .close_port => |w| if (w.port_finished and failed) met(races, .port_finished_while_its_closing_failed),
-            .set_mode, .delete_secret, .allow_host, .revoke_host, .attach_secret, .detach_secret, .open_link => {},
+            .set_mode, .delete_secret, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .open_link => {},
         }
     }
     if (laws.carriedOut(t)) |r| {
@@ -520,7 +524,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                     for (before.operations.constSlice()) |*op| {
                         switch (op.work) {
                             .fork => |*w| if (w.source == a.computer) met(races, .drop_refused_while_forked_from),
-                            .setup, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
+                            .setup, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
                             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback => {},
                             .open_port, .close_port => {},
                         }
@@ -556,7 +560,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                 break :blk null;
             },
             .computers_start, .computers_stop, .computers_pause, .computers_resume => null,
-            .network_set_mode, .network_allow_host, .network_revoke_host, .secrets_add, .secrets_attach => null,
+            .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach => null,
             .secrets_detach, .checkpoints_create, .links_deny, .ports_open, .ports_close => null,
         };
         if (asked) |checkpoint| {
@@ -567,7 +571,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                 for (before.operations.constSlice()) |*op| {
                     switch (op.work) {
                         .create_checkpoint => |*w| if (w.checkpoint == checkpoint) met(races, .checkpoint_being_made_refused),
-                        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
+                        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
                         .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port => {},
                     }
                 }
@@ -610,7 +614,7 @@ fn noteSessionsAndLinks(t: *const laws.Transition, races: *Races) void {
 pub const Options = struct {
     /// The most states the search holds. It stops taking new ones there, and still makes every
     /// move from each state it holds. It holds every start at least.
-    states_max: usize = 12_000,
+    states_max: usize = 16_000,
 };
 
 /// Of the calls refused with one failure, one in this many is sent again, the first of them
@@ -1093,6 +1097,12 @@ const Moves = struct {
             .network_revoke_host => for (state.computers.constSlice()) |*c| {
                 try m.call(.host, .{ .network_revoke_host = .{ .computer = c.id, .host = the_host } });
             },
+            .network_read_host => for (state.computers.constSlice()) |*c| {
+                try m.call(.host, .{ .network_read_host = .{ .computer = c.id, .host = the_host } });
+            },
+            .network_unread_host => for (state.computers.constSlice()) |*c| {
+                try m.call(.host, .{ .network_unread_host = .{ .computer = c.id, .host = the_host } });
+            },
             .secrets_add => {
                 try m.call(.host, .{ .secrets_add = .{ .name = numbered(api.SecretName, "s", state.next.secret), .allowed_hosts = hosts, .value_digest = @splat(0) } });
                 // No host, and a name another secret has.
@@ -1227,7 +1237,7 @@ fn mayExist(state: *const State, checkpoint: u64) bool {
     for (state.operations.constSlice()) |*op| {
         switch (op.work) {
             .create_checkpoint => |*w| if (ids.raw(w.checkpoint) == checkpoint) return false,
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
             .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port => {},
         }
     }
@@ -1255,7 +1265,7 @@ fn checkpointsFor(state: *const State, computer: *const api.ComputerRow) api.Lis
     for (state.operations.constSlice()) |*op| {
         switch (op.work) {
             .create_checkpoint => |*w| refused = ids.raw(w.checkpoint),
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
             .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port => {},
         }
     }

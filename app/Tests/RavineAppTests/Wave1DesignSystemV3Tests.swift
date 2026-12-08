@@ -565,7 +565,7 @@ struct Wave1IntegrationTests {
         let slots = ReceiptApertureSlots.compute(segments: segments, computerId: 1, toCheckpoint: 2) { $0 == 1 ? log : nil }
         let computer = Wire.decode(ComputerRow.self, [
             "id": 1, "name": "worker", "state": "running", "network_mode": "limited",
-            "hosts": [], "last_checkpoint": 2, "parent_computer": NSNull(), "parent_checkpoint": NSNull(), "op": NSNull(),
+            "hosts": [], "read_hosts": [], "last_checkpoint": 2, "parent_computer": NSNull(), "parent_checkpoint": NSNull(), "op": NSNull(),
         ] as [String: Any])
         let model = ApertureModel(computer: computer, receipt: slots, spanText: "#2")
 

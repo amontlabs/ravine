@@ -1722,11 +1722,20 @@ const Exchange = struct {
         gpa.destroy(self);
     }
 
-    /// The format of a request to a model host, when a decoder reads it.
+    /// Whether the connection's host is a model host: one the policy names so, or one the
+    /// decoders read calls to. Asked only on a host the policy allows and marks read: it never
+    /// makes a host reachable or read (`explicit-hosts-and-reading`).
+    fn isModelHost(self: *Exchange) bool {
+        if (config.Config.inList(self.applied.cfg.model_hosts, self.conn.host)) return true;
+        const d = self.conn.shared.decoders orelse return false;
+        return d.isModelHost(self.conn.host);
+    }
+
+    /// The model format of a request on a model host, when a decoder reads its path. A path on
+    /// another read host, such as `/v1/messages` on a general API, is not a model call.
     fn routeOf(self: *Exchange, path: []const u8) ?model.Route {
-        const shared = self.conn.shared;
-        if (!config.Config.inList(self.applied.cfg.model_hosts, self.conn.host)) return null;
-        const d = shared.decoders orelse return null;
+        if (!self.isModelHost()) return null;
+        const d = self.conn.shared.decoders orelse return null;
         return d.route(path);
     }
 
@@ -1809,16 +1818,23 @@ const Exchange = struct {
         const route: ?model.Route = self.routeOf(path);
         // A limited computer reaches what its list says and nothing past it
         // (`tools-the-provider-runs`, `foreign-credential-on-a-secret-host`): a request to a model
-        // host is read whole before any of it is sent, and refused when it turns on a tool the
-        // provider runs, when it cannot be read, or when it carries a credential that is not
-        // this computer's. In open mode, requests on a matched model route are also held and
-        // parsed before forwarding so unparseable model requests fail closed (`model-calls-in-the-record`, B20h).
-        const is_model_host = config.Config.inList(self.applied.cfg.model_hosts, self.conn.host);
+        // host (one the policy names so or the decoders read calls to), on a matched model route
+        // or not, is read whole before any of it is sent, and refused when it turns on a tool the provider runs, when
+        // it cannot be read, or when it carries a credential that is not this computer's. In
+        // every mode, a request on a matched model route is held and parsed before it goes on,
+        // so an unparseable model request fails closed (`model-calls-in-the-record`, B20h).
+        // Other requests on a read host, such as a POST to `api.github.com` with the program's
+        // own sign-in, go on as they are read.
+        const is_model_host = self.isModelHost();
         const limited_model = switch (mode) {
+            .limited => is_model_host or route != null,
+            .open, .closed => false,
+        };
+        const hold_whole_host = switch (mode) {
             .limited => is_model_host,
             .open, .closed => false,
         };
-        const hold_to_parse = limited_model or (is_model_host and route != null and !request.fields.upgrade_websocket);
+        const hold_to_parse = hold_whole_host or (route != null and !request.fields.upgrade_websocket);
         // A credential of the program's own is noted on every host Ravine reads
         // (`foreign-credential-on-a-secret-host`), and refused only on a limited computer's
         // model host.
@@ -2849,7 +2865,12 @@ const FakeDecoders = struct {
         testing.allocator.destroy(r);
     }
     const reader_vtable: model.Reader.VTable = .{ .plain = plain, .endDocument = endDocument, .finishRequest = finishRequest, .finishReply = finishReply, .release = release };
-    const vtable: model.Decoders.VTable = .{ .route = route, .open = open, .accountOf = accountOf };
+    /// No host is a model host by the decoders' word here: these tests name theirs in
+    /// `model_hosts`.
+    fn isModelHost(_: *anyopaque, _: []const u8) bool {
+        return false;
+    }
+    const vtable: model.Decoders.VTable = .{ .route = route, .open = open, .accountOf = accountOf, .isModelHost = isModelHost };
     var unused: u8 = 0;
     fn decoders() model.Decoders {
         return .{ .ptr = &unused, .vtable = &vtable };
@@ -2864,14 +2885,27 @@ const Harness = struct {
     text: std.ArrayList(u8) = .empty,
 
     fn create(cfg_text: []const u8, decoders: ?model.Decoders) !*Harness {
+        return createWith(try config.parse(testing.allocator, cfg_text), decoders);
+    }
+
+    /// Takes `cfg` over, as `Applied.create` does.
+    fn createWith(cfg: config.Config, decoders: ?model.Decoders) !*Harness {
         const gpa = testing.allocator;
-        const h = try gpa.create(Harness);
+        const h = gpa.create(Harness) catch |err| {
+            var owned = cfg;
+            owned.deinit();
+            return err;
+        };
         errdefer gpa.destroy(h);
-        if (c.pipe(&h.log) != 0) return error.NoPipe;
+        if (c.pipe(&h.log) != 0) {
+            var owned = cfg;
+            owned.deinit();
+            return error.NoPipe;
+        }
         try net.setNonBlocking(h.log[0]);
         h.record = .{ .fd = h.log[1], .gpa = gpa, .computer = "c1" };
         h.text = .empty;
-        const first = try Applied.create(gpa, try config.parse(gpa, cfg_text));
+        const first = try Applied.create(gpa, cfg);
         h.shared = try gpa.create(Shared);
         h.shared.* = .{
             .gpa = gpa,
@@ -2969,6 +3003,35 @@ const TestConn = struct {
     }
 };
 
+/// For the tests of the modules that hand the boundary its configuration and decoders, such as
+/// the helper's: one request on one connection to `host`, with no TLS, the host answering
+/// `200 ok` to whatever reaches it. Only in test builds.
+pub const testing_probe = if (builtin.is_test) struct {
+    pub const Got = struct {
+        /// What reached the host: empty when nothing did.
+        host: []u8,
+        /// What the program got back.
+        program: []u8,
+        /// What the record holds, as much of it as `record_buf` takes.
+        record: []u8,
+    };
+
+    /// Takes `cfg` over, as `Applied.create` does.
+    pub fn once(cfg: config.Config, decoders: ?model.Decoders, host: []const u8, request: []const u8, host_buf: []u8, program_buf: []u8, record_buf: []u8) !Got {
+        const h = try Harness.createWith(cfg, decoders);
+        defer h.destroy();
+        const got = got: {
+            const t = try TestConn.open(h, host);
+            defer t.close();
+            break :got try t.once(request, host_buf, program_buf);
+        };
+        const lines = try h.lines();
+        const n = @min(lines.len, record_buf.len);
+        @memcpy(record_buf[0..n], lines[0..n]);
+        return .{ .host = got.host, .program = got.program, .record = record_buf[0..n] };
+    }
+} else struct {};
+
 const secret_k =
     \\{"name":"k","computer":"c1","placeholder":"PH-k-0123456789abcdef","value":"VAL-k-0123456789abcdef","hosts":["api.example.com"],"places":["header:x-api-key"]}
 ;
@@ -2984,24 +3047,26 @@ const secret_k_elsewhere =
 const request_k = "GET /a HTTP/1.1\r\nHost: api.example.com\r\nx-api-key: PH-k-0123456789abcdef\r\n\r\n";
 
 test "a narrowing cuts every live connection it no longer allows before it is acknowledged" {
-    // The host revoked (a host a secret goes to is always read, so the secret goes elsewhere
-    // now), the network narrowed, the secret the connection holds detached.
+    // The host revoked, its reading turned off, the network narrowed, the secret the
+    // connection holds detached.
     const nexts = [_][]const u8{
         \\{"computer":"c1","epoch":2,"mode":"limited","roots":"r","secrets":[
         ++ secret_k_elsewhere ++ "]}",
+        \\{"computer":"c1","epoch":2,"mode":"limited","allow":["api.example.com"],"roots":"r","secrets":[
+        ++ secret_k ++ "]}",
         \\{"computer":"c1","epoch":2,"mode":"closed","read":["api.example.com"],"roots":"r","secrets":[
         ++ secret_k ++ "]}",
-        \\{"computer":"c1","epoch":2,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[]}
+        \\{"computer":"c1","epoch":2,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[]}
         ,
         // The place it swaps in taken away; its placeholder rotated.
-        \\{"computer":"c1","epoch":2,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+        \\{"computer":"c1","epoch":2,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[
         ++ secret_k_query_only ++ "]}",
-        \\{"computer":"c1","epoch":2,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+        \\{"computer":"c1","epoch":2,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[
         ++ secret_k_rotated ++ "]}",
     };
     for (nexts) |next| {
         const h = try Harness.create(
-            \\{"computer":"c1","epoch":1,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+            \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[
         ++ secret_k ++ "]}", null);
         defer h.destroy();
         const t = try TestConn.open(h, "api.example.com");
@@ -3026,7 +3091,7 @@ test "a narrowing cuts every live connection it no longer allows before it is ac
 
 test "a request read on a connection a narrowing cut goes nowhere" {
     const h = try Harness.create(
-        \\{"computer":"c1","epoch":1,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[
     ++ secret_k ++ "]}", null);
     defer h.destroy();
     const t = try TestConn.open(h, "api.example.com");
@@ -3066,13 +3131,13 @@ test "a request read on a connection a narrowing cut goes nowhere" {
 
 test "a secret attached after the boundary started is swapped on the connections it decides" {
     const h = try Harness.create(
-        \\{"computer":"c1","epoch":1,"mode":"limited","read":["api.example.com"],"roots":"r"}
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r"}
     , null);
     defer h.destroy();
     const before = try TestConn.open(h, "api.example.com");
     defer before.close();
     try h.apply(
-        \\{"computer":"c1","epoch":2,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+        \\{"computer":"c1","epoch":2,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[
     ++ secret_k ++ "]}", 2000);
     // A connection the new secret gives nothing it held is kept: it is not given the value.
     try testing.expectEqual(@as(usize, 1), h.shared.policies.registry.counts().live);
@@ -3090,13 +3155,13 @@ test "a secret attached after the boundary started is swapped on the connections
 
 test "a policy applied while no connection holds the one before frees it once, after wiping what it detached" {
     const h = try Harness.create(
-        \\{"computer":"c1","epoch":1,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[
     ++ secret_k ++ "]}", null);
     defer h.destroy();
     // No connection is open: only the policies hold the one in force.
     try testing.expectEqual(@as(usize, 0), h.shared.policies.registry.counts().live);
     try h.apply(
-        \\{"computer":"c1","epoch":2,"mode":"limited","read":["api.example.com"],"roots":"r"}
+        \\{"computer":"c1","epoch":2,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r"}
     , 2000);
     try h.apply(
         \\{"computer":"c1","epoch":3,"mode":"closed","roots":"r"}
@@ -3110,7 +3175,7 @@ const model_secret =
 ;
 
 fn modelPolicy(comptime mode: []const u8) []const u8 {
-    return "{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"" ++ mode ++ "\",\"model_hosts\":[\"api.anthropic.com\"],\"roots\":\"r\"," ++
+    return "{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"" ++ mode ++ "\",\"allow\":[\"api.anthropic.com\"],\"read\":[\"api.anthropic.com\"],\"model_hosts\":[\"api.anthropic.com\"],\"roots\":\"r\"," ++
         "\"subscriptions\":[{\"host\":\"api.anthropic.com\",\"account\":\"42\"}],\"secrets\":[" ++ model_secret ++ "]}";
 }
 
@@ -3246,7 +3311,7 @@ test "an open computer's key in the query of a model call goes on, and is record
 
 test "a credential of the program's own on a host that is no model host goes on, and is recorded" {
     for ([_][]const u8{ "limited", "open" }) |mode| {
-        const text = try std.fmt.allocPrint(testing.allocator, "{{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"{s}\",\"read\":[\"api.github.com\"],\"roots\":\"r\"}}", .{mode});
+        const text = try std.fmt.allocPrint(testing.allocator, "{{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"{s}\",\"allow\":[\"api.github.com\"],\"read\":[\"api.github.com\"],\"roots\":\"r\"}}", .{mode});
         defer testing.allocator.free(text);
         const h = try Harness.create(text, null);
         defer h.destroy();
@@ -3267,7 +3332,7 @@ test "every older policy a connection still holds is searched in the record unti
     // A, then B and C each applied while A's cut connection has not left: both give up, and a
     // line that connection writes is still searched for A's values.
     const h = try Harness.create(
-        \\{"computer":"c1","epoch":1,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[
     ++ secret_k ++ "]}", null);
     defer h.destroy();
     const t = try TestConn.open(h, "api.example.com");
@@ -3279,10 +3344,10 @@ test "every older policy a connection still holds is searched in the record unti
     reg.detach(&t.conn.entry, client_slot);
     reg.detach(&t.conn.entry, upstream_slot);
     try testing.expectError(error.TimedOut, h.apply(
-        \\{"computer":"c1","epoch":2,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[]}
+        \\{"computer":"c1","epoch":2,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[]}
     , 50));
     try testing.expectError(error.TimedOut, h.apply(
-        \\{"computer":"c1","epoch":3,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[]}
+        \\{"computer":"c1","epoch":3,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[]}
     , 50));
     h.record.write("\"kind\":\"test\",\"echo\":\"{s}\"", .{"VAL-k-0123456789abcdef"});
     try testing.expect(std.mem.find(u8, try h.lines(), "VAL-k") == null);
@@ -3894,7 +3959,7 @@ test "B19: WebSocket permessage-deflate is decoded in place, never stripped, sec
     const key = "dGhlIHNhbXBsZSBub25jZQ==";
     const accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
     const h = try Harness.create(
-        \\{"computer":"c1","epoch":1,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[
     ++ secret_k ++ "]}", null);
     defer h.destroy();
     var hb: [4096]u8 = undefined;
@@ -4025,7 +4090,7 @@ test "a 101 reply that does not confirm WebSocket upgrade is cut instead of rela
     // Case 5: If redaction mutates an offered Sec-WebSocket-Protocol on a 101 reply, searchHead cuts it.
     {
         const hs = try Harness.create(
-            \\{"computer":"c1","epoch":1,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+            \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r","secrets":[
         ++ secret_k ++ "]}",
             null,
         );
@@ -4044,7 +4109,7 @@ test "a 101 reply that does not confirm WebSocket upgrade is cut instead of rela
     // Case 6: On a limited model host, even an incomplete WebSocket upgrade attempt is refused 403 before forwarding.
     {
         const hm = try Harness.create(
-            \\{"computer":"c1","epoch":1,"mode":"limited","read":["api.example.com"],"model_hosts":["api.example.com"],"roots":"r"}
+            \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"model_hosts":["api.example.com"],"roots":"r"}
         , null);
         defer hm.destroy();
         const t = try TestConn.open(hm, "api.example.com");

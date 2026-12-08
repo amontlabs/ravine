@@ -273,12 +273,12 @@ pub const Coverage = struct {
                                     if (was.id == e.computer and was.last_checkpoint == null and was.parent_checkpoint != null) cov.met(.fork_first_checkpoint);
                                 }
                             },
-                            .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
+                            .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
                             .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port => {},
                         }
                     },
                     .session_registered, .call_refused, .computer_added, .computer_state, .network_mode => {},
-                    .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
+                    .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
                     .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started => {},
                     .computer_epochs => {},
                 }

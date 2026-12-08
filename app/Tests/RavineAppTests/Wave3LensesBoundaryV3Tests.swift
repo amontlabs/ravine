@@ -277,7 +277,7 @@ import Testing
     }
 
     @Test func seenHostsLeaveOutWhatIsAllowedAndCountRefusals() {
-        let lists = HostLists(allowed: ["api.example.com"], seen: ["cdn.example", "api.example.com"], denied: ["evil.example"])
+        let lists = HostLists(allowed: ["api.example.com"], read: [], seen: ["cdn.example", "api.example.com"], denied: ["evil.example"])
         let lines = [
             reached(1, "api.example.com:443", out: 1),
             reached(2, "pypi.org:443", out: 1),

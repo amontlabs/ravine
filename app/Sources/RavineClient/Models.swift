@@ -83,6 +83,8 @@ public enum OperationKind: String, Codable, Sendable, CaseIterable {
     case setMode = "set_mode"
     case allowHost = "allow_host"
     case revokeHost = "revoke_host"
+    case readHost = "read_host"
+    case unreadHost = "unread_host"
     case attachSecret = "attach_secret"
     case detachSecret = "detach_secret"
     case deleteSecret = "delete_secret"
@@ -130,11 +132,15 @@ public struct ComputerRow: Hashable, Sendable, Decodable {
     public let parentCheckpoint: UInt64?
     /// The operation that holds this computer, if any.
     public let op: UInt64?
+    /// The hosts it may reach in limited mode.
     public let hosts: [String]
+    /// The hosts whose encrypted traffic the boundary ends and reads, in every mode. Reading is
+    /// apart from allowing: in limited mode a read host is reached only if it is in `hosts` too.
+    public let readHosts: [String]
 }
 
 extension ComputerRow {
-    private enum Keys: String, CodingKey { case id, name, state, networkMode, lastCheckpoint, op, hosts }
+    private enum Keys: String, CodingKey { case id, name, state, networkMode, lastCheckpoint, op, hosts, readHosts }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -148,6 +154,7 @@ extension ComputerRow {
         parentCheckpoint = parent.checkpoint
         op = try c.decodeIfPresent(UInt64.self, forKey: .op)
         hosts = try c.decode([String].self, forKey: .hosts)
+        readHosts = try c.decode([String].self, forKey: .readHosts)
     }
 }
 
@@ -290,6 +297,8 @@ public struct SshInfo: Hashable, Sendable, Decodable {
 
 public struct HostLists: Hashable, Sendable, Decodable {
     public let allowed: [String]
+    /// The hosts marked read.
+    public let read: [String]
     public let seen: [String]
     public let denied: [String]
 }
@@ -412,7 +421,7 @@ public enum ExportOutput: Hashable, Sendable {
     case written(path: String)
 
     /// Reads the answer of an export. Without a destination the answer is the export's own
-    /// text; with one it is `{"v":3,"kind":"written","data":"<path>"}`.
+    /// text; with one it is `{"v":4,"kind":"written","data":"<path>"}`.
     static func decode(_ data: Data, wroteToPath: Bool) throws(RavineError) -> ExportOutput {
         if !wroteToPath {
             guard let text = String(data: data, encoding: .utf8) else {

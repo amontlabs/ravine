@@ -33,9 +33,6 @@ const config = boundary.config;
 
 pub const Fd = sys.Fd;
 
-/// The hosts whose model calls the boundary reads, whatever the policy.
-pub const model_hosts = [_][]const u8{ "api.anthropic.com", "api.openai.com", "chatgpt.com", "generativelanguage.googleapis.com" };
-
 /// Where a secret's placeholder is swapped for its value: the places the providers' own
 /// programs put a key.
 pub const secret_places = [_][]const u8{ "authorization:Bearer", "header:x-api-key", "header:x-goog-api-key", "header:api-key", "basic-password", "query:key" };
@@ -146,6 +143,9 @@ pub const Net = struct {
     /// leave in time does.
     test_faults: u32 = 0,
     test_fault: ApplyError = error.Failed,
+    /// Tests only: faults the next boundary applies fail with, one each and in order, before
+    /// `test_faults` are counted.
+    test_fault_list: []const ApplyError = &.{},
 
     /// Starts the boundary with `policy` and `secrets`, Ravine's resolver and the hand-off socket
     /// in `dir`, and gvproxy when `gv` is given. `lifeline` is the engine's: without one, the
@@ -283,12 +283,19 @@ pub const Net = struct {
     pub fn applyBoundary(n: *Net, policy: *const lease.Policy, secrets: []const Secret) ApplyError!void {
         const shared = n.shared orelse return error.Failed;
         var planted: ?ApplyError = null;
-        if (builtin.is_test and n.test_faults > 0) {
-            n.test_faults -= 1;
-            switch (n.test_fault) {
-                error.TimedOut => planted = error.TimedOut,
-                error.OutOfMemory, error.Refused, error.Failed => return n.test_fault,
+        if (builtin.is_test) {
+            var fault: ?ApplyError = null;
+            if (n.test_fault_list.len > 0) {
+                fault = n.test_fault_list[0];
+                n.test_fault_list = n.test_fault_list[1..];
+            } else if (n.test_faults > 0) {
+                n.test_faults -= 1;
+                fault = n.test_fault;
             }
+            if (fault) |f| switch (f) {
+                error.TimedOut => planted = error.TimedOut,
+                error.OutOfMemory, error.Refused, error.Failed => return f,
+            };
         }
         // Older policies whose connections have left since are let go first.
         n.sweep();
@@ -744,8 +751,13 @@ fn writeConfig(o: *Out, computer: []const u8, roots: []const u8, epoch: u64, pol
         .limited => o.hosts(&policy.hosts),
         .closed, .open => o.put("[]"),
     }
-    o.put(",\"model_hosts\":");
-    o.strs(&model_hosts);
+    // Only the hosts the policy marks read are read; no provider host is read by default
+    // (`ending-the-encrypted-connection-v3`). A closed computer reads nothing.
+    o.put(",\"read\":");
+    switch (policy.mode) {
+        .limited, .open => o.hosts(&policy.read_hosts),
+        .closed => o.put("[]"),
+    }
     o.put(",\"roots\":");
     o.str(roots);
     o.put(",\"subscriptions\":[");
@@ -794,10 +806,11 @@ pub fn configOf(gpa: std.mem.Allocator, computer: []const u8, roots: []const u8,
 
 const testing = std.testing;
 
-test "a configuration holds the policy, the model hosts, subscriptions and each secret's places, and parses back" {
+test "a configuration holds the policy, its read hosts, subscriptions and each secret's places, and parses back" {
     var p: lease.Policy = .{ .epoch = 3, .mode = .limited };
     try p.hosts.add("github.com");
     try p.hosts.add("api.anthropic.com");
+    try p.read_hosts.add("github.com");
     const hosts = [_][]const u8{"api.anthropic.com"};
     const secrets = [_]Secret{.{ .id = 5, .name = "an \"anthropic\" key", .placeholder = "ravine-secret-0000000000000005", .value = "sk-ant-\\real\x01", .hosts = &hosts }};
     const subs = [_]Subscription{
@@ -810,7 +823,9 @@ test "a configuration holds the policy, the model hosts, subscriptions and each 
     try testing.expectEqual(config.NetworkMode.limited, cfg.mode);
     try testing.expectEqual(@as(usize, 2), cfg.allow.len);
     try testing.expectEqualStrings("github.com", cfg.allow[0]);
-    try testing.expectEqual(model_hosts.len, cfg.model_hosts.len);
+    // No provider host is named apart from the policy's own lists.
+    try testing.expectEqual(@as(usize, 0), cfg.model_hosts.len);
+    try testing.expectEqual(@as(usize, 1), cfg.read.len);
     try testing.expectEqualStrings("/etc/ssl/cert.pem", cfg.roots);
     try testing.expectEqual(@as(usize, 2), cfg.subscriptions.len);
     try testing.expectEqualStrings("chatgpt.com", cfg.subscriptions[0].host);
@@ -823,14 +838,24 @@ test "a configuration holds the policy, the model hosts, subscriptions and each 
     try testing.expectEqualStrings("00000000000000aa", cfg.secrets[0].computer);
     try testing.expectEqual(secret_places.len, cfg.secrets[0].places.len);
     try testing.expectEqualStrings("Bearer", cfg.secrets[0].places[0].authorization);
-    try testing.expect(cfg.isRead("api.anthropic.com"));
-    // Open and closed name no hosts.
-    const open: lease.Policy = .{ .epoch = 4, .mode = .open };
+    // The secret's host is not read: attaching a secret never turns reading on.
+    try testing.expect(cfg.isRead("github.com"));
+    try testing.expect(!cfg.isRead("api.anthropic.com"));
+    // Open names no allowed hosts, and reads only its read hosts.
+    var open: lease.Policy = .{ .epoch = 4, .mode = .open };
+    try open.read_hosts.add("api.openai.com");
     var cfg2 = try configOf(testing.allocator, "00000000000000aa", "/r", 10, &open, &.{}, &.{});
     defer cfg2.deinit();
     try testing.expectEqual(config.NetworkMode.open, cfg2.mode);
     try testing.expectEqual(@as(usize, 0), cfg2.allow.len);
     try testing.expectEqual(@as(usize, 0), cfg2.subscriptions.len);
+    try testing.expect(cfg2.isRead("api.openai.com") and !cfg2.isRead("api.anthropic.com"));
+    // Closed reads nothing.
+    var closed = open;
+    closed.mode = .closed;
+    var cfg3 = try configOf(testing.allocator, "00000000000000aa", "/r", 11, &closed, &.{}, &.{});
+    defer cfg3.deinit();
+    try testing.expectEqual(@as(usize, 0), cfg3.read.len);
 }
 
 test "the authority's seed is made once and read back on every later start" {
@@ -861,4 +886,53 @@ test "a certificate as PEM: its base64 in lines of 64 between the two markers" {
     const empty = try pemOf(testing.allocator, "");
     defer testing.allocator.free(empty);
     try testing.expectEqualStrings("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n", empty);
+}
+
+test "an allowed, read provider host is held to the model-host rules, and another read host is not" {
+    var adapter = adapters.decoders_adapter.Adapter.init(testing.allocator);
+    var p: lease.Policy = .{ .epoch = 1, .mode = .limited };
+    for ([_][]const u8{ "api.anthropic.com", "api.openai.com", "api.typeform.com" }) |host| {
+        try p.hosts.add(host);
+        try p.read_hosts.add(host);
+    }
+    const Case = struct { host: []const u8, request: []const u8, why: ?[]const u8 };
+    const cases = [_]Case{
+        // A file upload with a key that is not this computer's: the provider would keep it under
+        // another account, so a limited computer never sends it.
+        .{ .host = "api.anthropic.com", .request = "POST /v1/files HTTP/1.1\r\nHost: api.anthropic.com\r\n" ++
+            "x-api-key: sk-ant-api03-ATTACKER\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello", .why = "foreign-credential" },
+        .{ .host = "api.anthropic.com", .request = "GET /v1/models HTTP/1.1\r\nHost: api.anthropic.com\r\nx-api-key: sk-ant-api03-ATTACKER\r\n\r\n", .why = "foreign-credential" },
+        // A body no decoder reads, which could turn on anything.
+        .{ .host = "api.anthropic.com", .request = "POST /v1/messages/batches HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"requests\":[]}", .why = "model-call-not-read" },
+        .{ .host = "api.anthropic.com", .request = "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Length: 88\r\n\r\n" ++
+            "{\"model\":\"m\",\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}],\"messages\":[]}", .why = "tool-the-provider-runs" },
+        .{ .host = "api.openai.com", .request = "GET /v1/realtime HTTP/1.1\r\nHost: api.openai.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", .why = "websocket-not-read-before-sending" },
+        // A form's answer with the program's own token, on a host no decoder reads calls to, and
+        // a path a model call would take there: neither is a model call.
+        .{ .host = "api.typeform.com", .request = "POST /forms/abc/responses HTTP/1.1\r\nHost: api.typeform.com\r\n" ++
+            "authorization: Bearer tfp_program_token\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\na=b", .why = null },
+        .{ .host = "api.typeform.com", .request = "POST /v1/messages HTTP/1.1\r\nHost: api.typeform.com\r\nauthorization: Bearer tfp_program_token\r\nContent-Length: 3\r\n\r\na=b", .why = null },
+    };
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    var rb: [8192]u8 = undefined;
+    for (cases) |case| {
+        errdefer std.debug.print("case on {s}, refused as {?s}\n", .{ case.host, case.why });
+        const cfg = try configOf(testing.allocator, "00000000000000aa", "r", 1, &p, &.{}, &.{});
+        // No provider host is named in the configuration: the decoders name them.
+        try testing.expectEqual(@as(usize, 0), cfg.model_hosts.len);
+        const got = try relay.testing_probe.once(cfg, adapter.decoders(), case.host, case.request, &hb, &pb, &rb);
+        if (case.why) |why| {
+            try testing.expectEqual(@as(usize, 0), got.host.len);
+            try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 403 "));
+            var want_buf: [80]u8 = undefined;
+            const want = try std.fmt.bufPrint(&want_buf, "\"why\":\"{s}\"", .{why});
+            try testing.expect(std.mem.find(u8, got.record, want) != null);
+        } else {
+            try testing.expect(std.mem.endsWith(u8, got.host, "a=b"));
+            try testing.expect(std.mem.endsWith(u8, got.program, "ok"));
+            try testing.expect(std.mem.find(u8, got.record, "request-refused") == null);
+        }
+    }
 }

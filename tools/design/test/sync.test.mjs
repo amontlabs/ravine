@@ -7,17 +7,18 @@ import { REPO_ROOT, buildOutputs, syncDesign } from '../sync.mjs';
 
 function copyDesignInto(tmpDir) {
   fs.mkdirSync(path.join(tmpDir, 'design'), { recursive: true });
-  for (const name of ['tokens.json', 'geometry.json', 'copy.json']) {
+  for (const name of ['tokens.json', 'geometry.json', 'copy.json', 'fixtures/scenarios.json']) {
+    fs.mkdirSync(path.dirname(path.join(tmpDir, 'design', name)), { recursive: true });
     fs.copyFileSync(path.join(REPO_ROOT, 'design', name), path.join(tmpDir, 'design', name));
   }
 }
 
-test('syncDesign writes all 4 generated outputs and passes --check', () => {
+test('syncDesign writes all 5 generated outputs and passes --check', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ravine-design-sync-'));
   try {
     copyDesignInto(dir);
     const first = syncDesign({ root: dir, check: false });
-    assert.equal(first.drifted.length, 4);
+    assert.equal(first.drifted.length, 5);
 
     const verified = syncDesign({ root: dir, check: true });
     assert.deepEqual(verified.drifted, []);

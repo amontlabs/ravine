@@ -173,6 +173,16 @@ test "W4A-C1: a mutating call refused before it reaches the engine leaves its ou
                 return ravine.ravine_network_revoke_host(1, 1, str(&c1_host_too_long), out);
             }
         }.f },
+        .{ .what = "read_host, a host too long", .call = struct {
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
+                return ravine.ravine_network_read_host(1, 1, str(&c1_host_too_long), out);
+            }
+        }.f },
+        .{ .what = "unread_host, a host too long", .call = struct {
+            fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
+                return ravine.ravine_network_unread_host(1, 1, str(&c1_host_too_long), out);
+            }
+        }.f },
         .{ .what = "secrets_add, a name too long", .call = struct {
             fn f(out: *ravine.RavineAccepted) ravine.RavineStatus {
                 var v = "value".*;
@@ -256,7 +266,7 @@ test "every handle is checked on every call, and every buffer is freed once" {
     try expectOk(ravine.ravine_client_open(str(tmp.path()), &handle));
     var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
     try expectOk(ravine.ravine_engine_status(handle, &out));
-    try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"version\":3") != null);
+    try testing.expect(std.mem.indexOf(u8, bufText(&out), std.fmt.comptimePrint("\"version\":{d}", .{api.version})) != null);
 
     // A copy of a buffer freed already is refused, and so is the same struct freed twice.
     const copy = out;
@@ -2132,18 +2142,19 @@ test "W2B-5: a call woken by ravine_client_deinit returns a status whose message
 
 /// Every function the library exports, as the header declares them.
 const exported = [_][]const u8{
-    "ravine_client_init",         "ravine_client_deinit",        "ravine_buf_free",         "ravine_client_open",
-    "ravine_client_close",        "ravine_engine_status",        "ravine_engine_snapshot",  "ravine_engine_follow",
-    "ravine_engine_stop",         "ravine_computers_setup",      "ravine_computers_list",   "ravine_computers_get",
-    "ravine_computers_start",     "ravine_computers_stop",       "ravine_computers_pause",  "ravine_computers_resume",
-    "ravine_computers_drop",      "ravine_computers_ssh_info",   "ravine_network_set_mode", "ravine_network_allow_host",
-    "ravine_network_revoke_host", "ravine_network_list_hosts",   "ravine_secrets_add",      "ravine_secrets_list",
-    "ravine_secrets_attach",      "ravine_secrets_detach",       "ravine_secrets_delete",   "ravine_checkpoints_create",
-    "ravine_checkpoints_list",    "ravine_checkpoints_restore",  "ravine_checkpoints_fork", "ravine_checkpoints_diff",
-    "ravine_links_list_pending",  "ravine_links_approve",        "ravine_links_deny",       "ravine_ports_list",
-    "ravine_ports_open",          "ravine_ports_close",          "ravine_record_query",     "ravine_record_query_pages",
-    "ravine_record_head",         "ravine_record_verify",        "ravine_record_opinions",  "ravine_receipts_list",
-    "ravine_receipts_get",        "ravine_receipts_get_between", "ravine_receipts_export",  "ravine_receipts_export_between",
+    "ravine_client_init",         "ravine_client_deinit",           "ravine_buf_free",            "ravine_client_open",
+    "ravine_client_close",        "ravine_engine_status",           "ravine_engine_snapshot",     "ravine_engine_follow",
+    "ravine_engine_stop",         "ravine_computers_setup",         "ravine_computers_list",      "ravine_computers_get",
+    "ravine_computers_start",     "ravine_computers_stop",          "ravine_computers_pause",     "ravine_computers_resume",
+    "ravine_computers_drop",      "ravine_computers_ssh_info",      "ravine_network_set_mode",    "ravine_network_allow_host",
+    "ravine_network_revoke_host", "ravine_network_read_host",       "ravine_network_unread_host", "ravine_network_list_hosts",
+    "ravine_secrets_add",         "ravine_secrets_list",            "ravine_secrets_attach",      "ravine_secrets_detach",
+    "ravine_secrets_delete",      "ravine_checkpoints_create",      "ravine_checkpoints_list",    "ravine_checkpoints_restore",
+    "ravine_checkpoints_fork",    "ravine_checkpoints_diff",        "ravine_links_list_pending",  "ravine_links_approve",
+    "ravine_links_deny",          "ravine_ports_list",              "ravine_ports_open",          "ravine_ports_close",
+    "ravine_record_query",        "ravine_record_query_pages",      "ravine_record_head",         "ravine_record_verify",
+    "ravine_record_opinions",     "ravine_receipts_list",           "ravine_receipts_get",        "ravine_receipts_get_between",
+    "ravine_receipts_export",     "ravine_receipts_export_between",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2168,7 +2179,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 48), exported.len);
+    try testing.expectEqual(@as(usize, 50), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -2420,7 +2431,7 @@ fn everyFunction() !void {
     {
         const status = try takeText(lib("ravine_engine_status")(a, &out), &out);
         defer gpa.free(status);
-        try expectHolds(status, "\"v\":3,\"version\":3,");
+        try expectHolds(status, "\"v\":4,\"version\":4,");
         try expectHolds(status, "\"computers_count\":0");
         // App-managed-only stop is refused on this unmanaged engine, proving the call works
         // on both the main stack and a 512 KiB app thread stack without stopping the test engine.
@@ -2520,7 +2531,7 @@ fn everyFunction() !void {
     {
         const list = try takeText(lib("ravine_secrets_list")(a, &out), &out);
         defer gpa.free(list);
-        try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", list);
+        try testing.expectEqualStrings("{\"v\":4,\"rows\":[]}", list);
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_secret), lib("ravine_secrets_delete")(a, secret, &acc));
 
@@ -2618,7 +2629,7 @@ fn everyFunction() !void {
         try expectHolds(of_main, "\"guest_port\":50946,\"host_port\":50946,\"kind\":\"oneshot_callback\",\"state\":\"open\"");
         const of_fork = try takeText(lib("ravine_ports_list")(a, fork, &out), &out);
         defer gpa.free(of_fork);
-        try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", of_fork);
+        try testing.expectEqualStrings("{\"v\":4,\"rows\":[]}", of_fork);
         const of_all = try takeText(lib("ravine_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
         try testing.expectEqualStrings(of_main, of_all);
@@ -2629,7 +2640,7 @@ fn everyFunction() !void {
     {
         const of_all = try takeText(lib("ravine_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
-        try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", of_all);
+        try testing.expectEqualStrings("{\"v\":4,\"rows\":[]}", of_all);
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("ravine_ports_close")(a, callback_port, &acc));
 
@@ -2822,6 +2833,42 @@ fn everyFunction() !void {
     var first_buf: [32]u8 = undefined;
     try expectHolds(events.items, try std.fmt.bufPrint(&first_buf, "{{\"seq\":{d},", .{at + 1}));
     try expectHolds(events.items, "\"host\":\"crates.io\"");
+
+    // Reading a host is its own setting: the row and the host lists carry it, and turning it on
+    // and off each puts out its event.
+    try expectOk(lib("ravine_network_read_host")(a, main, str("crates.io"), &acc));
+    try support.waitIdle(data);
+    events.clearRetainingCapacity();
+    tries = 0;
+    while (std.mem.indexOf(u8, events.items, "\"kind\":\"host_read\"") == null) : (tries += 1) {
+        if (tries > 200) return error.Timeout;
+        try expectOk(lib("ravine_engine_follow")(a, 50, &follow));
+        defer _ = lib("ravine_buf_free")(&follow.events_json);
+        try events.appendSlice(gpa, bufText(&follow.events_json));
+    }
+    {
+        const lists = try takeText(lib("ravine_network_list_hosts")(a, main, &out), &out);
+        defer gpa.free(lists);
+        try expectHolds(lists, "\"read\":[\"crates.io\"]");
+        const whole = try takeText(lib("ravine_engine_snapshot")(a, &out), &out);
+        defer gpa.free(whole);
+        try expectHolds(whole, "\"hosts\":[\"crates.io\"],\"read_hosts\":[\"crates.io\"]");
+    }
+    try expectOk(lib("ravine_network_unread_host")(a, main, str("crates.io"), &acc));
+    try support.waitIdle(data);
+    events.clearRetainingCapacity();
+    tries = 0;
+    while (std.mem.indexOf(u8, events.items, "\"kind\":\"host_unread\"") == null) : (tries += 1) {
+        if (tries > 200) return error.Timeout;
+        try expectOk(lib("ravine_engine_follow")(a, 50, &follow));
+        defer _ = lib("ravine_buf_free")(&follow.events_json);
+        try events.appendSlice(gpa, bufText(&follow.events_json));
+    }
+    {
+        const lists = try takeText(lib("ravine_network_list_hosts")(a, main, &out), &out);
+        defer gpa.free(lists);
+        try expectHolds(lists, "\"read\":[]");
+    }
 
     try expectOk(lib("ravine_client_close")(a));
     open = false;

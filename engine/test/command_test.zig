@@ -155,7 +155,7 @@ fn runProgramWith(args: []const []const u8, how: Stdin) !Ran {
     return .{ .code = code, .out = out, .err = err };
 }
 
-/// The lines of `text`, each one JSON object of valid UTF-8 with the form's `"v":3`.
+/// The lines of `text`, each one JSON object of valid UTF-8 with the form's `"v":4`.
 fn jsonLines(arena: std.mem.Allocator, text: []const u8) ![]ObjectMap {
     return jsonLinesOf(arena, text, io.json.form_version);
 }
@@ -380,7 +380,13 @@ const Live = struct {
         const ran = try runIn(self.data, full.items, .{});
         defer ran.deinit();
         try ran.expectCode(0);
-        try testing.expectEqualStrings("", ran.err);
+        // `secrets attach` says on standard error what the secret's hosts still need, one JSON
+        // line each; every other action says nothing there when it succeeds.
+        if (std.mem.eql(u8, group, "secrets") and std.mem.eql(u8, name, "attach")) {
+            for (try jsonLines(self.arena, try self.arena.dupe(u8, ran.err))) |w| {
+                try testing.expect(w.get("warning").? == .string and w.get("message").? == .string);
+            }
+        } else try testing.expectEqualStrings("", ran.err);
         try self.manifest.expectLinesHold(group, name, ran.out);
         const record = std.mem.eql(u8, group, "record") and std.mem.eql(u8, name, "query");
         return jsonLinesOf(self.arena, try self.arena.dupe(u8, ran.out), if (record) 1 else io.json.form_version);
@@ -402,6 +408,19 @@ const Live = struct {
         defer ran.deinit();
         try ran.expectCode(0);
         return self.arena.dupe(u8, ran.out);
+    }
+
+    /// Runs `group name args...` as text, which must exit 0, and returns what it printed on its
+    /// standard output and error.
+    fn textErr(self: *const Live, group: []const u8, name: []const u8, args: []const []const u8) !struct { out: []const u8, err: []const u8 } {
+        var full: std.ArrayList([]const u8) = .empty;
+        defer full.deinit(gpa);
+        try full.appendSlice(gpa, &.{ group, name });
+        try full.appendSlice(gpa, args);
+        const ran = try runIn(self.data, full.items, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        return .{ .out = try self.arena.dupe(u8, ran.out), .err = try self.arena.dupe(u8, ran.err) };
     }
 
     /// Runs `group name args...` with and without `--json`: both are refused with `code`, exit
@@ -636,6 +655,69 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try testing.expectEqual(@as(usize, 1), secrets.len);
     try testing.expectEqual(main, secrets[0].get("attached_computers").?.array.items[0].integer);
     try expectLacks(try live.text("secrets", "list", &.{}), "tok_");
+    // Attaching turns on nothing it is not told to. As text it says what the secret's host still
+    // needs: on a closed computer, that nothing is sent at all.
+    _ = try live.one("secrets", "detach", &.{ secret, m });
+    try support.waitIdle(d);
+    const closed_attach = try live.textErr("secrets", "attach", &.{ secret, m, "GITHUB_TOKEN" });
+    try expectHolds(closed_attach.err, "network is closed");
+    try expectHolds(closed_attach.err, "network read-host");
+    try expectLacks(closed_attach.err, "allow-host");
+    try support.waitIdle(d);
+    _ = try live.one("secrets", "detach", &.{ secret, m });
+    _ = try live.one("network", "set_mode", &.{ m, "limited" });
+    try support.waitIdle(d);
+    const plain = try live.textErr("secrets", "attach", &.{ secret, m, "GITHUB_TOKEN" });
+    try expectHolds(plain.err, "does not allow api.github.com");
+    try expectHolds(plain.err, "ravine network read-host");
+    try support.waitIdle(d);
+    const untouched = try live.one("network", "list_hosts", &.{m});
+    try testing.expectEqual(@as(usize, 0), untouched.get("allowed").?.array.items.len);
+    try testing.expectEqual(@as(usize, 0), untouched.get("read").?.array.items.len);
+    _ = try live.one("secrets", "detach", &.{ secret, m });
+    try support.waitIdle(d);
+    // With --allow and --read, the host is allowed, then read, each in force before the attach.
+    const both = try live.lines("secrets", "attach", &.{ secret, m, "GITHUB_TOKEN", "--allow", "--read" });
+    try testing.expectEqual(@as(usize, 3), both.len);
+    try testing.expectEqualStrings("op", str(both[0], "kind"));
+    try testing.expectEqualStrings("op", str(both[1], "kind"));
+    try testing.expectEqualStrings("attachment", str(both[2], "kind"));
+    try support.waitIdle(d);
+    const opened = try live.one("network", "list_hosts", &.{m});
+    try testing.expectEqualStrings("api.github.com", opened.get("allowed").?.array.items[0].string);
+    try testing.expectEqualStrings("api.github.com", opened.get("read").?.array.items[0].string);
+    try expectHolds(try live.text("network", "list_hosts", &.{m}), "read");
+    // Reading is its own setting: read again changes nothing, unread leaves the host allowed.
+    try testing.expectEqualStrings("unchanged", str(try live.one("network", "read-host", &.{ m, "api.github.com" }), "kind"));
+    try testing.expectEqualStrings("op", str(try live.one("network", "unread-host", &.{ m, "api.github.com" }), "kind"));
+    try support.waitIdle(d);
+    const unread = try live.one("network", "list_hosts", &.{m});
+    try testing.expectEqual(@as(usize, 0), unread.get("read").?.array.items.len);
+    try testing.expectEqualStrings("api.github.com", unread.get("allowed").?.array.items[0].string);
+    try refusedUnsent(&live, "network", "read_host", &.{ m, "localhost" }, "localhost", .invalid_host);
+    // An attach the engine refuses turns nothing on: the same variable is taken on the computer.
+    _ = try live.one("network", "unread-host", &.{ m, "api.github.com" });
+    try support.waitIdle(d);
+    try live.refused("secrets", "attach", &.{ secret, m, "GITHUB_TOKEN", "--allow", "--read" }, .invalid_input);
+    try testing.expectEqual(@as(usize, 0), (try live.one("network", "list_hosts", &.{m})).get("read").?.array.items.len);
+    // With --json, what is still needed comes as JSON lines on standard error, stdout untouched.
+    _ = try live.one("secrets", "detach", &.{ secret, m });
+    try support.waitIdle(d);
+    _ = try live.one("network", "set_mode", &.{ m, "open" });
+    try support.waitIdle(d);
+    {
+        const ran = try runIn(d, &.{ "secrets", "attach", secret, m, "GITHUB_TOKEN", "--allow", "--json" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try testing.expectEqual(@as(usize, 1), (try jsonLines(arena_state.allocator(), try arena_state.allocator().dupe(u8, ran.out))).len);
+        try expectHolds(ran.err, "\"warning\":\"allow_not_limited\"");
+        try expectHolds(ran.err, "\"warning\":\"host_not_read\",\"computer\":");
+        try expectLacks(ran.err, "host_not_allowed");
+    }
+    try support.waitIdle(d);
+    _ = try live.one("network", "revoke_host", &.{ m, "api.github.com" });
+    _ = try live.one("network", "set_mode", &.{ m, "closed" });
+    try support.waitIdle(d);
     _ = try live.one("secrets", "detach", &.{ secret, m });
     try support.waitIdle(d);
     try live.refused("secrets", "detach", &.{ secret, m }, .invalid_input);
@@ -1225,7 +1307,7 @@ test "receipts export prints the bytes libravine_client hands the app" {
         const ran = try runIn(d, &.{ "receipts", "export", "2", "--format", "bundle", "--include-record", "--include-diffs", "--dest-path", cmd_dest, "--json" }, .{});
         defer ran.deinit();
         try ran.expectCode(0);
-        try expectHolds(ran.out, "{\"v\":3,\"kind\":\"written\",\"data\":\"");
+        try expectHolds(ran.out, "{\"v\":4,\"kind\":\"written\",\"data\":\"");
     }
     for ([_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" }) |file| {
         var a_buf: sys.PathBuf = undefined;
@@ -1333,7 +1415,7 @@ test "engine follow prints the whole state, each event, and a resync and the sta
     };
 
     // The whole state first, then the events of a change.
-    try lines.waitFor("{\"v\":3,\"kind\":\"state\",\"data\":{\"history\":", 10_000);
+    try lines.waitFor("{\"v\":4,\"kind\":\"state\",\"data\":{\"history\":", 10_000);
     {
         const ran = try runIn(d, &.{ "network", "allow_host", "1", "crates.io" }, .{});
         defer ran.deinit();
@@ -1345,7 +1427,7 @@ test "engine follow prints the whole state, each event, and a resync and the sta
     stopped = true;
     r = try support.Running.start(gpa, .{ .data = d, .driver = mock.driver() });
     stopped = false;
-    try lines.waitFor("{\"v\":3,\"kind\":\"resync\",\"data\":{\"history\":", 20_000);
+    try lines.waitFor("{\"v\":4,\"kind\":\"resync\",\"data\":{\"history\":", 20_000);
     const after_resync = std.mem.indexOf(u8, lines.got.items, "\"kind\":\"resync\"").?;
     try lines.waitForAfter(after_resync + 1, "\"kind\":\"state\"", 10_000);
     try testing.expect(std.mem.lastIndexOf(u8, lines.got.items, "\"kind\":\"state\"").? > after_resync);
@@ -1462,7 +1544,7 @@ test "a command line made from each action's schema reads, and one without a req
     // A group's schemas, and one action's.
     const group = try runArgs(&.{ "--schema", "network" }, .{});
     defer group.deinit();
-    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, group.out, "\n"));
+    try testing.expectEqual(@as(usize, 6), std.mem.count(u8, group.out, "\n"));
 
     // A bundle needs --dest-path: the schema says it as the parser holds to it.
     const exported = try runArgs(&.{ "--schema", "receipts", "export" }, .{});
@@ -1576,11 +1658,11 @@ test "every value of the protocol the command prints holds to the schema --llms 
 
     // Lines that do not hold are caught: the check catches what it is for.
     for ([_][]const u8{
-        "{\"v\":3,\"version\":3,\"history\":\"00\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1}",
-        "{\"v\":3,\"version\":3,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"asleep\",\"computers_count\":1}",
-        "{\"v\":3,\"version\":3,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\"}",
+        "{\"v\":4,\"version\":4,\"history\":\"00\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1}",
+        "{\"v\":4,\"version\":4,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"asleep\",\"computers_count\":1}",
+        "{\"v\":4,\"version\":4,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\"}",
         "{\"v\":1,\"version\":2,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1}",
-        "{\"v\":3,\"version\":3,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1,\"extra\":0}",
+        "{\"v\":4,\"version\":4,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1,\"extra\":0}",
     }) |bad| {
         const schema = (try manifest.action("engine", "status")).get("output").?.object.get("line").?;
         const line = try std.json.parseFromSlice(Value, gpa, bad, .{});

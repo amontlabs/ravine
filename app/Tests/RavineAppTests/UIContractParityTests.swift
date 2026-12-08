@@ -30,7 +30,7 @@ import Testing
     static func userActionSupport(_ kind: UserAction.Kind) -> EngineSupport {
         switch kind {
         case .setUpComputer, .start, .stop, .pause, .resume, .drop,
-             .setNetworkMode, .allowHost, .revokeHost,
+             .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
              .addSecret, .attachSecret, .detachSecret, .deleteSecret,
              .createCheckpoint, .restoreCheckpoint, .fork,
              .approveLink, .denyLink, .closePort:
@@ -56,7 +56,7 @@ import Testing
         }
         // Zero quarantined audit waivers remain (B2 + B13 closed).
         #expect(quarantined.isEmpty)
-        #expect(UserAction.Kind.allCases.count == 20)
+        #expect(UserAction.Kind.allCases.count == 22)
     }
 
     @Test func everyPortKindAndNetworkModeMatchesProtocolCodes() {

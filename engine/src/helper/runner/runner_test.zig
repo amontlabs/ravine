@@ -808,6 +808,8 @@ test "a secret attached reaches the boundary with its placeholder, and is wiped 
         try testing.expectEqualStrings("anthropic", cfg.secrets[0].name);
         try testing.expectEqual(@as(usize, 6), cfg.secrets[0].places.len);
         try testing.expect(cfg.hostGetsSecret("api.anthropic.com"));
+        // Attaching a secret never turns reading on for its host.
+        try testing.expect(!cfg.isRead("api.anthropic.com"));
     }
     // A placeholder the engine names is kept as given.
     try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 6, .hosts = &.{"api.openai.com"}, .value = "sk-proj-also-not-real", .placeholder = "sk-proj-PLACEHOLDER" } }));
@@ -1167,6 +1169,146 @@ test "a policy whose apply timed out is not applied: its retry applies again, an
     try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } }));
     try testing.expectEqual(@as(u64, 2), (try status(run.r)).policy_epoch);
     try testing.expectEqual(boundaryMode(.closed), run.r.net.shared.?.policies.current.cfg.mode);
+    try run.stop();
+}
+
+test "a read-host widening whose apply timed out is rolled back: nothing is read, and the network stays up" {
+    if (!is_darwin) return;
+    var w = try World.make(1, try limited(1, &.{"api.example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const first = gvproxyOtherThan(run.r, null) orelse return error.TestUnexpectedResult;
+    const widening: control.Command = .{ .apply_policy = .{ .epoch = 2, .mode = .limited, .hosts = &.{"api.example.com"}, .read_hosts = &.{"api.example.com"}, .narrowing = false } };
+    // The widening times out; the boundary takes the policy in force back.
+    run.r.net.test_fault = error.TimedOut;
+    run.r.net.test_faults = 1;
+    try expectErr(.failed, try ask(run.r, widening));
+    try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
+    try testing.expectEqual(@as(usize, 0), run.r.net.shared.?.policies.current.cfg.read.len);
+    try testing.expectEqual(@as(u8, 0), run.r.helper.applied.read_hosts.len);
+    try testing.expectEqual(@as(u8, 0), run.r.net.in_force.read_hosts.len);
+    // gvproxy was not cut: what the computer reached before, it still reaches.
+    try testing.expectEqual(first, gvproxyOtherThan(run.r, null).?);
+    // Its retry applies it.
+    try expectOk(try ask(run.r, widening));
+    try testing.expectEqual(@as(u64, 2), (try status(run.r)).policy_epoch);
+    try testing.expectEqual(@as(usize, 1), run.r.net.shared.?.policies.current.cfg.read.len);
+    try testing.expectEqual(first, gvproxyOtherThan(run.r, null).?);
+    // A widening whose rollback fails too ends the network: reading could not be taken back.
+    const wider: control.Command = .{ .apply_policy = .{ .epoch = 3, .mode = .limited, .hosts = &.{ "api.example.com", "api.other.com" }, .read_hosts = &.{ "api.example.com", "api.other.com" }, .narrowing = false } };
+    run.r.net.test_fault = error.TimedOut;
+    run.r.net.test_faults = 2;
+    try expectErr(.failed, try ask(run.r, wider));
+    try testing.expectEqual(@as(u64, 2), (try status(run.r)).policy_epoch);
+    try testing.expect(processGone(first));
+    try run.stop();
+}
+
+/// Whether the boundary's configuration in force reads `host`, and whether it lets it through.
+fn boundaryReads(r: *managed.Runner, host: []const u8) !struct { read: bool, allowed: bool } {
+    r.mutex.lock();
+    defer r.mutex.unlock();
+    const shared = r.net.shared orelse return error.TestUnexpectedResult;
+    const cfg = &shared.policies.current.cfg;
+    return .{ .read = cfg.isRead(host), .allowed = @import("boundary").config.Config.inList(cfg.allow, host) };
+}
+
+fn gvproxyRunningNow(r: *managed.Runner) bool {
+    r.mutex.lock();
+    defer r.mutex.unlock();
+    return r.net.gvproxyRunning();
+}
+
+test "a widening whose rollback fails before it is in force never comes back with gvproxy: the boundary takes the policy applied first, or gvproxy stays down" {
+    if (!is_darwin) return;
+    var w = try World.make(1, try limited(1, &.{"api.example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const wider: control.Command = .{ .apply_policy = .{ .epoch = 2, .mode = .limited, .hosts = &.{ "api.example.com", "api.other.com" }, .read_hosts = &.{"api.other.com"}, .narrowing = false } };
+    for ([_]bool{ true, false }) |lease_readable| {
+        const first = gvproxyOtherThan(run.r, null) orelse return error.TestUnexpectedResult;
+        var lb: sys.PathBuf = undefined;
+        const lease_path = try sys.pathZ(&lb, "{s}/{s}", .{ w.dir(), lease.file_name });
+        if (!lease_readable) try sys.unlink(lease_path);
+        // The widening is put in force and times out; its rollback fails before the policy
+        // applied is in force again; then the boundary refuses every apply for a while.
+        run.r.mutex.lock();
+        run.r.net.test_fault_list = &.{ error.TimedOut, error.Failed };
+        run.r.net.test_fault = error.Failed;
+        run.r.net.test_faults = 1_000_000;
+        run.r.mutex.unlock();
+        try expectErr(.failed, try ask(run.r, wider));
+        try testing.expect(processGone(first));
+        // The boundary still holds the failed widening: gvproxy does not start on it.
+        sys.sleepMs(300);
+        try testing.expect(!gvproxyRunningNow(run.r));
+        try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
+        // Once the boundary takes the policy applied back, gvproxy starts again on it.
+        run.r.mutex.lock();
+        run.r.net.test_faults = 0;
+        run.r.mutex.unlock();
+        _ = gvproxyOtherThan(run.r, first) orelse return error.TestUnexpectedResult;
+        const other = try boundaryReads(run.r, "api.other.com");
+        try testing.expect(!other.read);
+        try testing.expect(!other.allowed);
+        try testing.expect((try boundaryReads(run.r, "api.example.com")).allowed);
+        try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
+        run.r.mutex.lock();
+        const in_force = run.r.net.in_force;
+        run.r.mutex.unlock();
+        try testing.expectEqual(@as(u64, 1), in_force.epoch);
+        if (!lease_readable) try w.setLease(1, try limited(1, &.{"api.example.com"}));
+    }
+    try run.stop();
+}
+
+test "an apply at the epoch applied with another payload is no no-op: a widening is answered failed with nothing read, a narrowing never ends wider than either" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .limited });
+    defer w.remove();
+    try w.setLease(1, blk: {
+        var p = try limited(4, &.{ "api.example.com", "api.keep.com" });
+        try p.read_hosts.add("api.keep.com");
+        break :blk p;
+    });
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    try testing.expectEqual(@as(u64, 4), (try status(run.r)).policy_epoch);
+    // The same payload at the same epoch: a repeat, answered ok.
+    try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 4, .mode = .limited, .hosts = &.{ "api.keep.com", "api.example.com" }, .read_hosts = &.{"api.keep.com"}, .narrowing = false } }));
+    // A widening at the epoch applied that reads a host more: never an ok with the host unread.
+    const read_a: control.Command = .{ .apply_policy = .{ .epoch = 4, .mode = .limited, .hosts = &.{ "api.example.com", "api.keep.com" }, .read_hosts = &.{ "api.keep.com", "api.example.com" }, .narrowing = false } };
+    const reply = try ask(run.r, read_a);
+    const now = try boundaryReads(run.r, "api.example.com");
+    switch (reply) {
+        .ok => try testing.expect(now.read),
+        else => {
+            try expectErr(.failed, reply);
+            try testing.expect(!now.read);
+            try testing.expect(!run.r.helper.applied.read_hosts.contains("api.example.com"));
+        },
+    }
+    // A widening older than the epoch applied is never answered ok.
+    try expectErr(.failed, try ask(run.r, .{ .apply_policy = .{ .epoch = 3, .mode = .open, .read_hosts = &.{"api.example.com"}, .narrowing = false } }));
+    try testing.expect(!(try boundaryReads(run.r, "api.example.com")).read);
+    // A narrowing at the epoch applied that also adds a host: the boundary ends with neither
+    // what it took away nor what it added, and the answer is no ok.
+    try expectErr(.failed, try ask(run.r, .{ .apply_policy = .{ .epoch = 4, .mode = .limited, .hosts = &.{ "api.example.com", "api.new.com" } } }));
+    try testing.expect(!(try boundaryReads(run.r, "api.keep.com")).allowed);
+    try testing.expect(!(try boundaryReads(run.r, "api.keep.com")).read);
+    try testing.expect(!(try boundaryReads(run.r, "api.new.com")).allowed);
+    try testing.expect((try boundaryReads(run.r, "api.example.com")).allowed);
+    try testing.expect(!run.r.helper.applied.hosts.contains("api.new.com"));
+    try testing.expect(!run.r.helper.applied.hosts.contains("api.keep.com"));
+    // A narrowing at the epoch applied that only takes away: applied, and answered ok.
+    try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 4, .mode = .closed } }));
+    try testing.expectEqual(boundaryMode(.closed), run.r.net.shared.?.policies.current.cfg.mode);
+    try testing.expectEqual(lease.Mode.closed, run.r.helper.applied.mode);
+    try testing.expectEqual(@as(u64, 4), (try status(run.r)).policy_epoch);
     try run.stop();
 }
 

@@ -25,6 +25,8 @@ struct EngineLauncherTests {
         func networkSetMode(computer: UInt64, mode: NetworkMode) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
         func networkAllowHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
         func networkRevokeHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
+        func networkReadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
+        func networkUnreadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
         func networkListHosts(computer: UInt64) throws(RavineError) -> HostLists { throw .failed(.notSupportedInMvp, message: "stub") }
         func secretsAdd(name: String, allowedHosts: [String], value: SecretBytes) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
         func secretsList() throws(RavineError) -> [SecretSummary] { [] }

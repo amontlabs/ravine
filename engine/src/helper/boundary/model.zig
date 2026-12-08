@@ -112,6 +112,10 @@ pub const Decoders = struct {
         /// one from it, such as the account of a subscription sign-in's token: rotating tokens
         /// of one account give the same answer. Null when no account can be read.
         accountOf: *const fn (ptr: *anyopaque, host: []const u8, credential: []const u8) ?[]const u8,
+        /// Whether `host` is a provider's model host, whose requests the boundary reads as model
+        /// calls once the host is allowed and marked read. It never makes a host reachable or
+        /// read: the policy's lists alone do.
+        isModelHost: *const fn (ptr: *anyopaque, host: []const u8) bool,
     };
 
     pub fn route(d: Decoders, path: []const u8) ?Route {
@@ -122,6 +126,9 @@ pub const Decoders = struct {
     }
     pub fn accountOf(d: Decoders, host: []const u8, credential: []const u8) ?[]const u8 {
         return d.vtable.accountOf(d.ptr, host, credential);
+    }
+    pub fn isModelHost(d: Decoders, host: []const u8) bool {
+        return d.vtable.isModelHost(d.ptr, host);
     }
 };
 

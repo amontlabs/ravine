@@ -1,7 +1,7 @@
 {
   "meta": {
     "description": "Canonical scenarios shared by the HTML workbench and Swift UI tests.",
-    "date": "2026-12-07"
+    "date": "2026-12-08"
   },
   "scenarios": [
     {
@@ -41,11 +41,28 @@
       "computer": "fix-auth",
       "networkMode": "limited",
       "allowedHosts": ["api.anthropic.com", "index.crates.io", "static.crates.io", "github.com"],
+      "readHosts": ["api.anthropic.com", "github.com"],
       "ports": [{ "port": 3000, "to": "localhost:3000", "kind": "forward" }],
       "secrets": [
         { "id": "uxynnq", "name": "github", "hosts": ["github.com", "api.github.com"], "attached": [{ "computer": "fix-auth", "envVar": "GITHUB_TOKEN" }] },
         { "id": "17a74d", "name": "anthropic", "hosts": ["api.anthropic.com"], "attached": [{ "computer": "dev-box", "envVar": "ANTHROPIC_API_KEY" }, { "computer": "fix-auth", "envVar": "ANTHROPIC_API_KEY" }, { "computer": "try-bun", "envVar": "ANTHROPIC_API_KEY" }] },
         { "id": "1r4sem", "name": "stripe", "hosts": ["api.stripe.com"], "attached": [] }
+      ]
+    },
+    {
+      "id": "hosts-and-reading",
+      "name": "Hosts & Reading",
+      "description": "One host list per computer. Reading is off unless a host is marked read, in every mode; in limited a read host still needs to be allowed, and a closed computer reads no host, even one marked read.",
+      "computers": [
+        { "computer": "dev-box", "networkMode": "limited", "allowedHosts": ["api.anthropic.com", "index.crates.io", "static.crates.io"], "readHosts": ["api.anthropic.com"] },
+        { "computer": "try-bun", "networkMode": "open", "allowedHosts": [], "readHosts": [] },
+        { "computer": "scratch", "networkMode": "closed", "allowedHosts": [], "readHosts": ["pypi.org"] },
+        { "computer": "fix-auth", "networkMode": "limited", "allowedHosts": ["api.anthropic.com", "index.crates.io", "static.crates.io", "github.com"], "readHosts": ["api.anthropic.com", "github.com", "api.github.com"] }
+      ],
+      "attach": [
+        { "secret": "stripe", "computer": "dev-box", "needsRead": ["api.stripe.com"], "needsAllow": ["api.stripe.com"], "closed": false },
+        { "secret": "github", "computer": "try-bun", "needsRead": ["github.com", "api.github.com"], "needsAllow": [], "closed": false },
+        { "secret": "anthropic", "computer": "scratch", "needsRead": ["api.anthropic.com"], "needsAllow": [], "closed": true }
       ]
     },
     {

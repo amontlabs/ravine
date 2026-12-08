@@ -476,6 +476,8 @@ private struct HistoryRevertControl: View {
             let title: String = switch revert.call {
             case .restoreCheckpoint(_, let cp): "Restore #\(cp)…"
             case .revokeHost: "Revoke"
+            case .readHost: "Turn reading on"
+            case .unreadHost: "Turn reading off"
             case .setNetworkMode(_, let mode): "Set back to \(mode.rawValue)"
             case .detachSecret: "Detach"
             }

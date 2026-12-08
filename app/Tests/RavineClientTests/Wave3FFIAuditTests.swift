@@ -5,6 +5,10 @@ import Testing
 
 @testable import RavineClient
 
+/// The protocol version the engine and this library speak (`RAVINE_PROTOCOL_VERSION`): a
+/// hostile engine answers in it, so that what it gets wrong is not its version.
+private let protocolVersion: UInt16 = 4
+
 // ---------------------------------------------------------------------------------------------
 // A hostile engine: a Unix socket of this process that speaks protocol 2's framing and answers
 // what a test scripts, broken frames included
@@ -41,7 +45,7 @@ enum HostileWire {
     }
 
     static func header(
-        kind: UInt16, size: UInt32, crc: UInt32, session: UInt64 = 0, number: UInt64 = 0, version: UInt16 = 3,
+        kind: UInt16, size: UInt32, crc: UInt32, session: UInt64 = 0, number: UInt64 = 0, version: UInt16 = protocolVersion,
         magic: [UInt8] = Array("RAVN".utf8)
     ) -> [UInt8] {
         var h = magic + le(version) + le(kind) + le(size) + le(crc) + le(session) + le(number)
@@ -56,7 +60,7 @@ enum HostileWire {
     /// `Welcome`: version, history (u128), last event (u64), and the 32-byte nonce every later
     /// message of the connection echoes.
     static func welcomeBody(history: UInt64 = 0xA11CE, lastEvent: UInt64 = 0) -> [UInt8] {
-        le(UInt16(3)) + le(history) + le(UInt64(0x5EED)) + le(lastEvent) + [UInt8](repeating: 0x5A, count: 32)
+        le(protocolVersion) + le(history) + le(UInt64(0x5EED)) + le(lastEvent) + [UInt8](repeating: 0x5A, count: 32)
     }
 
     /// `StateChunk`: history, event number, index, count, then the chunk's text (u16 length).

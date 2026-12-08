@@ -144,6 +144,7 @@ const World = struct {
             .parent_checkpoint = null,
             .op = null,
             .hosts = .{},
+            .read_hosts = .{},
             .helper_gen = gen,
             .policy_epoch = 1,
             .acked_epoch = 1,
@@ -901,9 +902,41 @@ test "a policy reaches the lease and the running helper; a stopped computer's le
     const l2 = try b.leaseOf(2);
     try testing.expect(l2.policy.allows("anything.example.com"));
     try testing.expectEqual(@as(u64, 2), l2.policy.epoch);
-    // An older policy never takes the place of a newer one in a lease.
-    try testing.expectEqual(ok, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(2), .mode = .closed }, .epoch = 1 } }));
+    // An older policy never takes the place of a newer one in a lease, and a widening a newer
+    // policy passed is never told applied.
+    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(2), .mode = .closed }, .epoch = 1 } }));
     try testing.expect((try b.leaseOf(2)).policy.allows("anything.example.com"));
+}
+
+test "a widening the running helper does not apply leaves the lease as it was, and one a newer policy passed fails" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    b.computerRow(0).state = .starting;
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    const host = try api.Host.init("api.anthropic.com");
+    // Refused by the helper: a gvproxy started again from the lease would read the host all the
+    // same, were it written first.
+    f.apply_reply = .{ .err = .{ .code = .failed } };
+    try testing.expectEqual(failed, try b.run(.{ .read_host = .{ .change = .{ .computer = cid(1), .host = host }, .epoch = 2 } }));
+    const kept = try b.leaseOf(1);
+    try testing.expectEqual(@as(u64, 1), kept.policy.epoch);
+    try testing.expect(!kept.policy.read_hosts.contains("api.anthropic.com"));
+    // Applied: the lease holds it once the helper does.
+    f.apply_reply = .ok;
+    try testing.expectEqual(ok, try b.run(.{ .read_host = .{ .change = .{ .computer = cid(1), .host = host }, .epoch = 3 } }));
+    const read = try b.leaseOf(1);
+    try testing.expectEqual(@as(u64, 3), read.policy.epoch);
+    try testing.expect(read.policy.read_hosts.contains("api.anthropic.com"));
+    try testing.expect(f.policy.?.read_hosts.contains("api.anthropic.com"));
+    // A widening older than the policy the lease holds: a newer one, a narrowing among them,
+    // was applied after it was asked, so it is not told applied.
+    try testing.expectEqual(failed, try b.run(.{ .allow_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 2 } }));
+    try testing.expect(!(try b.leaseOf(1)).policy.allows("pypi.org"));
 }
 
 test "a secret is attached, detached and deleted on every holder, and a holder that fails the wipe fails the delete" {
@@ -1653,6 +1686,242 @@ test "B12: writeSsh checks user_ssh_config for AliasCollision before overwriting
     b.driver.config.user_ssh_config = user_cfg;
     try b.setUp(1, "main", .limited);
     try testing.expect(b.driver.ssh_failures.load(.acquire) > 0);
+}
+
+test "a widening and a narrowing asked after it end without the widening in the lease and the helper, in either order" {
+    for ([_]bool{ true, false }) |widening_first| {
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        b.computerRow(0).state = .starting;
+        try b.computerRow(0).hosts.append(try api.Host.init("crates.io"));
+        try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+        // The read (2) is under way when the revoke (3) is asked: the revoke's policy is built
+        // from the hosts the computer has, without the host being read.
+        const read: core.Effect = .{ .read_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 2 } };
+        const revoke: core.Effect = .{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("crates.io") }, .epoch = 3, .narrowing = true } };
+        b.computerRow(0).hosts.len = 0;
+        if (widening_first) {
+            try testing.expectEqual(ok, try b.run(read));
+            try testing.expectEqual(ok, try b.run(revoke));
+        } else {
+            try testing.expectEqual(ok, try b.run(revoke));
+            try testing.expectEqual(failed, try b.run(read));
+        }
+        // The core takes neither in (`ComputerMark.last_narrowing`); the lease and the helper agree.
+        const l = try b.leaseOf(1);
+        try testing.expectEqual(@as(u64, 3), l.policy.epoch);
+        try testing.expect(!l.policy.read_hosts.contains("pypi.org"));
+        try testing.expect(!l.policy.allows("crates.io"));
+        try testing.expectEqual(@as(u64, 3), f.policy.?.epoch);
+        try testing.expect(!f.policy.?.read_hosts.contains("pypi.org"));
+    }
+}
+
+test "a widening and a detach asked after it both hold in the lease and the helper, in either order, as in the row" {
+    for ([_]bool{ true, false }) |widening_first| {
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        b.computerRow(0).state = .starting;
+        try b.world.attach(9, 1);
+        try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+        try testing.expect((try b.leaseOf(1)).attaches(9));
+        // The read (2) is under way when the detach (3) is asked, which leaves the policy as it is.
+        b.world.state.attachments.len = 0;
+        const read: core.Effect = .{ .read_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 2 } };
+        const detach: core.Effect = .{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 3, .narrowing = true } };
+        if (widening_first) {
+            try testing.expectEqual(ok, try b.run(read));
+            try testing.expectEqual(ok, try b.run(detach));
+        } else {
+            try testing.expectEqual(ok, try b.run(detach));
+            try testing.expectEqual(ok, try b.run(read));
+        }
+        // The core takes the read in: the row reads the host, as the lease and the helper do.
+        const l = try b.leaseOf(1);
+        try testing.expect(!l.attaches(9));
+        try testing.expectEqual(@as(u64, 2), l.policy.epoch);
+        try testing.expect(l.policy.read_hosts.contains("pypi.org"));
+        try testing.expectEqual(@as(u64, 2), f.policy.?.epoch);
+        try testing.expect(f.policy.?.read_hosts.contains("pypi.org"));
+        try testing.expectEqual(@as(u64, 9), f.detached.?.id);
+    }
+}
+
+/// A bench of a launchd helper for computer 1, started, whose fake hands a fresh lifeline each
+/// time its gvproxy starts again.
+fn launchdStarted(b: *Bench, f: *Fake) !void {
+    try b.make(.{ .launch_mode = .launchd });
+    errdefer b.deinit();
+    var script_buf: sys.PathBuf = undefined;
+    const script = try b.tmp.sub(&script_buf, "launchctl");
+    try sys.writeFileAtomic(b.tmp.path(), "launchctl", "#!/bin/sh\nexit 0\n");
+    try sys.chmod(script, 0o700);
+    b.driver.config.launchctl_path = script;
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .starting;
+    f.* = .{ .data = b.tmp.path(), .id = 1, .relaunch = true };
+    try f.loop();
+    errdefer f.stop();
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
+}
+
+/// Waits up to `ms` for the fake helper to have been asked to stop, and to be down.
+fn stoppedWithin(f: *Fake, ms: u32) bool {
+    var waited: u32 = 0;
+    while (waited < ms) : (waited += 5) {
+        if (f.asked(.stop) >= 1 and !f.isUp()) return true;
+        sys.sleepMs(5);
+    }
+    return false;
+}
+
+/// Lets nothing new be written in computer `id`'s folder, or everything again.
+fn lockFolder(b: *Bench, id: u64, locked: bool) !void {
+    var dir_buf: sys.PathBuf = undefined;
+    try sys.chmod(try computerDir(&dir_buf, b.tmp.path(), id), if (locked) 0o500 else 0o700);
+}
+
+test "a narrowing whose lease is not written is applied by the running helper all the same, and asked again until its lease is" {
+    if (!sys.is_darwin) return error.SkipZigTest;
+    var b: Bench = undefined;
+    var f: Fake = undefined;
+    try launchdStarted(&b, &f);
+    defer b.deinit();
+    defer f.stop();
+    try lockFolder(&b, 1, true);
+    const unread: core.Effect = .{ .unread_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("api.anthropic.com") }, .epoch = 2, .narrowing = true } };
+    try testing.expectEqual(failed, try b.run(unread));
+    // The helper applies the narrowing, so a gvproxy it starts again takes it, not the lease's.
+    try testing.expectEqual(@as(usize, 1), f.asked(.apply_policy));
+    try testing.expectEqual(@as(u64, 2), f.policy.?.epoch);
+    try testing.expectEqual(@as(u64, 1), (try b.leaseOf(1)).policy.epoch);
+    // Nothing runs wider than asked: the helper and its gvproxy run on.
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 200));
+    try testing.expect(f.isUp());
+    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+    try testing.expect(!b.driver.leaseStale(1));
+    // Asked again once the folder takes writes: the lease holds it.
+    try lockFolder(&b, 1, false);
+    try testing.expectEqual(ok, try b.run(unread));
+    try testing.expectEqual(@as(u64, 2), (try b.leaseOf(1)).policy.epoch);
+}
+
+test "a narrowing that reaches neither its lease nor the running helper stops the helper, whose gvproxy runs on that lease no more" {
+    if (!sys.is_darwin) return error.SkipZigTest;
+    var b: Bench = undefined;
+    var f: Fake = undefined;
+    try launchdStarted(&b, &f);
+    defer b.deinit();
+    defer f.stop();
+    try lockFolder(&b, 1, true);
+    f.apply_reply = .{ .err = .{ .code = .failed } };
+    const unread: core.Effect = .{ .unread_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("api.anthropic.com") }, .epoch = 2, .narrowing = true } };
+    try testing.expectEqual(failed, try b.run(unread));
+    try testing.expect(f.linesEnded(1, 1000) >= 1);
+    try testing.expect(stoppedWithin(&f, 3000));
+    try testing.expect(b.driver.leaseStale(1));
+    // Asked again once the folder takes writes: the lease holds it, and the mark is lifted.
+    try lockFolder(&b, 1, false);
+    try testing.expectEqual(ok, try b.run(unread));
+    try testing.expectEqual(@as(u64, 2), (try b.leaseOf(1)).policy.epoch);
+    try testing.expect(!b.driver.leaseStale(1));
+}
+
+test "a narrowing that cannot be handed to a worker cuts gvproxy at once and stops the helper" {
+    if (!sys.is_darwin) return error.SkipZigTest;
+    var b: Bench = undefined;
+    var f: Fake = undefined;
+    try launchdStarted(&b, &f);
+    defer b.deinit();
+    defer f.stop();
+    // With no view of the engine's state, the narrowing's snapshot cannot be made.
+    b.driver.driver().setView(null);
+    defer b.driver.driver().setView(b.world.view());
+    try testing.expectEqual(failed, try b.run(.{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 2, .narrowing = true } }));
+    try testing.expect(f.linesEnded(1, 1000) >= 1);
+    try testing.expect(stoppedWithin(&f, 3000));
+}
+
+test "a helper adopted after a restart whose lease is behind a narrowing, or holds a secret detached, is stopped; one whose lease holds the row runs on" {
+    const Case = enum { holds_the_row, behind_a_narrowing, holds_a_secret_detached };
+    for ([_]Case{ .holds_the_row, .behind_a_narrowing, .holds_a_secret_detached }) |case| {
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+        var f: Fake = undefined;
+        try b.fake(&f, 1);
+        defer f.stop();
+        try b.world.state.computer_marks.append(core.ComputerMark.init(cid(1)));
+        switch (case) {
+            .holds_the_row => {},
+            .behind_a_narrowing => b.world.state.computer_marks.items[0].last_narrowing = (try b.leaseOf(1)).policy.epoch + 1,
+            .holds_a_secret_detached => {
+                try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } }));
+                try testing.expect((try b.leaseOf(1)).attaches(9));
+            },
+        }
+        // The engine starts again, holding the computer as running.
+        b.driver.driver().setView(null);
+        b.computerRow(0).state = .running;
+        b.computerRow(0).helper_gen = 1;
+        b.driver.driver().setView(b.world.view());
+        switch (case) {
+            .holds_the_row => {
+                sys.sleepMs(300);
+                try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+                try testing.expect(f.isUp());
+            },
+            .behind_a_narrowing, .holds_a_secret_detached => try testing.expect(stoppedWithin(&f, 3000)),
+        }
+    }
+}
+
+test "a mark on a computer's lease is lifted by any lease written past it, and goes with the computer" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+    try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+    // No helper runs: what is attached and allowed reaches the lease alone.
+    try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } }));
+    // A narrowing that cannot be handed to a worker marks the lease.
+    b.driver.driver().setView(null);
+    try testing.expectEqual(failed, try b.run(.{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 3, .narrowing = true } }));
+    b.driver.driver().setView(b.world.view());
+    try testing.expect(b.driver.leaseStale(1));
+    // A widening written past it lifts it.
+    try testing.expectEqual(ok, try b.run(.{ .allow_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("crates.io") }, .epoch = 4 } }));
+    try testing.expect(!b.driver.leaseStale(1));
+    // A detach that cannot be handed over, the driver let go, marks it; the deletion written
+    // without the secret lifts it.
+    b.driver.driver().attach(null);
+    try testing.expectEqual(failed, try b.run(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 5, .narrowing = true } }));
+    b.driver.driver().attach(b.sink);
+    try testing.expect(b.driver.leaseStale(1));
+    var holders: @FieldType(core.effects.DeleteSecret, "holders") = .{};
+    try holders.append(cid(1));
+    try testing.expectEqual(ok, try b.run(.{ .delete_secret = .{ .secret = @fromBackingInt(9), .holders = holders } }));
+    try testing.expect(!b.driver.leaseStale(1));
+    // A mark goes with its computer when it is dropped.
+    b.driver.driver().setView(null);
+    try testing.expectEqual(failed, try b.run(.{ .revoke_host = .{ .change = .{ .computer = cid(1), .host = try api.Host.init("pypi.org") }, .epoch = 6, .narrowing = true } }));
+    b.driver.driver().setView(b.world.view());
+    try testing.expectEqual(ok, try b.run(.{ .drop_computer = .{ .computer = cid(1) } }));
+    try testing.expect(!b.driver.leaseStale(1));
 }
 
 test "B20b: failing delete_secret or detach_secret narrowing on a live helper cuts its lifeline" {

@@ -119,6 +119,13 @@ pub const Config = struct {
 pub const workers_max = 8;
 /// Every operation under way has one effect: the queue holds all of them.
 const queue_capacity = core.limits.operations;
+
+// A computer's whole policy goes into its lease: every host it may allow and every host it may
+// read fits there, so no change the core accepts is refused for want of room in the lease.
+comptime {
+    if (lease_mod.hosts_max < core.limits.allowed_hosts_per_computer) @compileError("the lease holds fewer hosts than a computer may allow");
+    if (lease_mod.hosts_max < core.limits.read_hosts_per_computer) @compileError("the lease holds fewer hosts than a computer may read");
+}
 /// Helpers the monitor watches at once: during a restore's swap, two of one computer.
 const watch_max = 2 * core.limits.computers;
 /// Stripes of the per-computer locks: two computers may share one, which only serializes them.
@@ -130,13 +137,49 @@ const secret_value_max = @typeInfo(@FieldType(api.SecretValue, "bytes")).array.l
 /// The prefixes of login tokens a fork's disk is scrubbed of: the storage's one list.
 pub const scrub_tokens = storage.scrub.login_token_prefixes;
 
-/// A computer's mode and hosts, as the engine holds them with an effect's change in.
+/// A computer whose lease is wider than the engine asked, while its running helper may be too: a
+/// narrowing reached neither, or the engine started again to find its lease behind. Until a lease
+/// that holds what is asked is written, every fresh lifeline of the computer's gvproxy is taken
+/// and closed at once, and the monitor stops its helper: nothing runs wider than asked, and a
+/// helper is started again only from a lease written anew.
+const Stale = struct {
+    used: bool = false,
+    computer: u64 = 0,
+    /// The lease must hold a policy numbered at least this; 0 once it does.
+    epoch: u64 = 0,
+    /// Secrets the lease must no longer hold; 0 is a free place.
+    secrets: [lease_mod.secrets_max]u64 = @splat(0),
+    /// When the monitor asked the computer's helper to stop; null before it asked.
+    stop_asked_ns: ?u64 = null,
+
+    fn met(st: *const Stale) bool {
+        return st.epoch == 0 and std.mem.allEqual(u64, &st.secrets, 0);
+    }
+};
+
+/// What a narrowing asks the lease to hold: a policy numbered at least `epoch`, or no `secret`.
+const Narrowing = struct { computer: u64, epoch: u64 = 0, secret: ?u64 = null };
+
+/// The narrowing `effect` asks for, when it asks for one.
+fn narrowingOf(effect: *const core.Effect) ?Narrowing {
+    return switch (effect.*) {
+        .update_network_mode => |e| if (e.narrowing) .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch } else null,
+        .revoke_host, .unread_host => |e| .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch },
+        .detach_secret => |e| .{ .computer = @backingInt(e.change.computer), .secret = @backingInt(e.change.secret) },
+        .allow_host, .read_host, .attach_secret, .delete_secret => null,
+        .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => null,
+        .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port => null,
+    };
+}
+
+/// A computer's mode, hosts and read hosts, as the engine holds them with an effect's change in.
 const PolicyCopy = struct {
     /// The number of the computer's last policy, as the engine holds it.
     epoch: u64,
     mode: api.NetworkMode,
     hosts: api.List(api.Host, 64),
-    /// The change did not fit the list of hosts.
+    read_hosts: api.List(api.Host, 64),
+    /// The change did not fit a list of hosts.
     overflow: bool = false,
 };
 
@@ -246,6 +289,11 @@ pub const HelperDriver = struct {
     /// Held while a lifeline is claimed; taken before `watch_mutex`, never after it.
     lifeline_mutex: sys.Mutex = .{},
     watched: [watch_max]Watched = @splat(.{}),
+    /// Computers whose lease and helper may be wider than asked (`Stale`). Held under
+    /// `lifeline_mutex`.
+    stale: [core.limits.computers]Stale = @splat(.{}),
+    /// The monitor's connection to helpers, through which it stops those of a stale computer.
+    monitor_client: ?*control.Client = null,
     lines: [watch_max][line_max]u8 = undefined,
     scratch: [4 * line_max]u8 align(control_json.scratch_align) = undefined,
 
@@ -265,6 +313,8 @@ pub const HelperDriver = struct {
     secrets_missing: std.atomic.Value(u64) = .init(0),
     /// Helpers that reported pausing after a storage fault (`B20f`).
     fault_pauses: std.atomic.Value(u64) = .init(0),
+    /// Computers found stale with no place left to note it: their helper was killed at once.
+    stale_overflow: std.atomic.Value(u64) = .init(0),
 
     pub fn init(gpa: std.mem.Allocator, config: Config) error{OutOfMemory}!*HelperDriver {
         const self = try gpa.create(HelperDriver);
@@ -378,7 +428,14 @@ pub const HelperDriver = struct {
                 },
             };
         }
-        self.monitor = std.Thread.spawn(.{}, monitorMain, .{self}) catch |err| switch (err) {
+        const mc = self.gpa.create(control.Client) catch |err| switch (err) {
+            // With no client, the monitor does not run: a stale computer's lifelines are still
+            // closed as they come, and its helper is stopped once a monitor runs again.
+            error.OutOfMemory => return,
+        };
+        mc.* = .{ .fd = -1 };
+        self.monitor_client = mc;
+        self.monitor = std.Thread.spawn(.{}, monitorMain, .{ self, mc }) catch |err| switch (err) {
             error.SystemResources, error.ThreadQuotaExceeded, error.LockedMemoryLimitExceeded, error.OutOfMemory, error.Unexpected => null,
         };
     }
@@ -395,6 +452,8 @@ pub const HelperDriver = struct {
         };
         if (self.monitor) |th| th.join();
         self.monitor = null;
+        if (self.monitor_client) |mc| self.gpa.destroy(mc);
+        self.monitor_client = null;
         for (&self.clients) |*cl| if (cl.*) |client| {
             self.gpa.destroy(client);
             cl.* = null;
@@ -423,16 +482,44 @@ pub const HelperDriver = struct {
     /// Takes the engine's view, or lets it go with null. With a view, every computer the engine
     /// holds as running or paused is watched, so that a helper that ended while no engine ran is
     /// seen gone.
+    /// A helper adopted whose lease is behind what the engine holds (`staleOnAdoption`) is
+    /// marked stale, which stops it. A mark of a computer the engine no longer holds is let go.
     fn setView(ctx: *anyopaque, view: ?EngineView) void {
         const self = of(ctx);
         self.view = view;
         const v = view orelse return;
-        for (v.state().computers.constSlice()) |*row| {
+        const st = v.state();
+        self.keepStaleOf(st);
+        for (st.computers.constSlice()) |*row| {
             const adopt = switch (row.state) {
                 .running, .paused, .pausing, .resuming, .not_observed => true,
                 .setting_up, .stopped, .starting, .stopping, .dropping, .restoring => false,
             };
-            if (adopt) self.watch(@backingInt(row.id), row.helper_gen, null, null);
+            if (!adopt) continue;
+            self.watch(@backingInt(row.id), row.helper_gen, null, null);
+            self.staleOnAdoption(st, row);
+        }
+    }
+
+    /// Marks computer `row` stale when its lease is behind the engine's state: below the last
+    /// narrowing asked of it, or attaching a secret neither attached to it nor being attached.
+    /// Its helper may hold what the lease holds: a narrowing asked while no engine ran, or whose
+    /// effect had not reached the lease, may never have reached it either.
+    fn staleOnAdoption(self: *HelperDriver, st: *const core.State, row: *const api.ComputerRow) void {
+        const id: u64 = @backingInt(row.id);
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = self.computerDir(&dir_buf, id) orelse return;
+        const l = readLease(dir) catch |err| switch (err) {
+            error.NotFound => return,
+            // A lease that does not read says nothing of what its helper holds: any lease
+            // written anew lifts the mark.
+            error.Damaged => return self.markStale(.{ .computer = id }),
+        };
+        for (st.computer_marks.constSlice()) |*m| if (m.id == row.id and l.policy.epoch < m.last_narrowing) {
+            self.markStale(.{ .computer = id, .epoch = m.last_narrowing });
+        };
+        for (l.secrets[0..l.secret_count]) |secret| {
+            if (!attachedOrAttaching(st, row.id, @fromBackingInt(secret))) self.markStale(.{ .computer = id, .secret = secret });
         }
     }
 
@@ -443,21 +530,109 @@ pub const HelperDriver = struct {
         const running = self.sink != null and !self.stopping.load(.acquire) and self.workers[0] != null;
         self.mutex.unlock();
         if (known) return;
-        if (!running) return self.completeNow(sink, row, .{ .failed = .failed });
+        if (!running) return self.notIssued(sink, row);
         const job = self.snapshot(row) catch |err| switch (err) {
-            error.OutOfMemory, error.NoView => return self.completeNow(sink, row, .{ .failed = .failed }),
+            error.OutOfMemory, error.NoView => return self.notIssued(sink, row),
         };
         self.mutex.lock();
         // Only the engine's thread issues: nothing made the effect busy since the look above.
         if (self.queue_len == queue_capacity or !self.markBusy(row.id)) {
             self.mutex.unlock();
             job.deinit(self.gpa);
-            return self.completeNow(sink, row, .{ .failed = .failed });
+            return self.notIssued(sink, row);
         }
         self.queue[(self.queue_head + self.queue_len) % queue_capacity] = job;
         self.queue_len += 1;
         _ = c.pthread_cond_signal(&self.cond);
         self.mutex.unlock();
+    }
+
+    /// Marks computer `n.computer` stale (`Stale`) until its lease holds narrowing `n`, and cuts
+    /// its gvproxy now. With no place left to note it, which one place per computer the engine
+    /// holds never lets happen, its helper is killed at once.
+    fn markStale(self: *HelperDriver, n: Narrowing) void {
+        const noted = noted: {
+            self.lifeline_mutex.lock();
+            defer self.lifeline_mutex.unlock();
+            var free: ?*Stale = null;
+            const st = for (&self.stale) |*st| {
+                if (st.used and st.computer == n.computer) break st;
+                if (!st.used and free == null) free = st;
+            } else blk: {
+                const st = free orelse break :noted false;
+                st.* = .{ .used = true, .computer = n.computer };
+                break :blk st;
+            };
+            st.epoch = @max(st.epoch, n.epoch);
+            const secret = n.secret orelse break :noted true;
+            if (std.mem.indexOfScalar(u64, &st.secrets, secret) != null) break :noted true;
+            const at = std.mem.indexOfScalar(u64, &st.secrets, 0) orelse break :noted false;
+            st.secrets[at] = secret;
+            break :noted true;
+        };
+        self.cutLifeline(n.computer);
+        if (!noted) {
+            _ = self.stale_overflow.fetchAdd(1, .monotonic);
+            self.kill(n.computer, self.pidOf(n.computer));
+        }
+    }
+
+    /// A lease `l` was written for computer `id`: what of its mark the lease now holds is lifted,
+    /// and the mark with it once nothing is left.
+    fn leaseWritten(self: *HelperDriver, id: u64, l: *const Lease) void {
+        self.lifeline_mutex.lock();
+        defer self.lifeline_mutex.unlock();
+        for (&self.stale) |*st| if (st.used and st.computer == id) {
+            if (l.policy.epoch >= st.epoch) st.epoch = 0;
+            for (&st.secrets) |*secret| if (secret.* != 0 and !l.attaches(secret.*)) {
+                secret.* = 0;
+            };
+            if (st.met()) st.* = .{};
+        };
+    }
+
+    /// Writes lease `l` of computer `id` in `dir`, and lifts what of its mark it holds.
+    fn writeLease(self: *HelperDriver, id: u64, dir: [:0]const u8, l: *const Lease) lease_mod.WriteError!void {
+        try lease_mod.write(dir, l);
+        self.leaseWritten(id, l);
+    }
+
+    /// Lets go of the marks of computers `st` no longer holds.
+    fn keepStaleOf(self: *HelperDriver, st: *const core.State) void {
+        self.lifeline_mutex.lock();
+        defer self.lifeline_mutex.unlock();
+        for (&self.stale) |*mark| if (mark.used and computerRow(st, @fromBackingInt(mark.computer)) == null) {
+            mark.* = .{};
+        };
+    }
+
+    /// Lets go of computer `id`'s mark: the computer is gone.
+    fn forgetStale(self: *HelperDriver, id: u64) void {
+        self.lifeline_mutex.lock();
+        defer self.lifeline_mutex.unlock();
+        for (&self.stale) |*st| if (st.used and st.computer == id) {
+            st.* = .{};
+        };
+    }
+
+    /// Whether computer `id` is marked stale.
+    pub fn leaseStale(self: *HelperDriver, id: u64) bool {
+        self.lifeline_mutex.lock();
+        defer self.lifeline_mutex.unlock();
+        return self.staleLocked(id);
+    }
+
+    /// Whether computer `id` is marked stale. The caller holds `lifeline_mutex`.
+    fn staleLocked(self: *const HelperDriver, id: u64) bool {
+        for (&self.stale) |*st| if (st.used and st.computer == id) return true;
+        return false;
+    }
+
+    /// An effect that could not be handed to a worker fails at once. A narrowing among them
+    /// reached neither the lease nor the helper: its computer is marked stale.
+    fn notIssued(self: *HelperDriver, sink: *Sink, row: *const EffectRow) void {
+        if (narrowingOf(&row.effect)) |n| self.markStale(n);
+        self.completeNow(sink, row, .{ .failed = .failed });
     }
 
     fn completeNow(self: *HelperDriver, sink: *Sink, row: *const EffectRow, outcome: Outcome) void {
@@ -499,7 +674,7 @@ pub const HelperDriver = struct {
         errdefer job.deinit(self.gpa);
         switch (row.effect) {
             .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link => return job,
-            .setup_computer, .start_computer, .drop_computer, .update_network_mode, .allow_host, .revoke_host => {},
+            .setup_computer, .start_computer, .drop_computer, .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
             .attach_secret, .restore_checkpoint, .fork_computer, .open_port, .close_port => {},
         }
         const v = self.view orelse return error.NoView;
@@ -523,6 +698,14 @@ pub const HelperDriver = struct {
             .revoke_host => |*e| {
                 job.snap.policy = policyOf(st, e.change.computer);
                 if (job.snap.policy) |*p| removeHost(p, &e.change.host);
+            },
+            .read_host => |*e| {
+                job.snap.policy = policyOf(st, e.change.computer);
+                if (job.snap.policy) |*p| addReadHost(p, &e.change.host);
+            },
+            .unread_host => |*e| {
+                job.snap.policy = policyOf(st, e.change.computer);
+                if (job.snap.policy) |*p| removeReadHost(p, &e.change.host);
             },
             .attach_secret => |e| {
                 const one = try self.gpa.alloc(SecretCopy, 1);
@@ -638,6 +821,8 @@ pub const HelperDriver = struct {
             .update_network_mode => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .allow_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .revoke_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
+            .read_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
+            .unread_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .attach_secret => |e| self.attachSecret(client, job, @backingInt(e.change.computer), e.epoch),
             .detach_secret => |e| self.detachSecret(client, row.id, @backingInt(e.change.computer), @backingInt(e.change.secret), e.epoch),
             .delete_secret => |*e| self.deleteSecret(client, e),
@@ -673,6 +858,7 @@ pub const HelperDriver = struct {
         if (epoch < l.policy.epoch) return;
         var policy: lease_mod.Policy = .{ .epoch = epoch, .mode = leaseMode(p.mode) };
         for (p.hosts.constSlice()) |*h| policy.hosts.add(h.slice()) catch return error.BadPolicy;
+        for (p.read_hosts.constSlice()) |*h| policy.read_hosts.add(h.slice()) catch return error.BadPolicy;
         l.policy = policy;
     }
 
@@ -793,7 +979,7 @@ pub const HelperDriver = struct {
             error.NotFound => {
                 var l: Lease = .{ .computer = id, .effect = @backingInt(job.row.id) };
                 l.policy.mode = leaseMode(e.network_mode);
-                lease_mod.write(dir, &l) catch return failed;
+                self.writeLease(id, dir, &l) catch return failed;
             },
             error.Damaged => return failed,
         }
@@ -855,6 +1041,7 @@ pub const HelperDriver = struct {
         var dir_buf: sys.PathBuf = undefined;
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         removeTree(self.gpa, dir, 4) catch return failed;
+        self.forgetStale(id);
         var sock_buf: [socket.path_len_max + 1]u8 = undefined;
         if (control.socketPath(&sock_buf, self.config.data_dir, id)) |p| {
             sys.unlink(p) catch return failed;
@@ -885,7 +1072,7 @@ pub const HelperDriver = struct {
         l.effect = @max(l.effect, @backingInt(job.row.id));
         self.leasePolicy(&l, job, e.policy_epoch) catch return failed;
         self.leaseSecrets(&l, job.snap.secrets) catch return failed;
-        lease_mod.write(dir, &l) catch return failed;
+        self.writeLease(id, dir, &l) catch return failed;
         return self.bootAndHand(client, job, dir, &l, @backingInt(job.row.id), .run);
     }
 
@@ -975,7 +1162,7 @@ pub const HelperDriver = struct {
         if (readLease(dir)) |current| {
             var l = current;
             l.run = false;
-            lease_mod.write(dir, &l) catch return .gave_up;
+            self.writeLease(id, dir, &l) catch return .gave_up;
         } else |err| switch (err) {
             error.NotFound, error.Damaged => return .gave_up,
         }
@@ -1094,7 +1281,7 @@ pub const HelperDriver = struct {
             var l = current;
             l.run = false;
             l.effect = @max(l.effect, @backingInt(effect));
-            lease_mod.write(dir, &l) catch return failed;
+            self.writeLease(id, dir, &l) catch return failed;
         } else |err| switch (err) {
             error.NotFound => {},
             error.Damaged => return failed,
@@ -1112,34 +1299,88 @@ pub const HelperDriver = struct {
 
     // --- policy and secrets
 
-    /// Writes the policy the job copied into the lease, numbered `epoch` unless the lease holds
-    /// a newer one, and hands it to the running helper. A narrowing the helper did not apply
-    /// ends its gvproxy (`GvKill`).
+    /// Applies the job's policy, numbered `epoch`. A narrowing is written to the lease first, so
+    /// that a gvproxy started again reads it, and a helper that then fails to apply it has its
+    /// gvproxy ended (`GvKill`): the one started again takes the lease's. A narrowing whose lease
+    /// is not written is still sent to the helper, whose gvproxy started again takes what it
+    /// applies, and is asked again until its lease is (`unleased`). A widening is written to the
+    /// lease only once the helper applied it, or at once when no helper runs, which reads the
+    /// lease when it starts: one the helper refused never comes back from the lease. A widening
+    /// older than the policy the lease holds is never told applied: a newer one, a narrowing
+    /// among them, was applied after it was asked. The computer's lock is held throughout, so no
+    /// other policy reaches the lease while the helper is asked.
     fn applyPolicy(self: *HelperDriver, client: *control.Client, job: *Job, id: u64, epoch: u64, narrowing: bool) Stopping!Outcome {
         const m = self.stripe(id);
         m.lock();
         defer m.unlock();
         var dir_buf: sys.PathBuf = undefined;
-        const dir = self.computerDir(&dir_buf, id) orelse return failed;
-        var l = readLease(dir) catch return failed;
-        self.leasePolicy(&l, job, epoch) catch return failed;
+        const dir = self.computerDir(&dir_buf, id) orelse return self.unleased(client, job, id, epoch, narrowing);
+        var l = readLease(dir) catch return self.unleased(client, job, id, epoch, narrowing);
+        if (!narrowing and epoch < l.policy.epoch) return failed;
+        self.leasePolicy(&l, job, epoch) catch return self.unleased(client, job, id, epoch, narrowing);
         l.effect = @max(l.effect, @backingInt(job.row.id));
-        lease_mod.write(dir, &l) catch return failed;
-        var hosts: [lease_mod.hosts_max][]const u8 = undefined;
-        for (0..l.policy.hosts.len) |i| hosts[i] = l.policy.hosts.get(i);
-        const cmd: control.Command = .{ .apply_policy = .{ .epoch = l.policy.epoch, .mode = l.policy.mode, .hosts = hosts[0..l.policy.hosts.len] } };
-        const asked = try self.ask(client, id, cmd);
+        if (narrowing) self.writeLease(id, dir, &l) catch return self.unleased(client, job, id, epoch, narrowing);
+        const asked = try self.askPolicy(client, id, &l.policy, narrowing);
         const outcome: Outcome = switch (asked) {
-            .ok => return .ok,
+            .ok => .ok,
             .err, .status => failed,
             .absent, .lost => switch (self.life(id)) {
                 // A stopped computer reads its lease whole when it starts.
-                .gone => return .ok,
+                .gone => .ok,
                 .alive, .unknown => .gave_up,
             },
         };
-        if (narrowing) self.cutLifeline(id);
-        return outcome;
+        switch (outcome) {
+            .ok => if (narrowing) return outcome,
+            .failed, .gave_up => {
+                if (narrowing) self.cutLifeline(id);
+                return outcome;
+            },
+        }
+        self.writeLease(id, dir, &l) catch {
+            // The helper applies a policy its lease does not hold: a gvproxy started again would
+            // take the older one. The network is cut rather than left to drift.
+            self.cutLifeline(id);
+            return failed;
+        };
+        return .ok;
+    }
+
+    /// A policy change that failed before its lease was written. A widening fails. A narrowing
+    /// is sent to the running helper all the same, from the engine's state: once applied, a
+    /// gvproxy the helper starts again takes it over the lease's, so it fails only to be asked
+    /// again until its lease holds it. One the helper does not apply marks the computer stale,
+    /// which stops the helper (`Stale`).
+    fn unleased(self: *HelperDriver, client: *control.Client, job: *const Job, id: u64, epoch: u64, narrowing: bool) Stopping!Outcome {
+        if (!narrowing) return failed;
+        var l: Lease = .{ .computer = id };
+        const policy: ?*const lease_mod.Policy = if (job.snap.policy == null) null else if (self.leasePolicy(&l, job, epoch)) &l.policy else |_| null;
+        const applied = if (policy) |p| switch (try self.askPolicy(client, id, p, true)) {
+            .ok => true,
+            .err, .status => false,
+            // No helper runs: the one started next is given a lease written anew.
+            .absent, .lost => switch (self.life(id)) {
+                .gone => true,
+                .alive, .unknown => false,
+            },
+        } else false;
+        if (!applied) self.markStale(.{ .computer = id, .epoch = epoch });
+        return failed;
+    }
+
+    /// Asks computer `id`'s helper to apply `p`.
+    fn askPolicy(self: *HelperDriver, client: *control.Client, id: u64, p: *const lease_mod.Policy, narrowing: bool) Stopping!Asked {
+        var hosts: [lease_mod.hosts_max][]const u8 = undefined;
+        for (0..p.hosts.len) |i| hosts[i] = p.hosts.get(i);
+        var read_hosts: [lease_mod.hosts_max][]const u8 = undefined;
+        for (0..p.read_hosts.len) |i| read_hosts[i] = p.read_hosts.get(i);
+        return self.ask(client, id, .{ .apply_policy = .{
+            .epoch = p.epoch,
+            .mode = p.mode,
+            .hosts = hosts[0..p.hosts.len],
+            .read_hosts = read_hosts[0..p.read_hosts.len],
+            .narrowing = narrowing,
+        } });
     }
 
     fn attachSecret(self: *HelperDriver, client: *control.Client, job: *Job, id: u64, epoch: u64) Stopping!Outcome {
@@ -1158,7 +1399,7 @@ pub const HelperDriver = struct {
             l.secret_count += 1;
         }
         l.effect = @max(l.effect, @backingInt(job.row.id));
-        lease_mod.write(dir, &l) catch return failed;
+        self.writeLease(id, dir, &l) catch return failed;
         return switch (try self.askSecret(client, id, s, epoch)) {
             .ok => .ok,
             .err, .status => failed,
@@ -1186,29 +1427,43 @@ pub const HelperDriver = struct {
         } });
     }
 
+    /// Detaches `secret`: out of the lease first, then out of the running helper. One whose
+    /// lease is not written is still sent to the helper, and asked again until its lease is
+    /// written; one that reaches neither marks the computer stale, which stops the helper.
     fn detachSecret(self: *HelperDriver, client: *control.Client, effect: core.ids.EffectId, id: u64, secret: u64, epoch: u64) Stopping!Outcome {
         const m = self.stripe(id);
         m.lock();
         defer m.unlock();
         var dir_buf: sys.PathBuf = undefined;
-        const dir = self.computerDir(&dir_buf, id) orelse return failed;
-        var l = readLease(dir) catch |err| switch (err) {
-            error.NotFound => return .ok,
-            error.Damaged => return failed,
+        const written = written: {
+            const dir = self.computerDir(&dir_buf, id) orelse break :written false;
+            var l = readLease(dir) catch |err| switch (err) {
+                error.NotFound => return .ok,
+                error.Damaged => break :written false,
+            };
+            unleaseSecret(&l, secret);
+            l.effect = @max(l.effect, @backingInt(effect));
+            self.writeLease(id, dir, &l) catch break :written false;
+            break :written true;
         };
-        unleaseSecret(&l, secret);
-        l.effect = @max(l.effect, @backingInt(effect));
-        lease_mod.write(dir, &l) catch return failed;
         const outcome: Outcome = switch (try self.ask(client, id, .{ .detach_secret = .{ .id = secret, .epoch = epoch } })) {
-            .ok => return .ok,
+            .ok => .ok,
             .err, .status => failed,
             .absent, .lost => switch (self.life(id)) {
-                .gone => return .ok,
+                .gone => .ok,
                 .alive, .unknown => .gave_up,
             },
         };
+        const applied = switch (outcome) {
+            .ok => true,
+            .failed, .gave_up => false,
+        };
+        if (!written) {
+            if (!applied) self.markStale(.{ .computer = id, .secret = secret });
+            return failed;
+        }
         // Detaching a secret is a narrowing: if the live helper failed to apply it, cut gvproxy (`GvKill`, B20b).
-        self.cutLifeline(id);
+        if (!applied) self.cutLifeline(id);
         return outcome;
     }
 
@@ -1227,7 +1482,7 @@ pub const HelperDriver = struct {
                 if (readLease(dir)) |current| {
                     var l = current;
                     unleaseSecret(&l, secret);
-                    lease_mod.write(dir, &l) catch |err| switch (err) {
+                    self.writeLease(id, dir, &l) catch |err| switch (err) {
                         error.WriteFailed, error.NameTooLong => outcome = worse(outcome, failed),
                     };
                 } else |err| switch (err) {
@@ -1326,7 +1581,7 @@ pub const HelperDriver = struct {
         };
         self.leasePolicy(&l, job, if (job.snap.policy) |p| p.epoch else l.policy.epoch) catch return failed;
         self.leaseSecrets(&l, job.snap.secrets) catch return failed;
-        lease_mod.write(dir, &l) catch return failed;
+        self.writeLease(id, dir, &l) catch return failed;
         var mark_buf: sys.PathBuf = undefined;
         const mark = sys.pathZ(&mark_buf, "{s}/{s}", .{ dir, restore_mark_name }) catch return failed;
         sys.unlink(mark) catch return failed;
@@ -1399,7 +1654,7 @@ pub const HelperDriver = struct {
             error.NotFound => {
                 var l: Lease = .{ .computer = fork, .effect = @backingInt(job.row.id) };
                 if (job.snap.policy) |p| l.policy.mode = leaseMode(p.mode);
-                lease_mod.write(dst, &l) catch return failed;
+                self.writeLease(fork, dst, &l) catch return failed;
             },
             error.Damaged => return failed,
         }
@@ -1656,6 +1911,11 @@ pub const HelperDriver = struct {
     fn ensureLifeline(self: *HelperDriver, id: u64, gen: u32) bool {
         self.lifeline_mutex.lock();
         defer self.lifeline_mutex.unlock();
+        // A stale computer's gvproxy may run wider than asked: its line is ended at once.
+        if (self.staleLocked(id)) {
+            if (self.claimLifeline(id)) |line| sys.close(line);
+            return false;
+        }
         const held = self.lifelineOf(id, gen) orelse return false;
         if (held) return true;
         const line = self.claimLifeline(id) orelse return false;
@@ -1782,7 +2042,7 @@ pub const HelperDriver = struct {
     /// and check, once it is taken again, that the place still holds that helper.
     const Seen = struct { at: usize, computer: u64, generation: u32, claim: bool };
 
-    fn monitorMain(self: *HelperDriver) void {
+    fn monitorMain(self: *HelperDriver, client: *control.Client) void {
         var fds: [watch_max]socket.PollFd = undefined;
         var at: [watch_max]usize = undefined;
         var places: [watch_max]Seen = undefined;
@@ -1838,6 +2098,8 @@ pub const HelperDriver = struct {
             }
             self.watch_mutex.unlock();
 
+            self.stopStale(client, now) catch return;
+
             const timeout: c_int = @intCast(@min(self.config.poll_ms, 1000));
             if (n == 0) sys.sleepMs(self.config.poll_ms) else _ = c.poll(&fds, @intCast(n), timeout);
 
@@ -1860,6 +2122,62 @@ pub const HelperDriver = struct {
             };
             self.watch_mutex.unlock();
         }
+    }
+
+    /// Stops the helper of each stale computer (`Stale`) that still runs: it is asked to stop,
+    /// and killed once `cmd_timeout_ms` passed since. A computer whose lock a worker holds is
+    /// left to the next turn: the worker may be writing its lease, which lifts its mark. The
+    /// helper's exit reaches the sink as any other.
+    fn stopStale(self: *HelperDriver, client: *control.Client, now: ?u64) Stopping!void {
+        const t = now orelse return;
+        var ids: [core.limits.computers]u64 = undefined;
+        var n: usize = 0;
+        {
+            self.lifeline_mutex.lock();
+            defer self.lifeline_mutex.unlock();
+            for (&self.stale) |*st| if (st.used) {
+                ids[n] = st.computer;
+                n += 1;
+            };
+        }
+        for (ids[0..n]) |id| {
+            const m = self.stripe(id);
+            if (!m.tryLock()) continue;
+            defer m.unlock();
+            switch (self.life(id)) {
+                .gone => continue,
+                .alive, .unknown => {},
+            }
+            const asked = asked: {
+                self.lifeline_mutex.lock();
+                defer self.lifeline_mutex.unlock();
+                for (&self.stale) |*st| if (st.used and st.computer == id) {
+                    const was = st.stop_asked_ns;
+                    if (was == null) st.stop_asked_ns = t;
+                    break :asked was;
+                };
+                // Lifted meanwhile.
+                continue;
+            };
+            if (asked) |since| {
+                if (t -| since >= @as(u64, self.config.cmd_timeout_ms) * std.time.ns_per_ms) self.kill(id, self.pidOf(id));
+                continue;
+            }
+            self.cutLifeline(id);
+            switch (try self.ask(client, id, .stop)) {
+                .ok => {},
+                // Asked and not stopping: killed now.
+                .err, .status, .absent, .lost => self.kill(id, self.pidOf(id)),
+            }
+        }
+    }
+
+    /// The process of computer `id`'s helper, when this driver spawned it and watches it.
+    fn pidOf(self: *HelperDriver, id: u64) ?c.pid_t {
+        self.watch_mutex.lock();
+        defer self.watch_mutex.unlock();
+        for (&self.watched) |*w| if (w.used and w.computer == id) return w.pid;
+        return null;
     }
 
     /// The monitor's connection to computer `id`'s helper, opened with `ping`: where what it
@@ -2039,6 +2357,17 @@ fn leaseMode(mode: api.NetworkMode) lease_mod.Mode {
 // Reading the engine's state
 // ---------------------------------------------------------------------------------------------
 
+/// Whether `secret` is attached to `computer` in `st`, or being attached to it.
+fn attachedOrAttaching(st: *const core.State, computer: core.ids.ComputerId, secret: core.ids.SecretId) bool {
+    for (st.attachments.constSlice()) |*a| if (a.computer == computer and a.secret == secret) return true;
+    for (st.operations.constSlice()) |*op| switch (op.work) {
+        .attach_secret => |*w| if (w.change.computer == computer and w.change.secret == secret) return true,
+        .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret, .delete_secret => {},
+    };
+    return false;
+}
+
 fn computerRow(st: *const core.State, id: core.ids.ComputerId) ?*const api.ComputerRow {
     for (st.computers.constSlice()) |*row| if (row.id == id) return row;
     return null;
@@ -2046,7 +2375,22 @@ fn computerRow(st: *const core.State, id: core.ids.ComputerId) ?*const api.Compu
 
 fn policyOf(st: *const core.State, id: core.ids.ComputerId) ?PolicyCopy {
     const row = computerRow(st, id) orelse return null;
-    return .{ .epoch = row.policy_epoch, .mode = row.network_mode, .hosts = row.hosts };
+    // Numbered as the newest policy the row holds whole: a widening under way is applied after.
+    return .{ .epoch = st.rowPolicyEpoch(id), .mode = row.network_mode, .hosts = row.hosts, .read_hosts = row.read_hosts };
+}
+
+fn addReadHost(p: *PolicyCopy, host: *const api.Host) void {
+    for (p.read_hosts.constSlice()) |*h| if (h.eql(host)) return;
+    p.read_hosts.append(host.*) catch |err| switch (err) {
+        error.Full => p.overflow = true,
+    };
+}
+
+fn removeReadHost(p: *PolicyCopy, host: *const api.Host) void {
+    var i: usize = 0;
+    while (i < p.read_hosts.len) {
+        if (p.read_hosts.items[i].eql(host)) p.read_hosts.orderedRemove(i) else i += 1;
+    }
 }
 
 fn addHost(p: *PolicyCopy, host: *const api.Host) void {
@@ -2084,7 +2428,7 @@ fn restartOf(st: *const core.State, op: core.ids.OperationId) Restart {
             .paused => .pause,
             .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => .none,
         },
-        .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => .none,
+        .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => .none,
         .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => .none,
     };
     return .none;
@@ -2094,7 +2438,7 @@ fn restartOf(st: *const core.State, op: core.ids.OperationId) Restart {
 fn linkOf(st: *const core.State, op: core.ids.OperationId) ?api.Url {
     for (st.operations.constSlice()) |*o| if (o.id == op) return switch (o.work) {
         .bind_callback => |*b| b.link.url,
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => null,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => null,
         .create_checkpoint, .open_link, .open_port, .close_port => null,
     };
     return null;
@@ -2105,7 +2449,7 @@ fn portComputer(st: *const core.State, op: core.ids.OperationId, port: core.ids.
         if (o.id != op) continue;
         switch (o.work) {
             .close_port => |w| return @backingInt(w.computer),
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => {},
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => {},
             .create_checkpoint, .open_link, .bind_callback, .open_port => {},
         }
     }

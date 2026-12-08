@@ -224,6 +224,14 @@ public final class LiveRavineClient: RavineClientProtocol {
         try mutate { h, out in withRavineStr(host) { ravine_network_revoke_host(h, computer, $0, out) } }
     }
 
+    public func networkReadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { h, out in withRavineStr(host) { ravine_network_read_host(h, computer, $0, out) } }
+    }
+
+    public func networkUnreadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { h, out in withRavineStr(host) { ravine_network_unread_host(h, computer, $0, out) } }
+    }
+
     public func networkListHosts(computer: UInt64) throws(RavineError) -> HostLists {
         try RavineJSON.decode(HostLists.self, from: read { ravine_network_list_hosts($0, computer, $1) })
     }

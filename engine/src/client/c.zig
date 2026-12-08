@@ -27,7 +27,7 @@ pub const RavineAccepted = extern struct {
     port: u64,
     host_port: u16,
     /// For `secrets.add` and `secrets.attach`: what the engine holds of the secret, as
-    /// `{"v":3,...}`, owned by the caller; `{NULL, 0}` for the other calls.
+    /// `{"v":4,...}`, owned by the caller; `{NULL, 0}` for the other calls.
     details_json: RavineBuf,
 };
 pub const RavineClient = u64;
@@ -589,7 +589,7 @@ fn replyOut(o: *RavineBuf, r: *api.ReadReply, comptime tag: std.meta.Tag(api.Rea
     return handOut(o, @FieldType(api.ReadReply, @tagName(tag)), api.caseOf(api.ReadReply, @tagName(tag), r));
 }
 
-/// Writes every page of a paged read as `{"v":3,"rows":[...]}`. Returns the status to hand
+/// Writes every page of a paged read as `{"v":4,"rows":[...]}`. Returns the status to hand
 /// back when the engine or the protocol stops the read, null once every page is written.
 fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply)) json.Error!?RavineStatus {
     const P = client_mod.Pages(tag);
@@ -609,7 +609,7 @@ fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, first: api.ReadCall, co
     return null;
 }
 
-/// A paged read, every page of it, handed out as `{"v":3,"rows":[...]}`.
+/// A paged read, every page of it, handed out as `{"v":4,"rows":[...]}`.
 fn readAllRows(h: RavineClient, out: ?*RavineBuf, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply)) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
@@ -827,7 +827,7 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
     return ok();
 }
 
-/// `{"v":3,"events":[...]}`.
+/// `{"v":4,"events":[...]}`.
 fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
@@ -911,6 +911,20 @@ pub export fn ravine_network_revoke_host(h: RavineClient, computer: u64, host: R
     clearAccepted(out);
     const hv = hostOf(host) orelse return refused(.invalid_host);
     const c: api.MutationCall = .{ .network = .{ .revoke_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
+    return mutate(h, out, &c);
+}
+
+pub export fn ravine_network_read_host(h: RavineClient, computer: u64, host: RavineStr, out: ?*RavineAccepted) RavineStatus {
+    clearAccepted(out);
+    const hv = hostOf(host) orelse return refused(.invalid_host);
+    const c: api.MutationCall = .{ .network = .{ .read_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
+    return mutate(h, out, &c);
+}
+
+pub export fn ravine_network_unread_host(h: RavineClient, computer: u64, host: RavineStr, out: ?*RavineAccepted) RavineStatus {
+    clearAccepted(out);
+    const hv = hostOf(host) orelse return refused(.invalid_host);
+    const c: api.MutationCall = .{ .network = .{ .unread_host = .{ .computer = idOf(api.ComputerId, computer), .host = hv } } };
     return mutate(h, out, &c);
 }
 
@@ -1375,7 +1389,7 @@ test "an accepted reply fills the fields its call names, and no other" {
     const details = detailsOf(&cases[3].accepted);
     var buf = try jsonBuf(Details, &details);
     try testing.expectEqualStrings(
-        "{\"v\":3,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
+        "{\"v\":4,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
         buf.ptr.?[0..buf.len],
     );
     try testing.expectEqual(@as(i32, 0), ravine_buf_free(&buf).code);

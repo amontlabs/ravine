@@ -3,8 +3,9 @@ import RavineClient
 import SwiftUI
 
 /// The boundary of one computer in the 360pt right dock, as the engine has it now whatever span
-/// the workspace shows: its network mode, the hosts it may reach, the hosts it was seen reaching
-/// or refused, its ports and its attached secrets. A change sent and not done yet shows as a
+/// the workspace shows: its network mode, its host list (which hosts it may reach in limited
+/// mode and which ones the boundary reads), the hosts it was seen reaching or refused, its ports
+/// and its attached secrets. A change sent and not done yet shows as a
 /// dashed ghost knob or row; what the engine holds moves only when the engine says so.
 struct BoundaryDockContent: View {
     let store: RavineStore
@@ -54,7 +55,7 @@ struct BoundaryDockContent: View {
                             WorkspaceNotice(symbol: "hourglass", text: store.computerBusyTitle(row), tone: .attention)
                         }
                         BoundaryModeSection(store: store, computer: row, ghosts: ghosts, held: held)
-                        BoundaryAllowedSection(
+                        BoundaryHostsSection(
                             store: store, computer: row, ghosts: ghosts, highlightedHost: highlightedHost)
                         BoundarySeenSection(
                             store: store, computer: row, highlightedHost: highlightedHost)
@@ -113,12 +114,31 @@ struct BoundaryGhosts: Equatable {
     var modeIsUnknown = false
     var allowing: [String] = []
     var revoking: [String] = []
+    var reading: [String] = []
+    var unreading: [String] = []
     var opening: [OpenPort] = []
     var closing: [UInt16] = []
     var attaching: [Attach] = []
     var detaching: [UInt64] = []
 
     init() {}
+
+    /// A host change under way that shows as a pending row of the host list.
+    struct PendingHost: Hashable {
+        let progress: String
+        let host: String
+    }
+
+    /// The pending rows under the host list: a host being allowed or read that is not on the
+    /// list yet; a host being unread that left it, as unread takes the host off the read list
+    /// when it is called, and stays shown until the helper confirms; and a host being revoked
+    /// while it is still allowed.
+    func pendingHostRows(listed: Set<String>, allowed: Set<String>) -> [PendingHost] {
+        allowing.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.allow, host: $0) }
+            + reading.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.read, host: $0) }
+            + unreading.filter { !listed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.unread, host: $0) }
+            + revoking.filter { allowed.contains($0) }.map { PendingHost(progress: DesignCopy.Progress.revoke, host: $0) }
+    }
 
     /// `ports` are this computer's open ports: a close names its port by the engine's number,
     /// which only they tie to the computer.
@@ -133,6 +153,8 @@ struct BoundaryGhosts: Equatable {
                 modeIsUnknown = action.isUnknown
             case .allowHost(let host): allowing.append(host)
             case .revokeHost(let host): revoking.append(host)
+            case .readHost(let host): reading.append(host)
+            case .unreadHost(let host): unreading.append(host)
             case .openPort(let port, let kind): opening.append(OpenPort(guestPort: port, kind: kind))
             case .closePort(let port): closing.append(port)
             case .attachSecret(let secret, let envVar): attaching.append(Attach(secretId: secret, envVar: envVar))
@@ -347,7 +369,11 @@ private struct BoundaryModeSection: View {
     }
 }
 
-private struct BoundaryAllowedSection: View {
+/// The computer's one host list: each host allowed or read. Whether a host is allowed counts
+/// only in limited mode, where a host that is read but not allowed says so and is not reached.
+/// Reading is a switch of its own on every row, off unless the host is marked read, in every
+/// mode. In open mode the field adds a host with reading on; otherwise it allows the host.
+private struct BoundaryHostsSection: View {
     let store: RavineStore
     let computer: ComputerRow
     let ghosts: BoundaryGhosts
@@ -359,22 +385,43 @@ private struct BoundaryAllowedSection: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        let allowed = computer.hosts.sorted()
+        let allowed = Set(computer.hosts)
+        let read = Set(computer.readHosts)
+        let listed = allowed.union(read).sorted()
+        let limited = computer.networkMode == .limited
+        let closed = computer.networkMode == .closed
+        let addsRead = computer.networkMode == .open
+        let live = store.connectionState.isLive
         let history = store.projection?.history
         let sent = store.sent(mine)
         VStack(alignment: .leading, spacing: 6) {
-            BoundarySectionTitle("Allowed hosts", count: allowed.count)
+            BoundarySectionTitle(title: DesignCopy.Hosts.title, count: listed.count) {
+                if !listed.isEmpty {
+                    // The column the switches sit in, above them.
+                    Text(DesignCopy.Hosts.readColumn)
+                        .font(RavineFonts.font(size: 10.5, weight: .medium))
+                        .textCase(.uppercase)
+                        .tracking(0.95)
+                        .foregroundStyle(palette.ink3)
+                        .lineLimit(1)
+                        .padding(.trailing, 26)
+                        .accessibilityHidden(true)
+                }
+            }
             VStack(alignment: .leading, spacing: 0) {
-                if allowed.isEmpty && ghosts.allowing.isEmpty {
-                    Text(computer.networkMode == .limited ? "None: the computer reaches nothing" : "None")
+                if listed.isEmpty && ghosts.allowing.isEmpty && ghosts.reading.isEmpty && ghosts.unreading.isEmpty {
+                    Text(limited ? DesignCopy.Hosts.emptyLimited : DesignCopy.Hosts.empty)
                         .font(.ravine(.small))
                         .foregroundStyle(palette.ink3)
                         .padding(.vertical, 2)
                 }
-                ForEach(allowed, id: \.self) { host in
+                ForEach(listed, id: \.self) { host in
                     let key = ActionKey.host(computer: computer.id, host: host)
+                    let underWay = store.actions[key]
                     let bare = BoundarySeenHost.bare(host)
                     let lit = highlightedHost != nil && highlightedHost == bare
+                    let isAllowed = allowed.contains(host)
+                    let isRead = read.contains(host)
                     BoundaryRow(isLit: lit) {
                         Text(host)
                             .font(RavineFonts.monoFont(size: 12))
@@ -383,14 +430,46 @@ private struct BoundaryAllowedSection: View {
                             .truncationMode(.middle)
                             .textSelection(.enabled)
                     } trailing: {
-                        if store.actions[key] != nil {
-                            BusySpinner(size: 11, color: palette.ink3)
-                                .frame(width: 22, height: 22)
-                        } else {
-                            BoundaryRemoveButton(title: "Revoke \(host)") {
-                                store.submit(.revokeHost(computer: computer.id, host: host), history: history)
+                        HStack(spacing: 8) {
+                            if limited && !isAllowed {
+                                Text(DesignCopy.Hosts.notAllowed)
+                                    .font(RavineFonts.monoFont(size: 11))
+                                    .foregroundStyle(palette.amberText)
+                                    .lineLimit(1)
+                                if underWay?.kind == .allowHost {
+                                    BusySpinner(size: 11, color: palette.ink3)
+                                        .frame(width: 22, height: 22)
+                                } else {
+                                    ActionButton(title: DesignCopy.Hosts.allow, role: .secondary, size: .compact) {
+                                        store.submit(.allowHost(computer: computer.id, host: host), history: history)
+                                    }
+                                    .disabled(!live || underWay != nil)
+                                }
                             }
-                            .disabled(!store.connectionState.isLive)
+                            if let underWay, underWay.kind == .readHost || underWay.kind == .unreadHost {
+                                BusySpinner(size: 11, color: palette.ink3)
+                                    .frame(width: 26, height: 16)
+                                    .help(underWay.kind.progressText)
+                            } else {
+                                ReadTrafficSwitch(isOn: isRead, host: host, closed: closed) {
+                                    let action: UserAction = isRead
+                                        ? .unreadHost(computer: computer.id, host: host)
+                                        : .readHost(computer: computer.id, host: host)
+                                    store.submit(action, history: history)
+                                }
+                                .disabled(!live || underWay != nil || closed)
+                            }
+                            if !isAllowed {
+                                Color.clear.frame(width: 22, height: 22)
+                            } else if underWay?.kind == .revokeHost {
+                                BusySpinner(size: 11, color: palette.ink3)
+                                    .frame(width: 22, height: 22)
+                            } else {
+                                BoundaryRemoveButton(title: "Revoke \(host)") {
+                                    store.submit(.revokeHost(computer: computer.id, host: host), history: history)
+                                }
+                                .disabled(!live || underWay != nil)
+                            }
                         }
                     }
                     .id("host:\(bare)")
@@ -399,30 +478,29 @@ private struct BoundaryAllowedSection: View {
                             .padding(.top, 4)
                     }
                 }
-                ForEach(ghosts.allowing.filter { !allowed.contains($0) }, id: \.self) { host in
-                    GhostPendingRow(progress: DesignCopy.Progress.allow, subject: host)
-                        .padding(.top, 2)
-                }
-                ForEach(ghosts.revoking.filter { allowed.contains($0) }, id: \.self) { host in
-                    GhostPendingRow(progress: DesignCopy.Progress.revoke, subject: host)
+                ForEach(ghosts.pendingHostRows(listed: Set(listed), allowed: allowed), id: \.self) { row in
+                    GhostPendingRow(progress: row.progress, subject: row.host)
                         .padding(.top, 2)
                 }
             }
             HStack(spacing: 6) {
                 RavineTextField(placeholder: "host.example.com", text: $newHost, compact: false, monospaced: true, blurOnEscape: true) {
-                    allow(history: history)
+                    add(history: history, read: addsRead)
                 }
-                ActionButton(title: "Allow host", role: .secondary, size: .regular, isBusy: busy) {
-                    allow(history: history)
+                ActionButton(
+                    title: addsRead ? DesignCopy.Hosts.readHost : DesignCopy.Hosts.allowHost, role: .secondary,
+                    size: .regular, isBusy: busy
+                ) {
+                    add(history: history, read: addsRead)
                 }
-                .disabled(trimmed.isEmpty || !store.connectionState.isLive)
+                .disabled(trimmed.isEmpty || !live)
             }
             if let text = sent?.text {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
             }
         }
-        // The field is cleared once the host is allowed, and only if it still holds that host;
-        // on a refusal it keeps the text.
+        // The field is cleared once the host is on the list, and only if it still holds that
+        // host; on a refusal it keeps the text.
         .onChange(of: sent?.isDone == true) { _, done in
             guard done, case .started(let id)? = mine, case .ended(let ended)? = store.actions[id],
                   case .host(_, let host) = ended.key
@@ -435,14 +513,17 @@ private struct BoundaryAllowedSection: View {
 
     private var trimmed: String { newHost.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    /// Busy while this form's host is being allowed, or the host typed is being changed.
+    /// Busy while this form's host is being added, or the host typed is being changed.
     private var busy: Bool {
         store.sent(mine)?.isBusy == true || store.actions[.host(computer: computer.id, host: trimmed)] != nil
     }
 
-    private func allow(history: String?) {
+    private func add(history: String?, read: Bool) {
         guard !busy, !trimmed.isEmpty else { return }
-        mine.record(store.submit(.allowHost(computer: computer.id, host: trimmed), history: history))
+        let action: UserAction = read
+            ? .readHost(computer: computer.id, host: trimmed)
+            : .allowHost(computer: computer.id, host: trimmed)
+        mine.record(store.submit(action, history: history))
     }
 }
 
@@ -459,8 +540,9 @@ private struct BoundarySeenSection: View {
         let lists = store.hostsByComputer[computer.id]
         let feed = store.feed(computer.id)
         let _ = feed.logVersion
+        // A host on the list, allowed or read, is not "not on the list".
         let seen = BoundarySeenHost.build(
-            lists: lists?.value, lines: feed.log.lines, allowed: computer.hosts)
+            lists: lists?.value, lines: feed.log.lines, allowed: computer.hosts + computer.readHosts)
         let history = store.projection?.history
         let nowNs = Int64(Date().timeIntervalSince1970 * 1_000_000_000)
         let referenceNs: Int64 = if let latest = feed.log.lines.last?.timeNs {
@@ -637,8 +719,11 @@ private struct BoundarySecretsSection: View {
 
     @State private var picked = HistoryPick<UInt64>()
     @State private var envVar = ""
-    /// The attachment this form sent, until the form is edited again.
-    @State private var mine: Submission?
+    /// What the person ticked of what attaching needs. Both start unticked.
+    @State private var allowTicked = false
+    @State private var readTicked = false
+    /// The steps this form sent, until the form is edited again.
+    @State private var mine: SequenceID?
     @Environment(\.palette) private var palette
 
     var body: some View {
@@ -649,7 +734,8 @@ private struct BoundarySecretsSection: View {
         let free = secrets.filter { !attachedIds.contains($0.id) && !pendingIds.contains($0.id) }.sorted { $0.name < $1.name }
         let history = store.projection?.history
         let chosen = pick(in: free, history: history)
-        let sent = store.sent(mine)
+        let sent = mine.flatMap { store.sequences[$0] }
+        let needs = chosen.flatMap { id in secrets.first { $0.id == id } }.map { AttachNeeds(secret: $0, computer: computer) }
         let name: (UInt64) -> String = { id in secrets.first { $0.id == id }?.name ?? "#\(id)" }
         VStack(alignment: .leading, spacing: 6) {
             BoundarySectionTitle(title: "Secrets attached", count: attachments.count) {
@@ -707,6 +793,12 @@ private struct BoundarySecretsSection: View {
                     GhostPendingRow(progress: DesignCopy.Progress.detach, subject: name(secret))
                         .padding(.top, 2)
                 }
+                // The steps before the attach: what is under way of them, in the place the
+                // secret will take.
+                if let step = sent?.current, step.kind != .attachSecret {
+                    GhostPendingRow(progress: step.kind.progressText, subject: step.key.subject ?? "")
+                        .padding(.top, 2)
+                }
             }
             if !free.isEmpty {
                 HStack(spacing: 6) {
@@ -720,30 +812,39 @@ private struct BoundarySecretsSection: View {
                     RavineTextField(placeholder: "ENV_VAR", text: $envVar, compact: false, monospaced: true, blurOnEscape: true) {
                         attach(free: free, history: history)
                     }
-                    ActionButton(title: "Attach", role: .secondary, size: .regular, isBusy: store.sent(mine)?.isBusy == true) {
+                    ActionButton(title: "Attach", role: .secondary, size: .regular, isBusy: sent?.isBusy == true) {
                         attach(free: free, history: history)
                     }
                     .disabled(chosen == nil || trimmed.isEmpty || !store.connectionState.isLive)
                 }
+                if let needs {
+                    AttachNeedsBlock(needs: needs, allow: $allowTicked, read: $readTicked)
+                }
             }
-            if let text = sent?.text {
+            if let text = store.text(of: sent) {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
             }
         }
         // The form is cleared once the secret is attached; on a refusal it keeps what it holds.
         .onChange(of: sent?.isDone == true) { _, done in
             guard done else { return }
-            picked.set(nil, in: history)
-            envVar = ""
-            mine = nil
+            clear(history: history)
         }
-        .onChange(of: history) {
-            picked.set(nil, in: history)
-            envVar = ""
+        .onChange(of: history) { clear(history: history) }
+        .onChange(of: picked.value(in: history)) {
             mine = nil
+            allowTicked = false
+            readTicked = false
         }
-        .onChange(of: picked.value(in: history)) { mine = nil }
         .onChange(of: envVar) { mine = nil }
+    }
+
+    private func clear(history: String?) {
+        picked.set(nil, in: history)
+        envVar = ""
+        allowTicked = false
+        readTicked = false
+        mine = nil
     }
 
     private var trimmed: String { envVar.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -753,10 +854,14 @@ private struct BoundarySecretsSection: View {
         picked.value(in: history).flatMap { id in free.contains { $0.id == id } ? id : nil }
     }
 
+    /// Sends what was ticked, then the attach, one at a time (`RavineStore.submitAttach`): an
+    /// attach the engine would refuse sends nothing and says why.
     private func attach(free: [SecretRow], history: String?) {
-        guard store.sent(mine)?.isBusy != true, let secret = pick(in: free, history: history), !trimmed.isEmpty else { return }
-        mine.record(store.submit(
-            .attachSecret(secret: secret, computer: computer.id, envVar: trimmed), history: history))
+        guard mine.flatMap({ store.sequences[$0] })?.isBusy != true, let secret = pick(in: free, history: history),
+              !trimmed.isEmpty
+        else { return }
+        mine = store.submitAttach(
+            secret: secret, computer: computer.id, envVar: trimmed, allow: allowTicked, read: readTicked, history: history)
     }
 }
 

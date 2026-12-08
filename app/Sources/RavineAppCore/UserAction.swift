@@ -11,6 +11,9 @@ public enum UserAction: Sendable {
     case setNetworkMode(computer: UInt64, mode: NetworkMode)
     case allowHost(computer: UInt64, host: String)
     case revokeHost(computer: UInt64, host: String)
+    /// Turns on reading of the host's encrypted traffic on the computer, in every mode.
+    case readHost(computer: UInt64, host: String)
+    case unreadHost(computer: UInt64, host: String)
     /// The value is wiped once it is handed to the engine, whatever the outcome.
     case addSecret(name: String, allowedHosts: [String], value: SecretBytes)
     case attachSecret(secret: UInt64, computer: UInt64, envVar: String)
@@ -27,7 +30,7 @@ public enum UserAction: Sendable {
     /// Which action it is, without any value it carries.
     public enum Kind: String, Hashable, Sendable, CaseIterable {
         case setUpComputer, start, stop, pause, resume, drop
-        case setNetworkMode, allowHost, revokeHost
+        case setNetworkMode, allowHost, revokeHost, readHost, unreadHost
         case addSecret, attachSecret, detachSecret, deleteSecret
         case createCheckpoint, restoreCheckpoint, fork
         case approveLink, denyLink, openPort, closePort
@@ -44,6 +47,8 @@ public enum UserAction: Sendable {
         case .setNetworkMode: .setNetworkMode
         case .allowHost: .allowHost
         case .revokeHost: .revokeHost
+        case .readHost: .readHost
+        case .unreadHost: .unreadHost
         case .addSecret: .addSecret
         case .attachSecret: .attachSecret
         case .detachSecret: .detachSecret
@@ -65,6 +70,8 @@ public enum UserAction: Sendable {
         case .setNetworkMode(_, let mode): .setNetworkMode(mode)
         case .allowHost(_, let host): .allowHost(host)
         case .revokeHost(_, let host): .revokeHost(host)
+        case .readHost(_, let host): .readHost(host)
+        case .unreadHost(_, let host): .unreadHost(host)
         case .openPort(_, let port, let kind): .openPort(guestPort: port, kind: kind)
         case .closePort: closingGuestPort.map { .closePort(guestPort: $0) }
         case .attachSecret(let secret, _, let env): .attachSecret(secretId: secret, envVar: env)
@@ -92,7 +99,8 @@ public enum UserAction: Sendable {
             .newComputer(name: name)
         case .setNetworkMode(let c, _):
             .networkMode(computer: c)
-        case .allowHost(let c, let host), .revokeHost(let c, let host):
+        case .allowHost(let c, let host), .revokeHost(let c, let host), .readHost(let c, let host),
+             .unreadHost(let c, let host):
             .host(computer: c, host: host)
         case .addSecret(let name, _, _):
             .newSecret(name: name)
@@ -121,6 +129,8 @@ public enum UserAction: Sendable {
         case .setNetworkMode(let c, let mode): try client.networkSetMode(computer: c, mode: mode)
         case .allowHost(let c, let host): try client.networkAllowHost(computer: c, host: host)
         case .revokeHost(let c, let host): try client.networkRevokeHost(computer: c, host: host)
+        case .readHost(let c, let host): try client.networkReadHost(computer: c, host: host)
+        case .unreadHost(let c, let host): try client.networkUnreadHost(computer: c, host: host)
         case .addSecret(let name, let hosts, let value): try client.secretsAdd(name: name, allowedHosts: hosts, value: value)
         case .attachSecret(let s, let c, let env): try client.secretsAttach(secret: s, computer: c, envVar: env)
         case .detachSecret(let s, let c): try client.secretsDetach(secret: s, computer: c)
@@ -155,8 +165,8 @@ public enum UserAction: Sendable {
         switch self {
         case .setUpComputer, .addSecret:
             false
-        case .start, .stop, .pause, .resume, .drop, .setNetworkMode, .allowHost, .revokeHost, .attachSecret, .detachSecret,
-             .deleteSecret, .createCheckpoint, .restoreCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort:
+        case .start, .stop, .pause, .resume, .drop, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
+             .attachSecret, .detachSecret, .deleteSecret, .createCheckpoint, .restoreCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort:
             true
         }
     }
@@ -168,7 +178,8 @@ extension UserAction.Kind {
         switch self {
         case .stop, .restoreCheckpoint, .drop, .deleteSecret:
             true
-        case .setUpComputer, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .addSecret, .attachSecret,
+        case .setUpComputer, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
+             .addSecret, .attachSecret,
              .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort:
             false
         }
@@ -181,7 +192,8 @@ extension UserAction.Kind {
         case .stop: "Programs running in it end, and work held only in memory is lost."
         case .restoreCheckpoint: "Programs running in it end, and its disk goes back to the checkpoint."
         case .drop, .deleteSecret: "This cannot be undone."
-        case .setUpComputer, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .addSecret, .attachSecret,
+        case .setUpComputer, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
+             .addSecret, .attachSecret,
              .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort:
             nil
         }
@@ -199,6 +211,8 @@ extension UserAction.Kind {
         case .setNetworkMode: "Change network mode"
         case .allowHost: "Allow host"
         case .revokeHost: "Revoke host"
+        case .readHost: "Turn reading on"
+        case .unreadHost: "Turn reading off"
         case .addSecret: "Add secret"
         case .attachSecret: "Attach secret"
         case .detachSecret: "Detach secret"
@@ -225,6 +239,8 @@ extension UserAction.Kind {
         case .setNetworkMode: "Changing network mode"
         case .allowHost: "Allowing host"
         case .revokeHost: "Revoking host"
+        case .readHost: "Turning reading on"
+        case .unreadHost: "Turning reading off"
         case .addSecret: "Adding secret"
         case .attachSecret: "Attaching secret"
         case .detachSecret: "Detaching secret"

@@ -2114,6 +2114,8 @@ extension OperationKind {
         case .setMode: "Changing network mode"
         case .allowHost: "Allowing host"
         case .revokeHost: "Revoking host"
+        case .readHost: DesignCopy.Progress.read
+        case .unreadHost: DesignCopy.Progress.unread
         case .attachSecret: "Attaching secret"
         case .detachSecret: "Detaching secret"
         case .deleteSecret: "Deleting secret"

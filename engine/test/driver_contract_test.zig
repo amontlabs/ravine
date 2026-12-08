@@ -86,7 +86,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
                 mutation_count += 1;
             }
         }
-        if (mutation_count != 20) @compileError("expected 20 MutationCall variants; update contract matrix");
+        if (mutation_count != 22) @compileError("expected 22 MutationCall variants; update contract matrix");
 
         // Every ReadCall group + action is enumerated and classified.
         var read_count: usize = 0;
@@ -102,7 +102,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
 
         // Every core.Effect variant is explicitly handled with no wildcard fallback.
         const e_info = @typeInfo(core.Effect).@"union";
-        if (e_info.field_names.len != 18) @compileError("expected 18 core.Effect variants; update contract matrix");
+        if (e_info.field_names.len != 20) @compileError("expected 20 core.Effect variants; update contract matrix");
 
         // Every PortKind and NetworkMode variant is accounted for.
         if (@typeInfo(api.PortKind).@"enum".field_names.len != 2) @compileError("PortKind changed; update contract matrix");
@@ -114,11 +114,11 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
     var helper_count: usize = 0;
     inline for (std.enums.values(EffectTag)) |tag| {
         switch (tag) {
-            .update_network_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => local_count += 1,
+            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => local_count += 1,
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer, .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port => helper_count += 1,
         }
     }
-    try testing.expectEqual(@as(usize, 6), local_count);
+    try testing.expectEqual(@as(usize, 8), local_count);
     try testing.expectEqual(@as(usize, 12), helper_count);
 }
 
@@ -411,6 +411,7 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
         .parent_checkpoint = null,
         .op = null,
         .hosts = .{},
+        .read_hosts = .{},
         .helper_gen = 1,
         .policy_epoch = 1,
         .acked_epoch = 1,
@@ -482,8 +483,10 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
         .{ .effect = .{ .update_network_mode = .{ .change = .{ .computer = @fromBackingInt(1), .mode = .open }, .epoch = 2 } } },
         .{ .effect = .{ .allow_host = .{ .change = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("github.com") }, .epoch = 3 } } },
         .{ .effect = .{ .revoke_host = .{ .change = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("github.com") }, .epoch = 4, .narrowing = true } } },
-        .{ .effect = .{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(1), .computer = @fromBackingInt(1), .env_var = try api.EnvVar.init("OPENAI_API_KEY") }, .epoch = 5 } } },
-        .{ .effect = .{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(1), .computer = @fromBackingInt(1) }, .epoch = 6, .narrowing = true } } },
+        .{ .effect = .{ .read_host = .{ .change = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("github.com") }, .epoch = 5 } } },
+        .{ .effect = .{ .unread_host = .{ .change = .{ .computer = @fromBackingInt(1), .host = try api.Host.init("github.com") }, .epoch = 6, .narrowing = true } } },
+        .{ .effect = .{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(1), .computer = @fromBackingInt(1), .env_var = try api.EnvVar.init("OPENAI_API_KEY") }, .epoch = 7 } } },
+        .{ .effect = .{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(1), .computer = @fromBackingInt(1) }, .epoch = 8, .narrowing = true } } },
         .{ .effect = .{ .pause_computer = .{ .computer = @fromBackingInt(1) } } },
         .{ .effect = .{ .resume_computer = .{ .computer = @fromBackingInt(1) } } },
         .{ .effect = .{ .create_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(1), .label = null, .trigger = .asked } } },
@@ -497,6 +500,32 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
         const m_out = try runDriverOutcome(mock_drv, mock_sink, &mock_id, tc.effect);
         const h_out = try runDriverOutcome(helper_drv, helper_sink, &helper_id, tc.effect);
         try assertDriverParity(m_out, h_out, tc.quarantined_divergence);
+    }
+
+    // 3. Reading a host: both drivers apply it, and the helper's lease carries the read hosts
+    // beside the allowed ones, in the whole policy each change writes.
+    {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, tmp.path(), 1);
+        const host = try api.Host.init("api.anthropic.com");
+        const read_eff: core.Effect = .{ .read_host = .{ .change = .{ .computer = @fromBackingInt(1), .host = host }, .epoch = 9 } };
+        try assertDriverParity(
+            try runDriverOutcome(mock_drv, mock_sink, &mock_id, read_eff),
+            try runDriverOutcome(helper_drv, helper_sink, &helper_id, read_eff),
+            false,
+        );
+        const read_lease = try lease_mod.read(dir);
+        try testing.expectEqual(@as(u64, 9), read_lease.policy.epoch);
+        try testing.expect(read_lease.policy.read_hosts.contains("api.anthropic.com"));
+        const unread_eff: core.Effect = .{ .unread_host = .{ .change = .{ .computer = @fromBackingInt(1), .host = host }, .epoch = 10, .narrowing = true } };
+        try assertDriverParity(
+            try runDriverOutcome(mock_drv, mock_sink, &mock_id, unread_eff),
+            try runDriverOutcome(helper_drv, helper_sink, &helper_id, unread_eff),
+            false,
+        );
+        const unread_lease = try lease_mod.read(dir);
+        try testing.expectEqual(@as(u64, 10), unread_lease.policy.epoch);
+        try testing.expect(!unread_lease.policy.read_hosts.contains("api.anthropic.com"));
     }
 
     // B13 fixed: link-driven `open_port(.oneshot_callback)` (via a `bind_callback` operation in

@@ -91,6 +91,8 @@ pub const Effect = union(enum(u8)) {
     // bound first, by `open_port`, and the link opened only once it is.
     open_port: OpenPort = 18,
     close_port: api.PortRef = 19,
+    read_host: Policy(api.HostChange) = 20,
+    unread_host: Policy(api.HostChange) = 21,
 };
 
 /// An effect under way, and the operation it belongs to.

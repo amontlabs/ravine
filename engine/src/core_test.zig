@@ -136,11 +136,13 @@ fn setupCall(name: []const u8) !api.MutationCall {
     return .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init(name), .network_mode = .limited } } };
 }
 
-fn hostCall(comptime action: enum { allow, revoke }, computer: ids.ComputerId, host: []const u8) !api.MutationCall {
+fn hostCall(comptime action: enum { allow, revoke, read, unread }, computer: ids.ComputerId, host: []const u8) !api.MutationCall {
     const change: api.HostChange = .{ .computer = computer, .host = try api.Host.init(host) };
     return .{ .network = switch (action) {
         .allow => .{ .allow_host = change },
         .revoke => .{ .revoke_host = change },
+        .read => .{ .read_host = change },
+        .unread => .{ .unread_host = change },
     } };
 }
 
@@ -619,10 +621,139 @@ test "effects under way on the same thing are refused, and their room is kept" {
     try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, .{ .secrets = .{ .attach = .{ .secret = other, .computer = m.base, .env_var = try api.EnvVar.init("TOKEN") } } }));
     n += 1;
 
-    // The first allow still completes into its kept room.
+    // The first allow ends, but the closing asked after it passed it: its host stays out.
     try h.finish(allow_effect, .ok);
-    try testing.expectEqual(@as(u16, 1), h.state.computers.items[0].hosts.len);
+    try testing.expectEqual(@as(u16, 0), h.state.computers.items[0].hosts.len);
     try h.follow();
+}
+
+test "a second widening of a computer's policy waits for the one under way, and a narrowing never does" {
+    // Each change of policy is written to the helper whole, from the hosts the computer has: a
+    // widening asked while another is under way would write a policy without the first.
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const s = m.session;
+    var n: u64 = m.next;
+    _ = try acceptedOf(try h.call(s, n, try hostCall(.allow, m.base, "pypi.org")));
+    n += 1;
+    const allow = h.lastEffect();
+    try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, try hostCall(.read, m.base, "crates.io")));
+    n += 1;
+    try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, try hostCall(.allow, m.base, "crates.io")));
+    n += 1;
+    try testing.expectEqual(refused(.operation_under_way), try h.call(s, n, .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = .open } } }));
+    n += 1;
+    // Another computer's policy is its own.
+    const other = (try acceptedOf(try h.call(s, n, try setupCall("other")))).computer.computer;
+    n += 1;
+    try h.driverOk();
+    _ = try acceptedOf(try h.call(s, n, try hostCall(.read, other, "crates.io")));
+    n += 1;
+    try h.driverOk();
+    // Narrowings are wanted from their call on, whatever is under way.
+    _ = try acceptedOf(try h.call(s, n, try hostCall(.unread, other, "crates.io")));
+    n += 1;
+    _ = try acceptedOf(try h.call(s, n, .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = .closed } } }));
+    n += 1;
+    // Once the first widening ends, the next is taken.
+    try h.finish(allow, .ok);
+    _ = try acceptedOf(try h.call(s, n, try hostCall(.read, m.base, "crates.io")));
+    try h.follow();
+}
+
+test "a widening a narrowing passed while it was under way is never taken in, in either order" {
+    // The narrowing's policy is built from the hosts the computer has, without the host still
+    // being allowed: whichever the helper applies last, it ends without that host.
+    for ([_]bool{ true, false }) |widening_first| {
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withRunning(&h);
+        const s = m.session;
+        var n: u64 = m.next;
+        _ = try acceptedOf(try h.call(s, n, try hostCall(.allow, m.base, "crates.io")));
+        n += 1;
+        try h.driverOk();
+        _ = try acceptedOf(try h.call(s, n, try hostCall(.read, m.base, "pypi.org")));
+        n += 1;
+        const read = h.lastEffect();
+        _ = try acceptedOf(try h.call(s, n, try hostCall(.revoke, m.base, "crates.io")));
+        n += 1;
+        const revoke = h.lastEffect();
+        if (widening_first) {
+            try h.finish(read, .ok);
+            try h.finish(revoke, .ok);
+        } else {
+            try h.finish(revoke, .ok);
+            try h.finish(read, .ok);
+        }
+        const c = &h.state.computers.items[0];
+        try testing.expectEqual(@as(u16, 0), c.read_hosts.len);
+        try testing.expectEqual(@as(u16, 0), c.hosts.len);
+        try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+        try h.follow();
+        // The next read is taken in as asked.
+        _ = try acceptedOf(try h.call(s, n, try hostCall(.read, m.base, "pypi.org")));
+        try h.driverOk();
+        try testing.expectEqual(@as(u16, 1), h.state.computers.items[0].read_hosts.len);
+    }
+}
+
+test "a start launched while a widening is under way is given the policy without it, numbered below it" {
+    // The helper launched reads its policy whole from the lease: numbered as the widening, it
+    // would take the widening's own policy later as one it already holds.
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    const s = m.session;
+    _ = try acceptedOf(try h.call(s, m.next, try hostCall(.read, m.base, "pypi.org")));
+    const read = h.lastEffect();
+    const epoch = read.effect.read_host.epoch;
+    try testing.expectEqual(epoch - 1, h.state.rowPolicyEpoch(m.base));
+    _ = try acceptedOf(try h.call(s, m.next + 1, .{ .computers = .{ .start = .{ .computer = m.base } } }));
+    const start = h.lastEffect();
+    try testing.expectEqual(epoch - 1, start.effect.start_computer.policy_epoch);
+    try h.finish(start, .ok);
+    // The start confirmed what it read, not the read still under way.
+    try testing.expectEqual(epoch - 1, h.state.computers.items[0].acked_epoch);
+    try h.finish(read, .ok);
+    try testing.expectEqual(epoch, h.state.computers.items[0].acked_epoch);
+    try testing.expectEqual(epoch, h.state.rowPolicyEpoch(m.base));
+    try h.follow();
+}
+
+test "a detach asked while a widening is under way never keeps the widening out, in either order" {
+    // A detach takes a secret out and leaves the policy as it is: the helper and the lease take
+    // the widening whichever comes first, so the row does too.
+    for ([_]bool{ true, false }) |widening_first| {
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withRunning(&h);
+        const s = m.session;
+        var n: u64 = m.next;
+        const secret = (try acceptedOf(try h.call(s, n, try secretAdd("tok", "api.github.com", "v-1")))).secret.secret;
+        n += 1;
+        _ = try acceptedOf(try h.call(s, n, .{ .secrets = .{ .attach = .{ .secret = secret, .computer = m.base, .env_var = try api.EnvVar.init("TOK") } } }));
+        n += 1;
+        try h.driverOk();
+        _ = try acceptedOf(try h.call(s, n, try hostCall(.read, m.base, "pypi.org")));
+        n += 1;
+        const read = h.lastEffect();
+        _ = try acceptedOf(try h.call(s, n, .{ .secrets = .{ .detach = .{ .secret = secret, .computer = m.base } } }));
+        n += 1;
+        const detach = h.lastEffect();
+        if (widening_first) {
+            try h.finish(read, .ok);
+            try h.finish(detach, .ok);
+        } else {
+            try h.finish(detach, .ok);
+            try h.finish(read, .ok);
+        }
+        const c = &h.state.computers.items[0];
+        try testing.expectEqual(@as(u16, 1), c.read_hosts.len);
+        try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+        try h.follow();
+    }
 }
 
 test "hosts being allowed count against the table before the driver answers" {
@@ -631,20 +762,20 @@ test "hosts being allowed count against the table before the driver answers" {
     const m = try withComputer(&h);
     var n: u64 = 2;
     var name: [16]u8 = undefined;
-    // Some allows are left under way at the end, as many as the table of operations takes
-    // beside one more: the last refusal is then for want of room for a host, not an operation.
-    const under_way: usize = @min(limits.operations - 1, 8);
+    // One widening of a computer is under way at a time: the last host is still being allowed
+    // when one more is asked for, which waits; once it is in, the table has no room left.
     for (0..limits.allowed_hosts_per_computer) |i| {
         _ = try acceptedOf(try h.call(m.session, n, try hostCall(.allow, m.base, try std.fmt.bufPrint(&name, "h{d}.example.com", .{i}))));
         n += 1;
-        if (i < limits.allowed_hosts_per_computer - under_way) try h.driverOk();
+        if (i < limits.allowed_hosts_per_computer - 1) try h.driverOk();
     }
-    try testing.expectEqual(@as(u16, under_way), h.state.operations.len);
-    try testing.expect(!h.state.operations.isFull());
-    try testing.expectEqual(refused(.table_full), try h.call(m.session, n, try hostCall(.allow, m.base, "one-more.example.com")));
-    // Every allow completes: room was kept for each.
-    while (h.state.operations.len > 0) try h.finish(h.state.operations.items[0].effectRow(), .ok);
+    try testing.expectEqual(@as(u16, 1), h.state.operations.len);
+    try testing.expectEqual(refused(.operation_under_way), try h.call(m.session, n, try hostCall(.allow, m.base, "one-more.example.com")));
+    n += 1;
+    // The allow under way completes: room was kept for it.
+    try h.finish(h.state.operations.items[0].effectRow(), .ok);
     try testing.expectEqual(@as(u16, limits.allowed_hosts_per_computer), h.state.computers.items[0].hosts.len);
+    try testing.expectEqual(refused(.table_full), try h.call(m.session, n, try hostCall(.allow, m.base, "one-more.example.com")));
     try h.follow();
 }
 
@@ -850,24 +981,25 @@ test "a slot or a state of another format is refused by name, and damage is neve
 
     const state_copy = try testing.allocator.dupe(u8, saved);
     defer testing.allocator.free(state_copy);
-    // A state is saved as format 6, and a slot as format 2: each has its own version.
-    try testing.expectEqual(@as(u16, 6), std.mem.readInt(u16, state_copy[8..10], .little));
+    // A state is saved as format 7, and a slot as format 2: each has its own version.
+    try testing.expectEqual(@as(u16, 7), std.mem.readInt(u16, state_copy[8..10], .little));
     try testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, log.slots[0][32..34], .little));
-    // Format 7, without and then with its checksum made.
-    std.mem.writeInt(u16, state_copy[8..10], 7, .little);
+    // Format 8, without and then with its checksum made.
+    std.mem.writeInt(u16, state_copy[8..10], 8, .little);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
     codec.resealState(state_copy);
     try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
     // Formats 1 to 4, the layouts of before: refused by name, never read as damage. Format 2
     // held a role on each computer, format 3 events that did not name their computer, and
-    // format 4 no helper generation, policy number or secret digest.
-    for ([_]u16{ 1, 2, 3, 4, 5 }) |older| {
+    // format 4 no helper generation, policy number or secret digest, and format 6 no read
+    // hosts.
+    for ([_]u16{ 1, 2, 3, 4, 5, 6 }) |older| {
         std.mem.writeInt(u16, state_copy[8..10], older, .little);
         codec.resealState(state_copy);
         try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
         try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, state_copy, &.{}));
     }
-    std.mem.writeInt(u16, state_copy[8..10], 6, .little);
+    std.mem.writeInt(u16, state_copy[8..10], 7, .little);
     state_copy[12] = 1;
     codec.resealState(state_copy);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
@@ -982,7 +1114,7 @@ test "reads, bad hosts, bad numbers, bad lengths and versions are refused" {
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 1, 0, start_bytes), .sealed = start_bytes } }));
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 0, 1, start_bytes), .sealed = start_bytes } }));
     var raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, start_bytes), .sealed = start_bytes } };
-    for ([_]u16{ 1, 2, 4 }) |other| {
+    for ([_]u16{ 1, 2, 3, 5 }) |other| {
         raw.frame.header.version = other;
         try testing.expectError(error.VersionUnsupported, input.validate(&raw));
     }
@@ -1926,12 +2058,14 @@ test "a start confirms only the policy it read: a failure after it stays, one be
     defer h.deinit();
     const m = try withComputer(&h);
     const s = m.session;
-    // Changes 1 and 2 fail around a start launched with policy 1.
-    _ = try acceptedOf(try h.call(s, m.next, try hostCall(.allow, m.base, "pypi.org")));
+    // Changes 1 and 2 fail around a start launched with policy 1. Change 1 attaches a secret,
+    // which a start reads whole; change 2 allows a host, which it would not read while under way.
+    const secret = (try acceptedOf(try h.call(s, m.next, try secretAdd("token", "api.github.com", "v")))).secret.secret;
+    _ = try acceptedOf(try h.call(s, m.next + 1, .{ .secrets = .{ .attach = .{ .secret = secret, .computer = m.base, .env_var = try api.EnvVar.init("TOKEN") } } }));
     const one = h.lastEffect();
-    _ = try acceptedOf(try h.call(s, m.next + 1, .{ .computers = .{ .start = .{ .computer = m.base } } }));
+    _ = try acceptedOf(try h.call(s, m.next + 2, .{ .computers = .{ .start = .{ .computer = m.base } } }));
     const start = h.lastEffect();
-    _ = try acceptedOf(try h.call(s, m.next + 2, try hostCall(.allow, m.base, "crates.io")));
+    _ = try acceptedOf(try h.call(s, m.next + 3, try hostCall(.allow, m.base, "pypi.org")));
     const two = h.lastEffect();
     try h.finish(one, .{ .failed = .failed });
     try h.finish(two, .{ .failed = .failed });
@@ -1939,7 +2073,7 @@ test "a start confirms only the policy it read: a failure after it stays, one be
     try testing.expectEqual(@as(u64, 1), h.state.computers.items[0].acked_epoch);
     // Change 3 is applied; change 2 failed after the start read its policy, so 3 is not
     // confirmed past it.
-    _ = try acceptedOf(try h.call(s, m.next + 3, try hostCall(.allow, m.base, "npmjs.org")));
+    _ = try acceptedOf(try h.call(s, m.next + 4, try hostCall(.allow, m.base, "npmjs.org")));
     try h.driverOk();
     try testing.expectEqual(@as(u64, 1), h.state.computers.items[0].acked_epoch);
     try h.follow();
@@ -1950,14 +2084,16 @@ test "a failure of a change a start already read whole never holds back the chan
     defer h.deinit();
     const m = try withComputer(&h);
     const s = m.session;
-    _ = try acceptedOf(try h.call(s, m.next, try hostCall(.allow, m.base, "pypi.org")));
+    // Change 1 attaches a secret, which a start reads whole even while it is under way.
+    const secret = (try acceptedOf(try h.call(s, m.next, try secretAdd("token", "api.github.com", "v")))).secret.secret;
+    _ = try acceptedOf(try h.call(s, m.next + 1, .{ .secrets = .{ .attach = .{ .secret = secret, .computer = m.base, .env_var = try api.EnvVar.init("TOKEN") } } }));
     const one = h.lastEffect();
-    _ = try acceptedOf(try h.call(s, m.next + 1, .{ .computers = .{ .start = .{ .computer = m.base } } }));
+    _ = try acceptedOf(try h.call(s, m.next + 2, .{ .computers = .{ .start = .{ .computer = m.base } } }));
     try h.driverOk();
     try testing.expectEqual(@as(u64, 1), h.state.computers.items[0].acked_epoch);
     // The answer to change 1 comes after the start read it.
     try h.finish(one, .{ .failed = .failed });
-    _ = try acceptedOf(try h.call(s, m.next + 2, try hostCall(.allow, m.base, "crates.io")));
+    _ = try acceptedOf(try h.call(s, m.next + 3, try hostCall(.allow, m.base, "crates.io")));
     try h.driverOk();
     try testing.expectEqual(@as(u64, 2), h.state.computers.items[0].acked_epoch);
     try h.follow();

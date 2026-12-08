@@ -7,6 +7,7 @@
 //! does neither. It reads:
 //!
 //! - an integer as plain decimal digits, no sign, no leading zero, no fraction, within its type;
+//! - a bool as `true` or `false`;
 //! - a string as a JSON string, decoded straight into the scratch, valid UTF-8 with no lone
 //!   surrogate;
 //! - a list of strings as an array of strings;
@@ -71,6 +72,7 @@ const Parser = struct {
                 try p.take('{');
                 try p.take('}');
             },
+            .bool => return p.boolean(),
             .@"enum" => {
                 const name = try p.string();
                 return std.meta.stringToEnum(T, name) orelse error.Invalid;
@@ -84,6 +86,20 @@ const Parser = struct {
             .@"union" => return p.tagged(T),
             else => @compileError("no JSON form for " ++ @typeName(T)),
         }
+    }
+
+    fn boolean(p: *Parser) Error!bool {
+        p.blanks();
+        const v = for ([_]bool{ true, false }) |b| {
+            const word = if (b) "true" else "false";
+            if (std.mem.startsWith(u8, p.in[p.i..], word)) {
+                p.i += word.len;
+                break b;
+            }
+        } else return error.Invalid;
+        // A letter or digit after the word makes it another word.
+        if (p.i < p.in.len and std.ascii.isAlphanumeric(p.in[p.i])) return error.Invalid;
+        return v;
     }
 
     fn int(p: *Parser, comptime T: type) Error!T {
@@ -313,6 +329,7 @@ const Writer = struct {
     fn value(w: *Writer, comptime T: type, v: T) WriteError!void {
         switch (@typeInfo(T)) {
             .int => try w.int(v),
+            .bool => try w.raw(if (v) "true" else "false"),
             .void => try w.raw("{}"),
             .@"enum" => try w.string(@tagName(v)),
             .pointer => |ptr| {
@@ -359,12 +376,12 @@ const Writer = struct {
         }
     }
 
-    /// Whether `v` is the field's default: an integer equal to it, or a text or list that is
-    /// empty as it is.
+    /// Whether `v` is the field's default: an integer or a bool equal to it, or a text or list
+    /// that is empty as it is.
     fn isDefault(comptime FT: type, v: FT, default: ?FT) bool {
         const d = default orelse return false;
         return switch (@typeInfo(FT)) {
-            .int => v == d,
+            .int, .bool => v == d,
             .pointer => |ptr| if (ptr.child == u8) std.mem.eql(u8, v, d) else v.len == 0 and d.len == 0,
             else => false,
         };

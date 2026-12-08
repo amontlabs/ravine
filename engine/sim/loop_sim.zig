@@ -1030,7 +1030,7 @@ pub const World = struct {
                 .restore_checkpoint => |e| if (w.made.contains(@backingInt(e.checkpoint))) w.chosen(row.id, fail_percent) else .{ .failed = .unknown_checkpoint },
                 .fork_computer => |e| if (w.made.contains(@backingInt(e.checkpoint))) w.chosen(row.id, fail_percent) else .{ .failed = .unknown_checkpoint },
                 .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => w.chosen(row.id, fail_percent),
-                .update_network_mode, .allow_host, .revoke_host, .detach_secret, .delete_secret => w.chosen(row.id, fail_percent),
+                .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret, .delete_secret => w.chosen(row.id, fail_percent),
                 .open_link, .open_port, .close_port => w.chosen(row.id, fail_percent),
             };
             try p.fromDriver(.{ .driver = .{ .effect = row.id, .op = row.op, .outcome = outcome } }, Sink{ .w = w });
@@ -1344,7 +1344,7 @@ fn expiredLink(p: *const Runtime) bool {
                 .expired => return true,
                 .approved, .denied, .cancelled => {},
             },
-            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs => {},
+            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs => {},
         }
     }
     return false;
@@ -1460,6 +1460,9 @@ const script = struct {
     fn allowHost(w: *World) ?api.MutationCall {
         return .{ .network = .{ .allow_host = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .host = text(api.Host, "pypi.org") } } };
     }
+    fn readHost(w: *World) ?api.MutationCall {
+        return .{ .network = .{ .read_host = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .host = text(api.Host, "pypi.org") } } };
+    }
     fn checkpoint(w: *World, label: ?[]const u8) ?api.MutationCall {
         return .{ .checkpoints = .{ .create = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .label = if (label) |l| text(api.Label, l) else null } } };
     }
@@ -1539,6 +1542,18 @@ const script = struct {
         var buf: [253]u8 = undefined;
         const host = std.fmt.bufPrint(&buf, "{s}.example.com", .{secretValue(w, 1) orelse return null}) catch return null;
         return .{ .network = .{ .allow_host = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .host = api.Host.init(host) catch return null } } };
+    }
+    /// A host to read that holds a secret's value: refused by the vault's check.
+    fn readSecretHost(w: *World) ?api.MutationCall {
+        var buf: [253]u8 = undefined;
+        const host = std.fmt.bufPrint(&buf, "{s}.example.com", .{secretValue(w, 1) orelse return null}) catch return null;
+        return .{ .network = .{ .read_host = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .host = api.Host.init(host) catch return null } } };
+    }
+    /// A host to stop reading that holds a secret's value: refused by the vault's check.
+    fn unreadSecretHost(w: *World) ?api.MutationCall {
+        var buf: [253]u8 = undefined;
+        const host = std.fmt.bufPrint(&buf, "{s}.example.com", .{secretValue(w, 1) orelse return null}) catch return null;
+        return .{ .network = .{ .unread_host = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .host = api.Host.init(host) catch return null } } };
     }
     /// A host to revoke that holds a secret's value: refused by the vault's check.
     fn revokeSecretHost(w: *World) ?api.MutationCall {
@@ -1945,6 +1960,8 @@ fn randomCall(w: *World) ?api.MutationCall {
             .set_mode => random.setMode(w),
             .allow_host => if (r.boolean()) script.allowHost(w) else script.allowSecretHost(w),
             .revoke_host => if (r.boolean()) random.revokeHost(w) else script.revokeSecretHost(w),
+            .read_host => if (r.boolean()) script.readHost(w) else script.readSecretHost(w),
+            .unread_host => if (r.boolean()) random.unreadHost(w) else script.unreadSecretHost(w),
         },
         .secrets => switch (randomTag(api.SecretsMutation, r)) {
             .add => switch (r.uintLessThan(u8, 5)) {
@@ -1995,6 +2012,8 @@ fn plainCall(w: *World) ?api.MutationCall {
             .set_mode => random.setMode(w),
             .allow_host => script.allowHost(w),
             .revoke_host => random.revokeHost(w),
+            .read_host => script.readHost(w),
+            .unread_host => random.unreadHost(w),
         },
         .secrets => null,
         .checkpoints => switch (randomTag(api.CheckpointsMutation, r)) {
@@ -2030,6 +2049,9 @@ const random = struct {
     }
     fn revokeHost(w: *World) ?api.MutationCall {
         return .{ .network = .{ .revoke_host = .{ .computer = anyComputer(w) orelse return null, .host = text(api.Host, "pypi.org") } } };
+    }
+    fn unreadHost(w: *World) ?api.MutationCall {
+        return .{ .network = .{ .unread_host = .{ .computer = anyComputer(w) orelse return null, .host = text(api.Host, "pypi.org") } } };
     }
     fn setMode(w: *World) ?api.MutationCall {
         const modes = comptime std.enums.values(api.NetworkMode);

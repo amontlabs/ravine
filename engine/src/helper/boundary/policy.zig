@@ -98,13 +98,15 @@ pub fn decide(p: *const Config, ask: Ask) Decision {
             if (ask.no_name) return .{ .refuse = "no-server-name" };
             if (ask.name_is_address) return .{ .refuse = "address-as-server-name" };
             if (namesInside(ask.host)) return .{ .refuse = "name-inside" };
+            // The list first: no host reaches past it, not a read host, a model host, nor a
+            // host an attached secret goes to (`network-modes-v4`).
+            if (!Config.inList(p.allow, ask.host)) return .{ .refuse = "host-not-on-the-list" };
             // A read host's connection Ravine ends itself: an encrypted name hides nothing there.
             if (p.isRead(ask.host)) return .read;
             // A connection passed unread is allowed by the name it gives, which an encrypted
             // name may not be: refused.
             if (ask.ech) return .{ .refuse = "encrypted-server-name" };
-            if (Config.inList(p.allow, ask.host)) return .pass;
-            return .{ .refuse = "host-not-on-the-list" };
+            return .pass;
         },
     }
 }
@@ -124,12 +126,12 @@ pub const Lookup = enum {
 };
 
 /// What `p` does with a lookup of `name`, lowercase and without its last dot. A limited computer
-/// looks up only the hosts it may reach, so a name not on its lists never leaves the Mac.
+/// looks up only the hosts on its list, so a name not on it never leaves the Mac.
 pub fn lookupBy(p: *const Config, name: []const u8) Lookup {
     return switch (p.mode) {
         .closed => .refuse,
         .open => .forward,
-        .limited => if (Config.inList(p.allow, name) or p.isRead(name)) .listed else .not_found,
+        .limited => if (Config.inList(p.allow, name)) .listed else .not_found,
     };
 }
 
@@ -478,7 +480,7 @@ const NoHold = struct {
 
 test "a limited computer refuses names inside, addresses, encrypted names and hosts not listed" {
     var p = try parsePolicy(
-        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["github.com"],"read":["registry.npmjs.org"],"roots":"r"}
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["github.com","registry.npmjs.org"],"read":["registry.npmjs.org"],"roots":"r"}
     );
     defer p.deinit();
     try testing.expect(decide(&p, .{ .host = "github.com" }).same(.pass));
@@ -493,6 +495,82 @@ test "a limited computer refuses names inside, addresses, encrypted names and ho
     // changes nothing where Ravine ends the connection itself.
     try testing.expect(decide(&p, .{ .host = "registry.npmjs.org", .ech = true }).same(.read));
     try testing.expectEqualStrings("host-not-on-the-list", decide(&p, .{ .host = "example.com" }).refuse);
+}
+
+test "a limited computer checks its list before anything else: a read host or a secret's host not on it is refused" {
+    // Read and a secret's host, neither on the list: both refused and never looked up, with an
+    // encrypted name or not. A model host on no list is refused too.
+    var p = try parsePolicy(
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["github.com"],"read":["registry.npmjs.org"],
+        \\ "model_hosts":["api.anthropic.com"],"roots":"r","secrets":[{"name":"k","computer":"c1","placeholder":"placeholder-k",
+        \\ "value":"value-k-0123456789","hosts":["api.example.com"],"places":["header:x-api-key"]}]}
+    );
+    defer p.deinit();
+    for ([_][]const u8{ "registry.npmjs.org", "api.example.com", "api.anthropic.com" }) |host| {
+        try testing.expectEqualStrings("host-not-on-the-list", decide(&p, .{ .host = host }).refuse);
+        try testing.expectEqualStrings("host-not-on-the-list", decide(&p, .{ .host = host, .ech = true }).refuse);
+        try testing.expectEqual(Lookup.not_found, lookupBy(&p, host));
+    }
+    try testing.expectEqual(Lookup.listed, lookupBy(&p, "github.com"));
+}
+
+test "a host is read only when it is marked read: not a model host, not a secret's host" {
+    // In open and limited mode alike, a provider host and a host an attached secret goes to
+    // pass encrypted and unread unless reading is turned on for them.
+    const secret =
+        \\"secrets":[{"name":"k","computer":"c1","placeholder":"placeholder-k","value":"value-k-0123456789","hosts":["api.anthropic.com"],"places":["header:x-api-key"]}]
+    ;
+    inline for (.{ "open", "limited" }) |mode| {
+        var unread = try parsePolicy("{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"" ++ mode ++
+            "\",\"allow\":[\"api.anthropic.com\",\"api.openai.com\"],\"model_hosts\":[\"api.anthropic.com\",\"api.openai.com\"],\"roots\":\"r\"," ++ secret ++ "}");
+        defer unread.deinit();
+        try testing.expect(decide(&unread, .{ .host = "api.anthropic.com" }).same(.pass));
+        try testing.expect(decide(&unread, .{ .host = "api.openai.com" }).same(.pass));
+        var read = try parsePolicy("{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"" ++ mode ++
+            "\",\"allow\":[\"api.anthropic.com\",\"api.openai.com\"],\"read\":[\"api.anthropic.com\"],\"roots\":\"r\"," ++ secret ++ "}");
+        defer read.deinit();
+        try testing.expect(decide(&read, .{ .host = "api.anthropic.com" }).same(.read));
+        try testing.expect(decide(&read, .{ .host = "api.openai.com" }).same(.pass));
+    }
+}
+
+test "turning reading on or off cuts the live connections it changes before the epoch is acknowledged" {
+    const unread_text =
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["api.example.com"],"roots":"r"}
+    ;
+    const read_text =
+        \\{"computer":"c1","epoch":2,"mode":"limited","allow":["api.example.com"],"read":["api.example.com"],"roots":"r"}
+    ;
+    const unread_again_text =
+        \\{"computer":"c1","epoch":3,"mode":"limited","allow":["api.example.com"],"roots":"r"}
+    ;
+    var unread = try parsePolicy(unread_text);
+    defer unread.deinit();
+    var read = try parsePolicy(read_text);
+    defer read.deinit();
+    var unread_again = try parsePolicy(unread_again_text);
+    defer unread_again.deinit();
+    var reg = Registry.init(&unread);
+
+    // Reading turned on: a connection passed unread is cut, and the epoch waits for it.
+    var passed: Entry = .{};
+    try testing.expect(reg.enter(&passed, .{ .host = "api.example.com" }, NoHold{}).same(.pass));
+    _ = try reg.begin(&read);
+    try testing.expect(passed.cut);
+    try testing.expectError(error.TimedOut, reg.wait(20));
+    reg.leave(&passed);
+    try reg.wait(20);
+
+    // Reading turned off: a connection Ravine reads is cut, and the epoch waits for it.
+    var read_conn: Entry = .{};
+    try testing.expect(reg.enter(&read_conn, .{ .host = "api.example.com" }, NoHold{}).same(.read));
+    _ = try reg.begin(&unread_again);
+    try testing.expect(read_conn.cut);
+    try testing.expect(!reg.check(&read_conn));
+    try testing.expectError(error.TimedOut, reg.wait(20));
+    reg.leave(&read_conn);
+    try reg.wait(20);
+    try testing.expectEqual(@as(u64, 3), reg.epoch());
 }
 
 test "an open computer passes addresses and reads its read hosts; a closed one refuses all" {
@@ -513,8 +591,25 @@ test "an open computer passes addresses and reads its read hosts; a closed one r
 
 /// The registry's model: what each connection must be after each step, said again plainly.
 const Model = struct {
+    /// What a policy must do with a connection: in a limited computer the list first, with no
+    /// exception, and in every mode only a host marked read is read (`network-modes-v4`).
+    fn decision(p: *const Config, ask: Ask) Decision {
+        return switch (p.mode) {
+            .closed => .{ .refuse = "network-closed" },
+            .open => if (ask.no_name or ask.name_is_address or !Config.inList(p.read, ask.host)) .pass else .read,
+            .limited => if (ask.no_name or ask.name_is_address or namesInside(ask.host) or !Config.inList(p.allow, ask.host))
+                .{ .refuse = "" }
+            else if (Config.inList(p.read, ask.host))
+                .read
+            else if (ask.ech)
+                .{ .refuse = "" }
+            else
+                .pass,
+        };
+    }
+
     fn allowed(p: *const Config, e: *const Entry) bool {
-        if (!decide(p, e.ask).same(e.decision)) return false;
+        if (!decision(p, e.ask).same(e.decision)) return false;
         if (!std.mem.eql(u8, &rulesOf(p, e.ask.host), &e.rules)) return false;
         for (e.heldSlice()) |h| {
             var found = false;
@@ -560,6 +655,18 @@ test "model: after every policy applied, no connection the policy in force does 
                     first = false;
                 }
             }
+            // Reading and model hosts drawn apart from the list, so that a host is often read,
+            // a model host or a secret's host without being on it.
+            inline for (.{ "read", "model_hosts" }) |key| {
+                try text.appendSlice(testing.allocator, "],\"" ++ key ++ "\":[");
+                first = true;
+                for (hosts) |h| {
+                    if (rr.boolean()) {
+                        try text.print(testing.allocator, "{s}\"{s}\"", .{ if (first) "" else ",", h });
+                        first = false;
+                    }
+                }
+            }
             try text.appendSlice(testing.allocator, "],\"secrets\":[");
             const n = rr.uintLessThan(usize, 3);
             for (0..n) |i| {
@@ -588,7 +695,15 @@ test "model: after every policy applied, no connection the policy in force does 
             // A connection opens, or one ends.
             0 => if (e.registered) reg.leave(e) else {
                 const ask: Ask = .{ .host = hosts[r.uintLessThan(usize, hosts.len)], .ech = r.uintLessThan(u8, 8) == 0 };
-                switch (reg.enter(e, ask, NoHold{})) {
+                const got = reg.enter(e, ask, NoHold{});
+                // Decided as the model says, except a connection refused for holding more
+                // secrets than it can follow.
+                const too_many = switch (got) {
+                    .refuse => |why| std.mem.eql(u8, why, "too-many-secrets"),
+                    .pass, .read => false,
+                };
+                if (!too_many) try testing.expect(Model.decision(reg.policy, ask).same(got));
+                switch (got) {
                     .refuse => reg.leave(e),
                     .pass, .read => {},
                 }
@@ -628,11 +743,11 @@ test "model: after every policy applied, no connection the policy in force does 
 
 test "a narrowing shuts the sockets of the connections it cuts and waits for them to leave" {
     var open = try parsePolicy(
-        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r","secrets":[{"name":"k","computer":"c1","placeholder":"placeholder-k","value":"value-k-0123456789","hosts":["api.example.com"],"places":["header:x-api-key"]}]}
+        \\{"computer":"c1","epoch":1,"mode":"open","read":["api.example.com"],"roots":"r","secrets":[{"name":"k","computer":"c1","placeholder":"placeholder-k","value":"value-k-0123456789","hosts":["api.example.com"],"places":["header:x-api-key"]}]}
     );
     defer open.deinit();
     var detached = try parsePolicy(
-        \\{"computer":"c1","epoch":2,"mode":"open","roots":"r","secrets":[]}
+        \\{"computer":"c1","epoch":2,"mode":"open","read":["api.example.com"],"roots":"r","secrets":[]}
     );
     defer detached.deinit();
     var reg = Registry.init(&open);

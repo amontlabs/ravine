@@ -39,6 +39,8 @@ pub const Call = union(enum(u8)) {
     links_deny: api.LinkRef = 18,
     ports_open: api.PortOpen = 19,
     ports_close: api.PortRef = 20,
+    network_read_host: api.HostChange = 21,
+    network_unread_host: api.HostChange = 22,
 };
 
 pub const Register = struct { origin: api.CallerOrigin };
@@ -216,6 +218,8 @@ fn mutation(wire: *const api.SealedCall) Call {
             .set_mode => |a| .{ .network_set_mode = a },
             .allow_host => |a| .{ .network_allow_host = a },
             .revoke_host => |a| .{ .network_revoke_host = a },
+            .read_host => |a| .{ .network_read_host = a },
+            .unread_host => |a| .{ .network_unread_host = a },
         },
         .secrets => |c| switch (c) {
             .add => |*a| .{ .secrets_add = .{
@@ -276,7 +280,7 @@ fn checkCall(call: *const Call) ValidationError!void {
         .computers_setup => |*a| try checkName(try text(&a.name)),
         .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {},
         .network_set_mode => {},
-        .network_allow_host, .network_revoke_host => |*a| {
+        .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host => |*a| {
             if (!validHost(try text(&a.host))) return error.InvalidHost;
         },
         .secrets_add => |*a| {

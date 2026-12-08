@@ -11,7 +11,7 @@
 //! verified; a store replayed with the record caught up;
 //! the runtime (`loop/runtime.zig`) opened, given a call of every kind that allocates on its way
 //! to the disk (a computer, whose record opens its scope, a secret, a labelled checkpoint, whose
-//! label the record learns from its effect, a host), driver results, a URL a secret's value is
+//! label the record learns from its effect, a host allowed and read), driver results, a URL a secret's value is
 //! taken out of, a tick, then stopped and opened again; the client, its read client and its C
 //! interface opened with no engine; a client's call, read of the whole state and read against a
 //! live engine, after which the same client must carry on as if nothing had failed; and the
@@ -396,6 +396,7 @@ fn runtimeWork(gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
     // A checkpoint with a label, still being made when the engine stops.
     try c.call(.{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("first") } } });
     try c.call(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi.org") } } });
+    try c.call(.{ .network = .{ .read_host = .{ .computer = main, .host = try api.Host.init("pypi.org") } } });
     // A URL that holds the value is dropped without entering state or the record (`link-channel-rule`).
     try rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .helper_gen = 1, .url = try api.Url.init("https://login.example.com/?code=" ++ value) } } }, &c.sink);
     try testing.expectEqual(@as(u64, 1), rt.stats.dropped);
@@ -638,7 +639,7 @@ test "the command against a live engine, every allocation failed, then carrying 
     defer reads.close();
     const Case = struct { args: []const []const u8, json: ?u16 = null, mutates: bool = false };
     const cases = [_]Case{
-        .{ .args = &.{ "engine", "status", "--json" }, .json = 3 },
+        .{ .args = &.{ "engine", "status", "--json" }, .json = api.version },
         .{ .args = &.{ "engine", "snapshot" } },
         .{ .args = &.{ "computers", "list" } },
         .{ .args = &.{ "checkpoints", "list", "1" } },
@@ -646,8 +647,9 @@ test "the command against a live engine, every allocation failed, then carrying 
         .{ .args = &.{ "record", "query", "--json" }, .json = 1 },
         .{ .args = &.{ "receipts", "get", "2" } },
         .{ .args = &.{ "receipts", "export", "2" } },
-        .{ .args = &.{ "receipts", "export", "2", "--dest-path", dest, "--json" }, .json = 3 },
-        .{ .args = &.{ "network", "allow_host", "1", "pypi.org", "--json" }, .json = 3, .mutates = true },
+        .{ .args = &.{ "receipts", "export", "2", "--dest-path", dest, "--json" }, .json = api.version },
+        .{ .args = &.{ "network", "allow_host", "1", "pypi.org", "--json" }, .json = api.version, .mutates = true },
+        .{ .args = &.{ "network", "read_host", "1", "pypi.org", "--json" }, .json = api.version, .mutates = true },
     };
     for (cases) |case| {
         var full: std.ArrayList([]const u8) = .empty;
@@ -698,7 +700,7 @@ test "the command against a live engine, every allocation failed, then carrying 
     var status: std.Io.Writer.Allocating = .init(gpa);
     defer status.deinit();
     try testing.expectEqual(@as(?command.failure.Failure, null), try runCommand(gpa, &.{ "--data", d, "engine", "status", "--json" }, &status));
-    try expectWholeLines(status.written(), 3);
+    try expectWholeLines(status.written(), api.version);
     running = false;
     try r.stop(gpa);
 }

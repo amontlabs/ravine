@@ -30,9 +30,10 @@ const Planted = @import("planted.zig").Planted;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const State = state_mod.State;
 
-/// The format of the saved state this build writes, and the ones it reads.
-pub const state_format_version: u16 = 6;
-pub const state_formats_read = [_]u16{6};
+/// The format of the saved state this build writes, and the ones it reads. Version 7: a
+/// computer carries the hosts whose traffic is read. Version 6 had none.
+pub const state_format_version: u16 = 7;
+pub const state_formats_read = [_]u16{7};
 /// The format of a slot of the log this build writes, and the ones it reads.
 /// Version 2: an observation names the generation of the helper that saw it, a driver may say
 /// it gave up, and a computer's exit is an observation. Version 1 had none of them.

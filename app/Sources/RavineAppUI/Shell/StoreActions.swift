@@ -47,6 +47,7 @@ extension NotStarted {
         case .otherHistory: UserText.otherHistory
         case .alreadyUnderWay: nil
         case .secretValueInUse: UserText.secretValueInUse
+        case .attachRefused(let why): why.text
         }
     }
 }
@@ -76,6 +77,19 @@ extension RavineStore {
             case .underWay(let action): return .underWay(action)
             case .ended(let ended): return .ended(ended.end)
             }
+        }
+    }
+
+    /// What a form says under its buttons of the steps it sent in order: why one was not done,
+    /// or that the outcome of the one under way is not known yet.
+    func text(of sequence: ActionSequence?) -> String? {
+        switch sequence?.phase {
+        case nil, .done?: return nil
+        case .running(_, let id)?:
+            if case .underWay(let action)? = actions[id], action.isUnknown { return SentAction.unknownText }
+            return nil
+        case .stopped(_, .notStarted(let why))?: return why.text
+        case .stopped(_, .ended(let end))?: return end.text
         }
     }
 

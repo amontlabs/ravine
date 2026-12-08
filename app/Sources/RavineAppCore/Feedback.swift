@@ -69,6 +69,20 @@ public enum UserText {
     public static let unknownActionOutcome = "The app could not tell whether this was done. The state shown is the engine's."
     /// A secret's value is already on its way with another secret.
     public static let secretValueInUse = "This value is already being sent with another secret. Nothing was changed."
+    /// Why a secret could not be attached, found before anything was sent.
+    public static let attachUnknownSecret = "This secret no longer exists. Nothing was changed."
+    public static let attachUnknownComputer = "This computer no longer exists. Nothing was changed."
+    public static let attachComputerBusy = "This computer is being set up or dropped. Nothing was changed."
+    public static let attachAlreadyAttached = "This secret is already attached to this computer. Nothing was changed."
+    public static let attachInvalidEnvVar =
+        "Name the variable with capital letters, digits and _, not starting with a digit. Nothing was changed."
+    public static let attachEnvVarTaken = "Another secret on this computer uses this variable. Nothing was changed."
+    public static let attachSecretChangeUnderWay =
+        "A secret is still being attached, detached or deleted. Wait for it to finish, then try again. Nothing was changed."
+    public static let attachAttachmentsFull =
+        "Ravine holds as many attached secrets as it can. Detach one, then try again. Nothing was changed."
+    public static let attachOperationsFull =
+        "Ravine is busy with as many changes as it can hold. Wait for one to finish, then try again. Nothing was changed."
     public static let exportWritten = "Receipt exported."
     public static let exportCopied = "Receipt copied."
     public static let exportPathNotAbsolute = "Choose a full path for the export, starting with /."
@@ -97,6 +111,8 @@ public enum UserText {
         [
             notConnected, notConnectedForAction, otherHistory, connectionReplacedForAction, unknownActionOutcome,
             secretValueInUse,
+            attachUnknownSecret, attachUnknownComputer, attachComputerBusy, attachAlreadyAttached, attachInvalidEnvVar,
+            attachEnvVarTaken, attachSecretChangeUnderWay, attachAttachmentsFull, attachOperationsFull,
             exportWritten, exportCopied,
             exportPathNotAbsolute, exportPathGoesUp, exportFolderMissing, exportFileIsLink,
             placeholderReady(name: "github"), placeholderReady(name: nil),

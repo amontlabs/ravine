@@ -341,6 +341,31 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
 .hr .x{width:22px;height:22px;display:inline-flex;align-items:center;justify-content:center;border-radius:4px;color:var(--ink3);flex:none}
 .hr .x:hover{background:var(--e4);color:var(--ink)}
 .fs{width:6px;height:6px;border-radius:50%;background:var(--amber);flex:none;display:block}
+.sh .col{font-size:10.5px;margin-right:26px}
+.tg{position:relative;width:26px;height:16px;border-radius:8px;background:var(--e0);box-shadow:var(--recess);flex:none;transition:background var(--t-hover) var(--ease)}
+.tg::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:6px;background:var(--e3);box-shadow:var(--spec),var(--lip);transition:transform var(--t-sel) var(--ease)}
+.tg[aria-checked="true"]{background:var(--clay)}
+.tg[aria-checked="true"]::after{transform:translateX(10px);background:var(--inv-ink)}
+.tg:hover::after{background:var(--e4)}
+.tg[aria-checked="true"]:hover::after{background:var(--inv-ink)}
+.tg:disabled{opacity:.4;cursor:default}
+.tg:disabled:not([aria-checked="true"]):hover::after{background:var(--e3)}
+.tgw{width:26px;height:16px;display:inline-flex;align-items:center;justify-content:center;flex:none}
+.hr .xs{width:22px;flex:none}
+.hr .na{font:11px var(--mono);color:var(--amber);white-space:nowrap}
+.needs{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+.ck{display:flex;align-items:flex-start;gap:8px;text-align:left;font-size:12px;color:var(--ink);padding:2px 0;min-width:0}
+.ck .bx{width:14px;height:14px;border-radius:4px;background:var(--e0);box-shadow:var(--recess);flex:none;display:inline-flex;align-items:center;justify-content:center;margin-top:1px;color:var(--inv-ink)}
+.ck[aria-checked="true"] .bx{background:var(--clay);box-shadow:none}
+.ck .bx svg{opacity:0}
+.ck[aria-checked="true"] .bx svg{opacity:1}
+.ck .tx{display:flex;flex-direction:column;gap:2px;min-width:0}
+.ck .tx .m{font:12px var(--mono);word-break:break-all}
+.ck .tx .why{font-size:11.5px;color:var(--ink3)}
+.ck:hover .bx{background:var(--e3)}
+.ck[aria-checked="true"]:hover .bx{background:var(--clay)}
+.needs .warn{display:flex;gap:8px;align-items:flex-start;font-size:12px;color:var(--ink);padding:6px 8px;border-radius:6px;background:var(--amber-wash)}
+.needs .warn svg{color:var(--amber);flex:none;margin-top:1px}
 .addrow{display:flex;gap:6px;margin-top:6px;align-items:center}
 .addrow .inp{flex:1;height:26px;display:flex;align-items:center;padding:0 8px;border-radius:6px;background:var(--e0);box-shadow:var(--recess);font:12px var(--mono);min-width:0}
 .addrow .inp:focus-within{box-shadow:inset 0 0 0 1.5px var(--clay)}
@@ -550,6 +575,7 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
     <button class="b" data-sc="4"><span class="n">4</span>Boundary<span class="long"> &amp; Secrets</span></button>
     <button class="b" data-sc="5"><span class="n">5</span>Scale<span class="long"> · 12 Peers · 50k</span></button>
     <button class="b" data-sc="6"><span class="n">6</span>Edge<span class="long"> States</span></button>
+    <button class="b" data-sc="7"><span class="n">7</span>Hosts<span class="long"> &amp; Reading</span></button>
   </div>
   <div class="g" id="hz-edge" hidden><span class="lb">Edge</span>
     <button class="b" data-edge="behind">Recorder behind</button>
@@ -605,10 +631,13 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
 </div>
 <script src="./generated/geometry.js"></script>
 <script src="./generated/copy.js"></script>
+<script src="./generated/scenarios.js"></script>
 <script>
 'use strict';
 const G = window.RAVINE_GEOMETRY;
 const CP = window.RAVINE_COPY;
+// `design/fixtures/scenarios.json`, shared with the Swift tests.
+const SCENARIO = id => window.RAVINE_SCENARIOS.scenarios.find(x => x.id === id);
 /* ============================================================================================
    Ravine Design Workbench. Consumes generated/tokens.css, geometry.js and copy.js from
    design/*.json (synced with native Swift via tools/design/sync.mjs).
@@ -704,6 +733,7 @@ const callbackPort = url => { const m = /127\.0\.0\.1(?::|%3A)(\d{2,5})/i.exec(u
 // ---------- shared copy from design/copy.json ----------
 const CONSEQUENCE = CP.consequences;
 const PROGRESS = CP.progress;
+const HOSTS = CP.hosts;
 
 // ---------- line kinds from design/copy.json ----------
 const KIND = Object.fromEntries(Object.entries(CP.kinds).map(([k, v]) => [k, { label: v.label, st: v.stratum }]));
@@ -738,7 +768,7 @@ function baseDefs() {
         [H(11, 5, 0), 'file_change', { op: 'create', path: 'tests/refresh_old.rs', size: 2214, commit: 811, ino: 1051388, gen: 2 }],
         [H(11, 40, 4), 'control', { action: 'restore', checkpointKey: 'db7', tookKey: 'db8', by: 'you' }],
         [H(12, 20, 12), 'report', { source: 'agent program', text: 'Plan: split refresh into token and session modules.' }, 'report']],
-      hosts: { allowed: ['api.anthropic.com', 'index.crates.io', 'static.crates.io'] }, ports: [{ port: 8080, to: 'localhost:8080', kind: 'forward' }] },
+      hosts: { allowed: ['api.anthropic.com', 'index.crates.io', 'static.crates.io'], read: ['api.anthropic.com'] }, ports: [{ port: 8080, to: 'localhost:8080', kind: 'forward' }] },
     { id: 'try-bun', parent: ['dev-box', 'db3'], start: H(10, 20), end: H(11, 30), state: 'paused', mode: 'open', paths: PATHS.bun, cmds: CMDS.bun, idle: 22, crates: 0, incr: 0, deny: 0, model: 'claude-sonnet-5-5', regHost: 'registry.npmjs.org:443',
       cps: [['tb4', H(10, 35), 'asked', 'bun works'], ['tb6', H(11, 5), 'scheduled']],
       events: [[H(10, 24), 'control', { action: 'set_mode', mode: 'open', was: 'limited', by: 'you' }], [H(11, 30), 'control', { action: 'pause', by: 'you' }]],
@@ -758,7 +788,7 @@ function baseDefs() {
         [H(13, 38, 40), 'report', { source: 'agent program', text: 'All 48 tests in auth pass.' }, 'report'],
         [H(14, 2, 5), 'control', { action: 'link_opened', host: 'github.com', by: 'you' }],
         [H(14, 29, 10), 'host_reached', { host: 'registry.npmjs.org:443', way: 'out', bytes_out: 0, bytes_in: 0, denied: true, rule: 'not on the list' }]],
-      hosts: { allowed: ['api.anthropic.com', 'index.crates.io', 'static.crates.io', 'github.com'] }, ports: [{ port: 3000, to: 'localhost:3000', kind: 'forward' }] },
+      hosts: { allowed: ['api.anthropic.com', 'index.crates.io', 'static.crates.io', 'github.com'], read: ['api.anthropic.com', 'github.com', 'api.github.com'] }, ports: [{ port: 3000, to: 'localhost:3000', kind: 'forward' }] },
   ];
 }
 function scaleDefs() {
@@ -871,6 +901,11 @@ function genLines(d, now) {
 function buildWorld(sc) {
   const now = H(14, 32, 0);
   let defs = baseDefs();
+  // Hosts & Reading: each computer's mode and host lists as the shared fixture has them.
+  if (sc === 7) for (const f of SCENARIO('hosts-and-reading').computers) {
+    const d = defs.find(x => x.id === f.computer);
+    if (d) { d.mode = f.networkMode; d.hosts = { allowed: f.allowedHosts.slice(), read: f.readHosts.slice() }; }
+  }
   if (sc === 5) {
     defs = defs.concat(scaleDefs());
     const db = defs.find(d => d.id === 'dev-box');
@@ -893,7 +928,7 @@ function buildWorld(sc) {
     const c = {
       id: d.id, name: d.id, state: d.state, mode: d.mode, ssh: d.id, start: d.start, end: d.end || null,
       parent: d.parent ? { cid: d.parent[0], cp: num.get(d.parent[1]) } : null,
-      lines, cps: [], hosts: { allowed: d.hosts.allowed.slice(), first: {} }, ports: d.ports.map(p => ({ ...p })), pending: {}, tamper: null,
+      lines, cps: [], hosts: { allowed: d.hosts.allowed.slice(), read: (d.hosts.read || []).slice(), first: {} }, ports: d.ports.map(p => ({ ...p })), pending: {}, tamper: null,
     };
     reindex(c);
     W.comps.set(c.id, c); W.order.push(c.id);
@@ -1763,6 +1798,8 @@ function ctlText(f) {
     case 'fork': return 'Forked from ' + f.from + ' at #' + f.at;
     case 'allow_host': return 'Allowed ' + f.host;
     case 'revoke_host': return 'Revoked ' + f.host;
+    case 'read_host': return 'Turned reading on for ' + f.host;
+    case 'unread_host': return 'Turned reading off for ' + f.host;
     case 'set_mode': return 'Network mode set to ' + f.mode + (f.was ? ' (was ' + f.was + ')' : '');
     case 'attach_secret': return 'Attached secret ' + f.secret + (f.env ? ' as ' + f.env : '');
     case 'detach_secret': return 'Detached secret ' + f.secret + (f.env ? ' (' + f.env + ')' : '');
@@ -2525,7 +2562,7 @@ function elbow(x, fx, fy, tx, ty, dashed) {
 
 // ---------- History ----------
 const HIST = { key: '', all: [] };
-const CAT = a => a === 'checkpoint' || a === 'restore' ? 'Checkpoint' : ['set_mode', 'allow_host', 'revoke_host', 'open_port', 'close_port'].includes(a) ? 'Network' : ['attach_secret', 'detach_secret'].includes(a) ? 'Secret' : a.startsWith('link') ? 'Link' : 'Lifecycle';
+const CAT = a => a === 'checkpoint' || a === 'restore' ? 'Checkpoint' : ['set_mode', 'allow_host', 'revoke_host', 'read_host', 'unread_host', 'open_port', 'close_port'].includes(a) ? 'Network' : ['attach_secret', 'detach_secret'].includes(a) ? 'Secret' : a.startsWith('link') ? 'Link' : 'Lifecycle';
 function historyAll() {
   if (HIST.key === S.W.ver) return HIST.all;
   const out = [];
@@ -2545,6 +2582,8 @@ function revertOf(h) {
   if (busy) return `<span class="stat"><span class="spin"></span>${busy}</span>`;
   switch (f.action) {
     case 'allow_host': return c.hosts.allowed.includes(f.host) ? `<button class="btn sm" data-act="h-revoke" data-hid="${h.id}" data-mut>Revoke</button>` : '';
+    case 'read_host': return c.hosts.read.includes(f.host) ? `<button class="btn sm" data-act="h-unread" data-hid="${h.id}" data-mut>Turn reading off</button>` : '';
+    case 'unread_host': return c.hosts.read.includes(f.host) ? '' : `<button class="btn sm" data-act="h-read" data-hid="${h.id}" data-mut>Turn reading on</button>`;
     case 'attach_secret': return attOf(c.id).some(a => a.name === f.secret) ? `<button class="btn sm" data-act="h-detach" data-hid="${h.id}" data-mut>Detach</button>` : '';
     case 'set_mode': return f.mode === 'open' && c.mode === 'open' ? `<button class="btn sm" data-act="h-limited" data-hid="${h.id}" data-mut>Set back to limited</button>` : '';
     case 'open_port': return c.ports.some(p => p.port === f.port) ? `<button class="btn sm" data-act="h-close-port" data-hid="${h.id}" data-mut>Close port</button>` : '';
@@ -2808,9 +2847,27 @@ function renderComputer() {
 function focusList() { if (S.view === 'computer' && VL && !S.ui.menu && !S.ui.pal && !S.ui.confirm) VL.el.focus({ preventScroll: true }); }
 
 // ---------- dock: Boundary / Secrets ----------
+// Every host on a computer's list, allowed or read, by name.
+const hostList = c => [...new Set([...c.hosts.allowed, ...c.hosts.read])].sort();
+// What attaching secret `s` to computer `cid` needs that the computer does not have yet.
+function needsOf(cid, s) {
+  const c = comp(cid);
+  return { read: s.hosts.filter(h => !c.hosts.read.includes(h)), allow: c.mode === 'limited' ? s.hosts.filter(h => !c.hosts.allowed.includes(h)) : [], closed: c.mode === 'closed' };
+}
+// The opt-in boxes under an attach form, unticked until the person ticks them; `key` names the
+// form, so each keeps its own ticks.
+function needsHTML(key, cid, s) {
+  if (!s || !comp(cid)) return '';
+  const n = needsOf(cid, s), o = S.ui.needs[key] || (S.ui.needs[key] = { read: false, allow: false });
+  const box = (k, label, hosts, why) => `<button class="ck" role="checkbox" aria-checked="${o[k]}" data-act="need" data-key="${esc(key)}" data-need="${k}"><span class="bx">${ic('check', 's12')}</span><span class="tx"><span>${label} <span class="m">${hosts.map(esc).join(', ')}</span></span><span class="why">${why}</span></span></button>`;
+  const out = (n.allow.length ? box('allow', HOSTS.attachAllow, n.allow, HOSTS.attachAllowWhy) : '')
+    + (n.read.length ? box('read', HOSTS.attachRead, n.read, HOSTS.attachReadWhy) : '')
+    + (n.closed ? `<div class="warn" role="note">${ic('gate', 's12')}<span>${HOSTS.attachClosed}</span></div>` : '');
+  return out ? `<div class="needs">${out}</div>` : '';
+}
 function seenHosts(c) {
   const by = new Map();
-  for (const l of c.lines) if (l.k === 'host_reached') { const h = l.f.host.replace(/:\d+$/, ''); if (c.hosts.allowed.includes(h)) continue; const e = by.get(h) || { host: h, refused: 0, reached: 0, first: c.hosts.first[h] || l.t }; if (l.f.denied) e.refused++; else e.reached++; by.set(h, e); }
+  for (const l of c.lines) if (l.k === 'host_reached') { const h = l.f.host.replace(/:\d+$/, ''); if (hostList(c).includes(h)) continue; const e = by.get(h) || { host: h, refused: 0, reached: 0, first: c.hosts.first[h] || l.t }; if (l.f.denied) e.refused++; else e.reached++; by.set(h, e); }
   return [...by.values()].sort((a, b) => b.first - a.first);
 }
 function renderDock() {
@@ -2837,8 +2894,22 @@ function boundaryHTML(cid) {
   const gi = w.ghostMode ? modes.indexOf(w.ghostMode) : -1, ri = modes.indexOf(c.mode);
   const lit = h => w.lit && w.lit.replace(/:\d+$/, '') === h ? ' lit' : '';
   const busy = k => S.busy[k];
-  const allowed = c.hosts.allowed.map(h => `<div class="hr${lit(h)}" data-host="${esc(h)}"><span class="h">${esc(h)}</span>${busy('revoke:' + cid + ':' + h) ? spinX : `<button class="x" data-act="revoke" data-host="${esc(h)}" data-mut title="Revoke ${esc(h)}" aria-label="Revoke ${esc(h)}">${ic('x', 's12')}</button>`}</div>`).join('');
-  const gh = w.ghostRows.filter(g => g.kind === 'allow').map(g => `<div class="hr ghost"><span class="h">${esc(g.host)}</span>${ghostStat(PROGRESS.allow)}</div>`).join('');
+  // One list: every host allowed or read. Allowing counts only in limited mode; reading is off
+  // unless the host is marked read, in every mode. A closed computer reads nothing: its
+  // switches show off and are disabled, whatever reading is stored.
+  const listed = hostList(c), closed = c.mode === 'closed';
+  const rows = listed.map(h => {
+    const ok = c.hosts.allowed.includes(h), rd = c.hosts.read.includes(h), rk = 'read:' + cid + ':' + h;
+    const na = c.mode === 'limited' && !ok
+      ? `<span class="na">${HOSTS.notAllowed}</span>${busy('allow:' + cid + ':' + h) ? spinX : `<button class="btn sm" data-act="allow-seen" data-host="${esc(h)}" data-mut>${HOSTS.allow}</button>`}` : '';
+    const tg = busy(rk) ? `<span class="tgw" title="${esc(busy(rk))}"><span class="spin"></span></span>`
+      : `<button class="tg" role="switch" aria-checked="${rd && !closed}" data-act="read-tg" data-host="${esc(h)}" data-mut title="${closed ? HOSTS.readClosed : HOSTS.readColumn}" aria-label="${HOSTS.readToggle} ${esc(h)}"${closed ? ' disabled' : ''}></button>`;
+    const x = !ok ? '<span class="xs"></span>' : busy('revoke:' + cid + ':' + h) ? spinX : `<button class="x" data-act="revoke" data-host="${esc(h)}" data-mut title="Revoke ${esc(h)}" aria-label="Revoke ${esc(h)}">${ic('x', 's12')}</button>`;
+    return `<div class="hr${lit(h)}" data-host="${esc(h)}"><span class="h">${esc(h)}</span>${na}${tg}${x}</div>`;
+  }).join('');
+  const gh = w.ghostRows.filter(g => (g.kind === 'allow' || g.kind === 'read' || g.kind === 'unread') && !listed.includes(g.host)).map(g => `<div class="hr ghost"><span class="h">${esc(g.host)}</span>${ghostStat(g.kind === 'read' ? PROGRESS.read : g.kind === 'unread' ? PROGRESS.unread : PROGRESS.allow)}</div>`).join('');
+  const none = rows || gh ? '' : `<div class="note" style="color:var(--ink3)">${c.mode === 'limited' ? HOSTS.emptyLimited : HOSTS.empty}</div>`;
+  const addRead = c.mode === 'open';
   const seen = seenHosts(c).map(e => {
     const fresh = S.W.now - e.first < 10 * 60000;
     return `<div class="hr two${lit(e.host)}" data-host="${esc(e.host)}"><div class="col"><span class="h">${esc(e.host)}</span><span class="m">${e.refused ? `<span class="ref">refused ${e.refused}×</span>` : `reached ${e.reached}×`}${fresh ? ` · <span class="fsn">first seen ${fmtT(e.first)}</span>` : ''}</span></div>${fresh ? '<span class="fs" title="First seen ' + fmtT(e.first) + '"></span>' : ''}${busy('allow:' + cid + ':' + e.host) ? spinX : `<button class="btn sm" data-act="allow-seen" data-host="${esc(e.host)}" data-mut>Allow</button>`}</div>`;
@@ -2846,7 +2917,7 @@ function boundaryHTML(cid) {
   const ports = c.ports.map(p => `<div class="hr"><span class="h">${p.port} → ${esc(p.to)} <span class="m">· ${PORT_KIND[p.kind] || 'forward'}</span></span>${busy('closeport:' + cid + ':' + p.port) ? spinX : `<button class="x" data-act="close-port" data-port="${p.port}" data-mut title="Close port ${p.port}" aria-label="Close port ${p.port}">${ic('x', 's12')}</button>`}</div>`).join('')
     + w.ghostRows.filter(g => g.kind === 'port').map(g => `<div class="hr ghost"><span class="h">${g.port} → localhost:${g.port} <span class="m">· ${PORT_KIND[g.pk]}</span></span>${ghostStat(PROGRESS.openPort)}</div>`).join('');
   const att = attOf(cid).map(a => `<div class="hr"><span class="h">${esc(a.name)} <span class="m">→</span> ${esc(a.env)}</span>${busy('detach:' + cid + ':' + a.name) ? spinX : `<button class="btn sm ghost" data-act="detach" data-secret="${esc(a.name)}" data-mut>Detach</button>`}</div>`).join('')
-    + S.ui.attGhosts.filter(g => g.cid === cid).map(g => `<div class="hr ghost"><span class="h">${esc(g.name)} <span class="m">→</span> ${esc(g.env)}</span>${ghostStat(PROGRESS.attach)}</div>`).join('');
+    + S.ui.attGhosts.filter(g => g.cid === cid).map(g => `<div class="hr ghost"><span class="h">${esc(g.name)} <span class="m">→</span> ${esc(g.env)}</span>${ghostStat(g.step || PROGRESS.attach)}</div>`).join('');
   const free = S.W.secrets.filter(s => !s.attached.some(a => a.cid === cid) && !S.ui.attGhosts.some(g => g.cid === cid && g.name === s.name));
   if (w.attPick && !free.some(s => s.name === w.attPick)) w.attPick = null;
   return `<div class="ph"><span class="t">Boundary<span class="m">${esc(cid)}</span></span><button class="btn ghost icon sm" data-act="dock-close" title="Close (B)" aria-label="Close">${ic('x')}</button></div>
@@ -2854,12 +2925,12 @@ function boundaryHTML(cid) {
     <div class="sec"><div class="sh">Network mode</div>
       <div class="seg3" role="radiogroup" aria-label="Network mode"><span class="gk${gi >= 0 ? ' on' : ''}" style="transform:translateX(${Math.max(gi, 0) * 100}%)"></span><span class="knob" style="transform:translateX(${ri * 100}%)"></span>
       ${modes.map(m => `<button role="radio" aria-checked="${m === c.mode}" class="${m === c.mode ? 'cur' : ''}" data-act="mode" data-mode="${m}" data-mut ${w.ghostMode ? 'disabled' : ''}>${w.ghostMode === m ? '<span class="spin"></span>' : ''}${m}</button>`).join('')}</div></div>
-    <div class="sec"><div class="sh">Allowed hosts <span class="n">${c.hosts.allowed.length}</span></div><div class="hl">${allowed}${gh}</div>
-      <div class="addrow"><label class="inp${w.err.allow ? ' bad' : ''}"><input id="allowIn" placeholder="host.example.com" autocomplete="off" spellcheck="false" aria-label="Host to allow"></label><button class="btn" data-act="allow" data-mut>Allow host</button></div>${ferr(w.err.allow)}</div>
+    <div class="sec"><div class="sh">${HOSTS.title} <span class="n">${listed.length}</span>${listed.length ? `<span class="grow"></span><span class="col">${HOSTS.readColumn}</span>` : ''}</div><div class="hl">${rows}${gh}${none}</div>
+      <div class="addrow"><label class="inp${w.err.allow ? ' bad' : ''}"><input id="allowIn" placeholder="host.example.com" autocomplete="off" spellcheck="false" aria-label="${addRead ? 'Host to read' : 'Host to allow'}"></label><button class="btn" data-act="${addRead ? 'read-add' : 'allow'}" data-mut>${addRead ? HOSTS.readHost : HOSTS.allowHost}</button></div>${ferr(w.err.allow)}</div>
     <div class="sec"><div class="sh">Seen, not on the list</div><div class="hl">${seen}</div></div>
     <div class="sec"><div class="sh">Sign-in callbacks <span class="n">${c.ports.length}</span></div><div class="hl">${ports || '<div class="note" style="color:var(--ink3)">None active — opened automatically on sign-in link approval</div>'}</div></div>
     <div class="sec"><div class="sh">Secrets attached <span class="n">${attOf(cid).length}</span><span class="grow"></span><button class="btn ghost sm" data-act="secrets" style="letter-spacing:0;text-transform:none">All secrets <span class="kbd">⌘5</span></button></div><div class="hl">${att}</div>
-      ${free.length ? `<div class="addrow">${pickBtn('b-secret', w.attPick, 'Secret')}<label class="inp${w.err.attach ? ' bad' : ''}"><input id="attEnv" placeholder="ENV_VAR" autocomplete="off" spellcheck="false" aria-label="ENV_VAR on ${esc(cid)}"></label><button class="btn" data-act="attach" data-mut>Attach</button></div>${ferr(w.err.attach)}` : ''}</div>
+      ${free.length ? `<div class="addrow">${pickBtn('b-secret', w.attPick, 'Secret')}<label class="inp${w.err.attach ? ' bad' : ''}"><input id="attEnv" placeholder="ENV_VAR" autocomplete="off" spellcheck="false" aria-label="ENV_VAR on ${esc(cid)}"></label><button class="btn" data-act="attach" data-mut>Attach</button></div>${w.attPick ? needsHTML('b:' + cid, cid, S.W.secrets.find(x => x.name === w.attPick)) : ''}${ferr(w.err.attach)}` : ''}</div>
   </div>`;
 }
 function secretRow(s) {
@@ -2875,7 +2946,7 @@ function secretRow(s) {
   return `<div class="sr" data-secret="${esc(s.name)}"><div class="top">${ic('key', 's12')}<span class="nm">${esc(s.name)}</span>${phb}${del}</div>
     <div class="hchips" aria-label="Sent only to">${ic('gate', 's12')}${s.hosts.map(h => `<span class="hchip">${esc(h)}</span>`).join('')}</div>
     ${att ? `<div class="att">${att}</div>` : ''}
-    ${free.length && !conf ? `<div class="addrow">${pickBtn('s:' + s.name, pick, 'Computer')}<label class="inp${err ? ' bad' : ''}"><input id="env-${s.id}" placeholder="${esc(suggestEnv(s))}" autocomplete="off" spellcheck="false" aria-label="ENV_VAR for ${esc(s.name)}"></label><button class="btn" data-act="sec-attach" data-name="${esc(s.name)}" data-mut>Attach</button></div>` : ''}
+    ${free.length && !conf ? `<div class="addrow">${pickBtn('s:' + s.name, pick, 'Computer')}<label class="inp${err ? ' bad' : ''}"><input id="env-${s.id}" placeholder="${esc(suggestEnv(s))}" autocomplete="off" spellcheck="false" aria-label="ENV_VAR for ${esc(s.name)}"></label><button class="btn" data-act="sec-attach" data-name="${esc(s.name)}" data-mut>Attach</button></div>${pick ? needsHTML('s:' + s.name + ':' + pick, pick, s) : ''}` : ''}
     ${conf ? `<div class="cf" role="alertdialog"><span class="tx">Delete secret <b class="mono">${esc(s.name)}</b>? ${CONSEQUENCE.deleteSecret}</span><button class="btn sm" data-act="sec-del-cancel" id="secCancel">Cancel</button><button class="btn sm danger" data-act="sec-del-ok" data-name="${esc(s.name)}">Delete</button></div>` : ''}${ferr(err)}</div>`;
 }
 function secretsHTML(backTo) {
@@ -3316,7 +3387,7 @@ function forkFrom(cid, cp, name) {
   later(2600, () => {
     S.W.ghosts = S.W.ghosts.filter(x => x !== g);
     const p = comp(cid), start = S.W.now + 600;
-    const c = { id: name, name, state: 'running', mode: p ? p.mode : 'limited', ssh: name, start, end: null, parent: { cid, cp }, lines: [], cps: [], hosts: { allowed: p ? p.hosts.allowed.slice() : [], first: {} }, ports: [], pending: {}, tamper: null };
+    const c = { id: name, name, state: 'running', mode: p ? p.mode : 'limited', ssh: name, start, end: null, parent: { cid, cp }, lines: [], cps: [], hosts: { allowed: p ? p.hosts.allowed.slice() : [], read: p ? p.hosts.read.slice() : [], first: {} }, ports: [], pending: {}, tamper: null };
     S.W.comps.set(name, c); S.W.order.push(name);
     S.ui.forked = { from: cid, name };
     appendLine(name, 'control', { action: 'fork', from: cid, at: cp, by: 'you' }, 'fact', { dt: 600 });
@@ -3332,7 +3403,7 @@ function setUpComputer(name) {
   S.view = 'overview'; renderAll();
   later(3000, () => {
     S.W.ghosts = S.W.ghosts.filter(x => x !== g);
-    const c = { id: name, name, state: 'running', mode: 'limited', ssh: name, start: S.W.now + 500, end: null, parent: null, lines: [], cps: [], hosts: { allowed: [], first: {} }, ports: [], pending: {}, tamper: null };
+    const c = { id: name, name, state: 'running', mode: 'limited', ssh: name, start: S.W.now + 500, end: null, parent: null, lines: [], cps: [], hosts: { allowed: [], read: [], first: {} }, ports: [], pending: {}, tamper: null };
     S.W.comps.set(name, c); S.W.order.push(name);
     appendLine(name, 'control', { action: 'set_up', by: 'you' }, 'fact', { dt: 500 });
     renderAll();
@@ -3348,12 +3419,16 @@ const POLICY_BLOCKED = h => /(^|\.)corp$/.test(h);
 const HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
 const OFFLINE_REFUSAL = "Refused: not connected to Ravine's engine";
 function setErr(w, k, msg) { w.err[k] = msg; renderDock(); return false; }
+// The host typed in the Hosts field, or null after its refusal shows under the field.
+function typedHost(w, raw) {
+  const v = (raw || '').trim(), host = v.toLowerCase().replace(/^https?:\/\//, '').replace(/[\/:].*$/, '');
+  if (!v) return setErr(w, 'allow', 'Refused: empty host') || null;
+  if (/\s/.test(v) || !HOST_RE.test(host)) return setErr(w, 'allow', `Refused: invalid host syntax <span class="m">${esc(v)}</span>`) || null;
+  return host;
+}
 // Returns whether the host was sent; a refusal shows under its field instead.
 function allowHost(cid, raw) {
-  const c = comp(cid), w = ws(cid), v = (raw || '').trim();
-  const host = v.toLowerCase().replace(/^https?:\/\//, '').replace(/[\/:].*$/, '');
-  if (!v) return setErr(w, 'allow', 'Refused: empty host');
-  if (/\s/.test(v) || !HOST_RE.test(host)) return setErr(w, 'allow', `Refused: invalid host syntax <span class="m">${esc(v)}</span>`);
+  const c = comp(cid), w = ws(cid), host = typedHost(w, raw); if (!host) return false;
   if (c.hosts.allowed.includes(host) || w.ghostRows.some(g => g.host === host)) return setErr(w, 'allow', `Refused: already allowed <span class="m">${esc(host)}</span>`);
   if (!guard()) return setErr(w, 'allow', OFFLINE_REFUSAL);
   w.err.allow = null; w.ghostRows.push({ kind: 'allow', host }); S.busy['allow:' + cid + ':' + host] = true; renderDock();
@@ -3369,6 +3444,44 @@ function revokeHost(cid, host, hid) {
   const c = comp(cid), k = 'revoke:' + cid + ':' + host; if (!guard() || S.busy[k]) return;
   S.busy[k] = true; if (hid) S.busy[hid] = PROGRESS.revoke; renderDock(); if (S.view === 'overview') renderHistory();
   later(ENGINE_MS - 150, () => { delete S.busy[k]; if (hid) delete S.busy[hid]; c.hosts.allowed = c.hosts.allowed.filter(h => h !== host); appendLine(cid, 'control', { action: 'revoke_host', host, by: 'you' }); });
+}
+// Open mode's Hosts field: puts the host on the list with reading on.
+function readTyped(cid, raw) {
+  const c = comp(cid), w = ws(cid), host = typedHost(w, raw); if (!host) return false;
+  if (c.hosts.read.includes(host) || w.ghostRows.some(g => g.host === host)) return setErr(w, 'allow', `Refused: already read <span class="m">${esc(host)}</span>`);
+  if (!guard()) return setErr(w, 'allow', OFFLINE_REFUSAL);
+  w.err.allow = null; w.ghostRows.push({ kind: 'read', host }); renderDock();
+  setRead(cid, host, true, null, () => { w.ghostRows = w.ghostRows.filter(g => g.host !== host); renderDock(); });
+  return true;
+}
+// Turns reading of one host on or off. `done(ok)` runs once the engine answered.
+function setRead(cid, host, on, hid, done) {
+  const c = comp(cid), k = 'read:' + cid + ':' + host; if (!c || !guard() || S.busy[k]) return false;
+  if (on === c.hosts.read.includes(host)) { done && done(true); return true; }
+  const w = ws(cid), g = on ? null : { kind: 'unread', host };
+  S.busy[k] = on ? PROGRESS.read : PROGRESS.unread; if (hid) S.busy[hid] = S.busy[k];
+  // A narrowing is in force from the call on: the host leaves the read list at once, and shows
+  // as a pending row until the helper confirms.
+  if (!on) { c.hosts.read = c.hosts.read.filter(h => h !== host); w.ghostRows.push(g); appendLine(cid, 'control', { action: 'unread_host', host, by: 'you' }); }
+  renderDock(); if (S.view === 'overview') renderHistory();
+  later(on ? ENGINE_MS : ENGINE_MS - 150, () => {
+    delete S.busy[k]; if (hid) delete S.busy[hid];
+    if (on) { c.hosts.read = [...c.hosts.read, host]; appendLine(cid, 'control', { action: 'read_host', host, by: 'you' }); }
+    else w.ghostRows = w.ghostRows.filter(x => x !== g);
+    renderDock(); done && done(true);
+  });
+  return true;
+}
+// One allow step of an attach: `done(ok)` once the engine answered.
+function allowStep(cid, host, done) {
+  const c = comp(cid), w = ws(cid), k = 'allow:' + cid + ':' + host;
+  if (c.hosts.allowed.includes(host)) { done(true); return; }
+  w.ghostRows.push({ kind: 'allow', host }); S.busy[k] = true; renderDock();
+  later(ENGINE_MS, () => {
+    w.ghostRows = w.ghostRows.filter(g => g.host !== host); delete S.busy[k];
+    if (POLICY_BLOCKED(host)) { done(false, `Refused: host blocked by policy <span class="m">${esc(host)}</span>`); return; }
+    c.hosts.allowed.push(host); appendLine(cid, 'control', { action: 'allow_host', host, by: 'you' }); done(true);
+  });
 }
 function openPort(cid, raw, kind) {
   const c = comp(cid), w = ws(cid), v = String(raw || '').trim(), port = /^\d+$/.test(v) ? parseInt(v, 10) : NaN;
@@ -3387,22 +3500,43 @@ function closePort(cid, port, hid) {
 }
 const ENV_RE = /^[A-Z_][A-Z0-9_]*$/;
 // Attaches a secret to a computer under an ENV_VAR. `err(msg)` shows a refusal where it was asked.
-function attachSecret(cid, name, env, err) {
+// The boxes ticked under form `key` decide what runs first, one step at a time, each once the
+// one before is done: allow its hosts, then read them, then attach. A step refused stops the
+// rest, so nothing after it is turned on; nothing unticked is turned on at all.
+function attachSecret(cid, name, env, err, key) {
   env = (env || '').trim();
+  // Checked as the engine checks the attach, before anything is sent: a refused attach allows
+  // and reads nothing.
+  const sec = name && S.W.secrets.find(x => x.name === name);
   if (!name) return err('Refused: pick a secret');
+  if (!sec) return err('Refused: secret not found');
   if (!cid || !comp(cid)) return err('Refused: pick a computer');
+  if (comp(cid).state === 'settingUp' || comp(cid).state === 'dropping') return err(`Refused: ${esc(cid)} is being set up or dropped`);
+  if (sec.attached.some(a => a.cid === cid) || S.ui.attGhosts.some(g => g.cid === cid && g.name === name)) return err(`Refused: already attached to ${esc(cid)}`);
   if (!env) return err('Refused: ENV_VAR is empty');
-  if (!ENV_RE.test(env)) return err(`Refused: ENV_VAR uses A–Z, 0–9 and _ <span class="m">${esc(env)}</span>`);
+  if (env.length > 63 || !ENV_RE.test(env)) return err(`Refused: ENV_VAR uses A–Z, 0–9 and _ <span class="m">${esc(env)}</span>`);
   if (attOf(cid).some(a => a.env === env) || S.ui.attGhosts.some(g => g.cid === cid && g.env === env)) return err(`Refused: ${esc(env)} is taken on ${esc(cid)}`);
   if (!guard()) return err(OFFLINE_REFUSAL);
-  const g = { cid, name, env }; S.ui.attGhosts.push(g); err(null);
-  later(ENGINE_MS, () => {
-    S.ui.attGhosts = S.ui.attGhosts.filter(x => x !== g);
-    const s = S.W.secrets.find(x => x.name === name), c = comp(cid);
-    if (!s || !c) { renderDock(); return; }
-    if (!s.attached.some(a => a.cid === cid)) s.attached.push({ cid, env });
-    appendLine(cid, 'control', { action: 'attach_secret', secret: name, env, by: 'you' }); renderDock();
-  });
+  const n = needsOf(cid, sec), o = (key && S.ui.needs[key]) || {};
+  const steps = [...(o.allow ? n.allow.map(h => ['allow', h]) : []), ...(o.read ? n.read.map(h => ['read', h]) : [])];
+  if (key) delete S.ui.needs[key];
+  const g = { cid, name, env, step: null }; S.ui.attGhosts.push(g); err(null);
+  const stop = m => { S.ui.attGhosts = S.ui.attGhosts.filter(x => x !== g); err(m); renderDock(); };
+  const next = (ok, m) => {
+    if (!ok) { stop(m || 'Refused'); return; }
+    const st = steps.shift();
+    if (st && st[0] === 'allow') { g.step = PROGRESS.allow; allowStep(cid, st[1], next); return; }
+    if (st) { g.step = PROGRESS.read; if (!setRead(cid, st[1], true, null, next)) stop(OFFLINE_REFUSAL); return; }
+    g.step = PROGRESS.attach; renderDock();
+    later(ENGINE_MS, () => {
+      S.ui.attGhosts = S.ui.attGhosts.filter(x => x !== g);
+      const s = S.W.secrets.find(x => x.name === name), c = comp(cid);
+      if (!s || !c) { renderDock(); return; }
+      if (!s.attached.some(a => a.cid === cid)) s.attached.push({ cid, env });
+      appendLine(cid, 'control', { action: 'attach_secret', secret: name, env, by: 'you' }); renderDock();
+    });
+  };
+  next(true);
   return true;
 }
 function detachSecret(cid, name, hid) {
@@ -3567,6 +3701,9 @@ const ACT = {
   allow: () => { const i = $('#allowIn'); if (allowHost(S.cid, i && i.value)) clearField('#allowIn'); },
   'allow-seen': a => allowHost(S.cid, a.dataset.host),
   revoke: a => revokeHost(S.cid, a.dataset.host),
+  'read-add': () => { const i = $('#allowIn'); if (readTyped(S.cid, i && i.value)) clearField('#allowIn'); },
+  'read-tg': a => setRead(S.cid, a.dataset.host, a.getAttribute('aria-checked') !== 'true', null),
+  need: a => { const o = S.ui.needs[a.dataset.key] || (S.ui.needs[a.dataset.key] = { read: false, allow: false }); o[a.dataset.need] = !o[a.dataset.need]; renderDock(); },
   'port-kind': a => { ws(S.cid).portKind = a.dataset.pk; renderDock(); },
   'open-port': () => { const i = $('#portIn'); if (openPort(S.cid, i && i.value, ws(S.cid).portKind)) clearField('#portIn'); },
   'close-port': a => closePort(S.cid, +a.dataset.port),
@@ -3583,13 +3720,13 @@ const ACT = {
   },
   attach: () => {
     const w = ws(S.cid), i = $('#attEnv');
-    if (attachSecret(S.cid, w.attPick, i && i.value, m => setErr(w, 'attach', m))) { clearField('#attEnv'); w.attPick = null; renderDock(); }
+    if (attachSecret(S.cid, w.attPick, i && i.value, m => setErr(w, 'attach', m), 'b:' + S.cid)) { clearField('#attEnv'); w.attPick = null; renderDock(); }
   },
   detach: a => detachSecret(S.cid, a.dataset.secret),
   'sec-attach': a => {
     const name = a.dataset.name, s = S.W.secrets.find(x => x.name === name), i = s && $('#env-' + s.id);
     const err = m => { S.ui.secErr[name] = m; renderDock(); return false; };
-    if (attachSecret(S.ui.secPick[name], name, i && i.value, err)) { clearField('#env-' + s.id); delete S.ui.secPick[name]; renderDock(); }
+    if (attachSecret(S.ui.secPick[name], name, i && i.value, err, 's:' + name + ':' + S.ui.secPick[name])) { clearField('#env-' + s.id); delete S.ui.secPick[name]; renderDock(); }
   },
   'sec-detach': a => detachSecret(a.dataset.cid, a.dataset.name),
   'ph-copy': a => { const s = S.W.secrets.find(x => x.name === a.dataset.name); if (!s) return; copyText('ravine-secret-' + s.id); flashCopied(a, 'ph:' + s.id); },
@@ -3625,6 +3762,8 @@ const ACT = {
   'h-untag': a => { S.ov.tags.splice(+a.dataset.i, 1); renderHistory(); },
   'tag-add': a => addTag(S.ui.menu.items[+a.dataset.i]),
   'h-revoke': a => { const h = historyAll().find(x => x.id === a.dataset.hid); h && revokeHost(h.cid, h.f.host, h.id); },
+  'h-unread': a => { const h = historyAll().find(x => x.id === a.dataset.hid); h && setRead(h.cid, h.f.host, false, h.id); },
+  'h-read': a => { const h = historyAll().find(x => x.id === a.dataset.hid); h && setRead(h.cid, h.f.host, true, h.id); },
   'h-detach': a => { const h = historyAll().find(x => x.id === a.dataset.hid); h && detachSecret(h.cid, h.f.secret, h.id); },
   'h-close-port': a => { const h = historyAll().find(x => x.id === a.dataset.hid); h && closePort(h.cid, h.f.port, h.id); },
   'h-limited': a => {
@@ -3680,7 +3819,7 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('keydown', e => {
   const id = e.target.id || '';
-  if (id === 'allowIn' && e.key === 'Enter') { ACT.allow(); e.preventDefault(); return; }
+  if (id === 'allowIn' && e.key === 'Enter') { (comp(S.cid).mode === 'open' ? ACT['read-add'] : ACT.allow)(); e.preventDefault(); return; }
   if (id === 'portIn' && e.key === 'Enter') { ACT['open-port'](); e.preventDefault(); return; }
   if (id === 'attEnv' && e.key === 'Enter') { ACT.attach(); e.preventDefault(); return; }
   if (id.startsWith('env-') && e.key === 'Enter') { const b = e.target.closest('.sr')?.querySelector('[data-act="sec-attach"]'); b && ACT['sec-attach'](b); e.preventDefault(); return; }
@@ -3809,7 +3948,7 @@ function edgeChanged(k) {
 function setScenario(n) {
   S.sc = n; S.W = buildWorld(n); S.ws = {}; S.busy = {}; S.ovDock = null;
   S.ov = { cross: null, hsel: null, hcol: false, hH: null, tags: [], q: '', shiftA: null, conf: null, msg: null, stepIdx: -1 };
-  S.ui = { menu: null, pal: null, confirm: null, expanded: new Set(), copied: null, linkMore: false, delConf: null, secGhost: null, secHosts: [], secErr: {}, secPick: {}, attGhosts: [], forked: null };
+  S.ui = { menu: null, pal: null, confirm: null, expanded: new Set(), copied: null, linkMore: false, delConf: null, secGhost: null, secHosts: [], secErr: {}, secPick: {}, attGhosts: [], needs: {}, forked: null };
   S.edge = { behind: n === 6, disc: false, rstop: false, unknown: false, empty: false, unknownCid: null };
   S.rec = { behindFrom: n === 6 ? S.W.now - 45000 : null, stopN: null };
   AP.anim.clear(); AP.flash.clear(); AP.cache.clear(); REC.key = ''; LZ.key = ''; HIST.key = ''; SP.statKey = ''; OV.statKey = '';
@@ -3821,6 +3960,20 @@ function setScenario(n) {
     const d = netData('fix-auth'); const i = d.findIndex(e => e.host.startsWith('api.anthropic.com')); w.sel.network = Math.max(0, i); w.lit = 'api.anthropic.com';
   }
   if (n === 6) { S.view = 'computer'; S.cid = 'fix-auth'; }
+  if (n === 7) {
+    S.view = 'computer'; S.cid = 'dev-box'; const w = ws('dev-box'); w.dock = 'boundary'; w.attPick = 'stripe';
+    // What each attach of the fixture needs is what the attach form offers.
+    for (const a of SCENARIO('hosts-and-reading').attach) {
+      const n = needsOf(a.computer, S.W.secrets.find(x => x.name === a.secret));
+      const same = (x, y) => x.length === y.length && x.every((h, i) => h === y[i]);
+      if (!same(n.read, a.needsRead) || !same(n.allow, a.needsAllow) || n.closed !== a.closed) console.error('hosts-and-reading: attach of', a.secret, 'to', a.computer, 'needs', n);
+    }
+    // A closed computer shows every read switch off, even for a host whose reading is stored on.
+    for (const f of SCENARIO('hosts-and-reading').computers.filter(f => f.networkMode === 'closed')) {
+      const on = (boundaryHTML(f.computer).match(/<button class="tg"[^>]*>/g) || []).filter(b => b.includes('aria-checked="true"'));
+      if (on.length) console.error('hosts-and-reading: closed', f.computer, 'shows reading on', on);
+    }
+  }
   syncHarness(); renderAll(); focusList();
 }
 function applySize() {
@@ -3866,7 +4019,7 @@ function boot() {
   setBreakpoints(winEl(), winEl().offsetWidth);
   const sc = +(new URLSearchParams(location.search).get('sc') || 1), th = new URLSearchParams(location.search).get('theme');
   if (th === 'light' || th === 'dark') { S.theme = th; document.documentElement.dataset.theme = th; readTheme(); }
-  setScenario(sc >= 1 && sc <= 6 ? sc : 1);
+  setScenario(sc >= 1 && sc <= 7 ? sc : 1);
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { SP.statKey = ''; OV.statKey = ''; if (S.view === 'computer') spDraw(); else drawOverview(); });
 }
 window.RAVINE = { S, setScenario, fireBurst, fireDeny, fireGap, escUnwind, comp, ws, REC, AP, SP, OV, openReceipt, openComputer, lineageMarks, get VL() { return VL; } };

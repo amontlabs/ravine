@@ -541,6 +541,12 @@ private struct SecretRowView: View {
     /// only in the history it was made in.
     @State private var attachTo = HistoryPick<UInt64>()
     @State private var envVar = ""
+    /// What the person ticked of what attaching to the computer picked needs. Both start
+    /// unticked, and again each time another computer is picked.
+    @State private var allowTicked = false
+    @State private var readTicked = false
+    /// The steps the attach row sent, until another computer is picked.
+    @State private var sequence: SequenceID?
     @State private var copiedPlaceholderAt: ContinuousClock.Instant?
 
     @Environment(\.palette) private var palette
@@ -557,9 +563,11 @@ private struct SecretRowView: View {
         store.actions[.attachment(secret: secret.id, computer: computer)] != nil
     }
 
-    /// The attach of this secret under way, to any computer: the attach row sends one at a time.
+    /// The attach of this secret under way, to any computer, or a step sent before it: the
+    /// attach row sends one at a time.
     private var attachBusy: Bool {
-        store.actions.underWay.contains { action in
+        if sequence.flatMap({ store.sequences[$0] })?.isBusy == true { return true }
+        return store.actions.underWay.contains { action in
             guard action.kind == .attachSecret, case .attachment(let s, _) = action.key else { return false }
             return s == secret.id
         }
@@ -567,6 +575,7 @@ private struct SecretRowView: View {
 
     /// Why the last attach, detach or delete of this secret was not done.
     private var problem: String? {
+        if let text = store.text(of: sequence.flatMap { store.sequences[$0] }) { return text }
         if let text = store.lastProblem(.secret(secret.id)) { return text }
         for computer in store.peerComputers.map(\.id) + attachments.map(\.computer) {
             if let text = store.lastProblem(.attachment(secret: secret.id, computer: computer)) { return text }
@@ -677,8 +686,16 @@ private struct SecretRowView: View {
                 }
             }
 
+            if let step = sequence.flatMap({ store.sequences[$0] })?.current, step.kind != .attachSecret {
+                GhostPendingRow(progress: step.kind.progressText, subject: step.key.subject ?? "")
+            }
+
             if !free.isEmpty, !isConfirmingDelete {
                 attachRow(free, history: history)
+                if let computer = attachTo.value(in: history).flatMap({ id in free.first { $0.id == id } }) {
+                    AttachNeedsBlock(
+                        needs: AttachNeeds(secret: secret, computer: computer), allow: $allowTicked, read: $readTicked)
+                }
             }
 
             if let problem {
@@ -705,6 +722,14 @@ private struct SecretRowView: View {
         .onChange(of: history) {
             attachTo.set(nil, in: history)
             envVar = ""
+        }
+        .onChange(of: attachTo.value(in: history)) {
+            allowTicked = false
+            readTicked = false
+            if sequence.flatMap({ store.sequences[$0] })?.isBusy != true { sequence = nil }
+        }
+        .onChange(of: envVar) {
+            if sequence.flatMap({ store.sequences[$0] })?.isBusy != true { sequence = nil }
         }
         .onChange(of: free.map(\.id)) { _, ids in
             // The picked computer is no longer free: the engine's state now shows it attached.
@@ -768,10 +793,13 @@ private struct SecretRowView: View {
 
     /// Attaches the secret to the computer picked in `history`, the one the form was drawn in.
     /// The form keeps what was typed until the engine's state shows the attachment.
+    /// What was ticked is sent first, one step at a time, then the attach
+    /// (`RavineStore.submitAttach`); an attach the engine would refuse sends nothing and says why.
     private func attach(history: String?) {
         let env = envVar.trimmingCharacters(in: .whitespacesAndNewlines)
         guard live, let computer = attachTo.value(in: history), !env.isEmpty, !attachBusy else { return }
-        store.submit(.attachSecret(secret: secret.id, computer: computer, envVar: env), history: history)
+        sequence = store.submitAttach(
+            secret: secret.id, computer: computer, envVar: env, allow: allowTicked, read: readTicked, history: history)
     }
 
     private func detach(computer: UInt64, history: String?) {

@@ -10,8 +10,13 @@
 //!
 //!   magic "RAVNLEAS" (8), version u16, flags u16 (bit 0: run), computer u64, generation u64,
 //!   effect u64, fence_effect u64, disk u64, policy_epoch u64, mode u8, host count u8,
-//!   secret count u8, a zero byte, each host as its length (u8) and bytes, each secret ref
-//!   (u64), crc32 u32.
+//!   secret count u8, read host count u8, each host as its length (u8) and bytes, each read
+//!   host the same way, each secret ref (u64), crc32 u32.
+//!
+//! Version 1, before the read hosts, had a zero byte where the read host count is. `decode`
+//! refuses it as an unsupported version (`BadVersion`), as it does any version but this one:
+//! nothing here reads it or rewrites it. A helper waiting for its lock stops with that error; a
+//! running helper that rereads it keeps the policy it applies.
 //!
 //! A start being given up is recorded by its fence: `run = false` with the start's effect in
 //! `fence_effect`, written and flushed before the engine reads the lock (rule 10). The fence is
@@ -28,18 +33,25 @@ const sys = io.sys;
 pub const file_name = "lease";
 
 pub const magic = "RAVNLEAS".*;
-pub const version: u16 = 1;
+pub const version: u16 = 2;
 
-/// Hosts a limited computer may reach, at most.
-pub const hosts_max = 32;
+/// Hosts a limited computer may reach, at most; and hosts whose traffic is read, at most: as many
+/// as the engine allows a computer of each.
+pub const hosts_max = 64;
 /// The longest host name DNS allows.
 pub const host_len_max = 253;
 /// Secrets attached to one computer, at most.
 pub const secrets_max = 32;
 
 /// The longest lease the format allows.
-/// Magic, version, flags, six u64 fields, mode and three counts, the hosts, the secrets, the CRC.
-pub const encoded_max = 8 + 2 + 2 + 8 * 6 + 4 + hosts_max * (1 + host_len_max) + secrets_max * 8 + 4;
+/// Magic, version, flags, six u64 fields, mode and three counts, the hosts, the read hosts, the
+/// secrets, the CRC.
+pub const encoded_max = 8 + 2 + 2 + 8 * 6 + 4 + 2 * hosts_max * (1 + host_len_max) + secrets_max * 8 + 4;
+
+comptime {
+    // Each count is one byte.
+    if (hosts_max > std.math.maxInt(u8) or secrets_max > std.math.maxInt(u8)) @compileError("a lease's counts are one byte each");
+}
 
 /// A computer's network mode, from the narrowest to the widest.
 pub const Mode = enum(u8) {
@@ -106,12 +118,17 @@ pub fn validHost(name: []const u8) bool {
     return true;
 }
 
-/// A network policy: the mode, the hosts of a limited computer, and the epoch that names it. A
-/// policy with a larger epoch is newer; epochs only grow.
+/// A network policy: the mode, the hosts of a limited computer, the hosts whose encrypted
+/// traffic Ravine reads, and the epoch that names it. A policy with a larger epoch is newer;
+/// epochs only grow.
 pub const Policy = struct {
     epoch: u64 = 0,
     mode: Mode = .closed,
     hosts: Hosts = .{},
+    /// The hosts whose encrypted traffic the boundary ends and reads, in an open or limited
+    /// computer (`ending-the-encrypted-connection-v3`). Reading never makes a host reachable:
+    /// a limited computer reads a host only when it is also in `hosts`.
+    read_hosts: Hosts = .{},
 
     /// Whether the policy lets a connection to `host` through.
     pub fn allows(p: *const Policy, host: []const u8) bool {
@@ -122,15 +139,76 @@ pub const Policy = struct {
         };
     }
 
-    /// Whether `p` lets through anything `other` does not.
+    /// Whether the boundary reads a connection to `host`: one the policy lets through and marks
+    /// read. A closed computer reads nothing, and a limited one nothing off its list.
+    pub fn reads(p: *const Policy, host: []const u8) bool {
+        return p.allows(host) and p.read_hosts.contains(host);
+    }
+
+    /// Whether `p` lets through or reads anything `other` does not. Going from `p` to `other`
+    /// is then a narrowing (`network-modes-v4`): a host revoked, the mode narrowed, or reading
+    /// turned off for a host, each of which cuts live connections before it is in force. A
+    /// change can widen and narrow at once; it is a narrowing all the same.
     pub fn widerThan(p: *const Policy, other: *const Policy) bool {
-        if (p.mode.width() != other.mode.width()) return p.mode.width() > other.mode.width();
-        return switch (p.mode) {
+        if (p.mode.width() > other.mode.width()) return true;
+        const both_limited = switch (p.mode) {
+            .limited => switch (other.mode) {
+                .limited => true,
+                .closed, .open => false,
+            },
             .closed, .open => false,
-            .limited => !p.hosts.within(&other.hosts),
+        };
+        if (both_limited and !p.hosts.within(&other.hosts)) return true;
+        // A closed computer reads nothing, whatever its list says.
+        return switch (p.mode) {
+            .closed => false,
+            .limited, .open => !p.read_hosts.within(&other.read_hosts),
         };
     }
 };
+
+/// Whether `a` and `b` say the same thing, whatever their epochs: the same mode, hosts and read
+/// hosts, in any order.
+pub fn samePayload(a: *const Policy, b: *const Policy) bool {
+    return a.mode == b.mode and
+        a.hosts.within(&b.hosts) and b.hosts.within(&a.hosts) and
+        a.read_hosts.within(&b.read_hosts) and b.read_hosts.within(&a.read_hosts);
+}
+
+/// The policy that lets through and reads only what both `a` and `b` do, at `a`'s epoch: never
+/// wider than either.
+pub fn narrowest(a: *const Policy, b: *const Policy) Policy {
+    const mode = if (a.mode.width() <= b.mode.width()) a.mode else b.mode;
+    var out: Policy = .{ .epoch = a.epoch, .mode = mode };
+    switch (mode) {
+        .closed => return out,
+        .open => {},
+        // Each of `a` and `b` is limited or open: an open one lets every host of the other's list.
+        .limited => out.hosts = switch (a.mode) {
+            .limited => switch (b.mode) {
+                .limited => bothOf(&a.hosts, &b.hosts),
+                .closed, .open => a.hosts,
+            },
+            .closed, .open => b.hosts,
+        },
+    }
+    out.read_hosts = bothOf(&a.read_hosts, &b.read_hosts);
+    return out;
+}
+
+/// The hosts of `a` that are also in `b`, in `a`'s order.
+fn bothOf(a: *const Hosts, b: *const Hosts) Hosts {
+    var out: Hosts = .{};
+    var i: usize = 0;
+    while (i < a.len) : (i += 1) {
+        const h = a.get(i);
+        if (!b.contains(h)) continue;
+        @memcpy(out.names[out.len][0..h.len], h);
+        out.lens[out.len] = @intCast(h.len);
+        out.len += 1;
+    }
+    return out;
+}
 
 /// The newer of two policies, by epoch: what a helper that starts gvproxy again gives it
 /// (`GvLease`: the newer of the epoch it applies and its lease file's).
@@ -203,16 +281,21 @@ pub fn encode(l: *const Lease, buf: *[encoded_max]u8) []const u8 {
     putInt(u8, buf, &w, @backingInt(l.policy.mode));
     putInt(u8, buf, &w, l.policy.hosts.len);
     putInt(u8, buf, &w, l.secret_count);
-    putInt(u8, buf, &w, 0);
-    var i: usize = 0;
-    while (i < l.policy.hosts.len) : (i += 1) {
-        const h = l.policy.hosts.get(i);
-        putInt(u8, buf, &w, @intCast(h.len));
-        put(buf, &w, h);
-    }
+    putInt(u8, buf, &w, l.policy.read_hosts.len);
+    putHosts(buf, &w, &l.policy.hosts);
+    putHosts(buf, &w, &l.policy.read_hosts);
     for (l.secrets[0..l.secret_count]) |s| putInt(u64, buf, &w, s);
     putInt(u32, buf, &w, std.hash.Crc32.hash(buf[0..w]));
     return buf[0..w];
+}
+
+fn putHosts(buf: []u8, w: *usize, hosts: *const Hosts) void {
+    var i: usize = 0;
+    while (i < hosts.len) : (i += 1) {
+        const h = hosts.get(i);
+        putInt(u8, buf, w, @intCast(h.len));
+        put(buf, w, h);
+    }
 }
 
 fn put(buf: []u8, w: *usize, bytes: []const u8) void {
@@ -272,19 +355,11 @@ pub fn decode(bytes: []const u8) DecodeError!Lease {
     };
     const host_count = try r.int(u8);
     const secret_count = try r.int(u8);
-    if (try r.int(u8) != 0) return error.BadField;
-    if (host_count > hosts_max or secret_count > secrets_max) return error.BadField;
+    const read_count = try r.int(u8);
+    if (host_count > hosts_max or read_count > hosts_max or secret_count > secrets_max) return error.BadField;
+    try takeHosts(&r, host_count, &l.policy.hosts);
+    try takeHosts(&r, read_count, &l.policy.read_hosts);
     var i: usize = 0;
-    while (i < host_count) : (i += 1) {
-        const n = try r.int(u8);
-        const name = try r.take(n);
-        l.policy.hosts.add(name) catch |err| switch (err) {
-            error.BadHost, error.TooManyHosts => return error.BadField,
-        };
-    }
-    // A name given twice is a lease the engine never writes.
-    if (l.policy.hosts.len != host_count) return error.BadField;
-    i = 0;
     while (i < secret_count) : (i += 1) {
         const s = try r.int(u64);
         if (s == 0 or l.attaches(s)) return error.BadField;
@@ -293,6 +368,19 @@ pub fn decode(bytes: []const u8) DecodeError!Lease {
     }
     if (r.at != body.len) return error.BadField;
     return l;
+}
+
+fn takeHosts(r: *Reader, count: u8, hosts: *Hosts) DecodeError!void {
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const n = try r.int(u8);
+        const name = try r.take(n);
+        hosts.add(name) catch |err| switch (err) {
+            error.BadHost, error.TooManyHosts => return error.BadField,
+        };
+    }
+    // A name given twice is a lease the engine never writes.
+    if (hosts.len != count) return error.BadField;
 }
 
 pub const WriteError = sys.WriteError || error{NameTooLong};
@@ -376,6 +464,7 @@ fn sampleLease() !Lease {
     l.policy = .{ .epoch = 7, .mode = .limited };
     try l.policy.hosts.add("api.example.com");
     try l.policy.hosts.add("h2");
+    try l.policy.read_hosts.add("api.example.com");
     l.secrets[0] = 11;
     l.secrets[1] = 12;
     l.secret_count = 2;
@@ -394,6 +483,8 @@ test "a lease reads back as it was written, and every cut or flipped byte is ref
     try testing.expect(back.policy.allows("h2"));
     try testing.expect(!back.policy.allows("h3"));
     try testing.expect(back.attaches(12));
+    try testing.expectEqual(@as(u8, 1), back.policy.read_hosts.len);
+    try testing.expectEqualStrings("api.example.com", back.policy.read_hosts.get(0));
     var n: usize = 0;
     while (n < bytes.len) : (n += 1) {
         try testing.expect(std.meta.isError(decode(bytes[0..n])));
@@ -462,6 +553,99 @@ test "a policy is wider than another only when it lets more through, and newer t
     try testing.expectError(error.BadHost, limited.hosts.add(""));
 }
 
+test "turning reading on for a host widens a policy, and turning it off narrows it" {
+    var unread: Policy = .{ .epoch = 1, .mode = .limited };
+    try unread.hosts.add("a");
+    var reading = unread;
+    reading.epoch = 2;
+    try reading.read_hosts.add("a");
+    try testing.expect(reading.widerThan(&unread));
+    try testing.expect(!unread.widerThan(&reading));
+    // The same in open mode.
+    const open_unread: Policy = .{ .epoch = 1, .mode = .open };
+    var open_read = open_unread;
+    try open_read.read_hosts.add("a");
+    try testing.expect(open_read.widerThan(&open_unread));
+    try testing.expect(!open_unread.widerThan(&open_read));
+    // Reading moved from one host to another both widens and narrows: a narrowing, either way.
+    var other = unread;
+    try other.read_hosts.add("b");
+    try testing.expect(other.widerThan(&reading) and reading.widerThan(&other));
+    // Opening a computer while reading is turned off still narrows its reading.
+    try testing.expect(reading.widerThan(&open_unread));
+    // A closed computer reads nothing, so its read hosts widen nothing.
+    var closed_read: Policy = .{ .epoch = 1, .mode = .closed };
+    try closed_read.read_hosts.add("a");
+    const closed: Policy = .{ .epoch = 2, .mode = .closed };
+    try testing.expect(!closed_read.widerThan(&closed));
+}
+
+test "the narrowest of two random policies lets through and reads exactly what both do, and a payload is the same in any order" {
+    const names = [_][]const u8{ "a", "b", "c", "d" };
+    const modes = [_]Mode{ .closed, .limited, .open };
+    var prng = std.Random.DefaultPrng.init(0x7a11);
+    const rand = prng.random();
+    var round: usize = 0;
+    while (round < 2000) : (round += 1) {
+        var ps: [2]Policy = undefined;
+        for (&ps, 0..) |*p, k| {
+            p.* = .{ .epoch = @intCast(1 + k), .mode = modes[rand.uintLessThan(usize, modes.len)] };
+            for (names) |h| {
+                if (rand.boolean()) try p.hosts.add(h);
+                if (rand.boolean()) try p.read_hosts.add(h);
+            }
+        }
+        const q = narrowest(&ps[0], &ps[1]);
+        try testing.expectEqual(ps[0].epoch, q.epoch);
+        try testing.expect(!q.widerThan(&ps[0]));
+        try testing.expect(!q.widerThan(&ps[1]));
+        for (names) |h| {
+            try testing.expectEqual(ps[0].allows(h) and ps[1].allows(h), q.allows(h));
+            try testing.expectEqual(ps[0].reads(h) and ps[1].reads(h), q.reads(h));
+        }
+        try testing.expect(samePayload(&ps[0], &ps[0]));
+        try testing.expect(samePayload(&q, &narrowest(&q, &ps[0])));
+        // Hosts added in another order are the same payload; one host more is not.
+        var reversed: Policy = .{ .epoch = 9, .mode = ps[0].mode };
+        var i: usize = ps[0].hosts.len;
+        while (i > 0) : (i -= 1) try reversed.hosts.add(ps[0].hosts.get(i - 1));
+        i = ps[0].read_hosts.len;
+        while (i > 0) : (i -= 1) try reversed.read_hosts.add(ps[0].read_hosts.get(i - 1));
+        try testing.expect(samePayload(&ps[0], &reversed));
+        if (!reversed.read_hosts.contains("e")) {
+            try reversed.read_hosts.add("e");
+            try testing.expect(!samePayload(&ps[0], &reversed));
+        }
+    }
+}
+
+test "a version 1 lease is refused, and so are too many or bad read hosts" {
+    var l = try sampleLease();
+    var buf: [encoded_max]u8 = undefined;
+    var bytes = buf[0..encode(&l, &buf).len];
+    // The same lease, said to be version 1, with its checksum made right.
+    std.mem.writeInt(u16, bytes[8..10], 1, .little);
+    std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], std.hash.Crc32.hash(bytes[0 .. bytes.len - 4]), .little);
+    try testing.expectError(error.BadVersion, decode(bytes));
+
+    // The read host count byte follows the mode and the two other counts.
+    const count_at = 8 + 2 + 2 + 8 * 6 + 3;
+    l = try sampleLease();
+    bytes = buf[0..encode(&l, &buf).len];
+    try testing.expectEqual(@as(u8, 1), bytes[count_at]);
+    bytes[count_at] = hosts_max + 1;
+    std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], std.hash.Crc32.hash(bytes[0 .. bytes.len - 4]), .little);
+    try testing.expectError(error.BadField, decode(bytes));
+
+    // A read host that is not a host name.
+    l = try sampleLease();
+    bytes = buf[0..encode(&l, &buf).len];
+    const last = std.mem.findLast(u8, bytes, "api.example.com").?;
+    bytes[last] = 'A';
+    std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], std.hash.Crc32.hash(bytes[0 .. bytes.len - 4]), .little);
+    try testing.expectError(error.BadField, decode(bytes));
+}
+
 test "a computer id is never 0, and its folder holds all of it" {
     var seen: [64]u64 = undefined;
     for (&seen, 0..) |*s, i| {
@@ -473,6 +657,24 @@ test "a computer id is never 0, and its folder holds all of it" {
     try testing.expectEqualStrings("c-00000000000000ff", folderName(&buf, 0xff));
 }
 
+test "a lease of 64 hosts and 64 read hosts, as many as the engine allows, is read back whole" {
+    var l: Lease = .{ .computer = 7, .generation = 3 };
+    l.policy = .{ .epoch = 9, .mode = .limited };
+    var name_buf: [32]u8 = undefined;
+    for (0..64) |i| {
+        try l.policy.hosts.add(try std.fmt.bufPrint(&name_buf, "host{d}.example.com", .{i}));
+        try l.policy.read_hosts.add(try std.fmt.bufPrint(&name_buf, "read{d}.example.com", .{i}));
+    }
+    var buf: [encoded_max]u8 = undefined;
+    const back = try decode(encode(&l, &buf));
+    try testing.expectEqual(@as(u8, 64), back.policy.hosts.len);
+    try testing.expectEqual(@as(u8, 64), back.policy.read_hosts.len);
+    for (0..64) |i| {
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&name_buf, "host{d}.example.com", .{i}), back.policy.hosts.get(i));
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&name_buf, "read{d}.example.com", .{i}), back.policy.read_hosts.get(i));
+    }
+}
+
 test "the longest lease the format allows is exactly encoded_max bytes" {
     var l: Lease = .{ .computer = 1, .secret_count = secrets_max };
     l.policy.mode = .limited;
@@ -482,6 +684,7 @@ test "the longest lease the format allows is exactly encoded_max bytes" {
         name[0] = 'a' + @as(u8, @intCast(i % 26));
         name[1] = 'a' + @as(u8, @intCast(i / 26));
         try l.policy.hosts.add(&name);
+        try l.policy.read_hosts.add(&name);
     }
     for (&l.secrets, 1..) |*s, k| s.* = k;
     var buf: [encoded_max]u8 = undefined;

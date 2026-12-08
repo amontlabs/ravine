@@ -26,12 +26,14 @@ pub const HistoryId = ids.HistoryId;
 /// are built with the same one.
 pub const limits_profile = @import("build_options").limits_profile;
 
-/// The protocol version this definition describes. Version 3: a `welcome` carries the nonce every
-/// later message echoes in its header, and the states, events and outcomes of a helper's
-/// generation and policy numbers. Version 2 had none of them.
-pub const version: u16 = 3;
+/// The protocol version this definition describes. Version 4: a computer's row and its host lists
+/// carry the hosts whose traffic is read, and reading a host is a call, an event and an operation
+/// of its own. Version 3 had none of them; it carried, as version 4 does, the nonce a `welcome`
+/// gives every later message, and the states, events and outcomes of a helper's generation and
+/// policy numbers, which version 2 had not.
+pub const version: u16 = 4;
 /// The versions a reader of this build accepts. Any other is refused with `version_unsupported`.
-pub const versions_read = [_]u16{3};
+pub const versions_read = [_]u16{4};
 
 // ---------------------------------------------------------------------------------------------
 // Framing
@@ -441,6 +443,8 @@ pub const OperationKind = enum(u8) {
     open_link = 16,
     open_port = 17,
     close_port = 18,
+    read_host = 19,
+    unread_host = 20,
 };
 pub const ClientRole = enum(u8) { command = 1, app = 2, recorder = 3 };
 pub const ExportFormat = enum(u8) { markdown = 1, jsonl = 2, bundle = 3 };
@@ -459,6 +463,9 @@ pub const ComputerRow = struct {
     /// The operation that holds this computer, if any.
     op: ?OperationId,
     hosts: List(Host, 64),
+    /// The hosts whose encrypted traffic the boundary ends and reads, in every mode. Reading is
+    /// separate from allowing: in limited mode a read host still has to be in `hosts`.
+    read_hosts: List(Host, 64),
     /// The generation of the helper last launched for this computer: each start launches the
     /// next. What a helper of another generation says of the computer changes nothing.
     helper_gen: u32,
@@ -606,7 +613,7 @@ pub const ComputersMutation = union(enum(u8)) {
     drop: ComputerRef = 8,
 };
 pub const ComputersRead = union(enum(u8)) { list: void = 2, get: ComputerRef = 3, ssh_info: ComputerRef = 9 };
-pub const NetworkMutation = union(enum(u8)) { set_mode: SetMode = 1, allow_host: HostChange = 2, revoke_host: HostChange = 3 };
+pub const NetworkMutation = union(enum(u8)) { set_mode: SetMode = 1, allow_host: HostChange = 2, revoke_host: HostChange = 3, read_host: HostChange = 5, unread_host: HostChange = 6 };
 pub const NetworkRead = union(enum(u8)) { list_hosts: ComputerRef = 4 };
 pub const SecretsMutation = union(enum(u8)) { add: SecretAdd = 1, attach: Attach = 3, detach: Detach = 4, delete: SecretRef = 5 };
 pub const SecretsRead = union(enum(u8)) { list: SecretsQuery = 2 };
@@ -900,6 +907,8 @@ pub const Event = union(enum(u8)) {
     operation_started: OperationStarted = 21,
     operation_finished: OperationFinished = 22,
     computer_epochs: ComputerEpochs = 23,
+    host_read: HostChange = 24,
+    host_unread: HostChange = 25,
 };
 
 /// An event with its number. `ends_input` marks the last event of one input: a client applies
@@ -947,6 +956,7 @@ pub const SshInfo = struct {
 };
 pub const HostLists = struct {
     allowed: List(Host, 64),
+    read: List(Host, 64),
     seen: List(Host, 64),
     denied: List(Host, 64),
 };
@@ -1341,8 +1351,9 @@ test "a header round-trips and its reserved bytes must be zero" {
 
     var bad = bytes;
 
-    // Version 1, of before computers were peers, and a later one.
-    for ([_]u16{ 1, 2, 4 }) |other| {
+    // Version 1, of before computers were peers, 2 and 3, of before the welcome's nonce and the
+    // hosts read, and a later one.
+    for ([_]u16{ 1, 2, 3, 5 }) |other| {
         bad = bytes;
         std.mem.writeInt(u16, bad[4..6], other, .little);
         try testing.expectError(error.VersionUnsupported, decodeHeader(&bad));

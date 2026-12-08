@@ -211,6 +211,11 @@ pub const Runner = struct {
     /// timeout), which a detach must still take out.
     boundary_ids: [lease.secrets_max]u64 = @splat(0),
     boundary_count: usize = 0,
+    /// The boundary may hold a widening the helper never applied: one put in force whose
+    /// rollback failed before the policy applied was in force again. Until a boundary apply of
+    /// the helper's own succeeds, secrets are applied under the policy applied, never the one
+    /// in force, and gvproxy starts again only once the boundary took that policy back.
+    boundary_dirty: bool = false,
 
     // The machine.
     vm: ?krun.Vm = null,
@@ -683,24 +688,28 @@ pub const Runner = struct {
         }
     }
 
-    /// gvproxy that ended, started again (GvLease): with the newer of the policy the helper
-    /// applies and the lease's, which the boundary takes first, and on a fresh lifeline when the
-    /// one before ended. While a narrowing that timed out still has connections leaving, the
-    /// network stays off; when the boundary refuses the lease's policy, gvproxy waits for the
-    /// next tick.
+    /// gvproxy that ended, started again (GvLease): with the newest of the policy the helper
+    /// applies, the lease's, and a narrowing in force at the boundary whose apply timed out, and
+    /// on a fresh lifeline when the one before ended. Epochs only grow, and a widening reaches
+    /// the lease only once applied, so the newest of them is never wider than what the engine
+    /// asked for last. The boundary takes it first, every time, so a widening left in force by
+    /// a rollback that failed never comes back with gvproxy. While a narrowing that timed out
+    /// still has connections leaving, or while the boundary refuses that policy, the network
+    /// stays off, and the next tick tries again.
     fn restartGvproxy(r: *Runner) void {
         r.net.sweep();
         if (!r.net.gvproxyEnded()) return;
         if (r.net.lingering() > 0) return;
-        // A lease that cannot be read restarts gvproxy with the policy in force at the boundary,
-        // never one wider than what the boundary enforces.
-        const now = lease.read(r.dir()) catch lease.Lease{ .computer = r.opts.computer, .policy = r.net.in_force };
-        const newer = lease.newer(&r.helper.applied, &now.policy).*;
-        if (newer.epoch > r.helper.applied.epoch) {
-            var list: [lease.secrets_max]net_mod.Secret = undefined;
-            r.applyBoundary(&newer, r.secretList(&list, null, null)) catch return;
-            _ = r.helper.apply(&newer);
-        }
+        const applied = r.helper.applied;
+        // In force at the boundary beyond the policy applied: a narrowing whose apply timed
+        // out, never a widening the helper did not apply.
+        const held = if (r.boundary_dirty) applied else r.net.in_force;
+        // A lease that cannot be read restarts gvproxy with that policy, never one wider.
+        const now = lease.read(r.dir()) catch lease.Lease{ .computer = r.opts.computer, .policy = held };
+        const target = lease.newer(lease.newer(&applied, &now.policy), &held).*;
+        var list: [lease.secrets_max]net_mod.Secret = undefined;
+        r.applyBoundary(&target, r.secretList(&list, null, null)) catch return;
+        _ = r.helper.apply(&target);
         r.net.startGvproxy(&r.helper.applied, &now.policy);
     }
 
@@ -912,13 +921,35 @@ pub const Runner = struct {
         return failed;
     }
 
+    /// A widening the boundary failed to apply: the boundary takes the policy the helper applies
+    /// back, so it reads and reaches nothing the widening would have added, and the network stays
+    /// up. Only when that fails too is the network ended, as for a narrowing, and the boundary
+    /// marked dirty: gvproxy starts again only once it took the policy applied back.
+    fn wideningFailed(r: *Runner, err: net_mod.Net.ApplyError, list: []const net_mod.Secret) control.Reply {
+        switch (err) {
+            // Refused before it was in force: there is nothing to take back.
+            error.Refused => return refused,
+            error.TimedOut, error.OutOfMemory, error.Failed => {},
+        }
+        r.boundary_dirty = true;
+        const applied = r.helper.applied;
+        r.applyBoundary(&applied, list) catch r.net.killGvproxy();
+        return failed;
+    }
+
     fn applyPolicy(r: *Runner, a: *const control.ApplyPolicy) control.Reply {
         const p = a.policy() orelse return .{ .err = .{ .code = .bad_command } };
-        if (p.epoch <= r.helper.applied.epoch) return .ok;
+        // An older narrowing is in the newer policy applied already; an older widening is not,
+        // and is never answered as if it were.
+        if (p.epoch < r.helper.applied.epoch) return if (a.narrowing) .ok else failed;
+        if (p.epoch == r.helper.applied.epoch) return r.applyAtEpochApplied(&p);
         // The boundary first: every connection the policy no longer allows is cut before the
         // helper says it applies it (ConnsCut). Until then the helper applies the one before.
         var list: [lease.secrets_max]net_mod.Secret = undefined;
-        r.applyBoundary(&p, r.secretList(&list, null, null)) catch |err| return r.boundaryFailed(err);
+        const secrets = r.secretList(&list, null, null);
+        r.applyBoundary(&p, secrets) catch |err| {
+            return if (a.narrowing) r.boundaryFailed(err) else r.wideningFailed(err, secrets);
+        };
         var gv_applied = r.helper.applied;
         _ = r.helper.apply(&p);
         r.net.applyGvproxy(&gv_applied, &p) catch {
@@ -927,6 +958,25 @@ pub const Runner = struct {
             return failed;
         };
         return .ok;
+    }
+
+    /// A policy at the epoch the helper applies: a repeat when it says the same, answered ok.
+    /// With another payload, the engine and the helper disagree on what that epoch holds, so
+    /// the helper applies only what both let through and read (never wider than either, never
+    /// a host read that the policy applied does not read), and answers ok only when that is
+    /// the policy sent. Whatever it takes away is cut as a narrowing is, and gvproxy, which
+    /// takes a policy only at a newer epoch, starts again with it.
+    fn applyAtEpochApplied(r: *Runner, p: *const lease.Policy) control.Reply {
+        const applied = r.helper.applied;
+        if (lease.samePayload(&applied, p)) return .ok;
+        const both = lease.narrowest(&applied, p);
+        if (!lease.samePayload(&both, &applied)) {
+            var list: [lease.secrets_max]net_mod.Secret = undefined;
+            r.applyBoundary(&both, r.secretList(&list, null, null)) catch |err| return r.boundaryFailed(err);
+            r.helper.applied = both;
+            r.net.killGvproxy();
+        }
+        return if (lease.samePayload(&both, p)) .ok else failed;
     }
 
     /// The secrets attached, `skip` left out and `extra` added: what the boundary is told.
@@ -948,23 +998,29 @@ pub const Runner = struct {
         return out[0..n];
     }
 
-    /// Tells the boundary the secrets of `list` under the policy in force there now.
+    /// Tells the boundary the secrets of `list` under the policy in force there now, or under
+    /// the policy applied when the one in force is a widening the helper never applied.
     fn applySecrets(r: *Runner, list: []const net_mod.Secret) net_mod.Net.ApplyError!void {
-        const in_force = r.net.in_force;
-        return r.applyBoundary(&in_force, list);
+        const policy = if (r.boundary_dirty) r.helper.applied else r.net.in_force;
+        return r.applyBoundary(&policy, list);
     }
 
     /// Tells the boundary `policy` and `list`, and notes which secrets its configuration in force
-    /// holds: `list`'s, once applied or in force with its cut connections still leaving.
+    /// holds: `list`'s, once applied or in force with its cut connections still leaving. Once
+    /// in force, the boundary holds a policy the helper chose, and is no longer dirty.
     fn applyBoundary(r: *Runner, policy: *const lease.Policy, list: []const net_mod.Secret) net_mod.Net.ApplyError!void {
         r.net.applyBoundary(policy, list) catch |err| {
             switch (err) {
-                error.TimedOut => r.noteBoundary(list),
+                error.TimedOut => {
+                    r.noteBoundary(list);
+                    r.boundary_dirty = false;
+                },
                 error.OutOfMemory, error.Refused, error.Failed => {},
             }
             return err;
         };
         r.noteBoundary(list);
+        r.boundary_dirty = false;
     }
 
     fn noteBoundary(r: *Runner, list: []const net_mod.Secret) void {
