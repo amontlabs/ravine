@@ -102,5 +102,6 @@
   "suggest": {
     "verdict": "take",
     "why": "The outside record is the core of Ravine, and receipts, diffs and model calls all write to and read from it."
-  }
+  },
+  "verdict": "take"
 }
