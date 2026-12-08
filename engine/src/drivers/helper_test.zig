@@ -1924,6 +1924,34 @@ test "a mark on a computer's lease is lifted by any lease written past it, and g
     try testing.expect(!b.driver.leaseStale(1));
 }
 
+test "a secret attached again lifts its detach from the computer's mark, by attach and by start alike" {
+    const Way = enum { attach, start };
+    for ([_]Way{ .attach, .start }) |way| {
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+        try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } }));
+        // A detach that cannot be handed over, the driver let go, marks the lease.
+        b.driver.driver().attach(null);
+        try testing.expectEqual(failed, try b.run(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 3, .narrowing = true } }));
+        b.driver.driver().attach(b.sink);
+        try testing.expect(b.driver.leaseStale(1));
+        // The engine attaches the secret again: a lease that holds it is what is asked, so the
+        // lease written for it lifts the mark rather than keep the computer stale for ever.
+        try b.world.attach(9, 1);
+        switch (way) {
+            .attach => try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 4 } })),
+            // A start writes the lease with every secret attached, before it launches anything:
+            // whether the launch works does not matter here.
+            .start => _ = try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }),
+        }
+        try testing.expect((try b.leaseOf(1)).attaches(9));
+        try testing.expect(!b.driver.leaseStale(1));
+    }
+}
+
 test "B20b: failing delete_secret or detach_secret narrowing on a live helper cuts its lifeline" {
     if (!sys.is_darwin) return error.SkipZigTest;
     var b: Bench = undefined;

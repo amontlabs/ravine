@@ -591,6 +591,20 @@ pub const HelperDriver = struct {
         };
     }
 
+    /// Lifts from computer `id`'s mark every secret of `secrets`: the engine attaches each of
+    /// them again, so a lease that holds it is what is asked, not wider. Called before the lease
+    /// that holds them is written, so that lease lifts the mark rather than keeping it forever.
+    fn unmarkAttached(self: *HelperDriver, id: u64, secrets: []const SecretCopy) void {
+        self.lifeline_mutex.lock();
+        defer self.lifeline_mutex.unlock();
+        for (&self.stale) |*st| if (st.used and st.computer == id) {
+            for (&st.secrets) |*secret| for (secrets) |*s| {
+                if (secret.* != 0 and secret.* == s.id) secret.* = 0;
+            };
+            if (st.met()) st.* = .{};
+        };
+    }
+
     /// Writes lease `l` of computer `id` in `dir`, and lifts what of its mark it holds.
     fn writeLease(self: *HelperDriver, id: u64, dir: [:0]const u8, l: *const Lease) lease_mod.WriteError!void {
         try lease_mod.write(dir, l);
@@ -1072,6 +1086,7 @@ pub const HelperDriver = struct {
         l.effect = @max(l.effect, @backingInt(job.row.id));
         self.leasePolicy(&l, job, e.policy_epoch) catch return failed;
         self.leaseSecrets(&l, job.snap.secrets) catch return failed;
+        self.unmarkAttached(id, job.snap.secrets);
         self.writeLease(id, dir, &l) catch return failed;
         return self.bootAndHand(client, job, dir, &l, @backingInt(job.row.id), .run);
     }
@@ -1399,6 +1414,7 @@ pub const HelperDriver = struct {
             l.secret_count += 1;
         }
         l.effect = @max(l.effect, @backingInt(job.row.id));
+        self.unmarkAttached(id, job.snap.secrets);
         self.writeLease(id, dir, &l) catch return failed;
         return switch (try self.askSecret(client, id, s, epoch)) {
             .ok => .ok,
@@ -1581,6 +1597,7 @@ pub const HelperDriver = struct {
         };
         self.leasePolicy(&l, job, if (job.snap.policy) |p| p.epoch else l.policy.epoch) catch return failed;
         self.leaseSecrets(&l, job.snap.secrets) catch return failed;
+        self.unmarkAttached(id, job.snap.secrets);
         self.writeLease(id, dir, &l) catch return failed;
         var mark_buf: sys.PathBuf = undefined;
         const mark = sys.pathZ(&mark_buf, "{s}/{s}", .{ dir, restore_mark_name }) catch return failed;
@@ -1985,7 +2002,16 @@ pub const HelperDriver = struct {
     // The monitor
     // -----------------------------------------------------------------------------------------
 
+    /// Watches generation `gen` of computer `id`'s helper. When the helper watched changes, a
+    /// stop the monitor asked of the one before is not this one's: its clock starts again, so
+    /// the new helper is asked to stop before it is killed.
     fn watch(self: *HelperDriver, id: u64, gen: u32, pid: ?c.pid_t, lifeline: ?sys.Fd) void {
+        if (self.watchLocked(id, gen, pid, lifeline)) self.restartStaleStop(id);
+    }
+
+    /// `watch` under `watch_mutex`. Returns whether the helper watched changed: a later
+    /// generation, or a computer not watched before.
+    fn watchLocked(self: *HelperDriver, id: u64, gen: u32, pid: ?c.pid_t, lifeline: ?sys.Fd) bool {
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
         var free: ?*Watched = null;
@@ -1994,9 +2020,10 @@ pub const HelperDriver = struct {
                 // A later generation takes the place of an earlier one, never the other way.
                 if (w.generation > gen) {
                     if (lifeline) |fd| sys.close(fd);
-                    return;
+                    return false;
                 }
-                if (w.generation < gen) {
+                const changed = w.generation < gen;
+                if (changed) {
                     // The earlier helper's connection and lifeline are of a helper that is gone.
                     if (w.fd) |fd| sys.close(fd);
                     w.fd = null;
@@ -2012,7 +2039,7 @@ pub const HelperDriver = struct {
                     w.lifeline = new;
                 }
                 if (pid) |p| w.pid = p;
-                return;
+                return changed;
             }
             if (!w.used and free == null) free = w;
         }
@@ -2020,9 +2047,20 @@ pub const HelperDriver = struct {
             // Every place is taken, which the engine's limits never let happen: the helper is
             // not watched, and its lifeline stays with nobody.
             if (lifeline) |fd| sys.close(fd);
-            return;
+            return false;
         };
         slot.* = .{ .used = true, .computer = id, .generation = gen, .pid = pid, .lifeline = lifeline };
+        return true;
+    }
+
+    /// Forgets when the monitor asked computer `id`'s helper to stop: the helper it asked is
+    /// no longer the one watched.
+    fn restartStaleStop(self: *HelperDriver, id: u64) void {
+        self.lifeline_mutex.lock();
+        defer self.lifeline_mutex.unlock();
+        for (&self.stale) |*st| if (st.used and st.computer == id) {
+            st.stop_asked_ns = null;
+        };
     }
 
     /// Stops watching the computer's helper and hands back what the monitor held of it.
@@ -2654,4 +2692,20 @@ const Argv = struct {
 
 test {
     _ = @import("helper_test.zig");
+}
+
+test "a stop asked of a stale computer's helper starts again when another helper is watched" {
+    const self = try HelperDriver.init(std.testing.allocator, .{ .data_dir = "/nonexistent", .helper_bin = "/nonexistent", .base_disk_path = "/nonexistent" });
+    defer std.testing.allocator.destroy(self);
+    self.markStale(.{ .computer = 7, .epoch = 3 });
+    self.stale[0].stop_asked_ns = 1;
+    // The same helper watched again keeps the time its stop was asked: it is the one asked.
+    self.watch(7, 1, null, null);
+    self.stale[0].stop_asked_ns = 1;
+    self.watch(7, 1, null, null);
+    try std.testing.expectEqual(@as(?u64, 1), self.stale[0].stop_asked_ns);
+    // A later generation was never asked: it is asked to stop before it is killed.
+    self.watch(7, 2, null, null);
+    try std.testing.expectEqual(@as(?u64, null), self.stale[0].stop_asked_ns);
+    try std.testing.expect(self.stale[0].used);
 }
