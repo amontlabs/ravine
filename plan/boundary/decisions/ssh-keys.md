@@ -154,4 +154,3 @@ leaves open:
 For polarzero to weigh when ruling on `ssh-keys`: keep Git-over-HTTPS rewriting for Git hosts, and
 consider a small terminating `exec` + `sftp` SSH proxy at the boundary alongside or in place of the
 SSH agent + timing deadline for non-Git SSH hosts.
-

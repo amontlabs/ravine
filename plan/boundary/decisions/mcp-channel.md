@@ -66,4 +66,3 @@ Pitfalls in `iron-proxy` to avoid: evaluate MCP policy before secret injection s
 not enter MCP argument logs, decompress or refuse compressed `tools/list` replies instead of failing
 open on `gzip`, handle JSON-RPC batches inside SSE events, correlate `tools/list` IDs across `GET`
 SSE listener streams by session, and cover `resources/*` and `prompts/*` alongside `tools/*`.
-

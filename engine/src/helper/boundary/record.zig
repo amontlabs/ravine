@@ -20,8 +20,10 @@ pub const LineHook = struct {
 };
 
 /// Largest line `Record.write` will allocate on the heap when a formatted line outgrows its 8 KiB
-/// stack buffer. Past this, a compact `record-truncated` line is written instead of dropping.
-pub const max_line_bytes = 64 * 1024;
+/// stack buffer, aligned with `managed_record.line_max` (16 KiB). Past this, or on allocation
+/// failure while formatting or scrubbing, a fixed-literal `gap` line is written (which
+/// `managed_record.boundaryLine` turns into a recorder `gap` via `skip(1)`).
+pub const max_line_bytes = 16 * 1024;
 
 pub const Record = struct {
     fd: c.fd_t,
@@ -35,9 +37,9 @@ pub const Record = struct {
     lines: u64 = 0,
     /// Lines in which the last search found a value.
     scrubbed: u64 = 0,
-    /// Lines whose formatted text exceeded `max_line_bytes` (or could not be allocated) and were
-    /// replaced with a `record-truncated` notice instead of being dropped silently.
-    truncated: u64 = 0,
+    /// Lines replaced by a `gap` notice because they exceeded `max_line_bytes` or hit OOM while
+    /// formatting or scrubbing.
+    gaps: u64 = 0,
     /// Where each line goes besides the file, once searched.
     on_line: ?LineHook = null,
 
@@ -62,39 +64,80 @@ pub const Record = struct {
             std.crypto.secureZero(u8, h);
             r.gpa.free(h);
         };
-        var was_truncated = false;
-        const text: []u8 = std.fmt.bufPrint(&buf, full_fmt, full_args) catch |err| switch (err) {
+        var gap_why: ?[]const u8 = null;
+        var need_bytes: usize = 0;
+        const formatted: ?[]u8 = std.fmt.bufPrint(&buf, full_fmt, full_args) catch |err| switch (err) {
             error.NoSpaceLeft => blk: {
-                const need = std.fmt.count(full_fmt, full_args);
-                if (need <= max_line_bytes) {
-                    if (std.fmt.allocPrint(r.gpa, full_fmt, full_args)) |allocated| {
-                        heap = allocated;
-                        break :blk allocated;
+                need_bytes = std.fmt.count(full_fmt, full_args);
+                if (need_bytes <= max_line_bytes) {
+                    // Single exact-size allocation so no grown/shrunk block is ever freed unwiped.
+                    if (r.gpa.alloc(u8, need_bytes)) |allocated| {
+                        if (std.fmt.bufPrint(allocated, full_fmt, full_args)) |written| {
+                            heap = allocated;
+                            break :blk written;
+                        } else |_| {
+                            std.crypto.secureZero(u8, allocated);
+                            r.gpa.free(allocated);
+                            gap_why = "too-large";
+                            break :blk null;
+                        }
                     } else |_| {
-                        was_truncated = true;
+                        gap_why = "oom";
+                        break :blk null;
                     }
                 } else {
-                    was_truncated = true;
+                    gap_why = "too-large";
+                    break :blk null;
                 }
-                var comp_buf: [128]u8 = undefined;
-                break :blk std.fmt.bufPrint(&buf, "{{\"t\":{d},\"computer\":\"{s}\",\"kind\":\"record-truncated\",\"bytes\":{d}}}\n", .{ ms, esc(&comp_buf, r.computer), need }) catch return;
             },
         };
 
         // Under the lock: the sets are changed, and the older one freed, only under it.
         _ = c.pthread_mutex_lock(&r.mutex);
         defer _ = c.pthread_mutex_unlock(&r.mutex);
-        var found = false;
-        if (r.values) |set| found = (r.scrub(set, text) catch return) or found;
-        for (r.values_older) |set| found = (r.scrub(set, text) catch return) or found;
-        if (found) r.scrubbed += 1;
-        if (was_truncated) r.truncated += 1;
+        var out_text: []const u8 = &.{};
+        if (formatted) |text| {
+            need_bytes = text.len;
+            var found = false;
+            var scrub_ok = true;
+            if (r.values) |set| {
+                if (r.scrub(set, text)) |f| {
+                    found = found or f;
+                } else |_| {
+                    scrub_ok = false;
+                }
+            }
+            if (scrub_ok) {
+                for (r.values_older) |set| {
+                    if (r.scrub(set, text)) |f| {
+                        found = found or f;
+                    } else |_| {
+                        scrub_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (scrub_ok) {
+                if (found) r.scrubbed += 1;
+                out_text = text;
+            } else {
+                gap_why = "oom";
+            }
+        }
+        var gap_buf: [128]u8 = undefined;
+        if (gap_why) |why| {
+            // Static ASCII template with only timestamps and byte count: carries no payload or
+            // secret bytes, requires no allocation, and `managed_record.boundaryLine` maps
+            // `"kind":"gap"` to `skip(1)` (`kinds-of-lines`).
+            out_text = std.fmt.bufPrint(&gap_buf, "{{\"t\":{d},\"kind\":\"gap\",\"why\":\"{s}\",\"bytes\":{d}}}\n", .{ ms, why, need_bytes }) catch return;
+            r.gaps += 1;
+        }
         r.lines += 1;
-        if (r.on_line) |hook| hook.line_fn(hook.ctx, text);
+        if (r.on_line) |hook| hook.line_fn(hook.ctx, out_text);
         if (r.fd < 0) return;
         var done: usize = 0;
-        while (done < text.len) {
-            const rc = c.write(r.fd, text[done..].ptr, text.len - done);
+        while (done < out_text.len) {
+            const rc = c.write(r.fd, out_text[done..].ptr, out_text.len - done);
             if (rc <= 0) return;
             done += @intCast(rc);
         }
@@ -212,44 +255,80 @@ test "a line longer than the stack buffer is never dropped silently, and is stil
             s.count += 1;
         }
     };
-    var set = try redact.Set.init(std.testing.allocator, &.{.{ .value = "oversize-secret-99", .mask = "XXXXXXXXXXXXXXXXXX" }}, .{ .mode = .runs });
+    // Inspect every freed block to ensure no secret bytes are ever freed unwiped on the heap path.
+    const InspectAlloc = struct {
+        backing: std.mem.Allocator,
+        secret: []const u8,
+        leaked_frees: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.indexOf(u8, memory, self.secret) != null) self.leaked_frees += 1;
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    const secret = "oversize-secret-99";
+    var set = try redact.Set.init(std.testing.allocator, &.{.{ .value = secret, .mask = "XXXXXXXXXXXXXXXXXX" }}, .{ .mode = .runs });
     defer set.deinit(std.testing.allocator);
-    var r: Record = .{ .fd = -1, .gpa = std.testing.allocator, .computer = "00aa" };
+    var inspect: InspectAlloc = .{ .backing = std.testing.allocator, .secret = secret };
+    var r: Record = .{ .fd = -1, .gpa = inspect.allocator(), .computer = "00aa" };
     r.setValues(&set, &.{});
     var seen: Seen = .{};
     r.on_line = .{ .ctx = &seen, .line_fn = Seen.take };
     var big: [9000]u8 = @splat('a');
-    @memcpy(big[4500..][0..18], "oversize-secret-99");
+    @memcpy(big[100..][0..secret.len], secret);
     r.write("\"kind\":\"model\",\"fact\":\"{s}\"", .{&big});
     try std.testing.expectEqual(@as(u64, 1), r.lines);
-    try std.testing.expectEqual(@as(u64, 0), r.truncated);
+    try std.testing.expectEqual(@as(u64, 0), r.gaps);
     try std.testing.expectEqual(@as(u64, 1), r.scrubbed);
+    try std.testing.expectEqual(@as(usize, 0), inspect.leaked_frees);
     try std.testing.expectEqual(@as(usize, 1), seen.count);
     const line = seen.buf[0..seen.len];
     try std.testing.expect(line.len > 9000 and line[line.len - 1] == '\n');
-    try std.testing.expect(std.mem.indexOf(u8, line, "oversize-secret-99") == null);
+    try std.testing.expect(std.mem.indexOf(u8, line, secret) == null);
 
-    // Past max_line_bytes: never dropped silently, writes a valid record-truncated marker instead.
+    // Past max_line_bytes (16 KiB): emits a fixed-literal `gap` notice instead of dropping.
     const huge = try std.testing.allocator.alloc(u8, max_line_bytes + 1024);
     defer std.testing.allocator.free(huge);
     @memset(huge, 'b');
-    @memcpy(huge[1000..][0..18], "oversize-secret-99");
+    @memcpy(huge[1000..][0..secret.len], secret);
     r.write("\"kind\":\"model\",\"fact\":\"{s}\"", .{huge});
     try std.testing.expectEqual(@as(u64, 2), r.lines);
-    try std.testing.expectEqual(@as(u64, 1), r.truncated);
+    try std.testing.expectEqual(@as(u64, 1), r.gaps);
     try std.testing.expectEqual(@as(usize, 2), seen.count);
     const marker = seen.buf[0..seen.len];
-    try std.testing.expect(std.mem.indexOf(u8, marker, "\"kind\":\"record-truncated\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, marker, "oversize-secret-99") == null);
+    try std.testing.expect(std.mem.indexOf(u8, marker, "\"kind\":\"gap\",\"why\":\"too-large\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, marker, secret) == null);
 
-    // Even when heap allocation fails for an >8 KiB line, the record-truncated marker is written.
+    // Under total allocator exhaustion WITH secrets configured: neither >8 KiB formatting OOM nor
+    // <=8 KiB scrub OOM silently drops the event or leaks any secret bytes.
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var r_oom: Record = .{ .fd = -1, .gpa = failing.allocator(), .computer = "00aa" };
+    r_oom.setValues(&set, &.{});
     var seen_oom: Seen = .{};
     r_oom.on_line = .{ .ctx = &seen_oom, .line_fn = Seen.take };
     r_oom.write("\"kind\":\"model\",\"fact\":\"{s}\"", .{&big});
-    try std.testing.expectEqual(@as(u64, 1), r_oom.lines);
-    try std.testing.expectEqual(@as(u64, 1), r_oom.truncated);
-    try std.testing.expectEqual(@as(usize, 1), seen_oom.count);
-    try std.testing.expect(std.mem.indexOf(u8, seen_oom.buf[0..seen_oom.len], "\"kind\":\"record-truncated\"") != null);
+    r_oom.write("\"kind\":\"model\",\"fact\":\"short-{s}\"", .{secret});
+    try std.testing.expectEqual(@as(u64, 2), r_oom.lines);
+    try std.testing.expectEqual(@as(u64, 2), r_oom.gaps);
+    try std.testing.expectEqual(@as(usize, 2), seen_oom.count);
+    const oom_line = seen_oom.buf[0..seen_oom.len];
+    try std.testing.expect(std.mem.indexOf(u8, oom_line, "\"kind\":\"gap\",\"why\":\"oom\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, oom_line, secret) == null);
 }

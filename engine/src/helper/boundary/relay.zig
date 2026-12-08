@@ -39,7 +39,8 @@ const escaped = @import("escaped.zig");
 pub const Timeouts = struct {
     handshake_ms: i32 = 10_000,
     connect_ms: i32 = 10_000,
-    /// Total time for the program to finish sending one request head once it begins.
+    /// Total time for the program to finish sending one request head (after the handshake for
+    /// the first request, or after the first byte arrives on a keep-alive connection).
     request_head_ms: i32 = 15_000,
     /// Total time for the host to finish sending its reply head after the request is sent.
     response_header_ms: i32 = 300_000,
@@ -78,6 +79,13 @@ pub const leaves_max: usize = 1024;
 /// week before the old one ends, so a helper that runs for months never presents an expired one.
 const leaf_days = 30;
 const leaf_used_days = leaf_days - 7;
+
+/// Whether a cached host leaf minted at `made` is still valid at wall-clock time `now`:
+/// not past its rotation window, and not future-dated after a wall-clock rollback (`mint.makeLeaf`
+/// sets `NotBefore = made - 24h`, so requiring `now >= made - 12h` keeps a 12-hour margin).
+fn leafFresh(made: i64, now: i64) bool {
+    return now >= made - 12 * 3600 and now - made < leaf_used_days * 86400;
+}
 
 /// One policy, with what the boundary works out of it: the search of each host a secret goes
 /// to, every placeholder, every value. Each connection holds the one it was decided by, and
@@ -496,7 +504,7 @@ pub const Shared = struct {
             defer _ = c.pthread_mutex_unlock(&self.leaves_mutex);
             for (self.leaves.items) |*leaf| {
                 if (!std.mem.eql(u8, leaf.host, host)) continue;
-                if (now - leaf.made < leaf_used_days * 86400 and leaf.der.len <= out.len) {
+                if (leafFresh(leaf.made, now) and leaf.der.len <= out.len) {
                     self.leaf_seq += 1;
                     leaf.used_seq = self.leaf_seq;
                     @memcpy(out[0..leaf.der.len], leaf.der);
@@ -522,7 +530,7 @@ pub const Shared = struct {
 
         for (self.leaves.items) |*leaf| {
             if (!std.mem.eql(u8, leaf.host, host)) continue;
-            if (now - leaf.made < leaf_used_days * 86400 and leaf.der.len <= out.len) {
+            if (leafFresh(leaf.made, now) and leaf.der.len <= out.len) {
                 self.gpa.free(der);
                 leaf.used_seq = seq;
                 @memcpy(out[0..leaf.der.len], leaf.der);
@@ -542,7 +550,7 @@ pub const Shared = struct {
         if (self.leaves.items.len >= cap) {
             var victim: usize = 0;
             for (self.leaves.items, 0..) |leaf, i| {
-                if (now - leaf.made >= leaf_used_days * 86400) {
+                if (!leafFresh(leaf.made, now)) {
                     victim = i;
                     break;
                 }
@@ -571,7 +579,7 @@ pub const Way = enum {
 
 /// Reads the PROXY protocol header the network stack puts before a connection it hands over,
 /// and returns the address the computer asked for, bounded by one monotonic deadline.
-fn readHandoffTimeout(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?net.Address {
+fn readHandoff(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?net.Address {
     var s: net.Stream = .{ .fd = fd, .cancel = cancel };
     const deadline = net.deadlineIn(timeout_ms);
     var head: [16]u8 = undefined;
@@ -600,7 +608,7 @@ fn readHandoffTimeout(fd: net.Fd, cancel: net.Fd, timeout_ms: i32) ?net.Address 
 
 /// Reads `CONNECT host:port`, answers it, and returns the name and the port it gave, bounded by
 /// one monotonic deadline across the whole request and reply.
-fn readConnectTimeout(fd: net.Fd, name_buf: []u8, port: *u16, cancel: net.Fd, timeout_ms: i32) ?[]const u8 {
+fn readConnect(fd: net.Fd, name_buf: []u8, port: *u16, cancel: net.Fd, timeout_ms: i32) ?[]const u8 {
     var s: net.Stream = .{ .fd = fd, .cancel = cancel };
     var buf: [4096]u8 = undefined;
     var got: usize = 0;
@@ -639,11 +647,11 @@ pub fn serveOr(shared: *Shared, fd: net.Fd, way: Way, cancel: net.Fd) void {
     var named: ?[]const u8 = null;
     var port: u16 = 443;
     switch (way) {
-        .handoff => asked = readHandoffTimeout(fd, cancel, shared.timeouts.handshake_ms) orelse {
+        .handoff => asked = readHandoff(fd, cancel, shared.timeouts.handshake_ms) orelse {
             net.close(fd);
             return;
         },
-        .connect => named = readConnectTimeout(fd, &name_buf, &port, cancel, shared.timeouts.handshake_ms) orelse {
+        .connect => named = readConnect(fd, &name_buf, &port, cancel, shared.timeouts.handshake_ms) orelse {
             net.close(fd);
             return;
         },
@@ -852,6 +860,10 @@ const Connection = struct {
             };
             if (need) |len| {
                 if (n >= len) {
+                    _ = net.leftMs(deadline) catch {
+                        self.refuse("no-hello-in-time", clienthello.alert_handshake_failure, null);
+                        return;
+                    };
                     break clienthello.parse(peek_buf[0..len]) catch |err| {
                         self.refuse(switch (err) {
                             error.SplitAcrossRecords => "hello-in-several-records",
@@ -1507,6 +1519,17 @@ const Exchange = struct {
             self.note("\"foreign-credential\",\"place\":\"{s}\"", .{rec.esc(&place_buf, place)});
         }
         const upgrade = request.isWebSocketUpgrade(head);
+        var ws_key_buf: [24]u8 = undefined;
+        var ws_key: ?[]const u8 = null;
+        if (upgrade) {
+            if (request.fields.sec_websocket_key) |k| {
+                const kb = k.of(head);
+                if (kb.len == ws_key_buf.len) {
+                    @memcpy(&ws_key_buf, kb);
+                    ws_key = &ws_key_buf;
+                }
+            }
+        }
         if (read_first and upgrade) {
             // Its messages would go on before they are read.
             self.note("\"request-refused\",\"why\":\"websocket-not-read-before-sending\"", .{});
@@ -1644,10 +1667,14 @@ const Exchange = struct {
                 self.answer("502 Bad Gateway", "the host's reply could not be read");
                 return false;
             };
-            if (response.status == 101 and (!upgrade or !response.isWebSocketUpgrade())) {
-                // A switch the boundary did not ask for, or a 101 that does not confirm WebSocket:
-                // what follows is not read.
-                return self.cut("upgrade-not-read");
+            if (response.status == 101) {
+                const key = ws_key orelse return self.cut("upgrade-not-read");
+                if (!upgrade or early_reply or !response.isWebSocketUpgrade() or !response.matchesWebSocketKey(self.ubuf[0..reply_head_len], key)) {
+                    // A switch the boundary did not ask for, an early 101 before the request body
+                    // finished, or a 101 that does not confirm the WebSocket handshake: what
+                    // follows is not read.
+                    return self.cut("upgrade-not-read");
+                }
             }
             if (response.status < 200) try self.searchHead(self.ubuf[0..reply_head_len], &response);
             if (response.status == 101) {
@@ -1920,13 +1947,20 @@ const Exchange = struct {
     /// value is replaced in place, and a value in what frames the reply cuts it.
     fn searchHead(self: *Exchange, head: []u8, response: *const http1.Response) OneError!void {
         const hs = self.host_set orelse return;
+        const accept_before: ?u64 = if (response.fields.sec_websocket_accept) |s| std.hash.Wyhash.hash(0, s.of(head)) else null;
+        const proto_before: ?u64 = if (response.fields.sec_websocket_protocol) |s| std.hash.Wyhash.hash(0, s.of(head)) else null;
         var removals: redact.Removals = .{};
         escaped.redactAll(self.gpa, &hs.set, head, &removals, .{ .lines = false }) catch return self.cut("out-of-memory");
         if (removals.count() == 0) return;
         self.noteRemovals(&removals, "header");
         var again: http1.Response = undefined;
         again.parse(head) catch return self.cut("value-in-the-framing");
-        if (again.status != response.status or again.isWebSocketUpgrade() != response.isWebSocketUpgrade()) return self.cut("value-in-the-framing");
+        const accept_after: ?u64 = if (again.fields.sec_websocket_accept) |s| std.hash.Wyhash.hash(0, s.of(head)) else null;
+        const proto_after: ?u64 = if (again.fields.sec_websocket_protocol) |s| std.hash.Wyhash.hash(0, s.of(head)) else null;
+        if (again.status != response.status or
+            again.isWebSocketUpgrade() != response.isWebSocketUpgrade() or
+            accept_after != accept_before or
+            proto_after != proto_before) return self.cut("value-in-the-framing");
     }
 
     fn cut(self: *Exchange, why: []const u8) OneError {
@@ -3355,10 +3389,14 @@ test "listeners started together on one path: one wins, and no other takes its p
 }
 
 test "a 101 reply that does not confirm WebSocket upgrade is cut instead of relayed" {
+    const key = "dGhlIHNhbXBsZSBub25jZQ==";
+    const accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
     const h = try Harness.create(
         \\{"computer":"c1","epoch":1,"mode":"open","read":["api.example.com"],"roots":"r"}
     , null);
     defer h.destroy();
+
+    const valid_req = "GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n";
 
     // Case 1: 101 confirming a different protocol (h2c) is cut.
     {
@@ -3366,22 +3404,27 @@ test "a 101 reply that does not confirm WebSocket upgrade is cut instead of rela
         defer t.close();
         var hb: [4096]u8 = undefined;
         var pb: [4096]u8 = undefined;
-        try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+        try t.program.write(valid_req);
         try testing.expect((try t.host.message(&hb)).len > 0);
-        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n");
+        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n");
         try testing.expectEqual(@as(usize, 0), (try t.program.message(&pb)).len);
         try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"upgrade-not-read\"") != null);
     }
 
-    // Case 2: 101 missing Connection: upgrade is cut.
-    {
+    // Case 2: 101 missing Connection: upgrade, wrong Sec-WebSocket-Accept, or carrying Content-Length is cut.
+    const bad_101s = [_][]const u8{
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nContent-Length: 0\r\n\r\n",
+    };
+    for (bad_101s) |bad_101| {
         const t = try TestConn.open(h, "api.example.com");
         defer t.close();
         var hb: [4096]u8 = undefined;
         var pb: [4096]u8 = undefined;
-        try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+        try t.program.write(valid_req);
         try testing.expect((try t.host.message(&hb)).len > 0);
-        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n");
+        try t.host.write(bad_101);
         try testing.expectEqual(@as(usize, 0), (try t.program.message(&pb)).len);
     }
 
@@ -3391,21 +3434,52 @@ test "a 101 reply that does not confirm WebSocket upgrade is cut instead of rela
         defer t.close();
         var hb: [4096]u8 = undefined;
         var pb: [4096]u8 = undefined;
-        try t.program.write("POST /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+        try t.program.write("POST /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n");
         try testing.expect((try t.host.message(&hb)).len > 0);
-        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n");
         try testing.expectEqual(@as(usize, 0), (try t.program.message(&pb)).len);
     }
 
-    // Case 4: Valid GET + Upgrade: websocket + Connection: Upgrade confirmed by 101 relays frames.
+    // Case 4: An early 101 while the request body is still uploading is cut (never switches mid-body).
     {
         const t = try TestConn.open(h, "api.example.com");
         defer t.close();
         var hb: [4096]u8 = undefined;
         var pb: [4096]u8 = undefined;
-        try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n\r\n");
+        try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\nContent-Length: 10\r\n\r\n12345");
+        try testing.expect((try t.host.readSome(&hb)) > 0);
+        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n");
+        try testing.expectEqual(@as(usize, 0), (try t.program.message(&pb)).len);
+    }
+
+    // Case 5: If redaction mutates Sec-WebSocket-Protocol on a 101 reply, searchHead cuts it.
+    {
+        const hs = try Harness.create(
+            \\{"computer":"c1","epoch":1,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+        ++ secret_k ++ "]}",
+            null,
+        );
+        defer hs.destroy();
+        const t = try TestConn.open(hs, "api.example.com");
+        defer t.close();
+        var hb: [4096]u8 = undefined;
+        var pb: [4096]u8 = undefined;
+        try t.program.write(valid_req);
         try testing.expect((try t.host.message(&hb)).len > 0);
-        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nSec-WebSocket-Protocol: VAL-k-0123456789abcdef\r\n\r\n");
+        try testing.expectEqual(@as(usize, 0), (try t.program.message(&pb)).len);
+        try testing.expect(std.mem.find(u8, try hs.lines(), "\"why\":\"value-in-the-framing\"") != null);
+    }
+
+    // Case 6: Valid RFC 6455 handshake confirmed by matching 101 relays frames.
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        var hb: [4096]u8 = undefined;
+        var pb: [4096]u8 = undefined;
+        try t.program.write("GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        try testing.expect((try t.host.message(&hb)).len > 0);
+        try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n");
         const reply = try t.program.readSome(&pb);
         try testing.expect(std.mem.startsWith(u8, pb[0..reply], "HTTP/1.1 101 Switching Protocols\r\n"));
         // Unmasked text frame from host ("hi"): 0x81, 0x02, 'h', 'i'.
@@ -3438,6 +3512,13 @@ test "leaf certificate cache stays bounded and frees rotated certificates in pla
     const rotated = try h.shared.leafFor("rotate.example.com", &buf2);
     try testing.expect(rotated.len > 0);
     try testing.expect(!std.mem.eql(u8, first, rotated));
+    try testing.expectEqual(@as(usize, 1), h.shared.leaves.items.len);
+
+    // Wall-clock rollback past the NotBefore safety margin also re-mints in place.
+    h.shared.leaves.items[0].made = now + 2 * 86400;
+    const rolled_back = try h.shared.leafFor("rotate.example.com", &buf1);
+    try testing.expect(rolled_back.len > 0);
+    try testing.expect(!std.mem.eql(u8, rotated, rolled_back));
     try testing.expectEqual(@as(usize, 1), h.shared.leaves.items.len);
 
     // LRU eviction past leaves_cap keeps recently used hosts and evicts the oldest.
@@ -3514,7 +3595,7 @@ test "handoff header enforces one monotonic total deadline across slow trickle" 
     const th = try std.Thread.spawn(.{}, Trickle.run, .{&trick});
     defer th.join();
     const t0 = net.monotonicMs();
-    const got = readHandoffTimeout(pair[0], -1, 180);
+    const got = readHandoff(pair[0], -1, 180);
     const elapsed = net.monotonicMs() - t0;
     try testing.expect(got == null);
     try testing.expect(elapsed < 450);
@@ -3549,7 +3630,7 @@ test "CONNECT handshake enforces one monotonic total deadline across slow trickl
     var name_buf: [256]u8 = undefined;
     var port: u16 = 0;
     const t0 = net.monotonicMs();
-    const got = readConnectTimeout(pair[0], &name_buf, &port, -1, 180);
+    const got = readConnect(pair[0], &name_buf, &port, -1, 180);
     const elapsed = net.monotonicMs() - t0;
     try testing.expect(got == null);
     try testing.expect(elapsed < 450);

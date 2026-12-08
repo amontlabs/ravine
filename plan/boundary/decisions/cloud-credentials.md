@@ -94,4 +94,3 @@ Pitfalls in `iron-proxy` to avoid: never allow empty host rules that inject clou
 allowlisted host (`gcpauth.go:197`), detach token-source refresh contexts from the first request,
 handle chunked request bodies in the JWT-bearer disambiguator, and keep response secret scrubbing on
 every minted token.
-

@@ -721,6 +721,7 @@ pub fn peek(fd: Fd, buf: []u8, timeout_ms: i32, cancel: Fd) Error!usize {
 /// `peek`, bounded by an absolute monotonic `deadline`.
 pub fn peekUntil(fd: Fd, buf: []u8, deadline: i64, cancel: Fd) Error!usize {
     try waitUntil(fd, true, deadline, cancel);
+    _ = try leftMs(deadline);
     const rc = c.recv(fd, buf.ptr, buf.len, c.MSG.PEEK);
     if (rc > 0) return @intCast(rc);
     if (rc == 0) return 0;
@@ -752,6 +753,7 @@ pub const Stream = struct {
     /// `read`, bounded by an absolute monotonic `deadline`.
     pub fn readUntil(s: *Stream, buf: []u8, deadline: i64) Error!usize {
         while (true) {
+            _ = try leftMs(deadline);
             if (s.conn) |conn| {
                 const rc = tls.stls_read(conn, buf.ptr, @intCast(@min(buf.len, 1 << 30)));
                 if (rc > 0) {
@@ -795,6 +797,7 @@ pub const Stream = struct {
     pub fn writeAllUntil(s: *Stream, bytes: []const u8, deadline: i64) Error!void {
         var done: usize = 0;
         while (done < bytes.len) {
+            _ = try leftMs(deadline);
             if (s.conn) |conn| {
                 const rc = tls.stls_write(conn, bytes[done..].ptr, @intCast(@min(bytes.len - done, 1 << 30)));
                 if (rc > 0) {
@@ -971,4 +974,20 @@ test "a Unix listener does not block: accept with nothing to take fails at once"
     const t0 = monotonicMs();
     try std.testing.expect(accept(l.fd) == null);
     try std.testing.expect(monotonicMs() - t0 < 100);
+}
+
+test "readUntil, writeAllUntil and peekUntil fail immediately on an already-expired deadline even when ready" {
+    var pair: [2]Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    defer for (pair) |fd| close(fd);
+    try setNonBlocking(pair[0]);
+    const payload = "already-buffered";
+    try std.testing.expectEqual(@as(isize, payload.len), c.send(pair[1], payload.ptr, payload.len, 0));
+
+    var s: Stream = .{ .fd = pair[0] };
+    var buf: [32]u8 = undefined;
+    const expired = monotonicMs() - 1;
+    try std.testing.expectError(error.TimedOut, s.readUntil(&buf, expired));
+    try std.testing.expectError(error.TimedOut, s.writeAllUntil("hi", expired));
+    try std.testing.expectError(error.TimedOut, peekUntil(pair[0], &buf, expired, -1));
 }

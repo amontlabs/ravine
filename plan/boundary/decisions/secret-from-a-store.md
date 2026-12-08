@@ -56,4 +56,3 @@ caching details worth adopting when this is built:
   `iron-proxy`'s single mutex held across the 30-second fetch).
 - Offer a composable `json_key` extractor across every source, including the host command resolver,
   so one JSON secret or CLI output can supply individual fields cleanly.
-

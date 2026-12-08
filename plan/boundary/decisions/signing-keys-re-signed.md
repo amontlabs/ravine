@@ -65,5 +65,3 @@ An agent's part, 8 December 2026, from
 Pitfalls in `iron-proxy` to avoid: sign the raw wire path (`RawPath`) rather than the decoded path,
 strip query `X-Amz-*` parameters when re-signing presigned URLs, and verify the inbound placeholder
 signature as this entry already specifies.
-
-

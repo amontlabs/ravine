@@ -183,6 +183,12 @@ const Fields = struct {
     connection_upgrade: bool = false,
     upgrade_websocket: bool = false,
     upgrade_other: bool = false,
+    sec_websocket_key: ?Span = null,
+    sec_websocket_version_13: bool = false,
+    sec_websocket_accept: ?Span = null,
+    sec_websocket_protocol: ?Span = null,
+    ws_protocol_count: u8 = 0,
+    ws_header_invalid: bool = false,
     expect_continue: bool = false,
 
     fn parse(f: *Fields, head: []const u8, first_line_end: usize) Refusal!void {
@@ -266,6 +272,27 @@ const Fields = struct {
                         f.upgrade_other = true;
                     }
                 }
+            } else if (eqlIgnoreCase(name, "sec-websocket-key")) {
+                if (f.sec_websocket_key != null or !isValidWebSocketKey(v)) {
+                    f.ws_header_invalid = true;
+                } else {
+                    f.sec_websocket_key = value;
+                }
+            } else if (eqlIgnoreCase(name, "sec-websocket-version")) {
+                if (f.sec_websocket_version_13 or !std.mem.eql(u8, v, "13")) {
+                    f.ws_header_invalid = true;
+                } else {
+                    f.sec_websocket_version_13 = true;
+                }
+            } else if (eqlIgnoreCase(name, "sec-websocket-accept")) {
+                if (f.sec_websocket_accept != null or v.len == 0) {
+                    f.ws_header_invalid = true;
+                } else {
+                    f.sec_websocket_accept = value;
+                }
+            } else if (eqlIgnoreCase(name, "sec-websocket-protocol")) {
+                if (f.sec_websocket_protocol == null) f.sec_websocket_protocol = value;
+                if (f.ws_protocol_count < 2) f.ws_protocol_count += 1;
             } else if (eqlIgnoreCase(name, "expect")) {
                 if (eqlIgnoreCase(v, "100-continue")) f.expect_continue = true;
             }
@@ -274,6 +301,28 @@ const Fields = struct {
         if (f.content_length != null and f.chunked) return error.LengthAndChunked;
     }
 };
+
+/// RFC 6455 section 4.1: `Sec-WebSocket-Key` is a 16-byte nonce in standard base64 (24 chars).
+fn isValidWebSocketKey(v: []const u8) bool {
+    if (v.len != 24) return false;
+    const n = std.base64.standard.Decoder.calcSizeForSlice(v) catch return false;
+    if (n != 16) return false;
+    var decoded: [16]u8 = undefined;
+    std.base64.standard.Decoder.decode(&decoded, v) catch return false;
+    return true;
+}
+
+pub const ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// Computes the RFC 6455 `Sec-WebSocket-Accept` value for `key`.
+pub fn webSocketAccept(key: []const u8, out: *[28]u8) []const u8 {
+    var h = std.crypto.hash.Sha1.init(.{});
+    h.update(key);
+    h.update(ws_guid);
+    var digest: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+    h.final(&digest);
+    return std.base64.standard.Encoder.encode(out, &digest);
+}
 
 /// Checks that no line of the head ends in anything but CRLF, and finds the first line's end.
 fn firstLine(head: []const u8) Refusal!usize {
@@ -300,9 +349,15 @@ pub const Request = struct {
     }
 
     /// Whether this request asks to upgrade the connection to WebSocket (RFC 6455 section 4.1):
-    /// `GET`, `Upgrade: websocket`, and an `upgrade` token in `Connection`.
+    /// `GET`, `Upgrade: websocket`, an `upgrade` token in `Connection`, a valid 16-byte base64
+    /// `Sec-WebSocket-Key`, and `Sec-WebSocket-Version: 13`.
     pub fn isWebSocketUpgrade(r: *const Request, head: []const u8) bool {
-        return std.mem.eql(u8, r.method.of(head), "GET") and r.fields.upgrade_websocket and r.fields.connection_upgrade;
+        return std.mem.eql(u8, r.method.of(head), "GET") and
+            r.fields.upgrade_websocket and
+            r.fields.connection_upgrade and
+            r.fields.sec_websocket_key != null and
+            r.fields.sec_websocket_version_13 and
+            !r.fields.ws_header_invalid;
     }
 
     /// Reads a request head, `head`, which ends with its empty line. `host` and `port` are those
@@ -383,10 +438,27 @@ pub const Response = struct {
         return r.fields.headers[0..r.fields.count];
     }
 
-    /// Whether this reply confirms a switch to WebSocket: status `101`, `Upgrade: websocket`
-    /// (and no other protocol), and an `upgrade` token in `Connection`.
+    /// Whether this reply confirms a switch to WebSocket (RFC 6455 section 4.2.2, RFC 9110
+    /// section 8.6): status `101`, `Upgrade: websocket` (and no other protocol), an `upgrade`
+    /// token in `Connection`, `Sec-WebSocket-Accept`, at most one `Sec-WebSocket-Protocol`, and no
+    /// `Content-Length` or `Transfer-Encoding`.
     pub fn isWebSocketUpgrade(r: *const Response) bool {
-        return r.status == 101 and r.fields.upgrade_websocket and !r.fields.upgrade_other and r.fields.connection_upgrade;
+        return r.status == 101 and
+            r.fields.upgrade_websocket and
+            !r.fields.upgrade_other and
+            r.fields.connection_upgrade and
+            r.fields.sec_websocket_accept != null and
+            r.fields.ws_protocol_count <= 1 and
+            r.fields.content_length == null and
+            !r.fields.chunked and
+            !r.fields.ws_header_invalid;
+    }
+
+    /// Whether this reply's `Sec-WebSocket-Accept` matches the request's `Sec-WebSocket-Key`.
+    pub fn matchesWebSocketKey(r: *const Response, reply_head: []const u8, req_key: []const u8) bool {
+        const accept = r.fields.sec_websocket_accept orelse return false;
+        var want: [28]u8 = undefined;
+        return std.mem.eql(u8, accept.of(reply_head), webSocketAccept(req_key, &want));
     }
 
     pub fn parse(r: *Response, head: []const u8) Refusal!void {
@@ -743,34 +815,47 @@ test "a chunk larger than a terabyte is refused, as soon as its size says so" {
 }
 
 test "websocket upgrade requires GET, Upgrade: websocket and a Connection upgrade token" {
-    // Missing Connection: upgrade, non-token substring, wrong method: none is a WebSocket upgrade.
+    // RFC 6455 section 1.3 example key and its expected Sec-WebSocket-Accept.
+    const key = "dGhlIHNhbXBsZSBub25jZQ==";
+    const accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+    var computed: [28]u8 = undefined;
+    try testing.expectEqualStrings(accept, webSocketAccept(key, &computed));
+
+    // Missing Connection: upgrade, non-token substring, wrong method, missing key or version:
+    // none is a WebSocket upgrade.
     const not_ws = [_][]const u8{
-        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: keep-alive\r\n\r\n",
-        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: notupgrade\r\n\r\n",
-        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: keep-alive upgrade\r\n\r\n",
-        "POST /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
-        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n",
+        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: notupgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: keep-alive upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "POST /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: not-a-key\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 8\r\n\r\n",
     };
     for (not_ws) |raw| {
         const r = try parseReq(raw);
         try testing.expect(!r.isWebSocketUpgrade(raw));
     }
     const ok_ws = [_][]const u8{
-        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
-        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: WebSocket\r\nConnection: keep-alive, upgrade\r\n\r\n",
-        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nConnection: Upgrade\r\n\r\n",
+        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: WebSocket\r\nConnection: keep-alive, upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        "GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n",
     };
     for (ok_ws) |raw| {
         const r = try parseReq(raw);
         try testing.expect(r.isWebSocketUpgrade(raw));
     }
     const bad_resp = [_][]const u8{
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n",
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n",
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive\r\n\r\n",
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket, h2c\r\nConnection: Upgrade\r\n\r\n",
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n",
-        "HTTP/1.1 200 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket, h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\nSec-WebSocket-Protocol: a\r\nSec-WebSocket-Protocol: b\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n",
     };
     for (bad_resp) |raw| {
         var resp: Response = undefined;
@@ -778,12 +863,14 @@ test "websocket upgrade requires GET, Upgrade: websocket and a Connection upgrad
         try testing.expect(!resp.isWebSocketUpgrade());
     }
     const ok_resp = [_][]const u8{
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: keep-alive, upgrade\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: keep-alive, upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n",
     };
     for (ok_resp) |raw| {
         var resp: Response = undefined;
         try resp.parse(raw);
         try testing.expect(resp.isWebSocketUpgrade());
+        try testing.expect(resp.matchesWebSocketKey(raw, key));
+        try testing.expect(!resp.matchesWebSocketKey(raw, "AAAAAAAAAAAAAAAAAAAAAA=="));
     }
 }

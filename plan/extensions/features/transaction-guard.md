@@ -177,7 +177,7 @@ An agent's part, 3 December 2026, from
 An agent's part, 8 December 2026, from
 [`research/2026-12-08-iron-proxy-audit/README.md`](../../../research/2026-12-08-iron-proxy-audit/README.md).
 `paradigmxyz/iron-proxy` (`v0.62.0`, `78b5833`, `internal/responseretry/handler.go`) implements a
-two-phase `Decide` / `Complete` hook for HTTP 402 flows that maps cleanly onto x402 cap reservation
+two-phase `Decide` / `Complete` synchronous decision for HTTP 402 flows that maps cleanly onto x402 cap reservation
 and uncertain-settlement reconciliation here:
 
 - `Decide` receives only scheme, host, method, path, `replayable`, status, and response headers (no
@@ -192,4 +192,3 @@ and uncertain-settlement reconciliation here:
   `Decide`, re-sign if a request signer is active, record every retry attempt and outcome as a fact
   (`no-silent-change-to-traffic`), and require a deterministic rule or your approval before any
   payment authorization is granted (`less-sure-less-power`).
-

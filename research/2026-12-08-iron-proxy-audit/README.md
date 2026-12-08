@@ -6,7 +6,7 @@ Nothing here is a decision. Plan entries changed only by agent notes, listed at 
 
 ## What `iron-proxy` is
 
-`iron-proxy` is a single-binary Go MITM egress proxy with a built-in UDP DNS server (`miekg/dns`), optional explicit `CONNECT`/SOCKS5 tunnel listener, optional PostgreSQL MITM listener (`pgproto3` + `libpg_query`), optional SSH credential listener (`x/crypto/ssh`), MCP Streamable HTTP policy/gateway, and an ordered request/response transform pipeline (`allowlist`, `secrets`, `aws_auth`, `gcp_auth`, `gcp_id_token`, `oauth_token`, `hmac_sign`, `header_allowlist`, `body_capture`, `annotate`, `judge`, `grpc`), plus an external response-retry hook (`responseretry`) and multi-tenant per-tunnel config caching (`tenancy`).
+`iron-proxy` is a single-binary Go MITM egress proxy with a built-in UDP DNS server (`miekg/dns`), optional explicit `CONNECT`/SOCKS5 tunnel listener, optional PostgreSQL MITM listener (`pgproto3` + `libpg_query`), optional SSH credential listener (`x/crypto/ssh`), MCP Streamable HTTP policy/gateway, and an ordered request/response transform pipeline (`allowlist`, `secrets`, `aws_auth`, `gcp_auth`, `gcp_id_token`, `oauth_token`, `hmac_sign`, `header_allowlist`, `body_capture`, `annotate`, `judge`, `grpc`), plus a synchronous external response-retry mechanism (`responseretry`) and multi-tenant per-tunnel config caching (`tenancy`).
 
 Traffic reaches it via DNS redirection (returning `proxy_ip` for non-passthrough names), optional container `nftables`/TPROXY, or `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`.
 
@@ -30,9 +30,9 @@ Reading `iron-proxy`'s security fixes beside Ravine's built Zig boundary surface
 - **No silent drops on oversize record lines (`record.zig`).** `record.zig:45-49` dropped any line over 8,192 bytes when `std.fmt.bufPrint` returned `NoSpaceLeft`. Oversize lines should fall back to a heap buffer or bounded truncation (still scrubbed by `escaped.redactAll`) rather than disappearing silently.
 - **Path and host canonicalization before L7 rules (`operation-of-a-request`).** `iron-proxy` rejects `.` / `..`, `..\` (IIS/ASP.NET), and `..;` (Tomcat/Jetty/Spring) segments (`internal/proxy/proxy.go:1126-1135`), opaque request targets, non-ASCII hosts (blocking Unicode case-fold collisions such as Turkish `İ` to `i`), and `%` IPv6 zone IDs (`internal/hostmatch/hostmatch.go:69-106`), while preserving raw `%2F` in `RawPath` (`proxy.go:540-553`). Ravine should also reject or normalize `//` double slashes, trailing dots, and non-dot `;` path parameters before REST path rules ship (all three slip past `iron-proxy` today).
 
-### 2. Protocol-neutral external response-retry hook (`responseretry`)
+### 2. Protocol-neutral synchronous external response-retry (`responseretry`)
 
-`internal/responseretry/handler.go` and `internal/proxy/proxy.go:577-668` implement a single-replay authorization and completion hook for selected status codes (such as `402 Payment Required`):
+`internal/responseretry/handler.go` and `internal/proxy/proxy.go:577-668` implement a single-replay synchronous authorization and completion check for selected status codes (such as `402 Payment Required`):
 
 - `Decide` receives only request metadata and response headers (no request or response bodies) plus a `replayable` flag, and returns validated replay headers and an `attempt_id`.
 - Requests that are oversized, chunked (`Content-Length < 0`), WebSocket upgrades, or gRPC pass through with `replayable: false`; if the handler tries to authorize replay on one, the proxy refuses and returns the original response.
@@ -129,7 +129,7 @@ Agent notes added (`Agent, 8 December 2026`), with no changes to entry answers o
 | `mcp-channel` | Inspect every `POST` regardless of `Content-Type`, recursive Unicode-folded duplicate-key rejection, exact integer matching, ID-correlated SSE `tools/list` filtering, fixed upstream path pinning, and the compression/SSE-batch/secret-audit pitfalls |
 | `ssh-keys` | Challenge weighing a small terminating `exec` + `sftp` SSH credential proxy (proof-of-possession, immutable renewable leases, RSA SHA-1 exclusion, `#332` close-order lock, channel allowlisting) against the boundary agent's timing heuristic |
 | `operation-of-a-request` | Path/host canonicalization required before REST path rules (`..`, `..;`, `..\`, `//`, trailing dots, non-ASCII, `%` zone IDs) and PostgreSQL lexer-GUC + AST escape lessons |
-| `blockchain-keys` | Protocol-neutral external response-retry hook (`responseretry`) as a boundary mechanism paired with the wallet computer for HTTP 402 flows |
+| `blockchain-keys` | Protocol-neutral synchronous external response-retry (`responseretry`) as a boundary mechanism paired with the wallet computer for HTTP 402 flows |
 | `transaction-guard` | Two-phase `Decide`/`Complete` response-retry contract (body-less metadata, `replayable` gate, forbidden framing headers, detached `Payment-Receipt`/`transport_error` completion) for x402 uncertain settlements |
 
 ## What was not verified

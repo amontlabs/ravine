@@ -66,4 +66,3 @@ right, in 0.06 ms per request at the median.
     opaque SQL-executing functions (`query_to_xml*`, `ts_stat`, `ts_rewrite`, `tablefunc`, `dblink*`,
     `pg_background_*`, `pg_cron`), and recursively classify SQL-standard `BEGIN ATOMIC` routine
     bodies (which `iron-proxy` `v0.62.0` missed).
-

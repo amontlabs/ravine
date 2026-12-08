@@ -79,5 +79,3 @@ token refresher to the first HTTP request's cancelable context (`oauth/grant.go`
 completion and breaks the first post-expiry refresh), match stubbed endpoints by exact scheme, host,
 port, method and path (normalized ASCII lowercase), and keep Ravine's response scrubbing active on
 every host receiving minted tokens.
-
-
