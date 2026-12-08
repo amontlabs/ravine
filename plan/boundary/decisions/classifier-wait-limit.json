@@ -4,15 +4,8 @@
   "needs": [
     "hold-limit"
   ],
-  "sets": [
-    {
-      "in": "boundary/properties",
-      "id": "every-wait-ends",
-      "says": "Every wait at the boundary ends. When nothing else ended it, Ravine ends it at its own limit.",
-      "kind": "liveness",
-      "check": [
-        "simulator"
-      ]
-    }
-  ]
+  "adds": [
+    "every-wait-ends"
+  ],
+  "verdict": "take"
 }
