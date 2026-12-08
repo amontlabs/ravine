@@ -13,7 +13,9 @@
 //! fence falls between them), `lease.isDead`, `gvproxy.adoptForStart`, `gvproxy.Conns`,
 //! `gvproxy.Belief`, `deadline.onDeadline`, `signin.Port` and `signin.Asks`, and
 //! `secrets.Vault`. gvproxy itself tells `closed` from the rest, as the real one does; each host
-//! is the boundary's to decide, by the policy the helper applies.
+//! is the boundary's to decide, by the policy the helper applies: whether it lets a connection
+//! through, and whether it reads it. A policy that turns reading off for a host is a narrowing:
+//! the connections read until then are cut, or gvproxy ended at its deadline (GvKill).
 //!
 //! The engine's side is written here, by the rules of the protocol models, and knows only what
 //! the engine can know: its own record, the lease it wrote, whether the lock is free, what
@@ -103,6 +105,8 @@ pub const Planted = enum {
     no_boot_claim,
     /// gvproxy is switched between `-closed` and `-sealed` in place, never started again.
     no_gvproxy_restart_on_sealed_flip,
+    /// A policy that stops reading a host leaves the connections read until then open.
+    no_unread_cut,
 };
 
 pub const Law = enum {
@@ -155,6 +159,7 @@ pub fn caughtBy(p: Planted) []const Law {
         .launch_before_lease => &.{ .a_start_with_no_fault_runs, .only_the_leased_helper_runs, .wanted_and_seen_agree },
         .no_boot_claim => &.{.a_generation_boots_once},
         .no_gvproxy_restart_on_sealed_flip => &.{.one_network_stack_per_computer},
+        .no_unread_cut => &.{ .no_connection_outlives_its_policy, .no_request_after_a_narrowing_is_told },
     };
 }
 
@@ -355,6 +360,18 @@ const Comp = struct {
         return c.lock_holder == null;
     }
 
+    /// Whether policy `epoch` stops reading a host that a policy the helper may apply now reads:
+    /// any from the one it last said it applies to the one before.
+    fn unreads(c: *const Comp, epoch: u64) bool {
+        var e = c.acked_epoch;
+        while (e < epoch) : (e += 1) {
+            for (hosts) |h| {
+                if (c.policies[e].reads(h) and !c.policies[epoch].reads(h)) return true;
+            }
+        }
+        return false;
+    }
+
     /// Whether a fence the engine wrote waits for the lock: a start given up, a stop, a restore
     /// before its swap. Until the lock is free, its helper may live under it.
     fn fencing(c: *const Comp) bool {
@@ -391,6 +408,8 @@ pub const Action = enum {
     u_start,
     u_stop,
     u_mode,
+    /// The user turns reading off for one host the policy reads: a narrowing of its own.
+    u_unread,
     u_restore,
     u_drop,
     u_control,
@@ -473,7 +492,7 @@ fn plantedOnly(a: Action) bool {
 
 fn classOf(a: Action) Class {
     return switch (a) {
-        .u_start, .u_stop, .u_mode, .u_restore, .u_drop, .u_control, .u_attach, .u_detach, .u_approve, .e_expire_link, .g_open, .g_send, .g_link, .b_callback, .b_extra => .input,
+        .u_start, .u_stop, .u_mode, .u_unread, .u_restore, .u_drop, .u_control, .u_attach, .u_detach, .u_approve, .e_expire_link, .g_open, .g_send, .g_link, .b_callback, .b_extra => .input,
         .f_h_crash, .f_guest_exit, .f_hang, .f_gv_crash, .f_lose, .f_dup, .f_reorder, .f_misroute, .f_launch_again, .f_unload, .f_bootstrap_fails, .f_stale_print, .f_pid_reuse, .f_engine_crash => .fault,
         else => .protocol,
     };
@@ -522,6 +541,9 @@ pub const World = struct {
     /// budget lasts through it.
     fault_step: bool = false,
     fired: std.EnumArray(Action, u64) = .initFill(0),
+    /// Policy deadlines that ended gvproxy (GvKill) for a narrowing that turned reading off for
+    /// a host: the path an unread whose cut did not come in time takes.
+    unread_kills: u64 = 0,
     /// The last steps taken, for a report.
     trace: [40]struct { a: Action, ci: usize, g: u64 } = undefined,
     trace_len: usize = 0,
@@ -781,6 +803,16 @@ pub const World = struct {
         if (!p.h.apply(&l.policy)) return;
         switch (w.opts.planted) {
             .no_conn_cut => {},
+            .no_unread_cut => {
+                // The boundary cuts as if each host read on a connection were still read.
+                var kept = p.h.applied;
+                for (p.conns.items[0..p.conns.len]) |*k| {
+                    if (k.read) kept.read_hosts.add(k.hostName()) catch {};
+                }
+                var cut: [8]u64 = undefined;
+                const n = p.conns.apply(&kept, &cut);
+                for (cut[0..@min(n, cut.len)]) |id| removeRequest(p, id);
+            },
             else => {
                 var cut: [8]u64 = undefined;
                 const n = p.conns.apply(&p.h.applied, &cut);
@@ -874,6 +906,25 @@ pub const World = struct {
                 } };
                 for (hosts) |h| {
                     if (w.r().boolean()) p.hosts.add(h) catch unreachable;
+                }
+                // Reading is turned on host by host; a limited computer's only on its list.
+                switch (p.mode) {
+                    .closed => {},
+                    .limited, .open => for (hosts) |h| {
+                        if (p.allows(h) and w.r().boolean()) p.read_hosts.add(h) catch unreachable;
+                    },
+                }
+                w.setPolicy(ci, p);
+                break :blk true;
+            },
+            .u_unread => blk: {
+                if (c.phase == .dropped or c.phase == .dropping) break :blk false;
+                const was = c.lease.policy;
+                if (was.read_hosts.len == 0 or was.epoch + 1 > epochs_max) break :blk false;
+                const gone = w.r().uintLessThan(u8, was.read_hosts.len);
+                var p: Policy = .{ .epoch = was.epoch + 1, .mode = was.mode, .hosts = was.hosts };
+                for (0..was.read_hosts.len) |k| {
+                    if (k != gone) p.read_hosts.add(was.read_hosts.get(k)) catch unreachable;
                 }
                 w.setPolicy(ci, p);
                 break :blk true;
@@ -1411,6 +1462,7 @@ pub const World = struct {
                 const op: Op = if (c.narrowing) .narrowing else .widening;
                 switch (hd.deadline.onDeadline(op)) {
                     .kill_gvproxy => {
+                        if (c.unreads(e)) w.unread_kills += 1;
                         // GvKill: the engine closes gvproxy's lifeline; its guard ends it, never
                         // the helper, and every connection with it.
                         for (&c.procs) |*p| {
@@ -1528,6 +1580,8 @@ pub const World = struct {
                     // the last one you were told of, or one that told policy allows too.
                     const told = &c.policies[c.told_epoch];
                     if (p.h.applied.epoch < c.told_epoch and !told.allows(host)) w.fail(.no_request_after_a_narrowing_is_told, ci, "a request forwarded to a host a told policy refuses");
+                    // ... nor read on a host a told policy no longer reads.
+                    if (p.h.applied.epoch < c.told_epoch and k.read and !told.reads(host)) w.fail(.no_request_after_a_narrowing_is_told, ci, "a request read on a host a told policy no longer reads");
                     // HSwap: the placeholder of a secret the helper's lease attaches is swapped
                     // for its value; never one whose delete was told.
                     const ri: usize = @intCast(id % refs.len);
@@ -1851,6 +1905,7 @@ pub const World = struct {
             },
             .close_port => {
                 p.closed_link = @max(p.closed_link, m.effect);
+                p.asks.didClose(m.effect);
                 if (p.port_link != m.effect) return;
                 if (p.port) |*port| {
                     port.close();
@@ -1998,6 +2053,7 @@ pub const World = struct {
                     while (k < p.conns.len) : (k += 1) {
                         const host = p.conns.items[k].hostName();
                         if (!gvAllows(&gv) or !p.h.applied.allows(host)) w.fail(.no_connection_outlives_its_policy, ci, "a connection its policy no longer allows");
+                        if (p.conns.items[k].read != p.h.applied.reads(host)) w.fail(.no_connection_outlives_its_policy, ci, "a connection read where its policy passes it, or passed where it reads it");
                     }
                     // What the boundary decides by is never behind what gvproxy was started with.
                     if (p.h.applied.epoch < gv.policy.epoch and p.conns.len > 0) w.fail(.no_connection_outlives_its_policy, ci, "connections decided by a policy older than gvproxy's");
@@ -2321,13 +2377,20 @@ pub fn explain(seed: u64, steps: usize, planted: Planted) void {
 }
 
 /// Runs seed `seed` with `planted`, its fault budget taken from the seed.
-pub fn runSeed(seed: u64, steps: usize, planted: Planted, fired: ?*std.EnumArray(Action, u64)) ?Violation {
+/// What histories did, summed over seeds: each action's firings, and the GvKills of an unread.
+pub const Tally = struct {
+    fired: std.EnumArray(Action, u64) = .initFill(0),
+    unread_kills: u64 = 0,
+};
+
+pub fn runSeed(seed: u64, steps: usize, planted: Planted, tally: ?*Tally) ?Violation {
     const w = std.heap.page_allocator.create(World) catch @panic("out of memory");
     defer std.heap.page_allocator.destroy(w);
     w.init(.{ .seed = seed, .faults_max = faultsOf(seed), .planted = planted });
     const v = w.history(steps);
-    if (fired) |f| {
-        for (std.enums.values(Action)) |a| f.getPtr(a).* += w.fired.get(a);
+    if (tally) |t| {
+        for (std.enums.values(Action)) |a| t.fired.getPtr(a).* += w.fired.get(a);
+        t.unread_kills += w.unread_kills;
     }
     return v;
 }
@@ -2368,10 +2431,11 @@ pub fn main(init: std.process.Init) !void {
     const steps = std.fmt.parseInt(usize, args[3], 10) catch usage();
     if (count == 0 or steps == 0) usage();
 
-    var fired: std.EnumArray(Action, u64) = .initFill(0);
+    var tally: Tally = .{};
+    const fired = &tally.fired;
     var seed = first;
     while (seed < first + count) : (seed += 1) {
-        if (runSeed(seed, steps, .none, &fired)) |v| {
+        if (runSeed(seed, steps, .none, &tally)) |v| {
             std.debug.print("helper-sim: law {s} broken\n", .{@tagName(v.law)});
             explain(seed, steps, .none);
             std.process.exit(1);
@@ -2390,6 +2454,11 @@ pub fn main(init: std.process.Init) !void {
     }
     if (dead > 0) std.process.exit(1);
     std.debug.print("helper-sim: every one of the {d} actions fired\n", .{std.enums.values(Action).len});
+    if (tally.unread_kills == 0) {
+        std.debug.print("helper-sim: no policy deadline ended gvproxy for an unread\n", .{});
+        std.process.exit(1);
+    }
+    std.debug.print("helper-sim: {d} policy deadlines ended gvproxy for an unread\n", .{tally.unread_kills});
 
     for (std.enums.values(Planted)) |p| {
         if (p == .none) continue;
@@ -2409,11 +2478,13 @@ pub fn main(init: std.process.Init) !void {
 const testing = std.testing;
 const fixed_seeds = 150;
 
-test "fixed seeds: every law holds, every action fires" {
-    var fired: std.EnumArray(Action, u64) = .initFill(0);
+test "fixed seeds: every law holds, every action fires, and an unread's deadline ends gvproxy" {
+    var tally: Tally = .{};
+    const fired = &tally.fired;
+    const unread_kills = &tally.unread_kills;
     var seed: u64 = 1;
     while (seed <= fixed_seeds) : (seed += 1) {
-        if (runSeed(seed, 400, .none, &fired)) |v| {
+        if (runSeed(seed, 400, .none, &tally)) |v| {
             _ = v;
             explain(seed, 400, .none);
             return error.TestUnexpectedResult;
@@ -2424,6 +2495,10 @@ test "fixed seeds: every law holds, every action fires" {
             std.debug.print("action {s} never fired\n", .{@tagName(a)});
             return error.TestUnexpectedResult;
         }
+    }
+    if (unread_kills.* == 0) {
+        std.debug.print("no policy deadline ended gvproxy for an unread\n", .{});
+        return error.TestUnexpectedResult;
     }
 }
 

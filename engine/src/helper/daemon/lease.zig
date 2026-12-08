@@ -139,6 +139,12 @@ pub const Policy = struct {
         };
     }
 
+    /// Whether the boundary reads a connection to `host`: one the policy lets through and marks
+    /// read. A closed computer reads nothing, and a limited one nothing off its list.
+    pub fn reads(p: *const Policy, host: []const u8) bool {
+        return p.allows(host) and p.read_hosts.contains(host);
+    }
+
     /// Whether `p` lets through or reads anything `other` does not. Going from `p` to `other`
     /// is then a narrowing (`network-modes-v4`): a host revoked, the mode narrowed, or reading
     /// turned off for a host, each of which cuts live connections before it is in force. A

@@ -77,6 +77,8 @@ pub const Conn = struct {
     id: u64,
     host_len: u8,
     host: [lease.host_len_max]u8,
+    /// Whether the policy it opened under read it: its encryption ended at the boundary.
+    read: bool = false,
 
     pub fn hostName(k: *const Conn) []const u8 {
         return k.host[0..k.host_len];
@@ -97,7 +99,7 @@ pub fn Conns(comptime cap: usize) type {
             if (!lease.validHost(host)) return error.BadHost;
             if (!policy.allows(host)) return error.Refused;
             if (s.len >= cap) return error.TooManyConnections;
-            s.items[s.len] = .{ .id = id, .host_len = @intCast(host.len), .host = undefined };
+            s.items[s.len] = .{ .id = id, .host_len = @intCast(host.len), .host = undefined, .read = policy.reads(host) };
             @memcpy(s.items[s.len].host[0..host.len], host);
             s.len += 1;
         }
@@ -119,13 +121,14 @@ pub fn Conns(comptime cap: usize) type {
             return false;
         }
 
-        /// Cuts every connection `policy` does not allow (ConnsCut); the ids cut go to `cut`,
-        /// as many as it holds, and their count is returned.
+        /// Cuts every connection `policy` does not allow, or would read where it was passed or
+        /// pass where it was read (ConnsCut); the ids cut go to `cut`, as many as it holds, and
+        /// their count is returned.
         pub fn apply(s: *Self, policy: *const Policy, cut: []u64) usize {
             var n: usize = 0;
             var i: usize = 0;
             while (i < s.len) {
-                if (policy.allows(s.items[i].hostName())) {
+                if (decidedAlike(policy, &s.items[i])) {
                     i += 1;
                     continue;
                 }
@@ -138,10 +141,16 @@ pub fn Conns(comptime cap: usize) type {
         }
 
         /// Whether a request on connection `id` may go out now: the connection is open and the
-        /// policy applied now allows its host.
+        /// policy applied now allows its host and reads it as the connection is read.
         pub fn mayForward(s: *const Self, policy: *const Policy, id: u64) bool {
             const k = s.find(id) orelse return false;
-            return policy.allows(k.hostName());
+            return decidedAlike(policy, k);
+        }
+
+        /// Whether `policy` lets connection `k` through as it was decided: allowed, and read
+        /// exactly when it was.
+        fn decidedAlike(policy: *const Policy, k: *const Conn) bool {
+            return policy.allows(k.hostName()) and policy.reads(k.hostName()) == k.read;
         }
 
         /// Every connection ends with gvproxy's TCP state.
@@ -709,17 +718,57 @@ test "a narrowing cuts every connection it no longer allows, and a request is de
     try testing.expectEqual(@as(usize, 0), conns.len);
 }
 
-/// A model of the connection table: the hosts of each open id.
+test "a connection is read or passed as the policy decided when it opened, and a change of that decision cuts it" {
+    var conns: Conns(4) = .{};
+    var reading = try mkPolicy(1, .limited, &.{ "h1", "h2" });
+    try reading.read_hosts.add("h1");
+    try conns.open(&reading, 1, "h1");
+    try conns.open(&reading, 2, "h2");
+    try testing.expect(conns.find(1).?.read);
+    try testing.expect(!conns.find(2).?.read);
+    // Unread: the connection read until now is cut, the one passed goes on.
+    const unread = try mkPolicy(2, .limited, &.{ "h1", "h2" });
+    try testing.expect(!conns.mayForward(&unread, 1));
+    try testing.expect(conns.mayForward(&unread, 2));
+    var cut: [4]u64 = undefined;
+    try testing.expectEqual(@as(usize, 1), conns.apply(&unread, &cut));
+    try testing.expectEqual(@as(u64, 1), cut[0]);
+    try testing.expect(conns.find(1) == null and conns.find(2) != null);
+    // Read again: the connection passed unread is cut, so none goes on unread past its decision.
+    var again = try mkPolicy(3, .limited, &.{ "h1", "h2" });
+    try again.read_hosts.add("h2");
+    try testing.expectEqual(@as(usize, 1), conns.apply(&again, &cut));
+    try testing.expectEqual(@as(usize, 0), conns.len);
+    // A limited computer reads no host off its list, and a closed one reads none.
+    var off_list = try mkPolicy(4, .limited, &.{"h1"});
+    try off_list.read_hosts.add("h2");
+    try testing.expect(!off_list.reads("h2"));
+    var closed = try mkPolicy(5, .closed, &.{});
+    try closed.read_hosts.add("h1");
+    try testing.expect(!closed.reads("h1"));
+}
+
+/// A model of the connection table: the host of each open id, and whether it is read.
 fn modelAllows(p: *const Policy, host: u8) bool {
     var name = [1]u8{'a' + host};
     return p.allows(&name);
 }
 
-test "model: after any sequence of opens, closes and policies, no connection outlives its policy" {
+fn modelReads(p: *const Policy, host: u8) bool {
+    return switch (p.mode) {
+        .closed => false,
+        .limited => p.hosts.contains(&[1]u8{'a' + host}) and p.read_hosts.contains(&[1]u8{'a' + host}),
+        .open => p.read_hosts.contains(&[1]u8{'a' + host}),
+    };
+}
+
+const ModelConn = struct { host: u8, read: bool };
+
+test "model: after any sequence of opens, closes and policies, no connection outlives its policy or its reading" {
     var prng = std.Random.DefaultPrng.init(42);
     const r = prng.random();
     var conns: Conns(16) = .{};
-    var model: [64]?u8 = @splat(null);
+    var model: [64]?ModelConn = @splat(null);
     var current = try mkPolicy(0, .open, &.{});
     var next_id: u64 = 0;
     var step: usize = 0;
@@ -732,7 +781,7 @@ test "model: after any sequence of opens, closes and policies, no connection out
                 if (model[id] != null) continue;
                 next_id += 1;
                 if (conns.open(&current, id, &name)) |_| {
-                    model[id] = host;
+                    model[id] = .{ .host = host, .read = modelReads(&current, host) };
                 } else |err| switch (err) {
                     error.Refused => try testing.expect(!modelAllows(&current, host)),
                     error.TooManyConnections => try testing.expectEqual(@as(usize, 16), conns.len),
@@ -753,22 +802,25 @@ test "model: after any sequence of opens, closes and policies, no connection out
                 var h: u8 = 0;
                 while (h < 4) : (h += 1) {
                     if (r.boolean()) try p.hosts.add(&[1]u8{'a' + h});
+                    // Any host may be marked read; a limited computer reads only its own.
+                    if (r.boolean()) try p.read_hosts.add(&[1]u8{'a' + h});
                 }
                 var cut: [16]u64 = undefined;
                 _ = conns.apply(&p, &cut);
                 current = p;
                 for (&model) |*m| {
-                    if (m.*) |host| {
-                        if (!modelAllows(&current, host)) m.* = null;
+                    if (m.*) |k| {
+                        if (!modelAllows(&current, k.host) or modelReads(&current, k.host) != k.read) m.* = null;
                     }
                 }
             },
         }
         var open_count: usize = 0;
         for (model, 0..) |m, id| {
-            const host = m orelse continue;
+            const k = m orelse continue;
             open_count += 1;
-            try testing.expect(modelAllows(&current, host));
+            try testing.expect(modelAllows(&current, k.host));
+            try testing.expectEqual(k.read, conns.find(id).?.read);
             try testing.expect(conns.mayForward(&current, id));
         }
         try testing.expectEqual(open_count, conns.len);
