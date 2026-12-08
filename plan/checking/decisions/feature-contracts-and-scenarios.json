@@ -5,5 +5,6 @@
     "fakes-share-contract-tests",
     "check-must-catch-a-fault",
     "every-check-runs"
-  ]
+  ],
+  "verdict": "take"
 }
