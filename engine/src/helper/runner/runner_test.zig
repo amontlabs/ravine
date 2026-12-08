@@ -1430,7 +1430,7 @@ test "a callback port opened after the ports closed is refused, and holds nothin
     try testing.expectEqual(@as(c_int, 0), c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
 }
 
-test "the boundary's authority is written as PEM with no key, and ca.sock serves exactly that text and closes" {
+test "the boundary's authority is served on ca.sock as PEM with no key and writes no orphan authority.pem" {
     var w = try World.make(1, try limited(1, &.{"example.com"}));
     defer w.remove();
     var run: Running = undefined;
@@ -1442,11 +1442,15 @@ test "the boundary's authority is written as PEM with no key, and ca.sock serves
 
     var pb: sys.PathBuf = undefined;
     const pem_path = try sys.pathZ(&pb, "{s}/authority.pem", .{w.dir()});
-    var file: [8192]u8 = undefined;
-    const fd = try sys.open(pem_path, .read);
-    const n = try sys.readFull(fd, &file);
-    sys.close(fd);
-    const pem = file[0..n];
+    try testing.expectError(error.NotFound, sys.stat(pem_path));
+
+    var sb: sys.PathBuf = undefined;
+    const sock = try sys.pathZ(&sb, "{s}/ca.sock", .{w.dir()});
+    var first_buf: [8192]u8 = undefined;
+    const first_conn = try io.socket.connect(sock);
+    const n = try io.socket.recvFull(first_conn, &first_buf);
+    sys.close(first_conn);
+    const pem = first_buf[0..n];
     try testing.expect(std.mem.startsWith(u8, pem, "-----BEGIN CERTIFICATE-----\n"));
     try testing.expect(std.mem.endsWith(u8, pem, "-----END CERTIFICATE-----\n"));
     try testing.expect(std.mem.indexOf(u8, pem, "PRIVATE") == null);
@@ -1472,8 +1476,6 @@ test "the boundary's authority is written as PEM with no key, and ca.sock serves
     try testing.expect(std.mem.indexOf(u8, pem, &seed) == null);
 
     // Each connection gets the whole text, then its end, with nothing sent first.
-    var sb: sys.PathBuf = undefined;
-    const sock = try sys.pathZ(&sb, "{s}/ca.sock", .{w.dir()});
     for (0..2) |_| {
         const conn = try io.socket.connect(sock);
         defer sys.close(conn);

@@ -184,14 +184,10 @@ pub const Net = struct {
         _ = sup.start(applied, leased) catch return error.GvproxyFailed;
     }
 
-    /// Writes the authority's public certificate `der` as `{dir}/authority.pem` and serves it on
-    /// `{dir}/ca.sock`.
+    /// Serves the authority's public certificate `der` on `{dir}/ca.sock` (no orphan file on disk).
     fn publishAuthority(n: *Net, dir: []const u8, der: []const u8) StartError!void {
         const pem = try pemOf(n.gpa, der);
         n.authority_pem = pem;
-        var dir_buf: sys.PathBuf = undefined;
-        const d = sys.pathZ(&dir_buf, "{s}", .{dir}) catch return error.BadPath;
-        sys.writeFileAtomic(d, "authority.pem", pem) catch return error.AuthorityFailed;
         var sock_buf: sys.PathBuf = undefined;
         const sp = sys.pathZ(&sock_buf, "{s}/ca.sock", .{dir}) catch return error.BadPath;
         n.ca = .{ .pem = pem, .listener = daemon.control.Listener.open(sp) catch return error.AuthorityFailed };

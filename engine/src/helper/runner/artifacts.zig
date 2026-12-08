@@ -125,21 +125,14 @@ pub const registry = [_]Artifact{
         .consumer = "macOS ssh client via Include / computers.ssh_info",
         .purpose = "Managed SSH Host aliases for reaching running computers",
     },
-    // Audited known gaps (research/2026-12-08-mvp-contract-audit/README.md B15, B20).
-    // Remove each entry from `.orphan_known_gap` when wired to a consumer or deleted.
+    // Audited known gap (research/2026-12-08-mvp-contract-audit/README.md B15).
+    // Remove from `.orphan_known_gap` when wired to an API consumer or deleted.
     .{
         .pattern = "computers/<id>/opinions.jsonl",
         .kind = .orphan_known_gap,
         .writer = "src/helper/runner/managed_record.zig",
         .consumer = "",
         .purpose = "Quarantined audit gap B15: written by helper, no engine/CLI/app reader yet",
-    },
-    .{
-        .pattern = "computers/<id>/authority.pem",
-        .kind = .orphan_known_gap,
-        .writer = "src/helper/runner/managed_net.zig",
-        .consumer = "",
-        .purpose = "Quarantined audit gap B20: written on disk while CA PEM is also sent in-memory",
     },
 };
 
@@ -186,12 +179,12 @@ pub fn find(items: []const Artifact, pattern: []const u8) ?Artifact {
 
 test "helper artifact registry is valid and bounds quarantined orphan count" {
     try validate(&registry);
-    // Quarantined ceiling from the 2026-12-08 MVP audit (opinions.jsonl and authority.pem).
-    // Never raise this number; lower it as B15 and B20 are resolved.
-    try std.testing.expectEqual(@as(usize, 2), orphanCount(&registry));
+    // Quarantined ceiling tightened from 2 -> 1 after removing dead orphan authority.pem (B20).
+    // Never raise this number; lower it to 0 when B15 (opinions.jsonl) is resolved.
+    try std.testing.expectEqual(@as(usize, 1), orphanCount(&registry));
     try std.testing.expect(find(&registry, "record.sock") != null);
     try std.testing.expect(find(&registry, "computers/<id>/opinions.jsonl") != null);
-    try std.testing.expect(find(&registry, "computers/<id>/authority.pem") != null);
+    try std.testing.expect(find(&registry, "computers/<id>/authority.pem") == null);
 }
 
 test "planted fault: artifact validation catches missing consumer, duplicates, and orphan drift" {

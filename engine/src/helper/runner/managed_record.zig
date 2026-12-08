@@ -56,14 +56,15 @@ const types = matcher_mod.types;
 pub const Fd = sys.Fd;
 
 /// The helper's sources that number their lines.
-pub const Stream = enum { boundary, disk_tap, kernel_ring };
-pub const stream_count = 3;
+pub const Stream = enum { boundary, disk_tap, kernel_ring, program_account };
+pub const stream_count = 4;
 
 fn indexOf(s: Stream) usize {
     return switch (s) {
         .boundary => 0,
         .disk_tap => 1,
         .kernel_ring => 2,
+        .program_account => 3,
     };
 }
 
@@ -71,7 +72,8 @@ fn streamAt(i: usize) Stream {
     return switch (i) {
         0 => .boundary,
         1 => .disk_tap,
-        else => .kernel_ring,
+        2 => .kernel_ring,
+        else => .program_account,
     };
 }
 
@@ -82,6 +84,7 @@ pub fn originOf(s: Stream) [2]u8 {
         .boundary => .{ 0, 0 },
         .disk_tap => .{ 0, 1 },
         .kernel_ring => .{ 1, 0 },
+        .program_account => .{ 1, 2 },
     };
 }
 
@@ -94,6 +97,7 @@ fn streamOf(kind: u8, tag: u8) ?Stream {
         },
         1 => switch (tag) {
             0 => .kernel_ring,
+            2 => .program_account,
             else => null,
         },
         else => null,
@@ -451,7 +455,7 @@ pub const Link = struct {
         for (&l.streams, 0..) |*s, i| {
             const scale: usize = switch (streamAt(i)) {
                 .boundary => opts.boundary_scale,
-                .disk_tap, .kernel_ring => 1,
+                .disk_tap, .kernel_ring, .program_account => 1,
             };
             s.* = try Numbered.init(gpa, scale * opts.bytes_max, scale * opts.entries_max);
             made += 1;
@@ -537,13 +541,16 @@ pub const Link = struct {
     }
 
     fn boundaryLocked(l: *Link, text: []const u8) bool {
-        const s = &l.streams[indexOf(.boundary)];
         var kind_buf: [64]u8 = undefined;
         const m = boundaryLine(l.scratch, l.fields_buf, &kind_buf, text) orelse {
-            s.skip(1);
+            l.streams[indexOf(.boundary)].skip(1);
             return true;
         };
-        s.putAs(m.kind, m.fields, boundaryClass(m.kind));
+        if (m.is_report) {
+            l.streams[indexOf(.program_account)].putAs(m.kind, m.fields, .ordinary);
+        } else {
+            l.streams[indexOf(.boundary)].putAs(m.kind, m.fields, boundaryClass(m.kind));
+        }
         return true;
     }
 
@@ -828,7 +835,7 @@ pub const LineHook = @import("boundary").record.LineHook;
 // Lines of the boundary
 // ---------------------------------------------------------------------------------------------
 
-pub const Mapped = struct { kind: []const u8, fields: []const u8 };
+pub const Mapped = struct { kind: []const u8, fields: []const u8, is_report: bool = false };
 
 /// The boundary's lines that keep room of their own: its decisions on connections and the model
 /// traffic it read.
@@ -873,6 +880,7 @@ pub fn boundaryLine(scratch: []u8, out: []u8, kind_buf: *[64]u8, text: []const u
     var kind: []const u8 = undefined;
     var set_way: ?[]const u8 = null;
     var denied = false;
+    var is_report = false;
     if (std.mem.eql(u8, raw_kind, "connection")) {
         kind = "host_reached";
         if (way) |w| denied = std.mem.eql(u8, w, "refused");
@@ -881,8 +889,14 @@ pub fn boundaryLine(scratch: []u8, out: []u8, kind_buf: *[64]u8, text: []const u
         set_way = "closed";
     } else if (std.mem.eql(u8, raw_kind, "model")) {
         const fact = strOf(o.get("fact")) orelse "";
-        const tool = std.mem.startsWith(u8, fact, "tool_use") or std.mem.startsWith(u8, fact, "tool_input") or std.mem.startsWith(u8, fact, "tool_result");
-        kind = if (tool) "tool_call" else "model_call";
+        if (std.mem.startsWith(u8, fact, "program.")) {
+            // Unverified request accounts reported by the program inside (`report-never-stored-as-fact`, B6).
+            is_report = true;
+            kind = "program_account";
+        } else {
+            const tool = std.mem.startsWith(u8, fact, "tool_call") or std.mem.startsWith(u8, fact, "tool_use") or std.mem.startsWith(u8, fact, "tool_input") or std.mem.startsWith(u8, fact, "tool_result");
+            kind = if (tool) "tool_call" else "model_call";
+        }
     } else {
         if (raw_kind.len == 0 or raw_kind.len > kind_buf.len) return null;
         for (raw_kind, 0..) |ch, i| kind_buf[i] = if (ch == '-') '_' else ch;
@@ -892,7 +906,7 @@ pub fn boundaryLine(scratch: []u8, out: []u8, kind_buf: *[64]u8, text: []const u
     var w: std.Io.Writer = .fixed(out);
     var jw: std.json.Stringify = .{ .writer = &w };
     writeBoundaryFields(&jw, &o, set_way, denied) catch return null;
-    return .{ .kind = kind, .fields = w.buffered() };
+    return .{ .kind = kind, .fields = w.buffered(), .is_report = is_report };
 }
 
 fn writeBoundaryFields(jw: *std.json.Stringify, o: *const std.json.ObjectMap, set_way: ?[]const u8, denied: bool) std.Io.Writer.Error!void {
@@ -1073,6 +1087,10 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
                 while (parts.next()) |a| try jw.write(a);
                 try jw.endArray();
             },
+            .exit => {
+                try jw.objectField("exit_code");
+                try jw.write(r.aux32);
+            },
             .ptrace, .memwrite => {
                 try jw.objectField("target");
                 try jw.write(r.tid);
@@ -1090,9 +1108,19 @@ fn writeKernel(jw: *std.json.Stringify, kind: []const u8, r: *const ring_drain.R
         try jw.write(r.tid);
         try jw.objectField("aux");
         try jw.write(r.aux);
-        if (r.text.len > 0) {
-            try jw.objectField("name");
-            try jw.write(r.text);
+        switch (r.kind) {
+            .rename => if (ring_matcher.renameOf(r.text, r.text_whole)) |parts| {
+                try jw.objectField("name");
+                try jw.write(parts.new.slice());
+                try jw.objectField("old_name");
+                try jw.write(parts.old.slice());
+                try jw.objectField("old_dir");
+                try jw.write(parts.old_dir);
+            },
+            else => if (r.text.len > 0) {
+                try jw.objectField("name");
+                try jw.write(r.text);
+            },
         }
     } else {
         var b: [64]u8 = undefined;
@@ -1327,7 +1355,7 @@ test "an answer is read only for its computer and a source of the helper" {
     const r = decodeReply(&b, 77) orelse return error.TestUnexpectedResult;
     switch (r.stream) {
         .kernel_ring => {},
-        .boundary, .disk_tap => return error.TestUnexpectedResult,
+        .boundary, .disk_tap, .program_account => return error.TestUnexpectedResult,
     }
     switch (r.what) {
         .welcome => |w| {
@@ -1483,4 +1511,62 @@ test "an ordinary line whose wrap would leave less than the kept quarter is drop
     // The same line, kept, is taken.
     n.putAs("k", "{" ++ c36 ++ "}", .kept);
     try testing.expectEqual(@as(usize, 2), n.len);
+}
+
+test "B6 and B7: program.* accounts route as reports and tool_call facts classify as tool_call" {
+    var scratch: [8 * 1024]u8 = undefined;
+    var out: [4096]u8 = undefined;
+    var kind_buf: [64]u8 = undefined;
+
+    const prog = boundaryLine(&scratch, &out, &kind_buf, "{\"kind\":\"model\",\"side\":\"request\",\"fact\":\"program.messages=3\"}") orelse return error.TestUnexpectedResult;
+    try testing.expect(prog.is_report);
+    try testing.expectEqualStrings("program_account", prog.kind);
+
+    const tool = boundaryLine(&scratch, &out, &kind_buf, "{\"kind\":\"model\",\"side\":\"reply\",\"fact\":\"tool_call index=0 runs=client kind=\\\"function\\\" id=\\\"c1\\\" name=\\\"bash\\\"\"}") orelse return error.TestUnexpectedResult;
+    try testing.expect(!tool.is_report);
+    try testing.expectEqualStrings("tool_call", tool.kind);
+
+    const model = boundaryLine(&scratch, &out, &kind_buf, "{\"kind\":\"model\",\"side\":\"reply\",\"fact\":\"model_answered=\\\"claude-sonnet\\\"\"}") orelse return error.TestUnexpectedResult;
+    try testing.expect(!model.is_report);
+    try testing.expectEqualStrings("model_call", model.kind);
+}
+
+test "B16: kernel exit emits exit_code and rename emits structured name, old_name, old_dir" {
+    var out: [1024]u8 = undefined;
+    const exit_rec: ring_drain.Record = .{
+        .ring = .proc,
+        .seq = 1,
+        .kind = .exit,
+        .flags = 0,
+        .gap_before = 0,
+        .gap_more = false,
+        .generation = 1,
+        .stale = false,
+        .ts = 1,
+        .pid = 42,
+        .pser = 7,
+        .ino = 0,
+        .gen = 0,
+        .tid = 42,
+        .dev = 0,
+        .aux32 = 137,
+        .aux = 0,
+        .text = "",
+        .text_whole = true,
+        .passed_over_before = 0,
+    };
+    const exit_mapped = kernelLine(&out, &exit_rec) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, exit_mapped.fields, "\"exit_code\":137") != null);
+
+    var rename_payload: [32]u8 = undefined;
+    @memcpy(rename_payload[0..8], "new\x00old\x00");
+    std.mem.writeInt(u64, rename_payload[8..16], 999, .little);
+    var ren_rec = exit_rec;
+    ren_rec.ring = .file;
+    ren_rec.kind = .rename;
+    ren_rec.text = rename_payload[0..16];
+    const ren_mapped = kernelLine(&out, &ren_rec) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, ren_mapped.fields, "\"name\":\"new\"") != null);
+    try testing.expect(std.mem.indexOf(u8, ren_mapped.fields, "\"old_name\":\"old\"") != null);
+    try testing.expect(std.mem.indexOf(u8, ren_mapped.fields, "\"old_dir\":999") != null);
 }

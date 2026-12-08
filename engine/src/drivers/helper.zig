@@ -1395,7 +1395,9 @@ pub const HelperDriver = struct {
         const s = posix.storage();
         _ = storage.restore.recover(s) catch |err| return storageFailure(err);
         const chain = storage.chain.Chain.load(s) catch |err| return storageFailure(err);
-        if (std.mem.indexOfScalar(u64, chain.deltaIds(), checkpoint_id) == null) return .{ .failed = .unknown_checkpoint };
+        const known = std.mem.indexOfScalar(u64, chain.deltaIds(), checkpoint_id) != null or
+            std.mem.indexOfScalar(u64, chain.baseIds(), checkpoint_id) != null;
+        if (!known) return .{ .failed = .unknown_checkpoint };
         var name_buf: [storage.io.name_max]u8 = undefined;
         const made_name = storage.chain.fork_raw(&name_buf, fork);
         const made = s.exists(made_name) catch |err| return storageFailure(err);
@@ -1404,6 +1406,12 @@ pub const HelperDriver = struct {
             defer store.deinit();
             storage.fork.make(&store, .{ .checkpoint = checkpoint_id }, fork, &scrub_tokens) catch |err| return storageFailure(err);
         }
+        var raw_tok: [8]u8 = undefined;
+        sys.randomBytes(&raw_tok) catch return failed;
+        var token: [17]u8 = undefined;
+        lease_mod.hex16(token[0..16], std.mem.readInt(u64, &raw_tok, .little));
+        token[16] = '\n';
+        sys.writeFileAtomic(dst, "fork.token", &token) catch return failed;
         var from_buf: sys.PathBuf = undefined;
         const from = sys.pathZ(&from_buf, "{s}/{s}", .{ src, made_name }) catch return failed;
         var to_buf: sys.PathBuf = undefined;
