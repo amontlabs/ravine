@@ -732,6 +732,11 @@ test "a refusal names its place, with every index" {
         .{ .from = "[{\"kind\":\"summary\"}]", .to = "[{\"kind\":\"summary\"},{\"kind\":\"a\",\"kind\":\"b\"}]", .at = "panels[1].widgets[1].kind" },
         // Of a key named twice inside the value of another, the inner one is met first.
         .{ .from = "\"tools\":[]", .to = "\"tools\":[],\"tools\":{\"a\":1,\"a\":2}", .at = "tools.a" },
+        // A key that is not plain printable ASCII is named byte for byte, so none is left out.
+        .{ .from = "\"where\":\"traffic\"", .to = "\"where\":\"traffic\",\"\\u00e9\":{\"\\u00e9\":1,\"\xc3\xa9\":2}", .at = "panels[1].\\xc3\\xa9.\\xc3\\xa9" },
+        .{ .from = "\"where\":\"traffic\"", .to = "\"where\":{\"\":1,\"\":2}", .at = "panels[1].where.\"\"" },
+        .{ .from = "\"where\":\"traffic\"", .to = "\"where\":{\"a.b[0]\\\\ c\":1,\"a.b[0]\\\\ c\":2}", .at = "panels[1].where.a\\x2eb\\x5b0\\x5d\\x5c\\x20c" },
+        .{ .from = "\"tools\":[]", .to = "\"tools\":[],\"\\u00e9\":1", .at = "\\xc3\\xa9" },
     };
     for (cases) |case| {
         const bad = try acmeWith(case.from, case.to);
@@ -851,6 +856,35 @@ test "a file of the store the registry does not hold is never written over" {
     try testing.expectEqual(@as(usize, 0), reg.list().len);
     var buf: [16]u8 = undefined;
     try testing.expectEqualStrings("kept", try tmp.dir.readFile(io, "acme.json", &buf));
+    try expectOnly(tmp.dir, "acme.json");
+}
+
+test "a link of the store's name, even one to nothing, is never written over" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.symLink(io, "nowhere/acme.json", "acme.json", .{});
+
+    var reg = Registry.init(gpa);
+    defer reg.deinit();
+    reg.store = .{ .io = io, .dir = tmp.dir };
+    try testing.expectError(error.AlreadyImported, reg.importManifest(acme, null));
+    try testing.expectEqual(@as(usize, 0), reg.list().len);
+    var buf: [64]u8 = undefined;
+    const n = try tmp.dir.readLink(io, "acme.json", &buf);
+    try testing.expectEqualStrings("nowhere/acme.json", buf[0..n]);
+    try expectOnly(tmp.dir, "acme.json");
+}
+
+/// The store holds `name` and nothing else: a refused import leaves no file of its own.
+fn expectOnly(dir: std.Io.Dir, name: []const u8) !void {
+    var it = dir.iterate();
+    var count: usize = 0;
+    while (try it.next(testing.io)) |item| {
+        try testing.expectEqualStrings(name, item.name);
+        count += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), count);
 }
 
 test "a manifest in another encoding than UTF-8 is not JSON, whatever it holds" {

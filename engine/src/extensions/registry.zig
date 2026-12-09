@@ -243,27 +243,21 @@ pub const Registry = struct {
     }
 };
 
-pub const StoreError = std.Io.Dir.WriteFileError || std.Io.Dir.RenameError || std.Io.Dir.DeleteFileError ||
-    std.Io.Dir.ReadFileAllocError || std.Io.Dir.Iterator.Error || std.Io.File.SyncError || std.Io.Dir.AccessError;
+pub const StoreError = std.Io.Dir.WriteFileError || std.Io.Dir.RenamePreserveError || std.Io.Dir.DeleteFileError ||
+    std.Io.Dir.ReadFileAllocError || std.Io.Dir.Iterator.Error || std.Io.File.SyncError;
 
-/// Writes the manifest's exact bytes to `<id>.json`, through a file of its own synced and then
-/// renamed over it, and syncs the directory after: a crash leaves the old file or the new one,
-/// never an empty or a cut one.
+/// Writes the manifest's exact bytes to `<id>.json` through a file of its own, created new under
+/// a random name, synced, then given the name `<id>.json` only if nothing has it, in one step;
+/// and syncs the directory after. A crash leaves no `<id>.json` or a whole one, never an empty or
+/// a cut one, and nothing already named `<id>.json` (a file the registry does not hold, or a
+/// link, even to nothing) is ever written over or followed: the import is refused.
 fn save(s: Store, m: *const Manifest) (Error || StoreError)!void {
-    var tmp_buf: [file_name_bytes]u8 = undefined;
+    var tmp_buf: [tmp_name_bytes]u8 = undefined;
     var name_buf: [file_name_bytes]u8 = undefined;
-    const tmp = fileName(&tmp_buf, m.id, ".json.tmp");
+    const tmp = tmpName(&tmp_buf, s.io, m.id);
     const name = fileName(&name_buf, m.id, ".json");
-    // A file of this id the registry does not hold is never written over: the import is
-    // refused, and the file is the store's to read with `loadStore`.
-    if (s.dir.access(s.io, name, .{})) |_| {
-        return error.AlreadyImported;
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => |e| return e,
-    }
     {
-        const file = try s.dir.createFile(s.io, tmp, .{});
+        const file = try s.dir.createFile(s.io, tmp, .{ .exclusive = true });
         defer file.close(s.io);
         errdefer s.dir.deleteFile(s.io, tmp) catch |err| switch (err) {
             // Writing already failed and says so. A `.tmp` file left beside the manifests is
@@ -274,10 +268,13 @@ fn save(s: Store, m: *const Manifest) (Error || StoreError)!void {
         try file.sync(s.io);
     }
     errdefer s.dir.deleteFile(s.io, tmp) catch |err| switch (err) {
-        // The rename already failed and says so; see above.
+        // Naming the file already failed and says so; see above.
         else => {},
     };
-    try s.dir.rename(tmp, s.dir, name, s.io);
+    s.dir.renamePreserve(tmp, s.dir, name, s.io) catch |err| switch (err) {
+        error.PathAlreadyExists => return error.AlreadyImported,
+        else => |e| return e,
+    };
     s.sync_dir(s) catch |sync_err| {
         // The rename may not survive a crash, and the import is refused: the file is taken
         // back out, so the store holds what the registry holds.
@@ -313,7 +310,22 @@ fn unsave(s: Store, id: []const u8) (Error || StoreError)!void {
     };
 }
 
-const file_name_bytes = manifest.limits.id_bytes + ".json.tmp".len;
+const file_name_bytes = manifest.limits.id_bytes + ".json".len;
+const tmp_name_bytes = manifest.limits.id_bytes + ".0123456789abcdef.json.tmp".len;
+
+/// `<id>.<16 random hex digits>.json.tmp` in `buf`: a name no other import of the same id picks.
+fn tmpName(buf: *[tmp_name_bytes]u8, io: std.Io, id: []const u8) []const u8 {
+    std.debug.assert(id.len <= manifest.limits.id_bytes);
+    var nonce: [8]u8 = undefined;
+    io.random(&nonce);
+    const hex = std.fmt.bytesToHex(nonce, .lower);
+    var len: usize = 0;
+    for ([_][]const u8{ id, ".", &hex, ".json.tmp" }) |part| {
+        @memcpy(buf[len..][0..part.len], part);
+        len += part.len;
+    }
+    return buf[0..len];
+}
 
 /// `<id><suffix>` in `buf`. An id the manifest accepted is at most `limits.id_bytes`, which
 /// `buf` holds with either suffix.

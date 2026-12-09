@@ -540,7 +540,8 @@ fn writePath(d: *Diagnostic, outer: []const KeyFrame, key: []const u8) void {
     for (outer) |f| {
         if (f.object) {
             if (len > 0) len = appendCut(&d.buf, len, ".");
-            len = appendCut(&d.buf, len, printablePrefix(f.key));
+            var key_buf: KeyText = undefined;
+            len = appendCut(&d.buf, len, keyText(&key_buf, f.key));
         } else {
             var num: [24]u8 = undefined;
             const text = std.fmt.bufPrint(&num, "[{d}]", .{f.index}) catch |err| switch (err) {
@@ -551,7 +552,8 @@ fn writePath(d: *Diagnostic, outer: []const KeyFrame, key: []const u8) void {
         }
     }
     if (len > 0) len = appendCut(&d.buf, len, ".");
-    d.len = appendCut(&d.buf, len, printablePrefix(key));
+    var key_buf: KeyText = undefined;
+    d.len = appendCut(&d.buf, len, keyText(&key_buf, key));
 }
 
 fn appendCut(buf: []u8, len: usize, text: []const u8) usize {
@@ -711,7 +713,8 @@ const Reader = struct {
             const known = inline for (keys) |key| {
                 if (std.mem.eql(u8, k, key)) break true;
             } else false;
-            if (!known) return self.fail(error.UnknownField, "{s}", .{printablePrefix(k)});
+            var key_buf: KeyText = undefined;
+            if (!known) return self.fail(error.UnknownField, "{s}", .{keyText(&key_buf, k)});
         }
     }
 
@@ -888,12 +891,31 @@ const Reader = struct {
     }
 };
 
-/// A key as a diagnostic shows it: its first bytes, up to one that is not plain printable ASCII.
-fn printablePrefix(key: []const u8) []const u8 {
-    for (key, 0..) |c, i| {
-        if (c < 0x21 or c > 0x7e or i == 32) return key[0..i];
+/// The longest key text: `key_text_bytes` bytes of a key, each written as `\xNN`.
+const key_text_bytes = 32;
+const KeyText = [4 * key_text_bytes + 2]u8;
+
+/// A key as a diagnostic names it: its first `key_text_bytes` bytes, each byte that is not
+/// printable ASCII, or that a path uses (`.`, `[`, `]`, `\`), written `\xNN`, and an empty key
+/// written `""`. No key is left out of a path, and no key reads as two parts of it.
+fn keyText(buf: *KeyText, key: []const u8) []const u8 {
+    if (key.len == 0) {
+        buf[0..2].* = "\"\"".*;
+        return buf[0..2];
     }
-    return key;
+    var len: usize = 0;
+    for (key[0..@min(key.len, key_text_bytes)]) |c| {
+        const plain = c >= 0x21 and c <= 0x7e and c != '.' and c != '[' and c != ']' and c != '\\';
+        if (plain) {
+            buf[len] = c;
+            len += 1;
+        } else {
+            const hex = std.fmt.bytesToHex([1]u8{c}, .lower);
+            buf[len..][0..4].* = .{ '\\', 'x', hex[0], hex[1] };
+            len += 4;
+        }
+    }
+    return buf[0..len];
 }
 
 /// Whether `v` nests objects and arrays no deeper than `depth`.
