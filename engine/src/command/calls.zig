@@ -341,7 +341,7 @@ fn derived(s: *Session, comptime action: Action, p: *const Parsed) RunError!?Fai
         .mutation => mutate(s, action, &c),
         .read => switch (comptime table.specOf(action).shape) {
             .one => readOne(s, action, &c),
-            .rows => if (comptime @hasField(client_mod.PageOf(replyOf(action)), "next")) listPages(s, action, c) else listOne(s, action, &c),
+            .rows => if (comptime @hasField(client_mod.PageOf(replyOf(action)), "next")) listPages(s, action, &payload) else listOne(s, action, &c),
             .accepted, .record, .follow, .export_text, .panel_list, .panel => @compileError(@tagName(action) ++ " is no read printed by its shape"),
         },
         .follow => @compileError("engine follow is no call"),
@@ -408,11 +408,11 @@ fn listOne(s: *Session, comptime action: Action, c: *const api.ReadCall) RunErro
 }
 
 /// A read answered a page at a time: every row of every page, as the C interface reads them.
-fn listPages(s: *Session, comptime action: Action, first: api.ReadCall) RunError!?Failure {
+fn listPages(s: *Session, comptime action: Action, first: *const PayloadOf(action)) RunError!?Failure {
     const P = client_mod.Pages(replyOf(action));
     const Row = table.Line(action);
     comptime if (P.Row != Row) @compileError("the rows of " ++ @tagName(action) ++ " are not its lines");
-    var pages = P.init(try s.reads(), first);
+    var pages = P.init(try s.reads(), first.*);
     defer pages.deinit();
     var t: text.Table(Row) = .init(s.world.gpa);
     defer t.deinit();
@@ -907,8 +907,7 @@ fn recordQuery(s: *Session, p: *const Parsed) RunError!?Failure {
         .limit = if (p.optNumber(.record_query, "limit")) |n| std.math.cast(u32, n) orelse return notTaken(.record_query, .invalid_input) else null,
         .after_seq = p.optNumber(.record_query, "after"),
     };
-    const c = callOf(.record_query, &payload);
-    var pages = client_mod.RecordPages.init(try s.reads(), c.record.query);
+    var pages = client_mod.RecordPages.init(try s.reads(), payload);
     defer pages.deinit();
     var printed: usize = 0;
     while (try pages.next()) |got| {
@@ -941,8 +940,7 @@ fn recordOpinions(s: *Session, p: *const Parsed) RunError!?Failure {
         .limit = if (p.optNumber(.record_opinions, "limit")) |n| std.math.cast(u32, n) orelse return notTaken(.record_opinions, .invalid_input) else null,
         .after_line = p.optNumber(.record_opinions, "after"),
     };
-    const c = callOf(.record_opinions, &payload);
-    var pages = client_mod.OpinionsPages.init(try s.reads(), c.record.opinions);
+    var pages = client_mod.OpinionsPages.init(try s.reads(), payload);
     defer pages.deinit();
     var printed: usize = 0;
     while (try pages.next()) |got| {

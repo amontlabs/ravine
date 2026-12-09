@@ -675,6 +675,27 @@ fn readJson(h: RavineClient, out: ?*RavineBuf, c: *const api.ReadCall) RavineSta
     };
 }
 
+/// The read `action` of `group` with `payload`, carried out by `how`. The read is built on the
+/// heap: an `api.ReadCall` is the size of its largest case, an extension's manifest, more of the
+/// stack of a thread an app starts than a call may take in a debug build.
+fn readOf(
+    comptime how: fn (RavineClient, ?*RavineBuf, *const api.ReadCall) RavineStatus,
+    h: RavineClient,
+    out: ?*RavineBuf,
+    comptime group: []const u8,
+    comptime action: []const u8,
+    payload: client_mod.ReadPayload(group, action),
+) RavineStatus {
+    const c = client_mod.newReadOf(g.gpa, group, action, payload) catch return noMemory();
+    defer g.gpa.destroy(c);
+    return how(h, out, c);
+}
+
+/// The reads that carry nothing, built once: never on a caller's stack.
+const engine_status_call: api.ReadCall = .{ .engine = .status };
+const computers_list_call: api.ReadCall = .{ .computers = .list };
+const extensions_list_call: api.ReadCall = .{ .extensions = .list };
+
 /// Hands the value of the reply `r`, of case `tag`, to the caller as JSON.
 fn replyOut(o: *RavineBuf, r: *api.ReadReply, comptime tag: std.meta.Tag(api.ReadReply)) RavineStatus {
     return handOut(o, @FieldType(api.ReadReply, @tagName(tag)), api.caseOf(api.ReadReply, @tagName(tag), r));
@@ -682,7 +703,7 @@ fn replyOut(o: *RavineBuf, r: *api.ReadReply, comptime tag: std.meta.Tag(api.Rea
 
 /// Writes every page of a paged read as `{"v":6,"rows":[...]}`. Returns the status to hand
 /// back when the engine or the protocol stops the read, null once every page is written.
-fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply)) json.Error!?RavineStatus {
+fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, comptime tag: std.meta.Tag(api.ReadReply), first: client_mod.Pages(tag).Query) json.Error!?RavineStatus {
     const P = client_mod.Pages(tag);
     try jw.beginObject();
     try jw.objectField("v");
@@ -701,7 +722,7 @@ fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, first: api.ReadCall, co
 }
 
 /// A paged read, every page of it, handed out as `{"v":6,"rows":[...]}`.
-fn readAllRows(h: RavineClient, out: ?*RavineBuf, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply)) RavineStatus {
+fn readAllRows(h: RavineClient, out: ?*RavineBuf, comptime tag: std.meta.Tag(api.ReadReply), first: client_mod.Pages(tag).Query) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
     var st: RavineStatus = undefined;
@@ -712,7 +733,7 @@ fn readAllRows(h: RavineClient, out: ?*RavineBuf, first: api.ReadCall, comptime 
     var aw: std.Io.Writer.Allocating = .init(g.gpa);
     defer aw.deinit();
     var jw: json.Stringify = .{ .writer = &aw.writer };
-    const stopped = writeAllRows(&e.client.reads, &jw, first, tag) catch |err| switch (err) {
+    const stopped = writeAllRows(&e.client.reads, &jw, tag, first) catch |err| switch (err) {
         // The writer writes into memory: it fails only when there is none.
         error.WriteFailed => return noMemory(),
     };
@@ -733,8 +754,7 @@ fn modeOf(raw: i32) ?api.NetworkMode {
 // engine ---------------------------------------------------------------------------------------
 
 pub export fn ravine_engine_status(h: RavineClient, out: ?*RavineBuf) RavineStatus {
-    const c: api.ReadCall = .{ .engine = .status };
-    return readJson(h, out, &c);
+    return readJson(h, out, &engine_status_call);
 }
 
 pub export fn ravine_engine_stop(h: RavineClient, force: bool, app_managed_only: bool) RavineStatus {
@@ -941,13 +961,11 @@ pub export fn ravine_computers_setup(h: RavineClient, name: RavineStr, mode: i32
 }
 
 pub export fn ravine_computers_list(h: RavineClient, out: ?*RavineBuf) RavineStatus {
-    const c: api.ReadCall = .{ .computers = .list };
-    return readJson(h, out, &c);
+    return readJson(h, out, &computers_list_call);
 }
 
 pub export fn ravine_computers_get(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
-    const c: api.ReadCall = .{ .computers = .{ .get = .{ .computer = idOf(api.ComputerId, computer) } } };
-    return readJson(h, out, &c);
+    return readOf(readJson, h, out, "computers", "get", .{ .computer = idOf(api.ComputerId, computer) });
 }
 
 fn computerCall(h: RavineClient, out: ?*RavineAccepted, comptime action: std.meta.Tag(api.ComputersMutation), computer: u64) RavineStatus {
@@ -972,8 +990,7 @@ pub export fn ravine_computers_drop(h: RavineClient, computer: u64, out: ?*Ravin
 }
 
 pub export fn ravine_computers_ssh_info(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
-    const c: api.ReadCall = .{ .computers = .{ .ssh_info = .{ .computer = idOf(api.ComputerId, computer) } } };
-    return readJson(h, out, &c);
+    return readOf(readJson, h, out, "computers", "ssh_info", .{ .computer = idOf(api.ComputerId, computer) });
 }
 
 // network --------------------------------------------------------------------------------------
@@ -1020,8 +1037,7 @@ pub export fn ravine_network_unread_host(h: RavineClient, computer: u64, host: R
 }
 
 pub export fn ravine_network_list_hosts(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
-    const c: api.ReadCall = .{ .network = .{ .list_hosts = .{ .computer = idOf(api.ComputerId, computer) } } };
-    return readJson(h, out, &c);
+    return readOf(readJson, h, out, "network", "list_hosts", .{ .computer = idOf(api.ComputerId, computer) });
 }
 
 fn textOf(comptime T: type, s: RavineStr) ?T {
@@ -1108,15 +1124,13 @@ pub export fn ravine_network_ask_unlisted(h: RavineClient, computer: u64, on: bo
 }
 
 pub export fn ravine_network_list_rules(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
-    const c: api.ReadCall = .{ .network = .{ .list_rules = .{ .computer = idOf(api.ComputerId, computer) } } };
-    return readJson(h, out, &c);
+    return readOf(readJson, h, out, "network", "list_rules", .{ .computer = idOf(api.ComputerId, computer) });
 }
 
 /// The open lines of one computer's ask, or of every computer's when `computer` is 0.
 pub export fn ravine_network_list_asks(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
     const filter: ?api.ComputerId = if (computer == 0) null else idOf(api.ComputerId, computer);
-    const c: api.ReadCall = .{ .network = .{ .list_asks = .{ .computer = filter } } };
-    return readJson(h, out, &c);
+    return readOf(readJson, h, out, "network", "list_asks", .{ .computer = filter });
 }
 
 /// Answers line `line` of the ask line whose fingerprint is `fingerprint`, 64 hex digits, given
@@ -1202,7 +1216,7 @@ pub export fn ravine_secrets_add(
 }
 
 pub export fn ravine_secrets_list(h: RavineClient, out: ?*RavineBuf) RavineStatus {
-    return readAllRows(h, out, .{ .secrets = .{ .list = .{ .after = null } } }, .secrets_list);
+    return readAllRows(h, out, .secrets_list, .{ .after = null });
 }
 
 pub export fn ravine_secrets_attach(h: RavineClient, secret: u64, computer: u64, env_var: RavineStr, out: ?*RavineAccepted) RavineStatus {
@@ -1236,7 +1250,7 @@ pub export fn ravine_checkpoints_create(h: RavineClient, computer: u64, label: R
 }
 
 pub export fn ravine_checkpoints_list(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
-    return readAllRows(h, out, .{ .checkpoints = .{ .list = .{ .computer = idOf(api.ComputerId, computer), .after = null } } }, .checkpoints_list);
+    return readAllRows(h, out, .checkpoints_list, .{ .computer = idOf(api.ComputerId, computer), .after = null });
 }
 
 pub export fn ravine_checkpoints_restore(h: RavineClient, computer: u64, checkpoint: u64, out: ?*RavineAccepted) RavineStatus {
@@ -1252,13 +1266,13 @@ pub export fn ravine_checkpoints_fork(h: RavineClient, computer: u64, checkpoint
 }
 
 pub export fn ravine_checkpoints_diff(h: RavineClient, computer: u64, from: u64, to: u64, out: ?*RavineBuf) RavineStatus {
-    return readAllRows(h, out, .{ .checkpoints = .{ .diff = .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to), .after = null } } }, .checkpoints_diff);
+    return readAllRows(h, out, .checkpoints_diff, .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to), .after = null });
 }
 
 // links ----------------------------------------------------------------------------------------
 
 pub export fn ravine_links_list_pending(h: RavineClient, out: ?*RavineBuf) RavineStatus {
-    return readAllRows(h, out, .{ .links = .{ .list_pending = .{ .after = null } } }, .links_list_pending);
+    return readAllRows(h, out, .links_list_pending, .{ .after = null });
 }
 
 pub export fn ravine_links_approve(h: RavineClient, link: u64, out: ?*RavineAccepted) RavineStatus {
@@ -1275,8 +1289,7 @@ pub export fn ravine_links_deny(h: RavineClient, link: u64, out: ?*RavineAccepte
 
 pub export fn ravine_ports_list(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
     const filter: ?api.ComputerId = if (computer == 0) null else idOf(api.ComputerId, computer);
-    const c: api.ReadCall = .{ .ports = .{ .list = .{ .computer = filter } } };
-    return readJson(h, out, &c);
+    return readOf(readJson, h, out, "ports", "list", .{ .computer = filter });
 }
 
 pub export fn ravine_ports_open(h: RavineClient, computer: u64, guest_port: u16, kind: i32, out: ?*RavineAccepted) RavineStatus {
@@ -1369,13 +1382,11 @@ pub export fn ravine_record_query_pages(h: RavineClient, computer: u64, since_ns
 }
 
 pub export fn ravine_record_head(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
-    const c: api.ReadCall = .{ .record = .{ .head = .{ .computer = recordOf(computer) } } };
-    return readJson(h, out, &c);
+    return readOf(readJson, h, out, "record", "head", .{ .computer = recordOf(computer) });
 }
 
 pub export fn ravine_record_verify(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
-    const c: api.ReadCall = .{ .record = .{ .verify = .{ .computer = recordOf(computer) } } };
-    return readJson(h, out, &c);
+    return readOf(readJson, h, out, "record", "verify", .{ .computer = recordOf(computer) });
 }
 
 pub export fn ravine_record_opinions(h: RavineClient, computer: u64, limit: RavineOptU32, after_line: RavineOptU64, out: ?*RavineBuf) RavineStatus {
@@ -1407,17 +1418,15 @@ pub export fn ravine_record_opinions(h: RavineClient, computer: u64, limit: Ravi
 // receipts -------------------------------------------------------------------------------------
 
 pub export fn ravine_receipts_list(h: RavineClient, computer: u64, since_ns: RavineOptI64, until_ns: RavineOptI64, out: ?*RavineBuf) RavineStatus {
-    return readAllRows(h, out, .{ .receipts = .{ .list = .{ .computer = idOf(api.ComputerId, computer), .since_ns = optI64(since_ns), .until_ns = optI64(until_ns), .after = null } } }, .receipts_list);
+    return readAllRows(h, out, .receipts_list, .{ .computer = idOf(api.ComputerId, computer), .since_ns = optI64(since_ns), .until_ns = optI64(until_ns), .after = null });
 }
 
 pub export fn ravine_receipts_get(h: RavineClient, receipt: u64, out: ?*RavineBuf) RavineStatus {
-    const c: api.ReadCall = .{ .receipts = .{ .get = .{ .by_id = idOf(api.ReceiptId, receipt) } } };
-    return readJson(h, out, &c);
+    return readOf(readJson, h, out, "receipts", "get", .{ .by_id = idOf(api.ReceiptId, receipt) });
 }
 
 pub export fn ravine_receipts_get_between(h: RavineClient, computer: u64, from: u64, to: u64, out: ?*RavineBuf) RavineStatus {
-    const c: api.ReadCall = .{ .receipts = .{ .get = .{ .between = .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to) } } } };
-    return readJson(h, out, &c);
+    return readOf(readJson, h, out, "receipts", "get", .{ .between = .{ .computer = idOf(api.ComputerId, computer), .from = idOf(api.CheckpointId, from), .to = idOf(api.CheckpointId, to) } });
 }
 
 /// The receipt as the engine renders it: its text in `out`, or, given `dest_path`, written there
@@ -1448,14 +1457,15 @@ fn exportReceipt(h: RavineClient, target: api.ReceiptGet, format: i32, include_r
     defer release(e);
     lockCall(e) catch |err| return fromError(err);
     defer e.call_mutex.unlock();
-    const c: api.ReadCall = .{ .receipts = .{ .@"export" = .{
+    const c = client_mod.newReadOf(g.gpa, "receipts", "export", .{
         .target = target,
         .format = f,
         .include_record = include_record,
         .include_diffs = include_diffs,
         .dest_path = dest_text,
-    } } };
-    const got = e.client.read(&c) catch |err| return fromError(err);
+    }) catch return noMemory();
+    defer g.gpa.destroy(c);
+    const got = e.client.read(c) catch |err| return fromError(err);
     defer got.deinit(g.gpa);
     switch (got) {
         .bytes => |text| return handOutText(o, text),
@@ -1480,7 +1490,7 @@ pub export fn ravine_panels_list(h: RavineClient, where: i32, out_json: ?*Ravine
     const o = out_json orelse return invalidArg("out_json is NULL");
     o.* = empty_buf;
     const w: ?api.PanelWhere = if (where == 0) null else std.enums.fromInt(api.PanelWhere, where) orelse return refused(.invalid_input);
-    return readText(h, o, &.{ .panels = .{ .list = .{ .where = w } } });
+    return readOf(readText, h, o, "panels", "list", .{ .where = w });
 }
 
 /// What panel `panel` of extension `extension` shows of the record of `computer`, as the JSON
@@ -1494,7 +1504,7 @@ pub export fn ravine_panels_show(h: RavineClient, computer: u64, extension: Ravi
     const id = api.PanelId.init(strOf(panel) orelse return invalidArg("panel")) catch |err| switch (err) {
         error.TooLong => return refused(.unknown_panel),
     };
-    return readText(h, o, &.{ .panels = .{ .show = .{ .computer = idOf(api.ComputerId, computer), .extension = ext, .panel = id } } });
+    return readOf(readText, h, o, "panels", "show", .{ .computer = idOf(api.ComputerId, computer), .extension = ext, .panel = id });
 }
 
 /// A read answered with text in several replies, handed out as the engine wrote it.
@@ -1551,7 +1561,7 @@ fn extensionText(h: RavineClient, out: ?*RavineBuf, c: *const api.ReadCall) Ravi
 /// Every extension the engine holds, shipped and imported, with what each brings and the
 /// computers it is installed on, as JSON.
 pub export fn ravine_extensions_list(h: RavineClient, out: ?*RavineBuf) RavineStatus {
-    return extensionText(h, out, &.{ .extensions = .list });
+    return extensionText(h, out, &extensions_list_call);
 }
 
 /// An extension's manifest, its grants, as JSON and as the lines a person reads, its digest and
@@ -1559,8 +1569,7 @@ pub export fn ravine_extensions_list(h: RavineClient, out: ?*RavineBuf) RavineSt
 pub export fn ravine_extensions_inspect(h: RavineClient, id: RavineStr, computer: u64, out: ?*RavineBuf) RavineStatus {
     if (out) |o| o.* = empty_buf;
     const ext = textOf(api.ExtensionId, id) orelse return refused(.invalid_input);
-    const c: api.ReadCall = .{ .extensions = .{ .inspect = .{ .id = ext, .computer = if (computer == 0) null else idOf(api.ComputerId, computer) } } };
-    return extensionText(h, out, &c);
+    return readOf(extensionText, h, out, "extensions", "inspect", .{ .id = ext, .computer = if (computer == 0) null else idOf(api.ComputerId, computer) });
 }
 
 /// What a manifest refused for its size says, as the engine says it of any refused manifest.
@@ -1580,10 +1589,10 @@ pub export fn ravine_extensions_import(h: RavineClient, manifest_json: RavineStr
     lockCall(e) catch |err| return fromError(err);
     defer e.call_mutex.unlock();
     // A manifest is up to a frame's body: it is built in place, never on the stack.
-    const c = g.gpa.create(api.ReadCall) catch return noMemory();
+    const c = client_mod.newRead(g.gpa, "extensions", "import") catch return noMemory();
     defer g.gpa.destroy(c);
-    c.* = .{ .extensions = .{ .import = .{ .manifest = .{} } } };
-    const m = &c.extensions.import.manifest;
+    const m = &client_mod.readPayload("extensions", "import", c).manifest;
+    m.* = .{};
     @memcpy(m.bytes[0..bytes.len], bytes);
     m.len = @intCast(bytes.len);
     const r = e.client.readReply(c) catch |err| return fromError(err);

@@ -1712,6 +1712,22 @@ pub fn encodeToBuffer(comptime T: type, value: *const T, buf: []u8) EncodeError!
     return w.written();
 }
 
+/// Encodes the `Read` of `history` and `c` into `buf`, as `encodeToBuffer(Read, ...)` does, from
+/// the call where it is: a `Read` built to encode would copy the call, the size of its largest
+/// case (an extension's manifest), onto the stack of the caller.
+pub fn encodeRead(history: HistoryId, c: *const ReadCall, buf: []u8) EncodeError![]u8 {
+    comptime {
+        const fields = @typeInfo(Read).@"struct".field_names;
+        if (fields.len != 2 or !std.mem.eql(u8, fields[0], "history") or !std.mem.eql(u8, fields[1], "call")) {
+            @compileError("a read is its history, then its call");
+        }
+    }
+    var w: BufferWriter = .{ .buf = buf };
+    try encode(&w, HistoryId, &history);
+    try encode(&w, ReadCall, c);
+    return w.written();
+}
+
 pub fn digest(comptime T: type, value: *const T) [32]u8 {
     var w: HashWriter = .{};
     encode(&w, T, value) catch |err| switch (err) {
@@ -1905,6 +1921,34 @@ test "a read never decodes as a mutating call, nor a mutating call as a read" {
     // A group with no mutating call, and the stream that has a message of its own, are no call.
     try testing.expectError(error.InvalidTag, decodeAll(MutationCall, &.{ @backingInt(Group.record), 2 }, &mutation));
     try testing.expectError(error.InvalidTag, decodeAll(ReadCall, &.{ @backingInt(Group.engine), 3 }, &read));
+}
+
+test "a read encoded from where its call is reads as the same bytes as a whole Read" {
+    const gpa = testing.allocator;
+    const history = ids.make(HistoryId, 0x0102_0304_0506_0708);
+    const read = try gpa.create(Read);
+    defer gpa.destroy(read);
+    const a = try gpa.alloc(u8, body_size_max);
+    defer gpa.free(a);
+    const b = try gpa.alloc(u8, body_size_max);
+    defer gpa.free(b);
+
+    read.* = .{ .history = history, .call = .{ .computers = .list } };
+    try testing.expectEqualSlices(u8, try encodeToBuffer(Read, read, a), try encodeRead(history, &read.call, b));
+
+    read.* = .{ .history = history, .call = .{ .receipts = .{ .list = .{ .computer = ids.make(ComputerId, 9), .since_ns = -5, .until_ns = null, .after = ids.make(ReceiptId, 4) } } } };
+    try testing.expectEqualSlices(u8, try encodeToBuffer(Read, read, a), try encodeRead(history, &read.call, b));
+
+    // The largest read: a manifest as long as one can be.
+    read.* = .{ .history = history, .call = .{ .extensions = .{ .import = .{ .manifest = .{} } } } };
+    const m = &read.call.extensions.import.manifest;
+    for (&m.bytes, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% 7);
+    m.len = ManifestBytes.capacity;
+    const whole = try encodeToBuffer(Read, read, a);
+    try testing.expectEqualSlices(u8, whole, try encodeRead(history, &read.call, b));
+
+    // A buffer one byte short is refused, as it is for the whole Read.
+    try testing.expectError(error.NoSpace, encodeRead(history, &read.call, b[0 .. whole.len - 1]));
 }
 
 test "an accepted reply holds what its call names and nothing else" {
