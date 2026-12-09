@@ -49,6 +49,10 @@ name = "plan-check"
 run = ["tools/ci/check.sh", "plan"]
 
 [[check.steps]]
+name = "design"
+run = ["tools/ci/check.sh", "design"]
+
+[[check.steps]]
 name = "commits"
 run = ["tools/ci/check.sh", "commits"]
 
