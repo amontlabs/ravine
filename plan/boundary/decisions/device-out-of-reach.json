@@ -4,15 +4,8 @@
   "needs": [
     "device-not-shared-v2"
   ],
-  "sets": [
-    {
-      "in": "boundary/properties",
-      "id": "computer-cannot-reach-your-device",
-      "says": "An open network does not include your device, your local network or your VPN. No rule opens cloud metadata.",
-      "kind": "safety",
-      "check": [
-        "hostile test"
-      ]
-    }
-  ]
+  "adds": [
+    "computer-cannot-reach-your-device"
+  ],
+  "verdict": "take"
 }

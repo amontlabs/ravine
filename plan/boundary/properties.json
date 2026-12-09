@@ -94,5 +94,13 @@
     "check": [
       "simulator"
     ]
+  },
+  {
+    "id": "computer-cannot-reach-your-device",
+    "says": "An open network does not include your device, your local network or your VPN. No rule opens cloud metadata.",
+    "kind": "safety",
+    "check": [
+      "hostile test"
+    ]
   }
 ]
