@@ -51,7 +51,7 @@ const modules = [_]Mod{
     .{ .name = "extensions", .root = "src/extensions/extensions.zig", .imports = &.{}, .step = "test-extensions", .about = "Data-only extensions: every shipped manifest, imports that change nothing, refusals, limits and the manifest's fuzz target" },
     .{ .name = "loop", .root = "src/loop/server.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts" }, .step = "test-loop", .about = "The engine's loop: its server, the store, the record and its server, the vault, and its reads" },
     .{ .name = "client", .root = "src/client/client.zig", .imports = &.{ "engine", "io" } },
-    .{ .name = "ravine_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client" } },
+    .{ .name = "ravine_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client", "extensions" } },
     .{ .name = "main_engine", .root = "src/main_engine.zig", .imports = &.{ "io", "loop", "drivers" } },
     // `ravine`, the command, on the client.
     .{ .name = "command", .root = "src/command/command.zig", .imports = &.{ "engine", "io", "client", "ssh" } },

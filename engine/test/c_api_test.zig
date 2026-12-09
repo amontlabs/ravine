@@ -20,7 +20,9 @@
 //!   closed returns `RAVINE_OUTCOME_UNKNOWN`, never an acceptance;
 //! - a call an engine took whole has an unknown outcome whatever the engine then at its socket
 //!   says, a snapshot never waits behind a follow that connects again, and a call woken by
-//!   `ravine_client_deinit` returns a status whose message is still there to read.
+//!   `ravine_client_deinit` returns a status whose message is still there to read;
+//! - `ravine_extension_manifest_read` answers every shipped manifest and every refusal as the
+//!   engine reads them, with no library started, and frees every byte when memory runs out.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -2142,19 +2144,19 @@ test "W2B-5: a call woken by ravine_client_deinit returns a status whose message
 
 /// Every function the library exports, as the header declares them.
 const exported = [_][]const u8{
-    "ravine_client_init",         "ravine_client_deinit",           "ravine_buf_free",            "ravine_client_open",
-    "ravine_client_close",        "ravine_engine_status",           "ravine_engine_snapshot",     "ravine_engine_follow",
-    "ravine_engine_stop",         "ravine_computers_setup",         "ravine_computers_list",      "ravine_computers_get",
-    "ravine_computers_start",     "ravine_computers_stop",          "ravine_computers_pause",     "ravine_computers_resume",
-    "ravine_computers_drop",      "ravine_computers_ssh_info",      "ravine_network_set_mode",    "ravine_network_allow_host",
-    "ravine_network_revoke_host", "ravine_network_read_host",       "ravine_network_unread_host", "ravine_network_list_hosts",
-    "ravine_secrets_add",         "ravine_secrets_list",            "ravine_secrets_attach",      "ravine_secrets_detach",
-    "ravine_secrets_delete",      "ravine_checkpoints_create",      "ravine_checkpoints_list",    "ravine_checkpoints_restore",
-    "ravine_checkpoints_fork",    "ravine_checkpoints_diff",        "ravine_links_list_pending",  "ravine_links_approve",
-    "ravine_links_deny",          "ravine_ports_list",              "ravine_ports_open",          "ravine_ports_close",
-    "ravine_record_query",        "ravine_record_query_pages",      "ravine_record_head",         "ravine_record_verify",
-    "ravine_record_opinions",     "ravine_receipts_list",           "ravine_receipts_get",        "ravine_receipts_get_between",
-    "ravine_receipts_export",     "ravine_receipts_export_between",
+    "ravine_client_init",         "ravine_client_deinit",           "ravine_buf_free",                "ravine_client_open",
+    "ravine_client_close",        "ravine_engine_status",           "ravine_engine_snapshot",         "ravine_engine_follow",
+    "ravine_engine_stop",         "ravine_computers_setup",         "ravine_computers_list",          "ravine_computers_get",
+    "ravine_computers_start",     "ravine_computers_stop",          "ravine_computers_pause",         "ravine_computers_resume",
+    "ravine_computers_drop",      "ravine_computers_ssh_info",      "ravine_network_set_mode",        "ravine_network_allow_host",
+    "ravine_network_revoke_host", "ravine_network_read_host",       "ravine_network_unread_host",     "ravine_network_list_hosts",
+    "ravine_secrets_add",         "ravine_secrets_list",            "ravine_secrets_attach",          "ravine_secrets_detach",
+    "ravine_secrets_delete",      "ravine_checkpoints_create",      "ravine_checkpoints_list",        "ravine_checkpoints_restore",
+    "ravine_checkpoints_fork",    "ravine_checkpoints_diff",        "ravine_links_list_pending",      "ravine_links_approve",
+    "ravine_links_deny",          "ravine_ports_list",              "ravine_ports_open",              "ravine_ports_close",
+    "ravine_record_query",        "ravine_record_query_pages",      "ravine_record_head",             "ravine_record_verify",
+    "ravine_record_opinions",     "ravine_receipts_list",           "ravine_receipts_get",            "ravine_receipts_get_between",
+    "ravine_receipts_export",     "ravine_receipts_export_between", "ravine_extension_manifest_read",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2179,7 +2181,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 50), exported.len);
+    try testing.expectEqual(@as(usize, 51), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -2870,6 +2872,15 @@ fn everyFunction() !void {
         try expectHolds(lists, "\"read\":[]");
     }
 
+    {
+        // Reaches no engine: answered as the engine reads the manifest, whatever runs.
+        const shipped = ravine.extensions.registry.shipped[0].bytes;
+        var manifest_out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+        try expectOk(lib("ravine_extension_manifest_read")(str(shipped), &manifest_out));
+        defer _ = lib("ravine_buf_free")(&manifest_out);
+        try checkManifestAnswer(shipped, bufText(&manifest_out));
+    }
+
     try expectOk(lib("ravine_client_close")(a));
     open = false;
     try expectCode(@backingInt(ravine.Code.handle_closed), lib("ravine_engine_status")(a, &out));
@@ -3022,4 +3033,418 @@ test "ravine_engine_stop enforces idle, managed-by-app, history pinning, and clo
     try expectOk(ravine.ravine_client_close(handle));
     try expectCode(@backingInt(ravine.Code.handle_closed), ravine.ravine_engine_stop(handle, false, false));
     try end();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extension manifests, read with no library started
+// ---------------------------------------------------------------------------------------------
+
+const extension_manifest = ravine.extensions.manifest;
+const invalid_input: i32 = @intCast(@backingInt(api.ErrorCode.invalid_input));
+
+/// Set while a planted test feeds a checker a fault it must catch: the checker then says nothing
+/// of what it caught.
+var planting = false;
+
+/// Prints why a checker failed, unless a fault was planted for it to catch.
+fn note(comptime fmt: []const u8, args: anytype) void {
+    if (!planting) std.debug.print(fmt, args);
+}
+
+fn expectCount(what: []const u8, want: usize, got: usize) !void {
+    if (want != got) {
+        note("the answer's {s} has {d} parts, not {d}\n", .{ what, got, want });
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// What `ravine_extension_manifest_read` answered: its status's code, and the text of its out
+/// on success or of its message otherwise, copied. Both buffers are freed through the library,
+/// which must take each back.
+const ManifestReply = struct {
+    code: i32,
+    text: []u8,
+
+    fn deinit(self: ManifestReply) void {
+        gpa.free(self.text);
+    }
+};
+
+fn readManifest(bytes: []const u8) !ManifestReply {
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    var st = ravine.ravine_extension_manifest_read(str(bytes), &out);
+    if (st.code != 0 and out.ptr != null) return error.TestUnexpectedResult;
+    const text = try gpa.dupe(u8, if (st.code == 0) bufText(&out) else bufText(&st.message));
+    errdefer gpa.free(text);
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectOk(ravine.ravine_buf_free(&st.message));
+    return .{ .code = st.code, .text = text };
+}
+
+/// Whether two JSON values are the same, their objects' keys in any order.
+fn sameJson(a: std.json.Value, b: std.json.Value) bool {
+    return switch (a) {
+        .null => b == .null,
+        .bool => |x| b == .bool and b.bool == x,
+        .integer => |x| b == .integer and b.integer == x,
+        .float => |x| b == .float and b.float == x,
+        .number_string => |x| b == .number_string and std.mem.eql(u8, x, b.number_string),
+        .string => |x| b == .string and std.mem.eql(u8, x, b.string),
+        .array => |x| b == .array and x.items.len == b.array.items.len and for (x.items, b.array.items) |i, j| {
+            if (!sameJson(i, j)) break false;
+        } else true,
+        .object => |x| b == .object and x.count() == b.object.count() and for (x.keys(), x.values()) |k, v| {
+            const w = b.object.get(k) orelse break false;
+            if (!sameJson(v, w)) break false;
+        } else true,
+    };
+}
+
+/// An empty JSON list, which allocates nothing.
+fn emptyList() std.json.Value {
+    return .{ .array = .init(gpa) };
+}
+
+/// `key` of `o` as the answer writes it: what the manifest wrote, or what reading left out gave.
+fn orElse(o: std.json.ObjectMap, key: []const u8, absent: std.json.Value) std.json.Value {
+    return o.get(key) orelse absent;
+}
+
+fn expectSame(what: []const u8, want: std.json.Value, got: ?std.json.Value) !void {
+    const g = got orelse {
+        note("the answer has no {s}\n", .{what});
+        return error.TestUnexpectedResult;
+    };
+    if (!sameJson(want, g)) {
+        note("the answer's {s} is not the manifest's\n", .{what});
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// Holds the answer for the manifest `source` to the manifest itself, read on its own here: the
+/// fields in their order, the SHA-256 of `source`, and each part as `source` writes it, with a
+/// part it leaves out as `null` or an empty list.
+fn checkManifestAnswer(source: []const u8, answer: []const u8) !void {
+    const src = try std.json.parseFromSlice(std.json.Value, gpa, source, .{});
+    defer src.deinit();
+    const got = try std.json.parseFromSlice(std.json.Value, gpa, answer, .{});
+    defer got.deinit();
+    const s = src.value.object;
+    if (got.value != .object) return error.TestUnexpectedResult;
+    const a = got.value.object;
+    const order = [_][]const u8{ "v", "kind", "id", "name", "about", "digest", "presets", "rules", "decoders", "panels", "tools" };
+    try expectCount("fields", order.len, a.count());
+    for (order, a.keys()) |want, key| {
+        if (!std.mem.eql(u8, want, key)) {
+            note("the answer has {s} where {s} is\n", .{ key, want });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try expectSame("v", .{ .integer = 1 }, a.get("v"));
+    try expectSame("kind", .{ .string = "declarative" }, a.get("kind"));
+    try expectSame("id", s.get("id").?, a.get("id"));
+    try expectSame("name", s.get("name").?, a.get("name"));
+    try expectSame("about", orElse(s, "about", .null), a.get("about"));
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
+    try expectSame("digest", .{ .string = &std.fmt.bytesToHex(digest, .lower) }, a.get("digest"));
+
+    const no_presets: std.json.ObjectMap = .empty;
+    const sp = if (s.get("presets")) |p| p.object else no_presets;
+    const ap = (a.get("presets") orelse return error.TestUnexpectedResult).object;
+    try expectCount("presets", 3, ap.count());
+    try expectSame("presets.hosts", orElse(sp, "hosts", emptyList()), ap.get("hosts"));
+    try expectSame("presets.read", orElse(sp, "read", emptyList()), ap.get("read"));
+    const s_secrets = orElse(sp, "secrets", emptyList()).array.items;
+    const a_secrets = (ap.get("secrets") orelse return error.TestUnexpectedResult).array.items;
+    try expectCount("secrets", s_secrets.len, a_secrets.len);
+    for (s_secrets, a_secrets) |st, at| {
+        const so = st.object;
+        const ao = at.object;
+        try expectCount("secret", 5, ao.count());
+        for ([_][]const u8{ "template", "env_var", "hosts", "places" }) |k| try expectSame(k, so.get(k).?, ao.get(k));
+        try expectSame("known_prefix", orElse(so, "known_prefix", .null), ao.get("known_prefix"));
+    }
+
+    const s_rules = orElse(s, "rules", emptyList()).array.items;
+    const a_rules = (a.get("rules") orelse return error.TestUnexpectedResult).array.items;
+    try expectCount("rules", s_rules.len, a_rules.len);
+    for (s_rules, a_rules) |sr, ar| {
+        const so = sr.object;
+        const ao = ar.object;
+        try expectCount("rule", 4, ao.count());
+        try expectSame("rule id", so.get("id").?, ao.get("id"));
+        try expectSame("rule action", so.get("action").?, ao.get("action"));
+        try expectSame("rule ask", orElse(so, "ask", .null), ao.get("ask"));
+        const sw = so.get("when").?.object;
+        const aw = (ao.get("when") orelse return error.TestUnexpectedResult).object;
+        try expectCount("rule's when", 3, aw.count());
+        try expectSame("rule host", sw.get("host").?, aw.get("host"));
+        try expectSame("rule fact", sw.get("fact").?, aw.get("fact"));
+        try expectSame("rule kind", orElse(sw, "kind", .null), aw.get("kind"));
+    }
+
+    try expectSame("decoders", orElse(s, "decoders", emptyList()), a.get("decoders"));
+    const s_panels = orElse(s, "panels", emptyList()).array.items;
+    const a_panels = (a.get("panels") orelse return error.TestUnexpectedResult).array.items;
+    try expectCount("panels", s_panels.len, a_panels.len);
+    for (s_panels, a_panels) |sp_, ap_| switch (sp_) {
+        .string => try expectSame("panel file", sp_, ap_),
+        .object => |so| {
+            // A panel written in the manifest is answered by its name and its title alone.
+            try expectCount("panel", 2, ap_.object.count());
+            try expectSame("panel id", so.get("id").?, ap_.object.get("id"));
+            try expectSame("panel title", so.get("title").?, ap_.object.get("title"));
+        },
+        .null, .bool, .integer, .float, .number_string, .array => return error.TestUnexpectedResult,
+    };
+    try expectSame("tools", emptyList(), a.get("tools"));
+}
+
+/// Holds the answer for `bytes` to a refusal whose message is exactly `want`.
+fn checkRefusal(bytes: []const u8, want: []const u8) !void {
+    const reply = try readManifest(bytes);
+    defer reply.deinit();
+    if (reply.code != invalid_input or !std.mem.eql(u8, reply.text, want)) {
+        note("answered {d} {s}, not {d} {s}\n", .{ reply.code, reply.text, invalid_input, want });
+        return error.TestUnexpectedResult;
+    }
+}
+
+const acme =
+    \\{"v":1,"kind":"declarative","id":"acme","name":"Acme API",
+    \\ "presets":{"hosts":["api.acme.dev","cdn.acme.dev"],"read":["api.acme.dev"],
+    \\  "secrets":[{"template":"acme-key","env_var":"ACME_API_KEY","hosts":["api.acme.dev"],"places":["header:x-acme-key"]}]},
+    \\ "rules":[
+    \\  {"id":"hold-acme-delete","when":{"host":"api.acme.dev","fact":"tool_declared","kind":{"versioned_prefix":"delete_"}},"action":"hold","ask":"Allow a delete call?"},
+    \\  {"id":"deny-acme-admin","when":{"host":"api.acme.dev","fact":"tool_declared","kind":{"equals":"admin"}},"action":"deny"},
+    \\  {"id":"allow-acme-reads","when":{"host":"api.acme.dev","fact":"model_call"},"action":"allow"}],
+    \\ "decoders":["acme.rvn"],
+    \\ "panels":["acme-calls.json",{"id":"acme-summary","title":"Acme calls","where":"traffic"}],
+    \\ "tools":[]}
+;
+
+/// `acme` with `from` written as `to`, once.
+fn acmeWith(from: []const u8, to: []const u8) ![]u8 {
+    const at = std.mem.indexOf(u8, acme, from) orelse return error.TestUnexpectedResult;
+    return std.mem.concat(gpa, u8, &.{ acme[0..at], to, acme[at + from.len ..] });
+}
+
+/// Each refusal, with the exact message the app reads.
+const refusals = [_]struct { from: []const u8, to: []const u8, message: []const u8 }{
+    .{ .from = "\"tools\":[]}", .to = "\"tools\":[]", .message = "{\"error\":\"notJson\",\"field\":\"\"}" },
+    .{ .from = "{\"v\":1,", .to = "{\"v\":1,\"v\":1,", .message = "{\"error\":\"duplicateKey\",\"field\":\"v\"}" },
+    .{ .from = "\"tools\":[]", .to = "\"tools\":[],\"tools\":{\"a\":1,\"a\":2}", .message = "{\"error\":\"duplicateKey\",\"field\":\"tools.a\"}" },
+    .{ .from = "\"where\":\"traffic\"", .to = "\"where\":{\"a.b[0]\\\\ c\":1,\"a.b[0]\\\\ c\":2}", .message = "{\"error\":\"duplicateKey\",\"field\":\"panels[1].where.a\\\\x2eb\\\\x5b0\\\\x5d\\\\x5c\\\\x20c\"}" },
+    .{ .from = "\"tools\":[]", .to = "\"tools\":[],\"exec\":\"sh\"", .message = "{\"error\":\"unknownField\",\"field\":\"exec\"}" },
+    .{ .from = "\"tools\":[]", .to = "\"tools\":[],\"\\u00e9\":1", .message = "{\"error\":\"unknownField\",\"field\":\"\\\\xc3\\\\xa9\"}" },
+    .{ .from = "{\"id\":\"acme-summary\",", .to = "{", .message = "{\"error\":\"missingField\",\"field\":\"panels[1].id\"}" },
+    .{ .from = "\"action\":\"deny\"", .to = "\"action\":null", .message = "{\"error\":\"wrongType\",\"field\":\"rules[1].action\"}" },
+    .{ .from = "\"v\":1", .to = "\"v\":2", .message = "{\"error\":\"badVersion\",\"field\":\"v\"}" },
+    .{ .from = "\"v\":1", .to = "\"v\":1.0", .message = "{\"error\":\"badVersion\",\"field\":\"v\"}" },
+    .{ .from = "\"kind\":\"declarative\"", .to = "\"kind\":\"computer\"", .message = "{\"error\":\"unsupportedKind\",\"field\":\"kind\"}" },
+    .{ .from = "{\"id\":\"acme-summary\"", .to = "{\"id\":\"../x\"", .message = "{\"error\":\"badId\",\"field\":\"panels[1].id\"}" },
+    .{ .from = "\"name\":\"Acme API\"", .to = "\"name\":\"Acme\\u2066API\"", .message = "{\"error\":\"badText\",\"field\":\"name\"}" },
+    .{ .from = "\"cdn.acme.dev\"", .to = "\"printer.local\"", .message = "{\"error\":\"badHost\",\"field\":\"presets.hosts[1]\"}" },
+    .{ .from = "\"read\":[\"api.acme.dev\"]", .to = "\"read\":[\"evil.acme.io\"]", .message = "{\"error\":\"hostNotListed\",\"field\":\"presets.read[0]\"}" },
+    .{ .from = "\"ACME_API_KEY\"", .to = "\"LD_PRELOAD\"", .message = "{\"error\":\"badEnvVar\",\"field\":\"presets.secrets[0].env_var\"}" },
+    .{ .from = "\"header:x-acme-key\"", .to = "\"body\"", .message = "{\"error\":\"badPlace\",\"field\":\"presets.secrets[0].places[0]\"}" },
+    .{ .from = "\"places\":[\"header:x-acme-key\"]", .to = "\"places\":[\"header:x-acme-key\"],\"known_prefix\":\"ac me\"", .message = "{\"error\":\"badPrefix\",\"field\":\"presets.secrets[0].known_prefix\"}" },
+    .{ .from = "\"action\":\"deny\"", .to = "\"action\":\"pause\"", .message = "{\"error\":\"badAction\",\"field\":\"rules[1].action\"}" },
+    .{ .from = ",\"ask\":\"Allow a delete call?\"", .to = "", .message = "{\"error\":\"badAsk\",\"field\":\"rules[0].ask\"}" },
+    .{ .from = "{\"equals\":\"admin\"}", .to = "{\"equals\":\"ad min\"}", .message = "{\"error\":\"badRule\",\"field\":\"rules[1].when.kind.equals\"}" },
+    .{ .from = "\"acme.rvn\"", .to = "\"../acme.rvn\"", .message = "{\"error\":\"badPath\",\"field\":\"decoders[0]\"}" },
+    .{ .from = "\"panels\":[", .to = "\"panels\":[7,", .message = "{\"error\":\"badPanel\",\"field\":\"panels[0]\"}" },
+    .{ .from = "\"tools\":[]", .to = "\"tools\":[\"read-record\"]", .message = "{\"error\":\"unknownTool\",\"field\":\"tools[0]\"}" },
+    .{ .from = "\"where\":\"traffic\"", .to = "\"where\":[[[[[[[1e9999]]]]]]]", .message = "{\"error\":\"tooMany\",\"field\":\"panels[1]\"}" },
+    .{ .from = "[\"acme.rvn\"]", .to = "[\"acme.rvn\",\"acme.rvn\"]", .message = "{\"error\":\"duplicateEntry\",\"field\":\"decoders[1]\"}" },
+};
+
+const too_large_message = "{\"error\":\"tooLarge\",\"field\":\"\"}";
+
+test "ravine_extension_manifest_read answers every shipped manifest with no library started" {
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+    for (ravine.extensions.registry.shipped) |s| {
+        const reply = try readManifest(s.bytes);
+        defer reply.deinit();
+        try testing.expectEqual(@as(i32, 0), reply.code);
+        try checkManifestAnswer(s.bytes, reply.text);
+    }
+    const reply = try readManifest(acme);
+    defer reply.deinit();
+    try testing.expectEqual(@as(i32, 0), reply.code);
+    try checkManifestAnswer(acme, reply.text);
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
+test "planted: an answer that differs from its manifest in any part is caught" {
+    const reply = try readManifest(acme);
+    defer reply.deinit();
+    try checkManifestAnswer(acme, reply.text);
+    const faults = [_]struct { from: []const u8, to: []const u8 }{
+        .{ .from = "\"digest\":\"", .to = "\"digest\":\"0" },
+        .{ .from = "\"cdn.acme.dev\"", .to = "\"cdn.acme.org\"" },
+        .{ .from = "\"about\":null,", .to = "" },
+        .{ .from = "\"known_prefix\":null", .to = "\"known_prefix\":\"\"" },
+        .{ .from = "\"equals\":\"admin\"", .to = "\"versioned_prefix\":\"admin\"" },
+        .{ .from = "\"ask\":null", .to = "\"ask\":\"\"" },
+        .{ .from = "\"title\":\"Acme calls\"", .to = "\"title\":\"Acme calls\",\"where\":\"traffic\"" },
+        .{ .from = "\"v\":1,\"kind\":\"declarative\"", .to = "\"kind\":\"declarative\",\"v\":1" },
+    };
+    planting = true;
+    defer planting = false;
+    for (faults) |f| {
+        const at = std.mem.indexOf(u8, reply.text, f.from) orelse return error.TestUnexpectedResult;
+        const planted = try std.mem.concat(gpa, u8, &.{ reply.text[0..at], f.to, reply.text[at + f.from.len ..] });
+        defer gpa.free(planted);
+        if (checkManifestAnswer(acme, planted)) |_| {
+            std.debug.print("not caught: {s} written as {s}\n", .{ f.from, f.to });
+            return error.TestUnexpectedResult;
+        } else |err| switch (err) {
+            error.TestUnexpectedResult => {},
+            else => return err,
+        }
+    }
+}
+
+test "ravine_extension_manifest_read refuses each fault with the engine's reason at the engine's path" {
+    for (refusals) |r| {
+        const bad = try acmeWith(r.from, r.to);
+        defer gpa.free(bad);
+        try checkRefusal(bad, r.message);
+    }
+    const large = try gpa.alloc(u8, extension_manifest.limits.manifest_bytes + 1);
+    defer gpa.free(large);
+    @memset(large, ' ');
+    try checkRefusal(large, too_large_message);
+    // Every reason a manifest is refused for is answered by one case above, named as the app
+    // names it.
+    inline for (comptime @typeInfo(extension_manifest.Error).error_set.error_names.?) |e_name| {
+        const e = .{ .name = e_name };
+        const err = @field(extension_manifest.Error, e.name);
+        if (comptime !std.mem.eql(u8, e.name, "OutOfMemory")) {
+            const name = extension_manifest.reasonName(err);
+            try testing.expect(std.ascii.isLower(name[0]) and std.mem.eql(u8, name[1..], e.name[1..]));
+            var needle_buf: [64]u8 = undefined;
+            const needle = try std.fmt.bufPrint(&needle_buf, "{{\"error\":\"{s}\",", .{name});
+            const covered = std.mem.startsWith(u8, too_large_message, needle) or for (refusals) |r| {
+                if (std.mem.startsWith(u8, r.message, needle)) break true;
+            } else false;
+            if (!covered) {
+                std.debug.print("no case is refused for {s}\n", .{name});
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
+test "planted: a refusal for another reason, at another path, or no refusal at all is caught" {
+    const bad = try acmeWith("\"cdn.acme.dev\"", "\"printer.local\"");
+    defer gpa.free(bad);
+    try checkRefusal(bad, "{\"error\":\"badHost\",\"field\":\"presets.hosts[1]\"}");
+    planting = true;
+    defer planting = false;
+    for ([_]struct { bytes: []const u8, message: []const u8 }{
+        .{ .bytes = bad, .message = "{\"error\":\"badHost\",\"field\":\"presets.hosts[0]\"}" },
+        .{ .bytes = bad, .message = "{\"error\":\"BadHost\",\"field\":\"presets.hosts[1]\"}" },
+        .{ .bytes = bad, .message = "{\"error\":\"badHost\",\"field\":\"presets.hosts[1]\"} " },
+        .{ .bytes = acme, .message = "{\"error\":\"badHost\",\"field\":\"presets.hosts[1]\"}" },
+    }) |planted| {
+        try testing.expectError(error.TestUnexpectedResult, checkRefusal(planted.bytes, planted.message));
+    }
+}
+
+test "ravine_extension_manifest_read refuses a NULL out and text that points nowhere, with a message to free" {
+    var st = ravine.ravine_extension_manifest_read(str(acme), null);
+    try testing.expectEqual(@backingInt(ravine.Code.invalid_argument), st.code);
+    try testing.expectEqualStrings("out_json is NULL", bufText(&st.message));
+    try expectOk(ravine.ravine_buf_free(&st.message));
+    var out: ravine.RavineBuf = .{ .ptr = @constCast(acme.ptr), .len = 3 };
+    st = ravine.ravine_extension_manifest_read(.{ .ptr = null, .len = 4 }, &out);
+    try testing.expectEqual(@backingInt(ravine.Code.invalid_argument), st.code);
+    try testing.expectEqualStrings("manifest_json", bufText(&st.message));
+    // The out is cleared before anything is read, so a caller frees nothing it did not get.
+    try testing.expectEqual(@as(?[*]u8, null), out.ptr);
+    try expectOk(ravine.ravine_buf_free(&st.message));
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
+test "a manifest's buffers outlive a start and a stop of the library, which neither frees nor counts them" {
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_extension_manifest_read(str(acme), &out));
+    try begin();
+    // Read while the library runs: still a loose buffer, not one of the library's.
+    var during: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_extension_manifest_read(str(acme), &during));
+    try testing.expectEqual(@as(usize, 0), ravine.liveBuffers());
+    try testing.expectEqual(@as(usize, 2), ravine.looseBuffers());
+    // A stop finds nothing left open.
+    try end();
+    try checkManifestAnswer(acme, bufText(&during));
+    const copy = out;
+    try expectOk(ravine.ravine_buf_free(&out));
+    try testing.expectEqual(@as(?[*]u8, null), out.ptr);
+    // Freed once: the same buffer again is no buffer of the library's.
+    var again = copy;
+    try expectCode(@backingInt(ravine.Code.not_initialized), ravine.ravine_buf_free(&again));
+    // A wrong length leaves the buffer to the free that names it right.
+    var wrong = during;
+    wrong.len += 1;
+    try expectCode(@backingInt(ravine.Code.invalid_buffer), ravine.ravine_buf_free(&wrong));
+    try expectOk(ravine.ravine_buf_free(&during));
+    try testing.expectEqual(@as(usize, 0), ravine.looseBuffers());
+}
+
+/// Fails unless every loose buffer was freed.
+fn expectNoLooseBuffers() !void {
+    const left = ravine.looseBuffers();
+    if (left != 0) {
+        note("{d} buffers of ravine_extension_manifest_read left\n", .{left});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "every allocation of ravine_extension_manifest_read failed in turn answers out_of_memory and frees every byte" {
+    const bad = try acmeWith("\"cdn.acme.dev\"", "\"printer.local\"");
+    defer gpa.free(bad);
+    const cases = [_]struct { bytes: []const u8, code: i32 }{
+        .{ .bytes = acme, .code = 0 },
+        .{ .bytes = bad, .code = invalid_input },
+    };
+    defer ravine.useAllocator(null);
+    for (cases) |case| {
+        var whole: ?ManifestReply = null;
+        defer if (whole) |w| w.deinit();
+        var fail_index: usize = 0;
+        while (whole == null) : (fail_index += 1) {
+            var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
+            ravine.useAllocator(failing.allocator());
+            const reply = try readManifest(case.bytes);
+            ravine.useAllocator(null);
+            try expectNoLooseBuffers();
+            if (reply.code == @backingInt(ravine.Code.out_of_memory)) {
+                reply.deinit();
+                if (fail_index > 10_000) return error.TestUnexpectedResult;
+                continue;
+            }
+            // Once no allocation fails, the answer is the one memory never ran out for.
+            try testing.expect(!failing.has_induced_failure);
+            try testing.expectEqual(case.code, reply.code);
+            whole = reply;
+        }
+        const plain = try readManifest(case.bytes);
+        defer plain.deinit();
+        try testing.expectEqualStrings(plain.text, whole.?.text);
+    }
+}
+
+test "planted: a buffer of ravine_extension_manifest_read left unfreed is caught" {
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    try expectOk(ravine.ravine_extension_manifest_read(str(acme), &out));
+    planting = true;
+    try testing.expectError(error.TestUnexpectedResult, expectNoLooseBuffers());
+    planting = false;
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectNoLooseBuffers();
 }

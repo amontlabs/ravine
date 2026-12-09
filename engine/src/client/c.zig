@@ -7,6 +7,9 @@ const std = @import("std");
 const engine = @import("engine");
 const io = @import("io");
 const client_mod = @import("client");
+/// Data-only extensions, read by `ravine_extension_manifest_read`; public for its tests, which
+/// hold its answers to the manifests Ravine ships and to every refusal.
+pub const extensions = @import("extensions");
 
 const api = engine.api;
 const sys = io.sys;
@@ -116,6 +119,22 @@ const Global = struct {
 var g: Global = .{};
 var allocator_override: ?std.mem.Allocator = null;
 
+/// The buffers of the calls that need no `ravine_client_init` (`ravine_extension_manifest_read`),
+/// apart from `g.buffers`: `ravine_client_deinit` neither frees nor counts them, so a stop on
+/// another thread never frees one its caller still reads, and `ravine_buf_free` takes them back
+/// whether the library is started or not. Each keeps the allocator it was made with. Guarded by
+/// `g.mutex`.
+const Loose = struct {
+    buffers: std.AutoHashMapUnmanaged(usize, LooseBuf) = .empty,
+    /// The allocator of the table itself. The table is freed when its last buffer is, so a test
+    /// that checks every byte is freed sees it freed too.
+    gpa: std.mem.Allocator = undefined,
+};
+
+const LooseBuf = struct { len: usize, gpa: std.mem.Allocator };
+
+var loose: Loose = .{};
+
 /// Makes the next `ravine_client_init` use `a`, for tests that check every byte is freed.
 pub fn useAllocator(a: ?std.mem.Allocator) void {
     allocator_override = a;
@@ -134,6 +153,14 @@ pub fn liveBuffers() usize {
     g.mutex.lock();
     defer g.mutex.unlock();
     return g.buffers.count();
+}
+
+/// Buffers handed out by the calls that need no `ravine_client_init` and not yet freed, for
+/// tests.
+pub fn looseBuffers() usize {
+    g.mutex.lock();
+    defer g.mutex.unlock();
+    return loose.buffers.count();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -192,6 +219,48 @@ fn fail(code: i32, text: []const u8) RavineStatus {
 
 fn failCode(code: Code, text: []const u8) RavineStatus {
     return fail(@backingInt(code), text);
+}
+
+/// The allocator of a call that needs no `ravine_client_init`.
+fn looseAllocator() std.mem.Allocator {
+    g.mutex.lock();
+    defer g.mutex.unlock();
+    return allocator_override orelse std.heap.c_allocator;
+}
+
+/// Copies `bytes` into a buffer the caller owns and frees with `ravine_buf_free`, made with
+/// `gpa` and held apart from the library's start and stop (`Loose`).
+fn looseBuf(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!RavineBuf {
+    // A buffer of length 0 still gets one byte, so that every buffer has its own address.
+    const mem = try gpa.alloc(u8, @max(bytes.len, 1));
+    errdefer gpa.free(mem);
+    @memcpy(mem[0..bytes.len], bytes);
+    g.mutex.lock();
+    defer g.mutex.unlock();
+    if (loose.buffers.count() == 0) loose.gpa = gpa;
+    loose.buffers.put(loose.gpa, @intFromPtr(mem.ptr), .{ .len = mem.len, .gpa = gpa }) catch |err| switch (err) {
+        error.OutOfMemory => {
+            dropLooseTableIfEmpty();
+            return error.OutOfMemory;
+        },
+    };
+    return .{ .ptr = mem.ptr, .len = bytes.len };
+}
+
+/// Frees the table of loose buffers once it holds none. Called with `g.mutex` held.
+fn dropLooseTableIfEmpty() void {
+    if (loose.buffers.count() != 0) return;
+    loose.buffers.deinit(loose.gpa);
+    loose.buffers = .empty;
+}
+
+/// The status of a failure of a call that needs no `ravine_client_init`, its message a loose
+/// buffer.
+fn looseFail(gpa: std.mem.Allocator, code: i32, text: []const u8) RavineStatus {
+    const message = looseBuf(gpa, text) catch |err| switch (err) {
+        error.OutOfMemory => empty_buf,
+    };
+    return .{ .code = code, .message = message };
 }
 
 fn refused(code: api.ErrorCode) RavineStatus {
@@ -365,6 +434,19 @@ pub export fn ravine_buf_free(buf: ?*RavineBuf) RavineStatus {
         return failCode(.invalid_buffer, "invalid_buffer");
     };
     g.mutex.lock();
+    // A loose buffer is taken back whether the library is started or not.
+    if (loose.buffers.get(@intFromPtr(p))) |lb| {
+        if (lb.len != @max(b.len, 1)) {
+            g.mutex.unlock();
+            return looseFail(lb.gpa, @backingInt(Code.invalid_buffer), "invalid_buffer");
+        }
+        _ = loose.buffers.remove(@intFromPtr(p));
+        lb.gpa.free(p[0..lb.len]);
+        dropLooseTableIfEmpty();
+        g.mutex.unlock();
+        b.* = empty_buf;
+        return ok();
+    }
     if (!g.initialized) {
         g.mutex.unlock();
         return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
@@ -1245,6 +1327,43 @@ fn exportReceipt(h: RavineClient, target: api.ReceiptGet, format: i32, include_r
             .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts => return failCode(.protocol_violation, "protocol_violation"),
             .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return failCode(.protocol_violation, "protocol_violation"),
             .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get => return failCode(.protocol_violation, "protocol_violation"),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extensions: read with no engine, no handle and no `ravine_client_init`
+// ---------------------------------------------------------------------------------------------
+
+/// Reads `manifest_json` as the engine reads a data-only extension's manifest
+/// (`extensions.manifest.parseAndValidate`) and hands the app the manifest read, as
+/// `Manifest.writeJson` writes it. A refused manifest is `invalid_input`, its message the
+/// refusal as `writeRefusal` writes it. It needs no handle and no started library: its buffers
+/// are loose ones (`Loose`).
+pub export fn ravine_extension_manifest_read(manifest_json: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    const gpa = looseAllocator();
+    const o = out_json orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "out_json is NULL");
+    o.* = empty_buf;
+    const bytes = strOf(manifest_json) orelse return looseFail(gpa, @backingInt(Code.invalid_argument), "manifest_json");
+    const reply = extensions.manifest.answer(gpa, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+    };
+    switch (reply) {
+        .manifest => |text| {
+            defer gpa.free(text);
+            o.* = looseBuf(gpa, text) catch |err| switch (err) {
+                error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+            };
+            return ok();
+        },
+        .refused => |text| {
+            defer gpa.free(text);
+            // A refusal whose reason cannot be handed out is no refusal the app can read: it is
+            // the memory that ran out.
+            const message = looseBuf(gpa, text) catch |err| switch (err) {
+                error.OutOfMemory => return looseFail(gpa, @backingInt(Code.out_of_memory), out_of_memory),
+            };
+            return .{ .code = @intCast(@backingInt(api.ErrorCode.invalid_input)), .message = message };
         },
     }
 }
