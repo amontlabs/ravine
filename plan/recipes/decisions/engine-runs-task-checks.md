@@ -31,3 +31,10 @@ An agent's part, 2 December 2026, from
 alone; Ravine's own `cargo test` passes. Proposed, added: "The check computer is made from the recipe
 Ravine stores for the repository. A commit that changes the recipe is checked only after your yes to
 the new one. The receipt names every changed file the check's command reads for its configuration."
+
+## Proposal (9 December 2026)
+
+An agent's part. The audit's case stands: an agent adds `runner = "true"` to `.cargo/config.toml`
+and Ravine's own `cargo test` passes. The answer now says the check computer is made from the
+recipe Ravine stores for the repository, and that the receipt shows, as a fact from outside, every
+disk change that touches test, lint or check configuration. A change there is no longer quiet.

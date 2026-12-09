@@ -14,6 +14,7 @@ is said in one place.
 | What an unread connection carries | Ravine ends the encrypted connection only for the hosts it reads | `ending-the-encrypted-connection` |
 | Which files were read | A build reads everything, so reads are not recorded | `file-reads` |
 | A file made and deleted before the disk saves it (or kept in `tmpfs`) | Outside file facts read what reaches the disk at commit or mark grain; live inside reports cover memory-only files as reports | `file-changes-from-outside` |
+| An exact replay of a run | Ravine rewinds the disk and keeps the record from outside; a restored disk starts a new run, not an identical one | `one-position` |
 | Which process did it | Reported from inside the computer (Ravine's Linux kernel ring or macOS Endpoint Security), where a kernel exploit or macOS root can still interfere | `processes-from-inside-linux`, `processes-from-inside-macos` |
 
 The options:
