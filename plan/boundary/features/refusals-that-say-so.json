@@ -28,7 +28,8 @@
           "id": "model-400-provider-format",
           "check": "The model refusal returns status 400 in the provider's error shape with Ravine's refusal text."
         }
-      ]
+      ],
+      "at": "engine/src/helper/boundary/relay.zig::a request a rule denies is refused in plain words naming the rule, and a model call in its provider's format"
     },
     {
       "id": "refusal-never-leaks-watchers",
@@ -45,12 +46,14 @@
           "id": "no-watcher-details-leaked",
           "check": "The refusal reveals nothing about classifiers or precautions watching the computer, and unread TCP connections reset cleanly."
         }
-      ]
+      ],
+      "at": "engine/src/helper/boundary/refusal.zig::a refusal by a precaution says only denied: nothing of what watches the computer"
     }
   ],
   "suggest": {
     "verdict": "take",
     "why": "An agent that is told \"denied\" stops and reports, where one that sees a broken network retries and looks for another way."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "built": "2026-12-09"
 }

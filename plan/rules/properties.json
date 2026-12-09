@@ -6,6 +6,11 @@
     "from": "less-sure-less-power",
     "check": [
       "simulator"
+    ],
+    "at": [
+      "engine/src/helper/boundary/rules.zig::on a connection Ravine does not read, a narrow refusal may match and a narrow allow does not",
+      "engine/src/recorder/recorder.zig::the source alone makes a line a fact or a report, and a source inside the computer is written as one",
+      "engine/sim/sim.zig::fixed seeds: every law holds, and every bucket the gate tracks is met"
     ]
   },
   {
@@ -57,6 +62,11 @@
     "kind": "safety",
     "check": [
       "bounded exhaustive test"
+    ],
+    "at": [
+      "engine/src/helper/boundary/rules.zig::deny beats hold beats allow, and a request no rule allows is denied",
+      "engine/src/helper/boundary/rules.zig::StrictestWinsOrderFree: every set of rules over two hosts, in every order, gives the strictest verdict",
+      "engine/src/helper/boundary/test/hold_test.zig::a deny rule wins at release and on a late yes, and uses the yes up"
     ]
   },
   {
@@ -65,6 +75,10 @@
     "kind": "safety",
     "check": [
       "bounded exhaustive test"
+    ],
+    "at": [
+      "engine/src/helper/boundary/rules.zig::StrictestWinsOrderFree: every set of rules over two hosts, in every order, gives the strictest verdict",
+      "engine/src/helper/daemon/lease.zig::the narrowest of two random policies lets through and reads exactly what both do, and a payload is the same in any order"
     ]
   },
   {
@@ -73,6 +87,11 @@
     "kind": "safety",
     "check": [
       "simulator"
+    ],
+    "at": [
+      "engine/src/helper/boundary/relay.zig::a request a rule denies is refused in plain words naming the rule, and a model call in its provider's format",
+      "engine/src/helper/boundary/relay.zig::a lookup of a host a deny rule names is recorded with that rule and its words",
+      "engine/sim/sim.zig::fixed seeds: every law holds, and every bucket the gate tracks is met"
     ]
   },
   {
@@ -90,6 +109,10 @@
     "from": "kind-before-design",
     "check": [
       "types"
+    ],
+    "at": [
+      "engine/src/command/table.zig::an action's group and name are the protocol's",
+      "engine/test/driver_contract_test.zig::comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, PortKind, and NetworkMode"
     ]
   },
   {
@@ -98,6 +121,10 @@
     "kind": "safety",
     "check": [
       "types"
+    ],
+    "at": [
+      "engine/src/helper/boundary/rules.zig::deny beats hold beats allow, and a request no rule allows is denied",
+      "engine/src/helper/boundary/relay.zig::a request a rule holds waits alone for your yes, and goes on with the exact body it was given for"
     ]
   },
   {

@@ -31,7 +31,8 @@
       "engine/src/helper/boundary/relay.zig::B4: UDP and ICMP handoff notifications record denied-attempt facts",
       "engine/src/helper/boundary/relay.zig::denied TCP handoff notifications record refused private and outbound attempts",
       "engine/src/helper/boundary/relay.zig::B4: open mode passes non-TLS TCP connections unread while limited mode refuses them",
-      "engine/src/helper/boundary/relay.zig::B20h: an open computer's unparseable model request fails closed before reaching the host"
+      "engine/src/helper/boundary/relay.zig::B20h: an open computer's unparseable model request fails closed before reaching the host",
+      "engine/src/helper/boundary/relay.zig::a lookup of a host a deny rule names is recorded with that rule and its words"
     ]
   },
   {
@@ -85,6 +86,10 @@
     "kind": "safety",
     "check": [
       "simulator"
+    ],
+    "at": [
+      "engine/src/helper/boundary/relay.zig::a request a rule holds waits alone for your yes, and goes on with the exact body it was given for",
+      "engine/src/helper/boundary/test/hold_test.zig::random histories keep every law of the protocol model, through crashes, limits and late versions"
     ]
   },
   {
@@ -93,6 +98,11 @@
     "kind": "liveness",
     "check": [
       "simulator"
+    ],
+    "at": [
+      "engine/src/helper/boundary/relay.zig::a held request ends at Ravine's limit, saying it was held and not answered, and a deny made meanwhile wins",
+      "engine/src/helper/boundary/dns.zig::a lookup a hold let go waits upstream no longer than Ravine's limit, however slow the resolver",
+      "engine/src/helper/boundary/test/hold_test.zig::random histories keep every law of the protocol model, through crashes, limits and late versions"
     ]
   },
   {

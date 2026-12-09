@@ -41,7 +41,8 @@
           "id": "yes-spends-once-and-forwards",
           "check": "The user's approval forwards that exact fingerprinted request once and records the spent decision."
         }
-      ]
+      ],
+      "at": "engine/src/helper/boundary/relay.zig::a request a rule holds waits alone for your yes, and goes on with the exact body it was given for"
     },
     {
       "id": "hold-timeout-and-mismatched-late-retry-refused",
@@ -63,12 +64,14 @@
           "id": "mismatched-body-or-new-deny-refused",
           "check": "A different body reusing a client request id never consumes the yes, and an active deny rule at release refuses the request and consumes the late yes."
         }
-      ]
+      ],
+      "at": "engine/src/helper/boundary/test/hold_test.zig::only the exact body a yes was given for passes: a copy with another body under the same request id stays held"
     }
   ],
   "suggest": {
     "verdict": "take",
     "why": "Without a hold a rule can only allow or deny, so everything you want to look at first has to be denied and retried by hand."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "built": "2026-12-09"
 }

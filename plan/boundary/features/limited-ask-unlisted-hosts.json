@@ -39,7 +39,8 @@
           "id": "late-allow-and-add-passes-retry",
           "check": "When a client times out before approval, the ask stays open and Allow & add lets the next retry resolve upstream and connect."
         }
-      ]
+      ],
+      "at": "engine/src/helper/boundary/relay.zig::an Allow & add on a held unlisted host keeps its connection: the rule that lists it lets it go on"
     },
     {
       "id": "limited-always-deny-stops-reasking-and-blocks-upstream",
@@ -57,12 +58,14 @@
           "id": "persistent-deny-refuses-without-ask",
           "check": "Subsequent attempts are denied immediately with no new ask opened, no upstream DNS query sent, and a denied-attempt fact recorded."
         }
-      ]
+      ],
+      "at": "engine/src/helper/boundary/dns.zig::a computer that does not ask on unlisted hosts, or always denies one, gets no placeholder"
     }
   ],
   "suggest": {
     "verdict": "take",
     "why": "Lets a limited computer grow its allowlist interactively as real work hits new hosts instead of failing repeatedly and pushing users to open mode."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "built": "2026-12-09"
 }

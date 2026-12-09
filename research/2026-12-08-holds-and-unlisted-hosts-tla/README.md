@@ -129,7 +129,7 @@ item 6): a held request stops being held, and a wait for an address ends.
 
 ## Mapping to Zig checks
 
-None exists yet; each row says where it goes. Paths are under `engine/`.
+Built in `feat/rules-holds-and-unlisted-asks` (`65570fd7f1`) across `engine/src/helper/boundary/rules.zig`, `engine/src/helper/boundary/hold.zig`, `engine/src/helper/boundary/test/hold_test.zig`, `engine/src/helper/boundary/dns.zig`, `engine/src/helper/boundary/relay.zig`, `engine/src/core/core.zig`, and `engine/sim/laws.zig`. The table below records the upfront mapping from each TLA+ invariant, temporal property, and fault to its Zig enforcement and test checks. Paths are under `engine/`.
 
 | TLA+ invariant / property / fault | Kind | Enforced in Zig |
 |---|---|---|
