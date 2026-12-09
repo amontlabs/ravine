@@ -132,6 +132,11 @@ import Testing
         ("\"where\":\"traffic\"", "\"where\":[0,{\"a\":1,\"a\":2}]", E(.duplicateKey, "panels[1].where[1].a")),
         // Of a key named twice inside the value of another, the inner one is met first.
         ("\"tools\":[]", "\"tools\":[],\"tools\":{\"a\":1,\"a\":2}", E(.duplicateKey, "tools.a")),
+        // A key that is not plain printable ASCII is named byte for byte, so none is left out.
+        ("\"where\":\"traffic\"", "\"where\":\"traffic\",\"\\u00e9\":{\"\\u00e9\":1,\"\u{E9}\":2}", E(.duplicateKey, "panels[1].\\xc3\\xa9.\\xc3\\xa9")),
+        ("\"where\":\"traffic\"", "\"where\":{\"\":1,\"\":2}", E(.duplicateKey, "panels[1].where.\"\"")),
+        ("\"where\":\"traffic\"", "\"where\":{\"a.b[0]\\\\ c\":1,\"a.b[0]\\\\ c\":2}", E(.duplicateKey, "panels[1].where.a\\x2eb\\x5b0\\x5d\\x5c\\x20c")),
+        ("\"tools\":[]", "\"tools\":[],\"\\u00e9\":1", E(.unknownField, "\\xc3\\xa9")),
         // A version other than the integer 1, even one equal to it.
         ("\"v\":1", "\"v\":1.0", E(.badVersion, "v")),
         ("\"v\":1", "\"v\":1e0", E(.badVersion, "v")),

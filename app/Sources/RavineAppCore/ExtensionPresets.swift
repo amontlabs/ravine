@@ -656,13 +656,13 @@ struct StrictJSON {
             switch part {
             case .key(let k):
                 if !out.isEmpty { out.append(UInt8(ascii: ".")) }
-                out += printablePrefix(k)
+                out += keyText(k)
             case .index(let n):
                 out += Array("[\(n)]".utf8)
             }
         }
         if !out.isEmpty { out.append(UInt8(ascii: ".")) }
-        out += printablePrefix(key)
+        out += keyText(key)
         return String(decoding: out.prefix(ManifestReader.diagnosticBytes), as: UTF8.self)
     }
 
@@ -790,13 +790,16 @@ struct StrictJSON {
     }
 }
 
-/// A key as a diagnostic shows it: its first bytes, up to one that is not plain printable ASCII
-/// and to 32 bytes (the engine's `printablePrefix`).
-func printablePrefix(_ key: [UInt8]) -> [UInt8] {
+/// A key as a diagnostic names it, as the engine's `keyText` writes it: its first 32 bytes,
+/// each byte that is not printable ASCII, or that a path uses (`.`, `[`, `]`, `\`), written
+/// `\xNN`, and an empty key written `""`. No key is left out of a path, and no key reads as two
+/// parts of it.
+func keyText(_ key: [UInt8]) -> [UInt8] {
+    if key.isEmpty { return Array("\"\"".utf8) }
     var out: [UInt8] = []
-    for (n, c) in key.enumerated() {
-        if c < 0x21 || c > 0x7e || n == 32 { break }
-        out.append(c)
+    for c in key.prefix(32) {
+        let plain = c >= 0x21 && c <= 0x7e && !Array(".[]\\".utf8).contains(c)
+        out += plain ? [c] : Array(String(format: "\\x%02x", c).utf8)
     }
     return out
 }
@@ -847,7 +850,7 @@ struct ManifestReader {
     private func only(_ o: [ManifestJSONMember], _ keys: [String]) throws(ExtensionManifestError) {
         let known = keys.map { Array($0.utf8) }
         for m in o where !known.contains(m.key) {
-            throw fail(.unknownField, String(decoding: printablePrefix(m.key), as: UTF8.self))
+            throw fail(.unknownField, String(decoding: keyText(m.key), as: UTF8.self))
         }
     }
 
