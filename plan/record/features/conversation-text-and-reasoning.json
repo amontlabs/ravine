@@ -18,5 +18,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Closes the gap left by conversation-text-kept and hidden-reasoning-stays-closed: only the boundary sees wire bytes as facts, strips secrets and serves receipts, while provider reading maps supply every wire JSON path."
-  }
+  },
+  "verdict": "take"
 }
