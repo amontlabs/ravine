@@ -25,5 +25,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Ravine already has copy-on-write forks and closed-network runs; decoupling disposable fork checks from synchronous boundary holds lets extensions verify checkpoints and agent work asynchronously with zero latency on agent turns, while still composing with boundary holds once protective extensions exist."
-  }
+  },
+  "verdict": "take"
 }
