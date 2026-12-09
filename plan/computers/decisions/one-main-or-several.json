@@ -4,5 +4,6 @@
   "suggest": {
     "verdict": "drop",
     "why": "Superseded by `computers-are-peers`, which removed the privileged `main` role and replaced `main-and-its-agents`."
-  }
+  },
+  "verdict": "drop"
 }
