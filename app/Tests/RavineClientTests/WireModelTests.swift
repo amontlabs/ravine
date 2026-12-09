@@ -499,6 +499,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
             good.replacingOccurrences(of: #"{"outside":"x"}"#, with: #"{"engine_event":3.0}"#),
             good.replacingOccurrences(of: #"{"outside":"x"}"#, with: #"{"engine_event":3e0}"#),
             good.replacingOccurrences(of: #"{"outside":"x"}"#, with: #"{"engine_event":3E0}"#),
+            good.replacingOccurrences(of: #"{"outside":"x"}"#, with: #"{"engine_event":-0}"#),
             good.replacingOccurrences(of: #"{"outside":"x"}"#, with: #"{"engine_event":-0.0}"#),
             good.replacingOccurrences(of: #"{"outside":"x"}"#, with: #"{"\u0065ngine_event":3.0}"#),
             good.replacingOccurrences(of: #""source":{"outside":"x"}"#, with: #""sourc\u0065":{"engine_event":3.0}"#),

@@ -340,6 +340,7 @@ test "a source is the engine's only as the app reads one: an event's number and 
         .{ .source = "{\"engine_event\":3.0}", .engine = false },
         .{ .source = "{\"engine_event\":3e0}", .engine = false },
         .{ .source = "{\"engine_event\":3E0}", .engine = false },
+        .{ .source = "{\"engine_event\":-0}", .engine = false },
         .{ .source = "{\"engine_event\":-0.0}", .engine = false },
         .{ .source = "{\"engine_event\":18446744073709551616}", .engine = false },
         .{ .source = "{\"history\":\"0123456789abcdef0123456789abcdef\"}", .engine = false },

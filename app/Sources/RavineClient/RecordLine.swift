@@ -417,18 +417,37 @@ public struct RecordLine: Hashable, Sendable {
             return nil
         }
 
+        func skipString() -> Bool {
+            skipWS()
+            guard i < raw.count, raw[i] == UInt8(ascii: "\"") else { return false }
+            i += 1
+            while i < raw.count {
+                let b = raw[i]
+                if b == UInt8(ascii: "\\") {
+                    i += 2
+                    continue
+                }
+                if b == UInt8(ascii: "\"") {
+                    i += 1
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+
         func skipValue() -> Bool {
             skipWS()
             guard i < raw.count else { return false }
             switch raw[i] {
             case UInt8(ascii: "\""):
-                return readString() != nil
+                return skipString()
             case UInt8(ascii: "{"), UInt8(ascii: "["):
                 var depth = 0
                 while i < raw.count {
                     let b = raw[i]
                     if b == UInt8(ascii: "\"") {
-                        guard readString() != nil else { return false }
+                        guard skipString() else { return false }
                         continue
                     }
                     if b == UInt8(ascii: "{") || b == UInt8(ascii: "[") {
@@ -487,11 +506,9 @@ public struct RecordLine: Hashable, Sendable {
                         break
                     }
                     let token = raw[start..<i]
-                    guard !token.isEmpty else { return false }
-                    for (idx, b) in token.enumerated() {
-                        let isDigit = b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9")
-                        let isLeadingMinus = idx == 0 && b == UInt8(ascii: "-") && token.count > 1
-                        if !isDigit && !isLeadingMinus { return false }
+                    guard !token.isEmpty,
+                          token.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }) else {
+                        return false
                     }
                 } else {
                     guard skipValue() else { return false }

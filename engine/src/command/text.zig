@@ -856,7 +856,7 @@ test "a line's mark reads its source: an event's name from outside the engine is
     try testing.expectEqual(Mark.report, try writeLineContent(arena, &aw.writer, from_boundary));
     // A source that names `engine_event` with no number in it is not the engine, as the app's
     // `RecordLine` does not read it as one.
-    for ([_][]const u8{ "null", "\"3\"", "-1", "1.5", "3.0", "3e0", "3E0", "-0.0", "true", "[3]", "{}" }) |not_a_number| {
+    for ([_][]const u8{ "null", "\"3\"", "-1", "-0", "1.5", "3.0", "3e0", "3E0", "-0.0", "true", "[3]", "{}" }) |not_a_number| {
         const line = try std.fmt.allocPrint(arena, "{{\"v\":1,\"seq\":3,\"prev\":\"00\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{{\"engine_event\":{s}}},\"is\":\"fact\",\"kind\":\"computer_checkpoint\"}}", .{not_a_number});
         try testing.expectEqual(Mark.report, try writeLineContent(arena, &aw.writer, line));
     }

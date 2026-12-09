@@ -1659,6 +1659,7 @@ fn checkSectionsAgainstModel(section: *const fn (*const Line) Section, seed: u64
         "{\"engine_event\":3,\"outside\":\"boundary\"}",
         "{\"engine_event\":3.0}",
         "{\"engine_event\":3e0}",
+        "{\"engine_event\":-0}",
         "{\"engine_event\":-0.0}",
         "{\"engine_event\":null}",
         "{\"engine_event\":\"3\"}",
