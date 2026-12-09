@@ -1,0 +1,55 @@
+{
+  "id": "openai-chat-traffic",
+  "title": "OpenAI Chat Completions calls",
+  "where": "traffic",
+  "from": { "format": "openai-chat" },
+  "widgets": [
+    {
+      "kind": "summary",
+      "id": "totals",
+      "items": [
+        { "id": "calls", "label": "Calls", "value": { "op": "count" } },
+        { "id": "input", "label": "Input tokens", "value": { "op": "sum", "field": "tokens.input" } },
+        { "id": "cache-read", "label": "Input tokens read from cache", "value": { "op": "sum", "field": "tokens.cache_read" } },
+        { "id": "output", "label": "Output tokens", "value": { "op": "sum", "field": "tokens.output" } },
+        { "id": "reasoning", "label": "Reasoning tokens", "value": { "op": "sum", "field": "tokens.reasoning" } }
+      ]
+    },
+    {
+      "kind": "summary",
+      "id": "tools",
+      "items": [
+        { "id": "web-search", "label": "Calls turning on web search", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "web_search_options" } },
+        { "id": "search-model", "label": "Calls to a model that searches the web", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "search_model" } },
+        { "id": "program-calls", "label": "Calls in which the program ran a tool", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "program" } },
+        { "id": "unknown-tools", "label": "Calls turning on a tool Ravine does not know", "value": { "op": "count_where", "field": "tool_declared.runs", "eq": "unknown" } }
+      ]
+    },
+    {
+      "kind": "table",
+      "id": "models",
+      "group_by": "model_answered",
+      "order_by": { "column": "output", "dir": "desc" },
+      "columns": [
+        { "id": "model", "label": "Model", "value": { "op": "key" } },
+        { "id": "calls", "label": "Calls", "value": { "op": "count" } },
+        { "id": "input", "label": "Input", "value": { "op": "sum", "field": "tokens.input" } },
+        { "id": "cache-read", "label": "From cache", "value": { "op": "sum", "field": "tokens.cache_read" } },
+        { "id": "output", "label": "Output", "value": { "op": "sum", "field": "tokens.output" } },
+        { "id": "program-calls", "label": "Calls with a tool the program ran", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "program" } }
+      ]
+    },
+    {
+      "kind": "list",
+      "id": "recent",
+      "limit": 20,
+      "fields": [
+        { "label": "Model", "field": "model_answered" },
+        { "label": "Input", "field": "tokens.input" },
+        { "label": "Output", "field": "tokens.output" },
+        { "label": "Stop", "field": "stop" },
+        { "label": "Error", "field": "failure" }
+      ]
+    }
+  ]
+}

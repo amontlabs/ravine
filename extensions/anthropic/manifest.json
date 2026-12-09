@@ -3,7 +3,7 @@
   "kind": "declarative",
   "id": "anthropic",
   "name": "Anthropic",
-  "about": "The Anthropic API: its host and an API key template.",
+  "about": "The Anthropic API: its host, an API key template, the reading map of its Messages calls, a rule for each of its web tools and a Traffic panel.",
   "presets": {
     "hosts": ["api.anthropic.com"],
     "read": ["api.anthropic.com"],
@@ -17,8 +17,20 @@
       }
     ]
   },
-  "rules": [],
-  "decoders": [],
-  "panels": [],
+  "rules": [
+    {
+      "id": "allow-anthropic-web-search",
+      "when": { "host": "api.anthropic.com", "fact": "tool_declared", "kind": { "versioned_prefix": "web_search_" } },
+      "action": "allow"
+    },
+    {
+      "id": "hold-anthropic-web-fetch",
+      "when": { "host": "api.anthropic.com", "fact": "tool_declared", "kind": { "versioned_prefix": "web_fetch_" } },
+      "action": "hold",
+      "ask": "Let Anthropic fetch web pages for this call? The request turns on web_fetch, which reads any address from Anthropic's servers, outside the hosts this computer allows."
+    }
+  ],
+  "decoders": ["messages.rvn"],
+  "panels": ["traffic.json"],
   "tools": []
 }

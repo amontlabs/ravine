@@ -39,4 +39,5 @@ test {
     _ = @import("parity_test.zig");
     _ = @import("compiler_test.zig");
     _ = @import("wire_test.zig");
+    _ = @import("maps_test.zig");
 }

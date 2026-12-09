@@ -74,9 +74,11 @@ import Testing
             "Hosts read: api.anthropic.com",
             "Secret templates:",
             "  anthropic-api-key: ANTHROPIC_API_KEY, sent to api.anthropic.com in header:x-api-key, authorization:Bearer, begins with sk-ant-",
-            "Rules: 0 allow, 0 hold, 0 deny",
-            "Decoders: none",
-            "Panels: none",
+            "Rules: 1 allow, 1 hold, 0 deny",
+            "  allow allow-anthropic-web-search: tool_declared on api.anthropic.com, kind web_search_*",
+            "  hold hold-anthropic-web-fetch: tool_declared on api.anthropic.com, kind web_fetch_*, asks \"Let Anthropic fetch web pages for this call? The request turns on web_fetch, which reads any address from Anthropic's servers, outside the hosts this computer allows.\"",
+            "Decoders: messages.rvn",
+            "Panels: traffic.json",
             "Tools: none",
             "Digest: \(anthropic.digest)",
         ])
@@ -255,6 +257,95 @@ import Testing
         #expect(throws: E(.tooMany)) { try ExtensionManifest.read(Data(tooDeep.utf8)) }
         #expect(throws: E(.tooLarge)) {
             try ExtensionManifest.read(Data(repeating: 0x20, count: ExtensionManifest.maxBytes + 1))
+        }
+    }
+
+    /// The cases the engine reads too (`engine/src/extensions/parity_corpus.json`): each one is
+    /// read here as `engine/src/extensions/extensions_test.zig` reads it, and refused for the same
+    /// reason at the same place, or read with every grant the engine's `GrantSummary.writeText`
+    /// writes, line for line.
+    @Test func everyCaseOfTheParityCorpusIsReadAsTheEngineReadsIt() throws {
+        let url = Self.repository.appendingPathComponent("engine/src/extensions/parity_corpus.json")
+        let corpus = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let base = Array(try #require(corpus["base"] as? String).utf8)
+        let cases = try #require(corpus["cases"] as? [[String: Any]])
+        #expect(cases.count >= 100)
+        for c in cases {
+            let name = c["name"] as? String ?? ""
+            let bytes = try Self.caseBytes(base: base, case: c)
+            if let reason = c["refused"] as? String {
+                let want = ExtensionManifestError(try #require(ExtensionManifestError.Reason(rawValue: reason)), at: c["at"] as? String ?? "")
+                do {
+                    _ = try ExtensionManifest.read(Data(bytes))
+                    Issue.record("\(name): read, where the engine refuses it for \(want)")
+                } catch {
+                    #expect(error == want, "\(name)")
+                }
+            } else {
+                let want = try #require(c["accepted"] as? [String])
+                let manifest = try ExtensionManifest.read(Data(bytes))
+                #expect(ExtensionPresetCatalog.grantPreview(for: manifest).lines == want, "\(name)")
+            }
+        }
+    }
+
+    /// The bytes of a corpus case: its manifest, changed as the case says, byte for byte as the
+    /// engine's test changes it.
+    static func caseBytes(base: [UInt8], case c: [String: Any]) throws -> [UInt8] {
+        var bytes = base
+        if let id = c["shipped"] as? String {
+            bytes = [UInt8](try Data(contentsOf: repository.appendingPathComponent("extensions/\(id)/manifest.json")))
+        }
+        if let from = c["from"] as? String {
+            let to: [UInt8]
+            if let hex = c["to_hex"] as? String {
+                to = try hexBytes(hex)
+            } else {
+                to = Array(try #require(c["to"] as? String).utf8)
+            }
+            let changed = replacing(bytes, Array(from.utf8), to)
+            #expect(changed != bytes, "every case changes the manifest it starts from")
+            bytes = changed
+        }
+        if let prefix = c["prefix_hex"] as? String { bytes = try hexBytes(prefix) + bytes }
+        if let order = c["utf16"] as? String {
+            var wide: [UInt8] = order == "le" ? [0xff, 0xfe] : [0xfe, 0xff]
+            for b in bytes { wide += order == "le" ? [b, 0] : [0, b] }
+            bytes = wide
+        }
+        return bytes
+    }
+
+    /// Every `from` in `bytes` replaced by `to`, left to right, as the engine's `replaceOwned`.
+    static func replacing(_ bytes: [UInt8], _ from: [UInt8], _ to: [UInt8]) -> [UInt8] {
+        var out: [UInt8] = []
+        var i = 0
+        while i < bytes.count {
+            if i + from.count <= bytes.count, bytes[i..<(i + from.count)].elementsEqual(from) {
+                out += to
+                i += from.count
+            } else {
+                out.append(bytes[i])
+                i += 1
+            }
+        }
+        return out
+    }
+
+    struct BadHex: Error, CustomStringConvertible {
+        let hex: String
+        var description: String { "not an even number of hex digits: \(hex)" }
+    }
+
+    /// The bytes `hex` writes two digits each; a case whose hex is odd or holds anything but hex
+    /// digits fails the test rather than reading as other bytes.
+    static func hexBytes(_ hex: String) throws -> [UInt8] {
+        let digits = Array(hex.utf8)
+        guard digits.count % 2 == 0 else { throw BadHex(hex: hex) }
+        return try stride(from: 0, to: digits.count, by: 2).map {
+            let pair = String(decoding: digits[$0..<($0 + 2)], as: UTF8.self)
+            guard pair.allSatisfy(\.isHexDigit), let byte = UInt8(pair, radix: 16) else { throw BadHex(hex: hex) }
+            return byte
         }
     }
 

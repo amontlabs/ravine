@@ -1,0 +1,58 @@
+{
+  "id": "openai-responses-traffic",
+  "title": "OpenAI Responses calls",
+  "where": "traffic",
+  "from": { "format": "openai-responses" },
+  "widgets": [
+    {
+      "kind": "summary",
+      "id": "totals",
+      "items": [
+        { "id": "calls", "label": "Calls", "value": { "op": "count" } },
+        { "id": "input", "label": "Input tokens", "value": { "op": "sum", "field": "tokens.input" } },
+        { "id": "cache-read", "label": "Input tokens read from cache", "value": { "op": "sum", "field": "tokens.cache_read" } },
+        { "id": "output", "label": "Output tokens", "value": { "op": "sum", "field": "tokens.output" } },
+        { "id": "reasoning", "label": "Reasoning tokens", "value": { "op": "sum", "field": "tokens.reasoning" } }
+      ]
+    },
+    {
+      "kind": "summary",
+      "id": "tools",
+      "items": [
+        { "id": "web-search", "label": "Calls turning on web search", "value": { "op": "count_where", "field": "tool_declared.kind", "starts": "web_search" } },
+        { "id": "web-search-preview", "label": "Calls turning on web_search_preview", "value": { "op": "count_where", "field": "tool_declared.kind", "starts": "web_search_preview" } },
+        { "id": "searches", "label": "Calls in which OpenAI searched the web", "value": { "op": "count_where", "field": "tool_call.kind", "eq": "web_search_call" } },
+        { "id": "provider-calls", "label": "Calls in which OpenAI ran a tool", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "provider" } },
+        { "id": "program-calls", "label": "Calls in which the program ran a tool", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "program" } },
+        { "id": "unknown-tools", "label": "Calls turning on a tool Ravine does not know", "value": { "op": "count_where", "field": "tool_declared.runs", "eq": "unknown" } }
+      ]
+    },
+    {
+      "kind": "table",
+      "id": "models",
+      "group_by": "model_answered",
+      "order_by": { "column": "output", "dir": "desc" },
+      "columns": [
+        { "id": "model", "label": "Model", "value": { "op": "key" } },
+        { "id": "calls", "label": "Calls", "value": { "op": "count" } },
+        { "id": "input", "label": "Input", "value": { "op": "sum", "field": "tokens.input" } },
+        { "id": "cache-read", "label": "From cache", "value": { "op": "sum", "field": "tokens.cache_read" } },
+        { "id": "output", "label": "Output", "value": { "op": "sum", "field": "tokens.output" } },
+        { "id": "reasoning", "label": "Reasoning", "value": { "op": "sum", "field": "tokens.reasoning" } },
+        { "id": "provider-calls", "label": "Calls with a tool OpenAI ran", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "provider" } }
+      ]
+    },
+    {
+      "kind": "list",
+      "id": "recent",
+      "limit": 20,
+      "fields": [
+        { "label": "Model", "field": "model_answered" },
+        { "label": "Input", "field": "tokens.input" },
+        { "label": "Output", "field": "tokens.output" },
+        { "label": "Status", "field": "stop" },
+        { "label": "Error", "field": "failure" }
+      ]
+    }
+  ]
+}

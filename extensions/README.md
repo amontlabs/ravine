@@ -1,8 +1,8 @@
 # Extensions shipped with Ravine
 
-Each folder here is one extension Ravine ships, as the plain JSON file `manifest.json`. These files
-use the same manifest as an extension anyone else writes, and you can read each one before you
-enable it. None is enabled until you enable it.
+Each folder here is one extension Ravine ships, as the plain JSON file `manifest.json` and the files
+it names beside it. These files use the same manifest as an extension anyone else writes, and you
+can read each one before you enable it. None is enabled until you enable it.
 
 | Folder | Hosts allowed | Hosts read by default | Secret template |
 |---|---|---|---|
@@ -20,14 +20,62 @@ GitHub's template names no known beginning, since its tokens begin in several wa
 `github_pat_`, `ghs_`). PyPI's token goes to `pypi.org` and to `upload.pypi.org`, where
 `twine upload` sends packages.
 
+## The model providers
+
+Anthropic, OpenAI and Google also ship how Ravine reads their model calls, a rule for each tool the
+provider runs on the web, and a panel of their calls for the Traffic screen:
+
+| Folder | Reading maps | Rules | Panels |
+|---|---|---|---|
+| `anthropic` | `messages.rvn` | allow `web_search_…`, hold `web_fetch_…` | `traffic.json` |
+| `openai` | `responses.rvn`, `chat.rvn` | allow `web_search…` on `api.openai.com` and on `chatgpt.com`, allow `search_model` on `api.openai.com` | `responses-traffic.json`, `chat-traffic.json` |
+| `google` | `gemini.rvn` | allow `googleSearch`, `googleSearchRetrieval` and their snake-case names, hold `urlContext` and `url_context` | `traffic.json` |
+
+A reading map (`.rvn`) says which keys of a provider's JSON Ravine reads and which facts it writes
+into the record, such as `tool_declared index=0 runs=provider kind=web_fetch_20250910
+name=web_fetch` for a request that turns on Anthropic's web fetch. Nothing in it runs: the engine
+compiles it when it loads it and refuses one that could loop or read out of bounds. Its language
+is written up in `engine/src/helper/decoders/rmap/README.md`. These four files are the only copy:
+the engine's decoders embed them from here.
+
+A rule matches the kind a reading map gives a declared tool. Anthropic writes a version after the
+name, so its rules match the beginning (`web_fetch_` for `web_fetch_20250910`); OpenAI's
+`web_search`, `web_search_preview` and Chat Completions' `web_search_options` all begin with
+`web_search`, and a model that searches the web, such as `gpt-4o-search-preview`, is the kind
+`search_model`; Google names a tool by its key and puts no version after it, so its rules match the
+whole key (`urlContext`, never `urlContextual`). No rule matches a tool of the program, whatever
+name the program gives it: the engine's tests read requests with each map and check which rules
+apply to each tool. A request that turns on web fetch, or Google's URL context, is held until you
+answer the rule's question:
+
+```text
+Let Anthropic fetch web pages for this call? The request turns on web_fetch, which reads any
+address from Anthropic's servers, outside the hosts this computer allows.
+```
+
+OpenAI has no tool of its own for fetching a page apart from its web search, so its extension
+holds nothing.
+
+A panel (`.json`) is what the Traffic screen shows of these calls, worked out by the engine from
+the record, so the app and the `ravine` command show the same numbers. Each keeps the calls of its
+format (`"from": { "format": "anthropic-messages" }`) and shows the calls and their tokens, how
+many calls turned on each web tool, by the kind the reading map gave it and never by the name the
+program chose, how many had a tool the provider or the program ran, a table by model and the last
+calls. Its language is written up in `engine/src/panels/spec.zig`.
+
 These extensions are data only: Ravine reads them directly and makes no computer for them. The
 engine embeds these files when it is built (`engine/src/extensions/registry.zig`), and the app
-reads the same files to fill its forms (`app/Sources/RavineAppCore/ExtensionPresets.swift`).
+reads the same manifests to fill its forms (`app/Sources/RavineAppCore/ExtensionPresets.swift`).
+Both read the cases of `engine/src/extensions/parity_corpus.json` and must refuse each one for the
+same reason, at the same place, or show every grant it brings in the same words, line for line.
 
 Built so far: reading and refusing manifests, the grants they show, importing, and the plan of
-what enabling would change, in the engine; reading the same files and filling the Add Host and
-Add Secret forms, in the app's model. Not built yet: a `ravine extensions` command, the app's
-screens for them, and applying a plan to a computer.
+what enabling would change, in the engine; compiling the shipped reading maps and showing the
+shipped panels over the record, in the engine's tests; reading the same manifests and filling the
+Add Host and Add Secret forms, in the app's model. Not built yet: a `ravine extensions` command,
+the app's screens for them, applying a plan to a computer, the boundary holding a request by an
+extension's rule, and the boundary reading traffic with the shipped maps in place of its own
+decoders.
 
 ## The manifest
 
@@ -39,7 +87,7 @@ screens for them, and applying a plan to a computer.
   "kind": "declarative",
   "id": "anthropic",
   "name": "Anthropic",
-  "about": "The Anthropic API: its host and an API key template.",
+  "about": "The Anthropic API: its host, an API key template, the reading map of its Messages calls, a rule for each of its web tools and a Traffic panel.",
   "presets": {
     "hosts": ["api.anthropic.com"],
     "read": ["api.anthropic.com"],
@@ -53,9 +101,21 @@ screens for them, and applying a plan to a computer.
       }
     ]
   },
-  "rules": [],
-  "decoders": [],
-  "panels": [],
+  "rules": [
+    {
+      "id": "allow-anthropic-web-search",
+      "when": { "host": "api.anthropic.com", "fact": "tool_declared", "kind": { "versioned_prefix": "web_search_" } },
+      "action": "allow"
+    },
+    {
+      "id": "hold-anthropic-web-fetch",
+      "when": { "host": "api.anthropic.com", "fact": "tool_declared", "kind": { "versioned_prefix": "web_fetch_" } },
+      "action": "hold",
+      "ask": "Let Anthropic fetch web pages for this call? The request turns on web_fetch, which reads any address from Anthropic's servers, outside the hosts this computer allows."
+    }
+  ],
+  "decoders": ["messages.rvn"],
+  "panels": ["traffic.json"],
   "tools": []
 }
 ```

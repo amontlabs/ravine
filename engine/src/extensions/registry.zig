@@ -15,15 +15,48 @@ const Manifest = manifest.Manifest;
 /// The most extensions a registry holds, shipped and imported together.
 pub const max_extensions = 32;
 
+/// A file beside a shipped manifest that the manifest names: a reading map (`.rvn`) or a panel
+/// (`.json`), as `extensions/<id>/<name>` holds it. The build embeds the one file in the
+/// repository: the decoders read the same bytes (`decoders.rmap.providers`).
+pub const File = struct { name: []const u8, bytes: []const u8 };
+
+pub const Shipped = struct {
+    id: []const u8,
+    bytes: []const u8,
+    files: []const File = &.{},
+};
+
 /// The extensions Ravine ships, as the files of `extensions/` in the repository hold them.
-pub const shipped = [_]struct { id: []const u8, bytes: []const u8 }{
-    .{ .id = "anthropic", .bytes = @embedFile("shipped_anthropic") },
-    .{ .id = "openai", .bytes = @embedFile("shipped_openai") },
-    .{ .id = "google", .bytes = @embedFile("shipped_google") },
+pub const shipped = [_]Shipped{
+    .{ .id = "anthropic", .bytes = @embedFile("shipped_anthropic"), .files = &.{
+        .{ .name = "messages.rvn", .bytes = @embedFile("map_anthropic_messages") },
+        .{ .name = "traffic.json", .bytes = @embedFile("panel_anthropic_traffic") },
+    } },
+    .{ .id = "openai", .bytes = @embedFile("shipped_openai"), .files = &.{
+        .{ .name = "responses.rvn", .bytes = @embedFile("map_openai_responses") },
+        .{ .name = "chat.rvn", .bytes = @embedFile("map_openai_chat") },
+        .{ .name = "responses-traffic.json", .bytes = @embedFile("panel_openai_responses_traffic") },
+        .{ .name = "chat-traffic.json", .bytes = @embedFile("panel_openai_chat_traffic") },
+    } },
+    .{ .id = "google", .bytes = @embedFile("shipped_google"), .files = &.{
+        .{ .name = "gemini.rvn", .bytes = @embedFile("map_gemini") },
+        .{ .name = "traffic.json", .bytes = @embedFile("panel_google_traffic") },
+    } },
     .{ .id = "github", .bytes = @embedFile("shipped_github") },
     .{ .id = "npm", .bytes = @embedFile("shipped_npm") },
     .{ .id = "pypi", .bytes = @embedFile("shipped_pypi") },
 };
+
+/// The bytes of the file `name` beside the shipped manifest of `id`, or null when it ships none.
+pub fn shippedFile(id: []const u8, name: []const u8) ?[]const u8 {
+    for (shipped) |s| {
+        if (!std.mem.eql(u8, s.id, id)) continue;
+        for (s.files) |f| {
+            if (std.mem.eql(u8, f.name, name)) return f.bytes;
+        }
+    }
+    return null;
+}
 
 pub const Origin = enum { shipped, imported };
 

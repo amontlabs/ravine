@@ -21,7 +21,10 @@
 //! - `where` is the screen that shows it: `traffic`, `computer` or `overview`.
 //! - `rows` says what one row is: `calls` (the default), each model call joined from the lines of
 //!   the record that tell of it, or `lines`, each line of the record (`eval.zig`).
-//! - `from` keeps the rows whose fields hold the values it gives, every one of them.
+//! - `from` keeps the rows whose fields hold the values it gives, every one of them. Its
+//!   `format` is the name of the reading map that read a call, as its `reading` line names it
+//!   (`anthropic-messages`, `openai-responses`, `openai-chat`, `gemini`): 1 to 64 bytes of
+//!   `a-z A-Z 0-9 - _ . :`.
 //! - `lookups` are tables of values by a key, such as a price per model: each table maps a key to
 //!   an object of the same columns, numbers or strings.
 //! - A widget is a `summary` of values, a `table` of rows grouped by a field, or a `list` of the
@@ -35,7 +38,7 @@
 //! | `sum` | `field`, and `mul_lookup` `{table, key, column}` | the sum of a number field, each times the column the row's `key` field finds; a row it finds nothing for is left out and counted |
 //! | `last` | `field` | the field of the last row that holds it |
 //! | `ratio` | `num`, `den` | the sum of one field over the sum of another; nothing when that is 0 |
-//! | `count_where` | `field`, `eq` | how many rows hold that value |
+//! | `count_where` | `field`, and `eq` or `starts` | how many rows hold that value, or a string that begins with `starts`; a call holds a value of a fact a call gives several times, such as each tool it declares, when any of its lines gave it, and of any other field when its last line did (`eval.zig`) |
 //! | `key` | | the group's value of `group_by` (a table's column only) |
 //! | `lookup` | `table`, `key`, `column` | the column the last row's `key` field finds |
 //!
@@ -90,6 +93,11 @@ pub const Error = error{
     BadWhere,
     /// `rows` is not `calls` or `lines`.
     BadRows,
+    /// `from.format` that is not a reading map's name: 1 to 64 bytes of `a-z A-Z 0-9 - _ . :`.
+    BadFormat,
+    /// A `count_where` that gives both `eq` and `starts`, or neither, or a `starts` that is no
+    /// string or is empty.
+    BadMatch,
     /// A field's path that is not 1 to 4 segments of `a-z 0-9 _ -`, joined by `.`, in 64 bytes.
     BadPath,
     /// More fields named than `fields_max`.
@@ -238,9 +246,24 @@ pub const Value = struct {
     den: Field = 0,
     /// What `count_where` compares with.
     eq: Scalar = .null,
+    /// `count_where` holds for a string that begins with `eq`, rather than one equal to it.
+    starts: bool = false,
     /// What `lookup` finds, and what `sum` multiplies by.
     find: ?Find = null,
 };
+
+/// Whether `count_where`'s value `v` holds for `s`.
+pub fn matches(v: *const Value, s: *const Scalar) bool {
+    if (!v.starts) return s.eql(&v.eq);
+    const prefix = switch (v.eq) {
+        .str => |*p| p,
+        .null, .num, .bool => return false,
+    };
+    return switch (s.*) {
+        .str => |*t| std.mem.startsWith(u8, t.slice(), prefix.slice()),
+        .null, .num, .bool => false,
+    };
+}
 
 pub const Item = struct {
     id: Str = .{},
@@ -407,6 +430,18 @@ pub fn scalarOf(v: J) Error!Scalar {
     };
 }
 
+/// Checks a `from.format`: the name of a reading map, as its `reading` line writes it.
+fn formatOf(v: J) Error!void {
+    const s = switch (v) {
+        .string => |s| s,
+        .null, .bool, .integer, .float, .number_string, .array, .object => return error.BadFormat,
+    };
+    if (s.len == 0 or s.len > str_max) return error.BadFormat;
+    for (s) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.' and c != ':') return error.BadFormat;
+    }
+}
+
 fn limitOf(v: ?J, default: u16, max: u16) Error!u16 {
     const j = v orelse return default;
     const n = switch (j) {
@@ -493,9 +528,20 @@ const Parser = struct {
                 out.den = try ps.fieldOf(try need(o, "den"));
             },
             .count_where => {
-                try only(o, &.{ "op", "field", "eq" });
+                try only(o, &.{ "op", "field", "eq", "starts" });
                 out.field = try ps.fieldOf(try need(o, "field"));
-                out.eq = try scalarOf(try need(o, "eq"));
+                const eq = o.get("eq");
+                const starts = o.get("starts");
+                if ((eq == null) == (starts == null)) return error.BadMatch;
+                if (starts) |st| {
+                    const text = switch (st) {
+                        .string => |t| t,
+                        .null, .bool, .integer, .float, .number_string, .array, .object => return error.BadMatch,
+                    };
+                    if (text.len == 0) return error.BadMatch;
+                    out.eq = .{ .str = try shownStr(text) };
+                    out.starts = true;
+                } else out.eq = try scalarOf(eq.?);
             },
             .lookup => {
                 try only(o, &.{ "op", "table", "key", "column" });
@@ -621,6 +667,7 @@ const Parser = struct {
             if (fo.count() > from_max) return error.TooManyFilters;
             var it = fo.iterator();
             while (it.next()) |kv| {
+                if (std.mem.eql(u8, kv.key_ptr.*, "format")) try formatOf(kv.value_ptr.*);
                 p.from[p.n_from] = .{ .field = try ps.fieldOf(.{ .string = kv.key_ptr.* }), .eq = try scalarOf(kv.value_ptr.*) };
                 p.n_from += 1;
             }

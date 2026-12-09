@@ -21,11 +21,33 @@
 //! - `lines`: each line of the record;
 //! - `calls`: each model call, joined from its lines of kind `model_call` and `tool_call` (one
 //!   connection's `id` and `request`, on one computer). A field of a call is the last value its
-//!   lines gave it, as `facts.zig` says the record keeps a fact given twice. Its `kind` is
-//!   `model_call`, and its `host` is the one the connection's `host_reached` line names. At most
-//!   `calls_open_max` calls are open at once: past that, the one written to longest ago is folded
-//!   and its later lines, if any, make a call of their own, which the output counts
+//!   lines gave it, as `facts.zig` says the record keeps a fact given twice. A fact a call gives
+//!   several times (`tool_declared`, `tool_call`) is the one exception for
+//!   `count_where`: the call holds a value of it when any of its lines gave it, and counts once,
+//!   so a call that declares two tools the provider runs is one call that does. Its `kind` is
+//!   `model_call`, its `host` is the one the
+//!   connection's `host_reached` line names, and its `format` is the one a line of the call names,
+//!   else the reading map's name the boundary's `request` line gave the call (`anthropic-messages`,
+//!   `openai-responses`, `openai-chat`, `gemini`); these three are the call's own, and
+//!   `count_where` counts a call once for them. Only a line with a `fact` opens a call: a `request`
+//!   line, or a line of what the boundary did not read (`not_read`) or of a reply's header, joins
+//!   the call when it is open and makes none, so a request whose map read nothing of it is no
+//!   model call. The `requests_max` routed requests used last are kept, so a call folded early
+//!   and opened again by its later lines still has its format. A connection's `ended` line
+//!   begins it: calls still open under its id are an earlier connection's, as when the helper
+//!   starts again and numbers its connections from 1, and are folded first. At most
+//!   `calls_open_max` calls are open at once: past that, the one written to longest ago is
+//!   folded and its later lines, if any, make a call of their own, which the output counts
 //!   (`calls_split`). The rest are folded at `finish`, in the order they began.
+//!
+//! The host of a connection is kept from its `host_reached` line until the connection is
+//! `closed`, for the calls whose lines come after. Of `conns_max` connections kept, the ones
+//! that carry no call are forgotten first when another comes: closed, passed unread, refused,
+//! or with no host; then the one whose line, or whose call's line, came longest ago. A connection
+//! not kept whose first line already ends it (a refused datagram, a `closed` line whose opening
+//! line was not read) takes no place: it gives its host to its calls under way, and pushes out no
+//! open connection. A line that says a kept connection is open opens it again, as when the
+//! helper starts again and numbers its connections from 1.
 //!
 //! A line that is not a JSON object with no member twice, or that is longer than `line_max`, is
 //! counted as skipped and read no further. Nothing grows with what is read: every table has a
@@ -48,6 +70,8 @@ pub const line_max = 64 << 10;
 pub const scratch_size = 512 << 10;
 pub const calls_open_max = 64;
 pub const conns_max = 256;
+/// Requests the boundary routed to a reading map, kept for the format and host of their calls.
+pub const requests_max = 256;
 /// Calls folded lately, kept to tell a call whose lines came after it was folded.
 pub const folded_max = 256;
 /// The fields of a fact's text, past its name.
@@ -69,6 +93,16 @@ const Acc = struct {
 
 const Row = [spec.fields_max]Scalar;
 
+/// The most values a widget holds: a summary's items or a table's columns.
+const items_all = @max(spec.items_max, spec.columns_max);
+/// For each widget's `count_where` value of a fact a call gives several times, whether a line of
+/// one call gave its field the value.
+const Hits = [spec.widgets_max][items_all]bool;
+
+/// The facts a call gives several times, one line each: the fields of these are counted by
+/// `count_where` when any line of the call holds the value, not only its last.
+const repeated_facts = [_][]const u8{ "tool_declared.", "tool_call." };
+
 const CallKey = struct {
     computer: Str = .{},
     id: i64 = 0,
@@ -79,9 +113,22 @@ const CallKey = struct {
     }
 };
 
+/// A request the boundary routed to a reading map: the call it begins, its format and its host.
+const Routed = struct {
+    key: CallKey,
+    format: Scalar,
+    host: Scalar,
+    /// When its request line, or a line of its call, came last, to forget the oldest first.
+    seen: u64,
+};
+
+/// The `request` of a folded call whose connection began again: no line names it.
+const request_gone = std.math.minInt(i64);
+
 const Call = struct {
     key: CallKey,
     row: Row,
+    hits: Hits,
     touched: u64,
     opened: u64,
 };
@@ -90,7 +137,25 @@ const Conn = struct {
     computer: Str,
     id: i64,
     host: Scalar,
+    /// The connection carries no call now: closed, passed unread, refused, or with no host.
+    done: bool,
+    /// When its line came last, to forget the oldest first.
+    seen: u64,
 };
+
+/// Whether a connection's line says it carries no more calls: its `way` is one that ends it, or
+/// it names no host.
+fn connDone(way: ?[]const u8, host: Scalar) bool {
+    if (way) |w| {
+        for ([_][]const u8{ "closed", "passed", "refused" }) |end| {
+            if (std.mem.eql(u8, w, end)) return true;
+        }
+    }
+    return switch (host) {
+        .str => |*s| s.len == 0,
+        .null, .num, .bool => true,
+    };
+}
 
 const Groups = struct {
     keys: [spec.groups_max]Scalar,
@@ -320,13 +385,18 @@ pub const Evaluator = struct {
     tick: u64,
     conns: [conns_max]Conn,
     n_conns: u16,
-    conn_next: u16,
+    conn_tick: u64,
     folded: [folded_max]CallKey,
     n_folded: u16,
     folded_next: u16,
-    /// The panel's fields named `kind` and `host`, which a call sets itself.
+    routed: [requests_max]Routed,
+    n_routed: u16,
+    /// The panel's fields named `kind`, `host` and `format`, which a call sets itself.
     kind_field: ?Field,
     host_field: ?Field,
+    format_field: ?Field,
+    /// The panel's fields of a fact a call gives several times (`repeated_facts`).
+    repeated: [spec.fields_max]bool,
     state: [spec.widgets_max]State,
     scratch: [scratch_size]u8,
 
@@ -341,14 +411,20 @@ pub const Evaluator = struct {
         ev.n_calls = 0;
         ev.tick = 0;
         ev.n_conns = 0;
-        ev.conn_next = 0;
+        ev.conn_tick = 0;
         ev.n_folded = 0;
         ev.folded_next = 0;
+        ev.n_routed = 0;
         ev.kind_field = null;
         ev.host_field = null;
+        ev.format_field = null;
         for (panel.fields[0..panel.n_fields], 0..) |*f, i| {
             if (std.mem.eql(u8, f.slice(), "kind")) ev.kind_field = @intCast(i);
             if (std.mem.eql(u8, f.slice(), "host")) ev.host_field = @intCast(i);
+            if (std.mem.eql(u8, f.slice(), "format")) ev.format_field = @intCast(i);
+            ev.repeated[i] = for (repeated_facts) |prefix| {
+                if (std.mem.startsWith(u8, f.slice(), prefix)) break true;
+            } else false;
         }
         for (panel.widgets[0..panel.n_widgets], 0..) |*w, i| {
             switch (w.kind) {
@@ -394,27 +470,47 @@ pub const Evaluator = struct {
             .lines => {
                 var row: Row = undefined;
                 for (0..ev.panel.n_fields) |f| row[f] = valueAt(o, &fact, ev.panel.field(@intCast(f)));
-                ev.offer(&row);
+                ev.offer(&row, null);
             },
             .calls => {
                 const kind = strField(o, "kind") orelse return;
                 const id = intField(o, "id") orelse return;
                 const computer = Str.of(strField(o, "computer") orelse "");
                 if (std.mem.eql(u8, kind, "host_reached")) {
-                    if (o.get("host")) |h| ev.connection(computer, id, scalarOfJson(h));
+                    if (o.get("host")) |h| ev.connection(computer, id, scalarOfJson(h), strField(o, "way"));
+                    return;
+                }
+                const request = intField(o, "request") orelse return;
+                ev.touchConn(computer, id);
+                // The boundary's line of a request it routed to a reading map names the call's
+                // format; a request no map reads names none. It makes no call of its own.
+                if (std.mem.eql(u8, kind, "request")) {
+                    const f = strField(o, "format") orelse return;
+                    if (f.len == 0) return;
+                    const host: Scalar = if (o.get("host")) |h| scalarOfJson(h) else .null;
+                    ev.route(.{ .computer = computer, .id = id, .request = request }, .{ .str = Str.of(f) }, host);
                     return;
                 }
                 if (!std.mem.eql(u8, kind, "model_call") and !std.mem.eql(u8, kind, "tool_call")) return;
-                const request = intField(o, "request") orelse return;
-                const call = ev.callOf(.{ .computer = computer, .id = id, .request = request });
+                const key: CallKey = .{ .computer = computer, .id = id, .request = request };
+                const call = if (o.get("fact") != null) ev.callOf(key) else ev.openCall(&key) orelse return;
+                var got: Row = undefined;
                 for (0..ev.panel.n_fields) |f| {
-                    const got = valueAt(o, &fact, ev.panel.field(@intCast(f)));
-                    switch (got) {
+                    got[f] = valueAt(o, &fact, ev.panel.field(@intCast(f)));
+                    switch (got[f]) {
                         .null => {},
-                        .num, .str, .bool => call.row[f] = got,
+                        .num, .str, .bool => call.row[f] = got[f],
                     }
                 }
                 if (ev.kind_field) |k| call.row[k] = .{ .str = Str.of("model_call") };
+                // Any line of the call that gives a fact given several times the value counts.
+                for (ev.panel.widgets[0..ev.panel.n_widgets], 0..) |*w, wi| {
+                    for (w.items[0..w.n_items], 0..) |*item, i| {
+                        const val = &item.value;
+                        if (val.op != .count_where or !ev.repeated[val.field]) continue;
+                        if (spec.matches(val, &got[val.field])) call.hits[wi][i] = true;
+                    }
+                }
             },
         }
     }
@@ -430,39 +526,153 @@ pub const Evaluator = struct {
         }
     }
 
-    fn connection(ev: *Evaluator, computer: Str, id: i64, host: Scalar) void {
-        for (ev.conns[0..ev.n_conns]) |*c| {
-            if (c.id == id and c.computer.eql(&computer)) {
-                c.host = host;
-                return;
-            }
+    fn connection(ev: *Evaluator, computer: Str, id: i64, host: Scalar, way: ?[]const u8) void {
+        ev.conn_tick += 1;
+        if (way) |w| if (std.mem.eql(u8, w, "ended")) ev.connectionBegins(&computer, id);
+        const known: ?usize = for (ev.conns[0..ev.n_conns], 0..) |*c, i| {
+            if (c.id == id and c.computer.eql(&computer)) break i;
+        } else null;
+        var named = host;
+        if (known) |i| {
+            const c = &ev.conns[i];
+            // A later line with no host, such as a refusal, keeps the host named before.
+            if (!connDone(null, host)) c.host = host;
+            named = c.host;
+            // The line says what the connection is now: an id used again, as after the helper
+            // starts again, is open again.
+            c.done = connDone(way, c.host);
+            c.seen = ev.conn_tick;
+        } else if (!connDone(way, host)) {
+            const i = ev.connSlot();
+            if (ev.n_conns < conns_max) ev.n_conns += 1;
+            ev.conns[i] = .{ .computer = computer, .id = id, .host = host, .done = false, .seen = ev.conn_tick };
         }
-        ev.conns[ev.conn_next] = .{ .computer = computer, .id = id, .host = host };
-        // A call whose lines came before its connection's takes its host now.
-        if (ev.host_field) |h| for (ev.calls[0..ev.n_calls]) |*c| {
-            if (c.key.id == id and c.key.computer.eql(&computer)) switch (c.row[h]) {
-                .null => c.row[h] = host,
+        // A connection that ends unknown takes no place, which an open one may need; its calls
+        // take its host all the same. A call whose lines came before its connection's takes its
+        // host now.
+        if (connDone(null, named)) return;
+        if (ev.host_field) |h| for (ev.calls[0..ev.n_calls]) |*call| {
+            if (call.key.id == id and call.key.computer.eql(&computer)) switch (call.row[h]) {
+                .null => call.row[h] = named,
                 .num, .str, .bool => {},
             };
         };
-        ev.conn_next = (ev.conn_next + 1) % conns_max;
-        if (ev.n_conns < conns_max) ev.n_conns += 1;
     }
 
+    /// A call's line came on connection `id`: it is in use, and forgotten after idle ones.
+    fn touchConn(ev: *Evaluator, computer: Str, id: i64) void {
+        for (ev.conns[0..ev.n_conns]) |*c| {
+            if (c.id == id and c.computer.eql(&computer)) {
+                ev.conn_tick += 1;
+                c.seen = ev.conn_tick;
+                return;
+            }
+        }
+    }
+
+    /// Where a connection not kept yet goes: a free place, else the place of the one seen
+    /// longest ago among those that carry no call, else of the one seen longest ago.
+    fn connSlot(ev: *Evaluator) usize {
+        if (ev.n_conns < conns_max) return ev.n_conns;
+        var victim: usize = 0;
+        for (ev.conns[0..ev.n_conns], 0..) |*c, i| {
+            const v = &ev.conns[victim];
+            const better = if (c.done != v.done) c.done else c.seen < v.seen;
+            if (better) victim = i;
+        }
+        return victim;
+    }
+
+    /// Keeps a routed request's format and host, the one used longest ago forgotten first, and
+    /// gives them to its call if it is open.
+    fn route(ev: *Evaluator, key: CallKey, format: Scalar, host: Scalar) void {
+        ev.tick += 1;
+        const r = for (ev.routed[0..ev.n_routed]) |*r| {
+            if (r.key.eql(&key)) break r;
+        } else blk: {
+            if (ev.n_routed < requests_max) {
+                ev.n_routed += 1;
+                break :blk &ev.routed[ev.n_routed - 1];
+            }
+            var oldest = &ev.routed[0];
+            for (ev.routed[1..]) |*r| {
+                if (r.seen < oldest.seen) oldest = r;
+            }
+            break :blk oldest;
+        };
+        r.* = .{ .key = key, .format = format, .host = host, .seen = ev.tick };
+        for (ev.calls[0..ev.n_calls]) |*c| {
+            if (c.key.eql(&key)) ev.fillCall(c);
+        }
+    }
+
+    fn routedOf(ev: *const Evaluator, key: *const CallKey) ?*const Routed {
+        for (ev.routed[0..ev.n_routed]) |*r| {
+            if (r.key.eql(key)) return r;
+        }
+        return null;
+    }
+
+    /// The host of a call's connection, else the one its routed request named.
     fn hostOf(ev: *const Evaluator, key: *const CallKey) Scalar {
         for (ev.conns[0..ev.n_conns]) |*c| {
             if (c.id == key.id and c.computer.eql(&key.computer)) return c.host;
         }
+        if (ev.routedOf(key)) |r| return r.host;
         return .null;
     }
 
-    fn callOf(ev: *Evaluator, key: CallKey) *Call {
+    /// Gives a call the host and format it has none of yet.
+    fn fillCall(ev: *const Evaluator, c: *Call) void {
+        if (ev.host_field) |h| switch (c.row[h]) {
+            .null => c.row[h] = ev.hostOf(&c.key),
+            .num, .str, .bool => {},
+        };
+        if (ev.format_field) |f| switch (c.row[f]) {
+            .null => if (ev.routedOf(&c.key)) |r| {
+                c.row[f] = r.format;
+            },
+            .num, .str, .bool => {},
+        };
+    }
+
+    /// The call of `key` when it is open, written to now.
+    fn openCall(ev: *Evaluator, key: *const CallKey) ?*Call {
         ev.tick += 1;
         for (ev.calls[0..ev.n_calls]) |*c| {
-            if (c.key.eql(&key)) {
+            if (c.key.eql(key)) {
                 c.touched = ev.tick;
                 return c;
             }
+        }
+        return null;
+    }
+
+    /// Connection `id` begins: the calls still open under its id were an earlier connection's,
+    /// and are folded in the order they began; what is kept of its requests is forgotten, so the
+    /// new connection's calls are neither split from the old ones nor given their format.
+    fn connectionBegins(ev: *Evaluator, computer: *const Str, id: i64) void {
+        while (true) {
+            var first: ?usize = null;
+            for (ev.calls[0..ev.n_calls], 0..) |*c, i| {
+                if (c.key.id != id or !c.key.computer.eql(computer)) continue;
+                if (first == null or c.opened < ev.calls[first.?].opened) first = i;
+            }
+            ev.foldCall(first orelse break);
+        }
+        for (ev.folded[0..ev.n_folded]) |*k| {
+            if (k.id == id and k.computer.eql(computer)) k.request = request_gone;
+        }
+        for (ev.routed[0..ev.n_routed]) |*r| {
+            if (r.key.id == id and r.key.computer.eql(computer)) r.key.request = request_gone;
+        }
+    }
+
+    fn callOf(ev: *Evaluator, key: CallKey) *Call {
+        if (ev.openCall(&key)) |c| return c;
+        // A call opened, or opened again, uses its routed request.
+        for (ev.routed[0..ev.n_routed]) |*r| {
+            if (r.key.eql(&key)) r.seen = ev.tick;
         }
         for (ev.folded[0..ev.n_folded]) |*k| {
             if (k.eql(&key)) {
@@ -481,8 +691,9 @@ pub const Evaluator = struct {
         ev.n_calls += 1;
         c.key = key;
         c.row = @splat(.null);
+        c.hits = @splat(@splat(false));
         // The host is taken now: the connection may be forgotten among many before the call ends.
-        if (ev.host_field) |h| c.row[h] = ev.hostOf(&key);
+        ev.fillCall(c);
         c.touched = ev.tick;
         c.opened = ev.tick;
         return c;
@@ -490,11 +701,8 @@ pub const Evaluator = struct {
 
     fn foldCall(ev: *Evaluator, i: usize) void {
         const c = &ev.calls[i];
-        if (ev.host_field) |h| switch (c.row[h]) {
-            .null => c.row[h] = ev.hostOf(&c.key),
-            .num, .str, .bool => {},
-        };
-        ev.offer(&c.row);
+        ev.fillCall(c);
+        ev.offer(&c.row, &c.hits);
         ev.folded[ev.folded_next] = c.key;
         ev.folded_next = (ev.folded_next + 1) % folded_max;
         if (ev.n_folded < folded_max) ev.n_folded += 1;
@@ -502,8 +710,9 @@ pub const Evaluator = struct {
         ev.calls[i] = ev.calls[ev.n_calls];
     }
 
-    /// A row, kept when it holds every value of `from`.
-    fn offer(ev: *Evaluator, row: *const Row) void {
+    /// A row, kept when it holds every value of `from`. A call's row comes with its `hits`; a
+    /// line's, which is one line, with none.
+    fn offer(ev: *Evaluator, row: *const Row, hits: ?*const Hits) void {
         const p = ev.panel;
         for (p.from[0..p.n_from]) |*f| {
             if (!row[f.field].eql(&f.eq)) return;
@@ -512,7 +721,7 @@ pub const Evaluator = struct {
         for (p.widgets[0..p.n_widgets], 0..) |*w, wi| {
             switch (ev.state[wi]) {
                 .summary => |*accs| {
-                    for (w.items[0..w.n_items], 0..) |*item, i| ev.fold(&accs[i], &item.value, row);
+                    for (w.items[0..w.n_items], 0..) |*item, i| ev.fold(&accs[i], &item.value, row, ev.hitsOf(hits, wi, i));
                 },
                 .table => |*g| {
                     const key = &row[w.group_by];
@@ -529,7 +738,7 @@ pub const Evaluator = struct {
                         break :blk @as(usize, g.n - 1);
                     };
                     if (at) |gi| {
-                        for (w.items[0..w.n_items], 0..) |*item, i| ev.fold(&g.accs[gi][i], &item.value, row);
+                        for (w.items[0..w.n_items], 0..) |*item, i| ev.fold(&g.accs[gi][i], &item.value, row, ev.hitsOf(hits, wi, i));
                     }
                 },
                 .list => |*r| {
@@ -546,11 +755,21 @@ pub const Evaluator = struct {
         return ev.panel.lookups[find.table].find(&row[find.key], find.column);
     }
 
-    fn fold(ev: *const Evaluator, acc: *Acc, v: *const spec.Value, row: *const Row) void {
+    /// Whether a line of a call gave the field of widget `wi`'s value `i` the value it counts;
+    /// null for a line's row, and for a field the call gives once, whose row is counted.
+    fn hitsOf(ev: *const Evaluator, hits: ?*const Hits, wi: usize, i: usize) ?bool {
+        const h = hits orelse return null;
+        const v = &ev.panel.widgets[wi].items[i].value;
+        if (v.op != .count_where or !ev.repeated[v.field]) return null;
+        return h[wi][i];
+    }
+
+    fn fold(ev: *const Evaluator, acc: *Acc, v: *const spec.Value, row: *const Row, hits: ?bool) void {
         switch (v.op) {
             .count => acc.n += 1,
             .count_where => {
-                if (row[v.field].eql(&v.eq)) acc.n += 1;
+                const holds = hits orelse spec.matches(v, &row[v.field]);
+                if (holds) acc.n += 1;
             },
             .last => switch (row[v.field]) {
                 .null => {},

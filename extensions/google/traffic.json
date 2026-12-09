@@ -1,0 +1,59 @@
+{
+  "id": "google-traffic",
+  "title": "Gemini calls",
+  "where": "traffic",
+  "from": { "format": "gemini" },
+  "widgets": [
+    {
+      "kind": "summary",
+      "id": "totals",
+      "items": [
+        { "id": "calls", "label": "Calls", "value": { "op": "count" } },
+        { "id": "input", "label": "Input tokens", "value": { "op": "sum", "field": "tokens.input" } },
+        { "id": "cache-read", "label": "Input tokens read from cache", "value": { "op": "sum", "field": "tokens.cache_read" } },
+        { "id": "output", "label": "Output tokens", "value": { "op": "sum", "field": "tokens.output" } },
+        { "id": "reasoning", "label": "Thinking tokens", "value": { "op": "sum", "field": "tokens.reasoning" } }
+      ]
+    },
+    {
+      "kind": "summary",
+      "id": "tools",
+      "items": [
+        { "id": "google-search", "label": "Calls turning on googleSearch", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "googleSearch" } },
+        { "id": "google-search-snake", "label": "Calls turning on google_search", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "google_search" } },
+        { "id": "search-retrieval", "label": "Calls turning on googleSearchRetrieval", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "googleSearchRetrieval" } },
+        { "id": "search-retrieval-snake", "label": "Calls turning on google_search_retrieval", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "google_search_retrieval" } },
+        { "id": "url-context", "label": "Calls turning on urlContext", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "urlContext" } },
+        { "id": "url-context-snake", "label": "Calls turning on url_context", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "url_context" } },
+        { "id": "program-calls", "label": "Calls in which the program ran a function", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "program" } },
+        { "id": "unknown-tools", "label": "Calls turning on a tool Ravine does not know", "value": { "op": "count_where", "field": "tool_declared.runs", "eq": "unknown" } }
+      ]
+    },
+    {
+      "kind": "table",
+      "id": "models",
+      "group_by": "model_answered",
+      "order_by": { "column": "output", "dir": "desc" },
+      "columns": [
+        { "id": "model", "label": "Model", "value": { "op": "key" } },
+        { "id": "calls", "label": "Calls", "value": { "op": "count" } },
+        { "id": "input", "label": "Input", "value": { "op": "sum", "field": "tokens.input" } },
+        { "id": "cache-read", "label": "From cache", "value": { "op": "sum", "field": "tokens.cache_read" } },
+        { "id": "output", "label": "Output", "value": { "op": "sum", "field": "tokens.output" } },
+        { "id": "reasoning", "label": "Thinking", "value": { "op": "sum", "field": "tokens.reasoning" } }
+      ]
+    },
+    {
+      "kind": "list",
+      "id": "recent",
+      "limit": 20,
+      "fields": [
+        { "label": "Model", "field": "model_answered" },
+        { "label": "Input", "field": "tokens.input" },
+        { "label": "Output", "field": "tokens.output" },
+        { "label": "Finish reason", "field": "stop" },
+        { "label": "Error", "field": "failure" }
+      ]
+    }
+  ]
+}

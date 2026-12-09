@@ -22,12 +22,15 @@ const Expected = struct {
     secret_hosts: []const []const u8,
     places: []const []const u8,
     prefix: []const u8,
+    rules: []const []const u8 = &.{},
+    decoders: []const []const u8 = &.{},
+    panels: []const []const u8 = &.{},
 };
 
 const expected = [_]Expected{
-    .{ .id = "anthropic", .name = "Anthropic", .hosts = &.{"api.anthropic.com"}, .read = &.{"api.anthropic.com"}, .template = "anthropic-api-key", .env_var = "ANTHROPIC_API_KEY", .secret_hosts = &.{"api.anthropic.com"}, .places = &.{ "header:x-api-key", "authorization:Bearer" }, .prefix = "sk-ant-" },
-    .{ .id = "openai", .name = "OpenAI", .hosts = &.{ "api.openai.com", "chatgpt.com" }, .read = &.{ "api.openai.com", "chatgpt.com" }, .template = "openai-api-key", .env_var = "OPENAI_API_KEY", .secret_hosts = &.{"api.openai.com"}, .places = &.{"authorization:Bearer"}, .prefix = "sk-" },
-    .{ .id = "google", .name = "Google Gemini", .hosts = &.{"generativelanguage.googleapis.com"}, .read = &.{"generativelanguage.googleapis.com"}, .template = "google-ai-api-key", .env_var = "GEMINI_API_KEY", .secret_hosts = &.{"generativelanguage.googleapis.com"}, .places = &.{ "header:x-goog-api-key", "query:key" }, .prefix = "AIza" },
+    .{ .id = "anthropic", .name = "Anthropic", .hosts = &.{"api.anthropic.com"}, .read = &.{"api.anthropic.com"}, .template = "anthropic-api-key", .env_var = "ANTHROPIC_API_KEY", .secret_hosts = &.{"api.anthropic.com"}, .places = &.{ "header:x-api-key", "authorization:Bearer" }, .prefix = "sk-ant-", .rules = &.{ "allow-anthropic-web-search", "hold-anthropic-web-fetch" }, .decoders = &.{"messages.rvn"}, .panels = &.{"traffic.json"} },
+    .{ .id = "openai", .name = "OpenAI", .hosts = &.{ "api.openai.com", "chatgpt.com" }, .read = &.{ "api.openai.com", "chatgpt.com" }, .template = "openai-api-key", .env_var = "OPENAI_API_KEY", .secret_hosts = &.{"api.openai.com"}, .places = &.{"authorization:Bearer"}, .prefix = "sk-", .rules = &.{ "allow-openai-web-search", "allow-openai-search-model", "allow-chatgpt-web-search" }, .decoders = &.{ "responses.rvn", "chat.rvn" }, .panels = &.{ "responses-traffic.json", "chat-traffic.json" } },
+    .{ .id = "google", .name = "Google Gemini", .hosts = &.{"generativelanguage.googleapis.com"}, .read = &.{"generativelanguage.googleapis.com"}, .template = "google-ai-api-key", .env_var = "GEMINI_API_KEY", .secret_hosts = &.{"generativelanguage.googleapis.com"}, .places = &.{ "header:x-goog-api-key", "query:key" }, .prefix = "AIza", .rules = &.{ "allow-google-search", "allow-google-search-snake-case", "allow-google-search-retrieval", "allow-google-search-retrieval-snake-case", "hold-google-url-context", "hold-google-url-context-snake-case" }, .decoders = &.{"gemini.rvn"}, .panels = &.{"traffic.json"} },
     .{ .id = "github", .name = "GitHub", .hosts = &.{ "github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com" }, .read = &.{"api.github.com"}, .template = "github-token", .env_var = "GITHUB_TOKEN", .secret_hosts = &.{ "api.github.com", "github.com" }, .places = &.{ "authorization:Bearer", "basic-password" }, .prefix = "" },
     .{ .id = "npm", .name = "npm", .hosts = &.{"registry.npmjs.org"}, .read = &.{}, .template = "npm-token", .env_var = "NPM_TOKEN", .secret_hosts = &.{"registry.npmjs.org"}, .places = &.{"authorization:Bearer"}, .prefix = "npm_" },
     .{ .id = "pypi", .name = "PyPI", .hosts = &.{ "pypi.org", "upload.pypi.org", "files.pythonhosted.org" }, .read = &.{}, .template = "pypi-token", .env_var = "PYPI_TOKEN", .secret_hosts = &.{ "pypi.org", "upload.pypi.org" }, .places = &.{ "authorization:Bearer", "basic-password" }, .prefix = "pypi-" },
@@ -70,9 +73,11 @@ test "every shipped extension is read, makes no computer, and brings exactly its
         try expectStrings(want.secret_hosts, t.hosts);
         try expectStrings(want.places, t.places);
         try testing.expectEqualStrings(want.prefix, t.known_prefix);
-        try testing.expectEqual(@as(usize, 0), g.rules.len);
-        try testing.expectEqual(@as(usize, 0), g.decoders.len);
-        try testing.expectEqual(@as(usize, 0), g.panels.len);
+        try testing.expectEqual(want.rules.len, g.rules.len);
+        for (want.rules, g.rules) |id, r| try testing.expectEqualStrings(id, r.id);
+        try expectStrings(want.decoders, g.decoders);
+        try testing.expectEqual(want.panels.len, g.panels.len);
+        for (want.panels, g.panels) |name, p| try testing.expectEqualStrings(name, p.name());
         try testing.expectEqual(@as(usize, 0), g.tools.len);
         // The summary as JSON is JSON, and reads back to the same hosts.
         const json = try jsonOf(g);
@@ -96,9 +101,11 @@ test "a shipped extension's grants read the same every time, as text and as JSON
         \\Hosts read: api.anthropic.com
         \\Secret templates:
         \\  anthropic-api-key: ANTHROPIC_API_KEY, sent to api.anthropic.com in header:x-api-key, authorization:Bearer, begins with sk-ant-
-        \\Rules: 0 allow, 0 hold, 0 deny
-        \\Decoders: none
-        \\Panels: none
+        \\Rules: 1 allow, 1 hold, 0 deny
+        \\  allow allow-anthropic-web-search: tool_declared on api.anthropic.com, kind web_search_*
+        \\  hold hold-anthropic-web-fetch: tool_declared on api.anthropic.com, kind web_fetch_*, asks "Let Anthropic fetch web pages for this call? The request turns on web_fetch, which reads any address from Anthropic's servers, outside the hosts this computer allows."
+        \\Decoders: messages.rvn
+        \\Panels: traffic.json
         \\Tools: none
         \\Digest:
         ,
@@ -114,7 +121,7 @@ test "a shipped extension's grants read the same every time, as text and as JSON
         \\{"id":"anthropic","name":"Anthropic","digest":"
         ,
         &hex,
-        \\","kind":"declarative","needs_computer":false,"hosts_to_allow":["api.anthropic.com"],"hosts_to_read":["api.anthropic.com"],"secret_templates":[{"template":"anthropic-api-key","env_var":"ANTHROPIC_API_KEY","hosts":["api.anthropic.com"],"places":["header:x-api-key","authorization:Bearer"],"known_prefix":"sk-ant-"}],"rules":{"allow":0,"hold":0,"deny":0,"list":[]},"decoders":[],"panels":[],"tools":[]}
+        \\","kind":"declarative","needs_computer":false,"hosts_to_allow":["api.anthropic.com"],"hosts_to_read":["api.anthropic.com"],"secret_templates":[{"template":"anthropic-api-key","env_var":"ANTHROPIC_API_KEY","hosts":["api.anthropic.com"],"places":["header:x-api-key","authorization:Bearer"],"known_prefix":"sk-ant-"}],"rules":{"allow":1,"hold":1,"deny":0,"list":[{"id":"allow-anthropic-web-search","action":"allow","host":"api.anthropic.com","fact":"tool_declared","versioned_prefix":"web_search_"},{"id":"hold-anthropic-web-fetch","action":"hold","host":"api.anthropic.com","fact":"tool_declared","versioned_prefix":"web_fetch_","ask":"Let Anthropic fetch web pages for this call? The request turns on web_fetch, which reads any address from Anthropic's servers, outside the hosts this computer allows."}]},"decoders":["messages.rvn"],"panels":["traffic.json"],"tools":[]}
     });
     defer gpa.free(want_json);
     try testing.expectEqualStrings(want_json, json);
@@ -1008,4 +1015,97 @@ test "a store that cannot be written to refuses an id it holds as already import
     const denied = reg.importManifest(acme, null);
     try tmp.dir.setPermissions(io, .fromMode(0o755));
     try testing.expectError(error.AccessDenied, denied);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The corpus the app reads too
+// ---------------------------------------------------------------------------------------------
+
+/// The cases the engine and the app must read alike; `app/Tests/RavineAppTests/
+/// ExtensionPresetsTests.swift` reads the same file.
+const parity_corpus = @embedFile("parity_corpus.json");
+
+fn hexBytes(a: std.mem.Allocator, hex: []const u8) ![]u8 {
+    const out = try a.alloc(u8, hex.len / 2);
+    _ = try std.fmt.hexToBytes(out, hex);
+    return out;
+}
+
+/// The bytes of a case: its manifest, changed as the case says.
+fn caseBytes(a: std.mem.Allocator, base: []const u8, case: std.json.ObjectMap) ![]const u8 {
+    var bytes: []const u8 = base;
+    if (case.get("shipped")) |id| {
+        bytes = for (registry.shipped) |s| {
+            if (std.mem.eql(u8, s.id, id.string)) break s.bytes;
+        } else return error.TestUnexpectedResult;
+    }
+    if (case.get("from")) |from| {
+        const to = if (case.get("to_hex")) |h| try hexBytes(a, h.string) else case.get("to").?.string;
+        const changed = try std.mem.replaceOwned(u8, a, bytes, from.string, to);
+        // Every case changes the manifest it starts from.
+        try testing.expect(!std.mem.eql(u8, changed, bytes));
+        bytes = changed;
+    }
+    if (case.get("prefix_hex")) |h| bytes = try std.mem.concat(a, u8, &.{ try hexBytes(a, h.string), bytes });
+    if (case.get("utf16")) |order| {
+        const wide = try a.alloc(u8, 2 + 2 * bytes.len);
+        const little = std.mem.eql(u8, order.string, "le");
+        wide[0..2].* = if (little) .{ 0xff, 0xfe } else .{ 0xfe, 0xff };
+        for (bytes, 0..) |c, i| {
+            try testing.expect(c < 0x80);
+            wide[2 + 2 * i ..][0..2].* = if (little) .{ c, 0 } else .{ 0, c };
+        }
+        bytes = wide;
+    }
+    return bytes;
+}
+
+/// The app's name for a reason: the engine's error, its first letter in lower case.
+fn sameReason(err: anyerror, reason: []const u8) bool {
+    const name = @errorName(err);
+    return name.len == reason.len and std.ascii.toLower(name[0]) == reason[0] and std.mem.eql(u8, name[1..], reason[1..]);
+}
+
+test "every case of the parity corpus is read as the app reads it" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const corpus = try std.json.parseFromSliceLeaky(std.json.Value, a, parity_corpus, .{});
+    const base = corpus.object.get("base").?.string;
+    const cases = corpus.object.get("cases").?.array.items;
+    try testing.expect(cases.len >= 100);
+    for (cases) |c| {
+        const case = c.object;
+        const name = case.get("name").?.string;
+        errdefer std.debug.print("parity corpus: {s}\n", .{name});
+        const bytes = try caseBytes(a, base, case);
+        var diag: manifest.Diagnostic = .{};
+        if (case.get("refused")) |reason| {
+            const at = if (case.get("at")) |x| x.string else "";
+            if (manifest.parseAndValidate(gpa, bytes, &diag)) |m_ok| {
+                var m = m_ok;
+                m.deinit();
+                return error.TestExpectedError;
+            } else |err| {
+                if (!sameReason(err, reason.string)) {
+                    std.debug.print("refused for {t}, not {s}\n", .{ err, reason.string });
+                    return error.TestUnexpectedResult;
+                }
+                try testing.expectEqualStrings(at, diag.field());
+            }
+        } else {
+            // Every grant it brings, one a line, as the app's preview writes them.
+            var want: std.ArrayList(u8) = .empty;
+            for (case.get("accepted").?.array.items) |l| {
+                try want.appendSlice(a, l.string);
+                try want.append(a, '\n');
+            }
+            var m = try manifest.parseAndValidate(gpa, bytes, &diag);
+            defer m.deinit();
+            var got: std.Io.Writer.Allocating = .init(gpa);
+            defer got.deinit();
+            try m.grants().writeText(&got.writer);
+            try testing.expectEqualStrings(want.items, got.written());
+        }
+    }
 }

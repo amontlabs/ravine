@@ -5,7 +5,8 @@
 //! given once more in `response.completed`. The facts are taken from one place each: an item
 //! from the event that closes it (`response.output_item.done`), and the counts, the model and
 //! the status from the response object. Over a WebSocket the program sends `response.create`
-//! messages, read as requests; `previous_response_id` ties each to the reply before it.
+//! messages, read as requests, and `response.steer` messages, which add input to the response
+//! under way; `previous_response_id` ties each to the reply before it.
 //! Encrypted reasoning is counted in bytes and never passed on.
 
 const std = @import("std");
@@ -336,6 +337,10 @@ pub const RequestKey = enum {
     prompt,
 };
 
+/// The type a WebSocket message names at its root, as a reading map's slot holds it: a type
+/// written twice, or not as a string, is `unclear`.
+const Message = enum { absent, create, steer, other, unclear };
+
 /// A request body, or a `response.create` message sent over a WebSocket. What it asks the
 /// provider for is facts; its input items, the tool results among them and the ids that tie it
 /// to a conversation are the program's account. Each tool it turns on is told with who runs it.
@@ -348,8 +353,12 @@ pub fn Request(comptime Sink: type) type {
         kind: facts.Text(40) = .{},
         id: facts.Text(128) = .{},
         bytes: u64 = 0,
-        /// A WebSocket message of another type than `response.create` is no request.
-        other_message: bool = false,
+        /// A `response.steer` message is read as the program's account, with no count of tools,
+        /// since it turns on none of its own; a tool it names is still told. Another type written
+        /// once and clearly is no request. A body that names no type, or names it twice or not as
+        /// a string, is read as a request with its count of tools: a reader that took
+        /// `response.steer` from it might miss the tools the other reading turns on.
+        message: Message = .absent,
         /// Of the tool being read.
         tool: tools.Tool = .{},
         /// Of the document being read, and of every document so far.
@@ -374,18 +383,23 @@ pub fn Request(comptime Sink: type) type {
                 self.w.reset();
                 self.items = 0;
                 self.declared_now = .{};
-                self.other_message = false;
+                self.message = .absent;
                 self.scratch.clear();
             }
             try self.w.finish();
-            if (self.other_message) return;
-            self.sink.account(.{ .messages = self.items });
-            self.sink.fact(.{ .tools = self.declared_now.total() });
+            switch (self.message) {
+                .other => {},
+                .steer => self.sink.account(.{ .messages = self.items }),
+                .absent, .create, .unclear => {
+                    self.sink.account(.{ .messages = self.items });
+                    self.sink.fact(.{ .tools = self.declared_now.total() });
+                },
+            }
         }
 
         pub fn twice(self: *Self, key: K) void {
             switch (key) {
-                .model, .stream, .reasoning, .effort, .service_tier, .previous_response_id, .conversation, .tools, .input => self.sink.fact(.{ .twice = @tagName(key) }),
+                .model, .stream, .reasoning, .effort, .service_tier, .previous_response_id, .conversation, .tools, .input, .type => self.sink.fact(.{ .twice = @tagName(key) }),
                 else => {},
             }
         }
@@ -476,6 +490,27 @@ pub fn Request(comptime Sink: type) type {
                 if (v.carries()) self.declare(.unknown, "prompt");
                 return;
             }
+            if (nested == 0 and is(full, &.{.type})) {
+                switch (v) {
+                    .string => |piece| if (whole(&self.scratch, piece)) |text| {
+                        self.message = switch (self.message) {
+                            .absent => if (self.scratch.cut)
+                                .other
+                            else if (std.mem.eql(u8, text, "response.create"))
+                                .create
+                            else if (std.mem.eql(u8, text, "response.steer"))
+                                .steer
+                            else
+                                .other,
+                            .create, .steer, .other, .unclear => .unclear,
+                        };
+                        self.scratch.clear();
+                    },
+                    .begin, .number, .bool, .null => self.message = .unclear,
+                    .end => {},
+                }
+                return;
+            }
             switch (v) {
                 .begin => |c| {
                     if (is(p, &.{.input}) and w.indexAt(nested + 1) != null) {
@@ -495,12 +530,7 @@ pub fn Request(comptime Sink: type) type {
                     }
                 },
                 .string => |piece| {
-                    if (nested == 0 and is(p, &.{.type})) {
-                        if (whole(&self.scratch, piece)) |text| {
-                            if (!std.mem.eql(u8, text, "response.create")) self.other_message = true;
-                            self.scratch.clear();
-                        }
-                    } else if (is(p, &.{.model})) {
+                    if (is(p, &.{.model})) {
                         if (whole(&self.scratch, piece)) |text| {
                             self.sink.fact(.{ .model_asked = text });
                             if (self.scratch.cut) self.sink.fact(.{ .cut = "model_asked" });
