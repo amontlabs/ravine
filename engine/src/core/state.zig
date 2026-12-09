@@ -462,8 +462,9 @@ pub const Touch = union(enum) {
     rules: struct { computer: ids.ComputerId, edit: *const api.RuleEdit },
     /// An answer to a line of a computer's ask on its way.
     answer: struct { computer: ids.ComputerId, fingerprint: *const [32]u8, line: u32 },
-    /// An extension's change of a computer under way: one at a time, of every computer.
-    extension: ids.ComputerId,
+    /// An extension's change of a computer under way: one at a time on each computer, and one
+    /// install or enable at a time of every computer, as it holds the parts staged in one place.
+    extension: struct { computer: ids.ComputerId, stages: bool },
 };
 
 pub fn touches(work: *const Work) Touch {
@@ -487,14 +488,17 @@ pub fn touches(work: *const Work) Touch {
         .close_port => |w| .{ .port = .{ .computer = w.computer, .port = w.port } },
         .change_rules => |*w| .{ .rules = .{ .computer = w.change.computer, .edit = &w.change.edit } },
         .answer_ask => |*w| .{ .answer = .{ .computer = w.computer, .fingerprint = &w.fingerprint, .line = w.line } },
-        .apply_extension => |*w| .{ .extension = w.change.computer },
+        .apply_extension => |*w| .{ .extension = .{ .computer = w.change.computer, .stages = switch (w.change.action) {
+            .install, .enable => true,
+            .disable => false,
+        } } },
     };
 }
 
 /// The parts staged for an extension's install or enable (`input.ExtensionPart`): the computer,
 /// the extension and the digest of the manifest they were read from, how many there are to be,
 /// and those staged so far, in order. One at a time, for every computer: the next part 0 starts
-/// it again, and it is kept while the change it was staged for is under way.
+/// it again, and it is kept while the install or enable it was staged for is under way.
 pub const ExtensionStaging = struct {
     computer: ids.ComputerId,
     id: api.ExtensionId,

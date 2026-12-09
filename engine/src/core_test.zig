@@ -3444,6 +3444,63 @@ test "a tool rule added or removed is in force from its call when it can only na
     }
 }
 
+test "an extension's disable under way on one computer holds back changes of that computer alone, and an install or enable under way holds back the others' installs and enables" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const s = try h.register();
+    var n: u64 = 1;
+    var computers: [3]ids.ComputerId = undefined;
+    for (&computers, [_][]const u8{ "a", "b", "c" }) |*c, name| {
+        c.* = (try acceptedOf(try h.call(s, n, try setupCall(name)))).computer.computer;
+        n += 1;
+        try h.driverOk();
+    }
+    const a, const b, const c = computers;
+    // A rule that denies a tool: its disable narrows, so it is retried while A may run.
+    const items = [_]input.ExtensionItem{.{ .rule = try acmeRule("deny-acme-admin", .deny, "api.acme.dev", .{ .equals = try api.ToolKind.init("admin") }) }};
+    for ([_]ids.ComputerId{ a, b }) |on| {
+        try stage(&h, on, &items);
+        _ = try acceptedOf(try activate(&h, s, n, .install, on, items.len));
+        n += 1;
+        try h.driverOk();
+    }
+    // A's disable, its helper never answering.
+    _ = try acceptedOf(try h.call(s, n, try disableCall(a)));
+    n += 1;
+    const stuck = h.lastEffect();
+    try testing.expect(h.state.operations.items[h.state.operations.len - 1].work.apply_extension.narrowing);
+    // A's own changes wait for it.
+    try stage(&h, a, &items);
+    try testing.expectEqualDeep(api.Reply{ .refused = .operation_under_way }, try activate(&h, s, n, .enable, a, items.len));
+    n += 1;
+    // Another computer's install, disable and enable go on.
+    try stage(&h, c, &items);
+    _ = try acceptedOf(try activate(&h, s, n, .install, c, items.len));
+    n += 1;
+    const install_c = h.lastEffect();
+    // While C's install is under way, its staged parts are kept: B's enable waits for it, and
+    // B's disable, which stages nothing, does not.
+    _ = try acceptedOf(try h.call(s, n, try disableCall(b)));
+    n += 1;
+    try h.driverOk();
+    try stage(&h, b, &items);
+    try testing.expectEqualDeep(api.Reply{ .refused = .operation_under_way }, try activate(&h, s, n, .enable, b, items.len));
+    n += 1;
+    try h.finish(install_c, .ok);
+    try stage(&h, b, &items);
+    _ = try acceptedOf(try activate(&h, s, n, .enable, b, items.len));
+    n += 1;
+    try h.driverOk();
+    for ([_]ids.ComputerId{ b, c }) |on| {
+        const at = for (h.state.extensions.constSlice(), 0..) |*row, i| {
+            if (row.computer == on) break i;
+        } else return error.TestUnexpectedResult;
+        try testing.expect(h.state.extensions.items[at].enabled);
+    }
+    try h.finish(stuck, .ok);
+    try h.follow();
+}
+
 test "an extension's install is refused for parts short, a rule id the computer holds, no room, or a change under way, and changes nothing" {
     var h = try Harness.init();
     defer h.deinit();

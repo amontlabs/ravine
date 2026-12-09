@@ -660,7 +660,8 @@ fn pendingSecret(state: *const State, change: SecretChange) struct { conflict: b
 fn pendingOnComputer(state: *const State, computer: ids.ComputerId) bool {
     for (state.operations.constSlice()) |*op| {
         const on = switch (state_mod.touches(&op.work)) {
-            .computer, .network_mode, .restore, .link, .extension => |id| id == computer,
+            .computer, .network_mode, .restore, .link => |id| id == computer,
+            .extension => |e| e.computer == computer,
             .fork => |f| f.fork == computer or f.source == computer,
             .host => |h| h.computer == computer,
             .read => |r| r.computer == computer,
@@ -1536,11 +1537,27 @@ fn extensionRowIndex(state: *const State, computer: ids.ComputerId, id: *const a
     return null;
 }
 
-/// Whether an extension's change is under way, on any computer: one at a time, as the parts of
-/// an install or an enable are staged in one place.
-fn extensionChangeUnderWay(state: *const State) bool {
+/// Whether an install or an enable is under way, on any computer: it holds the parts staged in
+/// the one place they are staged (`stagedOf`), so no other part is staged and no other install
+/// or enable starts until it is done. A disable stages nothing.
+fn stagingInUse(state: *const State) bool {
     for (state.operations.constSlice()) |*op| switch (op.work) {
-        .apply_extension => return true,
+        .apply_extension => |*w| switch (w.change.action) {
+            .install, .enable => return true,
+            .disable => {},
+        },
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+    };
+    return false;
+}
+
+/// Whether an extension's change of `computer` is under way: one at a time on each computer. A
+/// narrowing disable is asked again while its computer may run, and holds back no other
+/// computer.
+fn extensionChangeOn(state: *const State, computer: ids.ComputerId) bool {
+    for (state.operations.constSlice()) |*op| switch (op.work) {
+        .apply_extension => |*w| if (w.change.computer == computer) return true,
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask => {},
         .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
     };
@@ -1567,11 +1584,11 @@ fn stagingNames(s: *const state_mod.ExtensionStaging, computer: ids.ComputerId, 
 
 /// Stages one part of an extension's install or enable. Part 0 starts the staging again; any
 /// other is taken only as the next part of the staging it names, and dropped otherwise, as is
-/// every part while a change is under way, whose parts stay as they were staged, and every part
-/// for a computer the state does not hold.
+/// every part while an install or an enable is under way, whose parts stay as they were staged,
+/// and every part for a computer the state does not hold.
 fn extensionPart(ctx: *Ctx, p: *const input.ExtensionPart) void {
     const state = ctx.state;
-    if (extensionChangeUnderWay(state) or state_mod.indexOf(&state.computers, p.computer) == null) return;
+    if (stagingInUse(state) or state_mod.indexOf(&state.computers, p.computer) == null) return;
     if (p.index == 0) {
         state.extension_staging.len = 0;
         state.extension_staging.appendAssumeCapacity(.{ .computer = p.computer, .id = p.id, .digest = p.digest, .total = p.total, .items = .{} });
@@ -1596,7 +1613,7 @@ fn changeExtension(ctx: *Ctx, a: *const api.SealedExtensionChange, activation: A
     const ci = state_mod.indexOf(&state.computers, a.computer) orelse return refuse(.unknown_computer);
     const c = &state.computers.items[ci];
     if (moves.beingMadeOrDropped(c.state)) return refuse(.operation_under_way);
-    if (extensionChangeUnderWay(state)) return refuse(.operation_under_way);
+    if (stagingInUse(state) or extensionChangeOn(state, a.computer)) return refuse(.operation_under_way);
     const row = extensionRowIndex(state, a.computer, &a.id);
     const action: effects.ExtensionAction = switch (activation) {
         .install => if (row != null) return refuse(.extension_installed) else .install,
@@ -1806,7 +1823,7 @@ fn disableExtension(ctx: *Ctx, a: *const api.ExtensionOnComputer) Error!api.Repl
     const state = ctx.state;
     const ci = state_mod.indexOf(&state.computers, a.computer) orelse return refuse(.unknown_computer);
     if (moves.beingMadeOrDropped(state.computers.items[ci].state)) return refuse(.operation_under_way);
-    if (extensionChangeUnderWay(state)) return refuse(.operation_under_way);
+    if (extensionChangeOn(state, a.computer)) return refuse(.operation_under_way);
     const at = extensionRowIndex(state, a.computer, &a.id) orelse return refuse(.extension_not_installed);
     if (!state.extensions.items[at].enabled) return accept(.unchanged);
     const narrowing = disableNarrows(state, a.computer, &a.id);

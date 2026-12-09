@@ -631,7 +631,7 @@ fn computersOf(touch: Touch) [2]?ids.ComputerId {
         .port => |p| .{ p.computer, null },
         .rules => |r| .{ r.computer, null },
         .answer => |a| .{ a.computer, null },
-        .extension => |id| .{ id, null },
+        .extension => |e| .{ e.computer, null },
         .secret => .{ null, null },
     };
 }
@@ -691,9 +691,10 @@ fn races(a: Touch, b: Touch) bool {
             .answer => |y| return x.computer == y.computer and std.mem.eql(u8, x.fingerprint, y.fingerprint),
             .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .extension => return false,
         },
-        // One extension's change at a time, of every computer: its parts are staged in one place.
-        .extension => switch (b) {
-            .extension => return true,
+        // One extension's change at a time on each computer, and one install or enable at a
+        // time of every computer: its parts are staged in one place.
+        .extension => |x| switch (b) {
+            .extension => |y| return x.computer == y.computer or (x.stages and y.stages),
             .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => return false,
         },
         .computer, .fork, .restore, .link => return false,

@@ -2353,7 +2353,7 @@ fn partsAreStagedInOrder(t: *const Transition, its_case: *bool) ?[]const u8 {
     if (t.out.answer != null or t.out.events != null or t.out.effects.len != 0) return "a staged part was answered, told something or asked a driver for something";
     if (!sameBut(t, &.{ "extension_staging", "last_input" })) return "a staged part changed more than the staging";
     var want = t.before.extension_staging;
-    var kept = !extensionChangeBefore(t.before) and rowOf(&t.before.computers, p.computer) != null;
+    var kept = !stagingBefore(t.before) and rowOf(&t.before.computers, p.computer) != null;
     if (kept and p.index == 0) {
         want.len = 0;
         want.appendAssumeCapacity(.{ .computer = p.computer, .id = p.id, .digest = p.digest, .total = p.total, .items = .{} });
@@ -2571,10 +2571,20 @@ fn extensionRowBefore(before: *const Before, computer: ids.ComputerId, id: *cons
     return null;
 }
 
-/// Whether an extension's change is under way, on any computer: one at a time.
-fn extensionChangeBefore(before: *const Before) bool {
+/// Whether an install or an enable is under way, on any computer: its parts are staged in one
+/// place, so one at a time. A disable stages nothing.
+fn stagingBefore(before: *const Before) bool {
     for (before.operations.constSlice()) |*op| switch (op.work) {
-        .apply_extension => return true,
+        .apply_extension => |*w| if (w.change.action != .disable) return true,
+        else => {},
+    };
+    return false;
+}
+
+/// Whether an extension's change of `computer` is under way: one at a time on each computer.
+fn extensionChangeOnBefore(before: *const Before, computer: ids.ComputerId) bool {
+    for (before.operations.constSlice()) |*op| switch (op.work) {
+        .apply_extension => |*w| if (w.change.computer == computer) return true,
         else => {},
     };
     return false;
@@ -3115,10 +3125,11 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
                 .not_answered => false,
             };
         },
-        // An extension's change of any computer under way, a widening of this one, or a change
-        // under way of a host, a host read or a rule it stages.
+        // An install or an enable of any computer under way, an extension's change of this one,
+        // a widening of this one, or a change under way of a host, a host read or a rule it
+        // stages.
         .extensions_install, .extensions_enable => |*a| {
-            if (beingMadeOrDropped(before, a.computer) or extensionChangeBefore(before) or wideningUnderWay(before, a.computer)) return true;
+            if (beingMadeOrDropped(before, a.computer) or stagingBefore(before) or extensionChangeOnBefore(before, a.computer) or wideningUnderWay(before, a.computer)) return true;
             const staged = stagedForCall(before, a) orelse return false;
             for (staged.items.constSlice()) |*item| switch (item.*) {
                 .rule => |*r| if (ruleEditUnderWay(before, a.computer, &.{ .add = r.* })) return true,
@@ -3127,9 +3138,10 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
             };
             return false;
         },
-        // A disable that widens waits for a widening under way.
+        // An extension's change of this computer under way; a disable that widens waits for a
+        // widening under way.
         .extensions_disable => |*a| {
-            if (beingMadeOrDropped(before, a.computer) or extensionChangeBefore(before)) return true;
+            if (beingMadeOrDropped(before, a.computer) or extensionChangeOnBefore(before, a.computer)) return true;
             const row = extensionRowBefore(before, a.computer, &a.id) orelse return false;
             return row.enabled and !disableNarrowsBefore(before, a.computer, &a.id) and wideningUnderWay(before, a.computer);
         },
