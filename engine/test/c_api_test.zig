@@ -892,7 +892,7 @@ test "a receipt exports from the C interface as the engine renders it" {
     try expectOk(ravine.ravine_buf_free(&out));
 
     try expectOk(ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_JSONL, true, true, no_str, &out));
-    try testing.expect(std.mem.startsWith(u8, bufText(&out), "{\"v\":2,\"kind\":\"receipt\",\"receipt\":2,"));
+    try testing.expect(std.mem.startsWith(u8, bufText(&out), "{\"v\":3,\"kind\":\"receipt\",\"receipt\":2,"));
     try expectOk(ravine.ravine_buf_free(&out));
 
     // The engine writes exports outside its own data.
@@ -931,7 +931,7 @@ test "a receipt exports from the C interface as the engine renders it" {
     var diffs_buf: sys.PathBuf = undefined;
     const diffs = try sys.readFileAlloc(gpa, try sys.pathZ(&diffs_buf, "{s}/diffs.json", .{dest}), 1 << 20);
     defer gpa.free(diffs);
-    try testing.expect(std.mem.startsWith(u8, diffs, "{\"v\":2,\"diffs\":["));
+    try testing.expect(std.mem.startsWith(u8, diffs, "{\"v\":3,\"diffs\":["));
     try expectOk(ravine.ravine_receipts_export(a, second, h.RAVINE_EXPORT_BUNDLE, true, true, str(dest), &out));
     try expectOk(ravine.ravine_buf_free(&out));
     var file_buf: sys.PathBuf = undefined;
@@ -2803,7 +2803,7 @@ fn everyFunction() !void {
         const one = try takeText(lib("ravine_receipts_export_between")(a, main, cp1, cp3, h.RAVINE_EXPORT_JSONL, false, false, no_str, &out), &out);
         defer gpa.free(one);
         var head_buf: [64]u8 = undefined;
-        try testing.expect(std.mem.startsWith(u8, one, try std.fmt.bufPrint(&head_buf, "{{\"v\":2,\"kind\":\"receipt\",\"receipt\":{d},", .{cp3})));
+        try testing.expect(std.mem.startsWith(u8, one, try std.fmt.bufPrint(&head_buf, "{{\"v\":3,\"kind\":\"receipt\",\"receipt\":{d},", .{cp3})));
     }
     // Taken of `main` after the fork, which the fork never had.
     try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("ravine_receipts_get_between")(a, grand, cp3, cp5, &out));

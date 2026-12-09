@@ -69,8 +69,9 @@ const kinds = [_][]const u8{ "tool_call", "model_call", "file_change", "host_rea
 /// the `j`th is taken with the one before as its parent (the first names no parent and the 2nd
 /// none at all, as lines written before they named one), but every 5th, which is a line that
 /// says the computer went back to the `j-2`th from the `j-1`th; the checkpoint after it is taken
-/// with the `j-2`th as its parent. Line `secret_at` holds `secret`.
-fn writeLines(dir: [:0]const u8, computer: u64, first: u64, count: u64, cp_base: u64, segment_size_max: u64, secret_at: ?u64, secret: []const u8) !void {
+/// with the `j-2`th as its parent. Line `secret_at` holds `secret`. The checkpoints' lines are
+/// written as the engine writes them, of `history`.
+fn writeLines(dir: [:0]const u8, history: u128, computer: u64, first: u64, count: u64, cp_base: u64, segment_size_max: u64, secret_at: ?u64, secret: []const u8) !void {
     var scope = try recorder.Scope.open(gpa, dir, computer);
     defer scope.close();
     scope.segment_size_max = segment_size_max;
@@ -90,7 +91,7 @@ fn writeLines(dir: [:0]const u8, computer: u64, first: u64, count: u64, cp_base:
             const parent: Spec.Parent = if (j == 2) .not_written else if (j == 1) .none else if (restore) .{ .id = cp_base + j - 1 } else if (j % 5 == 1) .{ .id = cp_base + j - 3 } else .{ .id = id - 1 };
             var label_buf: [32]u8 = undefined;
             const label: ?[]const u8 = if (n % 3 == 0) null else try std.fmt.bufPrint(&label_buf, "label {d}", .{id});
-            try scope.append(time, "computer_checkpoint", .{ .outside_fact = .recorder }, Spec{ .is = .fact, .kind = "computer_checkpoint", .checkpoint = .{ .id = id, .parent = parent, .taken = !restore, .label = label } });
+            try scope.append(time, "computer_checkpoint", engineSource(&scope, history), Spec{ .is = .fact, .kind = "computer_checkpoint", .checkpoint = .{ .id = id, .parent = parent, .taken = !restore, .label = label } });
         } else if (n % 7 == 0) {
             try scope.append(time, "agent_summary", .{ .inside_report = .probe }, Spec{ .is = .report, .kind = "agent_summary", .text = text });
         } else {
@@ -105,6 +106,12 @@ fn writeLines(dir: [:0]const u8, computer: u64, first: u64, count: u64, cp_base:
 
 /// An engine on a directory of the test, stopped and started again as the test needs, with a
 /// Keychain in memory that it keeps the values of secrets in across its restarts.
+/// The source of a line a test writes past the engine as the engine writes its events' lines:
+/// the scope's last engine event, so that the engine finds the record no further on than itself.
+fn engineSource(scope: *const recorder.Scope, history: u128) recorder.Source {
+    return .{ .engine_event = .{ .seq = scope.last_engine_event, .history = history } };
+}
+
 const Bench = struct {
     tmp: support.TmpDir,
     mock: drivers.MockDriver = .{},
@@ -291,9 +298,9 @@ test "every page of a record the engine hands out is the page a reading of the w
     defer b.deinit();
     // Three computers' records in many segments, and the engine's own.
     var dir_buf: sys.PathBuf = undefined;
-    try writeLines(try b.dir(&dir_buf, 1), 1, 1, 700, 0, 4096, null, "");
-    try writeLines(try b.dir(&dir_buf, 2), 2, 1, 260, 100, 2048, null, "");
-    try writeLines(try b.dir(&dir_buf, 3), 3, 1, 20, 200, 64 << 20, null, "");
+    try writeLines(try b.dir(&dir_buf, 1), b.history, 1, 1, 700, 0, 4096, null, "");
+    try writeLines(try b.dir(&dir_buf, 2), b.history, 2, 1, 260, 100, 2048, null, "");
+    try writeLines(try b.dir(&dir_buf, 3), b.history, 3, 1, 20, 200, 64 << 20, null, "");
     try b.start();
     try expectPagesOfWhole(&b, &.{ 1, 2, 3, 0 }, 1);
     // Started again: what the engine knows of the records it read at its start.
@@ -302,8 +309,8 @@ test "every page of a record the engine hands out is the page a reading of the w
     try expectPagesOfWhole(&b, &.{ 1, 2, 3, 0 }, 2);
     // Lines added while the engine was stopped, in more segments.
     try b.stop();
-    try writeLines(try b.dir(&dir_buf, 1), 1, 701, 300, 0, 4096, null, "");
-    try writeLines(try b.dir(&dir_buf, 3), 3, 21, 40, 200, 1024, null, "");
+    try writeLines(try b.dir(&dir_buf, 1), b.history, 1, 701, 300, 0, 4096, null, "");
+    try writeLines(try b.dir(&dir_buf, 3), b.history, 3, 21, 40, 200, 1024, null, "");
     try b.start();
     try expectPagesOfWhole(&b, &.{ 1, 2, 3, 0 }, 3);
     // Lines the engine writes as it runs: a computer set up, checkpoints taken of it.
@@ -473,8 +480,8 @@ test "checkpoints and receipts the engine hands out are those the whole record s
     try b.make("reads-receipts");
     defer b.deinit();
     var dir_buf: sys.PathBuf = undefined;
-    try writeLines(try b.dir(&dir_buf, 1), 1, 1, 900, 0, 4096, null, "");
-    try writeLines(try b.dir(&dir_buf, 2), 2, 1, 120, 1000, 64 << 20, null, "");
+    try writeLines(try b.dir(&dir_buf, 1), b.history, 1, 1, 900, 0, 4096, null, "");
+    try writeLines(try b.dir(&dir_buf, 2), b.history, 2, 1, 120, 1000, 64 << 20, null, "");
     try b.start();
     try expectCheckpointsAndReceipts(&b, 1);
     try expectCheckpointsAndReceipts(&b, 2);
@@ -482,7 +489,7 @@ test "checkpoints and receipts the engine hands out are those the whole record s
     try expectCheckpointsAndReceipts(&b, 1);
     // Lines added while the engine was stopped, and read after its start.
     try b.stop();
-    try writeLines(try b.dir(&dir_buf, 1), 1, 901, 400, 0, 4096, null, "");
+    try writeLines(try b.dir(&dir_buf, 1), b.history, 1, 901, 400, 0, 4096, null, "");
     try b.start();
     try expectCheckpointsAndReceipts(&b, 1);
     try expectCheckpointsAndReceipts(&b, 2);
@@ -504,7 +511,7 @@ test "a page or a receipt that holds a secret's value is refused, and the others
     try b.stop();
     // Line 400 of 600 holds the value: written past the engine, as a bug would put it there.
     var dir_buf: sys.PathBuf = undefined;
-    try writeLines(try b.dir(&dir_buf, 1), 1, 1, 600, 0, 4096, 400, value);
+    try writeLines(try b.dir(&dir_buf, 1), b.history, 1, 1, 600, 0, 4096, 400, value);
     try b.start();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -563,7 +570,7 @@ test "a checkpoint's label that holds a secret's value is refused by the lists o
             try scope.append(at, "tool_call", .{ .outside_fact = .boundary }, Spec{ .is = .fact, .kind = "tool_call", .text = "a tool was called" });
             const label = if (id == 2) try std.fmt.bufPrint(&label_buf, "deploy {s}", .{value}) else try std.fmt.bufPrint(&label_buf, "label {d}", .{id});
             const parent: Spec.Parent = if (id == 1) .none else .{ .id = id - 1 };
-            try scope.append(at + 1, "computer_checkpoint", .{ .outside_fact = .recorder }, Spec{ .is = .fact, .kind = "computer_checkpoint", .checkpoint = .{ .id = id, .parent = parent, .taken = true, .label = label } });
+            try scope.append(at + 1, "computer_checkpoint", engineSource(&scope, b.history), Spec{ .is = .fact, .kind = "computer_checkpoint", .checkpoint = .{ .id = id, .parent = parent, .taken = true, .label = label } });
         }
         try scope.commit();
     }
@@ -682,7 +689,7 @@ test "a page of a long record, its checkpoints and a receipt cost the engine a f
     defer b.deinit();
     // 20,000 lines in one segment: about 6.5 MiB.
     var dir_buf: sys.PathBuf = undefined;
-    try writeLines(try b.dir(&dir_buf, 1), 1, 1, 20_000, 0, 64 << 20, null, "");
+    try writeLines(try b.dir(&dir_buf, 1), b.history, 1, 1, 20_000, 0, 64 << 20, null, "");
     var counting: Counting = .{ .child = gpa };
     const running = try support.Running.start(counting.allocator(), .{ .data = b.tmp.path(), .driver = b.mock.driver(), .clock_interval_ms = 3_600_000 });
     defer running.stop(counting.allocator()) catch |err| std.debug.print("stop: {t}\n", .{err});
@@ -909,7 +916,7 @@ test "B17a: receipts.get and receipts.export agree on post-restore stretch with 
         var scope = try recorder.Scope.open(gpa, dir, 1);
         defer scope.close();
         var t = (scope.last_time_ns orelse t0) + 1_000_000_000;
-        const rec: recorder.Source = .{ .outside_fact = .recorder };
+        const rec = engineSource(&scope, @backingInt(history));
         const bnd: recorder.Source = .{ .outside_fact = .boundary };
         try scope.append(t, "computer_checkpoint", rec, RawJsonFields{ .raw = "{\"computer_id\":1,\"checkpoint\":101,\"parent\":null,\"taken\":true,\"source_counts\":[{\"count\":1,\"last\":1}]}" });
         t += 1_000_000_000;

@@ -138,8 +138,10 @@ const Fields = struct {
 const checkpoint_every = 200;
 
 /// Writes `lines` lines into the scope at `dir`, a checkpoint every `checkpoint_every`, and
-/// returns how many checkpoints it took.
-fn writeRecord(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64, lines: u64, segment_size_max: ?u64) !u64 {
+/// returns how many checkpoints it took. A checkpoint's line is written as the engine writes it,
+/// of `history`, at the scope's last engine event: the engine finds the record no further on
+/// than itself.
+fn writeRecord(gpa: std.mem.Allocator, dir: [:0]const u8, history: u128, computer: u64, lines: u64, segment_size_max: ?u64) !u64 {
     var scope = try recorder.Scope.open(gpa, dir, computer);
     defer scope.close();
     if (segment_size_max) |m| scope.segment_size_max = m;
@@ -149,7 +151,8 @@ fn writeRecord(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64, lines: 
         const is_cp = n % checkpoint_every == 0;
         if (is_cp) checkpoints += 1;
         const time = t0 + @as(i64, @intCast(n)) * std.time.ns_per_ms;
-        try scope.append(time, if (is_cp) "computer_checkpoint" else "tool_call", .{ .outside_fact = .recorder }, Fields{ .checkpoint = if (is_cp) checkpoints else null, .n = n });
+        const source: recorder.Source = if (is_cp) .{ .engine_event = .{ .seq = scope.last_engine_event, .history = history } } else .{ .outside_fact = .recorder };
+        try scope.append(time, if (is_cp) "computer_checkpoint" else "tool_call", source, Fields{ .checkpoint = if (is_cp) checkpoints else null, .n = n });
         if (n % 4096 == 0) try scope.commit();
     }
     try scope.commit();
@@ -267,7 +270,7 @@ fn benchReads(lines: u64) !void {
     var dir_buf: sys.PathBuf = undefined;
     const dir = try scopeDir(&dir_buf, data, history, 1);
     const write_start = nowNs();
-    const checkpoints = try writeRecord(gpa, dir, 1, lines, null);
+    const checkpoints = try writeRecord(gpa, dir, history, 1, lines, null);
     var size: u64 = 0;
     {
         const names = try sys.listDir(gpa, dir);
@@ -350,7 +353,7 @@ fn benchStartup(scopes: u64) !void {
     var c: u64 = 1;
     while (c <= scopes) : (c += 1) {
         var dir_buf: sys.PathBuf = undefined;
-        _ = try writeRecord(gpa, try scopeDir(&dir_buf, data, history, c), c, per_scope, 64 << 10);
+        _ = try writeRecord(gpa, try scopeDir(&dir_buf, data, history, c), history, c, per_scope, 64 << 10);
     }
     var dir_buf: sys.PathBuf = undefined;
     const last_dir = try scopeDir(&dir_buf, data, history, scopes);
@@ -420,7 +423,7 @@ fn benchSecrets(secrets: u64) !void {
     const history = try newHistory(gpa, data, mock.driver());
     var dir_buf: sys.PathBuf = undefined;
     const lines = 20_000;
-    const checkpoints = try writeRecord(gpa, try scopeDir(&dir_buf, data, history, 1), 1, lines, null);
+    const checkpoints = try writeRecord(gpa, try scopeDir(&dir_buf, data, history, 1), history, 1, lines, null);
     var b: Bench = .{};
     const running = try support.Running.start(b.counting.allocator(), .{ .data = data, .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
     defer running.stop(b.counting.allocator()) catch |err| std.debug.print("stop: {t}\n", .{err});

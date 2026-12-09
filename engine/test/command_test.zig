@@ -769,7 +769,7 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try testing.expectEqual(fork, int(across.get("summary").?.object, "computer"));
     try testing.expectEqual(cp1, int(across.get("summary").?.object, "from"));
     try testing.expectEqual(fork_cp, int(across.get("summary").?.object, "to"));
-    try testing.expect(std.mem.startsWith(u8, try live.text("receipts", "export", &(span ++ [_][]const u8{ "--format", "jsonl" })), "{\"v\":2,"));
+    try testing.expect(std.mem.startsWith(u8, try live.text("receipts", "export", &(span ++ [_][]const u8{ "--format", "jsonl" })), "{\"v\":3,"));
     try live.refused("receipts", "get", &.{ "--computer", num(&b2, fork), "--from", num(&b3, cp3), "--to", num(&b5, fork_cp) }, .unknown_checkpoint);
     try live.refused("receipts", "export", &.{ "--computer", num(&b2, fork), "--from", num(&b3, cp3), "--to", num(&b5, fork_cp) }, .unknown_checkpoint);
 

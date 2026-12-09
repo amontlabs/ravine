@@ -271,6 +271,89 @@ fn digits(s: []const u8) ?u64 {
     return n;
 }
 
+/// Whether the record line `line` was written of an event of the engine, as the app's
+/// `RecordLine` reads its source: an object whose `engine_event` is the event's number, an
+/// integer of a `u64`, with at most a `history` beside it, written as `writeHistory` writes one:
+/// 32 lowercase hex digits. Any other key, an `engine_event` that is no such number, `null` among
+/// them, or a `history` of other text is not the engine.
+pub fn isEngineSource(line: std.json.ObjectMap) bool {
+    const source = switch (line.get("source") orelse return false) {
+        .object => |o| o,
+        .null, .bool, .integer, .float, .number_string, .string, .array => return false,
+    };
+    const is_number = switch (source.get("engine_event") orelse return false) {
+        .integer => |n| n >= 0,
+        .number_string => |s| if (std.fmt.parseInt(u64, s, 10)) |_| true else |_| false,
+        .null, .bool, .float, .string, .array, .object => false,
+    };
+    if (!is_number) return false;
+    var it = source.iterator();
+    while (it.next()) |e| {
+        const key = e.key_ptr.*;
+        if (std.mem.eql(u8, key, "engine_event")) continue;
+        if (!std.mem.eql(u8, key, "history")) return false;
+        const text = switch (e.value_ptr.*) {
+            .string => |s| s,
+            .null, .bool, .integer, .float, .number_string, .array, .object => return false,
+        };
+        if (!isHistoryHex(text)) return false;
+    }
+    return true;
+}
+
+/// Whether `text` is a history id as `writeHistory` writes it: 32 digits of `0-9a-f`.
+fn isHistoryHex(text: []const u8) bool {
+    if (text.len != 32) return false;
+    for (text) |c| {
+        const digit = c >= '0' and c <= '9';
+        const letter = c >= 'a' and c <= 'f';
+        if (!digit and !letter) return false;
+    }
+    return true;
+}
+
+test "a source is the engine's only as the app reads one: an event's number and a history of 32 lowercase hex digits, nothing else" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { source: []const u8, engine: bool };
+    for ([_]Case{
+        .{ .source = "{\"engine_event\":3}", .engine = true },
+        .{ .source = "{\"engine_event\":0,\"history\":\"0123456789abcdef0123456789abcdef\"}", .engine = true },
+        .{ .source = "{\"history\":\"0123456789abcdef0123456789abcdef\",\"engine_event\":7}", .engine = true },
+        .{ .source = "{\"engine_event\":18446744073709551615}", .engine = true },
+        // A history of other text than `writeHistory` writes.
+        .{ .source = "{\"engine_event\":3,\"history\":\"00\"}", .engine = false },
+        .{ .source = "{\"engine_event\":3,\"history\":\"0123456789ABCDEF0123456789abcdef\"}", .engine = false },
+        .{ .source = "{\"engine_event\":3,\"history\":\"0123456789abcdef0123456789abcdeg\"}", .engine = false },
+        .{ .source = "{\"engine_event\":3,\"history\":\"0123456789abcdef0123456789abcdef0\"}", .engine = false },
+        .{ .source = "{\"engine_event\":3,\"history\":7}", .engine = false },
+        .{ .source = "{\"engine_event\":3,\"history\":null}", .engine = false },
+        // A key beside the event's number.
+        .{ .source = "{\"engine_event\":3,\"outside\":\"boundary\"}", .engine = false },
+        .{ .source = "{\"engine_event\":3,\"history\":\"0123456789abcdef0123456789abcdef\",\"x\":1}", .engine = false },
+        // No event's number.
+        .{ .source = "{\"engine_event\":null}", .engine = false },
+        .{ .source = "{\"engine_event\":\"3\"}", .engine = false },
+        .{ .source = "{\"engine_event\":-1}", .engine = false },
+        .{ .source = "{\"engine_event\":1.5}", .engine = false },
+        .{ .source = "{\"engine_event\":18446744073709551616}", .engine = false },
+        .{ .source = "{\"history\":\"0123456789abcdef0123456789abcdef\"}", .engine = false },
+        .{ .source = "{\"outside\":\"recorder\"}", .engine = false },
+        .{ .source = "\"engine\"", .engine = false },
+        .{ .source = "null", .engine = false },
+    }) |case| {
+        const text = try std.fmt.allocPrint(arena, "{{\"is\":\"fact\",\"source\":{s}}}", .{case.source});
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
+        std.testing.expectEqual(case.engine, isEngineSource(v.object)) catch |err| {
+            std.debug.print("source {s}\n", .{case.source});
+            return err;
+        };
+    }
+    // A line with no source at all.
+    try std.testing.expect(!isEngineSource(.empty));
+}
+
 test "a union, a history and a time" {
     const gpa = std.testing.allocator;
     const ev: api.Event = .{ .computer_state = .{ .computer = @fromBackingInt(3), .state = .running } };
