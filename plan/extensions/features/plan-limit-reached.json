@@ -13,5 +13,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Moves plan-limit and overage-transition alerts into the Spend & Budgets extension through provider reading maps, covering both HTTP 429 rejections and HTTP 200 transitions into paid overage while telling you when the window resets."
-  }
+  },
+  "verdict": "take"
 }
