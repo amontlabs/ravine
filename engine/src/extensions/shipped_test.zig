@@ -354,3 +354,173 @@ test "every shipped panel is checked, keeps its own format's calls, and shows wh
     }
     try testing.expectEqual(@as(usize, 4), shown);
 }
+
+/// The kind of each tool a reading map declares of a request, in order.
+const Declared = struct {
+    out: std.ArrayList(u8) = .empty,
+    failed: bool = false,
+
+    pub fn fact(d: *Declared, f: facts.Fact) void {
+        switch (f) {
+            .tool_declared => |t| {
+                d.out.appendSlice(gpa, t.kind) catch {
+                    d.failed = true;
+                };
+                d.out.append(gpa, '\n') catch {
+                    d.failed = true;
+                };
+            },
+            else => {},
+        }
+    }
+
+    pub fn account(_: *Declared, _: facts.Account) void {}
+};
+
+/// Whether `rule` applies to a tool of kind `kind` declared in a request to `host`, as
+/// `manifest.Match` says: the beginning of the kind, or all of it.
+fn ruleHolds(rule: *const manifest.Rule, host: []const u8, kind: []const u8) bool {
+    if (!std.mem.eql(u8, rule.host, host) or !std.mem.eql(u8, rule.fact, "tool_declared")) return false;
+    return switch (rule.match) {
+        .any => true,
+        .versioned_prefix => |p| std.mem.startsWith(u8, kind, p),
+        .equals => |e| std.mem.eql(u8, kind, e),
+    };
+}
+
+/// A request a program writes, and for each tool its extension's reading map declares of it, the
+/// kind and the ids of the rules that apply to it (`-` for none).
+const RuleCase = struct { ext: []const u8, format: []const u8, host: []const u8, request: []const u8, want: []const u8 };
+const rule_cases = [_]RuleCase{
+    .{
+        .ext = "anthropic",
+        .format = "anthropic-messages",
+        .host = "api.anthropic.com",
+        .request =
+        \\{"model":"claude-fable-5-2","max_tokens":1,"tools":[{"type":"web_search_20250305","name":"web_search"},{"type":"web_fetch_20250910","name":"web_fetch"},{"name":"web_search","input_schema":{"type":"object"}},{"type":"bash_20250124","name":"bash"}],"messages":[]}
+        ,
+        .want =
+        \\web_search_20250305 allow-anthropic-web-search
+        \\web_fetch_20250910 hold-anthropic-web-fetch
+        \\ -
+        \\bash_20250124 -
+        \\
+        ,
+    },
+    .{
+        .ext = "openai",
+        .format = "openai-responses",
+        .host = "api.openai.com",
+        .request =
+        \\{"model":"gpt-4o-search-preview","tools":[{"type":"web_search"},{"type":"web_search_preview"},{"type":"web_search_2025_08_26"},{"type":"function","name":"web_search"}],"input":"hi"}
+        ,
+        .want =
+        \\search_model allow-openai-search-model
+        \\web_search allow-openai-web-search
+        \\web_search_preview allow-openai-web-search
+        \\web_search_2025_08_26 allow-openai-web-search
+        \\function -
+        \\
+        ,
+    },
+    .{
+        .ext = "openai",
+        .format = "openai-responses",
+        .host = "chatgpt.com",
+        .request =
+        \\{"model":"gpt-6","tools":[{"type":"web_search"},{"type":"custom","name":"web_search"}],"input":"hi"}
+        ,
+        .want =
+        \\web_search allow-chatgpt-web-search
+        \\custom -
+        \\
+        ,
+    },
+    .{
+        .ext = "openai",
+        .format = "openai-chat",
+        .host = "api.openai.com",
+        .request =
+        \\{"model":"gpt-4o-search-preview","messages":[],"web_search_options":{},"tools":[{"type":"function","function":{"name":"web_search"}}]}
+        ,
+        .want =
+        \\search_model allow-openai-search-model
+        \\web_search_options allow-openai-web-search
+        \\function -
+        \\
+        ,
+    },
+    .{
+        .ext = "google",
+        .format = "gemini",
+        .host = "generativelanguage.googleapis.com",
+        .request =
+        \\{"contents":[],"tools":[{"googleSearch":{}},{"google_search":{}},{"googleSearchRetrieval":{}},{"google_search_retrieval":{}},{"urlContext":{}},{"url_context":{}},{"googleSearchFoo":{}},{"url_contextual":{}},{"functionDeclarations":[{"name":"googleSearch"}]}]}
+        ,
+        .want =
+        \\googleSearch allow-google-search
+        \\google_search allow-google-search-snake-case
+        \\googleSearchRetrieval allow-google-search-retrieval
+        \\google_search_retrieval allow-google-search-retrieval-snake-case
+        \\urlContext hold-google-url-context
+        \\url_context hold-google-url-context-snake-case
+        \\googleSearchFoo -
+        \\url_contextual -
+        \\ -
+        \\
+        ,
+    },
+};
+
+test "every shipped rule applies to the kind its reading map gives the provider's tool, and to no tool of the program" {
+    const maps = try Maps.load();
+    defer gpa.destroy(maps);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var used: std.StringHashMapUnmanaged(void) = .empty;
+    defer used.deinit(gpa);
+    for (rule_cases) |c| {
+        const s = for (registry.shipped) |s| {
+            if (std.mem.eql(u8, s.id, c.ext)) break s;
+        } else return error.TestUnexpectedResult;
+        var m = try manifest.parseAndValidate(gpa, s.bytes, null);
+        defer m.deinit();
+        const p = maps.of(c.format) orelse return error.TestUnexpectedResult;
+        var d: Declared = .{};
+        defer d.out.deinit(gpa);
+        const b = try gpa.create(rmap.Body(Declared));
+        defer gpa.destroy(b);
+        try b.init(p, .request, .json, &d);
+        b.plain(c.request);
+        b.finish();
+        try testing.expect(!d.failed);
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(gpa);
+        var kinds = std.mem.splitScalar(u8, d.out.items, '\n');
+        while (kinds.next()) |kind| {
+            if (kinds.peek() == null) break;
+            try got.appendSlice(gpa, kind);
+            var any = false;
+            for (m.rules) |*rule| {
+                if (!ruleHolds(rule, c.host, kind)) continue;
+                try got.print(gpa, " {s}", .{rule.id});
+                try used.put(gpa, try arena.allocator().dupe(u8, rule.id), {});
+                any = true;
+            }
+            if (!any) try got.appendSlice(gpa, " -");
+            try got.append(gpa, '\n');
+        }
+        try testing.expectEqualStrings(c.want, got.items);
+    }
+    // Every rule a shipped extension brings applies to a tool of some request.
+    for (registry.shipped) |s| {
+        var m = try manifest.parseAndValidate(gpa, s.bytes, null);
+        defer m.deinit();
+        for (m.rules) |*rule| {
+            testing.expect(used.contains(rule.id)) catch |err| {
+                std.debug.print("no request turns on a tool rule {s} applies to\n", .{rule.id});
+                return err;
+            };
+        }
+    }
+}

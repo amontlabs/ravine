@@ -20,12 +20,22 @@
   "rules": [
     {
       "id": "allow-google-search",
-      "when": { "host": "generativelanguage.googleapis.com", "fact": "tool_declared", "kind": { "versioned_prefix": "googleSearch" } },
+      "when": { "host": "generativelanguage.googleapis.com", "fact": "tool_declared", "kind": { "equals": "googleSearch" } },
       "action": "allow"
     },
     {
       "id": "allow-google-search-snake-case",
-      "when": { "host": "generativelanguage.googleapis.com", "fact": "tool_declared", "kind": { "versioned_prefix": "google_search" } },
+      "when": { "host": "generativelanguage.googleapis.com", "fact": "tool_declared", "kind": { "equals": "google_search" } },
+      "action": "allow"
+    },
+    {
+      "id": "allow-google-search-retrieval",
+      "when": { "host": "generativelanguage.googleapis.com", "fact": "tool_declared", "kind": { "equals": "googleSearchRetrieval" } },
+      "action": "allow"
+    },
+    {
+      "id": "allow-google-search-retrieval-snake-case",
+      "when": { "host": "generativelanguage.googleapis.com", "fact": "tool_declared", "kind": { "equals": "google_search_retrieval" } },
       "action": "allow"
     },
     {

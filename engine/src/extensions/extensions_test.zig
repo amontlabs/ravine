@@ -29,8 +29,8 @@ const Expected = struct {
 
 const expected = [_]Expected{
     .{ .id = "anthropic", .name = "Anthropic", .hosts = &.{"api.anthropic.com"}, .read = &.{"api.anthropic.com"}, .template = "anthropic-api-key", .env_var = "ANTHROPIC_API_KEY", .secret_hosts = &.{"api.anthropic.com"}, .places = &.{ "header:x-api-key", "authorization:Bearer" }, .prefix = "sk-ant-", .rules = &.{ "allow-anthropic-web-search", "hold-anthropic-web-fetch" }, .decoders = &.{"messages.rvn"}, .panels = &.{"traffic.json"} },
-    .{ .id = "openai", .name = "OpenAI", .hosts = &.{ "api.openai.com", "chatgpt.com" }, .read = &.{ "api.openai.com", "chatgpt.com" }, .template = "openai-api-key", .env_var = "OPENAI_API_KEY", .secret_hosts = &.{"api.openai.com"}, .places = &.{"authorization:Bearer"}, .prefix = "sk-", .rules = &.{ "allow-openai-web-search", "allow-chatgpt-web-search" }, .decoders = &.{ "responses.rvn", "chat.rvn" }, .panels = &.{ "responses-traffic.json", "chat-traffic.json" } },
-    .{ .id = "google", .name = "Google Gemini", .hosts = &.{"generativelanguage.googleapis.com"}, .read = &.{"generativelanguage.googleapis.com"}, .template = "google-ai-api-key", .env_var = "GEMINI_API_KEY", .secret_hosts = &.{"generativelanguage.googleapis.com"}, .places = &.{ "header:x-goog-api-key", "query:key" }, .prefix = "AIza", .rules = &.{ "allow-google-search", "allow-google-search-snake-case", "hold-google-url-context", "hold-google-url-context-snake-case" }, .decoders = &.{"gemini.rvn"}, .panels = &.{"traffic.json"} },
+    .{ .id = "openai", .name = "OpenAI", .hosts = &.{ "api.openai.com", "chatgpt.com" }, .read = &.{ "api.openai.com", "chatgpt.com" }, .template = "openai-api-key", .env_var = "OPENAI_API_KEY", .secret_hosts = &.{"api.openai.com"}, .places = &.{"authorization:Bearer"}, .prefix = "sk-", .rules = &.{ "allow-openai-web-search", "allow-openai-search-model", "allow-chatgpt-web-search" }, .decoders = &.{ "responses.rvn", "chat.rvn" }, .panels = &.{ "responses-traffic.json", "chat-traffic.json" } },
+    .{ .id = "google", .name = "Google Gemini", .hosts = &.{"generativelanguage.googleapis.com"}, .read = &.{"generativelanguage.googleapis.com"}, .template = "google-ai-api-key", .env_var = "GEMINI_API_KEY", .secret_hosts = &.{"generativelanguage.googleapis.com"}, .places = &.{ "header:x-goog-api-key", "query:key" }, .prefix = "AIza", .rules = &.{ "allow-google-search", "allow-google-search-snake-case", "allow-google-search-retrieval", "allow-google-search-retrieval-snake-case", "hold-google-url-context", "hold-google-url-context-snake-case" }, .decoders = &.{"gemini.rvn"}, .panels = &.{"traffic.json"} },
     .{ .id = "github", .name = "GitHub", .hosts = &.{ "github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com" }, .read = &.{"api.github.com"}, .template = "github-token", .env_var = "GITHUB_TOKEN", .secret_hosts = &.{ "api.github.com", "github.com" }, .places = &.{ "authorization:Bearer", "basic-password" }, .prefix = "" },
     .{ .id = "npm", .name = "npm", .hosts = &.{"registry.npmjs.org"}, .read = &.{}, .template = "npm-token", .env_var = "NPM_TOKEN", .secret_hosts = &.{"registry.npmjs.org"}, .places = &.{"authorization:Bearer"}, .prefix = "npm_" },
     .{ .id = "pypi", .name = "PyPI", .hosts = &.{ "pypi.org", "upload.pypi.org", "files.pythonhosted.org" }, .read = &.{}, .template = "pypi-token", .env_var = "PYPI_TOKEN", .secret_hosts = &.{ "pypi.org", "upload.pypi.org" }, .places = &.{ "authorization:Bearer", "basic-password" }, .prefix = "pypi-" },
@@ -1066,11 +1066,6 @@ fn sameReason(err: anyerror, reason: []const u8) bool {
     return name.len == reason.len and std.ascii.toLower(name[0]) == reason[0] and std.mem.eql(u8, name[1..], reason[1..]);
 }
 
-fn expectNames(want: std.json.Value, got: []const []const u8) !void {
-    try testing.expectEqual(want.array.items.len, got.len);
-    for (want.array.items, got) |w, g| try testing.expectEqualStrings(w.string, g);
-}
-
 test "every case of the parity corpus is read as the app reads it" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -1099,19 +1094,18 @@ test "every case of the parity corpus is read as the app reads it" {
                 try testing.expectEqualStrings(at, diag.field());
             }
         } else {
-            const want = case.get("accepted").?.object;
+            // Every grant it brings, one a line, as the app's preview writes them.
+            var want: std.ArrayList(u8) = .empty;
+            for (case.get("accepted").?.array.items) |l| {
+                try want.appendSlice(a, l.string);
+                try want.append(a, '\n');
+            }
             var m = try manifest.parseAndValidate(gpa, bytes, &diag);
             defer m.deinit();
-            if (want.get("decoders")) |d| try expectNames(d, m.decoders);
-            if (want.get("panels")) |p| {
-                try testing.expectEqual(p.array.items.len, m.panels.len);
-                for (p.array.items, m.panels) |w, g| try testing.expectEqualStrings(w.string, g.name());
-            }
-            if (want.get("rules")) |r| {
-                try testing.expectEqual(r.array.items.len, m.rules.len);
-                for (r.array.items, m.rules) |w, g| try testing.expectEqualStrings(w.string, g.id);
-            }
-            if (want.get("digest")) |d| try testing.expectEqualStrings(d.string, &manifest.digestHex(m.digest));
+            var got: std.Io.Writer.Allocating = .init(gpa);
+            defer got.deinit();
+            try m.grants().writeText(&got.writer);
+            try testing.expectEqualStrings(want.items, got.written());
         }
     }
 }

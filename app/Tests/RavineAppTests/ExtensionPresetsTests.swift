@@ -262,7 +262,8 @@ import Testing
 
     /// The cases the engine reads too (`engine/src/extensions/parity_corpus.json`): each one is
     /// read here as `engine/src/extensions/extensions_test.zig` reads it, and refused for the same
-    /// reason at the same place, or read with the same decoders, panels, rules and digest.
+    /// reason at the same place, or read with every grant the engine's `GrantSummary.writeText`
+    /// writes, line for line.
     @Test func everyCaseOfTheParityCorpusIsReadAsTheEngineReadsIt() throws {
         let url = Self.repository.appendingPathComponent("engine/src/extensions/parity_corpus.json")
         let corpus = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
@@ -281,12 +282,9 @@ import Testing
                     #expect(error == want, "\(name)")
                 }
             } else {
-                let want = try #require(c["accepted"] as? [String: Any])
+                let want = try #require(c["accepted"] as? [String])
                 let manifest = try ExtensionManifest.read(Data(bytes))
-                if let decoders = want["decoders"] as? [String] { #expect(manifest.decoders == decoders, "\(name)") }
-                if let panels = want["panels"] as? [String] { #expect(manifest.panels.map(\.name) == panels, "\(name)") }
-                if let rules = want["rules"] as? [String] { #expect(manifest.rules.map(\.id) == rules, "\(name)") }
-                if let digest = want["digest"] as? String { #expect(manifest.digest == digest, "\(name)") }
+                #expect(ExtensionPresetCatalog.grantPreview(for: manifest).lines == want, "\(name)")
             }
         }
     }
@@ -301,7 +299,7 @@ import Testing
         if let from = c["from"] as? String {
             let to: [UInt8]
             if let hex = c["to_hex"] as? String {
-                to = hexBytes(hex)
+                to = try hexBytes(hex)
             } else {
                 to = Array(try #require(c["to"] as? String).utf8)
             }
@@ -309,7 +307,7 @@ import Testing
             #expect(changed != bytes, "every case changes the manifest it starts from")
             bytes = changed
         }
-        if let prefix = c["prefix_hex"] as? String { bytes = hexBytes(prefix) + bytes }
+        if let prefix = c["prefix_hex"] as? String { bytes = try hexBytes(prefix) + bytes }
         if let order = c["utf16"] as? String {
             var wide: [UInt8] = order == "le" ? [0xff, 0xfe] : [0xfe, 0xff]
             for b in bytes { wide += order == "le" ? [b, 0] : [0, b] }
@@ -334,10 +332,20 @@ import Testing
         return out
     }
 
-    static func hexBytes(_ hex: String) -> [UInt8] {
+    struct BadHex: Error, CustomStringConvertible {
+        let hex: String
+        var description: String { "not an even number of hex digits: \(hex)" }
+    }
+
+    /// The bytes `hex` writes two digits each; a case whose hex is odd or holds anything but hex
+    /// digits fails the test rather than reading as other bytes.
+    static func hexBytes(_ hex: String) throws -> [UInt8] {
         let digits = Array(hex.utf8)
-        return stride(from: 0, to: digits.count, by: 2).map {
-            UInt8(String(decoding: digits[$0..<($0 + 2)], as: UTF8.self), radix: 16) ?? 0
+        guard digits.count % 2 == 0 else { throw BadHex(hex: hex) }
+        return try stride(from: 0, to: digits.count, by: 2).map {
+            let pair = String(decoding: digits[$0..<($0 + 2)], as: UTF8.self)
+            guard pair.allSatisfy(\.isHexDigit), let byte = UInt8(pair, radix: 16) else { throw BadHex(hex: hex) }
+            return byte
         }
     }
 

@@ -28,8 +28,8 @@ provider runs on the web, and a panel of their calls for the Traffic screen:
 | Folder | Reading maps | Rules | Panels |
 |---|---|---|---|
 | `anthropic` | `messages.rvn` | allow `web_search_…`, hold `web_fetch_…` | `traffic.json` |
-| `openai` | `responses.rvn`, `chat.rvn` | allow `web_search…` on `api.openai.com` and on `chatgpt.com` | `responses-traffic.json`, `chat-traffic.json` |
-| `google` | `gemini.rvn` | allow `googleSearch…` and `google_search…`, hold `urlContext` and `url_context` | `traffic.json` |
+| `openai` | `responses.rvn`, `chat.rvn` | allow `web_search…` on `api.openai.com` and on `chatgpt.com`, allow `search_model` on `api.openai.com` | `responses-traffic.json`, `chat-traffic.json` |
+| `google` | `gemini.rvn` | allow `googleSearch`, `googleSearchRetrieval` and their snake-case names, hold `urlContext` and `url_context` | `traffic.json` |
 
 A reading map (`.rvn`) says which keys of a provider's JSON Ravine reads and which facts it writes
 into the record, such as `tool_declared index=0 runs=provider kind=web_fetch_20250910
@@ -41,8 +41,12 @@ the engine's decoders embed them from here.
 A rule matches the kind a reading map gives a declared tool. Anthropic writes a version after the
 name, so its rules match the beginning (`web_fetch_` for `web_fetch_20250910`); OpenAI's
 `web_search`, `web_search_preview` and Chat Completions' `web_search_options` all begin with
-`web_search`; Google names a tool by its key, as `urlContext` or `url_context`. A request that turns
-on web fetch, or Google's URL context, is held until you answer the rule's question:
+`web_search`, and a model that searches the web, such as `gpt-4o-search-preview`, is the kind
+`search_model`; Google names a tool by its key and puts no version after it, so its rules match the
+whole key (`urlContext`, never `urlContextual`). No rule matches a tool of the program, whatever
+name the program gives it: the engine's tests read requests with each map and check which rules
+apply to each tool. A request that turns on web fetch, or Google's URL context, is held until you
+answer the rule's question:
 
 ```text
 Let Anthropic fetch web pages for this call? The request turns on web_fetch, which reads any
@@ -63,7 +67,7 @@ These extensions are data only: Ravine reads them directly and makes no computer
 engine embeds these files when it is built (`engine/src/extensions/registry.zig`), and the app
 reads the same manifests to fill its forms (`app/Sources/RavineAppCore/ExtensionPresets.swift`).
 Both read the cases of `engine/src/extensions/parity_corpus.json` and must refuse each one for the
-same reason, at the same place.
+same reason, at the same place, or show every grant it brings in the same words, line for line.
 
 Built so far: reading and refusing manifests, the grants they show, importing, and the plan of
 what enabling would change, in the engine; compiling the shipped reading maps and showing the
