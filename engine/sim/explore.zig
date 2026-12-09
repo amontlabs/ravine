@@ -343,6 +343,9 @@ pub const Root = enum {
     /// A computer runs and asks on unlisted hosts. A rule denies a host, and its helper holds a
     /// request for your answer: each answer is one move away, and its end two.
     asked,
+    /// A computer is stopped. The search's extension was installed on it and then disabled:
+    /// its remove, which takes its row, is one move away.
+    extension_disabled,
 };
 
 const BuildError = Bench.Error || error{RootNotBuilt};
@@ -478,6 +481,15 @@ fn build(root: Root, b: *Bench) BuildError!void {
             // Its line is shown once its burst's time passed.
             try b.tick(b.state.awake_ns + limits.ask_gather_ns);
             if (b.state.ask_lines.len != 1 or !b.state.ask_times.items[0].shown) return error.RootNotBuilt;
+        },
+        .extension_disabled => {
+            const base = try setUp(b);
+            try b.apply(&extensionPart(base));
+            _ = try accepted(try b.call(.{ .extensions_install = extensionChange(base, 1) }));
+            try b.drive(.ok);
+            _ = try accepted(try b.call(.{ .extensions_disable = .{ .computer = base, .id = text(api.ExtensionId, extension_id) } }));
+            try b.drive(.ok);
+            if (b.state.extensions.len != 1 or b.state.extensions.items[0].enabled or b.state.operations.len != 0) return error.RootNotBuilt;
         },
         .sessions_full => {
             // The search's session is the first of the table. Others fill it.
