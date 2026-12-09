@@ -7,5 +7,6 @@
   "suggest": {
     "verdict": "drop",
     "why": "Superseded by `computers-are-peers`, built `computers-linux-main-on-a-mac`, and taken `engine-on-linux`."
-  }
+  },
+  "verdict": "drop"
 }
