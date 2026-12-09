@@ -1384,6 +1384,12 @@ const Connection = struct {
         // on a slow resolver for it to leave.
         var wake: [2]c.fd_t = .{ -1, -1 };
         if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &wake) != 0) wake = .{ -1, -1 };
+        // Neither end goes with a program the helper starts.
+        for (wake) |fd| if (fd >= 0 and c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) < 0) {
+            for (wake) |other| net.close(other);
+            wake = .{ -1, -1 };
+            break;
+        };
         defer for (wake) |fd| if (fd >= 0) net.close(fd);
         if (wake[0] >= 0) {
             if (!self.registry().attach(&self.entry, upstream_slot, wake[0])) {
@@ -2291,6 +2297,8 @@ const Exchange = struct {
             self.refuseRequest(route, .yes_used);
             return false;
         }
+        // Writing the yes spent waits on the disk: a deny put in force meanwhile still wins.
+        _ = self.deniedNow(fp, null, route, method, .forward) orelse return false;
         return true;
     }
 
@@ -2302,9 +2310,11 @@ const Exchange = struct {
         return self.conn.reopenUpstream();
     }
 
-    /// Writes into `f` what an ask shows of a held request: its method and whole target, with
-    /// every value of a secret of the computer in them written `*`, in any form a reply is
-    /// searched for, before they are cut to what an ask shows.
+    /// Writes into `f` what an ask shows of a held request and what the answers log keeps of it:
+    /// its method, whole target and the path the rules match, with every value of a secret of
+    /// the computer in them written `*`, in any form a reply is searched for, before they are
+    /// cut to what an ask shows. A rule names no secret's value, so the path it matches is the
+    /// same up to the first one.
     fn clearShown(self: *Exchange, f: *hold.Fingerprint, method: []const u8, target: []const u8) error{OutOfMemory}!void {
         const set = self.applied.valuesSet() orelse return;
         var removals: redact.Removals = .{};
@@ -2315,6 +2325,7 @@ const Exchange = struct {
         }
         try escaped.redactAll(self.gpa, set, t, &removals, .{ .lines = false });
         f.show(t);
+        f.setRulePath(t[0 .. std.mem.findScalar(u8, t, '?') orelse t.len]);
         const m = try self.gpa.dupe(u8, method);
         defer {
             std.crypto.secureZero(u8, m);
@@ -4050,6 +4061,51 @@ test "a held request's fingerprint covers its query: a yes for ?id=1 never lets 
         h.shared.holds.endAll();
         _ = try t.program.message(&pb);
     }
+}
+
+test "a held request's path keeps no value of a secret in the answers log: a late yes is written with it cleared" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    var rnd: [6]u8 = undefined;
+    net.entropy(&rnd);
+    var dir_buf: [128]u8 = undefined;
+    const dir = try std.mem.printSentinel(&dir_buf, "/tmp/ravine-relay-log-{x}", .{rnd}, 0);
+    if (std.c.mkdir(dir.ptr, 0o700) != 0) return error.MkdirFailed;
+    var log_buf: [192]u8 = undefined;
+    const log_path = try std.mem.printSentinel(&log_buf, "{s}/{s}", .{ dir, hold.log_name }, 0);
+    defer {
+        _ = std.c.unlink(log_path.ptr);
+        _ = std.c.rmdir(dir.ptr);
+    }
+    try h.shared.useHoldLog(dir);
+    const target = "/v1/charges/VAL-k-0123456789abcdef/refund";
+    var pb: [4096]u8 = undefined;
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(chargeTo(target));
+        try waitParked(h, 1);
+        h.shared.holds.endAll();
+        _ = try t.program.message(&pb);
+    }
+    // Answered once the hold ended: the yes is kept for the next copy, written down with what
+    // the rules match of the request.
+    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", target, hold.bodyHash(charge_body)).key;
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
+    var file_buf: [8192]u8 = undefined;
+    const fd = std.c.open(log_path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return error.OpenFailed;
+    defer _ = std.c.close(fd);
+    const got = std.c.read(fd, &file_buf, file_buf.len);
+    if (got < 0) return error.ReadFailed;
+    const file = file_buf[0..@intCast(got)];
+    try testing.expect(std.mem.find(u8, file, "\nL ") != null or std.mem.startsWith(u8, file, "L "));
+    var hex_buf: [64]u8 = undefined;
+    const value = "VAL-k-0123456789abcdef";
+    const hex = std.fmt.bufPrint(&hex_buf, "{x}", .{value}) catch unreachable;
+    try testing.expect(std.mem.find(u8, file, value) == null);
+    try testing.expect(std.mem.find(u8, file, hex) == null);
 }
 
 test "a request let go after its host closed the idle connection reaches it on a new one, or gives its yes back" {

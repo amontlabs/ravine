@@ -103,12 +103,43 @@ pub const Rule = struct {
             for (m) |ch| if (!std.ascii.isUpper(ch)) return false;
         }
         if (r.path_prefix) |p| {
-            if (p.len == 0 or p.len > path_max or p[0] != '/' or !printable(p)) return false;
+            if (p.len == 0 or p.len > path_max or p[0] != '/' or !printable(p) or !oneReading(p)) return false;
         }
         if (r.reason.len > reason_max or !printable(r.reason)) return false;
         return true;
     }
 };
+
+/// Whether a rule's path prefix reads the same to every host: no path parameter, no back slash
+/// or escaped slash, and no `.` or `..` segment, escaped or not. Normalizing such a prefix never
+/// makes it name more paths than it says.
+fn oneReading(prefix: []const u8) bool {
+    if (std.mem.indexOfAny(u8, prefix, ";\\") != null) return false;
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, prefix, i, '%')) |at| : (i = at + 1) {
+        if (prefix.len - at < 3) continue;
+        const code = prefix[at + 1 .. at + 3];
+        if (std.ascii.eqlIgnoreCase(code, "2f") or std.ascii.eqlIgnoreCase(code, "5c")) return false;
+    }
+    var it = std.mem.splitScalar(u8, prefix, '/');
+    while (it.next()) |seg| if (dotSegment(seg)) return false;
+    return true;
+}
+
+/// Whether `seg` reads as `.` or `..`, each dot written as it is or escaped.
+fn dotSegment(seg: []const u8) bool {
+    var dots: usize = 0;
+    var j: usize = 0;
+    while (j < seg.len) {
+        if (seg[j] == '.') {
+            j += 1;
+        } else if (seg.len - j >= 3 and seg[j] == '%' and std.ascii.eqlIgnoreCase(seg[j + 1 .. j + 3], "2e")) {
+            j += 3;
+        } else return false;
+        dots += 1;
+    }
+    return dots == 1 or dots == 2;
+}
 
 fn printable(text: []const u8) bool {
     for (text) |ch| if (ch < 0x20 or ch == 0x7f or ch == '"' or ch == '\\') return false;
@@ -166,10 +197,17 @@ pub const Verdict = struct {
     }
 };
 
-/// How a rule's narrower facts compare with what is known.
-const Match = enum { no, maybe, yes };
+/// How a rule's narrower facts compare with what is known, from the least to the most sure.
+const Match = enum(u2) { no, maybe, yes };
 
-fn matchOf(r: *const Rule, f: Facts) Match {
+/// The path of a request in each of the two ways a host may read it (`Reading`), each null when
+/// it is not a path, or not known.
+const Paths = struct { segments: ?[]const u8, separators: ?[]const u8 };
+
+/// What the rules know of a request, its path read both ways.
+const Known = struct { host: []const u8, method: ?[]const u8, paths: ?Paths };
+
+fn matchOf(r: *const Rule, f: *const Known) Match {
     if (!std.ascii.eqlIgnoreCase(r.host, f.host)) return .no;
     var out: Match = .yes;
     if (r.method) |m| {
@@ -178,21 +216,51 @@ fn matchOf(r: *const Rule, f: Facts) Match {
         } else out = .maybe;
     }
     if (r.path_prefix) |p| {
-        // The prefix is read as the path is, so that `/a//b` names what `/a/b` does. One that
-        // does not normalize may match any path: it counts only when it refuses or holds.
+        // The prefix is read as the path is, so that `/a//b` names what `/a/b` does: a valid one
+        // reads the same both ways (`oneReading`). One that does not normalize may match any
+        // path: it counts only when it refuses or holds.
         var prefix_buf: [path_max + 1]u8 = undefined;
-        if (normalizePath(p, &prefix_buf)) |want| {
-            if (f.path) |fp| {
-                if (!std.mem.startsWith(u8, fp, want)) return .no;
-            } else out = .maybe;
-        } else out = .maybe;
+        const want = normalizePath(p, &prefix_buf, .segments) orelse return .maybe;
+        const paths = f.paths orelse return .maybe;
+        const a = prefixMatch(want, paths.segments);
+        const b = prefixMatch(want, paths.separators);
+        // An allow holds only where both readings fall under it; a refusal or a hold wherever
+        // either does.
+        const path_match: Match = if (r.action.allows())
+            @fromBackingInt(@intCast(@min(@backingInt(a), @backingInt(b))))
+        else
+            @fromBackingInt(@intCast(@max(@backingInt(a), @backingInt(b))));
+        switch (path_match) {
+            .no => return .no,
+            .maybe => out = .maybe,
+            .yes => {},
+        }
     }
     return out;
 }
 
+const PathBufs = struct { segments: [request_path_max]u8, separators: [request_path_max]u8 };
+
+/// What the rules know of `f`: its path normalized both ways, into `bufs`.
+fn knownOf(f: Facts, bufs: *PathBufs) Known {
+    return .{
+        .host = f.host,
+        .method = f.method,
+        .paths = if (f.path) |p| .{
+            .segments = normalizePath(p, &bufs.segments, .segments),
+            .separators = normalizePath(p, &bufs.separators, .separators),
+        } else null,
+    };
+}
+
+fn prefixMatch(want: []const u8, path: ?[]const u8) Match {
+    const got = path orelse return .maybe;
+    return if (std.mem.startsWith(u8, got, want)) .yes else .no;
+}
+
 /// Whether a rule takes part in the verdict on `f`: one that surely matches, and one that may,
 /// when it refuses rather than allows.
-fn counts(r: *const Rule, f: Facts) bool {
+fn counts(r: *const Rule, f: *const Known) bool {
     return switch (matchOf(r, f)) {
         .no => false,
         .yes => true,
@@ -222,17 +290,24 @@ pub fn hostDenied(rules: []const Rule, host: []const u8) bool {
 /// The longest request path the rules read: a longer one is matched as one not known.
 pub const request_path_max = 4096;
 
-/// The path the rules match, as a host may read it: a back slash and an escaped slash or back
-/// slash read as a slash, each segment's path parameters (from a `;` to the segment's end) taken
-/// out, doubled slashes collapsed, `.` and `..` segments resolved, and the escapes of unreserved
-/// bytes (letters, digits, `-._~`) decoded; other escapes are kept, in uppercase. Hosts differ on
-/// the first two: reading them as the strictest host does lets a rule on `/admin/secret` match
-/// `/admin%2Fsecret` and `/admin;v=1/secret` alike. Null for a path that is not one: an escape
-/// that is not two hex digits, a `..` above the root, no leading slash, or longer than `out` or
-/// `request_path_max`.
-pub fn normalizePath(raw_path: []const u8, out: []u8) ?[]const u8 {
+/// The two ways hosts read a path. `segments`, as RFC 3986 does: an escaped slash or back slash,
+/// a back slash and a `;` are bytes of their segment. `separators`: a back slash and an escaped
+/// slash or back slash are slashes, and each segment's path parameters (from a `;` to the
+/// segment's end) are taken out. They differ most before a `..`: `/a%2Fb/../v1` is `/v1` read by
+/// segments and `/a/v1` read by separators.
+pub const Reading = enum { segments, separators };
+
+/// The path the rules match, as a host reading it by `reading` reads it: doubled slashes
+/// collapsed, `.` and `..` segments resolved, and the escapes of unreserved bytes (letters,
+/// digits, `-._~`) decoded; other escapes are kept, in uppercase, and a back slash kept in its
+/// segment is written `%5C`. Null for a path that is not one: an escape that is not two hex
+/// digits, a `..` above the root, no leading slash, or longer than `out` or `request_path_max`.
+pub fn normalizePath(raw_path: []const u8, out: []u8, reading: Reading) ?[]const u8 {
     var sep_buf: [request_path_max]u8 = undefined;
-    const path = separated(raw_path, &sep_buf) orelse return null;
+    const path = switch (reading) {
+        .segments => if (raw_path.len > request_path_max) return null else raw_path,
+        .separators => separated(raw_path, &sep_buf) orelse return null,
+    };
     if (path.len == 0 or path[0] != '/') return null;
     var n: usize = 0;
     // Whether the path ends on a slash: after an empty segment, `.` or `..`.
@@ -263,7 +338,11 @@ pub fn normalizePath(raw_path: []const u8, out: []u8) ?[]const u8 {
                 byte = hi * 16 + lo;
                 escaped = !unreserved(byte);
                 j += 3;
-            } else j += 1;
+            } else {
+                // A back slash a host keeps in its segment is the escaped one.
+                escaped = byte == '\\';
+                j += 1;
+            }
             const need: usize = if (escaped) 3 else 1;
             if (out.len - n < need) return null;
             if (escaped) {
@@ -326,12 +405,14 @@ fn unreserved(byte: u8) bool {
 
 /// The strictest action among the rules that match `f`, and where it came from. Rules have no
 /// order: the result does not depend on the order of `rules` or of `list`. The request's path is
-/// matched normalized (`normalizePath`); one that does not normalize is matched as one not
-/// known, so that only the rules that refuse or hold count (fails closed).
+/// matched normalized both ways a host may read it (`Reading`): a rule that refuses or holds
+/// counts when either reading falls under it, one that allows only when both do. A reading that
+/// does not normalize is matched as a path not known, so that only the rules that refuse or hold
+/// count (fails closed).
 pub fn decide(mode: Mode, list: []const []const u8, ask_unlisted: bool, rules: []const Rule, raw: Facts) Verdict {
-    var path_buf: [request_path_max]u8 = undefined;
-    var f = raw;
-    if (raw.path) |p| f.path = normalizePath(p, &path_buf);
+    var bufs: PathBufs = undefined;
+    const known = knownOf(raw, &bufs);
+    const f = &known;
     var best: Verdict = .{ .action = null, .by = .none };
     const consider = struct {
         fn take(b: *Verdict, a: Action, by: By) void {
@@ -432,6 +513,8 @@ test "ask on unlisted hosts holds every host no allow names, and loses to a deny
 /// The specification of `decide`, stated rule by rule as `which-rule-wins` says it: each rule
 /// that matches gives its action, and the strictest of them wins.
 fn strictest(mode: Mode, list: []const []const u8, ask: bool, rules: []const Rule, f: Facts) ?Action {
+    var bufs: PathBufs = undefined;
+    const known = knownOf(f, &bufs);
     var verdicts: [4]bool = @splat(false);
     const asks = switch (mode) {
         .closed => return .deny,
@@ -445,7 +528,7 @@ fn strictest(mode: Mode, list: []const []const u8, ask: bool, rules: []const Rul
         verdicts[1] = true;
     };
     for (rules) |*r| {
-        const matches = switch (matchOf(r, f)) {
+        const matches = switch (matchOf(r, &known)) {
             .yes => true,
             .maybe => !r.action.allows(),
             .no => false,
@@ -574,7 +657,38 @@ test "normalizing a path" {
         .{ .in = "relative", .out = null },
     };
     for (cases) |cs| {
-        const got = normalizePath(cs.in, &buf);
+        const got = normalizePath(cs.in, &buf, .separators);
         if (cs.out) |want| try testing.expectEqualStrings(want, got.?) else try testing.expect(got == null);
+    }
+}
+
+test "a path a host may read two ways is refused or held when either reading is, and allowed only when both are" {
+    const rules = [_]Rule{
+        .{ .id = "d", .action = .deny, .host = "x.com", .path_prefix = "/v1/secret" },
+        .{ .id = "h", .action = .hold, .host = "y.com", .path_prefix = "/v1/" },
+        .{ .id = "a", .action = .allow, .host = "z.com", .path_prefix = "/v1/public" },
+    };
+    const list = [_][]const u8{};
+    // An escaped or back slash before `..`: a host that keeps it inside its segment resolves the
+    // `..` against that segment, one that reads it as a slash against the half after it.
+    for ([_][]const u8{ "/a%2Fb/../v1/secret", "/a\\b/../v1/secret", "/a%5Cb/../v1/secret", "/a%2fb/../v1/secret", "/v1%2Fsecret", "/v1\\secret" }) |p| {
+        try testing.expectEqual(Action.deny, decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "GET", .path = p }).action.?);
+    }
+    for ([_][]const u8{ "/a%2Fb/../v1/x", "/v1%2Fx", "/a\\b/../v1/x" }) |p| {
+        try testing.expectEqual(Action.hold, decide(.limited, &list, false, &rules, .{ .host = "y.com", .method = "GET", .path = p }).action.?);
+    }
+    // An allow counts only when both readings fall under it.
+    try testing.expect(decide(.limited, &list, false, &rules, .{ .host = "z.com", .method = "GET", .path = "/v1/public/x" }).allows());
+    for ([_][]const u8{ "/v1/public%2F..%2F..%2Fadmin", "/v1/public\\..\\..\\admin", "/v1/public%5C..%5Cadmin" }) |p| {
+        try testing.expect(!decide(.limited, &list, false, &rules, .{ .host = "z.com", .method = "GET", .path = p }).allows());
+    }
+}
+
+test "a rule's path prefix has one reading: no path parameter, back slash, escaped slash or dot segment" {
+    for ([_][]const u8{ "/files;public", "/a%2Fb", "/a%2fb", "/a%5Cb", "/a%5cb", "/a/../b", "/a/./b", "/..", "/.", "/a/..", "/a/%2e%2e/b", "/a/%2E/b" }) |p| {
+        try testing.expect(!(Rule{ .id = "r", .action = .allow, .host = "x.com", .path_prefix = p }).valid());
+    }
+    for ([_][]const u8{ "/", "/v1/", "/a//b", "/a.b/c..d", "/%7euser", "/a/...", "/files%3Bpublic" }) |p| {
+        try testing.expect((Rule{ .id = "r", .action = .allow, .host = "x.com", .path_prefix = p }).valid());
     }
 }

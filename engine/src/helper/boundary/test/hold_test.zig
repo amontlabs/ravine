@@ -734,7 +734,7 @@ test "a yes given back is kept once: after a restart one Allow once still lets e
     t.endAll();
 }
 
-test "an answer again while its released request is on its way makes no second yes, and a deny then never overrides it" {
+test "an answer again while its released request is on its way makes no second yes, and a deny then uses that yes up" {
     var rules: Rules = .{};
     defer rules.deinit();
     var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
@@ -744,17 +744,34 @@ test "an answer again while its released request is on its way makes no second y
     _ = try t.admit(&w, .hold);
     _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
     const y = w.outcome.?.go.?;
-    // The same answer again, and a conflicting one, while the request looks its host up.
+    // The same answer again while the request looks its host up makes no second yes.
     _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expect(!t.spentYes(fp.key, 1));
+    // A deny then uses the yes up: the request on its way is never forwarded.
     _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .deny, .version = 1 });
     try testing.expectEqual(@as(usize, 0), t.counts().late);
-    try testing.expect(!t.spentYes(fp.key, 1));
+    try testing.expect(t.spentYes(fp.key, 1));
+    try testing.expect(!(try t.spend(y)));
+}
+
+test "a deny while a yes is on its way: the yes given back is not kept, and the next copy is held" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    const fp = request("new.example", "x");
+    var w: Waiter = .{ .fp = fp };
+    _ = try t.admit(&w, .hold);
+    _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+    const y = w.outcome.?.go.?;
+    _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .deny, .version = 1 });
+    try t.giveBack(y, &fp);
+    try testing.expectEqual(@as(usize, 0), t.counts().late);
+    try testing.expect(t.spentYes(fp.key, 1));
     var copy: Waiter = .{ .fp = fp };
     try testing.expectEqual(hold.Admitted.parked, try t.admit(&copy, .hold));
+    try testing.expect(copy.outcome == null);
     t.endAll();
-    // Spent once: the request goes on. A second spend of the same yes says it is not fresh.
-    try testing.expect(try t.spend(y));
-    try testing.expect(!(try t.spend(y)));
 }
 
 test "a yes already used up is never spent again as fresh: its request is refused" {

@@ -387,8 +387,7 @@ fn checkRule(r: *const api.Rule) ValidationError!void {
     if (!validRuleId(id) or std.mem.startsWith(u8, id, ask_rule_prefix)) return error.InvalidInput;
     if (!validHost(try text(&r.host))) return error.InvalidHost;
     if (!validMethod(try text(&r.method), true)) return error.InvalidInput;
-    const path = try text(&r.path);
-    if (!validRuleText(path) or (path.len > 0 and path[0] != '/')) return error.InvalidInput;
+    if (!validRulePath(try text(&r.path))) return error.InvalidInput;
     if (!validRuleText(try text(&r.reason))) return error.InvalidInput;
 }
 
@@ -406,6 +405,37 @@ pub fn validRuleId(id: []const u8) bool {
 pub fn validMethod(m: []const u8, may_be_empty: bool) bool {
     if (m.len == 0) return may_be_empty;
     for (m) |c| if (!std.ascii.isUpper(c)) return false;
+    return true;
+}
+
+/// A rule's path prefix: empty, or a path that starts with a slash and reads the same to every
+/// host: no path parameter, escaped slash or back slash, and no `.` or `..` segment, escaped or
+/// not. The helper refuses any other (`rules.oneReading`), so a prefix never names more paths
+/// once normalized than it says.
+pub fn validRulePath(path: []const u8) bool {
+    if (!validRuleText(path)) return false;
+    if (path.len == 0) return true;
+    if (path[0] != '/' or std.mem.indexOfScalar(u8, path, ';') != null) return false;
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, path, i, '%')) |at| : (i = at + 1) {
+        if (path.len - at < 3) continue;
+        const code = path[at + 1 .. at + 3];
+        if (std.ascii.eqlIgnoreCase(code, "2f") or std.ascii.eqlIgnoreCase(code, "5c")) return false;
+    }
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        var dots: usize = 0;
+        var j: usize = 0;
+        const only_dots = while (j < seg.len) {
+            if (seg[j] == '.') {
+                j += 1;
+            } else if (seg.len - j >= 3 and seg[j] == '%' and std.ascii.eqlIgnoreCase(seg[j + 1 .. j + 3], "2e")) {
+                j += 3;
+            } else break false;
+            dots += 1;
+        } else true;
+        if (only_dots and (dots == 1 or dots == 2)) return false;
+    }
     return true;
 }
 
@@ -782,6 +812,15 @@ test "a rule's text is UTF-8: no overlong form, surrogate, stray continuation or
     }
     for ([_][]const u8{ "\x80", "\xc0\xaf", "\xc3", "\xe0\x80\xaf", "\xed\xa0\x80", "\xf0\x80\x80\xaf", "\xf4\x90\x80\x80", "\xf5\x80\x80\x80", "a\xe2\x82" }) |t| {
         try std.testing.expect(!validUtf8(t));
+    }
+}
+
+test "a rule's path prefix has one reading: no path parameter, escaped slash or dot segment" {
+    for ([_][]const u8{ "/files;public", "/a%2Fb", "/a%2fb", "/a%5Cb", "/a%5cb", "/a/../b", "/a/./b", "/..", "/.", "/a/..", "/a/%2e%2e/b", "/a/%2E/b", "a" }) |p| {
+        try std.testing.expect(!validRulePath(p));
+    }
+    for ([_][]const u8{ "", "/", "/v1/", "/a//b", "/a.b/c..d", "/%7euser", "/a/...", "/files%3Bpublic" }) |p| {
+        try std.testing.expect(validRulePath(p));
     }
 }
 

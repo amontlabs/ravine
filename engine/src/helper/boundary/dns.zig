@@ -771,8 +771,9 @@ fn askTcp(up: Upstream, query: []const u8, buf: []u8, deadline: i64) ExchangeErr
     if (readableNow(up.cut)) return error.Unreachable;
     var dial = up.dial;
     dial.cancel = up.cancel;
+    dial.also = up.cut;
     const fd = net.connectTcpWith(up.address, leftOf(deadline) catch return error.Unreachable, dial) catch return error.Unreachable;
-    var s: net.Stream = .{ .fd = fd, .cancel = up.cancel };
+    var s: net.Stream = .{ .fd = fd, .cancel = up.cancel, .also = up.cut };
     defer s.end(false);
     var len_buf: [2]u8 = undefined;
     std.mem.writeInt(u16, &len_buf, @intCast(query.len), .big);
@@ -2238,4 +2239,30 @@ test "a lookup a hold let go waits upstream no longer than Ravine's limit, howev
     start = net.monotonicMs();
     try testing.expect(resolveHost(up.within(150), "slow.example.com", 443) == .no_answer);
     try testing.expect(net.monotonicMs() - start < 400);
+}
+
+test "a lookup over TCP ends as soon as its connection is cut, however long the resolver says nothing" {
+    // A resolver that takes the connection and never answers.
+    const silent = try net.listenTcp(net.Address.loopback(0));
+    defer net.close(silent);
+    var pair: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    defer net.close(pair[0]);
+    const up: Upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 5000, .tries = 1, .cut = pair[0] };
+    var qbuf: [512]u8 = undefined;
+    const q = parseQuery(testQuery(31, "github.com", type_a, false, &qbuf)).?;
+    // The connection the lookup is for is cut while it waits.
+    const Cutter = struct {
+        fn run(fd: c_int) void {
+            var ts: c.timespec = .{ .sec = 0, .nsec = 150_000_000 };
+            _ = c.nanosleep(&ts, null);
+            net.close(fd);
+        }
+    };
+    const t0 = net.monotonicMs();
+    const t = try std.Thread.spawn(.{}, Cutter.run, .{pair[1]});
+    defer t.join();
+    var out: [message_max]u8 = undefined;
+    try testing.expectError(error.Unreachable, exchange(up, &q, true, &out));
+    try testing.expect(net.monotonicMs() - t0 < 2000);
 }

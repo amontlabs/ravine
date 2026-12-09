@@ -770,12 +770,12 @@ pub const Table = struct {
         t.lock();
         defer t.unlock();
         const i = t.findGoing(y.key, y.gen) orelse return false;
-        if (t.isSpent(y.key, y.gen)) {
-            _ = t.going.orderedRemove(i);
-            return false;
-        }
-        try t.spendLocked(y.key, y.gen);
+        // Out of `going` whatever comes of it: a yes left there would be written back as a late
+        // yes when the log is written again. One not written spent is given back by the caller
+        // that forwards, and used up by the one a deny stopped.
         _ = t.going.orderedRemove(i);
+        if (t.isSpent(y.key, y.gen)) return false;
+        try t.spendLocked(y.key, y.gen);
         // A copy parked while the yes was on its way: the yes's line is done, so the copy asks
         // again, on a line of its own.
         if (t.newestParked(y.key)) |w| t.hooks.held(t.hooks.ctx, &w.fp, t.copiesOf(&w.fp.key));
@@ -789,12 +789,28 @@ pub const Table = struct {
     pub fn giveBack(t: *Table, y: Yes, fp: *const Fingerprint) Error!void {
         t.lock();
         defer t.unlock();
-        if (t.findGoing(y.key, y.gen)) |i| _ = t.going.orderedRemove(i);
-        if (t.isSpent(y.key, y.gen) or t.findLate(y.key, y.gen) != null) return;
-        if (t.rulesDecide(fp)) return t.spendLocked(y.key, y.gen);
+        // The yes leaves `going` only once it is spent, kept, or with a copy again: one that
+        // could not be written stays there, and is written back as a late yes with the log.
+        if (t.isSpent(y.key, y.gen) or t.findLate(y.key, y.gen) != null) return t.dropGoing(y);
+        if (t.rulesDecide(fp)) {
+            try t.spendLocked(y.key, y.gen);
+            return t.dropGoing(y);
+        }
         // A copy parked while the yes was on its way goes on with it now.
-        if (t.newestParked(y.key)) |w| return t.release(w, y);
+        if (t.newestParked(y.key)) |w| {
+            t.dropGoing(y);
+            return t.release(w, y);
+        }
         try t.keepLate(y.key, y.gen, y.version, fp.*);
+        t.dropGoing(y);
+    }
+
+    fn dropGoing(t: *Table, y: Yes) void {
+        if (t.findGoing(y.key, y.gen)) |i| {
+            _ = t.going.orderedRemove(i);
+        } else {
+            // Spent by a deny, or given back already.
+        }
     }
 
     // --- your answers, and the rules
@@ -827,9 +843,17 @@ pub const Table = struct {
             }
             return .applied;
         }
-        // The line's yes is on its way with a released request: the same answer again, or
-        // another one, changes nothing until it is spent or given back.
-        if (t.findGoing(g.key, g.gen) != null) return .applied;
+        // The line's yes is on its way with a released request: the same yes again changes
+        // nothing, and a Deny uses it up, so the request is not forwarded (`spend` says it is
+        // not fresh) and is not kept for the next copy when it comes back (`giveBack`).
+        if (t.findGoing(g.key, g.gen)) |i| {
+            if (!g.answer.yes()) {
+                try t.spendLocked(g.key, g.gen);
+                _ = t.going.orderedRemove(i);
+                t.endKey(g.key, .{ .refuse = .you }, null);
+            }
+            return .applied;
+        }
         for (t.pending.items, 0..) |p, i| if (p.gen == g.gen and std.mem.eql(u8, &p.key, &g.key)) {
             if (g.answer.yes() or !p.answer.yes()) return .waiting;
             try t.spendLocked(g.key, g.gen);
