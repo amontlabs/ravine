@@ -15,5 +15,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Activates rule-may-count once for both Spend & Budgets and declarative runaway caps, stopping request bursts and tool loops synchronously at the boundary without putting provider or domain cap names in core."
-  }
+  },
+  "verdict": "take"
 }
