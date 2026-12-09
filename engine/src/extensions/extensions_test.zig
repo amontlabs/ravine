@@ -924,3 +924,54 @@ test "a panel's layout is any JSON within its depth, its keys told apart by thei
         m.deinit();
     }
 }
+
+const fixed_nonce: [8]u8 = @splat(0);
+const fixed_tmp = "acme.0000000000000000.json.tmp";
+
+/// Another writer takes the import's temporary name once the import has published under its
+/// own, then the directory's sync fails.
+fn takenTmpThenFailingSync(s: registry.Store) registry.StoreError!void {
+    try s.dir.writeFile(s.io, .{ .sub_path = fixed_tmp, .data = "other" });
+    return error.InputOutput;
+}
+
+test "a refused import removes only its own files, never one that took its name since" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    var reg = Registry.init(gpa);
+    defer reg.deinit();
+    reg.store = .{ .io = io, .dir = tmp.dir, .sync_dir = takenTmpThenFailingSync, .nonce = fixed_nonce };
+    try testing.expectError(error.InputOutput, reg.importManifest(acme, null));
+    try testing.expectEqual(@as(usize, 0), reg.list().len);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("other", try tmp.dir.readFile(io, fixed_tmp, &buf));
+    try expectOnly(tmp.dir, fixed_tmp);
+}
+
+test "a store that cannot be written to refuses an id it holds as already imported" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "acme.json", .data = "kept" });
+    try tmp.dir.setPermissions(io, .fromMode(0o555));
+
+    var reg = Registry.init(gpa);
+    defer reg.deinit();
+    reg.store = .{ .io = io, .dir = tmp.dir };
+    const refused_import = reg.importManifest(acme, null);
+    try tmp.dir.setPermissions(io, .fromMode(0o755));
+    try testing.expectError(error.AlreadyImported, refused_import);
+    try testing.expectEqual(@as(usize, 0), reg.list().len);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("kept", try tmp.dir.readFile(io, "acme.json", &buf));
+    try expectOnly(tmp.dir, "acme.json");
+
+    // A store that cannot be written to and holds no file of the id says so.
+    try tmp.dir.deleteFile(io, "acme.json");
+    try tmp.dir.setPermissions(io, .fromMode(0o555));
+    const denied = reg.importManifest(acme, null);
+    try tmp.dir.setPermissions(io, .fromMode(0o755));
+    try testing.expectError(error.AccessDenied, denied);
+}

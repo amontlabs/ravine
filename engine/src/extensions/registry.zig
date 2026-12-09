@@ -65,6 +65,9 @@ pub const Store = struct {
     dir: std.Io.Dir,
     /// How the store's directory is synced: `syncDir`, or a test's stand-in that fails.
     sync_dir: *const fn (Store) StoreError!void = syncDir,
+    /// The random part of an import's temporary file name, given by a test that names the file;
+    /// null takes a random one each time.
+    nonce: ?[8]u8 = null,
 };
 
 pub const Registry = struct {
@@ -254,10 +257,22 @@ pub const StoreError = std.Io.Dir.WriteFileError || std.Io.Dir.RenamePreserveErr
 fn save(s: Store, m: *const Manifest) (Error || StoreError)!void {
     var tmp_buf: [tmp_name_bytes]u8 = undefined;
     var name_buf: [file_name_bytes]u8 = undefined;
-    const tmp = tmpName(&tmp_buf, s.io, m.id);
+    const tmp = tmpName(&tmp_buf, s, m.id);
     const name = fileName(&name_buf, m.id, ".json");
     {
-        const file = try s.dir.createFile(s.io, tmp, .{ .exclusive = true });
+        const file = s.dir.createFile(s.io, tmp, .{ .exclusive = true }) catch |err| switch (err) {
+            // A store that cannot be written to may still hold a file or a link of the id:
+            // that import is refused as one already made, as a store that can be written to
+            // refuses it.
+            error.AccessDenied => {
+                if (s.dir.statFile(s.io, name, .{ .follow_symlinks = false })) |_| {
+                    return error.AlreadyImported;
+                } else |stat_err| switch (stat_err) {
+                    else => return err,
+                }
+            },
+            else => |e| return e,
+        };
         defer file.close(s.io);
         errdefer s.dir.deleteFile(s.io, tmp) catch |err| switch (err) {
             // Writing already failed and says so. A `.tmp` file left beside the manifests is
@@ -267,7 +282,10 @@ fn save(s: Store, m: *const Manifest) (Error || StoreError)!void {
         try file.writeStreamingAll(s.io, m.source);
         try file.sync(s.io);
     }
-    errdefer s.dir.deleteFile(s.io, tmp) catch |err| switch (err) {
+    // The temporary name is the import's until the file takes its own name; after, another
+    // writer may hold it, and it is never removed.
+    var tmp_owned = true;
+    errdefer if (tmp_owned) s.dir.deleteFile(s.io, tmp) catch |err| switch (err) {
         // Naming the file already failed and says so; see above.
         else => {},
     };
@@ -275,6 +293,7 @@ fn save(s: Store, m: *const Manifest) (Error || StoreError)!void {
         error.PathAlreadyExists => return error.AlreadyImported,
         else => |e| return e,
     };
+    tmp_owned = false;
     s.sync_dir(s) catch |sync_err| {
         // The rename may not survive a crash, and the import is refused: the file is taken
         // back out, so the store holds what the registry holds.
@@ -314,10 +333,10 @@ const file_name_bytes = manifest.limits.id_bytes + ".json".len;
 const tmp_name_bytes = manifest.limits.id_bytes + ".0123456789abcdef.json.tmp".len;
 
 /// `<id>.<16 random hex digits>.json.tmp` in `buf`: a name no other import of the same id picks.
-fn tmpName(buf: *[tmp_name_bytes]u8, io: std.Io, id: []const u8) []const u8 {
+fn tmpName(buf: *[tmp_name_bytes]u8, s: Store, id: []const u8) []const u8 {
     std.debug.assert(id.len <= manifest.limits.id_bytes);
     var nonce: [8]u8 = undefined;
-    io.random(&nonce);
+    if (s.nonce) |given| nonce = given else s.io.random(&nonce);
     const hex = std.fmt.bytesToHex(nonce, .lower);
     var len: usize = 0;
     for ([_][]const u8{ id, ".", &hex, ".json.tmp" }) |part| {
