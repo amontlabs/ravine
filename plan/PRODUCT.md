@@ -15,7 +15,7 @@ with full access. Neither gives ground truth or a boundary that holds.
 
 | | Probabilistic (guesses) | Deterministic (rules and facts) |
 |---|---|---|
-| **Inside** (agent can reach or bypass) | Auto-mode classifiers, prompt rules, agent self-summaries | In-guest hooks, local command allowlists |
+| **Inside** (agent can reach or bypass) | Auto-mode classifiers, prompt rules, agent self-summaries | In-guest hooks, local command allowlists, repo-local tests, linters and CI configs |
 | **Outside** (agent cannot reach or alter) | External LLM classifiers watching logs | **Ravine**: isolated computers with untamperable, deterministic primitives outside |
 
 Ravine treats agents as untrusted tools and separates full autonomy inside from deterministic
