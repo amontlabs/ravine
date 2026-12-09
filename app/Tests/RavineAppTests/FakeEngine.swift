@@ -1290,7 +1290,7 @@ final class FakeEngine: @unchecked Sendable {
 
     func engineStatusRow() -> EngineStatus {
         Wire.decode(EngineStatus.self, [
-            "v": 5, "version": 4, "history": state.history, "event_seq": state.seq, "recorder_acked_seq": state.seq,
+            "v": 6, "version": 4, "history": state.history, "event_seq": state.seq, "recorder_acked_seq": state.seq,
             "recorder_state": "running", "computers_count": state.computers.count,
         ] as [String: Any])
     }
@@ -1590,6 +1590,19 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
             destPath.map { ExportOutput.written(path: $0) } ?? .inlineText("# Receipt #\(from) to #\(to) of computer \(computer)\n")
         }
     }
+
+    func networkAddToolRule(
+        computer: UInt64, id: String, action: RuleAction, host: String, tool: ToolMatch, reason: String
+    ) throws(RavineError) -> RavineAcceptedResult { try notHere() }
+    func extensionsList() throws(RavineError) -> ExtensionList { try notHere() }
+    func extensionsInspect(id: String, computer: UInt64?) throws(RavineError) -> ExtensionInspect { try notHere() }
+    func extensionsImport(manifest: Data) throws(RavineError) -> ExtensionImportResult { try notHere() }
+    func extensionsInstall(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult { try notHere() }
+    func extensionsEnable(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult { try notHere() }
+    func extensionsDisable(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult { try notHere() }
+    func extensionsRemove(id: String) throws(RavineError) -> RavineAcceptedResult { try notHere() }
+    func panelsList(where: PanelWhere?) throws(RavineError) -> PanelList { try notHere() }
+    func panelsShow(computer: UInt64, extension: String, panel: String) throws(RavineError) -> PanelView { try notHere() }
 
     func close() {
         engine.close(self)

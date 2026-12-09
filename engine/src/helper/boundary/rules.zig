@@ -19,6 +19,13 @@
 //!
 //! The decision is a pure function of the rules and the facts, so that the same rules in any order
 //! give the same verdict (`StrictestWinsOrderFree`).
+//!
+//! A tool rule matches the tools a model call turns on that the provider runs
+//! (`tools-the-provider-runs`), not a request: it takes no part in `decide`, `listed` or
+//! `hostDenied`, and lets no host through. `decideTools` decides a limited computer's read model
+//! call by the tools it turns on: each tool by the strictest tool rule that matches it, a tool no
+//! rule matches denied, and the call by the strictest of its tools. A tool whose kind could not be
+//! read, or whose kind Ravine does not know, is never matched by an allow.
 
 const std = @import("std");
 
@@ -71,9 +78,22 @@ pub const Action = enum(u8) {
 pub const id_max = 64;
 pub const method_max = 16;
 pub const path_max = 256;
-pub const reason_max = 160;
+pub const reason_max = 200;
+/// The longest tool kind a tool rule names, and the longest a tool's kind is kept.
+pub const tool_kind_max = 64;
 /// The most rules one computer holds.
 pub const rules_max = 32;
+
+/// Which tools a tool rule matches; `none` for a rule that matches requests.
+pub const ToolMatch = union(enum) {
+    none,
+    /// Every tool.
+    any,
+    /// A tool whose kind is exactly this text.
+    equals: []const u8,
+    /// A tool whose kind starts with this text: `web_search_` matches `web_search_20250305`.
+    versioned_prefix: []const u8,
+};
 
 pub const Rule = struct {
     /// Stable, chosen by the engine: what the record and a refusal name.
@@ -88,16 +108,32 @@ pub const Rule = struct {
     /// What a refusal by this rule says it refused, in plain words. Empty: the refusal says the
     /// rule's id and the host.
     reason: []const u8 = "",
+    /// The tools of a model call it matches: any but `none` makes it a tool rule, which names
+    /// no method or path and takes part only in `decideTools`.
+    tool: ToolMatch = .none,
 
     /// Whether the rule names more than a host: then it matches only a request Ravine reads.
     pub fn narrow(r: *const Rule) bool {
         return r.method != null or r.path_prefix != null;
     }
 
+    /// Whether the rule matches the tools of a model call rather than requests.
+    pub fn isTool(r: *const Rule) bool {
+        return switch (r.tool) {
+            .none => false,
+            .any, .equals, .versioned_prefix => true,
+        };
+    }
+
     /// Whether every field is within its bounds and of the form the boundary reads.
     pub fn valid(r: *const Rule) bool {
         if (r.id.len == 0 or r.id.len > id_max or !printable(r.id)) return false;
         if (r.host.len == 0 or r.host.len > 253 or !hostLike(r.host)) return false;
+        switch (r.tool) {
+            .none => {},
+            .any => if (r.narrow()) return false,
+            .equals, .versioned_prefix => |k| if (r.narrow() or !validToolKind(k)) return false,
+        }
         if (r.method) |m| {
             if (m.len == 0 or m.len > method_max) return false;
             for (m) |ch| if (!std.ascii.isUpper(ch)) return false;
@@ -139,6 +175,13 @@ fn dotSegment(seg: []const u8) bool {
         dots += 1;
     }
     return dots == 1 or dots == 2;
+}
+
+/// A tool kind a rule names: 1 to `tool_kind_max` visible ASCII bytes, no quote or back slash.
+pub fn validToolKind(kind: []const u8) bool {
+    if (kind.len == 0 or kind.len > tool_kind_max) return false;
+    for (kind) |ch| if (ch <= 0x20 or ch >= 0x7f or ch == '"' or ch == '\\') return false;
+    return true;
 }
 
 fn printable(text: []const u8) bool {
@@ -273,6 +316,8 @@ fn prefixMatch(want: []const u8, path: ?[]const u8) Match {
 /// Whether a rule takes part in the verdict on `f`: one that surely matches, and one that may,
 /// when it refuses rather than allows.
 fn counts(r: *const Rule, f: *const Known) bool {
+    // A tool rule matches the tools of a model call, never a request.
+    if (r.isTool()) return false;
     return switch (matchOf(r, f)) {
         .no => false,
         .yes => true,
@@ -285,7 +330,7 @@ fn counts(r: *const Rule, f: *const Known) bool {
 pub fn listed(list: []const []const u8, rules: []const Rule, host: []const u8) bool {
     for (list) |h| if (std.ascii.eqlIgnoreCase(h, host)) return true;
     for (rules) |*r| {
-        if (r.action.allows() and !r.narrow() and std.ascii.eqlIgnoreCase(r.host, host)) return true;
+        if (r.action.allows() and !r.narrow() and !r.isTool() and std.ascii.eqlIgnoreCase(r.host, host)) return true;
     }
     return false;
 }
@@ -294,7 +339,7 @@ pub fn listed(list: []const []const u8, rules: []const Rule, host: []const u8) b
 /// is never looked up upstream and never opens an ask (`AlwaysDenyNoUpstream`).
 pub fn hostDenied(rules: []const Rule, host: []const u8) bool {
     for (rules) |*r| {
-        if (r.action.denies() and !r.narrow() and std.ascii.eqlIgnoreCase(r.host, host)) return true;
+        if (r.action.denies() and !r.narrow() and !r.isTool() and std.ascii.eqlIgnoreCase(r.host, host)) return true;
     }
     return false;
 }
@@ -539,6 +584,104 @@ pub fn decide(mode: Mode, list: []const []const u8, ask_unlisted: bool, rules: [
     return best;
 }
 
+/// A tool a model call turns on that may run past the computer's boundary, as the rules see it.
+pub const Tool = struct {
+    /// The provider's word for its kind; empty when it could not be read.
+    kind: []const u8,
+    /// Its kind is empty, could not be read, or is one Ravine does not know: only a deny
+    /// matches it.
+    unclear: bool,
+};
+
+/// The verdict on the tools of a model call.
+pub const ToolVerdict = struct {
+    /// Never null: a call no rule lets through is denied.
+    action: Action,
+    /// The rule that gave it, by its index in the list; null when a tool no rule matches, or a
+    /// call that turns on more tools than are read, denied it.
+    rule: ?usize,
+    /// The tool it is the verdict on, by its place among the tools; null for a call that turns
+    /// on more tools than are read.
+    tool: ?usize,
+};
+
+/// How tool rule `r` matches tool `t` on `host`. A tool whose kind could not be read may be any
+/// kind: a rule that names one may match it. A tool whose kind Ravine does not know is matched
+/// by its kind, but no more surely than one that could not be read: either way only a deny
+/// counts it (`countsTool`).
+fn toolMatchOf(r: *const Rule, host: []const u8, t: Tool) Match {
+    if (!std.ascii.eqlIgnoreCase(r.host, host)) return .no;
+    const named: Match = switch (r.tool) {
+        .none => return .no,
+        .any => .yes,
+        .equals => |k| if (t.kind.len == 0) .maybe else if (std.mem.eql(u8, t.kind, k)) .yes else .no,
+        .versioned_prefix => |k| if (t.kind.len == 0) .maybe else if (std.mem.startsWith(u8, t.kind, k)) .yes else .no,
+    };
+    return switch (named) {
+        .no => .no,
+        .maybe => .maybe,
+        .yes => if (t.unclear) .maybe else .yes,
+    };
+}
+
+/// Whether tool rule `r` takes part in the verdict on tool `t`: one that surely matches, and one
+/// that may, when it denies. A tool that is not denied by a rule is denied by none, so a hold
+/// that may match would loosen its verdict: its ask would name a kind the provider may not read,
+/// and a yes would forward another tool (`slot-unclear-fails-closed`).
+fn countsTool(r: *const Rule, host: []const u8, t: Tool) bool {
+    return switch (toolMatchOf(r, host, t)) {
+        .no => false,
+        .yes => true,
+        .maybe => switch (r.action) {
+            .deny => true,
+            .allow, .hold => false,
+        },
+    };
+}
+
+/// Whether verdict `a` wins over `b`: the stricter action; of two alike, the one a rule gave over
+/// one no rule gave, then the rule with the smaller id, then the earlier tool.
+fn toolWins(rules: []const Rule, a: ToolVerdict, b: ToolVerdict) bool {
+    if (a.action.rank() != b.action.rank()) return a.action.rank() > b.action.rank();
+    const ra = a.rule orelse return false;
+    const rb = b.rule orelse return true;
+    switch (std.mem.order(u8, rules[ra].id, rules[rb].id)) {
+        .lt => return true,
+        .gt => return false,
+        .eq => {},
+    }
+    const ta = a.tool orelse return false;
+    const tb = b.tool orelse return true;
+    return ta < tb;
+}
+
+/// The verdict of the tool rules on a limited computer's read model call to `host` that turns on
+/// `tools`, the tools in it that may run past the computer's boundary, or more than are read
+/// (`overflow`). Each tool gets the strictest action of the tool rules that match it (deny beats
+/// hold, hold beats allow), and is denied when none does; the call gets the strictest of its
+/// tools. Of several alike, the one named is the rule with the smallest id, so that the record
+/// and the refusal name the same rule whatever the order of `rules` (`StrictestWinsOrderFree`).
+/// A call that turns on more tools than are read is denied by no rule.
+pub fn decideTools(rules: []const Rule, host: []const u8, tools: []const Tool, overflow: bool) ToolVerdict {
+    if (overflow) return .{ .action = .deny, .rule = null, .tool = null };
+    var best: ?ToolVerdict = null;
+    for (tools, 0..) |t, ti| {
+        var mine: ToolVerdict = .{ .action = .deny, .rule = null, .tool = ti };
+        var matched = false;
+        for (rules, 0..) |*r, ri| {
+            if (!r.isTool() or !countsTool(r, host, t)) continue;
+            const v: ToolVerdict = .{ .action = r.action, .rule = ri, .tool = ti };
+            if (!matched or toolWins(rules, v, mine)) mine = v;
+            matched = true;
+        }
+        if (best) |b| {
+            if (toolWins(rules, mine, b)) best = mine;
+        } else best = mine;
+    }
+    // A call that turns on no tool past the boundary leaves the tool rules nothing to decide.
+    return best orelse .{ .action = .allow, .rule = null, .tool = null };
+}
+
 // Tests.
 
 const testing = std.testing;
@@ -611,6 +754,7 @@ fn strictest(mode: Mode, list: []const []const u8, ask: bool, rules: []const Rul
         verdicts[1] = true;
     };
     for (rules) |*r| {
+        if (r.isTool()) continue;
         const matches = switch (matchOf(r, &known)) {
             .yes => true,
             .maybe => !r.action.allows(),
@@ -679,7 +823,227 @@ test "StrictestWinsOrderFree: every set of rules over two hosts, in every order,
     try testing.expect(checked > 100_000);
 }
 
+test "tool rules never take part in the verdict on a request, the list, or a host denied whole" {
+    const hosts = [_][]const u8{ "h1.example", "h2.example" };
+    var universe: [12]Rule = undefined;
+    var ids: [12][3]u8 = undefined;
+    var n: usize = 0;
+    for (hosts) |h| for ([_]Action{ .allow, .hold, .deny }) |a| for ([_]?[]const u8{ null, "POST" }) |m| {
+        ids[n] = .{ 'r', '0' + @as(u8, @intCast(n / 10)), '0' + @as(u8, @intCast(n % 10)) };
+        universe[n] = .{ .id = &ids[n], .action = a, .host = h, .method = m };
+        n += 1;
+    };
+    // Every action and every kind of tool match, on both hosts, with ids that sort first.
+    var tool_rules: [18]Rule = undefined;
+    var tool_ids: [18][3]u8 = undefined;
+    var k: usize = 0;
+    for (hosts) |h| for ([_]Action{ .allow, .hold, .deny }) |a| for ([_]ToolMatch{ .any, .{ .equals = "web_fetch_1" }, .{ .versioned_prefix = "web_" } }) |m| {
+        tool_ids[k] = .{ '0', '0' + @as(u8, @intCast(k / 10)), '0' + @as(u8, @intCast(k % 10)) };
+        tool_rules[k] = .{ .id = &tool_ids[k], .action = a, .host = h, .tool = m };
+        k += 1;
+    };
+    const facts = [_]Facts{
+        .{ .host = "h1.example" },
+        .{ .host = "h2.example", .method = "POST", .path = "/" },
+        .{ .host = "h3.example", .method = "GET", .path = "/" },
+    };
+    var mask: u32 = 0;
+    while (mask < (1 << universe.len)) : (mask += 1) {
+        var set: [12 + 18]Rule = undefined;
+        var len: usize = 0;
+        for (universe, 0..) |r, i| if (mask & (@as(u32, 1) << @intCast(i)) != 0) {
+            set[len] = r;
+            len += 1;
+        };
+        const plain = set[0..len];
+        @memcpy(set[len..][0..tool_rules.len], &tool_rules);
+        const with_tools = set[0 .. len + tool_rules.len];
+        for ([_]Mode{ .open, .limited, .closed }) |mode| for ([_]bool{ false, true }) |ask| for (facts) |f| {
+            const want = decide(mode, &.{"h1.example"}, ask, plain, f);
+            const got = decide(mode, &.{"h1.example"}, ask, with_tools, f);
+            try testing.expectEqual(want.action, got.action);
+            switch (want.by) {
+                .rule => |i| try testing.expectEqualStrings(plain[i].id, with_tools[got.by.rule].id),
+                else => try testing.expectEqual(std.meta.activeTag(want.by), std.meta.activeTag(got.by)),
+            }
+        };
+        for (hosts) |h| {
+            try testing.expectEqual(listed(&.{}, plain, h), listed(&.{}, with_tools, h));
+            try testing.expectEqual(hostDenied(plain, h), hostDenied(with_tools, h));
+        }
+    }
+}
+
+test "a model call's tools: each by the strictest tool rule that matches it, denied when none does, and the call by the strictest tool" {
+    const rules = [_]Rule{
+        .{ .id = "allow-search", .action = .allow, .host = "api.anthropic.com", .tool = .{ .versioned_prefix = "web_search_" } },
+        .{ .id = "hold-fetch", .action = .hold, .host = "api.anthropic.com", .tool = .{ .versioned_prefix = "web_fetch_" } },
+        .{ .id = "allow-everything", .action = .allow, .host = "api.anthropic.com" },
+        .{ .id = "deny-mcp", .action = .deny, .host = "api.anthropic.com", .tool = .{ .equals = "mcp_servers" } },
+        .{ .id = "allow-all-elsewhere", .action = .allow, .host = "other.example", .tool = .any },
+    };
+    const host = "api.anthropic.com";
+    const search: Tool = .{ .kind = "web_search_20250305", .unclear = false };
+    const fetch: Tool = .{ .kind = "web_fetch_20250910", .unclear = false };
+    const code: Tool = .{ .kind = "code_execution_20250825", .unclear = false };
+    // Allowed by the rule that names it.
+    const v1 = decideTools(&rules, host, &.{search}, false);
+    try testing.expectEqual(Action.allow, v1.action);
+    try testing.expectEqualStrings("allow-search", rules[v1.rule.?].id);
+    // One tool held, one allowed: the call is held, by the rule that holds the second tool.
+    const v2 = decideTools(&rules, host, &.{ search, fetch }, false);
+    try testing.expectEqual(Action.hold, v2.action);
+    try testing.expectEqualStrings("hold-fetch", rules[v2.rule.?].id);
+    try testing.expectEqual(@as(?usize, 1), v2.tool);
+    // A tool no rule names is denied, by no rule: an allow that names no tool lets none through.
+    const v3 = decideTools(&rules, host, &.{ search, code }, false);
+    try testing.expectEqual(Action.deny, v3.action);
+    try testing.expectEqual(@as(?usize, null), v3.rule);
+    try testing.expectEqual(@as(?usize, 1), v3.tool);
+    // A deny by a rule is named over a deny by none.
+    const v4 = decideTools(&rules, host, &.{ code, .{ .kind = "mcp_servers", .unclear = false } }, false);
+    try testing.expectEqualStrings("deny-mcp", rules[v4.rule.?].id);
+    // A tool whose kind could not be read: a deny that may match it does, and no allow or hold:
+    // with no deny, it is denied by no rule, never held.
+    const unread: Tool = .{ .kind = "", .unclear = true };
+    const v5 = decideTools(&rules, host, &.{unread}, false);
+    try testing.expectEqual(Action.deny, v5.action);
+    try testing.expectEqualStrings("deny-mcp", rules[v5.rule.?].id);
+    const held_kind = decideTools(rules[0..3], host, &.{unread}, false);
+    try testing.expectEqual(Action.deny, held_kind.action);
+    try testing.expect(held_kind.rule == null);
+    try testing.expect(decideTools(rules[0..1], host, &.{unread}, false).rule == null);
+    // Nor a kind read two ways, kept as the one a hold names.
+    try testing.expectEqual(Action.deny, decideTools(rules[0..3], host, &.{.{ .kind = "web_fetch_20250910", .unclear = true }}, false).action);
+    // A kind Ravine does not know is never allowed, not even by a rule that allows every tool.
+    const unknown: Tool = .{ .kind = "web_search_2099", .unclear = true };
+    try testing.expectEqual(Action.deny, decideTools(rules[0..1], host, &.{unknown}, false).action);
+    try testing.expectEqual(Action.deny, decideTools(rules[4..5], "other.example", &.{unknown}, false).action);
+    try testing.expectEqual(Action.allow, decideTools(rules[4..5], "other.example", &.{fetch}, false).action);
+    // More tools than are read: denied by no rule.
+    const v6 = decideTools(&rules, host, &.{search}, true);
+    try testing.expectEqual(Action.deny, v6.action);
+    try testing.expect(v6.rule == null and v6.tool == null);
+    // Another host's tool rules do not count.
+    try testing.expectEqual(Action.deny, decideTools(&rules, "other.example", &.{unread}, false).action);
+}
+
+/// The specification of `decideTools`, stated tool by tool: a rule counts for a tool when it
+/// surely matches it, or may and denies; a tool's verdict is the strictest that counts,
+/// or a deny; the call's the strictest of its tools'; the rule named, the smallest id of the
+/// rules of that action that count for a tool of that verdict.
+fn strictestTools(rules: []const Rule, host: []const u8, tools: []const Tool, overflow: bool) struct { action: Action, rule: ?[]const u8 } {
+    if (overflow) return .{ .action = .deny, .rule = null };
+    if (tools.len == 0) return .{ .action = .allow, .rule = null };
+    var ranks: [32]u8 = undefined;
+    var call: u8 = 0;
+    for (tools, 0..) |t, ti| {
+        var rank: u8 = 0;
+        for (rules) |*r| if (specCounts(r, host, t)) {
+            rank = @max(rank, r.action.rank());
+        };
+        ranks[ti] = if (rank == 0) Action.deny.rank() else rank;
+        call = @max(call, ranks[ti]);
+    }
+    var named: ?[]const u8 = null;
+    for (tools, 0..) |t, ti| {
+        if (ranks[ti] != call) continue;
+        for (rules) |*r| {
+            if (r.action.rank() != call or !specCounts(r, host, t)) continue;
+            const smaller = if (named) |n| switch (std.mem.order(u8, r.id, n)) {
+                .lt => true,
+                .eq, .gt => false,
+            } else true;
+            if (smaller) named = r.id;
+        }
+    }
+    return .{ .action = Action.ofRank(call) orelse .deny, .rule = named };
+}
+
+fn specCounts(r: *const Rule, host: []const u8, t: Tool) bool {
+    if (!std.mem.eql(u8, r.host, host)) return false;
+    const kind_read = t.kind.len > 0;
+    const names = switch (r.tool) {
+        .none => return false,
+        .any => true,
+        .equals => |k| kind_read and std.mem.eql(u8, t.kind, k),
+        .versioned_prefix => |k| kind_read and std.mem.startsWith(u8, t.kind, k),
+    };
+    const may = names or !kind_read;
+    const sure = names and !t.unclear;
+    const denies = switch (r.action) {
+        .deny => true,
+        .allow, .hold => false,
+    };
+    return sure or (may and denies);
+}
+
+test "StrictestWinsOrderFree: every set of tool rules, in every order, gives each call the strictest verdict and names the same rule" {
+    var universe: [11]Rule = undefined;
+    var ids: [11][3]u8 = undefined;
+    var n: usize = 0;
+    for ([_]Action{ .allow, .hold, .deny }) |a| for ([_]ToolMatch{ .any, .{ .equals = "web_search_1" }, .{ .versioned_prefix = "web_f" } }) |m| {
+        ids[n] = .{ 't', '0' + @as(u8, @intCast(n / 10)), '0' + @as(u8, @intCast(n % 10)) };
+        universe[n] = .{ .id = &ids[n], .action = a, .host = "h1.example", .tool = m };
+        n += 1;
+    };
+    ids[n] = "t09".*;
+    universe[n] = .{ .id = &ids[n], .action = .deny, .host = "h2.example", .tool = .any };
+    n += 1;
+    // A rule that names no tool, which counts for none.
+    ids[n] = "a00".*;
+    universe[n] = .{ .id = &ids[n], .action = .allow, .host = "h1.example" };
+    n += 1;
+    const search: Tool = .{ .kind = "web_search_1", .unclear = false };
+    const fetch: Tool = .{ .kind = "web_fetch_9", .unclear = false };
+    const calls = [_][]const Tool{
+        &.{},
+        &.{search},
+        &.{fetch},
+        &.{ search, fetch },
+        &.{.{ .kind = "", .unclear = true }},
+        &.{ search, .{ .kind = "", .unclear = true } },
+        &.{.{ .kind = "web_search_1", .unclear = true }},
+        &.{.{ .kind = "mcp_servers", .unclear = false }},
+    };
+    var prng = std.Random.DefaultPrng.init(20261209);
+    const random = prng.random();
+    var checked: usize = 0;
+    var mask: u32 = 0;
+    while (mask < (1 << universe.len)) : (mask += 1) {
+        var set: [11]Rule = undefined;
+        var len: usize = 0;
+        for (universe, 0..) |r, i| if (mask & (@as(u32, 1) << @intCast(i)) != 0) {
+            set[len] = r;
+            len += 1;
+        };
+        var shuffled = set;
+        random.shuffle(Rule, shuffled[0..len]);
+        var reversed = set;
+        std.mem.reverse(Rule, reversed[0..len]);
+        for ([_][]const u8{ "h1.example", "h2.example" }) |host| for ([_]bool{ false, true }) |overflow| for (calls) |tools| {
+            const want = strictestTools(set[0..len], host, tools, overflow);
+            for ([_][]const Rule{ set[0..len], shuffled[0..len], reversed[0..len] }) |order| {
+                const got = decideTools(order, host, tools, overflow);
+                try testing.expectEqual(want.action, got.action);
+                if (want.rule) |id| try testing.expectEqualStrings(id, order[got.rule.?].id) else try testing.expect(got.rule == null);
+            }
+            checked += 1;
+        };
+    }
+    try testing.expect(checked > 60_000);
+}
+
 test "a rule is valid only with an id, a lowercase host, an uppercase method and a path that starts with a slash" {
+    // A tool rule names the tools it matches, and no method or path.
+    try testing.expect((Rule{ .id = "t", .action = .hold, .host = "x.com", .tool = .{ .versioned_prefix = "web_fetch_" } }).valid());
+    try testing.expect((Rule{ .id = "t", .action = .deny, .host = "x.com", .tool = .any }).valid());
+    try testing.expect(!(Rule{ .id = "t", .action = .hold, .host = "x.com", .method = "POST", .tool = .any }).valid());
+    try testing.expect(!(Rule{ .id = "t", .action = .hold, .host = "x.com", .path_prefix = "/v1/", .tool = .{ .equals = "x" } }).valid());
+    try testing.expect(!(Rule{ .id = "t", .action = .hold, .host = "x.com", .tool = .{ .equals = "" } }).valid());
+    try testing.expect(!(Rule{ .id = "t", .action = .hold, .host = "x.com", .tool = .{ .equals = "a b" } }).valid());
+    const long: [tool_kind_max + 1]u8 = @splat('a');
+    try testing.expect(!(Rule{ .id = "t", .action = .hold, .host = "x.com", .tool = .{ .equals = &long } }).valid());
     try testing.expect((Rule{ .id = "r1", .action = .deny, .host = "x.com", .method = "POST", .path_prefix = "/a" }).valid());
     try testing.expect(!(Rule{ .id = "", .action = .deny, .host = "x.com" }).valid());
     try testing.expect(!(Rule{ .id = "r1", .action = .deny, .host = "X.com" }).valid());

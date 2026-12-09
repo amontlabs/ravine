@@ -14,6 +14,8 @@ const io = @import("io");
 const drivers = @import("drivers");
 const recorder = @import("recorder");
 const receipts = @import("receipts");
+const extensions = @import("extensions");
+const panels = @import("panels");
 
 pub const datadir = @import("datadir.zig");
 pub const store_mod = @import("store.zig");
@@ -23,6 +25,7 @@ pub const inputs = @import("inputs.zig");
 pub const runtime = @import("runtime.zig");
 pub const receipt_index = @import("receipt_index.zig");
 pub const record_server = @import("record_server.zig");
+pub const panels_read = @import("panels_read.zig");
 
 const api = engine.api;
 const core = engine.core;
@@ -222,6 +225,14 @@ pub const Engine = struct {
     /// What the engine knows of each computer's record to answer reads of its checkpoints and
     /// receipts, by computer: made at the first such read, and kept up to the record's last line.
     indexes: std.AutoHashMapUnmanaged(u64, *receipt_index.Index) = .empty,
+    /// The extensions the engine holds: those Ravine ships, and those imported into its store,
+    /// `<data>/extensions/`.
+    registry: extensions.registry.Registry,
+    /// The directory of the imported extensions, as the registry reads and writes it.
+    disk_store: extensions.registry.DiskStore = .{},
+    /// Why the store was not read at start, when it was not: the engine runs with the
+    /// extensions it ships alone, and refuses imports and removals.
+    store_refused: ?[]const u8 = null,
 
     /// Opens the data directory, loads and replays the state, and listens on the socket.
     pub fn start(gpa: std.mem.Allocator, opts: Options) StartError!*Engine {
@@ -250,6 +261,8 @@ pub const Engine = struct {
         self.now_ns = 0;
         self.accept_paused_until = null;
         self.indexes = .empty;
+        try self.loadExtensions();
+        errdefer self.closeExtensions();
 
         self.out_buf = try gpa.create(socket.FrameBuf);
         errdefer gpa.destroy(self.out_buf);
@@ -330,6 +343,7 @@ pub const Engine = struct {
         std.crypto.secureZero(u8, std.mem.asBytes(self.read_request));
         std.crypto.secureZero(u8, std.mem.asBytes(self.reply));
         self.dropIndexes();
+        self.closeExtensions();
         self.gpa.destroy(self.projection);
         self.gpa.destroy(self.chunk);
         self.gpa.destroy(self.batch);
@@ -869,6 +883,423 @@ pub const Engine = struct {
     }
 
     // -----------------------------------------------------------------------------------------
+    // Extensions (`importing-an-extension`, `import-then-install`)
+    // -----------------------------------------------------------------------------------------
+
+    /// Reads the extensions Ravine ships, then those imported into `<data>/extensions/`. A store
+    /// that cannot be opened or read is left out whole: the engine starts with the extensions it
+    /// ships alone, says why in `extensions.list`, and refuses imports and removals until it
+    /// starts again with a store it reads. The store is the engine's own, on the disk of the
+    /// machine it runs on, whatever machine its options give the rest of its files.
+    fn loadExtensions(self: *Engine) error{OutOfMemory}!void {
+        self.registry = .init(self.gpa);
+        self.store_refused = null;
+        self.disk_store = .{};
+        errdefer self.closeExtensions();
+        self.registry.loadShipped() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // The shipped manifests are embedded and read by their own tests: one refused is a
+            // build that ships a broken extension, and the engine starts without them.
+            else => |e| {
+                self.store_refused = @errorName(e);
+                return;
+            },
+        };
+        var path_buf: sys.PathBuf = undefined;
+        const path = self.rt.dir.sub(&path_buf, "extensions") catch |err| switch (err) {
+            error.NameTooLong => {
+                self.store_refused = @errorName(err);
+                return;
+            },
+        };
+        self.disk_store.open(self.gpa, path) catch |err| {
+            self.store_refused = @errorName(err);
+            return;
+        };
+        self.registry.store = self.disk_store.store();
+        self.registry.loadStore() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |e| {
+                self.store_refused = @errorName(e);
+                self.registry.store = null;
+            },
+        };
+    }
+
+    fn closeExtensions(self: *Engine) void {
+        self.registry.deinit();
+        self.disk_store.close();
+    }
+
+    /// The policy of `computer` as the extensions' plans read it: its hosts, the hosts it reads,
+    /// and the rules extensions brought, each with the digest of its manifest's rule when it is
+    /// still that rule.
+    fn policyFor(self: *Engine, arena: std.mem.Allocator, computer: *const api.ComputerRow) error{OutOfMemory}!extensions.registry.Policy {
+        const st = self.rt.store.state;
+        const hosts = try arena.alloc([]const u8, computer.hosts.len);
+        for (computer.hosts.constSlice(), hosts) |*h, *out| out.* = h.slice();
+        const read_hosts = try arena.alloc([]const u8, computer.read_hosts.len);
+        for (computer.read_hosts.constSlice(), read_hosts) |*h, *out| out.* = h.slice();
+        var rules: std.ArrayList(extensions.registry.RuleRef) = .empty;
+        for (st.rules.constSlice()) |*row| {
+            if (row.computer != computer.id or row.rule.extension.len == 0) continue;
+            var digest: [32]u8 = @splat(0);
+            if (self.registry.find(row.rule.extension.slice())) |entry| for (entry.manifest.rules) |r| {
+                if (!std.mem.eql(u8, r.id, row.rule.id.slice())) continue;
+                const as_held = ruleOfManifest(entry.manifest.id, &r) orelse break;
+                if (as_held.eql(&row.rule)) digest = r.digest;
+            };
+            try rules.append(arena, .{
+                .extension = row.rule.extension.slice(),
+                .rule = row.rule.id.slice(),
+                .action = switch (row.rule.action) {
+                    .allow => .allow,
+                    .hold => .hold,
+                    .deny => .deny,
+                },
+                .digest = digest,
+            });
+        }
+        return .{ .hosts = hosts, .read = read_hosts, .rules = rules.items };
+    }
+
+    /// What the engine stages for an install or an enable of `id` on `computer`, shown as
+    /// `shown`: each host, read host and rule the plan adds, or the refusal the call gets before
+    /// the core sees it.
+    fn partsOf(self: *Engine, arena: std.mem.Allocator, computer: *const api.ComputerRow, id: []const u8, shown: [32]u8, out: *[core.limits.extension_items]core.input.ExtensionItem) error{OutOfMemory}!union(enum) { parts: usize, refused: api.ErrorCode } {
+        const policy = try self.policyFor(arena, computer);
+        var plan = self.registry.planEnable(arena, id, shown, policy) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotImported => return .{ .refused = .unknown_extension },
+            error.ChangedSinceShown => return .{ .refused = .changed_since_shown },
+            else => return .{ .refused = .invalid_input },
+        };
+        defer plan.deinit();
+        const total = plan.hosts_to_allow.len + plan.hosts_to_read.len + plan.rules_to_add.len;
+        if (total > out.len) return .{ .refused = .table_full };
+        var n: usize = 0;
+        for (plan.hosts_to_allow) |h| {
+            out[n] = .{ .host = api.Host.init(h) catch return .{ .refused = .invalid_input } };
+            n += 1;
+        }
+        for (plan.hosts_to_read) |h| {
+            out[n] = .{ .read_host = api.Host.init(h) catch return .{ .refused = .invalid_input } };
+            n += 1;
+        }
+        for (plan.rules_to_add) |*r| {
+            // A rule the boundary cannot hold as the manifest says is refused whole: nothing of
+            // the extension is installed in part.
+            const rule = ruleOfManifest(id, r) orelse return .{ .refused = .invalid_input };
+            core.input.checkExtensionRule(&rule) catch return .{ .refused = .invalid_input };
+            out[n] = .{ .rule = rule };
+            n += 1;
+        }
+        // Text a part brings enters the state, the log and the record as it is.
+        for (out[0..n]) |*item| {
+            if (inputs.partHoldsSecret(&self.rt.vault, item)) return .{ .refused = .invalid_input };
+        }
+        return .{ .parts = n };
+    }
+
+    /// An install, an enable or a remove of an extension, which the engine prepares before the
+    /// core sees it: an install or an enable has its parts staged, each an input of its own, then
+    /// the call sealed with their count; a remove lets the manifest go from the store once the
+    /// core accepted it. A repeat goes to the core as it is, for the reply it gave first. Returns
+    /// false for any other call.
+    fn extensionCall(self: *Engine, c: *Conn, msg: *const socket.Message) RunError!bool {
+        // Only the group's number is read first, so no other call is decoded here.
+        const group_at = @sizeOf(api.HistoryId);
+        if (msg.body.len <= group_at) return false;
+        const group = std.enums.fromInt(api.Group, msg.body[group_at]) orelse return false;
+        switch (group) {
+            .extensions => {},
+            .engine, .computers, .network, .secrets, .checkpoints, .links, .ports, .record, .receipts, .panels => return false,
+        }
+        api.checkFrame(msg.header, msg.body) catch return false;
+        var req: api.Request = undefined;
+        api.decodeAll(api.Request, msg.body, &req) catch return false;
+        const call_value = switch (req.call) {
+            .extensions => |e| e,
+            .computers, .network, .secrets, .checkpoints, .links, .ports => return false,
+        };
+        const sink: CallSink = .{ .engine = self, .c = c, .msg = msg };
+        const st = self.rt.store.state;
+        const fresh = freshNumber(st, msg.header.session, msg.header.number) and req.history == st.history;
+        switch (call_value) {
+            .install, .enable => |*a| {
+                if (!fresh) {
+                    try self.rt.callStaged(self.opts.origin, msg.header, msg.body, 0, sink);
+                    return true;
+                }
+                const entry = self.registry.find(a.id.slice()) orelse {
+                    self.callRefused(c, msg, .unknown_extension);
+                    return true;
+                };
+                if (!std.mem.eql(u8, &entry.manifest.digest, &a.shown_digest)) {
+                    self.callRefused(c, msg, .changed_since_shown);
+                    return true;
+                }
+                // A computer the state does not hold: the core refuses it by name.
+                const at = indexOf(&st.computers, a.computer) orelse {
+                    try self.rt.callStaged(self.opts.origin, msg.header, msg.body, 0, sink);
+                    return true;
+                };
+                var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                defer arena_state.deinit();
+                var items: [core.limits.extension_items]core.input.ExtensionItem = undefined;
+                const made = self.partsOf(arena_state.allocator(), &st.computers.items[at], a.id.slice(), a.shown_digest, &items) catch |err| switch (err) {
+                    error.OutOfMemory => {
+                        self.stats.add(.closed_out_of_memory, 1);
+                        self.closeConn(c);
+                        return true;
+                    },
+                };
+                const n = switch (made) {
+                    .parts => |n| n,
+                    .refused => |code| {
+                        self.callRefused(c, msg, code);
+                        return true;
+                    },
+                };
+                for (items[0..n], 0..) |item, i| {
+                    const part: core.input.ExtensionPart = .{ .computer = a.computer, .id = a.id, .digest = a.shown_digest, .index = @intCast(i), .total = @intCast(n), .item = item };
+                    try self.rt.stage(&part, DriverSink{ .engine = self });
+                }
+                try self.rt.callStaged(self.opts.origin, msg.header, msg.body, @intCast(n), sink);
+                return true;
+            },
+            .remove => |*r| {
+                if (fresh) {
+                    // An extension the engine holds no manifest of, whose rows the state still
+                    // holds, left the store by hand: the core takes its rows out, or refuses
+                    // while one is enabled, and there is no manifest to let go.
+                    const entry = self.registry.find(r.id.slice()) orelse {
+                        if (!installedAnywhere(st, &r.id)) {
+                            self.callRefused(c, msg, .unknown_extension);
+                            return true;
+                        }
+                        try self.rt.call(self.opts.origin, msg.header, msg.body, RemoveSink{ .call = sink, .id = r.id });
+                        return true;
+                    };
+                    switch (entry.origin) {
+                        .shipped => {
+                            self.callRefused(c, msg, .shipped_with_ravine);
+                            return true;
+                        },
+                        .imported => {},
+                    }
+                    if (self.store_refused != null) {
+                        self.callRefused(c, msg, .write_failed);
+                        return true;
+                    }
+                }
+                try self.rt.call(self.opts.origin, msg.header, msg.body, RemoveSink{ .call = sink, .id = r.id });
+                return true;
+            },
+            .disable => return false,
+        }
+    }
+
+    /// A remove's answer: once the core accepted it, the manifest leaves the store, and so the
+    /// registry. A store that fails to let it go answers `write_failed`: the extension stays
+    /// imported, installed nowhere, and the same remove sent again lets it go. One whose file left
+    /// the store, though its directory was not synced, is removed: the registry let it go too.
+    const RemoveSink = struct {
+        call: CallSink,
+        id: api.ExtensionId,
+
+        pub fn applied(_: RemoveSink, _: *const core.State) void {}
+
+        pub fn answer(s: RemoveSink, a: runtime.Answer) void {
+            switch (a) {
+                .reply => |reply| switch (reply) {
+                    .accepted => |acc| switch (acc) {
+                        .extension_removed => s.call.engine.letGo(s.id.slice()) catch return s.call.answer(.{ .reply = .{ .refused = .write_failed } }),
+                        .unchanged, .op, .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed => {},
+                    },
+                    .refused => {},
+                },
+                .refused, .registered => {},
+            }
+            s.call.answer(a);
+        }
+
+        pub fn publish(s: RemoveSink, outputs: *const core.Outputs) void {
+            s.call.publish(outputs);
+        }
+    };
+
+    /// Lets an imported extension the core no longer holds anywhere go from the store and the
+    /// registry. One already gone is let go.
+    fn letGo(self: *Engine, id: []const u8) error{StoreFailed}!void {
+        const entry = self.registry.find(id) orelse return;
+        switch (entry.origin) {
+            .shipped => return,
+            .imported => {},
+        }
+        if (self.store_refused != null) return error.StoreFailed;
+        self.registry.remove(id) catch |err| switch (err) {
+            error.RemovedWithoutSync => {},
+            else => return error.StoreFailed,
+        };
+    }
+
+    /// `extensions.import`: the manifest is read, held to every rule of the manifest, and kept in
+    /// the store; no computer and no policy changes (`importing-changes-nothing`).
+    fn extensionImport(self: *Engine, q: *const api.ExtensionImport) error{OutOfMemory}!Answered {
+        const bytes = q.manifest.checkedSlice() orelse return self.refuse(.invalid_input);
+        if (self.store_refused != null) return self.importRefused(.write_failed, "", "");
+        var diag: extensions.manifest.Diagnostic = .{};
+        const entry = self.registry.importManifest(bytes, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.AlreadyImported => return self.importRefused(.already_imported, "alreadyImported", "id"),
+            error.ShippedWithRavine => return self.importRefused(.shipped_with_ravine, "shippedWithRavine", "id"),
+            error.RegistryFull => return self.importRefused(.table_full, "registryFull", ""),
+            error.TooLarge, error.NotJson, error.DuplicateKey, error.UnknownField, error.MissingField, error.WrongType => |e| return self.importRefused(.manifest_refused, extensions.manifest.reasonName(e), diag.field()),
+            error.BadVersion, error.UnsupportedKind, error.BadId, error.BadText, error.BadHost, error.HostNotListed => |e| return self.importRefused(.manifest_refused, extensions.manifest.reasonName(e), diag.field()),
+            error.BadEnvVar, error.BadPlace, error.BadPrefix, error.BadAction, error.BadAsk, error.BadRule, error.BadPath => |e| return self.importRefused(.manifest_refused, extensions.manifest.reasonName(e), diag.field()),
+            error.BadPanel, error.UnknownTool, error.TooMany, error.DuplicateEntry => |e| return self.importRefused(.manifest_refused, extensions.manifest.reasonName(e), diag.field()),
+            // Its file is in the store, though its directory was not synced, and the registry
+            // holds it, the last it took in: imported, as an import sent again would say.
+            error.ImportedWithoutSync => &self.registry.list()[self.registry.list().len - 1],
+            // The store could not keep it: written nowhere it stays.
+            else => return self.importRefused(.write_failed, @errorName(err), ""),
+        };
+        self.reply.* = .{ .read = .{ .extensions_import = .{ .imported = .{
+            .id = api.ExtensionId.init(entry.manifest.id) catch return self.refuse(.invalid_input),
+            .digest = entry.manifest.digest,
+        } } } };
+        return .reply;
+    }
+
+    fn importRefused(self: *Engine, code: api.ErrorCode, reason: []const u8, field: []const u8) Answered {
+        self.reply.* = .{ .read = .{ .extensions_import = .{ .refused = .{
+            .code = code,
+            .reason = api.ManifestReason.init(reason[0..@min(reason.len, api.ManifestReason.capacity)]) catch .{},
+            .field = api.ManifestField.init(field[0..@min(field.len, api.ManifestField.capacity)]) catch .{},
+        } } } };
+        return .reply;
+    }
+
+    /// `extensions.list`: every extension the engine holds, shipped and imported, with what its
+    /// manifest brings and where it is installed; and the rows of an extension it no longer holds.
+    fn extensionList(self: *Engine) error{OutOfMemory}!Answered {
+        var out: std.Io.Writer.Allocating = .init(self.gpa);
+        defer out.deinit();
+        self.writeExtensionList(&out.writer) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        return .{ .extension_text = .{ .text = try out.toOwnedSlice(), .as = .list } };
+    }
+
+    fn writeExtensionList(self: *Engine, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const st = self.rt.store.state;
+        var s: std.json.Stringify = .{ .writer = w };
+        try s.beginObject();
+        try s.objectField("store");
+        try s.beginObject();
+        try s.objectField("loaded");
+        try s.write(self.store_refused == null);
+        try s.objectField("refused");
+        try s.write(self.store_refused);
+        try s.endObject();
+        try s.objectField("extensions");
+        try s.beginArray();
+        for (self.registry.list()) |*entry| {
+            const m = &entry.manifest;
+            try s.beginObject();
+            try s.objectField("id");
+            try s.write(m.id);
+            try s.objectField("origin");
+            try s.write(@tagName(entry.origin));
+            try s.objectField("name");
+            try s.write(m.name);
+            try s.objectField("about");
+            try s.write(if (m.about.len == 0) null else m.about);
+            try s.objectField("digest");
+            try s.write(&extensions.manifest.digestHex(m.digest));
+            try s.objectField("grants");
+            try s.beginWriteRaw();
+            try m.grants().writeJson(s.writer);
+            s.endWriteRaw();
+            try s.objectField("installations");
+            try writeInstallations(&s, st, m.id);
+            try s.endObject();
+        }
+        // Rows of an extension the engine no longer holds: its manifest left the store by hand.
+        for (st.extensions.constSlice(), 0..) |*row, i| {
+            if (self.registry.find(row.id.slice()) != null) continue;
+            const first = for (st.extensions.constSlice()[0..i]) |*earlier| {
+                if (earlier.id.eql(&row.id)) break false;
+            } else true;
+            if (!first) continue;
+            try s.beginObject();
+            try s.objectField("id");
+            try s.write(row.id.slice());
+            try s.objectField("origin");
+            try s.write("missing");
+            try s.objectField("installations");
+            try writeInstallations(&s, st, row.id.slice());
+            try s.endObject();
+        }
+        try s.endArray();
+        try s.endObject();
+    }
+
+    /// `extensions.inspect`: the manifest as it was read, its grants as JSON and as the lines a
+    /// person reads, its digest, the files it is made of, and, with a computer, what installing or
+    /// enabling it there would change.
+    fn extensionInspect(self: *Engine, q: *const api.ExtensionInspect) error{OutOfMemory}!Answered {
+        const id = q.id.checkedSlice() orelse return self.refuse(.invalid_input);
+        const entry = self.registry.find(id) orelse return self.refuse(.unknown_extension);
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var plan: ?extensions.registry.EnablePlan = null;
+        defer if (plan) |*p| p.deinit();
+        var row: ?*const api.ExtensionRow = null;
+        if (q.computer) |computer| {
+            const st = self.rt.store.state;
+            const at = indexOf(&st.computers, computer) orelse return self.refuse(.unknown_computer);
+            const policy = try self.policyFor(arena, &st.computers.items[at]);
+            plan = self.registry.planEnable(arena, id, entry.manifest.digest, policy) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return self.refuse(.invalid_input),
+            };
+            for (st.extensions.constSlice()) |*r| {
+                if (r.computer == computer and r.id.eql(&q.id)) row = r;
+            }
+        }
+        var out: std.Io.Writer.Allocating = .init(self.gpa);
+        defer out.deinit();
+        writeInspect(&out.writer, self.gpa, entry, q.computer, row, if (plan) |*p| p else null) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        return .{ .extension_text = .{ .text = try out.toOwnedSlice(), .as = .inspect } };
+    }
+
+    /// Hands an extension's JSON text out in parts, each a reply, as an export's text is.
+    fn sendExtensionChunks(self: *Engine, c: *Conn, msg: *const socket.Message, t: ExtensionText) void {
+        const size = chunk_size;
+        const count = @max(1, (t.text.len + size - 1) / size);
+        if (count > std.math.maxInt(u16)) return self.readRefused(c, msg, .source_full);
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            const chunk: api.Chunk = .{
+                .index = @intCast(i),
+                .count = @intCast(count),
+                .bytes = api.ChunkBytes.init(t.text[i * size .. @min(t.text.len, (i + 1) * size)]) catch return self.closeConn(c),
+            };
+            self.reply.* = .{ .read = switch (t.as) {
+                .list => .{ .extensions_list = chunk },
+                .inspect => .{ .extensions_inspect = chunk },
+            } };
+            self.sendReply(c, msg);
+            if (!c.live()) return;
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
     // Inputs
     // -----------------------------------------------------------------------------------------
 
@@ -893,6 +1324,11 @@ pub const Engine = struct {
             };
             c.caller_recorded = true;
         }
+        const is_request = switch (msg.header.kind) {
+            .request => true,
+            .register, .hello, .welcome, .registered, .reply, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => false,
+        };
+        if (is_request and try self.extensionCall(c, msg)) return;
         try self.rt.call(self.opts.origin, msg.header, msg.body, CallSink{ .engine = self, .c = c, .msg = msg });
     }
 
@@ -976,7 +1412,7 @@ pub const Engine = struct {
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
             .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret, .delete_secret => {},
             .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port => {},
-            .change_rules, .answer_ask => {},
+            .change_rules, .answer_ask, .apply_extension => {},
         }
         self.opts.driver.issue(row, &self.sink);
     }
@@ -1081,11 +1517,20 @@ pub const Engine = struct {
     // -----------------------------------------------------------------------------------------
 
     /// How a read is answered: one `reply` holding `self.reply`, the whole state in `state`
-    /// messages, or an export's text in several replies.
+    /// messages, an export's text in several replies, or the JSON text of a panels read in
+    /// several replies.
     const Answered = union(enum) {
         reply,
         snapshot,
         text_chunks: []u8,
+        extension_text: ExtensionText,
+        panel_text: PanelText,
+    };
+
+    /// The JSON text of a panels read, and which read it answers.
+    const PanelText = struct {
+        bytes: []u8,
+        read: enum { list, show },
     };
 
     fn read(self: *Engine, c: *Conn, msg: *const socket.Message) void {
@@ -1113,6 +1558,14 @@ pub const Engine = struct {
             .text_chunks => |text| {
                 defer self.gpa.free(text);
                 self.sendExportChunks(c, msg, text);
+            },
+            .extension_text => |t| {
+                defer self.gpa.free(t.text);
+                self.sendExtensionChunks(c, msg, t);
+            },
+            .panel_text => |t| {
+                defer self.gpa.free(t.bytes);
+                self.sendPanelChunks(c, msg, t);
             },
         }
     }
@@ -1183,6 +1636,29 @@ pub const Engine = struct {
                     error.TooLong => return self.closeConn(c),
                 },
             } } } };
+            self.sendReply(c, msg);
+            if (!c.live()) return;
+        }
+    }
+
+    fn sendPanelChunks(self: *Engine, c: *Conn, msg: *const socket.Message, t: PanelText) void {
+        const size = chunk_size;
+        const count = @max(1, (t.bytes.len + size - 1) / size);
+        if (count > std.math.maxInt(u16)) return self.readRefused(c, msg, .source_full);
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            const part: api.Chunk = .{
+                .index = @intCast(i),
+                .count = @intCast(count),
+                .bytes = api.ChunkBytes.init(t.bytes[i * size .. @min(t.bytes.len, (i + 1) * size)]) catch |err| switch (err) {
+                    // A part is at most one chunk.
+                    error.TooLong => return self.closeConn(c),
+                },
+            };
+            self.reply.* = switch (t.read) {
+                .list => .{ .read = .{ .panels_list = part } },
+                .show => .{ .read = .{ .panels_show = part } },
+            };
             self.sendReply(c, msg);
             if (!c.live()) return;
         }
@@ -1355,7 +1831,100 @@ pub const Engine = struct {
                 .get => |g| return self.receiptGet(&g),
                 .@"export" => |e| return self.receiptExport(&e),
             },
+            .extensions => |*x| switch (x.*) {
+                .list => return self.extensionList(),
+                .inspect => |*q| return self.extensionInspect(q),
+                .import => |*q| return self.extensionImport(q),
+            },
+            .panels => |p| switch (p) {
+                .list => |l| return self.panelsList(l.where),
+                // A panel shows text of the record (`VaultGate`).
+                .show => |s| if (!self.rt.vaultComplete()) return self.refuse(.not_allowed) else return self.panelsShow(&s),
+            },
         }
+    }
+
+    /// The extensions whose panels the engine serves, read into `arena`: the ones Ravine ships.
+    /// This is where the extensions' registry the engine keeps, with the ones the user imported,
+    /// hands its entries (`extensions.registry.Registry.list`) to the panels reads.
+    fn servedExtensions(self: *Engine, arena: std.mem.Allocator) panels_read.CatalogueError![]const extensions.registry.Entry {
+        _ = arena;
+        return self.registry.list();
+    }
+
+    fn panelsList(self: *Engine, where: ?api.PanelWhere) error{OutOfMemory}!Answered {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const entries = self.servedExtensions(arena.allocator()) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ShippedRefused => return self.refuse(.panel_refused),
+        };
+        var out: std.Io.Writer.Allocating = .init(self.gpa);
+        defer out.deinit();
+        panels_read.writeList(self.gpa, entries, where, &out.writer) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        };
+        return .{ .panel_text = .{ .bytes = try out.toOwnedSlice(), .read = .list } };
+    }
+
+    /// Folds a computer's record into a panel, one line at a time as the record is read: no
+    /// line is kept past the block it is read in, and the panel holds what it folded in fixed
+    /// memory (`panels.eval`). A computer with no record yet shows the panel over no line.
+    fn panelsShow(self: *Engine, s: *const api.PanelShow) error{OutOfMemory}!Answered {
+        if (indexOf(&self.rt.store.state.computers, s.computer) == null) return self.refuse(.unknown_computer);
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const entries = self.servedExtensions(arena.allocator()) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ShippedRefused => return self.refuse(.panel_refused),
+        };
+        const panel = try self.gpa.create(panels.Panel);
+        defer self.gpa.destroy(panel);
+        {
+            const scratch = try self.gpa.alloc(u8, panels.spec.scratch_min);
+            defer self.gpa.free(scratch);
+            switch (try panels_read.find(arena.allocator(), entries, s.extension.slice(), s.panel.slice(), panel, scratch)) {
+                .ok => {},
+                .unknown_panel => return self.refuse(.unknown_panel),
+                .panel_refused => return self.refuse(.panel_refused),
+            }
+        }
+        const ev = try self.gpa.create(panels.Evaluator);
+        defer self.gpa.destroy(ev);
+        ev.init(panel);
+        if (self.rt.recording.existingScope(@backingInt(s.computer))) |scope| {
+            scope.walk(self.gpa, 1, .{}, ev, foldLine) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Damaged, error.ReadFailed, error.NameTooLong => return self.refuse(.log_damaged),
+                error.VersionUnsupported => return self.refuse(.version_unsupported),
+            };
+        }
+        ev.finish();
+        var out: std.Io.Writer.Allocating = .init(self.gpa);
+        defer out.deinit();
+        ev.write(&out.writer) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        if (try self.panelLeaks(out.written())) return self.refuse(.not_allowed);
+        return .{ .panel_text = .{ .bytes = try out.toOwnedSlice(), .read = .show } };
+    }
+
+    fn foldLine(ev: *panels.Evaluator, line: *const recorder.Line) recorder.QueryError!bool {
+        ev.line(line.bytes);
+        return true;
+    }
+
+    /// Whether a panel's output would hand out a secret's value in a value it took from the
+    /// record, checked as the record's lines are before they leave the engine.
+    fn panelLeaks(self: *const Engine, text: []const u8) error{OutOfMemory}!bool {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // The evaluator writes JSON: output that does not read is not handed out.
+            else => return true,
+        };
+        return panels_read.eachRecordValue(v, &self.rt.vault, vaultHolds);
     }
 
     fn vaultHolds(vault: *const secret_vault.Vault, text: []const u8) bool {
@@ -2824,6 +3393,172 @@ fn removeStaging(ops: *const sys.Sys, dir: [:0]const u8) void {
     };
 }
 
+// ---------------------------------------------------------------------------------------------
+// Extensions
+// ---------------------------------------------------------------------------------------------
+
+/// An extension's JSON text, handed out in parts as the answer to `extensions.list` or
+/// `extensions.inspect`.
+pub const ExtensionText = struct {
+    text: []u8,
+    as: enum { list, inspect },
+};
+
+/// Whether `number` is the next number of `session`: a call the core has not answered yet. A
+/// repeat is answered by the core from what it kept, and the engine stages nothing for it.
+fn freshNumber(state: *const core.State, session: u64, number: u64) bool {
+    for (state.sessions.constSlice()) |*row| {
+        if (row.id != @as(api.SessionId, @fromBackingInt(session))) continue;
+        const last = row.last orelse return number == 1;
+        return last.number < std.math.maxInt(u64) and number == last.number + 1;
+    }
+    return false;
+}
+
+/// A rule of an extension's manifest as a computer holds it: a rule on the tools a model call to
+/// its host turns on, its question its reason, and its extension named. Null when the manifest's
+/// rule is one the boundary cannot hold: a fact other than `tool_declared`, or a text longer
+/// than a rule holds.
+fn ruleOfManifest(extension_id: []const u8, r: *const extensions.manifest.Rule) ?api.Rule {
+    if (!std.mem.eql(u8, r.fact, "tool_declared")) return null;
+    return .{
+        .id = api.RuleId.init(r.id) catch return null,
+        .action = switch (r.action) {
+            .allow => .allow,
+            .hold => .hold,
+            .deny => .deny,
+        },
+        .host = api.Host.init(r.host) catch return null,
+        .method = .{},
+        .path = .{},
+        .reason = api.RuleReason.init(r.ask orelse "") catch return null,
+        .tool = switch (r.match) {
+            .any => .any,
+            .versioned_prefix => |p| .{ .versioned_prefix = api.ToolKind.init(p) catch return null },
+            .equals => |e| .{ .equals = api.ToolKind.init(e) catch return null },
+        },
+        .extension = api.ExtensionId.init(extension_id) catch return null,
+    };
+}
+
+/// The rows of extension `id`, one per computer it is installed on.
+/// Whether the state holds a row of extension `id` on any computer, enabled or not.
+fn installedAnywhere(st: *const core.State, id: *const api.ExtensionId) bool {
+    for (st.extensions.constSlice()) |*row| {
+        if (row.id.eql(id)) return true;
+    }
+    return false;
+}
+
+fn writeInstallations(s: *std.json.Stringify, st: *const core.State, id: []const u8) std.Io.Writer.Error!void {
+    try s.beginArray();
+    for (st.extensions.constSlice()) |*row| {
+        if (!std.mem.eql(u8, row.id.slice(), id)) continue;
+        try s.beginObject();
+        try s.objectField("computer");
+        try s.write(@backingInt(row.computer));
+        try s.objectField("digest");
+        try s.write(&extensions.manifest.digestHex(row.digest));
+        try s.objectField("enabled");
+        try s.write(row.enabled);
+        try s.endObject();
+    }
+    try s.endArray();
+}
+
+fn writeInspect(w: *std.Io.Writer, gpa: std.mem.Allocator, entry: *const extensions.registry.Entry, computer: ?api.ComputerId, row: ?*const api.ExtensionRow, plan: ?*const extensions.registry.EnablePlan) std.Io.Writer.Error!void {
+    const m = &entry.manifest;
+    var s: std.json.Stringify = .{ .writer = w };
+    try s.beginObject();
+    try s.objectField("id");
+    try s.write(m.id);
+    try s.objectField("origin");
+    try s.write(@tagName(entry.origin));
+    try s.objectField("digest");
+    try s.write(&extensions.manifest.digestHex(m.digest));
+    try s.objectField("manifest");
+    try s.beginWriteRaw();
+    try m.writeJson(s.writer);
+    s.endWriteRaw();
+    try s.objectField("grants");
+    try s.beginWriteRaw();
+    try m.grants().writeJson(s.writer);
+    s.endWriteRaw();
+    // The grants as a person reads them, one per line, exactly as the command prints them.
+    try s.objectField("grants_text");
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    m.grants().writeText(&text.writer) catch return error.WriteFailed;
+    try s.write(text.written());
+    // The files it is made of: its manifest, and those beside it that it names, as Ravine ships
+    // them. An imported extension is its manifest alone.
+    try s.objectField("files");
+    try s.beginArray();
+    try s.beginObject();
+    try s.objectField("name");
+    try s.write("manifest.json");
+    try s.objectField("text");
+    try s.write(m.source);
+    try s.endObject();
+    switch (entry.origin) {
+        .shipped => for (extensions.registry.shipped) |sh| {
+            if (!std.mem.eql(u8, sh.id, m.id)) continue;
+            for (sh.files) |f| {
+                try s.beginObject();
+                try s.objectField("name");
+                try s.write(f.name);
+                try s.objectField("text");
+                try s.write(f.bytes);
+                try s.endObject();
+            }
+        },
+        .imported => {},
+    }
+    try s.endArray();
+    try s.objectField("plan");
+    const p = plan orelse {
+        try s.write(null);
+        return s.endObject();
+    };
+    try s.beginObject();
+    try s.objectField("computer");
+    try s.write(if (computer) |id| @backingInt(id) else 0);
+    try s.objectField("installed");
+    try s.write(row != null);
+    try s.objectField("enabled");
+    try s.write(if (row) |r| r.enabled else false);
+    try s.objectField("hosts_to_allow");
+    try s.write(p.hosts_to_allow);
+    try s.objectField("hosts_to_read");
+    try s.write(p.hosts_to_read);
+    try s.objectField("rules_to_add");
+    try s.beginArray();
+    for (p.rules_to_add) |r| {
+        try s.beginObject();
+        try s.objectField("id");
+        try s.write(r.id);
+        try s.objectField("action");
+        try s.write(@tagName(r.action));
+        try s.objectField("host");
+        try s.write(r.host);
+        try s.endObject();
+    }
+    try s.endArray();
+    try s.objectField("rules_replaced");
+    try s.beginArray();
+    for (p.rules_replaced) |r| {
+        try s.beginObject();
+        try s.objectField("id");
+        try s.write(r.rule);
+        try s.objectField("action");
+        try s.write(@tagName(r.action));
+        try s.endObject();
+    }
+    try s.endArray();
+    try s.endObject();
+    try s.endObject();
+}
+
 const chunk_size = @FieldType(api.StateChunk, "bytes").capacity;
 
 fn summaryOf(row: *const api.ComputerRow, driver: drivers.Driver) api.ComputerSummary {
@@ -3278,6 +4013,7 @@ test {
     _ = inputs;
     _ = runtime;
     _ = receipt_index;
+    _ = panels_read;
 }
 
 test "a checkpoint's line names its parent, and one that does not falls back" {
@@ -3343,6 +4079,16 @@ const TestSink = struct {
 ///
 /// No more than three computers are there at once, as the tiny limits allow.
 /// Only what reads need is made; `gpa` is what the reads allocate with.
+/// Gives a test's engine the extensions Ravine ships, and no store, as `loadExtensions` gives
+/// one whose store is not read. The caller deinits `e.registry`.
+fn shippedExtensionsOnly(e: *Engine, gpa: std.mem.Allocator) !void {
+    e.registry = .init(gpa);
+    errdefer e.registry.deinit();
+    try e.registry.loadShipped();
+    e.store_refused = null;
+    e.disk_store = .{};
+}
+
 fn readyForReads(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
     var host = try openForReads(e, gpa, ops);
     const id = struct {
@@ -3459,6 +4205,8 @@ fn readsLife(gpa: std.mem.Allocator) !void {
         e.rt.close(.crash);
         std.testing.allocator.destroy(e.reply);
     }
+    try shippedExtensionsOnly(e, gpa);
+    defer e.registry.deinit();
     // A driver whose computers' records hold file changes: `checkpoints.diff` reads them.
     e.opts.driver.supports_diff = true;
     const st = e.rt.state();
@@ -3499,11 +4247,15 @@ fn readsLife(gpa: std.mem.Allocator) !void {
         // A bundle written, then written again over the earlier one, which is listed first.
         .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = receipt }, .format = .bundle, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init("/out") } } },
         .{ .receipts = .{ .@"export" = .{ .target = across, .format = .bundle, .include_record = true, .include_diffs = false, .dest_path = try api.Path.init("/out") } } },
+        .{ .panels = .{ .list = .{ .where = null } } },
+        .{ .panels = .{ .show = .{ .computer = main, .extension = try api.ExtensionId.init("anthropic"), .panel = try api.PanelId.init("anthropic-traffic") } } },
     };
     for (&reads) |*read_call| {
         switch (try e.answer(read_call)) {
             .reply, .snapshot => {},
             .text_chunks => |text| gpa.free(text),
+            .extension_text => |t| gpa.free(t.text),
+            .panel_text => |t| gpa.free(t.bytes),
         }
         switch (e.reply.*) {
             .read => |r| switch (r) {
@@ -3536,6 +4288,8 @@ test "a read the engine has no memory to answer closes its connection, and the e
         e.rt.close(.crash);
         setup_gpa.destroy(e.reply);
     }
+    try shippedExtensionsOnly(e, failing.allocator());
+    defer e.registry.deinit();
     e.stats = .{};
     e.read_request = try setup_gpa.create(api.Read);
     defer setup_gpa.destroy(e.read_request);
@@ -3549,13 +4303,16 @@ test "a read the engine has no memory to answer closes its connection, and the e
     // From `main` through `fork`, dropped, to `grand`.
     const across: api.ReceiptGet = .{ .between = .{ .computer = @fromBackingInt(3), .from = @fromBackingInt(1), .to = @fromBackingInt(4) } };
     // Reads that take memory to answer: the whole state, a list made from the record, an export
-    // of one receipt and of one across forks, and the engine's whole record.
+    // of one receipt and of one across forks, the engine's whole record, and the panels, one of
+    // them folded over a computer's record.
     const reads = [_]api.ReadCall{
         .{ .engine = .snapshot },
         .{ .checkpoints = .{ .list = .{ .computer = main, .after = null } } },
         .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(2) }, .format = .markdown, .include_record = true, .include_diffs = false, .dest_path = null } } },
         .{ .receipts = .{ .@"export" = .{ .target = across, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } },
         .{ .record = .{ .query = .{ .computer = null, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null } } },
+        .{ .panels = .{ .list = .{ .where = null } } },
+        .{ .panels = .{ .show = .{ .computer = main, .extension = try api.ExtensionId.init("anthropic"), .panel = try api.PanelId.init("anthropic-traffic") } } },
     };
     for (reads) |read_call| {
         // The read with its first allocation failed, then its second, and so on, until it runs
@@ -3593,6 +4350,68 @@ test "a read the engine has no memory to answer closes its connection, and the e
             try std.testing.expectEqual(closed + @intFromBool(!memory), e.stats.load(.closed_out_of_memory));
             if (memory) {
                 // The read was failed at each allocation it makes, at least one.
+                try std.testing.expect(at > 0);
+                break;
+            }
+        }
+    }
+}
+
+test "an extension's list or inspection the engine has no memory to answer closes its connection, and the engine goes on" {
+    const setup_gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(setup_gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    var failing: std.testing.FailingAllocator = .init(setup_gpa, .{});
+    const e = try setup_gpa.create(Engine);
+    defer setup_gpa.destroy(e);
+    try readyForReads(e, failing.allocator(), &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        setup_gpa.destroy(e.reply);
+    }
+    e.stats = .{};
+    e.registry = .init(failing.allocator());
+    defer e.registry.deinit();
+    try e.registry.loadShipped();
+    e.store_refused = null;
+    e.disk_store = .{};
+    e.out_buf = try setup_gpa.create(socket.FrameBuf);
+    defer setup_gpa.destroy(e.out_buf);
+    e.read_request = try setup_gpa.create(api.Read);
+    defer setup_gpa.destroy(e.read_request);
+    const main = e.rt.state().computers.items[0].id;
+    const reads = [_]api.ReadCall{
+        .{ .extensions = .list },
+        .{ .extensions = .{ .inspect = .{ .id = try api.ExtensionId.init("anthropic"), .computer = main } } },
+    };
+    for (reads) |read_call| {
+        var at: usize = 0;
+        while (true) : (at += 1) {
+            var fds: [2]sys.Fd = undefined;
+            try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+            defer sys.close(fds[1]);
+            var c: Conn = .{ .fd = fds[0], .ready = true };
+            try socket.setNonBlocking(c.fd);
+            var body_buf: [256]u8 = undefined;
+            const request: api.Read = .{ .history = e.rt.state().history, .call = read_call };
+            const body = try api.encodeToBuffer(api.Read, &request, &body_buf);
+            const msg: socket.Message = .{
+                .header = .{ .version = api.version, .kind = .read, .body_size = @intCast(body.len), .body_crc = api.crc32c(body), .session = 0, .number = 0 },
+                .body = body,
+            };
+            failing.fail_index = failing.alloc_index + at;
+            failing.has_induced_failure = false;
+            const closed = e.stats.load(.closed_out_of_memory);
+            e.read(&c, &msg);
+            failing.fail_index = std.math.maxInt(usize);
+            const memory = !failing.has_induced_failure;
+            const live = c.live();
+            if (live) e.closeConn(&c);
+            try std.testing.expectEqual(memory, live);
+            try std.testing.expectEqual(closed + @intFromBool(!memory), e.stats.load(.closed_out_of_memory));
+            if (memory) {
                 try std.testing.expect(at > 0);
                 break;
             }
@@ -3810,8 +4629,16 @@ fn expectReply(a: Engine.Answered) !void {
     switch (a) {
         .reply => {},
         .snapshot => return error.TestUnexpectedResult,
+        .extension_text => |t| {
+            std.testing.allocator.free(t.text);
+            return error.TestUnexpectedResult;
+        },
         .text_chunks => |text| {
             std.testing.allocator.free(text);
+            return error.TestUnexpectedResult;
+        },
+        .panel_text => |t| {
+            std.testing.allocator.free(t.bytes);
             return error.TestUnexpectedResult;
         },
     }
@@ -3983,7 +4810,12 @@ test "a span across forks exports as the engine renders it" {
         const call: api.ReadCall = .{ .receipts = .{ .@"export" = .{ .target = spanOf(span[0], span[1], span[2]), .format = .jsonl, .include_record = true, .include_diffs = false, .dest_path = null } } };
         const text = switch (try e.answer(&call)) {
             .text_chunks => |t| t,
+            .extension_text => |t| t.text,
             .reply, .snapshot => return error.TestUnexpectedResult,
+            .panel_text => |t| {
+                gpa.free(t.bytes);
+                return error.TestUnexpectedResult;
+            },
         };
         defer gpa.free(text);
         var want: [128]u8 = undefined;
@@ -4287,6 +5119,8 @@ fn answerBytes(e: *Engine, call: *const api.ReadCall) ![]u8 {
     return switch (try e.answer(call)) {
         .reply => try e.encodedAlloc(api.ReplyBody, e.reply),
         .text_chunks => |text| text,
+        .extension_text => |t| t.text,
+        .panel_text => |t| t.bytes,
         .snapshot => error.TestUnexpectedResult,
     };
 }
@@ -4437,6 +5271,8 @@ test "an index whose making ran out of memory part way is finished by the next r
             const struck = failing.has_induced_failure;
             if (first) |a| switch (a) {
                 .text_chunks => |text| e.gpa.free(text),
+                .extension_text => |t| e.gpa.free(t.text),
+                .panel_text => |t| e.gpa.free(t.bytes),
                 .reply, .snapshot => {},
             } else |err| switch (err) {
                 error.OutOfMemory => try std.testing.expect(struck),
@@ -5032,4 +5868,264 @@ test "the sizes a diff keeps before its span hold only the paths there: a path m
     }
     try std.testing.expectEqual(@as(u32, 0), fold.sizes.count());
     try std.testing.expectEqual(after_one, counting.allocated_bytes - counting.freed_bytes);
+}
+
+/// The lines the boundary writes of model calls on `computer`, as `managed_record.zig` maps
+/// them: the line of each request, which names the reading map that read it, then the facts the
+/// map read of it, as `facts.asText` writes them. Two calls to Anthropic on one connection, one
+/// turning on web search and the other web fetch, and one to OpenAI's Responses.
+fn writeModelCalls(e: *Engine, computer: u64, model: []const u8) !void {
+    const scope = try e.rt.recording.scopeFor(computer);
+    const t: i64 = 1_800_000_000_000_000_000;
+    const boundary: recorder.Source = .{ .outside_fact = .boundary };
+    var model_buf: [128]u8 = undefined;
+    const lines = [_][2][]const u8{
+        .{ "request", "method=\"POST\";path=\"/v1/messages\";format=\"anthropic-messages\";id=1;request=1;host=\"api.anthropic.com\"" },
+        .{ "model_call", "id=1;request=1;side=\"request\";fact=\"model_asked=claude-fable-5-2\"" },
+        .{ "model_call", "id=1;request=1;side=\"request\";fact=\"tool_declared index=0 runs=provider kind=web_search_20250305 name=web_search\"" },
+        .{ "model_call", "id=1;request=1;side=\"reply\";fact=\"model_answered=claude-fable-5-2-20261101\"" },
+        .{ "model_call", "id=1;request=1;side=\"reply\";fact=\"tokens.input=1200\"" },
+        .{ "model_call", "id=1;request=1;side=\"reply\";fact=\"tokens.cache_read=800\"" },
+        .{ "model_call", "id=1;request=1;side=\"reply\";fact=\"tokens.output=340\"" },
+        .{ "tool_call", "id=1;request=1;side=\"reply\";fact=\"tool_call index=0 runs=provider kind=server_tool_use id=srvtoolu_01 name=web_search\"" },
+        .{ "model_call", "id=1;request=1;side=\"reply\";fact=\"stop=end_turn\"" },
+        .{ "request", "method=\"POST\";path=\"/v1/messages\";format=\"anthropic-messages\";id=1;request=2;host=\"api.anthropic.com\"" },
+        .{ "model_call", "id=1;request=2;side=\"request\";fact=\"tool_declared index=0 runs=provider kind=web_fetch_20250910 name=web_fetch\"" },
+        .{ "model_call", "id=1;request=2;side=\"reply\";fact=\"model_answered=" ++ "{model}" ++ "\"" },
+        .{ "model_call", "id=1;request=2;side=\"reply\";fact=\"tokens.input=100\"" },
+        .{ "model_call", "id=1;request=2;side=\"reply\";fact=\"tokens.output=20\"" },
+        .{ "tool_call", "id=1;request=2;side=\"reply\";fact=\"tool_call index=0 runs=program kind=tool_use id=toolu_01 name=read_file\"" },
+        .{ "model_call", "id=1;request=2;side=\"reply\";fact=\"stop=tool_use\"" },
+        .{ "request", "method=\"POST\";path=\"/v1/responses\";format=\"openai-responses\";id=2;request=1;host=\"api.openai.com\"" },
+        .{ "model_call", "id=2;request=1;side=\"reply\";fact=\"model_answered=gpt-6\"" },
+        .{ "model_call", "id=2;request=1;side=\"reply\";fact=\"tokens.output=999\"" },
+    };
+    for (lines) |l| {
+        const fields = if (std.mem.indexOf(u8, l[1], "{model}")) |at|
+            try std.fmt.bufPrint(&model_buf, "{s}{s}{s}", .{ l[1][0..at], model, l[1][at + "{model}".len ..] })
+        else
+            l[1];
+        try scope.append(t, l[0], boundary, RawFields{ .text = fields });
+    }
+    try scope.commit();
+}
+
+fn panelShow(computer: u64, extension: []const u8, panel: []const u8) !api.ReadCall {
+    return .{ .panels = .{ .show = .{ .computer = @fromBackingInt(computer), .extension = try api.ExtensionId.init(extension), .panel = try api.PanelId.init(panel) } } };
+}
+
+/// The JSON text a panels read answers with, which the caller frees; null for a refusal, which
+/// `e.reply` holds.
+fn panelAnswer(e: *Engine, call: *const api.ReadCall) !?[]u8 {
+    return switch (try e.answer(call)) {
+        .panel_text => |t| t.bytes,
+        .reply => null,
+        .snapshot => error.TestUnexpectedResult,
+        .extension_text => |t| {
+            e.gpa.free(t.text);
+            return error.TestUnexpectedResult;
+        },
+        .text_chunks => |text| {
+            e.gpa.free(text);
+            return error.TestUnexpectedResult;
+        },
+    };
+}
+
+fn expectPanelRefused(e: *Engine, call: api.ReadCall, code: api.ErrorCode) !void {
+    if (try panelAnswer(e, &call)) |text| {
+        e.gpa.free(text);
+        std.debug.print("{any} answered, not refused with {t}\n", .{ call, code });
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(code, e.reply.read.refused);
+}
+
+/// The value of item `item` of widget `widget` of a panel's output.
+fn panelItem(out: std.json.Value, widget: []const u8, item: []const u8) ?std.json.Value {
+    for (out.object.get("widgets").?.array.items) |w| {
+        const id = w.object.get("id") orelse continue;
+        if (!std.mem.eql(u8, id.string, widget)) continue;
+        for (w.object.get("items").?.array.items) |i| {
+            if (std.mem.eql(u8, i.object.get("id").?.string, item)) return i.object.get("value");
+        }
+    }
+    return null;
+}
+
+test "a panel folds a computer's record a line at a time, as the evaluator folds the record read whole" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    try readyForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    try shippedExtensionsOnly(e, gpa);
+    defer e.registry.deinit();
+    try writeModelCalls(e, 1, "claude-sonnet-5-5");
+
+    const shown = (try panelAnswer(e, &try panelShow(1, "anthropic", "anthropic-traffic"))).?;
+    defer gpa.free(shown);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, shown, .{});
+    defer parsed.deinit();
+    const out = parsed.value;
+    try std.testing.expectEqual(@as(i64, 0), out.object.get("skipped").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), out.object.get("counted").?.integer);
+    const want = [_]struct { []const u8, []const u8, i64 }{
+        .{ "totals", "calls", 2 },         .{ "totals", "input", 1300 },     .{ "totals", "cache-read", 800 },
+        .{ "totals", "output", 360 },      .{ "tools", "web-search", 1 },    .{ "tools", "web-fetch", 1 },
+        .{ "tools", "provider-calls", 1 }, .{ "tools", "program-calls", 1 }, .{ "tools", "unknown-tools", 0 },
+    };
+    for (want) |w| {
+        const got = panelItem(out, w[0], w[1]) orelse return error.TestUnexpectedResult;
+        std.testing.expectEqual(w[2], got.integer) catch |err| {
+            std.debug.print("{s}.{s}: {s}\n", .{ w[0], w[1], shown });
+            return err;
+        };
+    }
+    try std.testing.expect(std.mem.indexOf(u8, shown, "\"rows\":[[\"claude-fable-5-2-20261101\",1,1200,800,340,1],[\"claude-sonnet-5-5\",1,100,0,20,0]]") != null);
+
+    // The same panel over the record read whole, folded by the evaluator.
+    const scope = e.rt.recording.existingScope(1).?;
+    var whole: SpanText = .{ .gpa = gpa, .upto = std.math.maxInt(u64) };
+    defer whole.text.deinit(gpa);
+    try scope.walk(gpa, 1, .{}, &whole, SpanText.take);
+    const panel = try gpa.create(panels.Panel);
+    defer gpa.destroy(panel);
+    const scratch = try gpa.alloc(u8, panels.spec.scratch_min);
+    defer gpa.free(scratch);
+    try panels.parse(extensions.registry.shippedFile("anthropic", "traffic.json").?, scratch, panel);
+    const ev = try gpa.create(panels.Evaluator);
+    defer gpa.destroy(ev);
+    ev.init(panel);
+    var it = std.mem.splitScalar(u8, whole.text.items, '\n');
+    while (it.next()) |l| ev.line(l);
+    ev.finish();
+    var folded: std.Io.Writer.Allocating = .init(gpa);
+    defer folded.deinit();
+    try ev.write(&folded.writer);
+    try std.testing.expectEqualStrings(folded.written(), shown);
+
+    // Named by its file, it is the same panel; read again, the same bytes.
+    for ([_][]const u8{ "traffic.json", "anthropic-traffic" }) |name| {
+        const again = (try panelAnswer(e, &try panelShow(1, "anthropic", name))).?;
+        defer gpa.free(again);
+        try std.testing.expectEqualStrings(shown, again);
+    }
+    // Another extension's panel keeps its own format's call.
+    const openai = (try panelAnswer(e, &try panelShow(1, "openai", "openai-responses-traffic"))).?;
+    defer gpa.free(openai);
+    try std.testing.expect(std.mem.indexOf(u8, openai, "\"counted\":1,") != null);
+    // A computer whose record holds no call shows the panel over its lines, counting none.
+    const later = (try panelAnswer(e, &try panelShow(5, "anthropic", "anthropic-traffic"))).?;
+    defer gpa.free(later);
+    try std.testing.expect(std.mem.indexOf(u8, later, "\"skipped\":0,\"counted\":0,") != null);
+
+    try expectPanelRefused(e, try panelShow(99, "anthropic", "anthropic-traffic"), .unknown_computer);
+    try expectPanelRefused(e, try panelShow(1, "nobody", "anthropic-traffic"), .unknown_panel);
+    try expectPanelRefused(e, try panelShow(1, "anthropic", "openai-chat-traffic"), .unknown_panel);
+
+    // The list names every panel the engine serves, and none of a screen with none.
+    const all = (try panelAnswer(e, &.{ .panels = .{ .list = .{ .where = null } } })).?;
+    defer gpa.free(all);
+    try std.testing.expect(std.mem.startsWith(u8, all, "{\"panels\":[{\"extension\":\"anthropic\",\"panel\":\"anthropic-traffic\","));
+    const none = (try panelAnswer(e, &.{ .panels = .{ .list = .{ .where = .overview } } })).?;
+    defer gpa.free(none);
+    try std.testing.expectEqualStrings("{\"panels\":[]}", none);
+}
+
+test "a panel that would hand out a secret's value is refused, and none is read while the vault lacks a value" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    try shippedExtensionsOnly(e, gpa);
+    defer e.registry.deinit();
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    var hosts: api.SecretHosts = .{};
+    try hosts.append(try api.Host.init("api.github.com"));
+    try h.run(.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("token"), .allowed_hosts = hosts, .value = try api.SecretValue.init("panel-gate-value-31") } } });
+    // A model's name that holds the value, as a bug in what wrote the record would leave it.
+    try writeModelCalls(e, 1, "x-panel-gate-value-31-x");
+    const show = try panelShow(1, "anthropic", "anthropic-traffic");
+    try expectPanelRefused(e, show, .not_allowed);
+    // The extension's own words are not the record's: a value that is a label refuses nothing.
+    const plain = try panelShow(1, "openai", "openai-responses-traffic");
+    try e.rt.vault.put(@fromBackingInt(77), "Calls");
+    defer e.rt.vault.remove(@fromBackingInt(77));
+    const answered = (try panelAnswer(e, &plain)).?;
+    defer gpa.free(answered);
+    try std.testing.expect(std.mem.indexOf(u8, answered, "panel-gate-value-31") == null);
+
+    // A secret of the state whose value the vault does not hold: no record text is read.
+    e.rt.vault.remove(e.rt.state().secrets.items[0].id);
+    try std.testing.expect(!e.rt.vaultComplete());
+    try expectPanelRefused(e, plain, .not_allowed);
+    // The list reads no record.
+    const listed = (try panelAnswer(e, &.{ .panels = .{ .list = .{ .where = .traffic } } })).?;
+    gpa.free(listed);
+}
+
+/// A small manifest of someone else's, for the store's tests.
+const store_test_manifest =
+    \\{"v":1,"kind":"declarative","id":"acme","name":"Acme API",
+    \\ "presets":{"hosts":["api.acme.dev"],"read":[],"secrets":[]},
+    \\ "rules":[],"decoders":[],"panels":[],"tools":[]}
+;
+
+fn failingDirSync(_: extensions.registry.Store) extensions.registry.StoreError!void {
+    return error.InputOutput;
+}
+
+/// Fails the directory's sync after making it read-only, so an import's file can be neither
+/// synced into it nor taken back out.
+fn lockingDirSync(s: extensions.registry.Store) extensions.registry.StoreError!void {
+    s.dir.setPermissions(s.io, .fromMode(0o555)) catch return error.AccessDenied;
+    return error.InputOutput;
+}
+
+test "a store whose directory does not sync: an import it keeps is answered imported, and a remove whose file is gone is done" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const tio = std.testing.io;
+    var e: Engine = undefined;
+    e.registry = .init(std.testing.allocator);
+    defer e.registry.deinit();
+    e.store_refused = null;
+    e.reply = try std.testing.allocator.create(api.ReplyBody);
+    defer std.testing.allocator.destroy(e.reply);
+
+    // The import's file stays in the store, and the registry holds it: imported, as a second
+    // import would say.
+    e.registry.store = .{ .io = tio, .dir = tmp.dir, .sync_dir = lockingDirSync };
+    const q = try std.testing.allocator.create(api.ExtensionImport);
+    defer std.testing.allocator.destroy(q);
+    q.* = .{ .manifest = try api.ManifestBytes.init(store_test_manifest) };
+    _ = try e.extensionImport(q);
+    try tmp.dir.setPermissions(tio, .fromMode(0o755));
+    switch (e.reply.read.extensions_import) {
+        .imported => |*x| try std.testing.expectEqualStrings("acme", x.id.slice()),
+        .refused => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(e.registry.find("acme") != null);
+
+    // The remove's file is gone though its directory did not sync: the registry let it go, and
+    // the remove is done, not a failure a retry could never undo.
+    e.registry.store.?.sync_dir = failingDirSync;
+    try e.letGo("acme");
+    try std.testing.expect(e.registry.find("acme") == null);
 }

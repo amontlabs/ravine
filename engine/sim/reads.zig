@@ -61,6 +61,13 @@ pub fn answeredBy(call: *const api.ReadCall) Answerer {
         .receipts => |*r| switch (r.*) {
             .list, .get, .@"export" => .server_only,
         },
+        // What an extension is and grants is the registry's, which the core does not hold.
+        .extensions => |*e| switch (e.*) {
+            .list, .inspect, .import => .server_only,
+        },
+        .panels => |*p| switch (p.*) {
+            .list, .show => .server_only,
+        },
     };
 }
 
@@ -246,6 +253,12 @@ pub fn answer(comptime Root: type, root: *const Root, call: *const api.ReadCall,
         .receipts => |r| switch (r) {
             .list, .get, .@"export" => out.* = .outside_the_core,
         },
+        .extensions => |e| switch (e) {
+            .list, .inspect, .import => out.* = .outside_the_core,
+        },
+        .panels => |p| switch (p) {
+            .list, .show => out.* = .outside_the_core,
+        },
     }
 }
 
@@ -406,6 +419,9 @@ test "every read is answered from the tables exactly when it is classed as the c
             }
         }
     }
+    // Of the core: engine.status, computers.list and get, network's three lists, secrets.list,
+    // links.list_pending and ports.list. Of the loop: engine.snapshot, computers.ssh_info,
+    // checkpoints' two, record's four, receipts' three, extensions' three and panels' two.
     try testing.expectEqual(@as(usize, 9), of_the_core);
-    try testing.expectEqual(@as(usize, 11), of_the_loop);
+    try testing.expectEqual(@as(usize, 16), of_the_loop);
 }

@@ -258,6 +258,13 @@ pub const Options = struct {
 /// The port inside `main` a plain link's sign-in sends the browser back to.
 const callback_port: u16 = 3000;
 
+/// The extension the engine holds, as `loop/server.zig` reads it from its registry: it allows a
+/// host, reads it and holds every tool a model call to it turns on.
+const extension_id = "loop-ext";
+const extension_host = "api.github.com";
+/// The digest of its manifest, as `extensions.inspect` shows it.
+const extension_digest: [32]u8 = @splat(7);
+
 /// What a history does next.
 const Action = union(enum) {
     register,
@@ -946,7 +953,7 @@ pub const World = struct {
                         .secret => |added| if (w.adding) |i| {
                             if (w.proc) |p| w.holdValue(p.state(), i, added.secret);
                         },
-                        .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed => {},
+                        .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed => {},
                     },
                 },
             }
@@ -987,10 +994,18 @@ pub const World = struct {
     }
 
     /// Sends a call as a client sends it on the socket: encoded, then sealed, guarded, validated
-    /// and applied by the runtime.
+    /// and applied by the runtime. An extension's install or enable has its parts staged first,
+    /// as the engine stages them (`Engine.extensionCall`).
     fn call(w: *World, p: *Runtime, c: api.MutationCall) !void {
         if (w.session == null) try w.register(p);
         const session = w.session.?;
+        const staged: u16 = switch (c) {
+            .extensions => |*e| switch (e.*) {
+                .install, .enable => |*a| try w.stageParts(p, a, session),
+                .disable, .remove => 0,
+            },
+            .computers, .network, .secrets, .checkpoints, .links, .ports => 0,
+        };
         const request: api.Request = .{ .history = p.state().history, .call = c };
         defer std.crypto.secureZero(u8, w.body);
         const body = try api.encodeToBuffer(api.Request, &request, w.body);
@@ -1000,18 +1015,32 @@ pub const World = struct {
                 .add => |*a| valueIndex(w.opts.values, a.value.slice()),
                 .attach, .detach, .delete => null,
             },
-            .computers, .network, .checkpoints, .links, .ports => null,
+            .computers, .network, .checkpoints, .links, .ports, .extensions => null,
         };
         defer w.adding = null;
         w.secret_before = 0;
         for (p.state().secrets.constSlice()) |*sec| w.secret_before = @max(w.secret_before, @backingInt(sec.id));
-        try p.call(.host, header(.request, session, w.next_number, body), body, Sink{ .w = w });
+        try p.callStaged(.host, header(.request, session, w.next_number, body), body, staged, Sink{ .w = w });
         switch (w.answered orelse return error.NotAnswered) {
             .refused => {},
             // The core took the number: the next call has the next one.
             .reply => w.next_number += 1,
             .registered => return error.NotAReply,
         }
+    }
+
+    /// Stages the parts of an install or an enable of the extension and gives how many the call
+    /// counts, as the engine does: none for a call it sends again, for the reply it gave first,
+    /// or of a computer the state does not hold, which the core refuses by name.
+    fn stageParts(w: *World, p: *Runtime, a: *const api.ExtensionInstall, session: u64) !u16 {
+        if (!freshNumber(p.state(), session, w.next_number)) return 0;
+        var items: [3]input.ExtensionItem = undefined;
+        const parts = extensionParts(p.state(), a.computer, &items) orelse return 0;
+        for (parts, 0..) |item, i| {
+            const part: input.ExtensionPart = .{ .computer = a.computer, .id = a.id, .digest = a.shown_digest, .index = @intCast(i), .total = @intCast(parts.len), .item = item };
+            try p.stage(&part, Sink{ .w = w });
+        }
+        return @intCast(parts.len);
     }
 
     fn drive(w: *World, p: *Runtime, fail_percent: u8, answer_percent: u8) !void {
@@ -1038,7 +1067,7 @@ pub const World = struct {
                 .fork_computer => |e| if (w.made.contains(@backingInt(e.checkpoint))) w.chosen(row.id, fail_percent) else .{ .failed = .unknown_checkpoint },
                 .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => w.chosen(row.id, fail_percent),
                 .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret, .delete_secret => w.chosen(row.id, fail_percent),
-                .open_link, .open_port, .close_port, .change_rules, .answer_ask => w.chosen(row.id, fail_percent),
+                .open_link, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => w.chosen(row.id, fail_percent),
             };
             try p.fromDriver(.{ .driver = .{ .effect = row.id, .op = row.op, .outcome = outcome } }, Sink{ .w = w });
         }
@@ -1382,7 +1411,7 @@ fn expiredLink(p: *const Runtime) bool {
                 .expired => return true,
                 .approved, .denied, .cancelled => {},
             },
-            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
+            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => {},
         }
     }
     return false;
@@ -1393,6 +1422,55 @@ fn computerNamed(st: *const core.State, name: []const u8) ?api.ComputerId {
         if (std.mem.eql(u8, c.name.slice(), name)) return c.id;
     }
     return null;
+}
+
+/// Whether `number` is the next number of `session`: a call the core has not answered yet.
+fn freshNumber(st: *const core.State, session: u64, number: u64) bool {
+    for (st.sessions.constSlice()) |*row| {
+        if (row.id != @as(api.SessionId, @fromBackingInt(session))) continue;
+        const last = row.last orelse return number == 1;
+        return last.number < std.math.maxInt(u64) and number == last.number + 1;
+    }
+    return false;
+}
+
+/// What the engine stages for an install or an enable of the extension on `computer`, as
+/// `Engine.partsOf` reads it from the manifest: its host when the computer does not allow it, its
+/// host to read when the computer does not read it, and its rule. Null for a computer the state
+/// does not hold.
+fn extensionParts(st: *const core.State, computer: api.ComputerId, out: *[3]input.ExtensionItem) ?[]const input.ExtensionItem {
+    const row = for (st.computers.constSlice()) |*c| {
+        if (c.id == computer) break c;
+    } else return null;
+    const host = text(api.Host, extension_host);
+    var n: usize = 0;
+    if (!hostIn(row.hosts.constSlice(), &host)) {
+        out[n] = .{ .host = host };
+        n += 1;
+    }
+    if (!hostIn(row.read_hosts.constSlice(), &host)) {
+        out[n] = .{ .read_host = host };
+        n += 1;
+    }
+    out[n] = .{ .rule = .{
+        .id = text(api.RuleId, "loop-ext-hold"),
+        .action = .hold,
+        .host = host,
+        .method = .{},
+        .path = .{},
+        .reason = text(api.RuleReason, "Allow this tool for this call?"),
+        .tool = .any,
+        .extension = text(api.ExtensionId, extension_id),
+    } };
+    n += 1;
+    return out[0..n];
+}
+
+fn hostIn(hosts: []const api.Host, host: *const api.Host) bool {
+    for (hosts) |*h| {
+        if (h.eql(host)) return true;
+    }
+    return false;
 }
 
 fn holdsSecret(st: *const core.State, id: api.SecretId) bool {
@@ -1634,7 +1712,28 @@ const script = struct {
     fn dropFork(w: *World) ?api.MutationCall {
         return .{ .computers = .{ .drop = .{ .computer = computerNamed(w.proc.?.state(), "fork") orelse return null } } };
     }
+    fn installExtension(w: *World) ?api.MutationCall {
+        return extensionChange(.install, computerNamed(w.proc.?.state(), "main") orelse return null);
+    }
+    fn enableExtension(w: *World) ?api.MutationCall {
+        return extensionChange(.enable, computerNamed(w.proc.?.state(), "main") orelse return null);
+    }
+    fn disableExtension(w: *World) ?api.MutationCall {
+        return .{ .extensions = .{ .disable = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null, .id = text(api.ExtensionId, extension_id) } } };
+    }
+    fn removeExtension(_: *World) ?api.MutationCall {
+        return .{ .extensions = .{ .remove = .{ .id = text(api.ExtensionId, extension_id) } } };
+    }
 };
+
+/// An install or an enable of the extension on `computer`, as shown with its manifest's digest.
+fn extensionChange(comptime which: enum { install, enable }, computer: api.ComputerId) api.MutationCall {
+    const change: api.ExtensionInstall = .{ .computer = computer, .id = text(api.ExtensionId, extension_id), .shown_digest = extension_digest };
+    return .{ .extensions = switch (which) {
+        .install => .{ .install = change },
+        .enable => .{ .enable = change },
+    } };
+}
 
 /// The scripted history.
 const scenario = [_]Action{
@@ -1654,6 +1753,15 @@ const scenario = [_]Action{
     .{ .drive = .{} },
     .{ .call = script.allowHost },
     .{ .drive = .{} },
+    .{ .call = script.installExtension },
+    .{ .drive = .{} },
+    .{ .call = script.disableExtension },
+    .{ .drive = .{} },
+    .{ .call = script.enableExtension },
+    .{ .drive = .{} },
+    .{ .call = script.disableExtension },
+    .{ .drive = .{} },
+    .{ .call = script.removeExtension },
     .{ .call = script.checkpointFirst },
     .{ .drive = .{} },
     .{ .tick = 2 * std.time.ns_per_s },
@@ -2035,6 +2143,12 @@ fn randomCall(w: *World) ?api.MutationCall {
             .open => script.openPort(w),
             .close => script.closePort(w),
         },
+        .extensions => switch (randomTag(api.ExtensionsMutation, r)) {
+            .install => random.changeExtension(w, .install),
+            .enable => random.changeExtension(w, .enable),
+            .disable => random.disableExtension(w),
+            .remove => script.removeExtension(w),
+        },
     };
 }
 
@@ -2077,6 +2191,12 @@ fn plainCall(w: *World) ?api.MutationCall {
             .open => if (r.boolean()) script.openPort(w) else script.openSecondPort(w),
             .close => script.closePort(w),
         },
+        .extensions => switch (randomTag(api.ExtensionsMutation, r)) {
+            .install => random.changeExtension(w, .install),
+            .enable => random.changeExtension(w, .enable),
+            .disable => random.disableExtension(w),
+            .remove => script.removeExtension(w),
+        },
     };
 }
 
@@ -2111,6 +2231,16 @@ const random = struct {
         return null;
     }
     /// A rule of one of two ids that holds, denies or allows the host the world's requests go to.
+    fn changeExtension(w: *World, comptime which: enum { install, enable }) ?api.MutationCall {
+        const computer = anyComputer(w) orelse return null;
+        return switch (which) {
+            .install => extensionChange(.install, computer),
+            .enable => extensionChange(.enable, computer),
+        };
+    }
+    fn disableExtension(w: *World) ?api.MutationCall {
+        return .{ .extensions = .{ .disable = .{ .computer = anyComputer(w) orelse return null, .id = text(api.ExtensionId, extension_id) } } };
+    }
     fn addRule(w: *World) ?api.MutationCall {
         const r = w.rng.random();
         const actions = comptime std.enums.values(api.RuleAction);

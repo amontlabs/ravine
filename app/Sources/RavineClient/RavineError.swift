@@ -1,7 +1,7 @@
 import Foundation
 
-/// A named failure of `ravine_client.h`: 1 to 34 are the engine's own, 1001 to 1011 the client's.
-/// 13 and 18 name nothing in protocol v2, so no number ever names two failures.
+/// A named failure of `ravine_client.h`: 1 to 45 are the engine's own, 1001 to 1011 the client's.
+/// 13 and 18 name nothing since protocol v2, so no number ever names two failures.
 public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
     case engineUnreachable
     case versionUnsupported
@@ -35,6 +35,17 @@ public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
     case stateDamaged
     case logDamaged
     case driverFailed
+    case changedSinceShown
+    case unknownExtension
+    case shippedWithRavine
+    case extensionEnabled
+    case manifestRefused
+    case alreadyImported
+    case extensionInstalled
+    case extensionNotInstalled
+    case unknownPanel
+    case panelRefused
+    case ruleIdTaken
 
     case invalidHandle
     case handleClosed
@@ -100,6 +111,17 @@ public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
         (.stateDamaged, 32, "state_damaged"),
         (.logDamaged, 33, "log_damaged"),
         (.driverFailed, 34, "driver_failed"),
+        (.changedSinceShown, 35, "changed_since_shown"),
+        (.unknownExtension, 36, "unknown_extension"),
+        (.shippedWithRavine, 37, "shipped_with_ravine"),
+        (.extensionEnabled, 38, "extension_enabled"),
+        (.manifestRefused, 39, "manifest_refused"),
+        (.alreadyImported, 40, "already_imported"),
+        (.extensionInstalled, 41, "extension_installed"),
+        (.extensionNotInstalled, 42, "extension_not_installed"),
+        (.unknownPanel, 43, "unknown_panel"),
+        (.panelRefused, 44, "panel_refused"),
+        (.ruleIdTaken, 45, "rule_id_taken"),
         (.invalidHandle, 1001, "invalid_handle"),
         (.handleClosed, 1002, "handle_closed"),
         (.invalidArgument, 1003, "invalid_argument"),
@@ -140,9 +162,9 @@ public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
         Self.table.first { $0.code == self }?.name
     }
 
-    /// Whether the engine or the transport named it (1 to 34), rather than the client library.
+    /// Whether the engine or the transport named it (1 to 45), rather than the client library.
     public var isEngineCode: Bool {
-        (1...34).contains(rawCode)
+        (1...45).contains(rawCode)
     }
 
     /// What the person reads: what happened, and what to do next.
@@ -180,6 +202,17 @@ public enum RavineErrorCode: Hashable, Sendable, CaseIterable {
         case .stateDamaged: "Ravine's saved state could not be read. Restart the engine."
         case .logDamaged: "Ravine's log could not be read. Restart the engine."
         case .driverFailed: "Ravine could not carry out this action on the computer."
+        case .changedSinceShown: "This extension changed since its grants were shown. Read what it grants again, then confirm."
+        case .unknownExtension: "No extension has this ID."
+        case .shippedWithRavine: "This extension ships with Ravine. It cannot be removed, and its ID cannot be used by another."
+        case .extensionEnabled: "This extension is enabled on a computer. Disable it there first."
+        case .manifestRefused: "Ravine refused this extension's manifest. Fix what it names, then import it again."
+        case .alreadyImported: "An extension with this ID is already imported."
+        case .extensionInstalled: "This extension is already installed on the computer. Enable it instead."
+        case .extensionNotInstalled: "This extension is not installed on the computer in a state that allows this."
+        case .unknownPanel: "No panel of this extension has this ID."
+        case .panelRefused: "Ravine cannot show this panel: its layout is refused."
+        case .ruleIdTaken: "A rule this extension brings has the ID of a rule the computer already has. Remove that rule first."
         case .invalidHandle: "This connection to Ravine's engine is not valid. Reconnect, then try again."
         case .handleClosed: "This connection to Ravine's engine is closed. Reconnect, then try again."
         case .invalidArgument: "The app passed a value Ravine cannot use. This is a bug in the app."

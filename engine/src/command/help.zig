@@ -221,6 +221,8 @@ pub fn shapeAbout(shape: table.Shape) []const u8 {
         .record => "the record's lines as the engine stores them, one JSON object per line.",
         .follow => "a state line, then an event line for each event; after a resync line, a state line again.",
         .export_text => "one line: kind text holds the export's bytes, or kind written holds the path the engine wrote. Without --json, the export's own bytes.",
+        .panel_list => "one line for each panel, as the engine lists them.",
+        .panel => "one line: the panel as the engine folded it, its fields as the engine wrote them after v, the same bytes the app is handed. Without --json, its widgets as text.",
     };
 }
 

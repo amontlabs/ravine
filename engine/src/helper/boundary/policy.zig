@@ -559,6 +559,26 @@ pub const Registry = struct {
         return .{ .v = v, .version = r.policy.rule_version, .rule = text.id[0..id.len] };
     }
 
+    /// The verdict of the tool rules in force on a limited computer's model call to `host` that
+    /// turns on `tools` past the boundary, or more than are read (`rules.decideTools`), the rule
+    /// version it is given under, and the id of the rule that gave it, empty when none did,
+    /// copied with its reason into `text`.
+    pub fn toolVerdict(r: *Registry, host: []const u8, tools: []const rules.Tool, overflow: bool, text: *RuleText) struct { v: rules.ToolVerdict, version: u64, rule: []const u8 } {
+        r.lock();
+        defer r.unlock();
+        const v = rules.decideTools(r.policy.rules, host, tools, overflow);
+        text.reason_len = 0;
+        var id_len: usize = 0;
+        if (v.rule) |i| {
+            const rule = &r.policy.rules[i];
+            id_len = rule.id.len;
+            @memcpy(text.id[0..id_len], rule.id);
+            @memcpy(text.reason[0..rule.reason.len], rule.reason);
+            text.reason_len = rule.reason.len;
+        }
+        return .{ .v = v, .version = r.policy.rule_version, .rule = text.id[0..id_len] };
+    }
+
     /// Whether `host` is listed by the policy in force: an open computer lists every host.
     pub fn listedNow(r: *Registry, host: []const u8) bool {
         r.lock();

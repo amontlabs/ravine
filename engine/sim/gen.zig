@@ -337,7 +337,7 @@ pub const Gen = struct {
                 .restore => |a| a.computer,
                 .create, .fork => null,
             },
-            .network, .secrets, .links, .ports => null,
+            .network, .secrets, .links, .ports, .extensions => null,
         };
     }
 
@@ -506,6 +506,8 @@ fn text(comptime T: type, s: []const u8) T {
 const method_pool = [_][]const u8{ "", "GET", "POST" };
 /// Paths a rule or a held request names: none, the root, or one under it.
 const path_pool = [_][]const u8{ "", "/", "/v1/" };
+/// Tool kinds a tool rule names, and a held model call's tool: a prefix and two kinds, one under it.
+const tool_pool = [_][]const u8{ "web_search_", "web_search_20250305", "web_fetch_20250910" };
 
 fn numbered(comptime T: type, comptime prefix: []const u8, n: u32) T {
     var buf: [32]u8 = undefined;
@@ -532,7 +534,11 @@ fn arbitraryText(comptime T: type, r: std.Random) T {
         .rule_method => text(T, method_pool[r.uintLessThan(usize, method_pool.len)]),
         .rule_path => text(T, path_pool[r.uintLessThan(usize, path_pool.len)]),
         .rule_reason => text(T, if (r.boolean()) "" else "not this one"),
-        .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk => text(T, "x"),
+        .tool_kind => text(T, tool_pool[r.uintLessThan(usize, tool_pool.len)]),
+        // The extensions the simulated engine holds (`world.sim_extensions`).
+        .extension_id => numbered(T, "ext-", r.uintLessThan(u32, 3)),
+        .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk, .panel_id => text(T, "x"),
+        .manifest, .manifest_reason, .manifest_field => text(T, "x"),
     };
 }
 
@@ -562,6 +568,27 @@ pub fn arbitrary(comptime T: type, r: std.Random) T {
         },
         // A request's fingerprint from a small pool, so the same request is held again.
         [32]u8 => return @splat(r.uintLessThan(u8, 3)),
+        // A rule you add names no extension, and one that matches tools names no method or
+        // path; most rules match requests.
+        api.Rule => {
+            var rule: api.Rule = .{
+                .id = arbitraryText(api.RuleId, r),
+                .action = r.enumValue(api.RuleAction),
+                .host = arbitraryText(api.Host, r),
+                .method = arbitraryText(api.RuleMethod, r),
+                .path = arbitraryText(api.RulePath, r),
+                .reason = arbitraryText(api.RuleReason, r),
+                .tool = if (r.uintLessThan(u8, 4) == 0) arbitrary(api.ToolMatch, r) else .none,
+            };
+            switch (rule.tool) {
+                .none => {},
+                .any, .equals, .versioned_prefix => {
+                    rule.method = .{};
+                    rule.path = .{};
+                },
+            }
+            return rule;
+        },
         else => {},
     }
     switch (@typeInfo(T)) {
@@ -576,6 +603,14 @@ pub fn arbitrary(comptime T: type, r: std.Random) T {
             if (comptime meta.isList(T)) cannotMake(T);
             var out: T = undefined;
             inline for (s.field_names, s.field_types) |name, F| @field(out, name) = field(T, name, F, r);
+            // A rule that matches the tools of a model call names no method or path.
+            if (T == api.Rule) switch (out.tool) {
+                .none => {},
+                .any, .equals, .versioned_prefix => {
+                    out.method = .{};
+                    out.path = .{};
+                },
+            };
             return out;
         },
         .@"union" => |u| {
@@ -600,6 +635,9 @@ fn field(comptime Parent: type, comptime name: []const u8, comptime F: type, r: 
     if (F == u32 and comptime std.mem.eql(u8, name, "line")) return 1 + r.uintLessThan(u32, 4);
     // Mostly the kind of port the engine opens.
     if (F == api.PortKind) return mostlyFirst(F, r, 70);
+    // A rule on the HTTP requests it matches: the simulator's model of validation holds no rule
+    // on the tools a provider runs, which names no method and no path.
+    if (F == api.ToolMatch) return .none;
     if (F == ?u16 and comptime std.mem.eql(u8, name, "callback_port")) {
         return if (r.uintLessThan(u8, 10) < 6) port_pool[r.uintLessThan(usize, port_pool.len)] else null;
     }
@@ -654,6 +692,12 @@ test "the generator makes every kind of action, every call, every read the core 
                     .checkpoints => |x| .{ .checkpoints = x },
                     .links => |x| .{ .links = x },
                     .ports => |x| .{ .ports = x },
+                    .extensions => |*x| .{ .extensions = switch (x.*) {
+                        .install => |*a| .{ .install = .{ .computer = a.computer, .id = a.id, .digest = a.shown_digest, .total = 0 } },
+                        .disable => |a| .{ .disable = a },
+                        .enable => |*a| .{ .enable = .{ .computer = a.computer, .id = a.id, .digest = a.shown_digest, .total = 0 } },
+                        .remove => |a| .{ .remove = a },
+                    } },
                 };
                 var buf: [8192]u8 = undefined;
                 const request: api.SealedRequest = .{ .history = ids.make(ids.HistoryId, 1), .call = sealed };
@@ -670,7 +714,7 @@ test "the generator makes every kind of action, every call, every read the core 
                                 .fork => |*a| ids.raw(a.checkpoint),
                                 .create => return err,
                             },
-                            .computers, .network, .secrets, .links, .ports => return err,
+                            .computers, .network, .secrets, .links, .ports, .extensions => return err,
                         };
                         if (named != 0) return err;
                         checkpoints_zero += 1;
@@ -685,6 +729,7 @@ test "the generator makes every kind of action, every call, every read the core 
                     .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => {},
                     .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => {},
                     .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
+                    .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => {},
                 }
             },
             .observe => |*o| observations.getPtr(std.meta.activeTag(o.observation)).* += 1,

@@ -79,6 +79,7 @@ fn classifyRead(comptime group: []const u8, comptime action: []const u8) ReadCap
     if (std.mem.eql(u8, group, "checkpoints") and std.mem.eql(u8, action, "diff")) {
         return .driver_capability;
     }
+    // Every other read, the panels' among them, which fold the record the engine holds.
     return .engine_only;
 }
 
@@ -94,7 +95,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
                 mutation_count += 1;
             }
         }
-        if (mutation_count != 27) @compileError("expected 27 MutationCall variants; update contract matrix");
+        if (mutation_count != 31) @compileError("expected 31 MutationCall variants; update contract matrix");
 
         // Every ReadCall group + action is enumerated and classified.
         var read_count: usize = 0;
@@ -106,11 +107,11 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
                 read_count += 1;
             }
         }
-        if (read_count != 20) @compileError("expected 20 ReadCall variants; update contract matrix");
+        if (read_count != 25) @compileError("expected 25 ReadCall variants; update contract matrix");
 
         // Every core.Effect variant is explicitly handled with no wildcard fallback.
         const e_info = @typeInfo(core.Effect).@"union";
-        if (e_info.field_names.len != 22) @compileError("expected 22 core.Effect variants; update contract matrix");
+        if (e_info.field_names.len != 23) @compileError("expected 23 core.Effect variants; update contract matrix");
 
         // Every PortKind and NetworkMode variant is accounted for.
         if (@typeInfo(api.PortKind).@"enum".field_names.len != 2) @compileError("PortKind changed; update contract matrix");
@@ -122,11 +123,11 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
     var helper_count: usize = 0;
     inline for (std.enums.values(EffectTag)) |tag| {
         switch (tag) {
-            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .attach_secret, .detach_secret, .delete_secret => local_count += 1,
+            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .attach_secret, .detach_secret, .delete_secret => local_count += 1,
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer, .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port, .answer_ask => helper_count += 1,
         }
     }
-    try testing.expectEqual(@as(usize, 9), local_count);
+    try testing.expectEqual(@as(usize, 10), local_count);
     try testing.expectEqual(@as(usize, 13), helper_count);
 }
 
@@ -701,6 +702,58 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
             try runDriverOutcome(helper_drv, helper_sink, &helper_id, answer_eff),
             false,
         );
+        // A tool rule: the helper's lease carries the tools it matches and the kind it names.
+        var tool_rule = try denyRule("hold-fetch", "api.anthropic.com");
+        tool_rule.action = .hold;
+        tool_rule.tool = .{ .versioned_prefix = try api.ToolKind.init("web_fetch_") };
+        const tool_eff: core.Effect = .{ .change_rules = .{ .change = .{ .computer = @fromBackingInt(1), .edit = .{ .add = tool_rule } }, .epoch = 13, .narrowing = true } };
+        try assertDriverParity(
+            try runDriverOutcome(mock_drv, mock_sink, &mock_id, tool_eff),
+            try runDriverOutcome(helper_drv, helper_sink, &helper_id, tool_eff),
+            false,
+        );
+        const tool_lease = try lease_mod.read(dir);
+        try testing.expectEqual(@as(u64, 13), tool_lease.policy.epoch);
+        const leased = tool_lease.policy.rules.slice()[tool_lease.policy.rules.slice().len - 1];
+        try testing.expectEqual(lease_mod.ToolMatch.versioned_prefix, leased.tool);
+        try testing.expectEqualStrings("web_fetch_", leased.toolKind());
+        try testing.expectEqualStrings("", leased.method());
+    }
+
+    // 5. An extension's change: an install adds what was staged for it to the policy the helper's
+    // lease holds, and a disable takes the extension's rules out of it; both drivers apply them.
+    {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, tmp.path(), 1);
+        const id = try api.ExtensionId.init("acme");
+        var hold = try denyRule("hold-acme-tools", "api.acme.dev");
+        hold.action = .hold;
+        hold.tool = .any;
+        hold.extension = id;
+        world.state.extension_staging.appendAssumeCapacity(.{ .computer = @fromBackingInt(1), .id = id, .digest = @splat(4), .total = 2, .items = .{} });
+        defer world.state.extension_staging.len = 0;
+        world.state.extension_staging.items[0].items.appendAssumeCapacity(.{ .host = try api.Host.init("api.acme.dev") });
+        world.state.extension_staging.items[0].items.appendAssumeCapacity(.{ .rule = hold });
+        const install_eff: core.Effect = .{ .apply_extension = .{ .change = .{ .computer = @fromBackingInt(1), .id = id, .digest = @splat(4), .action = .install }, .epoch = 14 } };
+        try assertDriverParity(
+            try runDriverOutcome(mock_drv, mock_sink, &mock_id, install_eff),
+            try runDriverOutcome(helper_drv, helper_sink, &helper_id, install_eff),
+            false,
+        );
+        const installed = try lease_mod.read(dir);
+        try testing.expectEqual(@as(u64, 14), installed.policy.epoch);
+        try testing.expect(installed.policy.hosts.contains("api.acme.dev"));
+        try testing.expectEqual(@as(usize, 1), installed.policy.rules.slice().len);
+        try testing.expectEqualStrings("api.acme.dev", installed.policy.rules.slice()[0].host());
+        const disable_eff: core.Effect = .{ .apply_extension = .{ .change = .{ .computer = @fromBackingInt(1), .id = id, .digest = @splat(4), .action = .disable }, .epoch = 15, .narrowing = true } };
+        try assertDriverParity(
+            try runDriverOutcome(mock_drv, mock_sink, &mock_id, disable_eff),
+            try runDriverOutcome(helper_drv, helper_sink, &helper_id, disable_eff),
+            false,
+        );
+        const disabled = try lease_mod.read(dir);
+        try testing.expectEqual(@as(u64, 15), disabled.policy.epoch);
+        try testing.expectEqual(@as(usize, 0), disabled.policy.rules.slice().len);
     }
 
     // B13 fixed: link-driven `open_port(.oneshot_callback)` (via a `bind_callback` operation in

@@ -6,6 +6,7 @@ const std = @import("std");
 const api = @import("../protocol/api.zig");
 const ids = @import("ids.zig");
 const effects = @import("effects.zig");
+const limits = @import("limits.zig");
 
 /// What `secrets.add` brings into the core: everything but the secret's value, which stays with
 /// the transport and the secret store and is never part of an input, the state or an event.
@@ -46,6 +47,33 @@ pub const Call = union(enum(u8)) {
     network_ask_unlisted: api.AskUnlisted = 25,
     network_answer_ask: api.AskAnswer = 26,
     network_dismiss_ask: api.AskDismiss = 27,
+    extensions_install: api.SealedExtensionChange = 28,
+    extensions_disable: api.ExtensionOnComputer = 29,
+    extensions_enable: api.SealedExtensionChange = 30,
+    extensions_remove: api.ExtensionRemove = 31,
+};
+
+/// One thing an extension's install or enable adds to a computer that it lacks.
+pub const ExtensionItem = union(enum(u8)) {
+    host: api.Host = 1,
+    read_host: api.Host = 2,
+    /// A rule of the extension's manifest, as the computer holds it: its `extension` names the
+    /// extension.
+    rule: api.Rule = 3,
+};
+
+/// One part of an extension's change staged before the change is asked for: an install or an
+/// enable adds more than one input of the log holds, so the engine stages each thing it adds as
+/// an input of its own, numbered `index` of `total`, then hands the core the call. Only the
+/// engine makes one, from the manifest it holds; no client frame decodes as one.
+pub const ExtensionPart = struct {
+    computer: ids.ComputerId,
+    id: api.ExtensionId,
+    /// The digest of the manifest the parts were read from.
+    digest: [32]u8,
+    index: u16,
+    total: u16,
+    item: ExtensionItem,
 };
 
 pub const Register = struct { origin: api.CallerOrigin };
@@ -96,6 +124,10 @@ pub const Held = struct {
     /// How many copies of the request the helper holds now, this one with them: told again, it
     /// is the same count, so a request told twice is never counted twice.
     copies: u16 = 1,
+    /// The id of the rule that holds it; empty when asking on unlisted hosts does.
+    rule: api.RuleId = .{},
+    /// The kind of the tool a tool rule holds it for; empty otherwise.
+    tool: api.ToolKind = .{},
 };
 
 /// The yes of line `line` was spent, or used up by a deny: the line is done.
@@ -142,6 +174,7 @@ pub const Body = union(enum(u8)) {
     driver: effects.DriverResult = 3,
     observation: Observation = 4,
     clock: Clock = 5,
+    extension_part: ExtensionPart = 6,
 };
 
 const Seal = enum(u8) { validated = 1 };
@@ -166,6 +199,8 @@ pub const Raw = union(enum) {
     driver: effects.DriverResult,
     observation: RawObservation,
     clock: Clock,
+    /// Made by the engine from a manifest it holds, never read from a socket.
+    extension_part: ExtensionPart,
 };
 
 pub const ValidationError = error{
@@ -189,6 +224,7 @@ pub fn validate(raw: *const Raw) ValidationError!Input {
         .driver => |d| .{ .driver = d },
         .observation => |*o| .{ .observation = try observed(o) },
         .clock => |c| .{ .clock = c },
+        .extension_part => |*p| .{ .extension_part = p.* },
     };
     try check(&body);
     return .{ .seal = .validated, .body = body };
@@ -235,17 +271,35 @@ fn fromFrame(frame: *const Frame) ValidationError!Body {
                 error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.InvalidInput,
             };
             const call = mutation(&wire.call);
+            const asked = asCalled(&call);
             return .{ .request = .{
                 .origin = frame.origin,
                 .history = wire.history,
                 .session = ids.make(ids.SessionId, frame.header.session),
                 .number = frame.header.number,
-                .content_hash = api.digest(Call, &call),
+                .content_hash = api.digest(Call, &asked),
                 .call = call,
             } };
         },
         .hello, .welcome, .registered, .reply, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => return error.InvalidInput,
     }
+}
+
+/// The call as its caller sent it: without the count of parts the engine staged for an
+/// extension's change, which it counts again for a repeat, from a state that may have changed
+/// since. A repeat is told apart by what its caller asked, never by what the engine staged.
+fn asCalled(call: *const Call) Call {
+    var out = call.*;
+    switch (out) {
+        .extensions_install, .extensions_enable => |*c| c.total = 0,
+        .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {},
+        .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host => {},
+        .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
+        .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete => {},
+        .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny, .ports_open, .ports_close => {},
+        .extensions_disable, .extensions_remove => {},
+    }
+    return out;
 }
 
 /// The core's form of a mutating call. A request holds nothing else: a read does not decode as
@@ -295,6 +349,12 @@ fn mutation(wire: *const api.SealedCall) Call {
             .open => |a| .{ .ports_open = a },
             .close => |a| .{ .ports_close = a },
         },
+        .extensions => |c| switch (c) {
+            .install => |a| .{ .extensions_install = a },
+            .disable => |a| .{ .extensions_disable = a },
+            .enable => |a| .{ .extensions_enable = a },
+            .remove => |a| .{ .extensions_remove = a },
+        },
     };
 }
 
@@ -320,10 +380,41 @@ fn check(body: *const Body) ValidationError!void {
                 if (!validHost(try text(&h.host))) return error.InvalidHost;
                 if (!validMethod(try text(&h.method), true)) return error.InvalidInput;
                 if (!validRuleText(try text(&h.path))) return error.InvalidInput;
+                const rule = try text(&h.rule);
+                if (rule.len > 0 and !validRuleId(rule)) return error.InvalidInput;
+                if (!validRuleText(try text(&h.tool))) return error.InvalidInput;
             },
         },
         .clock => {},
+        .extension_part => |*p| try checkPart(p),
     }
+}
+
+/// A part names an extension, is one of at most `limits.extension_items`, and adds a host the
+/// boundary takes, or a rule of that extension held to every rule's checks.
+fn checkPart(p: *const ExtensionPart) ValidationError!void {
+    if (!validExtensionId(try text(&p.id))) return error.InvalidInput;
+    if (p.total == 0 or p.total > limits.extension_items or p.index >= p.total) return error.InvalidInput;
+    switch (p.item) {
+        .host, .read_host => |*h| if (!validHost(try text(h))) return error.InvalidHost,
+        .rule => |*r| {
+            try checkExtensionRule(r);
+            if (!r.extension.eql(&p.id)) return error.InvalidInput;
+        },
+    }
+}
+
+/// An extension's id, as its manifest has it: 1 to 64 bytes of `[a-z0-9-]`.
+pub fn validExtensionId(id: []const u8) bool {
+    if (id.len == 0 or id.len > api.ExtensionId.capacity) return false;
+    for (id) |c| if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '-')) return false;
+    return true;
+}
+
+/// A rule an extension brings: every check of a rule you add, but that it names its extension.
+pub fn checkExtensionRule(r: *const api.Rule) ValidationError!void {
+    try checkRuleText(r);
+    if (!validExtensionId(try text(&r.extension))) return error.InvalidInput;
 }
 
 /// The bytes of a text field, refusing a length past its bound before anything reads it.
@@ -378,10 +469,23 @@ fn checkCall(call: *const Call) ValidationError!void {
             if (a.guest_port == 0) return error.InvalidInput;
         },
         .ports_close => {},
+        .extensions_install, .extensions_enable => |*a| {
+            if (!validExtensionId(try text(&a.id))) return error.InvalidInput;
+            if (a.total > limits.extension_items) return error.InvalidInput;
+        },
+        .extensions_disable => |*a| if (!validExtensionId(try text(&a.id))) return error.InvalidInput,
+        .extensions_remove => |*a| if (!validExtensionId(try text(&a.id))) return error.InvalidInput,
     }
 }
 
 fn checkRule(r: *const api.Rule) ValidationError!void {
+    try checkRuleText(r);
+    // A rule you add names no extension: only enabling an extension adds one that does.
+    if ((try text(&r.extension)).len != 0) return error.InvalidInput;
+}
+
+/// What every rule is held to, whoever brings it.
+fn checkRuleText(r: *const api.Rule) ValidationError!void {
     const id = try text(&r.id);
     // `ask-<line>` names the rule an answer to an ask adds, so no other rule takes it.
     if (!validRuleId(id) or std.mem.startsWith(u8, id, ask_rule_prefix)) return error.InvalidInput;
@@ -389,6 +493,25 @@ fn checkRule(r: *const api.Rule) ValidationError!void {
     if (!validMethod(try text(&r.method), true)) return error.InvalidInput;
     if (!validRulePath(try text(&r.path))) return error.InvalidInput;
     if (!validRuleText(try text(&r.reason))) return error.InvalidInput;
+    try checkToolMatch(r);
+}
+
+/// A rule that matches tools names a kind of 1 to 64 visible bytes, or none for `any`, and no
+/// method or path: it matches a model call's tools, not its request line.
+pub fn checkToolMatch(r: *const api.Rule) ValidationError!void {
+    switch (r.tool) {
+        .none => return,
+        .any => {},
+        .equals, .versioned_prefix => |*k| if (!validToolKind(try text(k))) return error.InvalidInput,
+    }
+    if ((try text(&r.method)).len != 0 or (try text(&r.path)).len != 0) return error.InvalidInput;
+}
+
+/// A tool's kind as a rule names it: 1 to 64 bytes, each visible ASCII other than `"` and `\`.
+pub fn validToolKind(kind: []const u8) bool {
+    if (kind.len == 0 or kind.len > api.ToolKind.capacity) return false;
+    for (kind) |c| if (c <= 0x20 or c >= 0x7f or c == '"' or c == '\\') return false;
+    return true;
 }
 
 /// The start of the id of a rule an answer to an ask adds: `ask-<line>`.

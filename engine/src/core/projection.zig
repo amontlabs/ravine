@@ -23,6 +23,7 @@ pub const Projection = struct {
     operations: api.List(api.OperationRow, limits.operations),
     rules: api.List(api.RuleRow, limits.rules),
     ask_lines: api.List(api.AskLineRow, limits.ask_lines),
+    extensions: api.List(api.ExtensionRow, limits.extension_installs),
 
     /// The whole state the clients see, at the engine's last event. In place: it is too large
     /// for the stack.
@@ -45,6 +46,7 @@ pub const Projection = struct {
         for (state.ask_lines.constSlice(), state.ask_times.constSlice()) |*row, *t| {
             if (t.shown) self.ask_lines.appendAssumeCapacity(row.*);
         }
+        self.extensions = state.extensions;
     }
 
     /// Makes this projection equal `other`, copying only the rows in use.
@@ -65,6 +67,7 @@ pub const Projection = struct {
         meta.copyList(&self.operations, &other.operations);
         meta.copyList(&self.rules, &other.rules);
         meta.copyList(&self.ask_lines, &other.ask_lines);
+        meta.copyList(&self.extensions, &other.extensions);
     }
 
     /// Fails unless everything that holds of a state a client shows holds of this one
@@ -121,6 +124,7 @@ pub const Projection = struct {
                 removeWhere(&self.ports, e.computer);
                 removeWhere(&self.rules, e.computer);
                 removeWhere(&self.ask_lines, e.computer);
+                removeWhere(&self.extensions, e.computer);
             },
             .computer_checkpoint => |e| (try self.computer(e.computer)).last_checkpoint = e.checkpoint,
             .computer_epochs => |e| {
@@ -214,6 +218,18 @@ pub const Projection = struct {
                 const i = self.askLine(e.computer, &e.fingerprint) orelse return error.UnknownRow;
                 self.ask_lines.orderedRemove(i);
             },
+            .extension_row => |*e| {
+                _ = try self.computer(e.computer);
+                if (self.extension(e.computer, &e.id)) |i| {
+                    self.extensions.items[i] = e.*;
+                } else {
+                    try append(&self.extensions, e.*);
+                }
+            },
+            .extension_row_removed => |*e| {
+                const i = self.extension(e.computer, &e.id) orelse return error.UnknownRow;
+                self.extensions.orderedRemove(i);
+            },
             .operation_finished => |e| {
                 const i = state_mod.indexOf(&self.operations, e.op) orelse return error.UnknownRow;
                 const computer_id = self.operations.items[i].computer;
@@ -232,6 +248,13 @@ pub const Projection = struct {
     fn computer(self: *Projection, id: ids.ComputerId) ApplyError!*api.ComputerRow {
         const i = state_mod.indexOf(&self.computers, id) orelse return error.UnknownRow;
         return &self.computers.items[i];
+    }
+
+    fn extension(self: *const Projection, computer_id: ids.ComputerId, id: *const api.ExtensionId) ?usize {
+        for (self.extensions.constSlice(), 0..) |*row, i| {
+            if (row.computer == computer_id and row.id.eql(id)) return i;
+        }
+        return null;
     }
 
     fn askLine(self: *const Projection, computer_id: ids.ComputerId, fingerprint: *const [32]u8) ?usize {

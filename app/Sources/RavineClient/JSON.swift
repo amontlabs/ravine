@@ -76,9 +76,10 @@ public enum JSONValue: Hashable, Sendable, Codable {
 
 /// The JSON forms of `libravine_client`'s answers: snake_case keys, `"v"` first.
 enum RavineJSON {
-    /// Every answer of this build's form carries `"v": 5`, the protocol's version. Record lines
-    /// carry the record's own version instead (`RecordLine.formatVersion`).
-    static let version = 5
+    /// Every answer of this build's form carries `"v": 6`, the protocol's version. Record lines
+    /// carry the record's own version instead (`RecordLine.formatVersion`), and the JSON text of
+    /// an extensions or a panels read, which the engine writes as its own form, carries none.
+    static let version = 6
 
     static func decoder() -> JSONDecoder {
         let d = JSONDecoder()
@@ -146,7 +147,19 @@ enum RavineJSON {
         }
     }
 
-    /// `{"v":5,"rows":[...]}`.
+    /// Decodes JSON text the engine writes in a form of its own, with no `"v"`: an extensions or
+    /// a panels read (`engine/src/loop/server.zig`, `engine/src/loop/panels_read.zig`,
+    /// `engine/src/panels/eval.zig`). Any failure is `decodingFailed`, never a crash.
+    static func decodeText<T: Decodable>(_ type: T.Type, from data: Data) throws(RavineError) -> T {
+        try checkDepth(data)
+        do {
+            return try decoder().decode(T.self, from: data)
+        } catch {
+            throw .decodingFailed("\(T.self): \(describe(error))")
+        }
+    }
+
+    /// `{"v":6,"rows":[...]}`.
     static func rows<Row: Decodable>(_ type: Row.Type, from data: Data) throws(RavineError) -> [Row] {
         try decode(Rows<Row>.self, from: data).rows
     }

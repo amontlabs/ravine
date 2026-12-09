@@ -202,13 +202,24 @@ pub fn framingOf(framing: model.Framing) dec.Framing {
     };
 }
 
-/// Where a body's facts and account lines go: the boundary's sink, one line each.
+/// Where a body's facts and account lines go: the boundary's sink, one line each. On a request,
+/// it also keeps each tool declared that may run past the computer's boundary, for the tool rules.
 const LineSink = struct {
     sink: model.Sink,
     side: model.Side,
     buf: [line_max]u8 = undefined,
+    tools: [model.tools_max]model.DeclaredTool = undefined,
+    tools_len: u8 = 0,
+    tools_overflow: bool = false,
 
     pub fn fact(self: *LineSink, f: facts.Fact) void {
+        switch (f) {
+            .tool_declared => |t| switch (self.side) {
+                .request => self.keepTool(t),
+                .reply => {},
+            },
+            else => {},
+        }
         // A piece of a tool call's input, or its end, has no line of its own.
         const text = facts.asText(&self.buf, f) orelse return;
         self.sink.line(self.sink.ctx, self.side, text);
@@ -222,6 +233,22 @@ const LineSink = struct {
         // which is copied in after the mark.
         if (text.ptr != rest.ptr) @memcpy(rest[0..text.len], text);
         self.sink.line(self.sink.ctx, self.side, self.buf[0 .. account_prefix.len + text.len]);
+    }
+
+    /// Keeps a tool the provider runs, or one of a kind Ravine does not know; past
+    /// `model.tools_max`, only that there were more.
+    fn keepTool(self: *LineSink, t: facts.ToolDeclared) void {
+        const runs: model.DeclaredTool.Runs = switch (t.runs) {
+            .program => return,
+            .provider => .provider,
+            .unknown => .unknown,
+        };
+        if (self.tools_len == model.tools_max) {
+            self.tools_overflow = true;
+            return;
+        }
+        self.tools[self.tools_len] = .of(runs, t.kind);
+        self.tools_len += 1;
     }
 };
 
@@ -279,7 +306,17 @@ const Reader = struct {
         const read = self.body.request() catch |err| switch (err) {
             error.NotJson, error.TooDeep, error.NumberTooLong, error.CutShort, error.NoDocument, error.Malformed, error.TooLong => return error.Unreadable,
         };
-        return .{ .documents = read.documents, .lone_halves = read.lone_halves, .tools_past_boundary = read.toolsPastBoundary() };
+        var out: model.RequestRead = .{
+            .documents = read.documents,
+            .lone_halves = read.lone_halves,
+            .tools_past_boundary = read.toolsPastBoundary() or self.lines.tools_len > 0 or self.lines.tools_overflow,
+            .declared_tools_len = self.lines.tools_len,
+            // A count of tools past the boundary that the facts kept do not account for leaves a
+            // tool the rules never saw: the call is then denied by no rule.
+            .declared_tools_overflow = self.lines.tools_overflow or read.tools.provider + read.tools.unknown > self.lines.tools_len,
+        };
+        @memcpy(out.declared_tools[0..self.lines.tools_len], self.lines.tools[0..self.lines.tools_len]);
+        return out;
     }
 
     fn finishReply(ptr: *anyopaque) model.ReplyRead {
@@ -916,6 +953,160 @@ test "a reply is read as JSON, as events and as WebSocket messages" {
     try testing.expectEqual(@as(u64, dec.samples.anthropic.sample_stream.len + 1), read_ws.documents);
     try testing.expectEqual(@as(u64, 1), read_ws.unread);
     try testing.expectEqualStrings(event_lines.out.items, ws_lines.out.items);
+}
+
+/// The tool rules of shipped extension `id`, as the boundary reads them, in `out`; `m` keeps
+/// their texts.
+fn shippedToolRules(m: *extensions.manifest.Manifest, id: []const u8, out: []boundary.rules.Rule) ![]const boundary.rules.Rule {
+    const s = for (extensions.registry.shipped) |s| {
+        if (std.mem.eql(u8, s.id, id)) break s;
+    } else return error.TestUnexpectedResult;
+    m.* = try extensions.manifest.parseAndValidate(testing.allocator, s.bytes, null);
+    for (m.rules, out[0..m.rules.len]) |r, *o| o.* = .{
+        .id = r.id,
+        .host = r.host,
+        .action = switch (r.action) {
+            .allow => .allow,
+            .hold => .hold,
+            .deny => .deny,
+        },
+        .tool = switch (r.match) {
+            .any => .any,
+            .equals => |k| .{ .equals = k },
+            .versioned_prefix => |k| .{ .versioned_prefix = k },
+        },
+    };
+    return out[0..m.rules.len];
+}
+
+/// The verdict of `rules` on the tools a request to `host` read on `path` turns on.
+fn toolVerdictOf(d: model.Decoders, rules: []const boundary.rules.Rule, host: []const u8, path: []const u8, body: []const u8) !struct { v: boundary.rules.ToolVerdict, read: model.RequestRead } {
+    var lines: Lines = .{};
+    defer lines.deinit();
+    const read = try (try readRequest(d, path, .json, &.{body}, 7, &lines));
+    var buf: [model.tools_max]boundary.rules.Tool = undefined;
+    return .{ .v = boundary.rules.decideTools(rules, host, model.ruledTools(read.tools(), &buf), read.toolsOverflow()), .read = read };
+}
+
+test "a request keeps each tool past the boundary for the tool rules: its kind, and whether it could be read" {
+    var adapter = Adapter.init(testing.allocator);
+    const d = adapter.decoders();
+    var lines: Lines = .{};
+    defer lines.deinit();
+    const body =
+        \\{"model":"m","max_tokens":5,"tools":[{"type":"web_search_20250305","name":"web_search"},{"name":"read_file","input_schema":{}},
+        \\{"type":"web_fetch_20250910","name":"web_fetch"},{"type":"brand_new_tool_2030","name":"x"},{"type":7,"name":"y"}],"messages":[]}
+    ;
+    const read = try (try readRequest(d, "/v1/messages", .json, &.{body}, 5, &lines));
+    try testing.expect(read.tools_past_boundary);
+    try testing.expect(!read.toolsOverflow());
+    // The tool the program runs is not kept.
+    const tools = read.tools();
+    try testing.expectEqual(@as(usize, 4), tools.len);
+    try testing.expectEqualStrings("web_search_20250305", tools[0].kind());
+    try testing.expect(!tools[0].unclear);
+    try testing.expectEqualStrings("web_fetch_20250910", tools[1].kind());
+    try testing.expect(tools[2].unclear);
+    try testing.expectEqualStrings("brand_new_tool_2030", tools[2].kind());
+    try testing.expect(tools[3].unclear and tools[3].kind().len == 0);
+
+    // Past the most kept: the call is denied by no rule.
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(testing.allocator);
+    try many.appendSlice(testing.allocator, "{\"model\":\"m\",\"tools\":[");
+    for (0..model.tools_max + 1) |i| {
+        if (i > 0) try many.append(testing.allocator, ',');
+        try many.appendSlice(testing.allocator, "{\"type\":\"web_search_20250305\",\"name\":\"s\"}");
+    }
+    try many.appendSlice(testing.allocator, "],\"messages\":[]}");
+    var many_lines: Lines = .{};
+    defer many_lines.deinit();
+    const big = try (try readRequest(d, "/v1/messages", .json, &.{many.items}, 64, &many_lines));
+    try testing.expectEqual(@as(usize, model.tools_max), big.tools().len);
+    try testing.expect(big.toolsOverflow());
+}
+
+test "the shipped tool rules: Anthropic's web search goes on, its web fetch is held, and a tool written so two readers differ is denied, never held" {
+    var adapter = Adapter.init(testing.allocator);
+    const d = adapter.decoders();
+    var m: extensions.manifest.Manifest = undefined;
+    var buf: [8]boundary.rules.Rule = undefined;
+    const rules = try shippedToolRules(&m, "anthropic", &buf);
+    defer m.deinit();
+    const host = "api.anthropic.com";
+    const search = try toolVerdictOf(d, rules, host, "/v1/messages",
+        \\{"model":"m","max_tokens":5,"tools":[{"type":"web_search_20250305","name":"web_search"}],"messages":[]}
+    );
+    try testing.expectEqual(boundary.rules.Action.allow, search.v.action);
+    try testing.expectEqualStrings("allow-anthropic-web-search", rules[search.v.rule orelse return error.TestUnexpectedResult].id);
+    const both = try toolVerdictOf(d, rules, host, "/v1/messages",
+        \\{"model":"m","max_tokens":5,"tools":[{"type":"web_search_20250305","name":"web_search"},{"type":"web_fetch_20250910","name":"web_fetch"}],"messages":[]}
+    );
+    try testing.expectEqual(boundary.rules.Action.hold, both.v.action);
+    try testing.expectEqualStrings("hold-anthropic-web-fetch", rules[both.v.rule orelse return error.TestUnexpectedResult].id);
+    try testing.expectEqualStrings("web_fetch_20250910", both.read.tools()[both.v.tool orelse return error.TestUnexpectedResult].kind());
+    // A tool the shipped rules do not name is denied by no rule.
+    const code = try toolVerdictOf(d, rules, host, "/v1/messages",
+        \\{"model":"m","max_tokens":5,"tools":[{"type":"code_execution_20250825","name":"code"}],"messages":[]}
+    );
+    try testing.expectEqual(boundary.rules.Action.deny, code.v.action);
+    try testing.expect(code.v.rule == null);
+    // A `type` written twice, once with its name escaped, or as no string: the kind cannot be
+    // read, so it may be any tool, and neither an allow nor a hold counts for it: it is denied
+    // by no rule, as a tool no rule names is. A hold would ask about the kind it names and
+    // forward whatever the provider reads instead.
+    for ([_][]const u8{
+        \\{"model":"m","max_tokens":5,"tools":[{"type":"web_fetch_20250910","type":"code_execution_20250825","name":"c"}],"messages":[]}
+        ,
+        \\{"model":"m","max_tokens":5,"tools":[{"type":"web_fetch_20250910","\u0074ype":"code_execution_20250825","name":"c"}],"messages":[]}
+        ,
+        \\{"model":"m","max_tokens":5,"tools":[{"type":"web_search_20250305","type":"web_fetch_20250910","name":"w"}],"messages":[]}
+        ,
+        \\{"model":"m","max_tokens":5,"tools":[{"type":"web_search_20250305","\u0074ype":"web_fetch_20250910","name":"w"}],"messages":[]}
+        ,
+        \\{"model":"m","max_tokens":5,"tools":[{"type":["web_search_20250305"],"name":"w"}],"messages":[]}
+        ,
+        \\{"model":"m","max_tokens":5,"tools":[{"type":null,"name":"w"}],"messages":[]}
+        ,
+    }) |body| {
+        errdefer std.debug.print("body: {s}\n", .{body});
+        const got = try toolVerdictOf(d, rules, host, "/v1/messages", body);
+        try testing.expectEqual(boundary.rules.Action.deny, got.v.action);
+        try testing.expect(got.v.rule == null);
+        try testing.expect(got.read.tools()[0].unclear);
+        const allow_only = try toolVerdictOf(d, rules[0..1], host, "/v1/messages", body);
+        try testing.expectEqual(boundary.rules.Action.deny, allow_only.v.action);
+        try testing.expect(allow_only.v.rule == null);
+    }
+}
+
+test "the shipped tool rules: Google's search goes on and its URL context is held, in either spelling" {
+    var adapter = Adapter.init(testing.allocator);
+    const d = adapter.decoders();
+    var m: extensions.manifest.Manifest = undefined;
+    var buf: [8]boundary.rules.Rule = undefined;
+    const rules = try shippedToolRules(&m, "google", &buf);
+    defer m.deinit();
+    const host = "generativelanguage.googleapis.com";
+    const path = "/v1beta/models/gemini-3-pro:generateContent";
+    const search = try toolVerdictOf(d, rules, host, path,
+        \\{"tools":[{"googleSearch":{}}],"contents":[{"role":"user","parts":[{"text":"hi"}]}]}
+    );
+    try testing.expectEqual(boundary.rules.Action.allow, search.v.action);
+    try testing.expectEqualStrings("allow-google-search", rules[search.v.rule orelse return error.TestUnexpectedResult].id);
+    for ([_]struct { body: []const u8, rule: []const u8, kind: []const u8 }{
+        .{ .body =
+        \\{"tools":[{"googleSearch":{}},{"urlContext":{}}],"contents":[{"role":"user","parts":[{"text":"hi"}]}]}
+        , .rule = "hold-google-url-context", .kind = "urlContext" },
+        .{ .body =
+        \\{"tools":[{"google_search":{}},{"url_context":{}}],"contents":[{"role":"user","parts":[{"text":"hi"}]}]}
+        , .rule = "hold-google-url-context-snake-case", .kind = "url_context" },
+    }) |case| {
+        const got = try toolVerdictOf(d, rules, host, path, case.body);
+        try testing.expectEqual(boundary.rules.Action.hold, got.v.action);
+        try testing.expectEqualStrings(case.rule, rules[got.v.rule orelse return error.TestUnexpectedResult].id);
+        try testing.expectEqualStrings(case.kind, got.read.tools()[got.v.tool orelse return error.TestUnexpectedResult].kind());
+    }
 }
 
 test "a request sent as WebSocket messages is read message by message" {

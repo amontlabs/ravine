@@ -48,6 +48,13 @@ pub const Failure = union(enum) {
     /// The process could not be kept from writing a core file, which would hold what it reads:
     /// a secret's value. It does nothing then.
     core_dumps_on,
+    /// The engine refused an extension's manifest: why, and where in it.
+    manifest_refused: api.ImportRefusal,
+    /// The manifest to import could not be read.
+    manifest_unreadable,
+    /// An install or an enable was asked with no `--digest`: the grants and their digest were
+    /// printed, and nothing changed.
+    digest_not_given,
 };
 
 /// The failure of each way the client fails, by the protocol's name when it has one.
@@ -72,6 +79,8 @@ pub fn nameOf(f: Failure) []const u8 {
         .engine_unreachable, .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed => @tagName(f),
         .socket_path_too_long, .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty => @tagName(f),
         .secret_value_too_long, .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .check_failed, .core_dumps_on => @tagName(f),
+        .manifest_refused => |r| @tagName(r.code),
+        .manifest_unreadable, .digest_not_given => @tagName(f),
     };
 }
 
@@ -86,6 +95,9 @@ pub fn exitOfCode(code: api.ErrorCode) Exit {
         .operation_under_way, .computer_running, .invalid_host, .duplicate_secret_name => .refused,
         .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy, .expired, .unknown_port => .refused,
         .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .driver_failed => .refused,
+        .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported => .refused,
+        .extension_installed, .extension_not_installed, .rule_id_taken => .refused,
+        .unknown_panel, .panel_refused => .refused,
     };
 }
 
@@ -98,6 +110,9 @@ pub fn exitOf(f: Failure) Exit {
         .version_unsupported, .unauthenticated, .outcome_unknown, .protocol_violation, .history_changed, .socket_path_too_long => .failed,
         .out_of_memory, .no_data_dir, .data_dir_too_long, .secret_value_empty, .secret_value_too_long => .failed,
         .secret_value_lines, .not_a_terminal, .read_failed, .output_failed, .clock_failed, .core_dumps_on => .failed,
+        .manifest_refused => |r| exitOfCode(r.code),
+        .manifest_unreadable => .failed,
+        .digest_not_given => .refused,
     };
 }
 
@@ -136,6 +151,17 @@ pub fn aboutCode(code: api.ErrorCode) []const u8 {
         .state_damaged => "The engine's saved state is damaged.",
         .log_damaged => "The engine's log is damaged.",
         .driver_failed => "A driver could not do what was asked.",
+        .changed_since_shown => "The extension's manifest is not the one whose grants were shown: nothing changed. Look at its grants again and confirm their digest.",
+        .unknown_extension => "No extension has this id.",
+        .shipped_with_ravine => "This extension ships with Ravine: it is never removed, and its id is never another's.",
+        .extension_enabled => "The extension is enabled on a computer, or a change of it is under way there: disable it first.",
+        .manifest_refused => "The engine refused the extension's manifest.",
+        .already_imported => "An extension of this id is already imported.",
+        .extension_installed => "The extension is already installed on this computer: enable it instead.",
+        .extension_not_installed => "The extension is not installed on this computer.",
+        .rule_id_taken => "A rule the extension brings has the id of a rule the computer already has.",
+        .unknown_panel => "No panel has this id in this extension, or no extension has this id.",
+        .panel_refused => "The panel's spec breaks a rule of panels, or names a file the engine does not hold.",
     };
 }
 
@@ -163,6 +189,9 @@ pub fn about(f: Failure) []const u8 {
         .clock_failed => "The clock could not be read.",
         .check_failed => "A line of the record is damaged: it does not hold together with the line before it. first_bad_seq is its number.",
         .core_dumps_on => "Core files could not be turned off, and a core file would hold what the command reads: nothing was done.",
+        .manifest_refused => |r| aboutCode(r.code),
+        .manifest_unreadable => "The manifest could not be read.",
+        .digest_not_given => "Nothing changed: run it again with --digest and the digest printed above, to confirm the grants it shows.",
     };
 }
 

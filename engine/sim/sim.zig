@@ -212,9 +212,10 @@ fn printViolation(what: []const u8, seed: u64, v: world.Violation) void {
 }
 
 /// The seeds and steps of the fixed run: enough for every bucket the gate tracks under both
-/// `prod` and `tiny` limits.
-const fixed_seeds = 12;
-const fixed_steps = 14000;
+/// `prod` and `tiny` limits. They are the sixteen histories `zig build sim` and `zig build
+/// sim-tiny` run by default.
+const fixed_seeds = 16;
+const fixed_steps = 20000;
 
 test "fixed seeds: every law holds, and every bucket the gate tracks is met" {
     var sim = try Sim(.none).init(testing.allocator, .{});

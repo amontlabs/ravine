@@ -43,7 +43,7 @@
  *   its session or taken a later number of it, or what then answered at its socket was another
  *   version, another user or broke the protocol. The next call then goes in a new session.
  * - Answers are UTF-8 JSON objects whose first field is "v", the version of their form. A list
- *   is {"v":5,"rows":[...]}, every page of it: the library pages through the engine's answer.
+ *   is {"v":6,"rows":[...]}, every page of it: the library pages through the engine's answer.
  *   ravine_record_query answers with the stored record lines, one per line, each with its "v":
  *   the version of the record, 1, which records keep so that old ones stay readable.
  */
@@ -59,10 +59,10 @@
 extern "C" {
 #endif
 
-#define RAVINE_PROTOCOL_VERSION 5
+#define RAVINE_PROTOCOL_VERSION 6
 
-/* Named failures. 1 to 34 are the engine's own, with the numbers of protocol v2. 13 and 18 name
-   nothing, so no number ever names two failures. */
+/* Named failures. 1 to 45 are the engine's own: 1 to 34 with the numbers of protocol v2. 13 and 18
+   name nothing, so no number ever names two failures. */
 typedef enum RavineErrorCode {
     RAVINE_OK = 0,
     RAVINE_ENGINE_UNREACHABLE = 1,
@@ -97,6 +97,17 @@ typedef enum RavineErrorCode {
     RAVINE_STATE_DAMAGED = 32,
     RAVINE_LOG_DAMAGED = 33,
     RAVINE_DRIVER_FAILED = 34,
+    RAVINE_CHANGED_SINCE_SHOWN = 35,
+    RAVINE_UNKNOWN_EXTENSION = 36,
+    RAVINE_SHIPPED_WITH_RAVINE = 37,
+    RAVINE_EXTENSION_ENABLED = 38,
+    RAVINE_MANIFEST_REFUSED = 39,
+    RAVINE_ALREADY_IMPORTED = 40,
+    RAVINE_EXTENSION_INSTALLED = 41,
+    RAVINE_EXTENSION_NOT_INSTALLED = 42,
+    RAVINE_RULE_ID_TAKEN = 45,
+    RAVINE_UNKNOWN_PANEL = 43,
+    RAVINE_PANEL_REFUSED = 44,
 
     /* The client's own. */
     RAVINE_INVALID_HANDLE = 1001,
@@ -151,6 +162,14 @@ typedef enum RavineRuleAction {
     RAVINE_RULE_DENY = 3
 } RavineRuleAction;
 
+/* Which tools of a model call a tool rule matches (tools-the-provider-runs). */
+typedef enum RavineToolMatch {
+    RAVINE_TOOL_NONE = 1,
+    RAVINE_TOOL_ANY = 2,
+    RAVINE_TOOL_EQUALS = 3,
+    RAVINE_TOOL_VERSIONED_PREFIX = 4
+} RavineToolMatch;
+
 typedef enum RavineAskAction {
     RAVINE_ASK_ALLOW_ONCE = 1,
     RAVINE_ASK_ALLOW_AND_ADD = 2,
@@ -164,6 +183,14 @@ typedef enum RavineExportFormat {
     RAVINE_EXPORT_BUNDLE = 3
 } RavineExportFormat;
 
+/* The screen a panel is shown on. 0, for ravine_panels_list, is every screen. */
+typedef enum RavinePanelWhere {
+    RAVINE_PANEL_ALL = 0,
+    RAVINE_PANEL_TRAFFIC = 1,
+    RAVINE_PANEL_COMPUTER = 2,
+    RAVINE_PANEL_OVERVIEW = 3
+} RavinePanelWhere;
+
 /* What an accepted mutating call returns. A field the call does not fill is 0. */
 typedef struct RavineAccepted {
     uint64_t op;
@@ -174,7 +201,7 @@ typedef struct RavineAccepted {
     uint64_t port;
     uint16_t host_port;
     /* For ravine_secrets_add and ravine_secrets_attach: what the engine holds of the secret (its
-     * name, its hosts, the placeholder a computer sees), as {"v":5,...}. Owned by the caller,
+     * name, its hosts, the placeholder a computer sees), as {"v":6,...}. Owned by the caller,
      * who frees it with ravine_buf_free. {NULL, 0} for every other call. */
     RavineBuf details_json;
 } RavineAccepted;
@@ -243,11 +270,11 @@ RavineStatus ravine_client_close(RavineClient client);
 
 /* engine */
 RavineStatus ravine_engine_status(RavineClient client, RavineBuf *out_json);
-/* The whole state the client holds, as {"v":5,"history":...,"seq":...,...}. ravine_engine_follow
+/* The whole state the client holds, as {"v":6,"history":...,"seq":...,...}. ravine_engine_follow
  * then hands out every event after it, in order, or RAVINE_FOLLOW_RESYNC. */
 RavineStatus ravine_engine_snapshot(RavineClient client, RavineBuf *out_json);
 /* Waits up to timeout_ms (-1: no limit; below -1: RAVINE_INVALID_ARGUMENT) for the engine's next
- * events, and applies them. events_json is {"v":5,"events":[...]}. RAVINE_FOLLOW_RESYNC means the
+ * events, and applies them. events_json is {"v":6,"events":[...]}. RAVINE_FOLLOW_RESYNC means the
  * client's state is not the one last handed out (the first follow before any snapshot, a rebuilt
  * engine, events that could not be handed out): read it again with ravine_engine_snapshot. */
 RavineStatus ravine_engine_follow(RavineClient client, int32_t timeout_ms, RavineFollow *out);
@@ -279,13 +306,18 @@ RavineStatus ravine_network_list_hosts(RavineClient client, uint64_t computer, R
  * be empty; an id starting with "ask-" is kept for the rule an answer to an ask adds. */
 RavineStatus ravine_network_add_rule(RavineClient client, uint64_t computer, RavineStr id, int32_t action, RavineStr host,
                                      RavineStr method, RavineStr path, RavineStr reason, RavineAccepted *out);
+/* A tool rule: it matches the tools a limited computer's model call to host turns on that the
+ * provider runs, and no request. match: RAVINE_TOOL_ANY, or RAVINE_TOOL_EQUALS and
+ * RAVINE_TOOL_VERSIONED_PREFIX of kind, which is empty for RAVINE_TOOL_ANY. reason may be empty. */
+RavineStatus ravine_network_add_tool_rule(RavineClient client, uint64_t computer, RavineStr id, int32_t action, RavineStr host,
+                                          int32_t match, RavineStr kind, RavineStr reason, RavineAccepted *out);
 RavineStatus ravine_network_remove_rule(RavineClient client, uint64_t computer, RavineStr id, RavineAccepted *out);
 /* Whether a limited computer holds requests to hosts it does not list for your answer. */
 RavineStatus ravine_network_ask_unlisted(RavineClient client, uint64_t computer, bool on, RavineAccepted *out);
-/* {"v":5,"ask_unlisted":bool,"rows":[rule...]} */
+/* {"v":6,"ask_unlisted":bool,"rows":[rule...]} */
 RavineStatus ravine_network_list_rules(RavineClient client, uint64_t computer, RavineBuf *out_json);
 /* The open lines of a computer's ask, or of every computer's when computer is 0:
- * {"v":5,"revision":n,"rows":[line...]}, revision the computer's ask revision, 0 for all. */
+ * {"v":6,"revision":n,"rows":[line...]}, revision the computer's ask revision, 0 for all. */
 RavineStatus ravine_network_list_asks(RavineClient client, uint64_t computer, RavineBuf *out_json);
 /* Answers a line of an ask: fingerprint is its 64 hex digits, line its number and revision the
  * ask revision it was read at; RAVINE_EXPIRED when the ask changed since. action: RAVINE_ASK_*. */
@@ -359,7 +391,7 @@ RavineStatus ravine_record_opinions(RavineClient client, uint64_t computer, Ravi
  *
  * ravine_receipts_export and ravine_receipts_export_between: with an empty dest_path, out holds the
  * exported Markdown or JSON lines. With dest_path, the engine writes the export there and out is
- * {"v":5,"kind":"written","data":"<dest_path>"}: a file for Markdown and JSON lines, a directory
+ * {"v":6,"kind":"written","data":"<dest_path>"}: a file for Markdown and JSON lines, a directory
  * for a bundle, which needs dest_path and holds receipt.md, record.jsonl with include_record, and
  * diffs.json ({"v":2,"diffs":[...]}) with include_diffs. A bundle is made beside dest_path and
  * put in place in one step. A directory already at dest_path is replaced only when it is empty
@@ -376,6 +408,26 @@ RavineStatus ravine_receipts_export(RavineClient client, uint64_t receipt, int32
 RavineStatus ravine_receipts_export_between(RavineClient client, uint64_t computer, uint64_t from, uint64_t to, int32_t format,
                                         bool include_record, bool include_diffs, RavineStr dest_path, RavineBuf *out);
 
+/* panels. What an extension shows of a computer's record, folded by the engine.
+ *
+ * ravine_panels_list: every panel of every extension the engine knows, or those of one screen
+ * (where, a RavinePanelWhere; 0 for all), as {"panels":[{"extension":"anthropic",
+ * "panel":"anthropic-traffic","title":"Anthropic calls","where":"traffic","refused":null},...]}.
+ * A panel whose spec is refused is named by its name in the manifest, with "where":null and
+ * "refused" the rule it breaks (such as "BadItemCount", or "MissingFile" for a file the engine
+ * does not hold); a list of one screen leaves it out.
+ *
+ * ravine_panels_show: panel (its id, or its name in the manifest) of extension, over the record
+ * of computer, as the engine folded it: {"id":...,"title":...,"where":...,"rows":...,"read":N,
+ * "skipped":N,"counted":N,"calls_split":N,"widgets":[...]}, each widget a summary
+ * ({"kind":"summary","items":[{"id":...,"label":...,"value":...}]}), a table ({"kind":"table",
+ * "columns":[...],"rows":[[...]],"groups":N,"truncated":bool}) or a list ({"kind":"list",
+ * "columns":[...],"rows":[[...]],"seen":N,"truncated":bool}). The same record gives the same
+ * bytes. RAVINE_UNKNOWN_PANEL when no such extension or panel, RAVINE_PANEL_REFUSED when its spec
+ * is refused, RAVINE_UNKNOWN_COMPUTER when no such computer. */
+RavineStatus ravine_panels_list(RavineClient client, int32_t where, RavineBuf *out_json);
+RavineStatus ravine_panels_show(RavineClient client, uint64_t computer, RavineStr extension, RavineStr panel, RavineBuf *out_json);
+
 /* extensions. Reads manifest_json as the engine reads a data-only extension's manifest, with no
  * engine, no handle and no ravine_client_init. On RAVINE_OK, out_json holds the manifest read, as
  * {"v":1,"kind":"declarative","id":...,"name":...,"about":...,"digest":...,"presets":{...},
@@ -386,6 +438,27 @@ RavineStatus ravine_receipts_export_between(RavineClient client, uint64_t comput
  * status's message is {"error":"<reason>","field":"<path>"}: the reason, such as badHost, and
  * the path to the part refused, such as presets.hosts[1], empty for the manifest as a whole. */
 RavineStatus ravine_extension_manifest_read(RavineStr manifest_json, RavineBuf *out_json);
+
+/* extensions on the engine: import, install, disable, enable, remove. list and inspect answer
+ * JSON text. list: {"store":{"loaded":bool,"refused":null|"<why>"},"extensions":[{"id","origin"
+ * (shipped, imported or missing),"name","about","digest","grants":{...},"installations":
+ * [{"computer","digest","enabled"}]}]}. inspect: {"id","origin","digest","manifest":{...},
+ * "grants":{...},"grants_text":"<lines>","files":[{"name","text"}],"plan":null|{"computer",
+ * "installed","enabled","hosts_to_allow","hosts_to_read","rules_to_add","rules_replaced"}};
+ * computer 0 asks for no plan. import changes no computer: on RAVINE_OK out_json holds the
+ * extension's id and digest; a refused manifest is RAVINE_MANIFEST_REFUSED with the message
+ * {"error":"<reason>","field":"<path>"}, and RAVINE_ALREADY_IMPORTED, RAVINE_SHIPPED_WITH_RAVINE,
+ * RAVINE_TABLE_FULL and RAVINE_WRITE_FAILED carry the same form. Sent again after the connection
+ * drops, an import fails with RAVINE_OUTCOME_UNKNOWN. install and enable take the digest the
+ * grants showed, 64 hex digits: a manifest changed since is RAVINE_CHANGED_SINCE_SHOWN, and
+ * nothing changes. remove of an extension enabled on a computer is RAVINE_EXTENSION_ENABLED. */
+RavineStatus ravine_extensions_list(RavineClient client, RavineBuf *out_json);
+RavineStatus ravine_extensions_inspect(RavineClient client, RavineStr id, uint64_t computer, RavineBuf *out_json);
+RavineStatus ravine_extensions_import(RavineClient client, RavineStr manifest_json, RavineBuf *out_json);
+RavineStatus ravine_extensions_install(RavineClient client, uint64_t computer, RavineStr id, RavineStr shown_digest, RavineAccepted *out);
+RavineStatus ravine_extensions_enable(RavineClient client, uint64_t computer, RavineStr id, RavineStr shown_digest, RavineAccepted *out);
+RavineStatus ravine_extensions_disable(RavineClient client, uint64_t computer, RavineStr id, RavineAccepted *out);
+RavineStatus ravine_extensions_remove(RavineClient client, RavineStr id, RavineAccepted *out);
 
 #ifdef __cplusplus
 }

@@ -28,6 +28,8 @@ const Sizes = struct {
     rules: comptime_int,
     ask_lines: comptime_int,
     ask_lines_per_computer: comptime_int,
+    extension_items: comptime_int,
+    extension_installs: comptime_int,
 };
 
 const sizes: Sizes = switch (api.limits_profile) {
@@ -47,8 +49,10 @@ const sizes: Sizes = switch (api.limits_profile) {
         .read_events_max = 128,
         .link_ttl_ns = 10 * 60 * 1_000_000_000,
         .rules = 256,
-        .ask_lines = 192,
-        .ask_lines_per_computer = 6,
+        .ask_lines = 160,
+        .ask_lines_per_computer = 5,
+        .extension_items = 32,
+        .extension_installs = 256,
     },
     .tiny => .{
         .sessions = 4,
@@ -68,6 +72,8 @@ const sizes: Sizes = switch (api.limits_profile) {
         .rules = 4,
         .ask_lines = 6,
         .ask_lines_per_computer = 2,
+        .extension_items = 4,
+        .extension_installs = 4,
     },
 };
 
@@ -91,6 +97,12 @@ pub const ask_gather_ns: u64 = 2 * 1_000_000_000;
 /// How long a line not answered stays open for the same request sent again: past it, the next
 /// copy opens a new line.
 pub const ask_rejoin_ns: u64 = 120 * 1_000_000_000;
+/// The most things one extension's install or enable adds to a computer: hosts allowed, hosts
+/// read and rules, together. Each is staged as an input of its own before the change is asked
+/// for, and taken in at once when it is done (`importing-an-extension`).
+pub const extension_items: comptime_int = sizes.extension_items;
+/// The rows of extensions installed on computers, every computer together.
+pub const extension_installs: comptime_int = sizes.extension_installs;
 pub const secrets: comptime_int = sizes.secrets;
 pub const secret_attachments: comptime_int = sizes.secret_attachments;
 pub const links: comptime_int = sizes.links;
@@ -127,9 +139,19 @@ pub const events_worst = struct {
     /// A `secrets.delete`: each attachment of the secret, at most one per computer, and its
     /// operation.
     pub const secret_deleted = 1 + computers;
+    /// An extension's change: once done, each thing it adds or takes out, its row, the
+    /// computer's confirmed number and the operation's end; or, a disable in force from its
+    /// call on, each rule it takes out, the rule an answer's widening it carries in, its row,
+    /// the computer's numbers and its operation.
+    pub const extension_changed = 4 + extension_items;
+    /// An `extensions.remove`: the extension's row on each computer.
+    pub const extension_removed = computers;
 };
 /// The most events one input can put out: the worst of `events_worst`.
-pub const events_per_input_max = @max(@max(events_worst.tick, events_worst.secret_added), @max(events_worst.run_ended, events_worst.secret_deleted));
+pub const events_per_input_max = @max(
+    @max(@max(events_worst.tick, events_worst.secret_added), @max(events_worst.run_ended, events_worst.secret_deleted)),
+    @max(events_worst.extension_changed, events_worst.extension_removed),
+);
 /// Checkpoints whose creation failed, kept so a restore or a fork of one is refused.
 pub const failed_checkpoints: comptime_int = sizes.failed_checkpoints;
 /// The most effects one input can put out: a tick of the clock asks again for what waited, and
@@ -172,7 +194,7 @@ comptime {
     if (events_per_input_max > api.events_per_message_max) @compileError("one input's events must fit in one message");
     if (events_per_input_max < 2 + api.secret_hosts_max) @compileError("a secret and its hosts must fit in one input");
     if (read_events_max < events_per_input_max) @compileError("a read must hold one whole input");
-    for (.{ events_worst.tick, events_worst.secret_added, events_worst.run_ended, events_worst.secret_deleted }) |worst| {
+    for (.{ events_worst.tick, events_worst.secret_added, events_worst.run_ended, events_worst.secret_deleted, events_worst.extension_changed, events_worst.extension_removed }) |worst| {
         if (events_per_input_max < worst) @compileError("an input's events at their worst must fit in one input");
     }
     if (links_per_computer > links or ports_per_computer > ports) @compileError("a computer cannot hold more than the table");
@@ -188,6 +210,9 @@ comptime {
     if (computers > @FieldType(api.ComputerList, "rows").capacity) @compileError("`computers.list` cannot hold every computer");
     if (computers > @FieldType(api.SecretSummary, "attached_computers").capacity) @compileError("a secret's row cannot hold every computer");
     if (ports > @FieldType(api.PortList, "rows").capacity) @compileError("`ports.list` cannot hold every port");
+    // An extension's rules all fit one computer's share, and its change one log slot's parts.
+    if (extension_items > rules_per_computer or extension_items > std.math.maxInt(u16)) @compileError("an extension's things cannot all fit one computer");
+    if (extension_installs < computers) @compileError("every computer needs room for one installed extension");
     if (sessions == 0 or computers == 0 or secrets == 0 or links == 0 or ports == 0 or operations == 0) {
         @compileError("a table with no row can hold nothing");
     }

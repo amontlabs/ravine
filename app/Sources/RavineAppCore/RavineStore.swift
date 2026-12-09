@@ -605,7 +605,7 @@ public final class RavineStore {
                  .computerDropped, .computerCheckpoint, .networkMode, .hostAllowed, .hostRevoked, .hostRead, .hostUnread,
                  .secretAdded, .secretHost, .secretAttached, .secretDetached, .secretDeleted, .linkRequested, .linkResolved,
                  .portOpening, .portState, .portClosed, .computerEpochs, .ruleAdded, .ruleRemoved, .askUnlisted, .askLine,
-                 .askLineClosed:
+                 .askLineClosed, .extensionRow, .extensionRowRemoved:
                 break
             }
         }
@@ -1192,7 +1192,9 @@ public final class RavineStore {
                  .diskTooSmall, .unknownComputer, .invalidState, .operationUnderWay, .computerRunning, .invalidHost,
                  .duplicateSecretName, .emptyHosts, .unknownSecret, .unknownCheckpoint, .unknownLink, .portBusy,
                  .expired, .unknownPort, .notSupportedInMvp, .unknownReceipt, .writeFailed, .stateDamaged, .logDamaged,
-                 .driverFailed:
+                 .driverFailed, .changedSinceShown, .unknownExtension, .shippedWithRavine, .extensionEnabled,
+                 .manifestRefused, .alreadyImported, .extensionInstalled, .extensionNotInstalled, .unknownPanel,
+                 .panelRefused, .ruleIdTaken:
                 return false
             // The library refused the call before sending anything.
             case .handleClosed, .invalidArgument, .notInitialized, .alreadyInitialized, .leftOpen, .invalidBuffer,
@@ -1226,8 +1228,10 @@ public final class RavineStore {
                  .diskTooSmall, .unknownComputer, .invalidState, .operationUnderWay, .computerRunning, .invalidHost,
                  .duplicateSecretName, .emptyHosts, .unknownSecret, .unknownCheckpoint, .unknownLink, .portBusy,
                  .expired, .unknownPort, .notSupportedInMvp, .unknownReceipt, .writeFailed, .stateDamaged, .logDamaged,
-                 .driverFailed, .invalidArgument, .outOfMemory, .notInitialized, .alreadyInitialized, .leftOpen,
-                 .protocolViolation, .invalidBuffer, .unknown:
+                 .driverFailed, .changedSinceShown, .unknownExtension, .shippedWithRavine, .extensionEnabled,
+                 .manifestRefused, .alreadyImported, .extensionInstalled, .extensionNotInstalled, .unknownPanel,
+                 .panelRefused, .ruleIdTaken, .invalidArgument, .outOfMemory, .notInitialized, .alreadyInitialized,
+                 .leftOpen, .protocolViolation, .invalidBuffer, .unknown:
                 return false
             }
         }
@@ -1832,7 +1836,7 @@ public final class RavineStore {
                 if hostsByComputer[row.computer] != nil { refresh(.hosts(row.computer)) }
             case .computerState, .secretHost, .secretAttached, .secretDetached, .linkRequested, .linkResolved,
                  .portOpening, .portState, .portClosed, .operationStarted, .computerEpochs, .askUnlisted, .askLine,
-                 .askLineClosed:
+                 .askLineClosed, .extensionRow, .extensionRowRemoved:
                 // The state shown holds them; a computer's record is read again once the
                 // operation that wrote them ends.
                 break

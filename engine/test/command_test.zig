@@ -1,8 +1,9 @@
 //! The `ravine` command (`ravine-command`) against a live engine on a thread of the test, through
 //! the client the app links, under `std.testing.allocator`, which fails a test that leaks a byte:
 //!
-//! - every action of the nine groups, with `--json` and as text, each JSON line held to the
-//!   schema `--llms` gives it, and each refusal with its name and exit code 1;
+//! - every action of the ten groups, with `--json` and as text, each JSON line held to the
+//!   schema `--llms` gives it, and each refusal with its name and exit code 1; the panels' over
+//!   a computer's record of model calls, as libravine_client hands them to the app;
 //! - the exit codes as the program itself ends: 0 done, 1 refused or a failed check, 2 wrong
 //!   arguments or another failure, 3 when no engine answers; with `--json`, the error as one
 //!   line on standard error;
@@ -33,6 +34,8 @@ const sys = io.sys;
 const table = command.table;
 const testing = std.testing;
 const gpa = testing.allocator;
+/// The form's version, `"v"`, as JSON writes it.
+const form_v = std.fmt.comptimePrint("{d}", .{io.json.form_version});
 const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
 
@@ -651,6 +654,17 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try live.refused("network", "add-rule", &.{ m, "ask-1", "allow", "pypi.org" }, .invalid_input);
     _ = try live.one("network", "remove-rule", &.{ m, "no-ads" });
     try support.waitIdle(d);
+    // A tool rule: it names the tools of a model call it matches, and no method or path.
+    _ = try live.one("network", "add-rule", &.{ m, "hold-fetch", "hold", "api.anthropic.com", "--tool", "versioned_prefix", "--tool-kind", "web_fetch_" });
+    try support.waitIdle(d);
+    const tool_rule = (try live.one("network", "list-rules", &.{m})).get("rows").?.array.items[0].object;
+    try testing.expectEqualStrings("hold-fetch", str(tool_rule, "id"));
+    try testing.expectEqualStrings("versioned_prefix", str(tool_rule.get("tool").?.object, "kind"));
+    try testing.expectEqualStrings("web_fetch_", str(tool_rule.get("tool").?.object, "data"));
+    try live.refused("network", "add-rule", &.{ m, "t2", "deny", "api.anthropic.com", "--tool", "any", "--tool-kind", "x" }, .invalid_input);
+    try live.refused("network", "add-rule", &.{ m, "t3", "deny", "api.anthropic.com", "--tool", "any", "--method", "POST" }, .invalid_input);
+    _ = try live.one("network", "remove-rule", &.{ m, "hold-fetch" });
+    try support.waitIdle(d);
     _ = try live.one("network", "ask-unlisted", &.{ m, "on" });
     try support.waitIdle(d);
     try testing.expect((try live.one("network", "list-rules", &.{m})).get("ask_unlisted").?.bool);
@@ -927,6 +941,176 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try testing.expectEqual(@as(i64, @intCast(r.engine.state().ring.last)), int(snap, "seq"));
     try testing.expectEqual(@as(usize, 1), snap.get("computers").?.array.items.len);
     try expectHolds(try live.text("engine", "snapshot", &.{}), "computers (1)\n");
+
+    stopped = true;
+    try r.stop(gpa);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extensions
+// ---------------------------------------------------------------------------------------------
+
+/// An extension of someone else's: a host it allows and reads, a rule that holds the deletes it
+/// runs, and one that allows the rest of its tools.
+const acme_manifest =
+    \\{"v":1,"kind":"declarative","id":"acme","name":"Acme API",
+    \\ "presets":{"hosts":["api.acme.dev"],"read":["api.acme.dev"],"secrets":[]},
+    \\ "rules":[
+    \\  {"id":"hold-acme-delete","when":{"host":"api.acme.dev","fact":"tool_declared","kind":{"versioned_prefix":"delete_"}},"action":"hold","ask":"Allow a delete call?"},
+    \\  {"id":"allow-acme-search","when":{"host":"api.acme.dev","fact":"tool_declared"},"action":"allow"}],
+    \\ "decoders":[],"panels":[],"tools":[]}
+;
+
+test "extension-import-inert-and-invalid-rejected: an import changes nothing, a refused manifest says where, and an install shows its grants until its digest confirms them" {
+    var tmp = try support.TmpDir.make("cmd-ext");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var manifest = try Manifest.load();
+    defer manifest.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const live: Live = .{ .data = tmp.path(), .manifest = &manifest, .arena = arena_state.allocator() };
+    const d = tmp.path();
+    var b1: [24]u8 = undefined;
+
+    const setup = try live.one("computers", "setup", &.{ "main", "limited" });
+    const m = num(&b1, int(dataOf(setup), "computer"));
+    try support.waitIdle(d);
+    const before = try live.one("engine", "snapshot", &.{});
+
+    // The shipped extensions are listed, installed nowhere.
+    const shipped = try live.lines("extensions", "list", &.{});
+    try testing.expect(shipped.len >= 6);
+    try testing.expectEqualStrings("anthropic", str(shipped[0], "id"));
+    try testing.expectEqualStrings("shipped", str(shipped[0], "origin"));
+    try expectHolds(try live.text("extensions", "list", &.{}), "anthropic  shipped  Anthropic  installed nowhere\n");
+
+    // An import is inert: no host, read host or rule of any computer changes.
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}", .{d});
+    var path_buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&path_buf, "{s}/acme.json", .{d});
+    try sys.writeFileAtomic(dir, "acme.json", acme_manifest);
+    const imported = try live.one("extensions", "import", &.{path});
+    try testing.expectEqualStrings("acme", str(imported, "id"));
+    const digest = str(imported, "digest");
+    try testing.expectEqual(@as(usize, 64), digest.len);
+    const after = try live.one("engine", "snapshot", &.{});
+    for ([_][]const u8{ "computers", "rules", "extensions" }) |table_name| {
+        try testing.expectEqual(before.get(table_name).?.array.items.len, after.get(table_name).?.array.items.len);
+    }
+    try testing.expectEqual(@as(usize, 0), after.get("rules").?.array.items.len);
+    try live.refused("extensions", "import", &.{path}, .already_imported);
+    {
+        // A refused manifest says why and where, and nothing changes.
+        try sys.writeFileAtomic(dir, "bad.json", "{\"v\":1,\"kind\":\"declarative\",\"id\":\"bad\",\"name\":\"Bad\",\"presets\":{\"hosts\":[\"localhost\"],\"read\":[],\"secrets\":[]},\"rules\":[],\"decoders\":[],\"panels\":[],\"tools\":[]}");
+        var bad_buf: sys.PathBuf = undefined;
+        const bad = try sys.pathZ(&bad_buf, "{s}/bad.json", .{d});
+        const ran = try runIn(d, &.{ "extensions", "import", bad }, .{});
+        defer ran.deinit();
+        try ran.expectCode(1);
+        try expectHolds(ran.err, "badHost at presets.hosts[0]");
+    }
+
+    // inspect shows the grants, line for line, and what an install would add.
+    const inspected = try live.text("extensions", "inspect", &.{ "acme", "--computer", m });
+    try expectHolds(inspected, "Acme API (acme): data only, makes no computer\n");
+    try expectHolds(inspected, "Hosts allowed: api.acme.dev\n");
+    try expectHolds(inspected, "allows api.acme.dev; reads api.acme.dev; adds hold-acme-delete, allow-acme-search.\n");
+    try testing.expectEqualStrings("acme", str(try live.one("extensions", "inspect", &.{"acme"}), "id"));
+
+    // An install without its digest shows the grants and changes nothing.
+    {
+        const ran = try runIn(d, &.{ "extensions", "install", m, "acme" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(1);
+        try expectHolds(ran.out, "Digest: ");
+        try expectHolds(ran.err, "--digest");
+    }
+    try testing.expectEqual(@as(usize, 0), (try live.one("engine", "snapshot", &.{})).get("rules").?.array.items.len);
+    try live.refused("extensions", "install", &.{ m, "acme", "--digest", "0000000000000000000000000000000000000000000000000000000000000000" }, .changed_since_shown);
+    _ = try live.one("extensions", "install", &.{ m, "acme", "--digest", digest });
+    try support.waitIdle(d);
+    try expectHolds(try live.text("network", "list_rules", &.{m}), "hold-acme-delete");
+    try expectHolds(try live.text("extensions", "list", &.{}), "acme  imported  Acme API  on computer");
+    try live.refused("extensions", "install", &.{ m, "acme", "--digest", digest }, .extension_installed);
+    try live.refused("extensions", "remove", &.{"acme"}, .extension_enabled);
+    try live.refused("extensions", "remove", &.{"anthropic"}, .shipped_with_ravine);
+
+    // Disabling takes its rules out and leaves its hosts; enabling puts them back.
+    _ = try live.one("extensions", "disable", &.{ m, "acme" });
+    try support.waitIdle(d);
+    try expectLacks(try live.text("network", "list_rules", &.{m}), "acme");
+    try testing.expectEqualStrings("api.acme.dev", (try live.one("network", "list_hosts", &.{m})).get("allowed").?.array.items[0].string);
+    _ = try live.one("extensions", "enable", &.{ m, "acme", "--digest", digest });
+    try support.waitIdle(d);
+    try expectHolds(try live.text("network", "list_rules", &.{m}), "allow-acme-search");
+    _ = try live.one("extensions", "disable", &.{ m, "acme" });
+    try support.waitIdle(d);
+    _ = try live.one("extensions", "remove", &.{"acme"});
+    try expectLacks(try live.text("extensions", "list", &.{}), "acme");
+    try live.refused("extensions", "remove", &.{"acme"}, .unknown_extension);
+
+    stopped = true;
+    try r.stop(gpa);
+}
+
+test "an extension whose manifest left the store while the engine was down is removed from where it is installed, disabled" {
+    var tmp = try support.TmpDir.make("cmd-ext-missing");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var manifest = try Manifest.load();
+    defer manifest.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const live: Live = .{ .data = tmp.path(), .manifest = &manifest, .arena = arena_state.allocator() };
+    const d = tmp.path();
+    var b1: [24]u8 = undefined;
+    const setup = try live.one("computers", "setup", &.{ "main", "limited" });
+    const m = num(&b1, int(dataOf(setup), "computer"));
+    try support.waitIdle(d);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}", .{d});
+    var path_buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&path_buf, "{s}/acme.json", .{d});
+    try sys.writeFileAtomic(dir, "acme.json", acme_manifest);
+    {
+        // The import points at the grants, which the install shows before it asks for their
+        // digest: it names none itself.
+        const ran = try runIn(d, &.{ "extensions", "import", path }, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try expectHolds(ran.out, "ravine extensions inspect acme\n");
+        try expectHolds(ran.out, "ravine extensions install <computer> acme\n");
+        try expectLacks(ran.out, "--digest");
+    }
+    const digest = str(try live.one("extensions", "inspect", &.{"acme"}), "digest");
+    _ = try live.one("extensions", "install", &.{ m, "acme", "--digest", digest });
+    try support.waitIdle(d);
+    _ = try live.one("extensions", "disable", &.{ m, "acme" });
+    try support.waitIdle(d);
+
+    // The manifest leaves the store by hand while the engine is down.
+    stopped = true;
+    try r.stop(gpa);
+    var kept_buf: sys.PathBuf = undefined;
+    const kept = try sys.pathZ(&kept_buf, "{s}/extensions/acme.json", .{d});
+    if (std.c.unlink(kept.ptr) != 0) return error.UnlinkFailed;
+    r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    stopped = false;
+    try expectHolds(try live.text("extensions", "list", &.{}), "acme  missing");
+
+    // Its disabled row goes; then nothing is left of it.
+    _ = try live.one("extensions", "remove", &.{"acme"});
+    try testing.expectEqual(@as(usize, 0), (try live.one("engine", "snapshot", &.{})).get("extensions").?.array.items.len);
+    try expectLacks(try live.text("extensions", "list", &.{}), "acme");
+    try live.refused("extensions", "remove", &.{"acme"}, .unknown_extension);
 
     stopped = true;
     try r.stop(gpa);
@@ -1247,6 +1431,96 @@ fn cExport(h: ravine.RavineClient, receipt: u64, format: api.ExportFormat, recor
     return gpa.dupe(u8, if (out.ptr) |p| p[0..out.len] else "");
 }
 
+test "panels list and show print what the engine folds of a computer's model calls, the bytes libravine_client hands the app" {
+    var tmp = try support.TmpDir.make("cmd-panels");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    const d = tmp.path();
+    // A computer, then the boundary's lines of its model calls, written while the engine is away.
+    const history = blk: {
+        const r = try support.Running.start(gpa, .{ .data = d, .driver = mock.driver() });
+        var stopped = false;
+        errdefer if (!stopped) r.stop(gpa) catch {};
+        const ran = try runIn(d, &.{ "computers", "setup", "main", "limited" }, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try support.waitIdle(d);
+        const history: u128 = @backingInt(r.engine.state().history);
+        stopped = true;
+        try r.stop(gpa);
+        break :blk history;
+    };
+    try support.writeModelCalls(gpa, d, history, 1);
+    const r = try support.Running.start(gpa, .{ .data = d, .driver = mock.driver() });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var manifest = try Manifest.load();
+    defer manifest.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const live: Live = .{ .data = d, .manifest = &manifest, .arena = arena_state.allocator() };
+
+    // Every panel the engine serves, one line each, and as a table.
+    const rows = try live.lines("panels", "list", &.{});
+    try testing.expectEqual(@as(usize, 4), rows.len);
+    try testing.expectEqualStrings("anthropic", str(rows[0], "extension"));
+    try testing.expectEqualStrings("anthropic-traffic", str(rows[0], "panel"));
+    try testing.expectEqualStrings("Anthropic calls", str(rows[0], "title"));
+    try testing.expectEqualStrings("traffic", str(rows[0], "where"));
+    try testing.expect(rows[0].get("refused").? == .null);
+    try testing.expectEqual(@as(usize, 4), (try live.lines("panels", "list", &.{ "--where", "traffic" })).len);
+    try testing.expectEqual(@as(usize, 0), (try live.lines("panels", "list", &.{ "--where", "overview" })).len);
+    try testing.expectEqualStrings("No panel.\n", try live.text("panels", "list", &.{ "--where", "overview" }));
+    const table_text = try live.text("panels", "list", &.{});
+    try expectHolds(table_text, "extension  panel ");
+    try expectHolds(table_text, "anthropic  anthropic-traffic ");
+    try badArgument(&live, "panels", "list", &.{ "--where", "sidebar" }, "sidebar");
+
+    // The panel over the record: with --json, the engine's JSON after "v", as the C interface
+    // hands it to the app.
+    ravine.useAllocator(gpa);
+    try testing.expectEqual(@as(i32, 0), ravine.ravine_client_init().code);
+    defer {
+        _ = ravine.ravine_client_deinit();
+        ravine.useAllocator(null);
+    }
+    var h: ravine.RavineClient = 0;
+    try testing.expectEqual(@as(i32, 0), ravine.ravine_client_open(cStr(d), &h).code);
+    defer _ = ravine.ravine_client_close(h);
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    const st = ravine.ravine_panels_show(h, 1, cStr("anthropic"), cStr("anthropic-traffic"), &out);
+    try testing.expectEqual(@as(i32, 0), st.code);
+    defer _ = ravine.ravine_buf_free(&out);
+    const want = out.ptr.?[0..out.len];
+    try expectHolds(want, support.model_calls_models_rows);
+    const ran = try runIn(d, &.{ "panels", "show", "1", "anthropic", "anthropic-traffic", "--json" }, .{});
+    defer ran.deinit();
+    try ran.expectCode(0);
+    try manifest.expectLinesHold("panels", "show", ran.out);
+    const prefix = "{\"v\":" ++ form_v ++ ",";
+    try testing.expect(std.mem.startsWith(u8, ran.out, prefix));
+    try testing.expectEqualStrings(want[1..], ran.out[prefix.len .. ran.out.len - 1]);
+    try testing.expectEqualStrings("\n", ran.out[ran.out.len - 1 ..]);
+    const shown = try live.one("panels", "show", &.{ "1", "anthropic", "traffic.json" });
+    try testing.expectEqual(@as(i64, 2), int(shown, "counted"));
+
+    // As text: each widget, its values as the engine folded them.
+    const text = try live.text("panels", "show", &.{ "1", "anthropic", "anthropic-traffic" });
+    try expectHolds(text, "Anthropic calls (anthropic-traffic, traffic)\n");
+    try expectHolds(text, "calls counted.\n");
+    try expectHolds(text, "\ntotals\n  Calls                    2\n");
+    try expectHolds(text, "  Output tokens            360\n");
+    try expectHolds(text, "\nmodels (2 groups)\n  Model                      Calls  Input  From cache  Output  Calls with a tool Anthropic ran\n");
+    try expectHolds(text, "  claude-fable-5-2-20261101  1      1200   800         340     1\n");
+
+    try live.refused("panels", "show", &.{ "1", "anthropic", "nothing" }, .unknown_panel);
+    try live.refused("panels", "show", &.{ "1", "nobody", "anthropic-traffic" }, .unknown_panel);
+    try live.refused("panels", "show", &.{ "99", "anthropic", "anthropic-traffic" }, .unknown_computer);
+
+    stopped = true;
+    try r.stop(gpa);
+}
+
 test "receipts export prints the bytes libravine_client hands the app" {
     var tmp = try support.TmpDir.make("cmd-receipt");
     defer tmp.remove();
@@ -1328,7 +1602,7 @@ test "receipts export prints the bytes libravine_client hands the app" {
         const ran = try runIn(d, &.{ "receipts", "export", "2", "--format", "bundle", "--include-record", "--include-diffs", "--dest-path", cmd_dest, "--json" }, .{});
         defer ran.deinit();
         try ran.expectCode(0);
-        try expectHolds(ran.out, "{\"v\":5,\"kind\":\"written\",\"data\":\"");
+        try expectHolds(ran.out, "{\"v\":" ++ form_v ++ ",\"kind\":\"written\",\"data\":\"");
     }
     for ([_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" }) |file| {
         var a_buf: sys.PathBuf = undefined;
@@ -1446,7 +1720,7 @@ test "engine follow prints the whole state, each event, and a resync and the sta
     };
 
     // The whole state first, then the events of a change.
-    try lines.waitFor("{\"v\":5,\"kind\":\"state\",\"data\":{\"history\":", 10_000);
+    try lines.waitFor("{\"v\":" ++ form_v ++ ",\"kind\":\"state\",\"data\":{\"history\":", 10_000);
     {
         const ran = try runIn(d, &.{ "network", "allow_host", "1", "crates.io" }, .{});
         defer ran.deinit();
@@ -1458,7 +1732,7 @@ test "engine follow prints the whole state, each event, and a resync and the sta
     stopped = true;
     r = try support.Running.start(gpa, .{ .data = d, .driver = mock.driver() });
     stopped = false;
-    try lines.waitFor("{\"v\":5,\"kind\":\"resync\",\"data\":{\"history\":", 20_000);
+    try lines.waitFor("{\"v\":" ++ form_v ++ ",\"kind\":\"resync\",\"data\":{\"history\":", 20_000);
     const after_resync = std.mem.indexOf(u8, lines.got.items, "\"kind\":\"resync\"").?;
     try lines.waitForAfter(after_resync + 1, "\"kind\":\"state\"", 10_000);
     try testing.expect(std.mem.lastIndexOf(u8, lines.got.items, "\"kind\":\"state\"").? > after_resync);
@@ -1616,6 +1890,10 @@ fn sample(comptime T: type, out: *T, comptime alt: bool) void {
         out.* = T.init("pypi.org") catch unreachable;
         return;
     }
+    if (T == []const u8) {
+        out.* = if (alt) "" else "pypi.org";
+        return;
+    }
     if (comptime command.text.isList(T)) {
         out.len = 0;
         if (!alt) {
@@ -1656,7 +1934,7 @@ test "every value of the protocol the command prints holds to the schema --llms 
     defer manifest.deinit();
     inline for (comptime std.enums.values(table.Action)) |action| {
         const T = table.Line(action);
-        const printed_whole = comptime !command.text.isList(T) and T != table.RecordLine and T != table.OpinionLine and T != table.FollowLine and T != table.ExportLine and T != engine.core.projection.Projection;
+        const printed_whole = comptime !command.text.isList(T) and T != table.RecordLine and T != table.OpinionLine and T != table.FollowLine and T != table.ExportLine and T != table.ExtensionsLine and T != table.PanelLine and T != engine.core.projection.Projection;
         if (printed_whole) {
             inline for (.{ false, true }) |alt| {
                 const v = try gpa.create(T);
@@ -1683,6 +1961,22 @@ test "every value of the protocol the command prints holds to the schema --llms 
     aw.clearRetainingCapacity();
     try command.jsonl.followState(&aw.writer, whole);
     try manifest.expectLinesHold("engine", "follow", aw.written());
+    // A panel, as the engine folds one: each kind of widget, and values of every kind.
+    aw.clearRetainingCapacity();
+    try command.jsonl.panelLine(&aw.writer,
+        \\{"id":"p","title":"P","where":"traffic","rows":"calls","read":9,"skipped":1,"counted":3,"calls_split":0,"widgets":[{"kind":"summary","id":"totals","items":[{"id":"calls","label":"Calls","value":3},{"label":"Cost","value":1.5,"unpriced":1},{"label":"Model","value":null},{"label":"Last","value":"x"}]},{"kind":"table","columns":[{"id":"model","label":"Model"}],"rows":[["claude-x"],[true]],"groups":3,"truncated":true},{"kind":"list","id":"recent","columns":[{"label":"Stop"}],"rows":[],"seen":0,"truncated":false}]}
+    );
+    try manifest.expectLinesHold("panels", "show", aw.written());
+    // A widget the engine never writes, or a panel with no widgets, does not hold.
+    for ([_][]const u8{
+        "{\"v\":" ++ form_v ++ ",\"id\":\"p\",\"title\":\"P\",\"where\":\"traffic\",\"rows\":\"calls\",\"read\":0,\"skipped\":0,\"counted\":0,\"calls_split\":0,\"widgets\":[{\"kind\":\"chart\"}]}",
+        "{\"v\":" ++ form_v ++ ",\"id\":\"p\",\"title\":\"P\",\"where\":\"traffic\",\"rows\":\"calls\",\"read\":0,\"skipped\":0,\"counted\":0,\"calls_split\":0}",
+    }) |bad| {
+        const schema = (try manifest.action("panels", "show")).get("output").?.object.get("line").?;
+        const line = try std.json.parseFromSlice(Value, gpa, bad, .{});
+        defer line.deinit();
+        try testing.expect(violation(schema, line.value) != null);
+    }
     try manifest.expectLinesHold(
         "record",
         "opinions",
@@ -1692,11 +1986,11 @@ test "every value of the protocol the command prints holds to the schema --llms 
 
     // Lines that do not hold are caught: the check catches what it is for.
     for ([_][]const u8{
-        "{\"v\":5,\"version\":5,\"history\":\"00\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1}",
-        "{\"v\":5,\"version\":5,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"asleep\",\"computers_count\":1}",
-        "{\"v\":5,\"version\":5,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\"}",
+        "{\"v\":" ++ form_v ++ ",\"version\":" ++ form_v ++ ",\"history\":\"00\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1}",
+        "{\"v\":" ++ form_v ++ ",\"version\":" ++ form_v ++ ",\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"asleep\",\"computers_count\":1}",
+        "{\"v\":" ++ form_v ++ ",\"version\":" ++ form_v ++ ",\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\"}",
         "{\"v\":1,\"version\":2,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1}",
-        "{\"v\":5,\"version\":5,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1,\"extra\":0}",
+        "{\"v\":" ++ form_v ++ ",\"version\":" ++ form_v ++ ",\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1,\"extra\":0}",
     }) |bad| {
         const schema = (try manifest.action("engine", "status")).get("output").?.object.get("line").?;
         const line = try std.json.parseFromSlice(Value, gpa, bad, .{});

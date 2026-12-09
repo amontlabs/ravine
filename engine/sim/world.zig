@@ -42,6 +42,94 @@ const first_history: u128 = 0x5b1e_0000_0000_0000;
 /// How many of the results the engine took the drivers remember, to send one again.
 const delivered_max = 64;
 
+/// A rule an extension of the simulated engine brings.
+const SimRule = struct { id: []const u8, action: api.RuleAction, host: []const u8, tool: api.ToolMatch };
+
+/// An extension the simulated engine holds: what it brings, as its manifest says. Its rules
+/// allow, hold and deny tools and requests, and one has an id a rule you add may hold, so an
+/// install meets every case it is refused for.
+const SimExtension = struct { id: []const u8, hosts: []const []const u8, read: []const []const u8, rules: []const SimRule };
+
+fn toolKind(comptime kind: []const u8) api.ToolKind {
+    return api.ToolKind.init(kind) catch |err| switch (err) {
+        error.TooLong => @compileError("a tool's kind longer than a rule holds"),
+    };
+}
+
+const sim_extensions = [_]SimExtension{
+    .{ .id = "ext-0", .hosts = &.{"api.github.com"}, .read = &.{"api.github.com"}, .rules = &.{
+        .{ .id = "ext-0-search", .action = .allow, .host = "api.github.com", .tool = .{ .versioned_prefix = toolKind("web_search_") } },
+    } },
+    .{ .id = "ext-1", .hosts = &.{"pypi.org"}, .read = &.{}, .rules = &.{
+        .{ .id = "r1", .action = .hold, .host = "pypi.org", .tool = .{ .equals = toolKind("web_fetch") } },
+        .{ .id = "ext-1-block", .action = .deny, .host = "pypi.org", .tool = .none },
+    } },
+    .{ .id = "ext-2", .hosts = &.{}, .read = &.{"api.github.com"}, .rules = &.{
+        .{ .id = "ext-2-any", .action = .hold, .host = "api.github.com", .tool = .any },
+    } },
+};
+
+/// The parts the engine stages for installing or enabling extension `id` on `computer`, as it
+/// reads them from the extension's manifest: each host it allows that the computer does not,
+/// each host it reads that the computer does not, and each of its rules. None for an extension
+/// it does not hold.
+fn simParts(state: *const State, computer: ids.ComputerId, id: *const api.ExtensionId, out: *[limits.extension_items]core.input.ExtensionItem) usize {
+    const ext = for (&sim_extensions) |*e| {
+        if (std.mem.eql(u8, e.id, id.slice())) break e;
+    } else return 0;
+    const row = laws.rowOf(&state.computers, computer);
+    var n: usize = 0;
+    for (ext.hosts) |h| {
+        const host = api.Host.init(h) catch continue;
+        if (row) |c| if (hostIn(c.hosts.constSlice(), &host)) continue;
+        if (n == out.len) return n;
+        out[n] = .{ .host = host };
+        n += 1;
+    }
+    for (ext.read) |h| {
+        const host = api.Host.init(h) catch continue;
+        if (row) |c| if (hostIn(c.read_hosts.constSlice(), &host)) continue;
+        if (n == out.len) return n;
+        out[n] = .{ .read_host = host };
+        n += 1;
+    }
+    for (ext.rules) |r| {
+        if (n == out.len) return n;
+        out[n] = .{ .rule = .{
+            .id = api.RuleId.init(r.id) catch continue,
+            .action = r.action,
+            .host = api.Host.init(r.host) catch continue,
+            .method = .{},
+            .path = .{},
+            .reason = switch (r.action) {
+                .hold => api.RuleReason.init("Allow this tool for this call?") catch .{},
+                .allow, .deny => .{},
+            },
+            .tool = r.tool,
+            .extension = id.*,
+        } };
+        n += 1;
+    }
+    return n;
+}
+
+fn hostIn(hosts: []const api.Host, host: *const api.Host) bool {
+    for (hosts) |*h| {
+        if (h.eql(host)) return true;
+    }
+    return false;
+}
+
+/// Whether `number` is the next number of `session`: a call the core has not answered yet.
+fn freshNumber(state: *const State, session: u64, number: u64) bool {
+    for (state.sessions.constSlice()) |*row| {
+        if (ids.raw(row.id) != session) continue;
+        const last = row.last orelse return number == 1;
+        return number == last.number +| 1;
+    }
+    return false;
+}
+
 pub const Violation = struct {
     law: laws.Law,
     detail: []const u8,
@@ -84,7 +172,7 @@ pub const Catalog = struct {
             .fork_computer => |e| if (!c.made.contains(ids.raw(e.checkpoint))) return .{ .failed = .unknown_checkpoint },
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
             .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => {},
-            .open_link, .open_port, .close_port, .change_rules, .answer_ask => {},
+            .open_link, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => {},
         }
         return wanted;
     }
@@ -144,7 +232,7 @@ const PolicyAnswer = struct {
 fn policyAnswered(state: *const core.State, in: *const core.input.Body) ?PolicyAnswer {
     const r = switch (in.*) {
         .driver => |r| r,
-        .register, .request, .observation, .clock => return null,
+        .register, .request, .observation, .clock, .extension_part => return null,
     };
     const op = laws.rowOf(&state.operations, r.op) orelse return null;
     if (op.effect != r.effect) return null;
@@ -158,6 +246,7 @@ fn policyAnswered(state: *const core.State, in: *const core.input.Body) ?PolicyA
         .attach_secret => |*w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
         .detach_secret => |w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
         .change_rules => |*w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
+        .apply_extension => |*w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
         .control => |w| switch (w.control) {
             .start => if (ok) .{ .computer = w.computer, .op = op.id, .epoch = w.policy_epoch, .whole = true, .ok = true } else null,
             .stop, .pause, .@"resume", .drop => null,
@@ -173,7 +262,7 @@ const HelperChange = struct { computer: ids.ComputerId, gen: ?u32 };
 fn helperChanged(state: *const core.State, in: *const core.input.Body) ?HelperChange {
     const r = switch (in.*) {
         .driver => |r| r,
-        .register, .request, .observation, .clock => return null,
+        .register, .request, .observation, .clock, .extension_part => return null,
     };
     const op = laws.rowOf(&state.operations, r.op) orelse return null;
     if (op.effect != r.effect) return null;
@@ -614,7 +703,7 @@ pub fn World(comptime core_fault: core.Planted) type {
 
         /// The transport: checks the frame and seals its body, so a secret's value goes to the
         /// secret store and only its digest to the core; then the loop takes the input.
-        fn deliver(w: *Self, origin: api.CallerOrigin, h: api.Header, body: []const u8, around: actions.Around) !Fed {
+        fn deliver(w: *Self, origin: api.CallerOrigin, h: api.Header, body: []const u8, staged: u16, around: actions.Around) !Fed {
             // A frame that does not check, or a body that does not read as a request, is refused.
             const sealed: []const u8 = switch (h.kind) {
                 .register => blk: {
@@ -624,7 +713,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                     break :blk "";
                 },
                 .hello, .welcome, .registered, .request, .reply, .read, .state, .follow, .events, .resync, .error_msg, .stop_engine => blk: {
-                    const sealed = api.seal(&secret_key, h, body, w.seal_buf, w.seal_scratch) catch |err| switch (err) {
+                    const sealed = api.seal(&secret_key, h, body, w.seal_buf, w.seal_scratch, staged) catch |err| switch (err) {
                         error.BodyTooLarge, error.BodySizeMismatch, error.CrcMismatch => return .{ .refused = .invalid_input },
                         error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return .{ .refused = .invalid_input },
                         error.NoSpace => return error.NoSpace,
@@ -636,11 +725,60 @@ pub fn World(comptime core_fault: core.Planted) type {
             return w.feed(&raw, around);
         }
 
-        /// Sends `call` as a request of `session` under `number`.
-        fn sendCall(w: *Self, call: *const api.MutationCall, history: ids.HistoryId, session: u64, number: u64, origin: api.CallerOrigin, around: actions.Around) !Fed {
+        /// Sends `call` as a request of `session` under `number`. An install or an enable the core
+        /// has not answered yet is staged first, as the engine stages it: once in a while with a
+        /// part left out, a part out of its place, or a stop after the last part.
+        fn sendCall(w: *Self, call: *const api.MutationCall, history: ids.HistoryId, session: u64, number: u64, origin: api.CallerOrigin, around: actions.Around, pick: u16) !Fed {
+            const staged = (try w.stage(call, session, number, around, pick)) orelse return .lost;
             w.request.* = .{ .history = history, .call = call.* };
             const bytes = try api.encodeToBuffer(api.Request, w.request, w.body_buf);
-            return w.deliver(origin, header(.request, session, number, bytes), bytes, around);
+            return w.deliver(origin, header(.request, session, number, bytes), bytes, staged, around);
+        }
+
+        /// Stages the parts of `call`, an install or an enable, and gives how many the call
+        /// counts; null when the engine stopped while it staged them.
+        fn stage(w: *Self, call: *const api.MutationCall, session: u64, number: u64, around: actions.Around, pick: u16) !?u16 {
+            const a: *const api.ExtensionInstall = switch (call.*) {
+                .extensions => |*e| switch (e.*) {
+                    .install, .enable => |*a| a,
+                    .disable, .remove => return 0,
+                },
+                .computers, .network, .secrets, .checkpoints, .links, .ports => return 0,
+            };
+            if (!freshNumber(w.state, session, number)) return 0;
+            var items: [limits.extension_items]core.input.ExtensionItem = undefined;
+            const n = simParts(w.state, a.computer, &a.id, &items);
+            if (n == 0) return 0;
+            const total: u16 = @intCast(n);
+            const part = struct {
+                fn of(x: *const api.ExtensionInstall, index: usize, count: u16, item: core.input.ExtensionItem) input.Raw {
+                    return .{ .extension_part = .{ .computer = x.computer, .id = x.id, .digest = x.shown_digest, .index = @intCast(index), .total = count, .item = item } };
+                }
+            }.of;
+            // A part out of its place is dropped.
+            if (pick % 16 == 1 and n > 1) {
+                w.cov.fault(.part_out_of_place);
+                _ = try w.feed(&part(a, 1, total, items[1]), actions.calm);
+            }
+            // A part left out: the call finds its parts short, and is refused.
+            const sent = if (pick % 16 == 2) n - 1 else n;
+            if (sent < n) w.cov.fault(.part_left_out);
+            for (items[0..sent], 0..) |item, i| {
+                // The engine may stop after its last part, before the call: nothing of it is
+                // taken in, and the call is sent again.
+                const last = i + 1 == sent;
+                const part_around: actions.Around = if (last and pick % 16 == 3 and around.crash != .none) around else actions.calm;
+                switch (try w.feed(&part(a, i, total, item), part_around)) {
+                    .refused => {
+                        w.fail(.refused_input_never_reaches_the_core, "a part the engine staged was refused by validation");
+                        return null;
+                    },
+                    .lost => return null,
+                    .applied => |x| if (x.reply_lost) return null,
+                }
+                if (w.violation != null) return null;
+            }
+            return total;
         }
 
         // -------------------------------------------------------------------------------------
@@ -732,7 +870,7 @@ pub fn World(comptime core_fault: core.Planted) type {
         // -------------------------------------------------------------------------------------
 
         fn registerOnce(w: *Self, client: ?usize, origin: api.CallerOrigin, reply_lost: bool, around: actions.Around) !void {
-            const applied = switch (try w.deliver(origin, header(.register, 0, 0, ""), "", around)) {
+            const applied = switch (try w.deliver(origin, header(.register, 0, 0, ""), "", 0, around)) {
                 .refused => return w.fail(.refused_input_never_reaches_the_core, "a register was refused by validation"),
                 .lost => return,
                 .applied => |a| a,
@@ -764,7 +902,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                     },
                     .attach, .detach, .delete => {},
                 },
-                .computers, .network, .checkpoints, .links, .ports => {},
+                .computers, .network, .checkpoints, .links, .ports, .extensions => {},
             }
         }
 
@@ -827,7 +965,7 @@ pub fn World(comptime core_fault: core.Planted) type {
             const known = held and from_your_mac and cl.has_first and number == cl.carried_out;
             const too_low = held and from_your_mac and number < cl.carried_out;
 
-            const applied = switch (try w.sendCall(call, ids.make(ids.HistoryId, cl.session_history), ids.raw(session), number, a.origin, a.around)) {
+            const applied = switch (try w.sendCall(call, ids.make(ids.HistoryId, cl.session_history), ids.raw(session), number, a.origin, a.around, a.distance)) {
                 .refused => return w.fail(.refused_input_never_reaches_the_core, "a valid call was refused by validation"),
                 .lost => return,
                 .applied => |x| x,
@@ -1013,7 +1151,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                     else => false,
                 };
                 const is_policy = switch (effect.*) {
-                    .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .change_rules, .answer_ask => true,
+                    .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .change_rules, .answer_ask, .apply_extension => true,
                     else => false,
                 };
                 const is_bind = switch (effect.*) {
@@ -1209,9 +1347,9 @@ pub fn World(comptime core_fault: core.Planted) type {
 
             var fed: Fed = if (w.plants(.malformed_input_let_through))
                 // Planted: the input is taken as a well-formed one.
-                try w.deliver(.host, header(.register, 0, 0, ""), "", actions.calm)
+                try w.deliver(.host, header(.register, 0, 0, ""), "", 0, actions.calm)
             else if (bad_call) |*call|
-                try w.sendCall(call, state.history, 1, 1, .host, actions.calm)
+                try w.sendCall(call, state.history, 1, 1, .host, actions.calm, 0)
             else switch (a.kind) {
                 .trailing_byte, .unknown_group, .wrong_checksum, .request_number_zero => blk: {
                     w.request.* = .{ .history = state.history, .call = good };
@@ -1234,22 +1372,22 @@ pub fn World(comptime core_fault: core.Planted) type {
                     }
                     var h = header(.request, 1, number, w.body_buf[0..len]);
                     h.body_crc +%= crc_off;
-                    break :blk try w.deliver(.host, h, w.body_buf[0..len], actions.calm);
+                    break :blk try w.deliver(.host, h, w.body_buf[0..len], 0, actions.calm);
                 },
                 .read_sent_as_a_request => blk: {
                     // A read is answered from the state, never taken as an input: sent as a
                     // request, it does not read as a call.
                     const read: api.Read = .{ .history = state.history, .call = .{ .computers = .list } };
                     const bytes = try api.encodeToBuffer(api.Read, &read, w.body_buf);
-                    break :blk try w.deliver(.host, header(.request, 1, 1, bytes), bytes, actions.calm);
+                    break :blk try w.deliver(.host, header(.request, 1, 1, bytes), bytes, 0, actions.calm);
                 },
                 .version_unsupported => blk: {
                     var h = header(.register, 0, 0, "");
                     h.version = api.version + 1;
-                    break :blk try w.deliver(.host, h, "", actions.calm);
+                    break :blk try w.deliver(.host, h, "", 0, actions.calm);
                 },
-                .register_under_a_session => try w.deliver(.host, header(.register, 1, 0, ""), "", actions.calm),
-                .another_kind_of_message => try w.deliver(.host, header(.hello, 0, 0, ""), "", actions.calm),
+                .register_under_a_session => try w.deliver(.host, header(.register, 1, 0, ""), "", 0, actions.calm),
+                .another_kind_of_message => try w.deliver(.host, header(.hello, 0, 0, ""), "", 0, actions.calm),
                 .result_for_effect_zero => try w.feed(&.{ .driver = .{ .effect = ids.make(ids.EffectId, 0), .op = ids.make(ids.OperationId, 1), .outcome = .ok } }, actions.calm),
                 .url_longer_than_its_bound => blk: {
                     var long = textOf(api.Url, "https://example.com");
@@ -1267,12 +1405,12 @@ pub fn World(comptime core_fault: core.Planted) type {
                     // Planted: the input is refused, with a failure that is not its own.
                     if (w.plants(.malformed_input_refused_as_another)) code.* = switch (code.*) {
                         .invalid_input => .invalid_host,
-                        .engine_unreachable, .version_unsupported, .unauthenticated, .session_evicted, .number_too_low, .content_differs => .invalid_input,
+                        .engine_unreachable, .version_unsupported, .unauthenticated, .session_evicted, .number_too_low, .content_differs, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken => .invalid_input,
                         .source_full, .table_full, .record_behind, .outcome_unknown, .not_allowed, .disk_too_small => .invalid_input,
                         .unknown_computer, .invalid_state, .operation_under_way, .computer_running, .invalid_host => .invalid_input,
                         .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy => .invalid_input,
                         .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged => .invalid_input,
-                        .log_damaged, .driver_failed => .invalid_input,
+                        .log_damaged, .driver_failed, .unknown_panel, .panel_refused => .invalid_input,
                     };
                     // Planted: the input is refused, and one byte of the state changes all the
                     // same, with no number, no event and no slot of the log to tell.

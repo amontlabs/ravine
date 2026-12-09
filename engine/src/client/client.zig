@@ -283,13 +283,7 @@ pub const ReadClient = struct {
     /// writes to a file: whether it was written is then unknown, and the caller decides.
     pub fn read(self: *ReadClient, c: *const api.ReadCall) Error!Answer {
         if (self.history_changed) return error.HistoryChanged;
-        const writes_files = switch (c.*) {
-            .receipts => |r| switch (r) {
-                .@"export" => |e| e.dest_path != null,
-                .list, .get => false,
-            },
-            .engine, .computers, .network, .secrets, .checkpoints, .links, .ports, .record => false,
-        };
+        const writes_files = writesFiles(c);
         var sent = false;
         var attempt: u32 = 0;
         while (attempt <= self.opts.retries) : (attempt += 1) {
@@ -327,7 +321,7 @@ pub const ReadClient = struct {
 
     /// The whole state the clients see, as of the engine's last flushed input.
     pub fn snapshot(self: *ReadClient) Error!Result(*Projection) {
-        return snapshotOn(self.gpa, try self.read(&.{ .engine = .snapshot }));
+        return snapshotOn(self.gpa, try self.read(&snapshot_call));
     }
 
     /// Asks the engine process to stop cleanly (`quitting-the-mac-app`). Pinned to `self.pinned`:
@@ -703,6 +697,8 @@ fn snapshotOn(gpa: std.mem.Allocator, got: Answer) Error!Result(*Projection) {
             .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => error.ProtocolViolation,
             .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => error.ProtocolViolation,
             .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
+            .extensions_list, .extensions_inspect, .extensions_import => error.ProtocolViolation,
+            .panels_list, .panels_show => error.ProtocolViolation,
         },
         .bytes => |bytes| {
             const out = try gpa.create(Projection);
@@ -715,6 +711,29 @@ fn snapshotOn(gpa: std.mem.Allocator, got: Answer) Error!Result(*Projection) {
             return .{ .ok = out };
         },
     }
+}
+
+/// Whether the engine keeps something of the read `c`, which it would then do again were `c`
+/// sent again after a drop. Each case is read apart (`api.tagOf`, `api.constCaseOf`): a switch on
+/// the call would copy it, the size of its largest case, onto the stack in a debug build.
+fn writesFiles(c: *const api.ReadCall) bool {
+    return switch (api.tagOf(api.ReadCall, c)) {
+        .receipts => {
+            const r = api.constCaseOf(api.ReadCall, "receipts", c);
+            return switch (api.tagOf(api.ReceiptsRead, r)) {
+                // An export to a file writes the file.
+                .@"export" => api.constCaseOf(api.ReceiptsRead, "export", r).dest_path != null,
+                .list, .get => false,
+            };
+        },
+        // An import keeps the manifest in the engine's store: sent again after a drop, it would
+        // be refused as one already made.
+        .extensions => switch (api.tagOf(api.ExtensionsRead, api.constCaseOf(api.ReadCall, "extensions", c))) {
+            .import => true,
+            .list, .inspect => false,
+        },
+        .engine, .computers, .network, .secrets, .checkpoints, .links, .ports, .record, .panels => false,
+    };
 }
 
 /// Whether a `secrets.add` names its own value in its name or its hosts, or has no value: the
@@ -734,7 +753,7 @@ noinline fn secretInMeta(c: *const api.MutationCall) bool {
             },
             .attach, .detach, .delete => return false,
         },
-        .computers, .network, .checkpoints, .links, .ports => return false,
+        .computers, .network, .checkpoints, .links, .ports, .extensions => return false,
     }
 }
 
@@ -787,7 +806,7 @@ noinline fn refusedLocally(body: []const u8, session: u64, number: u64, check: *
     const key: [32]u8 = @splat(0);
     // `seal` wipes the decoded request; the sealed body is wiped here.
     defer std.crypto.secureZero(u8, &check.sealed);
-    const sealed = api.seal(&key, header, body, &check.sealed, &check.request) catch |err| switch (err) {
+    const sealed = api.seal(&key, header, body, &check.sealed, &check.request, 0) catch |err| switch (err) {
         error.BodyTooLarge, error.BodySizeMismatch, error.CrcMismatch => return .invalid_input,
         error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return .invalid_input,
         error.NoSpace => return .invalid_input,
@@ -802,7 +821,8 @@ noinline fn refusedLocally(body: []const u8, session: u64, number: u64, check: *
 /// The most bytes an answer in several messages may hold.
 const answer_size_max: usize = 64 << 20;
 
-/// The part of an export's text a reply carries, when it carries one.
+/// The part of an answer in several replies a reply carries, when it carries one: of an
+/// export's text, or of the JSON text of an extensions or a panels read.
 fn exportPart(reply: *const api.ReadReply) ?*const api.Chunk {
     return switch (api.tagOf(api.ReadReply, reply)) {
         .receipts_export => {
@@ -812,6 +832,11 @@ fn exportPart(reply: *const api.ReadReply) ?*const api.Chunk {
                 .written => null,
             };
         },
+        .extensions_list => api.constCaseOf(api.ReadReply, "extensions_list", reply),
+        .extensions_inspect => api.constCaseOf(api.ReadReply, "extensions_inspect", reply),
+        .extensions_import => null,
+        .panels_list => api.constCaseOf(api.ReadReply, "panels_list", reply),
+        .panels_show => api.constCaseOf(api.ReadReply, "panels_show", reply),
         .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => null,
         .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => null,
         .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .refused => null,
@@ -821,8 +846,7 @@ fn exportPart(reply: *const api.ReadReply) ?*const api.Chunk {
 /// Sends a read of `history` on `conn` and puts its answer together. The engine refuses a read of
 /// another history than its own. Sets `sent.*` once the whole request frame has been written.
 fn readOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, c: *const api.ReadCall, sent: ?*bool) Error!Answer {
-    const req: api.Read = .{ .history = history, .call = c.* };
-    const body = api.encodeToBuffer(api.Read, &req, conn.buf[api.header_size..]) catch |err| switch (err) {
+    const body = api.encodeRead(history, c, conn.buf[api.header_size..]) catch |err| switch (err) {
         // A read fits in a frame: the protocol checks it when compiling.
         error.NoSpace => return error.ProtocolViolation,
     };
@@ -846,7 +870,7 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, c: *const
                         .read => api.caseOf(api.ReplyBody, "read", r),
                         .call, .stop_engine => return error.ProtocolViolation,
                     };
-                    // An export's text comes in parts, each a reply.
+                    // An export's text and a panels read's come in parts, each a reply.
                     if (exportPart(rr)) |chunk| {
                         if (chunk.index != index) return error.ProtocolViolation;
                         if (index == 0) expected = chunk.count;
@@ -938,6 +962,7 @@ pub fn PageOf(comptime tag: std.meta.Tag(api.ReadReply)) type {
         .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list => {},
         .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => {},
         .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => {},
+        .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => {},
     }
     return @FieldType(api.ReadReply, @tagName(tag));
 }
@@ -956,6 +981,8 @@ pub fn replyAs(comptime tag: std.meta.Tag(api.ReadReply), r: *api.ReadReply) Rep
         inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
         inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
         inline .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
+        inline .extensions_list, .extensions_inspect, .extensions_import => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
+        inline .panels_list, .panels_show => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
     };
 }
 
@@ -970,22 +997,46 @@ fn positionOf(next: anytype) u64 {
     };
 }
 
-/// What a page of the kind `tag` gives as the place to go on from.
-fn NextOf(comptime tag: std.meta.Tag(api.ReadReply)) type {
-    return @typeInfo(@FieldType(PageOf(tag), "next")).optional.child;
+/// The payload of the read `action` of `group`.
+pub fn ReadPayload(comptime group: []const u8, comptime action: []const u8) type {
+    return @FieldType(@FieldType(api.ReadCall, group), action);
 }
 
-/// The field of the read `c` that says which page comes next: null for the first.
-fn cursorOf(comptime tag: std.meta.Tag(api.ReadReply), c: *api.ReadCall) *?NextOf(tag) {
-    return switch (tag) {
-        .secrets_list => &c.secrets.list.after,
-        .checkpoints_list => &c.checkpoints.list.after,
-        .checkpoints_diff => &c.checkpoints.diff.after,
-        .links_list_pending => &c.links.list_pending.after,
-        .receipts_list => &c.receipts.list.after,
-        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .ports_list => @compileError("not a read answered a page at a time: " ++ @tagName(tag)),
-        .record_query, .record_head, .record_verify, .record_opinions, .receipts_get, .receipts_export, .refused => @compileError("not a read answered a page at a time: " ++ @tagName(tag)),
-    };
+/// The read `action` of `group`, on the heap, its payload left for the caller to fill through
+/// `readPayload`; the caller destroys it. An `api.ReadCall` is the size of its largest case, an
+/// extension's manifest: built on the stack, it would take that much of the stack of a thread an
+/// app starts (512 KiB on macOS) in a debug build, and a copy more in each call it is handed to.
+pub fn newRead(gpa: std.mem.Allocator, comptime group: []const u8, comptime action: []const u8) error{OutOfMemory}!*api.ReadCall {
+    const c = try gpa.create(api.ReadCall);
+    // Each case is set where it is, never built apart and copied in.
+    c.* = @unionInit(api.ReadCall, group, undefined);
+    const in = api.caseOf(api.ReadCall, group, c);
+    in.* = @unionInit(@FieldType(api.ReadCall, group), action, undefined);
+    return c;
+}
+
+/// The payload of `c`, a read of `action` of `group`.
+pub fn readPayload(comptime group: []const u8, comptime action: []const u8, c: *api.ReadCall) *ReadPayload(group, action) {
+    return api.caseOf(@FieldType(api.ReadCall, group), action, api.caseOf(api.ReadCall, group, c));
+}
+
+/// The read of `action` of `group` with `payload`, on the heap through `newRead`, for a payload
+/// small enough to be handed by value; the caller destroys it.
+pub fn newReadOf(gpa: std.mem.Allocator, comptime group: []const u8, comptime action: []const u8, payload: ReadPayload(group, action)) error{OutOfMemory}!*api.ReadCall {
+    const c = try newRead(gpa, group, action);
+    readPayload(group, action, c).* = payload;
+    return c;
+}
+
+/// The snapshot read, which has no payload: built once, never on a caller's stack.
+const snapshot_call: api.ReadCall = .{ .engine = .snapshot };
+
+/// The group and the action of the read a reply of the kind `tag` answers: the reply is named
+/// `<group>_<action>`.
+fn readNameOf(comptime tag: std.meta.Tag(api.ReadReply)) struct { []const u8, []const u8 } {
+    const name = @tagName(tag);
+    const cut = comptime std.mem.indexOfScalar(u8, name, '_') orelse @compileError("no read answers " ++ name);
+    return .{ name[0..cut], name[cut + 1 ..] };
 }
 
 /// Every page of a read answered a page at a time, in order: `secrets.list`, `checkpoints.list`,
@@ -997,9 +1048,16 @@ pub fn Pages(comptime tag: std.meta.Tag(api.ReadReply)) type {
         const Self = @This();
         pub const Page = PageOf(tag);
         pub const Row = @FieldType(Page, "rows").Item;
+        const group = readNameOf(tag)[0];
+        const action = readNameOf(tag)[1];
+        /// What the read of the first page asks: its `after` is null. Each page's `next` goes
+        /// into the `after` of the read of the page after.
+        pub const Query = ReadPayload(group, action);
 
         reads: *ReadClient,
-        call: api.ReadCall,
+        query: Query,
+        /// The read sent for each page, on the heap (`newRead`), made with the first.
+        call: ?*api.ReadCall = null,
         pages: usize = 0,
         last: ?u64 = null,
         ended: bool = false,
@@ -1007,15 +1065,16 @@ pub fn Pages(comptime tag: std.meta.Tag(api.ReadReply)) type {
         /// frame's body.
         reply: ?*api.ReadReply = null,
 
-        /// The pages of `first`, which asks for the first page: its cursor is null.
-        pub fn init(reads: *ReadClient, first: api.ReadCall) Self {
-            var self: Self = .{ .reads = reads, .call = first };
-            std.debug.assert(cursorOf(tag, &self.call).* == null);
-            return self;
+        /// The pages of `first`, which asks for the first page: its `after` is null.
+        pub fn init(reads: *ReadClient, first: Query) Self {
+            std.debug.assert(first.after == null);
+            return .{ .reads = reads, .query = first };
         }
 
         pub fn deinit(self: *Self) void {
             self.release();
+            if (self.call) |c| self.reads.gpa.destroy(c);
+            self.call = null;
         }
 
         fn release(self: *Self) void {
@@ -1032,7 +1091,10 @@ pub fn Pages(comptime tag: std.meta.Tag(api.ReadReply)) type {
             if (self.ended) return null;
             if (self.pages == pages_max) return error.ProtocolViolation;
             self.pages += 1;
-            const r = try self.reads.readReply(&self.call);
+            const c = self.call orelse try newRead(self.reads.gpa, group, action);
+            self.call = c;
+            readPayload(group, action, c).* = self.query;
+            const r = try self.reads.readReply(c);
             self.reply = r;
             const page = switch (replyAs(tag, r)) {
                 .answer => |p| p,
@@ -1049,7 +1111,7 @@ pub fn Pages(comptime tag: std.meta.Tag(api.ReadReply)) type {
                     if (position <= before) return error.ProtocolViolation;
                 }
                 self.last = position;
-                cursorOf(tag, &self.call).* = n;
+                self.query.after = n;
             } else self.ended = true;
             return .{ .ok = page };
         }
@@ -1061,7 +1123,10 @@ pub fn Pages(comptime tag: std.meta.Tag(api.ReadReply)) type {
 /// the engine stores them, each with its newline.
 pub const RecordPages = struct {
     reads: *ReadClient,
-    call: api.ReadCall,
+    /// The query of the next page.
+    query: api.RecordQuery,
+    /// The read sent for each page, on the heap (`newRead`), made with the first.
+    call: ?*api.ReadCall = null,
     /// The limit the query was given: how many lines in all.
     limit: ?u32,
     lines: u64 = 0,
@@ -1072,11 +1137,13 @@ pub const RecordPages = struct {
 
     /// The pages of `query`, from the line after its `after_seq`.
     pub fn init(reads: *ReadClient, query: api.RecordQuery) RecordPages {
-        return .{ .reads = reads, .call = .{ .record = .{ .query = query } }, .limit = query.limit };
+        return .{ .reads = reads, .query = query, .limit = query.limit };
     }
 
     pub fn deinit(self: *RecordPages) void {
         self.release();
+        if (self.call) |c| self.reads.gpa.destroy(c);
+        self.call = null;
     }
 
     fn release(self: *RecordPages) void {
@@ -1094,7 +1161,10 @@ pub const RecordPages = struct {
         if (self.ended) return null;
         if (self.pages == pages_max) return error.ProtocolViolation;
         self.pages += 1;
-        const r = try self.reads.readReply(&self.call);
+        const c = self.call orelse try newRead(self.reads.gpa, "record", "query");
+        self.call = c;
+        readPayload("record", "query", c).* = self.query;
+        const r = try self.reads.readReply(c);
         self.reply = r;
         const page = switch (replyAs(.record_query, r)) {
             .answer => |p| p,
@@ -1106,7 +1176,7 @@ pub const RecordPages = struct {
         };
         const text = page.lines.slice();
         self.lines += std.mem.count(u8, text, "\n");
-        const q = &self.call.record.query;
+        const q = &self.query;
         const n = page.next_seq orelse {
             self.ended = true;
             return .{ .ok = text };
@@ -1132,7 +1202,10 @@ pub const RecordPages = struct {
 /// 1-based line number of the one before, until EOF or the query's limit is reached.
 pub const OpinionsPages = struct {
     reads: *ReadClient,
-    call: api.ReadCall,
+    /// The query of the next page.
+    query: api.OpinionsQuery,
+    /// The read sent for each page, on the heap (`newRead`), made with the first.
+    call: ?*api.ReadCall = null,
     limit: ?u32,
     lines: u64 = 0,
     pages: usize = 0,
@@ -1140,11 +1213,13 @@ pub const OpinionsPages = struct {
     reply: ?*api.ReadReply = null,
 
     pub fn init(reads: *ReadClient, query: api.OpinionsQuery) OpinionsPages {
-        return .{ .reads = reads, .call = .{ .record = .{ .opinions = query } }, .limit = query.limit };
+        return .{ .reads = reads, .query = query, .limit = query.limit };
     }
 
     pub fn deinit(self: *OpinionsPages) void {
         self.release();
+        if (self.call) |c| self.reads.gpa.destroy(c);
+        self.call = null;
     }
 
     fn release(self: *OpinionsPages) void {
@@ -1157,7 +1232,10 @@ pub const OpinionsPages = struct {
         if (self.ended) return null;
         if (self.pages == pages_max) return error.ProtocolViolation;
         self.pages += 1;
-        const r = try self.reads.readReply(&self.call);
+        const c = self.call orelse try newRead(self.reads.gpa, "record", "opinions");
+        self.call = c;
+        readPayload("record", "opinions", c).* = self.query;
+        const r = try self.reads.readReply(c);
         self.reply = r;
         const page = switch (replyAs(.record_opinions, r)) {
             .answer => |p| p,
@@ -1169,7 +1247,7 @@ pub const OpinionsPages = struct {
         };
         const text = page.lines.slice();
         self.lines += std.mem.count(u8, text, "\n");
-        const q = &self.call.record.opinions;
+        const q = &self.query;
         const n = page.next_seq orelse {
             self.ended = true;
             return .{ .ok = text };
@@ -1713,6 +1791,7 @@ const RebuiltEngine = struct {
         self.whole.operations.len = 0;
         self.whole.rules.len = 0;
         self.whole.ask_lines.len = 0;
+        self.whole.extensions.len = 0;
 
         var rnd: [4]u8 = undefined;
         try sys.randomBytes(&rnd);
@@ -2030,7 +2109,7 @@ const RebuiltEngine = struct {
                 } }),
                 .snapshot => self.sendWhole(fd, historyId(h)),
             },
-            .computers, .network, .secrets, .checkpoints, .links, .ports, .record, .receipts => self.sendRead(fd, .{ .refused = .not_supported_in_mvp }),
+            .computers, .network, .secrets, .checkpoints, .links, .ports, .record, .receipts, .panels, .extensions => self.sendRead(fd, .{ .refused = .not_supported_in_mvp }),
         };
     }
 
@@ -2110,6 +2189,7 @@ fn statusHistory(c: anytype) Error!api.HistoryId {
         .refused, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list => error.ProtocolViolation,
         .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => error.ProtocolViolation,
         .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
+        .panels_list, .panels_show, .extensions_list, .extensions_inspect, .extensions_import => error.ProtocolViolation,
     };
 }
 

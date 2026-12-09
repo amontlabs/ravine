@@ -64,6 +64,15 @@ pub const Action = enum {
     receipts_list,
     receipts_get,
     receipts_export,
+    extensions_list,
+    extensions_inspect,
+    extensions_import,
+    extensions_install,
+    extensions_disable,
+    extensions_enable,
+    extensions_remove,
+    panels_list,
+    panels_show,
 };
 
 /// The kinds of id the engine hands out, which an argument can name.
@@ -180,6 +189,11 @@ pub const Shape = enum {
     follow,
     /// The export's own bytes; with `--json`, one line that holds them.
     export_text,
+    /// One line for each panel, as the engine lists them.
+    panel_list,
+    /// What a panel shows, as the engine folded it: its widgets as text; with `--json`, one line
+    /// that holds the engine's JSON as it wrote it.
+    panel,
 };
 
 pub const Spec = struct {
@@ -394,7 +408,7 @@ pub const specs = [_]Spec{
     .{
         .action = .network_add_rule,
         .kind = "granting (allow) / protective (hold, deny)",
-        .about = "Adds a rule to a computer: it allows a host, holds its requests for your answer, or denies them, in every network mode. A rule that holds or denies wins over one that allows; with --method or --path it names only the requests Ravine reads that match.",
+        .about = "Adds a rule to a computer: it allows a host, holds its requests for your answer, or denies them, in every network mode. A rule that holds or denies wins over one that allows; with --method or --path it names only the requests Ravine reads that match. With --tool it matches instead the tools a limited computer's model call to the host turns on that the provider runs: a call goes on only when such rules allow every one of its tools.",
         .params = &.{
             computer,
             textArg("id", api.RuleId.capacity, .any, "The rule's id: letters, digits, -, _ and ., not starting with ask-, which names the rules your answers to asks add."),
@@ -403,6 +417,12 @@ pub const specs = [_]Spec{
             flag("method", .{ .text = api.RuleMethod.capacity }, "Only requests of this method, in capital letters, such as POST."),
             flag("path", .{ .text = api.RulePath.capacity }, "Only requests whose path starts with this, such as /v1/: no ;, escaped slash, or . or .. segment."),
             flag("reason", .{ .text = api.RuleReason.capacity }, "Why: a refusal says it to the program."),
+            flagOr("tool", .{ .choice = words(std.meta.Tag(api.ToolMatch)) }, "none", "The tools the provider runs it matches: any, those whose kind equals --tool-kind, or those whose kind starts with it, such as web_fetch_. none: it matches requests."),
+            flag("tool_kind", .{ .text = api.ToolKind.capacity }, "The kind --tool equals or starts with, such as web_search_ or googleSearch."),
+        },
+        .needs = &.{
+            .{ .choice = "tool", .word = "equals", .needs = "tool_kind", .why = "It names the kind a tool equals" },
+            .{ .choice = "tool", .word = "versioned_prefix", .needs = "tool_kind", .why = "It names the kind a tool starts with" },
         },
         .shape = .accepted,
         .refusals = &.{ .unknown_computer, .invalid_host, .invalid_input, .operation_under_way, .table_full },
@@ -426,7 +446,7 @@ pub const specs = [_]Spec{
     .{
         .action = .network_answer_ask,
         .kind = "granting (allow) / protective (deny)",
-        .about = "Answers a line of a computer's ask, as network list-asks prints it: allow_once lets that request through once, allow_and_add allows its host from now on, deny refuses it, always_deny refuses its host from now on.",
+        .about = "Answers a line of a computer's ask, as network list-asks prints it: allow_once lets that request through once, allow_and_add allows its host from now on (only on a line held because its host is not listed), deny refuses it, always_deny refuses its host from now on, or only the tool a tool rule held it for.",
         .params = &.{
             computer,
             textArg("fingerprint", 64, .any, "The line's fingerprint, 64 hex digits."),
@@ -648,14 +668,94 @@ pub const specs = [_]Spec{
         .shape = .export_text,
         .refusals = &.{ .unknown_computer, .unknown_checkpoint, .unknown_receipt, .invalid_input, .not_allowed, .write_failed },
     },
+    // extensions
+    .{
+        .action = .extensions_list,
+        .kind = "read",
+        .about = "Lists the extensions the engine holds, those Ravine ships and those you imported, each with the computers it is installed on, enabled or disabled.",
+        .shape = .rows,
+        .empty = "No extension.",
+    },
+    .{
+        .action = .extensions_inspect,
+        .kind = "read",
+        .about = "Prints what an extension grants: every host it allows and reads, its secret templates, rules, decoders and panels, and its digest, which an install or an enable confirms. With --computer, also what installing or enabling it there would add.",
+        .params = &.{ extension_id, flag("computer", .{ .id = .computer }, "The computer an install or an enable would change.") },
+        .shape = .one,
+        .refusals = &.{ .unknown_extension, .unknown_computer },
+    },
+    .{
+        .action = .extensions_import,
+        .kind = "read",
+        .about = "Imports an extension's manifest: Ravine keeps it, and changes no computer until you install it. Prints its id and digest.",
+        .params = &.{textArg("manifest", api.Path.capacity, .any, "The manifest's path, or - to read it from standard input.")},
+        .shape = .one,
+        .refusals = &.{ .manifest_refused, .already_imported, .shipped_with_ravine, .table_full, .write_failed },
+    },
+    .{
+        .action = .extensions_install,
+        .kind = "granting",
+        .about = "Installs an extension on a computer: every host it allows and reads that the computer lacks, and every rule it brings, at once. Without --digest it prints the grants and their digest and changes nothing: run it again with --digest to confirm them.",
+        .params = &.{ computer, extension_id, digest_flag },
+        .shape = .accepted,
+        .refusals = &.{ .unknown_extension, .changed_since_shown, .unknown_computer, .extension_installed, .rule_id_taken, .operation_under_way, .table_full },
+    },
+    .{
+        .action = .extensions_disable,
+        .kind = "protective",
+        .about = "Disables an extension on a computer: its rules are taken out, its hosts stay. Enable it again to put its rules back.",
+        .params = &.{ computer, extension_id },
+        .shape = .accepted,
+        .refusals = &.{ .unknown_computer, .extension_not_installed, .operation_under_way },
+    },
+    .{
+        .action = .extensions_enable,
+        .kind = "granting",
+        .about = "Enables an extension installed and disabled on a computer: what it brings that the computer lacks is added again. Without --digest it prints the grants and their digest and changes nothing: run it again with --digest to confirm them.",
+        .params = &.{ computer, extension_id, digest_flag },
+        .shape = .accepted,
+        .refusals = &.{ .unknown_extension, .changed_since_shown, .unknown_computer, .extension_not_installed, .extension_enabled, .rule_id_taken, .operation_under_way, .table_full },
+    },
+    .{
+        .action = .extensions_remove,
+        .kind = "protective",
+        .about = "Removes an extension you imported: Ravine no longer keeps it. One enabled on a computer is disabled first.",
+        .params = &.{extension_id},
+        .shape = .accepted,
+        .refusals = &.{ .unknown_extension, .shipped_with_ravine, .extension_enabled, .write_failed },
+    },
+    // panels
+    .{
+        .action = .panels_list,
+        .kind = "read",
+        .about = "Lists the panels of every extension the engine knows: its extension, its id, its title and the screen it is shown on. A panel whose spec is refused is listed by its name in the manifest, with the rule it breaks.",
+        .params = &.{flag("where", .{ .choice = words(api.PanelWhere) }, "Only the panels shown on this screen.")},
+        .shape = .panel_list,
+        .empty = "No panel.",
+    },
+    .{
+        .action = .panels_show,
+        .kind = "read",
+        .about = "Shows a panel of an extension over a computer's record, as the engine folds it: its summaries, tables and lists, the same the app shows.",
+        .params = &.{
+            computer,
+            textArg("extension", api.ExtensionId.capacity, .any, "The extension's id, such as anthropic."),
+            textArg("panel", api.PanelId.capacity, .any, "The panel's id, such as anthropic-traffic, or its name in the extension's manifest."),
+        },
+        .shape = .panel,
+        .refusals = &.{ .unknown_computer, .unknown_panel, .panel_refused, .not_allowed },
+    },
 };
+
+const extension_id = textArg("id", api.ExtensionId.capacity, .any, "The extension's id, such as anthropic.");
+const digest_flag = flag("digest", .{ .text = 64 }, "The digest the grants showed, 64 hex digits: what is installed is what was shown.");
 
 /// The flags every command takes.
 pub const global_params = [_]Param{
     flag("data", .path, "The engine's data directory. Without it: $RAVINE_DATA, else ~/Library/Application Support/Ravine on a Mac, and $XDG_DATA_HOME/ravine or ~/.local/share/ravine on Linux."),
-    on("json", "Prints one JSON object per line, each with \"v\":5. A line of the record keeps the record's own \"v\":1. An error goes to standard error as one such line."),
+    on("json", "Prints one JSON object per line, each with \"v\":6. A line of the record keeps the record's own \"v\":1. An error goes to standard error as one such line."),
     on("help", "Prints how to use ravine, a group or an action. -h is the same."),
-    on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":5,\"program\":\"ravine\",\"version\":...,\"protocol\":5}."),
+    on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":6,\"program\":\"ravine\",\"version\":...,\"protocol\":6}."),
     on("llms", "Prints, as one JSON object, every group, action, argument, flag, output and exit code: for a program that drives ravine."),
     on("schema", "Prints the JSON Schema of the arguments of every action, one per line; after a group, of its actions; after an action, of that one."),
 };
@@ -698,6 +798,8 @@ pub fn groupAbout(group: api.Group) []const u8 {
         .ports => "A computer's ports, opened on your Mac.",
         .record => "A computer's record, or the engine's own: the facts Ravine saw and the reports programs inside told it, as JSON lines.",
         .receipts => "What happened in a computer between two checkpoints, across forks, and its export.",
+        .extensions => "Extensions: import one, see what it grants, install it on a computer, disable and enable it there, and remove it.",
+        .panels => "What extensions show of a computer's record: summaries, tables and lists the engine folds from it.",
     };
 }
 
@@ -725,6 +827,11 @@ pub fn Line(comptime action: Action) type {
         .receipts_list => api.ReceiptSummary,
         .receipts_get => api.Receipt,
         .receipts_export => ExportLine,
+        .extensions_list, .extensions_inspect => ExtensionsLine,
+        .extensions_import => api.ExtensionImported,
+        .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => api.Accepted,
+        .panels_list => PanelRow,
+        .panels_show => PanelLine,
         .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => api.Accepted,
         .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host => api.Accepted,
         .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => api.Accepted,
@@ -747,10 +854,41 @@ pub const EngineStopLine = struct {
     stopping: bool,
 };
 
+/// A line of `extensions list --json`, one per extension, or of `extensions inspect --json`: the
+/// engine's own JSON object, with `v` first.
+pub const ExtensionsLine = struct {
+    json: []const u8,
+};
+
 /// A line of `receipts export --json`: the export's text, or where the engine wrote it.
 pub const ExportLine = union(enum) {
     text: []const u8,
     written: api.Path,
+};
+
+/// A line of `panels list`: a panel, and the screen it is shown on, or why its spec is refused.
+pub const PanelRow = struct {
+    extension: []const u8,
+    /// The id its spec gives; for a panel whose spec is refused, its name in the manifest.
+    panel: []const u8,
+    title: ?[]const u8,
+    /// The screen it is shown on; none for a panel whose spec is refused.
+    where: ?api.PanelWhere,
+    /// The rule of the spec it breaks, or `MissingFile`; none for a panel the engine shows.
+    refused: ?[]const u8,
+};
+
+/// A line of `panels show --json`: what the engine wrote of the panel, its fields as it wrote
+/// them after `v`. `widgets` follows them, each a summary, a table or a list.
+pub const PanelLine = struct {
+    id: []const u8,
+    title: []const u8,
+    where: api.PanelWhere,
+    rows: []const u8,
+    read: u64,
+    skipped: u64,
+    counted: u64,
+    calls_split: u64,
 };
 
 /// A line of the record, as the recorder writes it. The fields after `kind` depend on the kind.

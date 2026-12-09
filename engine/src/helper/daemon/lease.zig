@@ -15,8 +15,9 @@
 //!   Flag bit 1 says the computer asks on unlisted hosts.
 //!
 //! Version 1, before the read hosts, had a zero byte where the read host count is; version 2
-//! had no rules. `decode` refuses both as unsupported versions (`BadVersion`), as it does any
-//! version but this one: nothing here reads them or rewrites them. A helper waiting for its lock stops with that error; a
+//! had no rules; version 3 had rules that matched no tool. `decode` refuses each as an
+//! unsupported version (`BadVersion`), as it does any version but this one: nothing here reads
+//! them or rewrites them. A helper waiting for its lock stops with that error; a
 //! running helper that rereads it keeps the policy it applies.
 //!
 //! A start being given up is recorded by its fence: `run = false` with the start's effect in
@@ -34,7 +35,7 @@ const sys = io.sys;
 pub const file_name = "lease";
 
 pub const magic = "RAVNLEAS".*;
-pub const version: u16 = 3;
+pub const version: u16 = 4;
 
 /// Hosts a limited computer may reach, at most; and hosts whose traffic is read, at most: as many
 /// as the engine allows a computer of each.
@@ -50,9 +51,13 @@ pub const rules_max = 32;
 pub const rule_id_max = 64;
 pub const rule_method_max = 16;
 pub const rule_path_max = 256;
-pub const rule_reason_max = 160;
-/// One rule at its longest: action, then id, host, method, path and reason, each with its length.
-pub const rule_encoded_max = 1 + (1 + rule_id_max) + (1 + host_len_max) + (1 + rule_method_max) + (2 + rule_path_max) + (1 + rule_reason_max);
+pub const rule_reason_max = 200;
+/// The longest tool kind a tool rule names.
+pub const rule_tool_kind_max = 64;
+/// One rule at its longest: action, then id, host, method, path and reason, each with its length,
+/// then the tools it matches and the length of the kind it names. A rule that names a kind names
+/// no method or path, and its kind is shorter than they are together.
+pub const rule_encoded_max = 1 + (1 + rule_id_max) + (1 + host_len_max) + (1 + rule_method_max) + (2 + rule_path_max) + (1 + rule_reason_max) + 1 + 1;
 
 /// The longest lease the format allows.
 /// Magic, version, flags, six u64 fields, mode and three counts, the hosts, the read hosts, the
@@ -62,6 +67,8 @@ pub const encoded_max = 8 + 2 + 2 + 8 * 6 + 4 + 2 * hosts_max * (1 + host_len_ma
 comptime {
     // Each count is one byte.
     if (hosts_max > std.math.maxInt(u8) or secrets_max > std.math.maxInt(u8) or rules_max > std.math.maxInt(u8)) @compileError("a lease's counts are one byte each");
+    // A tool rule's kind takes the room of the method and the path it does not name.
+    if (rule_tool_kind_max > rule_method_max + rule_path_max) @compileError("a tool rule's kind does not fit a rule's room");
 }
 
 /// A computer's network mode, from the narrowest to the widest.
@@ -126,8 +133,18 @@ pub const RuleAction = enum(u8) {
     deny = 3,
 };
 
+/// Which tools of a model call a rule matches (`tools-the-provider-runs`): `none` for a rule
+/// that matches requests; `equals` and `versioned_prefix` name a kind.
+pub const ToolMatch = enum(u8) {
+    none = 1,
+    any = 2,
+    equals = 3,
+    versioned_prefix = 4,
+};
+
 /// One rule of a computer, as data: an id, an action, a host, and optionally the method and the
-/// path prefix of a request Ravine reads; with the words a refusal by it says.
+/// path prefix of a request Ravine reads, or the tools of a model call it matches; with the words
+/// a refusal by it says.
 pub const Rule = struct {
     action: RuleAction = .deny,
     id_len: u8 = 0,
@@ -140,6 +157,9 @@ pub const Rule = struct {
     path_buf: [rule_path_max]u8 = undefined,
     reason_len: u8 = 0,
     reason_buf: [rule_reason_max]u8 = undefined,
+    tool: ToolMatch = .none,
+    tool_kind_len: u8 = 0,
+    tool_kind_buf: [rule_tool_kind_max]u8 = undefined,
 
     pub fn id(r: *const Rule) []const u8 {
         return r.id_buf[0..r.id_len];
@@ -157,6 +177,10 @@ pub const Rule = struct {
     }
     pub fn reason(r: *const Rule) []const u8 {
         return r.reason_buf[0..r.reason_len];
+    }
+    /// Empty when the rule names no tool kind.
+    pub fn toolKind(r: *const Rule) []const u8 {
+        return r.tool_kind_buf[0..r.tool_kind_len];
     }
 
     pub const Error = error{BadRule};
@@ -186,10 +210,28 @@ pub const Rule = struct {
         return r;
     }
 
+    /// `r` made a tool rule, matching `match` and naming `kind`; refused when it names a method
+    /// or a path, when `any` names a kind, or when `equals` or `versioned_prefix` names none, or
+    /// one not of 1 to `rule_tool_kind_max` visible ASCII bytes other than a quote or a back
+    /// slash.
+    pub fn withTool(r: Rule, match: ToolMatch, kind: []const u8) Error!Rule {
+        var out = r;
+        switch (match) {
+            .none => if (kind.len > 0) return error.BadRule,
+            .any => if (kind.len > 0 or r.method_len > 0 or r.path_len > 0) return error.BadRule,
+            .equals, .versioned_prefix => if (!validToolKind(kind) or r.method_len > 0 or r.path_len > 0) return error.BadRule,
+        }
+        out.tool = match;
+        @memcpy(out.tool_kind_buf[0..kind.len], kind);
+        out.tool_kind_len = @intCast(kind.len);
+        return out;
+    }
+
     /// Whether `a` and `b` are the same rule, every field alike.
     pub fn same(a: *const Rule, b: *const Rule) bool {
         return a.action == b.action and std.mem.eql(u8, a.id(), b.id()) and std.mem.eql(u8, a.host(), b.host()) and
-            std.mem.eql(u8, a.method(), b.method()) and std.mem.eql(u8, a.path(), b.path()) and std.mem.eql(u8, a.reason(), b.reason());
+            std.mem.eql(u8, a.method(), b.method()) and std.mem.eql(u8, a.path(), b.path()) and std.mem.eql(u8, a.reason(), b.reason()) and
+            a.tool == b.tool and std.mem.eql(u8, a.toolKind(), b.toolKind());
     }
 };
 
@@ -198,6 +240,14 @@ pub const Rule = struct {
 pub fn ruleText(text: []const u8) bool {
     if (!std.unicode.utf8ValidateSlice(text)) return false;
     for (text) |b| if (b < 0x20 or b == 0x7f or b == '"' or b == '\\') return false;
+    return true;
+}
+
+/// A tool kind a rule names: 1 to `rule_tool_kind_max` visible ASCII bytes, no quote or back
+/// slash.
+pub fn validToolKind(text: []const u8) bool {
+    if (text.len == 0 or text.len > rule_tool_kind_max) return false;
+    for (text) |b| if (b <= 0x20 or b >= 0x7f or b == '"' or b == '\\') return false;
     return true;
 }
 
@@ -437,7 +487,8 @@ pub fn encode(l: *const Lease, buf: *[encoded_max]u8) []const u8 {
 }
 
 /// A rule: its action (u8), then its id, host, method, path and reason, each as its length
-/// (u8; u16 for the path) and bytes. An empty method or path names none.
+/// (u8; u16 for the path) and bytes, then the tools it matches (u8) and the kind it names, as
+/// its length (u8) and bytes. An empty method, path or kind names none.
 fn putRule(buf: []u8, w: *usize, r: *const Rule) void {
     putInt(u8, buf, w, @backingInt(r.action));
     putInt(u8, buf, w, r.id_len);
@@ -450,6 +501,9 @@ fn putRule(buf: []u8, w: *usize, r: *const Rule) void {
     put(buf, w, r.path());
     putInt(u8, buf, w, r.reason_len);
     put(buf, w, r.reason());
+    putInt(u8, buf, w, @backingInt(r.tool));
+    putInt(u8, buf, w, r.tool_kind_len);
+    put(buf, w, r.toolKind());
 }
 
 fn takeRule(r: *Reader) DecodeError!Rule {
@@ -464,7 +518,18 @@ fn takeRule(r: *Reader) DecodeError!Rule {
     const method_text = try r.take(try r.int(u8));
     const path_text = try r.take(try r.int(u16));
     const reason_text = try r.take(try r.int(u8));
-    return Rule.init(action, id_text, host_text, method_text, path_text, reason_text) catch |err| switch (err) {
+    const tool: ToolMatch = switch (try r.int(u8)) {
+        1 => .none,
+        2 => .any,
+        3 => .equals,
+        4 => .versioned_prefix,
+        else => return error.BadField,
+    };
+    const kind_text = try r.take(try r.int(u8));
+    const plain = Rule.init(action, id_text, host_text, method_text, path_text, reason_text) catch |err| switch (err) {
+        error.BadRule => return error.BadField,
+    };
+    return plain.withTool(tool, kind_text) catch |err| switch (err) {
         error.BadRule => error.BadField,
     };
 }
@@ -808,12 +873,12 @@ test "the narrowest of two random policies lets through and reads exactly what b
     }
 }
 
-test "a version 1 or 2 lease is refused, and so are too many or bad read hosts" {
+test "a version 1, 2 or 3 lease is refused, and so are too many or bad read hosts" {
     var l = try sampleLease();
     var buf: [encoded_max]u8 = undefined;
     var bytes = buf[0..encode(&l, &buf).len];
     // The same lease, said to be an older version, with its checksum made right.
-    for ([_]u16{ 1, 2 }) |old| {
+    for ([_]u16{ 1, 2, 3 }) |old| {
         std.mem.writeInt(u16, bytes[8..10], old, .little);
         std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], std.hash.Crc32.hash(bytes[0 .. bytes.len - 4]), .little);
         try testing.expectError(error.BadVersion, decode(bytes));
@@ -918,6 +983,46 @@ test "a policy's rules and its asking on unlisted hosts read back, and bad rules
         .{ "r1", "a.example", "", "v1" },
         .{ "r1", "a.example", "", "/a\\b" },
     }) |t| try testing.expectError(error.BadRule, Rule.init(.deny, t[0], t[1], t[2], t[3], ""));
+}
+
+test "a tool rule reads back with the tools it matches, and one that names a method, a path or a bad kind is refused" {
+    var l: Lease = .{ .computer = 3, .generation = 1, .run = true };
+    l.policy = .{ .epoch = 7, .mode = .limited };
+    try l.policy.hosts.add("api.anthropic.com");
+    const plain = try Rule.init(.hold, "hold-fetch", "api.anthropic.com", "", "", "Fetch pages?");
+    const fetch = try plain.withTool(.versioned_prefix, "web_fetch_");
+    const any = try (try Rule.init(.deny, "no-tools", "api.anthropic.com", "", "", "")).withTool(.any, "");
+    try l.policy.rules.add(fetch);
+    try l.policy.rules.add(any);
+    // The same rule matching requests is another rule.
+    try l.policy.rules.add(plain);
+    try testing.expect(!plain.same(&fetch));
+    var buf: [encoded_max]u8 = undefined;
+    const back = try decode(encode(&l, &buf));
+    try testing.expectEqual(@as(u8, 3), back.policy.rules.len);
+    try testing.expectEqual(ToolMatch.versioned_prefix, back.policy.rules.items[0].tool);
+    try testing.expectEqualStrings("web_fetch_", back.policy.rules.items[0].toolKind());
+    try testing.expectEqual(ToolMatch.any, back.policy.rules.items[1].tool);
+    try testing.expectEqual(ToolMatch.none, back.policy.rules.items[2].tool);
+    try testing.expect(samePayload(&back.policy, &l.policy));
+    const narrow = try Rule.init(.deny, "r", "a.example", "POST", "", "");
+    try testing.expectError(error.BadRule, narrow.withTool(.any, ""));
+    try testing.expectError(error.BadRule, plain.withTool(.any, "x"));
+    try testing.expectError(error.BadRule, plain.withTool(.equals, ""));
+    try testing.expectError(error.BadRule, plain.withTool(.equals, "a b"));
+    try testing.expectError(error.BadRule, plain.withTool(.none, "x"));
+    const long: [rule_tool_kind_max + 1]u8 = @splat('k');
+    try testing.expectError(error.BadRule, plain.withTool(.versioned_prefix, &long));
+    // A tool byte out of its range is refused as the lease is read.
+    var one: Lease = .{ .computer = 3, .generation = 1 };
+    one.policy = .{ .epoch = 7, .mode = .limited };
+    try one.policy.rules.add(fetch);
+    const bytes = buf[0..encode(&one, &buf).len];
+    const at = std.mem.find(u8, bytes, "web_fetch_").? - 2;
+    try testing.expectEqual(@as(u8, 4), bytes[at]);
+    bytes[at] = 5;
+    std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], std.hash.Crc32.hash(bytes[0 .. bytes.len - 4]), .little);
+    try testing.expectError(error.BadField, decode(bytes));
 }
 
 test "a rule added or an allow rule taken away narrows a policy; asking turned off narrows it" {

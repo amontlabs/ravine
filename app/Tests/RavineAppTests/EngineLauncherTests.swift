@@ -62,6 +62,16 @@ struct EngineLauncherTests {
         func receiptsGetBetween(computer: UInt64, from: UInt64, to: UInt64) throws(RavineError) -> ReceiptDetail { throw .failed(.notSupportedInMvp, message: "stub") }
         func receiptsExport(receipt: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool, destPath: String?) throws(RavineError) -> ExportOutput { throw .failed(.notSupportedInMvp, message: "stub") }
         func receiptsExportBetween(computer: UInt64, from: UInt64, to: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool, destPath: String?) throws(RavineError) -> ExportOutput { throw .failed(.notSupportedInMvp, message: "stub") }
+        func networkAddToolRule(computer: UInt64, id: String, action: RuleAction, host: String, tool: ToolMatch, reason: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
+        func extensionsList() throws(RavineError) -> ExtensionList { throw .failed(.notSupportedInMvp, message: "stub") }
+        func extensionsInspect(id: String, computer: UInt64?) throws(RavineError) -> ExtensionInspect { throw .failed(.notSupportedInMvp, message: "stub") }
+        func extensionsImport(manifest: Data) throws(RavineError) -> ExtensionImportResult { throw .failed(.notSupportedInMvp, message: "stub") }
+        func extensionsInstall(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
+        func extensionsEnable(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
+        func extensionsDisable(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
+        func extensionsRemove(id: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
+        func panelsList(where: PanelWhere?) throws(RavineError) -> PanelList { throw .failed(.notSupportedInMvp, message: "stub") }
+        func panelsShow(computer: UInt64, extension: String, panel: String) throws(RavineError) -> PanelView { throw .failed(.notSupportedInMvp, message: "stub") }
     }
 
     @Test func resolvesNestedRavineEngineHelperBundleAndOuterAssets() throws {

@@ -342,6 +342,142 @@ extension RavineE2ETests {
             try WireFixture.settle(answers)
         }
 
+        /// `ravine-e2e-engine`: the extensions it holds, listed and inspected; a manifest imported,
+        /// and one refused; extensions installed, disabled and removed on a computer, with a tool
+        /// rule added beside them; and the panels of a computer's record of model calls.
+        @MainActor @Test func extensionAndPanelAnswersHaveTheFieldsOfTheFixtures() throws {
+            var answers = TakenAnswers()
+            try withBareEngine(.mock) { engine, client in
+                let c = RawCalls(client: client)
+                _ = try c.read { ravine_engine_snapshot($0, $1) }
+                var batches: [Data] = []
+                let setUp = try withRavineStr("main") { name in
+                    try c.mutate { ravine_computers_setup($0, name, NetworkMode.limited.rawCode, $1) }
+                }
+                #expect(setUp.taken)
+                batches += try c.follow { $0.contains { if case .operationFinished = $0.event { true } else { false } } }
+                let snapshot = try RavineJSON.decode(RavineProjection.self, from: try c.read { ravine_engine_snapshot($0, $1) })
+                let main = try #require(snapshot.computers.first { $0.name == "main" }?.id)
+
+                answers.keep("extensions_list.json", try c.read { ravine_extensions_list($0, $1) })
+                let inspected = try c.read { h, out in withRavineStr("anthropic") { ravine_extensions_inspect(h, $0, main, out) } }
+                answers.keep("extensions_inspect.json", inspected)
+                let anthropic = try ExtensionInspect.decode(inspected)
+                #expect(anthropic.origin == .shipped && anthropic.plan?.computer == main && anthropic.plan?.installed == false)
+
+                // A manifest imported, and the same id and a bad host refused, each with why and where.
+                let manifest = #"{"v":1,"kind":"declarative","id":"fixture","name":"Fixture","about":"A fixture of the wire tests.","presets":{"hosts":["example.com"],"read":[],"secrets":[]},"rules":[],"decoders":[],"panels":[],"tools":[]}"#
+                func importing(_ text: String) throws -> Result<Data, RavineError> {
+                    do {
+                        return .success(try c.read { h, out in withRavineStr(text) { ravine_extensions_import(h, $0, out) } })
+                    } catch let e as RavineError {
+                        return .failure(e)
+                    }
+                }
+                let imported = try importing(manifest).get()
+                answers.keep("extensions_import.json", imported)
+                guard case .failure(.failed(.alreadyImported, _)) = try importing(manifest) else {
+                    Issue.record("a manifest imported twice was not refused")
+                    return
+                }
+                let bad = manifest.replacingOccurrences(of: #""id":"fixture""#, with: #""id":"refused""#)
+                    .replacingOccurrences(of: #"["example.com"]"#, with: #"["example.com","not a host"]"#)
+                guard case .failure(.failed(.manifestRefused, let refusal)) = try importing(bad) else {
+                    Issue.record("a manifest with a bad host was not refused")
+                    return
+                }
+                answers.keep("extensions_import_refused.json", Data(refusal.utf8))
+                let fixtureDigest = try RavineJSON.decode(ExtensionImported.self, from: imported).digest
+                answers.keep("extensions_inspect_imported.json", try c.read { h, out in
+                    withRavineStr("fixture") { ravine_extensions_inspect(h, $0, 0, out) }
+                })
+
+                // Anthropic installed, a tool rule added by hand, and the fixture installed,
+                // disabled and removed.
+                #expect(try withRavineStrs(["anthropic", anthropic.digest]) { s in
+                    try c.mutate { ravine_extensions_install($0, main, s[0], s[1], $1) }
+                }.taken)
+                batches += try c.follow { $0.contains { if case .extensionRow(let r) = $0.event { r.id == "anthropic" } else { false } } }
+                #expect(try withRavineStrs(["no-code-execution", "api.anthropic.com", "code_execution_", "No running code at Anthropic"]) { s in
+                    try c.mutate { ravine_network_add_tool_rule($0, main, s[0], RuleAction.deny.rawCode, s[1], ToolMatch.versionedPrefix("").rawCode, s[2], s[3], $1) }
+                }.taken)
+                batches += try c.follow { $0.contains { if case .ruleAdded(let r) = $0.event { r.rule.id == "no-code-execution" } else { false } } }
+                #expect(try withRavineStrs(["fixture", fixtureDigest]) { s in
+                    try c.mutate { ravine_extensions_install($0, main, s[0], s[1], $1) }
+                }.taken)
+                batches += try c.follow { $0.contains { if case .extensionRow(let r) = $0.event { r.id == "fixture" } else { false } } }
+                #expect(try withRavineStr("fixture") { id in try c.mutate { ravine_extensions_disable($0, main, id, $1) } }.taken)
+                batches += try c.follow { $0.contains { if case .extensionRow(let r) = $0.event { r.id == "fixture" && !r.enabled } else { false } } }
+                answers.keep("snapshot_extensions.json", try c.read { ravine_engine_snapshot($0, $1) })
+                #expect(try withRavineStr("fixture") { id in try c.mutate { ravine_extensions_remove($0, id, $1) } }.taken)
+                batches += try c.follow { $0.contains { if case .extensionRowRemoved = $0.event { true } else { false } } }
+
+                // The events of extensions and of rules, in the order they came.
+                var kept: [Any] = []
+                for batch in batches {
+                    let object = try JSONSerialization.jsonObject(with: batch) as? [String: Any]
+                    for event in object?["events"] as? [[String: Any]] ?? [] {
+                        let kind = (event["event"] as? [String: Any])?["kind"] as? String ?? ""
+                        if ["extension_row", "extension_row_removed", "rule_added"].contains(kind) { kept.append(event) }
+                    }
+                }
+                answers.keep("extension_events.json", try JSONSerialization.data(
+                    withJSONObject: ["v": RavineJSON.version, "events": kept], options: [.sortedKeys]))
+
+                // Two model calls to Anthropic in main's record, as the boundary writes them.
+                let lines: [(kind: String, payload: String)] = [
+                    ("model_call", #"{"id":1,"request":1,"side":"request","format":"anthropic-messages","fact":"model_asked=claude-fable-5-2"}"#),
+                    ("model_call", #"{"id":1,"request":1,"side":"request","format":"anthropic-messages","fact":"tool_declared index=0 runs=provider kind=web_search_20250305 name=web_search"}"#),
+                    ("model_call", #"{"id":1,"request":1,"side":"reply","format":"anthropic-messages","fact":"model_answered=claude-fable-5-2-20261101"}"#),
+                    ("model_call", #"{"id":1,"request":1,"side":"reply","format":"anthropic-messages","fact":"tokens.input=1200"}"#),
+                    ("model_call", #"{"id":1,"request":1,"side":"reply","format":"anthropic-messages","fact":"tokens.output=340"}"#),
+                    ("tool_call", #"{"id":1,"request":1,"side":"reply","format":"anthropic-messages","fact":"tool_call index=0 runs=provider kind=server_tool_use id=srvtoolu_01 name=web_search"}"#),
+                    ("model_call", #"{"id":1,"request":1,"side":"reply","format":"anthropic-messages","fact":"stop=end_turn"}"#),
+                    ("model_call", #"{"id":1,"request":2,"side":"reply","format":"anthropic-messages","fact":"model_answered=claude-sonnet-5-5"}"#),
+                    ("model_call", #"{"id":1,"request":2,"side":"reply","format":"anthropic-messages","fact":"tokens.input=100"}"#),
+                    ("model_call", #"{"id":1,"request":2,"side":"reply","format":"anthropic-messages","fact":"tokens.output=20"}"#),
+                    ("model_call", #"{"id":1,"request":2,"side":"reply","format":"anthropic-messages","fact":"stop=tool_use"}"#),
+                ]
+                for line in lines {
+                    #expect(try engine.command("record \(main) fact \(line.kind) \(line.payload)") == "ok", "\(line.kind)")
+                }
+                answers.keep("panels_list.json", try c.read { ravine_panels_list($0, 0, $1) })
+                answers.keep("panels_show.json", try c.read { h, out in
+                    withRavineStrs(["anthropic", "anthropic-traffic"]) { s in ravine_panels_show(h, main, s[0], s[1], out) }
+                })
+
+                // Through the client, as the app reads them.
+                let list = try client.extensionsList()
+                #expect(list.store.loaded && list.extensions.contains { $0.id == "anthropic" && $0.origin == .shipped })
+                #expect(try client.extensionsImport(manifest: Data(bad.utf8))
+                    == .refused(ExtensionImportRefusal(code: .manifestRefused, reason: "badHost", field: "presets.hosts[1]")))
+                let shown = try client.panelsShow(computer: main, extension: "anthropic", panel: "anthropic-traffic")
+                #expect(shown.where == .traffic && shown.rows == .calls && shown.counted == 2 && shown.skipped == 0)
+                guard case .summary(let totals) = try #require(shown.widgets.first) else {
+                    Issue.record("the first widget is not a summary")
+                    return
+                }
+                #expect(totals.items.map(\.value) == [.int(2), .int(1300), .int(0), .int(0), .int(360)])
+                let traffic = try client.panelsList(where: .traffic)
+                #expect(traffic.panels.contains { $0.extension == "anthropic" && $0.panel == "anthropic-traffic" })
+                #expect(traffic.panels.allSatisfy { $0.where == .traffic && $0.refused == nil })
+                let p = try client.snapshot()
+                #expect(p.rules(of: main).contains { $0.id == "no-code-execution" && $0.tool == .versionedPrefix("code_execution_") && $0.extension.isEmpty })
+                #expect(p.rules(of: main).contains { $0.extension == "anthropic" && $0.tool != .none })
+                #expect(p.extensions(of: main).map(\.id) == ["anthropic"])
+
+                // A tool rule added as a rule goes as one; one that names a path is not sent.
+                let tool = Rule(id: "hold-fetch-exact", action: .hold, host: "api.anthropic.com", tool: .equals("web_fetch_20250910"))
+                #expect(try client.networkAddRule(computer: main, rule: tool).op != nil)
+                #expect(throws: RavineError.self) {
+                    try client.networkAddRule(computer: main, rule: Rule(
+                        id: "with-path", action: .deny, host: "api.anthropic.com", path: "/v1", tool: .any))
+                }
+                _ = try c.follow { $0.contains { if case .ruleAdded(let r) = $0.event { r.rule == tool } else { false } } }
+            }
+            try WireFixture.settle(answers)
+        }
+
         /// `ravine-e2e-engine`, whose mock driver completes every effect: a computer's record as
         /// its sources write it, read back through the client and shown as what Ravine knows.
         @MainActor @Test func liveRecordLinesDecodeAndAreShownAsWhatRavineKnows() throws {

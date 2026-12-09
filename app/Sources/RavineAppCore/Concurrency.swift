@@ -80,12 +80,14 @@ public final class CallQueue: Sendable {
 
     /// Carries out `work` off the caller's thread once every call before it in the queue's
     /// order is done, and returns what it returned. The call joins the queue before this
-    /// suspends, so calls asked one after the other on one actor keep their order.
+    /// suspends, so calls asked one after the other on one actor keep their order: this runs on
+    /// the caller's actor (`isolation`), and so does the continuation's body, which
+    /// `withCheckedContinuation` runs where it is called before it suspends.
     public func submit<T: Sendable>(
         _ kind: Kind, isolation: isolated (any Actor)? = #isolation,
         _ work: @Sendable @escaping () throws(RavineError) -> T
     ) async -> Result<T, RavineError> {
-        await withCheckedContinuation(isolation: isolation) { continuation in
+        await withCheckedContinuation { continuation in
             append(kind) {
                 continuation.resume(returning: Result { () throws(RavineError) -> T in try work() })
             }

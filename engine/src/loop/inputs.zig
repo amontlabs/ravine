@@ -23,8 +23,9 @@ pub const Sealed = union(enum) {
 };
 
 /// Seals a request's body with `seal_key`: a `secrets.add` carries its value's digest in place of
-/// its value. One whose name or hosts hold its own value is refused: they enter the state and the
-/// log as they are. `body_buf` holds the sealed body, and `scratch` is wiped.
+/// its value, and an extension's install or enable the number of parts staged for it. One whose
+/// name or hosts hold its own value is refused: they enter the state and the log as they are.
+/// `body_buf` holds the sealed body, and `scratch` is wiped.
 pub fn seal(
     seal_key: *const [32]u8,
     origin: api.CallerOrigin,
@@ -32,8 +33,9 @@ pub fn seal(
     body: []const u8,
     body_buf: []u8,
     scratch: *api.Request,
+    staged: u16,
 ) Sealed {
-    const sealed = api.seal(seal_key, header, body, body_buf, scratch) catch |err| switch (err) {
+    const sealed = api.seal(seal_key, header, body, body_buf, scratch, staged) catch |err| switch (err) {
         error.BodyTooLarge, error.BodySizeMismatch, error.CrcMismatch => return .{ .refused = .invalid_input },
         error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return .{ .refused = .invalid_input },
         error.NoSpace => return .{ .refused = .invalid_input },
@@ -67,7 +69,7 @@ fn guardSecrets(sealed: api.Sealed) ?api.ErrorCode {
             },
             .attach, .detach, .delete => {},
         },
-        .computers, .network, .checkpoints, .links, .ports => {},
+        .computers, .network, .checkpoints, .links, .ports, .extensions => {},
     }
     return null;
 }
@@ -110,7 +112,7 @@ pub fn refused(state: *const core.State, vault: *const Vault, in: *const input.I
 pub fn isFreshRequest(state: *const core.State, in: *const input.Input) bool {
     const r = switch (in.body) {
         .request => |*req| req,
-        .register, .driver, .clock, .observation => return false,
+        .register, .driver, .clock, .observation, .extension_part => return false,
     };
     const idx = for (state.sessions.constSlice(), 0..) |*s, i| {
         if (s.id == r.session) break i;
@@ -133,7 +135,7 @@ fn callHoldsSecret(vault: *const Vault, call: *const api.SealedCall) bool {
         .network => |*n| switch (n.*) {
             .allow_host, .revoke_host, .read_host, .unread_host => |*h| textHolds(vault, &h.host),
             .add_rule => |*a| textHolds(vault, &a.rule.id) or textHolds(vault, &a.rule.host) or textHolds(vault, &a.rule.method) or
-                textHolds(vault, &a.rule.path) or textHolds(vault, &a.rule.reason),
+                textHolds(vault, &a.rule.path) or textHolds(vault, &a.rule.reason) or toolHolds(vault, &a.rule.tool),
             .remove_rule => |*r| textHolds(vault, &r.id),
             .set_mode, .ask_unlisted, .answer_ask, .dismiss_ask => false,
         },
@@ -153,6 +155,29 @@ fn callHoldsSecret(vault: *const Vault, call: *const api.SealedCall) bool {
         .ports => |pc| switch (pc) {
             .open, .close => false,
         },
+        // What an extension brings is checked by the engine as it stages it (`partHoldsSecret`).
+        .extensions => |*e| switch (e.*) {
+            .install, .enable => |*x| textHolds(vault, &x.id),
+            .disable => |*x| textHolds(vault, &x.id),
+            .remove => |*x| textHolds(vault, &x.id),
+        },
+    };
+}
+
+/// Whether text a part of an extension's install or enable brings into the state holds a value
+/// the vault holds: such a part is never staged, and the install is refused.
+pub fn partHoldsSecret(vault: *const Vault, item: *const input.ExtensionItem) bool {
+    return switch (item.*) {
+        .host, .read_host => |*h| textHolds(vault, h),
+        .rule => |*r| textHolds(vault, &r.id) or textHolds(vault, &r.host) or textHolds(vault, &r.reason) or
+            toolHolds(vault, &r.tool) or textHolds(vault, &r.extension),
+    };
+}
+
+fn toolHolds(vault: *const Vault, tool: *const api.ToolMatch) bool {
+    return switch (tool.*) {
+        .none, .any => false,
+        .equals, .versioned_prefix => |*kind| textHolds(vault, kind),
     };
 }
 
@@ -231,10 +256,14 @@ fn textsHold(forms: *const secret_vault.Forms, item: anytype) bool {
 fn fromOutside(comptime kind: api.TextKind) bool {
     return switch (kind) {
         .computer_name, .secret_name, .host, .env_var, .label, .url, .path => true,
-        .rule_id, .rule_method, .rule_path, .rule_reason => true,
+        .rule_id, .rule_method, .rule_path, .rule_reason, .tool_kind, .extension_id => true,
         // A value never enters the state; the others are the engine's own words, or never in the
         // state.
         .secret_value, .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk => false,
+        // A manifest, and why one was refused, are never in the state.
+        .manifest, .manifest_reason, .manifest_field => false,
+        // The panel a read names is never in the state either.
+        .panel_id => false,
     };
 }
 
@@ -284,7 +313,7 @@ pub fn dropWhileGated(raw: *input.Raw) bool {
             },
             .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening => return false,
         },
-        .frame, .driver, .clock => return false,
+        .frame, .driver, .clock, .extension_part => return false,
     }
 }
 
@@ -300,18 +329,22 @@ pub fn redactObservation(gpa: std.mem.Allocator, vault: *const Vault, raw: *inpu
                 }
                 return .keep;
             },
-            // A request held with a value in its host, method or path is not shown: it waits, and
-            // ends at Ravine's limit.
+            // A request held with a value in its host, method, path or the kind of the tool that
+            // holds it is not shown: it waits, and ends at Ravine's limit. The helper clears
+            // them before it tells; this is the engine's own search.
             .held => |*h| {
-                if (textHolds(vault, &h.host) or textHolds(vault, &h.method) or textHolds(vault, &h.path)) return wipeHeld(h);
+                if (textHolds(vault, &h.host) or textHolds(vault, &h.method) or textHolds(vault, &h.path) or textHolds(vault, &h.tool)) return wipeHeld(h);
                 if (h.path.checkedSlice()) |text| {
+                    if (escapedHoldsValue(vault, text)) return wipeHeld(h);
+                }
+                if (h.tool.checkedSlice()) |text| {
                     if (escapedHoldsValue(vault, text)) return wipeHeld(h);
                 }
                 return .keep;
             },
             .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening => {},
         },
-        .frame, .driver, .clock => {},
+        .frame, .driver, .clock, .extension_part => {},
     }
     return .keep;
 }
@@ -364,12 +397,17 @@ fn percentDecode(url: []const u8, out: *[api.Url.capacity]u8, plus_is_space: boo
     return out[0..o];
 }
 
-/// Zeroes every byte of a URL that held a secret's value, and drops the observation it came in.
+/// Zeroes every byte of a held request's host, method, path and tool, one of which held a
+/// secret's value, and drops the observation it came in.
 fn wipeHeld(h: *input.Held) Taken {
     std.crypto.secureZero(u8, &h.host.bytes);
     h.host.len = 0;
+    std.crypto.secureZero(u8, &h.method.bytes);
+    h.method.len = 0;
     std.crypto.secureZero(u8, &h.path.bytes);
     h.path.len = 0;
+    std.crypto.secureZero(u8, &h.tool.bytes);
+    h.tool.len = 0;
     return .drop;
 }
 
@@ -425,6 +463,7 @@ pub fn followAndRecord(
             .secret_host, .secret_attached, .secret_detached, .link_requested => {},
             .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
             .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
+            .extension_row, .extension_row_removed => {},
         }
     }
     recording.record(state, range, wall_ns) catch |err| switch (err) {
@@ -453,7 +492,7 @@ pub fn keepRepeatedValue(state: *const core.State, vault: *Vault, reply: api.Rep
                     error.Full, error.TooLong => return error.WriteFailed,
                 };
             },
-            .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed => {},
+            .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed => {},
         },
         .refused => {},
     }
@@ -580,7 +619,7 @@ test "B20d: guardSecrets rejects values boundary swap and match refuse" {
         };
         var sealed_buf: [api.body_size_max]u8 = undefined;
         var scratch: api.Request = undefined;
-        switch (seal(&seal_key, .host, hdr, body, &sealed_buf, &scratch)) {
+        switch (seal(&seal_key, .host, hdr, body, &sealed_buf, &scratch, 0)) {
             .refused => |code| try testing.expectEqual(api.ErrorCode.invalid_input, code),
             .ok => {
                 std.debug.print("accepted bad secret value: {s}\n", .{v});
@@ -588,4 +627,52 @@ test "B20d: guardSecrets rejects values boundary swap and match refuse" {
             },
         }
     }
+}
+
+test "a held request whose method, path or tool holds a secret's value is dropped, and every byte of them is wiped" {
+    var vault = try Vault.init(testing.allocator);
+    defer vault.deinit();
+    try vault.put(@fromBackingInt(1), "hunter22");
+    const Case = struct { method: []const u8, path: []const u8, tool: []const u8 };
+    for ([_]Case{
+        .{ .method = "POST", .path = "/v1/messages", .tool = "web_fetch_hunter22" },
+        .{ .method = "POST", .path = "/v1/messages", .tool = "web_fetch_hunter%32%32" },
+        .{ .method = "hunter22", .path = "/v1/messages", .tool = "web_fetch_20250910" },
+    }) |c| {
+        var raw: input.Raw = .{ .observation = .{ .held = .{
+            .computer = @fromBackingInt(1),
+            .helper_gen = 1,
+            .fingerprint = @splat(7),
+            .host = try api.Host.init("api.anthropic.com"),
+            .port = 443,
+            .method = try api.RuleMethod.init(c.method),
+            .path = try api.RulePath.init(c.path),
+            .body_sha256 = null,
+            .rule_version = 1,
+            .rule = try api.RuleId.init("hold-anthropic-web-fetch"),
+            .tool = try api.ToolKind.init(c.tool),
+        } } };
+        errdefer std.debug.print("case: {s} {s} {s}\n", .{ c.method, c.path, c.tool });
+        try testing.expectEqual(Taken.drop, redactObservation(testing.allocator, &vault, &raw));
+        const h = &raw.observation.held;
+        try testing.expect(h.host.len == 0 and std.mem.allEqual(u8, &h.host.bytes, 0));
+        try testing.expect(h.method.len == 0 and std.mem.allEqual(u8, &h.method.bytes, 0));
+        try testing.expect(h.path.len == 0 and std.mem.allEqual(u8, &h.path.bytes, 0));
+        try testing.expect(h.tool.len == 0 and std.mem.allEqual(u8, &h.tool.bytes, 0));
+    }
+    // A tool with no value in it is kept as it is.
+    var clean: input.Raw = .{ .observation = .{ .held = .{
+        .computer = @fromBackingInt(1),
+        .helper_gen = 1,
+        .fingerprint = @splat(7),
+        .host = try api.Host.init("api.anthropic.com"),
+        .port = 443,
+        .method = try api.RuleMethod.init("POST"),
+        .path = try api.RulePath.init("/v1/messages"),
+        .body_sha256 = null,
+        .rule_version = 1,
+        .tool = try api.ToolKind.init("web_fetch_20250910"),
+    } } };
+    try testing.expectEqual(Taken.keep, redactObservation(testing.allocator, &vault, &clean));
+    try testing.expectEqualStrings("web_fetch_20250910", clean.observation.held.tool.slice());
 }

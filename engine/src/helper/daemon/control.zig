@@ -66,26 +66,49 @@ pub fn socketPath(buf: *[socket.path_len_max + 1]u8, data_dir: []const u8, compu
     return socket.helperSocketPath(buf, data_dir, computer);
 }
 
-/// The longest rule as a frame carries it: its six texts at their longest, five tabs written
+/// The longest rule as a frame carries it: its eight texts at their longest, seven tabs written
 /// `\t`, the quotes and a comma.
-pub const rule_text_max = 8 + lease.rule_id_max + lease.host_len_max + lease.rule_method_max + lease.rule_path_max + lease.rule_reason_max + 5 * 2 + 3;
+pub const rule_text_max = 8 + lease.rule_id_max + lease.host_len_max + lease.rule_method_max + lease.rule_path_max + lease.rule_reason_max +
+    "versioned_prefix".len + lease.rule_tool_kind_max + 7 * 2 + 3;
 
 /// A rule as one text: `action\tid\thost\tmethod\tpath\treason`, an empty method or path naming
-/// none. A rule's texts hold no control byte, so a tab never stands inside one.
+/// none, and for a tool rule `\ttool\tkind` after, `tool` one of `any`, `equals` and
+/// `versioned_prefix`, `kind` empty for `any`. A rule's texts hold no control byte, so a tab
+/// never stands inside one.
 pub fn ruleOf(text: []const u8) ?lease.Rule {
     var it = std.mem.splitScalar(u8, text, '\t');
-    var parts: [6][]const u8 = undefined;
-    for (&parts) |*part| part.* = it.next() orelse return null;
-    if (it.next() != null) return null;
+    var parts: [8][]const u8 = undefined;
+    var n: usize = 0;
+    while (it.next()) |part| : (n += 1) {
+        if (n == parts.len) return null;
+        parts[n] = part;
+    }
+    const tool: lease.ToolMatch = switch (n) {
+        6 => .none,
+        8 => switch (std.meta.stringToEnum(lease.ToolMatch, parts[6]) orelse return null) {
+            // A rule that matches no tool is written in six texts alone.
+            .none => return null,
+            .any => .any,
+            .equals => .equals,
+            .versioned_prefix => .versioned_prefix,
+        },
+        else => return null,
+    };
     const action = std.meta.stringToEnum(lease.RuleAction, parts[0]) orelse return null;
-    return lease.Rule.init(action, parts[1], parts[2], parts[3], parts[4], parts[5]) catch |err| switch (err) {
+    const plain = lease.Rule.init(action, parts[1], parts[2], parts[3], parts[4], parts[5]) catch |err| switch (err) {
+        error.BadRule => return null,
+    };
+    return plain.withTool(tool, if (n == 8) parts[7] else "") catch |err| switch (err) {
         error.BadRule => null,
     };
 }
 
 /// Writes `r` as `ruleOf` reads it.
 pub fn ruleText(buf: *[rule_text_max]u8, r: *const lease.Rule) []const u8 {
-    return std.fmt.bufPrint(buf, "{t}\t{s}\t{s}\t{s}\t{s}\t{s}", .{ r.action, r.id(), r.host(), r.method(), r.path(), r.reason() }) catch buf[0..0];
+    return switch (r.tool) {
+        .none => std.fmt.bufPrint(buf, "{t}\t{s}\t{s}\t{s}\t{s}\t{s}", .{ r.action, r.id(), r.host(), r.method(), r.path(), r.reason() }),
+        .any, .equals, .versioned_prefix => std.fmt.bufPrint(buf, "{t}\t{s}\t{s}\t{s}\t{s}\t{s}\t{t}\t{s}", .{ r.action, r.id(), r.host(), r.method(), r.path(), r.reason(), r.tool, r.toolKind() }),
+    } catch buf[0..0];
 }
 
 pub const ApplyPolicy = struct {
@@ -309,6 +332,11 @@ pub const Held = struct {
     rule_version: u64,
     /// How many copies of the request the helper holds now.
     copies: u16 = 1,
+    /// The id of the rule that holds it; empty when asking on unlisted hosts holds it.
+    rule: []const u8 = "",
+    /// The kind of the tool a tool rule holds it for (`tools-the-provider-runs`); empty when a
+    /// rule on the request holds it, or the tool's kind could not be read.
+    tool: []const u8 = "",
 };
 
 /// What serves a helper's commands.
@@ -1860,6 +1888,29 @@ test "a policy's rules travel as texts, read back whole, and one that cannot be 
     path[0] = '/';
     const longest = try lease.Rule.init(.allow, &id, &host, &(@as([lease.rule_method_max]u8, @splat('M'))), &path, &(@as([lease.rule_reason_max]u8, @splat('r'))));
     try testing.expect(ruleText(&a, &longest).len > 0);
+    const longest_tool = try (try lease.Rule.init(.hold, &id, &host, "", "", &(@as([lease.rule_reason_max]u8, @splat('r'))))).withTool(.versioned_prefix, &(@as([lease.rule_tool_kind_max]u8, @splat('k'))));
+    try testing.expect(ruleOf(ruleText(&a, &longest_tool)).?.same(&longest_tool));
+}
+
+test "a tool rule travels as eight texts and reads back whole; one that matches no tool in eight texts is refused" {
+    const fetch = try (try lease.Rule.init(.hold, "hold-fetch", "api.anthropic.com", "", "", "Fetch pages?")).withTool(.versioned_prefix, "web_fetch_");
+    const any = try (try lease.Rule.init(.deny, "no-tools", "api.anthropic.com", "", "", "")).withTool(.any, "");
+    var a: [rule_text_max]u8 = undefined;
+    try testing.expectEqualStrings("hold\thold-fetch\tapi.anthropic.com\t\t\tFetch pages?\tversioned_prefix\tweb_fetch_", ruleText(&a, &fetch));
+    try testing.expect(ruleOf(ruleText(&a, &fetch)).?.same(&fetch));
+    try testing.expect(ruleOf(ruleText(&a, &any)).?.same(&any));
+    // A rule that matches requests is written as it always was.
+    const plain = try lease.Rule.init(.deny, "no-ads", "ads.example", "", "", "");
+    try testing.expectEqualStrings("deny\tno-ads\tads.example\t\t\t", ruleText(&a, &plain));
+    for ([_][]const u8{
+        "deny\tr\ta.example\t\t\t\tnone\t",
+        "deny\tr\ta.example\t\t\t\tevery\t",
+        "deny\tr\ta.example\t\t\t\tany\tx",
+        "deny\tr\ta.example\t\t\t\tequals\t",
+        "deny\tr\ta.example\tPOST\t\t\tany\t",
+        "deny\tr\ta.example\t\t\t\tany",
+        "deny\tr\ta.example\t\t\t\tany\t\t",
+    }) |bad| try testing.expect(ruleOf(bad) == null);
 }
 
 test "an answer names a fingerprint of 64 hex digits and a line, and a held event reaches the engine" {
@@ -1881,4 +1932,10 @@ test "an answer names a fingerprint of 64 hex digits and a line, and a held even
     const back = try json.parse(Reply, held[0 .. held.len - 1], &scratch);
     try testing.expectEqualStrings("/v1/charges", back.held.path);
     try testing.expectEqual(@as(u16, 0), back.held.port);
+    try testing.expectEqualStrings("", back.held.rule);
+    // A request a tool rule holds names the rule and the tool.
+    const tool_held = try json.writeLine(&out, Reply{ .held = .{ .fingerprint = fp, .host = "api.anthropic.com", .method = "POST", .path = "/v1/messages", .body_sha256 = fp, .rule_version = 9, .rule = "hold-anthropic-web-fetch", .tool = "web_fetch_20250910" } });
+    const tool_back = try json.parse(Reply, tool_held[0 .. tool_held.len - 1], &scratch);
+    try testing.expectEqualStrings("hold-anthropic-web-fetch", tool_back.held.rule);
+    try testing.expectEqualStrings("web_fetch_20250910", tool_back.held.tool);
 }

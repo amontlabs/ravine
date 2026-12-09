@@ -166,6 +166,7 @@ fn narrowingOf(effect: *const core.Effect) ?Narrowing {
         .update_network_mode => |e| if (e.narrowing) .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch } else null,
         .revoke_host, .unread_host => |e| .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch },
         .change_rules => |*e| if (e.narrowing) .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch } else null,
+        .apply_extension => |*e| if (e.narrowing) .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch } else null,
         .detach_secret => |e| .{ .computer = @backingInt(e.change.computer), .secret = @backingInt(e.change.secret) },
         .allow_host, .read_host, .attach_secret, .delete_secret, .answer_ask => null,
         .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => null,
@@ -692,7 +693,7 @@ pub const HelperDriver = struct {
         switch (row.effect) {
             .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask => return job,
             .setup_computer, .start_computer, .drop_computer, .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
-            .attach_secret, .restore_checkpoint, .fork_computer, .open_port, .close_port => {},
+            .attach_secret, .restore_checkpoint, .fork_computer, .open_port, .close_port, .apply_extension => {},
         }
         const v = self.view orelse return error.NoView;
         const st = v.state();
@@ -727,6 +728,10 @@ pub const HelperDriver = struct {
             .change_rules => |*e| {
                 job.snap.policy = policyOf(st, e.change.computer);
                 if (job.snap.policy) |*p| editRules(p, &e.change.edit);
+            },
+            .apply_extension => |*e| {
+                job.snap.policy = policyOf(st, e.change.computer);
+                if (job.snap.policy) |*p| applyExtension(p, st, &e.change);
             },
             .attach_secret => |e| {
                 const one = try self.gpa.alloc(SecretCopy, 1);
@@ -845,6 +850,7 @@ pub const HelperDriver = struct {
             .read_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .unread_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .change_rules => |*e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
+            .apply_extension => |*e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .answer_ask => |*e| self.answerAsk(client, e),
             .attach_secret => |e| self.attachSecret(client, job, @backingInt(e.change.computer), e.epoch),
             .detach_secret => |e| self.detachSecret(client, row.id, @backingInt(e.change.computer), @backingInt(e.change.secret), e.epoch),
@@ -889,7 +895,13 @@ pub const HelperDriver = struct {
                 .hold => .hold,
                 .deny => .deny,
             }, r.id.slice(), r.host.slice(), r.method.slice(), r.path.slice(), r.reason.slice()) catch return error.BadPolicy;
-            policy.rules.add(rule) catch return error.BadPolicy;
+            const ruled = switch (r.tool) {
+                .none => rule,
+                .any => rule.withTool(.any, ""),
+                .equals => |*k| rule.withTool(.equals, k.slice()),
+                .versioned_prefix => |*k| rule.withTool(.versioned_prefix, k.slice()),
+            } catch return error.BadPolicy;
+            policy.rules.add(ruled) catch return error.BadPolicy;
         }
         l.policy = policy;
     }
@@ -2461,7 +2473,7 @@ fn attachedOrAttaching(st: *const core.State, computer: core.ids.ComputerId, sec
     for (st.operations.constSlice()) |*op| switch (op.work) {
         .attach_secret => |*w| if (w.change.computer == computer and w.change.secret == secret) return true,
         .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
-        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .detach_secret, .delete_secret => {},
+        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .detach_secret, .delete_secret, .apply_extension => {},
     };
     return false;
 }
@@ -2496,10 +2508,12 @@ fn holdObservation(computer: u64, gen: u32, r: control.Reply) ?driver_mod.Observ
                 .host = api.Host.init(h.host) catch return null,
                 .port = h.port,
                 .method = api.RuleMethod.init(h.method) catch return null,
-                .path = shownPath(h.path),
+                .path = shown(api.RulePath, h.path),
                 .body_sha256 = body,
                 .rule_version = h.rule_version,
                 .copies = h.copies,
+                .rule = api.RuleId.init(h.rule) catch return null,
+                .tool = shown(api.ToolKind, h.tool),
             } };
         },
         .yes_spent => |y| return .{ .yes_spent = .{ .computer = id, .helper_gen = gen, .fingerprint = control.keyOf(y.fingerprint) orelse return null, .line = y.line } },
@@ -2513,12 +2527,12 @@ fn holdObservation(computer: u64, gen: u32, r: control.Reply) ?driver_mod.Observ
     }
 }
 
-/// A held request's path as an ask line shows it: its first bytes, each byte a line cannot show
-/// as it is written `?`.
-fn shownPath(path: []const u8) api.RulePath {
-    var out: api.RulePath = .{};
-    const n = @min(path.len, api.RulePath.capacity);
-    for (path[0..n], out.bytes[0..n]) |b, *o| o.* = if (b < 0x20 or b >= 0x7f or b == '"' or b == '\\') '?' else b;
+/// A held request's path, or the kind of the tool it is held for, as an ask line shows it: its
+/// first bytes, each byte a line cannot show as it is written `?`.
+fn shown(comptime T: type, text: []const u8) T {
+    var out: T = .{};
+    const n = @min(text.len, T.capacity);
+    for (text[0..n], out.bytes[0..n]) |b, *o| o.* = if (b < 0x20 or b >= 0x7f or b == '"' or b == '\\') '?' else b;
     out.len = @intCast(n);
     return out;
 }
@@ -2539,6 +2553,30 @@ fn editRules(p: *PolicyCopy, edit: *const api.RuleEdit) void {
             }
         },
         .ask_unlisted => |on| p.ask_unlisted = on,
+    }
+}
+
+/// Takes an extension's change into a policy copy, whether the row holds it already or not: an
+/// install or an enable adds every host, read host and rule the core staged for it; a disable
+/// takes out every rule of the extension.
+fn applyExtension(p: *PolicyCopy, st: *const core.State, change: *const core.effects.ExtensionChange) void {
+    switch (change.action) {
+        .install, .enable => {
+            // The parts stay staged while the change is under way; a change whose parts are not
+            // there has nothing of its own to add.
+            const staged = core.stagedOf(st, change) orelse return;
+            for (staged.items.constSlice()) |*item| switch (item.*) {
+                .host => |*h| addHost(p, h),
+                .read_host => |*h| addReadHost(p, h),
+                .rule => |*r| editRules(p, &.{ .add = r.* }),
+            };
+        },
+        .disable => {
+            var i: usize = 0;
+            while (i < p.rules.len) {
+                if (p.rules.items[i].extension.eql(&change.id)) p.rules.orderedRemove(i) else i += 1;
+            }
+        },
     }
 }
 
@@ -2592,7 +2630,7 @@ fn restartOf(st: *const core.State, op: core.ids.OperationId) Restart {
             .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => .none,
         },
         .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => .none,
-        .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => .none,
+        .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension => .none,
     };
     return .none;
 }
@@ -2602,7 +2640,7 @@ fn linkOf(st: *const core.State, op: core.ids.OperationId) ?api.Url {
     for (st.operations.constSlice()) |*o| if (o.id == op) return switch (o.work) {
         .bind_callback => |*b| b.link.url,
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => null,
-        .create_checkpoint, .open_link, .open_port, .close_port => null,
+        .create_checkpoint, .open_link, .open_port, .close_port, .apply_extension => null,
     };
     return null;
 }
@@ -2613,7 +2651,7 @@ fn portComputer(st: *const core.State, op: core.ids.OperationId, port: core.ids.
         switch (o.work) {
             .close_port => |w| return @backingInt(w.computer),
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
-            .create_checkpoint, .open_link, .bind_callback, .open_port => {},
+            .create_checkpoint, .open_link, .bind_callback, .open_port, .apply_extension => {},
         }
     }
     for (st.ports.constSlice()) |*p| if (p.id == port) return @backingInt(p.computer);
@@ -2833,4 +2871,13 @@ test "a stop asked of a stale computer's helper starts again when another helper
     self.watch(7, 2, null, null);
     try std.testing.expectEqual(@as(?u64, null), self.stale[0].stop_asked_ns);
     try std.testing.expect(self.stale[0].used);
+}
+
+test "a held request reaches the engine with the rule that holds it and the tool, which an ask line shows" {
+    const fp = "9bfaebbed408ea186fc6656729f68d95eaf49bfe30956200d4f83edce0323064";
+    const o = holdObservation(1, 2, .{ .held = .{ .fingerprint = fp, .host = "api.anthropic.com", .method = "POST", .path = "/v1/messages", .body_sha256 = fp, .rule_version = 4, .rule = "hold-fetch", .tool = "web_fetch_\"x\x01" } }) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("hold-fetch", o.held.rule.slice());
+    try std.testing.expectEqualStrings("web_fetch_?x?", o.held.tool.slice());
+    // A rule id an engine never gives is no held request.
+    try std.testing.expect(holdObservation(1, 2, .{ .held = .{ .fingerprint = fp, .host = "a.example", .rule_version = 4, .rule = &(@as([api.RuleId.capacity + 1]u8, @splat(0x72))) } }) == null);
 }

@@ -863,6 +863,8 @@ pub const Runner = struct {
             .body_sha256 = body,
             .rule_version = version,
             .copies = copies,
+            .rule = fp.heldRule(),
+            .tool = fp.heldTool(),
         } });
     }
 

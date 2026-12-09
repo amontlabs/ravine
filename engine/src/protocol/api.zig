@@ -26,7 +26,10 @@ pub const HistoryId = ids.HistoryId;
 /// are built with the same one.
 pub const limits_profile = @import("build_options").limits_profile;
 
-/// The protocol version this definition describes. Version 5: a computer has rules that allow,
+/// The protocol version this definition describes. Version 6: a rule may match the tools a model
+/// call turns on that the provider runs (`Rule.tool`), and names the extension that brought it
+/// (`Rule.extension`); a rule's reason holds 200 bytes, an extension's question whole. Version 5:
+/// a computer has rules that allow,
 /// hold or deny (`allow-hold-or-deny`), may ask on unlisted hosts, and holds an open ask of the
 /// requests held for your answer, which you answer by line (`held-requests-and-asks`). Version 4:
 /// a computer's row and its host lists
@@ -34,9 +37,9 @@ pub const limits_profile = @import("build_options").limits_profile;
 /// of its own. Version 3 had none of them; it carried, as version 4 does, the nonce a `welcome`
 /// gives every later message, and the states, events and outcomes of a helper's generation and
 /// policy numbers, which version 2 had not.
-pub const version: u16 = 5;
+pub const version: u16 = 6;
 /// The versions a reader of this build accepts. Any other is refused with `version_unsupported`.
-pub const versions_read = [_]u16{5};
+pub const versions_read = [_]u16{6};
 
 // ---------------------------------------------------------------------------------------------
 // Framing
@@ -235,6 +238,31 @@ pub const ErrorCode = enum(u16) {
     state_damaged = 32,
     log_damaged = 33,
     driver_failed = 34,
+    /// The manifest is not the one whose grants were shown: nothing changed, and what is shown
+    /// now is to be confirmed again.
+    changed_since_shown = 35,
+    /// No extension, shipped or imported, has this id.
+    unknown_extension = 36,
+    /// An extension Ravine ships is part of Ravine: it is never removed, and its id is never
+    /// another's.
+    shipped_with_ravine = 37,
+    /// The extension is enabled on a computer, or a change of it is under way there: it is
+    /// disabled first.
+    extension_enabled = 38,
+    /// The manifest was refused: the reply names why and where.
+    manifest_refused = 39,
+    /// An extension of this id is already imported.
+    already_imported = 40,
+    /// The extension is already installed on the computer: it is enabled, not installed again.
+    extension_installed = 41,
+    /// The extension is not installed on the computer, or not in the state the call needs.
+    extension_not_installed = 42,
+    /// A rule the extension brings has the id of a rule the computer already has.
+    rule_id_taken = 45,
+    /// No panel of that id is in the extension named, or no extension has that id.
+    unknown_panel = 43,
+    /// The panel is there, and its spec is refused (`panels.spec.Error`), or its file is not held.
+    panel_refused = 44,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -264,6 +292,12 @@ pub const TextKind = enum {
     rule_method,
     rule_path,
     rule_reason,
+    tool_kind,
+    extension_id,
+    manifest,
+    manifest_reason,
+    manifest_field,
+    panel_id,
 };
 
 /// Text of kind `kind`, of at most `max` bytes, held in place. Bytes past `len` are always zero.
@@ -399,7 +433,8 @@ pub const SshCommand = Text(256, .ssh_command);
 pub const RecordText = Text(60000, .record_lines);
 pub const ReceiptTitle = Text(128, .receipt_title);
 pub const FactText = Text(512, .fact);
-/// One part of an answer sent in several messages: the whole state, or an export's text.
+/// One part of an answer sent in several messages: the whole state, an export's text, or the JSON
+/// text of a panel read.
 pub const ChunkBytes = Text(60000, .chunk);
 /// A rule's id: what a refusal and the record name it by.
 pub const RuleId = Text(64, .rule_id);
@@ -408,7 +443,23 @@ pub const RuleMethod = Text(16, .rule_method);
 /// A path prefix a rule matches, or a held request's path as an ask line shows it.
 pub const RulePath = Text(256, .rule_path);
 /// What a refusal by a rule says, in plain words.
-pub const RuleReason = Text(160, .rule_reason);
+pub const RuleReason = Text(200, .rule_reason);
+/// The kind of a tool a model call turns on, in the provider's word (`web_search_20250305`), or
+/// the part of one a rule matches.
+pub const ToolKind = Text(64, .tool_kind);
+/// The id of an extension (`extensions.manifest.validId`).
+pub const ExtensionId = Text(64, .extension_id);
+/// The bytes of an extension's manifest, as an import carries them: one byte less than the
+/// largest manifest an extension may have (`extensions.manifest.limits.manifest_bytes`), the
+/// most a text holds.
+pub const ManifestBytes = Text(65535, .manifest);
+/// Why a manifest was refused, as `extensions.manifest.reasonName` names it: `badHost`.
+pub const ManifestReason = Text(32, .manifest_reason);
+/// Where a manifest was refused, as a path into it: `presets.hosts[2]`.
+pub const ManifestField = Text(96, .manifest_field);
+/// The id of a panel of an extension: the `id` its spec gives, or the name of its file
+/// (`extensions.manifest.Panel.name`).
+pub const PanelId = Text(64, .panel_id);
 pub const secret_hosts_max = 8;
 pub const SecretHosts = List(Host, secret_hosts_max);
 
@@ -462,12 +513,52 @@ pub const OperationKind = enum(u8) {
     unread_host = 20,
     change_rules = 21,
     answer_ask = 22,
+    install_extension = 23,
+    disable_extension = 24,
+    enable_extension = 25,
 };
 
 pub const RuleAction = enum(u8) { allow = 1, hold = 2, deny = 3 };
 
+/// Which tools a model call turns on that the provider runs a rule matches
+/// (`tools-the-provider-runs`). `none`: the rule matches requests, by host, method and path, and
+/// no tool. Any other: the rule matches only the tools a read model call to its host turns on,
+/// and names no method or path.
+pub const ToolMatch = union(enum(u8)) {
+    none: void = 1,
+    /// Every tool the provider runs. A tool of a kind Ravine does not know, or whose kind could
+    /// not be read, is matched only by a rule that holds or denies: no allow ever lets it through.
+    any: void = 2,
+    /// A tool whose kind is exactly this text.
+    equals: ToolKind = 3,
+    /// A tool whose kind begins with this text: `web_search_` matches `web_search_20250305`.
+    versioned_prefix: ToolKind = 4,
+
+    pub fn eql(a: *const ToolMatch, b: *const ToolMatch) bool {
+        return switch (a.*) {
+            .none => switch (b.*) {
+                .none => true,
+                .any, .equals, .versioned_prefix => false,
+            },
+            .any => switch (b.*) {
+                .any => true,
+                .none, .equals, .versioned_prefix => false,
+            },
+            .equals => |*x| switch (b.*) {
+                .equals => |*y| x.eql(y),
+                .none, .any, .versioned_prefix => false,
+            },
+            .versioned_prefix => |*x| switch (b.*) {
+                .versioned_prefix => |*y| x.eql(y),
+                .none, .any, .equals => false,
+            },
+        };
+    }
+};
+
 /// A rule of a computer, as data (`rules-are-data`): what it does, the host it names, and, on a
-/// request Ravine reads, the method and the path prefix it names; empty when it names none.
+/// request Ravine reads, the method and the path prefix it names, empty when it names none, or
+/// the tools a model call turns on that it matches.
 pub const Rule = struct {
     id: RuleId,
     action: RuleAction,
@@ -475,9 +566,25 @@ pub const Rule = struct {
     method: RuleMethod,
     path: RulePath,
     reason: RuleReason,
+    tool: ToolMatch = .none,
+    /// The extension that brought the rule, empty for a rule you added: disabling the extension
+    /// takes out its rules and no other.
+    extension: ExtensionId = .{},
+
+    /// Whether two rules are the same in every field.
+    pub fn eql(a: *const Rule, b: *const Rule) bool {
+        return a.id.eql(&b.id) and a.action == b.action and a.host.eql(&b.host) and a.method.eql(&b.method) and
+            a.path.eql(&b.path) and a.reason.eql(&b.reason) and a.tool.eql(&b.tool) and a.extension.eql(&b.extension);
+    }
 };
 
 pub const RuleRow = struct { computer: ComputerId, rule: Rule };
+
+/// An extension installed on a computer (`import-then-install`): the digest of the manifest
+/// whose grants were confirmed when it was last installed or enabled, and whether its rules are
+/// on the computer now. A computer has at most one row per extension.
+pub const ExtensionRow = struct { computer: ComputerId, id: ExtensionId, digest: [32]u8, enabled: bool };
+pub const ExtensionRowRef = struct { computer: ComputerId, id: ExtensionId };
 
 /// How you answer one line of an ask (`held-requests-and-asks`).
 pub const AskAction = enum(u8) { allow_once = 1, allow_and_add = 2, deny = 3, always_deny = 4 };
@@ -509,6 +616,11 @@ pub const AskLineRow = struct {
     copies: u16,
     /// The computer's ask revision once this line was raised or changed (`ask_revision`).
     revision: u64,
+    /// The id of the rule that holds the request; empty when asking on unlisted hosts holds it.
+    rule: RuleId = .{},
+    /// The kind of the tool a tool rule holds the model call for (`tools-the-provider-runs`);
+    /// empty when a rule on the request holds it, or the tool's kind could not be read.
+    tool: ToolKind = .{},
 };
 pub const ClientRole = enum(u8) { command = 1, app = 2, recorder = 3 };
 pub const ExportFormat = enum(u8) { markdown = 1, jsonl = 2, bundle = 3 };
@@ -584,7 +696,7 @@ pub const OperationRow = struct {
 };
 
 // ---------------------------------------------------------------------------------------------
-// Calls: nine groups, named by mechanism
+// Calls: ten groups, named by mechanism
 // ---------------------------------------------------------------------------------------------
 
 pub const Group = enum(u8) {
@@ -597,6 +709,8 @@ pub const Group = enum(u8) {
     ports = 7,
     record = 8,
     receipts = 9,
+    extensions = 10,
+    panels = 11,
 };
 
 pub const ComputerRef = struct { computer: ComputerId };
@@ -635,6 +749,22 @@ pub const AskDismiss = struct { computer: ComputerId, fingerprint: [32]u8, line:
 /// on or off. Each is a policy change of its own.
 pub const RulesChange = struct { computer: ComputerId, edit: RuleEdit };
 pub const RuleEdit = union(enum(u8)) { add: Rule = 1, remove: RuleId = 2, ask_unlisted: bool = 3 };
+/// Installs an imported or shipped extension on a computer, or enables one installed and
+/// disabled there: everything its manifest brings that the computer lacks is added at once, in
+/// one policy change. `shown_digest` is the digest of the manifest whose grants you were shown:
+/// a manifest changed since is refused with `changed_since_shown`, so what is installed is what
+/// was shown.
+pub const ExtensionInstall = struct { computer: ComputerId, id: ExtensionId, shown_digest: [32]u8 };
+/// An extension on one computer: disabling takes its rules out of the computer, and leaves its
+/// hosts.
+pub const ExtensionOnComputer = struct { computer: ComputerId, id: ExtensionId };
+pub const ExtensionRemove = struct { id: ExtensionId };
+/// An extension's manifest, its grants and its files; with `computer`, what installing or
+/// enabling it there would change.
+pub const ExtensionInspect = struct { id: ExtensionId, computer: ?ComputerId };
+/// A manifest to import (`importing-changes-nothing`): it is read and kept, and changes no
+/// computer.
+pub const ExtensionImport = struct { manifest: ManifestBytes };
 /// An ask line closed: its yes spent, or refused.
 pub const AskLineRef = struct { computer: ComputerId, fingerprint: [32]u8, line: u32, revision: u64 };
 /// Which kinds of record lines a query returns: one bit per kind, all when null.
@@ -850,6 +980,26 @@ pub const ReceiptsRead = union(enum(u8)) {
     get: ReceiptGet = 2,
     @"export": ReceiptExport = 3,
 };
+pub const ExtensionsMutation = union(enum(u8)) {
+    install: ExtensionInstall = 1,
+    disable: ExtensionOnComputer = 2,
+    enable: ExtensionInstall = 3,
+    remove: ExtensionRemove = 4,
+};
+/// `import` changes no state: the engine reads the manifest and keeps it, and the core never
+/// sees it, so it takes no number of a session.
+pub const ExtensionsRead = union(enum(u8)) {
+    list: void = 5,
+    inspect: ExtensionInspect = 6,
+    import: ExtensionImport = 7,
+};
+/// The screen a panel is shown on (`panels.spec.Where`).
+pub const PanelWhere = enum(u8) { traffic = 1, computer = 2, overview = 3 };
+/// Every panel of every extension the engine knows, or those of one screen.
+pub const PanelsList = struct { where: ?PanelWhere };
+/// One panel of an extension, over a computer's record.
+pub const PanelShow = struct { computer: ComputerId, extension: ExtensionId, panel: PanelId };
+pub const PanelsRead = union(enum(u8)) { list: PanelsList = 1, show: PanelShow = 2 };
 
 /// A call that changes the state: the only kind that is an input of the core.
 pub const MutationCall = union(enum(u8)) {
@@ -859,6 +1009,7 @@ pub const MutationCall = union(enum(u8)) {
     checkpoints: CheckpointsMutation = 5,
     links: LinksMutation = 6,
     ports: PortsMutation = 7,
+    extensions: ExtensionsMutation = 10,
 };
 
 /// A call answered from the state as of the last flushed input, which it never changes.
@@ -872,6 +1023,8 @@ pub const ReadCall = union(enum(u8)) {
     ports: PortsRead = 7,
     record: RecordRead = 8,
     receipts: ReceiptsRead = 9,
+    extensions: ExtensionsRead = 10,
+    panels: PanelsRead = 11,
 };
 
 /// The body of a `request`: the mutating call, and the history its session belongs to. A session
@@ -959,6 +1112,8 @@ pub const Accepted = union(enum(u8)) {
     port: PortAccepted = 10,
     /// `network.dismiss_ask`: the line set aside.
     ask_dismissed: AskDismiss = 11,
+    /// `extensions.remove`: the extension is installed nowhere now, and is no longer kept.
+    extension_removed: ExtensionRemove = 12,
 };
 
 pub const Reply = union(enum(u8)) {
@@ -1006,8 +1161,20 @@ pub const SealedSecretsMutation = union(enum(u8)) {
     detach: Detach = 4,
     delete: SecretRef = 5,
 };
+/// An install or an enable as the core receives it: the digest shown, and how many parts the
+/// engine staged for it just before (`ExtensionPart`), each one thing the manifest brings that
+/// the computer lacks. The core takes the change only with exactly those parts staged.
+pub const SealedExtensionChange = struct { computer: ComputerId, id: ExtensionId, digest: [32]u8, total: u16 };
+/// Its `install` and `enable` have tags of their own, so a body that was never sealed is refused,
+/// never read as one that was.
+pub const SealedExtensionsMutation = union(enum(u8)) {
+    install: SealedExtensionChange = 6,
+    disable: ExtensionOnComputer = 2,
+    enable: SealedExtensionChange = 7,
+    remove: ExtensionRemove = 4,
+};
 /// A mutating call as the core receives it: the same as `MutationCall`, but a secret's value
-/// never in it.
+/// never in it, and an extension's change with the count of its staged parts.
 pub const SealedCall = union(enum(u8)) {
     computers: ComputersMutation = 2,
     network: NetworkMutation = 3,
@@ -1015,6 +1182,7 @@ pub const SealedCall = union(enum(u8)) {
     checkpoints: CheckpointsMutation = 5,
     links: LinksMutation = 6,
     ports: PortsMutation = 7,
+    extensions: SealedExtensionsMutation = 10,
 };
 pub const SealedRequest = struct { history: HistoryId, call: SealedCall };
 
@@ -1030,8 +1198,9 @@ pub const Sealed = struct {
 /// Turns a request as it arrived into the body the core reads. The frame is checked; for
 /// `secrets.add` the value is replaced by `secretValueDigest(key, value)`, and handed back apart
 /// in `Sealed.secret_value`, pointing into `body_in`. This runs in the transport, outside the
-/// core, so a secret's value never enters the core's code.
-pub fn seal(key: *const [32]u8, header: Header, body_in: []const u8, out: []u8, scratch: *Request) SealError!Sealed {
+/// core, so a secret's value never enters the core's code. An extension's install or enable
+/// carries `staged`, the number of parts the engine staged for it.
+pub fn seal(key: *const [32]u8, header: Header, body_in: []const u8, out: []u8, scratch: *Request, staged: u16) SealError!Sealed {
     // Always wipe the decoded copy of any secret value, including on decode or encode errors.
     defer std.crypto.secureZero(u8, std.mem.asBytes(scratch));
     try checkFrame(header, body_in);
@@ -1055,6 +1224,14 @@ pub fn seal(key: *const [32]u8, header: Header, body_in: []const u8, out: []u8, 
         .checkpoints => |c| .{ .checkpoints = c },
         .links => |c| .{ .links = c },
         .ports => |c| .{ .ports = c },
+        .extensions => |*c| .{
+            .extensions = switch (c.*) {
+                .install => |*i| .{ .install = .{ .computer = i.computer, .id = i.id, .digest = i.shown_digest, .total = staged } },
+                .disable => |d| .{ .disable = d },
+                .enable => |*i| .{ .enable = .{ .computer = i.computer, .id = i.id, .digest = i.shown_digest, .total = staged } },
+                .remove => |r| .{ .remove = r },
+            },
+        },
     };
     const sealed: SealedRequest = .{ .history = scratch.history, .call = call };
     return .{ .body = try encodeToBuffer(SealedRequest, &sealed, out), .secret_value = value };
@@ -1137,6 +1314,10 @@ pub const Event = union(enum(u8)) {
     /// A line of a computer's ask raised or changed, whole.
     ask_line: AskLineRow = 29,
     ask_line_closed: AskLineRef = 30,
+    /// An extension's row on a computer added or changed, whole: installed, disabled or enabled.
+    extension_row: ExtensionRow = 31,
+    /// An extension's row on a computer removed: the extension was removed.
+    extension_row_removed: ExtensionRowRef = 32,
 };
 
 /// An event with its number. `ends_input` marks the last event of one input: a client applies
@@ -1212,7 +1393,8 @@ pub const LinkList = struct { rows: List(LinkRow, 32), next: ?LinkId };
 pub const PortList = struct { rows: List(PortRow, 128) };
 pub const rules_per_computer = 32;
 pub const RuleList = struct { ask_unlisted: bool, rows: List(Rule, rules_per_computer) };
-pub const ask_lines_max = 192;
+/// Every open line of every computer, each at its longest, in one frame (`core/limits.zig`).
+pub const ask_lines_max = 160;
 pub const AskList = struct { revision: u64, rows: List(AskLineRow, ask_lines_max) };
 pub const RecordHead = struct { seq: u64, hash: [32]u8, time_ns: i64 };
 pub const RecordVerify = struct { ok: bool, checked_lines: u64, first_bad_seq: ?u64 };
@@ -1263,7 +1445,23 @@ pub const ReadReply = union(enum(u8)) {
     record_opinions: RecordLines = 18,
     network_list_rules: RuleList = 19,
     network_list_asks: AskList = 20,
+    /// `extensions.list` and `extensions.inspect`: JSON text, in parts, each a reply, as an
+    /// export's text is.
+    extensions_list: Chunk = 21,
+    extensions_inspect: Chunk = 22,
+    extensions_import: ImportReply = 25,
+    /// The panels, as JSON text, in parts (`loop/panels_read.zig`).
+    panels_list: Chunk = 23,
+    /// What a panel shows of a computer's record, as the evaluator writes it, in parts.
+    panels_show: Chunk = 24,
 };
+
+/// An extension imported: its id, and the digest of its manifest, which installing it shows.
+pub const ExtensionImported = struct { id: ExtensionId, digest: [32]u8 };
+/// An import refused: `code` names why, and for `manifest_refused`, `reason` and `field` name
+/// what was wrong with the manifest and where (`extensions.manifest.writeRefusal`).
+pub const ImportRefusal = struct { code: ErrorCode, reason: ManifestReason, field: ManifestField };
+pub const ImportReply = union(enum(u8)) { imported: ExtensionImported = 1, refused: ImportRefusal = 2 };
 
 /// Asks the engine process to stop cleanly (`quitting-the-mac-app`).
 /// When `force` is false, the engine refuses unless every computer is stopped and no operation is
@@ -1514,6 +1712,22 @@ pub fn encodeToBuffer(comptime T: type, value: *const T, buf: []u8) EncodeError!
     return w.written();
 }
 
+/// Encodes the `Read` of `history` and `c` into `buf`, as `encodeToBuffer(Read, ...)` does, from
+/// the call where it is: a `Read` built to encode would copy the call, the size of its largest
+/// case (an extension's manifest), onto the stack of the caller.
+pub fn encodeRead(history: HistoryId, c: *const ReadCall, buf: []u8) EncodeError![]u8 {
+    comptime {
+        const fields = @typeInfo(Read).@"struct".field_names;
+        if (fields.len != 2 or !std.mem.eql(u8, fields[0], "history") or !std.mem.eql(u8, fields[1], "call")) {
+            @compileError("a read is its history, then its call");
+        }
+    }
+    var w: BufferWriter = .{ .buf = buf };
+    try encode(&w, HistoryId, &history);
+    try encode(&w, ReadCall, c);
+    return w.written();
+}
+
 pub fn digest(comptime T: type, value: *const T) [32]u8 {
     var w: HashWriter = .{};
     encode(&w, T, value) catch |err| switch (err) {
@@ -1586,8 +1800,9 @@ test "a header round-trips and its reserved bytes must be zero" {
     var bad = bytes;
 
     // Version 1, of before computers were peers, 2 and 3, of before the welcome's nonce and the
-    // hosts read, 4, of before rules and asks, and a later one.
-    for ([_]u16{ 1, 2, 3, 4, 6 }) |other| {
+    // hosts read, 4, of before rules and asks, 5, of before tool rules and extensions, and a
+    // later one.
+    for ([_]u16{ 1, 2, 3, 4, 5, 7 }) |other| {
         bad = bytes;
         std.mem.writeInt(u16, bad[4..6], other, .little);
         try testing.expectError(error.VersionUnsupported, decodeHeader(&bad));
@@ -1706,6 +1921,34 @@ test "a read never decodes as a mutating call, nor a mutating call as a read" {
     // A group with no mutating call, and the stream that has a message of its own, are no call.
     try testing.expectError(error.InvalidTag, decodeAll(MutationCall, &.{ @backingInt(Group.record), 2 }, &mutation));
     try testing.expectError(error.InvalidTag, decodeAll(ReadCall, &.{ @backingInt(Group.engine), 3 }, &read));
+}
+
+test "a read encoded from where its call is reads as the same bytes as a whole Read" {
+    const gpa = testing.allocator;
+    const history = ids.make(HistoryId, 0x0102_0304_0506_0708);
+    const read = try gpa.create(Read);
+    defer gpa.destroy(read);
+    const a = try gpa.alloc(u8, body_size_max);
+    defer gpa.free(a);
+    const b = try gpa.alloc(u8, body_size_max);
+    defer gpa.free(b);
+
+    read.* = .{ .history = history, .call = .{ .computers = .list } };
+    try testing.expectEqualSlices(u8, try encodeToBuffer(Read, read, a), try encodeRead(history, &read.call, b));
+
+    read.* = .{ .history = history, .call = .{ .receipts = .{ .list = .{ .computer = ids.make(ComputerId, 9), .since_ns = -5, .until_ns = null, .after = ids.make(ReceiptId, 4) } } } };
+    try testing.expectEqualSlices(u8, try encodeToBuffer(Read, read, a), try encodeRead(history, &read.call, b));
+
+    // The largest read: a manifest as long as one can be.
+    read.* = .{ .history = history, .call = .{ .extensions = .{ .import = .{ .manifest = .{} } } } };
+    const m = &read.call.extensions.import.manifest;
+    for (&m.bytes, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% 7);
+    m.len = ManifestBytes.capacity;
+    const whole = try encodeToBuffer(Read, read, a);
+    try testing.expectEqualSlices(u8, whole, try encodeRead(history, &read.call, b));
+
+    // A buffer one byte short is refused, as it is for the whole Read.
+    try testing.expectError(error.NoSpace, encodeRead(history, &read.call, b[0 .. whole.len - 1]));
 }
 
 test "an accepted reply holds what its call names and nothing else" {

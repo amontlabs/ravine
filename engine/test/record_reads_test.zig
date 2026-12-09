@@ -364,7 +364,7 @@ fn expectCheckpointsAndReceipts(b: *Bench, computer: u64) !void {
 
     // The checkpoints, a page after the other.
     {
-        var pages = client.Pages(.checkpoints_list).init(reads, .{ .checkpoints = .{ .list = .{ .computer = id, .after = null } } });
+        var pages = client.Pages(.checkpoints_list).init(reads, .{ .computer = id, .after = null });
         defer pages.deinit();
         var at: usize = 0;
         while (try pages.next()) |p| {
@@ -396,7 +396,7 @@ fn expectCheckpointsAndReceipts(b: *Bench, computer: u64) !void {
 
     // The receipts, a page after the other, and one span of time.
     for ([_][2]?i64{ .{ null, null }, .{ t0 + 200 * std.time.ns_per_s, t0 + 600 * std.time.ns_per_s } }) |span| {
-        var pages = client.Pages(.receipts_list).init(reads, .{ .receipts = .{ .list = .{ .computer = id, .since_ns = span[0], .until_ns = span[1], .after = null } } });
+        var pages = client.Pages(.receipts_list).init(reads, .{ .computer = id, .since_ns = span[0], .until_ns = span[1], .after = null });
         defer pages.deinit();
         var want: std.ArrayList(receipts.Receipt) = .empty;
         for (whole.taken) |m| {

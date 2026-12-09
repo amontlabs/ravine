@@ -347,7 +347,7 @@ public enum HistoryBuilder {
                     return nil
                 }
             case .sessionRegistered, .sessionEvicted, .callRefused, .secretHost, .linkRequested, .portState,
-                 .operationStarted, .operationFinished, .computerEpochs, .askLineClosed:
+                 .operationStarted, .operationFinished, .computerEpochs, .askLineClosed, .extensionRow, .extensionRowRemoved:
                 return nil
             }
         }

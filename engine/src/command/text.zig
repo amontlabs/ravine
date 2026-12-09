@@ -108,6 +108,10 @@ pub fn writeTime(w: *Writer, ns: i64) Error!void {
 /// clock in RFC 3339.
 pub fn writeValue(w: *Writer, comptime T: type, v: *const T, comptime name: []const u8) Error!void {
     if (T == api.HistoryId) return w.print("{x:0>32}", .{@backingInt(v.*)});
+    if (T == []const u8) {
+        if (v.len == 0) return w.writeAll("-");
+        return writeEscaped(w, v.*);
+    }
     if (comptime isText(T)) {
         if (v.len == 0) return w.writeAll("-");
         return writeEscaped(w, v.slice());
@@ -265,6 +269,11 @@ pub fn Table(comptime Row: type) type {
 pub fn writeAccepted(w: *Writer, a: *const api.Accepted) Error!void {
     switch (a.*) {
         .unchanged => try w.writeAll("Nothing was started: it already is so.\n"),
+        .extension_removed => |*x| {
+            try w.writeAll("Removed extension ");
+            try writeEscaped(w, x.id.slice());
+            try w.writeAll(": Ravine no longer keeps it.\n");
+        },
         .op => |op| try w.print("Started operation {d}. ravine engine follow shows when it ends.\n", .{@backingInt(op)}),
         .computer => |x| try w.print("Started operation {d}: computer {d} is being made.\n", .{ @backingInt(x.op), @backingInt(x.computer) }),
         .secret => |*x| {
@@ -577,10 +586,221 @@ pub fn writeResync(w: *Writer, history: api.HistoryId, seq: api.EventSeq) Error!
 }
 
 // ---------------------------------------------------------------------------------------------
+// Panels: what the engine folded, as it folded it
+// ---------------------------------------------------------------------------------------------
+
+pub const PanelError = Error || error{
+    OutOfMemory,
+    /// The text is not a panel as the engine writes one.
+    NotAPanel,
+};
+
+fn objectOf(v: std.json.Value) ?std.json.ObjectMap {
+    return switch (v) {
+        .object => |o| o,
+        .null, .bool, .integer, .float, .number_string, .string, .array => null,
+    };
+}
+
+fn arrayOf(v: ?std.json.Value) ?[]const std.json.Value {
+    return switch (v orelse return null) {
+        .array => |a| a.items,
+        .null, .bool, .integer, .float, .number_string, .string, .object => null,
+    };
+}
+
+fn stringOf(v: ?std.json.Value) ?[]const u8 {
+    return switch (v orelse return null) {
+        .string => |s| s,
+        .null, .bool, .integer, .float, .number_string, .array, .object => null,
+    };
+}
+
+fn countOf(v: ?std.json.Value) ?i64 {
+    return switch (v orelse return null) {
+        .integer => |n| n,
+        .null, .bool, .float, .number_string, .string, .array, .object => null,
+    };
+}
+
+/// A value the engine folded, as a person reads it: a number as the engine wrote it, text
+/// escaped, `""` for empty text, `-` for nothing, `yes` and `no`.
+fn writePanelValue(w: *Writer, v: std.json.Value) Error!void {
+    switch (v) {
+        .null => try w.writeAll("-"),
+        .bool => |b| try w.writeAll(if (b) "yes" else "no"),
+        .integer => |n| try w.print("{d}", .{n}),
+        .float => |f| try w.print("{d}", .{f}),
+        .number_string => |s| try writeEscaped(w, s),
+        .string => |s| if (s.len == 0) try w.writeAll("\"\"") else try writeEscaped(w, s),
+        .array, .object => try w.writeAll("?"),
+    }
+}
+
+/// Cells rendered for a person, then printed in columns each as wide as its widest cell.
+const Grid = struct {
+    a: std.mem.Allocator,
+    cells: std.ArrayList([]const u8) = .empty,
+    cols: usize,
+
+    fn add(g: *Grid, v: std.json.Value) error{OutOfMemory}!void {
+        var aw: Writer.Allocating = .init(g.a);
+        writePanelValue(&aw.writer, v) catch |err| switch (err) {
+            // The writer writes into memory: it fails only when there is none.
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        try g.cells.append(g.a, try aw.toOwnedSlice());
+    }
+
+    fn addText(g: *Grid, t: []const u8) error{OutOfMemory}!void {
+        var aw: Writer.Allocating = .init(g.a);
+        writeEscaped(&aw.writer, t) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        try g.cells.append(g.a, try aw.toOwnedSlice());
+    }
+
+    fn print(g: *const Grid, w: *Writer) (Error || error{OutOfMemory})!void {
+        const widths = try g.a.alloc(usize, g.cols);
+        @memset(widths, 0);
+        for (g.cells.items, 0..) |cell, k| widths[k % g.cols] = @max(widths[k % g.cols], cell.len);
+        for (g.cells.items, 0..) |cell, k| {
+            const j = k % g.cols;
+            if (j == 0) try w.writeAll("  ");
+            try w.writeAll(cell);
+            if (j + 1 == g.cols) {
+                try w.writeAll("\n");
+            } else try w.splatByteAll(' ', widths[j] - cell.len + 2);
+        }
+    }
+};
+
+/// Writes a panel as the engine folded it (`panels.eval`): its title, what it read and counted,
+/// then each widget in its order, under its id: a summary a label and its value a line, a table
+/// and a list as columns, with how many groups or rows the engine saw past those it shows.
+pub fn writePanel(gpa: std.mem.Allocator, w: *Writer, panel_json: []const u8) PanelError!void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, panel_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SyntaxError,
+        error.UnexpectedEndOfInput,
+        error.BufferUnderrun,
+        error.ValueTooLong,
+        error.Overflow,
+        error.InvalidCharacter,
+        error.InvalidNumber,
+        error.InvalidEnumTag,
+        error.DuplicateField,
+        error.UnknownField,
+        error.MissingField,
+        error.LengthMismatch,
+        error.UnexpectedToken,
+        => return error.NotAPanel,
+    };
+    const top = objectOf(v) orelse return error.NotAPanel;
+    try writeEscaped(w, stringOf(top.get("title")) orelse return error.NotAPanel);
+    try w.writeAll(" (");
+    try writeEscaped(w, stringOf(top.get("id")) orelse return error.NotAPanel);
+    try w.writeAll(", ");
+    try writeEscaped(w, stringOf(top.get("where")) orelse return error.NotAPanel);
+    try w.writeAll(")\n");
+    try w.print("{d} lines read, {d} skipped; {d} {s} counted", .{
+        countOf(top.get("read")) orelse return error.NotAPanel,
+        countOf(top.get("skipped")) orelse return error.NotAPanel,
+        countOf(top.get("counted")) orelse return error.NotAPanel,
+        stringOf(top.get("rows")) orelse return error.NotAPanel,
+    });
+    const split = countOf(top.get("calls_split")) orelse return error.NotAPanel;
+    if (split > 0) try w.print(", {d} split for want of room", .{split});
+    try w.writeAll(".\n");
+    for (arrayOf(top.get("widgets")) orelse return error.NotAPanel) |wv| {
+        const wo = objectOf(wv) orelse return error.NotAPanel;
+        const kind = stringOf(wo.get("kind")) orelse return error.NotAPanel;
+        try w.writeAll("\n");
+        try writeEscaped(w, stringOf(wo.get("id")) orelse kind);
+        if (std.mem.eql(u8, kind, "summary")) {
+            try w.writeAll("\n");
+            var g: Grid = .{ .a = a, .cols = 2 };
+            for (arrayOf(wo.get("items")) orelse return error.NotAPanel) |iv| {
+                const io_ = objectOf(iv) orelse return error.NotAPanel;
+                try g.addText(stringOf(io_.get("label")) orelse return error.NotAPanel);
+                if (countOf(io_.get("unpriced"))) |n| if (n > 0) {
+                    var aw: Writer.Allocating = .init(a);
+                    writePanelValue(&aw.writer, io_.get("value") orelse .null) catch |err| switch (err) {
+                        error.WriteFailed => return error.OutOfMemory,
+                    };
+                    aw.writer.print(" ({d} not priced)", .{n}) catch |err| switch (err) {
+                        error.WriteFailed => return error.OutOfMemory,
+                    };
+                    try g.cells.append(a, try aw.toOwnedSlice());
+                    continue;
+                };
+                try g.add(io_.get("value") orelse .null);
+            }
+            try g.print(w);
+            continue;
+        }
+        const table_kind = std.mem.eql(u8, kind, "table");
+        if (!table_kind and !std.mem.eql(u8, kind, "list")) return error.NotAPanel;
+        const columns = arrayOf(wo.get("columns")) orelse return error.NotAPanel;
+        const rows = arrayOf(wo.get("rows")) orelse return error.NotAPanel;
+        const seen = countOf(wo.get(if (table_kind) "groups" else "seen")) orelse return error.NotAPanel;
+        try w.print(" ({d} {s}", .{ seen, if (table_kind) "groups" else "rows seen" });
+        if (seen > rows.len) try w.print(", {d} shown", .{rows.len});
+        try w.writeAll(")\n");
+        if (rows.len == 0) {
+            try w.writeAll("  none\n");
+            continue;
+        }
+        var g: Grid = .{ .a = a, .cols = columns.len };
+        if (columns.len == 0) return error.NotAPanel;
+        for (columns) |cv| try g.addText(stringOf((objectOf(cv) orelse return error.NotAPanel).get("label")) orelse return error.NotAPanel);
+        for (rows) |rv| {
+            const cells = arrayOf(rv) orelse return error.NotAPanel;
+            if (cells.len != columns.len) return error.NotAPanel;
+            for (cells) |cell| try g.add(cell);
+        }
+        try g.print(w);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "a panel is written as the engine folded it: its summaries, tables and lists, escaped" {
+    const gpa = testing.allocator;
+    const panel =
+        \\{"id":"p","title":"Calls \u001b[2J","where":"traffic","rows":"calls","read":9,"skipped":1,"counted":3,"calls_split":0,"widgets":[{"kind":"summary","id":"totals","items":[{"label":"Calls","value":3},{"label":"Cost","value":1.5,"unpriced":1},{"label":"Model","value":null}]},{"kind":"table","id":"models","columns":[{"id":"model","label":"Model"},{"id":"calls","label":"Calls"}],"rows":[["claude-x",2],["",1]],"groups":3,"truncated":true},{"kind":"list","columns":[{"label":"Stop"}],"rows":[],"seen":0,"truncated":false}]}
+    ;
+    var aw: Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try writePanel(gpa, &aw.writer, panel);
+    try testing.expectEqualStrings(
+        \\Calls \x1b[2J (p, traffic)
+        \\9 lines read, 1 skipped; 3 calls counted.
+        \\
+        \\totals
+        \\  Calls  3
+        \\  Cost   1.5 (1 not priced)
+        \\  Model  -
+        \\
+        \\models (3 groups, 2 shown)
+        \\  Model     Calls
+        \\  claude-x  2
+        \\  ""        1
+        \\
+        \\list (0 rows seen)
+        \\  none
+        \\
+    , aw.written());
+    try testing.expectError(error.NotAPanel, writePanel(gpa, &aw.writer, "[1]"));
+    try testing.expectError(error.NotAPanel, writePanel(gpa, &aw.writer, "{\"id\":\"p\"}"));
+}
 
 fn render(comptime f: anytype, args: anytype) ![]u8 {
     var aw: Writer.Allocating = .init(testing.allocator);

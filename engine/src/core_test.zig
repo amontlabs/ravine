@@ -58,13 +58,22 @@ const Harness = struct {
     }
 
     fn callAs(h: *Harness, origin: api.CallerOrigin, history: ids.HistoryId, session: ids.SessionId, number: u64, c: api.MutationCall) !api.Reply {
+        return h.callSealed(origin, history, session, number, c, 0);
+    }
+
+    /// An extension's install or enable, sealed with the count of the parts staged for it.
+    fn callStaged(h: *Harness, session: ids.SessionId, number: u64, c: api.MutationCall, staged: u16) !api.Reply {
+        return h.callSealed(.host, h.state.history, session, number, c, staged);
+    }
+
+    fn callSealed(h: *Harness, origin: api.CallerOrigin, history: ids.HistoryId, session: ids.SessionId, number: u64, c: api.MutationCall, staged: u16) !api.Reply {
         const request: api.Request = .{ .history = history, .call = c };
         const body = try api.encodeToBuffer(api.Request, &request, &h.buf);
         const head = header(.request, ids.raw(session), number, body);
         // The transport seals the body; only the sealed body reaches the core.
         const scratch = try testing.allocator.create(api.Request);
         defer testing.allocator.destroy(scratch);
-        const sealed = try api.seal(&secret_key, head, body, &h.sealed_buf, scratch);
+        const sealed = try api.seal(&secret_key, head, body, &h.sealed_buf, scratch, staged);
         try h.run(.{ .frame = .{ .origin = origin, .header = head, .sealed = sealed.body } });
         return switch (h.out.answer.?) {
             .reply => |r| r,
@@ -283,7 +292,7 @@ test "a repeated secrets.add with another value is refused as content_differs" {
     const body = try api.encodeToBuffer(api.Request, &request, &h.buf);
     const scratch = try testing.allocator.create(api.Request);
     defer testing.allocator.destroy(scratch);
-    const sealed = try api.seal(&secret_key, header(.request, ids.raw(s), 2, body), body, &h.sealed_buf, scratch);
+    const sealed = try api.seal(&secret_key, header(.request, ids.raw(s), 2, body), body, &h.sealed_buf, scratch, 0);
     try testing.expectEqualStrings("the-value-bytes", sealed.secret_value.?);
     try testing.expect(std.mem.indexOf(u8, sealed.body, "the-value-bytes") == null);
     // A body that was never sealed is refused, never read as a sealed one.
@@ -957,17 +966,26 @@ test "a slot or a state of another format is refused by name, and damage is neve
     try log.write(&h, 1, .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .sealed = "" } });
     const slot = log.used[0];
 
-    // Format 4, with its checksum made: refused by name, never dropped as a tail.
+    // Format 5, with its checksum made: refused by name, never dropped as a tail.
     var newer = log.slots[0];
-    std.mem.writeInt(u16, newer[32..34], 4, .little);
+    std.mem.writeInt(u16, newer[32..34], 5, .little);
     codec.resealSlot(newer[0..slot.len]);
     var body: input.Body = undefined;
     try testing.expectError(error.VersionUnsupported, codec.decodeSlot(newer[0..slot.len], &body));
     try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, saved, &.{newer[0..slot.len]}));
-    // Format 4 without its checksum: damage.
+    // Format 5 without its checksum: damage.
     newer = log.slots[0];
-    std.mem.writeInt(u16, newer[32..34], 4, .little);
+    std.mem.writeInt(u16, newer[32..34], 5, .little);
     try testing.expectError(error.Torn, codec.decodeSlot(newer[0..slot.len], &body));
+    // Formats 1 to 3, the layouts of before: refused by name, never read as damage. Format 3
+    // had no rules that name a tool or an extension, no held tool, and no extension parts.
+    for ([_]u16{ 1, 2, 3 }) |older| {
+        var old_slot = log.slots[0];
+        std.mem.writeInt(u16, old_slot[32..34], older, .little);
+        codec.resealSlot(old_slot[0..slot.len]);
+        try testing.expectError(error.VersionUnsupported, codec.decodeSlot(old_slot[0..slot.len], &body));
+        try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, saved, &.{old_slot[0..slot.len]}));
+    }
     // Reserved bytes set, with the checksum made: damage.
     var reserved = log.slots[0];
     reserved[34] = 1;
@@ -981,25 +999,25 @@ test "a slot or a state of another format is refused by name, and damage is neve
 
     const state_copy = try testing.allocator.dupe(u8, saved);
     defer testing.allocator.free(state_copy);
-    // A state is saved as format 8, and a slot as format 3: each has its own version.
-    try testing.expectEqual(@as(u16, 8), std.mem.readInt(u16, state_copy[8..10], .little));
-    try testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, log.slots[0][32..34], .little));
-    // Format 9, without and then with its checksum made.
-    std.mem.writeInt(u16, state_copy[8..10], 9, .little);
+    // A state is saved as format 9, and a slot as format 4: each has its own version.
+    try testing.expectEqual(@as(u16, 9), std.mem.readInt(u16, state_copy[8..10], .little));
+    try testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, log.slots[0][32..34], .little));
+    // Format 10, without and then with its checksum made.
+    std.mem.writeInt(u16, state_copy[8..10], 10, .little);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
     codec.resealState(state_copy);
     try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
-    // Formats 1 to 7, the layouts of before: refused by name, never read as damage. Format 2
+    // Formats 1 to 8, the layouts of before: refused by name, never read as damage. Format 2
     // held a role on each computer, format 3 events that did not name their computer, and
     // format 4 no helper generation, policy number or secret digest, format 6 no read hosts,
-    // and format 7 no rules or asks.
-    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7 }) |older| {
+    // format 7 no rules or asks, and format 8 no extensions, panels or tool rules.
+    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 8 }) |older| {
         std.mem.writeInt(u16, state_copy[8..10], older, .little);
         codec.resealState(state_copy);
         try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
         try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, state_copy, &.{}));
     }
-    std.mem.writeInt(u16, state_copy[8..10], 8, .little);
+    std.mem.writeInt(u16, state_copy[8..10], 9, .little);
     state_copy[12] = 1;
     codec.resealState(state_copy);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
@@ -1114,7 +1132,7 @@ test "reads, bad hosts, bad numbers, bad lengths and versions are refused" {
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 1, 0, start_bytes), .sealed = start_bytes } }));
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 0, 1, start_bytes), .sealed = start_bytes } }));
     var raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, start_bytes), .sealed = start_bytes } };
-    for ([_]u16{ 1, 2, 3, 4, 6 }) |other| {
+    for ([_]u16{ 1, 2, 3, 4, 5, 7 }) |other| {
         raw.frame.header.version = other;
         try testing.expectError(error.VersionUnsupported, input.validate(&raw));
     }
@@ -1124,7 +1142,7 @@ test "reads, bad hosts, bad numbers, bad lengths and versions are refused" {
     const scratch = try testing.allocator.create(api.Request);
     defer testing.allocator.destroy(scratch);
     var sealed_buf: [1024]u8 = undefined;
-    try testing.expectError(error.CrcMismatch, api.seal(&secret_key, bad_crc, start_bytes, &sealed_buf, scratch));
+    try testing.expectError(error.CrcMismatch, api.seal(&secret_key, bad_crc, start_bytes, &sealed_buf, scratch, 0));
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.register, 1, 0, ""), .sealed = "" } }));
 
     // A length past its bound is refused before anything reads the text.
@@ -1708,6 +1726,24 @@ test "a helper that exits while an operation holds its computer leaves it stoppe
             try h.follow();
         }
     }
+}
+
+test "a restore of a stopped computer whose swap gave up leaves it stopped: no helper was launched to run" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const cp = (try acceptedOf(try h.call(m.session, m.next, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }))).checkpoint.checkpoint;
+    try h.driverOk();
+    // The helper exits: the computer is stopped, and its helper is known gone.
+    try h.run(exitOf(&h, m.base));
+    try testing.expectEqual(api.ComputerState.stopped, stateOf(&h, m.base));
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .checkpoints = .{ .restore = .{ .computer = m.base, .checkpoint = cp } } }));
+    try h.driverOk();
+    // The swap of a stopped computer starts nothing again, whether or not it ran.
+    try h.finish(h.lastEffect(), .gave_up);
+    try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+    try testing.expectEqual(api.ComputerState.stopped, stateOf(&h, m.base));
+    try h.follow();
 }
 
 test "an exit of the helper a restore replaced does not stop the computer the restore started again" {
@@ -3072,4 +3108,538 @@ test "an answer waiting out its pause goes at once, its tries from zero, when th
 
 test "every computer's share of ask lines fits the table at once" {
     try testing.expect(limits.ask_lines >= limits.computers * limits.ask_lines_per_computer);
+}
+
+test "an ask line shows the rule that holds its request, and the tool a tool rule holds a model call for" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    var raw = try heldOf(m.base, genOf(&h, m.base), 1, "api.anthropic.com", 0, 1);
+    raw.observation.held.rule = try api.RuleId.init("hold-anthropic-web-fetch");
+    raw.observation.held.tool = try api.ToolKind.init("web_fetch_20250910");
+    try h.run(raw);
+    const line = lineAt(&h, m.base, 1) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("hold-anthropic-web-fetch", line.rule.slice());
+    try testing.expectEqualStrings("web_fetch_20250910", line.tool.slice());
+    // A rule id or a tool kind an ask line cannot show as it is is refused.
+    var bad = raw;
+    bad.observation.held.rule = try api.RuleId.init("a b");
+    try testing.expectError(error.InvalidInput, input.validate(&bad));
+    bad = raw;
+    bad.observation.held.tool = try api.ToolKind.init("a\"b");
+    try testing.expectError(error.InvalidInput, input.validate(&bad));
+}
+
+test "an Always deny on a line a tool rule holds denies that tool on its host, and an Allow & add on a line a rule holds is refused" {
+    const host = try api.Host.init("api.anthropic.com");
+    // Always deny: a deny of the tool alone, so the host's other model calls still go on.
+    {
+        var h = try Harness.init();
+        defer h.deinit();
+        h.state.ask_gather_ns = 0;
+        const m = try withRunning(&h);
+        var raw = try heldOf(m.base, genOf(&h, m.base), 1, "api.anthropic.com", 0, 1);
+        raw.observation.held.rule = try api.RuleId.init("hold-anthropic-web-fetch");
+        raw.observation.held.tool = try api.ToolKind.init("web_fetch_20250910");
+        try h.run(raw);
+        _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .always_deny));
+        var found: ?api.Rule = null;
+        for (h.state.rules.constSlice()) |*r| {
+            if (r.computer == m.base and std.mem.startsWith(u8, r.rule.id.slice(), "ask-")) found = r.rule;
+        }
+        const rule = found orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(api.RuleAction.deny, rule.action);
+        try testing.expect(rule.host.eql(&host));
+        switch (rule.tool) {
+            .equals => |*k| try testing.expectEqualStrings("web_fetch_20250910", k.slice()),
+            .none, .any, .versioned_prefix => return error.TestUnexpectedResult,
+        }
+        try testing.expect(rule.method.len == 0 and rule.path.len == 0);
+        try h.follow();
+    }
+    // When the shown tool kind had bytes replaced (`?`) or a secret masked (`*`), an exact
+    // `equals` rule would miss the real tool; Always deny denies any tool on that host instead.
+    for ([_][]const u8{ "web_fetch_??", "web_fetch_****" }) |masked| {
+        var h = try Harness.init();
+        defer h.deinit();
+        h.state.ask_gather_ns = 0;
+        const m = try withRunning(&h);
+        var raw = try heldOf(m.base, genOf(&h, m.base), 1, "api.anthropic.com", 0, 1);
+        raw.observation.held.rule = try api.RuleId.init("hold-anthropic-web-fetch");
+        raw.observation.held.tool = try api.ToolKind.init(masked);
+        try h.run(raw);
+        _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .always_deny));
+        var found: ?api.Rule = null;
+        for (h.state.rules.constSlice()) |*r| {
+            if (r.computer == m.base and std.mem.startsWith(u8, r.rule.id.slice(), "ask-")) found = r.rule;
+        }
+        const rule = found orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(api.RuleAction.deny, rule.action);
+        try testing.expect(rule.host.eql(&host));
+        switch (rule.tool) {
+            .any => {},
+            .none, .equals, .versioned_prefix => return error.TestUnexpectedResult,
+        }
+        try h.follow();
+    }
+    // Allow & add: an allow never wins over the hold that holds the line, so it adds nothing
+    // and is refused; on a line held as its host is not listed, it adds the host.
+    for ([_]struct { rule: []const u8, tool: []const u8 }{
+        .{ .rule = "hold-anthropic-web-fetch", .tool = "web_fetch_20250910" },
+        .{ .rule = "hold-messages", .tool = "" },
+    }) |held| {
+        var h = try Harness.init();
+        defer h.deinit();
+        h.state.ask_gather_ns = 0;
+        const m = try withRunning(&h);
+        var raw = try heldOf(m.base, genOf(&h, m.base), 1, "api.anthropic.com", 0, 1);
+        raw.observation.held.rule = try api.RuleId.init(held.rule);
+        raw.observation.held.tool = try api.ToolKind.init(held.tool);
+        try h.run(raw);
+        const rules = h.state.rules.len;
+        const ops = h.state.operations.len;
+        try testing.expectEqualDeep(api.Reply{ .refused = .invalid_input }, try answerLine(&h, m.session, m.next, m.base, 1, .allow_and_add));
+        try testing.expectEqual(rules, h.state.rules.len);
+        try testing.expectEqual(ops, h.state.operations.len);
+        try testing.expectEqual(api.AskLineStatus.held, (lineAt(&h, m.base, 1) orelse return error.TestUnexpectedResult).status);
+        // Allow once still answers it.
+        _ = try acceptedOf(try answerLine(&h, m.session, m.next + 1, m.base, 1, .allow_once));
+        try h.follow();
+    }
+    {
+        var h = try Harness.init();
+        defer h.deinit();
+        h.state.ask_gather_ns = 0;
+        const m = try withRunning(&h);
+        try h.run(try heldOf(m.base, genOf(&h, m.base), 1, "api.example.com", 0, 1));
+        _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .allow_and_add));
+        try h.follow();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extensions (`importing-an-extension`, `import-then-install`)
+// ---------------------------------------------------------------------------------------------
+
+const acme_id = "acme";
+const acme_digest: [32]u8 = @splat(4);
+
+/// A rule of yours, of no extension.
+fn userRule(id: []const u8, action: api.RuleAction, host: []const u8, tool: api.ToolMatch) !api.Rule {
+    var r = try acmeRule(id, action, host, tool);
+    r.extension = .{};
+    return r;
+}
+
+/// A rule of the extension `acme` on `host`.
+fn acmeRule(id: []const u8, action: api.RuleAction, host: []const u8, tool: api.ToolMatch) !api.Rule {
+    return .{
+        .id = try api.RuleId.init(id),
+        .action = action,
+        .host = try api.Host.init(host),
+        .method = .{},
+        .path = .{},
+        .reason = try api.RuleReason.init(switch (action) {
+            .hold => "Allow it?",
+            .allow, .deny => "",
+        }),
+        .tool = tool,
+        .extension = try api.ExtensionId.init(acme_id),
+    };
+}
+
+/// Stages `items` for an install or an enable of `acme` on `computer`, each as the engine
+/// stages it: a part of its own, numbered.
+fn stage(h: *Harness, computer: ids.ComputerId, items: []const input.ExtensionItem) !void {
+    for (items, 0..) |item, i| {
+        try h.run(.{ .extension_part = .{
+            .computer = computer,
+            .id = try api.ExtensionId.init(acme_id),
+            .digest = acme_digest,
+            .index = @intCast(i),
+            .total = @intCast(items.len),
+            .item = item,
+        } });
+    }
+}
+
+/// An install or an enable of `acme`, sealed with the count of its parts.
+fn activate(h: *Harness, session: ids.SessionId, number: u64, comptime which: enum { install, enable }, computer: ids.ComputerId, staged: u16) !api.Reply {
+    const change: api.ExtensionInstall = .{ .computer = computer, .id = try api.ExtensionId.init(acme_id), .shown_digest = acme_digest };
+    const c: api.MutationCall = .{ .extensions = switch (which) {
+        .install => .{ .install = change },
+        .enable => .{ .enable = change },
+    } };
+    return h.callStaged(session, number, c, staged);
+}
+
+fn disableCall(computer: ids.ComputerId) !api.MutationCall {
+    return .{ .extensions = .{ .disable = .{ .computer = computer, .id = try api.ExtensionId.init(acme_id) } } };
+}
+
+fn removeCall() !api.MutationCall {
+    return .{ .extensions = .{ .remove = .{ .id = try api.ExtensionId.init(acme_id) } } };
+}
+
+fn hostListed(c: *const api.ComputerRow, host: []const u8) bool {
+    for (c.hosts.constSlice()) |*h| if (std.mem.eql(u8, h.slice(), host)) return true;
+    return false;
+}
+
+fn rulesOfAcme(h: *const Harness) usize {
+    var n: usize = 0;
+    for (h.state.rules.constSlice()) |*r| {
+        if (std.mem.eql(u8, r.rule.extension.slice(), acme_id)) n += 1;
+    }
+    return n;
+}
+
+test "extension-manifest-inspect-enable-and-prefill: an install takes in its staged hosts and rules once applied, a disable takes its rules out and leaves its hosts, an enable puts them back, a remove drops its rows" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    var n = m.next;
+    const items = [_]input.ExtensionItem{
+        .{ .host = try api.Host.init("api.acme.dev") },
+        .{ .read_host = try api.Host.init("api.acme.dev") },
+        .{ .rule = try acmeRule("allow-acme-search", .allow, "api.acme.dev", .{ .versioned_prefix = try api.ToolKind.init("search_") }) },
+        .{ .rule = try acmeRule("hold-acme-delete", .hold, "api.acme.dev", .any) },
+    };
+    try stage(&h, m.base, &items);
+    // Staged parts change no computer: nothing of them is taken in before the change is applied.
+    try testing.expectEqual(@as(usize, 0), h.state.rules.len);
+    try testing.expect(!hostListed(&h.state.computers.items[0], "api.acme.dev"));
+    _ = try acceptedOf(try activate(&h, m.session, n, .install, m.base, items.len));
+    n += 1;
+    try testing.expectEqual(@as(usize, 0), h.state.rules.len);
+    try testing.expectEqual(@as(usize, 0), h.state.extensions.len);
+    try h.driverOk();
+    try h.follow();
+    const c = &h.state.computers.items[0];
+    try testing.expect(hostListed(c, "api.acme.dev"));
+    try testing.expectEqual(@as(usize, 1), c.read_hosts.len);
+    try testing.expectEqual(@as(usize, 2), rulesOfAcme(&h));
+    try testing.expectEqual(@as(usize, 1), h.state.extensions.len);
+    try testing.expect(h.state.extensions.items[0].enabled);
+    try testing.expectEqual(@as(usize, 0), h.state.extension_staging.len);
+
+    // Installed already: an install is refused, and so is a remove while it is enabled.
+    try testing.expectEqualDeep(refused(.extension_installed), try activate(&h, m.session, n, .install, m.base, 0));
+    n += 1;
+    try testing.expectEqualDeep(refused(.extension_enabled), try h.call(m.session, n, try removeCall()));
+    n += 1;
+    try testing.expectEqualDeep(refused(.extension_enabled), try activate(&h, m.session, n, .enable, m.base, 0));
+    n += 1;
+
+    // A disable that only narrows is in force from its call on.
+    _ = try acceptedOf(try h.call(m.session, n, try disableCall(m.base)));
+    n += 1;
+    try testing.expectEqual(@as(usize, 0), rulesOfAcme(&h));
+    try testing.expect(!h.state.extensions.items[0].enabled);
+    try testing.expect(hostListed(&h.state.computers.items[0], "api.acme.dev"));
+    try h.driverOk();
+    try h.follow();
+    // Disabled again: nothing to do.
+    try testing.expectEqualDeep(api.Reply{ .accepted = .unchanged }, try h.call(m.session, n, try disableCall(m.base)));
+    n += 1;
+
+    // An enable stages the rules again, and takes them in once applied.
+    try stage(&h, m.base, items[2..]);
+    _ = try acceptedOf(try activate(&h, m.session, n, .enable, m.base, 2));
+    n += 1;
+    try h.driverOk();
+    try h.follow();
+    try testing.expectEqual(@as(usize, 2), rulesOfAcme(&h));
+    try testing.expect(h.state.extensions.items[0].enabled);
+
+    // Disabled, then removed: its row goes, its hosts stay.
+    _ = try acceptedOf(try h.call(m.session, n, try disableCall(m.base)));
+    n += 1;
+    try h.driverOk();
+    const removed = try acceptedOf(try h.call(m.session, n, try removeCall()));
+    try testing.expectEqualStrings(acme_id, removed.extension_removed.id.slice());
+    try testing.expectEqual(@as(usize, 0), h.state.extensions.len);
+    try testing.expect(hostListed(&h.state.computers.items[0], "api.acme.dev"));
+    try h.follow();
+}
+
+test "an extension's disable is in force from its call when no rule it takes out can weaken a verdict, and once applied when one can" {
+    const Case = struct { rules: []const input.ExtensionItem, user: ?api.Rule, narrows: bool };
+    const tool_deny = try acmeRule("deny-acme-admin", .deny, "api.acme.dev", .{ .equals = try api.ToolKind.init("admin") });
+    const tool_hold = try acmeRule("hold-acme-delete", .hold, "api.acme.dev", .any);
+    const request_deny = try acmeRule("deny-acme-upload", .deny, "api.acme.dev", .none);
+    var user_allow = try acmeRule("mine", .allow, "api.acme.dev", .any);
+    user_allow.extension = .{};
+    var user_hold = try acmeRule("mine", .hold, "api.acme.dev", .any);
+    user_hold.extension = .{};
+    const cases = [_]Case{
+        // A tool rule that denies, with no weaker tool rule left on its host: a tool it denied is
+        // denied by none.
+        .{ .rules = &.{.{ .rule = tool_deny }}, .user = null, .narrows = true },
+        // The same with a tool rule of yours that allows: what it denied may now pass.
+        .{ .rules = &.{.{ .rule = tool_deny }}, .user = user_allow, .narrows = false },
+        // A hold of yours left is weaker than a deny taken out.
+        .{ .rules = &.{.{ .rule = tool_deny }}, .user = user_hold, .narrows = false },
+        // A hold of yours left is not weaker than a hold taken out.
+        .{ .rules = &.{.{ .rule = tool_hold }}, .user = user_hold, .narrows = true },
+        // A rule that denies requests: what it denied may now pass.
+        .{ .rules = &.{.{ .rule = request_deny }}, .user = null, .narrows = false },
+    };
+    for (cases) |case| {
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withComputer(&h);
+        var n = m.next;
+        if (case.user) |r| {
+            _ = try acceptedOf(try h.call(m.session, n, .{ .network = .{ .add_rule = .{ .computer = m.base, .rule = r } } }));
+            n += 1;
+            try h.driverOk();
+        }
+        try stage(&h, m.base, case.rules);
+        _ = try acceptedOf(try activate(&h, m.session, n, .install, m.base, @intCast(case.rules.len)));
+        n += 1;
+        try h.driverOk();
+        try testing.expectEqual(case.rules.len, rulesOfAcme(&h));
+        _ = try acceptedOf(try h.call(m.session, n, try disableCall(m.base)));
+        const op = h.state.operations.items[h.state.operations.len - 1];
+        try testing.expectEqual(case.narrows, op.work.apply_extension.narrowing);
+        // In force from the call when it narrows; still there until applied when it widens.
+        try testing.expectEqual(@as(usize, if (case.narrows) 0 else case.rules.len), rulesOfAcme(&h));
+        try h.driverOk();
+        try testing.expectEqual(@as(usize, 0), rulesOfAcme(&h));
+        try h.follow();
+    }
+}
+
+test "a tool rule added or removed is in force from its call when it can only narrow, as a tool no rule matches is denied, and once applied when it can widen" {
+    const Edit = union(enum) { add: api.Rule, remove: []const u8 };
+    const Case = struct { before: []const api.Rule, edit: Edit, narrows: bool };
+    const host = "api.acme.dev";
+    const allow = try userRule("allow-search", .allow, host, .{ .versioned_prefix = try api.ToolKind.init("web_search_") });
+    const hold = try userRule("hold-fetch", .hold, host, .{ .versioned_prefix = try api.ToolKind.init("web_fetch_") });
+    const deny = try userRule("deny-fetch", .deny, host, .{ .equals = try api.ToolKind.init("web_fetch_20250910") });
+    const other_host_allow = try userRule("allow-elsewhere", .allow, "api.other.dev", .any);
+    const cases = [_]Case{
+        // Added: a tool rule that allows or holds lets a tool through that was denied by none.
+        .{ .before = &.{}, .edit = .{ .add = allow }, .narrows = false },
+        .{ .before = &.{}, .edit = .{ .add = hold }, .narrows = false },
+        // Added: a tool rule that denies only narrows.
+        .{ .before = &.{ allow, hold }, .edit = .{ .add = deny }, .narrows = true },
+        // Taken out alone: what an allow or a hold let through is denied by none.
+        .{ .before = &.{allow}, .edit = .{ .remove = "allow-search" }, .narrows = true },
+        .{ .before = &.{hold}, .edit = .{ .remove = "hold-fetch" }, .narrows = true },
+        .{ .before = &.{ hold, other_host_allow }, .edit = .{ .remove = "hold-fetch" }, .narrows = true },
+        // Taken out with a weaker tool rule left on its host: what it held or denied may pass.
+        .{ .before = &.{ hold, allow }, .edit = .{ .remove = "hold-fetch" }, .narrows = false },
+        .{ .before = &.{ deny, hold }, .edit = .{ .remove = "deny-fetch" }, .narrows = false },
+        // A deny taken out with none weaker left: a tool it denied is denied by none.
+        .{ .before = &.{deny}, .edit = .{ .remove = "deny-fetch" }, .narrows = true },
+    };
+    for (cases, 0..) |case, ci| {
+        errdefer std.debug.print("case {d}\n", .{ci});
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withComputer(&h);
+        var n = m.next;
+        for (case.before) |r| {
+            _ = try acceptedOf(try h.call(m.session, n, .{ .network = .{ .add_rule = .{ .computer = m.base, .rule = r } } }));
+            n += 1;
+            try h.driverOk();
+        }
+        const held = h.state.rules.len;
+        const mark = h.state.computer_marks.items[0].last_narrowing;
+        _ = try acceptedOf(try h.call(m.session, n, switch (case.edit) {
+            .add => |r| .{ .network = .{ .add_rule = .{ .computer = m.base, .rule = r } } },
+            .remove => |id| .{ .network = .{ .remove_rule = .{ .computer = m.base, .id = try api.RuleId.init(id) } } },
+        }));
+        const op = h.state.operations.items[h.state.operations.len - 1];
+        try testing.expectEqual(case.narrows, op.work.change_rules.narrowing);
+        // In force from the call when it narrows, and the computer's last narrowing moves with
+        // it; a widening changes neither until it is applied.
+        const changed: usize = switch (case.edit) {
+            .add => held + 1,
+            .remove => held - 1,
+        };
+        try testing.expectEqual(if (case.narrows) changed else held, h.state.rules.len);
+        try testing.expectEqual(case.narrows, h.state.computer_marks.items[0].last_narrowing != mark);
+        try h.driverOk();
+        try testing.expectEqual(changed, h.state.rules.len);
+        try h.follow();
+    }
+}
+
+test "an extension's disable under way on one computer holds back changes of that computer alone, and an install or enable under way holds back the others' installs and enables" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const s = try h.register();
+    var n: u64 = 1;
+    var computers: [3]ids.ComputerId = undefined;
+    for (&computers, [_][]const u8{ "a", "b", "c" }) |*c, name| {
+        c.* = (try acceptedOf(try h.call(s, n, try setupCall(name)))).computer.computer;
+        n += 1;
+        try h.driverOk();
+    }
+    const a, const b, const c = computers;
+    // A rule that denies a tool: its disable narrows, so it is retried while A may run.
+    const items = [_]input.ExtensionItem{.{ .rule = try acmeRule("deny-acme-admin", .deny, "api.acme.dev", .{ .equals = try api.ToolKind.init("admin") }) }};
+    for ([_]ids.ComputerId{ a, b }) |on| {
+        try stage(&h, on, &items);
+        _ = try acceptedOf(try activate(&h, s, n, .install, on, items.len));
+        n += 1;
+        try h.driverOk();
+    }
+    // A's disable, its helper never answering.
+    _ = try acceptedOf(try h.call(s, n, try disableCall(a)));
+    n += 1;
+    const stuck = h.lastEffect();
+    try testing.expect(h.state.operations.items[h.state.operations.len - 1].work.apply_extension.narrowing);
+    // A's own changes wait for it.
+    try stage(&h, a, &items);
+    try testing.expectEqualDeep(api.Reply{ .refused = .operation_under_way }, try activate(&h, s, n, .enable, a, items.len));
+    n += 1;
+    // Another computer's install, disable and enable go on.
+    try stage(&h, c, &items);
+    _ = try acceptedOf(try activate(&h, s, n, .install, c, items.len));
+    n += 1;
+    const install_c = h.lastEffect();
+    // While C's install is under way, its staged parts are kept: B's enable waits for it, and
+    // B's disable, which stages nothing, does not.
+    _ = try acceptedOf(try h.call(s, n, try disableCall(b)));
+    n += 1;
+    try h.driverOk();
+    try stage(&h, b, &items);
+    try testing.expectEqualDeep(api.Reply{ .refused = .operation_under_way }, try activate(&h, s, n, .enable, b, items.len));
+    n += 1;
+    try h.finish(install_c, .ok);
+    try stage(&h, b, &items);
+    _ = try acceptedOf(try activate(&h, s, n, .enable, b, items.len));
+    n += 1;
+    try h.driverOk();
+    for ([_]ids.ComputerId{ b, c }) |on| {
+        const at = for (h.state.extensions.constSlice(), 0..) |*row, i| {
+            if (row.computer == on) break i;
+        } else return error.TestUnexpectedResult;
+        try testing.expect(h.state.extensions.items[at].enabled);
+    }
+    try h.finish(stuck, .ok);
+    try h.follow();
+}
+
+test "an extension's install is refused for parts short, a rule id the computer holds, no room, or a change under way, and changes nothing" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    var n = m.next;
+    const rule = try acmeRule("hold-acme-delete", .hold, "api.acme.dev", .any);
+    // No part staged, while the call counts one.
+    try testing.expectEqualDeep(refused(.invalid_input), try activate(&h, m.session, n, .install, m.base, 1));
+    n += 1;
+    // Parts short of the count.
+    try stage(&h, m.base, &.{ .{ .host = try api.Host.init("api.acme.dev") }, .{ .rule = rule } });
+    try testing.expectEqualDeep(refused(.invalid_input), try activate(&h, m.session, n, .install, m.base, 3));
+    n += 1;
+    // A part out of its place is dropped, and leaves the staging as it was.
+    const before = h.state.extension_staging;
+    try h.run(.{ .extension_part = .{ .computer = m.base, .id = try api.ExtensionId.init(acme_id), .digest = acme_digest, .index = 3, .total = 4, .item = .{ .rule = rule } } });
+    try testing.expect(!h.out.changed);
+    try testing.expectEqualDeep(before.items[0].items.len, h.state.extension_staging.items[0].items.len);
+    // A rule of yours under the id of one it brings.
+    var mine = rule;
+    mine.extension = .{};
+    _ = try acceptedOf(try h.call(m.session, n, .{ .network = .{ .add_rule = .{ .computer = m.base, .rule = mine } } }));
+    n += 1;
+    try h.driverOk();
+    try stage(&h, m.base, &.{.{ .rule = rule }});
+    try testing.expectEqualDeep(refused(.rule_id_taken), try activate(&h, m.session, n, .install, m.base, 1));
+    n += 1;
+    try testing.expectEqual(@as(usize, 0), h.state.extensions.len);
+    try testing.expectEqual(@as(usize, 1), h.state.rules.len);
+    // More rules than the computer's share holds.
+    _ = try acceptedOf(try h.call(m.session, n, .{ .network = .{ .remove_rule = .{ .computer = m.base, .id = mine.id } } }));
+    n += 1;
+    try h.driverOk();
+    var filler: usize = 0;
+    while (h.state.rules.len < limits.rules_per_computer and h.state.rules.len < limits.rules) : (filler += 1) {
+        var buf: [16]u8 = undefined;
+        var r = mine;
+        r.id = try api.RuleId.init(try std.fmt.bufPrint(&buf, "mine-{d}", .{filler}));
+        r.action = .deny;
+        _ = try acceptedOf(try h.call(m.session, n, .{ .network = .{ .add_rule = .{ .computer = m.base, .rule = r } } }));
+        n += 1;
+        try h.driverOk();
+    }
+    try stage(&h, m.base, &.{.{ .rule = rule }});
+    try testing.expectEqualDeep(refused(.table_full), try activate(&h, m.session, n, .install, m.base, 1));
+    n += 1;
+    try testing.expectEqual(@as(usize, 0), h.state.extensions.len);
+    try h.follow();
+}
+
+test "an extension's parts staged and no change after them, as after a crash before its call: the log replays them and takes nothing in" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const saved_buf = try testing.allocator.alloc(u8, codec.state_size_max);
+    defer testing.allocator.free(saved_buf);
+    const save = try testing.allocator.dupe(u8, try codec.encodeState(h.state, 1, saved_buf));
+    defer testing.allocator.free(save);
+    var log: Log = .{};
+    const host = try api.Host.init("api.acme.dev");
+    const rule = try acmeRule("hold-acme-delete", .hold, "api.acme.dev", .any);
+    for ([_]input.ExtensionItem{ .{ .host = host }, .{ .rule = rule } }, 0..) |item, i| {
+        try log.write(&h, 1, .{ .extension_part = .{ .computer = m.base, .id = try api.ExtensionId.init(acme_id), .digest = acme_digest, .index = @intCast(i), .total = 2, .item = item } });
+    }
+    const r = try codec.replay(.none, back, save, log.view());
+    try testing.expectEqual(@as(usize, 2), r.applied);
+    try testing.expectEqualSlices(u8, &h.digest(), &api.digest(State, back));
+    try back.check();
+    // Nothing of the extension is on the computer: its parts wait for a call, which a new
+    // staging starts over.
+    try testing.expectEqual(@as(usize, 0), back.rules.len);
+    try testing.expectEqual(@as(usize, 0), back.extensions.len);
+    try testing.expectEqual(@as(usize, 0), back.computers.items[0].hosts.len);
+    try testing.expectEqual(@as(usize, 2), back.extension_staging.items[0].items.len);
+}
+
+test "an extension's install is refused while a revoke or an unread of a host it adds is under way, and taken once that is done" {
+    const Case = struct { on: enum { allow, read }, off: enum { revoke, unread }, item: input.ExtensionItem };
+    const host = try api.Host.init("api.acme.dev");
+    const cases = [_]Case{
+        .{ .on = .allow, .off = .revoke, .item = .{ .host = host } },
+        .{ .on = .read, .off = .unread, .item = .{ .read_host = host } },
+    };
+    for (cases) |case| {
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withComputer(&h);
+        var n = m.next;
+        _ = try acceptedOf(try h.call(m.session, n, switch (case.on) {
+            .allow => try hostCall(.allow, m.base, "api.acme.dev"),
+            .read => try hostCall(.read, m.base, "api.acme.dev"),
+        }));
+        n += 1;
+        try h.driverOk();
+        // The narrowing is in force from its call on, and its helper has not applied it yet.
+        _ = try acceptedOf(try h.call(m.session, n, switch (case.off) {
+            .revoke => try hostCall(.revoke, m.base, "api.acme.dev"),
+            .unread => try hostCall(.unread, m.base, "api.acme.dev"),
+        }));
+        n += 1;
+        const narrowing = h.lastEffect();
+        // Taken in, the host would be back on the computer while the narrowing that took it
+        // out is still under way.
+        try stage(&h, m.base, &.{case.item});
+        try testing.expectEqualDeep(refused(.operation_under_way), try activate(&h, m.session, n, .install, m.base, 1));
+        n += 1;
+        try testing.expectEqual(@as(usize, 0), h.state.extensions.len);
+        try h.finish(narrowing, .ok);
+        try stage(&h, m.base, &.{case.item});
+        _ = try acceptedOf(try activate(&h, m.session, n, .install, m.base, 1));
+        try h.driverOk();
+        try testing.expectEqual(@as(usize, 1), h.state.extensions.len);
+        try h.follow();
+    }
 }

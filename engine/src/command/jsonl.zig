@@ -1,5 +1,5 @@
 //! What `ravine --json` prints (`ravine-command`, `record-queried-with-ordinary-tools`): one JSON
-//! object per line, each with `"v":5` first, the form's version (`json.form_version`), written by
+//! object per line, each with `"v":6` first, the form's version (`json.form_version`), written by
 //! the engine's one JSON encoder as the C interface writes the same values. A line of the record
 //! is printed as the record stores it, with the record's own `"v":1`. `jq` and `grep` read it a
 //! line at a time.
@@ -21,7 +21,7 @@ const Projection = engine.core.projection.Projection;
 const Writer = std.Io.Writer;
 pub const Error = Writer.Error;
 
-/// One value of the protocol, as one line: `{"v":5,...}`, as `json.writeVersioned` writes it
+/// One value of the protocol, as one line: `{"v":6,...}`, as `json.writeVersioned` writes it
 /// with each time's text beside it.
 pub fn line(w: *Writer, comptime T: type, v: *const T) Error!void {
     var jw: json.Stringify = .{ .writer = w };
@@ -58,6 +58,7 @@ fn isPlainStruct(comptime T: type) bool {
 
 /// Writes `v` as `json.write` does, with each time's text beside it.
 fn writeValue(jw: *json.Stringify, comptime T: type, v: *const T) Error!void {
+    if (T == []const u8) return writeString(jw, v.*);
     if (comptime text_mod.isList(T)) {
         try jw.beginArray();
         for (v.constSlice()) |*item| try writeValue(jw, T.Item, item);
@@ -176,6 +177,18 @@ pub fn exportWritten(w: *Writer, path: []const u8) Error!void {
     try caseLine(w, "written", writeString, path);
 }
 
+/// The line of `panels show --json`: the engine's JSON of the panel, the form's `"v"` first and
+/// its own fields after, as the engine wrote them but for what must not reach a terminal, which
+/// is escaped in their strings: the JSON means the same.
+pub fn panelLine(w: *Writer, panel_json: []const u8) Error!void {
+    std.debug.assert(panel_json.len >= 2);
+    std.debug.assert(panel_json[0] == '{');
+    try w.print("{{\"v\":{d}", .{json.form_version});
+    if (panel_json[1] != '}') try w.writeAll(",");
+    try io.printable.writeSafeJson(w, panel_json[1..]);
+    try w.writeAll("\n");
+}
+
 /// The line an error prints on standard error: `table.ErrorLine`.
 pub fn errorLine(w: *Writer, name: []const u8, exit: table.Exit, message: []const u8) Error!void {
     var jw: json.Stringify = .{ .writer = w };
@@ -229,12 +242,12 @@ test "every line is one JSON object with its version first" {
     try followResync(&aw.writer, &.{ .history = @fromBackingInt(1), .last_event = @fromBackingInt(9) });
     try errorLine(&aw.writer, "unknown_computer", .refused, "No computer has this id.");
     try testing.expectEqualStrings(
-        \\{"v":5,"version":2,"history":"00000000000000000000000000000abc","event_seq":4,"recorder_acked_seq":4,"recorder_state":"running","computers_count":1}
-        \\{"v":5,"kind":"op","data":7}
-        \\{"v":5,"kind":"text","data":"# Receipt 2\n\"quoted\"\n"}
-        \\{"v":5,"kind":"written","data":"/Users/a/receipt"}
-        \\{"v":5,"kind":"resync","data":{"history":"00000000000000000000000000000001","last_event":9}}
-        \\{"v":5,"error":"unknown_computer","exit":1,"message":"No computer has this id."}
+        \\{"v":6,"version":2,"history":"00000000000000000000000000000abc","event_seq":4,"recorder_acked_seq":4,"recorder_state":"running","computers_count":1}
+        \\{"v":6,"kind":"op","data":7}
+        \\{"v":6,"kind":"text","data":"# Receipt 2\n\"quoted\"\n"}
+        \\{"v":6,"kind":"written","data":"/Users/a/receipt"}
+        \\{"v":6,"kind":"resync","data":{"history":"00000000000000000000000000000001","last_event":9}}
+        \\{"v":6,"error":"unknown_computer","exit":1,"message":"No computer has this id."}
         \\
     , aw.written());
 }
@@ -248,8 +261,8 @@ test "a time in nanoseconds is printed with its RFC 3339 text beside it, at any 
     try list.rows.append(row);
     try line(&aw.writer, api.CheckpointList, &list);
     try testing.expectEqualStrings(
-        \\{"v":5,"id":1,"created_at_ns":1764357641123456789,"created_at":"2025-11-28T19:20:41.123456789Z","trigger":"asked","label":null,"parent":null}
-        \\{"v":5,"rows":[{"id":1,"created_at_ns":1764357641123456789,"created_at":"2025-11-28T19:20:41.123456789Z","trigger":"asked","label":null,"parent":null}],"next":null}
+        \\{"v":6,"id":1,"created_at_ns":1764357641123456789,"created_at":"2025-11-28T19:20:41.123456789Z","trigger":"asked","label":null,"parent":null}
+        \\{"v":6,"rows":[{"id":1,"created_at_ns":1764357641123456789,"created_at":"2025-11-28T19:20:41.123456789Z","trigger":"asked","label":null,"parent":null}],"next":null}
         \\
     , aw.written());
     try testing.expectEqualStrings("created_at", comptime timeTextField("created_at_ns", i64).?);

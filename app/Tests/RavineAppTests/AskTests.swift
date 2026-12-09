@@ -278,6 +278,7 @@ import Testing
                 "computer": 1, "fingerprint": String(repeating: "0", count: 64), "line": l.line, "host": l.host, "port": l.port,
                 "method": l.method, "path": l.path, "body_sha256": NSNull(), "rule_version": 1, "status": l.status,
                 "answer": NSNull(), "copies": l.copies, "revision": scenario.askRevision ?? 0,
+                "rule": "", "tool": "",
             ] as [String: Any])
         }
         // A burst, a connection held whole, and a line that ended unanswered: each still waits.

@@ -51,6 +51,24 @@ fn rule(action: api.RuleAction) api.Rule {
     return .{ .id = text(api.RuleId, rule_id), .action = action, .host = text(api.Host, host), .method = .{}, .path = .{}, .reason = .{} };
 }
 
+/// The extension the search installs: one rule, that holds every tool on its host, under an id
+/// of its own.
+const extension_id = "acme";
+
+/// The one part an install or an enable of the search's extension stages.
+fn extensionPart(computer: ids.ComputerId) input.Body {
+    var r = rule(.hold);
+    r.id = text(api.RuleId, "acme-tools");
+    r.tool = .any;
+    r.extension = text(api.ExtensionId, extension_id);
+    return .{ .extension_part = .{ .computer = computer, .id = text(api.ExtensionId, extension_id), .digest = @splat(0), .index = 0, .total = 1, .item = .{ .rule = r } } };
+}
+
+/// An install or an enable of the search's extension, of its one part or of none.
+fn extensionChange(computer: ids.ComputerId, total: u16) api.SealedExtensionChange {
+    return .{ .computer = computer, .id = text(api.ExtensionId, extension_id), .digest = @splat(0), .total = total };
+}
+
 /// The request the search holds, by the helper `helper_gen` of `computer`.
 fn heldRequest(computer: ids.ComputerId, helper_gen: u32) input.Held {
     return .{
@@ -131,6 +149,8 @@ const readings: std.enums.EnumFieldStruct(std.meta.FieldEnum(State), Reading, nu
     .ask_times = .read,
     // Set once, at the start.
     .ask_gather_ns = .left_out,
+    .extensions = .read,
+    .extension_staging = .read,
     // What was said is past: the events decide nothing.
     .ring = .left_out,
 };
@@ -160,7 +180,7 @@ const Canon = struct {
                 .restore => |w| c.name(w.checkpoint),
                 .create_checkpoint => |*w| c.name(w.checkpoint),
                 .setup, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => {},
-                .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
+                .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => {},
             }
         }
         for (state.failed_checkpoints.constSlice()) |id| c.name(id);
@@ -261,12 +281,12 @@ const Canon = struct {
                     // The search gives every new computer and secret a name no other has, and
                     // one label and one URL to all: none tells two states apart.
                     .computer_name, .secret_name, .label, .url => {},
-                    .host, .env_var, .rule_id, .rule_method, .rule_path, .rule_reason => {
+                    .host, .env_var, .rule_id, .rule_method, .rule_path, .rule_reason, .tool_kind, .extension_id => {
                         c.place(v.len);
                         c.put(v.slice());
                     },
                     .path, .secret_value, .placeholder, .ssh_alias, .ssh_user, .ssh_command => noReading(T),
-                    .record_lines, .receipt_title, .fact, .chunk => noReading(T),
+                    .record_lines, .receipt_title, .fact, .chunk, .manifest, .manifest_reason, .manifest_field, .panel_id => noReading(T),
                 }
             } else if (comptime core.meta.isList(T)) {
                 c.place(v.len);
@@ -323,6 +343,9 @@ pub const Root = enum {
     /// A computer runs and asks on unlisted hosts. A rule denies a host, and its helper holds a
     /// request for your answer: each answer is one move away, and its end two.
     asked,
+    /// A computer is stopped. The search's extension was installed on it and then disabled:
+    /// its remove, which takes its row, is one move away.
+    extension_disabled,
 };
 
 const BuildError = Bench.Error || error{RootNotBuilt};
@@ -458,6 +481,15 @@ fn build(root: Root, b: *Bench) BuildError!void {
             // Its line is shown once its burst's time passed.
             try b.tick(b.state.awake_ns + limits.ask_gather_ns);
             if (b.state.ask_lines.len != 1 or !b.state.ask_times.items[0].shown) return error.RootNotBuilt;
+        },
+        .extension_disabled => {
+            const base = try setUp(b);
+            try b.apply(&extensionPart(base));
+            _ = try accepted(try b.call(.{ .extensions_install = extensionChange(base, 1) }));
+            try b.drive(.ok);
+            _ = try accepted(try b.call(.{ .extensions_disable = .{ .computer = base, .id = text(api.ExtensionId, extension_id) } }));
+            try b.drive(.ok);
+            if (b.state.extensions.len != 1 or b.state.extensions.items[0].enabled or b.state.operations.len != 0) return error.RootNotBuilt;
         },
         .sessions_full => {
             // The search's session is the first of the table. Others fill it.
@@ -608,7 +640,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                 }
             },
             .set_mode, .delete_secret, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .open_link => {},
-            .change_rules => {},
+            .change_rules, .apply_extension => {},
         }
     }
     if (laws.carriedOut(t)) |r| {
@@ -624,7 +656,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                             .fork => |*w| if (w.source == a.computer) met(races, .drop_refused_while_forked_from),
                             .setup, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
                             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback => {},
-                            .open_port, .close_port, .change_rules, .answer_ask => {},
+                            .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => {},
                         }
                     }
                 }
@@ -663,7 +695,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                 if (laws.refusedWith(reply, &.{.expired})) met(races, .answer_on_an_older_ask_refused);
                 break :blk null;
             },
-            .secrets_detach, .checkpoints_create, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_dismiss_ask => null,
+            .secrets_detach, .checkpoints_create, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_dismiss_ask, .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => null,
         };
         if (asked) |checkpoint| {
             if (laws.refusedWith(reply, &.{.unknown_checkpoint})) {
@@ -674,7 +706,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                     switch (op.work) {
                         .create_checkpoint => |*w| if (w.checkpoint == checkpoint) met(races, .checkpoint_being_made_refused),
                         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-                        .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
+                        .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => {},
                     }
                 }
             }
@@ -705,7 +737,7 @@ fn noteSessionsAndLinks(t: *const laws.Transition, races: *Races) void {
             const reply = laws.replyOf(t) orelse return;
             if (laws.refusedWith(reply, &.{.session_evicted})) met(races, .evicted_session_refused);
         },
-        .driver, .clock => {},
+        .driver, .clock, .extension_part => {},
     }
 }
 
@@ -1040,7 +1072,7 @@ pub fn Explorer(comptime core_fault: core.Planted) type {
                             const again = if (refused) |code| e.againDue(code) else false;
                             if (new or again) try e.sendAgain(r, depth);
                         },
-                        .register, .driver, .observation, .clock => {},
+                        .register, .driver, .observation, .clock, .extension_part => {},
                     }
                     if (e.report.found != null) break;
                     same.rewindState(e.state, e.base);
@@ -1302,6 +1334,17 @@ const Moves = struct {
                 try m.call(.host, .{ .network_dismiss_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line } });
                 try m.call(.host, .{ .network_dismiss_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line + 1 } });
             },
+            // The search's extension on the first computer: of its one part, staged or not.
+            .extensions_install => if (state.computers.len > 0) {
+                try m.call(.host, .{ .extensions_install = extensionChange(state.computers.items[0].id, 1) });
+            },
+            .extensions_enable => if (state.computers.len > 0) {
+                try m.call(.host, .{ .extensions_enable = extensionChange(state.computers.items[0].id, 1) });
+            },
+            .extensions_disable => if (state.computers.len > 0) {
+                try m.call(.host, .{ .extensions_disable = .{ .computer = state.computers.items[0].id, .id = text(api.ExtensionId, extension_id) } });
+            },
+            .extensions_remove => try m.call(.host, .{ .extensions_remove = .{ .id = text(api.ExtensionId, extension_id) } }),
         }
     }
 
@@ -1405,7 +1448,7 @@ fn mayExist(state: *const State, checkpoint: u64) bool {
         switch (op.work) {
             .create_checkpoint => |*w| if (ids.raw(w.checkpoint) == checkpoint) return false,
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
+            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => {},
         }
     }
     return true;
@@ -1433,7 +1476,7 @@ fn checkpointsFor(state: *const State, computer: *const api.ComputerRow) api.Lis
         switch (op.work) {
             .create_checkpoint => |*w| refused = ids.raw(w.checkpoint),
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
+            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => {},
         }
     }
     if (state.failed_checkpoints.len > 0) refused = ids.raw(state.failed_checkpoints.items[0]);
@@ -1467,6 +1510,8 @@ fn enumerate(gpa: std.mem.Allocator, state: *const State, list: *std.ArrayList(i
                 try m.add(.{ .clock = .{ .awake_ns = state.awake_ns + tick_ns } });
                 if (state.awake_ns > 0) try m.add(.{ .clock = .{ .awake_ns = state.awake_ns - 1 } });
             },
+            // The one part of the search's extension, staged for the first computer.
+            .extension_part => if (state.computers.len > 0) try m.add(extensionPart(state.computers.items[0].id)),
         }
     }
 }

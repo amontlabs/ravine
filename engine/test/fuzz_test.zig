@@ -214,7 +214,7 @@ fn fuzzMessages(m: *const Messages, smith: *Smith) anyerror!void {
     // Sealing reads the body as a request: what it seals is a request the core reads, and the
     // value it takes out ends the body.
     const key: [32]u8 = @splat(0x5e);
-    const sealed = api.seal(&key, header(.request, 1, 1, body), body, m.out, m.request) catch return;
+    const sealed = api.seal(&key, header(.request, 1, 1, body), body, m.out, m.request, 0) catch return;
     try api.decodeAll(api.SealedRequest, sealed.body, m.sealed);
     if (sealed.secret_value) |v| try testing.expect(std.mem.endsWith(u8, body, v));
 }

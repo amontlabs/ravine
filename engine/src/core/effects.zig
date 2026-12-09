@@ -84,6 +84,29 @@ pub const AnswerAsk = struct {
     /// it or refuses it.
     retry: Retry = .{},
 };
+/// What an extension's change does on a computer (`importing-an-extension`).
+pub const ExtensionAction = enum(u8) {
+    /// Its first activation there: the staged hosts, read hosts and rules are added, and the
+    /// computer gets a row of it, enabled.
+    install = 1,
+    /// Its rules on the computer are taken out; its hosts stay.
+    disable = 2,
+    /// Installed and disabled there, it is enabled again: the staged parts are added again.
+    enable = 3,
+};
+
+/// An extension's change of one computer's policy. An install or an enable adds what the core
+/// staged for it (`State.extension_staging`); a disable takes out the computer's rules whose
+/// extension is `id`. The driver builds the policy it asks for from the state, with this change
+/// in.
+pub const ExtensionChange = struct {
+    computer: ids.ComputerId,
+    id: api.ExtensionId,
+    /// The digest of the manifest installed or enabled; of the row's, for a disable.
+    digest: [32]u8,
+    action: ExtensionAction,
+};
+
 pub const Effect = union(enum(u8)) {
     setup_computer: SetupComputer = 1,
     start_computer: StartComputer = 2,
@@ -109,6 +132,7 @@ pub const Effect = union(enum(u8)) {
     unread_host: Policy(api.HostChange) = 21,
     change_rules: Policy(api.RulesChange) = 22,
     answer_ask: AnswerAsk = 23,
+    apply_extension: Policy(ExtensionChange) = 24,
 };
 
 /// An effect under way, and the operation it belongs to.

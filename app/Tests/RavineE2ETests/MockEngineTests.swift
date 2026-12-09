@@ -978,6 +978,30 @@ final class GatedFollowClient: RavineClientProtocol, @unchecked Sendable {
             computer: computer, from: from, to: to, format: format, includeRecord: includeRecord, includeDiffs: includeDiffs,
             destPath: destPath)
     }
+    func networkAddToolRule(
+        computer: UInt64, id: String, action: RuleAction, host: String, tool: ToolMatch, reason: String
+    ) throws(RavineError) -> RavineAcceptedResult {
+        try inner.networkAddToolRule(computer: computer, id: id, action: action, host: host, tool: tool, reason: reason)
+    }
+    func extensionsList() throws(RavineError) -> ExtensionList { try inner.extensionsList() }
+    func extensionsInspect(id: String, computer: UInt64?) throws(RavineError) -> ExtensionInspect {
+        try inner.extensionsInspect(id: id, computer: computer)
+    }
+    func extensionsImport(manifest: Data) throws(RavineError) -> ExtensionImportResult { try inner.extensionsImport(manifest: manifest) }
+    func extensionsInstall(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult {
+        try inner.extensionsInstall(computer: computer, id: id, shownDigest: shownDigest)
+    }
+    func extensionsEnable(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult {
+        try inner.extensionsEnable(computer: computer, id: id, shownDigest: shownDigest)
+    }
+    func extensionsDisable(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult {
+        try inner.extensionsDisable(computer: computer, id: id)
+    }
+    func extensionsRemove(id: String) throws(RavineError) -> RavineAcceptedResult { try inner.extensionsRemove(id: id) }
+    func panelsList(where screen: PanelWhere?) throws(RavineError) -> PanelList { try inner.panelsList(where: screen) }
+    func panelsShow(computer: UInt64, extension: String, panel: String) throws(RavineError) -> PanelView {
+        try inner.panelsShow(computer: computer, extension: `extension`, panel: panel)
+    }
 }
 
 /// The text of `text` after `from` and up to the next `to`.

@@ -7,7 +7,8 @@
 //!   the map writes;
 //! - a block or an item of a reply, of Anthropic's Messages or OpenAI's Responses, whose type is
 //!   written twice or is no string: its kind is unclear, and it is told as a call of a kind no one
-//!   knows rather than hidden, or taken by its last or its joined value.
+//!   knows rather than hidden, or taken by its last or its joined value; and so is one whose type
+//!   is longer than the 64 bytes kept, while a long type kept whole that names no call is none.
 
 const std = @import("std");
 const facts = @import("../facts.zig");
@@ -211,6 +212,63 @@ test "a Responses item whose type is written twice or is no string is a call of 
         \\tool_call_end 0
         \\tool_call index=1 runs=unknown kind= id=call_2 name=shell
         \\tool_call_end 1
+        \\
+    , stream);
+}
+
+test "an Anthropic block whose type is longer than is kept is a call of a kind no one knows, and a long type that is no call is still none" {
+    const long_type = "a_block_type_longer_than_sixty_four_bytes_that_ends_as_no_call_known_tool_use";
+    comptime std.debug.assert(long_type.len > 64);
+    const whole = try readMessages(.anthropic_messages, .reply, &.{
+        "{\"content\":[{\"type\":\"" ++ long_type ++ "\",\"id\":\"toolu_4\",\"name\":\"x\"},{\"type\":\"text_editor_code_execution_tool_result\",\"tool_use_id\":\"srvtoolu_1\",\"content\":{}}],\"stop_reason\":\"end_turn\"}",
+    });
+    defer gpa.free(whole);
+    try testing.expectEqualStrings(
+        \\tool_call index=0 runs=unknown kind= id=toolu_4 name=x
+        \\tool_call_end 0
+        \\stop=end_turn
+        \\
+    , whole);
+    const stream = try readMessages(.anthropic_messages, .reply, &.{
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"" ++ long_type ++ "\",\"id\":\"toolu_5\",\"name\":\"y\"}}",
+        \\{"type":"content_block_stop","index":0}
+        ,
+        \\{"type":"content_block_start","index":1,"content_block":{"type":"text_editor_code_execution_tool_result","tool_use_id":"srvtoolu_1","content":{}}}
+        ,
+        \\{"type":"content_block_stop","index":1}
+        ,
+    });
+    defer gpa.free(stream);
+    try testing.expectEqualStrings(
+        \\tool_call index=0 runs=unknown kind= id=toolu_5 name=y
+        \\tool_call_end 0
+        \\
+    , stream);
+}
+
+test "a Responses item whose type is longer than is kept is a call of a kind no one knows, and a root output beside an event's item never writes the item's type" {
+    const long_type = "an_output_item_type_longer_than_sixty_four_bytes_that_no_reader_knows_call";
+    comptime std.debug.assert(long_type.len > 64);
+    const whole = try readMessages(.openai_responses, .reply, &.{
+        "{\"output\":[{\"type\":\"" ++ long_type ++ "\",\"call_id\":\"call_7\",\"name\":\"z\"},{\"type\":\"code_interpreter_call_output_of_forty_bytes\",\"id\":\"o_1\"}],\"status\":\"completed\"}",
+    });
+    defer gpa.free(whole);
+    try testing.expectEqualStrings(
+        \\tool_call index=0 runs=unknown kind= id=call_7 name=z
+        \\tool_call_end 0
+        \\stop=completed
+        \\
+    , whole);
+    // The event's item is a function call; a root `output` read before the event's type does
+    // not make its type unclear.
+    const stream = try readMessages(.openai_responses, .reply, &.{
+        \\{"output":[{"type":"message","content":[]}],"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_8","name":"shell"}}
+        ,
+    });
+    defer gpa.free(stream);
+    try testing.expectEqualStrings(
+        \\tool_call index=0 runs=program kind=function_call id=call_8 name=shell
+        \\tool_call_end 0
         \\
     , stream);
 }

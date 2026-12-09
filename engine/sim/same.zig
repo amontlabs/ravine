@@ -159,7 +159,7 @@ pub fn rewindState(to: *State, from: *const State) void {
 pub fn project(view: *core.projection.Projection, state: *const State) void {
     view.history = state.history;
     view.seq = state.lastEvent();
-    inline for (.{ "computers", "secrets", "attachments", "links", "ports", "rules" }) |table| {
+    inline for (.{ "computers", "secrets", "attachments", "links", "ports", "rules", "extensions" }) |table| {
         copyTable(&@field(view, table), &@field(state, table));
     }
     // A line still gathered is on no ask yet.

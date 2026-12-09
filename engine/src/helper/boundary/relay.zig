@@ -523,8 +523,17 @@ pub const Shared = struct {
         const version = self.holds.version;
         var esc_buf: [300]u8 = undefined;
         var path_buf: [600]u8 = undefined;
-        self.record.write("\"kind\":\"held\",\"host\":\"{s}\",\"port\":{d},\"method\":\"{s}\",\"path\":\"{s}\",\"body_sha256\":\"{x}\",\"fingerprint\":\"{x}\",\"rule_version\":{d}", .{
-            rec.esc(&esc_buf, fp.host()), fp.port, fp.method(), rec.esc(&path_buf, fp.path()), fp.body, fp.key, version,
+        // The rule that holds it, when one does, and the tool a tool rule holds it for.
+        var by_buf: [200 + 2 * rules.tool_kind_max * 6]u8 = undefined;
+        var tool_buf: [rules.tool_kind_max * 6]u8 = undefined;
+        const by: []const u8 = if (fp.heldRule().len == 0)
+            ""
+        else if (fp.by_tool)
+            std.fmt.bufPrint(&by_buf, ",\"rule\":\"{s}\",\"tool\":\"{s}\"", .{ fp.heldRule(), rec.esc(&tool_buf, fp.heldTool()) }) catch ""
+        else
+            std.fmt.bufPrint(&by_buf, ",\"rule\":\"{s}\"", .{fp.heldRule()}) catch "";
+        self.record.write("\"kind\":\"held\",\"host\":\"{s}\",\"port\":{d},\"method\":\"{s}\",\"path\":\"{s}\",\"body_sha256\":\"{x}\",\"fingerprint\":\"{x}\",\"rule_version\":{d}{s}", .{
+            rec.esc(&esc_buf, fp.host()), fp.port, fp.method(), rec.esc(&path_buf, fp.path()), fp.body, fp.key, version, by,
         });
         if (self.hold_events) |e| e.held(e.ctx, fp, version, copies);
     }
@@ -548,7 +557,15 @@ pub const Shared = struct {
         const facts: rules.Facts = if (fp.read) .{ .host = fp.host(), .method = fp.method(), .path = fp.rulePath() orelse return .hold } else .{ .host = fp.host() };
         const got = self.policies.registry.verdict(facts, false, &rule_text);
         const a = got.v.action orelse return null;
-        return switch (a) {
+        // A model call the tool rules decide is decided by the stricter of the two verdicts: a
+        // request that goes on by its host may still be held or denied by its tools.
+        const strictest = if (fp.tools_ruled) blk: {
+            var buf: [model.tools_max]rules.Tool = undefined;
+            var tool_text: policy.RuleText = undefined;
+            const t = self.policies.registry.toolVerdict(fp.host(), fp.ruledTools(&buf), fp.tools_overflow, &tool_text);
+            break :blk if (t.v.action.rank() > a.rank()) t.v.action else a;
+        } else a;
+        return switch (strictest) {
             .allow => .allow,
             .hold => .hold,
             .deny => .deny,
@@ -1800,13 +1817,18 @@ const HostFrames = struct {
         f.control_len = 0;
     }
 
-    fn flush(f: *HostFrames, client: *net.Stream, idle_ms: i32) net.Error!void {
+    /// Sends the program what may go now, and hands the same bytes to `tap`: a reply's reading
+    /// map reads its messages as the program receives them, every value of a secret in them
+    /// replaced (`reading-maps-and-provider-extensions`).
+    fn flush(f: *HostFrames, client: *net.Stream, idle_ms: i32, tap: ?*Tap) net.Error!void {
         if (f.r) |r| {
             const ready = r.ready();
             if (ready.len == 0) return;
+            if (tap) |t| t.bytes(ready);
             try client.writeAll(ready, idle_ms);
             r.consume(ready.len);
         } else if (f.plain_out.items.len > 0) {
+            if (tap) |t| t.bytes(f.plain_out.items);
             try client.writeAll(f.plain_out.items, idle_ms);
             f.plain_out.clearRetainingCapacity();
         }
@@ -1831,13 +1853,12 @@ fn tunnelFrames(client: *net.Stream, upstream: *net.Stream, up: ?*Tap, down: ?*T
         } else {
             const n = upstream.read(&buf, idle_ms) catch break;
             if (n == 0) break;
-            if (down) |t| t.bytes(buf[0..n]);
             frames.feed(buf[0..n]) catch |err| return err;
-            frames.flush(client, idle_ms) catch break;
+            frames.flush(client, idle_ms, down) catch break;
         }
     }
     if (frames.r) |r| r.finish();
-    bestEffort(frames.flush(client, idle_ms));
+    bestEffort(frames.flush(client, idle_ms, down));
     return null;
 }
 
@@ -2055,6 +2076,57 @@ const ToBody = struct {
     }
 };
 
+/// Gives a reply's decoded content to its parser only once every value of a secret in it is
+/// replaced, as the program receives it: a reading map never reads a value a host sent back
+/// (`reading-maps-and-provider-extensions`). With no search, nothing is read. Content the
+/// search cannot hold is not read, and the parser says the reply was not read whole.
+const RedactedBody = struct {
+    r: ?*redact.Redactor,
+    body: *model.MaybeReader,
+    failed: bool = false,
+
+    /// The most content handed to the search at once: what it holds back of a value that may
+    /// continue, and this, always fit what it keeps.
+    const piece_max = read_max / 2;
+
+    fn of(r: ?*redact.Redactor, body: *model.MaybeReader) RedactedBody {
+        if (r) |x| x.reset();
+        return .{ .r = r, .body = body };
+    }
+
+    pub fn plain(t: *RedactedBody, bytes: []const u8) void {
+        const r = t.r orelse return;
+        if (t.failed or t.body.reader == null) return;
+        var rest = bytes;
+        while (rest.len > 0) {
+            const n = @min(rest.len, piece_max);
+            r.content(rest[0..n]) catch |err| switch (err) {
+                error.HeldTooMuch => {
+                    t.failed = true;
+                    t.body.not_given += 1;
+                    return;
+                },
+            };
+            rest = rest[n..];
+            t.give(r);
+        }
+    }
+
+    /// The end of the content: what the search held back goes too.
+    fn finish(t: *RedactedBody) void {
+        const r = t.r orelse return;
+        if (t.failed or t.body.reader == null) return;
+        r.finish();
+        t.give(r);
+    }
+
+    fn give(t: *RedactedBody, r: *redact.Redactor) void {
+        const ready = r.ready();
+        t.body.plain(ready);
+        r.consume(ready.len);
+    }
+};
+
 /// Gives decoded bytes of a request to the search for placeholders and to the parser.
 const RequestTee = struct {
     detector: ?*redact.Detector,
@@ -2081,6 +2153,9 @@ const Exchange = struct {
     requests: u64 = 0,
     host_set: ?*const HostSet,
     redactor: ?redact.Redactor = null,
+    /// The search a reply's decoded content passes before its reading map reads it, so that the
+    /// map reads what the program receives (`reading-maps-and-provider-extensions`).
+    reader_redactor: ?redact.Redactor = null,
     detector: ?redact.Detector = null,
     request_body: model.MaybeReader = .{},
     reply_body: model.MaybeReader = .{},
@@ -2107,6 +2182,10 @@ const Exchange = struct {
         self.* = .{ .conn = conn, .gpa = gpa, .cbuf = cbuf, .ubuf = ubuf, .out = out, .scratch = scratch, .dscratch = dscratch, .host_set = applied.setFor(conn.host), .applied = applied, .secrets = applied.cfg.secrets };
         errdefer if (self.redactor) |*red| red.deinit(gpa);
         if (self.host_set) |hs| self.redactor = try redact.Redactor.init(gpa, &hs.set, read_max);
+        errdefer if (self.reader_redactor) |*red| red.deinit(gpa);
+        if (self.host_set) |hs| if (conn.shared.decoders != null) {
+            self.reader_redactor = try redact.Redactor.init(gpa, &hs.set, read_max);
+        };
         if (applied.placeholders) |*set| self.detector = try redact.Detector.init(gpa, set);
         return self;
     }
@@ -2114,6 +2193,7 @@ const Exchange = struct {
     fn destroy(self: *Exchange) void {
         const gpa = self.gpa;
         if (self.redactor) |*r| r.deinit(gpa);
+        if (self.reader_redactor) |*r| r.deinit(gpa);
         if (self.detector) |*d| d.deinit(gpa);
         // These held requests with the real values in them.
         std.crypto.secureZero(u8, self.out);
@@ -2133,6 +2213,12 @@ const Exchange = struct {
     /// Whether the connection's host is a model host: one the policy names so, or one the
     /// decoders read calls to. Asked only on a host the policy allows and marks read: it never
     /// makes a host reachable or read (`explicit-hosts-and-reading`).
+    /// The search a reply's content passes before its reading map reads it, when the host gets
+    /// a secret and a decoder may read it.
+    fn readerRedactor(self: *Exchange) ?*redact.Redactor {
+        return if (self.reader_redactor) |*r| r else null;
+    }
+
     fn isModelHost(self: *Exchange) bool {
         if (config.Config.inList(self.applied.cfg.model_hosts, self.conn.host)) return true;
         const d = self.conn.shared.decoders orelse return false;
@@ -2218,9 +2304,10 @@ const Exchange = struct {
                     // Nobody listens: nothing comes back (`program-gives-up-first`).
                     .closed => return error.Closed,
                     .rule => {
-                        var rule_text: policy.RuleText = undefined;
-                        const now = self.conn.registry().verdict(facts, false, &rule_text);
-                        self.refuseRequest(route, self.whyOf(now.rule, rule_text.reasonText()));
+                        var http_text: policy.RuleText = undefined;
+                        var tool_text: policy.RuleText = undefined;
+                        const now = self.decidedNow(fp, facts, &http_text, &tool_text);
+                        self.refuseNow(&now, route);
                     },
                     .you => self.refuseRequest(route, .{ .you_denied = self.conn.host }),
                     .other_copy => self.refuseRequest(route, .other_copy),
@@ -2247,19 +2334,105 @@ const Exchange = struct {
     /// is told why (`DenyAlwaysWins`).
     fn deniedNow(self: *Exchange, fp: *const hold.Fingerprint, yes: ?hold.Yes, route: ?model.Route, method: []const u8, at: DeniedAt) ?u64 {
         const facts: rules.Facts = .{ .host = self.conn.host, .method = method, .path = fp.rulePath() };
-        var rule_text: policy.RuleText = undefined;
-        const now = self.conn.registry().verdict(facts, false, &rule_text);
-        const denied = if (self.actionOf(now.v)) |a| a.denies() else true;
-        if (!denied) return now.version;
+        var http_text: policy.RuleText = undefined;
+        var tool_text: policy.RuleText = undefined;
+        const now = self.decidedNow(fp, facts, &http_text, &tool_text);
+        if (!now.denied()) return now.version;
         if (yes) |y| _ = self.conn.shared.holds.spend(y) catch |err| switch (err) {
             error.Full, error.LogFailed => false,
         };
-        switch (at) {
-            .release => self.note("\"hold-ended\",\"how\":\"rule\",\"fingerprint\":\"{x}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ fp.key, now.rule, now.version }),
-            .forward => self.note("\"request-refused\",\"why\":\"denied-by-rule\",\"fingerprint\":\"{x}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ fp.key, now.rule, now.version }),
+        if (now.byTools()) |t| {
+            var kind_buf: [rules.tool_kind_max * 6]u8 = undefined;
+            const kind = rec.esc(&kind_buf, t.kind orelse "");
+            switch (at) {
+                .release => self.note("\"hold-ended\",\"how\":\"rule\",\"fingerprint\":\"{x}\",\"rule\":\"{s}\",\"tool\":\"{s}\",\"rule_version\":{d}", .{ fp.key, t.rule, kind, t.version }),
+                .forward => if (t.rule.len > 0)
+                    self.note("\"request-refused\",\"why\":\"denied-by-rule\",\"fingerprint\":\"{x}\",\"rule\":\"{s}\",\"tool\":\"{s}\",\"rule_version\":{d}", .{ fp.key, t.rule, kind, t.version })
+                else
+                    self.note("\"request-refused\",\"why\":\"tool-the-provider-runs\",\"fingerprint\":\"{x}\",\"rule_version\":{d}", .{ fp.key, t.version }),
+            }
+        } else switch (at) {
+            .release => self.note("\"hold-ended\",\"how\":\"rule\",\"fingerprint\":\"{x}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ fp.key, now.http.rule, now.version }),
+            .forward => self.note("\"request-refused\",\"why\":\"denied-by-rule\",\"fingerprint\":\"{x}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ fp.key, now.http.rule, now.version }),
         }
-        self.refuseRequest(route, self.whyOf(now.rule, rule_text.reasonText()));
+        self.refuseNow(&now, route);
         return null;
+    }
+
+    /// The verdict of the tool rules on a model call's tools, and what names it.
+    const ToolsNow = struct {
+        v: rules.ToolVerdict,
+        version: u64,
+        /// The id of the rule that gave it; empty when none did.
+        rule: []const u8,
+        reason: []const u8,
+        /// The kind of the tool it names; null when the call turns on more tools than are read.
+        kind: ?[]const u8,
+    };
+
+    /// What the rules in force say of a request a hold let go or ended: the verdict on its host,
+    /// method and path, and, on a model call the tool rules decide, the verdict on its tools.
+    const Now = struct {
+        http: struct { action: ?rules.Action, rule: []const u8, reason: []const u8 },
+        version: u64,
+        tools: ?ToolsNow,
+
+        /// Whether either verdict refuses it.
+        fn denied(n: *const Now) bool {
+            if (if (n.http.action) |a| a.denies() else true) return true;
+            const t = n.tools orelse return false;
+            return t.v.action.denies();
+        }
+
+        /// The verdict on its tools, when they alone refuse it.
+        fn byTools(n: *const Now) ?ToolsNow {
+            if (if (n.http.action) |a| a.denies() else true) return null;
+            const t = n.tools orelse return null;
+            return if (t.v.action.denies()) t else null;
+        }
+    };
+
+    /// Decides `fp` again by the rules in force, copying what names the verdicts into `http_text`
+    /// and `tool_text`.
+    fn decidedNow(self: *Exchange, fp: *const hold.Fingerprint, facts: rules.Facts, http_text: *policy.RuleText, tool_text: *policy.RuleText) Now {
+        const got = self.conn.registry().verdict(facts, false, http_text);
+        return .{
+            .http = .{ .action = self.actionOf(got.v), .rule = got.rule, .reason = http_text.reasonText() },
+            .version = got.version,
+            .tools = if (fp.tools_ruled) self.toolsNow(fp.tools[0..fp.tools_len], fp.tools_overflow, tool_text) else null,
+        };
+    }
+
+    /// The verdict of the tool rules in force on a model call that turns on `tools` past the
+    /// boundary, or more than are read.
+    fn toolsNow(self: *Exchange, tools: []const model.DeclaredTool, overflow: bool, text: *policy.RuleText) ToolsNow {
+        var buf: [model.tools_max]rules.Tool = undefined;
+        const got = self.conn.registry().toolVerdict(self.conn.host, model.ruledTools(tools, &buf), overflow, text);
+        return .{
+            .v = got.v,
+            .version = got.version,
+            .rule = got.rule,
+            .reason = text.reasonText(),
+            .kind = if (got.v.tool) |i| tools[i].kind() else null,
+        };
+    }
+
+    /// Refuses a request as `now` says: by the rules on requests when they refuse it, else by the
+    /// tool rules when they do.
+    fn refuseNow(self: *Exchange, now: *const Now, route: ?model.Route) void {
+        if (now.byTools()) |t| return self.refuseTools(route, &t);
+        self.refuseRequest(route, self.whyOf(now.http.rule, now.http.reason));
+    }
+
+    /// Refuses a model call the tool rules deny: by a rule, as a refusal by a rule says it,
+    /// naming the tool; by none, in the words a limited computer always said it in
+    /// (`tools-the-provider-runs`).
+    fn refuseTools(self: *Exchange, route: ?model.Route, t: *const ToolsNow) void {
+        if (t.rule.len == 0) {
+            self.answer("403 Forbidden", "a limited computer's model call turns on no tool the model provider runs");
+            return;
+        }
+        self.refuseRequest(route, .{ .rule = .{ .id = t.rule, .host = self.conn.host, .reason = t.reason, .tool = t.kind orelse "" } });
     }
 
     /// Readies a request let go after its hold to be sent. The host may have closed its side
@@ -2333,6 +2506,28 @@ const Exchange = struct {
         }
         try escaped.redactAll(self.gpa, set, m, &removals, .{ .lines = false });
         f.showMethod(m);
+    }
+
+    /// `kind`, a tool's kind as the request sent it, with every value of a secret of the
+    /// computer in it written `*`, in any form a reply is searched for, in `out`.
+    fn clearKind(self: *Exchange, kind: []const u8, out: *[rules.tool_kind_max]u8) error{OutOfMemory}![]const u8 {
+        const n = @min(kind.len, out.len);
+        @memcpy(out[0..n], kind[0..n]);
+        const set = self.applied.valuesSet() orelse return out[0..n];
+        var removals: redact.Removals = .{};
+        try escaped.redactAll(self.gpa, set, out[0..n], &removals, .{ .lines = false });
+        return out[0..n];
+    }
+
+    /// Marks each tool of `f` whose kind holds a value of a secret of the computer, so that the
+    /// answers log keeps it as a tool whose kind could not be read (`Fingerprint.hideTool`).
+    fn clearTools(self: *Exchange, f: *hold.Fingerprint) error{OutOfMemory}!void {
+        for (f.tools[0..f.tools_len], 0..) |*t, i| {
+            var buf: [rules.tool_kind_max]u8 = undefined;
+            const cleared = try self.clearKind(t.kind(), &buf);
+            defer std.crypto.secureZero(u8, &buf);
+            if (!std.mem.eql(u8, cleared, t.kind())) f.hideTool(i);
+        }
     }
 
     /// Answers the program itself, in place of the host, and ends the connection.
@@ -2418,25 +2613,15 @@ const Exchange = struct {
             self.refuseRequest(route, self.whyOf(ruled.rule, rule_text.reasonText()));
             return false;
         }
-        // What the fingerprint of a held request needs of its head, kept before the head's
-        // bytes make way for its body: its whole target, query included, for the request it
-        // is, and what its ask shows, cleared of secrets.
-        var begun: ?hold.Fingerprint.Begun = null;
-        if (held_by_rule) {
-            var b = hold.Fingerprint.Begun.of(self.conn.host, request.method.of(head), request.target.of(head));
-            self.clearShown(&b.f, request.method.of(head), request.target.of(head)) catch |err| switch (err) {
-                error.OutOfMemory => return error.Cut,
-            };
-            begun = b;
-        }
         var method_copy: [hold.method_max]u8 = undefined;
         const method_len = @min(request.method.of(head).len, method_copy.len);
         @memcpy(method_copy[0..method_len], request.method.of(head)[0..method_len]);
         // A limited computer reaches what its list says and nothing past it
         // (`tools-the-provider-runs`, `foreign-credential-on-a-secret-host`): a request to a model
         // host (one the policy names so or the decoders read calls to), on a matched model route
-        // or not, is read whole before any of it is sent, and refused when it turns on a tool the provider runs, when
-        // it cannot be read, or when it carries a credential that is not this computer's. In
+        // or not, is read whole before any of it is sent, and refused when it cannot be read, or
+        // when it carries a credential that is not this computer's; one that turns on a tool the
+        // provider runs goes on only as the computer's tool rules decide it (`rules.decideTools`). In
         // every mode, a request on a matched model route is held and parsed before it goes on,
         // so an unparseable model request fails closed (`model-calls-in-the-record`, B20h).
         // Other requests on a read host, such as a POST to `api.github.com` with the program's
@@ -2451,6 +2636,18 @@ const Exchange = struct {
             .open, .closed => false,
         };
         const hold_to_parse = hold_whole_host or (route != null and !request.fields.upgrade_websocket);
+        // What the fingerprint of a held request needs of its head, kept before the head's
+        // bytes make way for its body: its whole target, query included, for the request it
+        // is, and what its ask shows, cleared of secrets. A limited computer's model call may be
+        // held by its tools, which are known only once its body is read.
+        var begun: ?hold.Fingerprint.Begun = null;
+        if (held_by_rule or limited_model) {
+            var b = hold.Fingerprint.Begun.of(self.conn.host, request.method.of(head), request.target.of(head));
+            self.clearShown(&b.f, request.method.of(head), request.target.of(head)) catch |err| switch (err) {
+                error.OutOfMemory => return error.Cut,
+            };
+            begun = b;
+        }
         // A credential of the program's own is noted on every host Ravine reads
         // (`foreign-credential-on-a-secret-host`), and refused only on a limited computer's
         // model host.
@@ -2567,10 +2764,13 @@ const Exchange = struct {
         const early_reply = sent_body.early;
         var tools_past = false;
         var call_read = sent_body.read_whole;
+        // What was read of the request: the tools it turns on, for the tool rules.
+        var request_read: ?model.RequestRead = null;
         if (self.request_body.reader) |rd| {
             // What could not be read of the request is said, as it is for a reply, and so are
             // the UTF-16 halves read as U+FFFD: a call shaped to be read differently.
             if (rd.finishRequest()) |read| {
+                request_read = read;
                 if (read.lone_halves > 0) self.note("\"model\",\"side\":\"request\",\"documents\":{d},\"lone_utf16_halves\":{d}", .{ read.documents, read.lone_halves });
                 if (read.tools_past_boundary) {
                     tools_past = true;
@@ -2591,7 +2791,7 @@ const Exchange = struct {
             // A request with no content turns nothing on. One with content goes on only when it
             // was read whole (in both open and limited modes, `model-calls-in-the-record`), and
             // in limited mode turns on no tool the provider runs (`tools-the-provider-runs`).
-            const refused: ?[]const u8 = if (!hold_to_parse or sent_body.content == 0) null else if (!call_read) "model-call-not-read" else if (limited_model and tools_past) "tool-the-provider-runs" else null;
+            const refused: ?[]const u8 = if (!hold_to_parse or sent_body.content == 0) null else if (!call_read) "model-call-not-read" else null;
             if (refused) |why| {
                 self.note("\"request-refused\",\"why\":\"{s}\"", .{why});
                 if (limited_model) {
@@ -2601,9 +2801,49 @@ const Exchange = struct {
                 }
                 return false;
             }
+            // A limited computer's model call that turns on a tool the provider runs goes on
+            // only as its tool rules decide it: a tool no rule allows is refused, and one a rule
+            // holds waits for your answer, as one a rule on requests holds does, on the same ask.
+            var tool_text: policy.RuleText = undefined;
+            const read_tools: ?model.RequestRead = if (limited_model and tools_past and hold_to_parse and sent_body.content != 0) request_read else null;
+            const tools_now: ?ToolsNow = if (read_tools) |*r| self.toolsNow(r.tools(), r.toolsOverflow(), &tool_text) else null;
+            const tools_hold = if (tools_now) |*t| switch (t.v.action) {
+                .deny => {
+                    var kind_buf: [rules.tool_kind_max * 6]u8 = undefined;
+                    if (t.rule.len > 0) {
+                        self.note("\"request-refused\",\"why\":\"denied-by-rule\",\"rule\":\"{s}\",\"tool\":\"{s}\",\"rule_version\":{d}", .{ t.rule, rec.esc(&kind_buf, t.kind orelse ""), t.version });
+                    } else self.note("\"request-refused\",\"why\":\"tool-the-provider-runs\"", .{});
+                    self.refuseTools(route, t);
+                    return false;
+                },
+                .hold => true,
+                .allow => false,
+            } else false;
             // Held for your answer, with the exact body it carries: only this request waits.
-            if (begun) |*b| {
-                const fp = b.finish(hold.bodyHash(held.items));
+            if (held_by_rule or tools_hold) {
+                const b = if (begun) |*x| x else {
+                    self.note("\"request-refused\",\"why\":\"hold-not-written\"", .{});
+                    self.refuseRequest(route, .held_not_answered);
+                    return false;
+                };
+                var fp = b.finish(hold.bodyHash(held.items));
+                // The tool rules decide it again whenever it is: at its release, before it goes
+                // on, and on each new rule version while it waits.
+                if (read_tools) |*r| fp.ruleTools(r.tools(), r.toolsOverflow());
+                // Its ask names the rule that holds it: a tool rule, with the tool, when one does,
+                // its kind cleared of secrets as the target is. The tool rules decide on the
+                // kinds as sent, kept in memory only.
+                fp.heldBy(ruled.rule, null);
+                if (tools_hold) if (tools_now) |*t| {
+                    var shown_buf: [rules.tool_kind_max]u8 = undefined;
+                    const shown = self.clearKind(t.kind orelse "", &shown_buf) catch |err| switch (err) {
+                        error.OutOfMemory => return error.Cut,
+                    };
+                    fp.heldBy(t.rule, shown);
+                };
+                self.clearTools(&fp) catch |err| switch (err) {
+                    error.OutOfMemory => return error.Cut,
+                };
                 const yes = switch (try self.holdRequest(&fp, route, method_copy[0..method_len])) {
                     .stop => return false,
                     .go => |y| y,
@@ -2999,8 +3239,9 @@ const Exchange = struct {
         var to_body: ToBody = .{ .body = reader };
         defer if (reader.reader) |rd| {
             const read = rd.finishReply();
+            const unread = read.unread + reader.not_given;
             reader.release();
-            if (read.unread > 0 or read.lone_halves > 0) self.note("\"model\",\"side\":\"reply\",\"documents\":{d},\"not_read\":{d},\"lone_utf16_halves\":{d}", .{ read.documents, read.unread, read.lone_halves });
+            if (unread > 0 or read.lone_halves > 0) self.note("\"model\",\"side\":\"reply\",\"documents\":{d},\"not_read\":{d},\"lone_utf16_halves\":{d}", .{ read.documents, unread, read.lone_halves });
         };
 
         const hs = self.host_set orelse {
@@ -3063,6 +3304,7 @@ const Exchange = struct {
             try client.writeAll(head, idle_ms);
             const r = if (self.redactor) |*red| red else return self.cut("not-searched");
             r.reset();
+            var red_body: RedactedBody = .of(self.readerRedactor(), reader);
             while (!body.done()) {
                 if (rest.len == 0) {
                     const n = try upstream.read(self.ubuf[0..read_max], idle_ms);
@@ -3077,7 +3319,7 @@ const Exchange = struct {
                 switch (seg.kind) {
                     .content, .trailer => {
                         r.content(bytes) catch return self.cut("held-too-much");
-                        if (isContent(seg.kind)) to_body.plain(bytes);
+                        if (isContent(seg.kind)) red_body.plain(bytes);
                     },
                     .framing => r.framing(bytes) catch return self.cut("held-too-much"),
                     .end => {},
@@ -3090,6 +3332,7 @@ const Exchange = struct {
                 }
             }
             r.finish();
+            red_body.finish();
             try client.writeAll(r.ready(), idle_ms);
             r.consume(r.ready().len);
             self.noteRemovals(&r.removals, "body");
@@ -3114,6 +3357,7 @@ const Exchange = struct {
         try client.writeAll(head, idle_ms);
         var relay = guard.Relay.init(self.gpa, &hs.set, coding, reply_decode_max, held_max) catch return self.cut("out-of-memory");
         defer relay.deinit(self.gpa);
+        var red_body: RedactedBody = .of(self.readerRedactor(), reader);
         // The trailer, and the framing after it: no coding applies to it. Held, and searched
         // whole as a head is, before it goes.
         var tail: std.ArrayList(u8) = .empty;
@@ -3142,7 +3386,7 @@ const Exchange = struct {
                 if (is_trailer or tail.items.len > 0) {
                     tail.appendSlice(self.gpa, rest[0..seg.len]) catch return self.cut("out-of-memory");
                 } else {
-                    relay.take(self.gpa, rest[0..seg.len], isContent(seg.kind), &to_body) catch return self.cut("out-of-memory");
+                    relay.take(self.gpa, rest[0..seg.len], isContent(seg.kind), &red_body) catch return self.cut("out-of-memory");
                 }
                 rest = rest[seg.len..];
             }
@@ -3168,6 +3412,7 @@ const Exchange = struct {
             }
             if (ended) break;
         }
+        red_body.finish();
         if (tail.items.len > 0) {
             var tail_removals: redact.Removals = .{};
             escaped.redactAll(self.gpa, &hs.set, tail.items, &tail_removals, .{ .lines = false }) catch return self.cut("out-of-memory");
@@ -3232,7 +3477,8 @@ const Exchange = struct {
             // Too large to hold decoded: searched as a reply that streams, from the bytes held.
             std.crypto.secureZero(u8, plain_list.items);
             plain_list.clearAndFree(gpa);
-            return self.relayHeldStreaming(response, head, wire, coding, to_body);
+            var red_body: RedactedBody = .of(self.readerRedactor(), to_body.body);
+            return self.relayHeldStreaming(response, head, wire, coding, &red_body);
         };
         if (sink.failed) return self.cut("out-of-memory");
         if (!dec.atEnd()) return self.cut("not-what-its-coding-says");
@@ -3292,13 +3538,14 @@ const Exchange = struct {
 
     /// A reply held whole whose decoded body is too large to hold: the bytes held go through
     /// the streaming guard, which keeps at most 64 KiB of what they decode to.
-    fn relayHeldStreaming(self: *Exchange, response: *const http1.Response, head: []u8, wire: []const u8, coding: decode.Coding, to_body: *ToBody) OneError!bool {
+    fn relayHeldStreaming(self: *Exchange, response: *const http1.Response, head: []u8, wire: []const u8, coding: decode.Coding, to_body: *RedactedBody) OneError!bool {
         const idle_ms = self.idleMs();
         const client = &self.conn.client;
         const hs = self.host_set orelse return self.cut("not-searched");
         var relay = guard.Relay.init(self.gpa, &hs.set, coding, reply_decode_max, held_max) catch return self.cut("out-of-memory");
         defer relay.deinit(self.gpa);
         relay.take(self.gpa, wire, true, to_body) catch return self.cut("out-of-memory");
+        to_body.finish();
         switch (relay.decide(true)) {
             .send => |n| {
                 try client.writeAll(head, idle_ms);
@@ -3336,6 +3583,10 @@ const Exchange = struct {
         defer self.request_body.release();
         if (route) |r| {
             if (shared.decoders) |d| {
+                // The upgrade's own request opened a reader of its body: it is freed before the
+                // messages' readers take its place.
+                self.request_body.release();
+                self.reply_body.release();
                 self.request_body.reader = d.open(r, .request, .messages, self.sink.sink());
                 self.reply_body.reader = d.open(r, .reply, .messages, self.sink.sink());
             }
@@ -3365,9 +3616,8 @@ const Exchange = struct {
         // What already came after the two heads.
         if (self.ulen > head_len) {
             const early = self.ubuf[head_len..self.ulen];
-            if (down_tap) |*t| t.bytes(early);
             frames.feed(early) catch |err| return self.cutFrames(&frames, err);
-            try frames.flush(client, idle_ms);
+            try frames.flush(client, idle_ms, if (down_tap) |*t| t else null);
         }
         self.ulen = 0;
         if (self.clen > 0) {
@@ -3482,7 +3732,31 @@ const FakeDecoders = struct {
         const r: *Reader = @ptrCast(@alignCast(ptr));
         const trimmed = std.mem.trim(u8, r.text.items, " \t\r\n");
         if (trimmed.len == 0 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return error.Unreadable;
-        return .{ .documents = 1, .lone_halves = 0, .tools_past_boundary = std.mem.find(u8, r.text.items, "\"type\":\"web_search") != null };
+        // Each `"type":"web_..."` is a tool the provider runs, and `"type":"unclear"` one whose
+        // kind could not be read.
+        var read: model.RequestRead = .{ .documents = 1, .lone_halves = 0, .tools_past_boundary = false };
+        const marker = "\"type\":\"";
+        var at: usize = 0;
+        while (std.mem.findPos(u8, r.text.items, at, marker)) |i| {
+            const start = i + marker.len;
+            const end = std.mem.findScalarPos(u8, r.text.items, start, '"') orelse break;
+            at = end;
+            const kind = r.text.items[start..end];
+            const tool: model.DeclaredTool = if (std.mem.eql(u8, kind, "unclear"))
+                .of(.unknown, "")
+            else if (std.mem.startsWith(u8, kind, "web_"))
+                .of(.provider, kind)
+            else
+                continue;
+            read.tools_past_boundary = true;
+            if (read.declared_tools_len == model.tools_max) {
+                read.declared_tools_overflow = true;
+                continue;
+            }
+            read.declared_tools[read.declared_tools_len] = tool;
+            read.declared_tools_len += 1;
+        }
+        return read;
     }
     fn finishReply(_: *anyopaque) model.ReplyRead {
         return .{ .documents = 0, .unread = 0, .lone_halves = 0 };
@@ -4001,6 +4275,10 @@ test "a held request ends at Ravine's limit, saying it was held and not answered
 const HeldSeen = struct {
     path_buf: [hold.path_shown_max]u8 = undefined,
     path_len: usize = 0,
+    rule_buf: [rules.id_max]u8 = undefined,
+    rule_len: usize = 0,
+    tool_buf: [rules.tool_kind_max]u8 = undefined,
+    tool_len: usize = 0,
     fn events(self: *HeldSeen) Shared.HoldEvents {
         return .{ .ctx = self, .held = held, .spent = spent, .ended = ended };
     }
@@ -4008,6 +4286,10 @@ const HeldSeen = struct {
         const self: *HeldSeen = @ptrCast(@alignCast(ctx));
         self.path_len = fp.path().len;
         @memcpy(self.path_buf[0..self.path_len], fp.path());
+        self.rule_len = fp.heldRule().len;
+        @memcpy(self.rule_buf[0..self.rule_len], fp.heldRule());
+        self.tool_len = fp.heldTool().len;
+        @memcpy(self.tool_buf[0..self.tool_len], fp.heldTool());
     }
     fn spent(_: *anyopaque, _: hold.Key, _: u32) void {}
     fn ended(_: *anyopaque, _: hold.Key, _: hold.Ended) void {}
@@ -4015,6 +4297,337 @@ const HeldSeen = struct {
 
 fn chargeTo(comptime target: []const u8) []const u8 {
     return std.fmt.comptimePrint("POST " ++ target ++ " HTTP/1.1\r\nHost: api.example.com\r\nx-api-key: PH-k-0123456789abcdef\r\nContent-Length: {d}\r\n\r\n", .{charge_body.len}) ++ charge_body;
+}
+
+fn toolPolicy(comptime epoch: []const u8, comptime rules_json: []const u8) []const u8 {
+    return "{\"computer\":\"c1\",\"epoch\":" ++ epoch ++ ",\"mode\":\"limited\",\"allow\":[\"api.anthropic.com\"],\"read\":[\"api.anthropic.com\"],\"model_hosts\":[\"api.anthropic.com\"],\"roots\":\"r\"," ++
+        "\"subscriptions\":[{\"host\":\"api.anthropic.com\",\"account\":\"42\"}],\"secrets\":[" ++ model_secret ++ "],\"rules\":[" ++ rules_json ++ "]}";
+}
+
+const allow_search_rule = "{\"id\":\"allow-search\",\"action\":\"allow\",\"host\":\"api.anthropic.com\",\"tool\":\"versioned_prefix\",\"tool_kind\":\"web_search_\"}";
+const hold_fetch_rule = "{\"id\":\"hold-fetch\",\"action\":\"hold\",\"host\":\"api.anthropic.com\",\"tool\":\"versioned_prefix\",\"tool_kind\":\"web_fetch_\",\"reason\":\"Let Anthropic fetch pages?\"}";
+const deny_fetch_rule = "{\"id\":\"deny-fetch\",\"action\":\"deny\",\"host\":\"api.anthropic.com\",\"tool\":\"versioned_prefix\",\"tool_kind\":\"web_fetch_\"}";
+const fetch_body = "{\"model\":\"m\",\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"s\"},{\"type\":\"web_fetch_20250910\",\"name\":\"f\"}],\"messages\":[]}";
+const call_with_fetch = modelCall(fetch_body);
+
+test "a limited computer's model call goes on when tool rules allow every tool it turns on, and a deny tool rule refuses it naming the rule and the tool" {
+    const h = try Harness.create(toolPolicy("1", allow_search_rule ++ "," ++ deny_fetch_rule), FakeDecoders.decoders());
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    {
+        // Allowed by the rule that names the tool: sent, the value swapped in.
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        const got = try t.once(call_with_tool, &hb, &pb);
+        try testing.expect(std.mem.find(u8, got.host, "x-api-key: VAL-ant-0123456789abc") != null);
+        try testing.expect(std.mem.endsWith(u8, got.program, "ok"));
+    }
+    {
+        // Denied by a tool rule: in the provider's format, naming the rule and the tool.
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        const got = try t.once(call_with_fetch, &hb, &pb);
+        try testing.expectEqual(@as(usize, 0), got.host.len);
+        try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 400 "));
+        try testing.expect(std.mem.find(u8, got.program, "denied by a rule of this computer (deny-fetch): the tool web_fetch_20250910 that the provider at api.anthropic.com runs") != null);
+    }
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"denied-by-rule\",\"rule\":\"deny-fetch\",\"tool\":\"web_fetch_20250910\",\"rule_version\":1") != null);
+    const call_unclear = modelCall("{\"model\":\"m\",\"tools\":[{\"type\":\"web_search_20250305\"},{\"type\":\"unclear\"}],\"messages\":[]}");
+    {
+        // A tool whose kind could not be read may be the one a deny rule names: denied by it.
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        const got = try t.once(call_unclear, &hb, &pb);
+        try testing.expectEqual(@as(usize, 0), got.host.len);
+        try testing.expect(std.mem.find(u8, got.program, "(deny-fetch): a tool the provider at api.anthropic.com runs, whose kind could not be read") != null);
+    }
+    try testing.expect(std.mem.find(u8, try h.lines(), "VAL-ant") == null);
+    // It meets no allow: with the allow alone, refused as no rule allows it, in the words a
+    // limited computer always used.
+    const a = try Harness.create(toolPolicy("1", allow_search_rule), FakeDecoders.decoders());
+    defer a.destroy();
+    const t = try TestConn.open(a, "api.anthropic.com");
+    defer t.close();
+    const got = try t.once(call_unclear, &hb, &pb);
+    try testing.expectEqual(@as(usize, 0), got.host.len);
+    try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 403 "));
+    try testing.expect(std.mem.find(u8, got.program, "a limited computer's model call turns on no tool the model provider runs") != null);
+    try testing.expect(std.mem.find(u8, try a.lines(), "\"why\":\"tool-the-provider-runs\"") != null);
+}
+
+test "a model call a tool rule holds waits for your yes on an ask naming the rule and the tool, and a new rule version that leaves it held does not let it go" {
+    const h = try Harness.create(toolPolicy("1", allow_search_rule ++ "," ++ hold_fetch_rule), FakeDecoders.decoders());
+    defer h.destroy();
+    var seen: HeldSeen = .{};
+    h.shared.hold_events = seen.events();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.anthropic.com");
+    defer t.close();
+    try t.program.write(call_with_fetch);
+    try waitParked(h, 1);
+    const lines = try h.lines();
+    try testing.expect(std.mem.find(u8, lines, "\"kind\":\"held\",\"host\":\"api.anthropic.com\",\"port\":0,\"method\":\"POST\",\"path\":\"/v1/messages\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "\"rule_version\":1,\"rule\":\"hold-fetch\",\"tool\":\"web_fetch_20250910\"") != null);
+    try testing.expectEqualStrings("hold-fetch", seen.rule_buf[0..seen.rule_len]);
+    try testing.expectEqualStrings("web_fetch_20250910", seen.tool_buf[0..seen.tool_len]);
+    // A newer rule version whose rules on requests let the host through, and whose tool rules
+    // still hold the tool, leaves it held.
+    try h.apply(toolPolicy("2", allow_search_rule ++ "," ++ hold_fetch_rule), 2000);
+    try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().parked);
+    const key = hold.Fingerprint.ofRequest("api.anthropic.com", "POST", "/v1/messages", hold.bodyHash(fetch_body)).key;
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 2 });
+    const at_host = try t.host.message(&hb);
+    try testing.expect(std.mem.endsWith(u8, at_host, fetch_body));
+    try testing.expect(std.mem.find(u8, at_host, "x-api-key: VAL-ant-0123456789abc") != null);
+    try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    try testing.expect(std.mem.endsWith(u8, try t.program.message(&pb), "ok"));
+    try testing.expect(h.shared.holds.spentYes(key, 1));
+}
+
+test "a held tool whose kind carries a value of a secret shows it cleared on the ask and the record, and the answers log keeps no byte of it" {
+    const h = try Harness.create(toolPolicy("1", allow_search_rule ++ "," ++ hold_fetch_rule), FakeDecoders.decoders());
+    defer h.destroy();
+    var seen: HeldSeen = .{};
+    h.shared.hold_events = seen.events();
+    var rnd: [6]u8 = undefined;
+    net.entropy(&rnd);
+    var dir_buf: [128]u8 = undefined;
+    const dir = try std.mem.printSentinel(&dir_buf, "/tmp/ravine-relay-tool-{x}", .{rnd}, 0);
+    if (std.c.mkdir(dir.ptr, 0o700) != 0) return error.MkdirFailed;
+    var log_buf: [192]u8 = undefined;
+    const log_path = try std.mem.printSentinel(&log_buf, "{s}/{s}", .{ dir, hold.log_name }, 0);
+    defer {
+        _ = std.c.unlink(log_path.ptr);
+        _ = std.c.rmdir(dir.ptr);
+    }
+    try h.shared.useHoldLog(dir);
+    const value = "VAL-ant-0123456789abc";
+    const body = "{\"model\":\"m\",\"tools\":[{\"type\":\"web_fetch_" ++ value ++ "\",\"name\":\"f\"}],\"messages\":[]}";
+    var pb: [4096]u8 = undefined;
+    {
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        try t.program.write(modelCall(body));
+        try waitParked(h, 1);
+        // Held by the rule that names the tool: its ask shows the kind with the value cleared.
+        const shown = seen.tool_buf[0..seen.tool_len];
+        try testing.expectEqualStrings("hold-fetch", seen.rule_buf[0..seen.rule_len]);
+        try testing.expect(std.mem.startsWith(u8, shown, "web_fetch_"));
+        try testing.expect(std.mem.find(u8, shown, "VAL-ant") == null);
+        h.shared.holds.endAll();
+        _ = try t.program.message(&pb);
+    }
+    // A yes given once the hold ended is written down with the tools, and keeps no byte of the
+    // value, as it is or in hex.
+    const key = hold.Fingerprint.ofRequest("api.anthropic.com", "POST", "/v1/messages", hold.bodyHash(body)).key;
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
+    var file_buf: [8192]u8 = undefined;
+    const fd = std.c.open(log_path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return error.OpenFailed;
+    defer _ = std.c.close(fd);
+    const got = std.c.read(fd, &file_buf, file_buf.len);
+    if (got < 0) return error.ReadFailed;
+    const file = file_buf[0..@intCast(got)];
+    try testing.expect(std.mem.find(u8, file, " T") != null);
+    var hex_buf: [64]u8 = undefined;
+    const hex = std.fmt.bufPrint(&hex_buf, "{x}", .{value}) catch unreachable;
+    try testing.expect(std.mem.find(u8, file, value) == null);
+    try testing.expect(std.mem.find(u8, file, hex) == null);
+    try testing.expect(std.mem.find(u8, try h.lines(), "VAL-ant") == null);
+}
+
+test "a deny tool rule put in force while a model call is held wins over your yes, and so does taking away the rule that held it" {
+    // The deny added: it ends the hold, naming the rule and the tool.
+    {
+        const h = try Harness.create(toolPolicy("1", allow_search_rule ++ "," ++ hold_fetch_rule), FakeDecoders.decoders());
+        defer h.destroy();
+        var pb: [4096]u8 = undefined;
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        try t.program.write(call_with_fetch);
+        try waitParked(h, 1);
+        try h.apply(toolPolicy("2", allow_search_rule ++ "," ++ hold_fetch_rule ++ "," ++ deny_fetch_rule), 2000);
+        const got = try t.program.message(&pb);
+        try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 400 "));
+        try testing.expect(std.mem.find(u8, got, "(deny-fetch): the tool web_fetch_20250910") != null);
+        try testing.expect(try t.host.ended());
+    }
+    // The hold rule taken away: no rule allows the tool any more, and a yes given then is used up.
+    {
+        const h = try Harness.create(toolPolicy("1", allow_search_rule ++ "," ++ hold_fetch_rule), FakeDecoders.decoders());
+        defer h.destroy();
+        var pb: [4096]u8 = undefined;
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        try t.program.write(call_with_fetch);
+        try waitParked(h, 1);
+        try h.apply(toolPolicy("2", allow_search_rule), 2000);
+        const got = try t.program.message(&pb);
+        try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 403 "));
+        try testing.expect(std.mem.find(u8, got, "a limited computer's model call turns on no tool the model provider runs") != null);
+        try testing.expect(try t.host.ended());
+    }
+}
+
+test "a model call held by both a rule on its path and a tool rule waits on one ask, which names the tool rule, and one yes lets it go once" {
+    const hold_messages = "{\"id\":\"hold-messages\",\"action\":\"hold\",\"host\":\"api.anthropic.com\",\"path_prefix\":\"/v1/messages\"}";
+    const h = try Harness.create(toolPolicy("1", allow_search_rule ++ "," ++ hold_fetch_rule ++ "," ++ hold_messages), FakeDecoders.decoders());
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.anthropic.com");
+    defer t.close();
+    try t.program.write(call_with_fetch);
+    try waitParked(h, 1);
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"rule\":\"hold-fetch\",\"tool\":\"web_fetch_20250910\"") != null);
+    const key = hold.Fingerprint.ofRequest("api.anthropic.com", "POST", "/v1/messages", hold.bodyHash(fetch_body)).key;
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expect(std.mem.endsWith(u8, try t.host.message(&hb), fetch_body));
+    try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    try testing.expect(std.mem.endsWith(u8, try t.program.message(&pb), "ok"));
+    // Held by the rule on its path alone, a call whose tools are allowed names that rule.
+    try t.program.write(call_with_tool);
+    try waitParked(h, 1);
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"rule_version\":1,\"rule\":\"hold-messages\"}") != null);
+    h.shared.holds.endAll();
+}
+
+/// Decoders that keep every byte each side's reader is handed, and write it to the record as a
+/// line, to show what a reading map sees (`reading-maps-and-provider-extensions`, check 2).
+const SeenDecoders = struct {
+    var request_seen: std.ArrayList(u8) = .empty;
+    var reply_seen: std.ArrayList(u8) = .empty;
+
+    const Reader = struct { side: model.Side, sink: model.Sink };
+
+    fn reset() void {
+        request_seen.deinit(testing.allocator);
+        reply_seen.deinit(testing.allocator);
+        request_seen = .empty;
+        reply_seen = .empty;
+    }
+    fn route(_: *anyopaque, path: []const u8) ?model.Route {
+        if (std.mem.startsWith(u8, path, "/v1/messages")) return .{ .format = 1, .name = "anthropic-messages" };
+        return null;
+    }
+    fn open(_: *anyopaque, _: model.Route, side: model.Side, _: model.Framing, sink: model.Sink) ?model.Reader {
+        const r = testing.allocator.create(Reader) catch return null;
+        r.* = .{ .side = side, .sink = sink };
+        return .{ .ptr = r, .vtable = &reader_vtable };
+    }
+    fn accountOf(_: *anyopaque, _: []const u8, _: []const u8) ?[]const u8 {
+        return null;
+    }
+    fn plain(ptr: *anyopaque, bytes: []const u8) void {
+        const r: *Reader = @ptrCast(@alignCast(ptr));
+        const seen = switch (r.side) {
+            .request => &request_seen,
+            .reply => &reply_seen,
+        };
+        seen.appendSlice(testing.allocator, bytes) catch return;
+        // What a map read is written to the record, as a map's facts are.
+        r.sink.line(r.sink.ctx, r.side, bytes[0..@min(bytes.len, model.line_max)]);
+    }
+    fn endDocument(_: *anyopaque) void {}
+    fn finishRequest(_: *anyopaque) model.Unreadable!model.RequestRead {
+        return .{ .documents = 1, .lone_halves = 0, .tools_past_boundary = false };
+    }
+    fn finishReply(_: *anyopaque) model.ReplyRead {
+        return .{ .documents = 1, .unread = 0, .lone_halves = 0 };
+    }
+    fn release(ptr: *anyopaque) void {
+        const r: *Reader = @ptrCast(@alignCast(ptr));
+        testing.allocator.destroy(r);
+    }
+    const reader_vtable: model.Reader.VTable = .{ .plain = plain, .endDocument = endDocument, .finishRequest = finishRequest, .finishReply = finishReply, .release = release };
+    fn isModelHost(_: *anyopaque, _: []const u8) bool {
+        return false;
+    }
+    const vtable: model.Decoders.VTable = .{ .route = route, .open = open, .accountOf = accountOf, .isModelHost = isModelHost };
+    var unused: u8 = 0;
+    fn decoders() model.Decoders {
+        return .{ .ptr = &unused, .vtable = &vtable };
+    }
+};
+
+test "a request's reading map sees its placeholders, never the value swapped in, and a reply's only what the program receives once an echoed value is replaced" {
+    SeenDecoders.reset();
+    defer SeenDecoders.reset();
+    const h = try Harness.create(modelPolicy("open"), SeenDecoders.decoders());
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const request_body = "{\"model\":\"m\",\"note\":\"PH-ant-0123456789abcd\",\"messages\":[]}";
+    // The value echoed as it is, JSON-escaped, and split across a chunk's end.
+    const replies = [_][]const u8{
+        std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{reply_echo.len}) ++ reply_echo,
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n" ++
+            "10\r\ndata: {\"a\":\"VAL-\r\n" ++ "23\r\nant-0123456789abc\",\"b\":\"VAL\\u002dan\r\n" ++ "18\r\nt\\u002d0123456789abc\"}\n\n\r\n" ++ "0\r\n\r\n",
+    };
+    for (replies) |reply| {
+        SeenDecoders.reset();
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        try t.program.write(modelCall(request_body));
+        const at_host = try t.host.message(&hb);
+        // The host gets the value in the head, and the body as the program wrote it.
+        try testing.expect(std.mem.find(u8, at_host, "x-api-key: VAL-ant-0123456789abc") != null);
+        try testing.expect(std.mem.endsWith(u8, at_host, request_body));
+        try t.host.write(reply);
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(testing.allocator);
+        while (true) {
+            const n = try t.program.readSome(&pb);
+            if (n == 0) break;
+            try got.appendSlice(testing.allocator, pb[0..n]);
+        }
+        try testing.expect(std.mem.find(u8, got.items, "VAL") == null);
+        try testing.expect(std.mem.find(u8, SeenDecoders.request_seen.items, "PH-ant-0123456789abcd") != null);
+        try testing.expect(std.mem.find(u8, SeenDecoders.request_seen.items, "VAL") == null);
+        try testing.expect(SeenDecoders.reply_seen.items.len > 0);
+        try testing.expect(std.mem.find(u8, SeenDecoders.reply_seen.items, "VAL") == null);
+    }
+    // Every line written passes the record's search: no value, in any form.
+    try testing.expect(std.mem.find(u8, try h.lines(), "VAL") == null);
+}
+
+const reply_echo = "{\"echo\":\"VAL-ant-0123456789abc\",\"escaped\":\"VAL\\u002dant\\u002d0123456789abc\"}";
+
+test "a WebSocket reply's reading map sees a message only once a value echoed in it is replaced" {
+    SeenDecoders.reset();
+    defer SeenDecoders.reset();
+    const key = "dGhlIHNhbXBsZSBub25jZQ==";
+    const accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+    const h = try Harness.create(modelPolicy("open"), SeenDecoders.decoders());
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.anthropic.com");
+    defer t.close();
+    try t.program.write("GET /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nx-api-key: PH-ant-0123456789abcd\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    _ = try t.host.message(&hb);
+    try t.host.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " ++ accept ++ "\r\n\r\n");
+    try testing.expect(std.mem.startsWith(u8, try t.program.message(&pb), "HTTP/1.1 101 "));
+    var frame: std.ArrayList(u8) = .empty;
+    defer frame.deinit(testing.allocator);
+    try ws.writeFrame(&frame, testing.allocator, .text, true, false, null, reply_echo);
+    try t.host.write(frame.items);
+    _ = c.shutdown(t.host.fd, c.SHUT.WR);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    while (true) {
+        const n = try t.program.readSome(&pb);
+        if (n == 0) break;
+        try got.appendSlice(testing.allocator, pb[0..n]);
+    }
+    try testing.expect(std.mem.find(u8, got.items, "echo") != null);
+    try testing.expect(std.mem.find(u8, got.items, "VAL") == null);
+    try testing.expect(std.mem.find(u8, SeenDecoders.reply_seen.items, "echo") != null);
+    try testing.expect(std.mem.find(u8, SeenDecoders.reply_seen.items, "VAL") == null);
+    try testing.expect(std.mem.find(u8, try h.lines(), "VAL") == null);
 }
 
 test "a held request's fingerprint covers its query: a yes for ?id=1 never lets ?id=2 go, and its ask shows no value" {
@@ -5747,4 +6360,22 @@ test "slow upstream reply header succeeds within response_header_ms even when it
     try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     const got = try t.program.message(&pb);
     try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nok"));
+}
+
+test "a reply's content the search cannot hold is not read, and is said not read" {
+    const value = "0123456789abcdefghijklmnopqrstuvwxyz";
+    const mask_: [value.len]u8 = @splat('-');
+    const secrets = [_]match.SecretIn{.{ .value = value, .mask = &mask_ }};
+    var set = try redact.Set.init(testing.allocator, &secrets, .{ .mode = .runs });
+    defer set.deinit(testing.allocator);
+    // A search that holds less than one piece the body hands it.
+    var r = try redact.Redactor.init(testing.allocator, &set, 64);
+    defer r.deinit(testing.allocator);
+    var reader: model.MaybeReader = .{ .reader = FakeDecoders.open(undefined, .{ .format = 1, .name = "messages" }, .request, .json, undefined) orelse return error.OutOfMemory };
+    defer reader.release();
+    var body: RedactedBody = .of(&r, &reader);
+    const content: [RedactedBody.piece_max]u8 = @splat('a');
+    body.plain(&content);
+    body.finish();
+    try testing.expectEqual(@as(u64, 1), reader.not_given);
 }

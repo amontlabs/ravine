@@ -237,9 +237,27 @@ public final class LiveRavineClient: RavineClientProtocol {
     }
 
     public func networkAddRule(computer: UInt64, rule: Rule) throws(RavineError) -> RavineAcceptedResult {
-        try mutate { h, out in
+        if rule.isToolRule {
+            // A tool rule names no method and no path: one that does is not sent with them lost.
+            guard rule.method.isEmpty, rule.path.isEmpty else {
+                throw .failed(.invalidArgument, message: "a tool rule names no method or path")
+            }
+            return try networkAddToolRule(
+                computer: computer, id: rule.id, action: rule.action, host: rule.host, tool: rule.tool, reason: rule.reason)
+        }
+        return try mutate { h, out in
             withRavineStrs([rule.id, rule.host, rule.method, rule.path, rule.reason]) { s in
                 ravine_network_add_rule(h, computer, s[0], rule.action.rawCode, s[1], s[2], s[3], s[4], out)
+            }
+        }
+    }
+
+    public func networkAddToolRule(
+        computer: UInt64, id: String, action: RuleAction, host: String, tool: ToolMatch, reason: String
+    ) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { h, out in
+            withRavineStrs([id, host, tool.kind, reason]) { s in
+                ravine_network_add_tool_rule(h, computer, s[0], action.rawCode, s[1], tool.rawCode, s[2], s[3], out)
             }
         }
     }
@@ -459,6 +477,74 @@ public final class LiveRavineClient: RavineClientProtocol {
         try export(destPath) { h, dest, out in
             ravine_receipts_export_between(h, computer, from, to, format.rawCode, includeRecord, includeDiffs, dest, out)
         }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // extensions
+    // -----------------------------------------------------------------------------------------
+
+    public func extensionsList() throws(RavineError) -> ExtensionList {
+        try RavineJSON.decodeText(ExtensionList.self, from: read { ravine_extensions_list($0, $1) })
+    }
+
+    public func extensionsInspect(id: String, computer: UInt64?) throws(RavineError) -> ExtensionInspect {
+        try ExtensionInspect.decode(read { h, out in
+            withRavineStr(id) { ravine_extensions_inspect(h, $0, computer ?? 0, out) }
+        })
+    }
+
+    public func extensionsImport(manifest: Data) throws(RavineError) -> ExtensionImportResult {
+        let data: Data
+        do {
+            data = try read { h, out in
+                manifest.withUnsafeBytes { raw in
+                    // Never NULL, even for no bytes, which the engine refuses as text that is not JSON.
+                    withUnsafePointer(to: CChar(0)) { none in
+                        let ptr = raw.baseAddress?.assumingMemoryBound(to: CChar.self) ?? none
+                        return ravine_extensions_import(h, RavineStr(ptr: ptr, len: raw.count), out)
+                    }
+                }
+            }
+        } catch {
+            if let refusal = ExtensionImportRefusal.of(error) { return .refused(refusal) }
+            throw error
+        }
+        let imported = try RavineJSON.decode(ExtensionImported.self, from: data)
+        return .imported(id: imported.id, digest: imported.digest)
+    }
+
+    public func extensionsInstall(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { h, out in
+            withRavineStrs([id, shownDigest]) { s in ravine_extensions_install(h, computer, s[0], s[1], out) }
+        }
+    }
+
+    public func extensionsEnable(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { h, out in
+            withRavineStrs([id, shownDigest]) { s in ravine_extensions_enable(h, computer, s[0], s[1], out) }
+        }
+    }
+
+    public func extensionsDisable(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { h, out in withRavineStr(id) { ravine_extensions_disable(h, computer, $0, out) } }
+    }
+
+    public func extensionsRemove(id: String) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { h, out in withRavineStr(id) { ravine_extensions_remove(h, $0, out) } }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // panels
+    // -----------------------------------------------------------------------------------------
+
+    public func panelsList(where screen: PanelWhere?) throws(RavineError) -> PanelList {
+        try RavineJSON.decodeText(PanelList.self, from: read { ravine_panels_list($0, screen?.rawCode ?? 0, $1) })
+    }
+
+    public func panelsShow(computer: UInt64, extension: String, panel: String) throws(RavineError) -> PanelView {
+        try RavineJSON.decodeText(PanelView.self, from: read { h, out in
+            withRavineStrs([`extension`, panel]) { s in ravine_panels_show(h, computer, s[0], s[1], out) }
+        })
     }
 
     /// An export, to `destPath` or, when it is nil, back as text. The library reads a path of no
