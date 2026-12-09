@@ -94,7 +94,7 @@ const modules = [_]Mod{
     .{ .name = "test_driver_contract", .root = "test/driver_contract_test.zig", .imports = &.{ "engine", "io", "drivers", "helper_daemon", "storage", "signin" }, .step = "test-driver-contract", .about = "Parametric contract matrix over every API call, effect, and MockDriver vs HelperDriver parity" },
     .{ .name = "acceptance_harness", .root = "test/acceptance/harness.zig", .imports = &.{"io"}, .tiny = false, .step = "test-acceptance-harness", .about = "Scenario clause tracker, contrast non-vacuity checks, and executed-checks JSONL manifest writer" },
     // Real-VM acceptance runner: compiled by `zig build test` and run by `zig build acceptance`; holds no `test` blocks.
-    .{ .name = "acceptance", .root = "test/acceptance/acceptance_runner.zig", .imports = &.{ "io", "acceptance_harness" }, .tested = false },
+    .{ .name = "acceptance", .root = "test/acceptance/acceptance_runner.zig", .imports = &.{ "io", "acceptance_harness", "helper_runner" }, .tested = false },
     .{ .name = "e2e_engine", .root = "test/e2e_engine.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "loop", "client", "support" }, .step = "test-e2e-engine", .about = "The test-only E2E engine harness: its command line, its commands and its lifecycle" },
     // What reads of a large record cost the engine: a program that measures, and holds no test.
     .{ .name = "bench", .root = "test/read_bench.zig", .imports = &suite_imports, .tested = false },

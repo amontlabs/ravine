@@ -15,6 +15,7 @@ const prep = @import("prep.zig");
 const serve = @import("serve.zig");
 const signin_mod = @import("managed_signin.zig");
 const ring_map = @import("ring_map.zig");
+const artifacts = @import("artifacts.zig");
 
 const c = std.c;
 const sys = io.sys;
@@ -518,6 +519,8 @@ const Running = struct {
         var b: sys.PathBuf = undefined;
         self.ssh = try control.Listener.open(try sys.pathZ(&b, "{s}/ssh.sock", .{w.dir()}));
         errdefer self.ssh.close();
+        // Started, with its sockets open: each is one the registry names.
+        try expectRegistered(w.data(), computer_id);
         self.thread = try std.Thread.spawn(.{}, runIt, .{self});
         self.done = false;
     }
@@ -550,12 +553,17 @@ const Running = struct {
         self.done = true;
         if (!self.joined) self.thread.join();
         self.ssh.close();
+        var data_buf: sys.PathBuf = undefined;
+        const data = try sys.pathZ(&data_buf, "{s}", .{self.r.opts.data});
+        const computer = self.r.opts.computer;
         self.r.deinit();
         const closed = self.lib.close();
         try testing.expectEqual(managed.Ended.stopped, self.ended);
         try closed;
         try testing.expectEqual(@as(usize, 0), Fake.live());
         try testing.expectEqual(@as(u32, 0), Fake.bad_frees);
+        // Stopped: what it left in the data directory is what the registry names.
+        try expectRegistered(data, computer);
     }
 
     /// Deferred by every test that starts a runner: when the test failed before it stopped the
@@ -575,6 +583,19 @@ const Running = struct {
         };
     }
 };
+
+/// Every file, directory and socket under `data` is one `artifacts.registry` names; the first
+/// that is not fails the test with its path.
+fn expectRegistered(data: [:0]const u8, computer: u64) !void {
+    var o: artifacts.Offender = .{};
+    artifacts.scanDataDir(gpa, &artifacts.registry, data, computer, &o) catch |err| switch (err) {
+        error.UnregisteredArtifact => {
+            try testing.expectEqualStrings("", o.path());
+            return err;
+        },
+        error.MissingComputerFolder, error.ReadFailed, error.NameTooLong, error.OutOfMemory => return err,
+    };
+}
 
 fn client(r: *managed.Runner) !*control.Client {
     const cl = try gpa.create(control.Client);
@@ -875,7 +896,7 @@ test "a checkpoint keeps the disk as it was, and a fork of it gets that disk, sc
     try expectErr(.failed, try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
 
     var dest_buf: sys.PathBuf = undefined;
-    const dest = try sys.pathZ(&dest_buf, "{s}/computers/c-fork", .{w.data()});
+    const dest = try sys.pathZ(&dest_buf, "{s}/computers/c-00000000000f0e01", .{w.data()});
     try expectOk(try ask(run.r, .{ .fork = .{ .target_id = 1, .dest_dir = dest } }));
     var fork_disk_buf: sys.PathBuf = undefined;
     const fork_disk = try sys.pathZ(&fork_disk_buf, "{s}/disk.raw", .{dest});
@@ -895,7 +916,7 @@ test "a checkpoint keeps the disk as it was, and a fork of it gets that disk, sc
     try expectErr(.refused, try ask(run.r, .{ .fork = .{ .target_id = 1, .dest_dir = dest } }));
     // A checkpoint that was never taken forks nothing.
     var dest2_buf: sys.PathBuf = undefined;
-    const dest2 = try sys.pathZ(&dest2_buf, "{s}/computers/c-fork2", .{w.data()});
+    const dest2 = try sys.pathZ(&dest2_buf, "{s}/computers/c-00000000000f0e02", .{w.data()});
     try expectErr(.refused, try ask(run.r, .{ .fork = .{ .target_id = 7, .dest_dir = dest2 } }));
     // The folder it made for the fork is gone with it.
     try testing.expectError(error.NotFound, sys.stat(dest2));

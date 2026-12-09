@@ -13,6 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const io = @import("io");
 const harness = @import("acceptance_harness");
+const artifacts = @import("helper_runner").artifacts;
 
 const sys = io.sys;
 
@@ -390,6 +391,20 @@ fn hasDeniedRecordLine(record_jsonl: []const u8, host_or_addr: []const u8) bool 
         }
     }
     return false;
+}
+
+/// Fails unless every file, directory and socket the helper and its driver keep in `data_dir` is
+/// one `artifacts.registry` names, printing the first that is not.
+fn expectRegistered(gpa: std.mem.Allocator, data_dir: [:0]const u8, computer: u64, when: []const u8) !void {
+    var o: artifacts.Offender = .{};
+    artifacts.scanDataDir(gpa, &artifacts.registry, data_dir, computer, &o) catch |err| {
+        switch (err) {
+            error.UnregisteredArtifact => std.debug.print("acceptance: {s}: {s} is in the data directory, and no artifact of engine/src/helper/runner/artifacts.zig names it\n", .{ when, o.path() }),
+            error.MissingComputerFolder, error.ReadFailed, error.NameTooLong, error.OutOfMemory => std.debug.print("acceptance: {s}: the data directory could not be checked: {t}\n", .{ when, err }),
+        }
+        return err;
+    };
+    std.debug.print("acceptance: [ok] {s}: every helper artifact in the data directory is registered\n", .{when});
 }
 
 fn checkBinary(buf: *sys.PathBuf, bin_dir: []const u8, name: []const u8) ![:0]const u8 {
@@ -863,6 +878,16 @@ fn runRealVmScenarios(gpa: std.mem.Allocator, tio: std.Io) !void {
     try run2.verify();
     try run2.appendToEnvManifest();
     std.debug.print("acceptance: PASS {s}\n", .{scenario_hostile_name});
+
+    // What the real helper and its driver wrote is what the artifact registry names, while the
+    // computer runs with its sockets open and once it is stopped (`feature-contracts-and-scenarios`).
+    try expectRegistered(gpa, data_dir, 1, "running");
+    {
+        var r = try runRavineOk(gpa, tio, ravine_bin, data_dir, &.{ "computers", "stop", "1", "--json" }, null);
+        r.deinit(gpa);
+    }
+    try waitForComputerState(gpa, tio, ravine_bin, data_dir, "1", "stopped", 30_000);
+    try expectRegistered(gpa, data_dir, 1, "stopped");
 }
 
 pub fn main(init: std.process.Init) !void {
