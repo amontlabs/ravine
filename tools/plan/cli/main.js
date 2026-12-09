@@ -3,7 +3,7 @@
 
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { checkChange, checkEngineFiles, checkFiles, formatProblem } from '../check/index.js';
+import { checkChange, checkEngineFiles, checkFiles, checkProtocolQuarantine, formatProblem } from '../check/index.js';
 import { entryStatus, hasSets, replacedBy, waitingFor } from '../model/status.js';
 import { BYS } from '../model/names.js';
 import { PlanError, parsePlan } from '../read/index.js';
@@ -378,8 +378,11 @@ function check(ctx, argv) {
   if (positional.length) throw new UsageError('usage: plan check [--strict-contracts]');
   const root = findRoot(ctx.cwd);
   const files = planFiles(root);
-  const { errors, notes } = checkFiles(files, { exists: existsIn(root), strictContracts: flags.has('strict-contracts') });
+  const exists = existsIn(root);
+  const { errors, notes } = checkFiles(files, { exists, strictContracts: flags.has('strict-contracts') });
   errors.push(...checkEngineFiles(engineFiles(root)));
+  // The quarantine names features of this repository's plan, which holds the engine.
+  if (exists('engine/build.zig')) errors.push(...checkProtocolQuarantine(files));
   const base = baseFiles(root);
   if (base) {
     const ownerRuledBefore = ownerRuledIn(root, base.ref);

@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PROTOCOL_MODEL_QUARANTINE, checkChange, checkEngineFiles, checkFiles, formatProblem, ruledKeysDiffer } from '../check/index.js';
+import { PROTOCOL_MODEL_QUARANTINE, checkChange, checkEngineFiles, checkFiles, checkProtocolQuarantine, formatProblem, ruledKeysDiffer } from '../check/index.js';
+import { fileURLToPath } from 'node:url';
+import { planFiles } from '../cli/repo.js';
 import { basePlan, filesOf } from './helpers.js';
 
 /** The sample plan with one change: `edit` gets a deep copy and returns nothing or the files. */
@@ -817,6 +819,29 @@ test('protocol-model-before-code-v2: the quarantine holds only engine-program-an
   assert.deepEqual(errorsOf(quarantined('# Engine\n\n## Protocol model\n\nNone.\n')), [
     'plan/engine/features/engine-program-and-clients.md -: "engine-program-and-clients" has its ## Protocol model section and is still quarantined',
   ]);
+});
+
+test('protocol-model-before-code-v2: a quarantined id that is no started or built feature expires', () => {
+  const quarantine = new Set(['start-computer']);
+  const feature = (f) => f['engine/features/start-computer.json'];
+  const problemsOf = (files) => checkProtocolQuarantine(filesOf(files), quarantine).map(formatProblem);
+  const expired = [
+    'tools/plan/check/index.js: PROTOCOL_MODEL_QUARANTINE: "start-computer" is quarantined and is no feature whose build started or ended. Fix: remove "start-computer" from PROTOCOL_MODEL_QUARANTINE',
+  ];
+  for (const key of ['started', 'built']) assert.deepEqual(problemsOf(variant((f) => { feature(f)[key] = '2026-11-20'; })), []);
+  // Never started, renamed, deleted, or a decision of that id: the row holds nothing back.
+  assert.deepEqual(problemsOf(variant(() => {})), expired);
+  assert.deepEqual(problemsOf(variant((f) => {
+    f['engine/features/boot-computer.json'] = { ...feature(f), built: '2026-11-20' };
+    delete f['engine/features/start-computer.json'];
+  })), expired);
+  assert.deepEqual(problemsOf(variant((f) => { delete f['engine/features/start-computer.json']; })), expired);
+  assert.deepEqual(problemsOf(variant((f) => {
+    f['engine/decisions/start-computer.json'] = { ...feature(f), built: '2026-11-20' };
+    delete f['engine/features/start-computer.json'];
+  })), expired);
+  // The repository's own quarantine names features its plan holds as started or built.
+  assert.deepEqual(checkProtocolQuarantine(planFiles(fileURLToPath(new URL('../../..', import.meta.url)))), []);
 });
 
 test('protocol-model-before-code-v2: no .tla or .cfg file under engine/', () => {

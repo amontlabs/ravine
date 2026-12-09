@@ -3,6 +3,7 @@
 //   checkFiles(files, { exists })  rules 1 to 10, on a tree of files: { errors, notes }
 //   checkChange(files, baseFiles)  rule 11, against the merged plan: { errors }
 //   checkEngineFiles(paths)         no TLA+ model file under engine/: Problem[]
+//   checkProtocolQuarantine(files)  every quarantined id is a started or built feature: Problem[]
 //
 // A problem, error or note, is { file, field, message, fix }. `field` is `-` for the whole file.
 
@@ -70,6 +71,33 @@ export function checkEngineFiles(paths) {
     message: 'a TLA+ model file under engine/',
     fix: 'move the passing .tla and .cfg into a new dated folder under research/ and delete it from engine/',
   }));
+}
+
+/**
+ * protocol-model-before-code-v2: every id of PROTOCOL_MODEL_QUARANTINE names a feature of the plan
+ * whose build started or ended. A row whose feature was renamed, deleted or never started holds
+ * nothing back, so it fails until it is removed and the set only shrinks. It reads the repository's
+ * own plan, which holds the quarantined features; a plan made for a test holds none of them.
+ * @param {Map<string, string>} files the files of `plan/`, by path relative to it
+ * @param {Set<string>} [quarantine] the quarantined ids
+ * @returns {Problem[]}
+ */
+export function checkProtocolQuarantine(files, quarantine = PROTOCOL_MODEL_QUARANTINE) {
+  const entries = entriesOf(files);
+  /** @type {Problem[]} */
+  const problems = [];
+  for (const id of [...quarantine].sort()) {
+    const entry = entries.get(id);
+    const isFeature = entry !== undefined && /(?:^|\/)features\//.test(entry.file);
+    if (isFeature && (Object.hasOwn(entry.value, 'started') || Object.hasOwn(entry.value, 'built'))) continue;
+    problems.push({
+      file: 'tools/plan/check/index.js',
+      field: 'PROTOCOL_MODEL_QUARANTINE',
+      message: `"${id}" is quarantined and is no feature whose build started or ended`,
+      fix: `remove "${id}" from PROTOCOL_MODEL_QUARANTINE`,
+    });
+  }
+  return problems;
 }
 
 /** The canonical form of a JSON file of the plan, by its path relative to `plan/`. */
