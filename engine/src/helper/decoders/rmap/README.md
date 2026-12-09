@@ -76,7 +76,9 @@ The kinds of register:
 | `bits` | 64 bits, one for each call under way. |
 
 A `slot` is how a map reads a field that decides what a request may do, such as the `type` of a
-tool. `{"type":"custom","type":"web_search_20250305"}` makes the slot `unclear`, and a slot in any
+tool, or whether a block of a reply is a call, such as the `type` of Anthropic's content block or of
+an item of OpenAI's Responses: a reply's block whose type is unclear is told as a call of a kind no
+one knows rather than hidden. `{"type":"custom","type":"web_search_20250305"}` makes the slot `unclear`, and a slot in any
 state but `one` matches no string, in a condition or in a table, so only the `else` arm of a table
 holds for it, which must say `unknown`. Three rules keep a map from letting a duplicate key, a
 number in place of a string or a cut text pass as a known kind:

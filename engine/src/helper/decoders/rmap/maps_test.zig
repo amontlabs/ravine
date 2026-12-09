@@ -1,7 +1,13 @@
-//! What the shipped reading map of OpenAI's Responses writes of the WebSocket messages that steer a
-//! response under way (`response.steer`, answered by `response.steer.accepted` or
-//! `response.steer.failed`). `parity_test.zig` shows the hand-written decoder the map replaced read
-//! them the same; these tests say what the map writes.
+//! What the shipped reading maps write where the hand-written decoders they replaced said nothing
+//! or too little:
+//!
+//! - the WebSocket messages of OpenAI's Responses that steer a response under way
+//!   (`response.steer`, answered by `response.steer.accepted` or `response.steer.failed`).
+//!   `parity_test.zig` shows the decoder the map replaced read them the same; these tests say what
+//!   the map writes;
+//! - a block or an item of a reply, of Anthropic's Messages or OpenAI's Responses, whose type is
+//!   written twice or is no string: its kind is unclear, and it is told as a call of a kind no one
+//!   knows rather than hidden, or taken by its last or its joined value.
 
 const std = @import("std");
 const facts = @import("../facts.zig");
@@ -31,6 +37,7 @@ fn readMessages(format: facts.Format, side: facts.Side, docs: []const []const u8
         b.endDocument();
     }
     b.finish();
+    reading.close();
     try testing.expect(!reading.failed);
     return reading.out.toOwnedSlice(gpa);
 }
@@ -136,4 +143,74 @@ test "the answers to a steer are no outcome of the response, which is read as be
         \\tokens.total=7
         \\
     , got);
+}
+
+test "an Anthropic block that opens a call with its type written twice, in either order, is a call of a kind no one knows" {
+    for ([_][]const u8{ "\"type\":\"tool_use\",\"type\":\"text\"", "\"type\":\"text\",\"type\":\"tool_use\"" }) |types| {
+        var start: std.ArrayList(u8) = .empty;
+        defer start.deinit(gpa);
+        try start.print(gpa, "{{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{{s},\"id\":\"toolu_1\",\"name\":\"bash\",\"input\":{{}}}}}}", .{types});
+        const got = try readMessages(.anthropic_messages, .reply, &.{
+            start.items,
+            \\{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"rm\"}"}}
+            ,
+            \\{"type":"content_block_stop","index":0}
+            ,
+        });
+        defer gpa.free(got);
+        try testing.expectEqualStrings(
+            \\twice=type
+            \\tool_call index=0 runs=unknown kind= id=toolu_1 name=bash
+            \\tool_input 0:{"command":"rm"}
+            \\tool_call_end 0
+            \\
+        , got);
+    }
+}
+
+test "an Anthropic block of a reply read whole, its type twice or no string, is a call of a kind no one knows" {
+    const got = try readMessages(.anthropic_messages, .reply, &.{
+        \\{"content":[{"type":"tool_use","type":"text","id":"toolu_2","name":"bash"},{"type":7,"id":"toolu_3","name":"bash"},{"type":"text","text":"hi"}],"stop_reason":"tool_use"}
+        ,
+    });
+    defer gpa.free(got);
+    try testing.expectEqualStrings(
+        \\twice=type
+        \\tool_call index=0 runs=unknown kind= id=toolu_2 name=bash
+        \\tool_call_end 0
+        \\tool_call index=1 runs=unknown kind= id=toolu_3 name=bash
+        \\tool_call_end 1
+        \\stop=tool_use
+        \\
+    , got);
+}
+
+test "a Responses item whose type is written twice or is no string is a call of a kind no one knows" {
+    const whole = try readMessages(.openai_responses, .reply, &.{
+        \\{"output":[{"type":"function_call","type":"message","call_id":"call_1","name":"shell"},{"type":"message","content":[]}],"status":"completed"}
+        ,
+    });
+    defer gpa.free(whole);
+    try testing.expectEqualStrings(
+        \\tool_call index=0 runs=unknown kind= id=call_1 name=shell
+        \\tool_call_end 0
+        \\stop=completed
+        \\
+    , whole);
+    const stream = try readMessages(.openai_responses, .reply, &.{
+        \\{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","type":"message","call_id":"call_1","name":"shell"}}
+        ,
+        \\{"type":"response.output_item.done","output_index":1,"item":{"type":7,"call_id":"call_2","name":"shell"}}
+        ,
+        \\{"type":"response.output_item.done","output_index":2,"item":{"type":"message","content":[]}}
+        ,
+    });
+    defer gpa.free(stream);
+    try testing.expectEqualStrings(
+        \\tool_call index=0 runs=unknown kind= id=call_1 name=shell
+        \\tool_call_end 0
+        \\tool_call index=1 runs=unknown kind= id=call_2 name=shell
+        \\tool_call_end 1
+        \\
+    , stream);
 }

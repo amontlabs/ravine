@@ -128,7 +128,9 @@ reply {
 
   doc text event 64
   doc index output_index
-  doc text kind 40
+  # The item's type is a slot: written twice or as no string, it is unclear, and the item is told
+  # as a call of a kind no one knows rather than hidden.
+  doc slot kind 40
   doc text item_id 128
   doc text call_id 128
   doc text name 128
@@ -172,12 +174,12 @@ reply {
     do tell
     capture
   }
-  on end ^output if item and object and kind ends "_call" {
+  on end ^output if item and object and (kind ends "_call" or kind unclear) {
     set i = output_index or at_root(1) or 0
     do tell
     fact tool_call_end i
   }
-  on string ^(item|output).type if item { add kind piece }
+  on string begin number bool null ^(item|output).type { take kind }
   on string ^(item|output).id if item { add item_id piece }
   on string ^(item|output).call_id if item { add call_id piece }
   on string ^(item|output).name if item { add name piece }
@@ -240,7 +242,7 @@ reply {
 
   on document end {
     # An item closed by its event: the call is told if its input did not tell it already.
-    if done and kind ends "_call" {
+    if done and (kind ends "_call" or kind unclear) {
       set i = output_index or 0
       do tell
       fact tool_call_end i
