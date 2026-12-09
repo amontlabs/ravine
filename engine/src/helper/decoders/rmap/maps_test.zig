@@ -21,18 +21,18 @@ fn readMessages(format: facts.Format, side: facts.Side, docs: []const []const u8
     var which: usize = 0;
     var diag: compiler.Diag = .{};
     try set.load(&which, &diag);
-    var log: lockstep.Log = .{ .gpa = gpa };
-    errdefer log.deinit();
+    var reading: lockstep.Log = .{ .gpa = gpa };
+    errdefer reading.deinit();
     const b = try gpa.create(body.Body(lockstep.Log));
     defer gpa.destroy(b);
-    try b.init(set.of(format), side, .messages, &log);
+    try b.init(set.of(format), side, .messages, &reading);
     for (docs) |doc| {
         b.plain(doc);
         b.endDocument();
     }
     b.finish();
-    try testing.expect(!log.failed);
-    return log.out.toOwnedSlice(gpa);
+    try testing.expect(!reading.failed);
+    return reading.out.toOwnedSlice(gpa);
 }
 
 test "a response.steer message is read as the program's account, with no count of tools" {
