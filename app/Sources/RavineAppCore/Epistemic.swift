@@ -84,7 +84,9 @@ public enum EpistemicClassifier {
         case .gap, .diskGap, .silence: return .gap
         case .report: return .report
         case .event, .modelCall, .toolCall, .fileChange, .hostReached, .control,
-             .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed:
+             .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
+             .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
+             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket, .network:
             return .fact
         // A kind this build does not know, such as the agent's summary of itself an older record
         // holds or a kind written after this build, is never shown as a fact.

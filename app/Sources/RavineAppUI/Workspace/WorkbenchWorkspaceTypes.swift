@@ -55,7 +55,9 @@ enum RecordKindFilter: String, CaseIterable, Hashable, Identifiable, Sendable {
         case .hostReached: return .hostReached
         case .report: return .report
         case .gap, .diskGap, .silence: return .gap
-        case .event, .control, .other, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed: return .control
+        case .event, .control, .other, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
+             .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
+             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket, .network: return .control
         }
     }
 }

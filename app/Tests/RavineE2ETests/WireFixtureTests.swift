@@ -41,62 +41,108 @@ enum WireFixture {
 
     static var writing: Bool { ProcessInfo.processInfo.environment["RAVINE_WRITE_FIXTURES"] == "1" }
 
-    /// Every path of an object's key in `value`, an array's elements all under `[]`: the fields
-    /// an answer has, whatever their values.
-    static func keyPaths(_ value: Any, _ prefix: String = "", into paths: inout Set<String>) {
+    /// The JSON type of a value as the wire carries it: `null`, `bool`, `number`, `string`,
+    /// `array` or `object`.
+    static func typeName(_ value: Any) -> String {
+        if value is NSNull { return "null" }
+        if let number = value as? NSNumber { return CFGetTypeID(number) == CFBooleanGetTypeID() ? "bool" : "number" }
+        if value is String { return "string" }
+        if value is [String: Any] { return "object" }
+        if value is [Any] { return "array" }
+        return "unknown"
+    }
+
+    /// The shape of one value: every path in it with the type of what it holds, an array's
+    /// elements all under `[]`.
+    static func shape(_ value: Any, _ path: String = "$", into out: inout Set<String>) {
+        out.insert("\(path): \(typeName(value))")
         if let object = value as? [String: Any] {
-            for (key, child) in object {
-                let path = prefix.isEmpty ? key : "\(prefix).\(key)"
-                paths.insert(path)
-                keyPaths(child, path, into: &paths)
-            }
+            for (key, child) in object { shape(child, "\(path).\(key)", into: &out) }
         } else if let array = value as? [Any] {
-            for child in array { keyPaths(child, prefix + "[]", into: &paths) }
+            for child in array { shape(child, path + "[]", into: &out) }
         }
     }
 
-    /// The fields of a JSON document, or of each line of JSON lines, all together.
-    static func keyPaths(of data: Data, lines: Bool) throws -> Set<String> {
+    static func shapeText(_ value: Any) -> String {
         var paths: Set<String> = []
-        let documents = lines
-            ? String(decoding: data, as: UTF8.self).split(separator: "\n").map { Data($0.utf8) }
-            : [data]
-        for document in documents {
-            keyPaths(try JSONSerialization.jsonObject(with: document, options: [.fragmentsAllowed]), into: &paths)
-        }
-        return paths
+        shape(value, into: &paths)
+        return paths.sorted().joined(separator: ", ")
     }
 
-    /// The fields of every fixture whose name starts with `prefix`, all together.
-    static func committedKeyPaths(_ prefix: String) throws -> Set<String> {
-        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix(prefix) }
-        var paths: Set<String> = []
-        for name in names {
-            paths.formUnion(try keyPaths(of: Data(contentsOf: directory.appendingPathComponent(name)), lines: name.hasSuffix(".jsonl")))
+    /// The records of one answer, each with the name of what it is: a line of the record by what
+    /// it says it is and its kind, an event by its kind, the rest of a follow's answer as its
+    /// envelope, and any other answer as one document.
+    static func records(of data: Data, name: String) throws -> [(key: String, value: Any)] {
+        if name.hasSuffix(".jsonl") {
+            return try String(decoding: data, as: UTF8.self).split(separator: "\n").map { line in
+                let value = try JSONSerialization.jsonObject(with: Data(line.utf8))
+                let object = value as? [String: Any]
+                return ("line \(object?["is"] ?? "?") \(object?["kind"] ?? "?")", value)
+            }
         }
-        return paths
+        let value = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        guard name.hasPrefix("follow_events_"), var envelope = value as? [String: Any],
+              let events = envelope["events"] as? [Any] else { return [("document", value)] }
+        envelope["events"] = [Any]()
+        var out: [(key: String, value: Any)] = [("envelope", envelope)]
+        for event in events {
+            let kind = ((event as? [String: Any])?["event"] as? [String: Any])?["kind"] ?? "?"
+            out.append(("event \(kind)", event))
+        }
+        return out
     }
 
-    /// Writes the answers over their fixtures, or checks that each has the fields of its
-    /// fixture. Follow events are checked together, since how a run splits them into answers
-    /// depends on when the engine's events arrive.
+    /// The schema of answers: for each kind of record, every distinct shape a record of it has.
+    static func schema(_ files: [(name: String, data: Data)]) throws -> [String: Set<String>] {
+        var schema: [String: Set<String>] = [:]
+        for (name, data) in files {
+            for record in try records(of: data, name: name) {
+                schema[record.key, default: []].insert(shapeText(record.value))
+            }
+        }
+        return schema
+    }
+
+    /// The fixtures whose name starts with `prefix`.
+    static func committed(_ prefix: String) throws -> [(name: String, data: Data)] {
+        try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix(prefix) }.sorted()
+            .map { ($0, try Data(contentsOf: directory.appendingPathComponent($0))) }
+    }
+
+    /// Where two schemas differ, kind of record by kind of record.
+    static func schemaDrift(taken: [String: Set<String>], kept: [String: Set<String>]) -> [String] {
+        var drift: [String] = []
+        for key in Set(taken.keys).union(kept.keys).sorted() {
+            let t = taken[key] ?? [], k = kept[key] ?? []
+            for shape in t.subtracting(k).sorted() { drift.append("\(key): the engine answers {\(shape)}") }
+            for shape in k.subtracting(t).sorted() { drift.append("\(key): the fixture holds {\(shape)}") }
+        }
+        return drift
+    }
+
+    /// Writes the answers over their fixtures, or checks that each kind of record in them has the
+    /// fields, and the types of values, of its fixture. Follow events are checked together, since
+    /// how a run splits them into answers depends on when the engine's events arrive; written,
+    /// they replace every follow fixture there was.
     static func settle(_ answers: TakenAnswers, sourceLocation: SourceLocation = #_sourceLocation) throws {
+        var groups: [String: [(name: String, data: Data)]] = [:]
+        for (name, data) in answers.files {
+            groups[name.hasPrefix("follow_events_") ? "follow_events_" : name, default: []].append((name, data))
+        }
         if writing {
+            for stale in try committed("follow_events_") where groups["follow_events_"] != nil {
+                try FileManager.default.removeItem(at: directory.appendingPathComponent(stale.name))
+            }
             for (name, data) in answers.files {
                 try data.write(to: directory.appendingPathComponent(name))
             }
             return
         }
-        var groups: [String: Set<String>] = [:]
-        for (name, data) in answers.files {
-            let group = name.hasPrefix("follow_events_") ? "follow_events_" : name
-            groups[group, default: []].formUnion(try keyPaths(of: data, lines: name.hasSuffix(".jsonl")))
-        }
-        for (group, taken) in groups.sorted(by: { $0.key < $1.key }) {
-            let kept = try committedKeyPaths(group)
+        for (group, files) in groups.sorted(by: { $0.key < $1.key }) {
+            let drift = schemaDrift(taken: try schema(files), kept: try schema(try committed(group)))
             #expect(
-                taken == kept,
-                "\(group): the engine's answer has \(taken.subtracting(kept).sorted()) and not \(kept.subtracting(taken).sorted()); write the fixtures again (WireFixtureTests.swift says how)",
+                drift.isEmpty,
+                "\(group) differs from its fixture: \(drift.joined(separator: "; ")); write the fixtures again (WireFixtureTests.swift says how)",
                 sourceLocation: sourceLocation)
         }
     }
@@ -135,8 +181,10 @@ struct RawCalls {
     }
 
     /// Every batch of events the engine hands out until `done` holds of the events so far, or
-    /// none comes for a second.
-    func follow(until done: ([EventRecord]) -> Bool) throws -> [Data] {
+    /// none comes for a second. Fails when no batch came, or `done` never held.
+    func follow(
+        until done: ([EventRecord]) -> Bool, sourceLocation: SourceLocation = #_sourceLocation
+    ) throws -> [Data] {
         let raw = try client.handle.openRaw()
         var batches: [Data] = []
         var events: [EventRecord] = []
@@ -158,8 +206,12 @@ struct RawCalls {
                 quiet += 1
             }
         }
+        #expect(done(events), "the events awaited never came", sourceLocation: sourceLocation)
+        if batches.isEmpty { throw NoEvents() }
         return batches
     }
+
+    struct NoEvents: Error {}
 }
 
 /// Runs `body` against a fresh engine of `kind` with a client of its own, with no store: the
@@ -188,6 +240,38 @@ func withBareEngine(_ kind: EngineKind, _ body: (EngineProcess, LiveRavineClient
 
 extension RavineE2ETests {
     @Suite struct WireFixtures {
+        /// Planted: a value of another type in one record, or a field one record lost while
+        /// another record of its kind keeps it, is caught, where the fields of every record taken
+        /// together are the same.
+        @Test func plantedChangeOfOneRecordIsCaught() throws {
+            func lines(_ texts: [String]) -> [(name: String, data: Data)] {
+                [("record_query.jsonl", Data(texts.joined(separator: "\n").utf8))]
+            }
+            let kept = lines([
+                #"{"is":"fact","kind":"host_reached","id":7,"way":"closed"}"#,
+                #"{"is":"fact","kind":"host_reached","id":8,"way":"passed"}"#,
+            ])
+            #expect(WireFixture.schemaDrift(taken: try WireFixture.schema(kept), kept: try WireFixture.schema(kept)).isEmpty)
+            let retyped = lines([
+                #"{"is":"fact","kind":"host_reached","id":"7","way":"closed"}"#,
+                #"{"is":"fact","kind":"host_reached","id":8,"way":"passed"}"#,
+            ])
+            #expect(!WireFixture.schemaDrift(taken: try WireFixture.schema(retyped), kept: try WireFixture.schema(kept)).isEmpty)
+            let lost = lines([
+                #"{"is":"fact","kind":"host_reached","id":7}"#,
+                #"{"is":"fact","kind":"host_reached","id":8,"way":"passed"}"#,
+            ])
+            #expect(!WireFixture.schemaDrift(taken: try WireFixture.schema(lost), kept: try WireFixture.schema(kept)).isEmpty)
+            let nulled = lines([
+                #"{"is":"fact","kind":"host_reached","id":7,"way":null}"#,
+                #"{"is":"fact","kind":"host_reached","id":8,"way":"passed"}"#,
+            ])
+            #expect(!WireFixture.schemaDrift(taken: try WireFixture.schema(nulled), kept: try WireFixture.schema(kept)).isEmpty)
+            let flag = lines([#"{"is":"fact","kind":"host_reached","id":7,"way":true}"#])
+            let number = lines([#"{"is":"fact","kind":"host_reached","id":7,"way":1}"#])
+            #expect(!WireFixture.schemaDrift(taken: try WireFixture.schema(flag), kept: try WireFixture.schema(number)).isEmpty)
+        }
+
         /// `ravine-engine`, whose driver fails every effect on a Mac with no helper: its answers
         /// to a computer that cannot be set up, to calls on a computer it does not have, and to
         /// a secret added and deleted.
@@ -264,6 +348,8 @@ extension RavineE2ETests {
             var answers = TakenAnswers()
             try withBareEngine(.mock) { engine, client in
                 let c = RawCalls(client: client)
+                // A follow hands out events only after a snapshot: before one it says to read one.
+                _ = try c.read { ravine_engine_snapshot($0, $1) }
                 let setUp = try withRavineStr("main") { name in
                     try c.mutate { ravine_computers_setup($0, name, NetworkMode.limited.rawCode, $1) }
                 }
@@ -272,17 +358,19 @@ extension RavineE2ETests {
                 let snapshot = try RavineJSON.decode(RavineProjection.self, from: try c.read { ravine_engine_snapshot($0, $1) })
                 let main = try #require(snapshot.computers.first { $0.name == "main" }?.id)
 
-                let lines: [(is: String, kind: String, payload: String, shown: EpistemicKind)] = [
-                    ("fact", "model_call", #"{"request":1,"side":"request","host":"api.anthropic.com","fact":"model_asked=\"claude-sonnet-4\""}"#, .fact),
-                    ("fact", "tool_call", #"{"request":1,"side":"reply","fact":"tool_call index=0 runs=client name=\"bash\""}"#, .fact),
-                    ("fact", "host_reached", #"{"id":7,"host":"api.anthropic.com","way":"closed","bytes_out":400,"bytes_in":900}"#, .fact),
-                    ("fact", "file_change", #"{"path":"/work/a.txt","op":"write"}"#, .fact),
-                    ("fact", "disk_gap", #"{"reason":"ring_full","block":0,"commit":0,"ino":0}"#, .gap),
-                    ("fact", "silence", #"{"detail":"no_probe"}"#, .gap),
-                    ("fact", "gap", #"{"dropped":2}"#, .gap),
-                    ("report", "model_call", #"{"model":"report-says-model","tokens_in":1}"#, .report),
-                    ("report", "disk_gap", #"{"reason":"spoofed"}"#, .report),
-                    ("report", "agent_summary", #"{"text":"I fixed the tests."}"#, .report),
+                let boundary = RecordSource.outside("boundary"), diskTap = RecordSource.outside("disk_tap")
+                let recorder = RecordSource.outside("recorder"), probe = RecordSource.inside("probe")
+                let lines: [(is: String, kind: String, payload: String, shown: EpistemicKind, source: RecordSource)] = [
+                    ("fact", "model_call", #"{"request":1,"side":"request","host":"api.anthropic.com","fact":"model_asked=\"claude-sonnet-4\""}"#, .fact, boundary),
+                    ("fact", "tool_call", #"{"request":1,"side":"reply","fact":"tool_call index=0 runs=client name=\"bash\""}"#, .fact, boundary),
+                    ("fact", "host_reached", #"{"id":7,"host":"api.anthropic.com","way":"closed","bytes_out":400,"bytes_in":900}"#, .fact, boundary),
+                    ("fact", "file_change", #"{"path":"/work/a.txt","op":"write"}"#, .fact, diskTap),
+                    ("fact", "disk_gap", #"{"reason":"ring_full","block":0,"commit":0,"ino":0}"#, .gap, diskTap),
+                    ("fact", "silence", #"{"detail":"no_probe"}"#, .gap, recorder),
+                    ("fact", "gap", #"{"dropped":2}"#, .gap, recorder),
+                    ("report", "model_call", #"{"model":"report-says-model","tokens_in":1}"#, .report, probe),
+                    ("report", "disk_gap", #"{"reason":"spoofed"}"#, .report, probe),
+                    ("report", "agent_summary", #"{"text":"I fixed the tests."}"#, .report, probe),
                 ]
                 for line in lines {
                     #expect(try engine.command("record \(main) \(line.is) \(line.kind) \(line.payload)") == "ok", "\(line.is) \(line.kind)")
@@ -311,9 +399,10 @@ extension RavineE2ETests {
                     #expect(EpistemicClassifier.classify(recordLine: line) == want.shown, "\(want.is) \(want.kind)")
                     #expect(PresentedRecordLine(line).visual.isVerifiedFact == (want.shown == .fact))
                 }
-                // Each named kind is read as its own, the two gaps of other sources among them.
-                #expect(fromSources[4].kind == .diskGap && fromSources[4].source == .outside("disk_tap"))
-                #expect(fromSources[5].kind == .silence && fromSources[5].source == .outside("recorder"))
+                // Each named kind is read as its own, from the source that writes it in a real
+                // computer's record.
+                #expect(fromSources.map(\.source) == lines.map(\.source))
+                #expect(fromSources[4].kind == .diskGap && fromSources[5].kind == .silence)
                 // The engine's own lines are facts.
                 for line in read where !fromSources.contains(line) {
                     #expect(EpistemicClassifier.classify(recordLine: line) == .fact, "\(line.kind)")

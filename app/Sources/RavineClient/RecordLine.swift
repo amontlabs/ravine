@@ -109,12 +109,45 @@ public enum RecordLineKind: Hashable, Sendable {
     case lookup
     /// A TLS handshake the boundary could not complete.
     case handshakeFailed
+    /// A request the boundary refused to send.
+    case requestRefused
+    /// A credential that is not the computer's own, sent to a secret's host.
+    case foreignCredential
+    /// A placeholder the boundary swapped for its secret.
+    case secretSwapped
+    /// A secret's placeholder the boundary saw and did not swap.
+    case placeholderSeen
+    /// A request the boundary sent.
+    case request
+    /// A reply the boundary refused to pass on.
+    case replyRefused
+    /// A request whose body the boundary sent without reading it.
+    case requestBodyNotRead
+    /// A reply the boundary cut short.
+    case replyCut
+    /// A secret's value the boundary removed from a reply before the computer read it.
+    case secretRemoved
+    /// A reply the boundary passed on.
+    case reply
+    /// A reply the boundary changed before passing it on.
+    case replyRewritten
+    /// A WebSocket the boundary carried, and what of it the boundary did not read.
+    case websocket
+    /// A host the boundary reached, as records of the first version name it.
+    case network
     case other(String)
 
     /// Every kind named here that is not an engine event or `other`, as written.
     public static let named: [RecordLineKind] = [
         .modelCall, .toolCall, .fileChange, .hostReached, .control, .gap, .diskGap, .silence, .report,
         .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
+    ] + boundary
+
+    /// The kinds the boundary writes of what it did to a request or a reply, and the first
+    /// version's `network`: facts, each shown under its own name.
+    public static let boundary: [RecordLineKind] = [
+        .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
+        .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket, .network,
     ]
 
     /// The kind a line names. Only a line whose source is an engine event names an engine
@@ -146,6 +179,19 @@ public enum RecordLineKind: Hashable, Sendable {
         case .firstSeenHost: "first_seen_host"
         case .lookup: "lookup"
         case .handshakeFailed: "handshake_failed"
+        case .requestRefused: "request_refused"
+        case .foreignCredential: "foreign_credential"
+        case .secretSwapped: "secret_swapped"
+        case .placeholderSeen: "placeholder_seen"
+        case .request: "request"
+        case .replyRefused: "reply_refused"
+        case .requestBodyNotRead: "request_body_not_read"
+        case .replyCut: "reply_cut"
+        case .secretRemoved: "secret_removed"
+        case .reply: "reply"
+        case .replyRewritten: "reply_rewritten"
+        case .websocket: "websocket"
+        case .network: "network"
         case .other(let s): s
         }
     }

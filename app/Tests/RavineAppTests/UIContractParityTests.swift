@@ -105,36 +105,138 @@ import Testing
         return names
     }
 
-    /// Where the engine's names and the app's differ: a name one side knows and the other keeps
-    /// as `other`, or a name the app sorts unlike the engine.
-    static func storedKindDrift(engine names: [String]) -> [String] {
+    /// What the engine's `api.StoredKind.shown` makes of a fact of each kind, read from its
+    /// source: `fact`, `gap` or `report`, or `engine` for a kind that is a fact only from the
+    /// engine. Nil when an arm of its switch is in a form this reading does not know, so that a
+    /// change of form fails here rather than going unread.
+    static func engineShown(_ source: String) -> [String: String]? {
+        guard let start = source.range(of: "pub fn shown(") else { return nil }
+        let after = source[start.upperBound...]
+        guard let open = after.range(of: "return switch (k) {"),
+              let end = after[open.upperBound...].range(of: "};") else { return nil }
+        var shown: [String: String] = [:]
+        for raw in after[open.upperBound..<end.lowerBound].split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("//") { continue }
+            guard let arrow = line.range(of: "=>") else { return nil }
+            let word: String
+            switch line[arrow.upperBound...].trimmingCharacters(in: .whitespaces) {
+            case ".fact,": word = "fact"
+            case ".gap,": word = "gap"
+            case ".report,": word = "report"
+            case "if (from_engine) .fact else .report,": word = "engine"
+            default: return nil
+            }
+            for name in line[..<arrow.lowerBound].split(separator: ",") {
+                let n = name.trimmingCharacters(in: .whitespaces)
+                guard n.hasPrefix("."), shown[String(n.dropFirst())] == nil else { return nil }
+                shown[String(n.dropFirst())] = word
+            }
+        }
+        return shown
+    }
+
+    /// The names of the engine's events, `api.Event`, read from its source.
+    static func engineEvents(_ source: String) -> [String]? {
+        guard let start = source.range(of: "pub const Event = union(enum(u8)) {") else { return nil }
+        let after = source[start.upperBound...]
+        guard let end = after.range(of: "};") else { return nil }
+        var names: [String] = []
+        for raw in after[..<end.lowerBound].split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("//") { continue }
+            guard let colon = line.firstIndex(of: ":") else { return nil }
+            names.append(String(line[..<colon]))
+        }
+        return names
+    }
+
+    /// What the engine says of record lines, read from `api.zig`.
+    struct Engine {
+        var storedKinds: [String]
+        var shown: [String: String]
+        var events: [String]
+
+        init?(_ source: String) {
+            guard let kinds = UIContractParityTests.engineStoredKinds(source),
+                  let shown = UIContractParityTests.engineShown(source),
+                  let events = UIContractParityTests.engineEvents(source) else { return nil }
+            storedKinds = kinds
+            self.shown = shown
+            self.events = events
+        }
+
+        init(storedKinds: [String], shown: [String: String], events: [String]) {
+            self.storedKinds = storedKinds
+            self.shown = shown
+            self.events = events
+        }
+    }
+
+    static func line(_ seq: Int, kind: String, outside: String?) -> RecordLine {
+        Wire.recordLine(
+            seq: UInt64(seq + 1), history: Wire.historyHex(11), eventSeq: UInt64(seq + 1), computer: 1,
+            timeNs: 1_764_000_000_000_000_000 + Int64(seq), kind: kind, is: "fact", fields: [:], outside: outside)
+    }
+
+    /// Where the engine and the app differ: a stored kind or an event one side knows and the other
+    /// does not, or a fact the app shows unlike the engine's `StoredKind.shown`, from the engine
+    /// and from outside it.
+    static func drift(_ engine: Engine) -> [String] {
         var drift: [String] = []
         let app = Set(RecordLineKind.named.map(\.rawValue))
-        for name in names where !app.contains(name) { drift.append("app does not know \(name)") }
-        for name in app where !names.contains(name) { drift.append("engine does not know \(name)") }
-        let h = Wire.historyHex(11)
-        for (i, name) in names.enumerated() {
-            let line = Wire.recordLine(
-                seq: UInt64(i + 1), history: h, eventSeq: 1, computer: 1, timeNs: 1_764_000_000_000_000_000 + Int64(i),
-                kind: name, is: "fact", fields: [:], outside: "boundary")
-            let want: EpistemicKind = ["gap", "disk_gap", "silence"].contains(name) ? .gap : name == "report" ? .report : .fact
-            if line.kind == .other(name) { drift.append("\(name) reads as other") }
-            if EpistemicClassifier.classify(recordLine: line) != want { drift.append("\(name) is not shown as \(want)") }
+        for name in engine.storedKinds where !app.contains(name) { drift.append("app does not know \(name)") }
+        for name in app where !engine.storedKinds.contains(name) { drift.append("engine does not know \(name)") }
+        let appEvents = Set(RavineEventKind.allCases.map(\.rawValue))
+        for name in engine.events where !appEvents.contains(name) { drift.append("app does not know event \(name)") }
+        for name in appEvents where !engine.events.contains(name) { drift.append("engine does not know event \(name)") }
+        for name in engine.storedKinds + ["event", "other"] where engine.shown[name] == nil {
+            drift.append("engine shows no \(name)")
+        }
+        var seq = 0
+        func check(_ kind: String, outside: String?, want: String?) {
+            seq += 1
+            guard let want else { return }
+            let got = EpistemicClassifier.classify(recordLine: line(seq, kind: kind, outside: outside)).rawValue
+            if got != want { drift.append("\(kind) from \(outside ?? "the engine") is \(got), not \(want)") }
+        }
+        for name in engine.storedKinds {
+            if line(0, kind: name, outside: "boundary").kind == .other(name) { drift.append("\(name) reads as other") }
+            check(name, outside: "boundary", want: engine.shown[name])
+        }
+        // A kind no one names yet is sorted as the engine's `other`.
+        check("kind_named_later", outside: "recorder", want: engine.shown["other"])
+        // An event's name is a fact from the engine, and from outside it what `event` says.
+        let event = engine.shown["event"]
+        for name in engine.events {
+            check(name, outside: nil, want: event == "engine" ? "fact" : event)
+            check(name, outside: "boundary", want: event == "engine" ? "report" : event)
         }
         return drift
     }
 
-    /// The app reads every stored kind the engine names, and sorts it as the engine does.
-    @Test func everyStoredKindOfTheEngineIsKnownToTheApp() throws {
-        let api = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("engine/src/protocol/api.zig")
-        let names = try #require(Self.engineStoredKinds(String(contentsOf: api, encoding: .utf8)))
-        #expect(names.contains("disk_gap") && names.contains("silence") && names.contains("model_call"))
-        #expect(Self.storedKindDrift(engine: names) == [])
+    static var apiSource: String {
+        get throws {
+            let api = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("engine/src/protocol/api.zig")
+            return try String(contentsOf: api, encoding: .utf8)
+        }
     }
 
-    /// Planted: a kind the engine adds that the app does not know is caught.
+    /// The app reads every stored kind and every event the engine names, and shows each line as
+    /// the engine's `StoredKind.shown` does.
+    @Test func everyStoredKindOfTheEngineIsKnownToTheApp() throws {
+        let engine = try #require(Engine(try Self.apiSource))
+        #expect(engine.storedKinds.contains("disk_gap") && engine.storedKinds.contains("request_refused"))
+        #expect(engine.shown["disk_gap"] == "gap" && engine.shown["websocket"] == "fact" && engine.shown["other"] == "report")
+        #expect(engine.shown["event"] == "engine")
+        #expect(engine.events.contains("computer_state") && engine.events.count == RavineEventKind.allCases.count)
+        #expect(Self.drift(engine) == [])
+    }
+
+    /// Planted: a kind or an event the engine adds that the app does not know, or a kind the
+    /// engine shows otherwise than the app, is caught.
     @Test func plantedStoredKindTheAppDoesNotKnowIsCaught() {
         let planted = """
         pub const StoredKind = enum {
@@ -146,8 +248,25 @@ import Testing
         """
         let names = Self.engineStoredKinds(planted)
         #expect(names == ["gap", "future_gap"])
-        #expect(Self.storedKindDrift(engine: names ?? []).contains("app does not know future_gap"))
-        #expect(Self.storedKindDrift(engine: names ?? []).contains("future_gap reads as other"))
+        var engine = Engine(
+            storedKinds: names ?? [],
+            shown: ["gap": "gap", "future_gap": "gap", "event": "engine", "other": "report"],
+            events: RavineEventKind.allCases.map(\.rawValue))
+        #expect(Self.drift(engine).contains("app does not know future_gap"))
+        #expect(Self.drift(engine).contains("future_gap reads as other"))
+        // The engine shows `websocket` as a report: the app, which shows it as a fact, differs.
+        engine = Engine(
+            storedKinds: ["websocket"], shown: ["websocket": "report", "event": "engine", "other": "report"],
+            events: RavineEventKind.allCases.map(\.rawValue))
+        #expect(Self.drift(engine).contains("websocket from boundary is fact, not report"))
+        // An event the app does not know.
+        engine.shown["websocket"] = "fact"
+        engine.events.append("computer_moved")
+        #expect(Self.drift(engine).contains("app does not know event computer_moved"))
+        #expect(Self.drift(engine).contains("computer_moved from the engine is report, not fact"))
+        // An arm in a form the reading does not know is no answer, not a silent one.
+        #expect(Self.engineShown("pub fn shown(\n    return switch (k) {\n        .gap,\n        .silence => .gap,\n    };") == nil)
+        #expect(Self.engineShown("pub fn shown(\n    return switch (k) {\n        .gap => .fact,\n        .gap => .gap,\n    };") == nil)
     }
 
     /// Fail-safe: a kind the app does not know is never classified as a fact.

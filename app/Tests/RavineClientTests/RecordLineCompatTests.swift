@@ -47,7 +47,10 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
         #expect(lines[0].source == .engineEvent(seq: 4, history: nil))
         #expect(lines[0].kind == .event(.computerAdded))
         #expect(lines[0].fields == ["name": .string("main"), "role": .string("main")])
-        #expect(lines[1].source == .outside("boundary") && lines[1].kind == .other("network"))
+        // The first version's boundary named a host it reached `network`: a kind this build still
+        // names, so it reads as the fact it was.
+        #expect(lines[1].source == .outside("boundary") && lines[1].kind == .network)
+        #expect(lines[1].is == .fact)
         // The agent's summary of itself: a kind this build no longer names, still a report.
         #expect(lines[2].is == .report && lines[2].kind == .other("agent_summary"))
         #expect(lines[3].source == .engineEvent(seq: 9, history: nil) && lines[3].label == "one")

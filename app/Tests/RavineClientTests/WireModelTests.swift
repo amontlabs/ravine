@@ -5,12 +5,15 @@ import Testing
 
 /// The files of `Fixtures/` are the answers of the engines as built, taken through
 /// `libravine_client` with protocol v4 by `RavineE2ETests/WireFixtureTests.swift`, which fails when
-/// the engine's answers no longer have their fields and says how to take them again. All but one
-/// are those of `ravine-engine` (history `7f6e2cd64bda4720c2881d0a16ebfd14`), whose driver fails
-/// every effect a helper carries out on a Mac with no helper; `record_query_outside.jsonl` holds the
-/// lines the sources outside the engine wrote in a computer's record of `ravine-e2e-engine`, whose
-/// mock driver completes every effect. Forms neither engine gives there are written below in the
-/// form `engine/src/io/json.zig` and `engine/src/recorder/recorder.zig` write.
+/// the engine's answers no longer have their fields, or the types of their values, and says how to
+/// take them again. All but one are those of `ravine-engine` (history
+/// `7f6e2cd64bda4720c2881d0a16ebfd14`), whose driver fails every effect a helper carries out on a
+/// Mac with no helper. `record_query_outside.jsonl` is a computer's record of `ravine-e2e-engine`,
+/// whose mock driver completes every effect, less the engine's own lines: no boundary, disk tap or
+/// probe ran there. The test harness wrote each of its lines through the real recorder, naming the
+/// source that writes its kind in a real computer's record (`engine/test/e2e_engine.zig`,
+/// `factSource`). Forms neither engine gives there are written below in the form
+/// `engine/src/io/json.zig` and `engine/src/recorder/recorder.zig` write.
 func fixture(_ name: String) throws -> Data {
     let base = (name as NSString).deletingPathExtension
     let ext = (name as NSString).pathExtension
@@ -413,8 +416,13 @@ func json(_ text: String) -> Data { Data(text.utf8) }
             .modelCall, .toolCall, .hostReached, .fileChange, .diskGap, .silence, .gap, .modelCall, .diskGap, .other("agent_summary"),
         ])
         #expect(lines.map(\.is) == [.fact, .fact, .fact, .fact, .fact, .fact, .fact, .report, .report, .report])
-        #expect(lines[4].source == .outside("disk_tap") && lines[5].source == .outside("recorder"))
-        #expect(lines.suffix(3).allSatisfy { $0.source == .inside("probe") && $0.v == 2 })
+        // Each line from the source that writes its kind in a real computer's record.
+        let boundary = RecordSource.outside("boundary"), diskTap = RecordSource.outside("disk_tap")
+        let recorder = RecordSource.outside("recorder"), probe = RecordSource.inside("probe")
+        #expect(lines.map(\.source) == [
+            boundary, boundary, boundary, diskTap, diskTap, recorder, recorder, probe, probe, probe,
+        ])
+        #expect(lines.suffix(3).allSatisfy { $0.v == 2 })
         #expect(lines.prefix(7).allSatisfy { $0.v == 1 })
         #expect(lines[2].fields["bytes_in"] == .int(900))
         for line in lines { #expect(try line.engineEvent() == nil) }
