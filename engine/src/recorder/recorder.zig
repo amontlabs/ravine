@@ -2422,7 +2422,8 @@ const KindModel = struct {
         "mark",       "keychain_store",  "first_seen_host",       "lookup",         "handshake_failed",
         "caller",     "request_refused", "foreign_credential",    "secret_swapped", "placeholder_seen",
         "request",    "reply_refused",   "request_body_not_read", "reply_cut",      "secret_removed",
-        "reply",      "reply_rewritten", "websocket",             "network",
+        "reply",      "reply_rewritten", "websocket",             "network",        "held",
+        "hold_ended", "yes_spent",       "host_reconnected",
     };
     const gaps = [_][]const u8{ "gap", "disk_gap", "silence" };
 
