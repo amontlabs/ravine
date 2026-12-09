@@ -571,24 +571,50 @@ swift_tests() {
   )
 }
 
-# swift_strip_comments FILE: prints FILE with its Swift comments blanked out: line comments, and
-# block comments, which nest, each turned into one space and its own newlines, so every line keeps
-# its number. String literals are copied as they are, so a // or /* inside one opens no comment.
+# swift_strip_comments FILE: prints FILE with its Swift comments and the text of its string
+# literals blanked out, so every line keeps its number. A line comment goes; a block comment, which
+# nests, becomes one space and its own newlines; a string keeps its quotes and its newlines and the
+# rest of its text turns into spaces, so a //, /*, ; or import inside one counts for nothing. The
+# code of an interpolation, \( ... ) or \#( ... ) in a raw string, is code again, strings and
+# parentheses inside it included, until the parenthesis that closes it.
 swift_strip_comments() {
   perl -e '
-    local $/; my $t = <>; my $o = ""; my $depth = 0; pos($t) = 0;
+    local $/; my $t = <>; my $o = ""; pos($t) = 0;
+    my $blank = sub { my $s = shift; $s =~ s/[^\n]/ /g; $s };
+    # The open contexts, innermost last: ["code", open parentheses, inside an interpolation] or
+    # ["string", number of #, multi-line].
+    my @st = (["code", 0, 0]);
     while (pos($t) < length $t) {
-      if ($depth) {
-        if ($t =~ /\G\/\*/gc) { $depth++ }
-        elsif ($t =~ /\G\*\//gc) { $depth--; $o .= " " if $depth == 0 }
-        elsif ($t =~ /\G\n/gc) { $o .= "\n" }
-        else { $t =~ /\G./gcs }
+      my $top = $st[-1];
+      if ($top->[0] eq "code") {
+        if ($t =~ /\G\/\*/gc) {
+          my $depth = 1;
+          while ($depth && pos($t) < length $t) {
+            if ($t =~ /\G\/\*/gc) { $depth++ }
+            elsif ($t =~ /\G\*\//gc) { $depth-- }
+            elsif ($t =~ /\G\n/gc) { $o .= "\n" }
+            else { $t =~ /\G./gcs }
+          }
+          $o .= " ";
+        }
+        elsif ($t =~ /\G\/\/[^\n]*/gc) { }
+        elsif ($t =~ /\G(#*)"""/gc) { $o .= "$1\"\"\""; push @st, ["string", length $1, 1] }
+        elsif ($t =~ /\G(#*)"/gc) { $o .= "$1\""; push @st, ["string", length $1, 0] }
+        elsif ($t =~ /\G\(/gc) { $top->[1]++; $o .= "(" }
+        elsif ($t =~ /\G\)/gc) {
+          if ($top->[2] && $top->[1] == 0) { pop @st } elsif ($top->[1] > 0) { $top->[1]-- }
+          $o .= ")";
+        }
+        else { $t =~ /\G(.)/gcs; $o .= $1 }
+      } else {
+        my $h = "#" x $top->[1];
+        my $close = ($top->[2] ? "\"\"\"" : "\"") . $h;
+        if ($t =~ /\G\Q$close\E/gc) { $o .= $close; pop @st }
+        elsif ($t =~ /\G\\\Q$h\E\(/gc) { $o .= "\\$h("; push @st, ["code", 0, 1] }
+        elsif ($t =~ /\G(\\\Q$h\E.)/gcs) { $o .= $blank->($1) }
+        elsif ($t =~ /\G\n/gc) { $o .= "\n"; pop @st unless $top->[2] }
+        else { $t =~ /\G./gcs; $o .= " " }
       }
-      elsif ($t =~ /\G\/\*/gc) { $depth = 1 }
-      elsif ($t =~ /\G\/\/[^\n]*/gc) { }
-      elsif ($t =~ /\G(#*"""(?s:.*?)"""#*)/gc) { $o .= $1 }
-      elsif ($t =~ /\G(#*"(?:\\.|[^"\\\n])*"#*)/gc) { $o .= $1 }
-      else { $t =~ /\G(.)/gcs; $o .= $1 }
     }
     print $o;
   ' "$1"
@@ -597,11 +623,12 @@ swift_strip_comments() {
 # swift_boundary_check SOURCES: fails when a Swift file anywhere under SOURCES/RavineClient or
 # SOURCES/RavineAppCore imports AppKit or SwiftUI, in any form Swift takes: with an attribute
 # (@preconcurrency), an access level (public, package, internal...), a kind (import struct
-# SwiftUI.Color) or a submodule (AppKit.NSImage). Those two targets hold no view, so the client
-# and the store build and test without the UI frameworks; a commented-out import does not count.
+# SwiftUI.Color), a submodule (AppKit.NSImage), or ended or preceded by a semicolon (import
+# Foundation; import SwiftUI). Those two targets hold no view, so the client and the store build
+# and test without the UI frameworks; an import in a comment or a string does not count.
 swift_boundary_check() {
   local sources=$1 dir file hits found=0
-  local pattern='^[[:space:]]*(@[A-Za-z_]+(\([^)]*\))?[[:space:]]+)*((public|package|internal|fileprivate|private|open)[[:space:]]+)?import[[:space:]]+((typealias|struct|class|enum|protocol|let|var|func)[[:space:]]+)?(AppKit|SwiftUI)([.[:space:]]|$)'
+  local pattern='(^|;)[[:space:]]*(@[A-Za-z_]+(\([^)]*\))?[[:space:]]+)*((public|package|internal|fileprivate|private|open)[[:space:]]+)?import[[:space:]]+((typealias|struct|class|enum|protocol|let|var|func)[[:space:]]+)?(AppKit|SwiftUI)([.;[:space:]]|$)'
   for dir in RavineClient RavineAppCore; do
     if [ ! -d "$sources/$dir" ]; then
       echo "swift boundary: no $sources/$dir" >&2
@@ -621,8 +648,9 @@ swift_boundary_check() {
 
 # swift_boundary_selfcheck: the boundary check catches what it must (`check-must-catch-a-fault`).
 # It takes a tree whose only mentions of the two frameworks are in comments, nested comments,
-# strings and other imports, and refuses each form of import in either target, a file in a
-# subfolder, and a tree missing one of the targets.
+# strings, interpolations and other imports, and refuses each form of import in either target, an
+# import ended or preceded by a semicolon, one after a /* held in a string inside an interpolation,
+# a file in a subfolder, and a tree missing one of the targets.
 swift_boundary_selfcheck() {
   local tree status=0
   tree=$(mktemp -d "${TMPDIR:-/tmp}/ravine-boundary-selfcheck.XXXXXX") || return 1
@@ -631,7 +659,10 @@ swift_boundary_selfcheck() {
     mkdir -p "$tree/RavineClient" "$tree/RavineAppCore"
     printf '%s\n' 'import Foundation' '// import AppKit' '/* outer /* inner */' 'import SwiftUI' '*/' \
       'let glob = "src/*.swift" // a /* here opens nothing' 'import Observation' 'import AppKitLike' >"$tree/RavineClient/A.swift"
-    printf '%s\n' 'import Foundation' '  // @preconcurrency import SwiftUI' 'let s = "import AppKit"' >"$tree/RavineAppCore/B.swift"
+    printf '%s\n' 'import Foundation' '  // @preconcurrency import SwiftUI' 'let s = "import AppKit"' \
+      'let t = "a; import SwiftUI"' 'let u = "\(f("/*")) and \(g(")")); import AppKit"' \
+      'let v = #"\(x); import AppKit \#(y)"#' 'let w = """' 'import SwiftUI' '"""' 'import Observation;' \
+      >"$tree/RavineAppCore/B.swift"
   }
   refused() {
     swift_boundary_check "$tree" >/dev/null 2>&1 && { echo "check.sh: the swift boundary took $1" >&2; status=1; }
@@ -646,6 +677,10 @@ swift_boundary_selfcheck() {
   printf 'import struct SwiftUI.Color\n' >>"$tree/RavineAppCore/B.swift"; refused "import struct SwiftUI.Color"
   printf 'import AppKit.NSImage\n' >>"$tree/RavineClient/A.swift"; refused "import AppKit.NSImage"
   printf '/* a */ import AppKit\n' >>"$tree/RavineClient/A.swift"; refused "an import after a closed comment"
+  printf 'import AppKit;\n' >>"$tree/RavineClient/A.swift"; refused "import AppKit;"
+  printf 'import Foundation; import SwiftUI\n' >>"$tree/RavineAppCore/B.swift"; refused "import Foundation; import SwiftUI"
+  printf '%s\n' 'let s = "\(f("/*"))"' 'import SwiftUI' >>"$tree/RavineClient/A.swift"
+  refused "an import after a /* in a string inside an interpolation"
   mkdir -p "$tree/RavineAppCore/Deep" && printf 'import SwiftUI\n' >"$tree/RavineAppCore/Deep/C.swift"; refused "an import in a subfolder"
   rm -rf "$tree/RavineAppCore"; refused "a tree with no RavineAppCore"
   rm -rf "$tree"
