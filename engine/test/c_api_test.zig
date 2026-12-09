@@ -3385,9 +3385,19 @@ test "a manifest's buffers outlive a start and a stop of the library, which neit
     const copy = out;
     try expectOk(ravine.ravine_buf_free(&out));
     try testing.expectEqual(@as(?[*]u8, null), out.ptr);
-    // Freed once: the same buffer again is no buffer of the library's.
+    // Freed once: the same buffer again is no buffer of the library's, whether it runs or not.
     var again = copy;
-    try expectCode(@backingInt(ravine.Code.not_initialized), ravine.ravine_buf_free(&again));
+    try expectCode(@backingInt(ravine.Code.invalid_buffer), ravine.ravine_buf_free(&again));
+    try testing.expectEqual(copy.ptr, again.ptr);
+    // A buffer the library never issued is refused the same, started or not.
+    var never_bytes: [4]u8 = "none".*;
+    var never: ravine.RavineBuf = .{ .ptr = &never_bytes, .len = never_bytes.len };
+    try expectCode(@backingInt(ravine.Code.invalid_buffer), ravine.ravine_buf_free(&never));
+    try begin();
+    var freed_while_running = copy;
+    try expectCode(@backingInt(ravine.Code.invalid_buffer), ravine.ravine_buf_free(&freed_while_running));
+    try expectCode(@backingInt(ravine.Code.invalid_buffer), ravine.ravine_buf_free(&never));
+    try end();
     // A wrong length leaves the buffer to the free that names it right.
     var wrong = during;
     wrong.len += 1;

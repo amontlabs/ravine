@@ -360,6 +360,12 @@ fn makeModules(
         if (std.mem.eql(u8, m.name, "drivers")) {
             mod.addAnonymousImport("guest_setup_sh", .{ .root_source_file = b.path("../vm/image/guest-setup.sh") });
         }
+        if (std.mem.eql(u8, m.name, "recorder")) {
+            // The boundary's relay as text, so that the recorder's test reads every kind it
+            // writes from the file itself. A copy, not the file: it is not a module of its own.
+            const relay = b.addWriteFiles().addCopyFile(b.path("src/helper/boundary/relay.zig"), "relay.zig.txt");
+            mod.addAnonymousImport("boundary_relay_text", .{ .root_source_file = relay });
+        }
         if (std.mem.eql(u8, m.name, "extensions")) {
             for ([_][]const u8{ "anthropic", "openai", "google", "github", "npm", "pypi" }) |id| {
                 mod.addAnonymousImport(b.fmt("shipped_{s}", .{id}), .{ .root_source_file = b.path(b.fmt("../extensions/{s}/manifest.json", .{id})) });

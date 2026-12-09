@@ -449,7 +449,10 @@ pub export fn ravine_buf_free(buf: ?*RavineBuf) RavineStatus {
     }
     if (!g.initialized) {
         g.mutex.unlock();
-        return .{ .code = @backingInt(Code.not_initialized), .message = empty_buf };
+        // A stopped library holds no buffer of its own, and every loose one was looked for
+        // above: this one was never issued, or was freed already. Its status has no message,
+        // since a stopped library makes none.
+        return bare(.invalid_buffer);
     }
     // The buffer leaves the table only once it is known to be the one handed out: a length that
     // does not match keeps it there, whole, for the free that names it right.

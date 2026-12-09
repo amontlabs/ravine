@@ -143,11 +143,12 @@ pub const Parsed = union(enum) {
 /// where the disk tap or the recorder saw nothing.
 const fact_kinds = [_][]const u8{ "model_call", "tool_call", "file_change", "host_reached", "gap", "disk_gap", "silence" };
 
-/// Who writes a fact of `kind` in a real computer's record: the disk tap its `disk_gap`, the
-/// recorder its `silence`, and the boundary every other kind the harness takes.
+/// Who writes a fact of `kind` in a real computer's record: the disk tap its `file_change` and
+/// `disk_gap`, the recorder its `gap` and `silence`, and the boundary every other kind the
+/// harness takes.
 fn factSource(kind: []const u8) recorder.Source.Outside {
-    if (std.mem.eql(u8, kind, "disk_gap")) return .disk_tap;
-    if (std.mem.eql(u8, kind, "silence")) return .recorder;
+    for ([_][]const u8{ "file_change", "disk_gap" }) |k| if (std.mem.eql(u8, kind, k)) return .disk_tap;
+    for ([_][]const u8{ "gap", "silence" }) |k| if (std.mem.eql(u8, kind, k)) return .recorder;
     return .boundary;
 }
 
@@ -1203,7 +1204,16 @@ test "the harness: a real engine on its socket takes link, record and stop from 
     try rig.expect(try std.fmt.bufPrint(&line_buf, "record {d} fact model_call {{\"model\":\"m-e2e\",\"tokens\":3}}\n", .{id}), "ok");
     try rig.expect(try std.fmt.bufPrint(&line_buf, "record {d} report agent_summary {{\"text\":\"Fixed the tests.\"}}\n", .{id}), "ok");
     var found: sys.PathBuf = undefined;
-    try testing.expect(try support.findInFiles(gpa, rig.tmp.path(), "\"kind\":\"model_call\",\"model\":\"m-e2e\",\"tokens\":3", &found) != null);
+    try testing.expect(try support.findInFiles(gpa, rig.tmp.path(), "\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"model_call\",\"model\":\"m-e2e\",\"tokens\":3", &found) != null);
+    // Each fact names the source that writes it in a real computer's record.
+    for ([_][2][]const u8{
+        .{ "file_change", "disk_tap" }, .{ "disk_gap", "disk_tap" }, .{ "gap", "recorder" }, .{ "silence", "recorder" }, .{ "host_reached", "boundary" },
+    }) |ks| {
+        try rig.expect(try std.fmt.bufPrint(&line_buf, "record {d} fact {s} {{\"e2e\":\"{s}\"}}\n", .{ id, ks[0], ks[0] }), "ok");
+        var want_buf: [128]u8 = undefined;
+        const want = try std.fmt.bufPrint(&want_buf, "\"outside\":\"{s}\"}},\"is\":\"fact\",\"kind\":\"{s}\",\"e2e\":\"{s}\"", .{ ks[1], ks[0], ks[0] });
+        try testing.expect(try support.findInFiles(gpa, rig.tmp.path(), want, &found) != null);
+    }
     try testing.expect(try support.findInFiles(gpa, rig.tmp.path(), "\"inside\":\"probe\"},\"is\":\"report\",\"kind\":\"agent_summary\"", &found) != null);
 
     // What depends on the engine is refused by it; the loop carries on after each command.

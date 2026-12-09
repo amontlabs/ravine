@@ -592,6 +592,32 @@ pub const StoredKind = enum {
     lookup,
     /// A TLS handshake the boundary could not complete.
     handshake_failed,
+    /// A request the boundary refused to send.
+    request_refused,
+    /// A credential that is not the computer's own, sent to a secret's host.
+    foreign_credential,
+    /// A placeholder the boundary swapped for its secret.
+    secret_swapped,
+    /// A secret's placeholder the boundary saw and did not swap.
+    placeholder_seen,
+    /// A request the boundary sent.
+    request,
+    /// A reply the boundary refused to pass on.
+    reply_refused,
+    /// A request whose body the boundary sent without reading it.
+    request_body_not_read,
+    /// A reply the boundary cut short.
+    reply_cut,
+    /// A secret's value the boundary removed from a reply before the computer read it.
+    secret_removed,
+    /// A reply the boundary passed on.
+    reply,
+    /// A reply the boundary changed before passing it on.
+    reply_rewritten,
+    /// A WebSocket the boundary carried, and what of it the boundary did not read.
+    websocket,
+    /// A host the boundary reached, as records of the first version name it.
+    network,
     /// The name of an engine event (`Event`).
     event,
     /// Any other name, as a source wrote it.
@@ -603,6 +629,8 @@ pub const StoredKind = enum {
         if (std.meta.stringToEnum(StoredKind, name)) |k| switch (k) {
             .model_call, .tool_call, .file_change, .host_reached, .control, .gap, .disk_gap, .silence, .report => return k,
             .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed => return k,
+            .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => return k,
+            .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => return k,
             // These two name no stored kind: a line that writes them is read as any other name.
             .event, .other => return .other,
         };
@@ -611,7 +639,8 @@ pub const StoredKind = enum {
     }
 
     /// The bit a query asks for this kind by. Reports are one kind whatever they name, and every
-    /// name that is not one of the six kinds of fact is `control`, as records always held.
+    /// name that is not one of the six kinds of fact is `control`, as records always held: the
+    /// boundary's own kinds and the first version's `network` among them.
     pub fn queryKind(k: StoredKind, is_report: bool) RecordKind {
         if (is_report) return .report;
         return switch (k) {
@@ -621,6 +650,8 @@ pub const StoredKind = enum {
             .host_reached => .host_reached,
             .gap, .disk_gap, .silence => .gap,
             .control, .report, .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .event, .other => .control,
+            .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .control,
+            .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .control,
         };
     }
 
@@ -633,6 +664,8 @@ pub const StoredKind = enum {
             .gap, .disk_gap, .silence => .gap,
             .model_call, .tool_call, .file_change, .host_reached, .control => .fact,
             .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed => .fact,
+            .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .fact,
+            .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .fact,
             .event => if (from_engine) .fact else .report,
             .report, .other => .report,
         };

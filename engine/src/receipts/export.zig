@@ -382,17 +382,29 @@ pub fn receiptAlong(arena: std.mem.Allocator, computer: []const u8, lines: []con
     };
 }
 
-/// Where a fact goes in a receipt.
-const Section = enum { model_calls, tool_calls, file_diffs, hosts, gaps, engine };
+/// Where a line goes in a receipt: one section of its facts, or its reports.
+const Section = enum { model_calls, tool_calls, file_diffs, hosts, gaps, engine, reports };
 
-fn sectionOf(kind: []const u8) Section {
-    return switch (api.StoredKind.of(kind)) {
-        .model_call => .model_calls,
-        .tool_call => .tool_calls,
-        .file_change => .file_diffs,
-        .host_reached => .hosts,
-        .gap, .disk_gap, .silence => .gaps,
-        .control, .report, .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .event, .other => .engine,
+/// The section of `l`, as `api.StoredKind.shown` sorts it, as the command and the app show the
+/// same line. A line shown as a report goes with the reports whatever it says it is: a fact of a
+/// kind no reader knows, or of an engine event's name from a source that is not the engine, is
+/// never a fact of the receipt, nor a change made by Ravine (`never-shown-as-a-fact`).
+fn sectionOf(l: *const Line) Section {
+    const k = api.StoredKind.of(l.kind);
+    return switch (k.shown(!l.is_fact, fromEngine(l))) {
+        .report => .reports,
+        .gap => .gaps,
+        .fact => switch (k) {
+            .model_call => .model_calls,
+            .tool_call => .tool_calls,
+            .file_change => .file_diffs,
+            .host_reached => .hosts,
+            .gap, .disk_gap, .silence => .gaps,
+            .report, .other => .reports,
+            .control, .event, .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed => .engine,
+            .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .engine,
+            .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .engine,
+        },
     };
 }
 
@@ -407,7 +419,7 @@ fn hostTotals(arena: std.mem.Allocator, src: anytype) ![]HostTotal {
     var at: std.StringHashMapUnmanaged(usize) = .empty;
     src.rewind();
     while (try src.next()) |l| {
-        if (!l.is_fact or sectionOf(l.kind) != .hosts) continue;
+        if (sectionOf(l) != .hosts) continue;
         const host = strField(l.object, "host") orelse continue;
         const bo = intField(l.object, "bytes_out") orelse 0;
         const bi = intField(l.object, "bytes_in") orelse 0;
@@ -452,7 +464,7 @@ fn writeSection(jw: *json.Stringify, src: anytype, section: Section) !void {
     try jw.beginArray();
     src.rewind();
     while (try src.next()) |l| {
-        if (l.is_fact and sectionOf(l.kind) == section) try writeRawLine(jw, l.raw);
+        if (sectionOf(l) == section) try writeRawLine(jw, l.raw);
     }
     try jw.endArray();
 }
@@ -506,7 +518,7 @@ pub fn writeReceiptJsonFrom(arena: std.mem.Allocator, jw: *json.Stringify, r: *c
     try jw.beginArray();
     src.rewind();
     while (try src.next()) |l| {
-        if (!l.is_fact) try writeRawLine(jw, l.raw);
+        if (sectionOf(l) == .reports) try writeRawLine(jw, l.raw);
     }
     try jw.endArray();
     try jw.endObject();
@@ -686,7 +698,7 @@ fn writeMdSection(w: *std.Io.Writer, src: anytype, title: []const u8, section: S
     var any = false;
     src.rewind();
     while (try src.next()) |l| {
-        if (!l.is_fact or sectionOf(l.kind) != section) continue;
+        if (sectionOf(l) != section) continue;
         try writeFactMd(w, src.scratch(), l);
         any = true;
     }
@@ -742,7 +754,7 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
     var any = false;
     src.rewind();
     while (try src.next()) |l| {
-        if (l.is_fact) continue;
+        if (sectionOf(l) != .reports) continue;
         try writeFactMd(w, src.scratch(), l);
         any = true;
     }
@@ -754,7 +766,7 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
         var first = true;
         src.rewind();
         while (try src.next()) |l| {
-            if (!l.is_fact or sectionOf(l.kind) != .file_diffs) continue;
+            if (sectionOf(l) != .file_diffs) continue;
             if (!first) try w.writeByte(',');
             first = false;
             try writeFencedJson(w, l.raw);
@@ -877,10 +889,16 @@ fn isEnvelope(key: []const u8) bool {
 /// the engine in every field but the envelope.
 fn fromEngine(l: *const Line) bool {
     if (!l.is_fact) return false;
-    const source = l.object.get("source") orelse return false;
-    return switch (source) {
-        .object => |o| o.get("engine_event") != null,
-        .null, .bool, .integer, .float, .number_string, .string, .array => false,
+    const source = switch (l.object.get("source") orelse return false) {
+        .object => |o| o,
+        .null, .bool, .integer, .float, .number_string, .string, .array => return false,
+    };
+    // The event's number, as the recorder writes it: an `engine_event` that is not one, `null`
+    // among them, is not the engine.
+    return switch (source.get("engine_event") orelse return false) {
+        .integer => |n| n >= 0,
+        .number_string => |n| if (std.fmt.parseInt(u64, n, 10)) |_| true else |_| false,
+        .null, .bool, .float, .string, .array, .object => false,
     };
 }
 
@@ -980,9 +998,12 @@ test "a receipt keeps facts apart from what programs said, whatever kind of repo
     try std.testing.expectEqualStrings(md, try render(arena, &r, .markdown, false, false));
 }
 
-/// A line of the record as the recorder writes it, with `fields` after the common ones.
+/// A line of the record as the recorder writes it, with `fields` after the common ones. A fact
+/// that names an engine event is written of the engine's event, as only the engine writes one.
 fn testLine(arena: std.mem.Allocator, seq: u64, time: []const u8, is: []const u8, kind: []const u8, fields: []const u8) error{OutOfMemory}![]const u8 {
-    return std.fmt.allocPrint(arena, "{{\"v\":1,\"seq\":{d},\"prev\":\"00\",\"time\":\"{s}\",\"computer\":\"c1\",\"source\":{{\"outside\":\"test\"}},\"is\":\"{s}\",\"kind\":\"{s}\"{s}}}\n", .{ seq, time, is, kind, fields });
+    const of_engine = std.mem.eql(u8, is, "fact") and api.StoredKind.of(kind) == .event;
+    const source = if (of_engine) try std.fmt.allocPrint(arena, "{{\"engine_event\":{d}}}", .{seq}) else "{\"outside\":\"test\"}";
+    return std.fmt.allocPrint(arena, "{{\"v\":1,\"seq\":{d},\"prev\":\"00\",\"time\":\"{s}\",\"computer\":\"c1\",\"source\":{s},\"is\":\"{s}\",\"kind\":\"{s}\"{s}}}\n", .{ seq, time, source, is, kind, fields });
 }
 
 test "a secret in any field of a report or a fact seen from outside is found, and the engine's own words never are" {
@@ -1175,7 +1196,7 @@ test "the same record gives the same bytes, in every form" {
         "{\"v\":2,\"kind\":\"receipt\",\"receipt\":2,\"computer\":\"c1\",\"from_checkpoint\":1,\"to_checkpoint\":2," ++
             "\"from_time\":\"2026-11-28T10:00:00.000000000Z\",\"to_time\":\"2026-11-28T10:04:00.000000000Z\"," ++
             "\"facts\":{\"model_calls\":[],\"tool_calls\":[],\"file_diffs\":[],\"gaps\":[],\"engine\":[" ++
-            "{\"v\":1,\"seq\":5,\"prev\":\"00\",\"time\":\"2026-11-28T10:04:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"test\"},\"is\":\"fact\",\"kind\":\"computer_checkpoint\",\"checkpoint\":2}]," ++
+            "{\"v\":1,\"seq\":5,\"prev\":\"00\",\"time\":\"2026-11-28T10:04:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"engine_event\":5},\"is\":\"fact\",\"kind\":\"computer_checkpoint\",\"checkpoint\":2}]," ++
             "\"hosts\":[{\"host\":\"pypi.org\",\"bytes_out\":11,\"bytes_in\":22}]}," ++
             "\"reports\":[{\"v\":1,\"seq\":4,\"prev\":\"00\",\"time\":\"2026-11-28T10:03:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"test\"},\"is\":\"report\",\"kind\":\"progress\",\"text\":\"half way\"}]}\n",
         jl,
@@ -1553,8 +1574,130 @@ test "a count that closes between two checkpoints loses no line between their re
     try std.testing.expectEqualStrings("ab", try hosts.of(arena, &try receiptAlong(arena, "c1", lines, all, 1, 3)));
 }
 
+/// The one line of `text`, read.
+fn oneLine(arena: std.mem.Allocator, text: []const u8) !*const Line {
+    const lines = try parseLines(arena, text);
+    try std.testing.expectEqual(@as(usize, 1), lines.len);
+    return &lines[0];
+}
+
+/// A line of kind `kind` saying `is`, from `source`.
+fn sourcedLine(arena: std.mem.Allocator, seq: u64, source: []const u8, is: []const u8, kind: []const u8) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(arena, "{{\"v\":1,\"seq\":{d},\"prev\":\"00\",\"time\":\"2026-11-28T10:01:00.000000000Z\",\"computer\":\"c1\",\"source\":{s},\"is\":\"{s}\",\"kind\":\"{s}\"}}\n", .{ seq, source, is, kind });
+}
+
 test "B9: receipt export places gap, disk_gap, and silence in gaps section" {
-    try std.testing.expectEqual(Section.gaps, sectionOf("gap"));
-    try std.testing.expectEqual(Section.gaps, sectionOf("disk_gap"));
-    try std.testing.expectEqual(Section.gaps, sectionOf("silence"));
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "gap", "disk_gap", "silence" }) |kind| {
+        try std.testing.expectEqual(Section.gaps, sectionOf(try oneLine(arena, try sourcedLine(arena, 1, "{\"outside\":\"recorder\"}", "fact", kind))));
+        try std.testing.expectEqual(Section.reports, sectionOf(try oneLine(arena, try sourcedLine(arena, 1, "{\"inside\":\"probe\"}", "report", kind))));
+    }
+}
+
+/// The reference of where a line goes in a receipt: what is shown as a report is a report, a gap
+/// is a gap, and only what is shown as a fact is one of the receipt's facts.
+const SectionModel = struct {
+    fn expect(l: *const Line, got: Section) !void {
+        const k = api.StoredKind.of(l.kind);
+        switch (k.shown(!l.is_fact, fromEngine(l))) {
+            .report => try std.testing.expectEqual(Section.reports, got),
+            .gap => try std.testing.expectEqual(Section.gaps, got),
+            .fact => {
+                const want: Section = switch (k) {
+                    .model_call => .model_calls,
+                    .tool_call => .tool_calls,
+                    .file_change => .file_diffs,
+                    .host_reached => .hosts,
+                    else => .engine,
+                };
+                try std.testing.expectEqual(want, got);
+            },
+        }
+        // What is not the engine's never reads as a change the engine made by an event's name.
+        if (api.StoredKind.of(l.kind) == .event and !fromEngine(l)) try std.testing.expect(got != .engine);
+    }
+};
+
+fn checkSectionsAgainstModel(section: *const fn (*const Line) Section, seed: u64) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    const kinds = [_][]const u8{
+        "model_call",     "tool_call",      "file_change", "host_reached",    "control",         "gap",           "disk_gap",
+        "silence",        "report",         "mark",        "first_seen_host", "request_refused", "reply",         "network",
+        "computer_state", "computer_added", "future_gap",  "event",           "other",           "agent_summary",
+    };
+    const sources = [_][]const u8{
+        "{\"engine_event\":3}",       "{\"engine_event\":3,\"history\":\"00\"}", "{\"engine_event\":null}",
+        "{\"engine_event\":\"3\"}",   "{\"outside\":\"boundary\"}",              "{\"outside\":\"recorder\"}",
+        "{\"outside\":\"disk_tap\"}", "{\"inside\":\"probe\"}",
+    };
+    for (0..2000) |i| {
+        const text = try sourcedLine(arena, i + 1, sources[r.uintLessThan(usize, sources.len)], if (r.boolean()) "fact" else "report", kinds[r.uintLessThan(usize, kinds.len)]);
+        const l = try oneLine(arena, text);
+        try SectionModel.expect(l, section(l));
+    }
+}
+
+test "every line goes in a receipt where the command and the app show it, whatever its kind and source" {
+    try checkSectionsAgainstModel(&sectionOf, 0x5ec7_10f);
+}
+
+test "planted: a receipt that sorts a line by its kind alone is caught" {
+    const Planted = struct {
+        fn section(l: *const Line) Section {
+            if (!l.is_fact) return .reports;
+            return switch (api.StoredKind.of(l.kind)) {
+                .model_call => .model_calls,
+                .tool_call => .tool_calls,
+                .file_change => .file_diffs,
+                .host_reached => .hosts,
+                .gap, .disk_gap, .silence => .gaps,
+                else => .engine,
+            };
+        }
+    };
+    try std.testing.expectError(error.TestExpectedEqual, checkSectionsAgainstModel(&Planted.section, 0x5ec7_10f));
+}
+
+test "a kind no reader knows, or an event's name from outside the engine, is never a change made by Ravine" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text =
+        \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"engine_event":3},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":1}
+        \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:01:00.000000000Z","computer":"c1","source":{"outside":"recorder"},"is":"fact","kind":"future_gap","said":"unknown-kind"}
+        \\{"v":1,"seq":3,"prev":"00","time":"2026-11-28T10:01:01.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"computer_state","said":"boundary-state"}
+        \\{"v":1,"seq":4,"prev":"00","time":"2026-11-28T10:01:02.000000000Z","computer":"c1","source":{"engine_event":null},"is":"fact","kind":"computer_state","said":"null-event"}
+        \\{"v":1,"seq":5,"prev":"00","time":"2026-11-28T10:01:03.000000000Z","computer":"c1","source":{"engine_event":5},"is":"fact","kind":"computer_state","computer_id":1,"state":"running"}
+        \\{"v":1,"seq":6,"prev":"00","time":"2026-11-28T10:01:04.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"request_refused","said":"boundary-refused"}
+        \\{"v":1,"seq":7,"prev":"00","time":"2026-11-28T10:03:00.000000000Z","computer":"c1","source":{"engine_event":9},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":2}
+        \\
+    ;
+    const lines = try parseLines(arena, text);
+    const r = try receiptEndingAt("c1", lines, try marks(arena, lines), 2);
+    const jl = try render(arena, &r, .jsonl, false, false);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, jl[0..std.mem.indexOfScalar(u8, jl, '\n').?], .{});
+    const facts = parsed.object.get("facts").?.object;
+    var engine_seqs: std.ArrayList(i64) = .empty;
+    for (facts.get("engine").?.array.items) |v| try engine_seqs.append(arena, v.object.get("seq").?.integer);
+    // The engine's own event, the boundary's own kind and the checkpoint the receipt ends at.
+    try std.testing.expectEqualSlices(i64, &.{ 5, 6, 7 }, engine_seqs.items);
+    var report_seqs: std.ArrayList(i64) = .empty;
+    for (parsed.object.get("reports").?.array.items) |v| try report_seqs.append(arena, v.object.get("seq").?.integer);
+    try std.testing.expectEqualSlices(i64, &.{ 2, 3, 4 }, report_seqs.items);
+    try std.testing.expectEqual(@as(usize, 0), facts.get("gaps").?.array.items.len);
+
+    const md = try render(arena, &r, .markdown, false, false);
+    const changes = std.mem.indexOf(u8, md, "### Changes made by Ravine").?;
+    const reports = std.mem.indexOf(u8, md, "## Reports (unverified)").?;
+    for ([_][]const u8{ "unknown-kind", "boundary-state", "null-event" }) |said| {
+        try std.testing.expect(std.mem.indexOf(u8, md[0..reports], said) == null);
+        try std.testing.expect(std.mem.indexOfPos(u8, md, reports, said) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, md[changes..reports], "boundary-refused") != null);
 }

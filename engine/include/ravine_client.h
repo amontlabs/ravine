@@ -220,7 +220,8 @@ typedef struct RavineFollow {
 /* Start and stop. */
 RavineStatus ravine_client_init(void);
 RavineStatus ravine_client_deinit(void);
-/* Frees a buffer the library filled, and sets it to { NULL, 0 }. */
+/* Frees a buffer the library filled, and sets it to { NULL, 0 }. A buffer it did not fill, or one
+ * freed already, is RAVINE_INVALID_BUFFER whether the library is started or not. */
 RavineStatus ravine_buf_free(RavineBuf *buf);
 
 /* Connects to the engine whose data directory is data_dir, and opens a session. */

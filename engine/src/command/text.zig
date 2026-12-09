@@ -463,12 +463,18 @@ fn writeLineContent(arena: std.mem.Allocator, w: *Writer, raw: []const u8) (Erro
     return markOf(is, kind, fromEngine(obj));
 }
 
-/// Whether a line's source is an engine event: `{"engine_event":...}`, as the recorder writes it.
+/// Whether a line's source is an engine event: `{"engine_event":<number>}`, as the recorder
+/// writes it and the app's `RecordLine` reads it. An `engine_event` that is not a number, `null`
+/// among them, is not the engine.
 fn fromEngine(obj: std.json.ObjectMap) bool {
-    const source = obj.get("source") orelse return false;
-    return switch (source) {
-        .object => |o| o.get("engine_event") != null,
-        .null, .bool, .integer, .float, .number_string, .string, .array => false,
+    const source = switch (obj.get("source") orelse return false) {
+        .object => |o| o,
+        .null, .bool, .integer, .float, .number_string, .string, .array => return false,
+    };
+    return switch (source.get("engine_event") orelse return false) {
+        .integer => |n| n >= 0,
+        .number_string => |s| if (std.fmt.parseInt(u64, s, 10)) |_| true else |_| false,
+        .null, .bool, .float, .string, .array, .object => false,
     };
 }
 
@@ -832,7 +838,12 @@ test "a fact of a kind no reader knows is never marked as a fact" {
     try testing.expectEqual(Mark.fact, markOf("fact", "computer_checkpoint", true));
     try testing.expectEqual(Mark.report, markOf("fact", "computer_checkpoint", false));
     // Kinds the recorder and the boundary write themselves are facts.
-    for ([_][]const u8{ "mark", "caller", "keychain_store", "first_seen_host", "lookup", "handshake_failed" }) |k| {
+    for ([_][]const u8{
+        "mark",                  "caller",             "keychain_store", "first_seen_host",  "lookup",          "handshake_failed",
+        "request_refused",       "foreign_credential", "secret_swapped", "placeholder_seen", "request",         "reply_refused",
+        "request_body_not_read", "reply_cut",          "secret_removed", "reply",            "reply_rewritten", "websocket",
+        "network",
+    }) |k| {
         try testing.expectEqual(Mark.fact, markOf("fact", k, false));
     }
     // A kind written later, or none, is never a fact.
@@ -858,4 +869,15 @@ test "a line's mark reads its source: an event's name from outside the engine is
     ;
     try testing.expectEqual(Mark.fact, try writeLineContent(arena, &aw.writer, from_engine));
     try testing.expectEqual(Mark.report, try writeLineContent(arena, &aw.writer, from_boundary));
+    // A source that names `engine_event` with no number in it is not the engine, as the app's
+    // `RecordLine` does not read it as one.
+    for ([_][]const u8{ "null", "\"3\"", "-1", "1.5", "true", "[3]", "{}" }) |not_a_number| {
+        const line = try std.fmt.allocPrint(arena, "{{\"v\":1,\"seq\":3,\"prev\":\"00\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{{\"engine_event\":{s}}},\"is\":\"fact\",\"kind\":\"computer_checkpoint\"}}", .{not_a_number});
+        try testing.expectEqual(Mark.report, try writeLineContent(arena, &aw.writer, line));
+    }
+    // A number past what a signed integer holds is still an event's number.
+    const big =
+        \\{"v":1,"seq":4,"prev":"00","time":"t","computer":"c1","source":{"engine_event":18446744073709551615},"is":"fact","kind":"computer_checkpoint"}
+    ;
+    try testing.expectEqual(Mark.fact, try writeLineContent(arena, &aw.writer, big));
 }
