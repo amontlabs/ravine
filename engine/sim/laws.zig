@@ -5945,6 +5945,7 @@ pub fn plant(fault: Planted, b: *Bench) void {
                     .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
                     .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => {},
                     .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
+                    .extension_row, .extension_row_removed => {},
                 }
             }
         },
@@ -6027,6 +6028,7 @@ pub fn answerAs(b: *Bench, reply: api.Reply) void {
             .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
             .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => {},
             .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
+            .extension_row, .extension_row_removed => {},
         }
     }
 }
@@ -6522,7 +6524,7 @@ fn startWork(b: *Bench, work: WorkKind) !void {
                 .attach_secret => break :blk try b.call(attach),
                 .detach_secret, .delete_secret => {},
                 .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .create_checkpoint => return error.TestUnexpectedResult,
-                .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => return error.TestUnexpectedResult,
+                .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => return error.TestUnexpectedResult,
             }
             _ = try acceptedOf(try b.call(attach));
             try b.drive(.ok);
@@ -6530,7 +6532,7 @@ fn startWork(b: *Bench, work: WorkKind) !void {
                 .detach_secret => try b.call(.{ .secrets_detach = .{ .secret = secret, .computer = computer } }),
                 .delete_secret => try b.call(.{ .secrets_delete = .{ .secret = secret } }),
                 .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => return error.TestUnexpectedResult,
-                .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => return error.TestUnexpectedResult,
+                .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => return error.TestUnexpectedResult,
             };
         },
         .create_checkpoint => try b.call(.{ .checkpoints_create = .{ .computer = try setUp(b, name), .label = null } }),
@@ -6813,6 +6815,7 @@ fn acceptedCall(b: *Bench, kind: CallKind, second: bool) !?input.Call {
                 .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete => return error.TestUnexpectedResult,
                 .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => return error.TestUnexpectedResult,
                 .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return error.TestUnexpectedResult,
+                .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => return error.TestUnexpectedResult,
             }
             _ = try acceptedOf(try b.call(.{ .computers_pause = .{ .computer = computer } }));
             try b.drive(.ok);

@@ -1479,9 +1479,16 @@ test "every read the command prints whole is answered by the reply named as its 
         switch (comptime table.specOf(action).shape) {
             .one => switch (action) {
                 .engine_snapshot, .engine_stop => {},
+                // Answered with JSON text in parts, or with an import's answer the command reads
+                // itself: no reply is printed as it is.
+                .extensions_inspect, .extensions_import => {},
                 inline else => try testing.expect(client_mod.PageOf(replyOf(action)) == table.Line(action)),
             },
-            .rows => try testing.expect(@FieldType(client_mod.PageOf(replyOf(action)), "rows").Item == table.Line(action)),
+            .rows => switch (action) {
+                // Answered with JSON text in parts, whose rows the command reads itself.
+                .extensions_list => {},
+                inline else => try testing.expect(@FieldType(client_mod.PageOf(replyOf(action)), "rows").Item == table.Line(action)),
+            },
             .accepted, .record, .follow, .export_text, .panel_list, .panel => {},
         }
     }

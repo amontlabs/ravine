@@ -1732,6 +1732,7 @@ const RebuiltEngine = struct {
         self.whole.operations.len = 0;
         self.whole.rules.len = 0;
         self.whole.ask_lines.len = 0;
+        self.whole.extensions.len = 0;
 
         var rnd: [4]u8 = undefined;
         try sys.randomBytes(&rnd);
@@ -2049,7 +2050,7 @@ const RebuiltEngine = struct {
                 } }),
                 .snapshot => self.sendWhole(fd, historyId(h)),
             },
-            .computers, .network, .secrets, .checkpoints, .links, .ports, .record, .receipts, .panels => self.sendRead(fd, .{ .refused = .not_supported_in_mvp }),
+            .computers, .network, .secrets, .checkpoints, .links, .ports, .record, .receipts, .panels, .extensions => self.sendRead(fd, .{ .refused = .not_supported_in_mvp }),
         };
     }
 
@@ -2129,7 +2130,7 @@ fn statusHistory(c: anytype) Error!api.HistoryId {
         .refused, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list => error.ProtocolViolation,
         .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => error.ProtocolViolation,
         .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
-        .panels_list, .panels_show => error.ProtocolViolation,
+        .panels_list, .panels_show, .extensions_list, .extensions_inspect, .extensions_import => error.ProtocolViolation,
     };
 }
 

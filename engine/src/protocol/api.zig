@@ -1784,8 +1784,9 @@ test "a header round-trips and its reserved bytes must be zero" {
     var bad = bytes;
 
     // Version 1, of before computers were peers, 2 and 3, of before the welcome's nonce and the
-    // hosts read, 4, of before rules and asks, and a later one.
-    for ([_]u16{ 1, 2, 3, 4, 6 }) |other| {
+    // hosts read, 4, of before rules and asks, 5, of before tool rules and extensions, and a
+    // later one.
+    for ([_]u16{ 1, 2, 3, 4, 5, 7 }) |other| {
         bad = bytes;
         std.mem.writeInt(u16, bad[4..6], other, .little);
         try testing.expectError(error.VersionUnsupported, decodeHeader(&bad));

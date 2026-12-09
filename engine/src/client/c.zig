@@ -30,7 +30,7 @@ pub const RavineAccepted = extern struct {
     port: u64,
     host_port: u16,
     /// For `secrets.add` and `secrets.attach`: what the engine holds of the secret, as
-    /// `{"v":5,...}`, owned by the caller; `{NULL, 0}` for the other calls.
+    /// `{"v":6,...}`, owned by the caller; `{NULL, 0}` for the other calls.
     details_json: RavineBuf,
 };
 pub const RavineClient = u64;
@@ -680,7 +680,7 @@ fn replyOut(o: *RavineBuf, r: *api.ReadReply, comptime tag: std.meta.Tag(api.Rea
     return handOut(o, @FieldType(api.ReadReply, @tagName(tag)), api.caseOf(api.ReadReply, @tagName(tag), r));
 }
 
-/// Writes every page of a paged read as `{"v":5,"rows":[...]}`. Returns the status to hand
+/// Writes every page of a paged read as `{"v":6,"rows":[...]}`. Returns the status to hand
 /// back when the engine or the protocol stops the read, null once every page is written.
 fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply)) json.Error!?RavineStatus {
     const P = client_mod.Pages(tag);
@@ -700,7 +700,7 @@ fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, first: api.ReadCall, co
     return null;
 }
 
-/// A paged read, every page of it, handed out as `{"v":5,"rows":[...]}`.
+/// A paged read, every page of it, handed out as `{"v":6,"rows":[...]}`.
 fn readAllRows(h: RavineClient, out: ?*RavineBuf, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply)) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
@@ -918,7 +918,7 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
     return ok();
 }
 
-/// `{"v":5,"events":[...]}`.
+/// `{"v":6,"events":[...]}`.
 fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
@@ -1835,6 +1835,8 @@ test "an accepted reply fills the fields its call names, and no other" {
             with.computer = 2;
             break :blk with;
         }, .about_secret = false },
+        // A removed extension names only itself, which the call named: no field is filled.
+        .{ .accepted = .{ .extension_removed = .{ .id = try api.ExtensionId.init("acme") } }, .c = none, .about_secret = false },
     };
     // One case for each shape of an accepted reply.
     try testing.expectEqual(@typeInfo(api.Accepted).@"union".field_names.len, cases.len);
@@ -1850,7 +1852,7 @@ test "an accepted reply fills the fields its call names, and no other" {
     const details = detailsOf(&cases[3].accepted);
     var buf = try jsonBuf(Details, &details);
     try testing.expectEqualStrings(
-        "{\"v\":5,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
+        "{\"v\":6,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
         buf.ptr.?[0..buf.len],
     );
     try testing.expectEqual(@as(i32, 0), ravine_buf_free(&buf).code);
