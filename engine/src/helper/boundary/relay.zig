@@ -4027,6 +4027,153 @@ test "an Allow & add on a held unlisted host keeps its connection: the rule that
     try testing.expect(h.shared.holds.spentYes(key, 1));
 }
 
+/// A resolver on loopback that keeps its first address answer until the test lets it go, so the
+/// test acts while a lookup is under way.
+const GatedResolver = struct {
+    fd: net.Fd,
+    /// The address it answers.
+    address: [4]u8,
+    asked: std.atomic.Value(bool) = .init(false),
+    go: std.atomic.Value(bool) = .init(false),
+
+    fn run(g: *GatedResolver) void {
+        var buf: [512]u8 = undefined;
+        while (true) {
+            const d = net.recvFrom(g.fd, &buf, 3000) catch return;
+            if (d.n < 12) continue;
+            g.asked.store(true, .release);
+            var tries: usize = 0;
+            while (!g.go.load(.acquire) and tries < 600) : (tries += 1) {
+                var ts: c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+                _ = c.nanosleep(&ts, null);
+            }
+            // The question: its labels, then its type and class.
+            var end: usize = 12;
+            while (end < d.n and buf[end] != 0) end += 1 + buf[end];
+            end += 5;
+            if (end > d.n) continue;
+            const is_a = buf[end - 4] == 0 and buf[end - 3] == 1;
+            var out: [512]u8 = undefined;
+            @memcpy(out[0..end], buf[0..end]);
+            // An answer, with one record for an address query and none for any other.
+            out[2] = 0x81;
+            out[3] = 0x80;
+            @memcpy(out[4..12], &[_]u8{ 0, 1, 0, @intFromBool(is_a), 0, 0, 0, 0 });
+            var n = end;
+            if (is_a) {
+                @memcpy(out[n..][0..12], &[_]u8{ 0xc0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4 });
+                @memcpy(out[n + 12 ..][0..4], &g.address);
+                n += 16;
+            }
+            net.sendTo(g.fd, out[0..n], d.from) catch return;
+            if (is_a) return;
+        }
+    }
+};
+
+test "a held connection a yes let go is decided again once its address is found: a deny put in force during the lookup wins" {
+    const dns_fd = try net.listenUdp(net.Address.loopback(0));
+    defer net.close(dns_fd);
+    // A public address: the boundary would dial it if nothing stopped it first.
+    var resolver: GatedResolver = .{ .fd = dns_fd, .address = .{ 93, 184, 216, 34 } };
+    const rt = try std.Thread.spawn(.{}, GatedResolver.run, .{&resolver});
+    defer {
+        resolver.go.store(true, .release);
+        rt.join();
+    }
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    h.shared.test_any_resolved = true;
+    h.shared.upstream = .{ .address = net.Address.loopback(net.boundPort(dns_fd)), .dial = .{ .test_unchecked = true }, .timeout_ms = 2000, .tries = 1 };
+    h.shared.timeouts.connect_ms = 200;
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "denyresolved");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    const Program = struct {
+        fn run(p: []const u8, out: *[4096]u8) void {
+            _ = handOff(p, net.Address.loopback(9), "new.example", out) catch "";
+        }
+    };
+    var buf: [4096]u8 = undefined;
+    const th = try std.Thread.spawn(.{}, Program.run, .{ path, &buf });
+    try waitParked(h, 1);
+    const key = hold.Fingerprint.ofConnection("new.example", 9).key;
+    try testing.expectEqual(hold.Table.Applied.applied, try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 }));
+    // The yes let it go, and its address is being looked up.
+    var tries: usize = 0;
+    while (!resolver.asked.load(.acquire)) : (tries += 1) {
+        if (tries == 400) return error.TimedOut;
+        var ts: c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+        _ = c.nanosleep(&ts, null);
+    }
+    // A deny comes into force meanwhile; the resolver answers once it is.
+    const Apply = struct {
+        fn run(hh: *Harness, failed: *?anyerror) void {
+            hh.apply(
+                \\{"computer":"c1","epoch":2,"mode":"limited","ask_unlisted":true,"roots":"r","rules":[{"id":"no-new","action":"deny","host":"new.example","reason":"not this one"}]}
+            , 3000) catch |err| {
+                failed.* = err;
+            };
+        }
+    };
+    var apply_failed: ?anyerror = null;
+    const at = try std.Thread.spawn(.{}, Apply.run, .{ h, &apply_failed });
+    tries = 0;
+    while (h.shared.policies.registry.ruleVersion() != 2) : (tries += 1) {
+        if (tries == 400) return error.TimedOut;
+        var ts: c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+        _ = c.nanosleep(&ts, null);
+    }
+    resolver.go.store(true, .release);
+    at.join();
+    try testing.expect(apply_failed == null);
+    th.join();
+    const lines = try h.lines();
+    try testing.expect(std.mem.find(u8, lines, "\"why\":\"denied-by-rule\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "no-new") != null);
+    try testing.expect(std.mem.find(u8, lines, "host-out-of-reach") == null);
+    // The deny used the yes up: it lets no later copy through.
+    try testing.expect(h.shared.holds.spentYes(key, 1));
+    try testing.expect(h.shared.holds.findLate(key, 1) == null);
+}
+
+fn chargeWithId(comptime body: []const u8) []const u8 {
+    return std.fmt.comptimePrint("POST /v1/charges HTTP/1.1\r\nHost: api.example.com\r\nx-api-key: PH-k-0123456789abcdef\r\namz-sdk-invocation-id: 3f1c2a9e-0d4b-4c55-9a77-1b2c3d4e5f60\r\nContent-Length: {d}\r\n\r\n", .{body.len}) ++ body;
+}
+
+test "two requests with the same amz-sdk-invocation-id and other bodies are two asks: a yes for one never lets the other through" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const other_body = "{\"amount\":999}";
+    const a = try TestConn.open(h, "api.example.com");
+    defer a.close();
+    const b = try TestConn.open(h, "api.example.com");
+    defer b.close();
+    try a.program.write(chargeWithId(charge_body));
+    try waitParked(h, 1);
+    try b.program.write(chargeWithId(other_body));
+    try waitParked(h, 2);
+    const key_a = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
+    const key_b = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(other_body)).key;
+    _ = try h.shared.holds.answer(.{ .key = key_a, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expect(std.mem.endsWith(u8, try a.host.message(&hb), charge_body));
+    try a.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    try testing.expect(std.mem.endsWith(u8, try a.program.message(&pb), "ok"));
+    // The other body is still held on its own line: the request id joins nothing.
+    try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().parked);
+    try testing.expect(!h.shared.holds.spentYes(key_b, 1));
+    _ = try h.shared.holds.answer(.{ .key = key_b, .gen = 1, .answer = .deny, .version = 1 });
+    const refused = try b.program.message(&pb);
+    try testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 403 "));
+}
+
 test "a lookup of a host a deny rule names is recorded with that rule and its words" {
     const h = try Harness.create(ruledPolicy("3", ",\"rules\":[{\"id\":\"no-noise\",\"action\":\"deny\",\"host\":\"noisy.example\",\"reason\":\"too chatty\"}]"), null);
     defer h.destroy();
