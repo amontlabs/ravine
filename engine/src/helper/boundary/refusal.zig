@@ -28,6 +28,11 @@ pub const Why = union(enum) {
     you_denied: []const u8,
     /// It was held and the hold ended without your answer.
     held_not_answered,
+    /// It was held, and your yes let a newer copy of the same request go instead: a yes lets one
+    /// copy through.
+    other_copy,
+    /// Too many requests of the computer wait for an answer already: it was not held.
+    too_many_held,
     /// A precaution refused it: nothing more is said.
     precaution,
 
@@ -55,6 +60,8 @@ pub fn text(why: Why, buf: *[text_max]u8) []const u8 {
         .unlisted => |host| std.fmt.bufPrint(buf, "denied: {s} is not on this computer's list of hosts", .{cut(host, 253)}) catch "denied",
         .you_denied => |host| std.fmt.bufPrint(buf, "denied: the request to {s} was refused in Ravine", .{cut(host, 253)}) catch "denied",
         .held_not_answered => held_sentence,
+        .other_copy => "not sent: a newer copy of this exact request went on with the answer it was given in Ravine",
+        .too_many_held => "not sent: too many requests of this computer are waiting for an answer in Ravine; send it again later",
         .precaution => "denied",
     };
 }
@@ -167,6 +174,12 @@ test "a hold that ended says held and not answered, and that the ask is still op
     const r = plain(.held_not_answered, &buf);
     try testing.expect(std.mem.find(u8, bodyOf(r), "held and not answered") != null);
     try testing.expect(std.mem.find(u8, bodyOf(r), "ask is still open") != null);
+}
+
+test "a copy a newer one went on in place of, and a request past the most held, say so" {
+    var buf: [reply_max]u8 = undefined;
+    try testing.expect(std.mem.find(u8, bodyOf(plain(.other_copy, &buf)), "a newer copy of this exact request went on") != null);
+    try testing.expect(std.mem.find(u8, bodyOf(plain(.too_many_held, &buf)), "too many requests") != null);
 }
 
 test "a refusal by a precaution says only denied: nothing of what watches the computer" {

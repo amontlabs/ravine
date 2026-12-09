@@ -214,9 +214,85 @@ pub fn hostDenied(rules: []const Rule, host: []const u8) bool {
     return false;
 }
 
+/// The longest request path the rules read: a longer one is matched as one not known.
+pub const request_path_max = 4096;
+
+/// The path the rules match, as a host reads it: doubled slashes collapsed, `.` and `..`
+/// segments resolved, and the escapes of unreserved bytes (letters, digits, `-._~`) decoded;
+/// other escapes are kept, in uppercase. Null for a path that is not one: an escape that is not
+/// two hex digits, a `..` above the root, no leading slash, or longer than `out`.
+pub fn normalizePath(path: []const u8, out: []u8) ?[]const u8 {
+    if (path.len == 0 or path[0] != '/') return null;
+    var n: usize = 0;
+    // Whether the path ends on a slash: after an empty segment, `.` or `..`.
+    var trailing = false;
+    var it = std.mem.splitScalar(u8, path[1..], '/');
+    while (it.next()) |raw| {
+        trailing = false;
+        if (raw.len == 0) {
+            trailing = true;
+            continue;
+        }
+        const start = n;
+        if (n == out.len) return null;
+        out[n] = '/';
+        n += 1;
+        var j: usize = 0;
+        while (j < raw.len) {
+            var byte = raw[j];
+            var escaped = false;
+            if (byte == '%') {
+                if (raw.len - j < 3) return null;
+                const hi = std.fmt.charToDigit(raw[j + 1], 16) catch |err| switch (err) {
+                    error.InvalidCharacter => return null,
+                };
+                const lo = std.fmt.charToDigit(raw[j + 2], 16) catch |err| switch (err) {
+                    error.InvalidCharacter => return null,
+                };
+                byte = hi * 16 + lo;
+                escaped = !unreserved(byte);
+                j += 3;
+            } else j += 1;
+            const need: usize = if (escaped) 3 else 1;
+            if (out.len - n < need) return null;
+            if (escaped) {
+                const hex = "0123456789ABCDEF";
+                out[n] = '%';
+                out[n + 1] = hex[byte >> 4];
+                out[n + 2] = hex[byte & 0xf];
+            } else out[n] = byte;
+            n += need;
+        }
+        const seg = out[start + 1 .. n];
+        if (std.mem.eql(u8, seg, ".")) {
+            n = start;
+            trailing = true;
+        } else if (std.mem.eql(u8, seg, "..")) {
+            if (start == 0) return null;
+            n = std.mem.findScalarLast(u8, out[0..start], '/') orelse return null;
+            trailing = true;
+        }
+    }
+    if (n == 0 or trailing) {
+        if (n == out.len) return null;
+        out[n] = '/';
+        n += 1;
+    }
+    return out[0..n];
+}
+
+fn unreserved(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '.' or byte == '_' or byte == '~';
+}
+
 /// The strictest action among the rules that match `f`, and where it came from. Rules have no
-/// order: the result does not depend on the order of `rules` or of `list`.
-pub fn decide(mode: Mode, list: []const []const u8, ask_unlisted: bool, rules: []const Rule, f: Facts) Verdict {
+/// order: the result does not depend on the order of `rules` or of `list`. The request's path is
+/// matched normalized (`normalizePath`); one that does not normalize is matched as one not
+/// known, so that only the rules that refuse or hold count (fails closed).
+pub fn decide(mode: Mode, list: []const []const u8, ask_unlisted: bool, rules: []const Rule, raw: Facts) Verdict {
+    var path_buf: [request_path_max]u8 = undefined;
+    var f = raw;
+    if (raw.path) |p| f.path = normalizePath(p, &path_buf);
     var best: Verdict = .{ .action = null, .by = .none };
     const consider = struct {
         fn take(b: *Verdict, a: Action, by: By) void {
@@ -405,4 +481,46 @@ test "a rule is valid only with an id, a lowercase host, an uppercase method and
     try testing.expect(!(Rule{ .id = "r1", .action = .deny, .host = "x.com", .method = "post" }).valid());
     try testing.expect(!(Rule{ .id = "r1", .action = .deny, .host = "x.com", .path_prefix = "a" }).valid());
     try testing.expect(!(Rule{ .id = "r1", .action = .deny, .host = "x.com", .reason = "a\"b" }).valid());
+}
+
+test "a path is matched as the host reads it: doubled slashes, dot segments and escaped letters reach the same rule" {
+    const rules = [_]Rule{
+        .{ .id = "no-charges", .action = .deny, .host = "x.com", .path_prefix = "/v1/charges" },
+        .{ .id = "hold-admin", .action = .hold, .host = "x.com", .path_prefix = "/admin" },
+    };
+    const list = [_][]const u8{"x.com"};
+    for ([_][]const u8{ "/v1/charges", "//v1/charges", "/v1//charges", "/v1/./charges", "/v1/x/../charges", "/v1/%63harges", "/v1/%63%68arges/1", "/%761/charges" }) |p| {
+        const v = decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "POST", .path = p });
+        try testing.expectEqual(Action.deny, v.action.?);
+    }
+    // A path that is not one fails closed: the rules that refuse or hold count, and no other.
+    for ([_][]const u8{ "/../v1/charges", "/v1/%zzcharges", "/v1/%6", "/v1/charges%" }) |p| {
+        const v = decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "POST", .path = p });
+        try testing.expectEqual(Action.deny, v.action.?);
+    }
+    // Other paths are as they were.
+    try testing.expect(decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "POST", .path = "/v1/refunds" }).allows());
+    try testing.expectEqual(Action.hold, decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "GET", .path = "/x/../admin/users" }).action.?);
+    // An escaped slash is not a slash.
+    try testing.expect(decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "POST", .path = "/v1%2Fcharges" }).allows());
+}
+
+test "normalizing a path" {
+    var buf: [64]u8 = undefined;
+    const cases = [_]struct { in: []const u8, out: ?[]const u8 }{
+        .{ .in = "/", .out = "/" },
+        .{ .in = "//", .out = "/" },
+        .{ .in = "/a/", .out = "/a/" },
+        .{ .in = "/a/.", .out = "/a/" },
+        .{ .in = "/a/..", .out = "/" },
+        .{ .in = "/a/b/../c", .out = "/a/c" },
+        .{ .in = "/%7euser/%2f", .out = "/~user/%2F" },
+        .{ .in = "/..", .out = null },
+        .{ .in = "/a/%g1", .out = null },
+        .{ .in = "relative", .out = null },
+    };
+    for (cases) |cs| {
+        const got = normalizePath(cs.in, &buf);
+        if (cs.out) |want| try testing.expectEqualStrings(want, got.?) else try testing.expect(got == null);
+    }
 }

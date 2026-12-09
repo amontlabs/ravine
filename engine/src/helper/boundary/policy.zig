@@ -240,6 +240,9 @@ pub const Lookup = enum {
     /// A limited computer's host not on its lists, while it asks on unlisted hosts: answered with
     /// a placeholder address, and asked of no other server (`NoUnlistedUpstreamDns`).
     placeholder,
+    /// A host a deny rule names whole: answered "no such name" by Ravine, asked of no other
+    /// server (`AlwaysDenyNoUpstream`), and recorded with the rule that denies it.
+    denied,
 };
 
 /// What `p` does with a lookup of `name`, lowercase and without its last dot. A limited computer
@@ -248,9 +251,9 @@ pub fn lookupBy(p: *const Config, name: []const u8) Lookup {
     // A host a deny rule names whole is never asked about upstream (`AlwaysDenyNoUpstream`).
     return switch (p.mode) {
         .closed => .refuse,
-        .open => if (rules.hostDenied(p.rules, name)) .not_found else .forward,
+        .open => if (rules.hostDenied(p.rules, name)) .denied else .forward,
         .limited => if (rules.hostDenied(p.rules, name))
-            .not_found
+            .denied
         else if (rules.listed(p.allow, p.rules, name))
             .listed
         else if (p.ask_unlisted)
@@ -331,10 +334,14 @@ pub fn rulesOf(p: *const Config, host: []const u8) [32]u8 {
 pub fn stillAllows(p: *const Config, ask: Ask, was: Decision, rules_digest: [32]u8, held: []const Held, released: bool) bool {
     const now = decide(p, ask);
     // A held connection your yes let go is allowed until a rule refuses it: it was allowed by
-    // the yes, not by the rules.
+    // the yes, not by the rules. One still held is cut only by a refusal: a policy that now lets
+    // it through ends its hold, and it goes on as that policy decides it (`Registry.redecide`).
     if (released) {
         if (now.refused()) return false;
-    } else if (!now.same(was)) return false;
+    } else switch (was) {
+        .hold => if (now.refused()) return false,
+        .refuse, .pass, .read => if (!now.same(was)) return false,
+    }
     if (!std.mem.eql(u8, &rulesOf(p, ask.host), &rules_digest)) return false;
     for (held) |h| {
         if (!gives(p, ask.host, h)) return false;
@@ -420,10 +427,33 @@ pub const Registry = struct {
         @memcpy(e.host_buf[0..n], ask.host[0..n]);
         e.ask = ask;
         e.ask.host = e.host_buf[0..n];
+        e.fds = .{ -1, -1 };
+        r.fill(e, hold);
+        e.cut = false;
+        e.released = false;
+        e.registered = true;
+        e.next = r.head;
+        r.head = e;
+        return e.decision;
+    }
+
+    /// Decides again, by the policy in force, a held connection a rule let go: it goes on as a
+    /// connection that policy lets through, holding what it holds of it, and `hold` is called as
+    /// in `enter`. Returns the decision; a refusal when the connection was cut meanwhile.
+    pub fn redecide(r: *Registry, e: *Entry, hold: anytype) Decision {
+        r.lock();
+        defer r.unlock();
+        if (e.cut) return .{ .refuse = "policy-narrowed" };
+        r.fill(e, hold);
+        e.released = false;
+        return e.decision;
+    }
+
+    /// Decides `e` by the policy in force and copies what it holds of it.
+    fn fill(r: *Registry, e: *Entry, hold: anytype) void {
         e.decision = decide(r.policy, e.ask);
         e.rules = rulesOf(r.policy, e.ask.host);
         e.epoch = r.policy.epoch;
-        e.fds = .{ -1, -1 };
         e.mode = r.policy.mode;
         e.held_len = 0;
         const reads = switch (e.decision) {
@@ -454,12 +484,6 @@ pub const Registry = struct {
             .refuse => {},
             .pass, .read, .hold => hold.take(r.policy, e.decision),
         }
-        e.cut = false;
-        e.released = false;
-        e.registered = true;
-        e.next = r.head;
-        r.head = e;
-        return e.decision;
     }
 
     /// Gives the registry a socket of the connection, to shut down if it is cut. Returns false

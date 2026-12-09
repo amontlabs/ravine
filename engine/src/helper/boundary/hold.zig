@@ -6,8 +6,8 @@
 //! - **Only the held request waits.** Each connection runs on its own thread: a request a rule
 //!   holds parks that thread here, and every other connection of the computer goes on.
 //! - **A fingerprint names the exact request** (`ApprovalBindsExactBody`): its computer, host,
-//!   method, path and the SHA-256 of its body as the program sent it; a connection Ravine does
-//!   not read is named by its host and port alone. Your answer, a held request and a late yes
+//!   method, whole target (path and query) and the SHA-256 of its body as the program sent it; a
+//!   connection Ravine does not read is named by its host and port alone. Your answer, a held request and a late yes
 //!   match only by fingerprint. A client request id never joins copies with different bodies:
 //!   it is not part of the fingerprint at all.
 //! - **Every hold ends** (`EveryHoldEnds`): at Ravine's limit, when the program closes its
@@ -19,10 +19,13 @@
 //!   rules in force, at release and once more before it is forwarded, and a deny then uses the
 //!   yes up.
 //! - **A yes is spent once** (`YesSpentOnce`): it is written as spent, durably, before the request
-//!   it lets through is forwarded, and the engine is told once it is.
+//!   it lets through is forwarded, and the engine is told once it is. While a released request is
+//!   on its way, its line takes no other answer, and a yes a deny used up meanwhile lets nothing
+//!   through.
 //! - **A yes is never lost** (`YesNeverLost`): an answer is written durably when it arrives; a
 //!   request a yes released that ends without being forwarded gives the yes back, for the next
-//!   exact copy, unless its host is now listed, when the rule lets that copy through anyway.
+//!   exact copy, unless the rules in force now let that copy through or deny it: then the yes is
+//!   spent.
 //!
 //! The durable log, `answers.log` in the helper's own folder, is outside every checkpoint and
 //! never copied into a fork: a fork's requests are not the requests you answered.
@@ -34,10 +37,13 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const Key = [32]u8;
 
-/// The longest host, method and path an ask shows.
+/// The longest host, method and target an ask shows.
 pub const host_max = 253;
 pub const method_max = 16;
 pub const path_shown_max = 256;
+/// The longest path the rules are asked about again once the request's head is gone. A longer
+/// one is not decided here: its request stays held, and the relay decides it on the whole path.
+pub const rule_path_max = 1024;
 
 /// What a held request is, exactly: its key is the digest of every part, and the rest is what
 /// its ask shows.
@@ -48,10 +54,16 @@ pub const Fingerprint = struct {
     port: u16 = 0,
     method_buf: [method_max]u8 = undefined,
     method_len: u8 = 0,
+    /// The target the ask shows: path and query, with secrets taken out.
     path_buf: [path_shown_max]u8 = undefined,
     path_len: u16 = 0,
-    /// The path was longer than the ask shows.
+    /// The target was longer than the ask shows.
     path_cut: bool = false,
+    /// The path the rules match, normalized, without its query.
+    rule_buf: [rule_path_max]u8 = undefined,
+    rule_len: u16 = 0,
+    /// The rule path was longer than kept here.
+    rule_cut: bool = false,
     /// The SHA-256 of the body; all zero on a connection Ravine does not read.
     body: [32]u8 = @splat(0),
     /// Whether Ravine read the request: false for a connection named by host and port alone.
@@ -66,10 +78,36 @@ pub const Fingerprint = struct {
     pub fn path(f: *const Fingerprint) []const u8 {
         return f.path_buf[0..f.path_len];
     }
+    /// The path the rules match, or null when it was too long to keep.
+    pub fn rulePath(f: *const Fingerprint) ?[]const u8 {
+        if (f.rule_cut) return null;
+        return f.rule_buf[0..f.rule_len];
+    }
 
-    /// A request Ravine reads: the host, method, whole path and body hash make the key.
-    pub fn ofRequest(host_name: []const u8, method_name: []const u8, full_path: []const u8, body_sha: [32]u8) Fingerprint {
-        var b = Begun.of(host_name, method_name, full_path);
+    /// What the ask shows of the target, given already cleared of secrets: at most
+    /// `path_shown_max` bytes of it.
+    pub fn show(f: *Fingerprint, shown: []const u8) void {
+        f.path_len = @intCast(@min(shown.len, path_shown_max));
+        @memcpy(f.path_buf[0..f.path_len], shown[0..f.path_len]);
+        f.path_cut = shown.len > path_shown_max;
+    }
+
+    /// The method the ask shows, given already cleared of secrets.
+    pub fn showMethod(f: *Fingerprint, shown: []const u8) void {
+        f.method_len = @intCast(@min(shown.len, method_max));
+        @memcpy(f.method_buf[0..f.method_len], shown[0..f.method_len]);
+    }
+
+    /// The path the rules match.
+    pub fn setRulePath(f: *Fingerprint, rule_path: []const u8) void {
+        f.rule_cut = rule_path.len > rule_path_max;
+        f.rule_len = if (f.rule_cut) 0 else @intCast(rule_path.len);
+        @memcpy(f.rule_buf[0..f.rule_len], rule_path[0..f.rule_len]);
+    }
+
+    /// A request Ravine reads: the host, method, whole target and body hash make the key.
+    pub fn ofRequest(host_name: []const u8, method_name: []const u8, target: []const u8, body_sha: [32]u8) Fingerprint {
+        var b = Begun.of(host_name, method_name, target);
         return b.finish(body_sha);
     }
 
@@ -79,19 +117,22 @@ pub const Fingerprint = struct {
         h: Sha256,
         f: Fingerprint,
 
-        pub fn of(host_name: []const u8, method_name: []const u8, full_path: []const u8) Begun {
+        /// Begun from the request's whole target, path and query: both are part of what was
+        /// asked for. The ask shows the target and the rules match its path until the caller
+        /// sets them otherwise (`show`, `setRulePath`).
+        pub fn of(host_name: []const u8, method_name: []const u8, target: []const u8) Begun {
             var h = Sha256.init(.{});
             part(&h, "request");
             part(&h, host_name);
             part(&h, method_name);
-            part(&h, full_path);
+            part(&h, target);
             var f: Fingerprint = .{ .key = @splat(0), .read = true };
             f.setHost(host_name);
             f.method_len = @intCast(@min(method_name.len, method_max));
             @memcpy(f.method_buf[0..f.method_len], method_name[0..f.method_len]);
-            f.path_len = @intCast(@min(full_path.len, path_shown_max));
-            @memcpy(f.path_buf[0..f.path_len], full_path[0..f.path_len]);
-            f.path_cut = full_path.len > path_shown_max;
+            f.show(target);
+            const q = std.mem.findScalar(u8, target, '?') orelse target.len;
+            f.setRulePath(target[0..q]);
             return .{ .h = h, .f = f };
         }
 
@@ -202,6 +243,8 @@ pub const Ended = enum {
     /// Another copy of the same request was let through by the yes: a yes lets pass only its
     /// newest copy.
     other_copy,
+    /// Too many requests of the computer are held already: this one is refused at once.
+    full,
 };
 
 /// What becomes of a request when it reaches the boundary.
@@ -244,26 +287,31 @@ pub const Hooks = struct {
     /// The action the rules in force give a request with this fingerprint now, or null when no
     /// rule matches.
     decide: *const fn (ctx: *anyopaque, fp: *const Fingerprint) ?Action,
-    /// Whether the host is listed by the rules in force: a yes given back is then spent, since the
-    /// rule lets the next copy through anyway.
-    listed: *const fn (ctx: *anyopaque, host: []const u8) bool,
     /// A held request ended without going on: its line stays open, and shows how it ended.
     ended: ?*const fn (ctx: *anyopaque, fp: *const Fingerprint, why: Ended) void = null,
 };
 
 pub const Action = enum { allow, hold, deny };
 
-/// The most late yeses, pending answers and spent yeses one helper keeps.
+/// The most late yeses and pending answers one helper keeps, and the most requests it holds at
+/// once. Spent yeses are all kept: each is one answer you gave, and one forgotten could let its
+/// request through again.
 pub const late_max = 256;
 pub const pending_max = 256;
-pub const spent_max = 4096;
+pub const parked_max = 64;
+/// The fingerprints of requests held lately, kept to decide an answer that comes after its
+/// hold ended.
+const seen_max = 64;
 
 /// The log's file name in the helper's folder.
 pub const log_name = "answers.log";
-/// Past this size the log is written again with only what is live.
+/// Past this size, and twice the size it had when last written again, the log is written again
+/// with only what is live.
 const log_compact_bytes = 256 * 1024;
 
-const Late = struct { key: Key, gen: u32, version: u64 };
+/// A yes kept for the next exact copy. Its fingerprint is known when a copy was held since the
+/// helper started: the rules can then decide it before any copy comes.
+const Late = struct { key: Key, gen: u32, version: u64, fp: ?Fingerprint = null };
 const Spent = struct { key: Key, gen: u32 };
 
 pub const Error = error{ Full, LogFailed };
@@ -275,20 +323,29 @@ pub const Table = struct {
     /// The rule version in force.
     version: u64,
     head: ?*Waiter = null,
+    parked_n: usize = 0,
     late: std.ArrayList(Late) = .empty,
     pending: std.ArrayList(Given) = .empty,
     spent: std.ArrayList(Spent) = .empty,
+    /// Yeses a released request carries now: their lines take no other answer until the yes is
+    /// spent or given back.
+    going: std.ArrayList(Yes) = .empty,
+    seen: std.ArrayList(Fingerprint) = .empty,
     gpa: std.mem.Allocator,
     /// The durable log, or -1 when the table keeps nothing on disk (a test that says so).
     log_fd: c.fd_t = -1,
     log_dir: ?[:0]const u8 = null,
     log_bytes: usize = 0,
+    /// The log's size when it was last written again.
+    compacted_bytes: usize = 0,
+    compacting: bool = false,
 
     /// A table at rule version `version`, with what `dir/answers.log` holds read back. `dir`
     /// null keeps nothing on disk.
     pub fn init(gpa: std.mem.Allocator, hooks: Hooks, version: u64, dir: ?[:0]const u8) Error!Table {
         var t: Table = .{ .gpa = gpa, .hooks = hooks, .version = version, .log_dir = dir };
         errdefer t.deinit();
+        monotonicCond(&t.changed);
         if (dir) |d| try t.load(d);
         // Answers read back that the version in force already covers are applied now: nothing
         // is parked yet, so a yes becomes a late yes and an Allow & add is spent. No other
@@ -314,6 +371,8 @@ pub const Table = struct {
         t.late.deinit(t.gpa);
         t.pending.deinit(t.gpa);
         t.spent.deinit(t.gpa);
+        t.going.deinit(t.gpa);
+        t.seen.deinit(t.gpa);
         if (t.log_fd >= 0) _ = c.close(t.log_fd);
         t.log_fd = -1;
     }
@@ -349,16 +408,22 @@ pub const Table = struct {
                 t.replay(buf[start..nl], &answers, &lates) catch return error.LogFailed;
                 start = nl + 1;
             }
-            // A last line with no newline is one a crash cut: it never counted.
             std.mem.copyForwards(u8, buf[0 .. have - start], buf[start..have]);
             carry = have - start;
             t.log_bytes += @intCast(n);
             if (n == 0) break;
             if (carry == buf.len) return error.LogFailed;
         }
-        // What is live: late yeses not spent, and answers neither spent nor turned into a late
-        // yes, which are applied again (a request they released ended with the helper).
-        for (lates.items) |l| if (!t.isSpent(l.key, l.gen)) {
+        // A last line with no newline is one a crash cut: it never counted, and it goes, so that
+        // the next line written starts a line of its own.
+        if (carry > 0) {
+            t.log_bytes -= carry;
+            if (c.ftruncate(fd, @intCast(t.log_bytes)) != 0) return error.LogFailed;
+        }
+        // What is live: late yeses not spent, each once however often it was given back, and
+        // answers neither spent nor turned into a late yes, which are applied again (a request
+        // they released ended with the helper).
+        for (lates.items) |l| if (!t.isSpent(l.key, l.gen) and t.findLate(l.key, l.gen) == null) {
             t.late.append(t.gpa, l) catch return error.Full;
         };
         for (answers.items) |a| {
@@ -369,6 +434,7 @@ pub const Table = struct {
         if (t.log_bytes > log_compact_bytes) t.compact() catch |err| switch (err) {
             error.LogFailed, error.Full => {},
         };
+        t.compacted_bytes = t.log_bytes;
     }
 
     fn replay(t: *Table, line: []const u8, answers: *std.ArrayList(Given), lates: *std.ArrayList(Late)) !void {
@@ -402,10 +468,20 @@ pub const Table = struct {
         }
         if (!flush(t.log_fd)) return error.LogFailed;
         t.log_bytes += line.len;
+        // Written again with only what is live once it doubled: what was just written is durable
+        // either way.
+        if (!t.compacting and t.log_bytes > log_compact_bytes and t.log_bytes / 2 > t.compacted_bytes) {
+            t.compact() catch |err| switch (err) {
+                error.LogFailed, error.Full => {},
+            };
+            t.compacted_bytes = t.log_bytes;
+        }
     }
 
     fn compact(t: *Table) Error!void {
         const dir = t.log_dir orelse return;
+        t.compacting = true;
+        defer t.compacting = false;
         var tmp_buf: [1024]u8 = undefined;
         var path_buf: [1024]u8 = undefined;
         const tmp = std.mem.printSentinel(&tmp_buf, "{s}/{s}.new", .{ dir, log_name }, 0) catch return error.LogFailed;
@@ -413,6 +489,7 @@ pub const Table = struct {
         const fd = c.open(tmp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .APPEND = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
         if (fd < 0) return error.LogFailed;
         const old = t.log_fd;
+        const old_bytes = t.log_bytes;
         t.log_fd = fd;
         t.log_bytes = 0;
         var ok = true;
@@ -422,12 +499,18 @@ pub const Table = struct {
         for (t.late.items) |l| t.append("L {x} {d} {d}", .{ l.key, l.gen, l.version }) catch {
             ok = false;
         };
+        // A yes a released request carries comes back as a late yes if the helper crashes
+        // before it is spent: the answer that gave it is not written again.
+        for (t.going.items) |y| t.append("L {x} {d} {d}", .{ y.key, y.gen, y.version }) catch {
+            ok = false;
+        };
         for (t.pending.items) |a| t.append("A {x} {d} {s} {d}", .{ a.key, a.gen, a.answer.name(), a.version }) catch {
             ok = false;
         };
         if (!ok or c.rename(tmp.ptr, path.ptr) != 0) {
             _ = c.close(fd);
             t.log_fd = old;
+            t.log_bytes = old_bytes;
             return error.LogFailed;
         }
         _ = c.close(old);
@@ -442,10 +525,47 @@ pub const Table = struct {
 
     fn markSpent(t: *Table, key: Key, gen: u32) error{OutOfMemory}!void {
         if (t.isSpent(key, gen)) return;
-        // The oldest spent yeses go first: the engine stops sending an answer once told it is
-        // spent, so only a very old one could come again.
-        if (t.spent.items.len == spent_max) _ = t.spent.orderedRemove(0);
         try t.spent.append(t.gpa, .{ .key = key, .gen = gen });
+    }
+
+    fn findGoing(t: *const Table, key: Key, gen: u32) ?usize {
+        for (t.going.items, 0..) |y, i| if (y.gen == gen and std.mem.eql(u8, &y.key, &key)) return i;
+        return null;
+    }
+
+    /// The fingerprint of a request with this key held lately, if any.
+    fn seenFp(t: *const Table, key: Key) ?Fingerprint {
+        for (t.seen.items) |*f| if (std.mem.eql(u8, &f.key, &key)) return f.*;
+        return null;
+    }
+
+    fn remember(t: *Table, fp: *const Fingerprint) void {
+        for (t.seen.items) |*f| if (std.mem.eql(u8, &f.key, &fp.key)) return;
+        if (t.seen.items.len == seen_max) _ = t.seen.orderedRemove(0);
+        // Not remembered when memory is short: an answer after the hold is then decided when
+        // the next copy comes.
+        t.seen.append(t.gpa, fp.*) catch |err| switch (err) {
+            error.OutOfMemory => {},
+        };
+    }
+
+    /// Keeps a yes for the next exact copy, written durably first.
+    fn keepLate(t: *Table, key: Key, gen: u32, version: u64, fp: ?Fingerprint) Error!void {
+        if (t.isSpent(key, gen) or t.findLate(key, gen) != null) return;
+        if (t.late.items.len == late_max) return error.Full;
+        try t.append("L {x} {d} {d}", .{ key, gen, version });
+        t.late.append(t.gpa, .{ .key = key, .gen = gen, .version = version, .fp = fp }) catch return error.Full;
+    }
+
+    /// Whether the rules in force decide a request with this fingerprint without holding it: a
+    /// yes for it is then spent, since the rule lets the next copy through or a deny uses the
+    /// yes up.
+    fn rulesDecide(t: *Table, fp: *const Fingerprint) bool {
+        const a = t.hooks.decide(t.hooks.ctx, fp) orelse return false;
+        return switch (a) {
+            .allow, .deny => true,
+            .hold => false,
+        };
     }
 
     pub fn findLate(t: *const Table, key: Key, gen: u32) ?usize {
@@ -476,7 +596,15 @@ pub const Table = struct {
         defer t.unlock();
         const late = t.lateFor(w.fp.key);
         if (action) |a| switch (a) {
-            .allow => return .{ .go = null },
+            .allow => {
+                // The rule lets this copy through: a late yes for it is spent, and its line ends.
+                if (late) |i| {
+                    const l = t.late.items[i];
+                    try t.spendLocked(l.key, l.gen);
+                    _ = t.late.orderedRemove(i);
+                }
+                return .{ .go = null };
+            },
             .deny => {
                 // A late yes a denied request matches is used up (`hold-sentence`).
                 if (late) |i| {
@@ -490,15 +618,21 @@ pub const Table = struct {
         };
         // A late yes lets this exact copy pass, once.
         if (late) |i| {
-            const l = t.late.orderedRemove(i);
-            return .{ .go = .{ .key = l.key, .gen = l.gen, .version = l.version } };
+            const l = t.late.items[i];
+            const y: Yes = .{ .key = l.key, .gen = l.gen, .version = l.version };
+            t.going.append(t.gpa, y) catch return error.Full;
+            _ = t.late.orderedRemove(i);
+            return .{ .go = y };
         }
         if (action == null) return .{ .refuse = .rule };
+        if (t.parked_n >= parked_max) return .{ .refuse = .full };
         w.outcome = null;
         w.since_ms = monotonicMs();
         w.next = t.head;
         w.linked = true;
         t.head = w;
+        t.parked_n += 1;
+        t.remember(&w.fp);
         t.hooks.held(t.hooks.ctx, &w.fp);
         return .parked;
     }
@@ -522,6 +656,7 @@ pub const Table = struct {
         }
         w.linked = false;
         w.next = null;
+        t.parked_n -= 1;
     }
 
     fn end(t: *Table, w: *Waiter, o: Outcome) void {
@@ -584,25 +719,33 @@ pub const Table = struct {
     // --- after a request was released
 
     /// Spends the yes a request carries, durably, before it is forwarded. Called once the rules
-    /// in force were asked again and still let it through (`DenyAlwaysWins`).
-    pub fn spend(t: *Table, y: Yes) Error!void {
+    /// in force were asked again and still let it through (`DenyAlwaysWins`), and when a deny
+    /// uses it up. True only when this call spent it: a yes already spent, or one the table did
+    /// not hand out, lets nothing through (`YesSpentOnce`).
+    pub fn spend(t: *Table, y: Yes) Error!bool {
         t.lock();
         defer t.unlock();
+        const i = t.findGoing(y.key, y.gen) orelse return false;
+        if (t.isSpent(y.key, y.gen)) {
+            _ = t.going.orderedRemove(i);
+            return false;
+        }
         try t.spendLocked(y.key, y.gen);
+        _ = t.going.orderedRemove(i);
+        return true;
     }
 
     /// A request a yes released ended without being forwarded: the program left, Ravine's limit
     /// on the wait for its address passed, or the lookup failed. The yes goes back for the next
-    /// exact copy, unless the host is listed now and the rule lets that copy through: then it is
-    /// spent (`YesNeverLost`).
-    pub fn giveBack(t: *Table, y: Yes, host: []const u8) Error!void {
+    /// exact copy, once, unless the rules in force now let that copy through or deny it: then it
+    /// is spent (`YesNeverLost`).
+    pub fn giveBack(t: *Table, y: Yes, fp: *const Fingerprint) Error!void {
         t.lock();
         defer t.unlock();
-        if (t.hooks.listed(t.hooks.ctx, host)) return t.spendLocked(y.key, y.gen);
+        if (t.findGoing(y.key, y.gen)) |i| _ = t.going.orderedRemove(i);
         if (t.isSpent(y.key, y.gen) or t.findLate(y.key, y.gen) != null) return;
-        if (t.late.items.len == late_max) return error.Full;
-        try t.append("L {x} {d} {d}", .{ y.key, y.gen, y.version });
-        t.late.append(t.gpa, .{ .key = y.key, .gen = y.gen, .version = y.version }) catch return error.Full;
+        if (t.rulesDecide(fp)) return t.spendLocked(y.key, y.gen);
+        try t.keepLate(y.key, y.gen, y.version, fp.*);
     }
 
     // --- your answers, and the rules
@@ -627,6 +770,9 @@ pub const Table = struct {
             return .spent;
         }
         if (t.findLate(g.key, g.gen) != null) return .applied;
+        // The line's yes is on its way with a released request: the same answer again, or
+        // another one, changes nothing until it is spent or given back.
+        if (t.findGoing(g.key, g.gen) != null) return .applied;
         for (t.pending.items) |p| if (p.gen == g.gen and std.mem.eql(u8, &p.key, &g.key)) return .waiting;
         if (t.pending.items.len == pending_max) return error.Full;
         try t.append("A {x} {d} {s} {d}", .{ g.key, g.gen, g.answer.name(), g.version });
@@ -655,16 +801,12 @@ pub const Table = struct {
             },
             .once, .add => {
                 const w = newest orelse {
-                    // The hold ended already. Allow once waits for the next exact copy; Allow &
-                    // add listed the host, so a retry passes by the rule and the yes is spent.
-                    switch (g.answer) {
-                        .add => return t.spendLocked(g.key, g.gen),
-                        .once, .deny, .always => {},
-                    }
-                    if (t.late.items.len == late_max) return error.Full;
-                    try t.append("L {x} {d} {d}", .{ g.key, g.gen, g.version });
-                    t.late.append(t.gpa, .{ .key = g.key, .gen = g.gen, .version = g.version }) catch return error.Full;
-                    return;
+                    // The hold ended already: the yes waits for the next exact copy, unless the
+                    // rules in force let that copy through (an Allow & add whose rule is in
+                    // force) or deny it, when it is spent now.
+                    const fp = t.seenFp(g.key);
+                    if (fp) |*f| if (t.rulesDecide(f)) return t.spendLocked(g.key, g.gen);
+                    return t.keepLate(g.key, g.gen, g.version, fp);
                 };
                 // Decided again at release: a deny in force uses the yes up.
                 const now = t.hooks.decide(t.hooks.ctx, &w.fp) orelse .hold;
@@ -676,8 +818,10 @@ pub const Table = struct {
                     .allow, .hold => {},
                 }
                 // The newest copy goes on with the yes; the others parked with it end.
+                const y: Yes = .{ .key = g.key, .gen = g.gen, .version = g.version };
+                t.going.append(t.gpa, y) catch return error.Full;
                 t.endKey(g.key, .{ .refuse = .other_copy }, w);
-                t.end(w, .{ .go = .{ .key = g.key, .gen = g.gen, .version = g.version } });
+                t.end(w, .{ .go = y });
             },
         }
     }
@@ -710,6 +854,19 @@ pub const Table = struct {
             }
             it = next;
         }
+        // A late yes the rules now decide is spent: a deny uses it up, and an allow lets its
+        // next copy through anyway. One whose request was not seen since the helper started is
+        // decided when that copy comes.
+        var i: usize = 0;
+        while (i < t.late.items.len) {
+            const l = t.late.items[i];
+            if (l.fp) |*f| if (t.rulesDecide(f)) {
+                try t.spendLocked(l.key, l.gen);
+                _ = t.late.orderedRemove(i);
+                continue;
+            };
+            i += 1;
+        }
         try t.applyReady();
     }
 
@@ -717,10 +874,7 @@ pub const Table = struct {
     pub fn counts(t: *Table) struct { parked: usize, late: usize, pending: usize, spent: usize } {
         t.lock();
         defer t.unlock();
-        var n: usize = 0;
-        var it = t.head;
-        while (it) |w| : (it = w.next) n += 1;
-        return .{ .parked = n, .late = t.late.items.len, .pending = t.pending.items.len, .spent = t.spent.items.len };
+        return .{ .parked = t.parked_n, .late = t.late.items.len, .pending = t.pending.items.len, .spent = t.spent.items.len };
     }
 
     /// Whether `key`, `gen` is spent.
@@ -746,10 +900,40 @@ pub fn monotonicMs() i64 {
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
 }
 
+const darwin_cond = struct {
+    extern "c" fn pthread_cond_timedwait_relative_np(cond: *c.pthread_cond_t, mutex: *c.pthread_mutex_t, reltime: *const c.timespec) c_int;
+};
+const linux_cond = struct {
+    /// `pthread_condattr_t`: 4 bytes in glibc and musl, kept larger here.
+    const Attr = extern struct { bytes: [16]u8 align(8) = @splat(0) };
+    extern "c" fn pthread_condattr_init(attr: *Attr) c_int;
+    extern "c" fn pthread_condattr_setclock(attr: *Attr, clock: c.clockid_t) c_int;
+    extern "c" fn pthread_cond_init(cond: *c.pthread_cond_t, attr: *const Attr) c_int;
+};
+
+/// Makes `cond`'s timed waits count on the monotonic clock: a wall clock set back must not
+/// stretch a hold past Ravine's limit. macOS waits by a relative time instead (`timedWait`).
+fn monotonicCond(cond: *c.pthread_cond_t) void {
+    switch (builtin.os.tag) {
+        .linux => {},
+        else => return,
+    }
+    var attr: linux_cond.Attr = .{};
+    if (linux_cond.pthread_condattr_init(&attr) != 0) return;
+    if (linux_cond.pthread_condattr_setclock(&attr, c.CLOCK.MONOTONIC) != 0) return;
+    _ = linux_cond.pthread_cond_init(cond, &attr);
+}
+
 fn timedWait(cond: *c.pthread_cond_t, mutex: *c.pthread_mutex_t, ms: i64) void {
+    const wait_ms = @max(ms, 1);
+    if (builtin.os.tag.isDarwin()) {
+        const rel: c.timespec = .{ .sec = @intCast(@divTrunc(wait_ms, 1000)), .nsec = @intCast(@mod(wait_ms, 1000) * 1_000_000) };
+        _ = darwin_cond.pthread_cond_timedwait_relative_np(cond, mutex, &rel);
+        return;
+    }
     var ts: c.timespec = undefined;
-    _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
-    var nsec = @as(i64, ts.nsec) + @max(ms, 1) * 1_000_000;
+    _ = c.clock_gettime(c.CLOCK.MONOTONIC, &ts);
+    var nsec = @as(i64, ts.nsec) + wait_ms * 1_000_000;
     var sec = @as(i64, ts.sec);
     sec += @divTrunc(nsec, 1_000_000_000);
     nsec = @mod(nsec, 1_000_000_000);

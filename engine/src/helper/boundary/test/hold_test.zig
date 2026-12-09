@@ -13,6 +13,8 @@ const Fingerprint = hold.Fingerprint;
 /// The rules in force, as the test sets them: a host denied, a host listed, anything else held.
 const Rules = struct {
     denied: [4]?[]const u8 = @splat(null),
+    /// Held by a rule of its own, listed or not.
+    held_rule: [4]?[]const u8 = @splat(null),
     listed: [4]?[]const u8 = @splat(null),
     /// What the engine was told.
     held_n: usize = 0,
@@ -26,12 +28,13 @@ const Rules = struct {
 
     fn action(r: *const Rules, host: []const u8) hold.Action {
         if (has(&r.denied, host)) return .deny;
+        if (has(&r.held_rule, host)) return .hold;
         if (has(&r.listed, host)) return .allow;
         return .hold;
     }
 
     fn hooks(r: *Rules) hold.Hooks {
-        return .{ .ctx = r, .held = held, .spent = spent, .decide = decide, .listed = listedFn };
+        return .{ .ctx = r, .held = held, .spent = spent, .decide = decide };
     }
     fn held(ctx: *anyopaque, _: *const Fingerprint) void {
         const r: *Rules = @ptrCast(@alignCast(ctx));
@@ -46,10 +49,6 @@ const Rules = struct {
     fn decide(ctx: *anyopaque, fp: *const Fingerprint) ?hold.Action {
         const r: *Rules = @ptrCast(@alignCast(ctx));
         return r.action(fp.host());
-    }
-    fn listedFn(ctx: *anyopaque, host: []const u8) bool {
-        const r: *Rules = @ptrCast(@alignCast(ctx));
-        return has(&r.listed, host);
     }
     fn deinit(r: *Rules) void {
         r.* = undefined;
@@ -138,7 +137,7 @@ test "a hold ends at Ravine's limit and when the program leaves; a late yes then
     t.endAll();
     var copy: Waiter = .{ .fp = request("new.example", "x") };
     const got = try t.admit(&copy, .hold);
-    try t.spend(got.go.?);
+    _ = try t.spend(got.go.?);
     // Once: the copy after is held.
     var again: Waiter = .{ .fp = request("new.example", "x") };
     try testing.expectEqual(hold.Admitted.parked, try t.admit(&again, .hold));
@@ -219,13 +218,13 @@ test "a yes given back goes to the next exact copy, or is spent when the host is
     defer t.deinit();
     const fp = request("new.example", "x");
     const y: hold.Yes = .{ .key = fp.key, .gen = 1, .version = 1 };
-    try t.giveBack(y, "new.example");
+    try t.giveBack(y, &fp);
     try testing.expectEqual(@as(usize, 1), t.counts().late);
     var copy: Waiter = .{ .fp = fp };
     const got = try t.admit(&copy, .hold);
     try testing.expectEqual(@as(u32, 1), got.go.?.gen);
     rules.listed[0] = "new.example";
-    try t.giveBack(got.go.?, "new.example");
+    try t.giveBack(got.go.?, &fp);
     try testing.expect(t.spentYes(fp.key, 1));
     try testing.expectEqual(@as(usize, 0), t.counts().late);
 }
@@ -246,7 +245,7 @@ test "YesSpentOnce and YesNeverLost across a helper crash: the log keeps spent y
         var a: Waiter = .{ .fp = spent_fp };
         _ = try t.admit(&a, .hold);
         _ = try t.answer(.{ .key = spent_fp.key, .gen = 1, .answer = .once, .version = 1 });
-        try t.spend(a.outcome.?.go.?);
+        _ = try t.spend(a.outcome.?.go.?);
         // b: answered after its hold ended: a late yes.
         _ = try t.answer(.{ .key = late_fp.key, .gen = 1, .answer = .once, .version = 1 });
         // c: answered and released, and the helper crashes before it is forwarded.
@@ -385,14 +384,17 @@ test "random histories keep YesSpentOnce, ApprovalBindsExactBody, AnswerVersionF
                     if (r.boolean()) {
                         if (rules.action(host) == .deny) {
                             // A deny before forwarding uses the yes up.
-                            try t.spend(y);
+                            _ = try t.spend(y);
                         } else {
-                            // AnswerVersionFence: forwarded only under rules at least as new.
+                            // AnswerVersionFence: forwarded only under rules at least as new,
+                            // and only by a yes spent now (`YesSpentOnce`).
                             try testing.expect(t.version >= y.version);
-                            try t.spend(y);
-                            forwarded[fi][y.gen] += 1;
+                            if (try t.spend(y)) forwarded[fi][y.gen] += 1;
                         }
-                    } else try t.giveBack(y, host);
+                    } else {
+                        const fp = fpOf(fi);
+                        try t.giveBack(y, &fp);
+                    }
                     cy.* = null;
                     break;
                 },
@@ -446,4 +448,204 @@ test "random histories keep YesSpentOnce, ApprovalBindsExactBody, AnswerVersionF
             try testing.expect(kept);
         };
     }
+}
+
+// --- Round-1 review: each case below failed before its fix.
+
+test "a yes given back is kept once: after a restart one Allow once still lets exactly one copy through" {
+    var dir: TmpDir = .{};
+    try dir.make("giveback");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    const fp = request("new.example", "x");
+    {
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        // Allow once after the hold ended: a late yes.
+        _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+        // A copy takes it, fails to reach its host and gives it back, twice.
+        for (0..2) |_| {
+            var w: Waiter = .{ .fp = fp };
+            const y = (try t.admit(&w, .hold)).go.?;
+            try t.giveBack(y, &fp);
+        }
+        try testing.expectEqual(@as(usize, 1), t.counts().late);
+    }
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    try testing.expectEqual(@as(usize, 1), t.counts().late);
+    var first: Waiter = .{ .fp = fp };
+    try testing.expect((try t.admit(&first, .hold)).go != null);
+    var second: Waiter = .{ .fp = fp };
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&second, .hold));
+    t.endAll();
+}
+
+test "an answer again while its released request is on its way makes no second yes, and a deny then never overrides it" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    const fp = request("new.example", "x");
+    var w: Waiter = .{ .fp = fp };
+    _ = try t.admit(&w, .hold);
+    _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+    const y = w.outcome.?.go.?;
+    // The same answer again, and a conflicting one, while the request looks its host up.
+    _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+    _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .deny, .version = 1 });
+    try testing.expectEqual(@as(usize, 0), t.counts().late);
+    try testing.expect(!t.spentYes(fp.key, 1));
+    var copy: Waiter = .{ .fp = fp };
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&copy, .hold));
+    t.endAll();
+    // Spent once: the request goes on. A second spend of the same yes says it is not fresh.
+    try testing.expect(try t.spend(y));
+    try testing.expect(!(try t.spend(y)));
+}
+
+test "a yes already used up is never spent again as fresh: its request is refused" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    const fp = request("new.example", "x");
+    _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+    var w: Waiter = .{ .fp = fp };
+    const y = (try t.admit(&w, .hold)).go.?;
+    // A deny for the line reaches the helper only as a new line's answer; here the line's yes is
+    // used up by a denied copy before the released one is forwarded.
+    try t.giveBack(y, &fp);
+    rules.denied[0] = "new.example";
+    var denied: Waiter = .{ .fp = fp };
+    try testing.expectEqual(hold.Admitted{ .refuse = .rule }, try t.admit(&denied, .deny));
+    try testing.expect(!(try t.spend(y)));
+}
+
+test "a deny rule put in force uses up a late yes, so removing the rule later brings no yes back" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    const fp = request("new.example", "x");
+    // A copy is held, and its hold ends before you answer.
+    var held: Waiter = .{ .fp = fp };
+    _ = try t.admit(&held, .hold);
+    try testing.expectEqual(hold.Outcome{ .refuse = .limit }, t.wait(&held, hold.monotonicMs() + 5, {}, never, 1));
+    _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expectEqual(@as(usize, 1), t.counts().late);
+    rules.denied[0] = "new.example";
+    try t.applyVersion(2);
+    try testing.expectEqual(@as(usize, 0), t.counts().late);
+    try testing.expect(t.spentYes(fp.key, 1));
+    rules.denied[0] = null;
+    try t.applyVersion(3);
+    var copy: Waiter = .{ .fp = fp };
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&copy, .hold));
+    t.endAll();
+}
+
+test "a yes given back is spent only when the rules let its request through without holding it" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    const fp = request("db.example", "x");
+    // Listed, but a rule of its own holds it: the next copy would be held, so the yes stays.
+    rules.listed[0] = "db.example";
+    rules.held_rule[0] = "db.example";
+    try t.giveBack(.{ .key = fp.key, .gen = 1, .version = 1 }, &fp);
+    try testing.expect(!t.spentYes(fp.key, 1));
+    try testing.expectEqual(@as(usize, 1), t.counts().late);
+}
+
+test "a log whose last line a crash cut is mended, and the helper starts again after the next write" {
+    var dir: TmpDir = .{};
+    try dir.make("torn");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    const fp = request("new.example", "x");
+    {
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+    }
+    {
+        var p: [300]u8 = undefined;
+        const path = try std.mem.printSentinel(&p, "{s}/{s}", .{ dir.path, hold.log_name }, 0);
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .APPEND = true }, @as(std.c.mode_t, 0));
+        try testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        const torn = "S abcdef";
+        try testing.expectEqual(@as(isize, torn.len), std.c.write(fd, torn, torn.len));
+    }
+    const other = request("other.example", "y");
+    {
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        _ = try t.answer(.{ .key = other.key, .gen = 1, .answer = .once, .version = 1 });
+    }
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    try testing.expectEqual(@as(usize, 2), t.counts().late);
+}
+
+test "an Allow & add with no request held spends its yes only when the rules in force allow the host" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    const fp = request("new.example", "x");
+    var held: Waiter = .{ .fp = fp };
+    _ = try t.admit(&held, .hold);
+    try testing.expectEqual(hold.Outcome{ .refuse = .limit }, t.wait(&held, hold.monotonicMs() + 5, {}, never, 1));
+    // The rule the answer added did not land: the host is still held.
+    _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .add, .version = 1 });
+    try testing.expect(!t.spentYes(fp.key, 1));
+    try testing.expectEqual(@as(usize, 1), t.counts().late);
+    // It landed: an Allow & add for the next line is spent at once.
+    rules.listed[0] = "new.example";
+    _ = try t.answer(.{ .key = fp.key, .gen = 2, .answer = .add, .version = 1 });
+    try testing.expect(t.spentYes(fp.key, 2));
+}
+
+test "the fingerprint covers the query: an Allow once for ?id=1 never lets ?id=2 through" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    const body = hold.bodyHash("{}");
+    const one = Fingerprint.ofRequest("api.example", "POST", "/v1/charges?id=1", body);
+    const two = Fingerprint.ofRequest("api.example", "POST", "/v1/charges?id=2", body);
+    try testing.expect(!std.mem.eql(u8, &one.key, &two.key));
+    // Both match the rules by their path alone.
+    try testing.expectEqualStrings("/v1/charges", one.rulePath().?);
+    try testing.expectEqualStrings("/v1/charges?id=1", one.path());
+    var a: Waiter = .{ .fp = one };
+    var b: Waiter = .{ .fp = two };
+    _ = try t.admit(&a, .hold);
+    _ = try t.admit(&b, .hold);
+    _ = try t.answer(.{ .key = one.key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expect(a.outcome.?.go != null);
+    try testing.expect(t.parked(&b));
+    t.endAll();
+}
+
+test "a computer holds at most parked_max requests at once: the next is refused at once" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    var ws: [hold.parked_max + 1]Waiter = undefined;
+    for (&ws, 0..) |*w, i| {
+        var body: [8]u8 = undefined;
+        w.* = .{ .fp = request("new.example", try std.fmt.bufPrint(&body, "{d}", .{i})) };
+    }
+    for (ws[0..hold.parked_max]) |*w| try testing.expectEqual(hold.Admitted.parked, try t.admit(w, .hold));
+    try testing.expectEqual(hold.Admitted{ .refuse = .full }, try t.admit(&ws[hold.parked_max], .hold));
+    t.endAll();
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&ws[hold.parked_max], .hold));
+    t.endAll();
 }

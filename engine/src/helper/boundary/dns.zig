@@ -82,10 +82,19 @@ pub const Upstream = struct {
     pub fn budgetMs(up: Upstream) i64 {
         return @as(i64, up.timeout_ms) * (@as(i64, up.tries) + 1);
     }
+
+    /// This resolver with each wait cut so that a lookup of a host, both its address types with
+    /// every try, ends within `ms` in all.
+    pub fn within(up: Upstream, ms: u32) Upstream {
+        var out = up;
+        const per = @divTrunc(@as(i64, ms), 2 * (@as(i64, up.tries) + 1));
+        out.timeout_ms = @intCast(@max(1, @min(per, @as(i64, up.timeout_ms))));
+        return out;
+    }
 };
 
 /// What Ravine said to one lookup, for the record.
-pub const Outcome = enum { refused, not_found, empty, forwarded, failed, malformed, placeholder };
+pub const Outcome = enum { refused, not_found, empty, forwarded, failed, malformed, placeholder, denied };
 
 /// What the resolver tells whoever keeps the record.
 pub const Facts = struct {
@@ -864,6 +873,11 @@ pub const Resolver = struct {
                 r.fact(name, q.qtype, .refused);
                 return local(&q, rcode_refused, out);
             },
+            // A host a deny rule names: no such name, and the record says which rule.
+            .denied => {
+                r.fact(name, q.qtype, .denied);
+                return local(&q, rcode_nxdomain, out);
+            },
             .not_found => .not_found,
             .forward => .forward,
             .listed => .listed,
@@ -877,7 +891,7 @@ pub const Resolver = struct {
         // in a limited computer, every name not on its lists.
         const not_listed = switch (verdict) {
             .not_found => true,
-            .refuse, .forward, .listed, .placeholder => false,
+            .refuse, .forward, .listed, .placeholder, .denied => false,
         };
         if (name.len == 0 or policy.namesInside(name) or isPrivateReverse(name) or not_listed) {
             r.fact(name, q.qtype, .not_found);
@@ -906,7 +920,7 @@ pub const Resolver = struct {
                 r.fact(name, q.qtype, .placeholder);
                 return localA(&q, ip, out);
             },
-            .listed, .forward, .refuse, .not_found => {},
+            .listed, .forward, .refuse, .not_found, .denied => {},
         }
         // The keys that would hide the host's name in the handshake: never given.
         if (q.qtype == type_https or q.qtype == type_svcb) {
@@ -928,7 +942,7 @@ pub const Resolver = struct {
                 writeU16(&canonical, w.len + 2, q.qclass);
                 q_mut.asked = canonical[0 .. w.len + 4];
             },
-            .forward, .refuse, .not_found, .placeholder => {},
+            .forward, .refuse, .not_found, .placeholder, .denied => {},
         }
         r.firstSeen(name);
         var up = r.upstream;
@@ -2198,4 +2212,19 @@ test "binding a loopback pair gets matching UDP and TCP sockets on one port whil
     try testing.expect(pair.port != 0);
     try testing.expectEqual(pair.port, net.boundPort(pair.tcp));
     try testing.expectEqual(pair.port, net.boundPort(pair.udp));
+}
+
+test "a lookup a hold let go waits upstream no longer than Ravine's limit, however slow the resolver" {
+    // A resolver that never answers.
+    const silent = try net.listenUdp(net.Address.loopback(0));
+    defer net.close(silent);
+    const up: Upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 200, .tries = 2 };
+    // Each try waits its own time: both address types take longer than the limit below.
+    var start = net.monotonicMs();
+    try testing.expect(resolveHost(up, "slow.example.com", 443) == .no_answer);
+    try testing.expect(net.monotonicMs() - start >= 700);
+    // Within the limit, the same lookup ends in time.
+    start = net.monotonicMs();
+    try testing.expect(resolveHost(up.within(150), "slow.example.com", 443) == .no_answer);
+    try testing.expect(net.monotonicMs() - start < 400);
 }
