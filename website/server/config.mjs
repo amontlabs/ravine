@@ -10,7 +10,9 @@ const SECRET_PATTERN = /^[A-Za-z0-9+/]{43}=$/;
 const REQUIRED = ['WORKSHOP_APP_ID', 'WORKSHOP_CLIENT_ID', 'WORKSHOP_CLIENT_SECRET', 'WORKSHOP_PRIVATE_KEY', 'WORKSHOP_SESSION_SECRET'];
 
 export function readConfig(env = process.env, overrides = {}) {
+  /** @type {string | null} */
   let problem = null;
+  /** @param {string} name @returns {null} */
   const fail = (name) => { problem ??= name; return null; };
 
   const repo = env.WORKSHOP_REPO || DEFAULT_REPO;
@@ -18,7 +20,9 @@ export function readConfig(env = process.env, overrides = {}) {
   const origin = parseOrigin(env.WORKSHOP_SITE_ORIGIN || DEFAULT_ORIGIN) ?? fail('WORKSHOP_SITE_ORIGIN');
 
   const missing = REQUIRED.filter((name) => !env[name]);
+  /** @type {Buffer | null} */
   let sessionSecret = null;
+  /** @type {import('node:crypto').KeyObject | null} */
   let privateKey = null;
   if (env.WORKSHOP_APP_ID && !/^\d{1,12}$/.test(env.WORKSHOP_APP_ID)) fail('WORKSHOP_APP_ID');
   // The owner: the numeric id of a GitHub account, which never changes (a login can). Without it nobody is the owner.
@@ -38,6 +42,7 @@ export function readConfig(env = process.env, overrides = {}) {
     }
   }
 
+  /** @type {Record<string, any>} */
   const config = {
     appId: env.WORKSHOP_APP_ID || null,
     clientId: env.WORKSHOP_CLIENT_ID || null,

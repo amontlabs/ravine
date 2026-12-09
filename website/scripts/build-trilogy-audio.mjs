@@ -308,6 +308,7 @@ export function cacheKeyForScene(voice, text) {
   return createHash('sha256').update(sig, 'utf8').digest('hex').slice(0, 20);
 }
 
+/** @param {string} bin @param {string[]} args @param {Buffer | null} [inputBuffer] */
 function runProcessCapture(bin, args, inputBuffer = null) {
   return new Promise((res, rej) => {
     const child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -555,6 +556,7 @@ export function patchFilmModuleSource(source, filmId, timeline, subtitles) {
 }
 
 function createElevenLabsClient(apiKey, voice) {
+  /** @type {string | null} */
   let selectedFormat = null;
   let usePrevReqIds = true;
 
@@ -563,6 +565,7 @@ function createElevenLabsClient(apiKey, voice) {
       throw new Error('Missing ElevenLabs API key for uncached scene. Pass --key-file <path> or set ELEVENLABS_API_KEY.');
     }
     const fmts = selectedFormat ? [selectedFormat] : FORMAT_PREFERENCE;
+    /** @type {string | null} */
     let lastErr = null;
     for (const fmt of fmts) {
       const url = `https://api.elevenlabs.io/v1/text-to-speech/${voice.id}/with-timestamps?output_format=${fmt}`;
@@ -627,7 +630,7 @@ function createElevenLabsClient(apiKey, voice) {
           console.log('  [previous_request_ids unsupported on model; using previous_text/next_text]');
           continue;
         }
-        throw new Error(lastErr);
+        throw new Error(String(lastErr));
       }
     }
     throw new Error(lastErr ?? 'All ElevenLabs output formats failed');
@@ -658,6 +661,7 @@ async function synthSceneRhythmGated({ client, voice, cacheDir, noCache, label, 
     }
   }
 
+  /** @type {any} */
   let best = null;
   const maxAttempts = voice.maxAttempts ?? 2;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -689,6 +693,7 @@ async function synthSceneRhythmGated({ client, voice, cacheDir, noCache, label, 
     }
   }
 
+  if (!best) throw new Error(`[${label}] no take was made (maxAttempts is ${maxAttempts})`);
   await writeFile(rawPath, best.rawBuffer);
   await writeFile(
     metaPath,

@@ -117,13 +117,13 @@ const DECODE = `async ({ shots, cuts }, strengths) => {
 async function readFilm(page, reader, base, film, scale) {
   await page.goto(`${base}/films/${film}/`);
   await page.waitForSelector('body[data-ready="1"]', { timeout: 30000 });
-  const starts = await page.evaluate(() => window.__player.starts);
-  const total = await page.evaluate(() => window.__timing.total);
+  const starts = await page.evaluate(() => /** @type {any} */ (window).__player.starts);
+  const total = await page.evaluate(() => /** @type {any} */ (window).__timing.total);
   const n = starts.length;
   const end = (k) => (k + 1 < n ? starts[k + 1] : total) - 0.05;
   const found = [];
   for (const [moment, t] of [0.02, end(Math.floor(n / 3)), end(Math.floor((2 * n) / 3)), end(n - 1)].entries()) {
-    await page.evaluate((t) => { window.__player.pause(); window.__player.seek(t); }, t);
+    await page.evaluate((t) => { const player = /** @type {any} */ (window).__player; player.pause(); player.seek(t); }, t);
     await page.waitForTimeout(120);
     const shapes = await page.evaluate(`(${ISOLATE})(${JSON.stringify({ shapes: SHAPES })})`);
     const shots = [];
@@ -142,7 +142,7 @@ async function readFilm(page, reader, base, film, scale) {
 }
 
 /** Reads every film in every combination in one browser; gives the lines that stand out by more than LIMIT. */
-export async function check({ base, browser: name, films = FILMS, combos = ALL, log = () => {} }) {
+export async function check({ base, browser: name, films = FILMS, combos = ALL, log = /** @type {(line: string) => void} */ (() => {}) }) {
   const browser = await ENGINES[name].launch();
   const reader = await (await browser.newContext()).newPage();
   const bad = [];

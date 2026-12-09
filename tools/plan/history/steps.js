@@ -45,7 +45,7 @@ export function readSteps(root, ref = 'HEAD') {
         const path = tokens[(i += 1)];
         // A symbolic link or a submodule is no file of the plan.
         if (typeof path === 'string' && path.startsWith('plan/') && entryPath(path.slice(5)) && !/^1[26]0000$/.test(oldMode) === !/^1[26]0000$/.test(newMode)) {
-          commits.at(-1).changes.push({ path: path.slice(5), status, old, now });
+          /** @type {(typeof commits)[number]} */ (commits.at(-1)).changes.push({ path: path.slice(5), status, old, now });
         }
       }
     }

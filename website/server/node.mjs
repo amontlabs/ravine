@@ -63,6 +63,7 @@ export function createNodeHandler(workshop) {
   };
 }
 
+/** @type {((req: any, res: any) => Promise<void>) | null} */
 let shared = null;
 
 // The handler for the deployed function, built once per instance from the environment.

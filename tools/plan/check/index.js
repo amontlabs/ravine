@@ -21,6 +21,7 @@ import { isHidden } from '../read/index.js';
 /** @param {Problem} p */
 export const formatProblem = (p) => `${p.file}: ${p.field}: ${p.message}. Fix: ${p.fix}`;
 
+/** @param {unknown} value @returns {value is Record<string, any>} */
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isText = (value) => typeof value === 'string' && value.trim() !== '';
 const each = (fn) => (list) => (Array.isArray(list) ? list.map(fn) : list);
@@ -351,9 +352,10 @@ export function checkFiles(files, { exists, strictContracts: forceStrictContract
       const id = statementId(kind, item);
       if (typeof id !== 'string' || !ID_PATTERN.test(id)) return;
       const field = at(`sets[${index}]`, idField(kind));
+      const other = statementById.get(id);
       if (entries.has(id)) add(entry.file, field, `the id "${id}" is also ${entries.get(id).file}`, 'give the statement its own id');
       else if (kind !== 'word' && partIds.has(id)) add(entry.file, field, `the id "${id}" is also a part of plan/parts.json`, `give the ${kind} its own id`);
-      else if (statementById.has(id) && statementById.get(id).kind !== kind) add(entry.file, field, `the id "${id}" is already a ${statementById.get(id).kind} of ${statementById.get(id).list}`, `give the ${kind} its own id: a sets item replaces or moves a statement of its own kind only`);
+      else if (other && other.kind !== kind) add(entry.file, field, `the id "${id}" is already a ${other.kind} of ${other.list}`, `give the ${kind} its own id: a sets item replaces or moves a statement of its own kind only`);
     });
   }
 
@@ -547,7 +549,7 @@ export function checkFiles(files, { exists, strictContracts: forceStrictContract
       entry.needs.forEach((id, index) => {
         const need = entries.get(id);
         if (!need || id === entry.id) return;
-        if (position.has(id) && position.has(entry.id) && position.get(id) > position.get(entry.id)) add(orderFile, entry.id, `"${entry.id}" comes before "${id}", which it needs`, `move "${entry.id}" after "${id}" in order.json`);
+        if (position.has(id) && position.has(entry.id) && /** @type {number} */ (position.get(id)) > /** @type {number} */ (position.get(entry.id))) add(orderFile, entry.id, `"${entry.id}" comes before "${id}", which it needs`, `move "${entry.id}" after "${id}" in order.json`);
         if (entry.verdict !== 'drop' && need.verdict === 'drop') add(entry.file, `needs[${index}]`, `"${id}" is dropped`, 'drop this entry too, or remove the need');
       });
     }
@@ -923,7 +925,7 @@ export function checkChange(files, baseFiles, { ruledByOwner, ownerRuledBefore, 
   }
   if (!base.size) return { errors };
   // A decided entry stays in the plan: its file may move to another part, never go.
-  const present = new Set([...files.keys()].filter((name) => !isHidden(name)).map((name) => ENTRY_FILE.exec(name)).filter((match) => match && match[4] === 'json').map((match) => match[3]));
+  const present = new Set([...files.keys()].filter((name) => !isHidden(name)).map((name) => ENTRY_FILE.exec(name)).filter((match) => match !== null && match[4] === 'json').map((match) => /** @type {RegExpExecArray} */ (match)[3]));
   /** @type {Map<string, string>} each decided entry, by id, and the file it was last seen in */
   const decided = new Map();
   for (const [id, { file, value }] of base) if (VERDICTS.includes(value.verdict)) decided.set(id, file);

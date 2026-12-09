@@ -111,12 +111,12 @@ export async function setup({ org, site, replace, deps }) {
   let exchanging = false;
 
   const server = createServer(async (req, res) => {
-    const url = new URL(req.url, 'http://127.0.0.1');
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const send = (status, html) => {
       res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
       res.end(html);
     };
-    const { port } = server.address();
+    const { port } = /** @type {import('node:net').AddressInfo} */ (server.address());
     if (req.headers.host !== `127.0.0.1:${port}` && req.headers.host !== `localhost:${port}`) {
       return send(421, page('Wrong address', '<p>Open this page at 127.0.0.1.</p>'));
     }
@@ -149,7 +149,7 @@ export async function setup({ org, site, replace, deps }) {
         );
         finish(result);
       } catch (error) {
-        send(502, page('Setup failed', `<p>${escapeHtml(error.message)}</p>`));
+        send(502, page('Setup failed', `<p>${escapeHtml(/** @type {Error} */ (error).message)}</p>`));
         fail(error);
       }
       return undefined;
@@ -157,8 +157,8 @@ export async function setup({ org, site, replace, deps }) {
     return send(404, page('Not found', '<p>Not found.</p>'));
   });
 
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const localUrl = `http://127.0.0.1:${server.address().port}/`;
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(undefined)));
+  const localUrl = `http://127.0.0.1:${/** @type {import('node:net').AddressInfo} */ (server.address()).port}/`;
   deps.log(`Opening ${localUrl} in your browser. On GitHub, click "Create GitHub App".`);
   deps.openBrowser(localUrl);
   const timer = setTimeout(() => fail(new Failure('setup timed out waiting for GitHub (the code is valid for one hour)')), deps.setupTimeoutMs ?? 3_600_000);
@@ -201,7 +201,7 @@ async function exchange({ gh, code, origin, deps, web }) {
     storeAll(values, deps.keychain);
   } catch (error) {
     throw new Failure(
-      `the App ${slug} exists on GitHub and its credentials are in ${path}, but the Keychain failed (${error.message}); ` +
+      `the App ${slug} exists on GitHub and its credentials are in ${path}, but the Keychain failed (${/** @type {Error} */ (error).message}); ` +
         `run \`workshop store\` to finish, then install it: ${installUrl}`,
     );
   }
@@ -232,7 +232,7 @@ export function readVercelEnv(path) {
       value = null;
     }
     if (typeof value !== 'string') throw new Failure(`${path} has a line that is not NAME="value"`);
-    values[match[1]] = value;
+    values[/** @type {RegExpMatchArray} */ (match)[1]] = value;
   }
   return values;
 }
@@ -241,14 +241,15 @@ export function readVercelEnv(path) {
 export function store({ replace, deps }) {
   if (!deps.keychain.available()) throw new Failure('the Keychain is locked or unavailable');
   const state = credentialState(deps);
-  if (!state.env) throw new Failure(`${state.path} does not exist: run \`workshop setup\` first`);
+  const env = state.env;
+  if (!env) throw new Failure(`${state.path} does not exist: run \`workshop setup\` first`);
   if (state.complete && state.matches) return { stored: [], from: state.path, already: true };
   if (state.complete && !replace) {
     throw new Failure(`the Keychain holds a complete set for App ${state.appIds.keychain}, not the App ${state.appIds.env} of ${state.path}; pass --replace to overwrite it`);
   }
   // A partial set (a store or setup cut short) is completed or overwritten without --replace.
-  const stored = CREDENTIAL_NAMES.filter((name) => state.keychain[name] !== state.env[name]);
-  storeAll(Object.fromEntries(stored.map((name) => [name, state.env[name]])), deps.keychain);
+  const stored = CREDENTIAL_NAMES.filter((name) => state.keychain[name] !== env[name]);
+  storeAll(Object.fromEntries(stored.map((name) => [name, env[name]])), deps.keychain);
   return { stored, from: state.path, already: false };
 }
 

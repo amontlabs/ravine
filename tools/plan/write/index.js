@@ -20,7 +20,9 @@ import { parsePlan } from '../read/index.js';
  * merged history wrote the entry a verdict with no `by`, or null when the history is not whole (a shallow clone); the agents' verdict needs it.
  */
 
+/** @param {unknown} value @returns {value is Record<string, any>} */
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+/** @param {string} message @param {Problem[]} [errors] @returns {Outcome} */
 const refused = (message, errors) => ({ status: 'refused', changed: new Map(), message, ...(errors ? { errors } : {}) });
 
 /** The path of an entry's file, relative to `plan/`. @param {{ id: string, kind: string, part: string | null }} entry */
@@ -170,7 +172,7 @@ export function take(files, id, options = {}) {
   const setIds = [];
   for (const item of sets) {
     const { in: list, ...statement } = item;
-    const kind = listKind(list);
+    const kind = /** @type {'word' | 'principle' | 'property'} */ (listKind(list));
     const name = listFile(list);
     const sid = statementId(kind, statement);
     setIds.push(sid);
@@ -183,7 +185,7 @@ export function take(files, id, options = {}) {
     // The id lives in another list (a property moved to a part): it leaves that one.
     if (found) found.list.splice(found.index, 1);
     if (!lists.has(name)) lists.set(name, []);
-    lists.get(name).push(value);
+    /** @type {unknown[]} */ (lists.get(name)).push(value);
   }
   for (const sid of removes) {
     const found = locate(sid);

@@ -60,7 +60,7 @@ const server = await createServer({
 });
 await server.listen();
 
-const address = server.httpServer.address();
+const address = /** @type {import('node:http').Server} */ (server.httpServer).address();
 const port = typeof address === 'object' && address ? address.port : 4173;
 const url = `http://127.0.0.1:${port}/export.html?film=${film}&theme=${theme}${values.nosubs ? '&nosubs=1' : ''}`;
 
@@ -69,9 +69,9 @@ try {
   const page = await browser.newPage({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1 });
   await page.goto(url, { waitUntil: 'networkidle' });
   await page.evaluate(() => document.fonts.ready);
-  await page.waitForFunction(() => window.__exportReady === true);
+  await page.waitForFunction(() => /** @type {any} */ (window).__exportReady === true);
 
-  const duration = await page.evaluate(() => window.__exportDuration);
+  const duration = await page.evaluate(() => /** @type {any} */ (window).__exportDuration);
   const totalFrames = Math.ceil(duration * fps);
   await mkdir(dirname(outPath), { recursive: true });
 
@@ -98,14 +98,14 @@ try {
     { stdio: ['pipe', 'inherit', 'inherit'] },
   );
 
-  const ffmpegDone = new Promise((res, rej) => {
+  const ffmpegDone = new Promise(/** @param {(value?: unknown) => void} res @param {(reason: Error) => void} rej */ (res, rej) => {
     ffmpeg.on('exit', (code) => (code === 0 ? res() : rej(new Error(`ffmpeg exited with ${code}`))));
     ffmpeg.on('error', rej);
   });
 
   for (let frame = 0; frame < totalFrames; frame++) {
     const t = frame / fps;
-    await page.evaluate((time) => window.renderAt(time), t);
+    await page.evaluate((time) => /** @type {any} */ (window).renderAt(time), t);
     const png = await page.screenshot({ type: 'png' });
     if (!ffmpeg.stdin.write(png)) {
       await new Promise((res) => ffmpeg.stdin.once('drain', res));

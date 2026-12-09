@@ -34,6 +34,9 @@ export const PLAN_ENTRIES = [
 // cut it early nor leave it uncut; every other call keeps the workshop's own limit.
 // `env` changes the variables the workshop reads; a variable set to undefined is removed. `map` is the map's layout a
 // verdict's plan is checked against, Ravine's by default.
+/**
+ * @param {{ configured?: boolean, seed?: boolean, cuttable?: (path: string, body: string) => boolean, entries?: object[], env?: Record<string, string | undefined>, map?: unknown }} [options]
+ */
 export async function setup({ configured = true, seed = true, cuttable, entries = PLAN_ENTRIES, env: changes = {}, map } = {}) {
   const clock = { t: START };
   const now = () => clock.t;
@@ -42,6 +45,7 @@ export async function setup({ configured = true, seed = true, cuttable, entries 
   if (seed) seedDemo(fake);
   const logs = [];
   const outputs = [];
+  /** @type {Record<string, string | undefined>} */
   const env = configured ? fake.workshopEnv(ORIGIN) : { WORKSHOP_SITE_ORIGIN: ORIGIN };
   for (const [name, value] of Object.entries(changes)) {
     if (value === undefined) delete env[name];
@@ -73,7 +77,9 @@ export async function setup({ configured = true, seed = true, cuttable, entries 
   // A client of `target`, this setup's workshop unless another instance is given.
   function client(target = workshop) {
     const jar = new Map();
+    /** @param {string} method @param {string} path @param {{ body?: unknown, headers?: Record<string, string | undefined> }} [options] */
     async function call(method, path, { body, headers = {} } = {}) {
+      /** @type {Record<string, string>} */
       const h = {};
       if (method === 'POST') Object.assign(h, { origin: ORIGIN, 'x-workshop': '1', 'content-type': 'application/json' });
       if (jar.size) h.cookie = [...jar].map(([name, value]) => `${name}=${value}`).join('; ');
@@ -96,9 +102,9 @@ export async function setup({ configured = true, seed = true, cuttable, entries 
       assert.equal(start.status, 302);
       const authorize = new URL(start.headers.Location);
       const approve = new URL('/login/oauth/fake-approve', fake.url);
-      for (const key of ['redirect_uri', 'state', 'code_challenge']) approve.searchParams.set(key, authorize.searchParams.get(key));
+      for (const key of ['redirect_uri', 'state', 'code_challenge']) approve.searchParams.set(key, /** @type {string} */ (authorize.searchParams.get(key)));
       approve.searchParams.set('login', login);
-      const back = new URL((await fetch(approve, { redirect: 'manual' })).headers.get('location'));
+      const back = new URL(/** @type {string} */ ((await fetch(approve, { redirect: 'manual' })).headers.get('location')));
       assert.equal(back.origin + back.pathname, `${ORIGIN}/api/workshop/callback`);
       const done = await call('GET', `callback${back.search}`);
       assert.equal(done.status, 302, done.body);

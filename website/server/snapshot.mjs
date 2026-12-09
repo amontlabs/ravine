@@ -115,25 +115,35 @@ function threadsOf(snapshot, entries) {
 // `wall()` is the real clock for the floor, the lost-refresh limit and the waits.
 // `app()` is the Workshop's App, `{ login }`: its comments are marked as the bot's.
 // `entries` are the plan's entries by id (see entries.mjs): the state names the thread of each.
+/**
+ * A snapshot of the Workshop's issues, as the server answers from it.
+ * @typedef {{ startedAt: number, at: number, issues: Map<number, any>, version: number, stateAnswer: any }} Snapshot
+ */
 export function createSnapshot({
-  repo, request, app = () => null, entries = new Map(), now = Date.now, wall = Date.now, log = () => {},
-  detach = (fn) => fn(), keepAlive = () => {}, afterRefresh = () => {},
+  repo, request, app = /** @type {() => { login: string | null } | null} */ (() => null), entries = new Map(), now = Date.now, wall = Date.now,
+  log = /** @type {(line: object) => void} */ (() => {}), detach = /** @type {<T>(fn: () => T) => T} */ ((fn) => fn()),
+  keepAlive = /** @type {(promise: Promise<unknown>) => void} */ (() => {}), afterRefresh = () => {},
 }) {
+  /** @type {Snapshot | null} */
   let current = null;
+  /** @type {{ gen: number, startedWall: number, promise: Promise<any>, controller: AbortController } | null} */
   let run = null;
   let generation = 0;
   let swapped = 0;
   let again = false;
+  /** @type {ReturnType<typeof setTimeout> | null} */
   let timer = null;
   let timerAt = 0;
   let lastStart = -Infinity;
   let retryAt = 0;
+  /** @type {unknown} */
   let lastError = null;
   let lastFull = 0;
   let fullDue = true;
   let issuePages = new Map();
   let commentPages = new Map();
   let patches = [];
+  /** @type {{ since: number, resolve: () => void, timer?: ReturnType<typeof setTimeout> }[]} */
   let waiters = [];
   // The entry threads this instance opened that no refresh's list has shown yet, by number:
   // { at, entry, reduced }.
@@ -204,8 +214,10 @@ export function createSnapshot({
     if (signal.aborted) abort();
     else signal.addEventListener('abort', abort, { once: true });
     const own = stop.signal;
-    let known;
-    let unknown;
+    /** @type {(value: any) => void} */
+    let known = () => {};
+    /** @type {(reason: unknown) => void} */
+    let unknown = () => {};
     const reduceComment = new Promise((resolve, reject) => { known = resolve; unknown = reject; });
     reduceComment.catch(() => {});
 
@@ -213,9 +225,10 @@ export function createSnapshot({
     const full = fullDue || !current || started - lastFull >= SNAPSHOT.fullReloadEvery;
     const comments = full
       ? pages(`/repos/${repo}/issues/comments?sort=created&direction=desc`, { left: SNAPSHOT.fullCommentPages }, commentPages, reduceComment, own)
-      : pages(`/repos/${repo}/issues/comments?sort=updated&direction=asc&since=${new Date(current.startedAt - SNAPSHOT.overlap).toISOString().replace(/\.\d{3}Z$/, 'Z')}`, { left: SNAPSHOT.sinceCommentPages }, null, reduceComment, own);
+      : pages(`/repos/${repo}/issues/comments?sort=updated&direction=asc&since=${new Date(/** @type {Snapshot} */ (current).startedAt - SNAPSHOT.overlap).toISOString().replace(/\.\d{3}Z$/, 'Z')}`, { left: SNAPSHOT.sinceCommentPages }, null, reduceComment, own);
     // A failed comment listing stops the issue listings too. The refresh fails with the first failure,
     // not with the aborts it caused, so that a wait GitHub asked for is kept.
+    /** @type {unknown} */
     let failure = null;
     comments.catch((error) => {
       failure ??= error;
@@ -384,7 +397,8 @@ export function createSnapshot({
       start().catch(() => {});
       return;
     }
-    let done;
+    /** @type {(value?: unknown) => void} */
+    let done = () => {};
     keepAlive(new Promise((resolve) => { done = resolve; }));
     timerAt = wall() + wait;
     timer = setTimeout(() => {
@@ -400,8 +414,10 @@ export function createSnapshot({
   }
 
   // Resolves when a refresh that started at or after wall-clock `since` has ended, or after `ms`.
+  /** @param {number} since @param {number} ms @returns {Promise<void>} */
   function waitFor(since, ms) {
     return new Promise((resolve) => {
+      /** @type {{ since: number, resolve: () => void, timer?: ReturnType<typeof setTimeout> }} */
       const waiter = { since, resolve: () => { clearTimeout(waiter.timer); resolve(); } };
       waiter.timer = setTimeout(() => {
         waiters = waiters.filter((other) => other !== waiter);
@@ -412,7 +428,7 @@ export function createSnapshot({
     });
   }
 
-  const isOld = () => now() - current.startedAt >= SNAPSHOT.maxAge;
+  const isOld = () => now() - /** @type {Snapshot} */ (current).startedAt >= SNAPSHOT.maxAge;
 
   // The wall-clock start a waiter of `ms` joins: the running refresh, or one scheduled to start within
   // `ms`; null when there is none to wait for.
@@ -436,7 +452,8 @@ export function createSnapshot({
       const since = wait > 0 ? joinable(wait) : null;
       if (since !== null) await waitFor(since, wait);
     }
-    return { snapshot: current, stale: now() - current.at > SNAPSHOT.staleAfter, old: isOld() };
+    const snapshot = /** @type {Snapshot} */ (current);
+    return { snapshot, stale: now() - snapshot.at > SNAPSHOT.staleAfter, old: isOld() };
   }
 
   // After a change on GitHub: refresh at once (coalesced, at most one every SNAPSHOT.writeGap),

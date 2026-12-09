@@ -27,14 +27,18 @@ export function createFakeGitHub({ repo = 'amontlabs/ravine', now = Date.now, cl
     rateLimited: false,
     // Labels the repository lacks: GitHub drops them from a new issue or an added label, until one is created.
     missingLabels: new Set(),
+    /** @type {boolean | 'retry-after'} */
     secondaryLimited: false,
     failNext: 0,
+    /** @type {((record: any) => any) | null} */
     hook: null,
+    /** @type {number | null} */
     perPage: null,
     // How long, in milliseconds, the list by label lags behind a change of an issue's labels, as
     // GitHub's does: an issue labelled less than this ago is missing from it, and one whose label was
     // removed less than this ago is still returned, without the label in its own `labels`. 0: no lag.
     listLag: 0,
+    /** @type {any[]} */
     requests: [],
   };
   let baseUrl = '';
@@ -76,6 +80,9 @@ export function createFakeGitHub({ repo = 'amontlabs/ravine', now = Date.now, cl
     return issue.labels.includes(label) ? !recent : recent;
   }
 
+  /**
+   * @param {{ title: string, body?: string, labels?: string[], author?: string | null, state?: string, reason?: string | null, pull?: boolean, createdAt?: number }} options
+   */
   function addIssue({ title, body = '', labels = [], author, state: issueState = 'open', reason = null, pull = false, createdAt }) {
     const number = state.nextIssue++;
     const user = author ? state.users.get(author) : bot;
@@ -117,7 +124,7 @@ export function createFakeGitHub({ repo = 'amontlabs/ravine', now = Date.now, cl
     };
   }
 
-  // The issue and the comment of a comment id, or null.
+  /** The issue and the comment of a comment id, or null. @param {number} id @returns {{ issue: any, comment: any } | null} */
   function findComment(id) {
     for (const issue of state.issues.values()) {
       const comment = issue.comments.find((c) => c.id === id);
@@ -128,7 +135,7 @@ export function createFakeGitHub({ repo = 'amontlabs/ravine', now = Date.now, cl
 
   // A 👍 by `login` on comment `id`, as a person gives one.
   function reactToComment(id, login) {
-    const { comment } = findComment(id);
+    const { comment } = /** @type {{ issue: any, comment: any }} */ (findComment(id));
     const user = state.users.get(login);
     if (!comment.reactions.some((r) => r.user.id === user.id && r.content === '+1')) comment.reactions.push({ id: state.nextId++, content: '+1', user });
   }
@@ -279,9 +286,9 @@ export function createFakeGitHub({ repo = 'amontlabs/ravine', now = Date.now, cl
       const q = url.searchParams;
       const code = randomBytes(10).toString('hex');
       state.codes.set(code, { login: q.get('login'), redirectUri: q.get('redirect_uri'), challenge: q.get('code_challenge'), expiresAt: now() + 600_000 });
-      const target = new URL(q.get('redirect_uri'));
+      const target = new URL(/** @type {string} */ (q.get('redirect_uri')));
       target.searchParams.set('code', code);
-      target.searchParams.set('state', q.get('state'));
+      target.searchParams.set('state', /** @type {string} */ (q.get('state')));
       res.writeHead(302, { Location: target.toString() });
       return res.end();
     }
@@ -519,8 +526,8 @@ export function createFakeGitHub({ repo = 'amontlabs/ravine', now = Date.now, cl
     repo,
     get url() { return baseUrl; },
     async listen(port = 0, host = '127.0.0.1') {
-      await new Promise((resolve) => server.listen(port, host, resolve));
-      baseUrl = `http://${host}:${server.address().port}`;
+      await new Promise((resolve) => server.listen(port, host, () => resolve(undefined)));
+      baseUrl = `http://${host}:${/** @type {import('node:net').AddressInfo} */ (server.address()).port}`;
       return baseUrl;
     },
     async close() {

@@ -81,6 +81,7 @@ export class GitHub {
       throw new Unavailable(`GitHub answered ${response.status} to ${where}`);
     }
     const text = await response.text();
+    /** @type {any} */
     let data = null;
     try {
       data = text ? JSON.parse(text) : null;
@@ -90,13 +91,14 @@ export class GitHub {
     return { status: response.status, data, headers: response.headers };
   }
 
-  /** @param {string} path @param {{ allow?: number[] }} [options] */
+  /** @param {string} path @param {{ allow?: number[], auth?: string }} [options] */
   async get(path, options) {
     return (await this.request('GET', path, options)).data;
   }
 
   /** Every page of a list endpoint, following the Link header. @param {string} path @returns {Promise<any[]>} */
   async paginate(path) {
+    /** @type {any[]} */
     const items = [];
     /** @type {string | null} */
     let next = `${path}${path.includes('?') ? '&' : '?'}per_page=100`;

@@ -83,7 +83,9 @@ class Refusal extends Error {
   }
 }
 
+/** @type {(status: number, code: string, message: string, extra?: object, headers?: Record<string, string>) => never} */
 const refuse = (status, code, message, extra, headers) => { throw new Refusal(status, code, message, extra, headers); };
+/** @type {(seconds: number, message?: string) => never} */
 const tooMany = (seconds, message = 'Too many requests. Try again shortly.') => refuse(429, 'rate_limited', message, {}, { 'Retry-After': String(Math.max(1, Math.ceil(seconds))) });
 const hash = (value) => createHash('sha256').update(String(value)).digest('hex');
 
@@ -133,13 +135,15 @@ function memory(forMs) {
 // `entries`: the plan's entries by id, from entries.mjs.
 export function createWorkshop({
   config, entries = new Map(), fetch = globalThis.fetch, now = Date.now, log = defaultLog,
-  timeoutMs = DEFAULT_TIMEOUT, deadlineMs = DEADLINE, keepAlive = () => {},
+  timeoutMs = DEFAULT_TIMEOUT, deadlineMs = DEADLINE, keepAlive = /** @type {(promise: Promise<unknown>) => void} */ (() => {}),
 }) {
   // Every handler's GitHub calls, and every wait it does, share one deadline; background work runs outside it.
   const requests = new AsyncLocalStorage();
   const detach = (fn) => requests.exit(fn);
   const github = createGitHub({ apiBase: config.apiBase, fetch, now, timeoutMs, deadline: () => requests.getStore()?.deadline });
-  const app = config.configured ? createAppAuth({ config, github, now }) : null;
+  // Every route runs after the check that the server is configured, so `app` and `snapshots` exist
+  // wherever a route uses them; only code that also runs unconfigured checks for null.
+  const app = /** @type {ReturnType<typeof createAppAuth>} */ (config.configured ? createAppAuth({ config, github, now }) : null);
   const names = cookieNames(config.secureCookies);
   const repo = config.repo;
   const secure = config.secureCookies;
@@ -172,14 +176,15 @@ export function createWorkshop({
       const endpoint = url.pathname.match(/^\/api\/workshop\/([a-z]+(?:-[a-z]+)?)$/)?.[1];
       if (!endpoint || !ENDPOINTS.has(endpoint)) refuse(404, 'not_found', 'There is nothing here.');
       ctx.endpoint = endpoint;
-      const methods = ENDPOINTS.get(endpoint);
+      const methods = /** @type {string[]} */ (ENDPOINTS.get(endpoint));
       if (!methods.includes(request.method)) {
         ctx.headers.Allow = methods.join(', ');
         refuse(405, 'method_not_allowed', 'This address does not accept that method.');
       }
       if (!config.configured) refuse(503, 'not_configured', 'Live comments are not set up on this server.');
       if (request.method === 'POST') checkSameSite(request);
-      const route = routes.get(`${request.method} ${endpoint}`);
+      // ENDPOINTS lists only the methods `routes` handles.
+      const route = /** @type {(ctx: any) => Promise<any>} */ (routes.get(`${request.method} ${endpoint}`));
       response = await requests.run(store, () => route(ctx));
     } catch (error) {
       response = errorResponse(ctx, error);
@@ -306,6 +311,10 @@ export function createWorkshop({
 
   // A call with the person's token. Reads (a GET, or a GraphQL query: `read`) count in the session's
   // own ceiling; a change marks the request as having changed GitHub, so a refresh follows.
+  /**
+   * @param {any} session @param {string} method @param {string} path
+   * @param {{ read?: boolean, body?: unknown, accept?: string, etag?: string | null, signal?: AbortSignal | null }} [options]
+   */
   async function userRequest(session, method, path, { read = method === 'GET', ...options } = {}) {
     if (read) {
       const wait = sessionReads.take(hash(session.t), BUDGET.sessionReadsPerMinute, now());
@@ -331,7 +340,7 @@ export function createWorkshop({
     return items;
   }
 
-  const snapshots = config.configured ? createSnapshot({
+  const snapshots = /** @type {ReturnType<typeof createSnapshot>} */ (config.configured ? createSnapshot({
     repo,
     entries,
     app: () => ({ login: app?.login() ?? null }),
@@ -346,7 +355,7 @@ export function createWorkshop({
       spendOrRefuse('refresh');
       return installationRequest(method, path, options);
     },
-  }) : null;
+  }) : null);
 
   // GitHub data
 
@@ -400,7 +409,9 @@ export function createWorkshop({
   // and after each snapshot refresh: an issue is labelled only if it is still open and has no label
   // at all; anything else leaves the list, a failing number does not hold up the others, and a number
   // that failed five times is dropped.
+  /** @type {Promise<void> | null} */
   let retrying = null;
+  /** @returns {Promise<void>} */
   function retryLabels() {
     retrying ??= detach(async () => {
       for (const [number, entry] of [...unlabelled]) {
@@ -416,8 +427,9 @@ export function createWorkshop({
         }
       }
     }).finally(() => { retrying = null; });
-    keepAlive(retrying.catch(() => {}));
-    return retrying;
+    const settled = /** @type {Promise<void>} */ (retrying);
+    keepAlive(settled.catch(() => {}));
+    return settled;
   }
 
   // Entries' threads
@@ -454,6 +466,7 @@ export function createWorkshop({
   // `ignore`: numbers a read has shown are not the thread. `paidIn`: the first page is already charged
   // to the ceiling, in the window that began then; when that window is over, it is charged to the
   // current one instead, and never refused.
+  /** @param {string} id @param {Set<number>} ignore @param {{ paidIn?: number }} [options] */
   async function entryIssuesOnGitHub(id, ignore, { paidIn } = {}) {
     const held = snapshots.held(id);
     const numbers = new Set((held?.numbers ?? []).filter((number) => !ignore.has(number)));
@@ -558,6 +571,7 @@ export function createWorkshop({
   // the entry share the opening.
   function lookUp(entry, ignore, open) {
     const store = requests.getStore();
+    /** @type {{ promise: Promise<{ candidates: number[], opened: any }> | null, thread: number | null, remember: () => void }} */
     const lookup = { promise: null, thread: null, remember: () => {} };
     const run = async () => {
       const before = await entryIssuesOnGitHub(entry.id, ignore);
@@ -575,6 +589,7 @@ export function createWorkshop({
         remembered = true;
         snapshots.patch.opened(issue);
       };
+      /** @type {Awaited<ReturnType<typeof entryIssuesOnGitHub>> | null} */
       let after = null;
       try {
         after = await entryIssuesOnGitHub(entry.id, ignore, { paidIn });
@@ -589,7 +604,7 @@ export function createWorkshop({
       lookup.thread = lowest;
       lookup.remember = () => {};
       await retire(issue.number);
-      const lower = after.found.get(lowest);
+      const lower = /** @type {NonNullable<typeof after>} */ (after).found.get(lowest);
       if (lower) snapshots.patch.issue(lower, 'entry');
       return { candidates: [lowest], opened: null };
     };
@@ -597,8 +612,9 @@ export function createWorkshop({
       lookup.promise = run();
       return lookup;
     }
-    lookup.promise = run().finally(() => openings.delete(entry.id));
-    lookup.promise.catch(() => {});
+    const promise = run().finally(() => openings.delete(entry.id));
+    lookup.promise = promise;
+    promise.catch(() => {});
     openings.set(entry.id, lookup);
     return lookup;
   }
@@ -955,7 +971,7 @@ export function createWorkshop({
       const input = readJson(ctx);
       const named = target(input);
       const body = text(input.text, { what: 'The comment' });
-      const { n, issue, fresh } = named.entry ? await threadOf(ctx, session, named.entry, { open: true }) : await namedIssue(session, named.n);
+      const { n, issue, fresh } = named.entry ? /** @type {{ n: number, issue: any, fresh: boolean }} */ (await threadOf(ctx, session, named.entry, { open: true })) : await namedIssue(session, named.n);
       // An issue this request just opened has no comment to find.
       const existing = fresh ? null : await alreadyPosted(session, n, body);
       const data = existing ?? (await onThread(session, named, n, () => userRequest(session, 'POST', `/repos/${repo}/issues/${n}/comments`, { body: { body } }))).data;

@@ -1,0 +1,5 @@
+{
+  "extends": "../../../tsconfig.tools.json",
+  "include": ["fault.mjs"],
+  "exclude": []
+}

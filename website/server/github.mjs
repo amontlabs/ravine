@@ -3,6 +3,10 @@
 // call; never the response body or the token.
 
 export class GitHubError extends Error {
+  /**
+   * @param {number} status
+   * @param {{ rateLimited?: boolean, retryAfter?: number, network?: boolean, timeout?: boolean, as?: string | null, notInstalled?: boolean, local?: boolean }} [options]
+   */
   constructor(status, { rateLimited = false, retryAfter = 0, network = false, timeout = false, as = null, notInstalled = false, local = false } = {}) {
     super(timeout ? 'GitHub did not answer in time' : network ? 'GitHub could not be reached' : `GitHub answered ${status}`);
     this.name = 'GitHubError';
@@ -31,8 +35,13 @@ const MAX_PAGES = 50;
 export function createGitHub({ apiBase, fetch = globalThis.fetch, now = Date.now, timeoutMs = DEFAULT_TIMEOUT, deadline = () => undefined }) {
   // With `etag`, the request is conditional (If-None-Match) and a 304 answers { status: 304, data: null }.
   // With `signal`, the caller can also abort the call.
+  /**
+   * @param {string} method @param {string} path
+   * @param {{ token?: string | null, auth?: string, body?: unknown, accept?: string, as?: string | null, etag?: string | null, signal?: AbortSignal | null }} [options]
+   */
   async function request(method, path, { token, auth = 'Bearer', body, accept = 'application/vnd.github+json', as = null, etag = null, signal: abort = null } = {}) {
     const url = path.startsWith('http') ? path : apiBase + path;
+    /** @type {Record<string, string>} */
     const headers = {
       'Accept': accept,
       'User-Agent': 'ravine-workshop',
@@ -60,7 +69,7 @@ export function createGitHub({ apiBase, fetch = globalThis.fetch, now = Date.now
       return { data: text ? JSON.parse(text) : null, status: response.status, headers: response.headers };
     } catch (error) {
       if (error instanceof GitHubError) throw error;
-      const timeout = signal.aborted || error?.name === 'TimeoutError' || error?.name === 'AbortError';
+      const timeout = signal.aborted || /** @type {Error} */ (error)?.name === 'TimeoutError' || /** @type {Error} */ (error)?.name === 'AbortError';
       throw new GitHubError(0, { network: true, timeout, as });
     }
   }

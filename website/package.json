@@ -8,7 +8,7 @@
     "build": "vite build && node scripts/prerender.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort",
     "test": "node --test scripts/*.test.mjs && vitest run",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.tools.json --noEmit",
     "build:vercel": "npm run build && node scripts/prepare-vercel.mjs",
     "workshop:dev": "node scripts/workshop-dev.mjs",
     "home-check": "node scripts/home-check.mjs",

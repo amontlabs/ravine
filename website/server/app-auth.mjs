@@ -19,9 +19,13 @@ export function createAppJwt({ appId, privateKey, nowMs }) {
 }
 
 export function createAppAuth({ config, github, now = Date.now }) {
+  /** @type {{ token: string, expiresAt: number } | null} */
   let cached = null;
+  /** @type {Promise<{ token: string, expiresAt: number }> | null} */
   let pending = null;
+  /** @type {number | null} */
   let repositoryId = null;
+  /** @type {string | null} */
   let slug = null;
 
   function appJwt() {
