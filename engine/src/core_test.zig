@@ -966,17 +966,26 @@ test "a slot or a state of another format is refused by name, and damage is neve
     try log.write(&h, 1, .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .sealed = "" } });
     const slot = log.used[0];
 
-    // Format 4, with its checksum made: refused by name, never dropped as a tail.
+    // Format 5, with its checksum made: refused by name, never dropped as a tail.
     var newer = log.slots[0];
-    std.mem.writeInt(u16, newer[32..34], 4, .little);
+    std.mem.writeInt(u16, newer[32..34], 5, .little);
     codec.resealSlot(newer[0..slot.len]);
     var body: input.Body = undefined;
     try testing.expectError(error.VersionUnsupported, codec.decodeSlot(newer[0..slot.len], &body));
     try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, saved, &.{newer[0..slot.len]}));
-    // Format 4 without its checksum: damage.
+    // Format 5 without its checksum: damage.
     newer = log.slots[0];
-    std.mem.writeInt(u16, newer[32..34], 4, .little);
+    std.mem.writeInt(u16, newer[32..34], 5, .little);
     try testing.expectError(error.Torn, codec.decodeSlot(newer[0..slot.len], &body));
+    // Formats 1 to 3, the layouts of before: refused by name, never read as damage. Format 3
+    // had no rules that name a tool or an extension, no held tool, and no extension parts.
+    for ([_]u16{ 1, 2, 3 }) |older| {
+        var old_slot = log.slots[0];
+        std.mem.writeInt(u16, old_slot[32..34], older, .little);
+        codec.resealSlot(old_slot[0..slot.len]);
+        try testing.expectError(error.VersionUnsupported, codec.decodeSlot(old_slot[0..slot.len], &body));
+        try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, saved, &.{old_slot[0..slot.len]}));
+    }
     // Reserved bytes set, with the checksum made: damage.
     var reserved = log.slots[0];
     reserved[34] = 1;
@@ -990,25 +999,25 @@ test "a slot or a state of another format is refused by name, and damage is neve
 
     const state_copy = try testing.allocator.dupe(u8, saved);
     defer testing.allocator.free(state_copy);
-    // A state is saved as format 8, and a slot as format 3: each has its own version.
-    try testing.expectEqual(@as(u16, 8), std.mem.readInt(u16, state_copy[8..10], .little));
-    try testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, log.slots[0][32..34], .little));
-    // Format 9, without and then with its checksum made.
-    std.mem.writeInt(u16, state_copy[8..10], 9, .little);
+    // A state is saved as format 9, and a slot as format 4: each has its own version.
+    try testing.expectEqual(@as(u16, 9), std.mem.readInt(u16, state_copy[8..10], .little));
+    try testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, log.slots[0][32..34], .little));
+    // Format 10, without and then with its checksum made.
+    std.mem.writeInt(u16, state_copy[8..10], 10, .little);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
     codec.resealState(state_copy);
     try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
-    // Formats 1 to 7, the layouts of before: refused by name, never read as damage. Format 2
+    // Formats 1 to 8, the layouts of before: refused by name, never read as damage. Format 2
     // held a role on each computer, format 3 events that did not name their computer, and
     // format 4 no helper generation, policy number or secret digest, format 6 no read hosts,
-    // and format 7 no rules or asks.
-    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7 }) |older| {
+    // format 7 no rules or asks, and format 8 no extensions, panels or tool rules.
+    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7, 8 }) |older| {
         std.mem.writeInt(u16, state_copy[8..10], older, .little);
         codec.resealState(state_copy);
         try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
         try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, state_copy, &.{}));
     }
-    std.mem.writeInt(u16, state_copy[8..10], 8, .little);
+    std.mem.writeInt(u16, state_copy[8..10], 9, .little);
     state_copy[12] = 1;
     codec.resealState(state_copy);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
