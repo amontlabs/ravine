@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkChange, checkFiles, formatProblem, ruledKeysDiffer } from '../check/index.js';
+import { PROTOCOL_MODEL_QUARANTINE, checkChange, checkEngineFiles, checkFiles, formatProblem, ruledKeysDiffer } from '../check/index.js';
 import { basePlan, filesOf } from './helpers.js';
 
 /** The sample plan with one change: `edit` gets a deep copy and returns nothing or the files. */
@@ -776,4 +776,53 @@ test('rule 11: scenarios text is locked under verdict, while scenario at may be 
   ]);
   assert.equal(ruledKeysDiffer(base.get('engine/features/start-computer.json'), withAt.get('engine/features/start-computer.json')), false);
   assert.equal(ruledKeysDiffer(base.get('engine/features/start-computer.json'), weakened.get('engine/features/start-computer.json')), true);
+});
+
+test('protocol-model-before-code-v2: a started or built feature has a ## Protocol model section', () => {
+  const needsDone = (f) => { f['engine/decisions/linux-vm-engine.json'].verdict = 'take'; };
+  const notes = 'engine/features/start-computer.md';
+  const withoutSection = (f) => { f[notes] = '# Start a computer\n\nThe first thing the engine does.\n'; };
+  const feature = (f) => f['engine/features/start-computer.json'];
+  // Not started nor built: no section needed.
+  assert.deepEqual(errorsOf(variant(withoutSection)), []);
+  for (const [key, value] of [['started', '2026-11-18'], ['built', '2026-11-20']]) {
+    assert.deepEqual(errorsOf(variant((f) => { needsDone(f); feature(f)[key] = value; })), []);
+    assert.deepEqual(errorsOf(variant((f) => { needsDone(f); withoutSection(f); feature(f)[key] = value; })), [
+      `plan/engine/features/start-computer.md -: the ${key} feature "start-computer" has no ## Protocol model section`,
+    ]);
+  }
+  // No notes at all, a heading of another level, and the words inside a line do not count.
+  assert.deepEqual(errorsOf(variant((f) => { needsDone(f); delete f[notes]; feature(f).built = '2026-11-20'; })), [
+    'plan/engine/features/start-computer.md -: the built feature "start-computer" has no ## Protocol model section',
+  ]);
+  for (const text of ['### Protocol model\n', 'See ## Protocol model below.\n', '## Protocol models\n']) {
+    assert.deepEqual(errorsOf(variant((f) => { needsDone(f); f[notes] = text; feature(f).built = '2026-11-20'; })).length, 1, text);
+  }
+});
+
+test('protocol-model-before-code-v2: the quarantine holds only engine-program-and-clients and expires once it has the section', () => {
+  assert.deepEqual([...PROTOCOL_MODEL_QUARANTINE], ['engine-program-and-clients']);
+  // The sample feature renamed to the quarantined id: built without the section passes, with it fails.
+  const quarantined = (text) => variant((f) => {
+    f['engine/decisions/linux-vm-engine.json'].verdict = 'take';
+    const value = f['engine/features/start-computer.json'];
+    delete f['engine/features/start-computer.json'];
+    delete f['engine/features/start-computer.md'];
+    value.built = '2026-11-20';
+    f['engine/features/engine-program-and-clients.json'] = value;
+    f['engine/features/engine-program-and-clients.md'] = text;
+    for (const stage of f['order.json'].stages) stage.entries = stage.entries.map((id) => (id === 'start-computer' ? 'engine-program-and-clients' : id));
+  });
+  assert.deepEqual(errorsOf(quarantined('# Engine\n')), []);
+  assert.deepEqual(errorsOf(quarantined('# Engine\n\n## Protocol model\n\nNone.\n')), [
+    'plan/engine/features/engine-program-and-clients.md -: "engine-program-and-clients" has its ## Protocol model section and is still quarantined',
+  ]);
+});
+
+test('protocol-model-before-code-v2: no .tla or .cfg file under engine/', () => {
+  assert.deepEqual(checkEngineFiles(['engine/build.zig', 'engine/src/main.zig', 'engine/check/planted/panic.zig']), []);
+  assert.deepEqual(checkEngineFiles(['engine/src/x.zig', 'engine/spec/Model.tla', 'engine/spec/Model.cfg']).map(formatProblem), [
+    'engine/spec/Model.cfg: -: a TLA+ model file under engine/. Fix: move the passing .tla and .cfg into a new dated folder under research/ and delete it from engine/',
+    'engine/spec/Model.tla: -: a TLA+ model file under engine/. Fix: move the passing .tla and .cfg into a new dated folder under research/ and delete it from engine/',
+  ]);
 });

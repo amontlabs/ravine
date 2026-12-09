@@ -2,6 +2,7 @@
 //
 //   checkFiles(files, { exists })  rules 1 to 10, on a tree of files: { errors, notes }
 //   checkChange(files, baseFiles)  rule 11, against the merged plan: { errors }
+//   checkEngineFiles(paths)         no TLA+ model file under engine/: Problem[]
 //
 // A problem, error or note, is { file, field, message, fix }. `field` is `-` for the whole file.
 
@@ -47,6 +48,28 @@ const PART_FILE = /^([^/]+)\/(README\.md|properties\.json)$/;
 const RESERVED_PARTS = new Set(['decisions', 'features']);
 
 const STATEMENT_KEYS = { word: WORD_KEYS, principle: PRINCIPLE_KEYS, property: PROPERTY_KEYS };
+
+/** A `## Protocol model` heading on a line of its own in a feature's notes. */
+const PROTOCOL_MODEL_HEADING = /^## Protocol model[ \t]*$/m;
+/** Features started or built before protocol-model-before-code-v2 whose notes have no protocol model yet. */
+export const PROTOCOL_MODEL_QUARANTINE = new Set(['engine-program-and-clients']);
+/** Files of a TLA+ model: they live under `research/`, never under `engine/` (protocol-model-before-code-v2). */
+const PROTOCOL_MODEL_FILE = /\.(?:tla|cfg)$/;
+
+/**
+ * protocol-model-before-code-v2: a TLA+ model's `.tla` and `.cfg` files are dated evidence under
+ * `research/`, never kept beside the engine's code.
+ * @param {string[]} paths the files under `engine/`, by path from the top of the repository
+ * @returns {Problem[]}
+ */
+export function checkEngineFiles(paths) {
+  return paths.filter((path) => PROTOCOL_MODEL_FILE.test(path)).sort().map((path) => ({
+    file: path,
+    field: '-',
+    message: 'a TLA+ model file under engine/',
+    fix: 'move the passing .tla and .cfg into a new dated folder under research/ and delete it from engine/',
+  }));
+}
 
 /** The canonical form of a JSON file of the plan, by its path relative to `plan/`. */
 function canonicalOf(name) {
@@ -658,6 +681,22 @@ export function checkFiles(files, { exists, strictContracts: forceStrictContract
       else if (contractProposed) notes.push(problem);
     }
   }
+  // protocol-model-before-code-v2: a feature whose build started or ended has a `## Protocol model`
+  // section in its notes, saying which TLA+ trial it rests on or why it needs none. A feature in
+  // PROTOCOL_MODEL_QUARANTINE predates the rule; the check fails once it gains the section, so the
+  // set only shrinks.
+  for (const entry of entries.values()) {
+    if (entry.kind !== 'feature' || !(Object.hasOwn(entry, 'started') || Object.hasOwn(entry, 'built'))) continue;
+    const notesName = entry.file.replace(/^plan\//, '').replace(/\.json$/, '.md');
+    const notesFile = `plan/${notesName}`;
+    const hasSection = PROTOCOL_MODEL_HEADING.test(files.get(notesName) ?? '');
+    if (PROTOCOL_MODEL_QUARANTINE.has(entry.id)) {
+      if (hasSection) add(notesFile, '-', `"${entry.id}" has its ## Protocol model section and is still quarantined`, `remove "${entry.id}" from PROTOCOL_MODEL_QUARANTINE in tools/plan/check/index.js`);
+    } else if (!hasSection) {
+      add(notesFile, '-', `the ${Object.hasOwn(entry, 'built') ? 'built' : 'started'} feature "${entry.id}" has no ## Protocol model section`, 'add a ## Protocol model section naming its dated TLA+ trial under research/, or why the feature crosses no boundary that needs one');
+    }
+  }
+
   if (Array.isArray(stageScenarios)) {
     stageScenarios.forEach((scenario, index) => {
       if (!isObject(scenario) || !Array.isArray(scenario.covers) || !scenario.covers.length) return;
