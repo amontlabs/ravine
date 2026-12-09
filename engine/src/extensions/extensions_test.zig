@@ -1016,3 +1016,102 @@ test "a store that cannot be written to refuses an id it holds as already import
     try tmp.dir.setPermissions(io, .fromMode(0o755));
     try testing.expectError(error.AccessDenied, denied);
 }
+
+// ---------------------------------------------------------------------------------------------
+// The corpus the app reads too
+// ---------------------------------------------------------------------------------------------
+
+/// The cases the engine and the app must read alike; `app/Tests/RavineAppTests/
+/// ExtensionPresetsTests.swift` reads the same file.
+const parity_corpus = @embedFile("parity_corpus.json");
+
+fn hexBytes(a: std.mem.Allocator, hex: []const u8) ![]u8 {
+    const out = try a.alloc(u8, hex.len / 2);
+    _ = try std.fmt.hexToBytes(out, hex);
+    return out;
+}
+
+/// The bytes of a case: its manifest, changed as the case says.
+fn caseBytes(a: std.mem.Allocator, base: []const u8, case: std.json.ObjectMap) ![]const u8 {
+    var bytes: []const u8 = base;
+    if (case.get("shipped")) |id| {
+        bytes = for (registry.shipped) |s| {
+            if (std.mem.eql(u8, s.id, id.string)) break s.bytes;
+        } else return error.TestUnexpectedResult;
+    }
+    if (case.get("from")) |from| {
+        const to = if (case.get("to_hex")) |h| try hexBytes(a, h.string) else case.get("to").?.string;
+        const changed = try std.mem.replaceOwned(u8, a, bytes, from.string, to);
+        // Every case changes the manifest it starts from.
+        try testing.expect(!std.mem.eql(u8, changed, bytes));
+        bytes = changed;
+    }
+    if (case.get("prefix_hex")) |h| bytes = try std.mem.concat(a, u8, &.{ try hexBytes(a, h.string), bytes });
+    if (case.get("utf16")) |order| {
+        const wide = try a.alloc(u8, 2 + 2 * bytes.len);
+        const little = std.mem.eql(u8, order.string, "le");
+        wide[0..2].* = if (little) .{ 0xff, 0xfe } else .{ 0xfe, 0xff };
+        for (bytes, 0..) |c, i| {
+            try testing.expect(c < 0x80);
+            wide[2 + 2 * i ..][0..2].* = if (little) .{ c, 0 } else .{ 0, c };
+        }
+        bytes = wide;
+    }
+    return bytes;
+}
+
+/// The app's name for a reason: the engine's error, its first letter in lower case.
+fn sameReason(err: anyerror, reason: []const u8) bool {
+    const name = @errorName(err);
+    return name.len == reason.len and std.ascii.toLower(name[0]) == reason[0] and std.mem.eql(u8, name[1..], reason[1..]);
+}
+
+fn expectNames(want: std.json.Value, got: []const []const u8) !void {
+    try testing.expectEqual(want.array.items.len, got.len);
+    for (want.array.items, got) |w, g| try testing.expectEqualStrings(w.string, g);
+}
+
+test "every case of the parity corpus is read as the app reads it" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const corpus = try std.json.parseFromSliceLeaky(std.json.Value, a, parity_corpus, .{});
+    const base = corpus.object.get("base").?.string;
+    const cases = corpus.object.get("cases").?.array.items;
+    try testing.expect(cases.len >= 100);
+    for (cases) |c| {
+        const case = c.object;
+        const name = case.get("name").?.string;
+        errdefer std.debug.print("parity corpus: {s}\n", .{name});
+        const bytes = try caseBytes(a, base, case);
+        var diag: manifest.Diagnostic = .{};
+        if (case.get("refused")) |reason| {
+            const at = if (case.get("at")) |x| x.string else "";
+            if (manifest.parseAndValidate(gpa, bytes, &diag)) |m_ok| {
+                var m = m_ok;
+                m.deinit();
+                return error.TestExpectedError;
+            } else |err| {
+                if (!sameReason(err, reason.string)) {
+                    std.debug.print("refused for {t}, not {s}\n", .{ err, reason.string });
+                    return error.TestUnexpectedResult;
+                }
+                try testing.expectEqualStrings(at, diag.field());
+            }
+        } else {
+            const want = case.get("accepted").?.object;
+            var m = try manifest.parseAndValidate(gpa, bytes, &diag);
+            defer m.deinit();
+            if (want.get("decoders")) |d| try expectNames(d, m.decoders);
+            if (want.get("panels")) |p| {
+                try testing.expectEqual(p.array.items.len, m.panels.len);
+                for (p.array.items, m.panels) |w, g| try testing.expectEqualStrings(w.string, g.name());
+            }
+            if (want.get("rules")) |r| {
+                try testing.expectEqual(r.array.items.len, m.rules.len);
+                for (r.array.items, m.rules) |w, g| try testing.expectEqualStrings(w.string, g.id);
+            }
+            if (want.get("digest")) |d| try testing.expectEqualStrings(d.string, &manifest.digestHex(m.digest));
+        }
+    }
+}

@@ -260,6 +260,87 @@ import Testing
         }
     }
 
+    /// The cases the engine reads too (`engine/src/extensions/parity_corpus.json`): each one is
+    /// read here as `engine/src/extensions/extensions_test.zig` reads it, and refused for the same
+    /// reason at the same place, or read with the same decoders, panels, rules and digest.
+    @Test func everyCaseOfTheParityCorpusIsReadAsTheEngineReadsIt() throws {
+        let url = Self.repository.appendingPathComponent("engine/src/extensions/parity_corpus.json")
+        let corpus = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let base = Array(try #require(corpus["base"] as? String).utf8)
+        let cases = try #require(corpus["cases"] as? [[String: Any]])
+        #expect(cases.count >= 100)
+        for c in cases {
+            let name = c["name"] as? String ?? ""
+            let bytes = try Self.caseBytes(base: base, case: c)
+            if let reason = c["refused"] as? String {
+                let want = ExtensionManifestError(try #require(ExtensionManifestError.Reason(rawValue: reason)), at: c["at"] as? String ?? "")
+                do {
+                    _ = try ExtensionManifest.read(Data(bytes))
+                    Issue.record("\(name): read, where the engine refuses it for \(want)")
+                } catch {
+                    #expect(error == want, "\(name)")
+                }
+            } else {
+                let want = try #require(c["accepted"] as? [String: Any])
+                let manifest = try ExtensionManifest.read(Data(bytes))
+                if let decoders = want["decoders"] as? [String] { #expect(manifest.decoders == decoders, "\(name)") }
+                if let panels = want["panels"] as? [String] { #expect(manifest.panels.map(\.name) == panels, "\(name)") }
+                if let rules = want["rules"] as? [String] { #expect(manifest.rules.map(\.id) == rules, "\(name)") }
+                if let digest = want["digest"] as? String { #expect(manifest.digest == digest, "\(name)") }
+            }
+        }
+    }
+
+    /// The bytes of a corpus case: its manifest, changed as the case says, byte for byte as the
+    /// engine's test changes it.
+    static func caseBytes(base: [UInt8], case c: [String: Any]) throws -> [UInt8] {
+        var bytes = base
+        if let id = c["shipped"] as? String {
+            bytes = [UInt8](try Data(contentsOf: repository.appendingPathComponent("extensions/\(id)/manifest.json")))
+        }
+        if let from = c["from"] as? String {
+            let to: [UInt8]
+            if let hex = c["to_hex"] as? String {
+                to = hexBytes(hex)
+            } else {
+                to = Array(try #require(c["to"] as? String).utf8)
+            }
+            let changed = replacing(bytes, Array(from.utf8), to)
+            #expect(changed != bytes, "every case changes the manifest it starts from")
+            bytes = changed
+        }
+        if let prefix = c["prefix_hex"] as? String { bytes = hexBytes(prefix) + bytes }
+        if let order = c["utf16"] as? String {
+            var wide: [UInt8] = order == "le" ? [0xff, 0xfe] : [0xfe, 0xff]
+            for b in bytes { wide += order == "le" ? [b, 0] : [0, b] }
+            bytes = wide
+        }
+        return bytes
+    }
+
+    /// Every `from` in `bytes` replaced by `to`, left to right, as the engine's `replaceOwned`.
+    static func replacing(_ bytes: [UInt8], _ from: [UInt8], _ to: [UInt8]) -> [UInt8] {
+        var out: [UInt8] = []
+        var i = 0
+        while i < bytes.count {
+            if i + from.count <= bytes.count, bytes[i..<(i + from.count)].elementsEqual(from) {
+                out += to
+                i += from.count
+            } else {
+                out.append(bytes[i])
+                i += 1
+            }
+        }
+        return out
+    }
+
+    static func hexBytes(_ hex: String) -> [UInt8] {
+        let digits = Array(hex.utf8)
+        return stride(from: 0, to: digits.count, by: 2).map {
+            UInt8(String(decoding: digits[$0..<($0 + 2)], as: UTF8.self), radix: 16) ?? 0
+        }
+    }
+
     @Test func aCatalogWithOneBadManifestIsRefused() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
