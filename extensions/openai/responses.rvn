@@ -21,8 +21,13 @@ request {
   body text kind 40
   body text id 128
   body counter bytes
-  # A WebSocket message of another type than `response.create` is no request.
+  # A WebSocket message of another type than `response.create` or `response.steer` is no
+  # request.
   doc flag other_message
+  # A `response.steer` message adds input to the response under way: its input items are the
+  # program's account, and it turns on no tools of its own, so it gives no count of them. A tool
+  # it names is still told, as in any message.
+  doc flag steer
   # The tool being read, with where it runs: `environment` must be one object, holding one
   # `type`, for a reader to agree on it.
   body slot tool.kind 64
@@ -84,7 +89,12 @@ request {
     if kind ends "_output" { account tool_result id=id bytes=bytes cut=id.cut }
   }
 
-  on string ^type { whole { if not text == "response.create" { set other_message } } }
+  on string ^type {
+    whole {
+      if text == "response.steer" { set steer }
+      else if not text == "response.create" { set other_message }
+    }
+  }
   on string model {
     whole {
       fact model_asked text
@@ -107,7 +117,8 @@ request {
 
   on raw { add bytes len }
   on document end {
-    if not other_message {
+    if steer and not other_message { account messages items }
+    else if not other_message and not steer {
       account messages items
       fact tools declared
     }
