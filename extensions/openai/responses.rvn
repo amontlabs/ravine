@@ -15,19 +15,19 @@ request {
   envelope response
   scratch 256
   twice model, stream, reasoning, effort, service_tier, previous_response_id, conversation,
-    tools, input
+    tools, input, type
 
   doc counter items
   body text kind 40
   body text id 128
   body counter bytes
-  # A WebSocket message of another type than `response.create` or `response.steer` is no
-  # request.
-  doc flag other_message
-  # A `response.steer` message adds input to the response under way: its input items are the
-  # program's account, and it turns on no tools of its own, so it gives no count of them. A tool
-  # it names is still told, as in any message.
-  doc flag steer
+  # The type of a WebSocket message, at the root. `response.steer` adds input to the response
+  # under way: its input items are the program's account, and it turns on no tools of its own, so
+  # it gives no count of them; a tool it names is still told, as in any message. Another type
+  # written once and clearly is no request. A body that names no type, or names it twice or not as
+  # a string, is read as a request, with its count of tools: a reader that took `response.steer`
+  # from it might miss the tools the other reading turns on.
+  doc slot message.type 40
   # The tool being read, with where it runs: `environment` must be one object, holding one
   # `type`, for a reader to agree on it.
   body slot tool.kind 64
@@ -89,12 +89,7 @@ request {
     if kind ends "_output" { account tool_result id=id bytes=bytes cut=id.cut }
   }
 
-  on string ^type {
-    whole {
-      if text == "response.steer" { set steer }
-      else if not text == "response.create" { set other_message }
-    }
-  }
+  on string begin number bool null ^type { take message.type }
   on string model {
     whole {
       fact model_asked text
@@ -117,8 +112,8 @@ request {
 
   on raw { add bytes len }
   on document end {
-    if steer and not other_message { account messages items }
-    else if not other_message and not steer {
+    if message.type == "response.steer" { account messages items }
+    else if message.type absent or message.type unclear or message.type == "response.create" {
       account messages items
       fact tools declared
     }

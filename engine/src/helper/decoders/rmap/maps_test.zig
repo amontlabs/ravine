@@ -1,7 +1,7 @@
-//! What the shipped reading maps read where the hand-written decoders they replace read nothing,
-//! so that the lockstep of `parity_test.zig` cannot show it: OpenAI's WebSocket messages that
-//! steer a response under way (`response.steer`, answered by `response.steer.accepted` or
-//! `response.steer.failed`).
+//! What the shipped reading map of OpenAI's Responses writes of the WebSocket messages that steer a
+//! response under way (`response.steer`, answered by `response.steer.accepted` or
+//! `response.steer.failed`). `parity_test.zig` shows the hand-written decoder reads them the same;
+//! these tests say what both write.
 
 const std = @import("std");
 const facts = @import("../facts.zig");
@@ -71,17 +71,45 @@ test "a tool in a response.steer message is still told, so a rule on it holds" {
     , got);
 }
 
-test "a type written twice is no steer, and a steer under an envelope is no steer" {
+test "a type written twice, in either order, is no steer: the message is read with its count of tools" {
     const got = try readMessages(.openai_responses, .request, &.{
-        \\{"type":"response.steer","type":"response.cancel","input":[{"type":"message"}]}
+        \\{"type":"response.create","type":"response.steer","input":[{"type":"message"}],"tools":[{"type":"web_search"}]}
         ,
-        \\{"response":{"type":"response.steer","input":[{"type":"message"}]}}
+        \\{"type":"response.steer","type":"response.create","input":[{"type":"message"}],"tools":[{"type":"web_search"}]}
+        ,
+        \\{"type":"response.steer","type":"response.cancel","input":[{"type":"message"}]}
         ,
     });
     defer gpa.free(got);
-    // The second message is read as a request nested under `response`, whose root names no type.
+    try testing.expectEqualStrings(
+        \\twice=type
+        \\tool_declared index=0 runs=provider kind=web_search name=
+        \\program.messages=1
+        \\tools=1
+        \\twice=type
+        \\tool_declared index=0 runs=provider kind=web_search name=
+        \\program.messages=1
+        \\tools=1
+        \\twice=type
+        \\program.messages=1
+        \\tools=0
+        \\
+    , got);
+}
+
+test "a steer under an envelope, or a type that is no string, is no steer" {
+    const got = try readMessages(.openai_responses, .request, &.{
+        \\{"response":{"type":"response.steer","input":[{"type":"message"}]}}
+        ,
+        \\{"type":["response.steer"],"input":[]}
+        ,
+    });
+    defer gpa.free(got);
+    // The first message is read as a request nested under `response`, whose root names no type.
     try testing.expectEqualStrings(
         \\program.messages=1
+        \\tools=0
+        \\program.messages=0
         \\tools=0
         \\
     , got);

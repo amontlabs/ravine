@@ -268,6 +268,22 @@ fn decoderCases(a: std.mem.Allocator, list: *std.ArrayList(Case)) !void {
         "{\"type\":\"response.cancel\",\"response_id\":\"resp_1\"}",
         "{\"type\":\"response.create\",\"model\":\"gpt-6.2-sol\",\"previous_response_id\":\"resp_9\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"ok\"}]}",
     }) } } });
+    // Messages that steer a response under way, alone, and with a type written twice in either
+    // order or not as a string, which reads as a request that asks for everything it writes.
+    const steers = [_][]const u8{
+        "{\"type\":\"response.steer\",\"previous_response_id\":\"resp_1\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"done\"}],\"tools\":[{\"type\":\"web_search\"}]}",
+        "{\"type\":\"response.create\",\"type\":\"response.steer\",\"input\":[],\"tools\":[{\"type\":\"web_search\"}]}",
+        "{\"type\":\"response.steer\",\"type\":\"response.create\",\"input\":[],\"tools\":[{\"type\":\"web_search\"}]}",
+        "{\"type\":\"response.cancel\",\"type\":\"response.steer\",\"input\":[]}",
+        "{\"type\":7,\"input\":[]}",
+        "{\"type\":\"response.steerX\",\"input\":[]}",
+        "{\"type\":\"response.steer.with.a.type.longer.than.what.is.kept.of.it\",\"input\":[]}",
+        "{\"response\":{\"type\":\"response.steer\",\"input\":[]}}",
+    };
+    for (steers) |doc| {
+        try list.append(a, .{ .format = .openai_responses, .side = .request, .framing = .json, .input = .{ .body = doc } });
+        try list.append(a, .{ .format = .openai_responses, .side = .request, .framing = .messages, .input = .{ .messages = .{ .docs = try a.dupe([]const u8, &.{ responses.sample_request, doc, doc }) } } });
+    }
     try list.append(a, .{ .format = .anthropic_messages, .side = .request, .framing = .json, .input = .{ .body = "{\"model\":\"cheap\",\"mod\\u0065l\":\"dear\",\"messages\":[]}" } });
     try list.append(a, .{ .format = .anthropic_messages, .side = .reply, .framing = .messages, .input = .{ .messages = .{ .docs = try a.dupe([]const u8, &.{
         "{\"type\":\"message_delta\",oops",
