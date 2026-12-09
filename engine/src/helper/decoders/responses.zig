@@ -387,9 +387,14 @@ pub fn Request(comptime Sink: type) type {
                 self.scratch.clear();
             }
             try self.w.finish();
-            if (self.message == .other) return;
-            self.sink.account(.{ .messages = self.items });
-            if (self.message != .steer) self.sink.fact(.{ .tools = self.declared_now.total() });
+            switch (self.message) {
+                .other => {},
+                .steer => self.sink.account(.{ .messages = self.items }),
+                .absent, .create, .unclear => {
+                    self.sink.account(.{ .messages = self.items });
+                    self.sink.fact(.{ .tools = self.declared_now.total() });
+                },
+            }
         }
 
         pub fn twice(self: *Self, key: K) void {
@@ -488,16 +493,17 @@ pub fn Request(comptime Sink: type) type {
             if (nested == 0 and is(full, &.{.type})) {
                 switch (v) {
                     .string => |piece| if (whole(&self.scratch, piece)) |text| {
-                        self.message = if (self.message != .absent)
-                            .unclear
-                        else if (self.scratch.cut)
-                            .other
-                        else if (std.mem.eql(u8, text, "response.create"))
-                            .create
-                        else if (std.mem.eql(u8, text, "response.steer"))
-                            .steer
-                        else
-                            .other;
+                        self.message = switch (self.message) {
+                            .absent => if (self.scratch.cut)
+                                .other
+                            else if (std.mem.eql(u8, text, "response.create"))
+                                .create
+                            else if (std.mem.eql(u8, text, "response.steer"))
+                                .steer
+                            else
+                                .other,
+                            .create, .steer, .other, .unclear => .unclear,
+                        };
                         self.scratch.clear();
                     },
                     .begin, .number, .bool, .null => self.message = .unclear,
