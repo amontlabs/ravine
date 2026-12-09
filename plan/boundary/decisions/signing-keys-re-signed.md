@@ -65,3 +65,10 @@ An agent's part, 8 December 2026, from
 Pitfalls in `iron-proxy` to avoid: sign the raw wire path (`RawPath`) rather than the decoded path,
 strip query `X-Amz-*` parameters when re-signing presigned URLs, and verify the inbound placeholder
 signature as this entry already specifies.
+
+## Alignment with explicit per-host reading and shared placeholders (9 December 2026)
+
+An agent's part, 9 December 2026. Updated `needs` to `secret-placeholder-v2` and
+`ending-the-encrypted-connection-v3`: the boundary ends the encrypted connection only on hosts
+explicitly marked read when you attach the signing key and confirm its allowed hosts (off by default
+elsewhere), and a placeholder signature sent to any other host passes unchanged and is recorded.

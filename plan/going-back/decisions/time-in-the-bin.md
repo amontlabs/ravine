@@ -34,3 +34,11 @@ paused every computer for 238 hours in 30 nights; with the oldest dropped comput
 no automatic checkpoint older than 24 hours is left, with a fact naming it and an alert, there
 was no pause. Proposed: the bin counts in Ravine's part of the disk, and its oldest computer goes
 second, after old checkpoints and before anything pauses.
+
+## What stays in the record after bin expiry
+
+An agent's part, 9 December 2026. Once a dropped computer expires from the bin and its checkpoints
+are removed, its record remains permanently — including its path, kind, and size `file` facts,
+process reports, and boundary traffic. Line-level `file-content-diffs`, however, depend on
+checkpoint disks, so preserving them past bin expiry requires exporting a receipt while the
+checkpoints still exist.

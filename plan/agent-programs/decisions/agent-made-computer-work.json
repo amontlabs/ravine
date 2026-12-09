@@ -4,6 +4,6 @@
   "needs": [
     "agents-making-computers",
     "what-a-fork-is-given",
-    "what-a-receipt-is"
+    "what-a-receipt-is-v2"
   ]
 }

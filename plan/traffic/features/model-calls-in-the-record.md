@@ -44,3 +44,11 @@ the provider". It changes what you see, so it is polarzero's to rule, with `what
 An agent's part, 2 December 2026. No trial: none of the four triggers of `guides/engineering.md`
 applies. Turning requests and replies into lines is a function of one process's bytes, with no
 durable step. The lines reach the record by `record-of-a-computer`'s protocol.
+
+## Stalled in-flight streams for liveness rules
+
+An agent's part, 9 December 2026. Because the boundary relays and timestamps streaming model calls
+(JSON, SSE, and WebSocket), an open connection with zero bytes transferred for N seconds
+mid-request or mid-reply can be recorded as a boundary fact. Post-MVP liveness rules in
+`rule-actions-on-the-computer` can act on those stalled-stream facts directly without relying on
+reports from inside the computer.

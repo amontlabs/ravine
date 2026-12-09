@@ -4,7 +4,7 @@
   "needs": [
     "made-from-a-recipe",
     "tasks-start-ready",
-    "what-a-receipt-is",
+    "what-a-receipt-is-v2",
     "meanings-for-recipes",
     "forking-a-computer",
     "checkpoints-taken-on-their-own",

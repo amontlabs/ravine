@@ -3,7 +3,7 @@
   "what": "In limited network mode you can allow curated host groups (such as GitHub, npm, or PyPI) in one step instead of listing each host individually. When an allowed host sits behind a shared CDN front, Ravine discloses that allowing the host exposes the shared front.",
   "needs": [
     "open-limited-or-closed",
-    "network-modes-v3"
+    "network-modes-v4"
   ],
   "suggest": {
     "verdict": "take",

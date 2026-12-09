@@ -71,3 +71,10 @@ Two more limits for an extension that asks a model about the record, such as
 to open sealed reasoning (`hidden-reasoning-stays-closed`). And the model it asks is an existing
 one: training a model on recorded replies needs the provider's agreement under both Anthropic's
 and OpenAI's terms.
+
+## Local models aligned in the answer
+
+An agent's part, 9 December 2026. The answer now incorporates the 25 November note above: only calls
+to a remote provider's model require an API key or cloud credential. A classifier, summary reader,
+or extension calling a local model inside its own computer or through a granted local channel needs
+no provider API key and sends nothing to a remote provider.

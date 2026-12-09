@@ -56,3 +56,7 @@ costs the account, not because the text forbids reading.
 The same pages bear on work left to run alone. An answer on Google's developer forum, from
 someone with no staff mark, says background requests "are not supported on consumer plans". The
 app should say that work left to run alone belongs on an API key.
+
+## Alignment with explicit hosts and data-only presets (9 December 2026)
+
+An agent's part, 9 December 2026. Aligned with `ending-the-encrypted-connection-v3` and `explicit-hosts-and-reading`: running unmodified official CLI binaries inside a computer stays within vendor terms, whereas extracting OAuth tokens or raw proxying of consumer subscription OAuth traffic triggers account suspension. Accordingly, when you enable the shipped Google data-only preset/extension (`extension-manifest-and-presets`), it marks Gemini API-key and Vertex AI hosts `read: true`, keeps Google consumer subscription OAuth hosts `read: false` by default, and displays a visible warning if you manually turn on reading for a subscription OAuth host with active proxy enforcement.

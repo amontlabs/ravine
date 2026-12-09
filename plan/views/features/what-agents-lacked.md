@@ -16,3 +16,7 @@ The options:
 
 Recommended: leave it out. What a computer lacked shows in the record from what happened, which
 tells you more than the agent's account of it.
+
+## Repository instruction files stay user-owned (9 December 2026)
+
+An agent's part, 9 December 2026. Keeping this feature dropped (`suggest: drop`) rests on the record already capturing denied hosts, failed commands, and asks — not on endorsing unsupervised agent self-edits to user-owned repository instruction files (`AGENTS.md`, `CLAUDE.md`, skill or memory files). Those files steer future runs, so any proposed addition stays user-reviewed, and agent edits to them are flagged with provenance in the Audit extension (`agent-summary-checked`, `said-compared-with-done`).

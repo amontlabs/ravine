@@ -1,4 +1,4 @@
 {
   "asks": "Does Ravine open the model's hidden reasoning?",
-  "answer": "Reasoning that the provider sends in plain text, such as a summary of the model's thinking, is part of the reply and is kept with it. Reasoning that the provider sends sealed is forwarded unchanged, and Ravine never tries to open it. The record says that it passed, and its size."
+  "answer": "Ravine forwards every reasoning item unchanged, never tries to open sealed reasoning, and records three distinct wire fields on a model reply: `reasoning_text` for plaintext model thinking, `reasoning_summary` for provider-synthesized summary text (shown explicitly as a provider summary that may be inaccurate or boilerplate, and never treated as a fact about intent or execution), and `sealed_reasoning_bytes` for opaque or redacted blocks and signatures, recording only that they passed and their byte count."
 }

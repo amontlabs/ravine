@@ -95,3 +95,10 @@ An agent's part, 2 December 2026, from
 with the same `machine-id` and SSH host keys. The disk Ravine keeps for a recipe holds no machine
 identifier, host keys or random seed, and each computer made from it gets its own, as a fork does
 (notes of `made-from-a-recipe`).
+
+## Antigravity CLI and browser profile stores on fork (9 December 2026)
+
+An agent's part, 9 December 2026.
+
+- **Antigravity CLI login verification.** Antigravity CLI belongs on the login-file verification list (`agent-program-data-file`) alongside Claude Code, Codex, and Gemini CLI so its credential paths are verified for pre-boot fork scrubbing (with freed blocks punched) and restore preservation (`fork-and-sign-in`, `restore-preserves-rotating-logins`).
+- **Browser profiles and cookie stores.** Chromium, Chrome, and Firefox profiles carry live parent sessions and credentials on disk just like agent sign-in files. Clearing known browser session cookies and credential stores (punching freed blocks) by default — copying them only when explicitly requested and disclosing unknown browser state — prevents a fork from silently acting under the parent's logged-in browser sessions, at the cost of signing in again when a fork needs browser access.

@@ -26,3 +26,12 @@ GitHub's list, and only the summary is its own text.
 
 The same choice was put in `extension-gives-an-opinion`, which recommended that an extension may
 bring its own list in its manifest. It is asked here only, and that entry follows this answer.
+
+## Run-supervision values
+
+An agent's part, 9 December 2026. Alongside lists such as `safe` / `not safe` / `unsure`
+(`opinion-is-a-value`) and `by a pull` / `by a rebuild` / `only here`, Ravine should fix a standard
+run-supervision list for trajectory classifiers: `on-track`, `off-track`, and `unsure`. Fixing this
+list in Ravine lets any supervision extension emit opinions that `Now`, receipts, and user-set
+precautions (`precautions-you-set`) can compare and act on uniformly without each extension
+inventing its own vocabulary.

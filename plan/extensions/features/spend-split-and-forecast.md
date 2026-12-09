@@ -30,3 +30,11 @@ words on the list are in `what-ships-with-ravine`.
 - A plan's limits, and how much of them is used, are not all in the traffic. Where Ravine learns them
   is to find out.
 - An extension that reads the record and shows a panel could do this.
+
+## Empirical burn rate per 1% of a plan window
+
+An agent's part, 9 December 2026. When a provider returns plan-window utilization headers alongside
+token counts, this extension can compute empirical API-equivalent dollars spent per 1% of a plan
+window over time, making vendor burn-rate changes visible. Because other devices sharing the same
+account also move the plan's window outside Ravine's sight, the figure is shown strictly as an
+account-wide opinion and never as a per-computer fact.

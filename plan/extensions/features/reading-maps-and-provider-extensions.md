@@ -54,3 +54,10 @@ OpenAI Responses decoder into a shipped provider extension.
   program's account alongside `response.create` (lockstep parity against `responses.zig` will not
   surface this gap on its own).
   ([source](https://github.com/N0xMare/handz/blob/97b77b184650258bcd5e3418a7decb3eb6d93934/src/core/providers/responses.zig#L1368))
+
+## Reusable wire-format reading maps and context-window fill (9 December 2026)
+
+An agent's part, 9 December 2026. Two capabilities belong on top of the shipped reading maps and declarative panels:
+
+- **Attaching shipped reading maps to any user-allowed read host.** Any shipped wire-format reading map — Anthropic Messages, OpenAI Responses, OpenAI Chat Completions, and Ollama NDJSON once added — can be attached to any host you allow with `read: true` (such as zero-data-retention gateways or open-weight inference endpoints) directly in configuration, without writing a custom extension.
+- **Live conversation context-window fill.** Declarative Traffic panels and `Now` project each conversation's live context-window fill by comparing the latest turn's wire prompt token count against the answering model's context limit carried in the provider extension's model table, showing it as unknown whenever the model's limit is absent (`how-spend-is-shown`).

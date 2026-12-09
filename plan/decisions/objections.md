@@ -65,3 +65,7 @@ this myself." against public Apple Silicon and Linux DIY setups (such as Lima + 
 wrappers and `libkrun` + Nix flakes), which still leave real agent credentials inside the VM,
 live-mount `$PWD` (reopening `.git/hooks` host execution), and lack an outside record of model
 traffic, disk diffs, and automatic whole-machine rollback.
+
+## Checked against harness-scoped host credential proxies, 9 December 2026
+
+An agent's part, 9 December 2026. Distinguished Ravine from harness-scoped host credential proxies that intercept tokens for a single agent CLI on the host: moving credentials into one harness's proxy still leaves arbitrary shell commands, build scripts, and other agent programs running on the host without virtual-machine isolation, without untamperable disk and network facts recorded outside the machine, and without whole-machine checkpoints and rollback.

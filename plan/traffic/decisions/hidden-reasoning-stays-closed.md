@@ -28,3 +28,11 @@ short summary in plain text is an agent's statement. An agent searched the captu
 reasoning block: the run on real providers kept sizes and counts, and every later run used stand-in
 providers that sent none. How much reasoning is readable at the boundary, for each agent program,
 is to find out, and `what-ravine-cannot-see` depends on it.
+
+## Three separate wire fields (9 December 2026)
+
+An agent's part, 9 December 2026. Treating provider-generated summaries as plain model thinking conflates two different wire payloads. The record keeps three separate fields on a model reply:
+
+- `reasoning_text`: plaintext model thinking sent by the provider, kept as returned text and still never a fact about intent or execution (`what-ravine-cannot-see`).
+- `reasoning_summary`: provider-synthesized summary text, displayed explicitly as a provider summary that may be inaccurate or boilerplate, and never treated as a fact about intent or execution.
+- `sealed_reasoning_bytes`: opaque or redacted blocks and cryptographic signatures, forwarded unchanged with only their presence and byte count recorded, never opened.

@@ -29,3 +29,12 @@ run off a laptop before it sleeps. When Ravine adds remote hosts (`linux-server-
 `moving-main`), carrying a computer's disk and checkpoint history smoothly between your Mac and a
 remote Linux server you own or rent addresses that same workflow without requiring a proprietary
 cloud.
+
+## Provider OS and IP reputation scoring
+
+An agent's part, 9 December 2026. Where a computer runs also affects how model providers score its
+traffic. Native macOS peer computers on your own Mac (`computers-main-on-a-mac`) keep both a macOS
+client profile and a residential IP address, giving them demand beyond Xcode and iOS work. Cloud
+and datacenter hosts (`linux-server-host`, `forks-on-a-cloud-machine`) carry stricter provider
+reputation scoring on consumer subscription logins, so API keys remain the primary path on remote
+servers.

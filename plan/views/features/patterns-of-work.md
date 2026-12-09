@@ -16,3 +16,11 @@ The options:
 
 Recommended: build it. polarzero asked for the record to be a ground for noticing and improving how agents
 work, and this is that place.
+
+## Cross-fork overlap on the file map
+
+An agent's part, 9 December 2026. Inside one computer, per-run heat rests on `which-run-did-it` and
+is shown as an opinion (`heat-is-built-in`). Under `computers-are-peers`, the file map can also show
+overlapping paths modified across sibling forks from a shared ancestor checkpoint. Those overlaps
+are computed directly from `file` facts and `checkpoints.diff`, so Ravine shows them as facts
+beside per-run heat.

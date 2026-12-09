@@ -81,3 +81,11 @@ request's messages, tool results included, as facts, so a receipt lists both und
 the program that sent it: the user's turns, the system prompt and the tool results are that
 program's account, and Ravine shows them as written by it." It changes what you see, so it is
 polarzero's to rule, together with `what-a-receipt-holds`.
+
+## Reasoning fields, provider safety refusals, and subagent parent headers (9 December 2026)
+
+An agent's part, 9 December 2026. Three wire-extraction details refine the split between facts and the program's unverified account:
+
+- **Three separate reasoning fields (`hidden-reasoning-stays-closed`).** Model replies keep `reasoning_text` (plaintext model thinking), `reasoning_summary` (provider-synthesized summary text, displayed explicitly as a provider summary that may be inaccurate or boilerplate and never treated as a fact about intent or execution), and `sealed_reasoning_bytes` (opaque or redacted blocks and signatures, byte count only, never opened) as separate fields.
+- **Provider safety-refusal items as facts.** Across wire formats, Ravine extracts provider safety-refusal outcomes consistently as facts: stop or finish reasons (`refusal`, `content_filter`, `SAFETY`) as well as OpenAI `refusal` output and delta items.
+- **Subagent and fork parent identifiers in the program's account.** Harness-supplied lineage headers and metadata (`x-claude-code-agent-id`, `x-codex-parent-thread-id`, `x-openai-subagent`, `forked_from_thread_id`) are written by the program inside the computer, so Ravine records them as fields of the program's unverified request account rather than as facts (`recognising-a-conversation`).

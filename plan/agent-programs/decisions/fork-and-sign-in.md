@@ -140,3 +140,10 @@ An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login
 
 A fork of a running computer also copies the tokens a program holds in memory; see
 `forks-of-running-linux`.
+
+## Antigravity CLI and browser profile stores (9 December 2026)
+
+An agent's part, 9 December 2026.
+
+- **Antigravity CLI login paths.** Add Antigravity CLI to the login-file verification list (`agent-program-data-file`) so its on-disk sign-in files are verified and included in both pre-boot fork scrubbing (journal replay and freed-block punching) and restore preservation (`restore-preserves-rotating-logins`).
+- **Browser profile and cookie stores on fork.** Computers that run browser-based tools also accumulate logged-in web sessions and saved credentials in Chromium, Chrome, and Firefox profile stores. On fork, the choice to weigh is clearing known browser session cookies and credential stores with freed blocks punched by default — copying them into a fork only when you explicitly request it, and disclosing any unknown or non-standard browser profile state Ravine cannot identify — versus copying browser profiles with the disk so browser workflows stay signed in at the cost of carrying live parent sessions into a risky fork (`fork-identity`).

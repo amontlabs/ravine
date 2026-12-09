@@ -71,3 +71,15 @@ An agent's part, 24 November 2026, from the research in `research/2026-11-24-age
 - **Kiro asks for its own spend.** Each start calls `GetUsageLimits`, whose answer is Kiro's
   account of the credits used. Ravine could read that answer as it passes, without reading the
   conversation, and show what the vendor says was spent.
+
+## Alignment with declarative reading maps (9 December 2026)
+
+An agent's part, 9 December 2026. `adapters-follow-providers` (and its successor
+`adapters-follow-formats`) has been replaced by `grammars-in-core-vocabularies-in-extensions`: core
+holds only generic streaming wire grammars (JSON, SSE, WebSocket messages, URL-encoded forms, Git
+`pkt-line`, GraphQL), while provider formats live in declarative reading maps shipped by extensions.
+Under `ending-the-encrypted-connection-v3`, reading is also off by default unless explicitly turned
+on for a host. That reinforces the first option above: a vendor server speaking a documented
+provider format over a supported wire grammar (such as GitHub Copilot) can be covered by a
+declarative reading map once a live check confirms it, while undocumented protocols such as Cursor's
+Connect/protobuf stay out of core and unread.

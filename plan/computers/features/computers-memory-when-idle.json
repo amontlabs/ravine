@@ -2,13 +2,13 @@
   "name": "Memory given back when idle",
   "what": "A computer that is idle gives memory back to your Mac, and how much it gives back is measured. Ravine shows the fixed maximum of running computers that fits the Mac's memory, and says plainly that a Mac holds a few, not fifty.",
   "needs": [
-    "computers-main-on-a-mac",
+    "computers-linux-main-on-a-mac",
     "idle-memory",
     "memory-given-back",
     "memory-handling-measured",
     "computers-per-mac",
     "sizing-target",
-    "macos-vm-driver",
+    "idle-memory-by-kind",
     "linux-vm-engine",
     "running-computers-maximum"
   ],
@@ -17,6 +17,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "A Mac holds only a few computers, and memory given back by idle ones is what lets main, a fork and a Linux computer share it."
+    "why": "A Mac holds only a few computers, and memory given back by idle ones is what lets several peer computers and forks share it."
   }
 }

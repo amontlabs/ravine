@@ -4,7 +4,7 @@
   "needs": [
     "runs-outlive-the-terminal",
     "mac-kept-awake",
-    "computers-main-on-a-mac",
+    "computers-linux-main-on-a-mac",
     "agent-programs-reach-every-computer"
   ],
   "suggest": {

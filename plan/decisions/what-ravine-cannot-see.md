@@ -69,3 +69,10 @@ The audit writes a full answer in the plan's voice for polarzero to take or drop
 set with it: `blind-spots-are-said`, "Where Ravine shows a stretch of the record, it says which of the
 things it cannot see apply to that stretch." This entry should also need the entries whose limits it
 lists, and `receipts-of-work` should need it.
+
+## Two further blind spots (9 December 2026)
+
+An agent's part, 9 December 2026. Two additional limits belong plainly in the same list:
+
+- **Server-side provider injections off-wire.** Instructions or safety prompts that a model provider injects on its own servers without changing the client's HTTP or WebSocket request never cross the boundary, so Ravine cannot see them.
+- **Sibling programs inside the same computer (and unread allowed hosts).** Programs running inside one computer share `full-access-inside` access to each other's local login and session files, and unread allowed hosts can carry hashed or multiplexed telemetry unseen at the boundary. Separating untrusted or unrelated tools into peer computers (`computers-are-peers`) is the boundary that isolates them from one another.

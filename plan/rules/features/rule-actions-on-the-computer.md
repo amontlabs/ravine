@@ -20,3 +20,18 @@ The options:
 Recommended: build it. A planted secret with an alarm on it is useful only if something acts when
 you are not there, and taking a checkpoint on a fact uses the same rule mechanism
 (`checkpoint-trigger-rules`).
+
+## Liveness facts a rule can act on
+
+An agent's part, 9 December 2026. Beyond requests crossing the boundary, two timing facts observed
+outside the computer let a rule alert you, take a checkpoint, or pause a computer without trusting
+reports from inside:
+
+- **Stalled in-flight boundary streams.** An open connection to a host (such as a streaming model
+  reply or an upload) transfers zero bytes for N seconds mid-request or mid-reply. Because the
+  boundary relays the connection, the stall is a fact observed outside the computer
+  (`model-calls-in-the-record`).
+- **Computer activity silence.** A running computer that previously had disk writes or boundary
+  traffic records zero disk writes and zero boundary traffic for N minutes. Both signals come from
+  outside the virtual machine (the disk tap and the boundary), so a rule can act on a silent
+  computer without relying on reports from inside.

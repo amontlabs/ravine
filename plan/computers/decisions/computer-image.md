@@ -86,3 +86,13 @@ Agent, 8 December 2026. Pattern from `N0xMare/handz` (`v0.0.1`, MIT, Zig 0.17.1)
   `std.Io.Threaded` with `std.http.Client` and sets no socket timeout; if a stalled image download
   needs a hard deadline, this wrapper avoids spawning watchdog threads or hitting `errnoBug`.
   ([source](https://github.com/N0xMare/handz/blob/97b77b184650258bcd5e3418a7decb3eb6d93934/src/native/net_util.zig#L600))
+
+## `/tmp` on the disk rather than RAM
+
+An agent's part, 9 December 2026. Linux base image preparation keeps `/tmp` on the computer's ext4
+root disk rather than a RAM-backed `tmpfs` mount (by disabling systemd's default `tmp.mount`).
+Heavy builds and temporary worktrees written under `/tmp` then stay under disk alerts and quotas
+instead of exhausting guest memory, locking out SSH, pinning reclaimable idle memory
+(`idle-computer-gives-memory-back`), bypassing ext4 file facts and checkpoints, or vanishing
+silently on restart. Rebuildable scratch files under `/tmp` remain purgeable and excludable from
+checkpoints via `rule-that-names-paths`.

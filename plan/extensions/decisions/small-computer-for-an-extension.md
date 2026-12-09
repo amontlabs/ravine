@@ -19,3 +19,11 @@ The options:
   ships uses the same manifest as what people add (`shipped-extensions-use-the-manifest`).
 
 Recommended: a small recipe with a number Ravine commits to.
+
+## Lightweight external state sources
+
+An agent's part, 9 December 2026. Stateful extensions such as `transaction-guard` fit inside a
+small extension computer's memory and disk budget by querying lightweight external state and
+history sources — such as archive JSON-RPC endpoints or public historical datasets like EthPandaOps
+Xatu, reached through an explicit manifest host allowlist — rather than embedding a full node or
+local chain archive inside the extension's computer.

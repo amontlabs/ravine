@@ -21,3 +21,11 @@ Recommended: build it. It is the first thing Ravine is for.
 An agent's doubt, from drafting this feature on 21 November 2026.
 
 This feature may be too large. "Files go in or out only through a channel you grant" could be a feature of its own, or belong to The boundary.
+
+## Client profile and residential IP
+
+An agent's part, 9 December 2026. Beyond Xcode and iOS simulator work, native macOS peer computers
+on your own Mac preserve both a macOS client profile and your residential IP address when calling
+model providers. Providers apply stricter reputation scoring to consumer subscription logins from
+datacenter IP ranges and remote cloud servers (`where-computers-run`, `linux-server-host`), giving
+native macOS peers demand outside Apple-platform development.

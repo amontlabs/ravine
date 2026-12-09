@@ -1,8 +1,8 @@
 {
   "asks": "Does the boundary read the traffic to the hosts a set of rules names by what each request does?",
-  "answer": "Yes, as it reads a registry host that a rule on package age names (`registry-traffic-read`). For each host that a set of rules switched on for a computer names by operation, the boundary ends the encrypted connection, whether or not Ravine holds a secret for that host, and reads each request. A connection to such a host that the boundary cannot read, because a program inside does not trust Ravine's certificate or uses a transport the boundary does not end, fails, and nothing reaches the host.",
+  "answer": "Yes, only when you switch on a rule set or preset for that computer (`ending-the-encrypted-connection-v3`), as it reads a registry host that a rule on package age names (`registry-traffic-read`); without one switched on, those hosts pass encrypted and unread like any other. For each host that an enabled rule set names by operation, the boundary ends the encrypted connection, whether or not Ravine holds a secret for that host, and reads each request. A connection to such a host that the boundary cannot read, because a program inside does not trust Ravine's certificate or uses a transport the boundary does not end, fails, and nothing reaches the host.",
   "needs": [
-    "ending-the-encrypted-connection",
+    "ending-the-encrypted-connection-v3",
     "registry-traffic-read"
   ]
 }

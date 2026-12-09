@@ -17,3 +17,10 @@ The options:
 
 Recommended: build it, later. Computers will run in a cloud anyway, and forks are where one machine
 runs out first.
+
+## Provider reputation scoring on cloud forks
+
+An agent's part, 9 December 2026. Because cloud machines originate from datacenter IP ranges, model
+providers apply stricter reputation scoring to consumer subscription logins from cloud forks than
+to native macOS peers running on a personal Mac (`computers-main-on-a-mac`, `where-computers-run`).
+API keys therefore remain the primary authentication path for forks running in the cloud.

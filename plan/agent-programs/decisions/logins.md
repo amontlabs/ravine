@@ -145,3 +145,7 @@ Seen on disk after a run, or read in the vendor's documentation where marked.
 
 A Linux computer has no keyring service unless one is installed. By their documentation, Copilot
 CLI and Goose then fall back to the files, which a fork copies. That fallback was not tried.
+
+## Separating accounts across peer computers (9 December 2026)
+
+An agent's part, 9 December 2026. Because Ravine's record and receipts belong to each computer rather than a vendor account (`what-a-receipt-is-v2`), signing a dedicated secondary account into its own peer computer (`computers-are-peers`) lowers the blast radius on your primary account without fragmenting your work record.

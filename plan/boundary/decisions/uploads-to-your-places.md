@@ -48,3 +48,9 @@ first run.
 ## Settled in the consolidation (27 November 2026)
 
 An agent's part, 27 November 2026. As #424 wrote it, the boundary read these seven hosts for every computer, which would change `ending-the-encrypted-connection`'s "every other connection passes encrypted and unread" for everyone. The answer now reads them only under a set of rules you switch on, which `ending-the-encrypted-connection` already allows ("a host a rule asks to read"). That keeps the core as it is and makes the check something you add.
+
+## Alignment with explicit per-host reading (9 December 2026)
+
+An agent's part, 9 December 2026. Updated `needs` to `ending-the-encrypted-connection-v3`. The
+answer already matches explicit per-host reading: these upload hosts are read only when you switch
+on the rule set or preset for that computer, and pass encrypted and unread by default otherwise.

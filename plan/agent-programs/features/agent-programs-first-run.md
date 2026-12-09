@@ -43,3 +43,12 @@ Claude Code, `codex login --with-api-key` for Codex. Both belong in the program'
 (`recipe-pieces`). Claude Code's three remaining questions are asked once per computer, in the
 program's own terminal, and a fork carries the answers with the disk. The scripts are in the
 project files, `research/2026-11-24-first-run-screens`.
+
+## Alignment with Linux-first peer computers (9 December 2026)
+
+An agent's part, 9 December 2026. Under `computers-are-peers` there is no privileged main computer,
+and under `computers-linux-main-on-a-mac` a Mac starts with Linux computers first rather than
+downloading a macOS guest image on first run. First run therefore depends on
+`computers-linux-main-on-a-mac` and waits on the first computer's Linux image download and boot
+rather than `first-run-time-macos`; macOS image download timing applies only later when you create a
+macOS computer after `computers-main-on-a-mac` lands.

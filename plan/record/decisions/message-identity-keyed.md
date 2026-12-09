@@ -36,3 +36,7 @@ They do not conflict. Recommended: one replacement that holds both. "Ravine stor
 ## Settled in the consolidation (27 November 2026)
 
 Settled, 27 November 2026, in the consolidation: the answer now holds both, as recommended.
+
+## Keyed hashes for system instructions and tool definitions (9 December 2026)
+
+An agent's part, 9 December 2026. Agent programs resend top-level `system` or `instructions` text and the full tool-definition list on every turn of a conversation. Storing each distinct top-level instruction payload and tool-definition set once under the same Mac-local keyed hash, and recording those hashes on every request alongside the incremental message list, avoids duplicating prompt boilerplate per turn while making any mid-session change to instructions or tool schemas visible directly in the record — without letting a hash be used for offline guessing.

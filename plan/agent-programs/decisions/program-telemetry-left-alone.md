@@ -23,3 +23,7 @@ The options:
 - Ask at the first run. It costs one more question before you start.
 
 Recommended: leave it as the vendor ships it.
+
+## Telemetry multiplexed on a required API host (9 December 2026)
+
+An agent's part, 9 December 2026. When an agent program sends telemetry to paths on the same first-party domain as its required model API, a host-only allowlist cannot cut telemetry without cutting model calls too, and unread traffic hides the path. Once reading is enabled on that host, path-level deny rules (`operation-of-a-request`) let you deny specific telemetry endpoints without cutting the host itself — keeping the same caveat that dropping expected telemetry on a subscription account may diverge from ordinary client traffic.

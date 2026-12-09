@@ -192,3 +192,28 @@ and uncertain-settlement reconciliation here:
   `Decide`, re-sign if a request signer is active, record every retry attempt and outcome as a fact
   (`no-silent-change-to-traffic`), and require a deterministic rule or your approval before any
   payment authorization is granted (`less-sure-less-power`).
+
+## Intrablock ordering, post-settlement reconciliation, and lightweight state sources
+
+An agent's part, 9 December 2026. Four boundaries for simulating and reconciling on-chain
+transactions:
+
+- **Intrablock ordering and bounded declarations.** Top-of-block simulation cannot predict
+  intrablock transaction ordering or which transactions execute ahead of yours in the same block.
+  Declarations for state-sensitive calls therefore state bounded slippage and asset limits rather
+  than fixed outputs, and the guard never keeps a request held past `hold-limit` waiting for chain
+  or market conditions to recur (`less-sure-less-power`).
+- **Active timer-driven post-settlement reconciliation.** Waiting solely on the agent to poll a
+  receipt through `response-to-an-extension` misses transactions that settle after the agent stops
+  polling or disconnects. Instead, a timer wake after signing compares the pre-submit simulation
+  snapshot, a replay against the block immediately before inclusion, and the mined receipt, alerting
+  you on divergence.
+- **Lightweight external state and history sources.** To stay within the small extension computer
+  footprint (`small-computer-for-an-extension`), the guard embeds no full node. It queries
+  lightweight external state and history sources — such as archive JSON-RPC endpoints or public
+  historical datasets like EthPandaOps Xatu — through an explicit manifest host allowlist.
+- **No boundary rewriting or swap-splitting.** Under `what-an-extension-never-does`,
+  `what-ravine-changes-in-traffic`, `no-silent-change-to-traffic`, and `mechanism-not-use`, the
+  guard only observes, simulates, and holds; it never rewrites a transaction at the boundary or
+  splits a swap in flight. Any swap-splitting or routing service runs outside as an ordinary
+  service the agent invokes explicitly.

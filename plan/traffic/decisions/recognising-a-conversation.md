@@ -198,3 +198,13 @@ of a fork, and a fork that then became main, against a stand-in provider.
 ## Settled in the consolidation (27 November 2026)
 
 Settled, 27 November 2026, in the consolidation: the answer now links a fork's conversation to the parent's request it continues (#426), and `what-a-conversation-budget-promises` says its spend starts there.
+
+## Process-tree limits, subagent lineage, and boundary conversation facts (9 December 2026)
+
+An agent's part, 9 December 2026.
+
+- **Process-tree budget folding is incompatible with `rule-reads-only-facts` and `budget-rule-or-precaution`.** The 24 November 2026 suggestion above ("Ways around a budget on a conversation") to fold shell-spawned CLI children into a parent conversation budget using `processes-in-the-record` cannot enter a rule: process trees come from inside the computer and are unverified reports, not facts, and a budget rule reads facts alone (`rule-reads-only-facts`, `budget-rule-or-precaution`). The clean split is:
+  - Boundary rules act on facts alone — computer-level spend budgets, plus exact rules on concurrent or newly opened sessions on that computer.
+  - Report-based precautions handle nested CLI spawns attributed through the process tree (`which-run-did-it` and `how-each-run-is-going`), taking only protective actions.
+- **Subagent and fork parent headers in the unverified request account.** Keeping `x-claude-code-agent-id`, `x-codex-parent-thread-id`, `x-openai-subagent`, and `forked_from_thread_id` as fields of the program's unverified request account (`what-traffic-gives`) preserves multi-day subagent lineage across restarts and compactions for `the-chain`, `subagents-as-a-tree`, and `said-compared-with-done`, without treating client-supplied headers as facts.
+- **Compaction count and prompt token count as boundary facts.** How many times a joined conversation resets its history or advances a compaction window, along with each turn's prompt token count from the wire reply, are facts observable directly at the boundary.

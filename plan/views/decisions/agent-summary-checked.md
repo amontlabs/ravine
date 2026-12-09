@@ -111,3 +111,12 @@ receipts with promptable, multi-aspect audits (including comparing agent claims 
 facts, plus other aspects that benefit from tools over the differentiated log of facts, reports
 and model transcript), contributing an `Audit` lens alongside `Record`, `Diff`, `Network` and
 `Traffic`.
+
+## Compaction drift, sensitive-file provenance, and execution-backed checks (9 December 2026)
+
+An agent's part, 9 December 2026.
+
+- **Compaction-drift checks promoted into the shipped audit set.** Building on the 2 December 2026 agreement in `said-compared-with-done`, the Audit extension compares constraints from original pre-compaction user wire turns against post-compaction behavior, surfacing dropped or violated instructions without relying on compaction summaries.
+- **Provenance on instruction, skill, memory, and test files.** Combining `you-or-an-agent` attribution with disk-change facts lets the Audit lens highlight when an agent — rather than you — edited repository instruction files (`AGENTS.md`, `CLAUDE.md`), skills, memory files, or tests, so you can inspect or roll back those paths before future runs inherit them.
+- **Complements execution-backed checks.** Model-classifier audits surface narrative mismatches and drift as opinions; they complement rather than replace execution-backed checks such as running test suites, compilers, or reading boundary and disk facts directly from the core record.
+- **Updated dependency.** `needs` now points to `what-a-receipt-is-v2` (which replaced `what-a-receipt-is`).

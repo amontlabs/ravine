@@ -62,3 +62,11 @@ which is GitHub's report. CocoaPods' trunk becomes read-only on 2 December 2026,
 published there to judge. An app in a simulator keeps its own certificate store: if a host it calls
 is one where the boundary ends the connection, Ravine's certificate has to be added to each simulator.
 Mac test 27 of `research/2026-11-24-mac-and-ios-developers/README.md` checks it.
+
+## Alignment with explicit per-host reading (9 December 2026)
+
+An agent's part, 9 December 2026. `ending-the-encrypted-connection-v3` removed automatic reading of
+hardcoded model-provider hosts: the boundary ends an encrypted connection only on hosts explicitly
+marked read for that computer. Registry traffic follows the same rule—it is read only when you
+switch on a package-age rule or preset naming those registry hosts, and passes encrypted and unread
+by default otherwise.

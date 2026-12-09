@@ -1,8 +1,8 @@
 {
   "name": "What needs you",
-  "what": "The app opens on a short list of what waits on you across all your computers, ranked by importance. Each line is answered in place, or opens one of the places Now, Disk, Network and Timeline. When you answer an ask, the record keeps what was asked, your answer, what was done and the result.",
+  "what": "A single ranked list of what waits on you across all your computers—asks, alerts, and ended runs with unopened receipts—surfaced in Overview's collapsible waiting-asks strip and in the queue view, without replacing Overview as the first screen. Each line is answered in place, or opens one of the places Now, Disk, Network and Timeline. When you answer an ask, the record keeps what was asked, your answer, what was done and the result.",
   "needs": [
-    "first-screen",
+    "first-screen-overview-v2",
     "one-queue",
     "kinds-of-lines",
     "asks-are-native",
@@ -21,6 +21,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "It is the first screen you decided on, and asks with a time limit need one place you always see."
+    "why": "Asks with a time limit and alerts across peer computers need one ranked attention list surfaced in Overview's waiting-asks strip and queue view."
   }
 }
