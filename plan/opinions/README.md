@@ -17,6 +17,6 @@ without letting a judgement pass for what Ravine saw.
 
 ## One example
 
-A classifier reads the record of main and gives the opinion "stuck" about a run. The opinion says
+A classifier reads the record of a computer and gives the opinion "stuck" about a run. The opinion says
 whose it is and stays apart from the record. The classifier does nothing to the run. If you set a
-precaution on that opinion, the precaution may pause main and alert you.
+precaution on that opinion, the precaution may pause the computer and alert you.

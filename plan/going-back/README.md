@@ -10,9 +10,9 @@ To undo what an agent did, or to try something risky, without losing what matter
 ## Why it is so
 
 - **Two grains, each with its own promise.** A whole computer at one moment
-  (`whole-computer-grain`), and one run inside a shared main (`one-run-grain`). Undoing one agent's
+  (`whole-computer-grain-v2`), and one run inside a shared computer (`one-run-grain`). Undoing one agent's
   work among several is left out (`no-automatic-undo`).
-- **On a shared main** (`fork-from-the-moment`).
+- **On a computer shared by several agents** (`fork-from-the-moment`).
 - **No merge of machine state** (`no-merge-of-machine-state`). A fork ends in one outcome
   (`how-a-fork-ends`), and what is worth keeping from it leaves through Git
   (`code-leaves-through-git`) or is saved by hand (`keeping-from-a-fork`).

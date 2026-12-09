@@ -1,6 +1,6 @@
 {
-  "name": "A Linux computer beside main",
-  "what": "Beside a macOS main, Ravine makes a Linux computer from a recipe, never as a copy of main, and your code reaches it as a commit. On a Mac it runs arm64 Linux from one Ubuntu image, downloaded once.",
+  "name": "Linux and macOS peer computers together",
+  "what": "Beside a macOS computer, Ravine makes a Linux computer from a recipe, never as a copy of the macOS disk, and code moves between them as a commit. On a Mac it runs arm64 Linux from one Ubuntu image, downloaded once.",
   "needs": [
     "computers-main-on-a-mac",
     "linux-beside-a-macos-main",
@@ -15,13 +15,13 @@
     "linux-vm-engine",
     "work-on-top-of-libkrun",
     "libkrun-patches",
-    "network-stack",
+    "network-stack-v2",
     "made-from-a-recipe",
     "storage-between-computers",
     "engine-patch-review"
   ],
   "suggest": {
     "verdict": "take",
-    "why": "Agents in a macOS main need Linux for tests, servers and containers, and on a Mac this is the way to get it."
+    "why": "Agents working in a macOS computer still need Linux computers for tests, servers and containers, and on a Mac this is the way to get them."
   }
 }

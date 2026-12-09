@@ -5,7 +5,7 @@ Extensions: rules, a computer, or both, that someone made and you add to Ravine.
 ## For
 
 To let people look at a lot of agent work in their own way, and hold what they choose at the
-boundary, beyond the rules they set themselves. Proposed in `mechanism-or-use`, still to decide:
+boundary, beyond the rules they set themselves. As `mechanism-or-use` settles:
 Ravine's core holds no view on what is good or bad, and a use that does is an extension. Some ship
 with Ravine, and people write their own. An extension runs whatever it is coded for inside its own
 computer, while no Ravine tool it can use grants access or destroys state, and any rules it adds are
@@ -54,7 +54,7 @@ The next ones are proposed in `first-extensions-that-ship`, still to decide:
 
 - **Registry rules.** No computer. It adds rules that allow `crates.io` on a computer. Importing
   it shows those rules, and installing it switches them on.
-- **Disk watch.** Its computer wakes every minute, reads `/work` on main, creates a panel and
+- **Disk watch.** Its computer wakes every minute, reads `/work` on a computer, creates a panel and
   alerts you. It can stop nothing.
-- **Request check.** Its computer is asked when a network request of main waits at the boundary.
+- **Request check.** Its computer is asked when a network request of a computer waits at the boundary.
   It answers: let it go on, deny it, or hold it. It can never allow one that the rules deny.

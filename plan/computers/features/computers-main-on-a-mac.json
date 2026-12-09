@@ -1,12 +1,9 @@
 {
-  "name": "Main on your Mac",
-  "what": "Ravine runs main on your Mac: one long-lived macOS computer where your agents live. Several agents work in it at once, across several repositories. Nothing from your Mac is shared into it, and files go in or out only through a channel you grant.",
+  "name": "macOS computers on your Mac",
+  "what": "Ravine runs peer macOS computers on your Mac where your agents work across one or more repositories. Nothing from your Mac is shared into a computer, and files go in or out only through a channel you grant.",
   "needs": [
-    "main-and-its-agents",
+    "computers-are-peers",
     "main-on-macos-first",
-    "one-main-or-several",
-    "several-agents-in-main",
-    "main-repositories",
     "device-not-shared",
     "files-through-a-channel",
     "computer-image",
@@ -15,17 +12,17 @@
     "one-kind-of-computer",
     "neutral-core",
     "macos-vm-driver",
-    "network-stack",
+    "network-stack-v2",
+    "open-limited-or-closed",
     "engine-program-and-clients",
     "engine-matches-wanted",
-    "mac-ravine-needs",
-    "network-before-rules"
+    "mac-ravine-needs"
   ],
   "keeps": [
     "nothing-shared-from-your-device"
   ],
   "suggest": {
     "verdict": "take",
-    "why": "Every other feature of the stage app needs main running on your Mac, and it is what Ravine is for first."
+    "why": "Running native macOS computers alongside Linux peers unlocks macOS, Xcode and iOS simulator work under the same boundary and record."
   }
 }

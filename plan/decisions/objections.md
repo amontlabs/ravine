@@ -56,3 +56,12 @@ snapshots, while omitting prompts, outputs and tool calls from its audit logs by
 in-guest mixins (such as Chainloop) for session receipts, supporting Linux guests only, and shipping
 a closed-source runtime that requires a Docker account login locally. The "Sandbox products already
 exist." answer is updated to state the actual differences that still hold.
+
+## Checked against peer computers and DIY microVM setups, 9 December 2026
+
+An agent's part. Updated the "A virtual machine per agent is too heavy." wording to match
+`computers-are-peers` (dropping the obsolete singleton `main` wording), and tightened "I can build
+this myself." against public Apple Silicon and Linux DIY setups (such as Lima + Apple `container`
+wrappers and `libkrun` + Nix flakes), which still leave real agent credentials inside the VM,
+live-mount `$PWD` (reopening `.git/hooks` host execution), and lack an outside record of model
+traffic, disk diffs, and automatic whole-machine rollback.

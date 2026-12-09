@@ -1,4 +1,8 @@
 {
   "asks": "Does a user have one main or several?",
-  "answer": "One, as `main-and-its-agents` says. Work to keep apart goes in other computers beside main."
+  "answer": "One, as `main-and-its-agents` says. Work to keep apart goes in other computers beside main.",
+  "suggest": {
+    "verdict": "drop",
+    "why": "Superseded by `computers-are-peers`, which removed the privileged `main` role and replaced `main-and-its-agents`."
+  }
 }

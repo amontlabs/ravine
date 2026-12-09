@@ -1,6 +1,6 @@
 {
   "name": "Putting back one run's work",
-  "what": "In a main shared by several agents, Ravine lists what one run changed, as its opinion. The paths nobody touched since go back in one step, and the others are shown to you. Inside a repository, Ravine says which commits came from which run, as its opinion, and Git is the tool to put them back.",
+  "what": "In a computer shared by several agents, Ravine lists what one run changed, as its opinion. The paths nobody touched since go back in one step, and the others are shown to you. Inside a repository, Ravine says which commits came from which run, as its opinion, and Git is the tool to put them back.",
   "needs": [
     "what-each-run-wrote",
     "one-run-grain",
@@ -8,7 +8,7 @@
     "run-commits-in-a-repository",
     "rewinding-a-conversation",
     "no-automatic-undo",
-    "several-agents-in-main",
+    "computers-are-peers",
     "kinds-of-other-actions",
     "which-run-did-it",
     "checkpoints-taken-on-their-own"
@@ -19,6 +19,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "Several agents in one main is the normal case, and this is the one way back that leaves the other agents' work in place."
+    "why": "Running several agents in one computer is common, and this is the one way back that leaves the other agents' work in place."
   }
 }

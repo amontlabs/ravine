@@ -2,7 +2,7 @@
   {
     "id": "computers",
     "title": "Computers",
-    "line": "A whole virtual machine where your agents work: main, forks and fresh computers, on macOS or Linux."
+    "line": "Peer macOS and Linux virtual machines where your agents work: fresh computers and forks from checkpoints."
   },
   {
     "id": "boundary",

@@ -60,3 +60,12 @@ Can one subscription or account be used from every computer with no work from th
   integration kept in Ravine's own fork of T3 Code makes Ravine maintain part of one.
 - `mac-agent-not-the-main-path`, taken, is not touched: T3 Code on the Mac is where you talk, and
   the agents run inside computers.
+
+## Host-side visual identity (9 December 2026)
+
+polarzero confirmed that distinguishing host sessions from computer sessions belongs in first-party
+integrations such as T3 Code (and Ravine's own terminal launcher in
+`agent-programs-terminal-from-a-run`). Because T3 Code reads each computer's state and boundary mode
+(`open`, `limited`, `closed`) directly from the engine outside the computer, it can render an
+untamperable computer badge or tint per thread/terminal so you never mistake a host shell for a
+computer and a hostile agent inside cannot spoof host styling.

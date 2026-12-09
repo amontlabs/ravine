@@ -85,3 +85,36 @@ against what #363 did not try, in Chromium on Linux.
 
 Recommended, if the entry is taken: a browser per computer, with the names, flags and sandbox
 above. Not checked on a Mac: WKWebView, Safari, and a headed Chrome.
+
+## Detection, one-click open and loopback bridging (9 December 2026)
+
+polarzero prioritized this feature at the front of `after-mvp`: Ravine should automatically detect
+listening ports in each computer and give each computer its own address, openable in one click (and
+asked whether automatic opening is safe).
+
+- **Why opening is never automatic by default:**
+  1. Observing a `listen()` socket inside Linux or macOS comes from inside the computer, so it is a
+     `report`. Opening a port is granting (`kinds-of-action-v2`), and `grant-needs-a-fact-or-you`
+     forbids an unverified report from granting a channel by itself.
+  2. The 24–25 November preview measurements above show that a hostile page served on plain
+     `localhost` has 26 exfiltration/escape paths (including the Mac's localhost cookies and local
+     services). Even on a unique per-computer origin (`3000.<computer-id>.localhost`), opening the
+     page in the Mac's normal browser leaves 10 browser-egress paths outside the computer's rules
+     (0 only inside Ravine's rule-proxied per-computer preview browser).
+  3. Automatically binding a host loopback port exposes guest-authored HTTP/TCP services to other
+     processes and tabs on the Mac before you asked for it.
+- **How low-friction access works cleanly:**
+  1. **Automatic detection (report only):** Ravine watches listening TCP ports inside each computer
+     (both wildcard and `127.0.0.1` / `::1` loopback listeners) and lists them immediately in the
+     computer's view and CLI with a one-click **Open** action.
+  2. **Explicit per-computer pre-grant:** When you want zero clicks for dev work on a specific
+     computer, you can pre-grant chosen ports (or a range) on that computer upfront; because you
+     made the grant, any listener on those ports becomes reachable at `<port>.<computer-id>.localhost`
+     immediately without a report ever triggering a grant.
+  3. **Guest loopback bridging (from `vbuterin/monkeybox`):** Once a port is opened, Ravine bridges
+     incoming connections onto guest loopback when the listener only bound `127.0.0.1` or `::1`
+     (leaving listeners already bound to the guest network address untouched), so dev servers such
+     as Vite, Next.js or Flask work out of the box without passing `--host 0.0.0.0`.
+  4. **Unique per-computer address:** `<port>.<computer-id>.localhost` (with non-reused ids) lets
+     several computers run port 3000 at once with zero collisions and no cookie sharing with the
+     Mac's `localhost` or with other computers.

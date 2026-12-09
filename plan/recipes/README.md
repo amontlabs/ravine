@@ -15,4 +15,4 @@ needs no setup first.
 
 ## One example
 
-You start a task from a checkpoint of main. It has no setup to wait for.
+You start a task from a checkpoint of a computer. It has no setup to wait for.

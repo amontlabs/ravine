@@ -28,4 +28,8 @@ An agent's part, 2 December 2026, from `research/2026-12-02-traffic-denial-login
   inside the computer looks up the folder and the conversation from the run id.
 - **tmux in the computer belongs to the agent.** It can type into the session you attach to
   (`tmux send-keys`), so a command waiting at the prompt may not be yours. The app says so where it
-  offers `ssh main.keep`.
+  offers `ssh <computer>.keep`.
+- **Host-side terminal identity (9 December 2026).** When Ravine opens a terminal into a computer,
+  the Mac side sets the window title, badge or background tint from the engine's own computer name
+  and boundary mode before attaching over SSH (never trusting escape sequences emitted by the
+  guest), matching the visual identity first-party integrations such as `t3-code-integration` show.

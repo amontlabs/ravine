@@ -1,8 +1,8 @@
 {
-  "name": "Main on several devices",
-  "what": "You reach one main from several devices. It runs on one of them.",
+  "name": "A computer reached from several devices",
+  "what": "You reach a computer from several devices. It runs on one of them.",
   "suggest": {
     "verdict": "take",
-    "why": "Developers work from more than one machine, and one main reached from each keeps one place where the agents live."
+    "why": "Developers work from more than one machine, and reaching the same computer from each keeps one continuous place where the agents work."
   }
 }

@@ -13,7 +13,7 @@ program to say so, and to act on it at the boundary before the agent program rea
 - **Tool calls are read from the traffic, not from hooks** (`tool-calls-from-traffic`,
   `hooks-for-tool-calls`, `no-hook-for-a-denial`). A hook runs inside the computer, where the agent
   can reach it, and it sees a call but not its traces.
-- **Adapters follow providers** (`adapters-follow-providers`): three or four formats, not one
+- **Adapters follow formats** (`adapters-follow-formats`): three or four formats, not one
   adapter per agent program.
 - **Dollars and budgets are not here** (`spend-and-budgets-ship-as-an-extension`). This part records
   each model call as facts. An extension that ships with Ravine prices them and holds the budgets, in
@@ -25,6 +25,6 @@ program to say so, and to act on it at the boundary before the agent program rea
 
 ## One example
 
-An extension that protects main denies a tool call that Claude Code's model asked for. The model
+An extension that protects a computer denies a tool call that Claude Code's model asked for. The model
 sees its own call, unchanged, with an error that says it was denied. The agent's next call is
 judged on its own, like any other.

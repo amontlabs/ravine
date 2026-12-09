@@ -1,6 +1,6 @@
 {
   "name": "Files imported from your Mac",
-  "what": "You bring a file or a folder from your Mac into a computer when you ask for it. It is copied in once, and nothing stays shared.",
+  "what": "You bring a file or a folder from your Mac into a computer when creating it or later, whenever you ask. It is copied in once, and nothing stays shared.",
   "needs": [
     "files-through-a-channel",
     "device-not-shared",
@@ -11,6 +11,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "With nothing shared from your Mac, an import you start is the only way a file you already have gets to your agents."
+    "why": "With nothing shared from your Mac, a one-time copy-in at creation or on demand is the safe onboarding path for local repositories and files without mounting host folders."
   }
 }

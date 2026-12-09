@@ -2,7 +2,8 @@
   "name": "A Linux server as host",
   "what": "A Linux server as host.",
   "needs": [
-    "main-on-linux"
+    "engine-on-linux",
+    "computers-are-peers"
   ],
   "suggest": {
     "verdict": "take",

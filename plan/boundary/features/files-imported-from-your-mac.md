@@ -36,3 +36,12 @@ chose and nothing after.
 ## From option A's first-run transcript
 
 Agent, 25 November 2026, from `research/2026-11-25-first-run-option-a/` (gap 2 there). #373 moves this feature out of option A, with `look` and `put-back`, as small once the disk reader exists. Import does not use the reader: #370's `drivers/import.zig` is a copy over SSH. Without it, the first run ends with no repository in main, and you copy them by hand (`rsync -a ~/work/app main:work/`), which also copies the `.env` files Git ignores that #354's import left on the Mac. Recommended: keep it in A. Also found: repositories copied in keep `git@github.com:` remotes, and main has no key for them (Ravine's entry forwards no SSH agent). In A the way is HTTPS with `gh auth login` inside main, which leaves a GitHub token in main where every agent can use it. The import could say so, and offer to switch the remotes to HTTPS.
+
+## Copy-in at computer creation (9 December 2026)
+
+polarzero noted that good onboarding includes accepting a local directory to copy in when creating a
+computer. Offering a one-time directory copy-in on `create` (with ignored files such as `.env` left
+behind unless explicitly ticked) gives developers the ergonomics people seek from live `$PWD`
+mounts while keeping `nothing-shared-from-your-device` intact, avoiding `.git/hooks` host execution
+and `virtio-fs` escape paths, and pairing cleanly with named SSH editor access and local Git fetch
+over SSH (`what-a-fork-is-given`).

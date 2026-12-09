@@ -1,6 +1,6 @@
 {
-  "name": "A fork becomes main",
-  "what": "A fork can end by becoming main. The old main is kept aside, and if main changed since the fork was made, Ravine first shows what is only in the old main.",
+  "name": "A fork replaces its source computer",
+  "what": "A fork can end by replacing the computer it was forked from. The old source computer is kept aside, and if it changed since the fork was made, Ravine first shows what is only in the old computer.",
   "needs": [
     "forking-a-computer",
     "only-here-list",
@@ -10,6 +10,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "A try that worked in a fork should become main as it is, with its packages, settings and data, not be done again by hand."
+    "why": "A try that worked in a fork should be able to replace its source computer as it is, with its packages, settings and data, without redoing the setup by hand."
   }
 }

@@ -1,4 +1,4 @@
 {
   "asks": "What does a fresh install allow?",
-  "answer": "With nothing configured, nothing is open: a new computer has its network closed and holds no secret. When you make main, Ravine asks once how its network starts: open, limited or closed."
+  "answer": "With nothing configured, nothing is open: a new computer has its network closed and holds no secret. When you create a computer, Ravine asks how its network starts: open, limited or closed."
 }

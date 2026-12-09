@@ -1,6 +1,6 @@
 {
-  "asks": "How does the code reach a Linux computer beside a macOS main?",
-  "answer": "As a commit: one you name, or one Ravine makes of main's current work, uncommitted changes included. Nothing else of main reaches it: build output, installed tools and files outside the repository stay in main.",
+  "asks": "How does code reach a Linux computer from a macOS computer?",
+  "answer": "As a commit: one you name, or one Ravine makes of the source computer's current work, uncommitted changes included. Nothing else of the macOS computer reaches it: build output, installed tools and files outside the repository stay in the source computer.",
   "needs": [
     "main-on-macos-first"
   ]

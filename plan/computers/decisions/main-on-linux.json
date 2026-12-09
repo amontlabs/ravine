@@ -3,5 +3,9 @@
   "answer": "Yes. On a Mac, main is a macOS computer or a Linux computer, and you choose when you make it. On a Linux host, main is a Linux computer, since macOS runs only on Apple hardware. Ravine's first build makes a Linux main on a Mac, as `main-on-macos-first` says.",
   "needs": [
     "main-on-macos-first"
-  ]
+  ],
+  "suggest": {
+    "verdict": "drop",
+    "why": "Superseded by `computers-are-peers`, built `computers-linux-main-on-a-mac`, and taken `engine-on-linux`."
+  }
 }

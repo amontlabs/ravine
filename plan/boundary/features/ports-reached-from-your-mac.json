@@ -1,14 +1,18 @@
 {
   "name": "Ports of a computer reached from your Mac",
-  "what": "You grant a port of a computer to your Mac. A program or a browser on your Mac then reaches what listens on that port in the computer, at localhost.",
+  "what": "Ravine detects listening TCP ports inside each computer (including guest loopback listeners on 127.0.0.1 and ::1) and lists them in the app and the command line so you can open any port to your Mac in one click, or pre-grant chosen ports on a computer upfront. Each opened port gets a non-reused address scoped to that computer (<port>.<computer-id>.localhost) so multiple computers can serve the same port without collisions or shared localhost cookies, with an isolated preview option routed through the computer's rules.",
   "needs": [
     "channel-list",
     "open-limited-or-closed",
     "computers-linux-main-on-a-mac",
-    "network-stack"
+    "network-stack-v2"
+  ],
+  "keeps": [
+    "nothing-shared-from-your-device",
+    "grant-needs-a-fact-or-you"
   ],
   "suggest": {
     "verdict": "take",
-    "why": "Web work needs it every day, and signing in from a computer needs it too."
+    "why": "Detecting dev servers and opening a collision-free per-computer address in one click is needed every day for web and local service work."
   }
 }

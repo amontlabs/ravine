@@ -1,10 +1,10 @@
 {
-  "asks": "How does a fork become main?",
-  "answer": "You make a fork main, or a rule you set does. In one step Ravine stops the old main and gives the fork main's place: its name, its rules, its secrets, its budget and what was granted to it. Stopping the old main is destructive, as any stop is, and giving the fork main's place is granting, so each needs a fact or you. Before the step, if main changed since the fork was made, Ravine shows what is only in the old main (`old-main-kept-aside`). The old main is kept aside as a stopped computer, which you can start again or drop. The scheduled jobs and services that were off in the fork are turned on again. If the step fails partway, Ravine rolls it back: the old main stays main and the fork stays a fork.",
+  "asks": "How does a fork replace its source computer?",
+  "answer": "You let a fork replace its source computer, or a rule you set does. In one step Ravine stops the old source computer and gives the fork its place: its name, its rules, its secrets, its budget and what was granted to it. Stopping the old computer is destructive, as any stop is, and giving the fork its place is granting, so each needs a fact or you. Before the step, if the source computer changed since the fork was made, Ravine shows what is only in the old computer (`old-main-kept-aside`). The old computer is kept aside as a stopped computer, which you can start again or drop. The scheduled jobs and services that were off in the fork are turned on again. If the step fails partway, Ravine rolls it back: both computers keep their previous state.",
   "needs": [
     "how-a-fork-ends",
     "old-main-kept-aside",
-    "kinds-of-action",
+    "kinds-of-action-v2",
     "what-a-fork-is-given",
     "fork-identity"
   ]

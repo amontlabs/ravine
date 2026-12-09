@@ -3,5 +3,9 @@
   "answer": "Open, with your yes when you make main, or closed. Open reaches the internet but never your Mac, your local network or cloud metadata. The first run and `ravine status` say plainly that an open network has no limit at the edge yet: what an agent sends out is not checked, held or recorded. It stays so until rules exist, and then the network you chose keeps working under them.",
   "needs": [
     "network-stack"
-  ]
+  ],
+  "suggest": {
+    "verdict": "drop",
+    "why": "Obsolete: `network-modes-v4` and built `open-limited-or-closed` already enforce open, limited and closed network modes with outside recording on every computer."
+  }
 }

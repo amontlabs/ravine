@@ -18,6 +18,6 @@ inside a computer instead of on your Mac.
 
 ## One example
 
-You sign in to Claude Code in main and make a fork. Main is copied whole, and `login-handling`
+You sign in to Claude Code in a computer and make a fork. The computer is copied whole, and `login-handling`
 says the login must not end up in the fork by accident. How that is done is decided later, in
 `logins`.

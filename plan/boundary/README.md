@@ -36,18 +36,22 @@ show what was sent to it, or its size (`record-shows-what-was-sent`).
 - In force: `security-framing`, `full-access-inside`, `rules-inside-are-no-boundary`,
   `isolation-for-speed`, `network-policy-by-the-user`, `what-was-sent-to-a-host`,
   `first-seen-host`, `denied-attempts`, `network-rules-from-use`, `asks-are-native`,
-  `hold-limit`, `words-of-a-refusal`.
-- A request at the boundary, to decide: `refusal-says-so`, `hold-sentence`,
-  `classifier-wait-limit`, `what-an-ask-shows`, `what-an-ask-holds`, `opinion-on-an-ask`,
-  `ask-reaches-you`, `program-gives-up-first`, `actions-that-never-wait`.
-- What a computer can reach, to decide: `device-out-of-reach`, `reach-of-a-computer`,
-  `paths-out-are-shown`, `guarantees-outside-the-computer`,
-  `safe-fresh-install`, `channel-list`, `mcp-channel`.
-- Secrets, to decide: `secret-values`, `secret-placeholder`, `ssh-keys`, `exchanged-tokens`,
-  `cloud-credentials`, `secret-entry`, `secret-limits`,
-  `secret-and-prompt-cache`, `blockchain-keys`, `planted-values`.
-- The network, to decide: `network-modes`, `name-lookups`, `main-network-rules`,
-  `package-age-rule`, `package-age-at-the-boundary`, `no-read-freely-preset`.
-- Answered on 22 November 2026, to decide: `hold-limit-length`, `how-a-hold-ends`,
-  `reason-in-a-refusal`, `registry-traffic-read`.
-- Later: the feature `reach-on-your-mac-today`.
+  `hold-limit`, `words-of-a-refusal`, `words-for-the-boundary`, `guarantees-outside-the-computer`,
+  `network-modes-v4`, `link-channel-rule`, `secret-entry`, `secret-values-v2`,
+  `secret-placeholder-v2`, `secret-and-prompt-cache`, `foreign-credential-on-a-secret-host`,
+  `refusal-says-so`, `reason-in-a-refusal`, `what-comes-back-to-an-agent`,
+  `meanings-for-the-boundary`, `what-an-ask-shows`, `what-an-ask-holds`, `ask-reaches-you`,
+  `hold-limit-length`, `hold-sentence`, `how-a-hold-ends`, `program-gives-up-first`,
+  `classifier-wait-limit`, `asks-for-a-burst`, `name-lookups`.
+- Built in MVP: `open-limited-or-closed`, `secrets-held-outside`.
+- Channels and ports, to decide: `channel-list`, `ports-reached-from-your-mac`,
+  `files-imported-from-your-mac`, `channel-question`, `mcp-channel`, `actions-that-never-wait`,
+  `device-out-of-reach`, `reach-of-a-computer`, `paths-out-are-shown`, `safe-fresh-install`,
+  `opinion-on-an-ask`.
+- Non-swap secrets and limits, to decide: `ssh-keys`, `exchanged-tokens`, `cloud-credentials`,
+  `signing-keys-re-signed`, `blockchain-keys`, `apple-keys-in-a-computer`, `secret-limits`,
+  `planted-values`, `ask-answers-kept`.
+- Network and packages, to decide: `package-age-rule`, `package-age-at-the-boundary`,
+  `registry-traffic-read`, `control-plane-hosts-read`, `uploads-to-your-places`,
+  `no-read-freely-preset`.
+- Later: the features `reach-on-your-mac-today`, `secrets-from-a-store`.
