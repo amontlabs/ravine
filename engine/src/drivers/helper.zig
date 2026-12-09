@@ -1422,11 +1422,14 @@ pub const HelperDriver = struct {
     }
 
     /// Hands your answer to the helper that holds the request. It answers once the answer is
-    /// written durably; a helper that is not there fails it, and you may answer again.
+    /// written durably, and refuses one it did not take: you may then answer again. A helper
+    /// that is not there, or whose reply was lost, may have written it before it went: that is
+    /// given up, never failed, so the line keeps its answer and sends it again rather than take
+    /// a second one that could meet the first (`YesSpentOnce`).
     fn answerAsk(self: *HelperDriver, client: *control.Client, e: *const core.effects.AnswerAsk) Stopping!Outcome {
         var hex: [64]u8 = undefined;
         const fingerprint = std.fmt.bufPrint(&hex, "{x}", .{e.fingerprint}) catch return failed;
-        return self.simple(client, @backingInt(e.computer), .{ .answer = .{
+        return switch (try self.ask(client, @backingInt(e.computer), .{ .answer = .{
             .fingerprint = fingerprint,
             .line = e.line,
             .answer = switch (e.action) {
@@ -1436,7 +1439,11 @@ pub const HelperDriver = struct {
                 .always_deny => .always_deny,
             },
             .rule_version = e.version,
-        } });
+        } })) {
+            .ok => .ok,
+            .err, .status => failed,
+            .absent, .lost => .gave_up,
+        };
     }
 
     fn attachSecret(self: *HelperDriver, client: *control.Client, job: *Job, id: u64, epoch: u64) Stopping!Outcome {
@@ -2170,6 +2177,11 @@ pub const HelperDriver = struct {
                 if (w.used and w.computer == p.computer and w.generation == p.generation and w.fd == null) {
                     w.fd = fresh;
                     w.len = 0;
+                    // The engine reaches the helper again: the answers it has not confirmed are
+                    // sent to it now.
+                    if (self.sink) |sink| sink.observe(.{ .helper_listening = .{ .computer = @fromBackingInt(w.computer), .helper_gen = w.generation } }) catch |err| switch (err) {
+                        error.Full => self.dropEvent(),
+                    };
                 } else sys.close(fresh);
             }
 

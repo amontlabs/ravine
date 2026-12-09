@@ -360,12 +360,12 @@ public struct AskLineRow: Hashable, Sendable, Decodable {
         }
     }
 
-    /// Whether you may set it aside: its request no longer waits. An answer still on its way is
-    /// refused by the engine as under way.
+    /// Whether you may set it aside: its request ended unanswered. One that waits is not, nor one
+    /// answered, whose yes the helper may keep for the same request sent again.
     public var mayBeSetAside: Bool {
         switch status {
-        case .notAnswered, .answered, .done: true
-        case .held: false
+        case .notAnswered, .done: true
+        case .held, .answered: false
         }
     }
 }

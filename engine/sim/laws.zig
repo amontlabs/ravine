@@ -805,6 +805,19 @@ fn refusedCallChangesOnlyItsSession(t: *const Transition, its_case: *bool) ?[]co
     return null;
 }
 
+/// The computer whose current helper the input says the engine reaches again.
+fn relistened(t: *const Transition) ?ids.ComputerId {
+    const l = switch (t.input.*) {
+        .observation => |*o| switch (o.*) {
+            .helper_listening => |*l| l,
+            .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended => return null,
+        },
+        .register, .request, .driver, .clock => return null,
+    };
+    const row = rowOf(&t.before.computers, l.computer) orelse return null;
+    return if (row.helper_gen == l.helper_gen) l.computer else null;
+}
+
 /// Whether an operation under way is what it was. Only two things of it ever change: that its
 /// one-shot port forwarded its response, when the input is the observation that says so, and
 /// its next step, when the input is its driver's answer that calls for one.
@@ -833,6 +846,18 @@ fn sameOperation(t: *const Transition, was: *const Operation, now: *const Operat
         clearWait(&expected);
         if (same.eql(Operation, &expected, now)) return true;
     }
+    // An answer to a helper the engine reaches again: its tries count from zero, and one
+    // waiting out its pause goes at once.
+    if (relistened(t)) |computer| switch (was.work) {
+        .answer_ask => |*w| if (w.computer == computer) {
+            var expected = was.*;
+            expected.work.answer_ask.retry.tries = 0;
+            if (w.retry.wait_until != null) expected.work.answer_ask.retry.wait_until = t.before.awake_ns;
+            if (same.eql(Operation, &expected, now)) return true;
+        },
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+    };
     // A deletion leaves out a computer that stopped or was dropped: it holds the value no more.
     switch (was.work) {
         .delete_secret => |*w| {
@@ -860,7 +885,7 @@ fn sameOperation(t: *const Transition, was: *const Operation, now: *const Operat
     const port = switch (t.input.*) {
         .observation => |o| switch (o) {
             .port_finished => |ref| ref.port,
-            .link_requested, .computer_exited, .held, .yes_spent, .hold_ended => return false,
+            .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => return false,
         },
         .register, .request, .driver, .clock => return false,
     };
@@ -908,7 +933,7 @@ fn endedOnTick(t: *const Transition, id: ids.OperationId) ?*const Operation {
                     else => null,
                 };
             },
-            .link_requested, .port_finished, .held, .yes_spent, .hold_ended => return null,
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening => return null,
         },
         .register, .request => return null,
     }
@@ -1764,7 +1789,7 @@ pub fn endsRunOf(t: *const Transition, computer: ids.ComputerId) bool {
                 const c = rowOf(&t.before.computers, computer) orelse return false;
                 return e.computer == computer and e.helper_gen == c.helper_gen and moves.exited(c.state) == .stopped and c.op == null;
             },
-            .link_requested, .port_finished, .held, .yes_spent, .hold_ended => return false,
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening => return false,
         },
         // The end of an operation that held the computer while its helper exited.
         .driver => {
@@ -1835,7 +1860,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
                             // table, makes room for a new one.
                             .observation => |o| switch (o) {
                                 .link_requested => |*l| if (!pushedOut(t.before, l.computer, e.link)) return "a new link pushed out another link than the oldest of its computer at its share, or of a full table",
-                                .port_finished, .computer_exited, .held, .yes_spent, .hold_ended => return "a link expired on an observation that asks for none",
+                                .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => return "a link expired on an observation that asks for none",
                             },
                             .register, .request, .driver => return "a link expired on an input that is neither the clock nor a new link",
                         }
@@ -1860,7 +1885,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
         const asked = switch (t.input.*) {
             .observation => |*o| switch (o.*) {
                 .link_requested => |*l| l,
-                .port_finished, .computer_exited, .held, .yes_spent, .hold_ended => return "a link is pending that no program asked for",
+                .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => return "a link is pending that no program asked for",
             },
             .register, .request, .driver, .clock => return "a link is pending that no program asked for",
         };
@@ -2059,7 +2084,7 @@ fn staleAnswerIgnored(t: *const Transition, its_case: *bool) ?[]const u8 {
         .observation => |o| switch (o) {
             .link_requested => |*l| .{ l.computer, l.helper_gen },
             .computer_exited => |e| .{ e.computer, e.helper_gen },
-            .port_finished, .held, .yes_spent, .hold_ended => return null,
+            .port_finished, .held, .yes_spent, .hold_ended, .helper_listening => return null,
         },
         .register, .request, .driver, .clock => return null,
     };
@@ -2071,7 +2096,7 @@ fn staleAnswerIgnored(t: *const Transition, its_case: *bool) ?[]const u8 {
     const exit = switch (t.input.*) {
         .observation => |o| switch (o) {
             .computer_exited => true,
-            .link_requested, .port_finished, .held, .yes_spent, .hold_ended => false,
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening => false,
         },
         .register, .request, .driver, .clock => false,
     };
@@ -2107,7 +2132,7 @@ fn askLinesFollowTheHelper(t: *const Transition, its_case: *bool) ?[]const u8 {
                                     .fingerprint = h.fingerprint,
                                     .line = line.line,
                                     .action = action,
-                                    .version = answerVersionOf(t.before, h.computer, line),
+                                    .version = keptAnswerVersion(t.before, line),
                                 } };
                             }
                         },
@@ -2128,6 +2153,14 @@ fn askLinesFollowTheHelper(t: *const Transition, its_case: *bool) ?[]const u8 {
                 if (was.helper_gen != e.helper_gen) return changedAs(t, &c);
                 c.computer = e.computer;
                 c.ask = .{ .ended = .{ .fingerprint = e.fingerprint, .how = e.how } };
+            },
+            // The engine reaches a computer's current helper again: every answer it has not
+            // confirmed goes to it.
+            .helper_listening => |*l| {
+                const was = rowOf(&t.before.computers, l.computer) orelse return changedAs(t, &c);
+                if (was.helper_gen != l.helper_gen) return changedAs(t, &c);
+                c.computer = l.computer;
+                c.relistens = l.computer;
             },
             .link_requested, .port_finished, .computer_exited => return null,
         },
@@ -2158,7 +2191,7 @@ fn deadHelperNeverShownAlive(t: *const Transition, its_case: *bool) ?[]const u8 
                     if (!m.helper_exited) return "the exit of a held computer's helper was not kept";
                 } else if (now.state != .stopped) return "a computer whose helper exited is not stopped";
             },
-            .link_requested, .port_finished, .held, .yes_spent, .hold_ended => {},
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening => {},
         },
         .driver => {
             const op = endedOperation(t) orelse return null;
@@ -2457,6 +2490,14 @@ fn dismissedLine(before: *const Before, a: *const api.AskDismiss) ?*const api.As
     return line;
 }
 
+/// The version the answer of `line` was given under, which every copy of it sent again carries.
+fn keptAnswerVersion(before: *const Before, line: *const api.AskLineRow) u64 {
+    for (before.ask_lines.constSlice(), before.ask_times.constSlice()) |*l, *t| {
+        if (l == line) return t.answer_version;
+    }
+    return 0;
+}
+
 fn lineShown(before: *const Before, line: *const api.AskLineRow) bool {
     for (before.ask_lines.constSlice(), before.ask_times.constSlice()) |*l, *t| {
         if (l == line) return t.shown;
@@ -2516,11 +2557,91 @@ fn answerUnderWayBefore(before: *const Before, computer: ids.ComputerId, line: u
 fn answerResent(before: *const Before, w: *const @FieldType(core.Work, "answer_ask")) bool {
     if (!mayRunIn(before, w.computer)) return false;
     const line = askLineBefore(before, w.computer, &w.fingerprint) orelse return false;
-    if (line.line != w.line) return false;
+    if (line.line != w.line or line.answer != w.action) return false;
     return switch (line.status) {
         .answered => true,
         .held, .not_answered, .done => false,
     };
+}
+
+/// The answers sent again to `computer`'s helper once the engine reaches it again, as the core
+/// sends them: each answered line with no answer on its way, in the order of the lines, while
+/// the table and the input have room. Each carries the version its answer was given under.
+fn resentOnListening(before: *const Before, computer: ids.ComputerId, out: *[limits.effects_per_input_max]Operation) []const Operation {
+    var n: usize = 0;
+    for (before.ask_lines.constSlice(), before.ask_times.constSlice()) |*line, *time| {
+        if (line.computer != computer) continue;
+        switch (line.status) {
+            .answered => {},
+            .held, .not_answered, .done => continue,
+        }
+        const action = line.answer orelse continue;
+        if (n == out.len or before.operations.len + n >= limits.operations) break;
+        if (answerUnderWayBefore(before, computer, line.line)) continue;
+        out[n] = .{
+            .id = ids.make(ids.OperationId, before.next.operation + n),
+            .effect = ids.make(ids.EffectId, before.next.effect + n),
+            .work = .{ .answer_ask = .{
+                .computer = computer,
+                .fingerprint = line.fingerprint,
+                .line = line.line,
+                .action = action,
+                .version = time.answer_version,
+            } },
+        };
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// The answer of the line an ending answer named, sent again when the line was answered
+/// otherwise while it was on its way: an Allow & add withdrawn as a Deny.
+fn answerChangedSince(before: *const Before, op: *const Operation, w: *const @FieldType(core.Work, "answer_ask")) ?core.Work {
+    for (before.ask_lines.constSlice(), before.ask_times.constSlice()) |*line, *time| {
+        if (line.computer != w.computer or !std.mem.eql(u8, &line.fingerprint, &w.fingerprint) or line.line != w.line) continue;
+        switch (line.status) {
+            .answered => {},
+            .held, .not_answered, .done => return null,
+        }
+        const now = line.answer orelse return null;
+        if (now == w.action) return null;
+        for (before.operations.constSlice()) |*other| switch (other.work) {
+            .answer_ask => |*o| if (other.id != op.id and o.computer == w.computer and o.line == w.line) return null,
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
+            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        };
+        return .{ .answer_ask = .{ .computer = w.computer, .fingerprint = w.fingerprint, .line = w.line, .action = now, .version = time.answer_version } };
+    }
+    return null;
+}
+
+/// The Allow & add a failed widening of `computer` adding rule `id` withdraws: its line is
+/// answered Deny under the version a Deny goes out under now, sent unless an answer of the
+/// line is on its way.
+fn withdrawnAdd(before: *const Before, c: *Change, computer: ids.ComputerId, id: *const api.RuleId) void {
+    for (before.ask_lines.constSlice()) |*line| {
+        if (line.computer != computer or !askRuleId(line.line).eql(id)) continue;
+        switch (line.status) {
+            .answered => {},
+            .held, .not_answered, .done => return,
+        }
+        const answer = line.answer orelse return;
+        switch (answer) {
+            .allow_and_add => {},
+            .allow_once, .deny, .always_deny => return,
+        }
+        const version = answerVersionOf(before, computer, line);
+        c.computer = computer;
+        c.ask = .{ .answered = .{ .fingerprint = line.fingerprint, .action = .deny, .version = version } };
+        if (!answerUnderWayBefore(before, computer, line.line)) c.started = .{ .answer_ask = .{
+            .computer = computer,
+            .fingerprint = line.fingerprint,
+            .line = line.line,
+            .action = .deny,
+            .version = version,
+        } };
+        return;
+    }
 }
 
 /// The id of the rule an answer adds for its line's host, as the core writes it.
@@ -2739,9 +2860,10 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
         .network_dismiss_ask => |*a| {
             if (rowOf(&before.computers, a.computer) == null) return false;
             const line = dismissedLine(before, a) orelse return false;
+            // Only a line whose request ended unanswered is set aside: an answered one may have
+            // a yes kept at the helper, which would let the same request through unasked.
             return switch (line.status) {
-                .held => true,
-                .answered => answerUnderWayBefore(before, a.computer, line.line),
+                .held, .answered => true,
                 .not_answered, .done => false,
             };
         },
@@ -3163,6 +3285,10 @@ const Change = struct {
     ask: AskChange = .none,
     /// A second operation, started after `started`: an answer after the rule it adds.
     also_started: ?core.Work = null,
+    /// A computer whose helper the engine reaches again: its answers on their way are asked again
+    /// with their tries counted from zero, and its answered lines with none on its way are sent
+    /// again (`resentOnListening`).
+    relistens: ?ids.ComputerId = null,
     /// A narrowing of `computer`: the rules Allow & add answers are adding to it are taken in
     /// first (`carriedRule`).
     carries: bool = false,
@@ -3176,7 +3302,7 @@ const AskChange = union(enum) {
     /// A request held: it opens a line, or joins the open line of its fingerprint.
     held: input.Held,
     /// Your answer to a line, on its way to the helper.
-    answered: struct { fingerprint: [32]u8, action: api.AskAction },
+    answered: struct { fingerprint: [32]u8, action: api.AskAction, version: u64 },
     /// An answer the helper never took: the line it answered waits for another.
     reopened: struct { fingerprint: [32]u8, line: u32 },
     /// A yes spent, or a deny used up: the line closes.
@@ -3329,6 +3455,13 @@ const AskModel = struct {
         m.tell(.{ .ask_line = m.lines.items[at] }, of_run);
     }
 
+    /// The line at `at` changed in nothing you answer on: once shown, it is told on the revision
+    /// the ask has.
+    fn told_same(m: *AskModel, at: usize, of_run: bool) void {
+        if (!m.times.items[at].shown) return;
+        m.tell(.{ .ask_line = m.lines.items[at] }, of_run);
+    }
+
     /// The line at `at` closes: told, with the next revision, once it was shown.
     fn close(m: *AskModel, at: usize) void {
         const line = m.lines.items[at];
@@ -3404,7 +3537,7 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
         switch (l.status) {
             .held => {
                 l.status = .not_answered;
-                m.told_line(at, true);
+                m.told_same(at, true);
             },
             .not_answered, .answered, .done => {},
         }
@@ -3423,7 +3556,7 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
                     switch (l.status) {
                         .not_answered => {
                             l.status = .held;
-                            m.told_line(at, false);
+                            m.told_same(at, false);
                             return m;
                         },
                         .held, .answered, .done => {},
@@ -3461,6 +3594,7 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
         .answered => |a| if (m.index(id, &a.fingerprint)) |at| {
             m.lines.items[at].status = .answered;
             m.lines.items[at].answer = a.action;
+            m.times.items[at].answer_version = a.version;
             m.told_line(at, false);
         },
         .reopened => |r| if (m.index(id, &r.fingerprint)) |at| {
@@ -3479,7 +3613,7 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
             .limit, .closed, .stopped => switch (m.lines.items[at].status) {
                 .held => {
                     m.lines.items[at].status = .not_answered;
-                    m.told_line(at, false);
+                    m.told_same(at, false);
                 },
                 .not_answered, .answered, .done => {},
             },
@@ -3562,6 +3696,12 @@ fn nextIs(t: *const Transition, c: *const Change) bool {
         want.effect += 1;
     }
     if (c.went_on != null) want.effect += 1;
+    if (c.relistens) |computer| {
+        var buf: [limits.effects_per_input_max]Operation = undefined;
+        const resent = resentOnListening(t.before, computer, &buf).len;
+        want.operation += resent;
+        want.effect += resent;
+    }
     return same.eql(@TypeOf(want), &want, &t.after.next);
 }
 
@@ -3889,6 +4029,14 @@ fn operationsAre(t: *const Transition, c: *const Change) bool {
         if (c.went_on) |next| {
             if (next.id == was.id) want = next;
         }
+        if (c.relistens) |computer| switch (want.work) {
+            .answer_ask => |*w| if (w.computer == computer) {
+                w.retry.tries = 0;
+                if (w.retry.wait_until != null) w.retry.wait_until = t.before.awake_ns;
+            },
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
+            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        };
         if (c.carries) if (c.computer) |computer| if (carriedRule(t.before, computer, was) != null) switch (want.work) {
             .change_rules => |*w| w.narrowing = true,
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .answer_ask => {},
@@ -3928,6 +4076,13 @@ fn operationsAre(t: *const Transition, c: *const Change) bool {
     if (alsoStartedBy(t.before, c)) |*new| {
         if (j == after.len or !same.eql(Operation, new, &after[j])) return false;
         j += 1;
+    }
+    if (c.relistens) |computer| {
+        var buf: [limits.effects_per_input_max]Operation = undefined;
+        for (resentOnListening(t.before, computer, &buf)) |*new| {
+            if (j == after.len or !same.eql(Operation, new, &after[j])) return false;
+            j += 1;
+        }
     }
     return j == after.len;
 }
@@ -4022,11 +4177,11 @@ fn tells(t: *const Transition, c: *const Change) bool {
     if (c.port_added) |new| told.next(.{ .port_opening = new });
     if (c.port_state) |changed| told.next(.{ .port_state = changed });
     if (c.port_closed) |closed| told.next(.{ .port_closed = closed });
-    // An operation an ending one leads to starts once that one is told finished.
-    if (c.ended != null and c.started != null) told.next(.{ .operation_finished = c.ended.? });
     // An answer's line is told before the answer starts, after the rule it adds.
     const second = alsoStartedBy(t.before, c);
     if (second == null) for (ask.events[0..ask.told]) |event| told.next(event);
+    // An operation an ending one leads to starts once that one is told finished.
+    if (c.ended != null and c.started != null) told.next(.{ .operation_finished = c.ended.? });
     if (startedBy(t.before, c)) |*op| told.next(.{ .operation_started = .{
         .op = op.id,
         .computer = op.computer(),
@@ -4044,6 +4199,15 @@ fn tells(t: *const Transition, c: *const Change) bool {
     }
     if (c.started == null) {
         if (c.ended) |ended| told.next(.{ .operation_finished = ended });
+    }
+    if (c.relistens) |computer| {
+        var buf: [limits.effects_per_input_max]Operation = undefined;
+        for (resentOnListening(t.before, computer, &buf)) |*op| told.next(.{ .operation_started = .{
+            .op = op.id,
+            .computer = op.computer(),
+            .kind = op.kind(),
+            .holds_computer = op.holds() != null,
+        } });
     }
     // The closes it retires end after it, each its port closed first.
     for (t.before.operations.constSlice()) |*was| {
@@ -4257,7 +4421,7 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             const work: core.Work = .{ .answer_ask = .{ .computer = a.computer, .fingerprint = a.fingerprint, .line = a.line, .action = a.action, .version = version } };
             if (c.started == null) c.started = work else c.also_started = work;
             c.computer = a.computer;
-            c.ask = .{ .answered = .{ .fingerprint = a.fingerprint, .action = a.action } };
+            c.ask = .{ .answered = .{ .fingerprint = a.fingerprint, .action = a.action, .version = version } };
             return .{ .op = answer_op };
         },
         .secrets_add => |*a| {
@@ -4646,6 +4810,11 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 if (!w.narrowing) c.rule_edit = w.change.edit;
             }
             answeredPolicy(before, &c, op, w.change.computer, w.epoch, done);
+            // A widening an Allow & add made that failed: its answer is withdrawn.
+            if (!done and !w.narrowing) switch (w.change.edit) {
+                .add => |*r| withdrawnAdd(before, &c, w.change.computer, &r.id),
+                .remove, .ask_unlisted => {},
+            };
         },
         // An answer the helper refused, or that had no helper to take it, leaves its line
         // waiting for another. One whose reply was lost stays answered: the same answer goes
@@ -4653,6 +4822,9 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
         .answer_ask => |*w| if (moved == .failed) {
             c.computer = w.computer;
             c.ask = .{ .reopened = .{ .fingerprint = w.fingerprint, .line = w.line } };
+        } else {
+            // An answer withdrawn while this one was on its way goes now.
+            c.started = answerChangedSince(before, op, w);
         },
         .attach_secret => |*w| {
             if (done) c.attached = &w.change;

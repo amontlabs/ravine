@@ -405,7 +405,7 @@ pub const specs = [_]Spec{
             flag("reason", .{ .text = api.RuleReason.capacity }, "Why: a refusal says it to the program."),
         },
         .shape = .accepted,
-        .refusals = &.{ .unknown_computer, .invalid_host, .invalid_input, .table_full },
+        .refusals = &.{ .unknown_computer, .invalid_host, .invalid_input, .operation_under_way, .table_full },
     },
     .{
         .action = .network_remove_rule,
@@ -440,7 +440,7 @@ pub const specs = [_]Spec{
     .{
         .action = .network_dismiss_ask,
         .kind = "protective",
-        .about = "Sets aside a line of a computer's ask whose request ended unanswered, or whose answer was never confirmed spent: it closes, and the same request sent again opens a new line.",
+        .about = "Sets aside a line of a computer's ask whose request ended unanswered: it closes, and the same request sent again opens a new line. A line held or answered is refused as under way.",
         .params = &.{
             computer,
             textArg("fingerprint", 64, .any, "The line's fingerprint, 64 hex digits."),

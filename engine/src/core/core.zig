@@ -473,7 +473,7 @@ fn endRun(ctx: *Ctx, computer: ids.ComputerId) Error!void {
         switch (line.status) {
             .held => {
                 line.status = .not_answered;
-                try emitLine(ctx, at);
+                try emitCopies(ctx, at);
             },
             .not_answered, .answered, .done => {},
         }
@@ -1044,8 +1044,9 @@ fn emitLine(ctx: *Ctx, index: usize) Error!void {
     try emit(ctx, .{ .ask_line = line.* });
 }
 
-/// Tells clients the copies of a shown line changed: nothing you answer on changes, so the ask
-/// keeps its revision.
+/// Tells clients a shown line changed in nothing you answer on: its copies, or whether a copy is
+/// held now, either way answered the same. The ask keeps its revision, so an answer given on it
+/// still holds.
 fn emitCopies(ctx: *Ctx, index: usize) Error!void {
     ctx.out.changed = true;
     if (!ctx.state.ask_times.items[index].shown) return;
@@ -1111,10 +1112,12 @@ fn dismissAsk(ctx: *Ctx, a: *const api.AskDismiss) Error!api.Reply {
     const at = askLineIndex(state, a.computer, &a.fingerprint) orelse return refuse(.expired);
     const line = &state.ask_lines.items[at];
     if (line.line != a.line or !state.ask_times.items[at].shown) return refuse(.expired);
+    // Only a line whose request ended unanswered is set aside: one held waits for you, and an
+    // answered one's yes may be kept at the helper, which the same request sent again would
+    // pass on without asking.
     switch (line.status) {
         .not_answered, .done => {},
-        .answered => if (answerUnderWay(state, a.computer, a.line)) return refuse(.operation_under_way),
-        .held => return refuse(.operation_under_way),
+        .answered, .held => return refuse(.operation_under_way),
     }
     try closeLine(ctx, at);
     return accept(.{ .ask_dismissed = a.* });
@@ -1178,20 +1181,58 @@ fn answerVersion(state: *const State, computer: ids.ComputerId, line: *const api
     return @min(version, c.policy_epoch);
 }
 
-/// Sends the answer of an answered line again, the same: the helper says the yes is spent, or
-/// keeps it, never applies it twice (`YesSpentOnce`).
+/// Sends the answer of an answered line again, the same, under the version it was given
+/// under: the helper says the yes is spent, or keeps it, never applies it twice
+/// (`YesSpentOnce`).
 fn resendAnswer(ctx: *Ctx, at: usize, action: api.AskAction) Error!void {
-    const state = ctx.state;
+    // With no room for it, it waits for the next copy.
+    if (!roomForOperation(ctx)) return;
+    if (answerAgain(ctx.state, at, action)) |work| {
+        _ = try startOperation(ctx, work);
+    } else {
+        // One on its way already sends the line's answer.
+    }
+}
+
+/// The answer of the line at `at` sent again as `action`, to start once the operation that
+/// ends now is told finished; none while one is on its way for the line.
+fn answerAgain(state: *const State, at: usize, action: api.AskAction) ?Work {
     const line = &state.ask_lines.items[at];
-    // One already on its way, or with no room for it, waits for the next copy.
-    if (answerUnderWay(state, line.computer, line.line) or !roomForOperation(ctx)) return;
-    _ = try startOperation(ctx, .{ .answer_ask = .{
+    if (answerUnderWay(state, line.computer, line.line)) return null;
+    return .{ .answer_ask = .{
         .computer = line.computer,
         .fingerprint = line.fingerprint,
         .line = line.line,
         .action = action,
-        .version = answerVersion(state, line.computer, line),
-    } });
+        .version = state.ask_times.items[at].answer_version,
+    } };
+}
+
+/// Withdraws at the helper the Allow & add of the line whose rule `id` names, the rule having
+/// failed: a Deny of the line under the helper's own version uses up the yes it may keep
+/// waiting for that rule, which a later rule change would otherwise let through. The line
+/// closes once the helper says so. Returns the Deny to send, unless an answer of the line is
+/// on its way: that one sends it once it ends.
+fn withdrawAdd(ctx: *Ctx, computer: ids.ComputerId, id: *const api.RuleId) Error!?Work {
+    const state = ctx.state;
+    for (state.ask_lines.slice(), 0..) |*line, at| {
+        if (line.computer != computer or !askRuleId(line.line).eql(id)) continue;
+        switch (line.status) {
+            .answered => {},
+            .held, .not_answered, .done => return null,
+        }
+        // Only an Allow & add waits on its rule; any other answer stands.
+        const added = if (line.answer) |answer| switch (answer) {
+            .allow_and_add => true,
+            .allow_once, .deny, .always_deny => false,
+        } else false;
+        if (!added) return null;
+        line.answer = .deny;
+        state.ask_times.items[at].answer_version = answerVersion(state, computer, line);
+        try emitLine(ctx, at);
+        return answerAgain(state, at, .deny);
+    }
+    return null;
 }
 
 /// A request held for your answer: it opens a line of the computer's ask, or joins the open line
@@ -1218,7 +1259,7 @@ fn heldSeen(ctx: *Ctx, index: usize, h: *const input.Held) Error!void {
             switch (line.status) {
                 .not_answered => {
                     line.status = .held;
-                    return emitLine(ctx, at);
+                    return emitCopies(ctx, at);
                 },
                 .held, .answered, .done => {},
             }
@@ -1299,7 +1340,7 @@ fn holdEnded(ctx: *Ctx, at: usize, e: *const input.HoldEnded) Error!void {
     switch (line.status) {
         .held => {
             line.status = .not_answered;
-            try emitLine(ctx, at);
+            try emitCopies(ctx, at);
         },
         .not_answered, .answered, .done => {},
     }
@@ -1387,6 +1428,7 @@ fn answerAsk(ctx: *Ctx, a: *const api.AskAnswer) Error!api.Reply {
     const line = &state.ask_lines.items[at];
     line.status = .answered;
     line.answer = a.action;
+    state.ask_times.items[at].answer_version = version;
     try emitLine(ctx, at);
     const op = try startOperation(ctx, .{ .answer_ask = .{
         .computer = a.computer,
@@ -1973,7 +2015,7 @@ fn retried(state: *const State, op: *const Operation, outcome: moves.Outcome) bo
             if (w.retry.tries >= limits.retries_max or !mayRun(state, w.computer)) return false;
             const at = askLineIndex(state, w.computer, &w.fingerprint) orelse return false;
             const line = &state.ask_lines.items[at];
-            if (line.line != w.line) return false;
+            if (line.line != w.line or line.answer != w.action) return false;
             switch (line.status) {
                 .answered => {},
                 .held, .not_answered, .done => return false,
@@ -2272,14 +2314,28 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                 if (!w.narrowing and !markOf(state, w.change.computer).passed(w.epoch)) try takeRuleEdit(ctx, w.change.computer, &w.change.edit);
                 try policyAnswered(ctx, w.change.computer, w.epoch, true);
             },
-            .failed, .gave_up => try policyAnswered(ctx, w.change.computer, w.epoch, false),
+            .failed, .gave_up => {
+                try policyAnswered(ctx, w.change.computer, w.epoch, false);
+                // A widening an Allow & add made that failed: its answer is withdrawn.
+                if (!w.narrowing) switch (w.change.edit) {
+                    .add => |*r| return withdrawAdd(ctx, w.change.computer, &r.id),
+                    .remove, .ask_unlisted => {},
+                };
+            },
         },
         // Applied: the line closes once its yes is spent. Refused by the helper, or no helper to
         // take it: you may answer again. A reply lost on the way says nothing of whether the
         // helper wrote it: the line stays answered, its answer sent again while a helper runs
         // (`retried`), or set aside by you.
         .answer_ask => |*w| switch (outcome) {
-            .done, .gave_up => {},
+            // An answer withdrawn while this one was on its way goes now.
+            .done, .gave_up => if (askLineIndex(state, w.computer, &w.fingerprint)) |at| {
+                const line = &state.ask_lines.items[at];
+                if (line.line == w.line) if (line.answer) |now| if (now != w.action) switch (line.status) {
+                    .answered => return answerAgain(state, at, now),
+                    .held, .not_answered, .done => {},
+                };
+            },
             .failed => if (askLineIndex(state, w.computer, &w.fingerprint)) |at| {
                 const line = &state.ask_lines.items[at];
                 if (line.line == w.line) switch (line.status) {
@@ -2535,6 +2591,33 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
         } else {
             // A hold of a line already closed, or of a computer dropped, changes nothing.
         },
+        .helper_listening => |*l| try helperListening(ctx, l),
+    }
+}
+
+/// The engine reaches `l.computer`'s helper again: every answer it has not confirmed is sent to
+/// it now, each with its retries counted from zero, so an answer given while the helper was away
+/// reaches it however long it was away, and a line whose confirmation was lost closes.
+fn helperListening(ctx: *Ctx, l: *const input.HelperListening) Error!void {
+    const state = ctx.state;
+    if (!helperIs(state, l.computer, l.helper_gen)) return;
+    for (state.operations.slice()) |*op| switch (op.work) {
+        .answer_ask => |*w| if (w.computer == l.computer) {
+            const was = w.retry;
+            w.retry.tries = 0;
+            // One waiting out its pause is sent at once.
+            if (w.retry.wait_until != null) w.retry.wait_until = state.awake_ns;
+            if (was.tries != w.retry.tries or was.wait_until != w.retry.wait_until) ctx.out.changed = true;
+        },
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+    };
+    for (state.ask_lines.constSlice(), 0..) |*line, at| {
+        if (line.computer != l.computer) continue;
+        switch (line.status) {
+            .answered => if (line.answer) |action| try resendAnswer(ctx, at, action),
+            .held, .not_answered, .done => {},
+        }
     }
 }
 

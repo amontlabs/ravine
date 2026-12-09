@@ -100,6 +100,9 @@ pub const AskTime = struct {
     first_ns: u64,
     last_ns: u64,
     shown: bool,
+    /// The rule version the line's answer was given under, sent again the same with it: an
+    /// Allow & add or an Always deny carries the number of the rule it added.
+    answer_version: u64 = 0,
 };
 
 pub const ComputerMark = struct {

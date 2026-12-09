@@ -282,7 +282,7 @@ pub fn dropWhileGated(raw: *input.Raw) bool {
                 _ = wipeHeld(h);
                 return true;
             },
-            .port_finished, .computer_exited, .yes_spent, .hold_ended => return false,
+            .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening => return false,
         },
         .frame, .driver, .clock => return false,
     }
@@ -309,7 +309,7 @@ pub fn redactObservation(gpa: std.mem.Allocator, vault: *const Vault, raw: *inpu
                 }
                 return .keep;
             },
-            .port_finished, .computer_exited, .yes_spent, .hold_ended => {},
+            .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening => {},
         },
         .frame, .driver, .clock => {},
     }

@@ -47,8 +47,8 @@ const sizes: Sizes = switch (api.limits_profile) {
         .read_events_max = 128,
         .link_ttl_ns = 10 * 60 * 1_000_000_000,
         .rules = 256,
-        .ask_lines = 64,
-        .ask_lines_per_computer = 16,
+        .ask_lines = 192,
+        .ask_lines_per_computer = 6,
     },
     .tiny => .{
         .sessions = 4,
@@ -66,7 +66,7 @@ const sizes: Sizes = switch (api.limits_profile) {
         .read_events_max = 16,
         .link_ttl_ns = 60 * 1_000_000_000,
         .rules = 4,
-        .ask_lines = 3,
+        .ask_lines = 6,
         .ask_lines_per_computer = 2,
     },
 };
@@ -177,6 +177,8 @@ comptime {
     }
     if (links_per_computer > links or ports_per_computer > ports) @compileError("a computer cannot hold more than the table");
     if (ask_lines > api.ask_lines_max) @compileError("`network.list_asks` cannot hold every line");
+    // Every computer's share fits at once: no computers together ever take another's lines.
+    if (ask_lines < computers * ask_lines_per_computer) @compileError("every computer's share of ask lines must fit the table at once");
     if (read_events_max > events) @compileError("a read cannot hold more than the ring");
     if (@as(u32, host_port_first) + ports > std.math.maxInt(u16)) @compileError("host ports overflow");
     if (secret_attachments < secrets) @compileError("every secret needs room for one attachment");

@@ -74,6 +74,8 @@ import Testing
         try await h.converge("answered")
         let answered = try #require(h.store.projection?.askLines(of: s.computer).first)
         #expect(answered.status == .answered && answered.answer == .allowAndAdd && !answered.awaitsAnswer)
+        // An answered line is never set aside: its yes may still pass the same request again.
+        #expect(!answered.mayBeSetAside)
         #expect(h.store.projection?.rules(of: s.computer) == [Rule(id: "ask-\(line)", action: .allow, host: "registry.npmjs.org")])
 
         h.engine.finishAll()

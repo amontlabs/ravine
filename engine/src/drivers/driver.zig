@@ -107,7 +107,7 @@ pub const Sink = struct {
         switch (observation) {
             // What a helper says of a held request goes as a link does: in order, and dropped,
             // not waited for, when the queue is full; the helper tells it again (`ask_again`).
-            .link_requested, .held, .yes_spent, .hold_ended => try self.observations.push(.{ .seq = self.next_seq, .item = observation }),
+            .link_requested, .held, .yes_spent, .hold_ended, .helper_listening => try self.observations.push(.{ .seq = self.next_seq, .item = observation }),
             .port_finished => {
                 if (self.waiting(observation)) return;
                 try self.endings.push(.{ .seq = self.next_seq, .item = observation });
@@ -177,9 +177,9 @@ pub const Sink = struct {
             const same = switch (ending) {
                 .port_finished => |p| switch (queued.*) {
                     .port_finished => |q| p.port == q.port,
-                    .link_requested, .computer_exited, .held, .yes_spent, .hold_ended => false,
+                    .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => false,
                 },
-                .link_requested, .computer_exited, .held, .yes_spent, .hold_ended => false,
+                .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => false,
             };
             if (same) return true;
         }
@@ -602,7 +602,7 @@ test "a flood of links never keeps out a port that finished or a helper that exi
     while (sink.take()) |pending| switch (pending) {
         .observation => |o| switch (o) {
             .port_finished, .computer_exited => endings += 1,
-            .link_requested, .held, .yes_spent, .hold_ended => {},
+            .link_requested, .held, .yes_spent, .hold_ended, .helper_listening => {},
         },
         .driver => return error.TestUnexpectedResult,
     };
@@ -639,7 +639,7 @@ test "a helper's exit always finds its place, however many ports ended before it
                 exits += 1;
                 try std.testing.expect(e.helper_gen == 1 or e.helper_gen == 2);
             },
-            .port_finished, .link_requested, .held, .yes_spent, .hold_ended => {},
+            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening => {},
         },
         .driver => return error.TestUnexpectedResult,
     };
@@ -670,7 +670,7 @@ test "a computer dropped long ago never takes a live computer's place, however m
                 try std.testing.expect(@backingInt(e.computer) >= 1000);
                 seen += 1;
             },
-            .port_finished, .link_requested, .held, .yes_spent, .hold_ended => return error.TestUnexpectedResult,
+            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening => return error.TestUnexpectedResult,
         },
         .driver => return error.TestUnexpectedResult,
     };
@@ -697,7 +697,7 @@ test "a dropped computer's exit gives way to a live one's, never the other way r
     while (sink.take()) |pending| switch (pending) {
         .observation => |o| switch (o) {
             .computer_exited => |e| seen[@backingInt(e.computer)] = true,
-            .port_finished, .link_requested, .held, .yes_spent, .hold_ended => return error.TestUnexpectedResult,
+            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening => return error.TestUnexpectedResult,
         },
         .driver => return error.TestUnexpectedResult,
     };
@@ -730,7 +730,7 @@ test "both helpers of a computer whose swap is out keep their exits: the one it 
                 try std.testing.expect(e.helper_gen == 4 or e.helper_gen == 5);
                 seen[@backingInt(e.computer)][e.helper_gen - 4] = true;
             },
-            .port_finished, .link_requested, .held, .yes_spent, .hold_ended => return error.TestUnexpectedResult,
+            .port_finished, .link_requested, .held, .yes_spent, .hold_ended, .helper_listening => return error.TestUnexpectedResult,
         },
         .driver => return error.TestUnexpectedResult,
     };

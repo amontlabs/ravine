@@ -2808,3 +2808,166 @@ test "a yes spent or a hold ended told by an older helper changes no line" {
     try h.run(.{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = gen - 1, .fingerprint = @splat(1), .how = .limit } } });
     try testing.expectEqual(api.AskLineStatus.held, lineAt(&h, m.base, 1).?.status);
 }
+
+/// The effect rows of the last input, of a rule change and of an answer.
+fn rulesRow(h: *const Harness) ?core.EffectRow {
+    for (h.out.effects.constSlice()) |row| switch (row.effect) {
+        .change_rules => return row,
+        else => {},
+    };
+    return null;
+}
+fn answerRow(h: *const Harness) ?core.EffectRow {
+    for (h.out.effects.constSlice()) |row| switch (row.effect) {
+        .answer_ask => return row,
+        else => {},
+    };
+    return null;
+}
+
+/// Gives up on the answer under way until no try is left.
+fn exhaustAnswer(h: *Harness, row: core.EffectRow) !void {
+    try h.finish(row, .gave_up);
+    for (0..limits.retries_max) |_| {
+        try tickToDeadline(h);
+        try h.finish(answerRow(h) orelse return error.TestUnexpectedResult, .gave_up);
+    }
+}
+
+test "an Allow & add sent again carries the number of the rule it added" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "new.example", 0, 1));
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .allow_and_add));
+    const first = answerOut(&h) orelse return error.TestUnexpectedResult;
+    const rules = rulesRow(&h) orelse return error.TestUnexpectedResult;
+    const answer = answerRow(&h) orelse return error.TestUnexpectedResult;
+    try h.finish(rules, .ok);
+    try exhaustAnswer(&h, answer);
+    // A copy comes: the answer goes again, under the rule's number.
+    try h.run(try heldOf(m.base, gen, 1, "new.example", 0, 1));
+    const again = answerOut(&h) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(api.AskAction.allow_and_add, again.action);
+    try testing.expectEqual(first.version, again.version);
+}
+
+test "only a line whose request ended unanswered is set aside: an answered one is not" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .allow_once));
+    try exhaustAnswer(&h, h.lastEffect());
+    try h.run(.{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .how = .limit } } });
+    const line = lineAt(&h, m.base, 1).?.line;
+    // Its yes may be kept at the helper: set aside, the same request sent again would pass
+    // without asking.
+    try testing.expectEqual(refused(.operation_under_way), try h.call(m.session, m.next + 1, .{ .network = .{ .dismiss_ask = .{ .computer = m.base, .fingerprint = @splat(1), .line = line } } }));
+    try testing.expectEqual(api.AskLineStatus.answered, lineAt(&h, m.base, 1).?.status);
+}
+
+test "an Allow & add whose rule failed is withdrawn at the helper with a Deny of its line, never left to apply under a later rule" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "new.example", 0, 1));
+    const line = lineAt(&h, m.base, 1).?.line;
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .allow_and_add));
+    const rules = rulesRow(&h) orelse return error.TestUnexpectedResult;
+    const answer = answerRow(&h) orelse return error.TestUnexpectedResult;
+    // The helper wrote the answer, waiting for the rule; the rule fails.
+    try h.finish(answer, .ok);
+    try h.finish(rules, .{ .failed = .failed });
+    const withdrawn = answerOut(&h) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(api.AskAction.deny, withdrawn.action);
+    try testing.expectEqual(line, withdrawn.line);
+    try h.finish(answerRow(&h).?, .ok);
+    // The helper used the yes up: the line closes.
+    try h.run(.{ .observation = .{ .yes_spent = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .line = line } } });
+    try testing.expect(lineAt(&h, m.base, 1) == null);
+    try h.follow();
+}
+
+test "an Allow & add whose rule failed while its answer was on its way is withdrawn once that answer is done" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "new.example", 0, 1));
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .allow_and_add));
+    const rules = rulesRow(&h) orelse return error.TestUnexpectedResult;
+    const answer = answerRow(&h) orelse return error.TestUnexpectedResult;
+    try h.finish(rules, .{ .failed = .failed });
+    try h.finish(answer, .ok);
+    const withdrawn = answerOut(&h) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(api.AskAction.deny, withdrawn.action);
+}
+
+test "an answer the helper never confirmed is sent again, its tries from zero, once the engine reaches the helper again" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "new.example", 0, 1));
+    const line = lineAt(&h, m.base, 1).?.line;
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .allow_and_add));
+    const first = answerOut(&h) orelse return error.TestUnexpectedResult;
+    const answer = answerRow(&h) orelse return error.TestUnexpectedResult;
+    try h.finish(rulesRow(&h) orelse return error.TestUnexpectedResult, .ok);
+    try exhaustAnswer(&h, answer);
+    try testing.expectEqual(api.AskLineStatus.answered, lineAt(&h, m.base, 1).?.status);
+    // An older helper reached says nothing of the one there is now.
+    try h.run(.{ .observation = .{ .helper_listening = .{ .computer = m.base, .helper_gen = gen - 1 } } });
+    try testing.expect(answerRow(&h) == null);
+    // No copy comes; the engine reaches the helper again: the answer goes, as it was given.
+    try h.run(.{ .observation = .{ .helper_listening = .{ .computer = m.base, .helper_gen = gen } } });
+    const again = answerOut(&h) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(api.AskAction.allow_and_add, again.action);
+    try testing.expectEqual(first.version, again.version);
+    try exhaustAnswer(&h, answerRow(&h).?);
+    // The helper had spent the yes: it says so, and the line closes.
+    try h.run(.{ .observation = .{ .helper_listening = .{ .computer = m.base, .helper_gen = gen } } });
+    try h.finish(answerRow(&h) orelse return error.TestUnexpectedResult, .ok);
+    try h.run(.{ .observation = .{ .yes_spent = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .line = line } } });
+    try testing.expect(lineAt(&h, m.base, 1) == null);
+    try h.follow();
+}
+
+test "an answer waiting out its pause goes at once, its tries from zero, when the engine reaches the helper again" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .deny));
+    try h.finish(answerRow(&h) orelse return error.TestUnexpectedResult, .gave_up);
+    for (0..limits.retries_max - 1) |_| {
+        try tickToDeadline(&h);
+        try h.finish(answerRow(&h) orelse return error.TestUnexpectedResult, .gave_up);
+    }
+    // One try left, and a pause before it: reached again, the helper is sent the answer now.
+    try h.run(.{ .observation = .{ .helper_listening = .{ .computer = m.base, .helper_gen = gen } } });
+    try h.run(.{ .clock = .{ .awake_ns = h.state.awake_ns } });
+    const row = answerRow(&h) orelse return error.TestUnexpectedResult;
+    try h.finish(row, .gave_up);
+    for (0..limits.retries_max - 1) |_| {
+        try tickToDeadline(&h);
+        try h.finish(answerRow(&h) orelse return error.TestUnexpectedResult, .gave_up);
+    }
+    try tickToDeadline(&h);
+    try testing.expect(answerRow(&h) != null);
+}
+
+test "every computer's share of ask lines fits the table at once" {
+    try testing.expect(limits.ask_lines >= limits.computers * limits.ask_lines_per_computer);
+}

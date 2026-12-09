@@ -107,6 +107,10 @@ pub const HoldEnd = enum(u8) { limit = 1, closed = 2, stopped = 3, rule = 4, you
 /// A held request ended without going on: its line stays open.
 pub const HoldEnded = struct { computer: ids.ComputerId, helper_gen: u32, fingerprint: [32]u8, how: HoldEnd };
 
+/// The engine's connection to the helper of generation `helper_gen` of `computer` was opened,
+/// or opened again: every answer the helper has not confirmed can be sent to it now.
+pub const HelperListening = struct { computer: ids.ComputerId, helper_gen: u32 };
+
 /// What a driver saw without being asked, as it reports it.
 pub const RawObservation = union(enum(u8)) {
     link_requested: AskedLink = 1,
@@ -116,6 +120,7 @@ pub const RawObservation = union(enum(u8)) {
     held: Held = 4,
     yes_spent: YesSpent = 5,
     hold_ended: HoldEnded = 6,
+    helper_listening: HelperListening = 7,
 };
 
 /// What a driver saw without being asked, once validated.
@@ -126,6 +131,7 @@ pub const Observation = union(enum(u8)) {
     held: Held = 4,
     yes_spent: YesSpent = 5,
     hold_ended: HoldEnded = 6,
+    helper_listening: HelperListening = 7,
 };
 
 pub const Clock = struct { awake_ns: u64 };
@@ -201,6 +207,7 @@ fn observed(o: *const RawObservation) ValidationError!Observation {
         .held => |h| .{ .held = h },
         .yes_spent => |y| .{ .yes_spent = y },
         .hold_ended => |e| .{ .hold_ended = e },
+        .helper_listening => |l| .{ .helper_listening = l },
     };
 }
 
@@ -308,7 +315,7 @@ fn check(body: *const Body) ValidationError!void {
                 // The port is the URL's, never one a computer names apart from it.
                 if (try callbackPort(url) != l.callback_port) return error.InvalidInput;
             },
-            .port_finished, .computer_exited, .yes_spent, .hold_ended => {},
+            .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening => {},
             .held => |*h| {
                 if (!validHost(try text(&h.host))) return error.InvalidHost;
                 if (!validMethod(try text(&h.method), true)) return error.InvalidInput;

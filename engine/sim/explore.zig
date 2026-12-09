@@ -681,7 +681,7 @@ fn noteSessionsAndLinks(t: *const laws.Transition, races: *Races) void {
                 }
                 if (before.links.len == limits.links or share == limits.links_per_computer) met(races, .full_links_push_the_oldest_out);
             },
-            .port_finished, .computer_exited, .held, .yes_spent, .hold_ended => {},
+            .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => {},
         },
         .register => |r| switch (r.origin) {
             .host => if (before.sessions.len == limits.sessions and t.after.sessions.len == limits.sessions) met(races, .register_pushed_a_session_out),
@@ -1342,6 +1342,12 @@ const Moves = struct {
             .hold_ended => for (state.ask_lines.constSlice()) |*l| {
                 const helper_gen = if (laws.rowOf(&state.computers, l.computer)) |c| c.helper_gen else 1;
                 try m.add(.{ .observation = .{ .hold_ended = .{ .computer = l.computer, .helper_gen = helper_gen, .fingerprint = l.fingerprint, .how = .limit } } });
+            },
+            // The engine reaches each computer's current helper again, or the one before it.
+            .helper_listening => for (state.computers.constSlice()) |*c| {
+                for ([_]u32{ c.helper_gen, c.helper_gen -| 1 }) |helper_gen| {
+                    try m.add(.{ .observation = .{ .helper_listening = .{ .computer = c.id, .helper_gen = helper_gen } } });
+                }
             },
         }
     }

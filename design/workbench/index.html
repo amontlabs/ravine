@@ -2773,7 +2773,7 @@ function heldHTML({ cid, l }) {
   // would meet the first.
   const off = l.status === 'answered' ? ' disabled' : '';
   const b = (ans, label, why) => `<button class="btn" data-act="ask-answer" data-cid="${esc(cid)}" data-line="${l.line}" data-answer="${ans}" data-mut${off} title="${esc(why)}">${label}</button>`;
-  const aside = l.status === 'held' ? '' : `<button class="btn" data-act="ask-dismiss" data-cid="${esc(cid)}" data-line="${l.line}" data-mut title="${esc(ASKS.dismissWhy)}">${ASKS.dismiss}</button>`;
+  const aside = l.status !== 'not_answered' ? '' : `<button class="btn" data-act="ask-dismiss" data-cid="${esc(cid)}" data-line="${l.line}" data-mut title="${esc(ASKS.dismissWhy)}">${ASKS.dismiss}</button>`;
   const acts = busy ? `<span class="stat"><span class="spin"></span>${busy}</span>`
     : aside + b('deny', ASKS.deny, ASKS.denyWhy) + b('always_deny', ASKS.alwaysDeny, ASKS.alwaysDenyWhy) + b('allow_and_add', ASKS.allowAndAdd, ASKS.allowAndAddWhy) + b('allow_once', ASKS.allowOnce, ASKS.allowOnceWhy);
   const expired = l.expired ? `<div class="why bad" role="status">${esc(ASKS.expired)}</div>` : '';
@@ -3535,11 +3535,11 @@ function answerAsk(cid, line, answer) {
     });
   });
 }
-// A line whose request ended unanswered, or whose answer was never confirmed, set aside: it
-// closes, and the same request sent again asks again.
+// A line whose request ended unanswered set aside: it closes, and the same request sent again
+// asks again. One held or answered is not: an answered one's yes may still pass that request.
 function dismissAsk(cid, line) {
   const c = comp(cid), l = c && c.ask.lines.find(x => x.line === line), k = 'ask:' + cid + ':' + line;
-  if (!l || !guard() || S.busy[k] || l.status === 'held') return;
+  if (!l || !guard() || S.busy[k] || l.status !== 'not_answered') return;
   S.busy[k] = PROGRESS.dismissAsk; renderAsks();
   later(ENGINE_MS, () => {
     delete S.busy[k];

@@ -291,6 +291,9 @@ RavineStatus ravine_network_list_asks(RavineClient client, uint64_t computer, Ra
  * ask revision it was read at; RAVINE_EXPIRED when the ask changed since. action: RAVINE_ASK_*. */
 RavineStatus ravine_network_answer_ask(RavineClient client, uint64_t computer, RavineStr fingerprint, uint32_t line,
                                        int32_t action, uint64_t revision, RavineAccepted *out);
+/* Sets aside a line of an ask whose request ended unanswered: it closes, and the same request sent
+ * again opens a new line. RAVINE_OPERATION_UNDER_WAY for a line held or answered, RAVINE_EXPIRED
+ * for one the ask no longer holds. */
 RavineStatus ravine_network_dismiss_ask(RavineClient client, uint64_t computer, RavineStr fingerprint, uint32_t line,
                                         RavineAccepted *out);
 

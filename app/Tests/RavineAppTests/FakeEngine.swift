@@ -1107,17 +1107,15 @@ final class FakeEngine: @unchecked Sendable {
         }
     }
 
-    /// As the core: a line whose request still waits, or whose answer is on its way, is not set
-    /// aside (`operation_under_way`); a line the ask does not hold is `expired`.
+    /// As the core: a line whose request still waits, or that is answered, is not set aside
+    /// (`operation_under_way`); a line the ask does not hold is `expired`.
     func dismissAsk(_ c: UInt64, _ fingerprint: String, _ line: UInt32) throws(RavineError) -> RavineAcceptedResult {
         _ = try computer(c)
         guard let i = index(c), let at = state.askLines.firstIndex(where: { $0.computer == c && $0.fingerprint == fingerprint }),
               state.askLines[at].line == line
         else { throw .failed(.expired, message: "") }
         switch state.askLines[at].status {
-        case .held: throw .failed(.operationUnderWay, message: "")
-        case .answered where state.operations.contains(where: { $0.kind == .answerAsk && $0.computer == c }):
-            throw .failed(.operationUnderWay, message: "")
+        case .held, .answered: throw .failed(.operationUnderWay, message: "")
         default: break
         }
         state.askLines.remove(at: at)
