@@ -226,7 +226,7 @@ const samples = [_]Sample{
         .format = "gemini",
         .host = "generativelanguage.googleapis.com",
         .request =
-        \\{"contents":[],"tools":[{"googleSearch":{}},{"googleSearch":{}}]}
+        \\{"contents":[],"tools":[{"googleSearch":{}},{"googleSearch":{}},{"googleSearchRetrieval":{}}]}
         ,
     },
 };
@@ -285,6 +285,8 @@ const wants = [_]Want{
     .{ .panel = "google-traffic", .widget = "totals", .item = "output", .value = 20 },
     .{ .panel = "google-traffic", .widget = "totals", .item = "reasoning", .value = 5 },
     .{ .panel = "google-traffic", .widget = "tools", .item = "google-search", .value = 2 },
+    .{ .panel = "google-traffic", .widget = "tools", .item = "search-retrieval", .value = 1 },
+    .{ .panel = "google-traffic", .widget = "tools", .item = "search-retrieval-snake", .value = 0 },
     .{ .panel = "google-traffic", .widget = "tools", .item = "url-context", .value = 1 },
     .{ .panel = "google-traffic", .widget = "tools", .item = "program-calls", .value = 1 },
 };
@@ -309,6 +311,12 @@ test "every shipped panel is checked, keeps its own format's calls, and shows wh
     try lines.write("tokens.output=999");
     lines.id = 91;
     try lines.write("tokens.output=999");
+    // A request routed to Chat Completions that the boundary did not read, such as a GET with a
+    // query: its lines carry no fact, so it is no call.
+    lines.id = 92;
+    try lines.request("openai-chat", "api.openai.com");
+    try lines.out.appendSlice(gpa, "{\"kind\":\"model_call\",\"id\":92,\"request\":1,\"side\":\"request\",\"not_read\":true}\n");
+    try lines.out.appendSlice(gpa, "{\"kind\":\"model_call\",\"id\":92,\"request\":1,\"side\":\"reply\",\"header\":\"x-request-id\",\"value\":\"req_1\"}\n");
 
     const panel = try gpa.create(panels.Panel);
     defer gpa.destroy(panel);

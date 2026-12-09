@@ -22,16 +22,20 @@
 //! - `calls`: each model call, joined from its lines of kind `model_call` and `tool_call` (one
 //!   connection's `id` and `request`, on one computer). A field of a call is the last value its
 //!   lines gave it, as `facts.zig` says the record keeps a fact given twice. A fact a call gives
-//!   several times (`tool_declared`, `tool_call`, `program.tool_result`) is the one exception for
+//!   several times (`tool_declared`, `tool_call`) is the one exception for
 //!   `count_where`: the call holds a value of it when any of its lines gave it, and counts once,
 //!   so a call that declares two tools the provider runs is one call that does. Its `kind` is
 //!   `model_call`, its `host` is the one the
 //!   connection's `host_reached` line names, and its `format` is the one a line of the call names,
 //!   else the reading map's name the boundary's `request` line gave the call (`anthropic-messages`,
 //!   `openai-responses`, `openai-chat`, `gemini`); these three are the call's own, and
-//!   `count_where` counts a call once for them. A `request` line makes no call: a request whose
-//!   map read nothing of it is no model call. The last `requests_max` routed requests are kept,
-//!   so a call folded early and opened again by its later lines still has its format. At most
+//!   `count_where` counts a call once for them. Only a line with a `fact` opens a call: a `request`
+//!   line, or a line of what the boundary did not read (`not_read`) or of a reply's header, joins
+//!   the call when it is open and makes none, so a request whose map read nothing of it is no
+//!   model call. The `requests_max` routed requests used last are kept, so a call folded early
+//!   and opened again by its later lines still has its format. A connection's `ended` line
+//!   begins it: calls still open under its id are an earlier connection's, as when the helper
+//!   starts again and numbers its connections from 1, and are folded first. At most
 //!   `calls_open_max` calls are open at once: past that, the one written to longest ago is
 //!   folded and its later lines, if any, make a call of their own, which the output counts
 //!   (`calls_split`). The rest are folded at `finish`, in the order they began.
@@ -97,7 +101,7 @@ const Hits = [spec.widgets_max][items_all]bool;
 
 /// The facts a call gives several times, one line each: the fields of these are counted by
 /// `count_where` when any line of the call holds the value, not only its last.
-const repeated_facts = [_][]const u8{ "tool_declared.", "tool_call.", "program.tool_result." };
+const repeated_facts = [_][]const u8{ "tool_declared.", "tool_call." };
 
 const CallKey = struct {
     computer: Str = .{},
@@ -114,7 +118,12 @@ const Routed = struct {
     key: CallKey,
     format: Scalar,
     host: Scalar,
+    /// When its request line, or a line of its call, came last, to forget the oldest first.
+    seen: u64,
 };
+
+/// The `request` of a folded call whose connection began again: no line names it.
+const request_gone = std.math.minInt(i64);
 
 const Call = struct {
     key: CallKey,
@@ -382,7 +391,6 @@ pub const Evaluator = struct {
     folded_next: u16,
     routed: [requests_max]Routed,
     n_routed: u16,
-    routed_next: u16,
     /// The panel's fields named `kind`, `host` and `format`, which a call sets itself.
     kind_field: ?Field,
     host_field: ?Field,
@@ -407,7 +415,6 @@ pub const Evaluator = struct {
         ev.n_folded = 0;
         ev.folded_next = 0;
         ev.n_routed = 0;
-        ev.routed_next = 0;
         ev.kind_field = null;
         ev.host_field = null;
         ev.format_field = null;
@@ -485,7 +492,8 @@ pub const Evaluator = struct {
                     return;
                 }
                 if (!std.mem.eql(u8, kind, "model_call") and !std.mem.eql(u8, kind, "tool_call")) return;
-                const call = ev.callOf(.{ .computer = computer, .id = id, .request = request });
+                const key: CallKey = .{ .computer = computer, .id = id, .request = request };
+                const call = if (o.get("fact") != null) ev.callOf(key) else ev.openCall(&key) orelse return;
                 var got: Row = undefined;
                 for (0..ev.panel.n_fields) |f| {
                     got[f] = valueAt(o, &fact, ev.panel.field(@intCast(f)));
@@ -520,6 +528,7 @@ pub const Evaluator = struct {
 
     fn connection(ev: *Evaluator, computer: Str, id: i64, host: Scalar, way: ?[]const u8) void {
         ev.conn_tick += 1;
+        if (way) |w| if (std.mem.eql(u8, w, "ended")) ev.connectionBegins(&computer, id);
         const known: ?usize = for (ev.conns[0..ev.n_conns], 0..) |*c, i| {
             if (c.id == id and c.computer.eql(&computer)) break i;
         } else null;
@@ -574,18 +583,24 @@ pub const Evaluator = struct {
         return victim;
     }
 
-    /// Keeps a routed request's format and host, the oldest forgotten first, and gives them to
-    /// its call if it is open.
+    /// Keeps a routed request's format and host, the one used longest ago forgotten first, and
+    /// gives them to its call if it is open.
     fn route(ev: *Evaluator, key: CallKey, format: Scalar, host: Scalar) void {
+        ev.tick += 1;
         const r = for (ev.routed[0..ev.n_routed]) |*r| {
             if (r.key.eql(&key)) break r;
         } else blk: {
-            const r = &ev.routed[ev.routed_next];
-            ev.routed_next = (ev.routed_next + 1) % requests_max;
-            if (ev.n_routed < requests_max) ev.n_routed += 1;
-            break :blk r;
+            if (ev.n_routed < requests_max) {
+                ev.n_routed += 1;
+                break :blk &ev.routed[ev.n_routed - 1];
+            }
+            var oldest = &ev.routed[0];
+            for (ev.routed[1..]) |*r| {
+                if (r.seen < oldest.seen) oldest = r;
+            }
+            break :blk oldest;
         };
-        r.* = .{ .key = key, .format = format, .host = host };
+        r.* = .{ .key = key, .format = format, .host = host, .seen = ev.tick };
         for (ev.calls[0..ev.n_calls]) |*c| {
             if (c.key.eql(&key)) ev.fillCall(c);
         }
@@ -621,13 +636,43 @@ pub const Evaluator = struct {
         };
     }
 
-    fn callOf(ev: *Evaluator, key: CallKey) *Call {
+    /// The call of `key` when it is open, written to now.
+    fn openCall(ev: *Evaluator, key: *const CallKey) ?*Call {
         ev.tick += 1;
         for (ev.calls[0..ev.n_calls]) |*c| {
-            if (c.key.eql(&key)) {
+            if (c.key.eql(key)) {
                 c.touched = ev.tick;
                 return c;
             }
+        }
+        return null;
+    }
+
+    /// Connection `id` begins: the calls still open under its id were an earlier connection's,
+    /// and are folded in the order they began; what is kept of its requests is forgotten, so the
+    /// new connection's calls are neither split from the old ones nor given their format.
+    fn connectionBegins(ev: *Evaluator, computer: *const Str, id: i64) void {
+        while (true) {
+            var first: ?usize = null;
+            for (ev.calls[0..ev.n_calls], 0..) |*c, i| {
+                if (c.key.id != id or !c.key.computer.eql(computer)) continue;
+                if (first == null or c.opened < ev.calls[first.?].opened) first = i;
+            }
+            ev.foldCall(first orelse break);
+        }
+        for (ev.folded[0..ev.n_folded]) |*k| {
+            if (k.id == id and k.computer.eql(computer)) k.request = request_gone;
+        }
+        for (ev.routed[0..ev.n_routed]) |*r| {
+            if (r.key.id == id and r.key.computer.eql(computer)) r.key.request = request_gone;
+        }
+    }
+
+    fn callOf(ev: *Evaluator, key: CallKey) *Call {
+        if (ev.openCall(&key)) |c| return c;
+        // A call opened, or opened again, uses its routed request.
+        for (ev.routed[0..ev.n_routed]) |*r| {
+            if (r.key.eql(&key)) r.seen = ev.tick;
         }
         for (ev.folded[0..ev.n_folded]) |*k| {
             if (k.eql(&key)) {

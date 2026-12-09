@@ -21,6 +21,8 @@
       "items": [
         { "id": "google-search", "label": "Calls turning on googleSearch", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "googleSearch" } },
         { "id": "google-search-snake", "label": "Calls turning on google_search", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "google_search" } },
+        { "id": "search-retrieval", "label": "Calls turning on googleSearchRetrieval", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "googleSearchRetrieval" } },
+        { "id": "search-retrieval-snake", "label": "Calls turning on google_search_retrieval", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "google_search_retrieval" } },
         { "id": "url-context", "label": "Calls turning on urlContext", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "urlContext" } },
         { "id": "url-context-snake", "label": "Calls turning on url_context", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "url_context" } },
         { "id": "program-calls", "label": "Calls in which the program ran a function", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "program" } },

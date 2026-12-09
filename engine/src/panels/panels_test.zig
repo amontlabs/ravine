@@ -544,6 +544,57 @@ test "a format is any name a reading map may take" {
     try testing.expect(std.mem.indexOf(u8, got, "\"counted\":1,") != null);
 }
 
+test "a request whose lines carry no fact is no call: what the boundary did not read, and the reply's headers" {
+    var r: Record = .{};
+    defer r.deinit();
+    // A routed GET with a query: the boundary reads none of it, and notes the reply's request id.
+    try r.requestLine("c1", 1, 1, "/v1/chat/completions?limit=10", "openai-chat", "api.openai.com");
+    try r.line("{\"kind\":\"model_call\",\"computer\":\"c1\",\"id\":1,\"request\":1,\"side\":\"request\",\"not_read\":true,\"host\":\"api.openai.com\"}");
+    try r.line("{\"kind\":\"model_call\",\"computer\":\"c1\",\"id\":1,\"request\":1,\"side\":\"reply\",\"header\":\"x-request-id\",\"value\":\"req_1\",\"host\":\"api.openai.com\"}");
+    // A call read whole, whose header line comes after its first fact, and joins it.
+    try r.requestLine("c1", 1, 2, "/v1/chat/completions", "openai-chat", "api.openai.com");
+    try r.fact("c1", 1, 2, "reply", "tokens.output=5");
+    try r.line("{\"kind\":\"model_call\",\"computer\":\"c1\",\"id\":1,\"request\":2,\"side\":\"reply\",\"header\":\"x-request-id\",\"value\":\"req_2\",\"host\":\"api.openai.com\"}");
+    const got = try show(
+        \\{"id":"p","title":"T","where":"traffic","from":{"format":"openai-chat"},"widgets":[{"kind":"list","limit":5,"fields":[{"label":"Request","field":"value"},{"label":"Out","field":"tokens.output"}]}]}
+    , r.text.items);
+    defer gpa.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "\"counted\":1,\"calls_split\":0,") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "\"rows\":[[\"req_2\",5]]") != null);
+}
+
+test "a connection id used again after the helper starts again begins new calls, after the old ones" {
+    var r: Record = .{};
+    defer r.deinit();
+    try r.conn("c1", 1, "api.anthropic.com", "ended");
+    try r.fact("c1", 1, 1, "reply", "tokens.output=5");
+    // The helper starts again: its connections and their requests are numbered from 1 again.
+    try r.conn("c1", 1, "api.openai.com", "ended");
+    try r.fact("c1", 1, 1, "reply", "tokens.output=7");
+    try expectShows(
+        \\{"id":"p","title":"T","where":"traffic","widgets":[{"kind":"table","group_by":"host","columns":[{"id":"h","label":"Host","value":{"op":"key"}},{"id":"o","label":"Out","value":{"op":"sum","field":"tokens.output"}}]}]}
+    , r.text.items,
+        \\{"id":"p","title":"T","where":"traffic","rows":"calls","read":4,"skipped":0,"counted":2,"calls_split":0,"widgets":[{"kind":"table","columns":[{"id":"h","label":"Host"},{"id":"o","label":"Out"}],"rows":[["api.anthropic.com",5],["api.openai.com",7]],"groups":2,"truncated":false}]}
+    );
+}
+
+test "a call opened again keeps its routed request past many others routed after it" {
+    var r: Record = .{};
+    defer r.deinit();
+    try r.requestLine("c1", 1, 1, "/v1/messages", "anthropic-messages", "api.anthropic.com");
+    try r.fact("c1", 1, 1, "reply", "tokens.output=1");
+    for (0..200) |i| try r.requestLine("c1", 1000 + i, 1, "/v1/chat/completions", "openai-chat", "api.openai.com");
+    // Enough other calls to fold the first, whose next line opens it again.
+    for (0..eval.calls_open_max) |i| try r.fact("c1", 2 + i, 1, "reply", "tokens.output=1");
+    try r.fact("c1", 1, 1, "reply", "tokens.output=1");
+    for (0..100) |i| try r.requestLine("c1", 2000 + i, 1, "/v1/chat/completions", "openai-chat", "api.openai.com");
+    for (0..eval.calls_open_max) |i| try r.fact("c1", 100 + i, 1, "reply", "tokens.output=1");
+    try r.fact("c1", 1, 1, "reply", "tokens.output=1");
+    const got = try show(anthropic_format, r.text.items);
+    defer gpa.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "\"counted\":3,\"calls_split\":2,") != null);
+}
+
 test "every spec that breaks a rule or a limit is refused with the rule's name" {
     const w = "\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"N\",\"value\":{\"op\":\"count\"}}]}]";
     const Case = struct { []const u8, spec.Error };
