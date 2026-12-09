@@ -11,11 +11,12 @@
 //!   magic "RAVNLEAS" (8), version u16, flags u16 (bit 0: run), computer u64, generation u64,
 //!   effect u64, fence_effect u64, disk u64, policy_epoch u64, mode u8, host count u8,
 //!   secret count u8, read host count u8, each host as its length (u8) and bytes, each read
-//!   host the same way, each secret ref (u64), crc32 u32.
+//!   host the same way, rule count u8, each rule (`putRule`), each secret ref (u64), crc32 u32.
+//!   Flag bit 1 says the computer asks on unlisted hosts.
 //!
-//! Version 1, before the read hosts, had a zero byte where the read host count is. `decode`
-//! refuses it as an unsupported version (`BadVersion`), as it does any version but this one:
-//! nothing here reads it or rewrites it. A helper waiting for its lock stops with that error; a
+//! Version 1, before the read hosts, had a zero byte where the read host count is; version 2
+//! had no rules. `decode` refuses both as unsupported versions (`BadVersion`), as it does any
+//! version but this one: nothing here reads them or rewrites them. A helper waiting for its lock stops with that error; a
 //! running helper that rereads it keeps the policy it applies.
 //!
 //! A start being given up is recorded by its fence: `run = false` with the start's effect in
@@ -33,7 +34,7 @@ const sys = io.sys;
 pub const file_name = "lease";
 
 pub const magic = "RAVNLEAS".*;
-pub const version: u16 = 2;
+pub const version: u16 = 3;
 
 /// Hosts a limited computer may reach, at most; and hosts whose traffic is read, at most: as many
 /// as the engine allows a computer of each.
@@ -43,14 +44,24 @@ pub const host_len_max = 253;
 /// Secrets attached to one computer, at most.
 pub const secrets_max = 32;
 
+/// Rules one computer holds, at most (`allow-hold-or-deny`); and the longest of each of a
+/// rule's texts. The boundary checks its own bounds against these.
+pub const rules_max = 32;
+pub const rule_id_max = 64;
+pub const rule_method_max = 16;
+pub const rule_path_max = 256;
+pub const rule_reason_max = 160;
+/// One rule at its longest: action, then id, host, method, path and reason, each with its length.
+pub const rule_encoded_max = 1 + (1 + rule_id_max) + (1 + host_len_max) + (1 + rule_method_max) + (2 + rule_path_max) + (1 + rule_reason_max);
+
 /// The longest lease the format allows.
 /// Magic, version, flags, six u64 fields, mode and three counts, the hosts, the read hosts, the
-/// secrets, the CRC.
-pub const encoded_max = 8 + 2 + 2 + 8 * 6 + 4 + 2 * hosts_max * (1 + host_len_max) + secrets_max * 8 + 4;
+/// rules with their count, the secrets, the CRC.
+pub const encoded_max = 8 + 2 + 2 + 8 * 6 + 4 + 2 * hosts_max * (1 + host_len_max) + 1 + rules_max * rule_encoded_max + secrets_max * 8 + 4;
 
 comptime {
     // Each count is one byte.
-    if (hosts_max > std.math.maxInt(u8) or secrets_max > std.math.maxInt(u8)) @compileError("a lease's counts are one byte each");
+    if (hosts_max > std.math.maxInt(u8) or secrets_max > std.math.maxInt(u8) or rules_max > std.math.maxInt(u8)) @compileError("a lease's counts are one byte each");
 }
 
 /// A computer's network mode, from the narrowest to the widest.
@@ -108,6 +119,116 @@ pub const Hosts = struct {
     }
 };
 
+/// What a rule does with what it matches (`allow-hold-or-deny`).
+pub const RuleAction = enum(u8) {
+    allow = 1,
+    hold = 2,
+    deny = 3,
+};
+
+/// One rule of a computer, as data: an id, an action, a host, and optionally the method and the
+/// path prefix of a request Ravine reads; with the words a refusal by it says.
+pub const Rule = struct {
+    action: RuleAction = .deny,
+    id_len: u8 = 0,
+    id_buf: [rule_id_max]u8 = undefined,
+    host_len: u8 = 0,
+    host_buf: [host_len_max]u8 = undefined,
+    method_len: u8 = 0,
+    method_buf: [rule_method_max]u8 = undefined,
+    path_len: u16 = 0,
+    path_buf: [rule_path_max]u8 = undefined,
+    reason_len: u8 = 0,
+    reason_buf: [rule_reason_max]u8 = undefined,
+
+    pub fn id(r: *const Rule) []const u8 {
+        return r.id_buf[0..r.id_len];
+    }
+    pub fn host(r: *const Rule) []const u8 {
+        return r.host_buf[0..r.host_len];
+    }
+    /// Empty when the rule names no method.
+    pub fn method(r: *const Rule) []const u8 {
+        return r.method_buf[0..r.method_len];
+    }
+    /// Empty when the rule names no path.
+    pub fn path(r: *const Rule) []const u8 {
+        return r.path_buf[0..r.path_len];
+    }
+    pub fn reason(r: *const Rule) []const u8 {
+        return r.reason_buf[0..r.reason_len];
+    }
+
+    pub const Error = error{BadRule};
+
+    /// A rule of these texts; refused when one is out of its bounds: an id of plain text, a
+    /// host as a lease holds one, a method of capital letters, a path that starts with `/`, a
+    /// reason of plain text.
+    pub fn init(action: RuleAction, id_text: []const u8, host_text: []const u8, method_text: []const u8, path_text: []const u8, reason_text: []const u8) Error!Rule {
+        if (id_text.len == 0 or id_text.len > rule_id_max or !ruleText(id_text)) return error.BadRule;
+        if (!validHost(host_text)) return error.BadRule;
+        if (method_text.len > rule_method_max) return error.BadRule;
+        for (method_text) |b| if (!std.ascii.isUpper(b)) return error.BadRule;
+        if (path_text.len > rule_path_max or !ruleText(path_text)) return error.BadRule;
+        if (path_text.len > 0 and path_text[0] != '/') return error.BadRule;
+        if (reason_text.len > rule_reason_max or !ruleText(reason_text)) return error.BadRule;
+        var r: Rule = .{ .action = action };
+        @memcpy(r.id_buf[0..id_text.len], id_text);
+        r.id_len = @intCast(id_text.len);
+        @memcpy(r.host_buf[0..host_text.len], host_text);
+        r.host_len = @intCast(host_text.len);
+        @memcpy(r.method_buf[0..method_text.len], method_text);
+        r.method_len = @intCast(method_text.len);
+        @memcpy(r.path_buf[0..path_text.len], path_text);
+        r.path_len = @intCast(path_text.len);
+        @memcpy(r.reason_buf[0..reason_text.len], reason_text);
+        r.reason_len = @intCast(reason_text.len);
+        return r;
+    }
+
+    /// Whether `a` and `b` are the same rule, every field alike.
+    pub fn same(a: *const Rule, b: *const Rule) bool {
+        return a.action == b.action and std.mem.eql(u8, a.id(), b.id()) and std.mem.eql(u8, a.host(), b.host()) and
+            std.mem.eql(u8, a.method(), b.method()) and std.mem.eql(u8, a.path(), b.path()) and std.mem.eql(u8, a.reason(), b.reason());
+    }
+};
+
+/// Text a rule carries: UTF-8 with no control byte, no quote and no backslash, so that it is
+/// written into a frame or a record as it is.
+pub fn ruleText(text: []const u8) bool {
+    if (!std.unicode.utf8ValidateSlice(text)) return false;
+    for (text) |b| if (b < 0x20 or b == 0x7f or b == '"' or b == '\\') return false;
+    return true;
+}
+
+/// A computer's rules, in the order the engine gives them; their order decides nothing.
+pub const Rules = struct {
+    len: u8 = 0,
+    items: [rules_max]Rule = undefined,
+
+    pub fn add(rs: *Rules, r: Rule) error{TooManyRules}!void {
+        if (rs.has(&r)) return;
+        if (rs.len >= rules_max) return error.TooManyRules;
+        rs.items[rs.len] = r;
+        rs.len += 1;
+    }
+
+    pub fn slice(rs: *const Rules) []const Rule {
+        return rs.items[0..rs.len];
+    }
+
+    pub fn has(rs: *const Rules, r: *const Rule) bool {
+        for (rs.slice()) |*x| if (x.same(r)) return true;
+        return false;
+    }
+
+    /// Whether every rule of `rs` is one of `other`.
+    pub fn within(rs: *const Rules, other: *const Rules) bool {
+        for (rs.slice()) |*x| if (!other.has(x)) return false;
+        return true;
+    }
+};
+
 /// A host name as a lease holds it: 1 to 253 bytes of lowercase letters, digits, `-` and `.`.
 pub fn validHost(name: []const u8) bool {
     if (name.len == 0 or name.len > host_len_max) return false;
@@ -129,6 +250,11 @@ pub const Policy = struct {
     /// computer (`ending-the-encrypted-connection-v3`). Reading never makes a host reachable:
     /// a limited computer reads a host only when it is also in `hosts`.
     read_hosts: Hosts = .{},
+    /// The computer's rules (`allow-hold-or-deny`): issued at `epoch`, their rule version.
+    rules: Rules = .{},
+    /// In a limited computer, whether a host off its list is held for your answer rather than
+    /// refused (`limited-ask-unlisted-hosts`).
+    ask_unlisted: bool = false,
 
     /// Whether the policy lets a connection to `host` through.
     pub fn allows(p: *const Policy, host: []const u8) bool {
@@ -159,6 +285,14 @@ pub const Policy = struct {
             .closed, .open => false,
         };
         if (both_limited and !p.hosts.within(&other.hosts)) return true;
+        // A rule added may hold or deny what passed, and an allow rule taken away no longer
+        // lets its host through; asking on unlisted hosts turned off refuses what was held.
+        if (!other.rules.within(&p.rules)) return true;
+        for (p.rules.slice()) |*r| switch (r.action) {
+            .allow => if (!other.rules.has(r)) return true,
+            .hold, .deny => {},
+        };
+        if (p.ask_unlisted and !other.ask_unlisted) return true;
         // A closed computer reads nothing, whatever its list says.
         return switch (p.mode) {
             .closed => false,
@@ -170,9 +304,10 @@ pub const Policy = struct {
 /// Whether `a` and `b` say the same thing, whatever their epochs: the same mode, hosts and read
 /// hosts, in any order.
 pub fn samePayload(a: *const Policy, b: *const Policy) bool {
-    return a.mode == b.mode and
+    return a.mode == b.mode and a.ask_unlisted == b.ask_unlisted and
         a.hosts.within(&b.hosts) and b.hosts.within(&a.hosts) and
-        a.read_hosts.within(&b.read_hosts) and b.read_hosts.within(&a.read_hosts);
+        a.read_hosts.within(&b.read_hosts) and b.read_hosts.within(&a.read_hosts) and
+        a.rules.within(&b.rules) and b.rules.within(&a.rules);
 }
 
 /// The policy that lets through and reads only what both `a` and `b` do, at `a`'s epoch: never
@@ -193,6 +328,16 @@ pub fn narrowest(a: *const Policy, b: *const Policy) Policy {
         },
     }
     out.read_hosts = bothOf(&a.read_hosts, &b.read_hosts);
+    // Every rule that holds or denies, of either; the allow rules both have. Rules that do not
+    // fit narrow it all the way.
+    out.ask_unlisted = a.ask_unlisted and b.ask_unlisted;
+    for ([_]*const Policy{ a, b }) |p| for (p.rules.slice()) |r| {
+        const keep = switch (r.action) {
+            .hold, .deny => true,
+            .allow => a.rules.has(&r) and b.rules.has(&r),
+        };
+        if (keep) out.rules.add(r) catch return .{ .epoch = a.epoch, .mode = .closed };
+    };
     return out;
 }
 
@@ -271,7 +416,7 @@ pub fn encode(l: *const Lease, buf: *[encoded_max]u8) []const u8 {
     var w: usize = 0;
     put(buf, &w, &magic);
     putInt(u16, buf, &w, version);
-    putInt(u16, buf, &w, @intFromBool(l.run));
+    putInt(u16, buf, &w, @as(u16, @intFromBool(l.run)) | (@as(u16, @intFromBool(l.policy.ask_unlisted)) << 1));
     putInt(u64, buf, &w, l.computer);
     putInt(u64, buf, &w, l.generation);
     putInt(u64, buf, &w, l.effect);
@@ -284,9 +429,44 @@ pub fn encode(l: *const Lease, buf: *[encoded_max]u8) []const u8 {
     putInt(u8, buf, &w, l.policy.read_hosts.len);
     putHosts(buf, &w, &l.policy.hosts);
     putHosts(buf, &w, &l.policy.read_hosts);
+    putInt(u8, buf, &w, l.policy.rules.len);
+    for (l.policy.rules.slice()) |*r| putRule(buf, &w, r);
     for (l.secrets[0..l.secret_count]) |s| putInt(u64, buf, &w, s);
     putInt(u32, buf, &w, std.hash.Crc32.hash(buf[0..w]));
     return buf[0..w];
+}
+
+/// A rule: its action (u8), then its id, host, method, path and reason, each as its length
+/// (u8; u16 for the path) and bytes. An empty method or path names none.
+fn putRule(buf: []u8, w: *usize, r: *const Rule) void {
+    putInt(u8, buf, w, @backingInt(r.action));
+    putInt(u8, buf, w, r.id_len);
+    put(buf, w, r.id());
+    putInt(u8, buf, w, r.host_len);
+    put(buf, w, r.host());
+    putInt(u8, buf, w, r.method_len);
+    put(buf, w, r.method());
+    putInt(u16, buf, w, r.path_len);
+    put(buf, w, r.path());
+    putInt(u8, buf, w, r.reason_len);
+    put(buf, w, r.reason());
+}
+
+fn takeRule(r: *Reader) DecodeError!Rule {
+    const action: RuleAction = switch (try r.int(u8)) {
+        1 => .allow,
+        2 => .hold,
+        3 => .deny,
+        else => return error.BadField,
+    };
+    const id_text = try r.take(try r.int(u8));
+    const host_text = try r.take(try r.int(u8));
+    const method_text = try r.take(try r.int(u8));
+    const path_text = try r.take(try r.int(u16));
+    const reason_text = try r.take(try r.int(u8));
+    return Rule.init(action, id_text, host_text, method_text, path_text, reason_text) catch |err| switch (err) {
+        error.BadRule => error.BadField,
+    };
 }
 
 fn putHosts(buf: []u8, w: *usize, hosts: *const Hosts) void {
@@ -338,10 +518,11 @@ pub fn decode(bytes: []const u8) DecodeError!Lease {
     if (try r.int(u16) != version) return error.BadVersion;
     if (std.hash.Crc32.hash(body) != sum) return error.BadChecksum;
     const flags = try r.int(u16);
-    if (flags > 1) return error.BadField;
+    if (flags > 3) return error.BadField;
     var l: Lease = .{ .computer = try r.int(u64) };
     if (l.computer == 0) return error.BadField;
-    l.run = flags == 1;
+    l.run = flags & 1 != 0;
+    l.policy.ask_unlisted = flags & 2 != 0;
     l.generation = try r.int(u64);
     l.effect = try r.int(u64);
     l.fence_effect = try r.int(u64);
@@ -359,6 +540,14 @@ pub fn decode(bytes: []const u8) DecodeError!Lease {
     if (host_count > hosts_max or read_count > hosts_max or secret_count > secrets_max) return error.BadField;
     try takeHosts(&r, host_count, &l.policy.hosts);
     try takeHosts(&r, read_count, &l.policy.read_hosts);
+    const rule_count = try r.int(u8);
+    if (rule_count > rules_max) return error.BadField;
+    for (0..rule_count) |_| {
+        const rule = try takeRule(&r);
+        // A rule given twice is a lease the engine never writes.
+        if (l.policy.rules.has(&rule)) return error.BadField;
+        l.policy.rules.add(rule) catch return error.BadField;
+    }
     var i: usize = 0;
     while (i < secret_count) : (i += 1) {
         const s = try r.int(u64);
@@ -619,14 +808,16 @@ test "the narrowest of two random policies lets through and reads exactly what b
     }
 }
 
-test "a version 1 lease is refused, and so are too many or bad read hosts" {
+test "a version 1 or 2 lease is refused, and so are too many or bad read hosts" {
     var l = try sampleLease();
     var buf: [encoded_max]u8 = undefined;
     var bytes = buf[0..encode(&l, &buf).len];
-    // The same lease, said to be version 1, with its checksum made right.
-    std.mem.writeInt(u16, bytes[8..10], 1, .little);
-    std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], std.hash.Crc32.hash(bytes[0 .. bytes.len - 4]), .little);
-    try testing.expectError(error.BadVersion, decode(bytes));
+    // The same lease, said to be an older version, with its checksum made right.
+    for ([_]u16{ 1, 2 }) |old| {
+        std.mem.writeInt(u16, bytes[8..10], old, .little);
+        std.mem.writeInt(u32, bytes[bytes.len - 4 ..][0..4], std.hash.Crc32.hash(bytes[0 .. bytes.len - 4]), .little);
+        try testing.expectError(error.BadVersion, decode(bytes));
+    }
 
     // The read host count byte follows the mode and the two other counts.
     const count_at = 8 + 2 + 2 + 8 * 6 + 3;
@@ -686,9 +877,70 @@ test "the longest lease the format allows is exactly encoded_max bytes" {
         try l.policy.hosts.add(&name);
         try l.policy.read_hosts.add(&name);
     }
+    var id: [rule_id_max]u8 = @splat('r');
+    var path: [rule_path_max]u8 = @splat('p');
+    path[0] = '/';
+    const method: [rule_method_max]u8 = @splat('P');
+    const reason: [rule_reason_max]u8 = @splat('w');
+    for (0..rules_max) |k| {
+        id[0] = 'a' + @as(u8, @intCast(k % 26));
+        id[1] = 'a' + @as(u8, @intCast(k / 26));
+        try l.policy.rules.add(try Rule.init(.hold, &id, &name, &method, &path, &reason));
+    }
+    l.policy.ask_unlisted = true;
     for (&l.secrets, 1..) |*s, k| s.* = k;
     var buf: [encoded_max]u8 = undefined;
     const bytes = encode(&l, &buf);
     try testing.expectEqual(encoded_max, bytes.len);
-    _ = try decode(bytes);
+    const back = try decode(bytes);
+    try testing.expect(samePayload(&back.policy, &l.policy));
+}
+
+test "a policy's rules and its asking on unlisted hosts read back, and bad rules are refused" {
+    var l: Lease = .{ .computer = 3, .generation = 1, .run = true };
+    l.policy = .{ .epoch = 7, .mode = .limited, .ask_unlisted = true };
+    try l.policy.hosts.add("api.example.com");
+    try l.policy.rules.add(try Rule.init(.deny, "no-ads", "ads.example", "", "", ""));
+    try l.policy.rules.add(try Rule.init(.hold, "charges", "api.example.com", "POST", "/v1/charges", "money moves"));
+    var buf: [encoded_max]u8 = undefined;
+    const back = try decode(encode(&l, &buf));
+    try testing.expect(back.run and back.policy.ask_unlisted);
+    try testing.expectEqual(@as(u8, 2), back.policy.rules.len);
+    try testing.expectEqualStrings("/v1/charges", back.policy.rules.items[1].path());
+    try testing.expectEqualStrings("money moves", back.policy.rules.items[1].reason());
+    try testing.expect(samePayload(&back.policy, &l.policy));
+    // A rule whose text cannot be written as it is, or out of bounds.
+    for ([_][4][]const u8{
+        .{ "", "a.example", "", "" },
+        .{ "r\"1", "a.example", "", "" },
+        .{ "r1", "A.example", "", "" },
+        .{ "r1", "a.example", "post", "" },
+        .{ "r1", "a.example", "", "v1" },
+        .{ "r1", "a.example", "", "/a\\b" },
+    }) |t| try testing.expectError(error.BadRule, Rule.init(.deny, t[0], t[1], t[2], t[3], ""));
+}
+
+test "a rule added or an allow rule taken away narrows a policy; asking turned off narrows it" {
+    var base: Policy = .{ .epoch = 1, .mode = .limited };
+    try base.hosts.add("a.example");
+    const allow = try Rule.init(.allow, "allow-b", "b.example", "", "", "");
+    const deny = try Rule.init(.deny, "deny-c", "c.example", "", "", "");
+    var with_allow = base;
+    try with_allow.rules.add(allow);
+    var with_deny = base;
+    try with_deny.rules.add(deny);
+    try testing.expect(with_allow.widerThan(&base));
+    try testing.expect(base.widerThan(&with_deny));
+    try testing.expect(!with_deny.widerThan(&base));
+    var asking = base;
+    asking.ask_unlisted = true;
+    try testing.expect(asking.widerThan(&base));
+    try testing.expect(!base.widerThan(&asking));
+    // The narrowest keeps every rule that holds or denies, and only allow rules both have.
+    var both = with_allow;
+    try both.rules.add(deny);
+    const n = narrowest(&with_allow, &with_deny);
+    try testing.expect(n.rules.has(&deny) and !n.rules.has(&allow));
+    try testing.expect(!n.ask_unlisted);
+    try testing.expect(!samePayload(&both, &with_allow));
 }

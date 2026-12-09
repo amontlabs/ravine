@@ -700,7 +700,7 @@ fn snapshotOn(gpa: std.mem.Allocator, got: Answer) Error!Result(*Projection) {
         .reply => |r| return switch (api.tagOf(api.ReadReply, r)) {
             .refused => .{ .refused = api.caseOf(api.ReadReply, "refused", r).* },
             // The whole state comes in `state` messages, never as the answer to another read.
-            .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts => error.ProtocolViolation,
+            .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => error.ProtocolViolation,
             .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => error.ProtocolViolation,
             .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
         },
@@ -812,7 +812,7 @@ fn exportPart(reply: *const api.ReadReply) ?*const api.Chunk {
                 .written => null,
             };
         },
-        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts => null,
+        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => null,
         .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => null,
         .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .refused => null,
     };
@@ -935,7 +935,7 @@ pub const pages_max = 1 << 16;
 pub fn PageOf(comptime tag: std.meta.Tag(api.ReadReply)) type {
     switch (tag) {
         .refused => @compileError("a refusal is no answer to a read"),
-        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => {},
+        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list => {},
         .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => {},
         .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => {},
     }
@@ -953,7 +953,7 @@ pub fn ReplyAs(comptime tag: std.meta.Tag(api.ReadReply)) type {
 pub fn replyAs(comptime tag: std.meta.Tag(api.ReadReply), r: *api.ReadReply) ReplyAs(tag) {
     return switch (api.tagOf(api.ReadReply, r)) {
         .refused => .{ .refused = api.caseOf(api.ReadReply, "refused", r).* },
-        inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
+        inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
         inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
         inline .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
     };
@@ -983,7 +983,7 @@ fn cursorOf(comptime tag: std.meta.Tag(api.ReadReply), c: *api.ReadCall) *?NextO
         .checkpoints_diff => &c.checkpoints.diff.after,
         .links_list_pending => &c.links.list_pending.after,
         .receipts_list => &c.receipts.list.after,
-        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .ports_list => @compileError("not a read answered a page at a time: " ++ @tagName(tag)),
+        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .ports_list => @compileError("not a read answered a page at a time: " ++ @tagName(tag)),
         .record_query, .record_head, .record_verify, .record_opinions, .receipts_get, .receipts_export, .refused => @compileError("not a read answered a page at a time: " ++ @tagName(tag)),
     };
 }
@@ -1711,6 +1711,8 @@ const RebuiltEngine = struct {
         self.whole.links.len = 0;
         self.whole.ports.len = 0;
         self.whole.operations.len = 0;
+        self.whole.rules.len = 0;
+        self.whole.ask_lines.len = 0;
 
         var rnd: [4]u8 = undefined;
         try sys.randomBytes(&rnd);
@@ -2105,7 +2107,7 @@ fn statusHistory(c: anytype) Error!api.HistoryId {
     defer testing.allocator.destroy(r);
     return switch (api.tagOf(api.ReadReply, r)) {
         .engine_status => api.caseOf(api.ReadReply, "engine_status", r).history,
-        .refused, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => error.ProtocolViolation,
+        .refused, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list => error.ProtocolViolation,
         .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => error.ProtocolViolation,
         .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
     };

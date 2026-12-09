@@ -1,0 +1,289 @@
+import Foundation
+import RavineClient
+import Testing
+
+@testable import RavineAppCore
+
+/// Asking on unlisted hosts and answering what a limited computer held, on the real store
+/// against `FakeEngine` (`held-requests-and-asks`, `limited-ask-unlisted-hosts`).
+@Suite @MainActor struct AskTests {
+    struct Setup {
+        let h: Harness
+        let computer: UInt64
+    }
+
+    /// A limited computer, set up and settled.
+    func setup() async throws -> Setup {
+        let h = Harness()
+        try await h.start()
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.setUpComputer(name: "dev-box", networkMode: .limited))
+        h.engine.autoFinish = false
+        try await h.converge("set up")
+        let c = try #require(h.store.projection?.computers.first { $0.name == "dev-box" }?.id)
+        return Setup(h: h, computer: c)
+    }
+
+    func row(_ s: Setup) throws -> ComputerRow { try #require(s.h.store.projection?.computer(s.computer)) }
+
+    /// Turning asking on widens what the computer may do: it is shown on once the helper applies
+    /// it. Turning it off narrows it: it is shown off from the call on, before the helper confirms.
+    @Test func askingIsOnOnceAppliedAndOffFromTheCall() async throws {
+        let s = try await setup()
+        let h = s.h
+        #expect(try !row(s).askUnlisted)
+
+        h.store.submit(.setAskUnlisted(computer: s.computer, on: true), history: h.store.projection?.history)
+        try await h.eventually("asking sent") { h.engine.runningOps.count == 1 }
+        try await h.converge("asking under way")
+        #expect(try !row(s).askUnlisted, "a widening is not shown before it is applied")
+        #expect(h.store.actions[.askUnlisted(computer: s.computer)]?.kind == .setAskUnlisted)
+        h.engine.finishAll()
+        try await h.eventually("asking on") { (try? row(s).askUnlisted) == true }
+        try await h.eventually("action ended") { h.store.actions[.askUnlisted(computer: s.computer)] == nil }
+
+        h.store.submit(.setAskUnlisted(computer: s.computer, on: false), history: h.store.projection?.history)
+        try await h.eventually("asking off at the call") { (try? row(s).askUnlisted) == false }
+        #expect(h.engine.runningOps.count == 1, "the helper has not confirmed yet")
+        h.engine.finishAll()
+        try await h.converge("asking off")
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// A burst of the same request is one line with its count, and the line shows until the
+    /// answer is carried out. Allow & add adds rule `ask-<line>` that allows the host.
+    @Test func aBurstIsOneLineAndAnAnswerClosesIt() async throws {
+        let s = try await setup()
+        let h = s.h
+        let line = try #require(h.engine.holdRequest(s.computer, host: "registry.npmjs.org", path: "/left-pad"))
+        #expect(h.engine.holdRequest(s.computer, host: "registry.npmjs.org", path: "/left-pad") == line)
+        #expect(h.engine.holdRequest(s.computer, host: "registry.npmjs.org", path: "/left-pad") == line)
+        try await h.converge("held")
+        let held = try #require(h.store.projection?.askLines(of: s.computer).first)
+        #expect(h.store.projection?.askLines(of: s.computer).count == 1)
+        #expect(held.line == line && held.copies == 3 && held.status == .held && held.awaitsAnswer)
+        #expect(try row(s).askRevision == held.revision)
+
+        h.store.submit(
+            .answerAsk(
+                computer: s.computer, fingerprint: held.fingerprint, line: line, action: .allowAndAdd,
+                revision: try row(s).askRevision),
+            history: h.store.projection?.history)
+        try await h.eventually("answer sent") { h.engine.runningOps.count == 1 }
+        try await h.converge("answered")
+        let answered = try #require(h.store.projection?.askLines(of: s.computer).first)
+        #expect(answered.status == .answered && answered.answer == .allowAndAdd && !answered.awaitsAnswer)
+        // An answered line may be set aside: its answer is withdrawn at the helper.
+        #expect(answered.mayBeSetAside)
+        #expect(h.store.projection?.rules(of: s.computer) == [Rule(id: "ask-\(line)", action: .allow, host: "registry.npmjs.org")])
+
+        h.engine.finishAll()
+        try await h.eventually("line closed") { h.store.projection?.askLines(of: s.computer).isEmpty == true }
+        try await h.eventually("action ended") { h.store.actions[.askLine(computer: s.computer, line: line)] == nil }
+        #expect(h.store.actions.lastEnd(.askLine(computer: s.computer, line: line))?.end.text == nil)
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// An answer given on an ask that moved on since it was read is refused, and the line still
+    /// waits for an answer: another request held after the read changed the ask.
+    @Test func anAnswerToAnAskThatMovedOnIsRefused() async throws {
+        let s = try await setup()
+        let h = s.h
+        let line = try #require(h.engine.holdRequest(s.computer, host: "uploads.example.net", method: "POST", path: "/v1/files"))
+        try await h.converge("held")
+        let read = try row(s).askRevision
+        let fingerprint = try #require(h.store.projection?.askLines(of: s.computer).first { $0.line == line }?.fingerprint)
+        h.engine.holdRequest(s.computer, host: "uploads.example.net", method: "POST", path: "/v1/files")
+        try await h.converge("a copy held")
+        #expect(try row(s).askRevision == read, "a copy joining keeps the ask's revision")
+        h.engine.holdRequest(s.computer, host: "cdn.example.net", path: "/other")
+        try await h.converge("another request held")
+
+        await h.store.submitAnswered(
+            .answerAsk(computer: s.computer, fingerprint: fingerprint, line: line, action: .allowOnce, revision: read),
+            history: h.store.projection?.history)
+        let key = ActionKey.askLine(computer: s.computer, line: line)
+        try await h.eventually("refusal shown") { h.store.actions.lastEnd(key)?.end.text != nil }
+        guard case .refused(let error)? = h.store.actions.lastEnd(key)?.end else {
+            Issue.record("the answer was not refused")
+            return
+        }
+        #expect(error.code == .expired)
+        let still = try #require(h.store.projection?.askLines(of: s.computer).first { $0.line == line })
+        #expect(still.status == .held && still.copies == 2 && still.awaitsAnswer)
+        #expect(h.engine.runningOps.isEmpty)
+        await h.stop()
+    }
+
+    /// A line whose request ended unanswered is set aside: it closes, and the action ends with
+    /// nothing to say. One whose request still waits is not.
+    @Test func aLineThatEndedUnansweredIsSetAside() async throws {
+        let s = try await setup()
+        let h = s.h
+        let line = try #require(h.engine.holdRequest(s.computer, host: "telemetry.example.org"))
+        try await h.converge("held")
+        let held = try #require(h.store.projection?.askLines(of: s.computer).first)
+        #expect(!held.mayBeSetAside)
+        await h.store.submitAnswered(
+            .dismissAsk(computer: s.computer, fingerprint: held.fingerprint, line: line), history: h.store.projection?.history)
+        let key = ActionKey.askLine(computer: s.computer, line: line)
+        try await h.eventually("refusal shown") { h.store.actions.lastEnd(key)?.end.text != nil }
+        h.engine.endHold(s.computer, line: line)
+        try await h.eventually("ended unanswered") { h.store.projection?.askLines(of: s.computer).first?.status == .notAnswered }
+        #expect(try #require(h.store.projection?.askLines(of: s.computer).first).mayBeSetAside)
+        await h.store.submitAnswered(
+            .dismissAsk(computer: s.computer, fingerprint: held.fingerprint, line: line), history: h.store.projection?.history)
+        try await h.eventually("line closed") { h.store.projection?.askLines(of: s.computer).isEmpty == true }
+        try await h.eventually("action ended") { h.store.actions[key] == nil }
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// An answered line set aside is withdrawn: its answer becomes a Deny, sent to the helper, and
+    /// the line closes once that is done, freeing its place in the ask.
+    @Test func anAnsweredLineSetAsideIsWithdrawnAndCloses() async throws {
+        let s = try await setup()
+        let h = s.h
+        let line = try #require(h.engine.holdRequest(s.computer, host: "registry.npmjs.org", path: "/left-pad"))
+        try await h.converge("held")
+        let held = try #require(h.store.projection?.askLines(of: s.computer).first)
+        h.store.submit(
+            .answerAsk(computer: s.computer, fingerprint: held.fingerprint, line: line, action: .allowOnce, revision: try row(s).askRevision),
+            history: h.store.projection?.history)
+        try await h.eventually("answer sent") { h.engine.runningOps.count == 1 }
+        // Whether the helper wrote the answer is not known: the line stays answered.
+        h.engine.finish(try #require(h.engine.runningOps.first), outcome: .failed(.outcomeUnknown))
+        try await h.eventually("answer ended") { h.store.actions[.askLine(computer: s.computer, line: line)] == nil }
+        let answered = try #require(h.store.projection?.askLines(of: s.computer).first)
+        #expect(answered.status == .answered && answered.mayBeSetAside)
+        h.store.submit(.dismissAsk(computer: s.computer, fingerprint: answered.fingerprint, line: line), history: h.store.projection?.history)
+        try await h.eventually("withdrawn") { h.store.projection?.askLines(of: s.computer).first?.answer == .deny }
+        try await h.eventually("deny sent") { h.engine.runningOps.count == 1 }
+        h.engine.finishAll()
+        try await h.eventually("line closed") { h.store.projection?.askLines(of: s.computer).isEmpty == true }
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// An answer on its way for one line holds back no other line's withdrawal: setting aside
+    /// an answered line sends its Deny while another line of the computer waits on its answer.
+    @Test func anAnswerOnItsWayHoldsBackNoOtherLinesWithdrawal() async throws {
+        let s = try await setup()
+        let h = s.h
+        let first = try #require(h.engine.holdRequest(s.computer, host: "registry.npmjs.org", path: "/left-pad"))
+        let second = try #require(h.engine.holdRequest(s.computer, host: "cdn.example.net", path: "/other"))
+        try await h.converge("held")
+        let one = try #require(h.store.projection?.askLines(of: s.computer).first { $0.line == first })
+        h.store.submit(
+            .answerAsk(computer: s.computer, fingerprint: one.fingerprint, line: first, action: .allowOnce, revision: try row(s).askRevision),
+            history: h.store.projection?.history)
+        try await h.eventually("first answer sent") { h.engine.runningOps.count == 1 }
+        h.engine.finish(try #require(h.engine.runningOps.first), outcome: .failed(.outcomeUnknown))
+        try await h.eventually("first answer ended") { h.store.actions[.askLine(computer: s.computer, line: first)] == nil }
+        let two = try #require(h.store.projection?.askLines(of: s.computer).first { $0.line == second })
+        h.store.submit(
+            .answerAsk(computer: s.computer, fingerprint: two.fingerprint, line: second, action: .allowOnce, revision: try row(s).askRevision),
+            history: h.store.projection?.history)
+        try await h.eventually("second answer sent") { h.engine.runningOps.count == 1 }
+        h.store.submit(.dismissAsk(computer: s.computer, fingerprint: one.fingerprint, line: first), history: h.store.projection?.history)
+        try await h.eventually("first withdrawn") { h.store.projection?.askLines(of: s.computer).first { $0.line == first }?.answer == .deny }
+        try await h.eventually("deny sent beside the second answer") { h.engine.runningOps.count == 2 }
+        h.engine.finishAll()
+        try await h.eventually("both lines closed") { h.store.projection?.askLines(of: s.computer).isEmpty == true }
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// An answer the helper could not carry out opens its line again, to be answered anew.
+    @Test func aFailedAnswerOpensItsLineAgain() async throws {
+        let s = try await setup()
+        let h = s.h
+        let line = try #require(h.engine.holdRequest(s.computer, host: "metrics.example-telemetry.io", method: "", path: "", port: 443))
+        try await h.converge("held")
+        let held = try #require(h.store.projection?.askLines(of: s.computer).first)
+        #expect(held.port == 443)
+        h.store.submit(
+            .answerAsk(computer: s.computer, fingerprint: held.fingerprint, line: line, action: .deny, revision: try row(s).askRevision),
+            history: h.store.projection?.history)
+        try await h.eventually("answer sent") { h.engine.runningOps.count == 1 }
+        h.engine.finishAll(outcome: .failed(.driverFailed))
+        try await h.eventually("line open again") {
+            h.store.projection?.askLines(of: s.computer).first?.status == .held
+        }
+        try await h.eventually("failure shown") { h.store.actions.lastEnd(.askLine(computer: s.computer, line: line))?.end.text != nil }
+        #expect(h.store.projection?.askLines(of: s.computer).first?.answer == nil)
+        #expect(h.store.projection?.rules(of: s.computer).isEmpty == true, "Deny adds no rule")
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// History says when a request was held and how it was answered, once each: the copies of a
+    /// burst and the line's close are not told.
+    @Test func historyTellsAHeldRequestAndItsAnswerOnce() async throws {
+        let s = try await setup()
+        let h = s.h
+        h.engine.autoFinish = true
+        let line = try #require(h.engine.holdRequest(s.computer, host: "registry.npmjs.org"))
+        h.engine.holdRequest(s.computer, host: "registry.npmjs.org")
+        try await h.converge("held")
+        let fingerprint = try #require(h.store.projection?.askLines(of: s.computer).first?.fingerprint)
+        await h.store.submitAnswered(
+            .answerAsk(computer: s.computer, fingerprint: fingerprint, line: line, action: .alwaysDeny, revision: try row(s).askRevision),
+            history: h.store.projection?.history)
+        try await h.eventually("line closed") { h.store.projection?.askLines(of: s.computer).isEmpty == true }
+        try await h.eventually("history read") {
+            h.store.historyEntries.contains { $0.title.hasPrefix("Always deny") }
+        }
+        let titles = h.store.historyEntries.map(\.title)
+        #expect(titles.filter { $0.hasPrefix("Held a request to registry.npmjs.org") }.count == 1)
+        #expect(titles.filter { $0.hasPrefix("Always deny for registry.npmjs.org") }.count == 1)
+        #expect(titles.contains { $0.hasPrefix("Added a rule that denies registry.npmjs.org") })
+        await h.stop()
+    }
+}
+
+/// The workbench's `asks-unlisted` scenario is what the app reads: each held line of
+/// `design/fixtures/scenarios.json` is a line of an ask in the engine's own words.
+@Suite struct AskScenarioTests {
+    struct Scenarios: Decodable { let scenarios: [Scenario] }
+    struct Scenario: Decodable {
+        let id: String
+        let computer: String?
+        let networkMode: String?
+        let askUnlisted: Bool?
+        let askRevision: UInt64?
+        let lines: [Line]?
+    }
+    struct Line: Decodable {
+        let line: UInt32
+        let host: String
+        let port: UInt16
+        let method: String
+        let path: String
+        let copies: UInt16
+        let status: String
+    }
+
+    @Test func theAsksScenarioReadsAsTheEnginesAskLines() throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("design/fixtures/scenarios.json")
+        let all = try JSONDecoder().decode(Scenarios.self, from: Data(contentsOf: url)).scenarios
+        let scenario = try #require(all.first { $0.id == "asks-unlisted" })
+        #expect(scenario.networkMode == NetworkMode.limited.rawValue && scenario.askUnlisted == true)
+        let lines = try #require(scenario.lines)
+        let rows = lines.map { l in
+            Wire.decode(AskLineRow.self, [
+                "computer": 1, "fingerprint": String(repeating: "0", count: 64), "line": l.line, "host": l.host, "port": l.port,
+                "method": l.method, "path": l.path, "body_sha256": NSNull(), "rule_version": 1, "status": l.status,
+                "answer": NSNull(), "copies": l.copies, "revision": scenario.askRevision ?? 0,
+            ] as [String: Any])
+        }
+        // A burst, a connection held whole, and a line that ended unanswered: each still waits.
+        #expect(rows.contains { $0.copies > 1 && $0.port == 0 })
+        #expect(rows.contains { $0.port != 0 })
+        #expect(rows.contains { $0.status == .notAnswered })
+        #expect(rows.allSatisfy { $0.awaitsAnswer })
+    }
+}

@@ -115,6 +115,12 @@ const Pressure = struct {
         /// that fails once its link's time passed ends, failed.
         late_jump,
         late_failures,
+        /// A request main's helper holds, the clock past its burst, an answer to its line, and
+        /// the answer's driver gives up: the same answer goes again.
+        ask_held,
+        ask_shown,
+        ask_answer,
+        ask_lost,
     };
 
     /// Rounds of requests and approvals until no operation has room.
@@ -170,6 +176,30 @@ const Pressure = struct {
             .request, .overflow_request => out.* = linkRequestOf(p.left, if (p.left % 2 == 0) url else plain_url),
             .late_jump => out.* = .{ .clock = .{ .advance_ns = limits.link_ttl_ns, .backwards = false, .around = actions.calm } },
             .late_failures => out.* = .{ .driver = .{ .pick = actions.asked_last, .outcome = if (p.left % 2 == 0) .{ .failed = .failed } else .gave_up, .around = actions.calm } },
+            .ask_held => out.* = .{ .observe = .{
+                .observation = .{ .held = .{
+                    .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId),
+                    .helper_gen = 0,
+                    .fingerprint = @splat(9),
+                    .host = text(api.Host, "pypi.org"),
+                    .port = 443,
+                    .method = text(api.RuleMethod, "GET"),
+                    .path = text(api.RulePath, "/simple/"),
+                    .body_sha256 = null,
+                    .rule_version = 0,
+                } },
+                .around = actions.calm,
+            } },
+            .ask_shown => out.* = .{ .clock = .{ .advance_ns = limits.ask_gather_ns, .backwards = false, .around = actions.calm } },
+            // The world answers the line it picks on the ask as it is now.
+            .ask_answer => out.* = call(.{ .network = .{ .answer_ask = .{
+                .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId),
+                .fingerprint = @splat(9),
+                .line = 1,
+                .action = .allow_once,
+                .revision = 0,
+            } } }),
+            .ask_lost => out.* = .{ .driver = .{ .pick = actions.asked_last, .outcome = .gave_up, .around = actions.calm } },
             .jump => out.* = .{ .clock = .{ .advance_ns = limits.link_ttl_ns, .backwards = false, .around = actions.calm } },
             .clear => out.* = .{ .clock = .{ .advance_ns = 0, .backwards = false, .around = actions.calm } },
             // The first caller approves the oldest pending link.
@@ -207,7 +237,11 @@ const Pressure = struct {
             .overflow_request => p.* = .{ .stage = .overflow_approve, .left = slack },
             .overflow_approve => p.* = .{ .stage = .late_jump, .left = 1 },
             .late_jump => p.* = .{ .stage = .late_failures, .left = limits.operations },
-            .late_failures => p.* = .{},
+            .late_failures => p.* = .{ .stage = .ask_held, .left = 1 },
+            .ask_held => p.* = .{ .stage = .ask_shown, .left = 1 },
+            .ask_shown => p.* = .{ .stage = .ask_answer, .left = 1 },
+            .ask_answer => p.* = .{ .stage = .ask_lost, .left = 1 },
+            .ask_lost => p.* = .{},
         }
     }
 
@@ -336,7 +370,7 @@ pub const Gen = struct {
             // Most drivers do what they are asked.
             actions.Driver => .{ .pick = r.int(u16), .outcome = mostlyFirst(core.effects.DriverOutcome, r, 50), .around = around(r) },
             actions.StaleResult => .{ .how = r.enumValue(actions.Stale), .pick = r.int(u16), .outcome = mostlyFirst(core.effects.DriverOutcome, r, 50) },
-            actions.Observe => .{ .observation = arbitrary(input.RawObservation, r), .around = around(r) },
+            actions.Observe => .{ .observation = observation(r), .around = around(r) },
             actions.Clock => blk: {
                 const roll = r.uintLessThan(u8, 100);
                 const some = r.uintLessThan(u64, 240 * std.time.ns_per_s);
@@ -426,6 +460,26 @@ fn readOfTheCore(r: std.Random) api.ReadCall {
     return .{ .engine = .status };
 }
 
+/// What a driver sees: a link asked for, a port done or an exit, each three times in ten, and
+/// otherwise what a helper says of the requests it holds, or that it listens again, one of four
+/// kinds.
+fn observation(r: std.Random) input.RawObservation {
+    comptime if (@typeInfo(input.RawObservation).@"union".field_names.len != 7) {
+        @compileError("an observation added to the core has no share here");
+    };
+    return switch (r.uintLessThan(u8, 10)) {
+        0...2 => .{ .link_requested = arbitrary(input.AskedLink, r) },
+        3...5 => .{ .port_finished = arbitrary(api.PortRef, r) },
+        6...8 => .{ .computer_exited = arbitrary(input.ComputerExited, r) },
+        else => switch (r.uintLessThan(u8, 4)) {
+            0 => .{ .held = arbitrary(input.Held, r) },
+            1 => .{ .yes_spent = arbitrary(input.YesSpent, r) },
+            2 => .{ .helper_listening = arbitrary(input.HelperListening, r) },
+            else => .{ .hold_ended = arbitrary(input.HoldEnded, r) },
+        },
+    };
+}
+
 /// A value of `T`, a union or an enum whose first case is the one that goes well: that case
 /// `first_percent` times in a hundred, and otherwise any case, each as often as any other. Every
 /// case is made from `@typeInfo`, so a case added to `T` is made with no line changed here.
@@ -448,6 +502,11 @@ fn text(comptime T: type, s: []const u8) T {
     };
 }
 
+/// Methods a rule or a held request names: none, or one of two.
+const method_pool = [_][]const u8{ "", "GET", "POST" };
+/// Paths a rule or a held request names: none, the root, or one under it.
+const path_pool = [_][]const u8{ "", "/", "/v1/" };
+
 fn numbered(comptime T: type, comptime prefix: []const u8, n: u32) T {
     var buf: [32]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, prefix ++ "{d}", .{n}) catch |err| switch (err) {
@@ -468,6 +527,11 @@ fn arbitraryText(comptime T: type, r: std.Random) T {
         .url => text(T, if (r.boolean()) url else plain_url),
         .path => numbered(T, "/tmp/ravine-", r.uintLessThan(u32, 4)),
         .secret_value => numbered(T, "value-", r.int(u32)),
+        // Never `ask-`, which only an answer to an ask names.
+        .rule_id => numbered(T, "r", r.uintLessThan(u32, 4)),
+        .rule_method => text(T, method_pool[r.uintLessThan(usize, method_pool.len)]),
+        .rule_path => text(T, path_pool[r.uintLessThan(usize, path_pool.len)]),
+        .rule_reason => text(T, if (r.boolean()) "" else "not this one"),
         .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk => text(T, "x"),
     };
 }
@@ -496,6 +560,8 @@ pub fn arbitrary(comptime T: type, r: std.Random) T {
             for (0..count) |i| out.appendAssumeCapacity(text(api.Host, host_pool[(first + i) % host_pool.len]));
             return out;
         },
+        // A request's fingerprint from a small pool, so the same request is held again.
+        [32]u8 => return @splat(r.uintLessThan(u8, 3)),
         else => {},
     }
     switch (@typeInfo(T)) {
@@ -530,6 +596,8 @@ pub fn arbitrary(comptime T: type, r: std.Random) T {
 fn field(comptime Parent: type, comptime name: []const u8, comptime F: type, r: std.Random) F {
     // A port a program listens on, never 0.
     if (F == u16 and comptime std.mem.eql(u8, name, "guest_port")) return port_pool[r.uintLessThan(usize, port_pool.len)];
+    // A line of an ask is numbered from 1, and the first lines come most.
+    if (F == u32 and comptime std.mem.eql(u8, name, "line")) return 1 + r.uintLessThan(u32, 4);
     // Mostly the kind of port the engine opens.
     if (F == api.PortKind) return mostlyFirst(F, r, 70);
     if (F == ?u16 and comptime std.mem.eql(u8, name, "callback_port")) {
@@ -616,7 +684,7 @@ test "the generator makes every kind of action, every call, every read the core 
                     .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {},
                     .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => {},
                     .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => {},
-                    .ports_close => {},
+                    .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
                 }
             },
             .observe => |*o| observations.getPtr(std.meta.activeTag(o.observation)).* += 1,

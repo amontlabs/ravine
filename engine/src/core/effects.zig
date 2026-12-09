@@ -70,6 +70,20 @@ pub const OpenPort = struct {
     host_port: u16,
     kind: api.PortKind,
 };
+/// Your answer to an ask line, for the helper that holds its request. One the helper did not
+/// take leaves the line unanswered, for you to answer again.
+pub const AnswerAsk = struct {
+    computer: ids.ComputerId,
+    fingerprint: [32]u8,
+    line: u32,
+    action: api.AskAction,
+    /// The rule version the answer is given under: an Allow & add or an Always deny carries the
+    /// number of the rule change it makes (`AnswerVersionFence`).
+    version: u64,
+    /// An answer whose reply was lost is sent again, the same, until the helper says it holds
+    /// it or refuses it.
+    retry: Retry = .{},
+};
 pub const Effect = union(enum(u8)) {
     setup_computer: SetupComputer = 1,
     start_computer: StartComputer = 2,
@@ -93,6 +107,8 @@ pub const Effect = union(enum(u8)) {
     close_port: api.PortRef = 19,
     read_host: Policy(api.HostChange) = 20,
     unread_host: Policy(api.HostChange) = 21,
+    change_rules: Policy(api.RulesChange) = 22,
+    answer_ask: AnswerAsk = 23,
 };
 
 /// An effect under way, and the operation it belongs to.

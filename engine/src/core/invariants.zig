@@ -91,6 +91,11 @@ pub const InvariantError = error{
     /// A computer an attachment, or one under way, gives a secret's value is not among the
     /// secret's holders, or one is listed twice.
     HolderMissing,
+    /// A computer's rules name one id twice, or hold more than its share.
+    RuleNotUnique,
+    /// Two lines of one computer's ask hold one request, a line's number was never handed out
+    /// or is listed twice, or a line is newer than its computer's ask.
+    AskLineWrong,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -118,6 +123,7 @@ const state_fields: Fields(State) = .{
     .last_input = .scalar,
     .awake_ns = .scalar,
     .next = .counters,
+    .next_ask_line = .scalar,
     .sessions = .table,
     .computers = .table,
     .secrets = .table,
@@ -129,6 +135,10 @@ const state_fields: Fields(State) = .{
     .secret_digests = .table,
     .computer_marks = .table,
     .holders = .table,
+    .rules = .table,
+    .ask_lines = .table,
+    .ask_times = .table,
+    .ask_gather_ns = .scalar,
     .ring = .ring,
 };
 
@@ -141,6 +151,8 @@ const projection_fields: Fields(Projection) = .{
     .links = .table,
     .ports = .table,
     .operations = .table,
+    .rules = .table,
+    .ask_lines = .table,
 };
 
 /// What an id written in a row has to be.
@@ -212,11 +224,16 @@ const state_rules = [_]Rule{
     .{ .path = "operations.work.open_port.port.computer", .rule = .live },
     .{ .path = "operations.work.close_port.port", .rule = .live },
     .{ .path = "operations.work.close_port.computer", .rule = .live },
+    .{ .path = "operations.work.change_rules.change.computer", .rule = .live },
+    .{ .path = "operations.work.answer_ask.computer", .rule = .live },
     .{ .path = "failed_checkpoints", .rule = .issued },
     .{ .path = "secret_digests.id", .rule = .key },
     .{ .path = "computer_marks.id", .rule = .key },
     .{ .path = "holders.secret", .rule = .live },
     .{ .path = "holders.computer", .rule = .live },
+    .{ .path = "rules.computer", .rule = .live },
+    .{ .path = "ask_lines.computer", .rule = .live },
+    .{ .path = "ask_times.computer", .rule = .live },
 };
 
 const projection_rules = [_]Rule{
@@ -235,6 +252,8 @@ const projection_rules = [_]Rule{
     .{ .path = "ports.computer", .rule = .live },
     .{ .path = "operations.id", .rule = .key },
     .{ .path = "operations.computer", .rule = .live },
+    .{ .path = "rules.computer", .rule = .live },
+    .{ .path = "ask_lines.computer", .rule = .live },
 };
 
 /// Where the rows an id names are kept, and the counter that hands it out.
@@ -535,7 +554,7 @@ fn held(c: *const api.ComputerRow, op: *const Operation) bool {
         .restore => |w| restoring(c.state) and moves.observedAndSettled(w.before),
         .create_checkpoint => moves.observedAndSettled(c.state),
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => false,
-        .open_link, .bind_callback, .open_port, .close_port => false,
+        .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => false,
     };
 }
 
@@ -581,6 +600,8 @@ fn widens(op: *const Operation) ?ids.ComputerId {
         .set_mode => |w| if (w.narrowing) null else w.change.computer,
         .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => null,
         .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => null,
+        .change_rules => |*w| if (w.narrowing) null else w.change.computer,
+        .answer_ask => null,
     };
 }
 
@@ -595,6 +616,8 @@ fn computersOf(touch: Touch) [2]?ids.ComputerId {
         .detach => |d| .{ d.computer, null },
         .checkpoint_being_made => |c| .{ c.computer, null },
         .port => |p| .{ p.computer, null },
+        .rules => |r| .{ r.computer, null },
+        .answer => |a| .{ a.computer, null },
         .secret => .{ null, null },
     };
 }
@@ -610,7 +633,7 @@ fn attachmentRaces(other: Touch, secret: ids.SecretId, computer: ids.ComputerId,
         },
         .detach => |d| return d.secret == secret and d.computer == computer,
         .secret => |id| return id == secret,
-        .computer, .fork, .network_mode, .host, .read, .checkpoint_being_made, .restore, .link, .port => return false,
+        .computer, .fork, .network_mode, .host, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => return false,
     }
 }
 
@@ -620,15 +643,15 @@ fn races(a: Touch, b: Touch) bool {
     switch (a) {
         .host => |x| switch (b) {
             .host => |y| return x.computer == y.computer and x.host.eql(y.host),
-            .computer, .fork, .network_mode, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port => return false,
+            .computer, .fork, .network_mode, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => return false,
         },
         .read => |x| switch (b) {
             .read => |y| return x.computer == y.computer and x.host.eql(y.host),
-            .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port => return false,
+            .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => return false,
         },
         .network_mode => |x| switch (b) {
             .network_mode => |y| return x == y,
-            .computer, .fork, .host, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port => return false,
+            .computer, .fork, .host, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => return false,
         },
         .attach => |x| return attachmentRaces(b, x.secret, x.computer, x.env_var),
         .detach => |x| return attachmentRaces(b, x.secret, x.computer, null),
@@ -636,15 +659,23 @@ fn races(a: Touch, b: Touch) bool {
             .secret => |y| return x == y,
             .attach => |y| return y.secret == x,
             .detach => |y| return y.secret == x,
-            .computer, .fork, .network_mode, .host, .read, .checkpoint_being_made, .restore, .link, .port => return false,
+            .computer, .fork, .network_mode, .host, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => return false,
         },
         .checkpoint_being_made => |x| switch (b) {
             .checkpoint_being_made => |y| return x.checkpoint == y.checkpoint,
-            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .restore, .link, .port => return false,
+            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .restore, .link, .port, .rules, .answer => return false,
         },
         .port => |x| switch (b) {
             .port => |y| return x.port == y.port,
-            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link => return false,
+            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .rules, .answer => return false,
+        },
+        .rules => |x| switch (b) {
+            .rules => |y| return x.computer == y.computer and sameRuleTarget(x.edit, y.edit),
+            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .answer => return false,
+        },
+        .answer => |x| switch (b) {
+            .answer => |y| return x.computer == y.computer and std.mem.eql(u8, x.fingerprint, y.fingerprint),
+            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules => return false,
         },
         .computer, .fork, .restore, .link => return false,
     }
@@ -720,7 +751,7 @@ fn checkOperations(state: *const State) InvariantError!void {
                         .host => |h| if (h.allows and h.computer == w.change.computer) {
                             allows += 1;
                         },
-                        .computer, .fork, .network_mode, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port => {},
+                        .computer, .fork, .network_mode, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => {},
                     }
                 }
                 if (c.hosts.len + allows > limits.allowed_hosts_per_computer) return error.OperationCannotFinish;
@@ -737,7 +768,7 @@ fn checkOperations(state: *const State) InvariantError!void {
                         .read => |r| if (r.reads and r.computer == w.change.computer) {
                             reads += 1;
                         },
-                        .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port => {},
+                        .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => {},
                     }
                 }
                 if (c.read_hosts.len + reads > limits.read_hosts_per_computer) return error.OperationCannotFinish;
@@ -754,6 +785,32 @@ fn checkOperations(state: *const State) InvariantError!void {
             .detach_secret => |w| if (state_mod.indexOfAttachment(state, w.change.secret, w.change.computer) != null) return error.OperationCannotFinish,
             .restore => |w| try checkpointUsable(state, w.checkpoint),
             .fork => |*w| try checkpointUsable(state, w.checkpoint),
+            .change_rules => |*w| {
+                const present = ruleListed(state, w.change.computer, &w.change.edit);
+                switch (w.change.edit) {
+                    // A narrowing is in force from its call on, a widening once it is done.
+                    .add => |*r| {
+                        if (present != w.narrowing) return error.OperationCannotFinish;
+                        if (!w.narrowing) try ruleAddHasRoom(state, operations, w.change.computer);
+                        if (present) {
+                            if (!sameRuleRow(state, w.change.computer, r)) return error.OperationCannotFinish;
+                        }
+                    },
+                    .remove => if (present == w.narrowing) return error.OperationCannotFinish,
+                    // Off is in force from its call on, and on once it is done.
+                    .ask_unlisted => if ((try computerOf(state, w.change.computer)).ask_unlisted) return error.OperationCannotFinish,
+                }
+            },
+            // An answer on its way stands on a line that waits for it.
+            // The helper may spend the yes before the engine hears the answer reached it, so
+            // the line may be closed, or a newer one opened for the same request. While it is
+            // open under its number, it is answered.
+            .answer_ask => |*w| if (askLine(state, w.computer, &w.fingerprint)) |line| {
+                if (line.line == w.line) switch (line.status) {
+                    .answered => {},
+                    .held, .not_answered => return error.OperationCannotFinish,
+                };
+            },
             .setup, .control, .set_mode, .delete_secret, .create_checkpoint => {},
             .open_link, .bind_callback, .open_port, .close_port => {},
         }
@@ -788,7 +845,7 @@ fn checkPortStates(state: *const State) InvariantError!void {
                     closing += 1;
                 },
                 .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
-                .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link => {},
+                .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .change_rules, .answer_ask => {},
             }
         }
         const as_it_is = switch (p.state) {
@@ -814,6 +871,13 @@ fn checkEpochs(state: *const State) InvariantError!void {
             .detach_secret => |w| .{ w.change.computer, w.epoch },
             .control => |w| {
                 if (w.helper_gen > (try computerOf(state, w.computer)).helper_gen) return error.EpochAhead;
+                continue;
+            },
+            .change_rules => |*w| .{ w.change.computer, w.epoch },
+            // An answer carries the rule version it was given under: the one of the rule it
+            // adds, or the computer's own when it adds none, which may be 0.
+            .answer_ask => |*w| {
+                if (w.version > (try computerOf(state, w.computer)).policy_epoch) return error.EpochAhead;
                 continue;
             },
             .setup, .fork, .restore, .delete_secret, .create_checkpoint => continue,
@@ -913,7 +977,130 @@ fn checkHolders(state: *const State) InvariantError!void {
         .attach_secret => |*w| if (!holdsNothing(state, w.change.computer) and !holderListed(state, w.change.secret, w.change.computer)) return error.HolderMissing,
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret => {},
         .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .change_rules, .answer_ask => {},
     };
+}
+
+/// One id names one rule of a computer, and a computer holds no more rules than its share.
+fn checkRules(computers: []const api.ComputerRow, rules: []const api.RuleRow) InvariantError!void {
+    for (computers) |*c| {
+        var count_here: usize = 0;
+        for (rules) |*r| {
+            if (r.computer == c.id) count_here += 1;
+        }
+        if (count_here > limits.rules_per_computer) return error.RuleNotUnique;
+    }
+    for (rules, 0..) |*r, i| {
+        for (rules[0..i]) |*earlier| {
+            if (earlier.computer == r.computer and earlier.rule.id.eql(&r.rule.id)) return error.RuleNotUnique;
+        }
+    }
+}
+
+/// One line per request of a computer, each numbered once below `next` when the state's
+/// counter is known, and none newer than its computer's ask.
+fn checkAskLines(computers: []const api.ComputerRow, lines: []const api.AskLineRow, next: ?u32) InvariantError!void {
+    for (lines, 0..) |*l, i| {
+        if (l.line == 0) return error.AskLineWrong;
+        if (next) |n| {
+            if (l.line >= n) return error.AskLineWrong;
+        }
+        for (lines[0..i]) |*earlier| {
+            if (earlier.line == l.line) return error.AskLineWrong;
+            if (earlier.computer == l.computer and std.mem.eql(u8, &earlier.fingerprint, &l.fingerprint)) return error.AskLineWrong;
+        }
+        for (computers) |*c| {
+            if (c.id == l.computer and l.revision > c.ask_revision) return error.AskLineWrong;
+        }
+    }
+}
+
+/// Each line of an ask has its times at the same index, none from the future, and no computer
+/// holds more lines than its share.
+fn checkAskTimes(state: *const State) InvariantError!void {
+    if (state.ask_times.len != state.ask_lines.len) return error.AskLineWrong;
+    for (state.ask_lines.constSlice(), state.ask_times.constSlice()) |*l, *t| {
+        if (t.computer != l.computer or t.line != l.line) return error.AskLineWrong;
+        if (t.first_ns > t.last_ns or t.last_ns > state.awake_ns) return error.AskLineWrong;
+    }
+    for (state.computers.constSlice()) |*c| {
+        var n: usize = 0;
+        for (state.ask_lines.constSlice()) |*l| {
+            if (l.computer == c.id) n += 1;
+        }
+        if (n > limits.ask_lines_per_computer) return error.AskLineWrong;
+    }
+}
+
+/// Whether two rule changes of one computer change the same rule, or both asking on unlisted
+/// hosts.
+fn sameRuleTarget(a: *const api.RuleEdit, b: *const api.RuleEdit) bool {
+    const a_id: ?*const api.RuleId = switch (a.*) {
+        .add => |*r| &r.id,
+        .remove => |*id| id,
+        .ask_unlisted => null,
+    };
+    const b_id: ?*const api.RuleId = switch (b.*) {
+        .add => |*r| &r.id,
+        .remove => |*id| id,
+        .ask_unlisted => null,
+    };
+    if (a_id) |x| {
+        if (b_id) |y| return x.eql(y);
+        return false;
+    }
+    return b_id == null;
+}
+
+fn ruleOf(state: *const State, computer: ids.ComputerId, id: *const api.RuleId) ?*const api.Rule {
+    for (state.rules.constSlice()) |*r| {
+        if (r.computer == computer and r.rule.id.eql(id)) return &r.rule;
+    }
+    return null;
+}
+
+/// Whether the rule a change names is in the computer's table.
+fn ruleListed(state: *const State, computer: ids.ComputerId, edit: *const api.RuleEdit) bool {
+    return switch (edit.*) {
+        .add => |*r| ruleOf(state, computer, &r.id) != null,
+        .remove => |*id| ruleOf(state, computer, id) != null,
+        .ask_unlisted => false,
+    };
+}
+
+fn sameRuleRow(state: *const State, computer: ids.ComputerId, rule: *const api.Rule) bool {
+    const r = ruleOf(state, computer, &rule.id) orelse return false;
+    return r.action == rule.action and r.host.eql(&rule.host) and r.method.eql(&rule.method) and
+        r.path.eql(&rule.path) and r.reason.eql(&rule.reason);
+}
+
+/// Every rule being added has its room, in the computer's share and in the table.
+fn ruleAddHasRoom(state: *const State, operations: []const Operation, computer: ids.ComputerId) InvariantError!void {
+    var here: usize = 0;
+    var all: usize = 0;
+    for (operations) |*op| switch (op.work) {
+        .change_rules => |*w| if (!w.narrowing) switch (w.change.edit) {
+            .add => {
+                all += 1;
+                if (w.change.computer == computer) here += 1;
+            },
+            .remove, .ask_unlisted => {},
+        },
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .answer_ask => {},
+    };
+    var count_here: usize = 0;
+    for (state.rules.constSlice()) |*r| {
+        if (r.computer == computer) count_here += 1;
+    }
+    if (count_here + here > limits.rules_per_computer or state.rules.len + all > limits.rules) return error.OperationCannotFinish;
+}
+
+fn askLine(state: *const State, computer: ids.ComputerId, fingerprint: *const [32]u8) ?*const api.AskLineRow {
+    for (state.ask_lines.constSlice()) |*l| {
+        if (l.computer == computer and std.mem.eql(u8, &l.fingerprint, fingerprint)) return l;
+    }
+    return null;
 }
 
 fn checkDigests(state: *const State) InvariantError!void {
@@ -963,6 +1150,9 @@ pub fn checkState(state: *const State) InvariantError!void {
     try checkDigests(state);
     try checkMarks(state);
     try checkHolders(state);
+    try checkRules(state.computers.constSlice(), state.rules.constSlice());
+    try checkAskLines(state.computers.constSlice(), state.ask_lines.constSlice(), state.next_ask_line);
+    try checkAskTimes(state);
     try checkClocks(state);
     try checkRing(&state.ring);
 }
@@ -988,6 +1178,7 @@ fn passed(result: InvariantError!void) bool {
         error.PortStateMismatch, error.RingDamaged, error.FromTheFuture, error.WentBackwards => return false,
         error.ParentCheckpointWrong, error.CheckpointUnusable => return false,
         error.EpochAhead, error.RunOutlived, error.DigestMismatch, error.MarkMismatch, error.HolderMissing => return false,
+        error.RuleNotUnique, error.AskLineWrong => return false,
     };
     return true;
 }
@@ -1006,6 +1197,7 @@ fn shownHeld(c: *const api.ComputerRow, kind: api.OperationKind) bool {
         .create_checkpoint => return moves.observedAndSettled(c.state),
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => return false,
         .open_link, .open_port, .close_port => return false,
+        .change_rules, .answer_ask => return false,
     };
     return c.state == during;
 }
@@ -1018,6 +1210,8 @@ pub fn checkProjection(view: *const Projection) InvariantError!void {
     try checkSecrets(view.secrets.constSlice());
     try checkAttachments(view.attachments.constSlice());
     try checkPorts(view.ports.constSlice());
+    try checkRules(view.computers.constSlice(), view.rules.constSlice());
+    try checkAskLines(view.computers.constSlice(), view.ask_lines.constSlice(), null);
     for (view.computers.constSlice()) |*c| {
         var holder: ?*const api.OperationRow = null;
         for (view.operations.constSlice()) |*op| {
@@ -1130,6 +1324,10 @@ pub const Planted = enum {
     exit_kept_of_a_computer_not_held,
     restore_of_its_own_save_being_taken,
     two_operations_with_one_effect,
+    rule_listed_twice,
+    ask_line_never_numbered,
+    two_ask_lines_of_one_request,
+    rule_widening_already_in_force,
 };
 
 /// The failure each planted violation is caught as.
@@ -1164,6 +1362,9 @@ pub fn caughtAs(fault: Planted) InvariantError {
         .computer_without_its_mark => error.MarkMismatch,
         .attachment_with_no_holder => error.HolderMissing,
         .exit_kept_of_a_computer_not_held => error.ComputerHeldWrongly,
+        .rule_listed_twice => error.RuleNotUnique,
+        .ask_line_never_numbered, .two_ask_lines_of_one_request => error.AskLineWrong,
+        .rule_widening_already_in_force => error.OperationCannotFinish,
     };
 }
 
@@ -1338,6 +1539,33 @@ pub fn fixture(state: *State) void {
     // The secret attached to the base computer, and the one being attached to the stopped one.
     state.holders.appendAssumeCapacity(.{ .secret = github, .computer = base });
     state.holders.appendAssumeCapacity(.{ .secret = npm, .computer = stopped });
+    // A rule that denies on the base computer, and one line of its ask held.
+    state.rules.appendAssumeCapacity(.{ .computer = base, .rule = .{
+        .id = fixtureText(api.RuleId, "no-ads"),
+        .action = .deny,
+        .host = fixtureText(api.Host, "ads.example"),
+        .method = .{},
+        .path = .{},
+        .reason = fixtureText(api.RuleReason, "no ads"),
+    } });
+    state.computers.items[0].ask_revision = 1;
+    state.next_ask_line = 2;
+    state.ask_lines.appendAssumeCapacity(.{
+        .computer = base,
+        .fingerprint = @splat(7),
+        .line = 1,
+        .host = fixtureText(api.Host, "unlisted.example"),
+        .port = 0,
+        .method = fixtureText(api.RuleMethod, "GET"),
+        .path = fixtureText(api.RulePath, "/"),
+        .body_sha256 = null,
+        .rule_version = 3,
+        .status = .held,
+        .answer = null,
+        .copies = 1,
+        .revision = 1,
+    });
+    state.ask_times.appendAssumeCapacity(.{ .computer = base, .line = 1, .first_ns = 0, .last_ns = 0, .shown = true });
     fixtureEvent(&state.ring, 1, 1);
     fixtureEvent(&state.ring, 2, 2);
 }
@@ -1467,6 +1695,36 @@ pub fn plant(state: *State, fault: Planted) void {
         .attachment_with_no_holder => state.holders.orderedRemove(0),
         .exit_kept_of_a_computer_not_held => state.computer_marks.items[0].helper_exited = true,
         .two_operations_with_one_effect => operations[1].effect = operations[0].effect,
+        .rule_listed_twice => state.rules.appendAssumeCapacity(state.rules.items[0]),
+        .ask_line_never_numbered => state.next_ask_line = state.ask_lines.items[0].line,
+        .two_ask_lines_of_one_request => {
+            var copy = state.ask_lines.items[0];
+            copy.line = state.next_ask_line;
+            state.next_ask_line += 1;
+            state.ask_lines.appendAssumeCapacity(copy);
+            var times = state.ask_times.items[0];
+            times.line = copy.line;
+            state.ask_times.appendAssumeCapacity(times);
+        },
+        // An allow rule being added to the stopped computer is in its table before the helper
+        // applied it.
+        .rule_widening_already_in_force => {
+            state.operations.appendAssumeCapacity(.{
+                .id = ids.make(ids.OperationId, 5),
+                .effect = ids.make(ids.EffectId, 5),
+                .work = .{ .change_rules = .{ .change = .{ .computer = computers[2].id, .edit = .{ .add = .{
+                    .id = fixtureText(api.RuleId, "docs"),
+                    .action = .allow,
+                    .host = fixtureText(api.Host, "docs.example"),
+                    .method = .{},
+                    .path = .{},
+                    .reason = .{},
+                } } }, .epoch = computers[2].policy_epoch, .narrowing = false } },
+            });
+            state.next.operation = 6;
+            state.next.effect = 6;
+            state.rules.appendAssumeCapacity(.{ .computer = computers[2].id, .rule = state.operations.items[4].work.change_rules.change.edit.add });
+        },
     }
 }
 

@@ -94,7 +94,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
                 mutation_count += 1;
             }
         }
-        if (mutation_count != 22) @compileError("expected 22 MutationCall variants; update contract matrix");
+        if (mutation_count != 27) @compileError("expected 27 MutationCall variants; update contract matrix");
 
         // Every ReadCall group + action is enumerated and classified.
         var read_count: usize = 0;
@@ -106,11 +106,11 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
                 read_count += 1;
             }
         }
-        if (read_count != 18) @compileError("expected 18 ReadCall variants; update contract matrix");
+        if (read_count != 20) @compileError("expected 20 ReadCall variants; update contract matrix");
 
         // Every core.Effect variant is explicitly handled with no wildcard fallback.
         const e_info = @typeInfo(core.Effect).@"union";
-        if (e_info.field_names.len != 20) @compileError("expected 20 core.Effect variants; update contract matrix");
+        if (e_info.field_names.len != 22) @compileError("expected 22 core.Effect variants; update contract matrix");
 
         // Every PortKind and NetworkMode variant is accounted for.
         if (@typeInfo(api.PortKind).@"enum".field_names.len != 2) @compileError("PortKind changed; update contract matrix");
@@ -122,12 +122,12 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
     var helper_count: usize = 0;
     inline for (std.enums.values(EffectTag)) |tag| {
         switch (tag) {
-            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => local_count += 1,
-            .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer, .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port => helper_count += 1,
+            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .attach_secret, .detach_secret, .delete_secret => local_count += 1,
+            .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer, .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port, .answer_ask => helper_count += 1,
         }
     }
-    try testing.expectEqual(@as(usize, 8), local_count);
-    try testing.expectEqual(@as(usize, 12), helper_count);
+    try testing.expectEqual(@as(usize, 9), local_count);
+    try testing.expectEqual(@as(usize, 13), helper_count);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -309,6 +309,10 @@ const HelperModel = struct {
                 if (slotOf(&m.ports, k.port_id)) |i| m.ports[i] = 0;
                 return ok;
             },
+            // As a helper's held-request table, which keeps its own lock: an answer to a request
+            // it does not hold is kept for the same request sent again, and nothing held is told
+            // again.
+            .answer, .ask_again => return ok,
             else => {},
         }
         switch (m.phase) {
@@ -320,7 +324,7 @@ const HelperModel = struct {
             .waiting, .holding, .booted, .paused => {},
         }
         return switch (cmd.*) {
-            .ping, .open_port, .close_port => unreachable,
+            .ping, .open_port, .close_port, .answer, .ask_again => unreachable,
             .register_launch => blk: {
                 m.launches += 1;
                 break :blk ok;
@@ -494,6 +498,17 @@ const ContractFakeHelper = struct {
     }
 };
 
+fn denyRule(id: []const u8, host: []const u8) !api.Rule {
+    return .{
+        .id = try api.RuleId.init(id),
+        .action = .deny,
+        .host = try api.Host.init(host),
+        .method = .{},
+        .path = .{},
+        .reason = try api.RuleReason.init("no ads"),
+    };
+}
+
 fn runDriverOutcome(d: Driver, sink: *Sink, id_counter: *u64, effect: core.Effect) !Outcome {
     id_counter.* += 1;
     const row: EffectRow = .{
@@ -653,6 +668,39 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
         const unread_lease = try lease_mod.read(dir);
         try testing.expectEqual(@as(u64, 10), unread_lease.policy.epoch);
         try testing.expect(!unread_lease.policy.read_hosts.contains("api.anthropic.com"));
+    }
+
+    // 4. Rules and asking on unlisted hosts: both drivers apply them, the helper's lease carries
+    // each in the whole policy, and an answer reaches the helper with the version it was given
+    // at. The engine's state here holds neither, so each lease is read after its own change.
+    {
+        var dir_buf: sys.PathBuf = undefined;
+        const dir = try computerDir(&dir_buf, tmp.path(), 1);
+        const add_eff: core.Effect = .{ .change_rules = .{ .change = .{ .computer = @fromBackingInt(1), .edit = .{ .add = try denyRule("no-ads", "ads.example") } }, .epoch = 11, .narrowing = true } };
+        try assertDriverParity(
+            try runDriverOutcome(mock_drv, mock_sink, &mock_id, add_eff),
+            try runDriverOutcome(helper_drv, helper_sink, &helper_id, add_eff),
+            false,
+        );
+        const rule_lease = try lease_mod.read(dir);
+        try testing.expectEqual(@as(u64, 11), rule_lease.policy.epoch);
+        try testing.expectEqual(@as(usize, 1), rule_lease.policy.rules.slice().len);
+        try testing.expectEqualStrings("ads.example", rule_lease.policy.rules.slice()[0].host());
+        const ask_eff: core.Effect = .{ .change_rules = .{ .change = .{ .computer = @fromBackingInt(1), .edit = .{ .ask_unlisted = true } }, .epoch = 12 } };
+        try assertDriverParity(
+            try runDriverOutcome(mock_drv, mock_sink, &mock_id, ask_eff),
+            try runDriverOutcome(helper_drv, helper_sink, &helper_id, ask_eff),
+            false,
+        );
+        const ask_lease = try lease_mod.read(dir);
+        try testing.expectEqual(@as(u64, 12), ask_lease.policy.epoch);
+        try testing.expect(ask_lease.policy.ask_unlisted);
+        const answer_eff: core.Effect = .{ .answer_ask = .{ .computer = @fromBackingInt(1), .fingerprint = @splat(7), .line = 1, .action = .allow_once, .version = 12 } };
+        try assertDriverParity(
+            try runDriverOutcome(mock_drv, mock_sink, &mock_id, answer_eff),
+            try runDriverOutcome(helper_drv, helper_sink, &helper_id, answer_eff),
+            false,
+        );
     }
 
     // B13 fixed: link-driven `open_port(.oneshot_callback)` (via a `bind_callback` operation in

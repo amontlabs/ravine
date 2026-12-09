@@ -27,6 +27,11 @@ public enum RavineEventKind: String, Codable, Sendable, CaseIterable {
     case operationStarted = "operation_started"
     case operationFinished = "operation_finished"
     case computerEpochs = "computer_epochs"
+    case ruleAdded = "rule_added"
+    case ruleRemoved = "rule_removed"
+    case askUnlisted = "ask_unlisted"
+    case askLine = "ask_line"
+    case askLineClosed = "ask_line_closed"
 }
 
 /// What happened: every change of the state a client sees is one of these.
@@ -62,6 +67,15 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
     /// The computer's helper generation, the number of the last policy asked for and the number
     /// of the last one its helper confirmed.
     case computerEpochs(computer: UInt64, helperGen: UInt32, policyEpoch: UInt64, ackedEpoch: UInt64)
+    /// A rule of the computer is in force from now on.
+    case ruleAdded(RuleRow)
+    case ruleRemoved(computer: UInt64, id: String)
+    /// Whether the limited computer holds requests to hosts it does not list for your answer.
+    case askUnlisted(computer: UInt64, on: Bool)
+    /// A line of the computer's ask was raised or changed, whole.
+    case askLine(AskLineRow)
+    /// A line of the computer's ask closed: its yes was spent, or it was refused.
+    case askLineClosed(AskLineRef)
 
     public struct CallRefused: Hashable, Sendable, Decodable {
         public let session: UInt64
@@ -156,6 +170,11 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
         case .operationStarted: .operationStarted
         case .operationFinished: .operationFinished
         case .computerEpochs: .computerEpochs
+        case .ruleAdded: .ruleAdded
+        case .ruleRemoved: .ruleRemoved
+        case .askUnlisted: .askUnlisted
+        case .askLine: .askLine
+        case .askLineClosed: .askLineClosed
         }
     }
 
@@ -175,6 +194,8 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
     private struct PortClosed: Decodable { let port: UInt64; let computer: UInt64 }
     private struct OperationFinished: Decodable { let op: UInt64; let outcome: OperationOutcome; let computer: UInt64? }
     private struct ComputerEpochs: Decodable { let computer: UInt64; let helperGen: UInt32; let policyEpoch: UInt64; let ackedEpoch: UInt64 }
+    private struct RuleRef: Decodable { let computer: UInt64; let id: String }
+    private struct AskUnlisted: Decodable { let computer: UInt64; let on: Bool }
 
     /// `{"kind":"<case>","data":{...}}`.
     public init(from decoder: any Decoder) throws {
@@ -240,6 +261,15 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
         case .computerEpochs:
             let d = try data(ComputerEpochs.self)
             self = .computerEpochs(computer: d.computer, helperGen: d.helperGen, policyEpoch: d.policyEpoch, ackedEpoch: d.ackedEpoch)
+        case .ruleAdded: self = .ruleAdded(try data(RuleRow.self))
+        case .ruleRemoved:
+            let d = try data(RuleRef.self)
+            self = .ruleRemoved(computer: d.computer, id: d.id)
+        case .askUnlisted:
+            let d = try data(AskUnlisted.self)
+            self = .askUnlisted(computer: d.computer, on: d.on)
+        case .askLine: self = .askLine(try data(AskLineRow.self))
+        case .askLineClosed: self = .askLineClosed(try data(AskLineRef.self))
         }
     }
 }
@@ -300,7 +330,7 @@ public enum FollowResult: Hashable, Sendable {
         let events: [EventRecord]
     }
 
-    /// `{"v":4,"events":[...]}`.
+    /// `{"v":5,"events":[...]}`.
     static func decodeEvents(_ data: Data) throws(RavineError) -> [EventRecord] {
         try RavineJSON.decode(Events.self, from: data).events
     }

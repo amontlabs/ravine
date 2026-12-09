@@ -28,7 +28,10 @@ window.RAVINE_COPY = Object.freeze({
     "approve": "Opening link in browser",
     "deny": "Denying link",
     "openPort": "Opening port",
-    "closePort": "Closing port"
+    "closePort": "Closing port",
+    "askUnlisted": "Changing asking",
+    "answerAsk": "Answering",
+    "dismissAsk": "Setting aside"
   },
   "stateWords": {
     "running": "Running",
@@ -57,6 +60,27 @@ window.RAVINE_COPY = Object.freeze({
     "attachAllow": "Allow",
     "attachAllowWhy": "Limited mode refuses every host not on the list.",
     "attachClosed": "The network is closed, so the secret reaches no host until you change the mode."
+  },
+  "asks": {
+    "toggle": "Ask on unlisted hosts",
+    "toggleWhy": "A request to a host not on the list waits for your answer instead of being refused.",
+    "toggleLimitedOnly": "Only in limited mode: open reaches every host and closed reaches none.",
+    "title": "Held for your answer",
+    "held": "waiting",
+    "notAnswered": "ended unanswered: allow it, and the same request passes when sent again",
+    "answered": "answer sent",
+    "connection": "connection",
+    "allowOnce": "Allow once",
+    "allowOnceWhy": "Lets this request through, once.",
+    "allowAndAdd": "Allow & add",
+    "allowAndAddWhy": "Lets it through and adds the host to the list.",
+    "deny": "Deny",
+    "denyWhy": "Refuses this request.",
+    "alwaysDeny": "Always deny",
+    "alwaysDenyWhy": "Refuses it and every later request to the host.",
+    "expired": "The ask changed since you read it: read it again and answer.",
+    "dismiss": "Set aside",
+    "dismissWhy": "Closes this line. The same request sent again asks again."
   },
   "portKinds": {
     "forward": "forward",

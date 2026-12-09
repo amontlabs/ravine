@@ -26,6 +26,15 @@ public enum UserAction: Sendable {
     case denyLink(link: UInt64)
     case openPort(computer: UInt64, guestPort: UInt16, kind: PortKind)
     case closePort(port: UInt64)
+    /// Turns on or off, for the computer in limited mode, holding a request to a host it does
+    /// not list for your answer rather than refusing it at once.
+    case setAskUnlisted(computer: UInt64, on: Bool)
+    /// Answers a line of the computer's open ask, as it was at `revision`: the engine refuses an
+    /// answer given to an ask that changed since.
+    case answerAsk(computer: UInt64, fingerprint: String, line: UInt32, action: AskAction, revision: UInt64)
+    /// Sets aside a line of the computer's ask whose request ended unanswered, or whose answer
+    /// was never confirmed spent: it closes, and the same request sent again opens a new line.
+    case dismissAsk(computer: UInt64, fingerprint: String, line: UInt32)
 
     /// Which action it is, without any value it carries.
     public enum Kind: String, Hashable, Sendable, CaseIterable {
@@ -34,6 +43,7 @@ public enum UserAction: Sendable {
         case addSecret, attachSecret, detachSecret, deleteSecret
         case createCheckpoint, restoreCheckpoint, fork
         case approveLink, denyLink, openPort, closePort
+        case setAskUnlisted, answerAsk, dismissAsk
     }
 
     public var kind: Kind {
@@ -60,6 +70,9 @@ public enum UserAction: Sendable {
         case .denyLink: .denyLink
         case .openPort: .openPort
         case .closePort: .closePort
+        case .setAskUnlisted: .setAskUnlisted
+        case .answerAsk: .answerAsk
+        case .dismissAsk: .dismissAsk
         }
     }
 
@@ -84,7 +97,7 @@ public enum UserAction: Sendable {
         case .createCheckpoint(_, let name): .createCheckpoint(name: name)
         case .restoreCheckpoint(_, let checkpoint): .restoreCheckpoint(checkpoint: checkpoint)
         case .start, .stop, .pause, .resume, .drop: .lifecycle(kind)
-        case .approveLink, .denyLink: nil
+        case .approveLink, .denyLink, .setAskUnlisted, .answerAsk, .dismissAsk: nil
         }
     }
 
@@ -114,6 +127,10 @@ public enum UserAction: Sendable {
             .newPort(computer: c, guestPort: port)
         case .closePort(let p):
             .port(p)
+        case .setAskUnlisted(let c, _):
+            .askUnlisted(computer: c)
+        case .answerAsk(let c, _, let line, _, _), .dismissAsk(let c, _, let line):
+            .askLine(computer: c, line: line)
         }
     }
 
@@ -142,6 +159,11 @@ public enum UserAction: Sendable {
         case .denyLink(let l): try client.linksDeny(link: l)
         case .openPort(let c, let port, let kind): try client.portsOpen(computer: c, guestPort: port, kind: kind)
         case .closePort(let p): try client.portsClose(port: p)
+        case .setAskUnlisted(let c, let on): try client.networkAskUnlisted(computer: c, on: on)
+        case .answerAsk(let c, let fingerprint, let line, let action, let revision):
+            try client.networkAnswerAsk(computer: c, fingerprint: fingerprint, line: line, action: action, revision: revision)
+        case .dismissAsk(let c, let fingerprint, let line):
+            try client.networkDismissAsk(computer: c, fingerprint: fingerprint, line: line)
         }
     }
 
@@ -166,8 +188,32 @@ public enum UserAction: Sendable {
         case .setUpComputer, .addSecret:
             false
         case .start, .stop, .pause, .resume, .drop, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
-             .attachSecret, .detachSecret, .deleteSecret, .createCheckpoint, .restoreCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort:
+             .attachSecret, .detachSecret, .deleteSecret, .createCheckpoint, .restoreCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort,
+             .setAskUnlisted, .answerAsk, .dismissAsk:
             true
+        }
+    }
+}
+
+extension RuleAction {
+    /// What a rule does, as a sentence says it: "a rule that allows pypi.org".
+    public var verb: String {
+        switch self {
+        case .allow: "allows"
+        case .hold: "holds for your answer"
+        case .deny: "denies"
+        }
+    }
+}
+
+extension AskAction {
+    /// The answer as its button says it.
+    public var title: String {
+        switch self {
+        case .allowOnce: "Allow once"
+        case .allowAndAdd: "Allow & add"
+        case .deny: "Deny"
+        case .alwaysDeny: "Always deny"
         }
     }
 }
@@ -180,7 +226,7 @@ extension UserAction.Kind {
             true
         case .setUpComputer, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
              .addSecret, .attachSecret,
-             .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort:
+             .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort, .setAskUnlisted, .answerAsk, .dismissAsk:
             false
         }
     }
@@ -194,7 +240,7 @@ extension UserAction.Kind {
         case .drop, .deleteSecret: "This cannot be undone."
         case .setUpComputer, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
              .addSecret, .attachSecret,
-             .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort:
+             .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort, .setAskUnlisted, .answerAsk, .dismissAsk:
             nil
         }
     }
@@ -224,6 +270,9 @@ extension UserAction.Kind {
         case .denyLink: "Deny link"
         case .openPort: "Open port"
         case .closePort: "Close port"
+        case .setAskUnlisted: "Ask on unlisted hosts"
+        case .answerAsk: "Answer ask"
+        case .dismissAsk: "Set aside"
         }
     }
 
@@ -252,6 +301,9 @@ extension UserAction.Kind {
         case .denyLink: "Denying link"
         case .openPort: "Opening port"
         case .closePort: "Closing port"
+        case .setAskUnlisted: "Changing asking on unlisted hosts"
+        case .answerAsk: "Answering"
+        case .dismissAsk: "Setting aside"
         }
     }
 }

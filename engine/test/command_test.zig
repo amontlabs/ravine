@@ -155,7 +155,7 @@ fn runProgramWith(args: []const []const u8, how: Stdin) !Ran {
     return .{ .code = code, .out = out, .err = err };
 }
 
-/// The lines of `text`, each one JSON object of valid UTF-8 with the form's `"v":4`.
+/// The lines of `text`, each one JSON object of valid UTF-8 with the form's `"v":5`.
 fn jsonLines(arena: std.mem.Allocator, text: []const u8) ![]ObjectMap {
     return jsonLinesOf(arena, text, io.json.form_version);
 }
@@ -636,6 +636,27 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     // A host the engine's validation refuses whatever its state: refused by name, never sent.
     try refusedUnsent(&live, "network", "revoke_host", &.{ m, "localhost" }, "localhost", .invalid_host);
     try refusedUnsent(&live, "network", "allow_host", &.{ m, "192.168.1.10" }, "192.168.1.10", .invalid_host);
+
+    // rules and asks
+    try testing.expectEqualStrings("op", str(try live.one("network", "add-rule", &.{ m, "no-ads", "deny", "ads.example", "--reason", "no ads" }), "kind"));
+    try support.waitIdle(d);
+    const rules = try live.one("network", "list-rules", &.{m});
+    try testing.expect(!rules.get("ask_unlisted").?.bool);
+    const rule = rules.get("rows").?.array.items[0].object;
+    try testing.expectEqualStrings("no-ads", str(rule, "id"));
+    try testing.expectEqualStrings("deny", str(rule, "action"));
+    try testing.expectEqualStrings("no ads", str(rule, "reason"));
+    try expectHolds(try live.text("network", "list-rules", &.{m}), "rows (1)");
+    // `ask-` names the rules answers add: refused by name, never sent.
+    try live.refused("network", "add-rule", &.{ m, "ask-1", "allow", "pypi.org" }, .invalid_input);
+    _ = try live.one("network", "remove-rule", &.{ m, "no-ads" });
+    try support.waitIdle(d);
+    _ = try live.one("network", "ask-unlisted", &.{ m, "on" });
+    try support.waitIdle(d);
+    try testing.expect((try live.one("network", "list-rules", &.{m})).get("ask_unlisted").?.bool);
+    const asks = try live.one("network", "list-asks", &.{m});
+    try testing.expectEqual(@as(usize, 0), asks.get("rows").?.array.items.len);
+    try live.refused("network", "answer-ask", &.{ m, "0000000000000000000000000000000000000000000000000000000000000000", "1", "allow_once", "0" }, .expired);
 
     // secrets, the value given on a descriptor
     const value = "tok_0123456789";
@@ -1307,7 +1328,7 @@ test "receipts export prints the bytes libravine_client hands the app" {
         const ran = try runIn(d, &.{ "receipts", "export", "2", "--format", "bundle", "--include-record", "--include-diffs", "--dest-path", cmd_dest, "--json" }, .{});
         defer ran.deinit();
         try ran.expectCode(0);
-        try expectHolds(ran.out, "{\"v\":4,\"kind\":\"written\",\"data\":\"");
+        try expectHolds(ran.out, "{\"v\":5,\"kind\":\"written\",\"data\":\"");
     }
     for ([_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" }) |file| {
         var a_buf: sys.PathBuf = undefined;
@@ -1425,7 +1446,7 @@ test "engine follow prints the whole state, each event, and a resync and the sta
     };
 
     // The whole state first, then the events of a change.
-    try lines.waitFor("{\"v\":4,\"kind\":\"state\",\"data\":{\"history\":", 10_000);
+    try lines.waitFor("{\"v\":5,\"kind\":\"state\",\"data\":{\"history\":", 10_000);
     {
         const ran = try runIn(d, &.{ "network", "allow_host", "1", "crates.io" }, .{});
         defer ran.deinit();
@@ -1437,7 +1458,7 @@ test "engine follow prints the whole state, each event, and a resync and the sta
     stopped = true;
     r = try support.Running.start(gpa, .{ .data = d, .driver = mock.driver() });
     stopped = false;
-    try lines.waitFor("{\"v\":4,\"kind\":\"resync\",\"data\":{\"history\":", 20_000);
+    try lines.waitFor("{\"v\":5,\"kind\":\"resync\",\"data\":{\"history\":", 20_000);
     const after_resync = std.mem.indexOf(u8, lines.got.items, "\"kind\":\"resync\"").?;
     try lines.waitForAfter(after_resync + 1, "\"kind\":\"state\"", 10_000);
     try testing.expect(std.mem.lastIndexOf(u8, lines.got.items, "\"kind\":\"state\"").? > after_resync);
@@ -1557,7 +1578,7 @@ test "a command line made from each action's schema reads, and one without a req
     // A group's schemas, and one action's.
     const group = try runArgs(&.{ "--schema", "network" }, .{});
     defer group.deinit();
-    try testing.expectEqual(@as(usize, 6), std.mem.count(u8, group.out, "\n"));
+    try testing.expectEqual(@as(usize, 13), std.mem.count(u8, group.out, "\n"));
 
     // A bundle needs --dest-path: the schema says it as the parser holds to it.
     const exported = try runArgs(&.{ "--schema", "receipts", "export" }, .{});
@@ -1671,11 +1692,11 @@ test "every value of the protocol the command prints holds to the schema --llms 
 
     // Lines that do not hold are caught: the check catches what it is for.
     for ([_][]const u8{
-        "{\"v\":4,\"version\":4,\"history\":\"00\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1}",
-        "{\"v\":4,\"version\":4,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"asleep\",\"computers_count\":1}",
-        "{\"v\":4,\"version\":4,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\"}",
+        "{\"v\":5,\"version\":5,\"history\":\"00\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1}",
+        "{\"v\":5,\"version\":5,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"asleep\",\"computers_count\":1}",
+        "{\"v\":5,\"version\":5,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\"}",
         "{\"v\":1,\"version\":2,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1}",
-        "{\"v\":4,\"version\":4,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1,\"extra\":0}",
+        "{\"v\":5,\"version\":5,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1,\"extra\":0}",
     }) |bad| {
         const schema = (try manifest.action("engine", "status")).get("output").?.object.get("line").?;
         const line = try std.json.parseFromSlice(Value, gpa, bad, .{});

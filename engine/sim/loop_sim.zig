@@ -288,6 +288,12 @@ const Action = union(enum) {
     /// A program inside `main` asks to open a URL that holds every value the world ever gave,
     /// whether a secret of this history holds it or not.
     link_requested_any,
+    /// A program inside `main` sends a request its helper holds for your answer; one time in
+    /// three to a path that holds the first secret's value as it is, and one in three
+    /// percent-encoded: the engine never takes those in.
+    held_request,
+    /// The helper of `main` spends the yes of the first line of its ask.
+    yes_spent,
     /// The process stops, and `engine/` is lost: moved aside, as a backup would keep it. The
     /// next start makes a new history.
     lose_engine,
@@ -940,7 +946,7 @@ pub const World = struct {
                         .secret => |added| if (w.adding) |i| {
                             if (w.proc) |p| w.holdValue(p.state(), i, added.secret);
                         },
-                        .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port => {},
+                        .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed => {},
                     },
                 },
             }
@@ -1032,7 +1038,7 @@ pub const World = struct {
                 .fork_computer => |e| if (w.made.contains(@backingInt(e.checkpoint))) w.chosen(row.id, fail_percent) else .{ .failed = .unknown_checkpoint },
                 .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => w.chosen(row.id, fail_percent),
                 .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret, .delete_secret => w.chosen(row.id, fail_percent),
-                .open_link, .open_port, .close_port => w.chosen(row.id, fail_percent),
+                .open_link, .open_port, .close_port, .change_rules, .answer_ask => w.chosen(row.id, fail_percent),
             };
             try p.fromDriver(.{ .driver = .{ .effect = row.id, .op = row.op, .outcome = outcome } }, Sink{ .w = w });
         }
@@ -1083,6 +1089,37 @@ pub const World = struct {
                     percentEncode(first, &out) catch return;
                 }
                 try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .helper_gen = helperGenOf(p.state(), main_id), .url = try api.Url.init(out.buffered()) } } }, Sink{ .w = w });
+            },
+            .held_request => {
+                const main_id = computerNamed(p.state(), "main") orelse return;
+                var path_buf: [256]u8 = undefined;
+                var out: std.Io.Writer = .fixed(&path_buf);
+                out.writeAll("/v1/") catch return;
+                if (secretValue(w, 0)) |first| switch (w.rng.random().uintLessThan(u8, 3)) {
+                    0 => out.writeAll(first) catch return,
+                    1 => percentEncode(first, &out) catch return,
+                    else => {},
+                };
+                try p.fromDriver(.{ .observation = .{ .held = .{
+                    .computer = main_id,
+                    .helper_gen = helperGenOf(p.state(), main_id),
+                    .fingerprint = @splat(@intCast(out.buffered().len % 3)),
+                    .host = text(api.Host, "pypi.org"),
+                    .port = 0,
+                    .method = text(api.RuleMethod, "POST"),
+                    .path = try api.RulePath.init(out.buffered()),
+                    .body_sha256 = null,
+                    .rule_version = 0,
+                } } }, Sink{ .w = w });
+            },
+            .yes_spent => {
+                const st = p.state();
+                const main_id = computerNamed(st, "main") orelse return;
+                for (st.ask_lines.constSlice()) |*l| {
+                    if (l.computer != main_id) continue;
+                    try p.fromDriver(.{ .observation = .{ .yes_spent = .{ .computer = main_id, .helper_gen = helperGenOf(st, main_id), .fingerprint = l.fingerprint, .line = l.line } } }, Sink{ .w = w });
+                    break;
+                }
             },
             .port_finished => for (p.state().ports.constSlice()) |*port| {
                 try p.fromDriver(.{ .observation = .{ .port_finished = .{ .port = port.id } } }, Sink{ .w = w });
@@ -1187,7 +1224,7 @@ pub const World = struct {
                 std.mem.swap(std.AutoHashMapUnmanaged(u64, void), &w.made, &w.made_aside);
                 w.stats.engines_put_back += 1;
             },
-            .register, .call, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any => {},
+            .register, .call, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .held_request, .yes_spent => {},
         }
         w.history = null;
         w.acked = 0;
@@ -1214,7 +1251,7 @@ pub const World = struct {
                 if (w.violation != null) return error.Stopped;
                 return;
             },
-            .register, .call, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any => {},
+            .register, .call, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .held_request, .yes_spent => {},
         }
         // A call is made once: after a stop it is sent again as it was, with the same number.
         var made: ?api.MutationCall = null;
@@ -1235,7 +1272,7 @@ pub const World = struct {
                     }
                     break :blk if (made) |c| w.call(p, c) else {};
                 },
-                .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .lose_engine, .put_back => w.act(p, action),
+                .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .held_request, .yes_spent, .lose_engine, .put_back => w.act(p, action),
             };
             done catch |err| {
                 if (stops and err == error.Crashed) {
@@ -1254,7 +1291,7 @@ pub const World = struct {
                             w.session = started.state().next.session - 1;
                             w.next_number = 1;
                         },
-                        .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .call, .drive, .wall, .save, .source_line, .link_requested_any, .lose_engine, .put_back => {},
+                        .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .call, .drive, .wall, .save, .source_line, .link_requested_any, .held_request, .yes_spent, .lose_engine, .put_back => {},
                     }
                     return;
                 }
@@ -1280,7 +1317,7 @@ pub const World = struct {
     fn stopsBeforeLines(w: *const World, action: Action) bool {
         return switch (action) {
             .call => w.session != null,
-            .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .link_requested_any => true,
+            .register, .drive, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .link_requested_any, .held_request, .yes_spent => true,
             // None is an input.
             .wall, .save, .source_line, .lose_engine, .put_back => false,
         };
@@ -1293,7 +1330,7 @@ pub const World = struct {
     fn repeatsAfterStop(action: Action) bool {
         return switch (action) {
             .call, .drive => true,
-            .register, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .lose_engine, .put_back => false,
+            .register, .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .tick, .wall, .save, .source_line, .link_requested_any, .held_request, .yes_spent, .lose_engine, .put_back => false,
         };
     }
 
@@ -1302,7 +1339,7 @@ pub const World = struct {
         w.stats.stops_before_lines += 1;
         switch (action) {
             .register => w.stats.stops_before_register += 1,
-            .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .link_requested_any => w.stats.stops_before_observation += 1,
+            .link_requested, .link_requested_escaped, .link_requested_plain, .link_requested_plain_second, .port_finished, .link_requested_any, .held_request, .yes_spent => w.stats.stops_before_observation += 1,
             .tick => w.stats.stops_before_expiry += @intFromBool(expiredLink(p)),
             .call, .drive, .wall, .save, .source_line, .lose_engine, .put_back => {},
         }
@@ -1345,7 +1382,7 @@ fn expiredLink(p: *const Runtime) bool {
                 .expired => return true,
                 .approved, .denied, .cancelled => {},
             },
-            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs => {},
+            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
         }
     }
     return false;
@@ -1963,6 +2000,11 @@ fn randomCall(w: *World) ?api.MutationCall {
             .revoke_host => if (r.boolean()) random.revokeHost(w) else script.revokeSecretHost(w),
             .read_host => if (r.boolean()) script.readHost(w) else script.readSecretHost(w),
             .unread_host => if (r.boolean()) random.unreadHost(w) else script.unreadSecretHost(w),
+            .add_rule => random.addRule(w),
+            .remove_rule => random.removeRule(w),
+            .ask_unlisted => random.askUnlisted(w),
+            .answer_ask => random.answerAsk(w),
+            .dismiss_ask => random.dismissAsk(w),
         },
         .secrets => switch (randomTag(api.SecretsMutation, r)) {
             .add => switch (r.uintLessThan(u8, 5)) {
@@ -2015,6 +2057,11 @@ fn plainCall(w: *World) ?api.MutationCall {
             .revoke_host => random.revokeHost(w),
             .read_host => script.readHost(w),
             .unread_host => random.unreadHost(w),
+            .add_rule => random.addRule(w),
+            .remove_rule => random.removeRule(w),
+            .ask_unlisted => random.askUnlisted(w),
+            .answer_ask => random.answerAsk(w),
+            .dismiss_ask => random.dismissAsk(w),
         },
         .secrets => null,
         .checkpoints => switch (randomTag(api.CheckpointsMutation, r)) {
@@ -2063,6 +2110,45 @@ const random = struct {
         for (st.links.constSlice()) |*link| return .{ .links = .{ .deny = .{ .link = link.id } } };
         return null;
     }
+    /// A rule of one of two ids that holds, denies or allows the host the world's requests go to.
+    fn addRule(w: *World) ?api.MutationCall {
+        const r = w.rng.random();
+        const actions = comptime std.enums.values(api.RuleAction);
+        return .{ .network = .{ .add_rule = .{ .computer = anyComputer(w) orelse return null, .rule = .{
+            .id = text(api.RuleId, if (r.boolean()) "r1" else "r2"),
+            .action = actions[r.uintLessThan(usize, actions.len)],
+            .host = text(api.Host, "pypi.org"),
+            .method = .{},
+            .path = text(api.RulePath, if (r.boolean()) "" else "/v1/"),
+            .reason = .{},
+        } } } };
+    }
+    fn removeRule(w: *World) ?api.MutationCall {
+        const id = if (w.rng.random().boolean()) "r1" else "r2";
+        return .{ .network = .{ .remove_rule = .{ .computer = anyComputer(w) orelse return null, .id = text(api.RuleId, id) } } };
+    }
+    fn askUnlisted(w: *World) ?api.MutationCall {
+        return .{ .network = .{ .ask_unlisted = .{ .computer = anyComputer(w) orelse return null, .on = w.rng.random().boolean() } } };
+    }
+    /// An answer to a line of an ask, on the ask as it is now.
+    fn answerAsk(w: *World) ?api.MutationCall {
+        const st = w.proc.?.state();
+        if (st.ask_lines.len == 0) return null;
+        const r = w.rng.random();
+        const l = &st.ask_lines.items[r.uintLessThan(usize, st.ask_lines.len)];
+        const revision = for (st.computers.constSlice()) |*c| {
+            if (c.id == l.computer) break c.ask_revision;
+        } else 0;
+        const actions = comptime std.enums.values(api.AskAction);
+        return .{ .network = .{ .answer_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line, .action = actions[r.uintLessThan(usize, actions.len)], .revision = revision } } };
+    }
+
+    fn dismissAsk(w: *World) ?api.MutationCall {
+        const st = w.proc.?.state();
+        if (st.ask_lines.len == 0) return null;
+        const l = &st.ask_lines.items[w.rng.random().uintLessThan(usize, st.ask_lines.len)];
+        return .{ .network = .{ .dismiss_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line } } };
+    }
 };
 
 /// A random history of `steps` actions: calls of every kind, driver results that fail, the
@@ -2083,8 +2169,12 @@ pub fn runRandom(gpa: Allocator, opts: Options, steps: u64, stats: *Stats) !?Vio
             .{ .call = randomCall }
         else if (roll < 780)
             .{ .drive = .{ .fail_percent = 20 } }
-        else if (roll < 810)
+        else if (roll < 800)
             .link_requested
+        else if (roll < 806)
+            .held_request
+        else if (roll < 810)
+            .yes_spent
         else if (roll < 820)
             .link_requested_escaped
         else if (roll < 840)

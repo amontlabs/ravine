@@ -586,6 +586,11 @@ public final class RavineStore {
                 previous.computers.contains { $0.name == name } != next.computers.contains { $0.name == name }
             case .newSecret(let name):
                 previous.secrets.contains { $0.name == name } != next.secrets.contains { $0.name == name }
+            case .askUnlisted(let c):
+                previous.computer(c)?.askUnlisted != next.computer(c)?.askUnlisted
+            case .askLine(let c, let line):
+                previous.askLines.first { $0.computer == c && $0.line == line }
+                    != next.askLines.first { $0.computer == c && $0.line == line }
             }
         }
     }
@@ -599,7 +604,8 @@ public final class RavineStore {
             case .operationStarted, .sessionRegistered, .sessionEvicted, .callRefused, .computerAdded, .computerState,
                  .computerDropped, .computerCheckpoint, .networkMode, .hostAllowed, .hostRevoked, .hostRead, .hostUnread,
                  .secretAdded, .secretHost, .secretAttached, .secretDetached, .secretDeleted, .linkRequested, .linkResolved,
-                 .portOpening, .portState, .portClosed, .computerEpochs:
+                 .portOpening, .portState, .portClosed, .computerEpochs, .ruleAdded, .ruleRemoved, .askUnlisted, .askLine,
+                 .askLineClosed:
                 break
             }
         }
@@ -1806,7 +1812,7 @@ public final class RavineStore {
             case .computerCheckpoint(let e):
                 refresh(.checkpoints(e.computer))
             case .hostAllowed(let c, _), .hostRevoked(let c, _), .hostRead(let c, _), .hostUnread(let c, _),
-                 .networkMode(let c, _):
+                 .networkMode(let c, _), .ruleRemoved(let c, _):
                 // Only lists a view asked for are kept fresh.
                 if hostsByComputer[c] != nil { refresh(.hosts(c)) }
             case .secretAdded, .secretDeleted:
@@ -1821,8 +1827,12 @@ public final class RavineStore {
             case .sessionRegistered, .sessionEvicted, .callRefused:
                 // About connections to the engine: nothing the app reads.
                 break
+            case .ruleAdded(let row):
+                // A rule that allows a host lists it.
+                if hostsByComputer[row.computer] != nil { refresh(.hosts(row.computer)) }
             case .computerState, .secretHost, .secretAttached, .secretDetached, .linkRequested, .linkResolved,
-                 .portOpening, .portState, .portClosed, .operationStarted, .computerEpochs:
+                 .portOpening, .portState, .portClosed, .operationStarted, .computerEpochs, .askUnlisted, .askLine,
+                 .askLineClosed:
                 // The state shown holds them; a computer's record is read again once the
                 // operation that wrote them ends.
                 break

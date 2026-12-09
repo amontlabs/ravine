@@ -66,6 +66,7 @@ pub const Law = enum {
     clients_catch_up,
     narrowing_not_rolled_back,
     stale_answer_ignored,
+    ask_lines_follow_the_helper,
     dead_helper_never_shown_alive,
     delete_converges,
     restore_swaps_only_after_its_save,
@@ -117,6 +118,7 @@ pub const registry: std.EnumArray(Law, Entry) = .init(.{
     .clients_catch_up = .{ .kind = .liveness, .says = "A connected client that keeps reading holds the engine's last event within `bounds.follow_reads` reads." },
     .narrowing_not_rolled_back = .{ .kind = .safety, .says = "A computer's mode widens, a host is allowed or a secret attached only when its driver applied that change: a narrowing in force is never undone by anything else." },
     .stale_answer_ignored = .{ .kind = .safety, .says = "A link asked for or an exit told by a helper of another generation than the computer's current one changes nothing." },
+    .ask_lines_follow_the_helper = .{ .kind = .safety, .says = "A request the current helper of a computer that listens holds opens one line of its ask, or joins the open line of its fingerprint; a yes spent closes the line of its number; a hold that ends at Ravine's limit, by its program or by a stop leaves its held line not answered; each change takes the computer's next ask revision, and nothing else changes." },
     .dead_helper_never_shown_alive = .{ .kind = .safety, .says = "Once the current helper of a computer is seen gone, the computer is stopped at once, or, held by an operation, once that operation ends: never running, paused or not observed." },
     .delete_converges = .{ .kind = .safety, .says = "A deletion asks every computer that may hold the secret to wipe it; while it is under way the secret is attached nowhere and held only where it wipes it; and it ends done only with no holder and no attachment of it left." },
     .restore_swaps_only_after_its_save = .{ .kind = .safety, .says = "A restore's swap is asked of a driver only once its save is taken." },
@@ -179,6 +181,11 @@ pub const Before = struct {
     secret_digests: @FieldType(State, "secret_digests"),
     computer_marks: @FieldType(State, "computer_marks"),
     holders: @FieldType(State, "holders"),
+    next_ask_line: @FieldType(State, "next_ask_line"),
+    rules: @FieldType(State, "rules"),
+    ask_lines: @FieldType(State, "ask_lines"),
+    ask_times: @FieldType(State, "ask_times"),
+    ask_gather_ns: @FieldType(State, "ask_gather_ns"),
     last_event: u64,
 };
 
@@ -336,12 +343,14 @@ fn rowEpochOf(before: *const Before, c: *const api.ComputerRow) u64 {
         const on = switch (op.work) {
             .allow_host, .read_host => |*w| w.change.computer,
             .set_mode => |w| w.change.computer,
+            .change_rules => |*w| w.change.computer,
             else => continue,
         };
         if (on != c.id or passedWidening(before, op)) continue;
         const widening = switch (op.work) {
             .allow_host, .read_host => |*w| w.epoch,
             .set_mode => |w| if (w.narrowing) continue else w.epoch,
+            .change_rules => |*w| if (w.narrowing) continue else w.epoch,
             else => continue,
         };
         if (widening - 1 < epoch) epoch = widening - 1;
@@ -355,6 +364,7 @@ fn passedWidening(before: *const Before, op: *const Operation) bool {
     const computer, const epoch = switch (op.work) {
         .allow_host, .read_host => |*w| .{ w.change.computer, w.epoch },
         .set_mode => |w| if (w.narrowing) return false else .{ w.change.computer, w.epoch },
+        .change_rules => |*w| if (w.narrowing) return false else .{ w.change.computer, w.epoch },
         else => return false,
     };
     const mark = markOfBefore(before, computer) orelse return false;
@@ -523,6 +533,7 @@ pub const transition_laws = [_]TransitionLaw{
     .{ .law = .operation_ends_as_its_work_says, .holds = operationEndsAsItsWorkSays },
     .{ .law = .narrowing_not_rolled_back, .holds = narrowingNotRolledBack },
     .{ .law = .stale_answer_ignored, .holds = staleAnswerIgnored },
+    .{ .law = .ask_lines_follow_the_helper, .holds = askLinesFollowTheHelper },
     .{ .law = .dead_helper_never_shown_alive, .holds = deadHelperNeverShownAlive },
     .{ .law = .delete_converges, .holds = deleteConverges },
     .{ .law = .restore_swaps_only_after_its_save, .holds = restoreSwapsOnlyAfterItsSave },
@@ -751,7 +762,7 @@ fn sessionsEvictTheOneUsedLongestAgo(t: *const Transition, its_case: *bool) ?[]c
             .session_registered, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => return "an eviction put out no `session_evicted`",
             .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => return "an eviction put out no `session_evicted`",
             .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => return "an eviction put out no `session_evicted`",
-            .operation_started, .operation_finished, .computer_epochs => return "an eviction put out no `session_evicted`",
+            .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => return "an eviction put out no `session_evicted`",
         }
     }
     const last = it.next() orelse return "a register put out no `session_registered`";
@@ -760,7 +771,7 @@ fn sessionsEvictTheOneUsedLongestAgo(t: *const Transition, its_case: *bool) ?[]c
         .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => return "a register put out no `session_registered`",
         .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => return "a register put out no `session_registered`",
         .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => return "a register put out no `session_registered`",
-        .operation_started, .operation_finished, .computer_epochs => return "a register put out no `session_registered`",
+        .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => return "a register put out no `session_registered`",
     }
     if (it.next() != null) return "a register put out more than its session's events";
     return null;
@@ -788,10 +799,23 @@ fn refusedCallChangesOnlyItsSession(t: *const Transition, its_case: *bool) ?[]co
         .session_registered, .session_evicted, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => return "a refused call put out another event than `call_refused`",
         .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => return "a refused call put out another event than `call_refused`",
         .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => return "a refused call put out another event than `call_refused`",
-        .operation_started, .operation_finished, .computer_epochs => return "a refused call put out another event than `call_refused`",
+        .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => return "a refused call put out another event than `call_refused`",
     }
     if (it.next() != null) return "a refused call put out more than `call_refused`";
     return null;
+}
+
+/// The computer whose current helper the input says the engine reaches again.
+fn relistened(t: *const Transition) ?ids.ComputerId {
+    const l = switch (t.input.*) {
+        .observation => |*o| switch (o.*) {
+            .helper_listening => |*l| l,
+            .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended => return null,
+        },
+        .register, .request, .driver, .clock => return null,
+    };
+    const row = rowOf(&t.before.computers, l.computer) orelse return null;
+    return if (row.helper_gen == l.helper_gen) l.computer else null;
 }
 
 /// Whether an operation under way is what it was. Only two things of it ever change: that its
@@ -803,12 +827,37 @@ fn sameOperation(t: *const Transition, was: *const Operation, now: *const Operat
         if (op.id == was.id) return now.id == was.id and same.eql(core.Work, &nextStep(t, was).work, &now.work) and
             ids.raw(now.effect) >= t.before.next.effect;
     }
+    // An Allow & add answer's rule a narrowing took in: the change goes on as a narrowing.
+    if (was.computer()) |computer| if (carriedRule(t.before, computer, was)) |r| {
+        var expected = was.*;
+        switch (expected.work) {
+            .change_rules => |*w| w.narrowing = true,
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .answer_ask => {},
+            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        }
+        const taken = for (t.after.rules.constSlice()) |*row| {
+            if (row.computer == computer and row.rule.id.eql(&r.id)) break true;
+        } else false;
+        if (taken and same.eql(Operation, &expected, now)) return true;
+    };
     // A wait that passed: the effect goes out again, as it was.
     if (reissued(t, was)) {
         var expected = was.*;
         clearWait(&expected);
         if (same.eql(Operation, &expected, now)) return true;
     }
+    // An answer to a helper the engine reaches again: its tries count from zero, and one
+    // waiting out its pause goes at once.
+    if (relistened(t)) |computer| switch (was.work) {
+        .answer_ask => |*w| if (w.computer == computer) {
+            var expected = was.*;
+            expected.work.answer_ask.retry.tries = 0;
+            if (w.retry.wait_until != null) expected.work.answer_ask.retry.wait_until = t.before.awake_ns;
+            if (same.eql(Operation, &expected, now)) return true;
+        },
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+    };
     // A deletion leaves out a computer that stopped or was dropped: it holds the value no more.
     switch (was.work) {
         .delete_secret => |*w| {
@@ -831,12 +880,12 @@ fn sameOperation(t: *const Transition, was: *const Operation, now: *const Operat
             if (same.eql(Operation, &expected, now)) return true;
         },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
     }
     const port = switch (t.input.*) {
         .observation => |o| switch (o) {
             .port_finished => |ref| ref.port,
-            .link_requested, .computer_exited => return false,
+            .link_requested, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => return false,
         },
         .register, .request, .driver, .clock => return false,
     };
@@ -852,7 +901,7 @@ fn sameOperation(t: *const Transition, was: *const Operation, now: *const Operat
             w.port_finished = true;
         },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
-        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .change_rules, .answer_ask => {},
     }
     return same.eql(Operation, &expected, now);
 }
@@ -884,7 +933,7 @@ fn endedOnTick(t: *const Transition, id: ids.OperationId) ?*const Operation {
                     else => null,
                 };
             },
-            .link_requested, .port_finished => return null,
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening => return null,
         },
         .register, .request => return null,
     }
@@ -986,6 +1035,8 @@ fn nextStep(t: *const Transition, was: *const Operation) Operation {
             if (result.outcome == .gave_up) w.maybe_bound = true;
         },
         .close_port => |*w| waits(&w.retry, t.before.awake_ns),
+        .change_rules => |*w| waits(&w.retry, t.before.awake_ns),
+        .answer_ask => |*w| waits(&w.retry, t.before.awake_ns),
         .setup, .fork, .allow_host, .read_host, .attach_secret => {},
         .create_checkpoint, .open_link, .open_port => {},
     }
@@ -1027,6 +1078,7 @@ pub fn goesOn(before: *const Before, op: *const Operation, outcome: moves.Outcom
         .restore => |w| !w.save.taken and outcome == .done,
         .control => |w| if (w.save) |save| !save.taken and outcome == .done else false,
         .set_mode => |w| failed and w.narrowing and mayRunIn(before, w.change.computer),
+        .change_rules => |*w| failed and w.narrowing and mayRunIn(before, w.change.computer),
         .revoke_host => |*w| failed and mayRunIn(before, w.change.computer),
         .unread_host => |*w| failed and mayRunIn(before, w.change.computer),
         .detach_secret => |w| failed and mayRunIn(before, w.change.computer),
@@ -1036,6 +1088,7 @@ pub fn goesOn(before: *const Before, op: *const Operation, outcome: moves.Outcom
         .close_port => |w| failed and !w.port_finished and closeKept(before, &w),
         .setup, .fork, .allow_host, .read_host, .attach_secret => false,
         .create_checkpoint, .open_link, .open_port => false,
+        .answer_ask => |*w| outcome == .gave_up and w.retry.tries < limits.retries_max and answerResent(before, w),
     };
 }
 
@@ -1052,7 +1105,7 @@ fn goesOnAtOnce(op: *const Operation) bool {
     return switch (op.work) {
         .restore, .control => true,
         .setup, .fork, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => false,
-        .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => false,
+        .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => false,
     };
 }
 
@@ -1137,7 +1190,7 @@ fn operationsStartAndFinishOnce(t: *const Transition, its_case: *bool) ?[]const 
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped => {},
             .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host => {},
             .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved => {},
-            .port_opening, .port_state, .port_closed, .computer_epochs => {},
+            .port_opening, .port_state, .port_closed, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
         }
     }
     // An operation started or finished, or a driver said something of one.
@@ -1196,7 +1249,7 @@ fn controlOf(call: *const input.Call) ?Controlled {
         .computers_setup, .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host => null,
         .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete => null,
         .checkpoints_create, .checkpoints_restore, .checkpoints_fork => null,
-        .links_approve, .links_deny, .ports_open, .ports_close => null,
+        .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => null,
     };
 }
 
@@ -1209,7 +1262,7 @@ pub fn dropped(t: *const Transition, computer: ids.ComputerId) bool {
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_checkpoint => {},
             .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
             .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => {},
-            .operation_started, .operation_finished, .computer_epochs => {},
+            .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
         }
     }
     return false;
@@ -1254,7 +1307,7 @@ fn computersMoveByTheTable(t: *const Transition, its_case: *bool) ?[]const u8 {
                             .control => |w| if (w.control != c.control or w.computer != c.computer or w.before != was.state) return "a control does not keep the state its computer was in",
                             .setup, .fork, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => return "a control started another operation than itself",
                             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback => return "a control started another operation than itself",
-                            .open_port, .close_port => return "a control started another operation than itself",
+                            .open_port, .close_port, .change_rules, .answer_ask => return "a control started another operation than itself",
                         }
                     },
                 },
@@ -1283,7 +1336,7 @@ fn computersMoveByTheTable(t: *const Transition, its_case: *bool) ?[]const u8 {
         },
         .create_checkpoint => .{ .state = was.state },
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => return null,
-        .open_link, .bind_callback, .open_port, .close_port => return null,
+        .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => return null,
     };
     switch (end) {
         .removed => {
@@ -1313,7 +1366,7 @@ fn removedByItsOperation(t: *const Transition, computer: ids.ComputerId) bool {
         .fork => |*w| w.fork == computer and outcome != .done,
         .control => |w| w.computer == computer and w.control == .drop and outcome == .done,
         .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => false,
-        .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => false,
+        .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => false,
     };
 }
 
@@ -1342,7 +1395,7 @@ fn computersArePeers(t: *const Transition, its_case: *bool) ?[]const u8 {
         .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {},
         .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach => {},
         .secrets_detach, .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork => {},
-        .links_approve, .links_deny, .ports_open, .ports_close => {},
+        .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
     }
     // A computer set up names no source; a fork names the computer and the checkpoint it was
     // made from.
@@ -1360,7 +1413,7 @@ fn computersArePeers(t: *const Transition, its_case: *bool) ?[]const u8 {
             .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {},
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach => {},
             .secrets_detach, .secrets_delete, .checkpoints_create, .checkpoints_restore => {},
-            .links_approve, .links_deny, .ports_open, .ports_close => {},
+            .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
         }
     }
     return null;
@@ -1382,7 +1435,7 @@ fn checkpointRefused(before: *const Before, checkpoint: ids.CheckpointId) bool {
                 if (!save.taken and save.checkpoint == checkpoint) return true;
             },
             .setup, .fork, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port => {},
+            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
         }
     }
     return false;
@@ -1431,13 +1484,13 @@ fn checkpointsKeepTheirLineage(t: *const Transition, its_case: *bool) ?[]const u
                         if (!e.taken or e.label != null) return "a drop's save is not told taken, with no label";
                     },
                     .setup, .fork, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => return "a computer reached a checkpoint no driver made or restored",
-                    .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port => return "a computer reached a checkpoint no driver made or restored",
+                    .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => return "a computer reached a checkpoint no driver made or restored",
                 }
             },
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped => {},
             .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
             .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => {},
-            .operation_started, .operation_finished, .computer_epochs => {},
+            .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
         }
     }
     for (t.after.computers.constSlice()) |*now| {
@@ -1463,7 +1516,7 @@ fn checkpointsKeepTheirLineage(t: *const Transition, its_case: *bool) ?[]const u
                 .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => return "a computer was added by a call that makes none",
                 .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach => return "a computer was added by a call that makes none",
                 .secrets_detach, .secrets_delete, .checkpoints_create, .checkpoints_restore, .links_approve => return "a computer was added by a call that makes none",
-                .links_deny, .ports_open, .ports_close => return "a computer was added by a call that makes none",
+                .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return "a computer was added by a call that makes none",
             }
         }
     }
@@ -1482,7 +1535,7 @@ fn checkpointsKeepTheirLineage(t: *const Transition, its_case: *bool) ?[]const u
             .restore => |w| if (w.save.taken) null else w.save.checkpoint,
             .control => |w| if (w.save) |save| (if (save.taken) null else save.checkpoint) else null,
             .setup, .fork, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => null,
-            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port => null,
+            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => null,
         };
     };
     if (failed_creation) |checkpoint| {
@@ -1503,7 +1556,7 @@ fn checkpointsKeepTheirLineage(t: *const Transition, its_case: *bool) ?[]const u
             .checkpoints_fork => |*a| .{ a.checkpoint, a.computer },
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => return null,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return null,
-            .secrets_delete, .checkpoints_create, .links_approve, .links_deny, .ports_open, .ports_close => return null,
+            .secrets_delete, .checkpoints_create, .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return null,
         };
         its_case.* = true;
         const held = rowOf(&t.before.computers, computer) != null;
@@ -1561,7 +1614,7 @@ fn worksOn(op: *const Operation, computer: ids.ComputerId) bool {
         .fork => |*w| w.source == computer,
         .setup, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => false,
         .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback => false,
-        .open_port, .close_port => false,
+        .open_port, .close_port, .change_rules, .answer_ask => false,
     };
 }
 
@@ -1578,7 +1631,7 @@ fn portsAreUniqueAndNoneLeaks(t: *const Transition, its_case: *bool) ?[]const u8
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped => continue,
             .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host => continue,
             .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening => continue,
-            .operation_started, .operation_finished, .computer_epochs => continue,
+            .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => continue,
         };
         its_case.* = true;
         const was = rowOf(&t.before.ports, port) orelse return "an event names a port the state did not hold";
@@ -1597,7 +1650,7 @@ fn portsAreUniqueAndNoneLeaks(t: *const Transition, its_case: *bool) ?[]const u8
                 .ports_open => false,
                 .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => return "a port was opened by a call that opens none",
                 .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return "a port was opened by a call that opens none",
-                .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_deny, .ports_close => return "a port was opened by a call that opens none",
+                .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_deny, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return "a port was opened by a call that opens none",
             },
             .register, .driver, .observation, .clock => return "a port was opened by an input that is no call",
         };
@@ -1635,7 +1688,7 @@ fn worksOnSecret(op: *const Operation, secret: ids.SecretId) bool {
         .detach_secret => |w| w.change.secret == secret,
         .delete_secret => |*w| w.secret == secret,
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .create_checkpoint => false,
-        .open_link, .bind_callback, .open_port, .close_port => false,
+        .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => false,
     };
 }
 
@@ -1660,7 +1713,7 @@ fn secretsAndAttachmentsHoldTogether(t: *const Transition, its_case: *bool) ?[]c
         switch (op.work) {
             .delete_secret => |w| if (w.secret != was.id) return "another secret was removed than the one deleted",
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => return "a secret was removed and no driver deleted it",
-            .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => return "a secret was removed and no driver deleted it",
+            .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => return "a secret was removed and no driver deleted it",
         }
         for (t.after.operations.constSlice()) |*other| {
             if (worksOnSecret(other, was.id)) return "an operation on a deleted secret stays under way";
@@ -1690,7 +1743,7 @@ fn secretsAndAttachmentsHoldTogether(t: *const Transition, its_case: *bool) ?[]c
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {},
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_detach => {},
             .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => {},
-            .ports_open, .ports_close => {},
+            .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
         }
     }
     return null;
@@ -1728,7 +1781,7 @@ pub fn endsRunOf(t: *const Transition, computer: ids.ComputerId) bool {
                 .computers_setup, .computers_start, .computers_pause, .computers_resume, .computers_drop => false,
                 .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => false,
                 .secrets_delete, .checkpoints_create, .checkpoints_fork, .links_approve, .links_deny => false,
-                .ports_open, .ports_close => false,
+                .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => false,
             };
         },
         .observation => |o| switch (o) {
@@ -1736,7 +1789,7 @@ pub fn endsRunOf(t: *const Transition, computer: ids.ComputerId) bool {
                 const c = rowOf(&t.before.computers, computer) orelse return false;
                 return e.computer == computer and e.helper_gen == c.helper_gen and moves.exited(c.state) == .stopped and c.op == null;
             },
-            .link_requested, .port_finished => return false,
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening => return false,
         },
         // The end of an operation that held the computer while its helper exited.
         .driver => {
@@ -1766,7 +1819,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
                 const by_bind = if (endedOperation(t)) |op| switch (op.work) {
                     .bind_callback => |*w| w.link.link == e.link,
                     .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => false,
-                    .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => false,
+                    .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port, .change_rules, .answer_ask => false,
                 } else false;
                 if (by_bind) switch (e.outcome) {
                     .approved, .expired => {
@@ -1783,7 +1836,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
                             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => return "a link was approved by another call than `links.approve`",
                             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return "a link was approved by another call than `links.approve`",
                             .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_deny => return "a link was approved by another call than `links.approve`",
-                            .ports_open, .ports_close => return "a link was approved by another call than `links.approve`",
+                            .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return "a link was approved by another call than `links.approve`",
                         }
                         if (due(t.before.awake_ns, was)) return "a link was approved after its time had passed";
                     },
@@ -1794,7 +1847,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
                             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => return "a link was denied by another call than `links.deny`",
                             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return "a link was denied by another call than `links.deny`",
                             .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve => return "a link was denied by another call than `links.deny`",
-                            .ports_open, .ports_close => return "a link was denied by another call than `links.deny`",
+                            .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return "a link was denied by another call than `links.deny`",
                         }
                     },
                     .expired => {
@@ -1807,7 +1860,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
                             // table, makes room for a new one.
                             .observation => |o| switch (o) {
                                 .link_requested => |*l| if (!pushedOut(t.before, l.computer, e.link)) return "a new link pushed out another link than the oldest of its computer at its share, or of a full table",
-                                .port_finished, .computer_exited => return "a link expired on an observation that asks for none",
+                                .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => return "a link expired on an observation that asks for none",
                             },
                             .register, .request, .driver => return "a link expired on an input that is neither the clock nor a new link",
                         }
@@ -1820,7 +1873,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped => {},
             .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host => {},
             .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .port_state => {},
-            .port_closed, .operation_started, .operation_finished, .computer_epochs => {},
+            .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
         }
     }
     for (t.after.links.constSlice()) |*link| {
@@ -1832,7 +1885,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
         const asked = switch (t.input.*) {
             .observation => |*o| switch (o.*) {
                 .link_requested => |*l| l,
-                .port_finished, .computer_exited => return "a link is pending that no program asked for",
+                .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => return "a link is pending that no program asked for",
             },
             .register, .request, .driver, .clock => return "a link is pending that no program asked for",
         };
@@ -1846,9 +1899,16 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
         .clock => |c| {
             // A tick while a link is pending: it expires those whose time has passed.
             if (t.before.links.len != 0) its_case.* = true;
-            if (expired > limits.link_expiries_per_tick) return "one tick expired more links than its bound";
+            // Lines of asks shown by the tick share its bound with the links.
+            var shown: usize = 0;
+            for (t.after.ask_times.constSlice()) |*now| {
+                for (t.before.ask_times.constSlice()) |*was| {
+                    if (was.computer == now.computer and was.line == now.line and !was.shown and now.shown) shown += 1;
+                }
+            }
+            if (expired + shown > limits.link_expiries_per_tick) return "one tick expired more links than its bound";
             // A reading older than the state's clock is not a tick: it changes nothing.
-            if (c.awake_ns >= t.before.awake_ns and expired < limits.link_expiries_per_tick) {
+            if (c.awake_ns >= t.before.awake_ns and expired + shown < limits.link_expiries_per_tick) {
                 for (t.after.links.constSlice()) |*link| {
                     if (due(t.after.awake_ns, link)) return "a tick left pending a link whose time had passed, with room to expire it";
                 }
@@ -1861,7 +1921,7 @@ fn linksResolveOnce(t: *const Transition, its_case: *bool) ?[]const u8 {
                 .links_deny => |a| a.link,
                 .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => null,
                 .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => null,
-                .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .ports_open, .ports_close => null,
+                .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => null,
             };
             if (named) |link| {
                 its_case.* = true;
@@ -1933,7 +1993,7 @@ fn failuresAreTheOnesClassed(t: *const Transition, its_case: *bool) ?[]const u8 
             },
             .session_registered, .session_evicted, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => {},
             .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
-            .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .computer_epochs => {},
+            .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
             .operation_started => {},
         }
     }
@@ -1963,7 +2023,7 @@ fn narrowingNotRolledBack(t: *const Transition, its_case: *bool) ?[]const u8 {
             switch (op.work) {
                 .set_mode => |w| if (!applied or w.change.computer != now.id or w.change.mode != now.network_mode) return "a computer's mode widened with no driver applying it",
                 .setup, .fork, .control, .restore, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => return "a computer's mode widened with no driver applying it",
-                .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => return "a computer's mode widened with no driver applying it",
+                .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => return "a computer's mode widened with no driver applying it",
             }
         }
         for (now.hosts.constSlice()) |*host| {
@@ -1973,7 +2033,7 @@ fn narrowingNotRolledBack(t: *const Transition, its_case: *bool) ?[]const u8 {
             switch (op.work) {
                 .allow_host => |*w| if (!applied or w.change.computer != now.id or !w.change.host.eql(host)) return "a host was allowed with no driver applying it",
                 .setup, .fork, .control, .restore, .set_mode, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => return "a host was allowed with no driver applying it",
-                .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => return "a host was allowed with no driver applying it",
+                .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => return "a host was allowed with no driver applying it",
             }
         }
         for (now.read_hosts.constSlice()) |*host| {
@@ -1983,7 +2043,7 @@ fn narrowingNotRolledBack(t: *const Transition, its_case: *bool) ?[]const u8 {
             switch (op.work) {
                 .read_host => |*w| if (!applied or w.change.computer != now.id or !w.change.host.eql(host)) return "a host was read with no driver applying it",
                 .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .unread_host, .attach_secret, .detach_secret => return "a host was read with no driver applying it",
-                .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => return "a host was read with no driver applying it",
+                .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => return "a host was read with no driver applying it",
             }
         }
     }
@@ -1997,7 +2057,7 @@ fn narrowingNotRolledBack(t: *const Transition, its_case: *bool) ?[]const u8 {
         switch (op.work) {
             .attach_secret => |*w| if (!applied or w.change.secret != a.secret or w.change.computer != a.computer) return "a secret was attached with no driver applying it",
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret => return "a secret was attached with no driver applying it",
-            .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => return "a secret was attached with no driver applying it",
+            .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => return "a secret was attached with no driver applying it",
         }
     }
     // A narrowing asked for is in force at once.
@@ -2024,7 +2084,7 @@ fn staleAnswerIgnored(t: *const Transition, its_case: *bool) ?[]const u8 {
         .observation => |o| switch (o) {
             .link_requested => |*l| .{ l.computer, l.helper_gen },
             .computer_exited => |e| .{ e.computer, e.helper_gen },
-            .port_finished => return null,
+            .port_finished, .held, .yes_spent, .hold_ended, .helper_listening => return null,
         },
         .register, .request, .driver, .clock => return null,
     };
@@ -2036,7 +2096,7 @@ fn staleAnswerIgnored(t: *const Transition, its_case: *bool) ?[]const u8 {
     const exit = switch (t.input.*) {
         .observation => |o| switch (o) {
             .computer_exited => true,
-            .link_requested, .port_finished => false,
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening => false,
         },
         .register, .request, .driver, .clock => false,
     };
@@ -2049,6 +2109,67 @@ fn staleAnswerIgnored(t: *const Transition, its_case: *bool) ?[]const u8 {
     }
     if (t.out.changed or t.out.events != null) return "what a helper of another generation told changed the state";
     return null;
+}
+
+fn askLinesFollowTheHelper(t: *const Transition, its_case: *bool) ?[]const u8 {
+    var c: Change = .{};
+    switch (t.input.*) {
+        .observation => |*o| switch (o.*) {
+            .held => |*h| {
+                // A request held by a helper that is not the computer's current one, or while
+                // the computer does not listen, changes nothing.
+                const was = rowOf(&t.before.computers, h.computer) orelse return changedAs(t, &c);
+                if (was.helper_gen != h.helper_gen or !moves.listens(was.state)) return changedAs(t, &c);
+                c.computer = h.computer;
+                c.ask = .{ .held = h.* };
+                // A copy of a request whose line you answered sends the answer again.
+                switch (joinsLine(t.before, h)) {
+                    .joins => if (askLineBefore(t.before, h.computer, &h.fingerprint)) |line| switch (line.status) {
+                        .answered => if (line.answer) |action| {
+                            if (!answerUnderWayBefore(t.before, h.computer, line.line) and !t.before.operations.isFull()) {
+                                c.started = .{ .answer_ask = .{
+                                    .computer = h.computer,
+                                    .fingerprint = h.fingerprint,
+                                    .line = line.line,
+                                    .action = action,
+                                    .version = keptAnswerVersion(t.before, line),
+                                } };
+                            }
+                        },
+                        .held, .not_answered => {},
+                    },
+                    .none, .stale => {},
+                }
+            },
+            // An older helper's word says nothing of the run there is now.
+            .yes_spent => |*y| {
+                const was = rowOf(&t.before.computers, y.computer) orelse return changedAs(t, &c);
+                if (was.helper_gen != y.helper_gen) return changedAs(t, &c);
+                c.computer = y.computer;
+                c.ask = .{ .closed = .{ .fingerprint = y.fingerprint, .line = y.line } };
+            },
+            .hold_ended => |*e| {
+                const was = rowOf(&t.before.computers, e.computer) orelse return changedAs(t, &c);
+                if (was.helper_gen != e.helper_gen) return changedAs(t, &c);
+                c.computer = e.computer;
+                c.ask = .{ .ended = .{ .fingerprint = e.fingerprint, .how = e.how } };
+            },
+            // The engine reaches a computer's current helper again: every answer it has not
+            // confirmed goes to it.
+            .helper_listening => |*l| {
+                const was = rowOf(&t.before.computers, l.computer) orelse return changedAs(t, &c);
+                if (was.helper_gen != l.helper_gen) return changedAs(t, &c);
+                c.computer = l.computer;
+                c.relistens = l.computer;
+            },
+            .link_requested, .port_finished, .computer_exited => return null,
+        },
+        .register, .request, .driver, .clock => return null,
+    }
+    its_case.* = true;
+    // Of a computer the engine does not hold, nothing changes.
+    if (rowOf(&t.before.computers, c.computer.?) == null) return changedAs(t, &.{});
+    return changedAs(t, &c);
 }
 
 fn deadHelperNeverShownAlive(t: *const Transition, its_case: *bool) ?[]const u8 {
@@ -2070,7 +2191,7 @@ fn deadHelperNeverShownAlive(t: *const Transition, its_case: *bool) ?[]const u8 
                     if (!m.helper_exited) return "the exit of a held computer's helper was not kept";
                 } else if (now.state != .stopped) return "a computer whose helper exited is not stopped";
             },
-            .link_requested, .port_finished => {},
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening => {},
         },
         .driver => {
             const op = endedOperation(t) orelse return null;
@@ -2098,7 +2219,7 @@ fn deleteConverges(t: *const Transition, its_case: *bool) ?[]const u8 {
                 }
             },
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+            .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
         }
     }
     // While a deletion is under way, its secret is attached nowhere, so no helper launched is
@@ -2113,7 +2234,7 @@ fn deleteConverges(t: *const Transition, its_case: *bool) ?[]const u8 {
             }
         },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
     };
     const op = endedOperation(t) orelse return null;
     switch (op.work) {
@@ -2125,7 +2246,7 @@ fn deleteConverges(t: *const Transition, its_case: *bool) ?[]const u8 {
             for (t.after.attachments.constSlice()) |*a| if (a.secret == w.secret) return "a secret deleted is still attached";
         },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
     }
     return null;
 }
@@ -2138,7 +2259,7 @@ fn restoreSwapsOnlyAfterItsSave(t: *const Transition, its_case: *bool) ?[]const 
             switch (op.work) {
                 .restore => |w| if (!w.save.taken) return "a swap was asked before its restore's save was taken",
                 .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => return "a swap was asked of no restore under way",
-                .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => return "a swap was asked of no restore under way",
+                .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => return "a swap was asked of no restore under way",
             }
         },
         else => {},
@@ -2158,7 +2279,7 @@ fn restoredDiskIsTheCheckpoint(t: *const Transition, its_case: *bool) ?[]const u
             if (at != w.checkpoint) return "a restored computer is at another checkpoint than the one restored";
         },
         .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => {},
-        .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
     }
     return null;
 }
@@ -2244,13 +2365,341 @@ fn heldByAnOperation(before: *const Before, computer: ids.ComputerId) bool {
 
 /// Whether a widening of `computer`'s policy is under way: an allow, a read, or a mode that
 /// narrows nothing. Each is written to the helper whole, so a second waits for the first.
+fn ruleBefore(before: *const Before, computer: ids.ComputerId, id: *const api.RuleId) ?*const api.Rule {
+    for (before.rules.constSlice()) |*r| {
+        if (r.computer == computer and r.rule.id.eql(id)) return &r.rule;
+    }
+    return null;
+}
+
+fn sameRule(a: *const api.Rule, b: *const api.Rule) bool {
+    return same.eql(api.Rule, a, b);
+}
+
+fn rulesOfBefore(before: *const Before, computer: ids.ComputerId) usize {
+    var n: usize = 0;
+    for (before.rules.constSlice()) |*r| {
+        if (r.computer == computer) n += 1;
+    }
+    return n;
+}
+
+/// The id a rule edit names, or null for asking on unlisted hosts.
+fn editId(edit: *const api.RuleEdit) ?*const api.RuleId {
+    return switch (edit.*) {
+        .add => |*r| &r.id,
+        .remove => |*id| id,
+        .ask_unlisted => null,
+    };
+}
+
+/// Whether a rule change of `computer` under way names the same rule as `edit`, or asking on
+/// unlisted hosts too.
+fn ruleEditUnderWay(before: *const Before, computer: ids.ComputerId, edit: *const api.RuleEdit) bool {
+    for (before.operations.constSlice()) |*op| switch (op.work) {
+        .change_rules => |*w| if (w.change.computer == computer) {
+            const a = editId(&w.change.edit);
+            const b = editId(edit);
+            if (a) |x| {
+                if (b) |y| if (x.eql(y)) return true;
+            } else if (b == null) return true;
+        },
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
+        .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .answer_ask => {},
+    };
+    return false;
+}
+
+/// Rules being added and not in the table yet: of `computer`, and of all.
+fn ruleAddsUnderWay(before: *const Before, computer: ids.ComputerId) struct { here: usize, all: usize } {
+    var here: usize = 0;
+    var all: usize = 0;
+    for (before.operations.constSlice()) |*op| switch (op.work) {
+        .change_rules => |*w| if (!w.narrowing) switch (w.change.edit) {
+            .add => {
+                all += 1;
+                if (w.change.computer == computer) here += 1;
+            },
+            .remove, .ask_unlisted => {},
+        },
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
+        .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .answer_ask => {},
+    };
+    return .{ .here = here, .all = all };
+}
+
+/// Whether adding a rule to `computer` finds no room, counting the rules being added.
+fn noRoomForRule(before: *const Before, computer: ids.ComputerId) bool {
+    const adds = ruleAddsUnderWay(before, computer);
+    return rulesOfBefore(before, computer) + adds.here >= limits.rules_per_computer or before.rules.len + adds.all >= limits.rules;
+}
+
+/// What a rule edit does to the state before it: changes it, changes nothing, or names an id
+/// another rule holds.
+const EditEffect = enum { changes, unchanged, conflicts };
+
+fn ruleEditEffect(before: *const Before, computer: ids.ComputerId, edit: *const api.RuleEdit) EditEffect {
+    const c = rowOf(&before.computers, computer) orelse return .unchanged;
+    return switch (edit.*) {
+        .add => |*r| if (ruleBefore(before, computer, &r.id)) |held| (if (sameRule(held, r)) .unchanged else .conflicts) else .changes,
+        .remove => |*id| if (ruleBefore(before, computer, id) == null) .unchanged else .changes,
+        .ask_unlisted => |on| if (c.ask_unlisted == on) .unchanged else .changes,
+    };
+}
+
+/// Whether a rule edit narrows what `computer` may do: a hold or deny added, an allow removed,
+/// asking on unlisted hosts turned off.
+fn ruleEditNarrows(before: *const Before, computer: ids.ComputerId, edit: *const api.RuleEdit) bool {
+    return switch (edit.*) {
+        .add => |*r| r.action != .allow,
+        .remove => |*id| if (ruleBefore(before, computer, id)) |r| r.action == .allow else false,
+        .ask_unlisted => |on| !on,
+    };
+}
+
+const RuleCall = struct { computer: ids.ComputerId, edit: api.RuleEdit };
+
+fn ruleCallOf(call: *const input.Call) ?RuleCall {
+    return switch (call.*) {
+        .network_add_rule => |*a| .{ .computer = a.computer, .edit = .{ .add = a.rule } },
+        .network_remove_rule => |*a| .{ .computer = a.computer, .edit = .{ .remove = a.id } },
+        .network_ask_unlisted => |a| .{ .computer = a.computer, .edit = .{ .ask_unlisted = a.on } },
+        else => null,
+    };
+}
+
+fn askLineBefore(before: *const Before, computer: ids.ComputerId, fingerprint: *const [32]u8) ?*const api.AskLineRow {
+    for (before.ask_lines.constSlice()) |*l| {
+        if (l.computer == computer and std.mem.eql(u8, &l.fingerprint, fingerprint)) return l;
+    }
+    return null;
+}
+
+/// The line an answer names, when the ask it was given on is the computer's ask now.
+fn answeredLine(before: *const Before, a: *const api.AskAnswer) ?*const api.AskLineRow {
+    const c = rowOf(&before.computers, a.computer) orelse return null;
+    const line = askLineBefore(before, a.computer, &a.fingerprint) orelse return null;
+    if (line.line != a.line or a.revision != c.ask_revision or !lineShown(before, line)) return null;
+    return line;
+}
+
+/// Whether a line of the state before is shown: one still gathered was seen on no ask.
+fn dismissedLine(before: *const Before, a: *const api.AskDismiss) ?*const api.AskLineRow {
+    const line = askLineBefore(before, a.computer, &a.fingerprint) orelse return null;
+    if (line.line != a.line or !lineShown(before, line)) return null;
+    return line;
+}
+
+/// The version the answer of `line` was given under, which every copy of it sent again carries.
+fn keptAnswerVersion(before: *const Before, line: *const api.AskLineRow) u64 {
+    for (before.ask_lines.constSlice(), before.ask_times.constSlice()) |*l, *t| {
+        if (l == line) return t.answer_version;
+    }
+    return 0;
+}
+
+fn lineShown(before: *const Before, line: *const api.AskLineRow) bool {
+    for (before.ask_lines.constSlice(), before.ask_times.constSlice()) |*l, *t| {
+        if (l == line) return t.shown;
+    }
+    return false;
+}
+
+/// The rule of an Allow & add answer on its way to `computer`, not in force yet: a narrowing
+/// asked now takes it in first, and the change goes on as a narrowing (`carryAskWidenings`).
+fn carriedRule(before: *const Before, computer: ids.ComputerId, op: *const Operation) ?api.Rule {
+    switch (op.work) {
+        .change_rules => |*w| {
+            if (w.narrowing or w.change.computer != computer) return null;
+            switch (w.change.edit) {
+                .add => |r| {
+                    if (!std.mem.startsWith(u8, r.id.slice(), "ask-") or ruleBefore(before, computer, &r.id) != null) return null;
+                    return r;
+                },
+                .remove, .ask_unlisted => return null,
+            }
+        },
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .answer_ask => return null,
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => return null,
+    }
+}
+
+/// The version an Allow once or a Deny goes out under, as the core gives it: the line's, or a
+/// narrowing asked since, never past the computer's number.
+fn answerVersionOf(before: *const Before, computer: ids.ComputerId, line: *const api.AskLineRow) u64 {
+    const row = rowOf(&before.computers, computer) orelse return line.rule_version;
+    var version = line.rule_version;
+    for (before.operations.constSlice()) |*op| {
+        const on, const epoch, const narrowing = switch (op.work) {
+            .set_mode => |w| .{ w.change.computer, w.epoch, w.narrowing },
+            .change_rules => |w| .{ w.change.computer, w.epoch, w.narrowing },
+            .revoke_host, .unread_host => |*w| .{ w.change.computer, w.epoch, true },
+            .setup, .fork, .control, .restore, .allow_host, .read_host, .answer_ask => continue,
+            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => continue,
+        };
+        if (on == computer and narrowing) version = @max(version, epoch);
+    }
+    return @min(version, row.policy_epoch);
+}
+
+/// Whether an answer to line `line` of `computer` is under way.
+fn answerUnderWayBefore(before: *const Before, computer: ids.ComputerId, line: u32) bool {
+    for (before.operations.constSlice()) |*op| switch (op.work) {
+        .answer_ask => |*w| if (w.computer == computer and w.line == line) return true,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+    };
+    return false;
+}
+
+/// Whether the answer `w` is sent again after its reply was lost: its line still waits for it,
+/// answered under that number, and a helper may run to take it.
+fn answerResent(before: *const Before, w: *const @FieldType(core.Work, "answer_ask")) bool {
+    if (!mayRunIn(before, w.computer)) return false;
+    const line = askLineBefore(before, w.computer, &w.fingerprint) orelse return false;
+    if (line.line != w.line or line.answer != w.action) return false;
+    return switch (line.status) {
+        .answered => true,
+        .held, .not_answered => false,
+    };
+}
+
+/// The answers sent again to `computer`'s helper once the engine reaches it again, as the core
+/// sends them: each answered line with no answer on its way, in the order of the lines, while
+/// the table and the input have room. Each carries the version its answer was given under.
+fn resentOnListening(before: *const Before, computer: ids.ComputerId, out: *[limits.effects_per_input_max]Operation) []const Operation {
+    var n: usize = 0;
+    for (before.ask_lines.constSlice(), before.ask_times.constSlice()) |*line, *time| {
+        if (line.computer != computer) continue;
+        switch (line.status) {
+            .answered => {},
+            .held, .not_answered => continue,
+        }
+        const action = line.answer orelse continue;
+        if (n == out.len or before.operations.len + n >= limits.operations) break;
+        if (answerUnderWayBefore(before, computer, line.line)) continue;
+        out[n] = .{
+            .id = ids.make(ids.OperationId, before.next.operation + n),
+            .effect = ids.make(ids.EffectId, before.next.effect + n),
+            .work = .{ .answer_ask = .{
+                .computer = computer,
+                .fingerprint = line.fingerprint,
+                .line = line.line,
+                .action = action,
+                .version = time.answer_version,
+            } },
+        };
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// The answer of the line an ending answer named, sent again when the line was answered
+/// otherwise while it was on its way: an Allow & add withdrawn as a Deny.
+fn answerChangedSince(before: *const Before, op: *const Operation, w: *const @FieldType(core.Work, "answer_ask")) ?core.Work {
+    for (before.ask_lines.constSlice(), before.ask_times.constSlice()) |*line, *time| {
+        if (line.computer != w.computer or !std.mem.eql(u8, &line.fingerprint, &w.fingerprint) or line.line != w.line) continue;
+        switch (line.status) {
+            .answered => {},
+            .held, .not_answered => return null,
+        }
+        const now = line.answer orelse return null;
+        if (now == w.action) return null;
+        for (before.operations.constSlice()) |*other| switch (other.work) {
+            .answer_ask => |*o| if (other.id != op.id and o.computer == w.computer and o.line == w.line) return null,
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
+            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        };
+        return .{ .answer_ask = .{ .computer = w.computer, .fingerprint = w.fingerprint, .line = w.line, .action = now, .version = time.answer_version } };
+    }
+    return null;
+}
+
+/// Whether the helper may hold an answer of the line `w` answers (`AskTime.taken`).
+fn lineTaken(before: *const Before, w: *const @FieldType(core.Work, "answer_ask")) bool {
+    for (before.ask_lines.constSlice(), before.ask_times.constSlice()) |*line, *time| {
+        if (line.computer == w.computer and std.mem.eql(u8, &line.fingerprint, &w.fingerprint) and line.line == w.line) return time.taken;
+    }
+    return false;
+}
+
+/// The Allow & add a failed widening of `computer` adding rule `id` withdraws: its line is
+/// answered Deny under the version a Deny goes out under now, sent unless an answer of the
+/// line is on its way.
+fn withdrawnAdd(before: *const Before, c: *Change, computer: ids.ComputerId, id: *const api.RuleId) void {
+    for (before.ask_lines.constSlice()) |*line| {
+        if (line.computer != computer or !askRuleId(line.line).eql(id)) continue;
+        switch (line.status) {
+            .answered => {},
+            .held, .not_answered => return,
+        }
+        const answer = line.answer orelse return;
+        switch (answer) {
+            .allow_and_add => {},
+            .allow_once, .deny, .always_deny => return,
+        }
+        const version = answerVersionOf(before, computer, line);
+        c.computer = computer;
+        c.ask = .{ .answered = .{ .fingerprint = line.fingerprint, .action = .deny, .version = version } };
+        if (!answerUnderWayBefore(before, computer, line.line)) c.started = .{ .answer_ask = .{
+            .computer = computer,
+            .fingerprint = line.fingerprint,
+            .line = line.line,
+            .action = .deny,
+            .version = version,
+        } };
+        return;
+    }
+}
+
+/// The id of the rule an answer adds for its line's host, as the core writes it.
+fn askRuleId(line: u32) api.RuleId {
+    var id: api.RuleId = .{};
+    const text = std.fmt.bufPrint(&id.bytes, "ask-{d}", .{line}) catch id.bytes[0..0];
+    id.len = @intCast(text.len);
+    return id;
+}
+
+fn askReason(comptime text: []const u8) api.RuleReason {
+    var r: api.RuleReason = .{};
+    @memcpy(r.bytes[0..text.len], text);
+    r.len = text.len;
+    return r;
+}
+
+/// What an answer does to the rules: adds the rule for its line's host, adds nothing, or meets
+/// that rule held with another action.
+const AnswerRule = union(enum) { none, adds: api.Rule, conflicts };
+
+fn answerRule(before: *const Before, a: *const api.AskAnswer, line: *const api.AskLineRow) AnswerRule {
+    const action: api.RuleAction = switch (a.action) {
+        .allow_and_add => .allow,
+        .always_deny => .deny,
+        .allow_once, .deny => return .none,
+    };
+    const id = askRuleId(line.line);
+    if (ruleBefore(before, a.computer, &id)) |held| return if (held.action == action) .none else .conflicts;
+    return .{ .adds = .{
+        .id = id,
+        .action = action,
+        .host = line.host,
+        .method = .{},
+        .path = .{},
+        .reason = switch (action) {
+            .allow => askReason("allowed from an ask"),
+            .hold, .deny => askReason("always denied from an ask"),
+        },
+    } };
+}
+
 fn wideningUnderWay(before: *const Before, computer: ids.ComputerId) bool {
     for (before.operations.constSlice()) |*op| {
         const on = switch (op.work) {
             .allow_host, .read_host => |*w| w.change.computer,
             .set_mode => |w| if (w.narrowing) continue else w.change.computer,
+            .change_rules => |*w| if (w.narrowing) continue else w.change.computer,
             .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => continue,
-            .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => continue,
+            .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .answer_ask => continue,
         };
         if (on == computer) return true;
     }
@@ -2279,7 +2728,7 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
                 switch (op.work) {
                     .set_mode => |w| if (w.change.computer == a.computer) return true,
                     .setup, .fork, .control, .restore, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => {},
-                    .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+                    .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
                 }
             }
             // A mode that narrows nothing is a widening: it waits for one under way.
@@ -2292,7 +2741,7 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
                 switch (op.work) {
                     .allow_host, .revoke_host => |*w| if (w.change.computer == a.computer and w.change.host.eql(&a.host)) return true,
                     .setup, .fork, .control, .restore, .set_mode, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => {},
-                    .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+                    .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
                 }
             }
             // An allow that changes something is a widening: it waits for one under way.
@@ -2311,7 +2760,7 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
                 switch (op.work) {
                     .read_host, .unread_host => |*w| if (w.change.computer == a.computer and w.change.host.eql(&a.host)) return true,
                     .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => {},
-                    .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+                    .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
                 }
             }
             // A read that changes something is a widening: it waits for one under way.
@@ -2332,7 +2781,7 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
                     .detach_secret => |w| if (w.change.computer == a.computer and w.change.secret == a.secret) return true,
                     .delete_secret => |*w| if (w.secret == a.secret) return true,
                     .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .create_checkpoint => {},
-                    .open_link, .bind_callback, .open_port, .close_port => {},
+                    .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
                 }
             }
             return false;
@@ -2345,7 +2794,7 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
                     .detach_secret => |w| if (w.change.computer == a.computer and w.change.secret == a.secret) return true,
                     .delete_secret => |*w| if (w.secret == a.secret) return true,
                     .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .create_checkpoint => {},
-                    .open_link, .bind_callback, .open_port, .close_port => {},
+                    .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
                 }
             }
             return false;
@@ -2370,7 +2819,7 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
             for (ops) |*op| switch (op.work) {
                 .bind_callback => |*w| if (w.link.link == a.link) return true,
                 .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-                .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => {},
+                .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port, .change_rules, .answer_ask => {},
             };
             return false;
         },
@@ -2385,6 +2834,45 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
             return switch (port.state) {
                 .open => false,
                 .opening, .closing => true,
+            };
+        },
+        // A change of the same rule, or of asking on unlisted hosts, under way; or a widening
+        // that changes something while one is under way.
+        .network_add_rule, .network_remove_rule, .network_ask_unlisted => {
+            const rc = ruleCallOf(call) orelse return false;
+            if (beingMadeOrDropped(before, rc.computer)) return true;
+            if (ruleEditUnderWay(before, rc.computer, &rc.edit)) return true;
+            return switch (ruleEditEffect(before, rc.computer, &rc.edit)) {
+                .changes => !ruleEditNarrows(before, rc.computer, &rc.edit) and wideningUnderWay(before, rc.computer),
+                .unchanged, .conflicts => false,
+            };
+        },
+        // A line answered already, or the rule its answer adds under way, or that rule a
+        // widening while one is under way.
+        .network_answer_ask => |*a| {
+            if (beingMadeOrDropped(before, a.computer)) return true;
+            const line = answeredLine(before, a) orelse return false;
+            switch (line.status) {
+                .answered => return true,
+                .held, .not_answered => {},
+            }
+            const rule = switch (answerRule(before, a, line)) {
+                .adds => |r| r,
+                .none, .conflicts => return false,
+            };
+            const edit: api.RuleEdit = .{ .add = rule };
+            if (ruleEditUnderWay(before, a.computer, &edit)) return true;
+            return !ruleEditNarrows(before, a.computer, &edit) and wideningUnderWay(before, a.computer);
+        },
+        // A line whose request still waits for your answer, or one answered of a computer
+        // being made or dropped, which takes no answer.
+        .network_dismiss_ask => |*a| {
+            const was = rowOf(&before.computers, a.computer) orelse return false;
+            const line = dismissedLine(before, a) orelse return false;
+            return switch (line.status) {
+                .held => true,
+                .answered => moves.beingMadeOrDropped(was.state),
+                .not_answered => false,
             };
         },
     }
@@ -2417,7 +2905,7 @@ fn noRoom(before: *const Before, call: *const input.Call) bool {
                         being_allowed += 1;
                     },
                     .setup, .fork, .control, .restore, .set_mode, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => {},
-                    .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+                    .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
                 }
             }
             return computer.hosts.len + being_allowed >= limits.allowed_hosts_per_computer or no_operation;
@@ -2439,7 +2927,7 @@ fn noRoom(before: *const Before, call: *const input.Call) bool {
                         being_read += 1;
                     },
                     .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .unread_host, .attach_secret, .detach_secret => {},
-                    .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+                    .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
                 }
             }
             return computer.read_hosts.len + being_read >= limits.read_hosts_per_computer or no_operation;
@@ -2457,7 +2945,7 @@ fn noRoom(before: *const Before, call: *const input.Call) bool {
                 switch (op.work) {
                     .attach_secret => being_attached += 1,
                     .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret => {},
-                    .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+                    .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
                 }
             }
             return before.attachments.len + being_attached >= limits.secret_attachments or no_operation;
@@ -2469,6 +2957,35 @@ fn noRoom(before: *const Before, call: *const input.Call) bool {
         // A denial starts no operation.
         .links_deny => return false,
         .ports_open => |a| return before.ports.len == limits.ports or portsOf(before, a.computer) >= limits.ports_per_computer or no_operation,
+        // A change that changes nothing asks for nothing; a rule added needs its row too.
+        .network_add_rule, .network_remove_rule, .network_ask_unlisted => {
+            const rc = ruleCallOf(call) orelse return false;
+            switch (ruleEditEffect(before, rc.computer, &rc.edit)) {
+                .changes => {},
+                .unchanged, .conflicts => return false,
+            }
+            return switch (rc.edit) {
+                .add => noRoomForRule(before, rc.computer),
+                .remove, .ask_unlisted => false,
+            } or no_operation;
+        },
+        // An answer that adds a rule starts two operations: the rule's change and the answer.
+        .network_answer_ask => |*a| {
+            const line = answeredLine(before, a) orelse return false;
+            return switch (answerRule(before, a, line)) {
+                .adds => noRoomForRule(before, a.computer) or before.operations.len + 2 > limits.operations,
+                .none => no_operation,
+                .conflicts => false,
+            };
+        },
+        // An answered line is withdrawn by an answer of its own, unless one is on its way.
+        .network_dismiss_ask => |*a| {
+            const line = dismissedLine(before, a) orelse return false;
+            return switch (line.status) {
+                .answered => !answerUnderWayBefore(before, a.computer, line.line) and no_operation,
+                .held, .not_answered => false,
+            };
+        },
     }
 }
 
@@ -2514,7 +3031,18 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
             },
             .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => return false,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_delete => return false,
-            .checkpoints_create, .checkpoints_restore, .links_approve, .links_deny, .ports_open, .ports_close => return false,
+            .checkpoints_create, .checkpoints_restore, .links_approve, .links_deny, .ports_open, .ports_close, .network_remove_rule, .network_ask_unlisted => return false,
+            // Another rule holds the id.
+            .network_add_rule => |*a| return ruleEditEffect(before, a.computer, &.{ .add = a.rule }) == .conflicts,
+            // The rule the answer adds is held with another action.
+            .network_answer_ask => |*a| {
+                const line = answeredLine(before, a) orelse return false;
+                return switch (line.status) {
+                    .held, .not_answered => answerRule(before, a, line) == .conflicts,
+                    .answered => false,
+                };
+            },
+            .network_dismiss_ask => return false,
         },
         .unknown_computer => {
             const named: ids.ComputerId = switch (call.*) {
@@ -2527,6 +3055,11 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
                 .checkpoints_restore => |a| a.computer,
                 .checkpoints_fork => |*a| a.computer,
                 .ports_open => |a| a.computer,
+                .network_add_rule => |*a| a.computer,
+                .network_remove_rule => |*a| a.computer,
+                .network_ask_unlisted => |a| a.computer,
+                .network_answer_ask => |*a| a.computer,
+                .network_dismiss_ask => |*a| a.computer,
                 .computers_setup, .secrets_add, .secrets_delete, .links_approve, .links_deny, .ports_close => return false,
             };
             return rowOf(&before.computers, named) == null;
@@ -2563,7 +3096,7 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
                 },
                 .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => return false,
                 .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return false,
-                .secrets_delete, .links_approve, .links_deny, .ports_close => return false,
+                .secrets_delete, .links_approve, .links_deny, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return false,
             }
         },
         .duplicate_secret_name => switch (call.*) {
@@ -2576,14 +3109,14 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => return false,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_attach, .secrets_detach => return false,
             .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve => return false,
-            .links_deny, .ports_open, .ports_close => return false,
+            .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return false,
         },
         .empty_hosts => switch (call.*) {
             .secrets_add => |*a| return a.allowed_hosts.len == 0,
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => return false,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_attach, .secrets_detach => return false,
             .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve => return false,
-            .links_deny, .ports_open, .ports_close => return false,
+            .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return false,
         },
         .unknown_secret => {
             const named: ids.SecretId = switch (call.*) {
@@ -2592,7 +3125,7 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
                 .secrets_delete => |a| a.secret,
                 .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => return false,
                 .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .checkpoints_create => return false,
-                .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny, .ports_open, .ports_close => return false,
+                .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return false,
             };
             return rowOf(&before.secrets, named) == null;
         },
@@ -2601,13 +3134,13 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
             .checkpoints_fork => |*a| return checkpointRefused(before, a.checkpoint),
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => return false,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return false,
-            .secrets_delete, .checkpoints_create, .links_approve, .links_deny, .ports_open, .ports_close => return false,
+            .secrets_delete, .checkpoints_create, .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return false,
         },
         .unknown_link => switch (call.*) {
             .links_approve, .links_deny => |a| return rowOf(&before.links, a.link) == null,
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => return false,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return false,
-            .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .ports_open, .ports_close => return false,
+            .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return false,
         },
         .port_busy => switch (call.*) {
             // A callback takes its own number on your Mac, which no port of any computer holds,
@@ -2628,7 +3161,7 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
             },
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => return false,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return false,
-            .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_deny, .ports_close => return false,
+            .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_deny, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return false,
         },
         .expired => switch (call.*) {
             .links_approve => |a| {
@@ -2638,14 +3171,18 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => return false,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return false,
             .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_deny, .ports_open => return false,
-            .ports_close => return false,
+            .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted => return false,
+            // The ask changed since the answer was given on it, or holds no such line.
+            .network_answer_ask => |*a| return rowOf(&before.computers, a.computer) != null and answeredLine(before, a) == null,
+            // No such shown line.
+            .network_dismiss_ask => |*a| return rowOf(&before.computers, a.computer) != null and dismissedLine(before, a) == null,
         },
         .unknown_port => switch (call.*) {
             .ports_close => |a| return rowOf(&before.ports, a.port) == null,
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => return false,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return false,
             .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => return false,
-            .ports_open => return false,
+            .ports_open, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return false,
         },
         .not_supported_in_mvp => switch (call.*) {
             // Manual `ports.open` waits for `ports-reached-from-your-mac` after MVP (B13).
@@ -2653,7 +3190,7 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
             .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => return false,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => return false,
             .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => return false,
-            .ports_close => return false,
+            .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return false,
         },
     }
 }
@@ -2756,6 +3293,45 @@ const Change = struct {
     holders_gone: ?ids.ComputerId = null,
     /// A computer that starts, handed every secret attached to it, or being attached.
     holders_restored: ?ids.ComputerId = null,
+    /// A change of `computer`'s rules taken in: a narrowing from its call on, a widening once
+    /// applied.
+    rule_edit: ?api.RuleEdit = null,
+    /// What the input does to a line of `computer`'s ask.
+    ask: AskChange = .none,
+    /// A second operation, started after `started`: an answer after the rule it adds.
+    also_started: ?core.Work = null,
+    /// A computer whose helper the engine reaches again: its answers on their way are asked again
+    /// with their tries counted from zero, and its answered lines with none on its way are sent
+    /// again (`resentOnListening`).
+    relistens: ?ids.ComputerId = null,
+    /// A narrowing of `computer`: the rules Allow & add answers are adding to it are taken in
+    /// first (`carriedRule`).
+    carries: bool = false,
+};
+
+const LineRef = struct { fingerprint: [32]u8, line: u32 };
+
+/// What an input does to a line of a computer's ask, as the core decides it.
+const AskChange = union(enum) {
+    none,
+    /// A request held: it opens a line, or joins the open line of its fingerprint.
+    held: input.Held,
+    /// Your answer to a line, on its way to the helper.
+    answered: struct { fingerprint: [32]u8, action: api.AskAction, version: u64 },
+    /// An answer the helper took, or whose reply was lost: the helper may hold it.
+    taken: LineRef,
+    /// An answer the helper refused, or that had no helper to take it: unless the helper may
+    /// hold an earlier one, the line closes when you set it aside, and else waits for another.
+    refused: LineRef,
+    /// An answered line you set aside: its answer becomes a Deny under `deny`, when set.
+    withdrawn: struct { fingerprint: [32]u8, line: u32, deny: ?u64 },
+    /// A yes spent, or a deny used up: the line closes.
+    closed: LineRef,
+    /// A line you set aside: it closes.
+    dismissed: LineRef,
+    /// A held request ended at Ravine's limit, by its program or by a stop: its held line is not
+    /// answered.
+    ended: struct { fingerprint: [32]u8, how: input.HoldEnd },
 };
 
 /// The secrets a starting `computer` is handed that it was not holding, in the order the core
@@ -2780,7 +3356,7 @@ fn restoredHolders(before: *const Before, computer: ids.ComputerId, out: *[limit
             n += 1;
         },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret => {},
-        .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
     };
     return out[0..n];
 }
@@ -2812,6 +3388,276 @@ fn startedBy(before: *const Before, c: *const Change) ?Operation {
     };
 }
 
+/// The second operation an input starts, after `startedBy`'s: it takes the number after.
+fn alsoStartedBy(before: *const Before, c: *const Change) ?Operation {
+    const work = c.also_started orelse return null;
+    return .{
+        .id = ids.make(ids.OperationId, before.next.operation + 1),
+        .effect = ids.make(ids.EffectId, before.next.effect + 1),
+        .work = work,
+    };
+}
+
+/// The rules as the input leaves them: those of a computer removed gone, and the change of
+/// `c.computer`'s rules taken in.
+fn rulesAre(t: *const Transition, c: *const Change) bool {
+    var want = t.before.rules;
+    if (c.removed) |gone| {
+        var k: usize = 0;
+        while (k < want.len) {
+            if (want.items[k].computer == gone) want.orderedRemove(k) else k += 1;
+        }
+    }
+    if (c.carries) {
+        const computer = c.computer orelse return false;
+        for (t.before.operations.constSlice()) |*op| {
+            const r = carriedRule(t.before, computer, op) orelse continue;
+            want.append(.{ .computer = computer, .rule = r }) catch return false;
+        }
+    }
+    if (c.rule_edit) |*edit| {
+        const computer = c.computer orelse return false;
+        switch (edit.*) {
+            .add => |*r| want.append(.{ .computer = computer, .rule = r.* }) catch return false,
+            .remove => |*id| for (want.constSlice(), 0..) |*row, k| {
+                if (row.computer == computer and row.rule.id.eql(id)) {
+                    want.orderedRemove(k);
+                    break;
+                }
+            },
+            .ask_unlisted => {},
+        }
+    }
+    return same.eql(@TypeOf(want), &want, &t.after.rules);
+}
+
+/// The lines of the asks as an input leaves them, the events that tell it, and the ask revision
+/// of the computer whose lines change.
+const AskModel = struct {
+    lines: @FieldType(State, "ask_lines"),
+    times: @FieldType(State, "ask_times"),
+    next_line: u32,
+    computer: ?ids.ComputerId = null,
+    revision: u64 = 0,
+    /// The events of the lines of a computer whose run ended, then those of the change.
+    run_events: [limits.ask_lines]api.Event = undefined,
+    run_told: usize = 0,
+    /// A line closed to make room, then the line changed.
+    events: [2]api.Event = undefined,
+    told: usize = 0,
+
+    fn revisionOf(m: *const AskModel, was: *const api.ComputerRow) u64 {
+        return if (m.computer) |id| (if (id == was.id) m.revision else was.ask_revision) else was.ask_revision;
+    }
+
+    fn index(m: *const AskModel, computer: ids.ComputerId, fingerprint: *const [32]u8) ?usize {
+        for (m.lines.constSlice(), 0..) |*l, at| {
+            if (l.computer == computer and std.mem.eql(u8, &l.fingerprint, fingerprint)) return at;
+        }
+        return null;
+    }
+
+    fn tell(m: *AskModel, event: api.Event, of_run: bool) void {
+        if (of_run) {
+            m.run_events[m.run_told] = event;
+            m.run_told += 1;
+        } else {
+            m.events[m.told] = event;
+            m.told += 1;
+        }
+    }
+
+    /// The line at `at` changed: once shown, it takes the computer's next revision, and is told.
+    fn told_line(m: *AskModel, at: usize, of_run: bool) void {
+        if (!m.times.items[at].shown) return;
+        m.revision += 1;
+        m.lines.items[at].revision = m.revision;
+        m.tell(.{ .ask_line = m.lines.items[at] }, of_run);
+    }
+
+    /// The line at `at` changed in nothing you answer on: once shown, it is told on the revision
+    /// the ask has.
+    fn told_same(m: *AskModel, at: usize, of_run: bool) void {
+        if (!m.times.items[at].shown) return;
+        m.tell(.{ .ask_line = m.lines.items[at] }, of_run);
+    }
+
+    /// The line at `at` closes: told, with the next revision, once it was shown.
+    fn close(m: *AskModel, at: usize) void {
+        const line = m.lines.items[at];
+        const shown = m.times.items[at].shown;
+        m.lines.orderedRemove(at);
+        m.times.orderedRemove(at);
+        if (!shown) return;
+        m.revision += 1;
+        m.tell(.{ .ask_line_closed = .{ .computer = line.computer, .fingerprint = line.fingerprint, .line = line.line, .revision = m.revision } }, false);
+    }
+
+    fn linesOf(m: *const AskModel, computer: ids.ComputerId) usize {
+        var n: usize = 0;
+        for (m.lines.constSlice()) |*l| n += @intFromBool(l.computer == computer);
+        return n;
+    }
+
+    /// The line of `computer` not answered that was last seen longest ago.
+    fn oldestNotAnswered(m: *const AskModel, computer: ids.ComputerId) ?usize {
+        var oldest: ?usize = null;
+        for (m.lines.constSlice(), m.times.constSlice(), 0..) |*l, *t, i| {
+            if (l.computer != computer) continue;
+            switch (l.status) {
+                .not_answered => {},
+                .held, .answered => continue,
+            }
+            if (oldest) |o| if (t.last_ns >= m.times.items[o].last_ns) continue;
+            oldest = i;
+        }
+        return oldest;
+    }
+};
+
+/// What a held request does to the line of its fingerprint before the input: it joins it, or
+/// the line is left long unanswered and the request opens a new one.
+const Joins = enum { none, joins, stale };
+
+fn joinsLine(before: *const Before, h: *const input.Held) Joins {
+    for (before.ask_lines.constSlice(), before.ask_times.constSlice()) |*l, *t| {
+        if (l.computer != h.computer or !std.mem.eql(u8, &l.fingerprint, &h.fingerprint)) continue;
+        return switch (l.status) {
+            .not_answered => if (before.awake_ns -| t.last_ns >= limits.ask_rejoin_ns) .stale else .joins,
+            .held, .answered => .joins,
+        };
+    }
+    return .none;
+}
+
+fn askModel(t: *const Transition, c: *const Change) AskModel {
+    var m: AskModel = .{ .lines = t.before.ask_lines, .times = t.before.ask_times, .next_line = t.before.next_ask_line };
+    // A computer removed takes its lines with it: its drop tells it.
+    if (c.removed) |gone| {
+        var k: usize = 0;
+        while (k < m.lines.len) {
+            if (m.lines.items[k].computer == gone) {
+                m.lines.orderedRemove(k);
+                m.times.orderedRemove(k);
+            } else k += 1;
+        }
+    }
+    // Only a run that ends ends its holds; a switch to closed only cancels its links.
+    const run_ended: ?RunEnded = if (c.run_ended) |e| (if (e.ports) e else null) else null;
+    const id: ids.ComputerId = if (run_ended) |e| e.computer else switch (c.ask) {
+        .none => return m,
+        .held, .answered, .taken, .refused, .withdrawn, .closed, .dismissed, .ended => c.computer orelse return m,
+    };
+    const row = rowOf(&t.before.computers, id) orelse return m;
+    m.computer = id;
+    m.revision = row.ask_revision;
+    // A request held by the helper of a run that ended waits for the same request sent again.
+    if (run_ended != null) for (m.lines.slice(), 0..) |*l, at| {
+        if (l.computer != id) continue;
+        switch (l.status) {
+            .held => {
+                l.status = .not_answered;
+                m.told_same(at, true);
+            },
+            .not_answered, .answered => {},
+        }
+    };
+    const now = t.before.awake_ns;
+    switch (c.ask) {
+        .none => {},
+        .held => |*h| {
+            if (m.index(id, &h.fingerprint)) |at| switch (joinsLine(t.before, h)) {
+                .none => {},
+                .joins => {
+                    const l = &m.lines.items[at];
+                    m.times.items[at].last_ns = now;
+                    const more = h.copies > l.copies;
+                    if (more) l.copies = h.copies;
+                    switch (l.status) {
+                        .not_answered => {
+                            l.status = .held;
+                            m.told_same(at, false);
+                            return m;
+                        },
+                        .held, .answered => {},
+                    }
+                    // More copies are told on the revision the ask has.
+                    if (more and m.times.items[at].shown) m.tell(.{ .ask_line = l.* }, false);
+                    return m;
+                },
+                .stale => m.close(at),
+            };
+            if (m.linesOf(id) >= limits.ask_lines_per_computer) {
+                const oldest = m.oldestNotAnswered(id) orelse return m;
+                m.close(oldest);
+            }
+            if (m.lines.isFull()) return m;
+            m.lines.appendAssumeCapacity(.{
+                .computer = id,
+                .fingerprint = h.fingerprint,
+                .line = m.next_line,
+                .host = h.host,
+                .port = h.port,
+                .method = h.method,
+                .path = h.path,
+                .body_sha256 = h.body_sha256,
+                .rule_version = h.rule_version,
+                .status = .held,
+                .answer = null,
+                .copies = @max(h.copies, 1),
+                .revision = 0,
+            });
+            m.times.appendAssumeCapacity(.{ .computer = id, .line = m.next_line, .first_ns = now, .last_ns = now, .shown = t.before.ask_gather_ns == 0 });
+            m.next_line += 1;
+            m.told_line(m.lines.len - 1, false);
+        },
+        .answered => |a| if (m.index(id, &a.fingerprint)) |at| {
+            m.lines.items[at].status = .answered;
+            m.lines.items[at].answer = a.action;
+            m.times.items[at].answer_version = a.version;
+            m.told_line(at, false);
+        },
+        .taken => |r| if (m.index(id, &r.fingerprint)) |at| {
+            if (m.lines.items[at].line == r.line) switch (m.lines.items[at].status) {
+                .answered => m.times.items[at].taken = true,
+                .held, .not_answered => {},
+            };
+        },
+        .refused => |r| if (m.index(id, &r.fingerprint)) |at| {
+            const l = &m.lines.items[at];
+            const time = &m.times.items[at];
+            if (l.line == r.line) switch (l.status) {
+                .answered => if (time.taken) {} else if (time.set_aside) m.close(at) else {
+                    l.status = .not_answered;
+                    l.answer = null;
+                    m.told_line(at, false);
+                },
+                .held, .not_answered => {},
+            };
+        },
+        .withdrawn => |r| if (m.index(id, &r.fingerprint)) |at| if (m.lines.items[at].line == r.line) {
+            m.times.items[at].set_aside = true;
+            if (r.deny) |version| {
+                m.lines.items[at].answer = .deny;
+                m.times.items[at].answer_version = version;
+                m.told_line(at, false);
+            }
+        },
+        .closed, .dismissed => |r| if (m.index(id, &r.fingerprint)) |at| if (m.lines.items[at].line == r.line) m.close(at),
+        .ended => |e| if (m.index(id, &e.fingerprint)) |at| switch (e.how) {
+            .limit, .closed, .stopped => switch (m.lines.items[at].status) {
+                .held => {
+                    m.lines.items[at].status = .not_answered;
+                    m.told_same(at, false);
+                },
+                .not_answered, .answered => {},
+            },
+            .rule, .you, .other_copy => {},
+        },
+    }
+    return m;
+}
+
 /// What is wrong with the transition against `c`, or null when the state after is the state
 /// before with exactly what `c` names, and the events say exactly that. A field added to the
 /// state does not compile until it is read here.
@@ -2833,6 +3679,11 @@ fn changedAs(t: *const Transition, c: *const Change) ?[]const u8 {
             .computer_marks => marksAre(t, c),
             .holders => holdersAre(t, c),
             .secret_digests => digestsAre(t, c),
+            .rules => rulesAre(t, c),
+            .ask_lines => same.eql(@FieldType(State, "ask_lines"), &askModel(t, c).lines, &t.after.ask_lines),
+            .ask_times => same.eql(@FieldType(State, "ask_times"), &askModel(t, c).times, &t.after.ask_times),
+            .ask_gather_ns => t.after.ask_gather_ns == t.before.ask_gather_ns,
+            .next_ask_line => t.after.next_ask_line == askModel(t, c).next_line,
             .last_event => tells(t, c),
         };
         if (!ok) return comptime notAs(field);
@@ -2856,6 +3707,11 @@ pub fn notAs(comptime field: std.meta.FieldEnum(Before)) []const u8 {
         .secret_digests => "the digests of the secrets' values are not those before the input with what it does to them",
         .computer_marks => "the marks of the computers are not those before the input with what it does to them",
         .holders => "the holders of the secrets are not those before the input with what it does to them",
+        .rules => "the rules are not those before the input with the one it adds or removes",
+        .ask_lines => "the lines of the asks are not those before the input with what it does to them",
+        .ask_times => "the times of the lines of the asks are not those before the input with what it does to them",
+        .ask_gather_ns => "an input changed how long lines of asks are gathered",
+        .next_ask_line => "the next ask line is not the one before the input, with one more for each line it opened",
         .last_event => "the events of the input do not say exactly what it did",
     };
 }
@@ -2870,7 +3726,17 @@ fn nextIs(t: *const Transition, c: *const Change) bool {
         want.operation += 1;
         want.effect += 1;
     }
+    if (c.also_started != null) {
+        want.operation += 1;
+        want.effect += 1;
+    }
     if (c.went_on != null) want.effect += 1;
+    if (c.relistens) |computer| {
+        var buf: [limits.effects_per_input_max]Operation = undefined;
+        const resent = resentOnListening(t.before, computer, &buf).len;
+        want.operation += resent;
+        want.effect += resent;
+    }
     return same.eql(@TypeOf(want), &want, &t.after.next);
 }
 
@@ -3005,6 +3871,11 @@ fn computerIs(t: *const Transition, c: *const Change, was: *const api.ComputerRo
             .helper_gen => now.helper_gen == (c.helper_gen orelse was.helper_gen),
             .policy_epoch => now.policy_epoch == (c.policy_epoch orelse was.policy_epoch),
             .acked_epoch => now.acked_epoch == (c.acked_epoch orelse was.acked_epoch),
+            .ask_unlisted => now.ask_unlisted == if (c.rule_edit) |e| switch (e) {
+                .ask_unlisted => |on| on,
+                .add, .remove => was.ask_unlisted,
+            } else was.ask_unlisted,
+            .ask_revision => now.ask_revision == askModel(t, c).revisionOf(was),
         };
         if (!ok) return false;
     }
@@ -3053,6 +3924,9 @@ fn newComputerIs(t: *const Transition, new: *const NewComputer, now: *const api.
             .helper_gen => now.helper_gen == 0,
             .policy_epoch => now.policy_epoch == 0,
             .acked_epoch => now.acked_epoch == 0,
+            // Nor asks on unlisted hosts, nor held a request: a fork takes neither of its source.
+            .ask_unlisted => !now.ask_unlisted,
+            .ask_revision => now.ask_revision == 0,
         };
         if (!ok) return false;
     }
@@ -3190,6 +4064,19 @@ fn operationsAre(t: *const Transition, c: *const Change) bool {
         if (c.went_on) |next| {
             if (next.id == was.id) want = next;
         }
+        if (c.relistens) |computer| switch (want.work) {
+            .answer_ask => |*w| if (w.computer == computer) {
+                w.retry.tries = 0;
+                if (w.retry.wait_until != null) w.retry.wait_until = t.before.awake_ns;
+            },
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
+            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        };
+        if (c.carries) if (c.computer) |computer| if (carriedRule(t.before, computer, was) != null) switch (want.work) {
+            .change_rules => |*w| w.narrowing = true,
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .answer_ask => {},
+            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+        };
         // A deletion leaves out a computer that stopped or was dropped.
         switch (want.work) {
             .delete_secret => |*w| for ([_]?ids.ComputerId{ c.removed, c.holders_gone }) |maybe| {
@@ -3200,7 +4087,7 @@ fn operationsAre(t: *const Transition, c: *const Change) bool {
                 }
             },
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+            .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
         }
         // A deletion under way wipes a secret handed to a computer that starts.
         if (c.holders_restored) |computer| switch (want.work) {
@@ -3211,7 +4098,7 @@ fn operationsAre(t: *const Transition, c: *const Change) bool {
                 }
             },
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+            .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
         };
         if (j == after.len or !same.eql(Operation, &want, &after[j])) return false;
         j += 1;
@@ -3220,6 +4107,17 @@ fn operationsAre(t: *const Transition, c: *const Change) bool {
     if (startedBy(t.before, c)) |*new| {
         if (j == after.len or !same.eql(Operation, new, &after[j])) return false;
         j += 1;
+    }
+    if (alsoStartedBy(t.before, c)) |*new| {
+        if (j == after.len or !same.eql(Operation, new, &after[j])) return false;
+        j += 1;
+    }
+    if (c.relistens) |computer| {
+        var buf: [limits.effects_per_input_max]Operation = undefined;
+        for (resentOnListening(t.before, computer, &buf)) |*new| {
+            if (j == after.len or !same.eql(Operation, new, &after[j])) return false;
+            j += 1;
+        }
     }
     return j == after.len;
 }
@@ -3273,11 +4171,22 @@ fn tells(t: *const Transition, c: *const Change) bool {
             if (portEnds(c, port)) told.next(.{ .port_closed = .{ .port = port.id, .computer = ended.computer } });
         }
     }
+    const ask = askModel(t, c);
+    for (ask.run_events[0..ask.run_told]) |event| told.next(event);
     if (c.computer) |computer| {
         if (c.host_allowed) |host| told.next(.{ .host_allowed = .{ .computer = computer, .host = host.* } });
         if (c.host_revoked) |host| told.next(.{ .host_revoked = .{ .computer = computer, .host = host.* } });
         if (c.host_read) |host| told.next(.{ .host_read = .{ .computer = computer, .host = host.* } });
         if (c.host_unread) |host| told.next(.{ .host_unread = .{ .computer = computer, .host = host.* } });
+        if (c.carries) for (t.before.operations.constSlice()) |*op| {
+            const r = carriedRule(t.before, computer, op) orelse continue;
+            told.next(.{ .rule_added = .{ .computer = computer, .rule = r } });
+        };
+        if (c.rule_edit) |*edit| switch (edit.*) {
+            .add => |*r| told.next(.{ .rule_added = .{ .computer = computer, .rule = r.* } }),
+            .remove => |*id| if (ruleBefore(t.before, computer, id) != null) told.next(.{ .rule_removed = .{ .computer = computer, .id = id.* } }),
+            .ask_unlisted => |on| told.next(.{ .ask_unlisted = .{ .computer = computer, .on = on } }),
+        };
     }
     if (c.secret_added) |new| {
         const secret = ids.make(ids.SecretId, t.before.next.secret);
@@ -3303,6 +4212,9 @@ fn tells(t: *const Transition, c: *const Change) bool {
     if (c.port_added) |new| told.next(.{ .port_opening = new });
     if (c.port_state) |changed| told.next(.{ .port_state = changed });
     if (c.port_closed) |closed| told.next(.{ .port_closed = closed });
+    // An answer's line is told before the answer starts, after the rule it adds.
+    const second = alsoStartedBy(t.before, c);
+    if (second == null) for (ask.events[0..ask.told]) |event| told.next(event);
     // An operation an ending one leads to starts once that one is told finished.
     if (c.ended != null and c.started != null) told.next(.{ .operation_finished = c.ended.? });
     if (startedBy(t.before, c)) |*op| told.next(.{ .operation_started = .{
@@ -3311,8 +4223,26 @@ fn tells(t: *const Transition, c: *const Change) bool {
         .kind = op.kind(),
         .holds_computer = op.holds() != null,
     } });
+    if (second) |*op| {
+        for (ask.events[0..ask.told]) |event| told.next(event);
+        told.next(.{ .operation_started = .{
+            .op = op.id,
+            .computer = op.computer(),
+            .kind = op.kind(),
+            .holds_computer = op.holds() != null,
+        } });
+    }
     if (c.started == null) {
         if (c.ended) |ended| told.next(.{ .operation_finished = ended });
+    }
+    if (c.relistens) |computer| {
+        var buf: [limits.effects_per_input_max]Operation = undefined;
+        for (resentOnListening(t.before, computer, &buf)) |*op| told.next(.{ .operation_started = .{
+            .op = op.id,
+            .computer = op.computer(),
+            .kind = op.kind(),
+            .holds_computer = op.holds() != null,
+        } });
     }
     // The closes it retires end after it, each its port closed first.
     for (t.before.operations.constSlice()) |*was| {
@@ -3411,6 +4341,7 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             if (narrowing) {
                 var mark = markOfBefore(before, a.computer) orelse return null;
                 mark.last_narrowing = was.policy_epoch + 1;
+                c.carries = true;
                 c.mark = mark;
             }
             c.started = .{ .set_mode = .{ .change = a, .epoch = was.policy_epoch + 1, .narrowing = narrowing } };
@@ -3435,6 +4366,7 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             {
                 var mark = markOfBefore(before, a.computer) orelse return null;
                 mark.last_narrowing = was.policy_epoch + 1;
+                c.carries = true;
                 c.mark = mark;
             }
             c.started = .{ .revoke_host = .{ .change = a.*, .epoch = was.policy_epoch + 1, .narrowing = true } };
@@ -3460,10 +4392,92 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             {
                 var mark = markOfBefore(before, a.computer) orelse return null;
                 mark.last_narrowing = was.policy_epoch + 1;
+                c.carries = true;
                 c.mark = mark;
             }
             c.started = .{ .unread_host = .{ .change = a.*, .epoch = was.policy_epoch + 1, .narrowing = true } };
             return .{ .op = op };
+        },
+        // A change that changes nothing starts nothing; a narrowing is in force from the call on.
+        .network_add_rule, .network_remove_rule, .network_ask_unlisted => {
+            const rc = ruleCallOf(call) orelse return null;
+            const was = rowOf(&before.computers, rc.computer) orelse return null;
+            switch (ruleEditEffect(before, rc.computer, &rc.edit)) {
+                .changes => {},
+                .unchanged => return .unchanged,
+                .conflicts => return null,
+            }
+            const narrowing = ruleEditNarrows(before, rc.computer, &rc.edit);
+            const epoch = was.policy_epoch + 1;
+            c.computer = rc.computer;
+            c.policy_epoch = epoch;
+            if (narrowing) {
+                c.rule_edit = rc.edit;
+                c.carries = true;
+                var mark = markOfBefore(before, rc.computer) orelse return null;
+                mark.last_narrowing = epoch;
+                c.mark = mark;
+            }
+            c.started = .{ .change_rules = .{ .change = .{ .computer = rc.computer, .edit = rc.edit }, .epoch = epoch, .narrowing = narrowing } };
+            return .{ .op = op };
+        },
+        // A line set aside closes.
+        // A line whose request ended unanswered closes. One answered is withdrawn: its answer
+        // a Deny (an Always deny stays one), sent unless an answer of it is on its way.
+        .network_dismiss_ask => |*a| {
+            c.computer = a.computer;
+            const line = dismissedLine(before, a) orelse return null;
+            switch (line.status) {
+                .not_answered => {
+                    c.ask = .{ .dismissed = .{ .fingerprint = a.fingerprint, .line = a.line } };
+                    return .{ .ask_dismissed = a.* };
+                },
+                .held => return null,
+                .answered => {},
+            }
+            const was = line.answer orelse return null;
+            const denies = switch (was) {
+                .deny, .always_deny => true,
+                .allow_once, .allow_and_add => false,
+            };
+            const action: api.AskAction = if (denies) was else .deny;
+            const version = if (denies) keptAnswerVersion(before, line) else answerVersionOf(before, a.computer, line);
+            c.ask = .{ .withdrawn = .{ .fingerprint = a.fingerprint, .line = a.line, .deny = if (denies) null else version } };
+            if (answerUnderWayBefore(before, a.computer, line.line)) return .{ .ask_dismissed = a.* };
+            c.started = .{ .answer_ask = .{ .computer = a.computer, .fingerprint = a.fingerprint, .line = a.line, .action = action, .version = version } };
+            return .{ .op = op };
+        },
+        // An answer starts on its way; Allow & add and Always deny first add the rule for the
+        // line's host, and the answer carries that rule's number.
+        .network_answer_ask => |*a| {
+            const was = rowOf(&before.computers, a.computer) orelse return null;
+            const line = answeredLine(before, a) orelse return null;
+            var version = answerVersionOf(before, a.computer, line);
+            var answer_op = op;
+            switch (answerRule(before, a, line)) {
+                .conflicts => return null,
+                .none => {},
+                .adds => |rule| {
+                    const edit: api.RuleEdit = .{ .add = rule };
+                    const narrowing = ruleEditNarrows(before, a.computer, &edit);
+                    version = was.policy_epoch + 1;
+                    c.policy_epoch = version;
+                    if (narrowing) {
+                        c.rule_edit = edit;
+                        c.carries = true;
+                        var mark = markOfBefore(before, a.computer) orelse return null;
+                        mark.last_narrowing = version;
+                        c.mark = mark;
+                    }
+                    c.started = .{ .change_rules = .{ .change = .{ .computer = a.computer, .edit = edit }, .epoch = version, .narrowing = narrowing } };
+                    answer_op = ids.make(ids.OperationId, before.next.operation + 1);
+                },
+            }
+            const work: core.Work = .{ .answer_ask = .{ .computer = a.computer, .fingerprint = a.fingerprint, .line = a.line, .action = a.action, .version = version } };
+            if (c.started == null) c.started = work else c.also_started = work;
+            c.computer = a.computer;
+            c.ask = .{ .answered = .{ .fingerprint = a.fingerprint, .action = a.action, .version = version } };
+            return .{ .op = answer_op };
         },
         .secrets_add => |*a| {
             c.secret_added = a;
@@ -3618,8 +4632,9 @@ fn answeredPolicy(before: *const Before, c: *Change, op: *const Operation, compu
             .allow_host, .revoke_host, .read_host, .unread_host => |*w| if (w.change.computer == computer) w.epoch else null,
             .attach_secret => |*w| if (w.change.computer == computer) w.epoch else null,
             .detach_secret => |w| if (w.change.computer == computer) w.epoch else null,
+            .change_rules => |*w| if (w.change.computer == computer) w.epoch else null,
             .setup, .fork, .control, .restore, .delete_secret, .create_checkpoint => null,
-            .open_link, .bind_callback, .open_port, .close_port => null,
+            .open_link, .bind_callback, .open_port, .close_port, .answer_ask => null,
         };
         if (pending) |e| pending_min = if (pending_min) |p| @min(p, e) else e;
     }
@@ -3733,6 +4748,13 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 if (outcome == .gave_up) w.maybe_bound = true;
             },
             .close_port => |*w| waits(&w.retry, before.awake_ns),
+            .change_rules => |*w| waits(&w.retry, before.awake_ns),
+            // Its reply lost: the helper may hold it.
+            .answer_ask => |*w| {
+                waits(&w.retry, before.awake_ns);
+                c.computer = w.computer;
+                c.ask = .{ .taken = .{ .fingerprint = w.fingerprint, .line = w.line } };
+            },
             .setup, .fork, .allow_host, .read_host, .attach_secret => {},
             .create_checkpoint, .open_link, .open_port => {},
         }
@@ -3794,8 +4816,9 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                                 .allow_host, .revoke_host, .read_host, .unread_host => |*p| if (p.change.computer == w.computer) p.epoch else null,
                                 .attach_secret => |*p| if (p.change.computer == w.computer) p.epoch else null,
                                 .detach_secret => |p| if (p.change.computer == w.computer) p.epoch else null,
+                                .change_rules => |*p| if (p.change.computer == w.computer) p.epoch else null,
                                 .setup, .fork, .control, .restore, .delete_secret, .create_checkpoint => null,
-                                .open_link, .bind_callback, .open_port, .close_port => null,
+                                .open_link, .bind_callback, .open_port, .close_port, .answer_ask => null,
                             };
                             if (pending) |e| pending_min = if (pending_min) |p| @min(p, e) else e;
                         }
@@ -3841,6 +4864,35 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
             answeredPolicy(before, &c, op, w.change.computer, w.epoch, done);
         },
         .unread_host => |*w| answeredPolicy(before, &c, op, w.change.computer, w.epoch, done),
+        // A widening is taken in once applied, unless a narrowing passed it.
+        .change_rules => |*w| {
+            if (done and !passedWidening(before, op)) {
+                if (!w.narrowing) c.rule_edit = w.change.edit;
+            }
+            answeredPolicy(before, &c, op, w.change.computer, w.epoch, done);
+            // A widening an Allow & add made that failed: its answer is withdrawn.
+            if (!done and !w.narrowing) switch (w.change.edit) {
+                .add => |*r| withdrawnAdd(before, &c, w.change.computer, &r.id),
+                .remove, .ask_unlisted => {},
+            };
+        },
+        // An answer the helper refused, or that had no helper to take it, leaves its line
+        // waiting for another, or closes the line you set aside, unless the helper may hold an
+        // earlier answer of it. One whose reply was lost stays answered: the same answer goes
+        // again, or the line is set aside.
+        .answer_ask => |*w| {
+            c.computer = w.computer;
+            if (moved == .failed) {
+                c.ask = .{ .refused = .{ .fingerprint = w.fingerprint, .line = w.line } };
+                // An answer withdrawn while this one was on its way goes now, when the helper may
+                // hold an earlier one.
+                if (lineTaken(before, w)) c.started = answerChangedSince(before, op, w);
+            } else {
+                c.ask = .{ .taken = .{ .fingerprint = w.fingerprint, .line = w.line } };
+                // An answer withdrawn while this one was on its way goes now.
+                c.started = answerChangedSince(before, op, w);
+            }
+        },
         .attach_secret => |*w| {
             if (done) c.attached = &w.change;
             answeredPolicy(before, &c, op, w.change.computer, w.epoch, done);
@@ -3992,7 +5044,7 @@ pub fn cellMet(t: *const Transition) ?Cell {
         },
         .setup, .fork, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => return null,
         .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback => return null,
-        .open_port, .close_port => return null,
+        .open_port, .close_port, .change_rules, .answer_ask => return null,
     }
 }
 
@@ -4004,9 +5056,15 @@ pub fn cellMet(t: *const Transition) ?Cell {
 /// kind and its computer.
 pub fn shows(view: *const Projection, state: *const State) bool {
     if (view.history != state.history or ids.raw(view.seq) != state.ring.last) return false;
-    inline for (.{ "computers", "secrets", "attachments", "links", "ports" }) |table| {
+    inline for (.{ "computers", "secrets", "attachments", "links", "ports", "rules" }) |table| {
         if (!same.eql(@FieldType(Projection, table), &@field(view, table), &@field(state, table))) return false;
     }
+    // A line still gathered is on no ask yet.
+    var shown: @FieldType(Projection, "ask_lines") = .{};
+    for (state.ask_lines.constSlice(), state.ask_times.constSlice()) |*row, *t| {
+        if (t.shown) shown.appendAssumeCapacity(row.*);
+    }
+    if (!same.eql(@TypeOf(shown), &view.ask_lines, &shown)) return false;
     if (view.operations.len != state.operations.len) return false;
     for (view.operations.constSlice(), state.operations.constSlice()) |*row, *op| {
         const told: api.OperationRow = .{ .id = op.id, .computer = op.computer(), .kind = op.kind() };
@@ -4096,7 +5154,7 @@ pub fn checkpointWorkSettled(state: *const State) ?[]const u8 {
         .create_checkpoint => return "a checkpoint is still being made after every driver answered",
         .restore => return "a restore is still under way after every driver answered",
         .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => {},
-        .delete_secret, .open_link, .bind_callback, .open_port, .close_port => {},
+        .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
     };
     for (state.computers.constSlice()) |*c| switch (c.state) {
         .restoring => return "a computer is still being restored after every driver answered",
@@ -4131,7 +5189,7 @@ pub fn policyConverged(state: *const State, told: *const std.AutoHashMapUnmanage
     for (state.operations.constSlice()) |*op| switch (op.work) {
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => return "a policy change is still under way after every driver answered",
         .setup, .fork, .control, .restore, .delete_secret, .create_checkpoint => {},
-        .open_link, .bind_callback, .open_port, .close_port => {},
+        .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
     };
     for (state.computers.constSlice()) |*c| {
         const p = told.getPtr(ids.raw(c.id)) orelse continue;
@@ -4164,7 +5222,7 @@ pub fn wantedSignIns(state: *const State) Wanted {
     for (state.operations.constSlice()) |*op| switch (op.work) {
         .bind_callback => |*w| if (signInWanted(state, w)) out.appendAssumeCapacity(w.link.link),
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => {},
-        .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => {},
+        .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port, .change_rules, .answer_ask => {},
     };
     return out;
 }
@@ -4254,6 +5312,7 @@ pub const Planted = enum {
     second_computer_refused,
     narrowing_undone,
     stale_exit_heard,
+    held_request_lost,
     dead_helper_shown_running,
     holder_left_out_of_delete,
     deleting_secret_still_attached,
@@ -4303,6 +5362,7 @@ pub fn caughtBy(fault: Planted) Law {
         .computer_removed, .second_computer_refused => .computers_are_peers,
         .narrowing_undone => .narrowing_not_rolled_back,
         .stale_exit_heard => .stale_answer_ignored,
+        .held_request_lost => .ask_lines_follow_the_helper,
         .dead_helper_shown_running => .dead_helper_never_shown_alive,
         .holder_left_out_of_delete, .deleting_secret_still_attached => .delete_converges,
         .dead_helper_running_after_its_operation => .dead_helper_never_shown_alive,
@@ -4374,7 +5434,7 @@ pub fn plant(fault: Planted, b: *Bench) void {
                     .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped => {},
                     .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
                     .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => {},
-                    .operation_started, .operation_finished, .computer_epochs => {},
+                    .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
                 }
             }
         },
@@ -4406,6 +5466,8 @@ pub fn plant(fault: Planted, b: *Bench) void {
         // The host revoked comes back with no driver applying anything.
         .narrowing_undone => state.computers.items[0].hosts.appendAssumeCapacity(api.Host.init("pypi.org") catch unreachable),
         .stale_exit_heard => b.out.changed = true,
+        // The line the held request opened is gone, though its event says it is there.
+        .held_request_lost => state.ask_lines.len = 0,
         .dead_helper_shown_running => state.computers.items[0].state = .running,
         .holder_left_out_of_delete => state.operations.items[state.operations.len - 1].work.delete_secret.holders.len = 0,
         // The secret being deleted keeps its attachment, and a helper launched would be handed it.
@@ -4449,7 +5511,7 @@ pub fn answerAs(b: *Bench, reply: api.Reply) void {
             .session_registered, .session_evicted, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => {},
             .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
             .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => {},
-            .operation_started, .operation_finished, .computer_epochs => {},
+            .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
         }
     }
 }
@@ -4475,6 +5537,7 @@ pub fn plantedIn(fault: Planted) Where {
         .failed_checkpoint_forgotten, .second_computer_refused => .transition,
         .narrowing_undone => .transition,
         .stale_exit_heard => .transition,
+        .held_request_lost => .transition,
         .dead_helper_shown_running => .transition,
         .holder_left_out_of_delete, .deleting_secret_still_attached => .transition,
         .dead_helper_running_after_its_operation => .transition,
@@ -4650,6 +5713,15 @@ pub fn reachFor(fault: Planted, b: *Bench) Bench.Error!void {
             const gen: u32 = if (fault == .stale_exit_heard) 0 else 1;
             try b.observe(.{ .computer_exited = .{ .computer = computer, .helper_gen = gen } });
         },
+        // A request the helper a start launched holds for your answer.
+        .held_request_lost => {
+            const computer = try setUp(b, name);
+            _ = try b.call(.{ .computers_start = .{ .computer = computer } });
+            try b.drive(.ok);
+            try b.observe(.{ .held = heldOf(computer, api.Host.init("pypi.org") catch |err| switch (err) {
+                error.TooLong => return error.InvalidInput,
+            }) });
+        },
         .dead_helper_running_after_its_operation => {
             const computer = try setUp(b, name);
             _ = try b.call(.{ .computers_start = .{ .computer = computer } });
@@ -4770,7 +5842,7 @@ test "every fault planted in a transition is caught by its law, and the same tra
         try testing.expect(b.check() != null);
         caught += 1;
     }
-    try testing.expectEqual(@as(usize, 32), caught);
+    try testing.expectEqual(@as(usize, 33), caught);
 }
 
 test "every law read from one transition has its own planted fault" {
@@ -4842,6 +5914,21 @@ fn running(b: *Bench, name: api.ComputerName) !ids.ComputerId {
     return computer;
 }
 
+/// A request to `host` the first helper of `computer` holds for your answer.
+fn heldOf(computer: ids.ComputerId, host: api.Host) input.Held {
+    return .{
+        .computer = computer,
+        .helper_gen = 1,
+        .fingerprint = @splat(7),
+        .host = host,
+        .port = 0,
+        .method = .{},
+        .path = .{},
+        .body_sha256 = null,
+        .rule_version = 0,
+    };
+}
+
 fn startWork(b: *Bench, work: WorkKind) !void {
     const name = try api.ComputerName.init("main");
     const host = try api.Host.init("pypi.org");
@@ -4891,7 +5978,7 @@ fn startWork(b: *Bench, work: WorkKind) !void {
                 .attach_secret => break :blk try b.call(attach),
                 .detach_secret, .delete_secret => {},
                 .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .create_checkpoint => return error.TestUnexpectedResult,
-                .open_link, .bind_callback, .open_port, .close_port => return error.TestUnexpectedResult,
+                .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => return error.TestUnexpectedResult,
             }
             _ = try acceptedOf(try b.call(attach));
             try b.drive(.ok);
@@ -4899,7 +5986,7 @@ fn startWork(b: *Bench, work: WorkKind) !void {
                 .detach_secret => try b.call(.{ .secrets_detach = .{ .secret = secret, .computer = computer } }),
                 .delete_secret => try b.call(.{ .secrets_delete = .{ .secret = secret } }),
                 .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => return error.TestUnexpectedResult,
-                .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => return error.TestUnexpectedResult,
+                .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => return error.TestUnexpectedResult,
             };
         },
         .create_checkpoint => try b.call(.{ .checkpoints_create = .{ .computer = try setUp(b, name), .label = null } }),
@@ -4922,6 +6009,24 @@ fn startWork(b: *Bench, work: WorkKind) !void {
             try b.drive(.ok);
             break :blk try b.call(.{ .ports_close = .{ .port = opened.link_callback.port } });
         },
+        // A rule that allows: a widening, taken in once done.
+        .change_rules => try b.call(.{ .network_add_rule = .{ .computer = try setUp(b, name), .rule = .{
+            .id = try api.RuleId.init("r1"),
+            .action = .allow,
+            .host = host,
+            .method = .{},
+            .path = .{},
+            .reason = .{},
+        } } }),
+        // A yes, once, to a request the computer's helper holds.
+        .answer_ask => blk: {
+            const computer = try running(b, name);
+            b.state.ask_gather_ns = 0;
+            try b.observe(.{ .held = heldOf(computer, host) });
+            const line = b.state.ask_lines.items[0];
+            const revision = (rowOf(&b.state.computers, computer) orelse return error.TestUnexpectedResult).ask_revision;
+            break :blk try b.call(.{ .network_answer_ask = .{ .computer = computer, .fingerprint = line.fingerprint, .line = line.line, .action = .allow_once, .revision = revision } });
+        },
     };
     _ = try acceptedOf(started);
     try testing.expectEqual(work, std.meta.activeTag(b.state.operations.items[b.state.operations.len - 1].work));
@@ -4938,6 +6043,9 @@ fn doneDiffersIn(work: WorkKind) std.meta.FieldEnum(Before) {
         .revoke_host, .unread_host, .detach_secret, .delete_secret => .next,
         // A bind done once its link's time passed is closed by an operation of its own.
         .bind_callback => .next,
+        // A rule done is confirmed on its computer's row; an answer that failed opens its line
+        // again, under the computer's next ask revision.
+        .change_rules, .answer_ask => .computers,
         .open_port, .close_port => .ports,
         // An opened link leaves nothing in the state: only its event says how it ended.
         .open_link => .last_event,
@@ -5003,7 +6111,7 @@ test "every work ends as it says, done and failed, and the state the other answe
             try expectDetail(notAs(.last_event), holds(law, &b.transition()));
         }
     }
-    try testing.expectEqual(@as(usize, 32), ended);
+    try testing.expectEqual(@as(usize, 36), ended);
 }
 
 /// Runs a short history on `b` after which `kind` is accepted, and gives the call. `second`
@@ -5023,7 +6131,7 @@ fn acceptedCall(b: *Bench, kind: CallKind, second: bool) !?input.Call {
         },
         .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop, .network_set_mode => {},
         .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_attach, .secrets_detach, .secrets_delete, .checkpoints_create => {},
-        .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny, .ports_open, .ports_close => {},
+        .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
     }
     const computer = try setUp(b, name);
     switch (kind) {
@@ -5059,6 +6167,56 @@ fn acceptedCall(b: *Bench, kind: CallKind, second: bool) !?input.Call {
         },
         // A link with a callback, and one without.
         .links_approve => return .{ .links_approve = .{ .link = try linkOf(b, computer, if (second) 8085 else null) } },
+        // A rule that denies, and the same rule again once it is in force: nothing to do.
+        .network_add_rule => {
+            const rule: api.Rule = .{ .id = try api.RuleId.init("r1"), .action = .deny, .host = host, .method = .{}, .path = .{}, .reason = .{} };
+            if (second) {
+                _ = try acceptedOf(try b.call(.{ .network_add_rule = .{ .computer = computer, .rule = rule } }));
+                try b.drive(.ok);
+            }
+            return .{ .network_add_rule = .{ .computer = computer, .rule = rule } };
+        },
+        // A rule that is there, and one that is not: nothing to do.
+        .network_remove_rule => {
+            const id = try api.RuleId.init("r1");
+            if (!second) {
+                const rule: api.Rule = .{ .id = id, .action = .allow, .host = host, .method = .{}, .path = .{}, .reason = .{} };
+                _ = try acceptedOf(try b.call(.{ .network_add_rule = .{ .computer = computer, .rule = rule } }));
+                try b.drive(.ok);
+            }
+            return .{ .network_remove_rule = .{ .computer = computer, .id = id } };
+        },
+        // Asking turned on, and asked on again once it is: nothing to do.
+        .network_ask_unlisted => {
+            if (second) {
+                _ = try acceptedOf(try b.call(.{ .network_ask_unlisted = .{ .computer = computer, .on = true } }));
+                try b.drive(.ok);
+            }
+            return .{ .network_ask_unlisted = .{ .computer = computer, .on = true } };
+        },
+        // A yes, once, to a request the computer's helper holds; and a yes that adds a rule.
+        .network_answer_ask => {
+            _ = try acceptedOf(try b.call(.{ .computers_start = .{ .computer = computer } }));
+            try b.drive(.ok);
+            b.state.ask_gather_ns = 0;
+            try b.observe(.{ .held = heldOf(computer, host) });
+            const line = b.state.ask_lines.items[0];
+            const revision = (rowOf(&b.state.computers, computer) orelse return error.TestUnexpectedResult).ask_revision;
+            const action: api.AskAction = if (second) .allow_and_add else .allow_once;
+            return .{ .network_answer_ask = .{ .computer = computer, .fingerprint = line.fingerprint, .line = line.line, .action = action, .revision = revision } };
+        },
+        // A line whose request ended unanswered, set aside.
+        .network_dismiss_ask => {
+            if (second) return null;
+            _ = try acceptedOf(try b.call(.{ .computers_start = .{ .computer = computer } }));
+            try b.drive(.ok);
+            b.state.ask_gather_ns = 0;
+            const held = heldOf(computer, host);
+            try b.observe(.{ .held = held });
+            try b.observe(.{ .hold_ended = .{ .computer = computer, .helper_gen = held.helper_gen, .fingerprint = held.fingerprint, .how = .limit } });
+            const line = b.state.ask_lines.items[0];
+            return .{ .network_dismiss_ask = .{ .computer = computer, .fingerprint = line.fingerprint, .line = line.line } };
+        },
         .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {},
         .network_set_mode, .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete, .checkpoints_create => {},
         .checkpoints_restore, .checkpoints_fork, .links_deny, .ports_open, .ports_close => {},
@@ -5076,7 +6234,7 @@ fn acceptedCall(b: *Bench, kind: CallKind, second: bool) !?input.Call {
                 .computers_setup, .computers_start, .computers_drop, .network_set_mode, .network_allow_host => return error.TestUnexpectedResult,
                 .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach, .secrets_delete => return error.TestUnexpectedResult,
                 .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => return error.TestUnexpectedResult,
-                .ports_open, .ports_close => return error.TestUnexpectedResult,
+                .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return error.TestUnexpectedResult,
             }
             _ = try acceptedOf(try b.call(.{ .computers_pause = .{ .computer = computer } }));
             try b.drive(.ok);
@@ -5111,6 +6269,7 @@ fn acceptedCall(b: *Bench, kind: CallKind, second: bool) !?input.Call {
             return .{ .ports_close = .{ .port = opened.link_callback.port } };
         },
         .computers_setup, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .links_approve => return error.TestUnexpectedResult,
+        .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => return error.TestUnexpectedResult,
     }
 }
 
@@ -5128,6 +6287,7 @@ fn anotherAnswer(accepted: api.Accepted) api.Accepted {
         .link_callback => |a| .{ .link_callback = .{ .op = a.op, .link = a.link, .port = a.port, .host_port = a.host_port + 1 } },
         .link_denied => |link| .{ .link_denied = ids.make(ids.LinkId, ids.raw(link) + 1) },
         .port => |a| .{ .port = .{ .op = a.op, .port = a.port, .host_port = a.host_port + 1 } },
+        .ask_dismissed => |a| .{ .ask_dismissed = .{ .computer = a.computer, .fingerprint = a.fingerprint, .line = a.line + 1 } },
     };
 }
 
@@ -5156,7 +6316,7 @@ test "every call is accepted as its call decides, in every way a call is accepte
             try expectDetail(another, holds(law, &b.transition()));
             switch (accepted) {
                 .unchanged => {},
-                .op, .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port => {
+                .op, .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed => {
                     answerAs(&b, .{ .accepted = .unchanged });
                     try expectDetail(another, holds(law, &b.transition()));
                     // The answer is all that is wrong: the session keeps it, and no other law
@@ -5173,7 +6333,7 @@ test "every call is accepted as its call decides, in every way a call is accepte
             try expectDetail(notAs(.operations), holds(law, &b.transition()));
         }
     }
-    try testing.expectEqual(@as(usize, 26), accepted_calls);
+    try testing.expectEqual(@as(usize, 35), accepted_calls);
     for (std.enums.values(std.meta.Tag(api.Accepted))) |way| {
         if (way == .port) continue;
         if (ways.get(way) == 0) {
@@ -5314,6 +6474,7 @@ test "a law is counted only for a transition that is one of its cases" {
             .refused_input_never_reaches_the_core, .read_agrees_with_state, .operations_end_once_drivers_answer => 0,
             .links_resolve_once_their_time_passed, .clients_catch_up => 0,
             .narrowing_not_rolled_back, .stale_answer_ignored, .dead_helper_never_shown_alive, .delete_converges => 0,
+            .ask_lines_follow_the_helper => 0,
             .restore_swaps_only_after_its_save, .restored_disk_is_the_checkpoint, .fork_holds_its_source => 0,
             .grandchild_holds_its_source, .checkpoints_read_back_as_taken, .ports_end_once_their_time_passed => 0,
             .policy_converges, .a_fault_free_sign_in_completes, .checkpoint_work_settles => 0,

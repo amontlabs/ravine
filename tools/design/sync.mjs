@@ -386,6 +386,8 @@ ${dictEnum('StateWord', copy.stateWords)}
 
 ${dictEnum('Hosts', copy.hosts)}
 
+${dictEnum('Asks', copy.asks)}
+
 ${dictEnum('PortKindLabel', copy.portKinds)}
 
 ${dictEnum('EpistemicBadge', copy.epistemicBadges)}

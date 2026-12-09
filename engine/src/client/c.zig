@@ -30,7 +30,7 @@ pub const RavineAccepted = extern struct {
     port: u64,
     host_port: u16,
     /// For `secrets.add` and `secrets.attach`: what the engine holds of the secret, as
-    /// `{"v":4,...}`, owned by the caller; `{NULL, 0}` for the other calls.
+    /// `{"v":5,...}`, owned by the caller; `{NULL, 0}` for the other calls.
     details_json: RavineBuf,
 };
 pub const RavineClient = u64;
@@ -567,6 +567,7 @@ fn detailsOf(a: *const api.Accepted) Details {
         .link_callback => |x| .{ .op = x.op, .link = x.link, .port = x.port, .host_port = x.host_port },
         .link_denied => |link| .{ .link = link },
         .port => |x| .{ .op = x.op, .port = x.port, .host_port = x.host_port },
+        .ask_dismissed => |x| .{ .computer = x.computer },
     };
 }
 
@@ -574,7 +575,7 @@ fn detailsOf(a: *const api.Accepted) Details {
 fn aboutSecret(a: *const api.Accepted) bool {
     return switch (a.*) {
         .secret, .attachment => true,
-        .unchanged, .op, .computer, .checkpoint, .link, .link_callback, .link_denied, .port => false,
+        .unchanged, .op, .computer, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed => false,
     };
 }
 
@@ -663,7 +664,7 @@ fn readJson(h: RavineClient, out: ?*RavineBuf, c: *const api.ReadCall) RavineSta
     // The reply's case is read apart, so the reply is never copied onto the caller's stack.
     return switch (api.tagOf(api.ReadReply, r)) {
         .refused => refused(api.caseOf(api.ReadReply, "refused", r).*),
-        inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => |tag| replyOut(o, r, tag),
+        inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list => |tag| replyOut(o, r, tag),
         inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |tag| replyOut(o, r, tag),
         inline .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => |tag| replyOut(o, r, tag),
     };
@@ -674,7 +675,7 @@ fn replyOut(o: *RavineBuf, r: *api.ReadReply, comptime tag: std.meta.Tag(api.Rea
     return handOut(o, @FieldType(api.ReadReply, @tagName(tag)), api.caseOf(api.ReadReply, @tagName(tag), r));
 }
 
-/// Writes every page of a paged read as `{"v":4,"rows":[...]}`. Returns the status to hand
+/// Writes every page of a paged read as `{"v":5,"rows":[...]}`. Returns the status to hand
 /// back when the engine or the protocol stops the read, null once every page is written.
 fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply)) json.Error!?RavineStatus {
     const P = client_mod.Pages(tag);
@@ -694,7 +695,7 @@ fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, first: api.ReadCall, co
     return null;
 }
 
-/// A paged read, every page of it, handed out as `{"v":4,"rows":[...]}`.
+/// A paged read, every page of it, handed out as `{"v":5,"rows":[...]}`.
 fn readAllRows(h: RavineClient, out: ?*RavineBuf, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply)) RavineStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
@@ -912,7 +913,7 @@ pub export fn ravine_engine_follow(h: RavineClient, timeout_ms: i32, out: ?*Ravi
     return ok();
 }
 
-/// `{"v":4,"events":[...]}`.
+/// `{"v":5,"events":[...]}`.
 fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
@@ -1016,6 +1017,99 @@ pub export fn ravine_network_unread_host(h: RavineClient, computer: u64, host: R
 pub export fn ravine_network_list_hosts(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
     const c: api.ReadCall = .{ .network = .{ .list_hosts = .{ .computer = idOf(api.ComputerId, computer) } } };
     return readJson(h, out, &c);
+}
+
+fn textOf(comptime T: type, s: RavineStr) ?T {
+    return T.init(strOf(s) orelse return null) catch |err| switch (err) {
+        error.TooLong => null,
+    };
+}
+
+/// Adds a rule to a computer: `action` 1 allows, 2 holds for your answer, 3 denies. `method`,
+/// `path` and `reason` may be empty.
+pub export fn ravine_network_add_rule(
+    h: RavineClient,
+    computer: u64,
+    id: RavineStr,
+    action: i32,
+    host: RavineStr,
+    method: RavineStr,
+    path: RavineStr,
+    reason: RavineStr,
+    out: ?*RavineAccepted,
+) RavineStatus {
+    clearAccepted(out);
+    const hv = hostOf(host) orelse return refused(.invalid_host);
+    const rule: api.Rule = .{
+        .id = textOf(api.RuleId, id) orelse return refused(.invalid_input),
+        .action = std.enums.fromInt(api.RuleAction, action) orelse return refused(.invalid_input),
+        .host = hv,
+        .method = textOf(api.RuleMethod, method) orelse return refused(.invalid_input),
+        .path = textOf(api.RulePath, path) orelse return refused(.invalid_input),
+        .reason = textOf(api.RuleReason, reason) orelse return refused(.invalid_input),
+    };
+    const c: api.MutationCall = .{ .network = .{ .add_rule = .{ .computer = idOf(api.ComputerId, computer), .rule = rule } } };
+    return mutate(h, out, &c);
+}
+
+pub export fn ravine_network_remove_rule(h: RavineClient, computer: u64, id: RavineStr, out: ?*RavineAccepted) RavineStatus {
+    clearAccepted(out);
+    const rule_id = textOf(api.RuleId, id) orelse return refused(.invalid_input);
+    const c: api.MutationCall = .{ .network = .{ .remove_rule = .{ .computer = idOf(api.ComputerId, computer), .id = rule_id } } };
+    return mutate(h, out, &c);
+}
+
+pub export fn ravine_network_ask_unlisted(h: RavineClient, computer: u64, on: bool, out: ?*RavineAccepted) RavineStatus {
+    clearAccepted(out);
+    const c: api.MutationCall = .{ .network = .{ .ask_unlisted = .{ .computer = idOf(api.ComputerId, computer), .on = on } } };
+    return mutate(h, out, &c);
+}
+
+pub export fn ravine_network_list_rules(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
+    const c: api.ReadCall = .{ .network = .{ .list_rules = .{ .computer = idOf(api.ComputerId, computer) } } };
+    return readJson(h, out, &c);
+}
+
+/// The open lines of one computer's ask, or of every computer's when `computer` is 0.
+pub export fn ravine_network_list_asks(h: RavineClient, computer: u64, out: ?*RavineBuf) RavineStatus {
+    const filter: ?api.ComputerId = if (computer == 0) null else idOf(api.ComputerId, computer);
+    const c: api.ReadCall = .{ .network = .{ .list_asks = .{ .computer = filter } } };
+    return readJson(h, out, &c);
+}
+
+/// Answers line `line` of the ask line whose fingerprint is `fingerprint`, 64 hex digits, given
+/// on the ask at `revision`: `action` 1 allows once, 2 allows and adds a rule, 3 denies, 4
+/// always denies.
+pub export fn ravine_network_answer_ask(h: RavineClient, computer: u64, fingerprint: RavineStr, line: u32, action: i32, revision: u64, out: ?*RavineAccepted) RavineStatus {
+    clearAccepted(out);
+    const hex = strOf(fingerprint) orelse return refused(.invalid_input);
+    var fp: [32]u8 = undefined;
+    if (hex.len != 64) return refused(.invalid_input);
+    _ = std.fmt.hexToBytes(&fp, hex) catch |err| switch (err) {
+        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return refused(.invalid_input),
+    };
+    const c: api.MutationCall = .{ .network = .{ .answer_ask = .{
+        .computer = idOf(api.ComputerId, computer),
+        .fingerprint = fp,
+        .line = line,
+        .action = std.enums.fromInt(api.AskAction, action) orelse return refused(.invalid_input),
+        .revision = revision,
+    } } };
+    return mutate(h, out, &c);
+}
+
+/// Sets aside line `line` of the ask line whose fingerprint is `fingerprint`, 64 hex digits: one
+/// whose request ended unanswered, or whose answer was never confirmed spent.
+pub export fn ravine_network_dismiss_ask(h: RavineClient, computer: u64, fingerprint: RavineStr, line: u32, out: ?*RavineAccepted) RavineStatus {
+    clearAccepted(out);
+    const hex = strOf(fingerprint) orelse return refused(.invalid_input);
+    var fp: [32]u8 = undefined;
+    if (hex.len != 64) return refused(.invalid_input);
+    _ = std.fmt.hexToBytes(&fp, hex) catch |err| switch (err) {
+        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return refused(.invalid_input),
+    };
+    const c: api.MutationCall = .{ .network = .{ .dismiss_ask = .{ .computer = idOf(api.ComputerId, computer), .fingerprint = fp, .line = line } } };
+    return mutate(h, out, &c);
 }
 
 // secrets --------------------------------------------------------------------------------------
@@ -1327,7 +1421,7 @@ fn exportReceipt(h: RavineClient, target: api.ReceiptGet, format: i32, include_r
             .refused => return refused(api.caseOf(api.ReadReply, "refused", r).*),
             .receipts_export => return handOut(o, api.ExportResult, api.caseOf(api.ReadReply, "receipts_export", r)),
             // No other reply answers an export.
-            .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts => return failCode(.protocol_violation, "protocol_violation"),
+            .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => return failCode(.protocol_violation, "protocol_violation"),
             .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return failCode(.protocol_violation, "protocol_violation"),
             .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get => return failCode(.protocol_violation, "protocol_violation"),
         },
@@ -1496,6 +1590,11 @@ test "an accepted reply fills the fields its call names, and no other" {
             with.host_port = 49152;
             break :blk with;
         }, .about_secret = false },
+        .{ .accepted = .{ .ask_dismissed = .{ .computer = id(api.ComputerId, 2), .fingerprint = @splat(7), .line = 3 } }, .c = blk: {
+            with = none;
+            with.computer = 2;
+            break :blk with;
+        }, .about_secret = false },
     };
     // One case for each shape of an accepted reply.
     try testing.expectEqual(@typeInfo(api.Accepted).@"union".field_names.len, cases.len);
@@ -1511,7 +1610,7 @@ test "an accepted reply fills the fields its call names, and no other" {
     const details = detailsOf(&cases[3].accepted);
     var buf = try jsonBuf(Details, &details);
     try testing.expectEqualStrings(
-        "{\"v\":4,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
+        "{\"v\":5,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
         buf.ptr.?[0..buf.len],
     );
     try testing.expectEqual(@as(i32, 0), ravine_buf_free(&buf).code);

@@ -26,14 +26,17 @@ pub const HistoryId = ids.HistoryId;
 /// are built with the same one.
 pub const limits_profile = @import("build_options").limits_profile;
 
-/// The protocol version this definition describes. Version 4: a computer's row and its host lists
+/// The protocol version this definition describes. Version 5: a computer has rules that allow,
+/// hold or deny (`allow-hold-or-deny`), may ask on unlisted hosts, and holds an open ask of the
+/// requests held for your answer, which you answer by line (`held-requests-and-asks`). Version 4:
+/// a computer's row and its host lists
 /// carry the hosts whose traffic is read, and reading a host is a call, an event and an operation
 /// of its own. Version 3 had none of them; it carried, as version 4 does, the nonce a `welcome`
 /// gives every later message, and the states, events and outcomes of a helper's generation and
 /// policy numbers, which version 2 had not.
-pub const version: u16 = 4;
+pub const version: u16 = 5;
 /// The versions a reader of this build accepts. Any other is refused with `version_unsupported`.
-pub const versions_read = [_]u16{4};
+pub const versions_read = [_]u16{5};
 
 // ---------------------------------------------------------------------------------------------
 // Framing
@@ -257,6 +260,10 @@ pub const TextKind = enum {
     receipt_title,
     fact,
     chunk,
+    rule_id,
+    rule_method,
+    rule_path,
+    rule_reason,
 };
 
 /// Text of kind `kind`, of at most `max` bytes, held in place. Bytes past `len` are always zero.
@@ -394,6 +401,14 @@ pub const ReceiptTitle = Text(128, .receipt_title);
 pub const FactText = Text(512, .fact);
 /// One part of an answer sent in several messages: the whole state, or an export's text.
 pub const ChunkBytes = Text(60000, .chunk);
+/// A rule's id: what a refusal and the record name it by.
+pub const RuleId = Text(64, .rule_id);
+/// A request's method, as a rule matches it and an ask line shows it: capital letters.
+pub const RuleMethod = Text(16, .rule_method);
+/// A path prefix a rule matches, or a held request's path as an ask line shows it.
+pub const RulePath = Text(256, .rule_path);
+/// What a refusal by a rule says, in plain words.
+pub const RuleReason = Text(160, .rule_reason);
 pub const secret_hosts_max = 8;
 pub const SecretHosts = List(Host, secret_hosts_max);
 
@@ -445,6 +460,55 @@ pub const OperationKind = enum(u8) {
     close_port = 18,
     read_host = 19,
     unread_host = 20,
+    change_rules = 21,
+    answer_ask = 22,
+};
+
+pub const RuleAction = enum(u8) { allow = 1, hold = 2, deny = 3 };
+
+/// A rule of a computer, as data (`rules-are-data`): what it does, the host it names, and, on a
+/// request Ravine reads, the method and the path prefix it names; empty when it names none.
+pub const Rule = struct {
+    id: RuleId,
+    action: RuleAction,
+    host: Host,
+    method: RuleMethod,
+    path: RulePath,
+    reason: RuleReason,
+};
+
+pub const RuleRow = struct { computer: ComputerId, rule: Rule };
+
+/// How you answer one line of an ask (`held-requests-and-asks`).
+pub const AskAction = enum(u8) { allow_once = 1, allow_and_add = 2, deny = 3, always_deny = 4 };
+
+/// Where a line of an ask is. `held`: a request waits for your answer. `not_answered`: it ended
+/// unanswered, at Ravine's limit or because its program left; the line stays open so the same
+/// request sent again passes once you allow it. `answered`: your answer is on its way to the
+/// helper, or waits for a copy of the request. A line whose yes was spent or refused closes.
+pub const AskLineStatus = enum(u8) { held = 1, not_answered = 2, answered = 3 };
+
+/// One line of a computer's open ask: one request or connection held, by its fingerprint.
+pub const AskLineRow = struct {
+    computer: ComputerId,
+    fingerprint: [32]u8,
+    /// The engine's number of the line for this fingerprint: a line done opens the next.
+    line: u32,
+    host: Host,
+    /// The port of a connection held whole; 0 for a request Ravine read.
+    port: u16,
+    method: RuleMethod,
+    path: RulePath,
+    /// The SHA-256 of a read request's body: a yes allows that body alone.
+    body_sha256: ?[32]u8,
+    /// The rule version the request was held under.
+    rule_version: u64,
+    status: AskLineStatus,
+    answer: ?AskAction,
+    /// Copies of the request held on this line since it opened: a burst groups on one line.
+    copies: u16,
+    /// The computer's ask revision once this line was raised or changed (`ask_revision`).
+    revision: u64,
 };
 pub const ClientRole = enum(u8) { command = 1, app = 2, recorder = 3 };
 pub const ExportFormat = enum(u8) { markdown = 1, jsonl = 2, bundle = 3 };
@@ -474,6 +538,12 @@ pub const ComputerRow = struct {
     policy_epoch: u64,
     /// The number of the last policy the computer's helper confirmed it applies.
     acked_epoch: u64,
+    /// In limited mode, whether a host off the list is held for your answer
+    /// (`limited-ask-unlisted-hosts`). Off when made.
+    ask_unlisted: bool = false,
+    /// The number of the computer's open ask as you last saw it: each line raised or changed
+    /// takes the next, and an answer given to an older one is refused.
+    ask_revision: u64 = 0,
 };
 
 pub const SecretRow = struct {
@@ -552,6 +622,21 @@ pub const CheckpointsQuery = struct { computer: ComputerId, after: ?CheckpointId
 pub const SecretsQuery = struct { after: ?SecretId };
 pub const LinksQuery = struct { after: ?LinkId };
 pub const PortOpen = struct { computer: ComputerId, guest_port: u16, kind: PortKind };
+pub const RuleAdd = struct { computer: ComputerId, rule: Rule };
+pub const RuleRef = struct { computer: ComputerId, id: RuleId };
+pub const AskUnlisted = struct { computer: ComputerId, on: bool };
+/// Your answer to line `line` of the ask line for `fingerprint`, given on the ask at
+/// `revision`.
+pub const AskAnswer = struct { computer: ComputerId, fingerprint: [32]u8, line: u32, action: AskAction, revision: u64 };
+/// A line of an ask set aside: one whose request ended unanswered, or whose answer was never
+/// confirmed spent. It closes; the same request sent again opens a new line.
+pub const AskDismiss = struct { computer: ComputerId, fingerprint: [32]u8, line: u32 };
+/// A change of a computer's rules: a rule added or removed, or asking on unlisted hosts turned
+/// on or off. Each is a policy change of its own.
+pub const RulesChange = struct { computer: ComputerId, edit: RuleEdit };
+pub const RuleEdit = union(enum(u8)) { add: Rule = 1, remove: RuleId = 2, ask_unlisted: bool = 3 };
+/// An ask line closed: its yes spent, or refused.
+pub const AskLineRef = struct { computer: ComputerId, fingerprint: [32]u8, line: u32, revision: u64 };
 /// Which kinds of record lines a query returns: one bit per kind, all when null.
 pub const RecordKind = enum(u6) {
     model_call = 0,
@@ -616,6 +701,15 @@ pub const StoredKind = enum {
     reply_rewritten,
     /// A WebSocket the boundary carried, and what of it the boundary did not read.
     websocket,
+    /// A request or connection the boundary held for your answer.
+    held,
+    /// A held request that ended without going on: at Ravine's limit, by its program, by a stop,
+    /// or by a rule.
+    hold_ended,
+    /// A yes the boundary spent on the request it let through.
+    yes_spent,
+    /// A host the boundary connected to again for a request it let through.
+    host_reconnected,
     /// A host the boundary reached, as records of the first version name it.
     network,
     /// The name of an engine event (`Event`).
@@ -631,6 +725,7 @@ pub const StoredKind = enum {
             .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed => return k,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => return k,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => return k,
+            .held, .hold_ended, .yes_spent, .host_reconnected => return k,
             // These two name no stored kind: a line that writes them is read as any other name.
             .event, .other => return .other,
         };
@@ -652,6 +747,7 @@ pub const StoredKind = enum {
             .control, .report, .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .event, .other => .control,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .control,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .control,
+            .held, .hold_ended, .yes_spent, .host_reconnected => .control,
         };
     }
 
@@ -666,6 +762,7 @@ pub const StoredKind = enum {
             .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed => .fact,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .fact,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .fact,
+            .held, .hold_ended, .yes_spent, .host_reconnected => .fact,
             .event => if (from_engine) .fact else .report,
             .report, .other => .report,
         };
@@ -725,8 +822,19 @@ pub const ComputersMutation = union(enum(u8)) {
     drop: ComputerRef = 8,
 };
 pub const ComputersRead = union(enum(u8)) { list: void = 2, get: ComputerRef = 3, ssh_info: ComputerRef = 9 };
-pub const NetworkMutation = union(enum(u8)) { set_mode: SetMode = 1, allow_host: HostChange = 2, revoke_host: HostChange = 3, read_host: HostChange = 5, unread_host: HostChange = 6 };
-pub const NetworkRead = union(enum(u8)) { list_hosts: ComputerRef = 4 };
+pub const NetworkMutation = union(enum(u8)) {
+    set_mode: SetMode = 1,
+    allow_host: HostChange = 2,
+    revoke_host: HostChange = 3,
+    read_host: HostChange = 5,
+    unread_host: HostChange = 6,
+    add_rule: RuleAdd = 7,
+    remove_rule: RuleRef = 8,
+    ask_unlisted: AskUnlisted = 9,
+    answer_ask: AskAnswer = 10,
+    dismiss_ask: AskDismiss = 13,
+};
+pub const NetworkRead = union(enum(u8)) { list_hosts: ComputerRef = 4, list_rules: ComputerRef = 11, list_asks: ComputerFilter = 12 };
 pub const SecretsMutation = union(enum(u8)) { add: SecretAdd = 1, attach: Attach = 3, detach: Detach = 4, delete: SecretRef = 5 };
 pub const SecretsRead = union(enum(u8)) { list: SecretsQuery = 2 };
 pub const CheckpointsMutation = union(enum(u8)) { create: CheckpointCreate = 1, restore: Restore = 3, fork: Fork = 4 };
@@ -849,6 +957,8 @@ pub const Accepted = union(enum(u8)) {
     link_denied: LinkId = 9,
     /// `ports.open`.
     port: PortAccepted = 10,
+    /// `network.dismiss_ask`: the line set aside.
+    ask_dismissed: AskDismiss = 11,
 };
 
 pub const Reply = union(enum(u8)) {
@@ -1021,6 +1131,12 @@ pub const Event = union(enum(u8)) {
     computer_epochs: ComputerEpochs = 23,
     host_read: HostChange = 24,
     host_unread: HostChange = 25,
+    rule_added: RuleRow = 26,
+    rule_removed: RuleRef = 27,
+    ask_unlisted: AskUnlisted = 28,
+    /// A line of a computer's ask raised or changed, whole.
+    ask_line: AskLineRow = 29,
+    ask_line_closed: AskLineRef = 30,
 };
 
 /// An event with its number. `ends_input` marks the last event of one input: a client applies
@@ -1094,6 +1210,10 @@ pub const DiffRow = struct { path: Path, kind: DiffKind, size_before: ?u64, size
 pub const DiffList = struct { rows: List(DiffRow, 48), next: ?u32 };
 pub const LinkList = struct { rows: List(LinkRow, 32), next: ?LinkId };
 pub const PortList = struct { rows: List(PortRow, 128) };
+pub const rules_per_computer = 32;
+pub const RuleList = struct { ask_unlisted: bool, rows: List(Rule, rules_per_computer) };
+pub const ask_lines_max = 192;
+pub const AskList = struct { revision: u64, rows: List(AskLineRow, ask_lines_max) };
 pub const RecordHead = struct { seq: u64, hash: [32]u8, time_ns: i64 };
 pub const RecordVerify = struct { ok: bool, checked_lines: u64, first_bad_seq: ?u64 };
 /// A page of record lines, as JSONL text with `"v":1` on each line.
@@ -1141,6 +1261,8 @@ pub const ReadReply = union(enum(u8)) {
     receipts_export: ExportResult = 16,
     refused: ErrorCode = 17,
     record_opinions: RecordLines = 18,
+    network_list_rules: RuleList = 19,
+    network_list_asks: AskList = 20,
 };
 
 /// Asks the engine process to stop cleanly (`quitting-the-mac-app`).
@@ -1464,8 +1586,8 @@ test "a header round-trips and its reserved bytes must be zero" {
     var bad = bytes;
 
     // Version 1, of before computers were peers, 2 and 3, of before the welcome's nonce and the
-    // hosts read, and a later one.
-    for ([_]u16{ 1, 2, 3, 5 }) |other| {
+    // hosts read, 4, of before rules and asks, and a later one.
+    for ([_]u16{ 1, 2, 3, 4, 6 }) |other| {
         bad = bytes;
         std.mem.writeInt(u16, bad[4..6], other, .little);
         try testing.expectError(error.VersionUnsupported, decodeHeader(&bad));

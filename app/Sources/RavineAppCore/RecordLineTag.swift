@@ -16,7 +16,8 @@ public enum RecordLineTag {
         case .report: "Report"
         case .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
-             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket, .network: line.kind.rawValue
+             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
+             .held, .holdEnded, .yesSpent, .hostReconnected, .network: line.kind.rawValue
         case .other(let name): line.kind == EpistemicClassifier.agentSummaryOfOldRecords ? "Report" : name
         }
     }

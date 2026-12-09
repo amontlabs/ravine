@@ -195,7 +195,7 @@ const Seen = struct {
     fn exitOf(s: *const Seen, computer: u64) ?u32 {
         for (s.all()) |o| switch (o) {
             .computer_exited => |e| if (e.computer == cid(computer)) return e.helper_gen,
-            .link_requested, .port_finished => {},
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended, .helper_listening => {},
         };
         return null;
     }
@@ -261,6 +261,8 @@ const Fake = struct {
     /// Set by a connection's thread as it ends: its place is taken again once joined.
     ended: [32]std.atomic.Value(bool) = @splat(.init(false)),
     events: [4]?sys.Fd = @splat(null),
+    /// Counts each time the helper ended the connections that pinged, the helper running on.
+    hang_ups: u64 = 0,
     /// Failures the helper met on its own side: a test that sees one is not about the driver.
     troubles: u64 = 0,
 
@@ -390,6 +392,18 @@ const Fake = struct {
         if (!sent) return error.NoListener;
     }
 
+    /// Ends every connection that pinged, as a helper that lost them while it runs on.
+    fn hangUp(f: *Fake) void {
+        f.mutex.lock();
+        defer f.mutex.unlock();
+        f.hang_ups += 1;
+    }
+
+    fn isEventsLocked(f: *const Fake, fd: sys.Fd) bool {
+        for (f.events) |e| if (e) |held| if (held == fd) return true;
+        return false;
+    }
+
     fn pinged(f: *Fake) bool {
         f.mutex.lock();
         defer f.mutex.unlock();
@@ -444,6 +458,7 @@ const Fake = struct {
         defer sys.close(fd);
         f.mutex.lock();
         const my_run = f.run;
+        const my_hang_ups = f.hang_ups;
         f.mutex.unlock();
         const buf = testing.allocator.alloc(u8, control.frame_max) catch return;
         defer testing.allocator.free(buf);
@@ -453,7 +468,7 @@ const Fake = struct {
         defer f.forgetEvents(fd);
         while (!f.quit.load(.acquire)) {
             f.mutex.lock();
-            const same = f.run == my_run;
+            const same = f.run == my_run and (f.hang_ups == my_hang_ups or !f.isEventsLocked(fd));
             f.mutex.unlock();
             if (!same) return;
             var pfd = [_]socket.PollFd{.{ .fd = fd, .events = socket.poll_in, .revents = 0 }};
@@ -579,7 +594,7 @@ const Fake = struct {
                 r = f.apply_reply;
                 switch (r) {
                     .ok => f.policy = a.policy(),
-                    .err, .status, .link_requested, .port_finished, .paused_by_fault => {},
+                    .err, .status, .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended => {},
                 }
             },
             .attach_secret => |a| {
@@ -621,7 +636,7 @@ const Fake = struct {
                 f.fork_dir_len = k.dest_dir.len;
             },
             .pause => r = f.pause_reply,
-            .@"resume", .connect, .stop, .lifeline, .register_launch => {},
+            .@"resume", .connect, .stop, .lifeline, .register_launch, .answer, .ask_again => {},
         }
         var out: [1024]u8 = undefined;
         const line = control_json.writeLine(&out, r) catch |err| switch (err) {
@@ -636,7 +651,7 @@ const Fake = struct {
         return switch (cmd) {
             .stop => true,
             .ping, .status, .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .checkpoint => false,
-            .open_port, .close_port, .pause, .@"resume", .fork, .connect, .lifeline, .register_launch => false,
+            .open_port, .close_port, .pause, .@"resume", .fork, .connect, .lifeline, .register_launch, .answer, .ask_again => false,
         };
     }
 
@@ -1172,7 +1187,7 @@ test "what a running helper says unasked reaches the sink, and its exit once its
             for (s.all()) |o| switch (o) {
                 .link_requested => |l| link = link or (@backingInt(l.computer) == 4 and l.helper_gen == 6 and std.mem.eql(u8, l.url.slice(), "https://auth.example.com/login?state=x")),
                 .port_finished => |p| port = port or @backingInt(p.port) == 12,
-                .computer_exited => {},
+                .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => {},
             };
             return link and port;
         }
@@ -1187,6 +1202,52 @@ test "what a running helper says unasked reaches the sink, and its exit once its
     }.exited);
     try testing.expectEqual(@as(?u32, 6), b.seen.exitOf(4));
     try testing.expect(b.driver.watching(4) == null);
+}
+
+test "a helper the monitor reaches again is said to listen again, of its generation, and asked again of what it holds" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(4, "main", .open);
+    b.computerRow(0).state = .starting;
+    b.sink.setLive(&.{cid(4)});
+    var f: Fake = undefined;
+    try b.fake(&f, 4);
+    defer f.stop();
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(4), .helper_gen = 6, .policy_epoch = 1 } }));
+    const Listening = struct {
+        fn count(s: *const Seen) usize {
+            var n: usize = 0;
+            for (s.all()) |o| switch (o) {
+                .helper_listening => |l| {
+                    if (@backingInt(l.computer) == 4 and l.helper_gen == 6) n += 1;
+                },
+                .link_requested, .port_finished, .computer_exited, .held, .yes_spent, .hold_ended => {},
+            };
+            return n;
+        }
+        fn once(s: *const Seen) bool {
+            return count(s) >= 1;
+        }
+        fn twice(s: *const Seen) bool {
+            return count(s) >= 2;
+        }
+    };
+    try waitSeen(b.sink, &b.seen, Listening.once);
+    try testing.expectEqual(@as(usize, 1), Listening.count(&b.seen));
+    // The driver says so once it connected; the fake serves the connection once it took it in,
+    // which it shows by being asked again of what it holds.
+    var waited: u32 = 0;
+    while (f.asked(.ask_again) < 1 and waited < 5_000) : (waited += 5) sys.sleepMs(5);
+    try testing.expectEqual(@as(usize, 1), f.asked(.ask_again));
+    // The helper runs on and drops the monitor's connection: the monitor comes back, and the
+    // engine is told the helper listens again, so the answers it never confirmed go again.
+    f.hangUp();
+    try waitSeen(b.sink, &b.seen, Listening.twice);
+    waited = 0;
+    while (f.asked(.ask_again) < 2 and waited < 5_000) : (waited += 5) sys.sleepMs(5);
+    try testing.expectEqual(@as(usize, 2), f.asked(.ask_again));
+    try testing.expect(b.seen.exitOf(4) == null);
 }
 
 test "a computer the engine holds as running whose helper ended while no engine ran is seen gone" {
@@ -1924,6 +1985,34 @@ test "a mark on a computer's lease is lifted by any lease written past it, and g
     try testing.expect(!b.driver.leaseStale(1));
 }
 
+test "a secret attached again lifts its detach from the computer's mark, by attach and by start alike" {
+    const Way = enum { attach, start };
+    for ([_]Way{ .attach, .start }) |way| {
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        try b.world.secret(9, "key", "sk-ant-secret", "api.anthropic.com");
+        try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 2 } }));
+        // A detach that cannot be handed over, the driver let go, marks the lease.
+        b.driver.driver().attach(null);
+        try testing.expectEqual(failed, try b.run(.{ .detach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1) }, .epoch = 3, .narrowing = true } }));
+        b.driver.driver().attach(b.sink);
+        try testing.expect(b.driver.leaseStale(1));
+        // The engine attaches the secret again: a lease that holds it is what is asked, so the
+        // lease written for it lifts the mark rather than keep the computer stale for ever.
+        try b.world.attach(9, 1);
+        switch (way) {
+            .attach => try testing.expectEqual(ok, try b.run(.{ .attach_secret = .{ .change = .{ .secret = @fromBackingInt(9), .computer = cid(1), .env_var = try api.EnvVar.init("KEY") }, .epoch = 4 } })),
+            // A start writes the lease with every secret attached, before it launches anything:
+            // whether the launch works does not matter here.
+            .start => _ = try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }),
+        }
+        try testing.expect((try b.leaseOf(1)).attaches(9));
+        try testing.expect(!b.driver.leaseStale(1));
+    }
+}
+
 test "B20b: failing delete_secret or detach_secret narrowing on a live helper cuts its lifeline" {
     if (!sys.is_darwin) return error.SkipZigTest;
     var b: Bench = undefined;
@@ -2074,4 +2163,18 @@ test "setup with auto_prepare_base_image reports offline status when unreachable
     defer testing.allocator.free(status_text);
     try testing.expect(holds(status_text, "\"state\":\"offline\""));
     try testing.expect(holds(status_text, "943 MB"));
+}
+
+test "an answer no helper is there to take is given up, never failed: its line stays answered and is sent again" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "one", .open);
+    const answer: core.Effect = .{ .answer_ask = .{ .computer = cid(1), .fingerprint = @splat(1), .line = 1, .action = .deny, .version = 1 } };
+    // No helper listens: whether an earlier one wrote the answer is not known.
+    try testing.expectEqual(Outcome.gave_up, try b.run(answer));
+    var f1: Fake = undefined;
+    try b.fake(&f1, 1);
+    defer f1.stop();
+    try testing.expectEqual(ok, try b.run(answer));
 }

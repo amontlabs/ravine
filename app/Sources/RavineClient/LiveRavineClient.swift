@@ -236,6 +236,34 @@ public final class LiveRavineClient: RavineClientProtocol {
         try RavineJSON.decode(HostLists.self, from: read { ravine_network_list_hosts($0, computer, $1) })
     }
 
+    public func networkAddRule(computer: UInt64, rule: Rule) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { h, out in
+            withRavineStrs([rule.id, rule.host, rule.method, rule.path, rule.reason]) { s in
+                ravine_network_add_rule(h, computer, s[0], rule.action.rawCode, s[1], s[2], s[3], s[4], out)
+            }
+        }
+    }
+
+    public func networkRemoveRule(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { h, out in withRavineStr(id) { ravine_network_remove_rule(h, computer, $0, out) } }
+    }
+
+    public func networkAskUnlisted(computer: UInt64, on: Bool) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { ravine_network_ask_unlisted($0, computer, on, $1) }
+    }
+
+    public func networkAnswerAsk(computer: UInt64, fingerprint: String, line: UInt32, action: AskAction, revision: UInt64) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { h, out in
+            withRavineStr(fingerprint) { ravine_network_answer_ask(h, computer, $0, line, action.rawCode, revision, out) }
+        }
+    }
+
+    public func networkDismissAsk(computer: UInt64, fingerprint: String, line: UInt32) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { h, out in
+            withRavineStr(fingerprint) { ravine_network_dismiss_ask(h, computer, $0, line, out) }
+        }
+    }
+
     // -----------------------------------------------------------------------------------------
     // secrets
     // -----------------------------------------------------------------------------------------

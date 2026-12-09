@@ -76,9 +76,9 @@ public enum JSONValue: Hashable, Sendable, Codable {
 
 /// The JSON forms of `libravine_client`'s answers: snake_case keys, `"v"` first.
 enum RavineJSON {
-    /// Every answer of this build's form carries `"v": 4`, the protocol's version. Record lines
+    /// Every answer of this build's form carries `"v": 5`, the protocol's version. Record lines
     /// carry the record's own version instead (`RecordLine.formatVersion`).
-    static let version = 4
+    static let version = 5
 
     static func decoder() -> JSONDecoder {
         let d = JSONDecoder()
@@ -146,7 +146,7 @@ enum RavineJSON {
         }
     }
 
-    /// `{"v":4,"rows":[...]}`.
+    /// `{"v":5,"rows":[...]}`.
     static func rows<Row: Decodable>(_ type: Row.Type, from data: Data) throws(RavineError) -> [Row] {
         try decode(Rows<Row>.self, from: data).rows
     }

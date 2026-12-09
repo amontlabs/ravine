@@ -299,6 +299,8 @@ pub const Dial = struct {
     /// Readable once whoever opens the connection stops: the wait for it to open ends then
     /// (`waitOr`). -1 for none.
     cancel: Fd = -1,
+    /// Ends the wait as `cancel` does, for a second reason: a lookup's connection that was cut.
+    also: Fd = -1,
 
     pub fn checked(d: Dial) bool {
         return !(builtin.is_test and d.test_unchecked);
@@ -328,7 +330,7 @@ pub fn connectTcpWith(address: Address, timeout_ms: i32, dial: Dial) DialError!F
             .INPROGRESS, .INTR => {},
             else => return error.Closed,
         }
-        try waitOr(fd, false, timeout_ms, dial.cancel);
+        try waitUntilEither(fd, false, deadlineIn(timeout_ms), dial.cancel, dial.also);
         var err: c_int = 0;
         var len: c.socklen_t = @sizeOf(c_int);
         if (c.getsockopt(fd, c.SOL.SOCKET, c.SO.ERROR, &err, &len) != 0 or err != 0) return error.Closed;
@@ -383,9 +385,14 @@ pub const Datagram = struct { n: usize, from: Address };
 
 /// `recvFrom`, ended by `cancel` as `waitOr` is.
 pub fn recvFromOr(fd: Fd, buf: []u8, timeout_ms: i32, cancel: Fd) Error!Datagram {
+    return recvFromEither(fd, buf, timeout_ms, cancel, -1);
+}
+
+/// `recvFromOr`, ended by `cancel` or by `also` alike.
+pub fn recvFromEither(fd: Fd, buf: []u8, timeout_ms: i32, cancel: Fd, also: Fd) Error!Datagram {
     const deadline = deadlineIn(timeout_ms);
     while (true) {
-        try waitUntil(fd, true, deadline, cancel);
+        try waitUntilEither(fd, true, deadline, cancel, also);
         var storage = std.mem.zeroes(c.sockaddr.storage);
         var len: c.socklen_t = @sizeOf(c.sockaddr.storage);
         const rc = c.recvfrom(fd, buf.ptr, buf.len, 0, @ptrCast(&storage), &len);
@@ -694,14 +701,20 @@ pub fn leftMs(deadline: i64) Error!i32 {
 
 /// `waitOr`, by an absolute `deadline` on the monotonic clock.
 pub fn waitUntil(fd: Fd, for_read: bool, deadline: i64, cancel: Fd) Error!void {
-    var fds = [2]c.pollfd{
+    return waitUntilEither(fd, for_read, deadline, cancel, -1);
+}
+
+/// `waitUntil`, ended by `cancel` or by `also` alike; -1 for either is none.
+pub fn waitUntilEither(fd: Fd, for_read: bool, deadline: i64, cancel: Fd, also: Fd) Error!void {
+    var fds = [3]c.pollfd{
         .{ .fd = fd, .events = if (for_read) c.POLL.IN else c.POLL.OUT, .revents = 0 },
         .{ .fd = cancel, .events = c.POLL.IN, .revents = 0 },
+        .{ .fd = also, .events = c.POLL.IN, .revents = 0 },
     };
     while (true) {
-        const rc = c.poll(&fds, 2, try leftMs(deadline));
+        const rc = c.poll(&fds, 3, try leftMs(deadline));
         if (rc > 0) {
-            if (fds[1].revents != 0) return error.Closed;
+            if (fds[1].revents != 0 or fds[2].revents != 0) return error.Closed;
             return;
         }
         if (rc == 0) return error.TimedOut;
@@ -736,6 +749,8 @@ pub const Stream = struct {
     conn: ?*tls.Conn = null,
     /// Ends every wait of the stream when readable (`waitOr`); -1 for none.
     cancel: Fd = -1,
+    /// Ends every wait as `cancel` does, for a second reason; -1 for none.
+    also: Fd = -1,
     /// Bytes read from, and written to, the other side, as the application's bytes.
     read_total: u64 = 0,
     written_total: u64 = 0,
@@ -762,8 +777,8 @@ pub const Stream = struct {
                 }
                 switch (rc) {
                     tls.io_end => return 0,
-                    tls.io_want_read => try waitUntil(s.fd, true, deadline, s.cancel),
-                    tls.io_want_write => try waitUntil(s.fd, false, deadline, s.cancel),
+                    tls.io_want_read => try waitUntilEither(s.fd, true, deadline, s.cancel, s.also),
+                    tls.io_want_write => try waitUntilEither(s.fd, false, deadline, s.cancel, s.also),
                     else => {
                         // A host that closes without saying so in TLS ends the stream all the same.
                         var f: tls.Fail = undefined;
@@ -780,7 +795,7 @@ pub const Stream = struct {
                 }
                 if (rc == 0) return 0;
                 switch (c.errno(rc)) {
-                    .AGAIN => try waitUntil(s.fd, true, deadline, s.cancel),
+                    .AGAIN => try waitUntilEither(s.fd, true, deadline, s.cancel, s.also),
                     .INTR => {},
                     else => return error.Closed,
                 }
@@ -805,8 +820,8 @@ pub const Stream = struct {
                     continue;
                 }
                 switch (rc) {
-                    tls.io_want_read => try waitUntil(s.fd, true, deadline, s.cancel),
-                    tls.io_want_write => try waitUntil(s.fd, false, deadline, s.cancel),
+                    tls.io_want_read => try waitUntilEither(s.fd, true, deadline, s.cancel, s.also),
+                    tls.io_want_write => try waitUntilEither(s.fd, false, deadline, s.cancel, s.also),
                     else => return error.Closed,
                 }
             } else {
@@ -817,7 +832,7 @@ pub const Stream = struct {
                     continue;
                 }
                 switch (c.errno(rc)) {
-                    .AGAIN => try waitUntil(s.fd, false, deadline, s.cancel),
+                    .AGAIN => try waitUntilEither(s.fd, false, deadline, s.cancel, s.also),
                     .INTR => {},
                     else => return error.Closed,
                 }
@@ -833,8 +848,8 @@ pub const Stream = struct {
         while (true) {
             switch (tls.stls_handshake(conn)) {
                 tls.done => return,
-                tls.want_read => try waitUntil(s.fd, true, deadline, s.cancel),
-                tls.want_write => try waitUntil(s.fd, false, deadline, s.cancel),
+                tls.want_read => try waitUntilEither(s.fd, true, deadline, s.cancel, s.also),
+                tls.want_write => try waitUntilEither(s.fd, false, deadline, s.cancel, s.also),
                 else => return error.Closed,
             }
         }

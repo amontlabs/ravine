@@ -34,6 +34,10 @@ const model = @import("model.zig");
 const ws = @import("ws.zig");
 const rec = @import("record.zig");
 const escaped = @import("escaped.zig");
+const hold = @import("hold.zig");
+const refusal = @import("refusal.zig");
+const rules = @import("rules.zig");
+const placeholders = @import("placeholders.zig");
 
 /// Limits on each phase of a connection, in milliseconds on the monotonic clock.
 pub const Timeouts = struct {
@@ -286,6 +290,8 @@ pub const Policies = struct {
     /// The sets of values of `lingering`, as the record was last handed them.
     older: []*const match.Set = &.{},
     applying: c.pthread_mutex_t = .{},
+    /// The held requests, decided again by each newer policy as soon as it is in force.
+    holds: ?*hold.Table = null,
 
     pub fn init(gpa: std.mem.Allocator, record: *rec.Record, first: *Applied) Policies {
         record.setValues(first.valuesSet(), &.{});
@@ -340,6 +346,12 @@ pub const Policies = struct {
         before.acquire();
         defer before.release();
         self.current = next;
+        // Every held request is decided again by the new rules, and every answer that waited
+        // for this rule version applied (`AnswerVersionFence`). One the table could not write
+        // down stays waiting, and is sent again by the engine.
+        if (self.holds) |h| h.applyVersion(next.cfg.rule_version) catch |err| switch (err) {
+            error.Full, error.LogFailed => {},
+        };
         // Connections cut by `next` may still write lines while they end: searched with the
         // values they hold.
         self.lingering.appendAssumeCapacity(before);
@@ -396,6 +408,9 @@ pub const Policies = struct {
     }
 };
 
+/// A function a test has called at one point of a connection.
+pub const TestHook = struct { ctx: *anyopaque, f: *const fn (*anyopaque) void };
+
 pub const Shared = struct {
     gpa: std.mem.Allocator,
     record: *rec.Record,
@@ -423,8 +438,31 @@ pub const Shared = struct {
     /// Tests only: a limited computer's connection handed over to an address on loopback is not
     /// held to `resolved`, which no test fixture's address is in.
     test_any_resolved: bool = false,
+    /// Tests only: called once a connection reached its host again, before anything is sent on
+    /// it, so a test acts in that window.
+    test_reconnected: ?TestHook = null,
+    /// Tests only: called once a connection a hold let go has its address, before it is decided
+    /// again and forwarded.
+    test_resolved: ?TestHook = null,
     /// Limits on each phase of a connection.
     timeouts: Timeouts = .{},
+    /// The placeholder addresses Ravine's resolver gave names not on the list.
+    placeholders: placeholders.Placeholders = .{},
+    /// Requests held for your answer, and your answers (`hold.zig`).
+    holds: hold.Table = undefined,
+    /// Told of each request held and each yes spent, for the engine; none in a test that does
+    /// not listen.
+    hold_events: ?HoldEvents = null,
+    /// How often a held connection is looked at, to see whether its program left.
+    hold_slice_ms: i64 = 200,
+
+    /// Where the boundary tells the helper what the engine must know of held requests.
+    pub const HoldEvents = struct {
+        ctx: *anyopaque,
+        held: *const fn (ctx: *anyopaque, fp: *const hold.Fingerprint, version: u64, copies: u16) void,
+        spent: *const fn (ctx: *anyopaque, key: hold.Key, gen: u32) void,
+        ended: *const fn (ctx: *anyopaque, key: hold.Key, why: hold.Ended) void,
+    };
 
     pub const InitError = error{ OutOfMemory, TlsSetupFailed, BadSecrets, KeyFailed, TooLong, BadHost };
 
@@ -452,7 +490,69 @@ pub const Shared = struct {
             .client_ctx = client_ctx,
         };
         self.leaf_key_len = (mint.privateKeyDer(self.leaf_key, &self.leaf_key_der) catch return error.KeyFailed).len;
+        self.startHolds() catch return error.OutOfMemory;
         return self;
+    }
+
+    /// Starts the held-request table, keeping nothing on disk until the helper names its folder
+    /// (`useHoldLog`). `self` stays where it is from here on: the table's hooks point at it.
+    fn startHolds(self: *Shared) hold.Error!void {
+        self.holds = try hold.Table.init(self.gpa, self.holdHooks(), self.policies.registry.ruleVersion(), null);
+        self.policies.holds = &self.holds;
+    }
+
+    /// Keeps the held requests' answers in `dir/answers.log`, read back first: the helper's own
+    /// folder, outside every checkpoint. Called before any connection is served.
+    pub fn useHoldLog(self: *Shared, dir: [:0]const u8) hold.Error!void {
+        const next = try hold.Table.init(self.gpa, self.holdHooks(), self.policies.registry.ruleVersion(), dir);
+        self.holds.deinit();
+        self.holds = next;
+    }
+
+    /// Frees the held-request table. Called once no connection is served.
+    pub fn deinitHolds(self: *Shared) void {
+        self.holds.deinit();
+    }
+
+    fn holdHooks(self: *Shared) hold.Hooks {
+        return .{ .ctx = self, .held = heldHook, .spent = spentHook, .decide = decideHook, .ended = endedHook };
+    }
+
+    fn heldHook(ctx: *anyopaque, fp: *const hold.Fingerprint, copies: u16) void {
+        const self: *Shared = @ptrCast(@alignCast(ctx));
+        const version = self.holds.version;
+        var esc_buf: [300]u8 = undefined;
+        var path_buf: [600]u8 = undefined;
+        self.record.write("\"kind\":\"held\",\"host\":\"{s}\",\"port\":{d},\"method\":\"{s}\",\"path\":\"{s}\",\"body_sha256\":\"{x}\",\"fingerprint\":\"{x}\",\"rule_version\":{d}", .{
+            rec.esc(&esc_buf, fp.host()), fp.port, fp.method(), rec.esc(&path_buf, fp.path()), fp.body, fp.key, version,
+        });
+        if (self.hold_events) |e| e.held(e.ctx, fp, version, copies);
+    }
+
+    fn spentHook(ctx: *anyopaque, key: hold.Key, gen: u32) void {
+        const self: *Shared = @ptrCast(@alignCast(ctx));
+        self.record.write("\"kind\":\"yes-spent\",\"fingerprint\":\"{x}\",\"line\":{d}", .{ key, gen });
+        if (self.hold_events) |e| e.spent(e.ctx, key, gen);
+    }
+
+    fn endedHook(ctx: *anyopaque, fp: *const hold.Fingerprint, why: hold.Ended) void {
+        const self: *Shared = @ptrCast(@alignCast(ctx));
+        if (self.hold_events) |e| e.ended(e.ctx, fp.key, why);
+    }
+
+    fn decideHook(ctx: *anyopaque, fp: *const hold.Fingerprint) ?hold.Action {
+        const self: *Shared = @ptrCast(@alignCast(ctx));
+        var rule_text: policy.RuleText = undefined;
+        // A path too long to keep is not decided here: the request stays held, and the relay
+        // decides it on its whole path when it is let go.
+        const facts: rules.Facts = if (fp.read) .{ .host = fp.host(), .method = fp.method(), .path = fp.rulePath() orelse return .hold } else .{ .host = fp.host() };
+        const got = self.policies.registry.verdict(facts, false, &rule_text);
+        const a = got.v.action orelse return null;
+        return switch (a) {
+            .allow => .allow,
+            .hold => .hold,
+            .deny => .deny,
+        };
     }
 
     /// Ravine's resolver for this computer, answering by the policy in force and writing what it
@@ -462,6 +562,7 @@ pub const Shared = struct {
             .policy = .{ .ptr = self, .lookupFn = lookupName },
             .upstream = self.upstream,
             .cache = &self.resolved,
+            .placeholders = &self.placeholders,
             .facts = .{ .ptr = self, .lookupFn = lookupFact, .firstSeenFn = firstSeenFact },
         };
     }
@@ -474,7 +575,18 @@ pub const Shared = struct {
     fn lookupFact(ptr: *anyopaque, name: []const u8, qtype: u16, outcome: dns.Outcome) void {
         const self: *Shared = @ptrCast(@alignCast(ptr));
         var esc_buf: [600]u8 = undefined;
-        self.record.write("\"kind\":\"lookup\",\"name\":\"{s}\",\"type\":{d},\"answer\":\"{s}\"", .{ rec.esc(&esc_buf, name), qtype, @tagName(outcome) });
+        switch (outcome) {
+            // A host a deny rule names: the record says which rule, and its own words.
+            .denied => {
+                var rule_text: policy.RuleText = undefined;
+                const got = self.policies.registry.verdict(.{ .host = name }, false, &rule_text);
+                var reason_buf: [400]u8 = undefined;
+                self.record.write("\"kind\":\"lookup\",\"name\":\"{s}\",\"type\":{d},\"answer\":\"denied\",\"rule\":\"{s}\",\"reason\":\"{s}\",\"rule_version\":{d}", .{
+                    rec.esc(&esc_buf, name), qtype, got.rule, rec.esc(&reason_buf, rule_text.reasonText()), got.version,
+                });
+            },
+            .refused, .not_found, .empty, .forwarded, .failed, .malformed, .placeholder => self.record.write("\"kind\":\"lookup\",\"name\":\"{s}\",\"type\":{d},\"answer\":\"{s}\"", .{ rec.esc(&esc_buf, name), qtype, @tagName(outcome) }),
+        }
     }
 
     fn firstSeenFact(ptr: *anyopaque, name: []const u8) void {
@@ -864,7 +976,14 @@ const Connection = struct {
         var esc_buf: [300]u8 = undefined;
         const ech = if (hello) |h| h.has_ech else false;
         var addr_buf: [64]u8 = undefined;
-        self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"refused\",\"why\":\"{s}\",\"ech\":{}", .{ self.id, rec.esc(&esc_buf, self.host), self.dialedText(&addr_buf), why, ech });
+        // A refusal by a rule names the rule, and every decision the rule version it was made
+        // under (`rule-decisions-are-recorded`).
+        var rule_text: policy.RuleText = undefined;
+        const by_rule = std.mem.eql(u8, why, "denied-by-rule") and self.host.len > 0;
+        const got = if (by_rule) self.registry().verdict(.{ .host = self.host }, false, &rule_text) else null;
+        const rule_id = if (got) |g| g.rule else "";
+        const version = if (got) |g| g.version else self.registry().epoch();
+        self.shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"refused\",\"why\":\"{s}\",\"ech\":{},\"rule\":\"{s}\",\"rule_version\":{d}", .{ self.id, rec.esc(&esc_buf, self.host), self.dialedText(&addr_buf), why, ech, rule_id, version });
         // Refused at once and in TLS's own words, never left to time out. A connection a
         // narrowing cut may have its socket shut down already: nothing more can be said then.
         if (self.send_tls_alert) {
@@ -974,9 +1093,9 @@ const Connection = struct {
                 self.refuse(why, clienthello.alert_access_denied, &hello);
                 return;
             },
-            .read, .pass => {},
+            .read, .pass, .hold => {},
         }
-        const applied = self.applied orelse {
+        var applied = self.applied orelse {
             self.refuse("no-policy", clienthello.alert_internal_error, &hello);
             return;
         };
@@ -984,18 +1103,64 @@ const Connection = struct {
             self.refuse("policy-narrowed", clienthello.alert_access_denied, &hello);
             return;
         }
-        const cfg = &applied.cfg;
+        var cfg = &applied.cfg;
 
         var host_z: [255]u8 = undefined;
         @memcpy(host_z[0..self.host.len], self.host);
         host_z[self.host.len] = 0;
         const host = host_z[0..self.host.len :0];
+        // A held connection waits here for your answer, before anything of it goes anywhere
+        // (`held-requests-and-asks`): no address is looked up upstream, no byte is sent.
+        var yes: ?hold.Yes = null;
+        const then: policy.Decision = switch (decision) {
+            .hold => |after| then: {
+                const released = self.holdConnection(&hello) orelse return;
+                yes = released;
+                if (released == null) {
+                    // A newer policy let it go, not your yes: it goes on as that policy decides
+                    // it, with the secrets it attaches for the host.
+                    if (self.applied) |a| a.release();
+                    self.applied = null;
+                    const again = self.registry().redecide(&self.entry, Take{ .conn = self });
+                    applied = self.applied orelse {
+                        self.refuse("policy-narrowed", clienthello.alert_access_denied, &hello);
+                        return;
+                    };
+                    cfg = &applied.cfg;
+                    break :then switch (again) {
+                        .pass, .read => again,
+                        .refuse, .hold => {
+                            self.refuse("policy-narrowed", clienthello.alert_access_denied, &hello);
+                            return;
+                        },
+                    };
+                }
+                break :then switch (after) {
+                    .pass => .pass,
+                    .read => .read,
+                };
+            },
+            .refuse, .pass, .read => decision,
+        };
         // Where the host is reached. An open computer's, at the address it asked for: a fact.
         // A limited computer's, at an address Ravine's resolver gave for the host its hello names,
-        // and no other (`name-lookups`). A host the configuration places is reached there.
-        const address: net.Address = switch (cfg.mode) {
+        // and no other (`name-lookups`). A host the configuration places is reached there. A
+        // placeholder Ravine gave for the host is never dialed: the host is looked up now, which
+        // only a host listed or let go by your yes reaches.
+        const held = switch (decision) {
+            .hold => true,
+            .refuse, .pass, .read => false,
+        };
+        // A host a hold let go is looked up within Ravine's limit on that wait: past it, the yes
+        // goes back for the next copy.
+        const address: net.Address = if (held)
+            (cfg.addressOf(self.host) orelse self.lookUpWithin(host, &hello, self.registry().limits().resolve_ms) orelse return self.giveBack(yes))
+        else switch (cfg.mode) {
             .open => self.asked orelse cfg.addressOf(self.host) orelse self.lookUp(host, &hello) orelse return,
             .limited, .closed => cfg.addressOf(self.host) orelse if (self.asked) |a| a: {
+                if (placeholders.isPlaceholder(a) and self.shared.placeholders.standsFor(a, self.host)) {
+                    break :a self.lookUpWithin(host, &hello, self.registry().limits().resolve_ms) orelse return;
+                }
                 if (!self.shared.resolvedFor(a, self.host)) {
                     self.dialed = a;
                     self.refuse("address-not-resolved-for-host", clienthello.alert_access_denied, &hello);
@@ -1006,12 +1171,28 @@ const Connection = struct {
         };
         self.dialed = address;
         if (self.shared.dial.checked() and egress.isDeniedIp(address)) {
+            self.giveBack(yes);
             self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, &hello);
             return;
+        }
+        if (builtin.is_test and held) if (self.shared.test_resolved) |hook| hook.f(hook.ctx);
+        // Decided again before it is forwarded: a deny in force now uses the yes up
+        // (`DenyAlwaysWins`).
+        if (yes) |y| {
+            var rule_text: policy.RuleText = undefined;
+            const now = self.registry().verdict(.{ .host = self.host }, false, &rule_text);
+            if (now.v.denies() and !self.listedOrAllowed(now.v)) {
+                _ = self.shared.holds.spend(y) catch |err| switch (err) {
+                    error.Full, error.LogFailed => false,
+                };
+                self.refuse("denied-by-rule", clienthello.alert_access_denied, &hello);
+                return;
+            }
         }
         var dial = self.shared.dial;
         dial.cancel = self.cancel;
         const up_fd = net.connectTcpWith(address, self.shared.timeouts.connect_ms, dial) catch |err| {
+            self.giveBack(yes);
             switch (err) {
                 error.Denied => self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, &hello),
                 error.TunnelDefault => self.refuse("default-route-is-a-tunnel", clienthello.alert_internal_error, &hello),
@@ -1022,26 +1203,208 @@ const Connection = struct {
         };
         self.upstream = .{ .fd = up_fd, .cancel = self.cancel };
         if (!self.registry().attach(&self.entry, upstream_slot, up_fd)) {
+            self.giveBack(yes);
             self.endUpstream(false);
             self.refuse("policy-narrowed", clienthello.alert_access_denied, &hello);
             return;
         }
-        switch (decision) {
-            .pass => self.pass(&hello),
-            .read => self.endTls(applied, &hello, host),
-            .refuse => |why| {
+        switch (then) {
+            .pass => {
+                // The yes is written spent before any byte of the connection goes on
+                // (`YesSpentOnce`). One already spent, or used up by a deny meanwhile, lets
+                // nothing through.
+                if (yes) |y| {
+                    const fresh = self.shared.holds.spend(y) catch |err| switch (err) {
+                        error.Full, error.LogFailed => {
+                            self.giveBack(yes);
+                            self.endUpstream(false);
+                            self.refuse("yes-not-written", clienthello.alert_internal_error, &hello);
+                            return;
+                        },
+                    };
+                    if (!fresh) {
+                        self.endUpstream(false);
+                        self.refuse("yes-already-used", clienthello.alert_access_denied, &hello);
+                        return;
+                    }
+                }
+                self.pass(&hello);
+            },
+            .read => self.endTls(applied, &hello, host, yes),
+            .refuse, .hold => {
                 self.endUpstream(false);
-                self.refuse(why, clienthello.alert_access_denied, &hello);
+                self.refuse("held", clienthello.alert_access_denied, &hello);
             },
         }
+    }
+
+    /// Whether a verdict that denies is only a host no rule allows, on a connection your yes let
+    /// go: the yes allows it. A deny rule, or a closed computer, still refuses.
+    fn listedOrAllowed(self: *Connection, v: rules.Verdict) bool {
+        _ = self;
+        return switch (v.by) {
+            .none, .list, .open, .ask_unlisted => v.action == null,
+            .rule, .closed => false,
+        };
+    }
+
+    /// Gives back the yes a released connection carries: it ended without being forwarded
+    /// (`YesNeverLost`).
+    fn giveBack(self: *Connection, yes: ?hold.Yes) void {
+        const y = yes orelse return;
+        const fp = hold.Fingerprint.ofConnection(self.host, self.port);
+        self.shared.holds.giveBack(y, &fp) catch |err| switch (err) {
+            // The engine sends the answer again: it was never confirmed spent.
+            error.Full, error.LogFailed => {},
+        };
+    }
+
+    /// Holds the connection for your answer. Returns the yes that let it go, or null once it
+    /// was refused here: by Ravine's limit, because the program left, by a rule or by you. Only
+    /// a connection that reached Ravine by its address may be held: a placeholder Ravine gave for
+    /// this host, or an address it resolved for it.
+    fn holdConnection(self: *Connection, hello: *const clienthello.Hello) ??hold.Yes {
+        if (self.asked) |a| {
+            const ours = if (placeholders.isPlaceholder(a)) self.shared.placeholders.standsFor(a, self.host) else self.shared.resolvedFor(a, self.host);
+            if (!ours) {
+                self.dialed = a;
+                self.refuse("address-not-resolved-for-host", clienthello.alert_access_denied, hello);
+                return null;
+            }
+        }
+        var w: hold.Waiter = .{ .fp = hold.Fingerprint.ofConnection(self.host, self.port) };
+        const admitted = self.shared.holds.admit(&w, .hold) catch |err| switch (err) {
+            error.Full, error.LogFailed => {
+                self.refuse("hold-not-written", clienthello.alert_internal_error, hello);
+                return null;
+            },
+        };
+        const outcome: hold.Outcome = switch (admitted) {
+            .go => |y| .{ .go = y },
+            .refuse => |why| .{ .refuse = why },
+            .parked => self.shared.holds.wait(&w, net.monotonicMs() + self.registry().limits().hold_ms, self, Connection.gone, self.shared.hold_slice_ms),
+        };
+        switch (outcome) {
+            .go => |y| {
+                if (!self.registry().release(&self.entry)) {
+                    self.giveBack(y);
+                    self.refuse("policy-narrowed", clienthello.alert_access_denied, hello);
+                    return null;
+                }
+                self.shared.record.write("\"kind\":\"hold-ended\",\"id\":{d},\"how\":\"{s}\",\"fingerprint\":\"{x}\"", .{ self.id, if (y) |_| "allowed-by-you" else "allowed-by-rule", w.fp.key });
+                return y;
+            },
+            .refuse => |why| {
+                self.shared.record.write("\"kind\":\"hold-ended\",\"id\":{d},\"how\":\"{t}\",\"fingerprint\":\"{x}\"", .{ self.id, why, w.fp.key });
+                // A connection Ravine does not read carries no words: it is refused in TLS's own
+                // terms. One whose program left is told nothing.
+                switch (why) {
+                    .closed => self.endClient(false),
+                    .rule => self.refuse("denied-by-rule", clienthello.alert_access_denied, hello),
+                    .you => self.refuse("denied-by-you", clienthello.alert_access_denied, hello),
+                    .other_copy => self.refuse("another-copy-went-on", clienthello.alert_access_denied, hello),
+                    .full => self.refuse("too-many-held", clienthello.alert_access_denied, hello),
+                    .limit, .stopped => self.refuse("held-and-not-answered", clienthello.alert_access_denied, hello),
+                }
+                return null;
+            },
+        }
+    }
+
+    /// Whether the program of a held connection left: it closed its side, or a newer policy cut
+    /// the connection.
+    fn gone(self: *Connection) bool {
+        if (self.entry.cut) return true;
+        return peerGone(self.client.fd, true);
+    }
+
+    /// Whether the program of a held request left. A program on a plain connection may close
+    /// its writing side once its request is sent and still read the reply: only a reset says it
+    /// left. One on TLS says it is done with a TLS goodbye first, and never half-closes the
+    /// socket under a request it waits on.
+    fn requestGone(self: *Connection) bool {
+        if (self.entry.cut) return true;
+        return peerGone(self.client.fd, self.client.conn != null);
+    }
+
+    /// Opens the host's side again, at the address it was decided for, decided again by the
+    /// policy in force first: the host closed it while a request on it was held. Returns
+    /// whether it is open.
+    fn reopenUpstream(self: *Connection) bool {
+        const address = self.dialed orelse return false;
+        const was_tls = self.upstream.conn != null;
+        const read_total = self.upstream.read_total;
+        const written_total = self.upstream.written_total;
+        self.endUpstream(false);
+        if (self.registry().gate(&self.entry) == null) return false;
+        var dial = self.shared.dial;
+        dial.cancel = self.cancel;
+        const fd = net.connectTcpWith(address, self.shared.timeouts.connect_ms, dial) catch |err| switch (err) {
+            error.Denied, error.TunnelDefault, error.NoRoute, error.Closed, error.TimedOut => return false,
+        };
+        self.upstream = .{ .fd = fd, .cancel = self.cancel, .read_total = read_total, .written_total = written_total };
+        if (!self.registry().attach(&self.entry, upstream_slot, fd)) {
+            self.endUpstream(false);
+            return false;
+        }
+        if (was_tls) {
+            var host_z: [255]u8 = undefined;
+            @memcpy(host_z[0..self.host.len], self.host);
+            host_z[self.host.len] = 0;
+            const alpn_wire = "\x08http/1.1";
+            const up_conn = tls.stls_client_new(self.shared.client_ctx, fd, @ptrCast(&host_z), alpn_wire.ptr, alpn_wire.len) orelse {
+                self.endUpstream(false);
+                return false;
+            };
+            self.upstream.conn = up_conn;
+            self.upstream.handshake(self.shared.timeouts.handshake_ms) catch {
+                self.endUpstream(false);
+                return false;
+            };
+        }
+        var esc_buf: [300]u8 = undefined;
+        self.shared.record.write("\"kind\":\"host-reconnected\",\"id\":{d},\"host\":\"{s}\"", .{ self.id, rec.esc(&esc_buf, self.host) });
+        if (builtin.is_test) if (self.shared.test_reconnected) |hook| hook.f(hook.ctx);
+        return true;
     }
 
     /// Looks the host up with Ravine's resolver; refuses the connection and returns null when it
     /// has no address a connection may reach.
     fn lookUp(self: *Connection, host: []const u8, hello: *const clienthello.Hello) ?net.Address {
+        return self.lookUpWithin(host, hello, null);
+    }
+
+    /// `lookUp`, its waits upstream ending within `limit_ms` in all when given.
+    fn lookUpWithin(self: *Connection, host: []const u8, hello: *const clienthello.Hello, limit_ms: ?u32) ?net.Address {
         var up = self.shared.upstream;
+        if (limit_ms) |ms| up = up.within(ms);
         up.cancel = self.cancel;
-        return switch (dns.resolveHost(up, host, self.port)) {
+        // A cut ends the lookup at once: the registry shuts down one end of a pair while the
+        // lookup waits on the other, so a newer policy that refuses the connection never waits
+        // on a slow resolver for it to leave.
+        var wake: [2]c.fd_t = .{ -1, -1 };
+        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &wake) != 0) wake = .{ -1, -1 };
+        // Neither end goes with a program the helper starts.
+        for (wake) |fd| if (fd >= 0 and c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) < 0) {
+            for (wake) |other| net.close(other);
+            wake = .{ -1, -1 };
+            break;
+        };
+        defer for (wake) |fd| if (fd >= 0) net.close(fd);
+        if (wake[0] >= 0) {
+            if (!self.registry().attach(&self.entry, upstream_slot, wake[0])) {
+                self.refuse("policy-narrowed", clienthello.alert_access_denied, hello);
+                return null;
+            }
+            up.cut = wake[1];
+        }
+        const resolved = dns.resolveHost(up, host, self.port);
+        if (wake[0] >= 0) self.registry().detach(&self.entry, upstream_slot);
+        if (!self.registry().check(&self.entry)) {
+            self.refuse("policy-narrowed", clienthello.alert_access_denied, hello);
+            return null;
+        }
+        return switch (resolved) {
             .found => |a| a,
             .refused => {
                 self.refuse("name-is-a-private-address", clienthello.alert_access_denied, hello);
@@ -1070,8 +1433,11 @@ const Connection = struct {
         self.endUpstream(false);
     }
 
-    fn endTls(self: *Connection, applied: *Applied, hello: *const clienthello.Hello, host_z: [:0]const u8) void {
+    fn endTls(self: *Connection, applied: *Applied, hello: *const clienthello.Hello, host_z: [:0]const u8, yes: ?hold.Yes) void {
         const shared = self.shared;
+        // A yes not yet spent when the connection ends goes back for the next copy.
+        var keep = yes;
+        defer self.giveBack(keep);
         var esc_buf: [300]u8 = undefined;
         const host_esc = rec.esc(&esc_buf, self.host);
 
@@ -1136,6 +1502,24 @@ const Connection = struct {
             self.endUpstream(true);
             return;
         }
+        // The yes is written spent once both sides are ready, before any byte of the program
+        // goes on (`YesSpentOnce`): a handshake that failed keeps it for the next copy. One
+        // already spent, or used up by a deny meanwhile, lets nothing through.
+        if (keep) |y| {
+            keep = null;
+            const fresh = shared.holds.spend(y) catch |err| switch (err) {
+                error.Full, error.LogFailed => no: {
+                    keep = y;
+                    break :no false;
+                },
+            };
+            if (!fresh) {
+                shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"way\":\"refused\",\"why\":\"{s}\"", .{ self.id, host_esc, if (keep != null) "yes-not-written" else "yes-already-used" });
+                self.endClient(false);
+                self.endUpstream(true);
+                return;
+            }
+        }
         var addr_buf: [64]u8 = undefined;
         shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"ended\",\"ech\":{},\"inside\":\"{s} {s}\",\"outside\":\"{s} {s}\"", .{
             self.id,                                     host_esc,                                   self.dialedText(&addr_buf),              hello.has_ech,
@@ -1162,6 +1546,30 @@ const Connection = struct {
         self.endUpstream(true);
     }
 };
+
+/// Whether the peer of `fd` left, even with bytes of it still unread: a held connection's hello
+/// stays in the socket while it waits. A reset or an error always says so; the end of what the
+/// peer sends only when `end_is_gone`. Uses `EV_EOF` of kqueue on macOS, and `poll` elsewhere.
+fn peerGone(fd: net.Fd, end_is_gone: bool) bool {
+    if (builtin.os.tag.isDarwin()) {
+        const kq = c.kqueue();
+        if (kq < 0) return false;
+        defer _ = c.close(kq);
+        var change: c.Kevent = .{ .ident = @intCast(fd), .filter = c.EVFILT.READ, .flags = c.EV.ADD | c.EV.ONESHOT, .fflags = 0, .data = 0, .udata = 0 };
+        var got: [1]c.Kevent = undefined;
+        const zero: c.timespec = .{ .sec = 0, .nsec = 0 };
+        const n = c.kevent(kq, @ptrCast(&change), 1, &got, 1, &zero);
+        if (n <= 0) return false;
+        if (got[0].flags & c.EV.EOF == 0) return false;
+        // `fflags` holds the socket's error on a reset.
+        return end_is_gone or got[0].fflags != 0;
+    }
+    const rdhup: i16 = if (@hasDecl(c.POLL, "RDHUP")) c.POLL.RDHUP else 0;
+    const ended: i16 = if (end_is_gone) rdhup else 0;
+    var p = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.IN | ended, .revents = 0 }};
+    if (c.poll(&p, 1, 0) <= 0) return false;
+    return p[0].revents & (c.POLL.HUP | c.POLL.ERR | ended) != 0;
+}
 
 /// Copies bytes both ways until one side ends. `up` and `down`, when given, are told the bytes
 /// of each direction.
@@ -1748,6 +2156,185 @@ const Exchange = struct {
         return self.conn.shared.timeouts.idle_ms;
     }
 
+    /// Refuses the request in the terms its connection carries (`how-a-hold-ends`): to a model
+    /// provider, the status 400 in its error format; to any other host Ravine reads, 403.
+    fn refuseRequest(self: *Exchange, route: ?model.Route, why: refusal.Why) void {
+        var buf: [refusal.reply_max]u8 = undefined;
+        const reply = if (route) |r| refusal.model(refusal.Provider.ofRoute(r.name), why, &buf) else refusal.plain(why, &buf);
+        bestEffort(self.conn.client.writeAll(reply, self.idleMs()));
+    }
+
+    /// What a refusal by rule `rule_id` says: the rule's own words, or the host it refused; with
+    /// no rule, that the host is not on the list.
+    fn whyOf(self: *Exchange, rule_id: []const u8, reason: []const u8) refusal.Why {
+        if (rule_id.len == 0) return .{ .unlisted = self.conn.host };
+        return .{ .rule = .{ .id = rule_id, .host = self.conn.host, .reason = reason } };
+    }
+
+    /// The action the rules give a request on this connection: one your yes let go as a whole
+    /// is allowed by it, and only a deny rule refuses its requests.
+    fn actionOf(self: *Exchange, v: rules.Verdict) ?rules.Action {
+        if (!self.conn.entry.released) return v.action;
+        return switch (v.by) {
+            .rule => v.action,
+            .list, .open, .ask_unlisted, .closed, .none => .allow,
+        };
+    }
+
+    /// What became of a request held for your answer.
+    const Released = union(enum) {
+        /// It was refused, and the program told so.
+        stop,
+        /// It goes on, with the yes that let it go, if any: spent once the host's side is ready
+        /// (`readyAfterHold`).
+        go: ?hold.Yes,
+    };
+
+    /// Holds a request read whole for your answer. It goes on when let go by your yes or by a
+    /// newer rule, and not denied when decided again then (`DenyAlwaysWins`): a deny, or no rule
+    /// that lets it through any more, uses the yes up.
+    fn holdRequest(self: *Exchange, fp: *const hold.Fingerprint, route: ?model.Route, method: []const u8) OneError!Released {
+        const shared = self.conn.shared;
+        // The rules are asked about the path kept for them: one too long to keep is asked about
+        // with no path, which only a rule that refuses or holds matches.
+        const facts: rules.Facts = .{ .host = self.conn.host, .method = method, .path = fp.rulePath() };
+        var w: hold.Waiter = .{ .fp = fp.* };
+        const admitted = shared.holds.admit(&w, .hold) catch |err| switch (err) {
+            error.Full, error.LogFailed => {
+                self.note("\"request-refused\",\"why\":\"hold-not-written\"", .{});
+                self.refuseRequest(route, .held_not_answered);
+                return .stop;
+            },
+        };
+        const outcome: hold.Outcome = switch (admitted) {
+            .go => |y| .{ .go = y },
+            .refuse => |why| .{ .refuse = why },
+            .parked => shared.holds.wait(&w, net.monotonicMs() + self.conn.registry().limits().hold_ms, self.conn, Connection.requestGone, shared.hold_slice_ms),
+        };
+        switch (outcome) {
+            .refuse => |why| {
+                self.note("\"hold-ended\",\"how\":\"{t}\",\"fingerprint\":\"{x}\"", .{ why, fp.key });
+                switch (why) {
+                    // Nobody listens: nothing comes back (`program-gives-up-first`).
+                    .closed => return error.Closed,
+                    .rule => {
+                        var rule_text: policy.RuleText = undefined;
+                        const now = self.conn.registry().verdict(facts, false, &rule_text);
+                        self.refuseRequest(route, self.whyOf(now.rule, rule_text.reasonText()));
+                    },
+                    .you => self.refuseRequest(route, .{ .you_denied = self.conn.host }),
+                    .other_copy => self.refuseRequest(route, .other_copy),
+                    .full => self.refuseRequest(route, .too_many_held),
+                    .limit, .stopped => self.refuseRequest(route, .held_not_answered),
+                }
+                return .stop;
+            },
+            .go => |yes| {
+                const version = self.deniedNow(fp, yes, route, method, .release) orelse return .stop;
+                self.note("\"hold-ended\",\"how\":\"{s}\",\"fingerprint\":\"{x}\",\"rule_version\":{d}", .{ if (yes) |_| "allowed-by-you" else "allowed-by-rule", fp.key, version });
+                return .{ .go = yes };
+            },
+        }
+    }
+
+    /// Where a rule is checked again on a request let through: when an answer releases it, or
+    /// right before it goes on to its host.
+    const DeniedAt = enum { release, forward };
+
+    /// Decides again, by the rules in force now, a request a hold let go. Returns the rule
+    /// version it still goes on under, or null when a deny, or no rule that lets it through any
+    /// more, stops it: its yes is then used up, the record says so as `at` names, and the program
+    /// is told why (`DenyAlwaysWins`).
+    fn deniedNow(self: *Exchange, fp: *const hold.Fingerprint, yes: ?hold.Yes, route: ?model.Route, method: []const u8, at: DeniedAt) ?u64 {
+        const facts: rules.Facts = .{ .host = self.conn.host, .method = method, .path = fp.rulePath() };
+        var rule_text: policy.RuleText = undefined;
+        const now = self.conn.registry().verdict(facts, false, &rule_text);
+        const denied = if (self.actionOf(now.v)) |a| a.denies() else true;
+        if (!denied) return now.version;
+        if (yes) |y| _ = self.conn.shared.holds.spend(y) catch |err| switch (err) {
+            error.Full, error.LogFailed => false,
+        };
+        switch (at) {
+            .release => self.note("\"hold-ended\",\"how\":\"rule\",\"fingerprint\":\"{x}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ fp.key, now.rule, now.version }),
+            .forward => self.note("\"request-refused\",\"why\":\"denied-by-rule\",\"fingerprint\":\"{x}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ fp.key, now.rule, now.version }),
+        }
+        self.refuseRequest(route, self.whyOf(now.rule, rule_text.reasonText()));
+        return null;
+    }
+
+    /// Readies a request let go after its hold to be sent. The host may have closed its side
+    /// while the request waited: it is opened again first, under the policy in force. Only then
+    /// is the yes it carries written spent (`YesSpentOnce`); a request that cannot be sent gives
+    /// its yes back for the next exact copy (`YesNeverLost`). Returns whether it is sent.
+    fn readyAfterHold(self: *Exchange, fp: *const hold.Fingerprint, yes: ?hold.Yes, route: ?model.Route, method: []const u8) bool {
+        const shared = self.conn.shared;
+        if (!self.upstreamOpen()) {
+            if (yes) |y| shared.holds.giveBack(y, fp) catch |err| switch (err) {
+                // The engine sends the answer again: it was never confirmed spent.
+                error.Full, error.LogFailed => {},
+            };
+            self.note("\"request-refused\",\"why\":\"host-out-of-reach\"", .{});
+            self.answer("502 Bad Gateway", "its host could not be reached again once it was let go");
+            return false;
+        }
+        // Decided again once the host's side is ready: a deny put in force while it was
+        // reached again uses the yes up.
+        _ = self.deniedNow(fp, yes, route, method, .forward) orelse return false;
+        const y = yes orelse return true;
+        const fresh = shared.holds.spend(y) catch |err| switch (err) {
+            error.Full, error.LogFailed => {
+                shared.holds.giveBack(y, fp) catch |e| switch (e) {
+                    error.Full, error.LogFailed => {},
+                };
+                self.note("\"request-refused\",\"why\":\"yes-not-written\"", .{});
+                self.refuseRequest(route, .held_not_answered);
+                return false;
+            },
+        };
+        // A yes already spent, or used up by a deny meanwhile, lets nothing through.
+        if (!fresh) {
+            self.note("\"request-refused\",\"why\":\"yes-already-used\"", .{});
+            self.refuseRequest(route, .yes_used);
+            return false;
+        }
+        // Writing the yes spent waits on the disk: a deny put in force meanwhile still wins.
+        _ = self.deniedNow(fp, null, route, method, .forward) orelse return false;
+        return true;
+    }
+
+    /// Whether the host's side is open and quiet, as an idle connection is, or was opened again.
+    fn upstreamOpen(self: *Exchange) bool {
+        const up = &self.conn.upstream;
+        if (up.fd >= 0 and self.ulen == 0 and !up.buffered() and !peerGone(up.fd, true)) return true;
+        self.ulen = 0;
+        return self.conn.reopenUpstream();
+    }
+
+    /// Writes into `f` what an ask shows of a held request and what the answers log keeps of it:
+    /// its method, whole target and the path the rules match, with every value of a secret of
+    /// the computer in them written `*`, in any form a reply is searched for, before they are
+    /// cut to what an ask shows. The rules still match the path as sent, kept in memory only: a
+    /// value with a slash in it, cleared, would change what the path names.
+    fn clearShown(self: *Exchange, f: *hold.Fingerprint, method: []const u8, target: []const u8) error{OutOfMemory}!void {
+        const set = self.applied.valuesSet() orelse return;
+        var removals: redact.Removals = .{};
+        const t = try self.gpa.dupe(u8, target);
+        defer {
+            std.crypto.secureZero(u8, t);
+            self.gpa.free(t);
+        }
+        try escaped.redactAll(self.gpa, set, t, &removals, .{ .lines = false });
+        f.show(t);
+        f.logRulePath(t[0 .. std.mem.findScalar(u8, t, '?') orelse t.len]);
+        const m = try self.gpa.dupe(u8, method);
+        defer {
+            std.crypto.secureZero(u8, m);
+            self.gpa.free(m);
+        }
+        try escaped.redactAll(self.gpa, set, m, &removals, .{ .lines = false });
+        f.showMethod(m);
+    }
+
     /// Answers the program itself, in place of the host, and ends the connection.
     fn answer(self: *Exchange, status: []const u8, why: []const u8) void {
         var buf: [512]u8 = undefined;
@@ -1816,6 +2403,35 @@ const Exchange = struct {
         const is_head = std.mem.eql(u8, request.method.of(head), "HEAD");
         const path = request.path.of(head);
         const route: ?model.Route = self.routeOf(path);
+        // The computer's rules decide each request Ravine reads, by what it is
+        // (`allow-hold-or-deny`). A connection your yes let go as a whole is allowed by it: only
+        // a deny rule refuses its requests.
+        var rule_text: policy.RuleText = undefined;
+        const ruled = self.conn.registry().verdict(.{ .host = self.conn.host, .method = request.method.of(head), .path = path }, false, &rule_text);
+        const rule_action = self.actionOf(ruled.v);
+        const held_by_rule = if (rule_action) |a| switch (a) {
+            .hold => true,
+            .allow, .deny => false,
+        } else false;
+        if (if (rule_action) |a| a.denies() else true) {
+            self.note("\"request-refused\",\"why\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ if (ruled.rule.len > 0) "denied-by-rule" else "host-not-on-the-list", ruled.rule, ruled.version });
+            self.refuseRequest(route, self.whyOf(ruled.rule, rule_text.reasonText()));
+            return false;
+        }
+        // What the fingerprint of a held request needs of its head, kept before the head's
+        // bytes make way for its body: its whole target, query included, for the request it
+        // is, and what its ask shows, cleared of secrets.
+        var begun: ?hold.Fingerprint.Begun = null;
+        if (held_by_rule) {
+            var b = hold.Fingerprint.Begun.of(self.conn.host, request.method.of(head), request.target.of(head));
+            self.clearShown(&b.f, request.method.of(head), request.target.of(head)) catch |err| switch (err) {
+                error.OutOfMemory => return error.Cut,
+            };
+            begun = b;
+        }
+        var method_copy: [hold.method_max]u8 = undefined;
+        const method_len = @min(request.method.of(head).len, method_copy.len);
+        @memcpy(method_copy[0..method_len], request.method.of(head)[0..method_len]);
         // A limited computer reaches what its list says and nothing past it
         // (`tools-the-provider-runs`, `foreign-credential-on-a-secret-host`): a request to a model
         // host (one the policy names so or the decoders read calls to), on a matched model route
@@ -1904,7 +2520,7 @@ const Exchange = struct {
             // The path as the program wrote it. A value swapped into it is not in this copy.
             // Its length too: what is past the first 300 bytes is not in the record, and the
             // record says how much there was.
-            self.note("\"request\",\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"swaps\":{d},\"format\":\"{s}\"", .{ request.method.of(head), rec.esc(&path_buf, path), path.len, swapped.swaps().len, if (route) |r| r.name else "" });
+            self.note("\"request\",\"method\":\"{s}\",\"path\":\"{s}\",\"path_bytes\":{d},\"swaps\":{d},\"format\":\"{s}\",\"decision\":\"{s}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ request.method.of(head), rec.esc(&path_buf, path), path.len, swapped.swaps().len, if (route) |r| r.name else "", if (held_by_rule) "hold" else "allow", ruled.rule, ruled.version });
         }
         // `Sec-WebSocket-Extensions` is preserved rather than stripped; `permessage-deflate` is
         // decoded in place (`ending-the-encrypted-connection-v2`, B19).
@@ -1913,7 +2529,10 @@ const Exchange = struct {
         // not sent at all.
         const swapped_len = swapped.head.len;
         defer self.wipeHead(swapped_len);
-        if (!hold_to_parse) {
+        // A request read whole before any of it is sent: one a model provider's rules hold to be
+        // parsed, and one a rule holds for your answer, whose body is part of what you answer.
+        const whole = hold_to_parse or held_by_rule;
+        if (!whole) {
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len);
             try sent;
@@ -1938,13 +2557,13 @@ const Exchange = struct {
             std.crypto.secureZero(u8, held.items);
             held.deinit(self.gpa);
         }
-        if (hold_to_parse and request.fields.expect_continue and !body.done()) {
+        if (whole and request.fields.expect_continue and !body.done()) {
             // The program waits to be told to send its body, which the host cannot tell it
             // before it has the head: the boundary tells it. The host's own `100` follows, and
             // HTTP lets a program read several.
             try client.writeAll("HTTP/1.1 100 Continue\r\n\r\n", timeouts.idle_ms);
         }
-        const sent_body = try self.relayRequestBody(&body, &rest, request_coding, &self.request_body, if (hold_to_parse) &held else null);
+        const sent_body = try self.relayRequestBody(&body, &rest, request_coding, &self.request_body, if (whole) &held else null);
         const early_reply = sent_body.early;
         var tools_past = false;
         var call_read = sent_body.read_whole;
@@ -1968,11 +2587,11 @@ const Exchange = struct {
         std.mem.copyForwards(u8, self.cbuf[0..rest.len], rest);
         self.clen = rest.len;
 
-        if (hold_to_parse) {
+        if (whole) {
             // A request with no content turns nothing on. One with content goes on only when it
             // was read whole (in both open and limited modes, `model-calls-in-the-record`), and
             // in limited mode turns on no tool the provider runs (`tools-the-provider-runs`).
-            const refused: ?[]const u8 = if (sent_body.content == 0) null else if (!call_read) "model-call-not-read" else if (limited_model and tools_past) "tool-the-provider-runs" else null;
+            const refused: ?[]const u8 = if (!hold_to_parse or sent_body.content == 0) null else if (!call_read) "model-call-not-read" else if (limited_model and tools_past) "tool-the-provider-runs" else null;
             if (refused) |why| {
                 self.note("\"request-refused\",\"why\":\"{s}\"", .{why});
                 if (limited_model) {
@@ -1981,6 +2600,15 @@ const Exchange = struct {
                     self.answer("400 Bad Request", "a model call request could not be parsed at the boundary");
                 }
                 return false;
+            }
+            // Held for your answer, with the exact body it carries: only this request waits.
+            if (begun) |*b| {
+                const fp = b.finish(hold.bodyHash(held.items));
+                const yes = switch (try self.holdRequest(&fp, route, method_copy[0..method_len])) {
+                    .stop => return false,
+                    .go => |y| y,
+                };
+                if (!self.readyAfterHold(&fp, yes, route, method_copy[0..method_len])) return false;
             }
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len);
@@ -2068,9 +2696,9 @@ const Exchange = struct {
         content: u64 = 0,
     };
 
-    /// Forwards the request's body, or, with `hold`, keeps it there, as it came, for the caller
+    /// Forwards the request's body, or, with `keep`, keeps it there, as it came, for the caller
     /// to send once it has read it.
-    fn relayRequestBody(self: *Exchange, body: *http1.Body, rest: *[]u8, coding: decode.Coding, reader: *model.MaybeReader, hold: ?*std.ArrayList(u8)) OneError!BodyEnd {
+    fn relayRequestBody(self: *Exchange, body: *http1.Body, rest: *[]u8, coding: decode.Coding, reader: *model.MaybeReader, keep: ?*std.ArrayList(u8)) OneError!BodyEnd {
         const idle_ms = self.idleMs();
         const client = &self.conn.client;
         const upstream = &self.conn.upstream;
@@ -2092,7 +2720,7 @@ const Exchange = struct {
             if (rest.len == 0) {
                 // The host may answer before the body ends, with 100 Continue or with a refusal.
                 // It has nothing to answer while the request is held.
-                const from_host = if (hold) |_| false else switch (try net.waitEither(client, upstream, idle_ms)) {
+                const from_host = if (keep) |_| false else switch (try net.waitEither(client, upstream, idle_ms)) {
                     .first => false,
                     .second => true,
                 };
@@ -2113,7 +2741,7 @@ const Exchange = struct {
                 const seg = body.next(rest.*[used..]) catch |err| {
                     // What was well-formed before the break was the program's to send, unless
                     // the request is held: then none of it goes.
-                    if (hold) |_| {} else try upstream.writeAll(rest.*[0..used], idle_ms);
+                    if (keep) |_| {} else try upstream.writeAll(rest.*[0..used], idle_ms);
                     self.note("\"request-refused\",\"why\":\"{s}\"", .{http1.refusalName(err)});
                     return error.Cut;
                 };
@@ -2138,7 +2766,7 @@ const Exchange = struct {
                 }
                 used += seg.len;
             }
-            if (hold) |h| {
+            if (keep) |h| {
                 if (h.items.len + used > request_hold_max) {
                     self.note("\"request-refused\",\"why\":\"too-large-to-read-before-sending\"", .{});
                     self.answer("413 Content Too Large", "a limited computer's model call is read before it is sent, and this one is too large");
@@ -2917,6 +3545,7 @@ const Harness = struct {
             .client_ctx = undefined,
             .decoders = decoders,
         };
+        try h.shared.startHolds();
         return h;
     }
 
@@ -2924,6 +3553,7 @@ const Harness = struct {
         const gpa = testing.allocator;
         h.shared.policies.deinit();
         h.shared.deinitLeaves();
+        h.shared.deinitHolds();
         gpa.destroy(h.shared);
         _ = c.close(h.log[0]);
         _ = c.close(h.log[1]);
@@ -3209,6 +3839,676 @@ test "a limited computer's model call that turns on a tool the provider runs is 
         try testing.expect(std.mem.endsWith(u8, got.program, "ok"));
     }
     try testing.expect(std.mem.find(u8, try h.lines(), "VAL-ant") == null);
+}
+
+fn ruledPolicy(comptime epoch: []const u8, comptime extra: []const u8) []const u8 {
+    return "{\"computer\":\"c1\",\"epoch\":" ++ epoch ++ ",\"mode\":\"limited\",\"allow\":[\"api.example.com\"],\"read\":[\"api.example.com\"],\"roots\":\"r\",\"secrets\":[" ++ secret_k ++ "]" ++ extra ++ "}";
+}
+
+const charge_body = "{\"amount\":100}";
+const charge = std.fmt.comptimePrint("POST /v1/charges HTTP/1.1\r\nHost: api.example.com\r\nx-api-key: PH-k-0123456789abcdef\r\nContent-Length: {d}\r\n\r\n", .{charge_body.len}) ++ charge_body;
+const hold_charges = ",\"rules\":[{\"id\":\"charges\",\"action\":\"hold\",\"host\":\"api.example.com\",\"method\":\"POST\",\"path_prefix\":\"/v1/charges\",\"reason\":\"money moves\"}]";
+
+/// Applies a policy on its own thread from inside a connection, and returns once it is in force.
+const ApplyMeanwhile = struct {
+    h: *Harness,
+    cfg: []const u8,
+    version: u64,
+    thread: ?std.Thread = null,
+    failed: ?anyerror = null,
+
+    fn hook(self: *ApplyMeanwhile) TestHook {
+        return .{ .ctx = self, .f = fire };
+    }
+    fn fire(ctx: *anyopaque) void {
+        const self: *ApplyMeanwhile = @ptrCast(@alignCast(ctx));
+        if (self.thread != null) return;
+        self.thread = std.Thread.spawn(.{}, run, .{self}) catch return;
+        var tries: usize = 0;
+        while (self.h.shared.policies.registry.ruleVersion() != self.version and tries < 400) : (tries += 1) {
+            var ts: c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+            _ = c.nanosleep(&ts, null);
+        }
+    }
+    fn run(self: *ApplyMeanwhile) void {
+        self.h.apply(self.cfg, 3000) catch |err| {
+            self.failed = err;
+        };
+    }
+    fn join(self: *ApplyMeanwhile) !void {
+        if (self.thread) |t| t.join();
+        if (self.failed) |err| return err;
+    }
+};
+
+/// Waits until `n` requests are parked in `h`'s held-request table.
+fn waitParked(h: *Harness, n: usize) !void {
+    var tries: usize = 0;
+    while (h.shared.holds.counts().parked != n) : (tries += 1) {
+        if (tries == 400) return error.TimedOut;
+        var ts: c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+        _ = c.nanosleep(&ts, null);
+    }
+}
+
+test "a request a rule denies is refused in plain words naming the rule, and a model call in its provider's format" {
+    const h = try Harness.create(ruledPolicy("1",
+        \\,"rules":[{"id":"no-deletes","action":"deny","host":"api.example.com","method":"DELETE","reason":"nothing is deleted from here"}]
+    ), null);
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        const got = try t.once("DELETE /a HTTP/1.1\r\nHost: api.example.com\r\nx-api-key: PH-k-0123456789abcdef\r\n\r\n", &hb, &pb);
+        try testing.expectEqual(@as(usize, 0), got.host.len);
+        try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 403 "));
+        try testing.expect(std.mem.find(u8, got.program, "no-deletes") != null);
+        try testing.expect(std.mem.find(u8, got.program, "nothing is deleted from here") != null);
+    }
+    {
+        // The same host, another method: no rule refuses it.
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        const got = try t.once(request_k, &hb, &pb);
+        try testing.expect(std.mem.endsWith(u8, got.program, "ok"));
+    }
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"why\":\"denied-by-rule\",\"rule\":\"no-deletes\",\"rule_version\":1") != null);
+
+    const m = try Harness.create("{\"computer\":\"c1\",\"epoch\":3,\"mode\":\"limited\",\"allow\":[\"api.anthropic.com\"],\"read\":[\"api.anthropic.com\"],\"model_hosts\":[\"api.anthropic.com\"],\"roots\":\"r\",\"secrets\":[" ++ model_secret ++ "]," ++
+        \\"rules":[{"id":"no-models","action":"deny","host":"api.anthropic.com","path_prefix":"/v1/messages"}]}
+    , FakeDecoders.decoders());
+    defer m.destroy();
+    const t = try TestConn.open(m, "api.anthropic.com");
+    defer t.close();
+    const got = try t.once(call_plain, &hb, &pb);
+    try testing.expectEqual(@as(usize, 0), got.host.len);
+    try testing.expect(std.mem.startsWith(u8, got.program, "HTTP/1.1 400 "));
+    try testing.expect(std.mem.find(u8, got.program, "Ravine: denied by a rule of this computer (no-models)") != null);
+}
+
+test "a request a rule holds waits alone for your yes, and goes on with the exact body it was given for" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    // A request no rule holds goes on at once.
+    const first = try t.once(request_k, &hb, &pb);
+    try testing.expect(std.mem.endsWith(u8, first.program, "ok"));
+
+    try t.program.write(charge);
+    try waitParked(h, 1);
+    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
+    // A yes for another body lets nothing go (`ApprovalBindsExactBody`).
+    const other = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash("{\"amount\":999}")).key;
+    _ = try h.shared.holds.answer(.{ .key = other, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().parked);
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+    const at_host = try t.host.message(&hb);
+    try testing.expect(std.mem.endsWith(u8, at_host, charge_body));
+    try testing.expect(std.mem.find(u8, at_host, "x-api-key: VAL-k-0123456789abcdef") != null);
+    try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    try testing.expect(std.mem.endsWith(u8, try t.program.message(&pb), "ok"));
+    // Spent once, and written so before it went on (`YesSpentOnce`).
+    try testing.expect(h.shared.holds.spentYes(key, 1));
+    const lines = try h.lines();
+    try testing.expect(std.mem.find(u8, lines, "\"kind\":\"held\",\"host\":\"api.example.com\",\"port\":0,\"method\":\"POST\",\"path\":\"/v1/charges\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "\"kind\":\"yes-spent\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "\"how\":\"allowed-by-you\"") != null);
+
+    // The same request again is held anew: a yes allows one request.
+    try t.program.write(charge);
+    try waitParked(h, 1);
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().parked);
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 2, .answer = .deny, .version = 1 });
+    const refused = try t.program.message(&pb);
+    try testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 403 "));
+    try testing.expect(std.mem.find(u8, refused, "was refused in Ravine") != null);
+}
+
+test "a held request ends at Ravine's limit, saying it was held and not answered, and a deny made meanwhile wins" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges ++ ",\"hold_limit_ms\":300"), null);
+    defer h.destroy();
+    var pb: [4096]u8 = undefined;
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(charge);
+        const got = try t.program.message(&pb);
+        try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 403 "));
+        try testing.expect(std.mem.find(u8, got, refusal.held_sentence) != null);
+        try testing.expect(try t.host.ended());
+    }
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"hold-ended\",\"how\":\"limit\"") != null);
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(charge);
+        try waitParked(h, 1);
+        // A newer rule version denies it: the hold ends on it, naming the rule (`DenyAlwaysWins`).
+        try h.apply(ruledPolicy("2", ",\"hold_limit_ms\":300,\"rules\":[{\"id\":\"stop-charges\",\"action\":\"deny\",\"host\":\"api.example.com\",\"method\":\"POST\",\"reason\":\"frozen\"}]"), 2000);
+        const got = try t.program.message(&pb);
+        try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 403 "));
+        try testing.expect(std.mem.find(u8, got, "stop-charges") != null);
+    }
+}
+
+/// What the engine was told of held requests, in a test.
+const HeldSeen = struct {
+    path_buf: [hold.path_shown_max]u8 = undefined,
+    path_len: usize = 0,
+    fn events(self: *HeldSeen) Shared.HoldEvents {
+        return .{ .ctx = self, .held = held, .spent = spent, .ended = ended };
+    }
+    fn held(ctx: *anyopaque, fp: *const hold.Fingerprint, _: u64, _: u16) void {
+        const self: *HeldSeen = @ptrCast(@alignCast(ctx));
+        self.path_len = fp.path().len;
+        @memcpy(self.path_buf[0..self.path_len], fp.path());
+    }
+    fn spent(_: *anyopaque, _: hold.Key, _: u32) void {}
+    fn ended(_: *anyopaque, _: hold.Key, _: hold.Ended) void {}
+};
+
+fn chargeTo(comptime target: []const u8) []const u8 {
+    return std.fmt.comptimePrint("POST " ++ target ++ " HTTP/1.1\r\nHost: api.example.com\r\nx-api-key: PH-k-0123456789abcdef\r\nContent-Length: {d}\r\n\r\n", .{charge_body.len}) ++ charge_body;
+}
+
+test "a held request's fingerprint covers its query: a yes for ?id=1 never lets ?id=2 go, and its ask shows no value" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    var seen: HeldSeen = .{};
+    h.shared.hold_events = seen.events();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const body = hold.bodyHash(charge_body);
+    const one = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges?id=1", body).key;
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(chargeTo("/v1/charges?id=2"));
+        try waitParked(h, 1);
+        try testing.expectEqualStrings("/v1/charges?id=2", seen.path_buf[0..seen.path_len]);
+        // A yes for ?id=1 is not this request's.
+        _ = try h.shared.holds.answer(.{ .key = one, .gen = 1, .answer = .once, .version = 1 });
+        try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().parked);
+        h.shared.holds.endAll();
+        try testing.expect(std.mem.find(u8, try t.program.message(&pb), refusal.held_sentence) != null);
+    }
+    {
+        // The late yes for ?id=1 lets ?id=1 through, once.
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(chargeTo("/v1/charges?id=1"));
+        const at_host = try t.host.message(&hb);
+        try testing.expect(std.mem.startsWith(u8, at_host, "POST /v1/charges?id=1 "));
+        try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        try testing.expect(std.mem.endsWith(u8, try t.program.message(&pb), "ok"));
+        try testing.expect(h.shared.holds.spentYes(one, 1));
+    }
+    {
+        // A value of the computer's secrets in the target never reaches the ask.
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(chargeTo("/v1/charges/VAL-k-0123456789abcdef?x=VAL-k-0123456789abcdef"));
+        try waitParked(h, 1);
+        const shown = seen.path_buf[0..seen.path_len];
+        try testing.expect(std.mem.startsWith(u8, shown, "/v1/charges/"));
+        try testing.expect(std.mem.find(u8, shown, "VAL-k") == null);
+        h.shared.holds.endAll();
+        _ = try t.program.message(&pb);
+    }
+}
+
+test "a held request's path keeps no value of a secret in the answers log: a late yes is written with it cleared" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    var rnd: [6]u8 = undefined;
+    net.entropy(&rnd);
+    var dir_buf: [128]u8 = undefined;
+    const dir = try std.mem.printSentinel(&dir_buf, "/tmp/ravine-relay-log-{x}", .{rnd}, 0);
+    if (std.c.mkdir(dir.ptr, 0o700) != 0) return error.MkdirFailed;
+    var log_buf: [192]u8 = undefined;
+    const log_path = try std.mem.printSentinel(&log_buf, "{s}/{s}", .{ dir, hold.log_name }, 0);
+    defer {
+        _ = std.c.unlink(log_path.ptr);
+        _ = std.c.rmdir(dir.ptr);
+    }
+    try h.shared.useHoldLog(dir);
+    const target = "/v1/charges/VAL-k-0123456789abcdef/refund";
+    var pb: [4096]u8 = undefined;
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(chargeTo(target));
+        try waitParked(h, 1);
+        h.shared.holds.endAll();
+        _ = try t.program.message(&pb);
+    }
+    // Answered once the hold ended: the yes is kept for the next copy, written down with what
+    // the rules match of the request.
+    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", target, hold.bodyHash(charge_body)).key;
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
+    var file_buf: [8192]u8 = undefined;
+    const fd = std.c.open(log_path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return error.OpenFailed;
+    defer _ = std.c.close(fd);
+    const got = std.c.read(fd, &file_buf, file_buf.len);
+    if (got < 0) return error.ReadFailed;
+    const file = file_buf[0..@intCast(got)];
+    try testing.expect(std.mem.find(u8, file, "\nL ") != null or std.mem.startsWith(u8, file, "L "));
+    var hex_buf: [64]u8 = undefined;
+    const value = "VAL-k-0123456789abcdef";
+    const hex = std.fmt.bufPrint(&hex_buf, "{x}", .{value}) catch unreachable;
+    try testing.expect(std.mem.find(u8, file, value) == null);
+    try testing.expect(std.mem.find(u8, file, hex) == null);
+}
+
+test "a rule put in force during a hold matches the held path as sent, though a secret with a slash is cleared from what the answers log keeps" {
+    const slashed = "{\"name\":\"k\",\"computer\":\"c1\",\"placeholder\":\"PH-k-0123456789abcdef\",\"value\":\"VAL-k/0123456789abcdef\",\"hosts\":[\"api.example.com\"],\"places\":[\"header:x-api-key\"]}";
+    const head = "{\"computer\":\"c1\",\"mode\":\"limited\",\"allow\":[\"api.example.com\"],\"read\":[\"api.example.com\"],\"roots\":\"r\",\"secrets\":[" ++ slashed ++ "]";
+    const hold_posts = "{\"id\":\"posts\",\"action\":\"hold\",\"host\":\"api.example.com\",\"method\":\"POST\",\"reason\":\"money moves\"}";
+    const h = try Harness.create(head ++ ",\"epoch\":1,\"rules\":[" ++ hold_posts ++ "]}", null);
+    defer h.destroy();
+    var rnd: [6]u8 = undefined;
+    net.entropy(&rnd);
+    var dir_buf: [128]u8 = undefined;
+    const dir = try std.mem.printSentinel(&dir_buf, "/tmp/ravine-relay-log-{x}", .{rnd}, 0);
+    if (std.c.mkdir(dir.ptr, 0o700) != 0) return error.MkdirFailed;
+    var log_buf: [192]u8 = undefined;
+    const log_path = try std.mem.printSentinel(&log_buf, "{s}/{s}", .{ dir, hold.log_name }, 0);
+    defer {
+        _ = std.c.unlink(log_path.ptr);
+        _ = std.c.rmdir(dir.ptr);
+    }
+    try h.shared.useHoldLog(dir);
+    // As sent, the path is /v1/admin; with the value cleared, it would read as /admin.
+    const target = "/v1/charges/VAL-k/0123456789abcdef/../../../admin";
+    var pb: [4096]u8 = undefined;
+    {
+        // Held, then answered once it ended: the late yes is written to the answers log.
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(chargeTo(target));
+        try waitParked(h, 1);
+        h.shared.holds.endAll();
+        _ = try t.program.message(&pb);
+    }
+    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", target, hold.bodyHash(charge_body)).key;
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
+    {
+        // Held again under another body; a deny of /v1/admin comes into force during the hold.
+        const other = std.fmt.comptimePrint("POST " ++ target ++ " HTTP/1.1\r\nHost: api.example.com\r\nx-api-key: PH-k-0123456789abcdef\r\nContent-Length: 2\r\n\r\n{{}}", .{});
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(other);
+        try waitParked(h, 1);
+        const deny_admin = "{\"id\":\"no-admin\",\"action\":\"deny\",\"host\":\"api.example.com\",\"path_prefix\":\"/v1/admin\",\"reason\":\"admin\"}";
+        try h.apply(head ++ ",\"epoch\":2,\"rules\":[" ++ hold_posts ++ "," ++ deny_admin ++ "]}", 2000);
+        const got = try t.program.message(&pb);
+        try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 403 "));
+        try testing.expect(std.mem.find(u8, got, "no-admin") != null);
+    }
+    // The same rule uses the late yes up: the copy it was kept for never passes.
+    try testing.expect(h.shared.holds.spentYes(key, 1));
+    var file_buf: [8192]u8 = undefined;
+    const fd = std.c.open(log_path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return error.OpenFailed;
+    defer _ = std.c.close(fd);
+    const got = std.c.read(fd, &file_buf, file_buf.len);
+    if (got < 0) return error.ReadFailed;
+    const file = file_buf[0..@intCast(got)];
+    try testing.expect(std.mem.find(u8, file, "L ") != null);
+    var hex_buf: [64]u8 = undefined;
+    for ([_][]const u8{ "VAL-k/0123456789abcdef", "VAL-k", "0123456789abcdef" }) |value| {
+        const hex = std.fmt.bufPrint(&hex_buf, "{x}", .{value}) catch unreachable;
+        try testing.expect(std.mem.find(u8, file, value) == null);
+        try testing.expect(std.mem.find(u8, file, hex) == null);
+    }
+}
+
+test "a request let go after its host closed the idle connection reaches it on a new one, or gives its yes back" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
+    const listener = try net.listenTcp(net.Address.loopback(0));
+    defer net.close(listener);
+    {
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        t.conn.dialed = net.Address.loopback(net.boundPort(listener));
+        try t.program.write(charge);
+        try waitParked(h, 1);
+        // The host closes its side while the request waits.
+        _ = c.shutdown(t.host.fd, c.SHUT.RDWR);
+        _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+        var pfd = [1]c.pollfd{.{ .fd = listener, .events = c.POLL.IN, .revents = 0 }};
+        try testing.expect(c.poll(&pfd, 1, 5000) == 1);
+        const fresh = net.accept(listener) orelse return error.NoAccept;
+        defer net.close(fresh);
+        const again: Peer = .{ .fd = fresh };
+        try testing.expect(std.mem.endsWith(u8, try again.message(&hb), charge_body));
+        try again.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        try testing.expect(std.mem.endsWith(u8, try t.program.message(&pb), "ok"));
+        try testing.expect(h.shared.holds.spentYes(key, 1));
+    }
+    {
+        // No new connection can be made: the yes goes back for the next exact copy.
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        t.conn.dialed = null;
+        try t.program.write(charge);
+        try waitParked(h, 1);
+        _ = c.shutdown(t.host.fd, c.SHUT.RDWR);
+        _ = try h.shared.holds.answer(.{ .key = key, .gen = 2, .answer = .once, .version = 1 });
+        try testing.expect(std.mem.startsWith(u8, try t.program.message(&pb), "HTTP/1.1 502 "));
+        try testing.expect(!h.shared.holds.spentYes(key, 2));
+        try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
+    }
+}
+
+test "a request let go is decided again on its path once its host is reached again: a deny put in force meanwhile wins" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    var pb: [4096]u8 = undefined;
+    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
+    const listener = try net.listenTcp(net.Address.loopback(0));
+    defer net.close(listener);
+    var meanwhile: ApplyMeanwhile = .{
+        .h = h,
+        .version = 2,
+        .cfg = ruledPolicy("2", ",\"rules\":[{\"id\":\"charges\",\"action\":\"hold\",\"host\":\"api.example.com\",\"method\":\"POST\",\"path_prefix\":\"/v1/charges\",\"reason\":\"money moves\"},{\"id\":\"freeze\",\"action\":\"deny\",\"host\":\"api.example.com\",\"method\":\"POST\",\"path_prefix\":\"/v1/charges\",\"reason\":\"frozen\"}]"),
+    };
+    h.shared.test_reconnected = meanwhile.hook();
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    t.conn.dialed = net.Address.loopback(net.boundPort(listener));
+    try t.program.write(charge);
+    try waitParked(h, 1);
+    // The host closes its side while the request waits; the deny comes while it is reached again.
+    _ = c.shutdown(t.host.fd, c.SHUT.RDWR);
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+    var pfd = [1]c.pollfd{.{ .fd = listener, .events = c.POLL.IN, .revents = 0 }};
+    try testing.expect(c.poll(&pfd, 1, 5000) == 1);
+    const fresh = net.accept(listener) orelse return error.NoAccept;
+    defer net.close(fresh);
+    const refused = try t.program.message(&pb);
+    try testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 403 "));
+    try testing.expect(std.mem.find(u8, refused, "frozen") != null);
+    // Nothing reached the host, and the deny used the yes up.
+    var got: [64]u8 = undefined;
+    var dfd = [1]c.pollfd{.{ .fd = fresh, .events = c.POLL.IN, .revents = 0 }};
+    if (c.poll(&dfd, 1, 200) == 1) try testing.expect(c.read(fresh, &got, got.len) <= 0);
+    try testing.expect(h.shared.holds.spentYes(key, 1));
+    try meanwhile.join();
+}
+
+test "an Allow & add on a held unlisted host keeps its connection: the rule that lists it lets it go on" {
+    var host: MockHost = .{};
+    try host.start();
+    defer host.stop();
+    var first_buf: [512]u8 = undefined;
+    const first = try std.fmt.bufPrint(&first_buf, "{{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"limited\",\"ask_unlisted\":true,\"roots\":\"r\",\"resolve\":[{{\"host\":\"new.example\",\"address\":\"127.0.0.1:{d}\"}}]}}", .{host.port});
+    const h = try Harness.create(first, null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    h.shared.test_any_resolved = true;
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "allowadd");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    const Program = struct {
+        fn run(p: []const u8, dst: net.Address, out: *[4096]u8, got: *[]const u8) void {
+            got.* = handOff(p, dst, "new.example", out) catch "";
+        }
+    };
+    var buf: [4096]u8 = undefined;
+    var got: []const u8 = "";
+    const th = try std.Thread.spawn(.{}, Program.run, .{ path, net.Address.loopback(host.port), &buf, &got });
+    try waitParked(h, 1);
+    const key = hold.Fingerprint.ofConnection("new.example", host.port).key;
+    try testing.expectEqual(hold.Table.Applied.waiting, try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .add, .version = 2 }));
+    var second_buf: [512]u8 = undefined;
+    const second = try std.fmt.bufPrint(&second_buf, "{{\"computer\":\"c1\",\"epoch\":2,\"mode\":\"limited\",\"ask_unlisted\":true,\"allow\":[\"new.example\"],\"roots\":\"r\",\"resolve\":[{{\"host\":\"new.example\",\"address\":\"127.0.0.1:{d}\"}}]}}", .{host.port});
+    try h.apply(second, 2000);
+    th.join();
+    try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nok"));
+    try testing.expectEqual(@as(u32, 1), host.served.load(.acquire));
+    try testing.expect(h.shared.holds.spentYes(key, 1));
+}
+
+/// A resolver on loopback that keeps its first address answer until the test lets it go, so the
+/// test acts while a lookup is under way.
+const GatedResolver = struct {
+    fd: net.Fd,
+    /// The address it answers.
+    address: [4]u8,
+    asked: std.atomic.Value(bool) = .init(false),
+    go: std.atomic.Value(bool) = .init(false),
+
+    fn run(g: *GatedResolver) void {
+        var buf: [512]u8 = undefined;
+        while (true) {
+            const d = net.recvFrom(g.fd, &buf, 3000) catch return;
+            if (d.n < 12) continue;
+            g.asked.store(true, .release);
+            var tries: usize = 0;
+            while (!g.go.load(.acquire) and tries < 600) : (tries += 1) {
+                var ts: c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+                _ = c.nanosleep(&ts, null);
+            }
+            // The question: its labels, then its type and class.
+            var end: usize = 12;
+            while (end < d.n and buf[end] != 0) end += 1 + buf[end];
+            end += 5;
+            if (end > d.n) continue;
+            const is_a = buf[end - 4] == 0 and buf[end - 3] == 1;
+            var out: [512]u8 = undefined;
+            @memcpy(out[0..end], buf[0..end]);
+            // An answer, with one record for an address query and none for any other.
+            out[2] = 0x81;
+            out[3] = 0x80;
+            @memcpy(out[4..12], &[_]u8{ 0, 1, 0, @intFromBool(is_a), 0, 0, 0, 0 });
+            var n = end;
+            if (is_a) {
+                @memcpy(out[n..][0..12], &[_]u8{ 0xc0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4 });
+                @memcpy(out[n + 12 ..][0..4], &g.address);
+                n += 16;
+            }
+            net.sendTo(g.fd, out[0..n], d.from) catch return;
+            if (is_a) return;
+        }
+    }
+};
+
+test "a held connection a yes let go is decided again once its address is found: a deny put in force then wins" {
+    const dns_fd = try net.listenUdp(net.Address.loopback(0));
+    defer net.close(dns_fd);
+    // A public address: the boundary would dial it if nothing stopped it first.
+    var resolver: GatedResolver = .{ .fd = dns_fd, .address = .{ 93, 184, 216, 34 } };
+    resolver.go.store(true, .release);
+    const rt = try std.Thread.spawn(.{}, GatedResolver.run, .{&resolver});
+    defer rt.join();
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    h.shared.test_any_resolved = true;
+    h.shared.upstream = .{ .address = net.Address.loopback(net.boundPort(dns_fd)), .dial = .{ .test_unchecked = true }, .timeout_ms = 2000, .tries = 1 };
+    h.shared.timeouts.connect_ms = 200;
+    // The deny comes once the address is found, before the connection goes on.
+    var meanwhile: ApplyMeanwhile = .{
+        .h = h,
+        .version = 2,
+        .cfg = "{\"computer\":\"c1\",\"epoch\":2,\"mode\":\"limited\",\"ask_unlisted\":true,\"roots\":\"r\",\"rules\":[{\"id\":\"no-new\",\"action\":\"deny\",\"host\":\"new.example\",\"reason\":\"not this one\"}]}",
+    };
+    h.shared.test_resolved = meanwhile.hook();
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "denyresolved");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    const Program = struct {
+        fn run(p: []const u8, out: *[4096]u8) void {
+            _ = handOff(p, net.Address.loopback(9), "new.example", out) catch "";
+        }
+    };
+    var buf: [4096]u8 = undefined;
+    const th = try std.Thread.spawn(.{}, Program.run, .{ path, &buf });
+    try waitParked(h, 1);
+    const key = hold.Fingerprint.ofConnection("new.example", 9).key;
+    try testing.expectEqual(hold.Table.Applied.applied, try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 }));
+    th.join();
+    try meanwhile.join();
+    const lines = try h.lines();
+    try testing.expect(std.mem.find(u8, lines, "\"why\":\"denied-by-rule\"") != null);
+    try testing.expect(std.mem.find(u8, lines, "no-new") != null);
+    try testing.expect(std.mem.find(u8, lines, "host-out-of-reach") == null);
+    // The deny used the yes up: it lets no later copy through.
+    try testing.expect(h.shared.holds.spentYes(key, 1));
+    try testing.expect(h.shared.holds.findLate(key, 1) == null);
+}
+
+test "a deny put in force while a connection a yes let go waits on a silent resolver ends that lookup at once" {
+    // A resolver that never answers: each try waits its whole time.
+    const silent = try net.listenUdp(net.Address.loopback(0));
+    defer net.close(silent);
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    h.shared.test_any_resolved = true;
+    h.shared.upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 2000, .tries = 2 };
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "silentcut");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    const Program = struct {
+        fn run(p: []const u8, out: *[4096]u8) void {
+            _ = handOff(p, net.Address.loopback(9), "new.example", out) catch "";
+        }
+    };
+    var buf: [4096]u8 = undefined;
+    const th = try std.Thread.spawn(.{}, Program.run, .{ path, &buf });
+    try waitParked(h, 1);
+    const key = hold.Fingerprint.ofConnection("new.example", 9).key;
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+    // The lookup has asked the resolver.
+    var pfd = [1]c.pollfd{.{ .fd = silent, .events = c.POLL.IN, .revents = 0 }};
+    try testing.expect(c.poll(&pfd, 1, 3000) == 1);
+    const started = net.monotonicMs();
+    try h.apply(
+        \\{"computer":"c1","epoch":2,"mode":"limited","ask_unlisted":true,"roots":"r","rules":[{"id":"no-new","action":"deny","host":"new.example","reason":"not this one"}]}
+    , 1500);
+    try testing.expect(net.monotonicMs() - started < 1000);
+    th.join();
+    // The deny used the yes up: it lets no later copy through.
+    try testing.expect(h.shared.holds.spentYes(key, 1));
+    try testing.expect(std.mem.find(u8, try h.lines(), "host-out-of-reach") == null);
+}
+
+test "a connection a yes let go whose lookup passes Ravine's limit gives the yes back, and the next copy goes on with it once the host is reached" {
+    const silent = try net.listenUdp(net.Address.loopback(0));
+    defer net.close(silent);
+    var host: MockHost = .{};
+    try host.start();
+    defer host.stop();
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"roots":"r","resolve_limit_ms":300}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    h.shared.test_any_resolved = true;
+    h.shared.upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 2000, .tries = 2 };
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "resolvelimit");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    const Program = struct {
+        fn run(p: []const u8, port: u16, out: *[4096]u8, got: *[]const u8) void {
+            got.* = handOff(p, net.Address.loopback(port), "new.example", out) catch "";
+        }
+    };
+    const key = hold.Fingerprint.ofConnection("new.example", host.port).key;
+    {
+        var buf: [4096]u8 = undefined;
+        var got: []const u8 = "";
+        const th = try std.Thread.spawn(.{}, Program.run, .{ path, host.port, &buf, &got });
+        try waitParked(h, 1);
+        const started = net.monotonicMs();
+        _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+        th.join();
+        // The resolver said nothing within the limit: the yes went back for the next copy.
+        try testing.expect(net.monotonicMs() - started < 1500);
+        try testing.expect(std.mem.find(u8, try h.lines(), "host-out-of-reach") != null);
+        try testing.expect(!h.shared.holds.spentYes(key, 1));
+        try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
+    }
+    // The host can be reached now: the next copy goes on with the yes, once.
+    var second_buf: [512]u8 = undefined;
+    const second = try std.fmt.bufPrint(&second_buf, "{{\"computer\":\"c1\",\"epoch\":2,\"mode\":\"limited\",\"ask_unlisted\":true,\"roots\":\"r\",\"resolve\":[{{\"host\":\"new.example\",\"address\":\"127.0.0.1:{d}\"}}]}}", .{host.port});
+    try h.apply(second, 2000);
+    var buf: [4096]u8 = undefined;
+    var got: []const u8 = "";
+    const th = try std.Thread.spawn(.{}, Program.run, .{ path, host.port, &buf, &got });
+    th.join();
+    try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nok"));
+    try testing.expectEqual(@as(u32, 1), host.served.load(.acquire));
+    try testing.expect(h.shared.holds.spentYes(key, 1));
+}
+
+fn chargeWithId(comptime body: []const u8) []const u8 {
+    return std.fmt.comptimePrint("POST /v1/charges HTTP/1.1\r\nHost: api.example.com\r\nx-api-key: PH-k-0123456789abcdef\r\namz-sdk-invocation-id: 3f1c2a9e-0d4b-4c55-9a77-1b2c3d4e5f60\r\nContent-Length: {d}\r\n\r\n", .{body.len}) ++ body;
+}
+
+test "two requests with the same amz-sdk-invocation-id and other bodies are two asks: a yes for one never lets the other through" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    const other_body = "{\"amount\":999}";
+    const a = try TestConn.open(h, "api.example.com");
+    defer a.close();
+    const b = try TestConn.open(h, "api.example.com");
+    defer b.close();
+    try a.program.write(chargeWithId(charge_body));
+    try waitParked(h, 1);
+    try b.program.write(chargeWithId(other_body));
+    try waitParked(h, 2);
+    const key_a = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
+    const key_b = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(other_body)).key;
+    _ = try h.shared.holds.answer(.{ .key = key_a, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expect(std.mem.endsWith(u8, try a.host.message(&hb), charge_body));
+    try a.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    try testing.expect(std.mem.endsWith(u8, try a.program.message(&pb), "ok"));
+    // The other body is still held on its own line: the request id joins nothing.
+    try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().parked);
+    try testing.expect(!h.shared.holds.spentYes(key_b, 1));
+    _ = try h.shared.holds.answer(.{ .key = key_b, .gen = 1, .answer = .deny, .version = 1 });
+    const refused = try b.program.message(&pb);
+    try testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 403 "));
+}
+
+test "a lookup of a host a deny rule names is recorded with that rule and its words" {
+    const h = try Harness.create(ruledPolicy("3", ",\"rules\":[{\"id\":\"no-noise\",\"action\":\"deny\",\"host\":\"noisy.example\",\"reason\":\"too chatty\"}]"), null);
+    defer h.destroy();
+    try testing.expectEqual(dns.Lookup.denied, Shared.lookupName(h.shared, "noisy.example"));
+    Shared.lookupFact(h.shared, "noisy.example", dns.type_a, .denied);
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"answer\":\"denied\",\"rule\":\"no-noise\",\"reason\":\"too chatty\",\"rule_version\":3") != null);
 }
 
 test "an open computer's model call with a tool the provider runs goes on, and is recorded" {

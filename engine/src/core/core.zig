@@ -28,6 +28,7 @@ pub const Touch = state_mod.Touch;
 pub const Save = state_mod.Save;
 pub const Binding = state_mod.Binding;
 pub const ComputerMark = state_mod.ComputerMark;
+pub const AskTime = state_mod.AskTime;
 pub const Holder = state_mod.Holder;
 pub const Input = input.Input;
 pub const Planted = planted.Planted;
@@ -92,6 +93,12 @@ fn deadline(state: *const State) ?u64 {
     }
     for (state.operations.constSlice()) |*op| {
         const due = op.waitingUntil() orelse continue;
+        next = if (next) |n| @min(n, due) else due;
+    }
+    // A line of an ask is shown once its burst's time passed.
+    for (state.ask_times.constSlice()) |*t| {
+        if (t.shown) continue;
+        const due = checked.addClamped(t.first_ns, state.ask_gather_ns);
         next = if (next) |n| @min(n, due) else due;
     }
     // A port whose time passed waits for room for its close: an operation's end makes it, and
@@ -243,6 +250,11 @@ fn execute(ctx: *Ctx, call: *const input.Call) Error!api.Reply {
         .network_revoke_host => |*a| revokeHost(ctx, a),
         .network_read_host => |*a| readHost(ctx, a),
         .network_unread_host => |*a| unreadHost(ctx, a),
+        .network_add_rule => |*a| changeRules(ctx, a.computer, .{ .add = a.rule }),
+        .network_remove_rule => |*a| changeRules(ctx, a.computer, .{ .remove = a.id }),
+        .network_ask_unlisted => |a| changeRules(ctx, a.computer, .{ .ask_unlisted = a.on }),
+        .network_answer_ask => |*a| answerAsk(ctx, a),
+        .network_dismiss_ask => |*a| dismissAsk(ctx, a),
         .secrets_add => |*a| addSecret(ctx, a),
         .secrets_attach => |*a| attachSecret(ctx, a),
         .secrets_detach => |a| detachSecret(ctx, a),
@@ -348,6 +360,8 @@ fn policyEpoch(op: *const Operation, computer: ids.ComputerId) ?u64 {
     const on, const epoch = switch (op.work) {
         .set_mode => |w| .{ w.change.computer, w.epoch },
         .allow_host, .revoke_host, .read_host, .unread_host => |*w| .{ w.change.computer, w.epoch },
+        .change_rules => |*w| .{ w.change.computer, w.epoch },
+        .answer_ask => return null,
         .attach_secret => |*w| .{ w.change.computer, w.epoch },
         .detach_secret => |w| .{ w.change.computer, w.epoch },
         .setup, .fork, .control, .restore, .delete_secret, .create_checkpoint => return null,
@@ -368,7 +382,7 @@ fn dropHolders(state: *State, computer: ids.ComputerId) void {
     removeWhere(&state.holders, computer);
     for (state.operations.slice()) |*op| switch (op.work) {
         .delete_secret => |*w| removeId(&w.holders, computer),
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret => {},
         .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
     };
 }
@@ -395,7 +409,7 @@ fn holdAttached(state: *State, computer: ids.ComputerId) void {
     }
     for (state.operations.constSlice()) |*op| switch (op.work) {
         .attach_secret => |*w| if (w.change.computer == computer) hold(state, w.change.secret, computer),
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret => {},
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .detach_secret => {},
         .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
     };
 }
@@ -409,7 +423,7 @@ fn hold(state: *State, secret: ids.SecretId, computer: ids.ComputerId) void {
             // At most one per computer: `holders` holds no pair twice.
             w.holders.appendAssumeCapacity(computer);
         },
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret => {},
         .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
     };
 }
@@ -450,6 +464,18 @@ fn endRun(ctx: *Ctx, computer: ids.ComputerId) Error!void {
             try removePort(ctx, p.id);
         } else {
             i += 1;
+        }
+    }
+    // A request held by the helper of the run ended with it: its line waits for the same
+    // request sent again.
+    for (state.ask_lines.slice(), 0..) |*line, at| {
+        if (line.computer != computer) continue;
+        switch (line.status) {
+            .held => {
+                line.status = .not_answered;
+                try emitCopies(ctx, at);
+            },
+            .not_answered, .answered => {},
         }
     }
     // A close waiting to be asked again whose helper the run took with it ends now; one the end
@@ -504,7 +530,7 @@ fn pendingHost(state: *const State, computer: ids.ComputerId, host: *const api.H
                 if (h.allows) allows += 1;
                 if (h.host.eql(host)) same = true;
             },
-            .computer, .fork, .network_mode, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port => {},
+            .computer, .fork, .network_mode, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => {},
         }
     }
     return .{ .same = same, .allows = allows };
@@ -521,7 +547,7 @@ fn pendingReadHost(state: *const State, computer: ids.ComputerId, host: *const a
                 if (r.reads) reads += 1;
                 if (r.host.eql(host)) same = true;
             },
-            .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port => {},
+            .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => {},
         }
     }
     return .{ .same = same, .reads = reads };
@@ -537,7 +563,8 @@ fn pendingPolicyWidening(state: *const State, computer: ids.ComputerId) bool {
         const on = switch (op.work) {
             .allow_host, .read_host => |*w| w.change.computer,
             .set_mode => |w| if (w.narrowing) continue else w.change.computer,
-            .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => continue,
+            .change_rules => |*w| if (w.narrowing) continue else w.change.computer,
+            .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret, .answer_ask => continue,
             .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => continue,
         };
         if (on == computer) return true;
@@ -552,7 +579,8 @@ fn passedWidening(state: *State, work: *const Work) bool {
     const computer, const epoch = switch (work.*) {
         .allow_host, .read_host => |*w| .{ w.change.computer, w.epoch },
         .set_mode => |w| if (w.narrowing) return false else .{ w.change.computer, w.epoch },
-        .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => return false,
+        .change_rules => |*w| if (w.narrowing) return false else .{ w.change.computer, w.epoch },
+        .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret, .answer_ask => return false,
         .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => return false,
     };
     return markOf(state, computer).passed(epoch);
@@ -562,7 +590,7 @@ fn pendingMode(state: *const State, computer: ids.ComputerId) bool {
     for (state.operations.constSlice()) |*op| {
         switch (state_mod.touches(&op.work)) {
             .network_mode => |id| if (id == computer) return true,
-            .computer, .fork, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port => {},
+            .computer, .fork, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => {},
         }
     }
     return false;
@@ -612,7 +640,7 @@ fn pendingSecret(state: *const State, change: SecretChange) struct { conflict: b
             .detach => |d| if (attachmentRaces(change, d.secret, d.computer, null)) {
                 conflict = true;
             },
-            .computer, .fork, .network_mode, .host, .read, .checkpoint_being_made, .restore, .link, .port => {},
+            .computer, .fork, .network_mode, .host, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => {},
         }
     }
     return .{ .conflict = conflict, .attaches = attaches };
@@ -627,6 +655,8 @@ fn pendingOnComputer(state: *const State, computer: ids.ComputerId) bool {
             .fork => |f| f.fork == computer or f.source == computer,
             .host => |h| h.computer == computer,
             .read => |r| r.computer == computer,
+            .rules => |r| r.computer == computer,
+            .answer => |a| a.computer == computer,
             .attach => |a| a.computer == computer,
             .detach => |d| d.computer == computer,
             .checkpoint_being_made => |c| c.computer == computer,
@@ -770,6 +800,7 @@ fn setMode(ctx: *Ctx, a: api.SetMode) Error!api.Reply {
             .open, .limited => {},
         }
     }
+    if (narrowing) try carryAskWidenings(ctx, a.computer);
     const epoch = try nextEpoch(ctx, a.computer);
     if (narrowing) markOf(ctx.state, a.computer).last_narrowing = epoch;
     const op = try startOperation(ctx, .{ .set_mode = .{ .change = a, .epoch = epoch, .narrowing = narrowing } });
@@ -832,6 +863,7 @@ fn unreadHost(ctx: *Ctx, a: *const api.HostChange) Error!api.Reply {
     if (!roomForOperation(ctx)) return refuse(.table_full);
     c.read_hosts.orderedRemove(at);
     try emit(ctx, .{ .host_unread = a.* });
+    try carryAskWidenings(ctx, a.computer);
     const epoch = try nextEpoch(ctx, a.computer);
     markOf(ctx.state, a.computer).last_narrowing = epoch;
     const op = try startOperation(ctx, .{ .unread_host = .{ .change = a.*, .epoch = epoch, .narrowing = true } });
@@ -847,9 +879,592 @@ fn revokeHost(ctx: *Ctx, a: *const api.HostChange) Error!api.Reply {
     if (!roomForOperation(ctx)) return refuse(.table_full);
     c.hosts.orderedRemove(at);
     try emit(ctx, .{ .host_revoked = a.* });
+    try carryAskWidenings(ctx, a.computer);
     const epoch = try nextEpoch(ctx, a.computer);
     markOf(ctx.state, a.computer).last_narrowing = epoch;
     const op = try startOperation(ctx, .{ .revoke_host = .{ .change = a.*, .epoch = epoch, .narrowing = true } });
+    return accept(.{ .op = op });
+}
+
+// ---------------------------------------------------------------------------------------------
+// rules and asks (`allow-hold-or-deny`, `held-requests-and-asks`, `limited-ask-unlisted-hosts`)
+// ---------------------------------------------------------------------------------------------
+
+fn ruleIndex(state: *const State, computer: ids.ComputerId, id: *const api.RuleId) ?usize {
+    for (state.rules.constSlice(), 0..) |*r, i| {
+        if (r.computer == computer and r.rule.id.eql(id)) return i;
+    }
+    return null;
+}
+
+fn sameRule(a: *const api.Rule, b: *const api.Rule) bool {
+    return a.id.eql(&b.id) and a.action == b.action and a.host.eql(&b.host) and a.method.eql(&b.method) and
+        a.path.eql(&b.path) and a.reason.eql(&b.reason);
+}
+
+/// Whether a rule edit narrows what the computer may do: a rule that holds or denies added, an
+/// allow rule removed, asking on unlisted hosts turned off. A narrowing is in force from the call
+/// on; a widening once the helper applied it.
+fn ruleEditNarrows(state: *const State, computer: ids.ComputerId, edit: *const api.RuleEdit) bool {
+    return switch (edit.*) {
+        .add => |*r| switch (r.action) {
+            .allow => false,
+            .hold, .deny => true,
+        },
+        .remove => |*id| if (ruleIndex(state, computer, id)) |i| switch (state.rules.items[i].rule.action) {
+            .allow => true,
+            .hold, .deny => false,
+        } else false,
+        .ask_unlisted => |on| !on,
+    };
+}
+
+/// Rule changes of `computer` under way: whether one touches the same rule, or asking on
+/// unlisted hosts too; and how many rules being added, of this computer and of all, are not in
+/// the table yet.
+fn pendingRules(state: *const State, computer: ids.ComputerId, edit: *const api.RuleEdit) struct { same: bool, adds_here: usize, adds: usize } {
+    var same = false;
+    var adds_here: usize = 0;
+    var adds: usize = 0;
+    for (state.operations.constSlice()) |*op| {
+        const w = switch (op.work) {
+            .change_rules => |*w| w,
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .answer_ask => continue,
+            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => continue,
+        };
+        const widening_add = !w.narrowing and switch (w.change.edit) {
+            .add => true,
+            .remove, .ask_unlisted => false,
+        };
+        if (widening_add) adds += 1;
+        if (w.change.computer != computer) continue;
+        if (widening_add) adds_here += 1;
+        same = same or switch (w.change.edit) {
+            .add => |*r| switch (edit.*) {
+                .add => |*e| r.id.eql(&e.id),
+                .remove => |*e| r.id.eql(e),
+                .ask_unlisted => false,
+            },
+            .remove => |*id| switch (edit.*) {
+                .add => |*e| id.eql(&e.id),
+                .remove => |*e| id.eql(e),
+                .ask_unlisted => false,
+            },
+            .ask_unlisted => switch (edit.*) {
+                .ask_unlisted => true,
+                .add, .remove => false,
+            },
+        };
+    }
+    return .{ .same = same, .adds_here = adds_here, .adds = adds };
+}
+
+fn rulesOf(state: *const State, computer: ids.ComputerId) usize {
+    return countOf(&state.rules, computer);
+}
+
+/// Takes a rule edit into the computer's rules, and tells it.
+fn takeRuleEdit(ctx: *Ctx, computer: ids.ComputerId, edit: *const api.RuleEdit) Error!void {
+    const state = ctx.state;
+    switch (edit.*) {
+        .add => |*r| {
+            // Room was kept when the call was accepted.
+            state.rules.appendAssumeCapacity(.{ .computer = computer, .rule = r.* });
+            try emit(ctx, .{ .rule_added = .{ .computer = computer, .rule = r.* } });
+        },
+        .remove => |*id| if (ruleIndex(state, computer, id)) |i| {
+            state.rules.orderedRemove(i);
+            try emit(ctx, .{ .rule_removed = .{ .computer = computer, .id = id.* } });
+        },
+        .ask_unlisted => |on| {
+            rowOf(&state.computers, computer).ask_unlisted = on;
+            try emit(ctx, .{ .ask_unlisted = .{ .computer = computer, .on = on } });
+        },
+    }
+}
+
+/// A rule added or removed, or asking on unlisted hosts turned on or off: a policy change of its
+/// own, numbered like any other (`rules-are-data`, `rule-carries-its-data`).
+fn changeRules(ctx: *Ctx, computer: ids.ComputerId, edit: api.RuleEdit) Error!api.Reply {
+    const state = ctx.state;
+    const i = state_mod.indexOf(&state.computers, computer) orelse return refuse(.unknown_computer);
+    const c = &state.computers.items[i];
+    if (moves.beingMadeOrDropped(c.state)) return refuse(.operation_under_way);
+    const pending = pendingRules(state, computer, &edit);
+    if (pending.same) return refuse(.operation_under_way);
+    switch (edit) {
+        .add => |*r| if (ruleIndex(state, computer, &r.id)) |at| {
+            // An id names one rule: the same rule again changes nothing, another is refused.
+            return if (sameRule(&state.rules.items[at].rule, r)) accept(.unchanged) else refuse(.invalid_input);
+        },
+        .remove => |*id| if (ruleIndex(state, computer, id) == null) return accept(.unchanged),
+        .ask_unlisted => |on| if (c.ask_unlisted == on) return accept(.unchanged),
+    }
+    const narrowing = ruleEditNarrows(state, computer, &edit);
+    if (!narrowing and pendingPolicyWidening(state, computer)) return refuse(.operation_under_way);
+    switch (edit) {
+        // Rules being added count against the tables, so their completion always has room.
+        .add => if (rulesOf(state, computer) + pending.adds_here >= limits.rules_per_computer or
+            state.rules.len + pending.adds >= limits.rules) return refuse(.table_full),
+        .remove, .ask_unlisted => {},
+    }
+    if (!roomForOperation(ctx)) return refuse(.table_full);
+    if (narrowing) try carryAskWidenings(ctx, computer);
+    if (narrowing) try takeRuleEdit(ctx, computer, &edit);
+    const epoch = try nextEpoch(ctx, computer);
+    if (narrowing) markOf(state, computer).last_narrowing = epoch;
+    const op = try startOperation(ctx, .{ .change_rules = .{ .change = .{ .computer = computer, .edit = edit }, .epoch = epoch, .narrowing = narrowing } });
+    return accept(.{ .op = op });
+}
+
+fn askLineIndex(state: *const State, computer: ids.ComputerId, fingerprint: *const [32]u8) ?usize {
+    for (state.ask_lines.constSlice(), 0..) |*l, i| {
+        if (l.computer == computer and std.mem.eql(u8, &l.fingerprint, fingerprint)) return i;
+    }
+    return null;
+}
+
+/// The next number of `computer`'s open ask, which the changed line carries.
+fn nextAskRevision(state: *State, computer: ids.ComputerId) Error!u64 {
+    const c = rowOf(&state.computers, computer);
+    c.ask_revision = try count(c.ask_revision);
+    return c.ask_revision;
+}
+
+/// Tells clients a line's status changed, or that it is shown now: the computer's ask takes a
+/// new revision, so an answer given on the ask before it is refused. A line not shown yet says
+/// nothing.
+fn emitLine(ctx: *Ctx, index: usize) Error!void {
+    if (!ctx.state.ask_times.items[index].shown) {
+        ctx.out.changed = true;
+        return;
+    }
+    const line = &ctx.state.ask_lines.items[index];
+    line.revision = try nextAskRevision(ctx.state, line.computer);
+    try emit(ctx, .{ .ask_line = line.* });
+}
+
+/// Tells clients a shown line changed in nothing you answer on: its copies, or whether a copy is
+/// held now, either way answered the same. The ask keeps its revision, so an answer given on it
+/// still holds.
+fn emitCopies(ctx: *Ctx, index: usize) Error!void {
+    ctx.out.changed = true;
+    if (!ctx.state.ask_times.items[index].shown) return;
+    try emit(ctx, .{ .ask_line = ctx.state.ask_lines.items[index] });
+}
+
+fn closeLine(ctx: *Ctx, index: usize) Error!void {
+    const state = ctx.state;
+    const line = state.ask_lines.items[index];
+    const shown = state.ask_times.items[index].shown;
+    state.ask_lines.orderedRemove(index);
+    state.ask_times.orderedRemove(index);
+    ctx.out.changed = true;
+    // A line never shown closes as it was: unseen.
+    if (!shown) return;
+    const revision = try nextAskRevision(state, line.computer);
+    try emit(ctx, .{ .ask_line_closed = .{ .computer = line.computer, .fingerprint = line.fingerprint, .line = line.line, .revision = revision } });
+}
+
+/// Shows the lines whose gathering time passed (`asks-for-a-burst`), at most `most`, and returns
+/// how many: the deadline asks for the clock again at once for the rest.
+fn showGathered(ctx: *Ctx, most: usize) Error!usize {
+    const state = ctx.state;
+    var shown_now: usize = 0;
+    for (state.ask_times.slice(), 0..) |*t, i| {
+        if (shown_now == most) break;
+        if (t.shown or checked.addClamped(t.first_ns, state.ask_gather_ns) > state.awake_ns) continue;
+        t.shown = true;
+        try emitLine(ctx, i);
+        shown_now += 1;
+    }
+    return shown_now;
+}
+
+/// Takes in now the rules Allow & add answers are adding to `computer`, before a narrowing asked
+/// after them: the narrowing's policy is built from the rows and would leave them out
+/// (`ComputerMark.last_narrowing`), so an answer's rule would be lost unseen. Each is in force from
+/// now on, as a narrowing's change is, and asked until it holds.
+fn carryAskWidenings(ctx: *Ctx, computer: ids.ComputerId) Error!void {
+    for (ctx.state.operations.slice()) |*op| switch (op.work) {
+        .change_rules => |*w| {
+            if (w.narrowing or w.change.computer != computer) continue;
+            switch (w.change.edit) {
+                .add => |*r| {
+                    if (!std.mem.startsWith(u8, r.id.slice(), "ask-") or ruleIndex(ctx.state, computer, &r.id) != null) continue;
+                    try takeRuleEdit(ctx, computer, &w.change.edit);
+                    w.narrowing = true;
+                },
+                .remove, .ask_unlisted => {},
+            }
+        },
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .answer_ask => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+    };
+}
+
+/// Sets a line of a computer's ask aside. One whose request ended unanswered closes, and the same
+/// request sent again opens a new line. One answered is withdrawn: its answer becomes a Deny (an
+/// Always deny stays one), sent to the helper, which uses up any yes it keeps for the line, so
+/// the same request sent again is never let through unasked; the line closes once the helper
+/// says so. One whose request still waits is not set aside: it waits for your answer.
+fn dismissAsk(ctx: *Ctx, a: *const api.AskDismiss) Error!api.Reply {
+    const state = ctx.state;
+    if (state_mod.indexOf(&state.computers, a.computer) == null) return refuse(.unknown_computer);
+    const at = askLineIndex(state, a.computer, &a.fingerprint) orelse return refuse(.expired);
+    const line = &state.ask_lines.items[at];
+    if (line.line != a.line or !state.ask_times.items[at].shown) return refuse(.expired);
+    switch (line.status) {
+        .not_answered => {},
+        .held => return refuse(.operation_under_way),
+        .answered => return withdrawAnswer(ctx, at, a),
+    }
+    try closeLine(ctx, at);
+    return accept(.{ .ask_dismissed = a.* });
+}
+
+/// Withdraws the answer of the answered line at `at`, set aside by `a`: see `dismissAsk`. An
+/// answer of the line on its way sends the Deny once it ends, or, refused while the helper holds
+/// nothing of the line, closes it (`finish`).
+fn withdrawAnswer(ctx: *Ctx, at: usize, a: *const api.AskDismiss) Error!api.Reply {
+    const state = ctx.state;
+    const line = &state.ask_lines.items[at];
+    // A computer being made or dropped takes no answer, as `answerAsk` says.
+    if (moves.beingMadeOrDropped(rowOf(&state.computers, line.computer).state)) return refuse(.operation_under_way);
+    const under_way = answerUnderWay(state, line.computer, line.line);
+    if (!under_way and !roomForOperation(ctx)) return refuse(.table_full);
+    const action: api.AskAction = if (line.answer) |answer| switch (answer) {
+        .deny, .always_deny => answer,
+        .allow_once, .allow_and_add => .deny,
+    } else .deny;
+    if (!state.ask_times.items[at].set_aside) {
+        state.ask_times.items[at].set_aside = true;
+        ctx.out.changed = true;
+    }
+    if (line.answer != action) {
+        line.answer = action;
+        state.ask_times.items[at].answer_version = answerVersion(state, line.computer, line);
+        try emitLine(ctx, at);
+    }
+    if (under_way) return accept(.{ .ask_dismissed = a.* });
+    const work = answerAgain(state, at, action) orelse return accept(.{ .ask_dismissed = a.* });
+    return accept(.{ .op = try startOperation(ctx, work) });
+}
+
+/// How many lines `computer`'s ask holds.
+fn askLinesOf(state: *const State, computer: ids.ComputerId) usize {
+    var n: usize = 0;
+    for (state.ask_lines.constSlice()) |*l| {
+        if (l.computer == computer) n += 1;
+    }
+    return n;
+}
+
+/// The oldest line of `computer` whose request ended unanswered: the line a new one replaces
+/// once the computer holds its share.
+fn oldestNotAnswered(state: *const State, computer: ids.ComputerId) ?usize {
+    var oldest: ?usize = null;
+    for (state.ask_lines.constSlice(), state.ask_times.constSlice(), 0..) |*l, *t, i| {
+        if (l.computer != computer) continue;
+        switch (l.status) {
+            .not_answered => {},
+            .held, .answered => continue,
+        }
+        if (oldest) |o| {
+            if (t.last_ns >= state.ask_times.items[o].last_ns) continue;
+        }
+        oldest = i;
+    }
+    return oldest;
+}
+
+/// Whether an answer to `line` of `computer` is on its way to the helper now.
+fn answerUnderWay(state: *const State, computer: ids.ComputerId, line: u32) bool {
+    for (state.operations.constSlice()) |*op| switch (op.work) {
+        .answer_ask => |*w| if (w.computer == computer and w.line == line) return true,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+    };
+    return false;
+}
+
+/// The rule version an Allow once or a Deny is given under: the helper's own when it held the
+/// request, or a narrowing asked since, which the helper takes before the answer
+/// (`AnswerVersionFence`). A secret attached or a widening that failed raises the computer's
+/// number without changing the helper's rules: the answer never waits for them.
+fn answerVersion(state: *const State, computer: ids.ComputerId, line: *const api.AskLineRow) u64 {
+    const c = state.computers.items[state_mod.indexOf(&state.computers, computer) orelse return line.rule_version];
+    var version = line.rule_version;
+    for (state.operations.constSlice()) |*op| {
+        const on, const epoch, const narrowing = switch (op.work) {
+            .set_mode => |w| .{ w.change.computer, w.epoch, w.narrowing },
+            .change_rules => |w| .{ w.change.computer, w.epoch, w.narrowing },
+            .revoke_host, .unread_host => |*w| .{ w.change.computer, w.epoch, true },
+            .setup, .fork, .control, .restore, .allow_host, .read_host, .answer_ask => continue,
+            .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => continue,
+        };
+        if (on == computer and narrowing) version = @max(version, epoch);
+    }
+    // Never past the computer's own number, whatever a helper said.
+    return @min(version, c.policy_epoch);
+}
+
+/// Sends the answer of an answered line again, the same, under the version it was given
+/// under: the helper says the yes is spent, or keeps it, never applies it twice
+/// (`YesSpentOnce`).
+fn resendAnswer(ctx: *Ctx, at: usize, action: api.AskAction) Error!void {
+    // With no room for it, it waits for the next copy.
+    if (!roomForOperation(ctx)) return;
+    if (answerAgain(ctx.state, at, action)) |work| {
+        _ = try startOperation(ctx, work);
+    } else {
+        // One on its way already sends the line's answer.
+    }
+}
+
+/// The answer of the line at `at` sent again as `action`, to start once the operation that
+/// ends now is told finished; none while one is on its way for the line.
+fn answerAgain(state: *const State, at: usize, action: api.AskAction) ?Work {
+    const line = &state.ask_lines.items[at];
+    if (answerUnderWay(state, line.computer, line.line)) return null;
+    return .{ .answer_ask = .{
+        .computer = line.computer,
+        .fingerprint = line.fingerprint,
+        .line = line.line,
+        .action = action,
+        .version = state.ask_times.items[at].answer_version,
+    } };
+}
+
+/// Withdraws at the helper the Allow & add of the line whose rule `id` names, the rule having
+/// failed: a Deny of the line under the helper's own version uses up the yes it may keep
+/// waiting for that rule, which a later rule change would otherwise let through. The line
+/// closes once the helper says so. Returns the Deny to send, unless an answer of the line is
+/// on its way: that one sends it once it ends.
+fn withdrawAdd(ctx: *Ctx, computer: ids.ComputerId, id: *const api.RuleId) Error!?Work {
+    const state = ctx.state;
+    for (state.ask_lines.slice(), 0..) |*line, at| {
+        if (line.computer != computer or !askRuleId(line.line).eql(id)) continue;
+        switch (line.status) {
+            .answered => {},
+            .held, .not_answered => return null,
+        }
+        // Only an Allow & add waits on its rule; any other answer stands.
+        const added = if (line.answer) |answer| switch (answer) {
+            .allow_and_add => true,
+            .allow_once, .deny, .always_deny => false,
+        } else false;
+        if (!added) return null;
+        line.answer = .deny;
+        state.ask_times.items[at].answer_version = answerVersion(state, computer, line);
+        try emitLine(ctx, at);
+        return answerAgain(state, at, .deny);
+    }
+    return null;
+}
+
+/// A request held for your answer: it opens a line of the computer's ask, or joins the open line
+/// of its fingerprint, so a burst of copies is one line (`ApprovalBindsExactBody`). The helper
+/// counts the copies it holds, so a request told again after the engine's connection came back
+/// changes nothing.
+fn heldSeen(ctx: *Ctx, index: usize, h: *const input.Held) Error!void {
+    const state = ctx.state;
+    const c = &state.computers.items[index];
+    // A request an older helper holds, or one held while the computer does not listen, says
+    // nothing of the run there is now.
+    if (h.helper_gen != c.helper_gen or !moves.listens(c.state)) return;
+    if (askLineIndex(state, h.computer, &h.fingerprint)) |at| {
+        const line = &state.ask_lines.items[at];
+        const t = &state.ask_times.items[at];
+        const stale = switch (line.status) {
+            .not_answered => checked.subClamped(state.awake_ns, t.last_ns) >= limits.ask_rejoin_ns,
+            .held, .answered => false,
+        };
+        if (!stale) {
+            t.last_ns = state.awake_ns;
+            const more = h.copies > line.copies;
+            if (more) line.copies = h.copies;
+            switch (line.status) {
+                .not_answered => {
+                    line.status = .held;
+                    return emitCopies(ctx, at);
+                },
+                .held, .answered => {},
+            }
+            if (more) try emitCopies(ctx, at) else ctx.out.changed = true;
+            switch (line.status) {
+                // Your answer is on its way, or its yes was never confirmed spent: it is sent
+                // again, and the helper says which.
+                .answered => if (line.answer) |action| try resendAnswer(ctx, at, action),
+                .held, .not_answered => {},
+            }
+            return;
+        }
+        // A line left unanswered long ago is not this request's any more: it closes, and the
+        // copy opens a new one.
+        try closeLine(ctx, at);
+    }
+    // A computer holding its share makes room with its oldest line not answered; one whose lines
+    // all wait shows no new line, and the request ends at Ravine's limit.
+    if (askLinesOf(state, h.computer) >= limits.ask_lines_per_computer) {
+        if (oldestNotAnswered(state, h.computer)) |oldest| try closeLine(ctx, oldest) else {
+            ctx.out.changed = true;
+            return;
+        }
+    }
+    // A full table shows no new line: the request still waits, and ends at Ravine's limit.
+    if (state.ask_lines.isFull()) return;
+    const line_no = state.next_ask_line;
+    state.next_ask_line = checked.add(u32, line_no, 1) catch |err| switch (err) {
+        error.Overflow => return error.CountersExhausted,
+    };
+    state.ask_lines.appendAssumeCapacity(.{
+        .computer = h.computer,
+        .fingerprint = h.fingerprint,
+        .line = line_no,
+        .host = h.host,
+        .port = h.port,
+        .method = h.method,
+        .path = h.path,
+        .body_sha256 = h.body_sha256,
+        .rule_version = h.rule_version,
+        .status = .held,
+        .answer = null,
+        .copies = @max(h.copies, 1),
+        .revision = 0,
+    });
+    // Shown at once when nothing is gathered; else once the burst's time passed (`showGathered`).
+    state.ask_times.appendAssumeCapacity(.{ .computer = h.computer, .line = line_no, .first_ns = state.awake_ns, .last_ns = state.awake_ns, .shown = state.ask_gather_ns == 0 });
+    try emitLine(ctx, state.ask_lines.len - 1);
+}
+
+/// The yes of a line was spent, or a deny used it up: the line is done and closes.
+fn yesSpent(ctx: *Ctx, at: usize, y: *const input.YesSpent) Error!void {
+    // The yes of a line before this one changes nothing of this one, and an older helper says
+    // nothing of the run there is now (`StaleAnswerIgnored`).
+    if (ctx.state.ask_lines.items[at].line != y.line) return;
+    if (!helperIs(ctx.state, y.computer, y.helper_gen)) return;
+    try closeLine(ctx, at);
+}
+
+/// Whether `gen` is `computer`'s helper now.
+fn helperIs(state: *const State, computer: ids.ComputerId, gen: u32) bool {
+    const c = state.computers.items[state_mod.indexOf(&state.computers, computer) orelse return false];
+    return c.helper_gen == gen;
+}
+
+/// A held request ended unanswered: its line stays open, so the same request sent again passes
+/// once you allow it.
+fn holdEnded(ctx: *Ctx, at: usize, e: *const input.HoldEnded) Error!void {
+    const state = ctx.state;
+    if (!helperIs(state, e.computer, e.helper_gen)) return;
+    switch (e.how) {
+        .limit, .closed, .stopped => {},
+        // A rule or your deny ends it: the yes it used up closes the line. Another copy went
+        // on with the yes.
+        .rule, .you, .other_copy => return,
+    }
+    const line = &state.ask_lines.items[at];
+    switch (line.status) {
+        .held => {
+            line.status = .not_answered;
+            try emitCopies(ctx, at);
+        },
+        .not_answered, .answered => {},
+    }
+}
+
+/// The id of the rule an answer adds for the line's host: one per line, never given twice.
+fn askRuleId(line: u32) api.RuleId {
+    var buf: [api.RuleId.capacity]u8 = undefined;
+    // "ask-" and at most ten digits fit the id's bound, so neither failure is met.
+    const text = std.fmt.bufPrint(&buf, "ask-{d}", .{line}) catch |err| switch (err) {
+        error.NoSpaceLeft => return .{},
+    };
+    return api.RuleId.init(text) catch |err| switch (err) {
+        error.TooLong => .{},
+    };
+}
+
+fn ruleReason(comptime text: []const u8) api.RuleReason {
+    comptime std.debug.assert(text.len <= api.RuleReason.capacity);
+    var r: api.RuleReason = .{};
+    @memcpy(r.bytes[0..text.len], text);
+    r.len = text.len;
+    return r;
+}
+
+/// Your answer to one line of a computer's ask, given on the ask as you saw it (`ask_revision`):
+/// an answer to an older one is refused. Allow & add and Always deny add a rule for the host, and
+/// the answer carries that rule's number, so the helper takes it only under that rule
+/// (`AnswerVersionFence`).
+fn answerAsk(ctx: *Ctx, a: *const api.AskAnswer) Error!api.Reply {
+    const state = ctx.state;
+    const i = state_mod.indexOf(&state.computers, a.computer) orelse return refuse(.unknown_computer);
+    const c = &state.computers.items[i];
+    if (moves.beingMadeOrDropped(c.state)) return refuse(.operation_under_way);
+    const at = askLineIndex(state, a.computer, &a.fingerprint) orelse return refuse(.expired);
+    if (state.ask_lines.items[at].line != a.line or a.revision != c.ask_revision) return refuse(.expired);
+    // A line not shown yet was answered on no ask anyone saw.
+    if (!state.ask_times.items[at].shown) return refuse(.expired);
+    switch (state.ask_lines.items[at].status) {
+        .held, .not_answered => {},
+        .answered => return refuse(.operation_under_way),
+    }
+    var adds: ?api.RuleAction = switch (a.action) {
+        .allow_and_add => .allow,
+        .always_deny => .deny,
+        .allow_once, .deny => null,
+    };
+    // A line answered again, its first answer lost on the way, may hold its rule already: the
+    // same rule again changes nothing, and another is refused, as a rule's id names one rule.
+    if (adds) |action| {
+        const id = askRuleId(state.ask_lines.items[at].line);
+        if (ruleIndex(state, a.computer, &id)) |r| {
+            if (state.rules.items[r].rule.action != action) return refuse(.invalid_input);
+            adds = null;
+        }
+    }
+    var version = answerVersion(state, a.computer, &state.ask_lines.items[at]);
+    if (adds) |action| {
+        const line = &state.ask_lines.items[at];
+        const rule: api.Rule = .{
+            .id = askRuleId(line.line),
+            .action = action,
+            .host = line.host,
+            .method = .{},
+            .path = .{},
+            .reason = switch (action) {
+                .allow => ruleReason("allowed from an ask"),
+                .hold, .deny => ruleReason("always denied from an ask"),
+            },
+        };
+        const edit: api.RuleEdit = .{ .add = rule };
+        if (pendingRules(state, a.computer, &edit).same) return refuse(.operation_under_way);
+        const narrowing = ruleEditNarrows(state, a.computer, &edit);
+        if (!narrowing and pendingPolicyWidening(state, a.computer)) return refuse(.operation_under_way);
+        const pending = pendingRules(state, a.computer, &edit);
+        if (rulesOf(state, a.computer) + pending.adds_here >= limits.rules_per_computer or state.rules.len + pending.adds >= limits.rules) return refuse(.table_full);
+        // Two operations: the rule's change and the answer.
+        if (state.operations.len + 2 > limits.operations or ctx.out.effects.len + 2 > limits.effects_per_input_max) return refuse(.table_full);
+        if (narrowing) try carryAskWidenings(ctx, a.computer);
+        if (narrowing) try takeRuleEdit(ctx, a.computer, &edit);
+        version = try nextEpoch(ctx, a.computer);
+        if (narrowing) markOf(state, a.computer).last_narrowing = version;
+        _ = try startOperation(ctx, .{ .change_rules = .{ .change = .{ .computer = a.computer, .edit = edit }, .epoch = version, .narrowing = narrowing } });
+    } else if (!roomForOperation(ctx)) return refuse(.table_full);
+    const line = &state.ask_lines.items[at];
+    line.status = .answered;
+    line.answer = a.action;
+    state.ask_times.items[at].answer_version = version;
+    try emitLine(ctx, at);
+    const op = try startOperation(ctx, .{ .answer_ask = .{
+        .computer = a.computer,
+        .fingerprint = a.fingerprint,
+        .line = a.line,
+        .action = a.action,
+        .version = version,
+    } });
     return accept(.{ .op = op });
 }
 
@@ -1021,6 +1636,9 @@ const fork_inherits: std.enums.EnumFieldStruct(std.meta.FieldEnum(api.ComputerRo
     .helper_gen = .reset,
     .policy_epoch = .reset,
     .acked_epoch = .reset,
+    // A fork starts with no rules, as with no hosts, and asks on nothing.
+    .ask_unlisted = .reset,
+    .ask_revision = .reset,
 };
 
 /// What a fork does not take from its source: every field whose policy is `fresh`.
@@ -1056,7 +1674,8 @@ fn blank(comptime T: type) T {
         .@"struct" => if (comptime meta.isList(T)) .{} else @compileError("no empty value for " ++ @typeName(T)),
         // A number that counts from 0: a fork's helper generation and policy numbers.
         .int => 0,
-        .void, .bool, .@"enum", .@"union", .array => @compileError("no empty value for " ++ @typeName(T)),
+        .bool => false,
+        .void, .@"enum", .@"union", .array => @compileError("no empty value for " ++ @typeName(T)),
         .type, .noreturn, .float, .pointer, .comptime_float, .comptime_int, .undefined, .null => @compileError("no empty value for " ++ @typeName(T)),
         .error_union, .error_set, .@"fn", .@"opaque", .frame, .@"anyframe", .vector => @compileError("no empty value for " ++ @typeName(T)),
         .enum_literal, .spirv => @compileError("no empty value for " ++ @typeName(T)),
@@ -1196,7 +1815,7 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
 fn bindingOf(state: *const State, link: ids.LinkId) ?usize {
     for (state.operations.constSlice(), 0..) |*op, i| switch (op.work) {
         .bind_callback => |*w| if (w.link.link == link) return i,
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret => {},
         .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => {},
     };
     return null;
@@ -1264,6 +1883,10 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
             .failed => .failed,
             .gave_up => .gave_up,
         };
+        switch (outcome) {
+            .done, .gave_up => answerTaken(state, &state.operations.items[i].work),
+            .failed => {},
+        }
         // An operation of more than one step goes on with its next effect, in the same row.
         if (try advance(ctx, i, outcome)) return;
         var finished: api.OperationOutcome = switch (r.outcome) {
@@ -1282,7 +1905,7 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
                 },
                 .done, .gave_up => {},
             },
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret => {},
             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => {},
         }
         // A widening a narrowing passed is not taken in, however its driver answered.
@@ -1338,7 +1961,7 @@ fn retireCloses(ctx: *Ctx, computer: ids.ComputerId) Error!void {
         const op = &state.operations.items[i];
         const gone = switch (op.work) {
             .close_port => |*w| w.computer == computer and op.waitingUntil() != null and !helperMayHold(state, computer, w.helper_gen),
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => false,
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret => false,
             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port => false,
         };
         if (gone) {
@@ -1405,11 +2028,32 @@ fn mayRun(state: *const State, computer: ids.ComputerId) bool {
 /// narrowing while a helper may run in its computer, and a deletion, until they hold
 /// (`NarrowingNotRolledBack`, `DeleteConverges`); a bind whose link still waits for it, up to
 /// `limits.retries_max` times.
-fn retried(state: *const State, op: *const Operation) bool {
+fn retried(state: *const State, op: *const Operation, outcome: moves.Outcome) bool {
     switch (op.work) {
         .set_mode => |w| if (!w.narrowing or !mayRun(state, w.change.computer)) return false,
         .revoke_host => |*w| if (!mayRun(state, w.change.computer)) return false,
         .unread_host => |*w| if (!mayRun(state, w.change.computer)) return false,
+        .change_rules => |*w| if (!w.narrowing or !mayRun(state, w.change.computer)) return false,
+        // An answer whose reply was lost may be written: it is sent again, the same, up to
+        // `limits.retries_max` times while a helper may run and its line waits for it, never
+        // reopened for a second answer that could meet the first (`YesSpentOnce`). One the
+        // helper refused is not. Past the tries the line stays answered: the next copy of its
+        // request, or the helper reached again, sends the answer again (`heldSeen`,
+        // `helperListening`), and you may withdraw it by setting the line aside (`dismissAsk`).
+        .answer_ask => |*w| {
+            switch (outcome) {
+                .gave_up => {},
+                .done, .failed => return false,
+            }
+            if (w.retry.tries >= limits.retries_max or !mayRun(state, w.computer)) return false;
+            const at = askLineIndex(state, w.computer, &w.fingerprint) orelse return false;
+            const line = &state.ask_lines.items[at];
+            if (line.line != w.line or line.answer != w.action) return false;
+            switch (line.status) {
+                .answered => {},
+                .held, .not_answered => return false,
+            }
+        },
         .detach_secret => |w| if (!mayRun(state, w.change.computer)) return false,
         .delete_secret => {},
         // A close while a stop or a restore holds the computer, whose helper may outlive it: the
@@ -1443,6 +2087,25 @@ fn bindStillWanted(state: *const State, w: *const state_mod.Binding) bool {
         .closed => false,
         .open, .limited => true,
     };
+}
+
+/// Marks the line an answer that the helper took, or whose reply was lost, was sent for: the
+/// helper may hold it (`AskTime.taken`).
+fn answerTaken(state: *State, work: *const Work) void {
+    const w = switch (work.*) {
+        .answer_ask => |*w| w,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => return,
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => return,
+    };
+    if (askLineIndex(state, w.computer, &w.fingerprint)) |at| {
+        if (state.ask_lines.items[at].line != w.line) return;
+        switch (state.ask_lines.items[at].status) {
+            .answered => state.ask_times.items[at].taken = true,
+            .held, .not_answered => {},
+        }
+    } else {
+        // A line already closed holds nothing to mark.
+    }
 }
 
 /// Moves the operation at `index` to its next step when its driver's answer calls for one, and
@@ -1482,17 +2145,17 @@ fn advance(ctx: *Ctx, index: usize, outcome: moves.Outcome) Error!bool {
                 .failed, .gave_up => return false,
             }
         },
-        .set_mode, .revoke_host, .unread_host, .detach_secret, .delete_secret, .bind_callback, .close_port => {
+        .set_mode, .revoke_host, .unread_host, .change_rules, .detach_secret, .delete_secret, .bind_callback, .close_port, .answer_ask => {
             switch (outcome) {
                 .done => return false,
-                .failed, .gave_up => if (!retried(state, op)) return false,
+                .failed, .gave_up => if (!retried(state, op, outcome)) return false,
             }
             switch (op.work) {
                 .bind_callback => |*w| switch (outcome) {
                     .gave_up => w.maybe_bound = true,
                     .done, .failed => {},
                 },
-                .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
+                .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret => {},
                 .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => {},
             }
             const r = checked.present(op.retry());
@@ -1528,6 +2191,9 @@ fn removeComputer(ctx: *Ctx, id: ids.ComputerId) Error!void {
     removeWhere(&state.attachments, id);
     removeWhere(&state.links, id);
     removeWhere(&state.ports, id);
+    removeWhere(&state.rules, id);
+    removeWhere(&state.ask_lines, id);
+    removeWhere(&state.ask_times, id);
     dropHolders(state, id);
     try emit(ctx, .{ .computer_dropped = .{ .computer = id } });
 }
@@ -1693,6 +2359,58 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
             .done => true,
             .failed, .gave_up => false,
         }),
+        .change_rules => |*w| switch (outcome) {
+            .done => {
+                // A widening is taken in once applied, unless a narrowing passed it: that one's
+                // policy left it out (`ComputerMark.last_narrowing`).
+                if (!w.narrowing and !markOf(state, w.change.computer).passed(w.epoch)) try takeRuleEdit(ctx, w.change.computer, &w.change.edit);
+                try policyAnswered(ctx, w.change.computer, w.epoch, true);
+            },
+            .failed, .gave_up => {
+                try policyAnswered(ctx, w.change.computer, w.epoch, false);
+                // A widening an Allow & add made that failed: its answer is withdrawn.
+                if (!w.narrowing) switch (w.change.edit) {
+                    .add => |*r| return withdrawAdd(ctx, w.change.computer, &r.id),
+                    .remove, .ask_unlisted => {},
+                };
+            },
+        },
+        // Applied: the line closes once its yes is spent. Refused by the helper, or no helper to
+        // take it, when the helper holds no answer of the line: you may answer again, or the
+        // line you set aside closes. A reply lost on the way says nothing of whether the helper
+        // wrote it: the line stays answered, its answer sent again while a helper runs
+        // (`retried`), or withdrawn as a Deny when you set it aside (`dismissAsk`). So does a
+        // refusal once the helper may hold an earlier answer (`AskTime.taken`): the answer goes
+        // again with the next copy of the request, once the helper is reached again, or when you
+        // set the line aside again.
+        .answer_ask => |*w| switch (outcome) {
+            // An answer withdrawn while this one was on its way, by a failed Allow & add or by
+            // you setting the line aside, goes now.
+            .done, .gave_up => if (askLineIndex(state, w.computer, &w.fingerprint)) |at| {
+                const line = &state.ask_lines.items[at];
+                if (line.line == w.line) if (line.answer) |now| if (now != w.action) switch (line.status) {
+                    .answered => return answerAgain(state, at, now),
+                    .held, .not_answered => {},
+                };
+            },
+            .failed => if (askLineIndex(state, w.computer, &w.fingerprint)) |at| {
+                const line = &state.ask_lines.items[at];
+                const t = &state.ask_times.items[at];
+                if (line.line == w.line) switch (line.status) {
+                    .answered => if (t.taken) {
+                        // An answer withdrawn while this one was on its way goes now.
+                        if (line.answer) |now| if (now != w.action) return answerAgain(state, at, now);
+                    } else if (t.set_aside) {
+                        try closeLine(ctx, at);
+                    } else {
+                        line.status = .not_answered;
+                        line.answer = null;
+                        try emitLine(ctx, at);
+                    },
+                    .held, .not_answered => {},
+                };
+            },
+        },
         .read_host => |*w| switch (outcome) {
             .done => {
                 const c = rowOf(&state.computers, w.change.computer);
@@ -1921,6 +2639,48 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
         } else {
             // The exit of a computer the engine no longer holds changes nothing.
         },
+        .held => |*h| if (state_mod.indexOf(&state.computers, h.computer)) |index| {
+            try heldSeen(ctx, index, h);
+        } else {
+            // A request held in a computer the engine no longer holds changes nothing.
+        },
+        .yes_spent => |*y| if (askLineIndex(state, y.computer, &y.fingerprint)) |at| {
+            try yesSpent(ctx, at, y);
+        } else {
+            // The yes of a line already closed, or of a computer dropped, changes nothing.
+        },
+        .hold_ended => |*e| if (askLineIndex(state, e.computer, &e.fingerprint)) |at| {
+            try holdEnded(ctx, at, e);
+        } else {
+            // A hold of a line already closed, or of a computer dropped, changes nothing.
+        },
+        .helper_listening => |*l| try helperListening(ctx, l),
+    }
+}
+
+/// The engine reaches `l.computer`'s helper again: every answer it has not confirmed is sent to
+/// it now, each with its retries counted from zero, so an answer given while the helper was away
+/// reaches it however long it was away, and a line whose confirmation was lost closes.
+fn helperListening(ctx: *Ctx, l: *const input.HelperListening) Error!void {
+    const state = ctx.state;
+    if (!helperIs(state, l.computer, l.helper_gen)) return;
+    for (state.operations.slice()) |*op| switch (op.work) {
+        .answer_ask => |*w| if (w.computer == l.computer) {
+            const was = w.retry;
+            w.retry.tries = 0;
+            // One waiting out its pause is sent at once.
+            if (w.retry.wait_until != null) w.retry.wait_until = state.awake_ns;
+            if (was.tries != w.retry.tries or was.wait_until != w.retry.wait_until) ctx.out.changed = true;
+        },
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+    };
+    for (state.ask_lines.constSlice(), 0..) |*line, at| {
+        if (line.computer != l.computer) continue;
+        switch (line.status) {
+            .answered => if (line.answer) |action| try resendAnswer(ctx, at, action),
+            .held, .not_answered => {},
+        }
     }
 }
 
@@ -1945,7 +2705,7 @@ fn swapLaunches(state: *const State, computer: ids.ComputerId, gen: u32) bool {
             .running, .paused => return w.helper_gen == gen,
             .stopped, .setting_up, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => return false,
         },
-        .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => {},
+        .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret => {},
         .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
     };
     return false;
@@ -1972,7 +2732,7 @@ fn portFinished(state: *State, port: ids.PortId) ?*bool {
             .bind_callback => |*w| if (w.port.port == port) return &w.port_finished,
             .open_port => |*w| if (w.port.port == port) return &w.port_finished,
             .close_port => |*w| if (w.port == port) return &w.port_finished,
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask => {},
             .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link => {},
         }
     }
@@ -1986,9 +2746,9 @@ fn clock(ctx: *Ctx, c: input.Clock) Error!void {
         state.awake_ns = c.awake_ns;
         ctx.out.changed = true;
     }
-    // At most `link_expiries_per_tick` links expire per tick; the deadline asks for the clock
-    // again at once when more are due.
-    var expired_now: usize = 0;
+    // At most `link_expiries_per_tick` lines of asks show and links expire per tick; the
+    // deadline asks for the clock again at once when more are due.
+    var expired_now: usize = try showGathered(ctx, limits.link_expiries_per_tick);
     var i: usize = 0;
     while (i < state.links.len and expired_now < limits.link_expiries_per_tick) {
         if (expired(state, &state.links.items[i])) {
@@ -2022,7 +2782,7 @@ fn clock(ctx: *Ctx, c: input.Clock) Error!void {
         const unwanted: ?moves.Outcome = switch (op.work) {
             .bind_callback => |*w| if (bindStillWanted(state, w)) null else if (w.maybe_bound) .gave_up else .failed,
             .close_port => |*w| if (helperMayHold(state, w.computer, w.helper_gen)) null else .failed,
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => null,
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret => null,
             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port => null,
         };
         if (unwanted) |outcome| {

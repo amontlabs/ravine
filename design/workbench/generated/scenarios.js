@@ -199,6 +199,44 @@ window.RAVINE_SCENARIOS = Object.freeze({
       ]
     },
     {
+      "id": "asks-unlisted",
+      "name": "Asks on unlisted hosts",
+      "description": "A limited computer that asks on unlisted hosts holds a request to a host not on its list for your answer. A burst of the same request is one line with its count; a connection Ravine does not read is held whole, by its port; a line that ended unanswered stays open, so the same request passes once you allow it.",
+      "computer": "dev-box",
+      "networkMode": "limited",
+      "askUnlisted": true,
+      "askRevision": 7,
+      "lines": [
+        {
+          "line": 3,
+          "host": "registry.npmjs.org",
+          "port": 0,
+          "method": "GET",
+          "path": "/left-pad/-/left-pad-1.3.0.tgz",
+          "copies": 14,
+          "status": "held"
+        },
+        {
+          "line": 4,
+          "host": "metrics.example-telemetry.io",
+          "port": 443,
+          "method": "",
+          "path": "",
+          "copies": 2,
+          "status": "held"
+        },
+        {
+          "line": 5,
+          "host": "uploads.example.net",
+          "port": 0,
+          "method": "POST",
+          "path": "/v1/files",
+          "copies": 1,
+          "status": "not_answered"
+        }
+      ]
+    },
+    {
       "id": "scale-12-peers",
       "name": "Scale · 12 Peers",
       "computerCount": 12,

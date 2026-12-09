@@ -41,6 +41,11 @@ pub const Call = union(enum(u8)) {
     ports_close: api.PortRef = 20,
     network_read_host: api.HostChange = 21,
     network_unread_host: api.HostChange = 22,
+    network_add_rule: api.RuleAdd = 23,
+    network_remove_rule: api.RuleRef = 24,
+    network_ask_unlisted: api.AskUnlisted = 25,
+    network_answer_ask: api.AskAnswer = 26,
+    network_dismiss_ask: api.AskDismiss = 27,
 };
 
 pub const Register = struct { origin: api.CallerOrigin };
@@ -77,12 +82,45 @@ pub const LinkRequested = struct {
 /// The helper of generation `helper_gen` of `computer` is gone.
 pub const ComputerExited = struct { computer: ids.ComputerId, helper_gen: u32 };
 
+/// A request or connection of `computer` is held for your answer, as its helper reports it.
+pub const Held = struct {
+    computer: ids.ComputerId,
+    helper_gen: u32,
+    fingerprint: [32]u8,
+    host: api.Host,
+    port: u16,
+    method: api.RuleMethod,
+    path: api.RulePath,
+    body_sha256: ?[32]u8,
+    rule_version: u64,
+    /// How many copies of the request the helper holds now, this one with them: told again, it
+    /// is the same count, so a request told twice is never counted twice.
+    copies: u16 = 1,
+};
+
+/// The yes of line `line` was spent, or used up by a deny: the line is done.
+pub const YesSpent = struct { computer: ids.ComputerId, helper_gen: u32, fingerprint: [32]u8, line: u32 };
+
+/// How a held request ended without going on.
+pub const HoldEnd = enum(u8) { limit = 1, closed = 2, stopped = 3, rule = 4, you = 5, other_copy = 6 };
+
+/// A held request ended without going on: its line stays open.
+pub const HoldEnded = struct { computer: ids.ComputerId, helper_gen: u32, fingerprint: [32]u8, how: HoldEnd };
+
+/// The engine's connection to the helper of generation `helper_gen` of `computer` was opened,
+/// or opened again: every answer the helper has not confirmed can be sent to it now.
+pub const HelperListening = struct { computer: ids.ComputerId, helper_gen: u32 };
+
 /// What a driver saw without being asked, as it reports it.
 pub const RawObservation = union(enum(u8)) {
     link_requested: AskedLink = 1,
     /// A one-shot callback port forwarded its one response.
     port_finished: api.PortRef = 2,
     computer_exited: ComputerExited = 3,
+    held: Held = 4,
+    yes_spent: YesSpent = 5,
+    hold_ended: HoldEnded = 6,
+    helper_listening: HelperListening = 7,
 };
 
 /// What a driver saw without being asked, once validated.
@@ -90,6 +128,10 @@ pub const Observation = union(enum(u8)) {
     link_requested: LinkRequested = 1,
     port_finished: api.PortRef = 2,
     computer_exited: ComputerExited = 3,
+    held: Held = 4,
+    yes_spent: YesSpent = 5,
+    hold_ended: HoldEnded = 6,
+    helper_listening: HelperListening = 7,
 };
 
 pub const Clock = struct { awake_ns: u64 };
@@ -162,6 +204,10 @@ fn observed(o: *const RawObservation) ValidationError!Observation {
         } },
         .port_finished => |p| .{ .port_finished = p },
         .computer_exited => |e| .{ .computer_exited = e },
+        .held => |h| .{ .held = h },
+        .yes_spent => |y| .{ .yes_spent = y },
+        .hold_ended => |e| .{ .hold_ended = e },
+        .helper_listening => |l| .{ .helper_listening = l },
     };
 }
 
@@ -220,6 +266,11 @@ fn mutation(wire: *const api.SealedCall) Call {
             .revoke_host => |a| .{ .network_revoke_host = a },
             .read_host => |a| .{ .network_read_host = a },
             .unread_host => |a| .{ .network_unread_host = a },
+            .add_rule => |a| .{ .network_add_rule = a },
+            .remove_rule => |a| .{ .network_remove_rule = a },
+            .ask_unlisted => |a| .{ .network_ask_unlisted = a },
+            .answer_ask => |a| .{ .network_answer_ask = a },
+            .dismiss_ask => |a| .{ .network_dismiss_ask = a },
         },
         .secrets => |c| switch (c) {
             .add => |*a| .{ .secrets_add = .{
@@ -264,7 +315,12 @@ fn check(body: *const Body) ValidationError!void {
                 // The port is the URL's, never one a computer names apart from it.
                 if (try callbackPort(url) != l.callback_port) return error.InvalidInput;
             },
-            .port_finished, .computer_exited => {},
+            .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening => {},
+            .held => |*h| {
+                if (!validHost(try text(&h.host))) return error.InvalidHost;
+                if (!validMethod(try text(&h.method), true)) return error.InvalidInput;
+                if (!validRuleText(try text(&h.path))) return error.InvalidInput;
+            },
         },
         .clock => {},
     }
@@ -279,7 +335,17 @@ fn checkCall(call: *const Call) ValidationError!void {
     switch (call.*) {
         .computers_setup => |*a| try checkName(try text(&a.name)),
         .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {},
-        .network_set_mode => {},
+        .network_set_mode, .network_ask_unlisted => {},
+        .network_add_rule => |*a| try checkRule(&a.rule),
+        .network_remove_rule => |*a| {
+            if (!validRuleId(try text(&a.id))) return error.InvalidInput;
+        },
+        .network_answer_ask => |a| {
+            if (a.line == 0) return error.InvalidInput;
+        },
+        .network_dismiss_ask => |a| {
+            if (a.line == 0) return error.InvalidInput;
+        },
         .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host => |*a| {
             if (!validHost(try text(&a.host))) return error.InvalidHost;
         },
@@ -313,6 +379,100 @@ fn checkCall(call: *const Call) ValidationError!void {
         },
         .ports_close => {},
     }
+}
+
+fn checkRule(r: *const api.Rule) ValidationError!void {
+    const id = try text(&r.id);
+    // `ask-<line>` names the rule an answer to an ask adds, so no other rule takes it.
+    if (!validRuleId(id) or std.mem.startsWith(u8, id, ask_rule_prefix)) return error.InvalidInput;
+    if (!validHost(try text(&r.host))) return error.InvalidHost;
+    if (!validMethod(try text(&r.method), true)) return error.InvalidInput;
+    if (!validRulePath(try text(&r.path))) return error.InvalidInput;
+    if (!validRuleText(try text(&r.reason))) return error.InvalidInput;
+}
+
+/// The start of the id of a rule an answer to an ask adds: `ask-<line>`.
+pub const ask_rule_prefix = "ask-";
+
+/// A rule's id: 1 to 64 bytes of letters, digits, `-`, `_` and `.`.
+pub fn validRuleId(id: []const u8) bool {
+    if (id.len == 0 or id.len > api.RuleId.capacity) return false;
+    for (id) |c| if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.')) return false;
+    return true;
+}
+
+/// A method: capital letters; empty when `may_be_empty`, for a rule that names none.
+pub fn validMethod(m: []const u8, may_be_empty: bool) bool {
+    if (m.len == 0) return may_be_empty;
+    for (m) |c| if (!std.ascii.isUpper(c)) return false;
+    return true;
+}
+
+/// A rule's path prefix: empty, or a path that starts with a slash and reads the same to every
+/// host: no path parameter, escaped slash or back slash, and no `.` or `..` segment, escaped or
+/// not. The helper refuses any other (`rules.oneReading`), so a prefix never names more paths
+/// once normalized than it says.
+pub fn validRulePath(path: []const u8) bool {
+    if (!validRuleText(path)) return false;
+    if (path.len == 0) return true;
+    if (path[0] != '/' or std.mem.indexOfScalar(u8, path, ';') != null) return false;
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, path, i, '%')) |at| : (i = at + 1) {
+        if (path.len - at < 3) continue;
+        const code = path[at + 1 .. at + 3];
+        if (std.ascii.eqlIgnoreCase(code, "2f") or std.ascii.eqlIgnoreCase(code, "5c")) return false;
+    }
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        var dots: usize = 0;
+        var j: usize = 0;
+        const only_dots = while (j < seg.len) {
+            if (seg[j] == '.') {
+                j += 1;
+            } else if (seg.len - j >= 3 and seg[j] == '%' and std.ascii.eqlIgnoreCase(seg[j + 1 .. j + 3], "2e")) {
+                j += 3;
+            } else break false;
+            dots += 1;
+        } else true;
+        if (only_dots and (dots == 1 or dots == 2)) return false;
+    }
+    return true;
+}
+
+/// A rule's path or reason: UTF-8 with no control byte, quote or backslash, so the helper's
+/// frame and record carry it as it is.
+pub fn validRuleText(t: []const u8) bool {
+    if (!validUtf8(t)) return false;
+    for (t) |c| if (c < 0x20 or c == 0x7f or c == '"' or c == '\\') return false;
+    return true;
+}
+
+/// Whether `t` is UTF-8: each sequence as long as its first byte says, of continuation bytes,
+/// with no overlong form, no surrogate and nothing above U+10FFFF.
+pub fn validUtf8(t: []const u8) bool {
+    var i: usize = 0;
+    while (i < t.len) {
+        const b = t[i];
+        const n: usize = switch (b) {
+            0x00...0x7f => 1,
+            0xc2...0xdf => 2,
+            0xe0...0xef => 3,
+            0xf0...0xf4 => 4,
+            0x80...0xc1, 0xf5...0xff => return false,
+        };
+        if (t.len - i < n) return false;
+        for (t[i + 1 .. i + n]) |c| {
+            if (c & 0xc0 != 0x80) return false;
+        }
+        if (n > 1) {
+            const second = t[i + 1];
+            // An overlong form, a surrogate, or a code point above U+10FFFF.
+            if ((b == 0xe0 and second < 0xa0) or (b == 0xed and second > 0x9f)) return false;
+            if ((b == 0xf0 and second < 0x90) or (b == 0xf4 and second > 0x8f)) return false;
+        }
+        i += n;
+    }
+    return true;
 }
 
 fn checkName(name: []const u8) ValidationError!void {
@@ -644,6 +804,24 @@ fn publicIpv4(host: []const u8) bool {
     if (a == 198 and b == 51 and c == 100) return false;
     if (a == 203 and b == 0 and c == 113) return false;
     return true;
+}
+
+test "a rule's text is UTF-8: no overlong form, surrogate, stray continuation or code point above U+10FFFF" {
+    for ([_][]const u8{ "", "/v1/", "caf\xc3\xa9", "\xe2\x82\xac", "\xf0\x9f\x98\x80", "\xf4\x8f\xbf\xbf", "\xed\x9f\xbf" }) |t| {
+        try std.testing.expect(validUtf8(t));
+    }
+    for ([_][]const u8{ "\x80", "\xc0\xaf", "\xc3", "\xe0\x80\xaf", "\xed\xa0\x80", "\xf0\x80\x80\xaf", "\xf4\x90\x80\x80", "\xf5\x80\x80\x80", "a\xe2\x82" }) |t| {
+        try std.testing.expect(!validUtf8(t));
+    }
+}
+
+test "a rule's path prefix has one reading: no path parameter, escaped slash or dot segment" {
+    for ([_][]const u8{ "/files;public", "/a%2Fb", "/a%2fb", "/a%5Cb", "/a%5cb", "/a/../b", "/a/./b", "/..", "/.", "/a/..", "/a/%2e%2e/b", "/a/%2E/b", "a" }) |p| {
+        try std.testing.expect(!validRulePath(p));
+    }
+    for ([_][]const u8{ "", "/", "/v1/", "/a//b", "/a.b/c..d", "/%7euser", "/a/...", "/files%3Bpublic" }) |p| {
+        try std.testing.expect(validRulePath(p));
+    }
 }
 
 test "a link's callback port is read from its loopback redirect_uri, never below 1024" {

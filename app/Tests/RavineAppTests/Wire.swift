@@ -38,13 +38,14 @@ enum Wire {
     /// The JSON a projection is written in, as `ravine_engine_snapshot` writes it.
     static func json(_ p: FakeState) -> [String: Any] {
         [
-            "v": 4, "history": p.history, "seq": p.seq,
+            "v": 5, "history": p.history, "seq": p.seq,
             "computers": p.computers.map { c in
                 [
                     "id": c.id, "name": c.name, "state": c.state.rawValue,
                     "network_mode": c.networkMode.rawValue, "last_checkpoint": null(c.lastCheckpoint),
                     "parent_computer": null(c.parentComputer), "parent_checkpoint": null(c.parentCheckpoint), "op": null(c.op),
                     "hosts": c.hosts, "read_hosts": c.readHosts,
+                    "ask_unlisted": c.askUnlisted, "ask_revision": c.askRevision,
                 ] as [String: Any]
             },
             "secrets": p.secrets.map { ["id": $0.id, "name": $0.name, "hosts": $0.hosts] as [String: Any] },
@@ -65,6 +66,24 @@ enum Wire {
             "operations": p.operations.map { o in
                 ["id": o.id, "computer": null(o.computer), "kind": o.kind.rawValue] as [String: Any]
             },
+            "rules": p.rules.map(rule),
+            "ask_lines": p.askLines.map(askLine),
+        ]
+    }
+
+    /// A rule as the engine writes its row: the computer, then the rule.
+    static func rule(_ r: FakeState.Rule) -> [String: Any] {
+        [
+            "computer": r.computer,
+            "rule": ["id": r.id, "action": r.action.rawValue, "host": r.host, "method": "", "path": "", "reason": ""] as [String: Any],
+        ]
+    }
+
+    static func askLine(_ l: FakeState.AskLine) -> [String: Any] {
+        [
+            "computer": l.computer, "fingerprint": l.fingerprint, "line": l.line, "host": l.host, "port": l.port,
+            "method": l.method, "path": l.path, "body_sha256": NSNull(), "rule_version": 1, "status": l.status.rawValue,
+            "answer": l.answer.map { $0.rawValue as Any } ?? NSNull(), "copies": l.copies, "revision": l.revision,
         ]
     }
 

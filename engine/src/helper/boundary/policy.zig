@@ -23,6 +23,7 @@ const config = @import("config.zig");
 const swap = @import("swap.zig");
 const mint = @import("mint.zig");
 const net = @import("net.zig");
+const rules = @import("rules.zig");
 const c = std.c;
 
 const Config = config.Config;
@@ -39,6 +40,9 @@ pub const Ask = struct {
     ech: bool = false,
 };
 
+/// What a held connection becomes once your yes lets it go.
+pub const Then = enum { pass, read };
+
 /// What a policy does with a connection.
 pub const Decision = union(enum) {
     /// Refused, and why, in the record's words.
@@ -47,24 +51,109 @@ pub const Decision = union(enum) {
     pass,
     /// The encryption ended, and the requests and replies read.
     read,
+    /// Held for your answer before anything of it goes on (`held-requests-and-asks`), and then
+    /// passed or read.
+    hold: Then,
 
     pub fn same(a: Decision, b: Decision) bool {
         return switch (a) {
             .refuse => switch (b) {
                 .refuse => true,
-                .pass, .read => false,
+                .pass, .read, .hold => false,
             },
             .pass => switch (b) {
                 .pass => true,
-                .refuse, .read => false,
+                .refuse, .read, .hold => false,
             },
             .read => switch (b) {
                 .read => true,
-                .refuse, .pass => false,
+                .refuse, .pass, .hold => false,
+            },
+            .hold => |x| switch (b) {
+                .hold => |y| switch (x) {
+                    .pass => switch (y) {
+                        .pass => true,
+                        .read => false,
+                    },
+                    .read => switch (y) {
+                        .read => true,
+                        .pass => false,
+                    },
+                },
+                .refuse, .pass, .read => false,
             },
         };
     }
+
+    /// Whether the decision lets the connection go on, now or once you allow it.
+    pub fn refused(d: Decision) bool {
+        return switch (d) {
+            .refuse => true,
+            .pass, .read, .hold => false,
+        };
+    }
 };
+
+/// The rules' mode for a network setting.
+fn rulesMode(m: config.NetworkMode) rules.Mode {
+    return switch (m) {
+        .open => .open,
+        .limited => .limited,
+        .closed => .closed,
+    };
+}
+
+/// The verdict of `p`'s rules on what is known of a request. `later`: the connection is read, so
+/// a rule that names a method or a path decides each of its requests, not the connection.
+pub fn verdictOf(p: *const Config, f: rules.Facts, later: bool) rules.Verdict {
+    if (!later) return rules.decide(rulesMode(p.mode), p.allow, p.ask_unlisted, p.rules, f);
+    var wide: [rules.rules_max]rules.Rule = undefined;
+    var n: usize = 0;
+    for (p.rules) |r| {
+        if (r.narrow()) continue;
+        wide[n] = r;
+        n += 1;
+    }
+    const v = rules.decide(rulesMode(p.mode), p.allow, p.ask_unlisted, wide[0..n], f);
+    // Named by its place among all the rules, as a verdict on every rule is.
+    return switch (v.by) {
+        .rule => |i| .{ .action = v.action, .by = .{ .rule = indexOfRule(p.rules, wide[i].id) } },
+        .list, .open, .ask_unlisted, .closed, .none => v,
+    };
+}
+
+fn indexOfRule(list: []const rules.Rule, id: []const u8) usize {
+    for (list, 0..) |r, i| if (std.mem.eql(u8, r.id, id)) return i;
+    return 0;
+}
+
+/// The id of the rule a verdict names; empty when no rule the engine issued decided it.
+pub fn ruleIdOf(p: *const Config, v: rules.Verdict) []const u8 {
+    return switch (v.by) {
+        .rule => |i| if (i < p.rules.len) p.rules[i].id else "",
+        .list, .open, .ask_unlisted, .closed, .none => "",
+    };
+}
+
+/// A rule's id and reason, copied out of the policy that holds them.
+pub const RuleText = struct {
+    id: [rules.id_max]u8,
+    reason: [rules.reason_max]u8,
+    reason_len: usize,
+
+    pub fn reasonText(t: *const RuleText) []const u8 {
+        return t.reason[0..t.reason_len];
+    }
+};
+
+/// What a refusal by `v` says in the record.
+fn refusalOf(v: rules.Verdict) []const u8 {
+    return switch (v.by) {
+        .rule => "denied-by-rule",
+        .closed => "network-closed",
+        .list, .open, .ask_unlisted, .none => "host-not-on-the-list",
+    };
+}
 
 /// The names a limited computer never reaches by name: they name a network inside, not a host
 /// of the internet.
@@ -90,8 +179,15 @@ pub fn decide(p: *const Config, ask: Ask) Decision {
             // An encrypted name (ECH, or Chrome's GREASE of it) changes nothing on a host Ravine
             // reads: it ends the connection itself, and a client that really encrypted its name
             // stops at the certificate (`ech_required`).
-            if (p.isRead(ask.host)) return .read;
-            return .pass;
+            const read = p.isRead(ask.host);
+            const v = verdictOf(p, .{ .host = ask.host }, read);
+            const action = v.action orelse return .{ .refuse = refusalOf(v) };
+            return switch (action) {
+                .deny => .{ .refuse = refusalOf(v) },
+                // A read host is held request by request, with what each carries.
+                .hold => if (read) .read else .{ .hold = .pass },
+                .allow => if (read) .read else .pass,
+            };
         },
         .limited => {
             // A limited computer reaches hosts by name only, and only names of the internet.
@@ -99,14 +195,32 @@ pub fn decide(p: *const Config, ask: Ask) Decision {
             if (ask.name_is_address) return .{ .refuse = "address-as-server-name" };
             if (namesInside(ask.host)) return .{ .refuse = "name-inside" };
             // The list first: no host reaches past it, not a read host, a model host, nor a
-            // host an attached secret goes to (`network-modes-v4`).
-            if (!Config.inList(p.allow, ask.host)) return .{ .refuse = "host-not-on-the-list" };
+            // host an attached secret goes to (`network-modes-v4`). A host no allow names is
+            // refused, or held for your answer when the computer asks on unlisted hosts.
+            const read = p.isRead(ask.host);
+            const v = verdictOf(p, .{ .host = ask.host }, read);
+            const action = v.action orelse return .{ .refuse = refusalOf(v) };
+            const unlisted = switch (v.by) {
+                .ask_unlisted => true,
+                .rule, .list, .open, .closed, .none => false,
+            };
+            switch (action) {
+                .deny => return .{ .refuse = refusalOf(v) },
+                .allow, .hold => {},
+            }
             // A read host's connection Ravine ends itself: an encrypted name hides nothing there.
-            if (p.isRead(ask.host)) return .read;
+            // A read host on the list is held request by request; one not on it, as a whole.
+            if (read) return switch (action) {
+                .hold => if (unlisted) .{ .hold = .read } else .read,
+                .allow, .deny => .read,
+            };
             // A connection passed unread is allowed by the name it gives, which an encrypted
             // name may not be: refused.
             if (ask.ech) return .{ .refuse = "encrypted-server-name" };
-            return .pass;
+            return switch (action) {
+                .hold => .{ .hold = .pass },
+                .allow, .deny => .pass,
+            };
         },
     }
 }
@@ -123,15 +237,29 @@ pub const Lookup = enum {
     /// its name lowercase and its type a standard one, so that nothing else a program chooses
     /// leaves the Mac in it.
     listed,
+    /// A limited computer's host not on its lists, while it asks on unlisted hosts: answered with
+    /// a placeholder address, and asked of no other server (`NoUnlistedUpstreamDns`).
+    placeholder,
+    /// A host a deny rule names whole: answered "no such name" by Ravine, asked of no other
+    /// server (`AlwaysDenyNoUpstream`), and recorded with the rule that denies it.
+    denied,
 };
 
 /// What `p` does with a lookup of `name`, lowercase and without its last dot. A limited computer
 /// looks up only the hosts on its list, so a name not on it never leaves the Mac.
 pub fn lookupBy(p: *const Config, name: []const u8) Lookup {
+    // A host a deny rule names whole is never asked about upstream (`AlwaysDenyNoUpstream`).
     return switch (p.mode) {
         .closed => .refuse,
-        .open => .forward,
-        .limited => if (Config.inList(p.allow, name)) .listed else .not_found,
+        .open => if (rules.hostDenied(p.rules, name)) .denied else .forward,
+        .limited => if (rules.hostDenied(p.rules, name))
+            .denied
+        else if (rules.listed(p.allow, p.rules, name))
+            .listed
+        else if (p.ask_unlisted)
+            .placeholder
+        else
+            .not_found,
     };
 }
 
@@ -203,9 +331,18 @@ pub fn rulesOf(p: *const Config, host: []const u8) [32]u8 {
 /// rules `rules` (`rulesOf`), and holds `held`: the same decision, the same rules, and every
 /// value it holds still attached to this computer for its host, unchanged. A secret attached
 /// since is no reason to cut: the connection gains nothing.
-pub fn stillAllows(p: *const Config, ask: Ask, was: Decision, rules: [32]u8, held: []const Held) bool {
-    if (!decide(p, ask).same(was)) return false;
-    if (!std.mem.eql(u8, &rulesOf(p, ask.host), &rules)) return false;
+pub fn stillAllows(p: *const Config, ask: Ask, was: Decision, rules_digest: [32]u8, held: []const Held, released: bool) bool {
+    const now = decide(p, ask);
+    // A held connection your yes let go is allowed until a rule refuses it: it was allowed by
+    // the yes, not by the rules. One still held is cut only by a refusal: a policy that now lets
+    // it through ends its hold, and it goes on as that policy decides it (`Registry.redecide`).
+    if (released) {
+        if (now.refused()) return false;
+    } else switch (was) {
+        .hold => if (now.refused()) return false,
+        .refuse, .pass, .read => if (!now.same(was)) return false,
+    }
+    if (!std.mem.eql(u8, &rulesOf(p, ask.host), &rules_digest)) return false;
     for (held) |h| {
         if (!gives(p, ask.host, h)) return false;
     }
@@ -234,6 +371,8 @@ pub const Entry = struct {
     fds: [2]net.Fd = .{ -1, -1 },
     /// A newer policy no longer allows it: it must end, and nothing more of it goes on.
     cut: bool = false,
+    /// Held, and let go by your yes (`Registry.release`).
+    released: bool = false,
     registered: bool = false,
     next: ?*Entry = null,
 
@@ -288,14 +427,45 @@ pub const Registry = struct {
         @memcpy(e.host_buf[0..n], ask.host[0..n]);
         e.ask = ask;
         e.ask.host = e.host_buf[0..n];
+        e.fds = .{ -1, -1 };
+        r.fill(e, hold);
+        e.cut = false;
+        e.released = false;
+        e.registered = true;
+        e.next = r.head;
+        r.head = e;
+        return e.decision;
+    }
+
+    /// Decides again, by the policy in force, a held connection a rule let go: it goes on as a
+    /// connection that policy lets through, holding what it holds of it, and `hold` is called as
+    /// in `enter`. Returns the decision; a refusal when the connection was cut meanwhile.
+    pub fn redecide(r: *Registry, e: *Entry, hold: anytype) Decision {
+        r.lock();
+        defer r.unlock();
+        if (e.cut) return .{ .refuse = "policy-narrowed" };
+        r.fill(e, hold);
+        e.released = false;
+        return e.decision;
+    }
+
+    /// Decides `e` by the policy in force and copies what it holds of it.
+    fn fill(r: *Registry, e: *Entry, hold: anytype) void {
         e.decision = decide(r.policy, e.ask);
         e.rules = rulesOf(r.policy, e.ask.host);
         e.epoch = r.policy.epoch;
-        e.fds = .{ -1, -1 };
         e.mode = r.policy.mode;
         e.held_len = 0;
-        switch (e.decision) {
-            .read => {
+        const reads = switch (e.decision) {
+            .read => true,
+            .hold => |then| switch (then) {
+                .read => true,
+                .pass => false,
+            },
+            .refuse, .pass => false,
+        };
+        if (reads) {
+            {
                 for (r.policy.secrets) |s| {
                     if (!r.policy.holds(s) or !Config.inList(s.hosts, e.ask.host)) continue;
                     if (e.held_len == held_max or s.name.len > e.held_names[0].len) {
@@ -308,18 +478,12 @@ pub const Registry = struct {
                     e.held[e.held_len] = .{ .name = name, .digest = digestOf(s) };
                     e.held_len += 1;
                 }
-            },
-            .refuse, .pass => {},
+            }
         }
         switch (e.decision) {
             .refuse => {},
-            .pass, .read => hold.take(r.policy, e.decision),
+            .pass, .read, .hold => hold.take(r.policy, e.decision),
         }
-        e.cut = false;
-        e.registered = true;
-        e.next = r.head;
-        r.head = e;
-        return e.decision;
     }
 
     /// Gives the registry a socket of the connection, to shut down if it is cut. Returns false
@@ -348,7 +512,7 @@ pub const Registry = struct {
         defer r.unlock();
         if (e.cut) return null;
         if (e.epoch == r.policy.epoch) return e.mode;
-        if (stillAllows(r.policy, e.ask, e.decision, e.rules, e.heldSlice())) {
+        if (stillAllows(r.policy, e.ask, e.decision, e.rules, e.heldSlice(), e.released)) {
             e.epoch = r.policy.epoch;
             e.mode = r.policy.mode;
             return e.mode;
@@ -364,6 +528,53 @@ pub const Registry = struct {
         r.lock();
         defer r.unlock();
         e.fds[slot] = -1;
+    }
+
+    /// Marks a held connection let go by your yes: from now on it is allowed until a rule
+    /// refuses it. Returns false when a newer policy cut it meanwhile.
+    pub fn release(r: *Registry, e: *Entry) bool {
+        r.lock();
+        defer r.unlock();
+        e.released = true;
+        return !e.cut;
+    }
+
+    /// The verdict of the rules in force on `f`, the rule version it is given under, and the id
+    /// of the rule that decided it, copied with its reason into `text`.
+    pub fn verdict(r: *Registry, f: rules.Facts, later: bool, text: *RuleText) struct { v: rules.Verdict, version: u64, rule: []const u8 } {
+        r.lock();
+        defer r.unlock();
+        const v = verdictOf(r.policy, f, later);
+        const id = ruleIdOf(r.policy, v);
+        @memcpy(text.id[0..id.len], id);
+        text.reason_len = 0;
+        switch (v.by) {
+            .rule => |i| if (i < r.policy.rules.len) {
+                const reason = r.policy.rules[i].reason;
+                @memcpy(text.reason[0..reason.len], reason);
+                text.reason_len = reason.len;
+            },
+            .list, .open, .ask_unlisted, .closed, .none => {},
+        }
+        return .{ .v = v, .version = r.policy.rule_version, .rule = text.id[0..id.len] };
+    }
+
+    /// Whether `host` is listed by the policy in force: an open computer lists every host.
+    pub fn listedNow(r: *Registry, host: []const u8) bool {
+        r.lock();
+        defer r.unlock();
+        return switch (r.policy.mode) {
+            .open => !rules.hostDenied(r.policy.rules, host),
+            .limited => rules.listed(r.policy.allow, r.policy.rules, host),
+            .closed => false,
+        };
+    }
+
+    /// The hold limit and the limit on a released request's wait for its address, in force.
+    pub fn limits(r: *Registry) struct { hold_ms: u32, resolve_ms: u32 } {
+        r.lock();
+        defer r.unlock();
+        return .{ .hold_ms = r.policy.hold_limit_ms, .resolve_ms = r.policy.resolve_limit_ms };
     }
 
     /// What the policy in force does with a lookup of `name` (`lookupBy`).
@@ -419,7 +630,7 @@ pub const Registry = struct {
         var it = r.head;
         while (it) |e| : (it = e.next) {
             if (e.cut) continue;
-            if (stillAllows(next, e.ask, e.decision, e.rules, e.heldSlice())) {
+            if (stillAllows(next, e.ask, e.decision, e.rules, e.heldSlice(), e.released)) {
                 e.epoch = next.epoch;
                 e.mode = next.mode;
             } else r.markCut(e);
@@ -453,6 +664,13 @@ pub const Registry = struct {
         r.lock();
         defer r.unlock();
         return r.policy.epoch;
+    }
+
+    /// The version of the rules in force: the engine's policy epoch they were issued at.
+    pub fn ruleVersion(r: *Registry) u64 {
+        r.lock();
+        defer r.unlock();
+        return r.policy.rule_version;
     }
 
     /// How many connections are registered, and how many of them are cut.
@@ -700,12 +918,12 @@ test "model: after every policy applied, no connection the policy in force does 
                 // secrets than it can follow.
                 const too_many = switch (got) {
                     .refuse => |why| std.mem.eql(u8, why, "too-many-secrets"),
-                    .pass, .read => false,
+                    .pass, .read, .hold => false,
                 };
                 if (!too_many) try testing.expect(Model.decision(reg.policy, ask).same(got));
                 switch (got) {
                     .refuse => reg.leave(e),
-                    .pass, .read => {},
+                    .pass, .read, .hold => {},
                 }
             },
             // A request is read on a connection: it goes on only if `check` says so.

@@ -41,6 +41,30 @@ const Follower = core.projection.Follower;
 const host = "pypi.org";
 const env_vars = [_][]const u8{ "TOKEN", "OTHER" };
 const guest_port: u16 = 3000;
+/// The id of the one rule the search adds.
+const rule_id = "r1";
+/// The fingerprint of the one request the search holds.
+const held_fingerprint: [32]u8 = @splat(7);
+
+/// The rule the search adds: `action` on the search's host.
+fn rule(action: api.RuleAction) api.Rule {
+    return .{ .id = text(api.RuleId, rule_id), .action = action, .host = text(api.Host, host), .method = .{}, .path = .{}, .reason = .{} };
+}
+
+/// The request the search holds, by the helper `helper_gen` of `computer`.
+fn heldRequest(computer: ids.ComputerId, helper_gen: u32) input.Held {
+    return .{
+        .computer = computer,
+        .helper_gen = helper_gen,
+        .fingerprint = held_fingerprint,
+        .host = text(api.Host, host),
+        .port = 0,
+        .method = text(api.RuleMethod, "GET"),
+        .path = text(api.RulePath, "/"),
+        .body_sha256 = null,
+        .rule_version = 0,
+    };
+}
 const callback_port: u16 = 8085;
 const url = "https://example.com/auth";
 /// A link whose `redirect_uri` names `callback_port` on the Mac's loopback.
@@ -99,6 +123,14 @@ const readings: std.enums.EnumFieldStruct(std.meta.FieldEnum(State), Reading, nu
     .secret_digests = .left_out,
     .computer_marks = .read,
     .holders = .read,
+    .rules = .read,
+    .ask_lines = .read,
+    // The next line's number is a rule's id once an answer adds one, so it is read.
+    .next_ask_line = .read,
+    // Only how long ago a line was first and last seen matters, read with the line's times.
+    .ask_times = .read,
+    // Set once, at the start.
+    .ask_gather_ns = .left_out,
     // What was said is past: the events decide nothing.
     .ring = .left_out,
 };
@@ -128,7 +160,7 @@ const Canon = struct {
                 .restore => |w| c.name(w.checkpoint),
                 .create_checkpoint => |*w| c.name(w.checkpoint),
                 .setup, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => {},
-                .delete_secret, .open_link, .bind_callback, .open_port, .close_port => {},
+                .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
             }
         }
         for (state.failed_checkpoints.constSlice()) |id| c.name(id);
@@ -200,6 +232,18 @@ const Canon = struct {
                 const age: u8 = @intCast(@min((c.state.awake_ns -| v.requested_awake_ns) / tick_ns, 2));
                 return c.put(&.{age});
             },
+            // A line's times are read as how long ago each was, in moves of the clock, up to the
+            // gathering and the rejoining windows.
+            core.AskTime => {
+                c.value(ids.ComputerId, &v.computer);
+                c.value(u32, &v.line);
+                c.value(bool, &v.shown);
+                const first: u64 = @min((c.state.awake_ns -| v.first_ns) / tick_ns, limits.ask_gather_ns / tick_ns + 1);
+                const last: u64 = @min((c.state.awake_ns -| v.last_ns) / tick_ns, limits.ask_rejoin_ns / tick_ns + 1);
+                return c.put(std.mem.asBytes(&[2]u64{ first, last }));
+            },
+            // A request's fingerprint, or its body's digest: read whole.
+            [32]u8 => return c.put(v),
             else => {},
         }
         if (comptime @import("gen.zig").isId(T)) noReading(T);
@@ -217,7 +261,7 @@ const Canon = struct {
                     // The search gives every new computer and secret a name no other has, and
                     // one label and one URL to all: none tells two states apart.
                     .computer_name, .secret_name, .label, .url => {},
-                    .host, .env_var => {
+                    .host, .env_var, .rule_id, .rule_method, .rule_path, .rule_reason => {
                         c.place(v.len);
                         c.put(v.slice());
                     },
@@ -273,6 +317,12 @@ pub const Root = enum {
     /// Nothing is set up, and the table of sessions is full. One session was pushed out of it
     /// already, and the search's own was used last: a register pushes another out.
     sessions_full,
+    /// A computer is stopped, and a fork made from its checkpoint ran and is stopped: a drop of
+    /// the fork is one move away.
+    fork_stopped,
+    /// A computer runs and asks on unlisted hosts. A rule denies a host, and its helper holds a
+    /// request for your answer: each answer is one move away, and its end two.
+    asked,
 };
 
 const BuildError = Bench.Error || error{RootNotBuilt};
@@ -381,6 +431,34 @@ fn build(root: Root, b: *Bench) BuildError!void {
             for (calls[0..@min(limits.operations - 1, calls.len)]) |call| _ = try accepted(try b.call(call));
             for (0..2) |_| try b.observe(.{ .link_requested = .{ .computer = base, .helper_gen = 1, .url = text(api.Url, url) } });
         },
+        .fork_stopped => {
+            const base = try setUp(b);
+            _ = try accepted(try b.call(.{ .checkpoints_create = .{ .computer = base, .label = null } }));
+            try b.drive(.ok);
+            _ = try accepted(try b.call(.{ .checkpoints_fork = .{ .computer = base, .checkpoint = ids.make(ids.CheckpointId, 1), .name = text(api.ComputerName, "fork") } }));
+            try b.drive(.ok);
+            const fork = b.state.computers.items[1].id;
+            _ = try accepted(try b.call(.{ .computers_start = .{ .computer = fork } }));
+            try b.drive(.ok);
+            _ = try accepted(try b.call(.{ .computers_stop = .{ .computer = fork } }));
+            try b.drive(.ok);
+        },
+        .asked => {
+            const base = try setUp(b);
+            _ = try accepted(try b.call(.{ .computers_start = .{ .computer = base } }));
+            try b.drive(.ok);
+            _ = try accepted(try b.call(.{ .network_ask_unlisted = .{ .computer = base, .on = true } }));
+            try b.drive(.ok);
+            var deny = rule(.deny);
+            deny.id = text(api.RuleId, "r2");
+            deny.host = text(api.Host, "ads.example");
+            _ = try accepted(try b.call(.{ .network_add_rule = .{ .computer = base, .rule = deny } }));
+            try b.drive(.ok);
+            try b.observe(.{ .held = heldRequest(base, b.state.computers.items[0].helper_gen) });
+            // Its line is shown once its burst's time passed.
+            try b.tick(b.state.awake_ns + limits.ask_gather_ns);
+            if (b.state.ask_lines.len != 1 or !b.state.ask_times.items[0].shown) return error.RootNotBuilt;
+        },
         .sessions_full => {
             // The search's session is the first of the table. Others fill it.
             for (1..limits.sessions) |_| try b.apply(&.{ .register = .{ .origin = .host } });
@@ -441,6 +519,15 @@ pub const Race = enum {
     register_pushed_a_session_out,
     /// A call of a session that was pushed out of the table was refused.
     evicted_session_refused,
+    /// An answer to an ask failed to reach the helper: its line is open again.
+    failed_answer_reopens_its_line,
+    /// An answer given on an ask that changed since was refused.
+    answer_on_an_older_ask_refused,
+    /// An answer of a line whose earlier answer the helper may hold was refused: the line keeps
+    /// its answer.
+    refused_answer_keeps_a_taken_line,
+    /// The only answer of a line you set aside was refused: the line closes.
+    refused_answer_closes_a_line_set_aside,
 };
 
 /// Whether a search of this build meets `race`. A table of the size `prod` gives it does not
@@ -457,6 +544,8 @@ pub fn raceIsMet(race: Race) bool {
         .restore_names_the_checkpoint_left, .failed_restore_changes_nothing, .deleted_secret_takes_its_attachments => true,
         .callback_port_busy, .register_pushed_a_session_out, .evicted_session_refused => true,
         .second_computer_set_up, .source_dropped_while_its_fork_stays => true,
+        .failed_answer_reopens_its_line, .answer_on_an_older_ask_refused => true,
+        .refused_answer_keeps_a_taken_line, .refused_answer_closes_a_line_set_aside => true,
     };
 }
 
@@ -510,7 +599,16 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
             .open_port => |*w| if (w.port_finished and !failed) met(races, .port_finished_before_it_opened),
             .bind_callback => |*w| if (w.port_finished and !failed) met(races, .port_finished_before_it_opened),
             .close_port => |w| if (w.port_finished and failed) met(races, .port_finished_while_its_closing_failed),
+            .answer_ask => |*w| if (failed) {
+                met(races, .failed_answer_reopens_its_line);
+                const refused = (laws.resultOf(t) orelse return).outcome == .failed;
+                for (before.ask_lines.constSlice(), before.ask_times.constSlice()) |*l, *time| {
+                    if (!refused or l.computer != w.computer or l.line != w.line) continue;
+                    if (time.taken) met(races, .refused_answer_keeps_a_taken_line) else if (time.set_aside) met(races, .refused_answer_closes_a_line_set_aside);
+                }
+            },
             .set_mode, .delete_secret, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .open_link => {},
+            .change_rules => {},
         }
     }
     if (laws.carriedOut(t)) |r| {
@@ -526,7 +624,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                             .fork => |*w| if (w.source == a.computer) met(races, .drop_refused_while_forked_from),
                             .setup, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
                             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback => {},
-                            .open_port, .close_port => {},
+                            .open_port, .close_port, .change_rules, .answer_ask => {},
                         }
                     }
                 }
@@ -561,7 +659,11 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
             },
             .computers_start, .computers_stop, .computers_pause, .computers_resume => null,
             .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach => null,
-            .secrets_detach, .checkpoints_create, .links_deny, .ports_open, .ports_close => null,
+            .network_answer_ask => blk: {
+                if (laws.refusedWith(reply, &.{.expired})) met(races, .answer_on_an_older_ask_refused);
+                break :blk null;
+            },
+            .secrets_detach, .checkpoints_create, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_dismiss_ask => null,
         };
         if (asked) |checkpoint| {
             if (laws.refusedWith(reply, &.{.unknown_checkpoint})) {
@@ -572,7 +674,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                     switch (op.work) {
                         .create_checkpoint => |*w| if (w.checkpoint == checkpoint) met(races, .checkpoint_being_made_refused),
                         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-                        .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port => {},
+                        .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
                     }
                 }
             }
@@ -592,7 +694,7 @@ fn noteSessionsAndLinks(t: *const laws.Transition, races: *Races) void {
                 }
                 if (before.links.len == limits.links or share == limits.links_per_computer) met(races, .full_links_push_the_oldest_out);
             },
-            .port_finished, .computer_exited => {},
+            .port_finished, .computer_exited, .held, .yes_spent, .hold_ended, .helper_listening => {},
         },
         .register => |r| switch (r.origin) {
             .host => if (before.sessions.len == limits.sessions and t.after.sessions.len == limits.sessions) met(races, .register_pushed_a_session_out),
@@ -1163,6 +1265,43 @@ const Moves = struct {
                 try m.call(.host, .{ .ports_close = .{ .port = ids.make(ids.PortId, state.next.port) } });
                 for (state.ports.constSlice()) |*port| try m.call(.host, .{ .ports_close = .{ .port = port.id } });
             },
+            // Rules are of one computer: the first. A rule that denies the host, a narrowing; one
+            // that holds it, another rule under the same id; and one that allows it, a widening.
+            .network_add_rule => if (state.computers.len > 0) {
+                const c = &state.computers.items[0];
+                try m.call(.host, .{ .network_add_rule = .{ .computer = c.id, .rule = rule(.deny) } });
+                try m.call(.host, .{ .network_add_rule = .{ .computer = c.id, .rule = rule(.hold) } });
+                var allow = rule(.allow);
+                allow.id = text(api.RuleId, "r3");
+                try m.call(.host, .{ .network_add_rule = .{ .computer = c.id, .rule = allow } });
+            },
+            // Each rule there is, and of the first computer the search's, there or not.
+            .network_remove_rule => {
+                if (state.computers.len > 0) try m.call(.host, .{ .network_remove_rule = .{ .computer = state.computers.items[0].id, .id = text(api.RuleId, rule_id) } });
+                for (state.rules.constSlice()) |*row| try m.call(.host, .{ .network_remove_rule = .{ .computer = row.computer, .id = row.rule.id } });
+            },
+            .network_ask_unlisted => if (state.computers.len > 0) {
+                const c = &state.computers.items[0];
+                try m.call(.host, .{ .network_ask_unlisted = .{ .computer = c.id, .on = !c.ask_unlisted } });
+            },
+            // Each answer to each line open, on the ask as it is now; and one on the ask before it.
+            .network_answer_ask => for (state.ask_lines.constSlice()) |*l| {
+                const revision = if (laws.rowOf(&state.computers, l.computer)) |c| c.ask_revision else 0;
+                switch (l.status) {
+                    .held, .not_answered => for (std.enums.values(api.AskAction)) |action| {
+                        try m.call(.host, .{ .network_answer_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line, .action = action, .revision = revision } });
+                    },
+                    .answered => try m.call(.host, .{ .network_answer_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line, .action = .deny, .revision = revision } }),
+                }
+                if (revision > 0) {
+                    try m.call(.host, .{ .network_answer_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line, .action = .allow_once, .revision = revision - 1 } });
+                }
+            },
+            // Each line set aside, and a line number it no longer has.
+            .network_dismiss_ask => for (state.ask_lines.constSlice()) |*l| {
+                try m.call(.host, .{ .network_dismiss_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line } });
+                try m.call(.host, .{ .network_dismiss_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line + 1 } });
+            },
         }
     }
 
@@ -1194,6 +1333,34 @@ const Moves = struct {
             .port_finished => {
                 try m.add(.{ .observation = .{ .port_finished = .{ .port = ids.make(ids.PortId, state.next.port) } } });
                 for (state.ports.constSlice()) |*port| try m.add(.{ .observation = .{ .port_finished = .{ .port = port.id } } });
+            },
+            // The first computer's current helper holds a request, or the one before it does.
+            .held => if (state.computers.len > 0) {
+                const c = &state.computers.items[0];
+                try m.add(.{ .observation = .{ .held = heldRequest(c.id, c.helper_gen) } });
+                if (c.helper_gen > 0) try m.add(.{ .observation = .{ .held = heldRequest(c.id, c.helper_gen - 1) } });
+            },
+            // The yes of each line spent, by the current helper; and one of a line not raised.
+            .yes_spent => {
+                for (state.ask_lines.constSlice()) |*l| {
+                    const helper_gen = if (laws.rowOf(&state.computers, l.computer)) |c| c.helper_gen else 1;
+                    try m.add(.{ .observation = .{ .yes_spent = .{ .computer = l.computer, .helper_gen = helper_gen, .fingerprint = l.fingerprint, .line = l.line } } });
+                }
+                if (state.computers.len > 0) {
+                    const c = &state.computers.items[0];
+                    try m.add(.{ .observation = .{ .yes_spent = .{ .computer = c.id, .helper_gen = c.helper_gen, .fingerprint = held_fingerprint, .line = state.next_ask_line } } });
+                }
+            },
+            // Each held line's request ends without going on.
+            .hold_ended => for (state.ask_lines.constSlice()) |*l| {
+                const helper_gen = if (laws.rowOf(&state.computers, l.computer)) |c| c.helper_gen else 1;
+                try m.add(.{ .observation = .{ .hold_ended = .{ .computer = l.computer, .helper_gen = helper_gen, .fingerprint = l.fingerprint, .how = .limit } } });
+            },
+            // The engine reaches each computer's current helper again, or the one before it.
+            .helper_listening => for (state.computers.constSlice()) |*c| {
+                for ([_]u32{ c.helper_gen, c.helper_gen -| 1 }) |helper_gen| {
+                    try m.add(.{ .observation = .{ .helper_listening = .{ .computer = c.id, .helper_gen = helper_gen } } });
+                }
             },
         }
     }
@@ -1238,7 +1405,7 @@ fn mayExist(state: *const State, checkpoint: u64) bool {
         switch (op.work) {
             .create_checkpoint => |*w| if (ids.raw(w.checkpoint) == checkpoint) return false,
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port => {},
+            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
         }
     }
     return true;
@@ -1266,7 +1433,7 @@ fn checkpointsFor(state: *const State, computer: *const api.ComputerRow) api.Lis
         switch (op.work) {
             .create_checkpoint => |*w| refused = ids.raw(w.checkpoint),
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port => {},
+            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
         }
     }
     if (state.failed_checkpoints.len > 0) refused = ids.raw(state.failed_checkpoints.items[0]);

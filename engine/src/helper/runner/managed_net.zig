@@ -33,6 +33,13 @@ const config = boundary.config;
 
 pub const Fd = sys.Fd;
 
+comptime {
+    // A rule the lease carries is one the boundary takes.
+    const rules = boundary.rules;
+    if (lease.rules_max > rules.rules_max or lease.rule_id_max > rules.id_max or lease.rule_method_max > rules.method_max or
+        lease.rule_path_max > rules.path_max or lease.rule_reason_max > rules.reason_max) @compileError("the lease's rules exceed the boundary's bounds");
+}
+
 /// Where a secret's placeholder is swapped for its value: the places the providers' own
 /// programs put a key.
 pub const secret_places = [_][]const u8{ "authorization:Bearer", "header:x-api-key", "header:x-goog-api-key", "header:api-key", "basic-password", "query:key" };
@@ -114,6 +121,9 @@ pub const Net = struct {
     authority_pem: ?[]u8 = null,
     ca: CaServer = undefined,
     ca_running: bool = false,
+    /// Where held requests, spent yeses and ended holds are told to the engine; none until the
+    /// runner listens.
+    hold_events: ?relay.Shared.HoldEvents = null,
     /// The boundary's own count of configurations: only grows.
     epoch: u64 = 0,
     /// The policy in force at the boundary: the helper's, or a newer one whose apply timed out
@@ -166,7 +176,7 @@ pub const Net = struct {
         const subs = n.subscriptionViews(&sub_buf);
         const cfg = configOf(n.gpa, &n.computer_text, n.roots, n.epoch, policy, secrets, subs) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.BadConfig, error.BadPlace, error.BadAddress => return error.BoundaryFailed,
+            error.BadConfig, error.BadPlace, error.BadAddress, error.BadRule => return error.BoundaryFailed,
         };
         var seed: [32]u8 = undefined;
         defer std.crypto.secureZero(u8, &seed);
@@ -176,6 +186,15 @@ pub const Net = struct {
             error.TlsSetupFailed, error.BadSecrets, error.KeyFailed, error.TooLong, error.BadHost => return error.BoundaryFailed,
         };
         const shared = n.shared orelse return error.BoundaryFailed;
+        // Your answers and the yeses spent live beside the disk: no checkpoint holds them and no
+        // fork inherits them (`held-requests-and-asks`).
+        var dir_z: sys.PathBuf = undefined;
+        const dz = sys.pathZ(&dir_z, "{s}", .{dir}) catch return error.BadPath;
+        // Told before the log is read, so nothing the log brings back goes untold.
+        shared.hold_events = n.hold_events;
+        shared.useHoldLog(dz) catch |err| switch (err) {
+            error.Full, error.LogFailed => return error.BoundaryFailed,
+        };
         try n.publishAuthority(dir, shared.authority.cert);
         n.decoders = adapters.decoders_adapter.Adapter.init(n.gpa);
         shared.decoders = n.decoders.decoders();
@@ -311,7 +330,7 @@ pub const Net = struct {
         const subs = n.subscriptionViews(&sub_buf);
         const cfg = configOf(n.gpa, &n.computer_text, n.roots, n.epoch, policy, secrets, subs) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.BadConfig, error.BadPlace, error.BadAddress => return error.Refused,
+            error.BadConfig, error.BadPlace, error.BadAddress, error.BadRule => return error.Refused,
         };
         const wanted = policy.*;
         shared.policies.apply(cfg, apply_timeout_ms) catch |err| switch (err) {
@@ -406,8 +425,37 @@ pub const Net = struct {
         return sup.pid != null;
     }
 
+    /// Takes your answer to an ask line: written durably before it returns, then applied.
+    pub fn answer(n: *Net, a: *const daemon.control.Answer) error{ Refused, Failed }!void {
+        const shared = n.shared orelse return error.Refused;
+        const key = a.key() orelse return error.Refused;
+        const given: boundary.hold.Given = .{ .key = key, .gen = a.line, .version = a.rule_version, .answer = switch (a.answer) {
+            .allow_once => .once,
+            .allow_and_add => .add,
+            .deny => .deny,
+            .always_deny => .always,
+        } };
+        _ = shared.holds.answer(given) catch |err| switch (err) {
+            error.Full, error.LogFailed => return error.Failed,
+        };
+    }
+
+    /// Tells the engine again of every request held now: it reconnected, and its asks are
+    /// raised again from them.
+    pub fn askAgain(n: *Net) void {
+        const shared = n.shared orelse return;
+        shared.holds.reraise();
+    }
+
+    /// Ends every held request: the computer is paused or stopping. Their lines stay open.
+    pub fn endHolds(n: *Net) void {
+        const shared = n.shared orelse return;
+        shared.holds.endAll();
+    }
+
     /// Stops gvproxy, the hand-off socket, the resolver and the boundary, and frees them.
     pub fn stop(n: *Net) void {
+        n.endHolds();
         if (n.ca_running) n.ca.stop();
         n.ca_running = false;
         if (n.authority_pem) |p| n.gpa.free(p);
@@ -668,6 +716,7 @@ fn freeShared(gpa: std.mem.Allocator, s: *relay.Shared) void {
     s.policies.deinit();
     s.authority.deinit(gpa);
     s.deinitLeaves();
+    s.deinitHolds();
     boundary.tls.stls_ctx_free(s.server_ctx);
     boundary.tls.stls_ctx_free(s.client_ctx);
     gpa.destroy(s);
@@ -766,6 +815,34 @@ fn writeConfig(o: *Out, computer: []const u8, roots: []const u8, epoch: u64, pol
         .limited, .open => o.hosts(&policy.read_hosts),
         .closed => o.put("[]"),
     }
+    // The rules and the version they are issued at: the engine's policy epoch, not the
+    // boundary's own count (`allow-hold-or-deny`).
+    o.put(",\"rule_version\":");
+    o.number(policy.epoch);
+    o.put(",\"ask_unlisted\":");
+    o.put(if (policy.ask_unlisted) "true" else "false");
+    o.put(",\"rules\":[");
+    for (policy.rules.slice(), 0..) |*r, i| {
+        if (i > 0) o.put(",");
+        o.put("{\"id\":");
+        o.str(r.id());
+        o.put(",\"action\":");
+        o.str(@tagName(r.action));
+        o.put(",\"host\":");
+        o.str(r.host());
+        if (r.method().len > 0) {
+            o.put(",\"method\":");
+            o.str(r.method());
+        }
+        if (r.path().len > 0) {
+            o.put(",\"path_prefix\":");
+            o.str(r.path());
+        }
+        o.put(",\"reason\":");
+        o.str(r.reason());
+        o.put("}");
+    }
+    o.put("]");
     o.put(",\"roots\":");
     o.str(roots);
     o.put(",\"subscriptions\":[");
@@ -864,6 +941,24 @@ test "a configuration holds the policy, its read hosts, subscriptions and each s
     var cfg3 = try configOf(testing.allocator, "00000000000000aa", "/r", 11, &closed, &.{}, &.{});
     defer cfg3.deinit();
     try testing.expectEqual(@as(usize, 0), cfg3.read.len);
+}
+
+test "a policy's rules and its asking on unlisted hosts reach the boundary, at the engine's rule version" {
+    var p: lease.Policy = .{ .epoch = 7, .mode = .limited, .ask_unlisted = true };
+    try p.hosts.add("api.example.com");
+    try p.rules.add(try lease.Rule.init(.hold, "charges", "api.example.com", "POST", "/v1/charges", "money moves"));
+    try p.rules.add(try lease.Rule.init(.deny, "no-ads", "ads.example", "", "", ""));
+    var cfg = try configOf(testing.allocator, "00000000000000aa", "/etc/ssl/cert.pem", 21, &p, &.{}, &.{});
+    defer cfg.deinit();
+    // The boundary's own count names the configuration; the engine's epoch names the rules.
+    try testing.expectEqual(@as(u64, 21), cfg.epoch);
+    try testing.expectEqual(@as(u64, 7), cfg.rule_version);
+    try testing.expect(cfg.ask_unlisted);
+    try testing.expectEqual(@as(usize, 2), cfg.rules.len);
+    try testing.expectEqualStrings("/v1/charges", cfg.rules[0].path_prefix orelse "");
+    try testing.expectEqualStrings("POST", cfg.rules[0].method orelse "");
+    try testing.expect(cfg.rules[1].method == null and cfg.rules[1].path_prefix == null);
+    try testing.expectEqual(boundary.rules.Action.deny, cfg.rules[1].action);
 }
 
 test "the authority's seed is made once and read back on every later start" {

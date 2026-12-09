@@ -565,6 +565,7 @@ struct QuitPolicyTests {
                 "id": id, "name": name, "state": state, "network_mode": "closed",
                 "last_checkpoint": NSNull(), "parent_computer": NSNull(),
                 "parent_checkpoint": NSNull(), "op": NSNull(), "hosts": [] as [String], "read_hosts": [] as [String],
+                "ask_unlisted": false, "ask_revision": UInt64(0),
             ]
         }
         let ops: [[String: Any]] = (0..<opsCount).map { i in
@@ -575,9 +576,10 @@ struct QuitPolicyTests {
             ]
         }
         return Wire.decode(RavineProjection.self, [
-            "v": 4, "history": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "seq": UInt64(1),
+            "v": 5, "history": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "seq": UInt64(1),
             "computers": rows, "secrets": [] as [Any], "attachments": [] as [Any],
             "links": [] as [Any], "ports": [] as [Any], "operations": ops,
+            "rules": [] as [Any], "ask_lines": [] as [Any],
         ] as [String: Any])
     }
 

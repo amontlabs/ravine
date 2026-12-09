@@ -112,6 +112,10 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .engine_stop => stopEngine(s, p),
         .secrets_add => secretsAdd(s, p),
         .secrets_attach => secretsAttach(s, p),
+        .network_add_rule => networkAddRule(s, p),
+        .network_ask_unlisted => networkAskUnlisted(s, p),
+        .network_answer_ask => networkAnswerAsk(s, p),
+        .network_dismiss_ask => networkDismissAsk(s, p),
         .record_query => recordQuery(s, p),
         .record_opinions => recordOpinions(s, p),
         .receipts_get => receiptsGet(s, p),
@@ -132,6 +136,9 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .network_read_host,
         .network_unread_host,
         .network_list_hosts,
+        .network_remove_rule,
+        .network_list_rules,
+        .network_list_asks,
         .secrets_list,
         .secrets_detach,
         .secrets_delete,
@@ -431,6 +438,75 @@ fn mutate(s: *Session, comptime action: Action, c: *const api.MutationCall) RunE
 // ---------------------------------------------------------------------------------------------
 // Calls written by hand
 // ---------------------------------------------------------------------------------------------
+
+/// A rule, whose fields the call carries inside the rule rather than beside the computer.
+fn networkAddRule(s: *Session, p: *const Parsed) RunError!?Failure {
+    const action: Action = .network_add_rule;
+    const rule = ruleOf(p) catch |err| switch (err) {
+        error.TooLong => return notTaken(action, .invalid_input),
+    };
+    const c: api.MutationCall = .{ .network = .{ .add_rule = .{ .computer = @fromBackingInt(p.number(action, "computer")), .rule = rule } } };
+    return mutate(s, action, &c);
+}
+
+fn ruleOf(p: *const Parsed) error{TooLong}!api.Rule {
+    const action: Action = .network_add_rule;
+    return .{
+        .id = try api.RuleId.init(p.text(action, "id")),
+        .action = p.choice(action, "action", api.RuleAction),
+        .host = try api.Host.init(p.text(action, "host")),
+        .method = try api.RuleMethod.init(p.optText(action, "method") orelse ""),
+        .path = try api.RulePath.init(p.optText(action, "path") orelse ""),
+        .reason = try api.RuleReason.init(p.optText(action, "reason") orelse ""),
+    };
+}
+
+/// Asking on unlisted hosts, turned on or off by a word.
+fn networkAskUnlisted(s: *Session, p: *const Parsed) RunError!?Failure {
+    const action: Action = .network_ask_unlisted;
+    const on = switch (p.choice(action, "state", enum { on, off })) {
+        .on => true,
+        .off => false,
+    };
+    const c: api.MutationCall = .{ .network = .{ .ask_unlisted = .{ .computer = @fromBackingInt(p.number(action, "computer")), .on = on } } };
+    return mutate(s, action, &c);
+}
+
+/// An answer to a line of an ask, whose fingerprint is given as the hex digits list-asks prints.
+fn networkAnswerAsk(s: *Session, p: *const Parsed) RunError!?Failure {
+    const action: Action = .network_answer_ask;
+    var fingerprint: [32]u8 = undefined;
+    const hex = p.text(action, "fingerprint");
+    if (hex.len != 64) return notTaken(action, .invalid_input);
+    _ = std.fmt.hexToBytes(&fingerprint, hex) catch |err| switch (err) {
+        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return notTaken(action, .invalid_input),
+    };
+    const c: api.MutationCall = .{ .network = .{ .answer_ask = .{
+        .computer = @fromBackingInt(p.number(action, "computer")),
+        .fingerprint = fingerprint,
+        .line = @intCast(p.number(action, "line")),
+        .action = p.choice(action, "action", api.AskAction),
+        .revision = p.number(action, "revision"),
+    } } };
+    return mutate(s, action, &c);
+}
+
+/// A line of an ask set aside, its fingerprint given as the hex digits list-asks prints.
+fn networkDismissAsk(s: *Session, p: *const Parsed) RunError!?Failure {
+    const action: Action = .network_dismiss_ask;
+    var fingerprint: [32]u8 = undefined;
+    const hex = p.text(action, "fingerprint");
+    if (hex.len != 64) return notTaken(action, .invalid_input);
+    _ = std.fmt.hexToBytes(&fingerprint, hex) catch |err| switch (err) {
+        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return notTaken(action, .invalid_input),
+    };
+    const c: api.MutationCall = .{ .network = .{ .dismiss_ask = .{
+        .computer = @fromBackingInt(p.number(action, "computer")),
+        .fingerprint = fingerprint,
+        .line = @intCast(p.number(action, "line")),
+    } } };
+    return mutate(s, action, &c);
+}
 
 /// The whole state, which comes in several messages.
 fn snapshot(s: *Session) RunError!?Failure {
@@ -827,6 +903,7 @@ fn attachTaken(view: *const Projection, a: *const api.Attach) bool {
         .attach_secret => attaches += 1,
         .setup, .start, .stop, .pause, .@"resume", .drop, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
         .detach_secret, .delete_secret, .create_checkpoint, .restore_checkpoint, .fork, .open_link, .open_port, .close_port => {},
+        .change_rules, .answer_ask => {},
     };
     // Attachments under way count against the table, as the engine counts them.
     if (view.attachments.len + attaches >= engine.core.limits.secret_attachments) return false;
@@ -835,7 +912,7 @@ fn attachTaken(view: *const Projection, a: *const api.Attach) bool {
         .attach_secret, .detach_secret => if (op.computer) |on| if (on == a.computer) return false,
         .delete_secret => return false,
         .setup, .start, .stop, .pause, .@"resume", .drop, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
-        .create_checkpoint, .restore_checkpoint, .fork, .open_link, .open_port, .close_port => {},
+        .create_checkpoint, .restore_checkpoint, .fork, .open_link, .open_port, .close_port, .change_rules, .answer_ask => {},
     };
     for (view.attachments.constSlice()) |*row| {
         if (row.computer == a.computer and (row.secret == a.secret or row.env_var.eql(&a.env_var))) return false;
@@ -860,7 +937,7 @@ fn inForce(s: *Session, f: *Follower, comptime change: enum { allow, read }, com
             break :blk switch (a.*) {
                 .unchanged => return null,
                 .op => |op| op,
-                .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port => return error.ProtocolViolation,
+                .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed => return error.ProtocolViolation,
             };
         },
     };
@@ -901,6 +978,7 @@ fn endOf(event: *const api.Event) ?api.OperationFinished {
         .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => null,
         .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => null,
         .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .computer_epochs => null,
+        .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => null,
     };
 }
 

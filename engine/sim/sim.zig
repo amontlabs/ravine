@@ -214,7 +214,7 @@ fn printViolation(what: []const u8, seed: u64, v: world.Violation) void {
 /// The seeds and steps of the fixed run: enough for every bucket the gate tracks under both
 /// `prod` and `tiny` limits.
 const fixed_seeds = 12;
-const fixed_steps = 12000;
+const fixed_steps = 14000;
 
 test "fixed seeds: every law holds, and every bucket the gate tracks is met" {
     var sim = try Sim(.none).init(testing.allocator, .{});
@@ -262,7 +262,7 @@ test "fixed seeds: every law holds, and every bucket the gate tracks is met" {
     const ended_read = total.laws.get(.operation_ends_as_its_work_says);
     try testing.expect(ended_read >= ended and ended_read < ended + total.steps / 50);
     // Only the reads the core's tables answer were made, and each of them was.
-    try testing.expectEqual(@as(usize, 7), total.reads.len);
+    try testing.expectEqual(@as(usize, 9), total.reads.len);
     var reads_made: u64 = 0;
     for (total.reads) |made| reads_made += made;
     try testing.expectEqual(reads_made, total.laws.get(.read_agrees_with_state));
@@ -290,7 +290,9 @@ test "options without a caller or a step are refused" {
     try testing.expect(try sim.run(3, 2500) == null);
 }
 
-/// Runs seeds until one breaks a law, which must be the one `fault` is planted for.
+/// Runs seeds until one breaks the law `fault` is planted for. A seed that breaks another law
+/// first is passed over only when the same seed without the fault holds every law: the fault
+/// broke that law too, and the next seed is tried.
 fn catches(comptime core_fault: core.Planted, fault: laws.Planted) !void {
     const plant: ?laws.Planted = switch (laws.plantedIn(fault)) {
         .loop => fault,
@@ -299,14 +301,20 @@ fn catches(comptime core_fault: core.Planted, fault: laws.Planted) !void {
     };
     var sim = try Sim(core_fault).init(testing.allocator, .{ .plant = plant });
     defer sim.deinit();
+    var clean = try Sim(.none).init(testing.allocator, .{});
+    defer clean.deinit();
     // Long enough for the ring to wrap under the client that follows rarely.
-    for (1..41) |seed| {
-        const v = try sim.run(seed, gen.sleepy_period + 2000) orelse continue;
+    const steps = gen.sleepy_period + 2000;
+    for (1..81) |seed| {
+        const v = try sim.run(seed, steps) orelse continue;
         if (v.law == laws.caughtBy(fault)) return;
+        if (try clean.run(seed, steps)) |without| {
+            printViolation("the same seed without the fault", seed, without);
+            return error.TestUnexpectedResult;
+        }
         printViolation(@tagName(fault), seed, v);
-        return error.TestUnexpectedResult;
     }
-    std.debug.print("planted {s}: not caught\n", .{@tagName(fault)});
+    std.debug.print("planted {s}: not caught by its law\n", .{@tagName(fault)});
     return error.TestUnexpectedResult;
 }
 

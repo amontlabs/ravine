@@ -133,6 +133,15 @@ public enum RecordLineKind: Hashable, Sendable {
     case replyRewritten
     /// A WebSocket the boundary carried, and what of it the boundary did not read.
     case websocket
+    /// A request or connection the boundary held for your answer.
+    case held
+    /// A held request that ended without going on: at Ravine's limit, by its program, by a stop,
+    /// or by a rule.
+    case holdEnded
+    /// A yes the boundary spent on the request it let through.
+    case yesSpent
+    /// A host the boundary connected to again for a request it let through.
+    case hostReconnected
     /// A host the boundary reached, as records of the first version name it.
     case network
     case other(String)
@@ -147,7 +156,8 @@ public enum RecordLineKind: Hashable, Sendable {
     /// version's `network`: facts, each shown under its own name.
     public static let boundary: [RecordLineKind] = [
         .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
-        .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket, .network,
+        .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
+        .held, .holdEnded, .yesSpent, .hostReconnected, .network,
     ]
 
     /// The kind a line names. Only a line whose source is an engine event names an engine
@@ -191,6 +201,10 @@ public enum RecordLineKind: Hashable, Sendable {
         case .reply: "reply"
         case .replyRewritten: "reply_rewritten"
         case .websocket: "websocket"
+        case .held: "held"
+        case .holdEnded: "hold_ended"
+        case .yesSpent: "yes_spent"
+        case .hostReconnected: "host_reconnected"
         case .network: "network"
         case .other(let s): s
         }

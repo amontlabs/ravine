@@ -84,7 +84,7 @@ pub const Catalog = struct {
             .fork_computer => |e| if (!c.made.contains(ids.raw(e.checkpoint))) return .{ .failed = .unknown_checkpoint },
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
             .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => {},
-            .open_link, .open_port, .close_port => {},
+            .open_link, .open_port, .close_port, .change_rules, .answer_ask => {},
         }
         return wanted;
     }
@@ -157,6 +157,7 @@ fn policyAnswered(state: *const core.State, in: *const core.input.Body) ?PolicyA
         .allow_host, .revoke_host, .read_host, .unread_host => |*w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
         .attach_secret => |*w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
         .detach_secret => |w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
+        .change_rules => |*w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
         .control => |w| switch (w.control) {
             .start => if (ok) .{ .computer = w.computer, .op = op.id, .epoch = w.policy_epoch, .whole = true, .ok = true } else null,
             .stop, .pause, .@"resume", .drop => null,
@@ -436,6 +437,9 @@ pub fn World(comptime core_fault: core.Planted) type {
         fn newHistory(w: *Self) !void {
             w.next_history += 1;
             w.state.init(ids.make(ids.HistoryId, w.next_history));
+            // Every other history shows each line of an ask at once, so answers meet lines as
+            // often as holds make them; the others gather lines for a burst.
+            if (w.next_history % 2 == 0) w.state.ask_gather_ns = 0;
             w.save_number = 0;
             try w.save();
             w.asked.clearRetainingCapacity();
@@ -648,6 +652,26 @@ pub fn World(comptime core_fault: core.Planted) type {
             if (comptime gen.isId(T)) {
                 value.* = w.idOf(T, Pick.of(value.*));
                 return;
+            }
+            // An answer, a line set aside, a yes spent or a hold ended names a line the state holds most of the
+            // time (but when the number made is a multiple of four), picked by it; an answer is then given on the ask as it is
+            // now, but for one revision in eight, which stays as made.
+            switch (T) {
+                api.AskAnswer, api.AskDismiss, input.YesSpent, input.HoldEnded => {
+                    const lines = w.state.ask_lines.constSlice();
+                    const pick: u32 = if (T == input.HoldEnded) @backingInt(value.how) else value.line;
+                    if (lines.len > 0 and pick % 4 != 0) {
+                        const l = &lines[pick % lines.len];
+                        value.computer = l.computer;
+                        value.fingerprint = l.fingerprint;
+                        if (T != input.HoldEnded) value.line = l.line;
+                        if (T == api.AskAnswer and value.revision != 7) {
+                            value.revision = if (laws.rowOf(&w.state.computers, l.computer)) |c| c.ask_revision else 0;
+                        }
+                        return;
+                    }
+                },
+                else => {},
             }
             switch (@typeInfo(T)) {
                 .void, .bool, .int, .@"enum", .array => {},
@@ -938,6 +962,14 @@ pub fn World(comptime core_fault: core.Planted) type {
                         if (live_gen == e.helper_gen) exit = .{ .computer = e.computer, .gen = e.helper_gen };
                     }
                 },
+                // A helper holds, spends a yes, ends a hold or is reached again only while it
+                // runs, in a computer that runs.
+                inline .held, .yes_spent, .hold_ended, .helper_listening => |*h| {
+                    h.computer = w.running(h.computer, h.helper_gen);
+                    h.helper_gen = w.helperGen(h.computer, h.helper_gen);
+                    if (w.isDead(h.computer, h.helper_gen)) return;
+                    if (laws.rowOf(&w.state.computers, h.computer) == null) w.cov.fault(.observation_of_nothing);
+                },
                 .port_finished => |ref| if (laws.rowOf(&w.state.ports, ref.port)) |port| {
                     switch (port.state) {
                         .opening, .closing => w.cov.fault(.port_finished_early),
@@ -981,7 +1013,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                     else => false,
                 };
                 const is_policy = switch (effect.*) {
-                    .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret => true,
+                    .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .change_rules, .answer_ask => true,
                     else => false,
                 };
                 const is_bind = switch (effect.*) {

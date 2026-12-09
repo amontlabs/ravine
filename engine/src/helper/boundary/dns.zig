@@ -23,6 +23,7 @@ const builtin = @import("builtin");
 const net = @import("net.zig");
 const egress = @import("egress.zig");
 const policy = @import("policy.zig");
+const placeholders = @import("placeholders.zig");
 const c = std.c;
 
 pub const Lookup = policy.Lookup;
@@ -76,15 +77,26 @@ pub const Upstream = struct {
     tries: u8 = 2,
     /// Ends every wait on the resolver when readable (`net.waitOr`): the server stops. -1 for none.
     cancel: net.Fd = -1,
+    /// Ends the lookup as `cancel` does: the connection it is for was cut. -1 for none.
+    cut: net.Fd = -1,
 
     /// How long one exchange may take in all: every try over UDP, then one over TCP.
     pub fn budgetMs(up: Upstream) i64 {
         return @as(i64, up.timeout_ms) * (@as(i64, up.tries) + 1);
     }
+
+    /// This resolver with each wait cut so that a lookup of a host, both its address types with
+    /// every try, ends within `ms` in all.
+    pub fn within(up: Upstream, ms: u32) Upstream {
+        var out = up;
+        const per = @divTrunc(@as(i64, ms), 2 * (@as(i64, up.tries) + 1));
+        out.timeout_ms = @intCast(@max(1, @min(per, @as(i64, up.timeout_ms))));
+        return out;
+    }
 };
 
 /// What Ravine said to one lookup, for the record.
-pub const Outcome = enum { refused, not_found, empty, forwarded, failed, malformed };
+pub const Outcome = enum { refused, not_found, empty, forwarded, failed, malformed, placeholder, denied };
 
 /// What the resolver tells whoever keeps the record.
 pub const Facts = struct {
@@ -357,6 +369,29 @@ fn local(q: *const Query, rcode: u4, out: []u8) []const u8 {
             writeU16(out, 10, 1);
         }
     }
+    return out[0..n];
+}
+
+/// How long a computer keeps a placeholder: a minute, so that a name you allowed is looked up
+/// again soon and reaches its real address.
+pub const placeholder_ttl_s: u32 = 60;
+
+/// A local answer of one address record, `ip`, to the question of `q`.
+fn localA(q: *const Query, ip: u32, out: []u8) []const u8 {
+    const head = local(q, rcode_noerror, out);
+    var n = 12 + q.question.len;
+    // The answer goes before any OPT record, which `local` wrote after the question.
+    writeU16(out, 6, 1);
+    out[n] = 0xc0;
+    out[n + 1] = 12;
+    writeU16(out, n + 2, type_a);
+    writeU16(out, n + 4, class_in);
+    std.mem.writeInt(u32, out[n + 6 ..][0..4], placeholder_ttl_s, .big);
+    writeU16(out, n + 10, 4);
+    std.mem.writeInt(u32, out[n + 12 ..][0..4], ip, .big);
+    n += 16;
+    if (q.has_opt) n += writeOpt(out[n..]);
+    _ = head;
     return out[0..n];
 }
 
@@ -713,7 +748,7 @@ fn askUdp(up: Upstream, id: u16, q: *const Query, query: []const u8, buf: []u8, 
         const try_deadline = @min(net.monotonicMs() + up.timeout_ms, deadline);
         while (true) {
             const left = leftOf(try_deadline) catch break;
-            const got = net.recvFromOr(fd, buf, left, up.cancel) catch |err| switch (err) {
+            const got = net.recvFromEither(fd, buf, left, up.cancel, up.cut) catch |err| switch (err) {
                 error.TimedOut => break,
                 error.Closed => return error.Unreachable,
             };
@@ -732,10 +767,13 @@ fn askUdp(up: Upstream, id: u16, q: *const Query, query: []const u8, buf: []u8, 
 }
 
 fn askTcp(up: Upstream, query: []const u8, buf: []u8, deadline: i64) ExchangeError![]const u8 {
+    // A lookup whose connection was cut asks nothing more.
+    if (readableNow(up.cut)) return error.Unreachable;
     var dial = up.dial;
     dial.cancel = up.cancel;
+    dial.also = up.cut;
     const fd = net.connectTcpWith(up.address, leftOf(deadline) catch return error.Unreachable, dial) catch return error.Unreachable;
-    var s: net.Stream = .{ .fd = fd, .cancel = up.cancel };
+    var s: net.Stream = .{ .fd = fd, .cancel = up.cancel, .also = up.cut };
     defer s.end(false);
     var len_buf: [2]u8 = undefined;
     std.mem.writeInt(u16, &len_buf, @intCast(query.len), .big);
@@ -746,6 +784,13 @@ fn askTcp(up: Upstream, query: []const u8, buf: []u8, deadline: i64) ExchangeErr
     if (len > buf.len) return error.Malformed;
     readFull(&s, buf[0..len], deadline) catch return error.Unreachable;
     return buf[0..len];
+}
+
+/// Whether `fd` is readable now: the wake end of a cut connection is. False for -1.
+fn readableNow(fd: net.Fd) bool {
+    if (fd < 0) return false;
+    var p = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
+    return c.poll(&p, 1, 0) > 0;
 }
 
 /// The milliseconds left until `deadline`, on the monotonic clock.
@@ -777,6 +822,8 @@ pub const Resolver = struct {
     policy: Policy,
     upstream: Upstream = .{},
     cache: *ResolvedCache,
+    /// Where a limited computer that asks on unlisted hosts gets its placeholder addresses.
+    placeholders: ?*placeholders.Placeholders = null,
     facts: ?Facts = null,
     /// The names looked up so far, by a hash, for `first-seen-host`. Cleared when nearly full: a
     /// host may then be told again, never missed.
@@ -838,9 +885,15 @@ pub const Resolver = struct {
                 r.fact(name, q.qtype, .refused);
                 return local(&q, rcode_refused, out);
             },
+            // A host a deny rule names: no such name, and the record says which rule.
+            .denied => {
+                r.fact(name, q.qtype, .denied);
+                return local(&q, rcode_nxdomain, out);
+            },
             .not_found => .not_found,
             .forward => .forward,
             .listed => .listed,
+            .placeholder => .placeholder,
         };
         if (q.qclass != class_in or q.qtype == type_axfr or q.qtype == type_ixfr) {
             r.fact(name, q.qtype, .refused);
@@ -850,11 +903,36 @@ pub const Resolver = struct {
         // in a limited computer, every name not on its lists.
         const not_listed = switch (verdict) {
             .not_found => true,
-            .refuse, .forward, .listed => false,
+            .refuse, .forward, .listed, .placeholder, .denied => false,
         };
         if (name.len == 0 or policy.namesInside(name) or isPrivateReverse(name) or not_listed) {
             r.fact(name, q.qtype, .not_found);
             return local(&q, rcode_nxdomain, out);
+        }
+        // A name not on the list, while the computer asks on unlisted hosts: a placeholder of
+        // Ravine's own, and nothing asked of any other server.
+        switch (verdict) {
+            .placeholder => {
+                // A reverse name stands for no host a program connects to by name.
+                const reverse = std.ascii.endsWithIgnoreCase(name, ".arpa");
+                const table = if (reverse) null else r.placeholders orelse null;
+                const t = table orelse {
+                    r.fact(name, q.qtype, .not_found);
+                    return local(&q, rcode_nxdomain, out);
+                };
+                if (q.qtype != type_a) {
+                    r.fact(name, q.qtype, .empty);
+                    return local(&q, rcode_noerror, out);
+                }
+                const ip = t.give(name) orelse {
+                    r.fact(name, q.qtype, .not_found);
+                    return local(&q, rcode_nxdomain, out);
+                };
+                r.firstSeen(name);
+                r.fact(name, q.qtype, .placeholder);
+                return localA(&q, ip, out);
+            },
+            .listed, .forward, .refuse, .not_found, .denied => {},
         }
         // The keys that would hide the host's name in the handshake: never given.
         if (q.qtype == type_https or q.qtype == type_svcb) {
@@ -876,7 +954,7 @@ pub const Resolver = struct {
                 writeU16(&canonical, w.len + 2, q.qclass);
                 q_mut.asked = canonical[0 .. w.len + 4];
             },
-            .forward, .refuse, .not_found => {},
+            .forward, .refuse, .not_found, .placeholder, .denied => {},
         }
         r.firstSeen(name);
         var up = r.upstream;
@@ -1556,6 +1634,81 @@ test "a limited computer's names not on its lists never leave the Mac" {
     try testing.expectEqual(@as(usize, 1), mock.count());
 }
 
+test "a limited computer that asks on unlisted hosts gets a placeholder for them, and nothing is asked of any server" {
+    var mock: MockUpstream = .{};
+    try mock.start();
+    defer mock.stop();
+    var p = try TestPolicy.init(
+        \\{"computer":"c1","mode":"limited","allow":["github.com"],"ask_unlisted":true,"roots":"r",
+        \\ "rules":[{"id":"no-ads","action":"deny","host":"ads.example"},{"id":"pay","action":"hold","host":"pay.example","method":"POST"}]}
+    );
+    defer p.deinit();
+    var cache: ResolvedCache = .{};
+    var table: placeholders.Placeholders = .{};
+    var r: Resolver = .{ .policy = p.of(), .upstream = mock.upstream(), .cache = &cache, .placeholders = &table };
+    var qbuf: [512]u8 = undefined;
+    var out: [message_max]u8 = undefined;
+    // A host on no list: a placeholder in 198.18.0.0/15, the same one asked again, and its
+    // other record types answered empty, all without a word upstream (`NoUnlistedUpstreamDns`).
+    const first = try Read.of(r.answer(testQuery(20, "new.example", type_a, true, &qbuf), false, &out).?);
+    try testing.expectEqual(rcode_noerror, first.rcode);
+    try testing.expectEqual(@as(u16, 1), first.an);
+    try testing.expectEqual(@as(u16, 1), first.ar);
+    const ph: net.Address = .{ .ip = first.addresses[0].ip, .port = 443 };
+    try testing.expect(placeholders.isPlaceholder(ph));
+    try testing.expect(table.standsFor(ph, "new.example"));
+    try testing.expect(!table.standsFor(ph, "other.example"));
+    const again = try Read.of(r.answer(testQuery(21, "NEW.example", type_a, false, &qbuf), false, &out).?);
+    try testing.expectEqual(first.addresses[0].ip, again.addresses[0].ip);
+    for ([_]u16{ type_aaaa, type_https, 16 }) |qtype| {
+        const a = try Read.of(r.answer(testQuery(22, "new.example", qtype, false, &qbuf), false, &out).?);
+        try testing.expectEqual(rcode_noerror, a.rcode);
+        try testing.expectEqual(@as(u16, 0), a.an);
+    }
+    // A host a narrow rule holds is not listed by it: a placeholder too.
+    const held = try Read.of(r.answer(testQuery(23, "pay.example", type_a, false, &qbuf), false, &out).?);
+    try testing.expect(placeholders.isPlaceholder(.{ .ip = held.addresses[0].ip, .port = 443 }));
+    // A host you always deny is no such name, here, and never asked (`AlwaysDenyNoUpstream`);
+    // names inside and reverse names get no placeholder.
+    for ([_][]const u8{ "ads.example", "ADS.example", "printer.local", "8.8.8.8.in-addr.arpa" }) |name| {
+        const a = try Read.of(r.answer(testQuery(24, name, type_a, false, &qbuf), false, &out).?);
+        try testing.expectEqual(rcode_nxdomain, a.rcode);
+    }
+    try testing.expectEqual(@as(usize, 0), mock.count());
+    // A listed host is asked as before.
+    _ = try Read.of(r.answer(testQuery(25, "github.com", type_a, false, &qbuf), false, &out).?);
+    try testing.expectEqual(@as(usize, 1), mock.count());
+}
+
+test "a computer that does not ask on unlisted hosts, or always denies one, gets no placeholder" {
+    var mock: MockUpstream = .{};
+    try mock.start();
+    defer mock.stop();
+    var p = try TestPolicy.init(
+        \\{"computer":"c1","mode":"open","roots":"r","rules":[{"id":"no-ads","action":"deny","host":"ads.example"}]}
+    );
+    defer p.deinit();
+    var cache: ResolvedCache = .{};
+    var table: placeholders.Placeholders = .{};
+    var r: Resolver = .{ .policy = p.of(), .upstream = mock.upstream(), .cache = &cache, .placeholders = &table };
+    var qbuf: [512]u8 = undefined;
+    var out: [message_max]u8 = undefined;
+    const denied = try Read.of(r.answer(testQuery(30, "ads.example", type_a, false, &qbuf), false, &out).?);
+    try testing.expectEqual(rcode_nxdomain, denied.rcode);
+    try testing.expectEqual(@as(usize, 0), mock.count());
+    _ = try Read.of(r.answer(testQuery(31, "new.example", type_a, false, &qbuf), false, &out).?);
+    try testing.expectEqual(@as(usize, 1), mock.count());
+
+    var limited = try TestPolicy.init(
+        \\{"computer":"c1","mode":"limited","allow":["github.com"],"roots":"r"}
+    );
+    defer limited.deinit();
+    r.policy = limited.of();
+    const not_asked = try Read.of(r.answer(testQuery(32, "new.example", type_a, false, &qbuf), false, &out).?);
+    try testing.expectEqual(rcode_nxdomain, not_asked.rcode);
+    try testing.expectEqual(@as(usize, 1), mock.count());
+}
+
 test "an open computer's public names are asked, names inside and private reverse lookups are not" {
     var mock: MockUpstream = .{};
     try mock.start();
@@ -2071,4 +2224,45 @@ test "binding a loopback pair gets matching UDP and TCP sockets on one port whil
     try testing.expect(pair.port != 0);
     try testing.expectEqual(pair.port, net.boundPort(pair.tcp));
     try testing.expectEqual(pair.port, net.boundPort(pair.udp));
+}
+
+test "a lookup a hold let go waits upstream no longer than Ravine's limit, however slow the resolver" {
+    // A resolver that never answers.
+    const silent = try net.listenUdp(net.Address.loopback(0));
+    defer net.close(silent);
+    const up: Upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 200, .tries = 2 };
+    // Each try waits its own time: both address types take longer than the limit below.
+    var start = net.monotonicMs();
+    try testing.expect(resolveHost(up, "slow.example.com", 443) == .no_answer);
+    try testing.expect(net.monotonicMs() - start >= 700);
+    // Within the limit, the same lookup ends in time.
+    start = net.monotonicMs();
+    try testing.expect(resolveHost(up.within(150), "slow.example.com", 443) == .no_answer);
+    try testing.expect(net.monotonicMs() - start < 400);
+}
+
+test "a lookup over TCP ends as soon as its connection is cut, however long the resolver says nothing" {
+    // A resolver that takes the connection and never answers.
+    const silent = try net.listenTcp(net.Address.loopback(0));
+    defer net.close(silent);
+    var pair: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    defer net.close(pair[0]);
+    const up: Upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 5000, .tries = 1, .cut = pair[0] };
+    var qbuf: [512]u8 = undefined;
+    const q = parseQuery(testQuery(31, "github.com", type_a, false, &qbuf)).?;
+    // The connection the lookup is for is cut while it waits.
+    const Cutter = struct {
+        fn run(fd: c_int) void {
+            var ts: c.timespec = .{ .sec = 0, .nsec = 150_000_000 };
+            _ = c.nanosleep(&ts, null);
+            net.close(fd);
+        }
+    };
+    const t0 = net.monotonicMs();
+    const t = try std.Thread.spawn(.{}, Cutter.run, .{pair[1]});
+    defer t.join();
+    var out: [message_max]u8 = undefined;
+    try testing.expectError(error.Unreachable, exchange(up, &q, true, &out));
+    try testing.expect(net.monotonicMs() - t0 < 2000);
 }
