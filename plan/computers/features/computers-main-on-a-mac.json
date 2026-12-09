@@ -4,7 +4,7 @@
   "needs": [
     "computers-are-peers",
     "main-on-macos-first",
-    "device-not-shared",
+    "device-not-shared-v2",
     "files-through-a-channel",
     "computer-image",
     "first-run-time-macos",
@@ -12,7 +12,7 @@
     "one-kind-of-computer",
     "neutral-core",
     "macos-vm-driver",
-    "network-stack-v2",
+    "network-stack-v3",
     "open-limited-or-closed",
     "engine-program-and-clients",
     "engine-matches-wanted",

@@ -16,7 +16,7 @@
     "linux-vm-engine",
     "work-on-top-of-libkrun",
     "libkrun-patches",
-    "network-stack-v2",
+    "network-stack-v3",
     "made-from-a-recipe",
     "storage-between-computers",
     "engine-patch-review"
