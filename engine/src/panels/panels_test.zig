@@ -428,7 +428,7 @@ test "a connection that ends unknown gives its calls their host and pushes out n
     try testing.expect(std.mem.indexOf(u8, got, "\"counted\":2,") != null);
 }
 
-test "count_where counts every fact of a call that holds the value, not only its last" {
+test "count_where counts a call any of whose tool lines holds the value, once" {
     var r: Record = .{};
     defer r.deinit();
     // One call declares three tools, two the provider runs, and calls two of them.
@@ -451,7 +451,40 @@ test "count_where counts every fact of a call that holds the value, not only its
         \\ {"kind":"table","group_by":"model_answered","columns":[{"id":"m","label":"M","value":{"op":"key"}},
         \\  {"id":"p","label":"P","value":{"op":"count_where","field":"tool_call.name","eq":"web_fetch"}}]}]}
     , r.text.items,
-        \\{"id":"p","title":"T","where":"traffic","rows":"calls","read":9,"skipped":0,"counted":2,"calls_split":0,"widgets":[{"kind":"summary","items":[{"label":"Provider tools declared","value":2},{"label":"Provider calls","value":2},{"label":"Anthropic calls","value":2},{"label":"Model calls","value":2}]},{"kind":"table","columns":[{"id":"m","label":"M"},{"id":"p","label":"P"}],"rows":[["claude-fable-5-2",1]],"groups":1,"truncated":false}]}
+        \\{"id":"p","title":"T","where":"traffic","rows":"calls","read":9,"skipped":0,"counted":2,"calls_split":0,"widgets":[{"kind":"summary","items":[{"label":"Provider tools declared","value":1},{"label":"Provider calls","value":1},{"label":"Anthropic calls","value":2},{"label":"Model calls","value":2}]},{"kind":"table","columns":[{"id":"m","label":"M"},{"id":"p","label":"P"}],"rows":[["claude-fable-5-2",1]],"groups":1,"truncated":false}]}
+    );
+}
+
+test "a call that declares one tool twice counts once, and a field written twice counts by its last value" {
+    var r: Record = .{};
+    defer r.deinit();
+    try r.fact("c1", 1, 1, "request", "tool_declared index=0 runs=provider kind=googleSearch name=");
+    try r.fact("c1", 1, 1, "request", "tool_declared index=1 runs=provider kind=googleSearch name=");
+    try r.fact("c1", 1, 1, "reply", "model_answered=gemini-a");
+    try r.fact("c1", 1, 1, "reply", "model_answered=gemini-b");
+    try expectShows(
+        \\{"id":"p","title":"T","where":"traffic","widgets":[{"kind":"summary","items":[
+        \\ {"label":"Search","value":{"op":"count_where","field":"tool_declared.kind","eq":"googleSearch"}},
+        \\ {"label":"A","value":{"op":"count_where","field":"model_answered","eq":"gemini-a"}},
+        \\ {"label":"B","value":{"op":"count_where","field":"model_answered","eq":"gemini-b"}}]}]}
+    , r.text.items,
+        \\{"id":"p","title":"T","where":"traffic","rows":"calls","read":4,"skipped":0,"counted":1,"calls_split":0,"widgets":[{"kind":"summary","items":[{"label":"Search","value":1},{"label":"A","value":0},{"label":"B","value":1}]}]}
+    );
+}
+
+test "count_where with starts counts the values that begin with it" {
+    var r: Record = .{};
+    defer r.deinit();
+    // A tool of the program named like the provider's, and the provider's under another name.
+    try r.fact("c1", 1, 1, "request", "tool_declared index=0 runs=program kind=custom name=web_search");
+    try r.fact("c1", 2, 1, "request", "tool_declared index=0 runs=provider kind=web_search_20260209 name=search");
+    try r.fact("c1", 3, 1, "request", "model_asked=web_search_x");
+    try expectShows(
+        \\{"id":"p","title":"T","where":"traffic","widgets":[{"kind":"summary","items":[
+        \\ {"label":"Search","value":{"op":"count_where","field":"tool_declared.kind","starts":"web_search_"}},
+        \\ {"label":"Named","value":{"op":"count_where","field":"tool_declared.name","eq":"web_search"}}]}]}
+    , r.text.items,
+        \\{"id":"p","title":"T","where":"traffic","rows":"calls","read":3,"skipped":0,"counted":3,"calls_split":0,"widgets":[{"kind":"summary","items":[{"label":"Search","value":1},{"label":"Named","value":1}]}]}
     );
 }
 
@@ -499,6 +532,18 @@ test "a request line with no fact after it is no call, and a model line may name
     try testing.expect(std.mem.indexOf(u8, got, "{\"label\":\"In\",\"value\":7}") != null);
 }
 
+test "a format is any name a reading map may take" {
+    var r: Record = .{};
+    defer r.deinit();
+    try r.requestLine("c1", 1, 1, "/v2/chat", "Open_AI.chat:v1-2", "api.example.com");
+    try r.fact("c1", 1, 1, "reply", "tokens.output=5");
+    const got = try show(
+        \\{"id":"p","title":"T","where":"traffic","from":{"format":"Open_AI.chat:v1-2"},"widgets":[{"kind":"summary","items":[{"label":"Calls","value":{"op":"count"}}]}]}
+    , r.text.items);
+    defer gpa.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "\"counted\":1,") != null);
+}
+
 test "every spec that breaks a rule or a limit is refused with the rule's name" {
     const w = "\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"N\",\"value\":{\"op\":\"count\"}}]}]";
     const Case = struct { []const u8, spec.Error };
@@ -521,11 +566,14 @@ test "every spec that breaks a rule or a limit is refused with the rule's name" 
         .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":true}," ++ w ++ "}", error.BadFormat },
         .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":[\"gemini\"]}," ++ w ++ "}", error.BadFormat },
         .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":\"\"}," ++ w ++ "}", error.BadFormat },
-        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":\"Anthropic-Messages\"}," ++ w ++ "}", error.BadFormat },
-        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":\"openai--chat\"}," ++ w ++ "}", error.BadFormat },
-        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":\"-gemini\"}," ++ w ++ "}", error.BadFormat },
         .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":\"gemini \"}," ++ w ++ "}", error.BadFormat },
-        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":\"anthropic_messages\"}," ++ w ++ "}", error.BadFormat },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":\"open/ai\"}," ++ w ++ "}", error.BadFormat },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":\"gem!ini\"}," ++ w ++ "}", error.BadFormat },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}," ++ w ++ "}", error.BadFormat },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"N\",\"value\":{\"op\":\"count_where\",\"field\":\"x\"}}]}]}", error.BadMatch },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"N\",\"value\":{\"op\":\"count_where\",\"field\":\"x\",\"eq\":\"a\",\"starts\":\"a\"}}]}]}", error.BadMatch },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"N\",\"value\":{\"op\":\"count_where\",\"field\":\"x\",\"starts\":7}}]}]}", error.BadMatch },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"N\",\"value\":{\"op\":\"count_where\",\"field\":\"x\",\"starts\":\"\"}}]}]}", error.BadMatch },
         .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"a\":1,\"b\":1,\"c\":1,\"d\":1,\"e\":1,\"f\":1,\"g\":1,\"h\":1,\"i\":1}," ++ w ++ "}", error.TooManyFilters },
         .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[]}", error.BadWidgetCount },
         .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"chart\"}]}", error.BadKind },

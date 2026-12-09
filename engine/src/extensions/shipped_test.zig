@@ -98,8 +98,9 @@ test "every shipped reading map compiles, verifies, and is the one text the deco
 }
 
 /// The record's lines of what a reading map read, as `helper/runner/managed_record.zig` writes
-/// them: a fact about a tool is a `tool_call` line, any other a `model_call` line, and the
-/// program's account is no line of the call.
+/// them (`boundaryLine`): a fact about a tool (`tool_call`, `tool_use`, `tool_input`,
+/// `tool_result`) is a `tool_call` line, any other a `model_call` line, and the program's account
+/// is no line of the call.
 const Lines = struct {
     out: std.ArrayList(u8) = .empty,
     id: u64,
@@ -117,7 +118,9 @@ const Lines = struct {
     pub fn account(_: *Lines, _: facts.Account) void {}
 
     fn write(l: *Lines, text: []const u8) !void {
-        const tool = std.mem.startsWith(u8, text, "tool_call") or std.mem.startsWith(u8, text, "tool_use");
+        const tool = for ([_][]const u8{ "tool_call", "tool_use", "tool_input", "tool_result" }) |prefix| {
+            if (std.mem.startsWith(u8, text, prefix)) break true;
+        } else false;
         var w: std.Io.Writer.Allocating = .fromArrayList(gpa, &l.out);
         defer l.out = w.toArrayList();
         var jw: std.json.Stringify = .{ .writer = &w.writer };
@@ -153,8 +156,10 @@ const Lines = struct {
 };
 
 /// One call of each format, as a program and its provider write it: the tools each provider runs
-/// for search and for reading pages, turned on, and a reply with its counts.
-const Sample = struct { format: []const u8, host: []const u8, request: []const u8, reply: []const u8 };
+/// for search and for reading pages, turned on, and a reply with its counts. Then calls that
+/// look like those and are not, or are under another name: a tool of the program named like
+/// Anthropic's, OpenAI's dated kinds, a search model, and one Google tool turned on twice.
+const Sample = struct { format: []const u8, host: []const u8, request: []const u8, reply: []const u8 = "" };
 const samples = [_]Sample{
     .{
         .format = "anthropic-messages",
@@ -196,7 +201,42 @@ const samples = [_]Sample{
         \\{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"bash","args":{}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20,"totalTokenCount":125,"cachedContentTokenCount":40,"thoughtsTokenCount":5},"modelVersion":"gemini-3-pro","responseId":"r1"}
         ,
     },
+    .{
+        .format = "anthropic-messages",
+        .host = "api.anthropic.com",
+        .request =
+        \\{"model":"claude-fable-5-2","max_tokens":1024,"tools":[{"name":"web_search","input_schema":{"type":"object"}}],"messages":[]}
+        ,
+    },
+    .{
+        .format = "openai-responses",
+        .host = "api.openai.com",
+        .request =
+        \\{"model":"gpt-6","tools":[{"type":"web_search_2025_08_26"},{"type":"web_search_preview_2025_03_11"}],"input":"hi"}
+        ,
+    },
+    .{
+        .format = "openai-chat",
+        .host = "api.openai.com",
+        .request =
+        \\{"model":"gpt-4o-search-preview","messages":[],"web_search_options":{}}
+        ,
+    },
+    .{
+        .format = "gemini",
+        .host = "generativelanguage.googleapis.com",
+        .request =
+        \\{"contents":[],"tools":[{"googleSearch":{}},{"googleSearch":{}}]}
+        ,
+    },
 };
+
+/// How many sample calls are of `format`.
+fn callsOf(format: []const u8) i64 {
+    var n: i64 = 0;
+    for (samples) |sample| n += @intFromBool(std.mem.eql(u8, sample.format, format));
+    return n;
+}
 
 /// The value of item `item` of the widget `widget` of a panel's output.
 fn itemOf(out: std.json.Value, widget: []const u8, item: []const u8) ?std.json.Value {
@@ -214,7 +254,7 @@ fn itemOf(out: std.json.Value, widget: []const u8, item: []const u8) ?std.json.V
 /// the widget, the item and its value.
 const Want = struct { panel: []const u8, widget: []const u8, item: []const u8, value: i64 };
 const wants = [_]Want{
-    .{ .panel = "anthropic-traffic", .widget = "totals", .item = "calls", .value = 1 },
+    .{ .panel = "anthropic-traffic", .widget = "totals", .item = "calls", .value = 2 },
     .{ .panel = "anthropic-traffic", .widget = "totals", .item = "input", .value = 1200 },
     .{ .panel = "anthropic-traffic", .widget = "totals", .item = "cache-read", .value = 800 },
     .{ .panel = "anthropic-traffic", .widget = "totals", .item = "cache-write", .value = 64 },
@@ -224,26 +264,27 @@ const wants = [_]Want{
     .{ .panel = "anthropic-traffic", .widget = "tools", .item = "provider-calls", .value = 1 },
     .{ .panel = "anthropic-traffic", .widget = "tools", .item = "program-calls", .value = 1 },
     .{ .panel = "anthropic-traffic", .widget = "tools", .item = "unknown-tools", .value = 0 },
-    .{ .panel = "openai-responses-traffic", .widget = "totals", .item = "calls", .value = 1 },
+    .{ .panel = "openai-responses-traffic", .widget = "totals", .item = "calls", .value = 2 },
     .{ .panel = "openai-responses-traffic", .widget = "totals", .item = "input", .value = 100 },
     .{ .panel = "openai-responses-traffic", .widget = "totals", .item = "cache-read", .value = 40 },
     .{ .panel = "openai-responses-traffic", .widget = "totals", .item = "output", .value = 20 },
     .{ .panel = "openai-responses-traffic", .widget = "totals", .item = "reasoning", .value = 5 },
-    .{ .panel = "openai-responses-traffic", .widget = "tools", .item = "web-search", .value = 1 },
-    .{ .panel = "openai-responses-traffic", .widget = "tools", .item = "web-search-preview", .value = 1 },
+    .{ .panel = "openai-responses-traffic", .widget = "tools", .item = "web-search", .value = 2 },
+    .{ .panel = "openai-responses-traffic", .widget = "tools", .item = "web-search-preview", .value = 2 },
     .{ .panel = "openai-responses-traffic", .widget = "tools", .item = "searches", .value = 1 },
     .{ .panel = "openai-responses-traffic", .widget = "tools", .item = "provider-calls", .value = 1 },
     .{ .panel = "openai-responses-traffic", .widget = "tools", .item = "program-calls", .value = 1 },
-    .{ .panel = "openai-chat-traffic", .widget = "totals", .item = "calls", .value = 1 },
+    .{ .panel = "openai-chat-traffic", .widget = "totals", .item = "calls", .value = 2 },
     .{ .panel = "openai-chat-traffic", .widget = "totals", .item = "output", .value = 20 },
     .{ .panel = "openai-chat-traffic", .widget = "totals", .item = "cache-read", .value = 40 },
-    .{ .panel = "openai-chat-traffic", .widget = "tools", .item = "web-search", .value = 1 },
+    .{ .panel = "openai-chat-traffic", .widget = "tools", .item = "web-search", .value = 2 },
+    .{ .panel = "openai-chat-traffic", .widget = "tools", .item = "search-model", .value = 1 },
     .{ .panel = "openai-chat-traffic", .widget = "tools", .item = "program-calls", .value = 1 },
-    .{ .panel = "google-traffic", .widget = "totals", .item = "calls", .value = 1 },
+    .{ .panel = "google-traffic", .widget = "totals", .item = "calls", .value = 2 },
     .{ .panel = "google-traffic", .widget = "totals", .item = "input", .value = 100 },
     .{ .panel = "google-traffic", .widget = "totals", .item = "output", .value = 20 },
     .{ .panel = "google-traffic", .widget = "totals", .item = "reasoning", .value = 5 },
-    .{ .panel = "google-traffic", .widget = "tools", .item = "google-search", .value = 1 },
+    .{ .panel = "google-traffic", .widget = "tools", .item = "google-search", .value = 2 },
     .{ .panel = "google-traffic", .widget = "tools", .item = "url-context", .value = 1 },
     .{ .panel = "google-traffic", .widget = "tools", .item = "program-calls", .value = 1 },
 };
@@ -259,7 +300,7 @@ test "every shipped panel is checked, keeps its own format's calls, and shows wh
         lines.id = id;
         try lines.request(sample.format, sample.host);
         try lines.read(p, .request, sample.request);
-        try lines.read(p, .reply, sample.reply);
+        if (sample.reply.len > 0) try lines.read(p, .reply, sample.reply);
     }
     // Two calls whose formats no shipped panel names: one read by an unknown map, one routed
     // to none.
@@ -299,7 +340,7 @@ test "every shipped panel is checked, keeps its own format's calls, and shows wh
             defer parsed.deinit();
             const v = parsed.value;
             try testing.expectEqual(@as(i64, 0), v.object.get("skipped").?.integer);
-            try testing.expectEqual(@as(i64, 1), v.object.get("counted").?.integer);
+            try testing.expectEqual(callsOf(format), v.object.get("counted").?.integer);
             for (wants) |want| {
                 if (!std.mem.eql(u8, want.panel, panel.id.slice())) continue;
                 const got = itemOf(v, want.widget, want.item) orelse return error.TestUnexpectedResult;

@@ -19,11 +19,11 @@
       "kind": "summary",
       "id": "tools",
       "items": [
-        { "id": "web-search", "label": "Requests turning on web_search", "value": { "op": "count_where", "field": "tool_declared.name", "eq": "web_search" } },
-        { "id": "web-fetch", "label": "Requests turning on web_fetch", "value": { "op": "count_where", "field": "tool_declared.name", "eq": "web_fetch" } },
-        { "id": "provider-calls", "label": "Tool calls Anthropic ran", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "provider" } },
-        { "id": "program-calls", "label": "Tool calls the program ran", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "program" } },
-        { "id": "unknown-tools", "label": "Tools of a kind Ravine does not know", "value": { "op": "count_where", "field": "tool_declared.runs", "eq": "unknown" } }
+        { "id": "web-search", "label": "Calls turning on web search", "value": { "op": "count_where", "field": "tool_declared.kind", "starts": "web_search_" } },
+        { "id": "web-fetch", "label": "Calls turning on web fetch", "value": { "op": "count_where", "field": "tool_declared.kind", "starts": "web_fetch_" } },
+        { "id": "provider-calls", "label": "Calls in which Anthropic ran a tool", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "provider" } },
+        { "id": "program-calls", "label": "Calls in which the program ran a tool", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "program" } },
+        { "id": "unknown-tools", "label": "Calls turning on a tool Ravine does not know", "value": { "op": "count_where", "field": "tool_declared.runs", "eq": "unknown" } }
       ]
     },
     {
@@ -37,7 +37,7 @@
         { "id": "input", "label": "Input", "value": { "op": "sum", "field": "tokens.input" } },
         { "id": "cache-read", "label": "From cache", "value": { "op": "sum", "field": "tokens.cache_read" } },
         { "id": "output", "label": "Output", "value": { "op": "sum", "field": "tokens.output" } },
-        { "id": "provider-calls", "label": "Tool calls Anthropic ran", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "provider" } }
+        { "id": "provider-calls", "label": "Calls with a tool Anthropic ran", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "provider" } }
       ]
     },
     {

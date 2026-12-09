@@ -19,12 +19,12 @@
       "kind": "summary",
       "id": "tools",
       "items": [
-        { "id": "google-search", "label": "Requests turning on googleSearch", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "googleSearch" } },
-        { "id": "google-search-snake", "label": "Requests turning on google_search", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "google_search" } },
-        { "id": "url-context", "label": "Requests turning on urlContext", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "urlContext" } },
-        { "id": "url-context-snake", "label": "Requests turning on url_context", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "url_context" } },
-        { "id": "program-calls", "label": "Function calls the program ran", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "program" } },
-        { "id": "unknown-tools", "label": "Tools of a kind Ravine does not know", "value": { "op": "count_where", "field": "tool_declared.runs", "eq": "unknown" } }
+        { "id": "google-search", "label": "Calls turning on googleSearch", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "googleSearch" } },
+        { "id": "google-search-snake", "label": "Calls turning on google_search", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "google_search" } },
+        { "id": "url-context", "label": "Calls turning on urlContext", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "urlContext" } },
+        { "id": "url-context-snake", "label": "Calls turning on url_context", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "url_context" } },
+        { "id": "program-calls", "label": "Calls in which the program ran a function", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "program" } },
+        { "id": "unknown-tools", "label": "Calls turning on a tool Ravine does not know", "value": { "op": "count_where", "field": "tool_declared.runs", "eq": "unknown" } }
       ]
     },
     {

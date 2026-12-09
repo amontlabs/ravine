@@ -19,9 +19,10 @@
       "kind": "summary",
       "id": "tools",
       "items": [
-        { "id": "web-search", "label": "Requests turning on web search", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "web_search_options" } },
-        { "id": "program-calls", "label": "Tool calls the program ran", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "program" } },
-        { "id": "unknown-tools", "label": "Tools of a kind Ravine does not know", "value": { "op": "count_where", "field": "tool_declared.runs", "eq": "unknown" } }
+        { "id": "web-search", "label": "Calls turning on web search", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "web_search_options" } },
+        { "id": "search-model", "label": "Calls to a model that searches the web", "value": { "op": "count_where", "field": "tool_declared.kind", "eq": "search_model" } },
+        { "id": "program-calls", "label": "Calls in which the program ran a tool", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "program" } },
+        { "id": "unknown-tools", "label": "Calls turning on a tool Ravine does not know", "value": { "op": "count_where", "field": "tool_declared.runs", "eq": "unknown" } }
       ]
     },
     {
@@ -35,7 +36,7 @@
         { "id": "input", "label": "Input", "value": { "op": "sum", "field": "tokens.input" } },
         { "id": "cache-read", "label": "From cache", "value": { "op": "sum", "field": "tokens.cache_read" } },
         { "id": "output", "label": "Output", "value": { "op": "sum", "field": "tokens.output" } },
-        { "id": "program-calls", "label": "Tool calls the program ran", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "program" } }
+        { "id": "program-calls", "label": "Calls with a tool the program ran", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "program" } }
       ]
     },
     {

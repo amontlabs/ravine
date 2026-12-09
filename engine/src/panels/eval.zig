@@ -21,9 +21,11 @@
 //! - `lines`: each line of the record;
 //! - `calls`: each model call, joined from its lines of kind `model_call` and `tool_call` (one
 //!   connection's `id` and `request`, on one computer). A field of a call is the last value its
-//!   lines gave it, as `facts.zig` says the record keeps a fact given twice; `count_where` alone
-//!   counts every line of the call that gives its field the value, so a call that declares two
-//!   tools the provider runs counts two. Its `kind` is `model_call`, its `host` is the one the
+//!   lines gave it, as `facts.zig` says the record keeps a fact given twice. A fact a call gives
+//!   several times (`tool_declared`, `tool_call`, `program.tool_result`) is the one exception for
+//!   `count_where`: the call holds a value of it when any of its lines gave it, and counts once,
+//!   so a call that declares two tools the provider runs is one call that does. Its `kind` is
+//!   `model_call`, its `host` is the one the
 //!   connection's `host_reached` line names, and its `format` is the one a line of the call names,
 //!   else the reading map's name the boundary's `request` line gave the call (`anthropic-messages`,
 //!   `openai-responses`, `openai-chat`, `gemini`); these three are the call's own, and
@@ -89,8 +91,13 @@ const Row = [spec.fields_max]Scalar;
 
 /// The most values a widget holds: a summary's items or a table's columns.
 const items_all = @max(spec.items_max, spec.columns_max);
-/// For each widget's `count_where` value, the lines of one call that gave its field the value.
-const Hits = [spec.widgets_max][items_all]u32;
+/// For each widget's `count_where` value of a fact a call gives several times, whether a line of
+/// one call gave its field the value.
+const Hits = [spec.widgets_max][items_all]bool;
+
+/// The facts a call gives several times, one line each: the fields of these are counted by
+/// `count_where` when any line of the call holds the value, not only its last.
+const repeated_facts = [_][]const u8{ "tool_declared.", "tool_call.", "program.tool_result." };
 
 const CallKey = struct {
     computer: Str = .{},
@@ -380,6 +387,8 @@ pub const Evaluator = struct {
     kind_field: ?Field,
     host_field: ?Field,
     format_field: ?Field,
+    /// The panel's fields of a fact a call gives several times (`repeated_facts`).
+    repeated: [spec.fields_max]bool,
     state: [spec.widgets_max]State,
     scratch: [scratch_size]u8,
 
@@ -406,6 +415,9 @@ pub const Evaluator = struct {
             if (std.mem.eql(u8, f.slice(), "kind")) ev.kind_field = @intCast(i);
             if (std.mem.eql(u8, f.slice(), "host")) ev.host_field = @intCast(i);
             if (std.mem.eql(u8, f.slice(), "format")) ev.format_field = @intCast(i);
+            ev.repeated[i] = for (repeated_facts) |prefix| {
+                if (std.mem.startsWith(u8, f.slice(), prefix)) break true;
+            } else false;
         }
         for (panel.widgets[0..panel.n_widgets], 0..) |*w, i| {
             switch (w.kind) {
@@ -483,12 +495,12 @@ pub const Evaluator = struct {
                     }
                 }
                 if (ev.kind_field) |k| call.row[k] = .{ .str = Str.of("model_call") };
-                // Every line of the call that gives a `count_where` field its value counts.
+                // Any line of the call that gives a fact given several times the value counts.
                 for (ev.panel.widgets[0..ev.panel.n_widgets], 0..) |*w, wi| {
                     for (w.items[0..w.n_items], 0..) |*item, i| {
                         const val = &item.value;
-                        if (val.op != .count_where or ev.ownField(val.field)) continue;
-                        if (got[val.field].eql(&val.eq)) call.hits[wi][i] +|= 1;
+                        if (val.op != .count_where or !ev.repeated[val.field]) continue;
+                        if (spec.matches(val, &got[val.field])) call.hits[wi][i] = true;
                     }
                 }
             },
@@ -504,14 +516,6 @@ pub const Evaluator = struct {
             }
             ev.foldCall(first);
         }
-    }
-
-    /// The panel's field that a call sets itself, rather than any one of its lines.
-    fn ownField(ev: *const Evaluator, f: Field) bool {
-        for ([_]?Field{ ev.kind_field, ev.host_field, ev.format_field }) |own| {
-            if (own == f) return true;
-        }
-        return false;
     }
 
     fn connection(ev: *Evaluator, computer: Str, id: i64, host: Scalar, way: ?[]const u8) void {
@@ -642,7 +646,7 @@ pub const Evaluator = struct {
         ev.n_calls += 1;
         c.key = key;
         c.row = @splat(.null);
-        c.hits = @splat(@splat(0));
+        c.hits = @splat(@splat(false));
         // The host is taken now: the connection may be forgotten among many before the call ends.
         ev.fillCall(c);
         c.touched = ev.tick;
@@ -706,22 +710,21 @@ pub const Evaluator = struct {
         return ev.panel.lookups[find.table].find(&row[find.key], find.column);
     }
 
-    /// How many lines of a call gave the field of widget `wi`'s value `i` the value it counts;
-    /// null for a line's row, and for a field the call sets itself, which counts the row.
-    fn hitsOf(ev: *const Evaluator, hits: ?*const Hits, wi: usize, i: usize) ?u32 {
+    /// Whether a line of a call gave the field of widget `wi`'s value `i` the value it counts;
+    /// null for a line's row, and for a field the call gives once, whose row is counted.
+    fn hitsOf(ev: *const Evaluator, hits: ?*const Hits, wi: usize, i: usize) ?bool {
         const h = hits orelse return null;
         const v = &ev.panel.widgets[wi].items[i].value;
-        if (v.op != .count_where or ev.ownField(v.field)) return null;
+        if (v.op != .count_where or !ev.repeated[v.field]) return null;
         return h[wi][i];
     }
 
-    fn fold(ev: *const Evaluator, acc: *Acc, v: *const spec.Value, row: *const Row, hits: ?u32) void {
+    fn fold(ev: *const Evaluator, acc: *Acc, v: *const spec.Value, row: *const Row, hits: ?bool) void {
         switch (v.op) {
             .count => acc.n += 1,
             .count_where => {
-                if (hits) |n| {
-                    acc.n +|= n;
-                } else if (row[v.field].eql(&v.eq)) acc.n += 1;
+                const holds = hits orelse spec.matches(v, &row[v.field]);
+                if (holds) acc.n += 1;
             },
             .last => switch (row[v.field]) {
                 .null => {},

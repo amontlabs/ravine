@@ -54,9 +54,10 @@ holds nothing.
 
 A panel (`.json`) is what the Traffic screen shows of these calls, worked out by the engine from
 the record, so the app and the `ravine` command show the same numbers. Each keeps the calls of its
-format (`"from": { "format": "anthropic-messages" }`) and shows the calls and their tokens, the
-tools the requests turned on and the calls the provider and the program ran, a table by model and
-the last calls. Its language is written up in `engine/src/panels/spec.zig`.
+format (`"from": { "format": "anthropic-messages" }`) and shows the calls and their tokens, how
+many calls turned on each web tool, by the kind the reading map gave it and never by the name the
+program chose, how many had a tool the provider or the program ran, a table by model and the last
+calls. Its language is written up in `engine/src/panels/spec.zig`.
 
 These extensions are data only: Ravine reads them directly and makes no computer for them. The
 engine embeds these files when it is built (`engine/src/extensions/registry.zig`), and the app
