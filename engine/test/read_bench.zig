@@ -246,7 +246,7 @@ const Bench = struct {
                 .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .secrets_list => "",
                 .checkpoints_diff, .links_list_pending, .ports_list, .record_head, .record_opinions => "",
                 .network_list_rules, .network_list_asks => "",
-                .extensions_list, .extensions_inspect, .extensions_import => "",
+                .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => "",
             },
         };
         say(name, m, extra);
