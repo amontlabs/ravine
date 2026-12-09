@@ -1133,6 +1133,9 @@ private struct HeldRequestRow: View {
         let live = store.connectionState.isLive
         let key = ActionKey.askLine(computer: row.computer, line: row.line)
         let underWay = store.actions[key]
+        // The ask as it is drawn: an answer is given on what you saw, and refused as expired
+        // when the ask moved on before the tap.
+        let shownRevision = computer?.askRevision ?? row.revision
         let problem = Self.problem(store, key)
         let name = computer?.name ?? "Computer #\(row.computer)"
         let history = store.projection?.history
@@ -1203,12 +1206,21 @@ private struct HeldRequestRow: View {
                     }
                     .frame(height: 26)
                 } else {
+                    if row.mayBeSetAside {
+                        Button(DesignCopy.Asks.dismiss) {
+                            store.submit(.dismissAsk(computer: row.computer, fingerprint: row.fingerprint, line: row.line), history: history)
+                        }
+                        .buttonStyle(TitlebarMachinedButtonStyle())
+                        .disabled(!live)
+                        .help(DesignCopy.Asks.dismissWhy)
+                        .accessibilityIdentifier("ask.\(row.line).dismiss")
+                    }
                     ForEach(Self.answers, id: \.action) { answer in
                         Button(answer.action.title) {
                             store.submit(
                                 .answerAsk(
                                     computer: row.computer, fingerprint: row.fingerprint, line: row.line,
-                                    action: answer.action, revision: computer?.askRevision ?? row.revision),
+                                    action: answer.action, revision: shownRevision),
                                 history: history)
                         }
                         .buttonStyle(TitlebarMachinedButtonStyle())

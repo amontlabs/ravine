@@ -20,6 +20,7 @@ import Testing
         .openPort(computer: 1, guestPort: 3000, kind: .forward), .closePort(port: 5),
         .setAskUnlisted(computer: 1, on: true),
         .answerAsk(computer: 1, fingerprint: String(repeating: "ab", count: 32), line: 6, action: .allowOnce, revision: 7),
+        .dismissAsk(computer: 1, fingerprint: String(repeating: "ab", count: 32), line: 6),
     ]
 
     @Test func everyKindHasOneActionAndItsKey() {
@@ -38,8 +39,8 @@ import Testing
         #expect(keys[.newPort(computer: 1, guestPort: 3000)] == [.openPort])
         #expect(keys[.port(5)] == [.closePort])
         #expect(keys[.askUnlisted(computer: 1)] == [.setAskUnlisted])
-        // One answer at a time per line of an ask; another line is another key.
-        #expect(keys[.askLine(computer: 1, line: 6)] == [.answerAsk])
+        // One answer or setting aside at a time per line of an ask; another line is another key.
+        #expect(keys[.askLine(computer: 1, line: 6)] == [.answerAsk, .dismissAsk])
         #expect(keys.count == 12)
         // Each key is of what it names: another computer, host or name is another key.
         #expect(UserAction.start(computer: 1).key != UserAction.start(computer: 2).key)

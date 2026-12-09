@@ -359,6 +359,15 @@ public struct AskLineRow: Hashable, Sendable, Decodable {
         case .answered, .done: false
         }
     }
+
+    /// Whether you may set it aside: its request no longer waits. An answer still on its way is
+    /// refused by the engine as under way.
+    public var mayBeSetAside: Bool {
+        switch status {
+        case .notAnswered, .answered, .done: true
+        case .held: false
+        }
+    }
 }
 
 /// A line of an ask, by its computer, fingerprint and number, with the ask revision it closed at.

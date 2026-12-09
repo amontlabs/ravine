@@ -42,6 +42,8 @@ public protocol RavineClientProtocol: Sendable {
     /// Your answer to line `line` of the ask line for `fingerprint`, on the ask as it was at
     /// `revision`: refused with `expired` when the ask changed since.
     func networkAnswerAsk(computer: UInt64, fingerprint: String, line: UInt32, action: AskAction, revision: UInt64) throws(RavineError) -> RavineAcceptedResult
+    /// Sets aside a line whose request ended unanswered, or whose answer was never confirmed spent.
+    func networkDismissAsk(computer: UInt64, fingerprint: String, line: UInt32) throws(RavineError) -> RavineAcceptedResult
 
     // secrets
     /// `value` is wiped before this returns, whatever the outcome.

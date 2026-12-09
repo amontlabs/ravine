@@ -30,7 +30,8 @@ window.RAVINE_COPY = Object.freeze({
     "openPort": "Opening port",
     "closePort": "Closing port",
     "askUnlisted": "Changing asking",
-    "answerAsk": "Answering"
+    "answerAsk": "Answering",
+    "dismissAsk": "Setting aside"
   },
   "stateWords": {
     "running": "Running",
@@ -77,7 +78,9 @@ window.RAVINE_COPY = Object.freeze({
     "denyWhy": "Refuses this request.",
     "alwaysDeny": "Always deny",
     "alwaysDenyWhy": "Refuses it and every later request to the host.",
-    "expired": "The ask changed since you read it: read it again and answer."
+    "expired": "The ask changed since you read it: read it again and answer.",
+    "dismiss": "Set aside",
+    "dismissWhy": "Closes this line. The same request sent again asks again."
   },
   "portKinds": {
     "forward": "forward",

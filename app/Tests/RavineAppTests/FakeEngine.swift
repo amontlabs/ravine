@@ -1018,8 +1018,13 @@ final class FakeEngine: @unchecked Sendable {
                 $0.computer == c && $0.fingerprint == fingerprint && ($0.status == .held || $0.status == .notAnswered)
             }) {
                 state.askLines[at].copies += 1
-                state.askLines[at].status = .held
-                input([askLineChanged(at, computer: i)])
+                // As the core: a copy joining a held line keeps the ask's revision.
+                if state.askLines[at].status == .held {
+                    input([(.askLine, Wire.askLine(state.askLines[at]))])
+                } else {
+                    state.askLines[at].status = .held
+                    input([askLineChanged(at, computer: i)])
+                }
                 return state.askLines[at].line
             }
             nextAskLine += 1
@@ -1088,6 +1093,37 @@ final class FakeEngine: @unchecked Sendable {
             return [(.askLineClosed, ["computer": c, "fingerprint": fingerprint, "line": line, "revision": revision])]
         }
         return RavineAcceptedResult(op: op, computer: c)
+    }
+
+    /// The helper of computer `c` lets the held request of `line` end at Ravine's limit: its
+    /// line waits, not answered, for the same request sent again.
+    func endHold(_ c: UInt64, line: UInt32) {
+        locked {
+            guard let i = index(c), let at = state.askLines.firstIndex(where: { $0.computer == c && $0.line == line }),
+                  state.askLines[at].status == .held
+            else { return }
+            state.askLines[at].status = .notAnswered
+            input([askLineChanged(at, computer: i)])
+        }
+    }
+
+    /// As the core: a line whose request still waits, or whose answer is on its way, is not set
+    /// aside (`operation_under_way`); a line the ask does not hold is `expired`.
+    func dismissAsk(_ c: UInt64, _ fingerprint: String, _ line: UInt32) throws(RavineError) -> RavineAcceptedResult {
+        _ = try computer(c)
+        guard let i = index(c), let at = state.askLines.firstIndex(where: { $0.computer == c && $0.fingerprint == fingerprint }),
+              state.askLines[at].line == line
+        else { throw .failed(.expired, message: "") }
+        switch state.askLines[at].status {
+        case .held: throw .failed(.operationUnderWay, message: "")
+        case .answered where state.operations.contains(where: { $0.kind == .answerAsk && $0.computer == c }):
+            throw .failed(.operationUnderWay, message: "")
+        default: break
+        }
+        state.askLines.remove(at: at)
+        let revision = nextAskRevision(i)
+        input([(.askLineClosed, ["computer": c, "fingerprint": fingerprint, "line": line, "revision": revision])])
+        return RavineAcceptedResult(computer: c)
     }
 
     /// A program in computer `c` asks to open a browser sign-in link.
@@ -1376,6 +1412,9 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
     }
     func networkAnswerAsk(computer: UInt64, fingerprint: String, line: UInt32, action: AskAction, revision: UInt64) throws(RavineError) -> RavineAcceptedResult {
         try engine.mutate(self) { e throws(RavineError) in try e.answerAsk(computer, fingerprint, line, action, revision) }
+    }
+    func networkDismissAsk(computer: UInt64, fingerprint: String, line: UInt32) throws(RavineError) -> RavineAcceptedResult {
+        try engine.mutate(self) { e throws(RavineError) in try e.dismissAsk(computer, fingerprint, line) }
     }
     func networkListHosts(computer: UInt64) throws(RavineError) -> HostLists {
         try engine.read(self, key: "hosts:\(computer)") { e throws(RavineError) in

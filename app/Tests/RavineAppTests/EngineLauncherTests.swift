@@ -34,6 +34,9 @@ struct EngineLauncherTests {
         func networkAnswerAsk(computer: UInt64, fingerprint: String, line: UInt32, action: AskAction, revision: UInt64) throws(RavineError) -> RavineAcceptedResult {
             throw .failed(.notSupportedInMvp, message: "stub")
         }
+        func networkDismissAsk(computer: UInt64, fingerprint: String, line: UInt32) throws(RavineError) -> RavineAcceptedResult {
+            throw .failed(.notSupportedInMvp, message: "stub")
+        }
         func secretsAdd(name: String, allowedHosts: [String], value: SecretBytes) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }
         func secretsList() throws(RavineError) -> [SecretSummary] { [] }
         func secretsAttach(secret: UInt64, computer: UInt64, envVar: String) throws(RavineError) -> RavineAcceptedResult { throw .failed(.notSupportedInMvp, message: "stub") }

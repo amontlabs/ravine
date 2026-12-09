@@ -20,6 +20,8 @@ const Rules = struct {
     held_n: usize = 0,
     /// How many times the engine was told a yes was spent.
     spent_told: usize = 0,
+    /// The copies the engine was told last.
+    copies: u16 = 0,
 
     fn has(list: []const ?[]const u8, host: []const u8) bool {
         for (list) |h| if (h) |x| if (std.mem.eql(u8, x, host)) return true;
@@ -36,9 +38,10 @@ const Rules = struct {
     fn hooks(r: *Rules) hold.Hooks {
         return .{ .ctx = r, .held = held, .spent = spent, .decide = decide };
     }
-    fn held(ctx: *anyopaque, _: *const Fingerprint, _: u16) void {
+    fn held(ctx: *anyopaque, _: *const Fingerprint, copies: u16) void {
         const r: *Rules = @ptrCast(@alignCast(ctx));
         r.held_n += 1;
+        r.copies = copies;
     }
     fn spent(ctx: *anyopaque, key: hold.Key, gen: u32) void {
         const r: *Rules = @ptrCast(@alignCast(ctx));
@@ -647,5 +650,32 @@ test "a computer holds at most parked_max requests at once: the next is refused 
     try testing.expectEqual(hold.Admitted{ .refuse = .full }, try t.admit(&ws[hold.parked_max], .hold));
     t.endAll();
     try testing.expectEqual(hold.Admitted.parked, try t.admit(&ws[hold.parked_max], .hold));
+    t.endAll();
+}
+
+test "each held copy is told with how many are parked, the same count told again on reconnecting, and spent yeses with them" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    var a: Waiter = .{ .fp = request("new.example", "x") };
+    var b: Waiter = .{ .fp = request("new.example", "x") };
+    _ = try t.admit(&a, .hold);
+    try testing.expectEqual(@as(u16, 1), rules.copies);
+    _ = try t.admit(&b, .hold);
+    try testing.expectEqual(@as(u16, 2), rules.copies);
+    // A yes spent on another line, then the engine reconnects.
+    var c: Waiter = .{ .fp = request("other.example", "y") };
+    _ = try t.admit(&c, .hold);
+    _ = try t.answer(.{ .key = c.fp.key, .gen = 1, .answer = .once, .version = 1 });
+    const oc = t.wait(&c, hold.monotonicMs() + 1000, {}, never, 10);
+    try testing.expect(try t.spend(oc.go.?));
+    const told = rules.spent_told;
+    t.reraise();
+    try testing.expectEqual(@as(u16, 2), rules.copies);
+    try testing.expectEqual(told + 1, rules.spent_told);
+    // An answer to the spent line is told it was spent, and lets nothing else through.
+    try testing.expectEqual(Table.Applied.spent, try t.answer(.{ .key = c.fp.key, .gen = 1, .answer = .once, .version = 1 }));
+    try testing.expectEqual(told + 2, rules.spent_told);
     t.endAll();
 }

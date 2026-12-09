@@ -38,7 +38,7 @@ public enum ActionKey: Hashable, Sendable {
     case port(UInt64)
     /// `setAskUnlisted`.
     case askUnlisted(computer: UInt64)
-    /// `answerAsk`: one answer at a time per line of a computer's ask.
+    /// `answerAsk` and `dismissAsk`: one at a time per line of a computer's ask.
     case askLine(computer: UInt64, line: UInt32)
 }
 

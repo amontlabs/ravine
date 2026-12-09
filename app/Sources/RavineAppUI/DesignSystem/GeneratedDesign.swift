@@ -282,6 +282,7 @@ enum DesignCopy {
         static let closePort = "Closing port"
         static let askUnlisted = "Changing asking"
         static let answerAsk = "Answering"
+        static let dismissAsk = "Setting aside"
     }
 
     enum StateWord {
@@ -332,6 +333,8 @@ enum DesignCopy {
         static let alwaysDeny = "Always deny"
         static let alwaysDenyWhy = "Refuses it and every later request to the host."
         static let expired = "The ask changed since you read it: read it again and answer."
+        static let dismiss = "Set aside"
+        static let dismissWhy = "Closes this line. The same request sent again asks again."
     }
 
     enum PortKindLabel {

@@ -258,6 +258,12 @@ public final class LiveRavineClient: RavineClientProtocol {
         }
     }
 
+    public func networkDismissAsk(computer: UInt64, fingerprint: String, line: UInt32) throws(RavineError) -> RavineAcceptedResult {
+        try mutate { h, out in
+            withRavineStr(fingerprint) { ravine_network_dismiss_ask(h, computer, $0, line, out) }
+        }
+    }
+
     // -----------------------------------------------------------------------------------------
     // secrets
     // -----------------------------------------------------------------------------------------

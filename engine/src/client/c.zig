@@ -1590,6 +1590,11 @@ test "an accepted reply fills the fields its call names, and no other" {
             with.host_port = 49152;
             break :blk with;
         }, .about_secret = false },
+        .{ .accepted = .{ .ask_dismissed = .{ .computer = id(api.ComputerId, 2), .fingerprint = @splat(7), .line = 3 } }, .c = blk: {
+            with = none;
+            with.computer = 2;
+            break :blk with;
+        }, .about_secret = false },
     };
     // One case for each shape of an accepted reply.
     try testing.expectEqual(@typeInfo(api.Accepted).@"union".field_names.len, cases.len);

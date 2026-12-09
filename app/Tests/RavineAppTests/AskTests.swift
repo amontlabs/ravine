@@ -85,16 +85,19 @@ import Testing
     }
 
     /// An answer given on an ask that moved on since it was read is refused, and the line still
-    /// waits for an answer: a copy that arrived after the read changed the ask.
+    /// waits for an answer: another request held after the read changed the ask.
     @Test func anAnswerToAnAskThatMovedOnIsRefused() async throws {
         let s = try await setup()
         let h = s.h
         let line = try #require(h.engine.holdRequest(s.computer, host: "uploads.example.net", method: "POST", path: "/v1/files"))
         try await h.converge("held")
         let read = try row(s).askRevision
-        let fingerprint = try #require(h.store.projection?.askLines(of: s.computer).first?.fingerprint)
+        let fingerprint = try #require(h.store.projection?.askLines(of: s.computer).first { $0.line == line }?.fingerprint)
         h.engine.holdRequest(s.computer, host: "uploads.example.net", method: "POST", path: "/v1/files")
         try await h.converge("a copy held")
+        #expect(try row(s).askRevision == read, "a copy joining keeps the ask's revision")
+        h.engine.holdRequest(s.computer, host: "cdn.example.net", path: "/other")
+        try await h.converge("another request held")
 
         await h.store.submitAnswered(
             .answerAsk(computer: s.computer, fingerprint: fingerprint, line: line, action: .allowOnce, revision: read),
@@ -106,9 +109,33 @@ import Testing
             return
         }
         #expect(error.code == .expired)
-        let still = try #require(h.store.projection?.askLines(of: s.computer).first)
+        let still = try #require(h.store.projection?.askLines(of: s.computer).first { $0.line == line })
         #expect(still.status == .held && still.copies == 2 && still.awaitsAnswer)
         #expect(h.engine.runningOps.isEmpty)
+        await h.stop()
+    }
+
+    /// A line whose request ended unanswered is set aside: it closes, and the action ends with
+    /// nothing to say. One whose request still waits is not.
+    @Test func aLineThatEndedUnansweredIsSetAside() async throws {
+        let s = try await setup()
+        let h = s.h
+        let line = try #require(h.engine.holdRequest(s.computer, host: "telemetry.example.org"))
+        try await h.converge("held")
+        let held = try #require(h.store.projection?.askLines(of: s.computer).first)
+        #expect(!held.mayBeSetAside)
+        await h.store.submitAnswered(
+            .dismissAsk(computer: s.computer, fingerprint: held.fingerprint, line: line), history: h.store.projection?.history)
+        let key = ActionKey.askLine(computer: s.computer, line: line)
+        try await h.eventually("refusal shown") { h.store.actions.lastEnd(key)?.end.text != nil }
+        h.engine.endHold(s.computer, line: line)
+        try await h.eventually("ended unanswered") { h.store.projection?.askLines(of: s.computer).first?.status == .notAnswered }
+        #expect(try #require(h.store.projection?.askLines(of: s.computer).first).mayBeSetAside)
+        await h.store.submitAnswered(
+            .dismissAsk(computer: s.computer, fingerprint: held.fingerprint, line: line), history: h.store.projection?.history)
+        try await h.eventually("line closed") { h.store.projection?.askLines(of: s.computer).isEmpty == true }
+        try await h.eventually("action ended") { h.store.actions[key] == nil }
+        h.checkConverged()
         await h.stop()
     }
 
