@@ -1,0 +1,22 @@
+{
+  "name": "A channel to a named service on your Mac",
+  "what": "You grant a computer or an extension a channel to one named loopback port on your Mac, off by default and never inherited by a fork without a fresh grant. The boundary dials that loopback port on the Mac, fixes the Host header, strips Origin against cross-site requests, runs Ravine's streaming HTTP, JSON and NDJSON grammars with fail-closed operation rules (`operation-of-a-request`), and records every call as a fact. Service-specific routes, allowlists and reading maps (such as local model servers or host MCP servers) ship as declarative presets and reading maps, never inside core.",
+  "needs": [
+    "device-not-shared-v2",
+    "device-out-of-reach",
+    "channel-list",
+    "explicit-hosts-and-reading",
+    "operation-of-a-request",
+    "reading-maps-and-provider-extensions",
+    "allow-hold-or-deny"
+  ],
+  "keeps": [
+    "nothing-shared-from-your-device",
+    "grant-needs-a-fact-or-you",
+    "no-silent-change-to-traffic"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "One narrow opt-in channel lets computers and classifier extensions reach a Mac local model server or host MCP server safely under fail-closed rules, without duplicating GPU weights per VM or putting vendor route lists in core."
+  }
+}

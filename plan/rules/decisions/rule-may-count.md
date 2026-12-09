@@ -29,3 +29,15 @@ Recommended: a rule may count facts.
 How a table in a rule's data is replaced. A changed file is a new version of the extension, to
 import and install again (`extension-registration`), and prices change often. Lowering a price
 lets more calls pass, so it is granting, and no tool of an extension may do it.
+
+## Single core counter and declarative runaway caps (9 December 2026)
+
+An agent's part, 9 December 2026. `needs` now points to `budgets-in-dollars-or-a-window` (which
+replaces `budget-rule-or-precaution`), and the answer extends counting to extracted reading-map
+slots and monotonic rolling time windows (with weight 1 for plain counts). Keeping one
+vocabulary-blind total/window counter in core — leaving out an extra concurrent in-flight gauge
+and keeping every named cap (requests per minute, new conversations per minute, repeated tool
+calls) in declarative rules-only extensions using provider reading maps — obeys
+`mechanism-not-use` and `grammars-in-core-vocabularies-in-extensions`. Under `no-detour`, counting
+rules take protective actions only (`deny`, `hold`, `checkpoint`, `pause`, `alert`), never
+destructive stop.

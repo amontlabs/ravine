@@ -1,6 +1,6 @@
 {
   "asks": "Of what goes to an allowed host, where does the record keep the content and where only the size?",
-  "answer": "An allowed host is still a way out. The record keeps what was sent in the model traffic Ravine reads. Of every other request Ravine reads, it keeps the method, the host and the path without the query string, of which it keeps only the length, and for a push the branches it moved. Of everything else it keeps only the sizes, also where Ravine puts a secret in.",
+  "answer": "An allowed host is still a way out. The record keeps what was sent in the model traffic Ravine reads. Of every other request Ravine reads, it keeps the method, the host, the path without the query string (keeping only its length), and the bounded items extracted by any installed reading map matching that host. Asks render from those recorded facts on demand rather than storing a separate rendering. Of everything else it keeps only the sizes, also where Ravine puts a secret in.",
   "replaces": [
     "what-was-sent-to-a-host"
   ],
@@ -8,7 +8,7 @@
     {
       "in": "boundary/properties",
       "id": "record-shows-what-was-sent",
-      "says": "The record shows what was sent for the model traffic Ravine reads, the method, host and path of every other request it reads, and the sizes for everything else, not only which hosts were reached.",
+      "says": "The record shows what was sent for the model traffic Ravine reads, the method, host, path and bounded reading-map items of every other request it reads, and the sizes for everything else, not only which hosts were reached.",
       "kind": "safety",
       "check": [
         "live check"

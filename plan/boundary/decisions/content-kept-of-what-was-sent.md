@@ -43,3 +43,13 @@ not fill with copies of what was pushed.
 
 The audit's finding is in the notes of `what-was-sent-to-a-host`, whose promise this decision sets
 again.
+
+## Reading-map items instead of hardcoded push branches (9 December 2026)
+
+An agent's part, 9 December 2026. The 25 November wording hardcoded *"and for a push the branches it
+moved"* in core. Replacing that clause with *"and the bounded items extracted by any installed
+reading map matching that host"* shrinks core and keeps service-specific vocabulary out of the
+engine (`grammars-in-core-vocabularies-in-extensions`). Declarative reading maps over core's
+streaming grammars then cover Git pushes, GraphQL mutations and outbound email or messaging APIs
+identically — while asks render from those recorded facts on demand instead of storing a separate
+rendering, and query strings and unmapped request bodies stay out of the record.

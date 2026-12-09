@@ -1,0 +1,15 @@
+{
+  "name": "Several personal hosts in one app and command",
+  "what": "You register one or more personal remote Ravine hosts (such as a Linux server or an always-on Mac) reached over your own private network or SSH-forwarded engine socket (`reaching-a-host`) beside your local Mac, with zero Kubernetes or cloud control plane. One Ravine app, one `ravine` command, one SSH config file and one queue of asks multiplex across all registered hosts, and each computer shows which host runs it. This is purely client-side multiplexing in the app and CLI: every host runs an unchanged, independent single-owner engine with its own boundary, secrets and record, with no cross-host forks, no pooled budget ledger and no secret syncing between hosts.",
+  "needs": [
+    "linux-server-host",
+    "reaching-a-host",
+    "main-on-several-devices",
+    "mac-app",
+    "ravine-command"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Splits solo multi-host scaling cleanly away from multi-user teams without adding any distributed state to the engine core."
+  }
+}

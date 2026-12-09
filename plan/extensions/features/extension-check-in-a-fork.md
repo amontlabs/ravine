@@ -1,4 +1,4 @@
-# Checking a request in a disposable fork
+# Checking work in a disposable fork
 
 ## The choice
 
@@ -97,3 +97,25 @@ building:
   interpret the check result is metered on the extension's computer (`extension-spend`), and if a
   later variant ever permitted a metered host in a check fork it would still spend from the target
   computer's budget (`budget-of-a-fork`).
+
+## Decoupling asynchronous checks from synchronous boundary holds (9 December 2026)
+
+An agent's part, 9 December 2026. The 3 December draft coupled this feature to four synchronous
+boundary-hold entries (`classifier-wait-limit`, `request-content-to-an-extension`,
+`explanation-in-an-ask`, `extension-that-protects`), preventing background verification extensions
+from running checks on existing checkpoints or record lines until synchronous holds were built.
+
+This amendment removes those four dependencies, adds `disposable-fork-kind` (filing the disposable
+closed-network check fork as protective before build), and removes `verdict` so polarzero can confirm
+the updated text:
+
+- **Asynchronous first, synchronous compatible.** An extension can invoke the fork-check tool on any
+  wake (a record line, a checkpoint, a time or a user click) from an existing checkpoint id with
+  zero latency on agent turns, and never creates checkpoints itself. Once `extension-that-protects`
+  exists, the same tool also composes synchronously while a request waits at the boundary
+  (`allow-hold-deny-only-synchronous`).
+- **Concurrency cap and loop guard.** Core enforces at most one active disposable check fork per
+  extension, coalescing or refusing bursts so user calls always take priority for running-computer
+  slots, and tags check-fork facts with wake depth so an extension never wakes itself in a loop.
+- **Full-disk read disclosure.** Importing the extension shows the fork-check tool as a full-disk
+  read path on the chosen computers for both asynchronous and synchronous wakes (`grant-shows-its-paths`).

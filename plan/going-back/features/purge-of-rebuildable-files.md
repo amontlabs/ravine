@@ -28,3 +28,12 @@ After deleting rebuildable files or pruning a managed store, Purge invokes guest
 relies on idle trim) to return unreferenced blocks to the host volume. It reports both guest space
 freed inside the computer and host space still pinned by retained checkpoints, sibling forks, or
 Time Machine local snapshots.
+
+## Idle pullable paths (9 December 2026)
+
+An agent's part, 9 December 2026. Under `purge-offer-v2`, Purge offers a second, separate
+user-confirmed group alongside rebuildable files: idle paths with no live run that
+`how-a-path-comes-back` marks as what a pull brings back, shown explicitly as an opinion and
+offered only when boundary push facts agree and nothing under the path is marked `only here`. This
+aligns Purge with `disk-place` while keeping repository inspection out of core and protecting
+untracked files such as `.env` inside pushed checkouts.

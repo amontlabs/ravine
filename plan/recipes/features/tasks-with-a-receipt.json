@@ -1,6 +1,6 @@
 {
   "name": "Tasks",
-  "what": "A task is a command run in a fork or in a fresh computer until it ends, and it ends with a receipt. A task started from outside starts from a recipe or a checkpoint, so it has no setup to wait for.",
+  "what": "A task is a command run in a fork or in a fresh computer until it ends, and it ends with a receipt. A task started from outside starts from a recipe or a checkpoint, so it has no setup to wait for. A task may carry a time limit measured on the host's monotonic clock (persisting across engine restarts and excluding host sleep); when the limit expires, the engine takes a checkpoint, stops the task computer and writes its receipt marked as ended at its time limit.",
   "needs": [
     "made-from-a-recipe",
     "tasks-start-ready",

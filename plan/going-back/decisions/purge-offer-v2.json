@@ -1,0 +1,11 @@
+{
+  "asks": "What does purge offer?",
+  "answer": "Purge offers two separate groups, biggest first, and deletes nothing without your confirmation: first, what a rebuild brings back; second, idle paths with no live run that Ravine's opinion marks as what a pull brings back, shown explicitly as an opinion and offered only when boundary push facts agree and nothing under the path is marked only here. Purge never offers anything marked only here.",
+  "needs": [
+    "what-would-bring-it-back",
+    "how-a-path-comes-back"
+  ],
+  "replaces": [
+    "purge-offer"
+  ]
+}
