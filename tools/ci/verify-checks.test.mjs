@@ -261,6 +261,9 @@ test('planted fault: helper, guest and boundary scenarios bound to mock-only tes
     scenario('engine-on-core', ['engine'], 'engine/src/core_test.zig::a'),
     scenario('app-on-fake', ['app', 'engine'], 'app/Tests/RavineAppTests/FakeEngine.swift::b'),
     scenario('app-boundary-lens', ['app', 'boundary'], 'app/Tests/RavineAppTests/UIContractParityTests.swift::c'),
+    scenario('record-over-helper-link', ['engine', 'helper'], 'engine/test/record_stream_test.zig::e'),
+    scenario('engine-on-mock', ['engine', 'cli'], 'engine/test/engine_test.zig::f'),
+    scenario('store-on-fake', ['app'], 'app/Tests/RavineAppTests/StoreStateMachineTests.swift::g'),
     scenario('guest-on-runner', ['helper', 'guest'], 'engine/test/acceptance/acceptance_runner.zig::d'),
   ]);
   assert.deepEqual(bindingErrors(ok), []);
@@ -271,6 +274,10 @@ test('planted fault: helper, guest and boundary scenarios bound to mock-only tes
     [['app', 'boundary'], 'app/Tests/RavineAppTests/FakeEngine.swift::x', /boundary is bound to app\/Tests\/RavineAppTests\/FakeEngine\.swift/],
     [['guest'], 'app/Tests/RavineAppTests/FakeEngine.swift::x', /guest is bound to app\/Tests\/RavineAppTests\/FakeEngine\.swift/],
     [['app', 'guest'], 'app/Tests/RavineAppTests/StoreTests.swift::x', /guest scenario is bound to the app's unit tests/],
+    [['engine', 'helper'], 'engine/test/engine_test.zig::x', /helper is bound to engine\/test\/engine_test\.zig/],
+    [['guest'], 'engine/test/engine_test.zig::x', /guest is bound to engine\/test\/engine_test\.zig/],
+    [['app', 'boundary'], 'app/Tests/RavineAppTests/StoreStateMachineTests.swift::x', /boundary is bound to app\/Tests\/RavineAppTests\/StoreStateMachineTests\.swift/],
+    [['app', 'helper'], 'app/Tests/RavineAppTests/StoreStateMachineTests.swift::x', /helper is bound to app\/Tests\/RavineAppTests\/StoreStateMachineTests\.swift/],
   ];
   for (const [surfaces, at, message] of cases) {
     for (const built of ['2026-12-09', null]) {
@@ -330,4 +337,17 @@ test('planted fault: on the real plan, a tenth guest scenario outside the runner
   const expired = bindingErrors(migrated, GUEST_QUARANTINE);
   assert.equal(expired.length, 1, String(expired));
   assert.match(expired[0], /is quarantined but is no longer/);
+});
+
+test('planted fault: on the real plan, a scenario bound to engine_test.zig that claims the helper fails', () => {
+  const plan = realPlan();
+  const feature = Object.values(plan.entries).find(
+    (e) => e.kind === 'feature' && (e.scenarios ?? []).some((s) => s.at?.startsWith('engine/test/engine_test.zig::')),
+  );
+  assert.ok(feature, 'the real plan binds a scenario to engine/test/engine_test.zig');
+  const bound = feature.scenarios.find((s) => s.at.startsWith('engine/test/engine_test.zig::'));
+  bound.surfaces = [...(bound.surfaces ?? []), 'helper'];
+  const errors = bindingErrors(plan, GUEST_QUARANTINE);
+  assert.equal(errors.length, 1, String(errors));
+  assert.match(errors[0], /helper is bound to engine\/test\/engine_test\.zig/);
 });

@@ -35,8 +35,25 @@ import { loadDir, parsePlan } from '../plan/read/index.js';
 /** The surfaces whose scenario the engine's mock tests and the app's fake engine never reach. */
 export const REAL_STACK_SURFACES = Object.freeze(['helper', 'guest', 'boundary']);
 
-/** Test files that run against a stand-in for the helper and the computer, never the real ones. */
-export const MOCK_ONLY_FILES = Object.freeze(['engine/src/core_test.zig', 'app/Tests/RavineAppTests/FakeEngine.swift']);
+/**
+ * Test files that run against a stand-in for the helper and the computer (the engine's
+ * `MockDriver`, the app's `FakeEngine`, or no engine at all), never the real ones. A file that
+ * drives the helper's real code beside a stand-in, like `engine/test/record_stream_test.zig` with
+ * the helper's record link, or that checks the app's words for the boundary against the engine's
+ * contract, like `app/Tests/RavineAppTests/UIContractParityTests.swift`, is not listed.
+ */
+export const MOCK_ONLY_FILES = Object.freeze([
+  'engine/src/core_test.zig',
+  'engine/test/engine_test.zig',
+  'engine/test/command_test.zig',
+  'engine/test/record_reads_test.zig',
+  'app/Tests/RavineAppTests/FakeEngine.swift',
+  'app/Tests/RavineAppTests/StoreStateMachineTests.swift',
+  'app/Tests/RavineAppTests/HistoryBuildTests.swift',
+  'app/Tests/RavineAppTests/HostReadingTests.swift',
+  'app/Tests/RavineAppTests/AppTracerTests.swift',
+  'app/Tests/RavineAppTests/UIStateMachineTests.swift',
+]);
 
 /** The app's unit tests: none of them starts a computer, so none binds a `guest` scenario. */
 export const APP_UNIT_TESTS_DIR = 'app/Tests/RavineAppTests/';
