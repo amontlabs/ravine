@@ -496,12 +496,27 @@ func json(_ text: String) -> Data { Data(text.utf8) }
             good.replacingOccurrences(of: #""c1""#, with: #""computer""#),
             good.replacingOccurrences(of: #""fact""#, with: #""opinion""#),
             good.replacingOccurrences(of: #"{"outside":"x"}"#, with: #"{"engine_event":1,"history":"xyz"}"#),
+            good.replacingOccurrences(of: #"{"outside":"x"}"#, with: #"{"engine_event":3.0}"#),
+            good.replacingOccurrences(of: #"{"outside":"x"}"#, with: #"{"engine_event":3e0}"#),
+            good.replacingOccurrences(of: #"{"outside":"x"}"#, with: #"{"engine_event":3E0}"#),
+            good.replacingOccurrences(of: #"{"outside":"x"}"#, with: #"{"engine_event":-0.0}"#),
+            good.replacingOccurrences(of: #"{"outside":"x"}"#, with: #"{"\u0065ngine_event":3.0}"#),
+            good.replacingOccurrences(of: #""source":{"outside":"x"}"#, with: #""sourc\u0065":{"engine_event":3.0}"#),
+            good.replacingOccurrences(of: #"{"outside":"x"}"#, with: #"{"engine_event":3,"engine_event":"x"}"#),
+            good.replacingOccurrences(of: #"{"outside":"x"}"#, with: #"{"engine_event":3,"x":1}"#),
+            good.replacingOccurrences(of: #""source":{"outside":"x"}"#, with: #""source":{"outside":"x"},"source":{"engine_event":3}"#),
+            good.replacingOccurrences(of: #""source":{"outside":"x"}"#, with: #""source":{"engine_event":3},"source":{"outside":"x"}"#),
+            good.replacingOccurrences(of: #"{"outside":"x"}"#, with: #"{"outside":"x","outside":"y"}"#),
             good.replacingOccurrences(of: #","kind":"gap""#, with: ""),
             good.replacingOccurrences(of: String(repeating: "0", count: 64), with: "00"),
         ]
         for line in bad {
             #expect(throws: RavineError.self, "\(line)") { try RecordLine.decode(line: line) }
         }
+        // Valid integer engine_event forms (including u64.max and nested "source" strings/objects) still decode.
+        let validEngine = #"{"v":1,"seq":1,"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","note":"\"source\":{\"engine_event\":3.0}","nested":{"source":{"engine_event":3.0}},"source":{"engine_event":18446744073709551615,"history":"0123456789abcdef0123456789abcdef"},"is":"fact","kind":"computer_checkpoint"}"#
+        let decodedEngine = try RecordLine.decode(line: validEngine)
+        #expect(decodedEngine.source == .engineEvent(seq: .max, history: "0123456789abcdef0123456789abcdef"))
         // Version 2 is read for a source inside the computer alone; a version past it is not read.
         #expect(throws: RavineError.self) { try RecordLine.decode(line: good.replacingOccurrences(of: #""v":1"#, with: #""v":2"#)) }
         #expect(throws: RavineError.unsupportedVersion(3)) { try RecordLine.decode(line: good.replacingOccurrences(of: #""v":1"#, with: #""v":3"#)) }

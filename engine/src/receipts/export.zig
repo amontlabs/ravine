@@ -1583,7 +1583,8 @@ fn oneLine(arena: std.mem.Allocator, text: []const u8) !*const Line {
 
 /// A line of kind `kind` saying `is`, from `source`.
 fn sourcedLine(arena: std.mem.Allocator, seq: u64, source: []const u8, is: []const u8, kind: []const u8) error{OutOfMemory}![]const u8 {
-    return std.fmt.allocPrint(arena, "{{\"v\":1,\"seq\":{d},\"prev\":\"00\",\"time\":\"2026-11-28T10:01:00.000000000Z\",\"computer\":\"c1\",\"source\":{s},\"is\":\"{s}\",\"kind\":\"{s}\"}}\n", .{ seq, source, is, kind });
+    const extra = if (std.mem.eql(u8, kind, "computer_checkpoint")) ",\"checkpoint\":1" else "";
+    return std.fmt.allocPrint(arena, "{{\"v\":1,\"seq\":{d},\"prev\":\"00\",\"time\":\"2026-11-28T10:01:00.000000000Z\",\"computer\":\"c1\",\"source\":{s},\"is\":\"{s}\",\"kind\":\"{s}\"{s}}}\n", .{ seq, source, is, kind, extra });
 }
 
 test "B9: receipt export places gap, disk_gap, and silence in gaps section" {
@@ -1639,18 +1640,26 @@ fn checkSectionsAgainstModel(section: *const fn (*const Line) Section, seed: u64
     const arena = arena_state.allocator();
     var prng = std.Random.DefaultPrng.init(seed);
     const r = prng.random();
-    const kinds = [_][]const u8{
-        "model_call",     "tool_call",      "file_change",    "host_reached",    "control",         "gap",           "disk_gap",
-        "silence",        "report",         "mark",           "first_seen_host", "request_refused", "reply",         "network",
-        "computer_state", "computer_added", "future_gap",     "event",           "other",           "agent_summary", "caller",
-        "lookup",         "websocket",      "keychain_store", "secret_removed",
+    // Every `StoredKind` tag name, real engine event names, and unknown names.
+    const stored_names = comptime blk: {
+        const vals = std.enums.values(api.StoredKind);
+        var names: [vals.len][]const u8 = undefined;
+        for (vals, 0..) |v, idx| names[idx] = @tagName(v);
+        break :blk names;
     };
+    const extra_names = [_][]const u8{
+        "computer_state", "computer_added", "computer_checkpoint", "future_gap", "agent_summary",
+    };
+    const kinds = stored_names ++ extra_names;
     const sources = [_][]const u8{
         "{\"engine_event\":3}",
         "{\"engine_event\":3,\"history\":\"0123456789abcdef0123456789abcdef\"}",
         "{\"engine_event\":3,\"history\":\"00\"}",
         "{\"engine_event\":3,\"history\":\"0123456789ABCDEF0123456789abcdef\"}",
         "{\"engine_event\":3,\"outside\":\"boundary\"}",
+        "{\"engine_event\":3.0}",
+        "{\"engine_event\":3e0}",
+        "{\"engine_event\":-0.0}",
         "{\"engine_event\":null}",
         "{\"engine_event\":\"3\"}",
         "{\"outside\":\"boundary\"}",
@@ -1658,10 +1667,23 @@ fn checkSectionsAgainstModel(section: *const fn (*const Line) Section, seed: u64
         "{\"outside\":\"disk_tap\"}",
         "{\"inside\":\"probe\"}",
     };
-    for (0..2000) |i| {
-        const text = try sourcedLine(arena, i + 1, sources[r.uintLessThan(usize, sources.len)], if (r.boolean()) "fact" else "report", kinds[r.uintLessThan(usize, kinds.len)]);
+    // Deterministic sweep: every kind (all 16 boundary kinds included) x every source x fact/report.
+    var seq: usize = 1;
+    for (kinds) |kind| {
+        for (sources) |src| {
+            for ([_][]const u8{ "fact", "report" }) |is| {
+                const text = try sourcedLine(arena, seq, src, is, kind);
+                const l = try oneLine(arena, text);
+                try SectionModel.expect(l, section(l));
+                seq += 1;
+            }
+        }
+    }
+    for (0..2000) |_| {
+        const text = try sourcedLine(arena, seq, sources[r.uintLessThan(usize, sources.len)], if (r.boolean()) "fact" else "report", kinds[r.uintLessThan(usize, kinds.len)]);
         const l = try oneLine(arena, text);
         try SectionModel.expect(l, section(l));
+        seq += 1;
     }
 }
 

@@ -104,14 +104,14 @@ fn writeLines(dir: [:0]const u8, history: u128, computer: u64, first: u64, count
     try scope.commit();
 }
 
-/// An engine on a directory of the test, stopped and started again as the test needs, with a
-/// Keychain in memory that it keeps the values of secrets in across its restarts.
 /// The source of a line a test writes past the engine as the engine writes its events' lines:
 /// the scope's last engine event, so that the engine finds the record no further on than itself.
 fn engineSource(scope: *const recorder.Scope, history: u128) recorder.Source {
     return .{ .engine_event = .{ .seq = scope.last_engine_event, .history = history } };
 }
 
+/// An engine on a directory of the test, stopped and started again as the test needs, with a
+/// Keychain in memory that it keeps the values of secrets in across its restarts.
 const Bench = struct {
     tmp: support.TmpDir,
     mock: drivers.MockDriver = .{},
