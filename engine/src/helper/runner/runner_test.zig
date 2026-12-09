@@ -713,8 +713,8 @@ test "a managed helper boots its machine as the engine starts it, answers status
     try testing.expectEqual(control.Phase.booted, s.phase);
     try testing.expectEqual(@as(u64, 1), s.policy_epoch);
     try expectOk(try ask(run.r, .ping));
-    // The engine restores while the helper is stopped.
-    try expectErr(.refused, try ask(run.r, .{ .restore = .{ .checkpoint_id = 1 } }));
+    // The engine restores a checkpoint's disk itself: a restore frame is no command.
+    try contract_probe.expectBadFrame(run.r.socketPath(), "{\"restore\":{\"checkpoint_id\":1}}\n");
     try run.stop();
 
     // Started again with the same generation under an unchanged lease, it never boots twice.

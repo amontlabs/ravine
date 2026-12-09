@@ -2210,31 +2210,42 @@ fn checkCommentedTests(gpa: std.mem.Allocator, zone: Zone, source: []const u8, f
     }
 }
 
-/// Refused forms in a file of `src/` that other work owns, with how many it holds. The check passes
-/// them while the count is exact and fails once it changes, either way: the list only shrinks, and
-/// whoever fixes one removes its row.
-const quarantined_findings = [_]struct { path: []const u8, rule: Rule, count: usize, reason: []const u8 }{
-    .{ .path = "recorder/recorder.zig", .rule = .compound_assert, .count = 1, .reason = "recorder.zig is being changed by other work, which splits this assertion" },
-};
+/// A refused form in a file of `src/` that other work owns, with how many it holds.
+const QuarantinedFinding = struct { path: []const u8, rule: Rule, count: usize, reason: []const u8 };
 
-/// The row of `quarantined_findings` that holds `rule` in the file at `path`, under `src/`.
-fn quarantinedFinding(path: []const u8, rule: Rule) ?usize {
-    for (quarantined_findings, 0..) |q, i| {
+/// Refused forms in a file of `src/` that other work owns, with how many each holds. The check
+/// passes them while the count is exact and fails once it changes, either way: the list only
+/// shrinks, and whoever fixes one removes its row. Empty when no file holds one.
+const quarantined_findings = [_]QuarantinedFinding{};
+
+/// The row of `rows` that holds `rule` in the file at `path`, under `src/`.
+fn quarantinedFindingIn(rows: []const QuarantinedFinding, path: []const u8, rule: Rule) ?usize {
+    for (rows, 0..) |q, i| {
         if (q.rule == rule and std.mem.eql(u8, q.path, path)) return i;
     }
     return null;
 }
 
-/// The rows of `quarantined_findings` whose file does not hold exactly their count: `seen[i]` is
-/// how many of row `i`'s rule its file holds.
-fn staleFindingRows(seen: *const [quarantined_findings.len]usize, src_path: []const u8, say: bool) usize {
+/// The row of `quarantined_findings` that holds `rule` in the file at `path`, under `src/`.
+fn quarantinedFinding(path: []const u8, rule: Rule) ?usize {
+    return quarantinedFindingIn(&quarantined_findings, path, rule);
+}
+
+/// The rows of `rows` whose file does not hold exactly their count: `seen[i]` is how many of row
+/// `i`'s rule its file holds.
+fn staleRowsIn(rows: []const QuarantinedFinding, seen: []const usize, src_path: []const u8, say: bool) usize {
     var stale: usize = 0;
-    for (quarantined_findings, seen) |q, n| {
+    for (rows, seen) |q, n| {
         if (n == q.count) continue;
         stale += 1;
         if (say) std.debug.print("{s}/{s}: holds {d} of {s}, and the quarantine lists {d}: fix the new ones, or set the row to what is left and remove it at 0\n", .{ src_path, q.path, n, @tagName(q.rule), q.count });
     }
     return stale;
+}
+
+/// The rows of `quarantined_findings` whose file does not hold exactly their count.
+fn staleFindingRows(seen: *const [quarantined_findings.len]usize, src_path: []const u8, say: bool) usize {
+    return staleRowsIn(&quarantined_findings, seen, src_path, say);
 }
 
 pub const Report = struct {
@@ -2304,6 +2315,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, src_path: []const u8, engine_path
     }
 
     var quarantine_seen: [quarantined_findings.len]usize = @splat(0);
+    // Indexed at run time: the list is empty when no file holds a quarantined form.
+    const quarantine_counts: []usize = &quarantine_seen;
     var walker = try src_dir.walk(gpa);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
@@ -2329,7 +2342,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, src_path: []const u8, engine_path
         report.zone_files.getPtr(zone).* += 1;
         for (findings.items) |f| {
             if (quarantinedFinding(entry.path, f.rule)) |q| {
-                quarantine_seen[q] += 1;
+                quarantine_counts[q] += 1;
                 continue;
             }
             report.src_findings += 1;
@@ -3284,13 +3297,12 @@ const production_roots = [_][]const u8{ "src/main_engine.zig", "src/main_helper.
 /// nothing names is not built in. The check fails once a listed file is built in, or is gone, so
 /// the list only shrinks.
 const unreached_quarantine = [_]struct { path: []const u8, reason: []const u8 }{
-    .{ .path = "src/helper/boundary/quic.zig", .reason = "the boundary does not refuse QUIC datagrams with it yet (`ending-the-encrypted-connection`)" },
+    .{ .path = "src/helper/boundary/quic.zig", .reason = "the boundary does not refuse QUIC datagrams with it yet: vm/gvproxy sends only header-only UDP denial notices, and it is an RFC 9001/9369 parser that fuzz targets run (`ending-the-encrypted-connection`)" },
     .{ .path = "src/panels/panels.zig", .reason = "no program folds the record into panels yet (`declarative-extensions-need-no-computer`)" },
     .{ .path = "src/panels/spec.zig", .reason = "a part of panels.zig" },
     .{ .path = "src/panels/eval.zig", .reason = "a part of panels.zig" },
-    .{ .path = "src/helper/decoders/unescape.zig", .reason = "the search for a secret's value does not read escaped text with it yet (`secret-values`)" },
-    .{ .path = "src/helper/daemon/deadline.zig", .reason = "the engine does not end operations whose deadline passed through it yet; only the daemon's tests name it (`computers-linux-main-on-a-mac`)" },
-    .{ .path = "src/helper/daemon/signin.zig", .reason = "the shipped helper opens a sign-in's port with src/helper/signin/ and runner/managed_signin.zig; this one is named only by the daemon's tests" },
+    .{ .path = "src/helper/daemon/deadline.zig", .reason = "the engine does not end operations whose deadline passed through it yet; only the daemon's tests and sim/helper_sim.zig name it (`computers-linux-main-on-a-mac`)" },
+    .{ .path = "src/helper/daemon/signin.zig", .reason = "the shipped helper opens a sign-in's port with src/helper/signin/ and runner/managed_signin.zig; this one is named only by the daemon's tests and sim/helper_sim.zig" },
     .{ .path = "src/helper/runner/contract_probe.zig", .reason = "the probes of the helper's socket that runner_test.zig and test/driver_contract_test.zig run; it ships nothing" },
     .{ .path = "src/helper/runner/artifacts.zig", .reason = "the registry the tests hold the helper's files to; it writes nothing itself" },
     .{ .path = "src/helper/boundary/fuzz_targets.zig", .reason = "the boundary's fuzz targets, which only fuzz_test.zig runs" },
@@ -3306,7 +3318,6 @@ const control_file = "src/helper/daemon/control.zig";
 /// Commands of `control.Command` that nothing that ships sends yet, each with why. The check
 /// fails once one is sent, or is gone, so the list only shrinks.
 const unsent_quarantine = [_]struct { name: []const u8, reason: []const u8 }{
-    .{ .name = "restore", .reason = "the engine restores a checkpoint's disk itself and starts a new helper, and the shipped helper refuses it (runner/managed.zig): it waits for its removal from control.zig" },
     .{ .name = "register_launch", .reason = "the engine does not register a run's launch token with the helper's matcher yet (`B15`)" },
 };
 
@@ -5259,17 +5270,25 @@ test "a usize or isize is refused in what the protocol sends and in the recorder
 }
 
 test "a quarantined count holds only while the file holds exactly that many" {
-    var seen: [quarantined_findings.len]usize = undefined;
-    for (quarantined_findings, &seen) |q, *n| n.* = q.count;
-    try testing.expectEqual(@as(usize, 0), staleFindingRows(&seen, "src", false));
+    const rows = [_]QuarantinedFinding{
+        .{ .path = "recorder/recorder.zig", .rule = .compound_assert, .count = 1, .reason = "a row for this test" },
+    };
+    var seen: [rows.len]usize = undefined;
+    for (rows, &seen) |q, *n| n.* = q.count;
+    try testing.expectEqual(@as(usize, 0), staleRowsIn(&rows, &seen, "src", false));
     // One more: a new one is refused. One fewer: the row must shrink, and go at 0.
     seen[0] += 1;
-    try testing.expectEqual(@as(usize, 1), staleFindingRows(&seen, "src", false));
+    try testing.expectEqual(@as(usize, 1), staleRowsIn(&rows, &seen, "src", false));
     seen[0] -= 2;
-    try testing.expectEqual(@as(usize, 1), staleFindingRows(&seen, "src", false));
-    try testing.expectEqual(@as(?usize, 0), quarantinedFinding("recorder/recorder.zig", .compound_assert));
-    try testing.expectEqual(@as(?usize, null), quarantinedFinding("recorder/recorder.zig", .tag_comparison));
-    try testing.expectEqual(@as(?usize, null), quarantinedFinding("loop/server.zig", .compound_assert));
+    try testing.expectEqual(@as(usize, 1), staleRowsIn(&rows, &seen, "src", false));
+    try testing.expectEqual(@as(?usize, 0), quarantinedFindingIn(&rows, "recorder/recorder.zig", .compound_assert));
+    try testing.expectEqual(@as(?usize, null), quarantinedFindingIn(&rows, "recorder/recorder.zig", .tag_comparison));
+    try testing.expectEqual(@as(?usize, null), quarantinedFindingIn(&rows, "loop/server.zig", .compound_assert));
+}
+
+test "no file of src/ is quarantined for a refused form" {
+    try testing.expectEqual(@as(usize, 0), quarantined_findings.len);
+    try testing.expectEqual(@as(?usize, null), quarantinedFinding("recorder/recorder.zig", .compound_assert));
 }
 
 fn shippedTree(extra: []const [2][]const u8, rules: std.EnumSet(TreeRule)) !ShipsReport {
@@ -5373,7 +5392,6 @@ test "a command of the helper that nothing shipped sends is refused; one sent in
         \\    @"resume": void,
         \\    fork: struct { id: u64 },
         \\    register_launch: struct { run: u32 },
-        \\    restore: void,
         \\};
         \\pub const take = "{\"stop\":{}}\n";
         \\
@@ -5467,7 +5485,6 @@ test "a command of the helper that nothing shipped sends is refused; one sent in
         \\    fork: struct { id: u64 },
         \\    status: void,
         \\    register_launch: void,
-        \\    restore: void,
         \\};
         \\pub const Client = struct {
         \\    pub fn send(cl: *Client, cmd: Command) void {

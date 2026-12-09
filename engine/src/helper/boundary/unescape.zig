@@ -572,3 +572,151 @@ test "a \\u{...} escape exactly buf_len bytes long decodes, fed in pieces of any
     viewOf(long, 1, &c);
     try testing.expectEqualStrings(long, c.out.items);
 }
+
+// ---------------------------------------------------------------------------------------------
+// The view as a fuzz target and a property: the same in any pieces and through either sink
+// ---------------------------------------------------------------------------------------------
+
+const ViewByte = struct { b: u8, from: u64, to: u64, escaped: bool };
+
+/// A sink that takes the view byte by byte.
+const Bytes = struct {
+    out: std.ArrayList(ViewByte) = .empty,
+    failed: bool = false,
+    pub fn view(s: *Bytes, b: u8, from: u64, to: u64, esc: bool) void {
+        s.out.append(testing.allocator, .{ .b = b, .from = from, .to = to, .escaped = esc }) catch |err| switch (err) {
+            error.OutOfMemory => s.failed = true,
+        };
+    }
+};
+
+/// A sink that also takes runs, as the boundary's own sinks do.
+const Runs = struct {
+    out: std.ArrayList(ViewByte) = .empty,
+    failed: bool = false,
+    pub fn view(s: *Runs, b: u8, from: u64, to: u64, esc: bool) void {
+        s.out.append(testing.allocator, .{ .b = b, .from = from, .to = to, .escaped = esc }) catch |err| switch (err) {
+            error.OutOfMemory => s.failed = true,
+        };
+    }
+    pub fn viewRun(s: *Runs, run: []const u8, from: u64, dropped: bool) void {
+        for (run, 0..) |b, k| s.view(b, from + k, from + k + 1, dropped and k == 0);
+    }
+};
+
+fn viewInPieces(comptime Sink: type, text: []const u8, opts: Options, rnd: ?std.Random) anyerror!std.ArrayList(ViewByte) {
+    var sink: Sink = .{};
+    var u: Unescaper = .{ .opts = opts };
+    var at: usize = 0;
+    while (at < text.len) {
+        const n = if (rnd) |r| @min(text.len - at, 1 + r.uintLessThan(usize, 9)) else text.len;
+        u.feed(text[at..][0..n], &sink);
+        at += n;
+    }
+    u.finish(&sink);
+    if (sink.failed) {
+        sink.out.deinit(testing.allocator);
+        return error.OutOfMemory;
+    }
+    return sink.out;
+}
+
+/// The views of `text` that a reader of the boundary reads: one reader's, a second reader's, and
+/// the two of hex.
+const view_options = [_]Options{
+    .{},
+    .{ .nest = true },
+    .{ .hex = true },
+    .{ .hex = true, .hex_odd = true },
+};
+
+fn checkView(text: []const u8, knob: u64) anyerror!void {
+    var prng = std.Random.DefaultPrng.init(knob);
+    for (view_options) |opts| {
+        var whole = try viewInPieces(Bytes, text, opts, null);
+        defer whole.deinit(testing.allocator);
+        var pieces = try viewInPieces(Runs, text, opts, prng.random());
+        defer pieces.deinit(testing.allocator);
+        try testing.expectEqualSlices(ViewByte, whole.items, pieces.items);
+        // Each byte names text no longer than the bound, in order: the bytes of one escape
+        // name the same text, and the next byte starts where they end.
+        for (whole.items, 0..) |v, i| {
+            try testing.expect(v.to > v.from and v.to - v.from <= Unescaper.text_per_byte);
+            if (i > 0) {
+                const p = whole.items[i - 1];
+                try testing.expect((v.from == p.from and v.to == p.to) or v.from >= p.to);
+            }
+        }
+    }
+}
+
+fn fuzzView(_: void, smith: *testing.Smith) anyerror!void {
+    var buf: [1024]u8 = undefined;
+    const n = smith.sliceWithHash(&buf, 0x5101);
+    var knob: [8]u8 = @splat(0);
+    _ = smith.sliceWithHash(&knob, 0x5102);
+    try checkView(buf[0..n], std.mem.readInt(u64, &knob, .little));
+}
+
+/// A corpus entry as `fuzzView` reads it: the bytes under test, then eight bytes of knob.
+fn viewEntry(list: *std.ArrayList([]const u8), data: []const u8, knob: u64) error{OutOfMemory}!void {
+    const out = try testing.allocator.alloc(u8, 4 + data.len + 4 + 8);
+    std.mem.writeInt(u32, out[0..4], @intCast(data.len), .little);
+    @memcpy(out[4..][0..data.len], data);
+    std.mem.writeInt(u32, out[4 + data.len ..][0..4], 8, .little);
+    std.mem.writeInt(u64, out[8 + data.len ..][0..8], knob, .little);
+    try list.append(testing.allocator, out);
+}
+
+const view_seeds = [_][]const u8{
+    "a%5C%2Fb %5Cu002Bc a\\u00252Fb a%25252Fb a&amp;#x2F;b %26%2347%3Bc",
+    "a&#x000000002F;b&#0000000043;c a&#43b&#x2F;c&#61 a&sol;b&plus;c&equals;d",
+    "\xff\xfek\x00e\x00y\x00=\x00a\x00/\x00b\x00 data: x\r\ndata: y\n\\n\\r",
+    "key=6b6579 6B6579 abc 0a1B2c3 zz 4 f \\u{41} \\u{000000000000000000000000000000000000000041}",
+};
+
+test "fuzz: the view of escaped text" {
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (corpus.items) |e| testing.allocator.free(e);
+        corpus.deinit(testing.allocator);
+    }
+    for (view_seeds, 0..) |seed, i| try viewEntry(&corpus, seed, 0x9E3779B97F4A7C15 *% @as(u64, i + 1));
+    try testing.fuzz({}, fuzzView, .{ .corpus = corpus.items });
+}
+
+test "the view is the same in any pieces and through either sink, on random text of escapes" {
+    // Bounded fuzzing of the view, kept as a test: every option the boundary reads with.
+    const alphabet = "%%%\\\\\\&&&#;xXuU{}0123456789abcdefABCDEF/+=nrtd:a s\r\n\x00lgtamp";
+    var prng = std.Random.DefaultPrng.init(20261202);
+    const rnd = prng.random();
+    var text: [240]u8 = undefined;
+    for (0..2_000) |i| {
+        const len = 1 + rnd.uintLessThan(usize, text.len);
+        for (text[0..len]) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
+        try checkView(text[0..len], i);
+    }
+}
+
+test "the view of hex reads each run two digits to a byte, from either digit, in any pieces" {
+    const cases = [_]struct { Options, []const u8, []const u8 }{
+        .{ .{ .hex = true }, "6b6579", "key" },
+        .{ .{ .hex = true }, "6B6579 x", "key x" },
+        // An odd run: from the first digit, its last digit stays as it is; from the second, its
+        // first does.
+        .{ .{ .hex = true }, "a6b65", "\xa6\xb6" ++ "5" },
+        .{ .{ .hex = true, .hex_odd = true }, "a6b65", "a" ++ "ke" },
+    };
+    for (cases) |case| {
+        for ([_]usize{ 1, 2, 3, 64 }) |piece| {
+            var c: Collect = .{};
+            defer c.deinit();
+            var u: Unescaper = .{ .opts = case[0] };
+            var at: usize = 0;
+            while (at < case[1].len) : (at += piece) u.feed(case[1][at..@min(case[1].len, at + piece)], &c);
+            u.finish(&c);
+            try testing.expect(!c.failed);
+            try testing.expectEqualStrings(case[2], c.out.items);
+        }
+    }
+}

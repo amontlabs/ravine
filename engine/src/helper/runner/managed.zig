@@ -882,8 +882,6 @@ pub const Runner = struct {
             .checkpoint => |k| r.checkpoint(k.id),
             .fork => |f| r.fork(f.target_id, f.dest_dir, f.fork_id),
             .register_launch => |l| r.registerLaunch(l.run, l.name, l.token),
-            // The engine restores while the helper is stopped.
-            .restore => refused,
             // Taken before the lock, by `command`.
             .open_port, .close_port => refused,
             .stop => if (r.requestStop()) .ok else failed,

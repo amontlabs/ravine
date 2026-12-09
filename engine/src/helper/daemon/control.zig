@@ -134,7 +134,6 @@ pub const Command = union(enum) {
     pause: void,
     @"resume": void,
     checkpoint: struct { id: u64 },
-    restore: struct { checkpoint_id: u64 },
     /// A fork of the computer from its checkpoint `target_id`, its disk made in the fork's own
     /// folder `dest_dir`. The helper clones the checkpoint's disk, lays its deltas over it and
     /// scrubs it of logins, and only then names it `dest_dir/disk.raw`: a fork stopped part way
@@ -162,7 +161,6 @@ pub const Command = union(enum) {
             .fork => |f| f.dest_dir.len > 0 and f.dest_dir[0] == '/' and plainText(f.dest_dir),
             .connect => |k| k.port != 0,
             .checkpoint => |k| k.id != 0,
-            .restore => |r| r.checkpoint_id != 0,
             .close_port => |k| k.port_id != 0,
             .open_port => |o| o.port_id != 0 and o.link_url.len > 0 and plainText(o.link_url),
             .register_launch => |l| l.run != 0 and l.name.len > 0 and l.token.len > 0 and labelValid(l.name) and labelValid(l.token),
@@ -823,9 +821,8 @@ test "commands round-trip as one line each, and every reply comes back" {
     try cl.send(.{ .checkpoint = .{ .id = 9 } });
     try testing.expectEqual(ErrCode.failed, (try cl.next()).err.code);
     const all = [_]Command{
-        .{ .detach_secret = .{ .id = 1 } },      .{ .wipe_secret = .{ .id = 1 } },                          .pause,                                                                           .@"resume",
-        .{ .restore = .{ .checkpoint_id = 9 } }, .{ .fork = .{ .target_id = 4, .dest_dir = "/data/c/4" } }, .{ .open_port = .{ .port_id = 2, .link_url = "https://example.com/login?x=1" } }, .{ .close_port = .{ .port_id = 2 } },
-        .ping,
+        .{ .detach_secret = .{ .id = 1 } },                        .{ .wipe_secret = .{ .id = 1 } },                                                 .pause,                               .@"resume",
+        .{ .fork = .{ .target_id = 4, .dest_dir = "/data/c/4" } }, .{ .open_port = .{ .port_id = 2, .link_url = "https://example.com/login?x=1" } }, .{ .close_port = .{ .port_id = 2 } }, .ping,
     };
     for (all) |cmd| {
         try cl.send(cmd);
@@ -1122,7 +1119,8 @@ test "fields of the wrong JSON type, zero ids, and malformed frames are refused"
         "{\"attach_secret\":{\"id\":\"5\",\"value\":\"v\"}}\n",
         // Ids that name nothing.
         "{\"checkpoint\":{\"id\":0}}\n",
-        "{\"restore\":{\"checkpoint_id\":0}}\n",
+        // A command the protocol does not have: the engine restores a disk itself.
+        "{\"restore\":{\"checkpoint_id\":1}}\n",
         "{\"close_port\":{\"port_id\":0}}\n",
         // Numbers that are not plain integers.
         "{\"checkpoint\":{\"id\":1.0}}\n",

@@ -367,7 +367,6 @@ const HelperModel = struct {
                 break :blk ok;
             },
             .fork => |f| m.fork(computer_dir, f.target_id, f.dest_dir),
-            .restore => refused,
             .stop => blk: {
                 m.phase = .exited;
                 break :blk ok;
