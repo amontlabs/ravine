@@ -1058,6 +1058,64 @@ test "extension-import-inert-and-invalid-rejected: an import changes nothing, a 
     try r.stop(gpa);
 }
 
+test "an extension whose manifest left the store while the engine was down is removed from where it is installed, disabled" {
+    var tmp = try support.TmpDir.make("cmd-ext-missing");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    var r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var manifest = try Manifest.load();
+    defer manifest.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const live: Live = .{ .data = tmp.path(), .manifest = &manifest, .arena = arena_state.allocator() };
+    const d = tmp.path();
+    var b1: [24]u8 = undefined;
+    const setup = try live.one("computers", "setup", &.{ "main", "limited" });
+    const m = num(&b1, int(dataOf(setup), "computer"));
+    try support.waitIdle(d);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}", .{d});
+    var path_buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&path_buf, "{s}/acme.json", .{d});
+    try sys.writeFileAtomic(dir, "acme.json", acme_manifest);
+    {
+        // The import points at the grants, which the install shows before it asks for their
+        // digest: it names none itself.
+        const ran = try runIn(d, &.{ "extensions", "import", path }, .{});
+        defer ran.deinit();
+        try ran.expectCode(0);
+        try expectHolds(ran.out, "ravine extensions inspect acme\n");
+        try expectHolds(ran.out, "ravine extensions install <computer> acme\n");
+        try expectLacks(ran.out, "--digest");
+    }
+    const digest = str(try live.one("extensions", "inspect", &.{"acme"}), "digest");
+    _ = try live.one("extensions", "install", &.{ m, "acme", "--digest", digest });
+    try support.waitIdle(d);
+    _ = try live.one("extensions", "disable", &.{ m, "acme" });
+    try support.waitIdle(d);
+
+    // The manifest leaves the store by hand while the engine is down.
+    stopped = true;
+    try r.stop(gpa);
+    var kept_buf: sys.PathBuf = undefined;
+    const kept = try sys.pathZ(&kept_buf, "{s}/extensions/acme.json", .{d});
+    if (std.c.unlink(kept.ptr) != 0) return error.UnlinkFailed;
+    r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .clock_interval_ms = 3_600_000 });
+    stopped = false;
+    try expectHolds(try live.text("extensions", "list", &.{}), "acme  missing");
+
+    // Its disabled row goes; then nothing is left of it.
+    _ = try live.one("extensions", "remove", &.{"acme"});
+    try testing.expectEqual(@as(usize, 0), (try live.one("engine", "snapshot", &.{})).get("extensions").?.array.items.len);
+    try expectLacks(try live.text("extensions", "list", &.{}), "acme");
+    try live.refused("extensions", "remove", &.{"acme"}, .unknown_extension);
+
+    stopped = true;
+    try r.stop(gpa);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Exit codes, and errors as JSON lines
 // ---------------------------------------------------------------------------------------------

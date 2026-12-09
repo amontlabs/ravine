@@ -667,8 +667,9 @@ fn extensionsImport(s: *Session, p: *const Parsed) RunError!?Failure {
                 try jsonl.line(s.world.out, api.ExtensionImported, x);
                 break :blk null;
             };
-            const hex = std.fmt.bytesToHex(x.digest, .lower);
-            try s.world.out.print("Imported {s}. It changes no computer until you install it:\n  ravine extensions install <computer> {s} --digest {s}\n", .{ x.id.slice(), x.id.slice(), &hex });
+            // The install shows the grants and their digest before it changes anything
+            // (`import-then-install`): the line names no digest, so they are seen first.
+            try s.world.out.print("Imported {s}. It changes no computer until you install it. See what it grants, then install it:\n  ravine extensions inspect {s}\n  ravine extensions install <computer> {s}\n", .{ x.id.slice(), x.id.slice(), x.id.slice() });
         },
     }
     return null;
