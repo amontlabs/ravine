@@ -41,7 +41,7 @@ pub fn answeredBy(call: *const api.ReadCall) Answerer {
             .ssh_info => .server_only,
         },
         .network => |*n| switch (n.*) {
-            .list_hosts => .core,
+            .list_hosts, .list_rules, .list_asks => .core,
         },
         .secrets => |*s| switch (s.*) {
             .list => .core,
@@ -78,6 +78,8 @@ pub const Answer = union(enum) {
     secrets: api.SecretList,
     links: api.LinkList,
     ports: api.PortList,
+    rules: api.RuleList,
+    asks: api.AskList,
     refused: api.ErrorCode,
     /// The read is answered by something the core's state does not hold: the record, the
     /// receipts, the catalog of checkpoints, the helper that runs a computer, or the whole state
@@ -136,6 +138,40 @@ pub fn answer(comptime Root: type, root: *const Root, call: *const api.ReadCall,
         },
         .network => |n| switch (n) {
             .list_hosts => |ref| out.* = if (computerOf(Root, root, ref.computer)) |row| .{ .hosts = row.hosts } else .{ .refused = .unknown_computer },
+            .list_rules => |ref| {
+                const row = computerOf(Root, root, ref.computer) orelse {
+                    out.* = .{ .refused = .unknown_computer };
+                    return;
+                };
+                out.* = .{ .rules = .{ .ask_unlisted = row.ask_unlisted, .rows = .{} } };
+                for (root.rules.constSlice()) |*r| {
+                    if (r.computer != ref.computer) continue;
+                    out.rules.rows.append(r.rule) catch |err| switch (err) {
+                        // A computer holds no more rules than its share (`core/limits.zig`).
+                        error.Full => break,
+                    };
+                }
+            },
+            .list_asks => |filter| {
+                var revision: u64 = 0;
+                if (filter.computer) |id| {
+                    const row = computerOf(Root, root, id) orelse {
+                        out.* = .{ .refused = .unknown_computer };
+                        return;
+                    };
+                    revision = row.ask_revision;
+                }
+                out.* = .{ .asks = .{ .revision = revision, .rows = .{} } };
+                for (root.ask_lines.constSlice()) |*l| {
+                    if (filter.computer) |id| {
+                        if (l.computer != id) continue;
+                    }
+                    out.asks.rows.append(l.*) catch |err| switch (err) {
+                        // The list holds as many lines as the table (`core/limits.zig`).
+                        error.Full => break,
+                    };
+                }
+            },
         },
         .secrets => |s| switch (s) {
             .list => |query| {
@@ -226,6 +262,10 @@ pub fn agrees(state: *const State, view: *const Projection, call: *const api.Rea
         },
         .secrets => |*page| if (page.next == null and page.rows.len > state.secrets.len) return "a read gave more secrets than the state holds",
         .links => |*page| if (page.next == null and page.rows.len > state.links.len) return "a read gave more links than the state holds",
+        .rules => |*list| if (list.rows.len > state.rules.len) return "a read gave more rules than the state holds",
+        .asks => |*list| for (list.rows.constSlice()) |*l| {
+            if (computerOf(State, state, l.computer) == null) return "a read gave an ask line of a computer the state does not hold";
+        },
         .hosts, .refused, .outside_the_core => {},
     }
     return null;
@@ -236,7 +276,7 @@ pub fn answeredFromTheState(call: *const api.ReadCall, scratch: *Answer, state: 
     answer(State, state, call, scratch);
     return switch (scratch.*) {
         .outside_the_core => false,
-        .status, .computers, .computer, .hosts, .secrets, .links, .ports, .refused => true,
+        .status, .computers, .computer, .hosts, .secrets, .links, .ports, .rules, .asks, .refused => true,
     };
 }
 
@@ -265,6 +305,9 @@ test "a read from a client's view is the read from the state, and a view that di
         .{ .computers = .{ .get = .{ .computer = main } } },
         .{ .computers = .{ .get = .{ .computer = ids.make(ids.ComputerId, 99) } } },
         .{ .network = .{ .list_hosts = .{ .computer = main } } },
+        .{ .network = .{ .list_rules = .{ .computer = main } } },
+        .{ .network = .{ .list_asks = .{ .computer = main } } },
+        .{ .network = .{ .list_asks = .{ .computer = null } } },
         .{ .secrets = .{ .list = .{ .after = null } } },
         .{ .links = .{ .list_pending = .{ .after = null } } },
         .{ .ports = .{ .list = .{ .computer = null } } },
@@ -285,7 +328,13 @@ test "a read from a client's view is the read from the state, and a view that di
     try testing.expect(agrees(state, view, &reads[2], a, b) != null);
     view.fill(state);
     view.ports.len -= 1;
-    try testing.expect(agrees(state, view, &reads[7], a, b) != null);
+    try testing.expect(agrees(state, view, &reads[10], a, b) != null);
+    view.fill(state);
+    view.ask_lines.items[0].copies += 1;
+    try testing.expect(agrees(state, view, &reads[6], a, b) != null);
+    view.fill(state);
+    view.rules.len = 0;
+    try testing.expect(agrees(state, view, &reads[5], a, b) != null);
     view.fill(state);
     view.seq = ids.make(ids.EventSeq, state.ring.last - 1);
     try testing.expect(agrees(state, view, &reads[0], a, b) != null);
@@ -353,6 +402,6 @@ test "every read is answered from the tables exactly when it is classed as the c
             }
         }
     }
-    try testing.expectEqual(@as(usize, 7), of_the_core);
+    try testing.expectEqual(@as(usize, 9), of_the_core);
     try testing.expectEqual(@as(usize, 11), of_the_loop);
 }

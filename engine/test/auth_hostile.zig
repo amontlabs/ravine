@@ -417,7 +417,8 @@ test "a hello that offers only another version of the protocol is refused by nam
     // Version 1, of before computers were peers, and a later one.
     // Version 2, before the welcome carried its nonce, refused cleanly as the others.
     // Version 3, before a computer's row carried the hosts whose traffic is read.
-    for ([_]u16{ 1, 2, 3, 5 }) |other| {
+    // Version 4, before a computer had rules and asks.
+    for ([_]u16{ 1, 2, 3, 4, 6 }) |other| {
         var raw = try Raw.open(tmp.path());
         defer raw.close();
         var h: api.Hello = .{ .versions = .{}, .role = .command };

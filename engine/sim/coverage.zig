@@ -274,13 +274,13 @@ pub const Coverage = struct {
                                 }
                             },
                             .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-                            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port => {},
+                            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
                         }
                     },
                     .session_registered, .call_refused, .computer_added, .computer_state, .network_mode => {},
                     .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
                     .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started => {},
-                    .computer_epochs => {},
+                    .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
                 }
             }
         }
@@ -612,7 +612,7 @@ test "two runs add up" {
 }
 
 test "every read the core's tables answer has its bucket, and no read the loop alone answers has one" {
-    try testing.expectEqual(@as(usize, 7), reads.count);
+    try testing.expectEqual(@as(usize, 9), reads.count);
     try testing.expectEqual(@as(?usize, 0), reads.indexOf(&.{ .engine = .status }));
     try testing.expectEqualStrings("computers.get", reads.names[reads.indexOf(&.{ .computers = .{ .get = .{ .computer = ids.make(ids.ComputerId, 1) } } }).?]);
     try testing.expectEqualStrings("ports.list", reads.names[reads.count - 1]);
@@ -628,7 +628,7 @@ test "every read the core's tables answer has its bucket, and no read the loop a
     };
     for (&of_the_loop) |*call| try testing.expectEqual(@as(?usize, null), reads.indexOf(call));
     var cov: Coverage = .{};
-    try testing.expectEqual(@as(usize, 7), cov.trackedIn(.reads));
+    try testing.expectEqual(@as(usize, 9), cov.trackedIn(.reads));
     for (reads.names) |name| {
         try testing.expect(!std.mem.startsWith(u8, name, "record.") and !std.mem.startsWith(u8, name, "receipts.") and !std.mem.startsWith(u8, name, "checkpoints."));
     }

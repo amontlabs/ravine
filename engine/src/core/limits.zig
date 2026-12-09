@@ -25,6 +25,8 @@ const Sizes = struct {
     failed_checkpoints: comptime_int,
     read_events_max: comptime_int,
     link_ttl_ns: comptime_int,
+    rules: comptime_int,
+    ask_lines: comptime_int,
 };
 
 const sizes: Sizes = switch (api.limits_profile) {
@@ -43,6 +45,8 @@ const sizes: Sizes = switch (api.limits_profile) {
         .failed_checkpoints = 64,
         .read_events_max = 128,
         .link_ttl_ns = 10 * 60 * 1_000_000_000,
+        .rules = 256,
+        .ask_lines = 64,
     },
     .tiny => .{
         .sessions = 4,
@@ -59,6 +63,8 @@ const sizes: Sizes = switch (api.limits_profile) {
         .failed_checkpoints = 3,
         .read_events_max = 16,
         .link_ttl_ns = 60 * 1_000_000_000,
+        .rules = 4,
+        .ask_lines = 3,
     },
 };
 
@@ -68,6 +74,11 @@ pub const computers: comptime_int = sizes.computers;
 pub const allowed_hosts_per_computer = 64;
 /// Hosts whose traffic is read, per computer: as many as may be allowed.
 pub const read_hosts_per_computer = allowed_hosts_per_computer;
+/// Rules of every computer together, and of one computer at most (`allow-hold-or-deny`).
+pub const rules: comptime_int = sizes.rules;
+pub const rules_per_computer = api.rules_per_computer;
+/// Lines of every computer's open ask together: one per request held by its fingerprint.
+pub const ask_lines: comptime_int = sizes.ask_lines;
 pub const secrets: comptime_int = sizes.secrets;
 pub const secret_attachments: comptime_int = sizes.secret_attachments;
 pub const links: comptime_int = sizes.links;
@@ -152,6 +163,7 @@ comptime {
         if (events_per_input_max < worst) @compileError("an input's events at their worst must fit in one input");
     }
     if (links_per_computer > links or ports_per_computer > ports) @compileError("a computer cannot hold more than the table");
+    if (ask_lines > api.ask_lines_max) @compileError("`network.list_asks` cannot hold every line");
     if (read_events_max > events) @compileError("a read cannot hold more than the ring");
     if (@as(u32, host_port_first) + ports > std.math.maxInt(u16)) @compileError("host ports overflow");
     if (secret_attachments < secrets) @compileError("every secret needs room for one attachment");

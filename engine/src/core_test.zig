@@ -957,16 +957,16 @@ test "a slot or a state of another format is refused by name, and damage is neve
     try log.write(&h, 1, .{ .frame = .{ .origin = .host, .header = header(.register, 0, 0, ""), .sealed = "" } });
     const slot = log.used[0];
 
-    // Format 3, with its checksum made: refused by name, never dropped as a tail.
+    // Format 4, with its checksum made: refused by name, never dropped as a tail.
     var newer = log.slots[0];
-    std.mem.writeInt(u16, newer[32..34], 3, .little);
+    std.mem.writeInt(u16, newer[32..34], 4, .little);
     codec.resealSlot(newer[0..slot.len]);
     var body: input.Body = undefined;
     try testing.expectError(error.VersionUnsupported, codec.decodeSlot(newer[0..slot.len], &body));
     try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, saved, &.{newer[0..slot.len]}));
-    // Format 3 without its checksum: damage.
+    // Format 4 without its checksum: damage.
     newer = log.slots[0];
-    std.mem.writeInt(u16, newer[32..34], 3, .little);
+    std.mem.writeInt(u16, newer[32..34], 4, .little);
     try testing.expectError(error.Torn, codec.decodeSlot(newer[0..slot.len], &body));
     // Reserved bytes set, with the checksum made: damage.
     var reserved = log.slots[0];
@@ -981,25 +981,25 @@ test "a slot or a state of another format is refused by name, and damage is neve
 
     const state_copy = try testing.allocator.dupe(u8, saved);
     defer testing.allocator.free(state_copy);
-    // A state is saved as format 7, and a slot as format 2: each has its own version.
-    try testing.expectEqual(@as(u16, 7), std.mem.readInt(u16, state_copy[8..10], .little));
-    try testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, log.slots[0][32..34], .little));
-    // Format 8, without and then with its checksum made.
-    std.mem.writeInt(u16, state_copy[8..10], 8, .little);
+    // A state is saved as format 8, and a slot as format 3: each has its own version.
+    try testing.expectEqual(@as(u16, 8), std.mem.readInt(u16, state_copy[8..10], .little));
+    try testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, log.slots[0][32..34], .little));
+    // Format 9, without and then with its checksum made.
+    std.mem.writeInt(u16, state_copy[8..10], 9, .little);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
     codec.resealState(state_copy);
     try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
-    // Formats 1 to 4, the layouts of before: refused by name, never read as damage. Format 2
+    // Formats 1 to 7, the layouts of before: refused by name, never read as damage. Format 2
     // held a role on each computer, format 3 events that did not name their computer, and
-    // format 4 no helper generation, policy number or secret digest, and format 6 no read
-    // hosts.
-    for ([_]u16{ 1, 2, 3, 4, 5, 6 }) |older| {
+    // format 4 no helper generation, policy number or secret digest, format 6 no read hosts,
+    // and format 7 no rules or asks.
+    for ([_]u16{ 1, 2, 3, 4, 5, 6, 7 }) |older| {
         std.mem.writeInt(u16, state_copy[8..10], older, .little);
         codec.resealState(state_copy);
         try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
         try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, state_copy, &.{}));
     }
-    std.mem.writeInt(u16, state_copy[8..10], 7, .little);
+    std.mem.writeInt(u16, state_copy[8..10], 8, .little);
     state_copy[12] = 1;
     codec.resealState(state_copy);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
@@ -1114,7 +1114,7 @@ test "reads, bad hosts, bad numbers, bad lengths and versions are refused" {
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 1, 0, start_bytes), .sealed = start_bytes } }));
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 0, 1, start_bytes), .sealed = start_bytes } }));
     var raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, start_bytes), .sealed = start_bytes } };
-    for ([_]u16{ 1, 2, 3, 5 }) |other| {
+    for ([_]u16{ 1, 2, 3, 4, 6 }) |other| {
         raw.frame.header.version = other;
         try testing.expectError(error.VersionUnsupported, input.validate(&raw));
     }

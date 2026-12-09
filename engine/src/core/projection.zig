@@ -21,6 +21,8 @@ pub const Projection = struct {
     links: api.List(api.LinkRow, limits.links),
     ports: api.List(api.PortRow, limits.ports),
     operations: api.List(api.OperationRow, limits.operations),
+    rules: api.List(api.RuleRow, limits.rules),
+    ask_lines: api.List(api.AskLineRow, limits.ask_lines),
 
     /// The whole state the clients see, at the engine's last event. In place: it is too large
     /// for the stack.
@@ -37,6 +39,8 @@ pub const Projection = struct {
         for (state.operations.constSlice()) |*op| {
             self.operations.appendAssumeCapacity(.{ .id = op.id, .computer = op.computer(), .kind = op.kind() });
         }
+        self.rules = state.rules;
+        self.ask_lines = state.ask_lines;
     }
 
     /// Makes this projection equal `other`, copying only the rows in use.
@@ -55,6 +59,8 @@ pub const Projection = struct {
         meta.copyList(&self.links, &other.links);
         meta.copyList(&self.ports, &other.ports);
         meta.copyList(&self.operations, &other.operations);
+        meta.copyList(&self.rules, &other.rules);
+        meta.copyList(&self.ask_lines, &other.ask_lines);
     }
 
     /// Fails unless everything that holds of a state a client shows holds of this one
@@ -100,6 +106,8 @@ pub const Projection = struct {
                 .helper_gen = 0,
                 .policy_epoch = 0,
                 .acked_epoch = 0,
+                .ask_unlisted = false,
+                .ask_revision = 0,
             }),
             .computer_state => |e| (try self.computer(e.computer)).state = e.state,
             .computer_dropped => |e| {
@@ -107,6 +115,8 @@ pub const Projection = struct {
                 removeWhere(&self.attachments, e.computer);
                 removeWhere(&self.links, e.computer);
                 removeWhere(&self.ports, e.computer);
+                removeWhere(&self.rules, e.computer);
+                removeWhere(&self.ask_lines, e.computer);
             },
             .computer_checkpoint => |e| (try self.computer(e.computer)).last_checkpoint = e.checkpoint,
             .computer_epochs => |e| {
@@ -173,6 +183,30 @@ pub const Projection = struct {
                     if (e.computer) |id| (try self.computer(id)).op = e.op;
                 }
             },
+            .rule_added => |*e| try append(&self.rules, e.*),
+            .rule_removed => |*e| {
+                for (self.rules.constSlice(), 0..) |*row, i| {
+                    if (row.computer == e.computer and row.rule.id.eql(&e.id)) {
+                        self.rules.orderedRemove(i);
+                        return;
+                    }
+                }
+                return error.UnknownRow;
+            },
+            .ask_unlisted => |e| (try self.computer(e.computer)).ask_unlisted = e.on,
+            .ask_line => |*e| {
+                (try self.computer(e.computer)).ask_revision = e.revision;
+                if (self.askLine(e.computer, &e.fingerprint)) |i| {
+                    self.ask_lines.items[i] = e.*;
+                } else {
+                    try append(&self.ask_lines, e.*);
+                }
+            },
+            .ask_line_closed => |*e| {
+                (try self.computer(e.computer)).ask_revision = e.revision;
+                const i = self.askLine(e.computer, &e.fingerprint) orelse return error.UnknownRow;
+                self.ask_lines.orderedRemove(i);
+            },
             .operation_finished => |e| {
                 const i = state_mod.indexOf(&self.operations, e.op) orelse return error.UnknownRow;
                 const computer_id = self.operations.items[i].computer;
@@ -191,6 +225,13 @@ pub const Projection = struct {
     fn computer(self: *Projection, id: ids.ComputerId) ApplyError!*api.ComputerRow {
         const i = state_mod.indexOf(&self.computers, id) orelse return error.UnknownRow;
         return &self.computers.items[i];
+    }
+
+    fn askLine(self: *const Projection, computer_id: ids.ComputerId, fingerprint: *const [32]u8) ?usize {
+        for (self.ask_lines.constSlice(), 0..) |*row, i| {
+            if (row.computer == computer_id and std.mem.eql(u8, &row.fingerprint, fingerprint)) return i;
+        }
+        return null;
     }
 
     fn attachment(self: *const Projection, secret: ids.SecretId, computer_id: ids.ComputerId) ?usize {

@@ -132,7 +132,10 @@ fn callHoldsSecret(vault: *const Vault, call: *const api.SealedCall) bool {
         },
         .network => |*n| switch (n.*) {
             .allow_host, .revoke_host, .read_host, .unread_host => |*h| textHolds(vault, &h.host),
-            .set_mode => false,
+            .add_rule => |*a| textHolds(vault, &a.rule.id) or textHolds(vault, &a.rule.host) or textHolds(vault, &a.rule.method) or
+                textHolds(vault, &a.rule.path) or textHolds(vault, &a.rule.reason),
+            .remove_rule => |*r| textHolds(vault, &r.id),
+            .set_mode, .ask_unlisted, .answer_ask => false,
         },
         .secrets => |*sc| switch (sc.*) {
             .add => |*a| textHolds(vault, &a.name) or hostsHold(vault, &a.allowed_hosts),
@@ -228,6 +231,7 @@ fn textsHold(forms: *const secret_vault.Forms, item: anytype) bool {
 fn fromOutside(comptime kind: api.TextKind) bool {
     return switch (kind) {
         .computer_name, .secret_name, .host, .env_var, .label, .url, .path => true,
+        .rule_id, .rule_method, .rule_path, .rule_reason => true,
         // A value never enters the state; the others are the engine's own words, or never in the
         // state.
         .secret_value, .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk => false,
@@ -273,7 +277,12 @@ pub fn dropWhileGated(raw: *input.Raw) bool {
                 _ = wipeAndDrop(&l.url);
                 return true;
             },
-            .port_finished, .computer_exited => return false,
+            // The host and path of a held request are a program's own.
+            .held => |*h| {
+                _ = wipeHeld(h);
+                return true;
+            },
+            .port_finished, .computer_exited, .yes_spent, .hold_ended => return false,
         },
         .frame, .driver, .clock => return false,
     }
@@ -291,7 +300,16 @@ pub fn redactObservation(gpa: std.mem.Allocator, vault: *const Vault, raw: *inpu
                 }
                 return .keep;
             },
-            .port_finished, .computer_exited => {},
+            // A request held with a value in its host or path is not shown: it waits, and ends
+            // at Ravine's limit.
+            .held => |*h| {
+                if (textHolds(vault, &h.host) or textHolds(vault, &h.path)) return wipeHeld(h);
+                if (h.path.checkedSlice()) |text| {
+                    if (escapedHoldsValue(vault, text)) return wipeHeld(h);
+                }
+                return .keep;
+            },
+            .port_finished, .computer_exited, .yes_spent, .hold_ended => {},
         },
         .frame, .driver, .clock => {},
     }
@@ -347,6 +365,14 @@ fn percentDecode(url: []const u8, out: *[api.Url.capacity]u8, plus_is_space: boo
 }
 
 /// Zeroes every byte of a URL that held a secret's value, and drops the observation it came in.
+fn wipeHeld(h: *input.Held) Taken {
+    std.crypto.secureZero(u8, &h.host.bytes);
+    h.host.len = 0;
+    std.crypto.secureZero(u8, &h.path.bytes);
+    h.path.len = 0;
+    return .drop;
+}
+
 fn wipeAndDrop(url: *api.Url) Taken {
     std.crypto.secureZero(u8, &url.bytes);
     url.len = 0;
@@ -398,7 +424,7 @@ pub fn followAndRecord(
             .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread => {},
             .secret_host, .secret_attached, .secret_detached, .link_requested => {},
             .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
-            .computer_epochs => {},
+            .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
         }
     }
     recording.record(state, range, wall_ns) catch |err| switch (err) {

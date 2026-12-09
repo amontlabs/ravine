@@ -105,7 +105,9 @@ pub const Sink = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         switch (observation) {
-            .link_requested => try self.observations.push(.{ .seq = self.next_seq, .item = observation }),
+            // What a helper says of a held request goes as a link does: in order, and dropped,
+            // not waited for, when the queue is full; the helper tells it again (`ask_again`).
+            .link_requested, .held, .yes_spent, .hold_ended => try self.observations.push(.{ .seq = self.next_seq, .item = observation }),
             .port_finished => {
                 if (self.waiting(observation)) return;
                 try self.endings.push(.{ .seq = self.next_seq, .item = observation });
@@ -175,9 +177,9 @@ pub const Sink = struct {
             const same = switch (ending) {
                 .port_finished => |p| switch (queued.*) {
                     .port_finished => |q| p.port == q.port,
-                    .link_requested, .computer_exited => false,
+                    .link_requested, .computer_exited, .held, .yes_spent, .hold_ended => false,
                 },
-                .link_requested, .computer_exited => false,
+                .link_requested, .computer_exited, .held, .yes_spent, .hold_ended => false,
             };
             if (same) return true;
         }
@@ -304,7 +306,9 @@ pub const Reach = enum {
 
 pub fn reachOf(effect: *const core.Effect) Reach {
     return switch (effect.*) {
-        .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => .local,
+        .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .attach_secret, .detach_secret, .delete_secret => .local,
+        // An answer reaches the helper that holds the request.
+        .answer_ask => .helper,
         .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => .helper,
         .create_checkpoint, .restore_checkpoint, .fork_computer => .helper,
         .open_link, .open_port, .close_port => .helper,
@@ -429,7 +433,7 @@ pub const MockDriver = struct {
                 .oneshot_callback => {},
             },
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
-            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => {},
+            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
             .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .close_port => {},
         }
         const faults = if (self.faults) |*f| f else return .ok;
@@ -452,7 +456,7 @@ pub const MockDriver = struct {
                 return .ok;
             },
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
-            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => {},
+            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
             .open_link, .open_port, .close_port => {},
         }
         if (random.uintLessThan(u8, 100) >= faults.percent) return .ok;
@@ -598,7 +602,7 @@ test "a flood of links never keeps out a port that finished or a helper that exi
     while (sink.take()) |pending| switch (pending) {
         .observation => |o| switch (o) {
             .port_finished, .computer_exited => endings += 1,
-            .link_requested => {},
+            .link_requested, .held, .yes_spent, .hold_ended => {},
         },
         .driver => return error.TestUnexpectedResult,
     };
@@ -635,7 +639,7 @@ test "a helper's exit always finds its place, however many ports ended before it
                 exits += 1;
                 try std.testing.expect(e.helper_gen == 1 or e.helper_gen == 2);
             },
-            .port_finished, .link_requested => {},
+            .port_finished, .link_requested, .held, .yes_spent, .hold_ended => {},
         },
         .driver => return error.TestUnexpectedResult,
     };
@@ -666,7 +670,7 @@ test "a computer dropped long ago never takes a live computer's place, however m
                 try std.testing.expect(@backingInt(e.computer) >= 1000);
                 seen += 1;
             },
-            .port_finished, .link_requested => return error.TestUnexpectedResult,
+            .port_finished, .link_requested, .held, .yes_spent, .hold_ended => return error.TestUnexpectedResult,
         },
         .driver => return error.TestUnexpectedResult,
     };
@@ -693,7 +697,7 @@ test "a dropped computer's exit gives way to a live one's, never the other way r
     while (sink.take()) |pending| switch (pending) {
         .observation => |o| switch (o) {
             .computer_exited => |e| seen[@backingInt(e.computer)] = true,
-            .port_finished, .link_requested => return error.TestUnexpectedResult,
+            .port_finished, .link_requested, .held, .yes_spent, .hold_ended => return error.TestUnexpectedResult,
         },
         .driver => return error.TestUnexpectedResult,
     };
@@ -726,7 +730,7 @@ test "both helpers of a computer whose swap is out keep their exits: the one it 
                 try std.testing.expect(e.helper_gen == 4 or e.helper_gen == 5);
                 seen[@backingInt(e.computer)][e.helper_gen - 4] = true;
             },
-            .port_finished, .link_requested => return error.TestUnexpectedResult,
+            .port_finished, .link_requested, .held, .yes_spent, .hold_ended => return error.TestUnexpectedResult,
         },
         .driver => return error.TestUnexpectedResult,
     };

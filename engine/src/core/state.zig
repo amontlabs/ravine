@@ -237,6 +237,8 @@ pub const Work = union(enum(u8)) {
     close_port: ClosingPort = 15,
     read_host: effects.Policy(api.HostChange) = 16,
     unread_host: effects.Policy(api.HostChange) = 17,
+    change_rules: effects.Policy(api.RulesChange) = 18,
+    answer_ask: effects.AnswerAsk = 19,
 };
 
 /// An operation under way, and the one effect it issued. One row holds both, so there is never
@@ -263,6 +265,8 @@ pub const Operation = struct {
             .revoke_host => .revoke_host,
             .read_host => .read_host,
             .unread_host => .unread_host,
+            .change_rules => .change_rules,
+            .answer_ask => .answer_ask,
             .attach_secret => .attach_secret,
             .detach_secret => .detach_secret,
             .delete_secret => .delete_secret,
@@ -282,6 +286,8 @@ pub const Operation = struct {
             .restore => |w| w.computer,
             .set_mode => |w| w.change.computer,
             .allow_host, .revoke_host, .read_host, .unread_host => |*w| w.change.computer,
+            .change_rules => |*w| w.change.computer,
+            .answer_ask => |*w| w.computer,
             .attach_secret => |*w| w.change.computer,
             .detach_secret => |w| w.change.computer,
             .delete_secret => null,
@@ -302,7 +308,7 @@ pub const Operation = struct {
             .control => |w| w.computer,
             .restore => |w| w.computer,
             .create_checkpoint => |*w| w.computer,
-            .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => null,
+            .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => null,
             .open_link, .bind_callback, .open_port, .close_port => null,
         };
     }
@@ -314,7 +320,7 @@ pub const Operation = struct {
             .create_checkpoint => |*w| w.checkpoint,
             .restore => |*w| if (w.save.taken) null else w.save.checkpoint,
             .control => |*w| if (w.save) |save| (if (save.taken) null else save.checkpoint) else null,
-            .setup, .fork, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => null,
+            .setup, .fork, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => null,
             .open_link, .bind_callback, .open_port, .close_port => null,
         };
     }
@@ -326,6 +332,9 @@ pub const Operation = struct {
             .set_mode => |*w| &w.retry,
             .revoke_host => |*w| &w.retry,
             .unread_host => |*w| &w.retry,
+            // A narrowing of the rules, and an answer, are asked until they hold.
+            .change_rules => |*w| if (w.narrowing) &w.retry else null,
+            .answer_ask => null,
             .detach_secret => |*w| &w.retry,
             .delete_secret => |*w| &w.retry,
             .bind_callback => |*w| &w.retry,
@@ -366,6 +375,8 @@ fn effectOf(work: *const Work) effects.Effect {
         .revoke_host => |w| .{ .revoke_host = w },
         .read_host => |w| .{ .read_host = w },
         .unread_host => |w| .{ .unread_host = w },
+        .change_rules => |w| .{ .change_rules = w },
+        .answer_ask => |w| .{ .answer_ask = w },
         .attach_secret => |w| .{ .attach_secret = w },
         .detach_secret => |w| .{ .detach_secret = w },
         .delete_secret => |w| .{ .delete_secret = w },
@@ -393,7 +404,7 @@ fn controlEffect(w: Controlling) effects.Effect {
 pub fn holdsComputer(kind: api.OperationKind) bool {
     return switch (kind) {
         .setup, .start, .stop, .pause, .@"resume", .drop, .create_checkpoint, .restore_checkpoint, .fork => true,
-        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => false,
+        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => false,
         .open_link, .open_port, .close_port => false,
     };
 }
@@ -416,6 +427,10 @@ pub const Touch = union(enum) {
     restore: ids.ComputerId,
     link: ids.ComputerId,
     port: struct { computer: ids.ComputerId, port: ids.PortId },
+    /// A computer's rules, or asking on its unlisted hosts, being changed.
+    rules: struct { computer: ids.ComputerId, edit: *const api.RuleEdit },
+    /// An answer to a line of a computer's ask on its way.
+    answer: struct { computer: ids.ComputerId, fingerprint: *const [32]u8, line: u32 },
 };
 
 pub fn touches(work: *const Work) Touch {
@@ -437,6 +452,8 @@ pub fn touches(work: *const Work) Touch {
         .bind_callback => |*w| .{ .port = .{ .computer = w.port.computer, .port = w.port.port } },
         .open_port => |*w| .{ .port = .{ .computer = w.port.computer, .port = w.port.port } },
         .close_port => |w| .{ .port = .{ .computer = w.computer, .port = w.port } },
+        .change_rules => |*w| .{ .rules = .{ .computer = w.change.computer, .edit = &w.change.edit } },
+        .answer_ask => |*w| .{ .answer = .{ .computer = w.computer, .fingerprint = &w.fingerprint, .line = w.line } },
     };
 }
 
@@ -465,6 +482,9 @@ pub const State = struct {
     /// The awake time of the last clock input.
     awake_ns: u64,
     next: Counters,
+    /// The number of the next ask line, of any computer: a line's number is never given twice,
+    /// so a yes the helper spent is never taken for one given later.
+    next_ask_line: u32,
     sessions: api.List(Session, limits.sessions),
     computers: api.List(api.ComputerRow, limits.computers),
     secrets: api.List(api.SecretRow, limits.secrets),
@@ -483,6 +503,10 @@ pub const State = struct {
     computer_marks: api.List(ComputerMark, limits.computers),
     /// Every computer that may hold a secret's value.
     holders: api.List(Holder, limits.holders),
+    /// Every computer's rules (`allow-hold-or-deny`).
+    rules: api.List(api.RuleRow, limits.rules),
+    /// The lines of every computer's open ask (`held-requests-and-asks`).
+    ask_lines: api.List(api.AskLineRow, limits.ask_lines),
     ring: events.Ring,
 
     /// The number of the newest policy of `computer` its row holds whole: its last number, or
@@ -497,7 +521,8 @@ pub const State = struct {
             const on, const widening = switch (op.work) {
                 .allow_host, .read_host => |*w| .{ w.change.computer, w.epoch },
                 .set_mode => |w| if (w.narrowing) continue else .{ w.change.computer, w.epoch },
-                .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => continue,
+                .change_rules => |w| if (w.narrowing) continue else .{ w.change.computer, w.epoch },
+                .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret, .answer_ask => continue,
                 .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => continue,
             };
             if (on != computer or mark.passed(widening)) continue;
@@ -512,6 +537,7 @@ pub const State = struct {
         self.last_input = 0;
         self.awake_ns = 0;
         self.next = .{};
+        self.next_ask_line = 1;
         self.sessions.len = 0;
         self.computers.len = 0;
         self.secrets.len = 0;
@@ -523,6 +549,8 @@ pub const State = struct {
         self.secret_digests.len = 0;
         self.computer_marks.len = 0;
         self.holders.len = 0;
+        self.rules.len = 0;
+        self.ask_lines.len = 0;
         self.ring.last = 0;
     }
 

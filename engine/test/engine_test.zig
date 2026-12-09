@@ -309,8 +309,8 @@ test "a saved state of a later or an earlier format is refused by name" {
     // 2 is the layout of before computers were peers, which held a role; 3 is the one whose
     // events did not name their computer; 4 the one with no helper generation, policy number or
     // secret digest; 5 the one with no mark, holder or port time; 6 the one with no read hosts;
-    // 8 is a later one.
-    for ([_]u16{ 2, 3, 4, 5, 6, 8 }) |format| {
+    // 7 the one with no rules or asks; 9 is a later one.
+    for ([_]u16{ 2, 3, 4, 5, 6, 7, 9 }) |format| {
         var mock: drivers.MockDriver = .{};
         var tmp = try support.TmpDir.make("eng-format");
         defer tmp.remove();

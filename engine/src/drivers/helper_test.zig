@@ -195,7 +195,7 @@ const Seen = struct {
     fn exitOf(s: *const Seen, computer: u64) ?u32 {
         for (s.all()) |o| switch (o) {
             .computer_exited => |e| if (e.computer == cid(computer)) return e.helper_gen,
-            .link_requested, .port_finished => {},
+            .link_requested, .port_finished, .held, .yes_spent, .hold_ended => {},
         };
         return null;
     }
@@ -579,7 +579,7 @@ const Fake = struct {
                 r = f.apply_reply;
                 switch (r) {
                     .ok => f.policy = a.policy(),
-                    .err, .status, .link_requested, .port_finished, .paused_by_fault => {},
+                    .err, .status, .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended => {},
                 }
             },
             .attach_secret => |a| {
@@ -621,7 +621,7 @@ const Fake = struct {
                 f.fork_dir_len = k.dest_dir.len;
             },
             .pause => r = f.pause_reply,
-            .@"resume", .connect, .stop, .lifeline, .register_launch => {},
+            .@"resume", .connect, .stop, .lifeline, .register_launch, .answer, .ask_again => {},
         }
         var out: [1024]u8 = undefined;
         const line = control_json.writeLine(&out, r) catch |err| switch (err) {
@@ -636,7 +636,7 @@ const Fake = struct {
         return switch (cmd) {
             .stop => true,
             .ping, .status, .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .checkpoint => false,
-            .open_port, .close_port, .pause, .@"resume", .fork, .connect, .lifeline, .register_launch => false,
+            .open_port, .close_port, .pause, .@"resume", .fork, .connect, .lifeline, .register_launch, .answer, .ask_again => false,
         };
     }
 
@@ -1172,7 +1172,7 @@ test "what a running helper says unasked reaches the sink, and its exit once its
             for (s.all()) |o| switch (o) {
                 .link_requested => |l| link = link or (@backingInt(l.computer) == 4 and l.helper_gen == 6 and std.mem.eql(u8, l.url.slice(), "https://auth.example.com/login?state=x")),
                 .port_finished => |p| port = port or @backingInt(p.port) == 12,
-                .computer_exited => {},
+                .computer_exited, .held, .yes_spent, .hold_ended => {},
             };
             return link and port;
         }

@@ -165,8 +165,9 @@ fn narrowingOf(effect: *const core.Effect) ?Narrowing {
     return switch (effect.*) {
         .update_network_mode => |e| if (e.narrowing) .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch } else null,
         .revoke_host, .unread_host => |e| .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch },
+        .change_rules => |*e| if (e.narrowing) .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch } else null,
         .detach_secret => |e| .{ .computer = @backingInt(e.change.computer), .secret = @backingInt(e.change.secret) },
-        .allow_host, .read_host, .attach_secret, .delete_secret => null,
+        .allow_host, .read_host, .attach_secret, .delete_secret, .answer_ask => null,
         .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => null,
         .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port => null,
     };
@@ -179,7 +180,9 @@ const PolicyCopy = struct {
     mode: api.NetworkMode,
     hosts: api.List(api.Host, 64),
     read_hosts: api.List(api.Host, 64),
-    /// The change did not fit a list of hosts.
+    rules: api.List(api.Rule, api.rules_per_computer) = .{},
+    ask_unlisted: bool = false,
+    /// The change did not fit a list of hosts or rules.
     overflow: bool = false,
 };
 
@@ -687,14 +690,14 @@ pub const HelperDriver = struct {
         job.* = .{ .row = row.* };
         errdefer job.deinit(self.gpa);
         switch (row.effect) {
-            .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link => return job,
-            .setup_computer, .start_computer, .drop_computer, .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
+            .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask => return job,
+            .setup_computer, .start_computer, .drop_computer, .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
             .attach_secret, .restore_checkpoint, .fork_computer, .open_port, .close_port => {},
         }
         const v = self.view orelse return error.NoView;
         const st = v.state();
         switch (row.effect) {
-            .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link => {},
+            .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask => {},
             .setup_computer => try self.snapNames(job, st, null),
             .drop_computer => |e| try self.snapNames(job, st, e.computer),
             .start_computer => |e| {
@@ -720,6 +723,10 @@ pub const HelperDriver = struct {
             .unread_host => |*e| {
                 job.snap.policy = policyOf(st, e.change.computer);
                 if (job.snap.policy) |*p| removeReadHost(p, &e.change.host);
+            },
+            .change_rules => |*e| {
+                job.snap.policy = policyOf(st, e.change.computer);
+                if (job.snap.policy) |*p| editRules(p, &e.change.edit);
             },
             .attach_secret => |e| {
                 const one = try self.gpa.alloc(SecretCopy, 1);
@@ -837,6 +844,8 @@ pub const HelperDriver = struct {
             .revoke_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .read_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .unread_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
+            .change_rules => |*e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
+            .answer_ask => |*e| self.answerAsk(client, e),
             .attach_secret => |e| self.attachSecret(client, job, @backingInt(e.change.computer), e.epoch),
             .detach_secret => |e| self.detachSecret(client, row.id, @backingInt(e.change.computer), @backingInt(e.change.secret), e.epoch),
             .delete_secret => |*e| self.deleteSecret(client, e),
@@ -873,6 +882,15 @@ pub const HelperDriver = struct {
         var policy: lease_mod.Policy = .{ .epoch = epoch, .mode = leaseMode(p.mode) };
         for (p.hosts.constSlice()) |*h| policy.hosts.add(h.slice()) catch return error.BadPolicy;
         for (p.read_hosts.constSlice()) |*h| policy.read_hosts.add(h.slice()) catch return error.BadPolicy;
+        policy.ask_unlisted = p.ask_unlisted;
+        for (p.rules.constSlice()) |*r| {
+            const rule = lease_mod.Rule.init(switch (r.action) {
+                .allow => .allow,
+                .hold => .hold,
+                .deny => .deny,
+            }, r.id.slice(), r.host.slice(), r.method.slice(), r.path.slice(), r.reason.slice()) catch return error.BadPolicy;
+            policy.rules.add(rule) catch return error.BadPolicy;
+        }
         l.policy = policy;
     }
 
@@ -1389,12 +1407,35 @@ pub const HelperDriver = struct {
         for (0..p.hosts.len) |i| hosts[i] = p.hosts.get(i);
         var read_hosts: [lease_mod.hosts_max][]const u8 = undefined;
         for (0..p.read_hosts.len) |i| read_hosts[i] = p.read_hosts.get(i);
+        var rule_bufs: [lease_mod.rules_max][control.rule_text_max]u8 = undefined;
+        var rules: [lease_mod.rules_max][]const u8 = undefined;
+        for (p.rules.slice(), 0..) |*r, i| rules[i] = control.ruleText(&rule_bufs[i], r);
         return self.ask(client, id, .{ .apply_policy = .{
             .epoch = p.epoch,
             .mode = p.mode,
             .hosts = hosts[0..p.hosts.len],
             .read_hosts = read_hosts[0..p.read_hosts.len],
             .narrowing = narrowing,
+            .rules = rules[0..p.rules.len],
+            .ask_unlisted = p.ask_unlisted,
+        } });
+    }
+
+    /// Hands your answer to the helper that holds the request. It answers once the answer is
+    /// written durably; a helper that is not there fails it, and you may answer again.
+    fn answerAsk(self: *HelperDriver, client: *control.Client, e: *const core.effects.AnswerAsk) Stopping!Outcome {
+        var hex: [64]u8 = undefined;
+        const fingerprint = std.fmt.bufPrint(&hex, "{x}", .{e.fingerprint}) catch return failed;
+        return self.simple(client, @backingInt(e.computer), .{ .answer = .{
+            .fingerprint = fingerprint,
+            .line = e.line,
+            .answer = switch (e.action) {
+                .allow_once => .allow_once,
+                .allow_and_add => .allow_and_add,
+                .deny => .deny,
+                .always_deny => .always_deny,
+            },
+            .rule_version = e.version,
         } });
     }
 
@@ -1786,7 +1827,7 @@ pub const HelperDriver = struct {
                 .ok => return .ok,
                 .err => |e| return .{ .err = e.code },
                 .status => |s| return .{ .status = .{ .generation = s.generation, .phase = s.phase } },
-                .link_requested, .port_finished, .paused_by_fault => self.unasked(id, r),
+                .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended => self.unasked(id, r),
             }
         }
     }
@@ -1804,6 +1845,10 @@ pub const HelperDriver = struct {
             .paused_by_fault => {
                 _ = self.fault_pauses.fetchAdd(1, .monotonic);
                 return;
+            },
+            .held, .yes_spent, .hold_ended => blk: {
+                const gen = self.watching(id) orelse return self.dropEvent();
+                break :blk holdObservation(id, gen, r) orelse return self.dropEvent();
             },
             .ok, .err, .status => return,
         };
@@ -2229,7 +2274,9 @@ pub const HelperDriver = struct {
             return null;
         }
         socket.setTimeouts(fd, self.config.cmd_timeout_ms);
-        socket.sendAll(fd, "{\"ping\":{}}\n") catch {
+        // After `ping`, the helper tells again of every request it holds: asks are raised again
+        // whenever the monitor comes back.
+        socket.sendAll(fd, "{\"ping\":{}}\n{\"ask_again\":{}}\n") catch {
             sys.close(fd);
             return null;
         };
@@ -2274,6 +2321,7 @@ pub const HelperDriver = struct {
                 _ = self.fault_pauses.fetchAdd(1, .monotonic);
                 return;
             },
+            .held, .yes_spent, .hold_ended => holdObservation(w.computer, w.generation, r) orelse return self.dropEvent(),
             .ok, .err, .status => return,
         };
         sink.observe(observation) catch |err| switch (err) {
@@ -2401,7 +2449,7 @@ fn attachedOrAttaching(st: *const core.State, computer: core.ids.ComputerId, sec
     for (st.operations.constSlice()) |*op| switch (op.work) {
         .attach_secret => |*w| if (w.change.computer == computer and w.change.secret == secret) return true,
         .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
-        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret, .delete_secret => {},
+        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .detach_secret, .delete_secret => {},
     };
     return false;
 }
@@ -2414,7 +2462,71 @@ fn computerRow(st: *const core.State, id: core.ids.ComputerId) ?*const api.Compu
 fn policyOf(st: *const core.State, id: core.ids.ComputerId) ?PolicyCopy {
     const row = computerRow(st, id) orelse return null;
     // Numbered as the newest policy the row holds whole: a widening under way is applied after.
-    return .{ .epoch = st.rowPolicyEpoch(id), .mode = row.network_mode, .hosts = row.hosts, .read_hosts = row.read_hosts };
+    var p: PolicyCopy = .{ .epoch = st.rowPolicyEpoch(id), .mode = row.network_mode, .hosts = row.hosts, .read_hosts = row.read_hosts, .ask_unlisted = row.ask_unlisted };
+    for (st.rules.constSlice()) |*r| if (r.computer == id) p.rules.append(r.rule) catch |err| switch (err) {
+        error.Full => p.overflow = true,
+    };
+    return p;
+}
+
+/// What a helper says of a held request, as an observation; null when it cannot be read.
+fn holdObservation(computer: u64, gen: u32, r: control.Reply) ?driver_mod.Observation {
+    const id: core.ids.ComputerId = @fromBackingInt(computer);
+    switch (r) {
+        .held => |h| {
+            const key = control.keyOf(h.fingerprint) orelse return null;
+            var body: ?[32]u8 = null;
+            if (h.body_sha256.len > 0) body = control.keyOf(h.body_sha256) orelse return null;
+            return .{ .held = .{
+                .computer = id,
+                .helper_gen = gen,
+                .fingerprint = key,
+                .host = api.Host.init(h.host) catch return null,
+                .port = h.port,
+                .method = api.RuleMethod.init(h.method) catch return null,
+                .path = shownPath(h.path),
+                .body_sha256 = body,
+                .rule_version = h.rule_version,
+            } };
+        },
+        .yes_spent => |y| return .{ .yes_spent = .{ .computer = id, .helper_gen = gen, .fingerprint = control.keyOf(y.fingerprint) orelse return null, .line = y.line } },
+        .hold_ended => |e| return .{ .hold_ended = .{
+            .computer = id,
+            .helper_gen = gen,
+            .fingerprint = control.keyOf(e.fingerprint) orelse return null,
+            .how = std.meta.stringToEnum(core.input.HoldEnd, e.how) orelse return null,
+        } },
+        .ok, .err, .status, .link_requested, .port_finished, .paused_by_fault => return null,
+    }
+}
+
+/// A held request's path as an ask line shows it: its first bytes, each byte a line cannot show
+/// as it is written `?`.
+fn shownPath(path: []const u8) api.RulePath {
+    var out: api.RulePath = .{};
+    const n = @min(path.len, api.RulePath.capacity);
+    for (path[0..n], out.bytes[0..n]) |b, *o| o.* = if (b < 0x20 or b >= 0x7f or b == '"' or b == '\\') '?' else b;
+    out.len = @intCast(n);
+    return out;
+}
+
+/// Takes a rule edit into a policy copy, whether the row holds it already or not.
+fn editRules(p: *PolicyCopy, edit: *const api.RuleEdit) void {
+    switch (edit.*) {
+        .add => |*r| {
+            for (p.rules.constSlice()) |*x| if (x.id.eql(&r.id)) return;
+            p.rules.append(r.*) catch |err| switch (err) {
+                error.Full => p.overflow = true,
+            };
+        },
+        .remove => |*id| {
+            var i: usize = 0;
+            while (i < p.rules.len) {
+                if (p.rules.items[i].id.eql(id)) p.rules.orderedRemove(i) else i += 1;
+            }
+        },
+        .ask_unlisted => |on| p.ask_unlisted = on,
+    }
 }
 
 fn addReadHost(p: *PolicyCopy, host: *const api.Host) void {
@@ -2466,7 +2578,7 @@ fn restartOf(st: *const core.State, op: core.ids.OperationId) Restart {
             .paused => .pause,
             .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => .none,
         },
-        .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => .none,
+        .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => .none,
         .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => .none,
     };
     return .none;
@@ -2476,7 +2588,7 @@ fn restartOf(st: *const core.State, op: core.ids.OperationId) Restart {
 fn linkOf(st: *const core.State, op: core.ids.OperationId) ?api.Url {
     for (st.operations.constSlice()) |*o| if (o.id == op) return switch (o.work) {
         .bind_callback => |*b| b.link.url,
-        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => null,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => null,
         .create_checkpoint, .open_link, .open_port, .close_port => null,
     };
     return null;
@@ -2487,7 +2599,7 @@ fn portComputer(st: *const core.State, op: core.ids.OperationId, port: core.ids.
         if (o.id != op) continue;
         switch (o.work) {
             .close_port => |w| return @backingInt(w.computer),
-            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => {},
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
             .create_checkpoint, .open_link, .bind_callback, .open_port => {},
         }
     }

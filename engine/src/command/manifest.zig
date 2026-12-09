@@ -186,7 +186,7 @@ fn writeSchemaOf(jw: *Stringify, comptime T: type) Error!void {
 /// id as a whole number, a history as 32 hex digits, a hash as hex, a word of the state as its
 /// name, and a union as an object whose `kind` names its case and whose `data` holds its
 /// payload. What it holds is named by reference. With `versioned`, the object also holds
-/// `"v":4`, the form's version, first.
+/// `"v":5`, the form's version, first.
 pub fn writeTypeSchema(jw: *Stringify, comptime T: type, comptime versioned: bool) Error!void {
     @setEvalBranchQuota(200_000);
     if (T == api.HistoryId) return hexString(jw, 32);
@@ -776,7 +776,7 @@ pub fn writeManifest(w: *Writer) Error!void {
     try jw.objectField("protocol");
     try jw.write(api.version);
     try jw.objectField("about");
-    try jw.write("ravine calls Ravine's engine on this Mac, through the same API as the Mac app: plain text for a person, and with --json one JSON object per line, each with \"v\":4. A line of the record keeps the record's own \"v\":1.");
+    try jw.write("ravine calls Ravine's engine on this Mac, through the same API as the Mac app: plain text for a person, and with --json one JSON object per line, each with \"v\":5. A line of the record keeps the record's own \"v\":1.");
     try jw.objectField("usage");
     try jw.write("ravine <group> <action> [arguments] [flags]");
     try jw.objectField("conventions");
@@ -785,7 +785,7 @@ pub fn writeManifest(w: *Writer) Error!void {
         "Groups, actions, flags and the words of a choice are written with _ as the engine's API names them; - is read as _.",
         "A flag is written --name value or --name=value, before or after the arguments. After --, every word is an argument.",
         "An argument's place is its x-ravine-argument in the action's input schema; a flag is written as its x-ravine-flag. A flag of type array is given once for each value.",
-        "With --json, an error goes to standard error as one line: {\"v\":4,\"error\":name,\"exit\":code,\"message\":text}.",
+        "With --json, an error goes to standard error as one line: {\"v\":5,\"error\":name,\"exit\":code,\"message\":text}.",
         "A read opens no session of the engine's: any number of reads takes none from the app or another caller.",
         "A secret's value is never an argument: secrets add reads it at a prompt that does not show it, or from --value-stdin or --value-fd, and never prints it.",
         "A call returns once the engine has accepted it: an operation it starts ends later, and engine follow shows when.",
@@ -857,7 +857,7 @@ test "the manifest is one JSON object that names every action, flag, output and 
     const parsed = try std.json.parseFromSlice(Value, gpa, written, .{});
     defer parsed.deinit();
     const root = parsed.value.object;
-    try testing.expectEqual(@as(i64, 4), root.get("v").?.integer);
+    try testing.expectEqual(@as(i64, 5), root.get("v").?.integer);
     var actions: usize = 0;
     for (root.get("groups").?.array.items) |g| {
         const group = std.meta.stringToEnum(api.Group, g.object.get("name").?.string).?;

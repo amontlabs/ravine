@@ -976,6 +976,7 @@ pub const Engine = struct {
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
             .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret, .delete_secret => {},
             .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port => {},
+            .change_rules, .answer_ask => {},
         }
         self.opts.driver.issue(row, &self.sink);
     }
@@ -1232,6 +1233,8 @@ pub const Engine = struct {
             },
             .network => |n| switch (n) {
                 .list_hosts => |r| return self.listHosts(r.computer),
+                .list_rules => |r| return self.listRules(r.computer),
+                .list_asks => |f| return self.listAsks(f.computer),
             },
             .secrets => |s| switch (s) {
                 .list => |q| {
@@ -1714,6 +1717,46 @@ pub const Engine = struct {
 
     /// The hosts a computer may reach, those whose traffic is read, and those its record shows it
     /// reached and was refused.
+    /// A computer's rules, in the order they were added, and whether it asks on unlisted hosts.
+    fn listRules(self: *Engine, computer: api.ComputerId) Answered {
+        const st = self.rt.store.state;
+        const i = indexOf(&st.computers, computer) orelse return self.refuse(.unknown_computer);
+        // Rules are text callers chose: while a secret has no value in the vault, nothing they
+        // hold is known to be free of it (`VaultGate`).
+        if (!self.rt.vaultComplete()) return self.refuse(.not_allowed);
+        self.reply.* = .{ .read = .{ .network_list_rules = .{ .ask_unlisted = st.computers.items[i].ask_unlisted, .rows = .{} } } };
+        const out = &self.reply.read.network_list_rules;
+        for (st.rules.constSlice()) |*row| {
+            if (row.computer != computer) continue;
+            // A computer holds no more rules than a list has room for.
+            out.rows.append(row.rule) catch |err| switch (err) {
+                error.Full => break,
+            };
+        }
+        return .reply;
+    }
+
+    /// The open lines of a computer's ask, or of every computer's, with the computer's ask
+    /// revision when one is named, the one an answer gives back.
+    fn listAsks(self: *Engine, computer: ?api.ComputerId) Answered {
+        const st = self.rt.store.state;
+        var revision: u64 = 0;
+        if (computer) |id| {
+            const i = indexOf(&st.computers, id) orelse return self.refuse(.unknown_computer);
+            revision = st.computers.items[i].ask_revision;
+        }
+        if (!self.rt.vaultComplete()) return self.refuse(.not_allowed);
+        self.reply.* = .{ .read = .{ .network_list_asks = .{ .revision = revision, .rows = .{} } } };
+        const out = &self.reply.read.network_list_asks;
+        for (st.ask_lines.constSlice()) |*row| {
+            if (computer) |id| if (row.computer != id) continue;
+            out.rows.append(row.*) catch |err| switch (err) {
+                error.Full => break,
+            };
+        }
+        return .reply;
+    }
+
     fn listHosts(self: *Engine, computer: api.ComputerId) error{OutOfMemory}!Answered {
         const st = self.rt.store.state;
         const i = indexOf(&st.computers, computer) orelse return self.refuse(.unknown_computer);
