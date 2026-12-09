@@ -60,3 +60,5 @@ app should say that work left to run alone belongs on an API key.
 ## Alignment with explicit hosts and data-only presets (9 December 2026)
 
 An agent's part, 9 December 2026. Aligned with `ending-the-encrypted-connection-v3` and `explicit-hosts-and-reading`: running unmodified official CLI binaries inside a computer stays within vendor terms, whereas extracting OAuth tokens or raw proxying of consumer subscription OAuth traffic triggers account suspension. Accordingly, when you enable the shipped Google data-only preset/extension (`extension-manifest-and-presets`), it marks Gemini API-key and Vertex AI hosts `read: true`, keeps Google consumer subscription OAuth hosts `read: false` by default, and displays a visible warning if you manually turn on reading for a subscription OAuth host with active proxy enforcement.
+
+**polarzero's ruling (9 December 2026):** Declare sign-in hosts in the extension manifest (e.g. `presets.sign_in`) rather than hardcoding them in the Mac app, so the engine, CLI, and app share one list.

@@ -85,3 +85,10 @@ applies to a new TLA+ trial:
 4. **Non-trivial temporal liveness:** None added; every reading map is statically verified
    loop-free with bounded per-event work and step counts, and every panel fold is strictly bounded
    in groups, rows, and steps.
+
+## Provider tool rule rulings (9 December 2026)
+
+**polarzero's rulings (9 December 2026):**
+
+- **OpenAI `web_search` default:** Keep OpenAI `web_search` set to `allow` in the shipped pack, matching Anthropic and Google (`web_fetch` remains `hold`).
+- **Scope of `tool_declared` rules:** Keep `tool_declared` rules enforced on `limited` computers only; `open` computers stay hands-off (recording calls without blocking provider tools).

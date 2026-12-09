@@ -34,6 +34,8 @@ crash-recovery state (`importing-changes-nothing`).
 
 An agent's part, 9 December 2026. Shipped data-only presets keep consumer subscription OAuth hosts with active proxy enforcement set to `read: false` by default (while marking API-key and enterprise hosts such as Gemini API and Vertex AI `read: true`), and warn you clearly before you manually override `read` on those OAuth hosts (`google-sign-in-unread`, `explicit-hosts-and-reading`).
 
+**polarzero's ruling (9 December 2026):** Move subscription sign-in hosts out of hardcoded Mac app code into a manifest field (such as `presets.sign_in`) so each pack declares its own sign-in hosts and the engine, CLI, and app share one source of truth (follow-up implementation item).
+
 ## Local Model declarative preset (9 December 2026)
 
 An agent's part, 9 December 2026. The shipped **Local Model** preset is a data-only declarative extension that needs no computer (`declarative-extensions-need-no-computer`). It pairs `host-service-channel` with default local-server loopback ports, NDJSON and OpenAI-compatible reading maps, inference-only route allowlists (`/api/chat`, `/v1/chat/completions`, `GET /api/tags`), and explicit model-name allowlists. Requests that exceed limits or target management or cloud-relay endpoints (`/api/pull`, `/api/delete`, `/api/create`, `*-cloud`) are denied fail-closed rather than rewriting JSON request bodies (`no-silent-change-to-traffic`).
