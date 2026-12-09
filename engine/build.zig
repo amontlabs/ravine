@@ -44,8 +44,8 @@ const modules = [_]Mod{
     // The drivers: the local one, the mock of the tests, and the helper driver, which carries
     // effects out with the helpers, their storage, the SSH entries and the sign-in's opener.
     .{ .name = "drivers", .root = "src/drivers/driver.zig", .imports = &.{ "engine", "io", "helper_daemon", "storage", "ssh", "signin" }, .step = "test-drivers", .about = "The drivers: the sink, the local and mock drivers, and the helper driver against fake helpers" },
-    .{ .name = "recorder", .root = "src/recorder/recorder.zig", .imports = &.{ "engine", "io" }, .tiny = false },
-    .{ .name = "receipts", .root = "src/receipts/export.zig", .imports = &.{"io"}, .tiny = false },
+    .{ .name = "recorder", .root = "src/recorder/recorder.zig", .imports = &.{ "engine", "io" }, .tiny = false, .step = "test-recorder", .about = "The recorder: its lines, segments, counts, queries and the kinds a stored line names" },
+    .{ .name = "receipts", .root = "src/receipts/export.zig", .imports = &.{ "engine", "io" }, .tiny = false, .step = "test-receipts", .about = "Receipts: their sections, gaps and exports" },
     // Data-only extensions: their manifest, the grants it shows and the registry, with the
     // manifests of `extensions/` that Ravine ships embedded. It imports no other module.
     .{ .name = "extensions", .root = "src/extensions/extensions.zig", .imports = &.{}, .step = "test-extensions", .about = "Data-only extensions: every shipped manifest, imports that change nothing, refusals, limits and the manifest's fuzz target" },

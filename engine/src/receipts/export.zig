@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const io = @import("io");
+const api = @import("engine").api;
 
 const json = io.json;
 const printable = io.printable;
@@ -385,12 +386,14 @@ pub fn receiptAlong(arena: std.mem.Allocator, computer: []const u8, lines: []con
 const Section = enum { model_calls, tool_calls, file_diffs, hosts, gaps, engine };
 
 fn sectionOf(kind: []const u8) Section {
-    if (std.mem.eql(u8, kind, "model_call")) return .model_calls;
-    if (std.mem.eql(u8, kind, "tool_call")) return .tool_calls;
-    if (std.mem.eql(u8, kind, "file_change")) return .file_diffs;
-    if (std.mem.eql(u8, kind, "host_reached")) return .hosts;
-    if (std.mem.eql(u8, kind, "gap") or std.mem.eql(u8, kind, "disk_gap") or std.mem.eql(u8, kind, "silence")) return .gaps;
-    return .engine;
+    return switch (api.StoredKind.of(kind)) {
+        .model_call => .model_calls,
+        .tool_call => .tool_calls,
+        .file_change => .file_diffs,
+        .host_reached => .hosts,
+        .gap, .disk_gap, .silence => .gaps,
+        .control, .report, .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .event, .other => .engine,
+    };
 }
 
 const HostTotal = struct { host: []const u8, bytes_out: u64, bytes_in: u64 };
