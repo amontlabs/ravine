@@ -27,6 +27,10 @@ struct SecretsDockContent: View {
     @State private var hosts: [String] = []
     /// The add the form sent, until the form is edited, cancelled or closed.
     @State private var mine: Submission?
+    /// The secret template that filled the form, if one did: its name and hosts were put in the
+    /// fields, which stay editable, and its variable, places and beginning are shown under them.
+    /// It never holds a value.
+    @State private var preset: SecretPresetOption?
     @FocusState private var addNameFocused: Bool
     @FocusState private var hostsFieldFocused: Bool
     @Environment(\.palette) private var palette
@@ -99,7 +103,12 @@ struct SecretsDockContent: View {
             if done { cancelAdd() }
         }
         // An edit of the form clears what it said of the add before.
-        .onChange(of: newName) { if !sendingOwn { mine = nil } }
+        .onChange(of: newName) {
+            if !sendingOwn { mine = nil }
+            // A name edited away from the template's is no longer the template's: its variable,
+            // places and beginning are not said under it.
+            if !Self.keepsTemplate(preset, name: newName) { preset = nil }
+        }
         .onChange(of: hosts) { if !sendingOwn { mine = nil } }
         .onChange(of: hostDraft) { if !sendingOwn { mine = nil } }
         .onChange(of: secretHandle.characterCount) { if !sendingOwn { mine = nil } }
@@ -190,13 +199,26 @@ struct SecretsDockContent: View {
 
     private var addForm: some View {
         let shape = RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous)
+        let options = ExtensionPresets.secretOptions(store.extensionList.value)
         return VStack(alignment: .leading, spacing: 10) {
-            Text("Add secret")
-                .font(RavineFonts.font(size: 10.5, weight: .medium))
-                .textCase(.uppercase)
-                .tracking(0.95)
-                .foregroundStyle(palette.ink3)
-                .accessibilityAddTraits(.isHeader)
+            HStack(spacing: 8) {
+                Text("Add secret")
+                    .font(RavineFonts.font(size: 10.5, weight: .medium))
+                    .textCase(.uppercase)
+                    .tracking(0.95)
+                    .foregroundStyle(palette.ink3)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                PresetChooser(
+                    options: options.map { .init(value: $0.id, title: $0.template.template, detail: $0.extensionName) },
+                    loading: store.extensionList.value == nil && store.extensionList.isLoading,
+                    selection: preset?.id
+                ) { id in
+                    guard let option = options.first(where: { $0.id == id }) else { return }
+                    fill(from: option)
+                }
+                .disabled(sendingOwn)
+            }
 
             VStack(alignment: .leading, spacing: 6) {
                 formRow("Name") {
@@ -279,10 +301,21 @@ struct SecretsDockContent: View {
                     }
                 }
 
+                if let draft = preset?.draft {
+                    formRow("") {
+                        Text(verbatim: Self.templateHint(draft))
+                            .font(RavineFonts.monoFont(size: 11.5))
+                            .foregroundStyle(palette.ink3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                }
+
                 formRow("Secret value") {
                     HStack(spacing: 6) {
                         SecureSecretField(
-                            handle: secretHandle, placeholder: "Paste the value", compact: false,
+                            handle: secretHandle, placeholder: preset?.draft.knownPrefix.map { "\($0)…" } ?? "Paste the value",
+                            compact: false,
                             accessibilityIdentifier: RavineAccessibilityID.panelSecretsValueField)
                         Text("Never shown")
                             .font(RavineFonts.monoFont(size: 9.5, weight: .medium))
@@ -338,6 +371,36 @@ struct SecretsDockContent: View {
             guard !Task.isCancelled else { return }
             addNameFocused = true
         }
+        // The templates come from the engine's list: one read before shows at once. It is read
+        // again on every connection, state read again or history changed.
+        .task(id: WorkspaceReload(id: "extensions", store: store)) {
+            guard store.connectionState.isLive else { return }
+            await store.loadExtensions()
+        }
+    }
+
+    /// Whether the template that filled the form still names it: the name is the template's.
+    static func keepsTemplate(_ preset: SecretPresetOption?, name: String) -> Bool {
+        guard let preset else { return true }
+        return name.trimmingCharacters(in: .whitespacesAndNewlines) == preset.template.template
+    }
+
+    /// `Read as ANTHROPIC_API_KEY · Sent in header:x-api-key, authorization:Bearer · Begins with sk-ant-`
+    static func templateHint(_ draft: PresetSecretDraft) -> String {
+        var text = "\(DesignCopy.Presets.envVar) \(draft.envVar) · \(DesignCopy.Presets.places) \(draft.places.joined(separator: ", "))"
+        if let prefix = draft.knownPrefix { text += " · \(DesignCopy.Presets.prefix) \(prefix)" }
+        return text
+    }
+
+    /// Fills the name and the hosts from a template. The value field is left as it is: a
+    /// template holds no value, and what was pasted stays the person's.
+    private func fill(from option: SecretPresetOption) {
+        let draft = option.draft
+        preset = option
+        newName = draft.name
+        hosts = draft.hosts
+        hostDraft = ""
+        AppTracer.shared.record(category: .panel, name: "panel.secrets.preset")
     }
 
     private func formRow<Content: View>(
@@ -402,6 +465,7 @@ struct SecretsDockContent: View {
         newName = ""
         hostDraft = ""
         hosts = []
+        preset = nil
         AppTracer.shared.record(category: .panel, name: "panel.secrets.cancelAdd")
     }
 
@@ -594,6 +658,8 @@ private struct SecretRowView: View {
         }) {
             return best.key
         }
+        // A secret named after a template is read under the template's variable.
+        if let env = ExtensionPresets.envVar(forSecretNamed: secret.name, in: store.extensionList.value) { return env }
         let sanitized = secret.name.uppercased().map { ch -> Character in
             (ch.isASCII && (ch.isLetter || ch.isNumber)) ? ch : "_"
         }

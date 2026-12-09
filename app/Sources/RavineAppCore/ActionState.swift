@@ -40,6 +40,11 @@ public enum ActionKey: Hashable, Sendable {
     case askUnlisted(computer: UInt64)
     /// `answerAsk` and `dismissAsk`: one at a time per line of a computer's ask.
     case askLine(computer: UInt64, line: UInt32)
+    /// `installExtension`, `enableExtension` and `disableExtension`: one at a time per extension
+    /// and computer.
+    case extensionOn(computer: UInt64, id: String)
+    /// `removeExtension`.
+    case `extension`(id: String)
 }
 
 /// Where an action under way stands.
@@ -285,8 +290,8 @@ extension ActionKey {
     public var computer: UInt64? {
         switch self {
         case .computer(let c), .networkMode(let c), .host(let c, _), .attachment(_, let c), .newPort(let c, _),
-             .askUnlisted(let c), .askLine(let c, _): c
-        case .newComputer, .newSecret, .secret, .link, .port: nil
+             .askUnlisted(let c), .askLine(let c, _), .extensionOn(let c, _): c
+        case .newComputer, .newSecret, .secret, .link, .port, .extension: nil
         }
     }
 
@@ -298,6 +303,7 @@ extension ActionKey {
         case .newPort(_, let port): "\(port)"
         case .port(let p): "#\(p)"
         case .askLine(_, let line): "line \(line)"
+        case .extensionOn(_, let id), .extension(let id): id
         case .computer, .networkMode, .attachment, .secret, .link, .askUnlisted: nil
         }
     }

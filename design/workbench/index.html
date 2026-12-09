@@ -567,6 +567,72 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
   *,*::before,*::after{transition-duration:0ms!important;animation-duration:0ms!important}
   .spin{animation-duration:2.4s!important}
 }
+/* Extensions, presets and panels: the same rows, buttons, marks and tokens as the dock. */
+.og{font:500 9.5px/1 var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--ink3);padding:3px 5px 2px;border-radius:4px;box-shadow:inset 0 0 0 1px var(--line2);white-space:nowrap;flex:none}
+.og.miss{color:var(--amber);box-shadow:inset 0 0 0 1px currentColor}
+.rt{font:600 10px/1 var(--mono);text-transform:uppercase;letter-spacing:.04em;padding:3px 5px 2px;border-radius:4px;white-space:nowrap;flex:none}
+.rt.allow{color:var(--ink2);box-shadow:inset 0 0 0 1px var(--line2)}
+.rt.hold{color:var(--amber);box-shadow:inset 0 0 0 1px currentColor}
+.rt.deny{color:var(--carmine);box-shadow:inset 0 0 0 1px currentColor}
+.draft{margin-top:8px;padding:6px 8px 8px;border-radius:6px;background:var(--e0);box-shadow:inset 0 0 0 1px var(--line)}
+.draft .hl{margin:0}
+.draft .hr{margin:0 -4px;padding:0 0 0 4px}
+.fgrid .hint{font:11.5px/1.5 var(--mono);color:var(--ink3);min-width:0;word-break:break-word}
+.fgrid .hint b{color:var(--ink2);font-weight:500}
+.xp{position:absolute;left:50%;top:56px;transform:translateX(-50%);width:min(880px,calc(100% - 40px));height:min(600px,calc(100% - 80px));display:flex;flex-direction:column;background:var(--e2);border-radius:10px;box-shadow:var(--spec),var(--pop);overflow:hidden;animation:palPop 140ms var(--ease)}
+.xp .ph{gap:8px}
+.xp .bd{flex:1;min-height:0;display:flex}
+.xp .ls{width:268px;flex:none;border-right:1px solid var(--line);overflow-y:auto;padding:6px;display:flex;flex-direction:column;gap:1px}
+.xp .ls .ferr,.xp .ls .note{margin:4px 6px 6px}
+.xp .dt{flex:1;min-width:0;display:flex;flex-direction:column}
+.xp .dts{flex:1;min-height:0;overflow-y:auto;padding:12px 16px 16px}
+.xp .xr{width:100%;height:30px;display:flex;align-items:center;gap:8px;padding:0 8px;border-radius:6px;font-size:12.5px;text-align:left;flex:none}
+.xp .xr:hover{background:var(--e3)}
+.xp .xr.act{background:var(--e3);box-shadow:inset 2px 0 0 var(--clay)}
+.xp .xr .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.xp .xr .st{font:11px var(--mono);color:var(--ink3);white-space:nowrap}
+.xp .xr .st.on{color:var(--ink)}
+.xp .xr .st.off{color:var(--amber)}
+.xp .hd{display:flex;align-items:center;gap:8px;margin-bottom:4px;min-width:0}
+.xp .hd .nm{font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.xp .hd .id{font:12px var(--mono);color:var(--ink3)}
+.xp .ab{font-size:12px;color:var(--ink2);line-height:1.5;margin-bottom:14px}
+.xp .gr{display:grid;grid-template-columns:120px minmax(0,1fr);gap:6px 12px;font-size:12px;align-items:baseline}
+.xp .gr>.k{color:var(--ink3);white-space:nowrap}
+.xp .gr>.v{font:12px var(--mono);color:var(--ink);min-width:0;word-break:break-word}
+.xp .gr>.v.none{color:var(--ink3)}
+.xp .rl{display:flex;flex-direction:column;gap:6px}
+.xp .rl .r1{display:flex;align-items:center;gap:8px;min-width:0}
+.xp .rl .r1 .h{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.xp .rl .q{font:11.5px/1.45 var(--sans);color:var(--ink2);padding-left:2px}
+.xp .tabs{display:flex;gap:2px;border-bottom:1px solid var(--line);overflow-x:auto}
+.xp .tabs button{height:28px;padding:0 9px;font:12px var(--mono);color:var(--ink3);border-bottom:2px solid transparent;white-space:nowrap}
+.xp .tabs button:hover{color:var(--ink)}
+.xp .tabs button[aria-selected="true"]{color:var(--ink);border-bottom-color:var(--clay)}
+.xp pre.fv{margin:0;padding:10px 12px;background:var(--e0);border-radius:0 0 6px 6px;box-shadow:var(--recess);font:11.5px/1.5 var(--mono);color:var(--ink2);white-space:pre;overflow:auto;max-height:260px;tab-size:2}
+.xp .acts{flex:none;display:flex;gap:6px;align-items:center;padding:10px 16px;border-top:1px solid var(--line);min-height:47px}
+.xp .acts .sw{font:12px var(--mono);color:var(--ink2);margin-right:auto;white-space:nowrap}
+.xp .acts .sw b{color:var(--ink);font-weight:500}
+.sk{display:block;height:9px;border-radius:5px;background:var(--e4);opacity:.7}
+.pnl{flex:none;border-bottom:1px solid var(--line);padding:8px 24px 10px 14px;display:flex;flex-direction:column;gap:8px;max-height:46%;overflow-y:auto}
+.pnl .pt{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--ink2);min-height:18px}
+.pnl .pt b{color:var(--ink);font-weight:600}
+.pnl .pt .nt{margin-left:auto;font:11px var(--mono);color:var(--amber);white-space:nowrap}
+.pnl .smy{display:flex;flex-wrap:wrap;gap:4px 18px}
+.pnl .smy .it{display:flex;align-items:baseline;gap:6px;white-space:nowrap}
+.pnl .smy .l{font-size:11.5px;color:var(--ink3)}
+.pnl .smy .v{font:500 12.5px var(--mono);color:var(--ink)}
+.pnl .smy .v.nil{color:var(--ink3)}
+.pnl table{border-collapse:collapse;font:12px var(--mono);width:100%;table-layout:auto}
+.pnl th{font:500 10.5px var(--sans);color:var(--ink3);text-align:left;padding:0 12px 3px 0;white-space:nowrap}
+.pnl td{padding:0 12px 0 0;height:22px;white-space:nowrap;color:var(--ink2);overflow:hidden;text-overflow:ellipsis;max-width:240px}
+.pnl td:first-child{color:var(--ink)}
+.pnl td.n,.pnl th.n{text-align:right}
+.pnl .more{font:600 10px/1 var(--mono);color:var(--ink3);padding:3px 5px 2px;border-radius:4px;box-shadow:inset 0 0 0 1px var(--line2);white-space:nowrap}
+.pnl .msg{font-size:12px;color:var(--ink3)}
+.pnl .msg.bad{color:var(--carmine)}
+.ask .tool{font:600 11px/1 var(--mono);color:var(--amber);box-shadow:inset 0 0 0 1px currentColor;padding:3px 5px 2px;border-radius:4px;white-space:nowrap}
+.ask .rule{font:11.5px var(--mono);color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 </style>
 </head>
 <body>
@@ -581,6 +647,13 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
     <button class="b" data-sc="6"><span class="n">6</span>Edge<span class="long"> States</span></button>
     <button class="b" data-sc="7"><span class="n">7</span>Hosts<span class="long"> &amp; Reading</span></button>
     <button class="b" data-sc="8"><span class="n">8</span>Asks<span class="long"> on unlisted hosts</span></button>
+    <button class="b" data-sc="9"><span class="n">9</span>Extensions<span class="long"> &amp; presets</span></button>
+  </div>
+  <div class="g" id="hz-ext" hidden><span class="lb">Extensions</span>
+    <button class="b" data-xv="loading">Loading</button>
+    <button class="b" data-xv="empty">Empty</button>
+    <button class="b" data-xv="error">Not read</button>
+    <button class="b" data-xv="refused">Import refused</button>
   </div>
   <div class="g" id="hz-edge" hidden><span class="lb">Edge</span>
     <button class="b" data-edge="behind">Recorder behind</button>
@@ -944,6 +1017,11 @@ function buildWorld(sc) {
   if (sc === 8) {
     const f = SCENARIO('asks-unlisted'), c = W.comps.get(f.computer);
     if (c) { c.mode = f.networkMode; c.ask = { on: f.askUnlisted, rev: f.askRevision, lines: f.lines.map(l => ({ ...l })) }; }
+  }
+  // Extensions & presets: the computer's hosts, and the lines rules hold on it.
+  if (sc === 9) {
+    const f = SCENARIO('extensions-and-presets'), c = W.comps.get(f.computer), r = SCENARIO('rule-held-asks');
+    if (c) { c.mode = f.networkMode; c.hosts.allowed = f.allowedHosts.slice(); c.hosts.read = f.readHosts.slice(); c.ask = { on: true, rev: r.askRevision, lines: r.lines.map(l => ({ ...l })) }; }
   }
   // first-seen hosts and refusals, from the lines
   for (const c of W.comps.values()) for (const l of c.lines) if (l.k === 'host_reached') { const h = l.f.host.replace(/:\d+$/, ''); if (!(h in c.hosts.first)) c.hosts.first[h] = l.t; }
@@ -1824,6 +1902,9 @@ function ctlText(f) {
     case 'link_denied': return 'Denied link · ' + (f.host || 'no plain host');
     case 'pause': return 'Paused'; case 'resume': return 'Resumed'; case 'stop': return 'Stopped'; case 'start': return 'Started';
     case 'restore': return 'Restored to #' + f.checkpoint + ' · took #' + f.took + ' first';
+    case 'install_extension': return 'Installed extension ' + f.extension;
+    case 'enable_extension': return 'Enabled extension ' + f.extension;
+    case 'disable_extension': return 'Disabled extension ' + f.extension;
     default: return f.action;
   }
 }
@@ -2072,6 +2153,8 @@ function renderLens(keepScroll) {
   if (w.lens === 'diff') {
     const segs = diffSegs(cid), last = comp(cid).cps.slice(-1)[0];
     head = `<div class="lhead">${w.mode === 'receipt' ? `Disk at <b class="mono">${w.span.from == null ? 'start' : '#' + w.span.from}</b> → <b class="mono">#${w.span.to}</b>` : `Disk now · since <b class="mono">${last ? '#' + last.n : 'set-up'}</b>`}<span class="rh">Δ size</span></div>`;
+  } else if (w.lens === 'traffic') {
+    head = panelsHTML(cid);
   } else if (w.lens === 'network') {
     const g = lensData(cid, 'network').gap;
     head = `<div class="lhead ng"><span></span><span class="hh">Host${g ? '<span class="gb" title="Totals miss lines in a gap">gap</span>' : ''}</span><span>reaches</span><span>↑ out</span><span>↓ in</span><span>refused</span></div>`;
@@ -2576,7 +2659,7 @@ function elbow(x, fx, fy, tx, ty, dashed) {
 
 // ---------- History ----------
 const HIST = { key: '', all: [] };
-const CAT = a => a === 'checkpoint' || a === 'restore' ? 'Checkpoint' : ['set_mode', 'allow_host', 'revoke_host', 'read_host', 'unread_host', 'ask_unlisted', 'answer_ask', 'open_port', 'close_port'].includes(a) ? 'Network' : ['attach_secret', 'detach_secret'].includes(a) ? 'Secret' : a.startsWith('link') ? 'Link' : 'Lifecycle';
+const CAT = a => a === 'checkpoint' || a === 'restore' ? 'Checkpoint' : ['set_mode', 'allow_host', 'revoke_host', 'read_host', 'unread_host', 'ask_unlisted', 'answer_ask', 'open_port', 'close_port', 'install_extension', 'enable_extension', 'disable_extension'].includes(a) ? 'Network' : ['attach_secret', 'detach_secret'].includes(a) ? 'Secret' : a.startsWith('link') ? 'Link' : 'Lifecycle';
 function historyAll() {
   if (HIST.key === S.W.ver) return HIST.all;
   const out = [];
@@ -2775,10 +2858,12 @@ function heldHTML({ cid, l }) {
   const b = (ans, label, why) => `<button class="btn" data-act="ask-answer" data-cid="${esc(cid)}" data-line="${l.line}" data-answer="${ans}" data-mut${off} title="${esc(why)}">${label}</button>`;
   const aside = l.status === 'held' ? '' : `<button class="btn" data-act="ask-dismiss" data-cid="${esc(cid)}" data-line="${l.line}" data-mut title="${esc(ASKS.dismissWhy)}">${ASKS.dismiss}</button>`;
   const acts = busy ? `<span class="stat"><span class="spin"></span>${busy}</span>`
-    : aside + b('deny', ASKS.deny, ASKS.denyWhy) + b('always_deny', ASKS.alwaysDeny, ASKS.alwaysDenyWhy) + b('allow_and_add', ASKS.allowAndAdd, ASKS.allowAndAddWhy) + b('allow_once', ASKS.allowOnce, ASKS.allowOnceWhy);
+    : aside + askOffers(l).map(a => b(...a)).join('');
+  // A rule holds it: the rule's id, and the tool a tool rule holds the call for.
+  const held = l.rule ? `${l.tool ? `<span class="tool" title="${esc(ASKS.tool)}">${esc(l.tool)}</span>` : ''}<span class="rule" title="${esc(ASKS.ruleWhy)}">${esc(ASKS.rule)} ${esc(l.rule)}</span>` : '';
   const expired = l.expired ? `<div class="why bad" role="status">${esc(ASKS.expired)}</div>` : '';
   return `<div class="ask held" tabindex="0" data-ask="${esc(cid)}:${l.line}" aria-label="${esc(ASKS.title)}: ${esc(l.host)} from ${esc(cid)}"><span class="who">${esc(cid)}</span>
-    <div class="main"><div class="l1"><span class="host">${esc(l.host)}</span>${what}${burst}</div><div class="why">${esc(word)}</div>${expired}</div>
+    <div class="main"><div class="l1"><span class="host">${esc(l.host)}</span>${what}${burst}${held}</div><div class="why">${esc(word)}</div>${expired}</div>
     <div class="acts">${acts}</div></div>`;
 }
 function renderAsks() {
@@ -2971,11 +3056,12 @@ function boundaryHTML(cid) {
       ${modes.map(m => `<button role="radio" aria-checked="${m === c.mode}" class="${m === c.mode ? 'cur' : ''}" data-act="mode" data-mode="${m}" data-mut ${w.ghostMode ? 'disabled' : ''}>${w.ghostMode === m ? '<span class="spin"></span>' : ''}${m}</button>`).join('')}</div></div>
     ${askRow}
     <div class="sec"><div class="sh">${HOSTS.title} <span class="n">${listed.length}</span>${listed.length ? `<span class="grow"></span><span class="col">${HOSTS.readColumn}</span>` : ''}</div><div class="hl">${rows}${gh}${none}</div>
-      <div class="addrow"><label class="inp${w.err.allow ? ' bad' : ''}"><input id="allowIn" placeholder="host.example.com" autocomplete="off" spellcheck="false" aria-label="${addRead ? 'Host to read' : 'Host to allow'}"></label><button class="btn" data-act="${addRead ? 'read-add' : 'allow'}" data-mut>${addRead ? HOSTS.readHost : HOSTS.allowHost}</button></div>${ferr(w.err.allow)}</div>
+      <div class="addrow">${pickBtn('b-preset', w.hostDraft && w.hostDraft.name, PRESETS.pick)}<label class="inp${w.err.allow ? ' bad' : ''}"><input id="allowIn" placeholder="host.example.com" autocomplete="off" spellcheck="false" aria-label="${addRead ? 'Host to read' : 'Host to allow'}"></label><button class="btn" data-act="${addRead ? 'read-add' : 'allow'}" data-mut>${addRead ? HOSTS.readHost : HOSTS.allowHost}</button></div>${hostDraftHTML(cid)}${ferr(w.err.allow)}</div>
     <div class="sec"><div class="sh">Seen, not on the list</div><div class="hl">${seen}</div></div>
     <div class="sec"><div class="sh">Sign-in callbacks <span class="n">${c.ports.length}</span></div><div class="hl">${ports || '<div class="note" style="color:var(--ink3)">None active — opened automatically on sign-in link approval</div>'}</div></div>
     <div class="sec"><div class="sh">Secrets attached <span class="n">${attOf(cid).length}</span><span class="grow"></span><button class="btn ghost sm" data-act="secrets" style="letter-spacing:0;text-transform:none">All secrets <span class="kbd">⌘5</span></button></div><div class="hl">${att}</div>
       ${free.length ? `<div class="addrow">${pickBtn('b-secret', w.attPick, 'Secret')}<label class="inp${w.err.attach ? ' bad' : ''}"><input id="attEnv" placeholder="ENV_VAR" autocomplete="off" spellcheck="false" aria-label="ENV_VAR on ${esc(cid)}"></label><button class="btn" data-act="attach" data-mut>Attach</button></div>${w.attPick ? needsHTML('b:' + cid, cid, S.W.secrets.find(x => x.name === w.attPick)) : ''}${ferr(w.err.attach)}` : ''}</div>
+    ${extSectionHTML(cid)}
   </div>`;
 }
 function secretRow(s) {
@@ -2996,14 +3082,15 @@ function secretRow(s) {
 }
 function secretsHTML(backTo) {
   const rows = S.W.secrets.map(secretRow).join('') + (S.ui.secGhost ? `<div class="sr ghost"><div class="top">${ic('key', 's12')}<span class="nm">${esc(S.ui.secGhost)}</span><span class="stat"><span class="spin"></span>${PROGRESS.addSecret}</span></div></div>` : '');
-  const e = S.ui.secErr.add, chips = S.ui.secHosts.map(h => `<span class="hchip">${esc(h)}<button data-act="sec-host-x" data-host="${esc(h)}" aria-label="Remove ${esc(h)}">${ic('x', 's12')}</button></span>`).join('');
+  const t = S.ui.secPreset, e = S.ui.secErr.add, chips = S.ui.secHosts.map(h => `<span class="hchip">${esc(h)}<button data-act="sec-host-x" data-host="${esc(h)}" aria-label="Remove ${esc(h)}">${ic('x', 's12')}</button></span>`).join('');
   return `<div class="ph">${backTo ? `<button class="back" data-act="dock-back" title="Back to Boundary">${ic('chevl', 's12')}${esc(backTo)}</button>` : ''}<span class="t">Secrets <span class="m">${S.W.secrets.length}</span></span><button class="btn ghost icon sm" data-act="dock-close" title="Close" aria-label="Close">${ic('x')}</button></div>
   <div class="pb">${rows}
-    <div class="sec" style="margin-top:16px"><div class="sh">Add secret</div>
+    <div class="sec" style="margin-top:16px"><div class="sh">Add secret<span class="grow"></span><span style="letter-spacing:0;text-transform:none">${pickBtn('s-preset', t && t.template, PRESETS.pick)}</span></div>
       <div class="fgrid">
         <label class="fl" for="secName">Name</label><label class="inp"><input id="secName" placeholder="github" autocomplete="off" spellcheck="false"></label>
         <label class="fl" for="secHostIn">Allowed hosts</label><label class="inp chipin">${chips}<input id="secHostIn" placeholder="${chips ? '' : 'api.github.com'}" autocomplete="off" spellcheck="false"></label>
-        <label class="fl" for="secVal">Secret value</label><div class="vrow"><label class="inp"><input id="secVal" type="password" placeholder="Paste the value" autocomplete="off"></label><span class="nvs" title="Never shown again">Never shown</span></div>
+        ${t ? `<span class="fl"></span><div class="hint">${PRESETS.envVar} <b>${esc(t.envVar)}</b> · ${PRESETS.places} ${t.places.map(esc).join(', ')}${t.knownPrefix ? ` · ${PRESETS.prefix} <b>${esc(t.knownPrefix)}</b>` : ''}</div>` : ''}
+        <label class="fl" for="secVal">Secret value</label><div class="vrow"><label class="inp"><input id="secVal" type="password" placeholder="${t && t.knownPrefix ? esc(t.knownPrefix) + '…' : 'Paste the value'}" autocomplete="off"></label><span class="nvs" title="Never shown again">Never shown</span></div>
       </div>
       <div class="fbar">${e ? `<span class="ferr" role="alert">${e}</span>` : ''}<button class="btn" data-act="sec-add" data-mut>${ic('plus')}Add secret</button></div></div></div>`;
 }
@@ -3072,7 +3159,7 @@ function menuHTML(m) {
     case 'ap': return apPopHTML(m.cid);
     case 'pick': {
       const items = pickItems(m.pk), cur = pickValue(m.pk);
-      return `<div class="menu" role="menu" style="min-width:${Math.max(180, m.anchor ? m.anchor.offsetWidth : 0)}px">${items.length ? items.map(it => `<button class="mi${it.v === cur ? ' act' : ''}" role="menuitemradio" aria-checked="${it.v === cur}" data-act="pick-set" data-pk="${esc(m.pk)}" data-v="${esc(it.v)}"><span class="chk">${it.v === cur ? ic('check', 's12') : ''}</span><span class="${it.mono ? 'mono' : ''}">${esc(it.v)}</span><span class="m" style="margin-left:auto">${esc(it.m || '')}</span></button>`).join('') : '<div class="mi dis">None free</div>'}</div>`;
+      return `<div class="menu" role="menu" style="min-width:${Math.max(180, m.anchor ? m.anchor.offsetWidth : 0)}px">${items.length ? items.map(it => `<button class="mi${it.v === cur ? ' act' : ''}" role="menuitemradio" aria-checked="${it.v === cur}" data-act="pick-set" data-pk="${esc(m.pk)}" data-v="${esc(it.v)}"><span class="chk">${it.v === cur ? ic('check', 's12') : ''}</span><span class="${it.mono ? 'mono' : ''}">${esc(it.v)}</span><span class="m" style="margin-left:auto">${esc(it.m || '')}</span></button>`).join('') : `<div class="mi dis">${m.pk.endsWith('preset') ? (S.ext.view === 'loading' ? '<span class="spin"></span>' + PRESETS.loading : PRESETS.none) : 'None free'}</div>`}</div>`;
     }
     case 'tags': return `<div class="menu" role="listbox" style="min-width:220px">${m.items.map((t, i) => `<button class="mi${i === 0 ? ' act' : ''}" data-act="tag-add" data-i="${i}"><span class="m" style="width:62px">${t.k === 'cat' ? 'kind' : 'computer'}</span>${esc(t.v)}</button>`).join('')}</div>`;
     case 'fork': return `<div class="menu" role="dialog" aria-label="Fork ${esc(cid)} from #${m.cp}" style="min-width:280px;padding:12px"><div class="sh" style="margin-bottom:8px">Fork ${esc(cid)} from #${m.cp}</div><div class="addrow" style="margin:0"><label class="inp"><input id="forkName" value="${esc(cid + '-' + m.cp)}" autocomplete="off" spellcheck="false" aria-label="Name of the new computer"></label><button class="btn primary" data-act="fork-go" data-cp="${m.cp}" data-mut>${ic('fork')}Fork</button></div></div>`;
@@ -3097,11 +3184,19 @@ function apPopHTML(cid) {
 }
 // What a custom picker offers: a free secret for this computer, or a free computer for a secret.
 function pickItems(pk) {
+  if (pk === 'b-preset') return S.ext.view === 'ready' ? presetOptions().map(e => ({ v: e.name, m: e.origin === 'imported' ? PRESETS.imported : e.hosts.length + (e.hosts.length === 1 ? ' host' : ' hosts') })) : [];
+  if (pk === 's-preset') return S.ext.view === 'ready' ? secretPresets().map(({ e, t }) => ({ v: t.template, m: e.name, mono: true })) : [];
+  if (pk === 'x-computer') return S.W.order.map(id => ({ v: id, m: comp(id).mode }));
   if (pk === 'b-secret') { const cid = S.cid; return S.W.secrets.filter(s => !s.attached.some(a => a.cid === cid) && !S.ui.attGhosts.some(g => g.cid === cid && g.name === s.name)).map(s => ({ v: s.name, m: s.hosts[0], mono: true })); }
   const name = pk.slice(2), s = S.W.secrets.find(x => x.name === name); if (!s) return [];
   return S.W.order.filter(id => !s.attached.some(a => a.cid === id) && !S.ui.attGhosts.some(g => g.cid === id && g.name === name)).map(id => ({ v: id, m: comp(id).state === 'running' ? '' : STATE_WORD[comp(id).state] }));
 }
-function pickValue(pk) { return pk === 'b-secret' ? ws(S.cid).attPick : S.ui.secPick[pk.slice(2)] || null; }
+function pickValue(pk) {
+  if (pk === 'b-preset') return ws(S.cid).hostDraft ? ws(S.cid).hostDraft.name : null;
+  if (pk === 's-preset') return S.ui.secPreset ? S.ui.secPreset.template : null;
+  if (pk === 'x-computer') return S.ext.computer;
+  return pk === 'b-secret' ? ws(S.cid).attPick : S.ui.secPick[pk.slice(2)] || null;
+}
 const SOFT_KEEP = new Set(['fork', 'newcomp', 'tags', 'ssh', 'pick']);
 // Soft: a line arrived. The open menu keeps its place, its focus and its typed text, and does not
 // play its opening again; a menu with nothing new is left as it is.
@@ -3239,6 +3334,7 @@ function palItems(q) {
     go.push({ label: 'Boundary', kbd: 'B', run: () => openDock('boundary') });
   }
   go.push({ label: 'Secrets', kbd: '⌘5', run: () => openDock('secrets') });
+  go.push({ label: EXT.open, run: () => openExt() });
   for (const it of go) if (hit(it.label)) out.push({ sec: 'Go to', ...it });
   for (const id of S.W.order) { const c = comp(id); if (hit(id)) out.push({ sec: 'Computers', label: id, m: (STATE_WORD[c.state] || c.state) + ' · ' + c.mode, run: () => openComputer(id) }); }
   const cps = []; for (const c of S.W.comps.values()) for (const m of c.cps) cps.push(m);
@@ -3719,6 +3815,17 @@ function fireGap() {
 
 // ---------- actions ----------
 const ACT = {
+  'ext-open': () => openExt(),
+  'ext-close': () => closeExt(),
+  'ext-sel': a => { S.ext.sel = a.dataset.id; S.ext.file = 'manifest.json'; renderExt(); },
+  'ext-file': a => { S.ext.file = a.dataset.file; renderExt(); },
+  'ext-import': () => extImport(),
+  'ext-retry': () => { S.ext.view = 'loading'; renderExt(); later(700, () => { S.ext.view = 'ready'; renderExt(); syncHarness(); }); },
+  'ext-act': a => extAct(a.dataset.id, a.dataset.do),
+  'pd-read': a => { const d = ws(S.cid).hostDraft, r = d && d.rows.find(x => x.host === a.dataset.host); if (r) { r.read = !r.read; renderDock(); } },
+  'pd-x': a => { const d = ws(S.cid).hostDraft; if (!d) return; d.rows = d.rows.filter(x => x.host !== a.dataset.host); if (!d.rows.length) ws(S.cid).hostDraft = null; renderDock(); },
+  'pd-clear': () => { ws(S.cid).hostDraft = null; renderDock(); },
+  'pd-add': () => addDraft(S.cid),
   home: () => goOverview(),
   palette: () => togglePalette(),
   'pal-close': () => closePalette(),
@@ -3809,6 +3916,14 @@ const ACT = {
   pick: a => { const pk = a.dataset.pk; if (S.ui.menu && S.ui.menu.kind === 'pick' && S.ui.menu.pk === pk) { closeMenu(); return; } openMenu('pick', a, { pk, anchorSel: `[data-act="pick"][data-pk="${CSS.escape(pk)}"]` }); },
   'pick-set': a => {
     const pk = a.dataset.pk, v = a.dataset.v; closeMenu();
+    if (pk === 'b-preset') { const e = presetOptions().find(x => x.name === v); ws(S.cid).hostDraft = e ? hostDraft(S.cid, e) : null; renderDock(); return; }
+    if (pk === 's-preset') {
+      // The form is filled, never sent: the name and hosts can still be changed, and the value is pasted.
+      const p = secretPresets().find(x => x.t.template === v); if (!p) return;
+      S.ui.secPreset = p.t; S.ui.secHosts = p.t.hosts.slice(); S.ui.secErr.add = null; renderDock();
+      const n = $('#secName'); if (n) n.value = p.t.template; $('#secVal')?.focus(); return;
+    }
+    if (pk === 'x-computer') { S.ext.computer = v; renderExt(); return; }
     if (pk === 'b-secret') {
       const w = ws(S.cid); w.attPick = v; w.err.attach = null; renderDock();
       const i = $('#attEnv'), s = S.W.secrets.find(x => x.name === v); if (i && s && !i.value) i.value = suggestEnv(s); i && i.focus();
@@ -3853,7 +3968,7 @@ const ACT = {
     if (!hosts.length) return refuse('Refused: add at least one host');
     if (!v) return refuse('Refused: value is empty');
     if (!guard()) return refuse(OFFLINE_REFUSAL);
-    S.ui.secErr.add = null; S.ui.secGhost = n; S.ui.secHosts = []; clearField('#secName'); clearField('#secVal'); renderDock();
+    S.ui.secErr.add = null; S.ui.secGhost = n; S.ui.secHosts = []; S.ui.secPreset = null; clearField('#secName'); clearField('#secVal'); renderDock();
     later(ENGINE_MS, () => { S.ui.secGhost = null; S.W.secrets.push({ name: n, id: secretId(n), hosts, attached: [] }); renderDock(); });
   },
   'clear-filters': () => { const w = ws(S.cid); w.kinds = null; w.filter = ''; REC.key = ''; LZ.key = ''; renderLensbar(); renderLens(); renderInspector(); spDraw(); },
@@ -3934,6 +4049,7 @@ document.addEventListener('keydown', e => {
 function escUnwind() {
   if (spCancelDrag()) return 'drag';
   if (S.ui.menu) { closeMenu(); return 'menu'; }
+  if (S.ext && S.ext.open) { closeExt(); return 'extensions'; }
   if (S.ui.pal) { closePalette(); return 'palette'; }
   if (S.ui.confirm) { S.ui.confirm = null; renderConfirm(); focusList(); return 'confirm'; }
   if (S.ov.conf) { S.ov.conf = null; renderHistory(); return 'confirm'; }
@@ -4009,6 +4125,303 @@ document.addEventListener('keydown', e => {
   }
 });
 
+
+// ---------- extensions, presets and panels ----------
+const PRESETS = CP.presets, EXT = CP.extensions, PANELS = CP.panels;
+// Hosts that carry a consumer subscription's sign-in, as `SubscriptionSignIn` lists them: a
+// preset never reads them by default, and the form warns when reading is turned on.
+const SIGN_IN_HOSTS = new Set(['cloudcode-pa.googleapis.com']);
+// What the engine's list holds, and where each extension stands on each computer.
+function extWorld() {
+  const f = SCENARIO('extensions-and-presets');
+  return {
+    view: 'ready', open: false, sel: 'anthropic', file: 'manifest.json', computer: f.computer, imp: null, busy: {},
+    cat: f.extensions.map(e => ({ ...e, on: e.status === 'notInstalled' ? {} : { [f.computer]: e.status, ...(e.installedOn > 1 ? { 'fix-auth': 'installed' } : {}) } })),
+  };
+}
+const extOf = id => S.ext.cat.find(e => e.id === id);
+const extStatus = (e, cid) => (e.on && e.on[cid]) || 'notInstalled';
+const extEnabledAnywhere = e => Object.values(e.on || {}).includes('installed');
+// Shipped first, then imported, then missing, each by name: `ExtensionCatalog.rows`.
+function extSorted() { const rank = { shipped: 0, imported: 1, missing: 2 }; return S.ext.cat.slice().sort((a, b) => rank[a.origin] - rank[b.origin] || (a.name || a.id).localeCompare(b.name || b.id)); }
+// What an extension offers on a computer: `ExtensionCatalog.offers`.
+function extOffers(e, cid) {
+  const st = extStatus(e, cid), out = [];
+  if (st === 'notInstalled' && e.origin !== 'missing') out.push('install');
+  if (st === 'disabled' && e.origin !== 'missing') out.push('enable');
+  if (st === 'installed') out.push('disable');
+  if (e.origin !== 'shipped' && !extEnabledAnywhere(e)) out.push('remove');
+  return out;
+}
+const presetOptions = () => extSorted().filter(e => e.origin !== 'missing' && e.hosts && e.hosts.length);
+const secretPresets = () => extSorted().filter(e => e.origin !== 'missing').flatMap(e => (e.secrets || []).map(t => ({ e, t })));
+// What Always deny of a line denies, as the core's `askRule` names it: the host when no tool rule
+// holds it; that one tool when its kind is one a rule can name (`validToolKind`: 1 to 64 bytes of
+// visible ASCII other than `"` and `\`) with no byte replaced (`?`) or masked (`*`); otherwise every
+// tool on the host, so the deny never misses.
+function alwaysDenyScope(tool) {
+  if (!tool) return 'host';
+  const b = new TextEncoder().encode(tool);
+  const named = b.length >= 1 && b.length <= 64 && b.every(c => c > 0x20 && c < 0x7f && c !== 0x22 && c !== 0x5c && c !== 0x3f && c !== 0x2a);
+  return named ? 'tool' : 'anyTool';
+}
+// The answers a held line offers, narrowest first: no Allow & add on a line a rule holds, since
+// a hold beats an allow; Always deny of a line a tool rule holds refuses that tool on the host.
+function askOffers(l) {
+  const why = { host: ASKS.alwaysDenyWhy, tool: ASKS.toolAlwaysDenyWhy, anyTool: ASKS.anyToolAlwaysDenyWhy }[alwaysDenyScope(l.tool)];
+  const out = [['deny', ASKS.deny, ASKS.denyWhy], ['always_deny', ASKS.alwaysDeny, why]];
+  if (!l.rule) out.push(['allow_and_add', ASKS.allowAndAdd, ASKS.allowAndAddWhy]);
+  out.push(['allow_once', ASKS.allowOnce, ASKS.allowOnceWhy]);
+  return out;
+}
+
+// The Add Host form filled from a preset, as `HostPresetDraft` fills it.
+function hostDraft(cid, e) {
+  const c = comp(cid);
+  return { id: e.id, name: e.name, rows: e.hosts.map(h => {
+    const signIn = SIGN_IN_HOSTS.has(h), byDefault = e.read.includes(h) && !signIn, alreadyRead = c.hosts.read.includes(h);
+    return { host: h, read: alreadyRead || byDefault, signIn, allowed: c.hosts.allowed.includes(h), alreadyRead };
+  }) };
+}
+function draftSteps(cid) {
+  const c = comp(cid), d = ws(cid).hostDraft; if (!d) return [];
+  const steps = d.rows.filter(r => !r.allowed).map(r => ['allow', r.host]);
+  if (c.mode !== 'closed') for (const r of d.rows) if (r.read !== r.alreadyRead) steps.push([r.read ? 'read' : 'unread', r.host]);
+  return steps;
+}
+function hostDraftHTML(cid) {
+  const d = ws(cid).hostDraft; if (!d) return '';
+  const closed = comp(cid).mode === 'closed';
+  const rows = d.rows.map(r => `<div class="hr" data-host="${esc(r.host)}"><span class="h">${esc(r.host)}</span>${r.allowed ? `<span class="m">${PRESETS.listed}</span>` : ''}<button class="tg" role="switch" aria-checked="${r.read && !closed}" data-act="pd-read" data-host="${esc(r.host)}" title="${closed ? HOSTS.readClosed : HOSTS.readColumn}" aria-label="${HOSTS.readToggle} ${esc(r.host)}"${closed ? ' disabled' : ''}></button><button class="x" data-act="pd-x" data-host="${esc(r.host)}" title="Leave out ${esc(r.host)}" aria-label="Leave out ${esc(r.host)}">${ic('x', 's12')}</button></div>`).join('');
+  const warn = d.rows.some(r => r.signIn && r.read) ? `<div class="needs"><div class="warn" role="note">${ic('gate', 's12')}<span>${PRESETS.signInWarning}</span></div></div>` : '';
+  const n = draftSteps(cid).length;
+  return `<div class="draft"><div class="hl">${rows}</div>${warn}<div class="fbar"><button class="btn" data-act="pd-clear">${PRESETS.clear}</button><button class="btn primary" data-act="pd-add" data-mut${n ? '' : ' disabled'}>${PRESETS.addHosts}</button></div></div>`;
+}
+// Sends the form, one step after the other: allows first, then reading.
+function addDraft(cid) {
+  const steps = draftSteps(cid); if (!steps.length || !guard()) return;
+  ws(cid).hostDraft = null; renderDock();
+  const next = i => {
+    if (i >= steps.length) return;
+    const [k, h] = steps[i];
+    if (k === 'allow') allowStep(cid, h, ok => ok && next(i + 1));
+    else setRead(cid, h, k === 'read', null, ok => ok && next(i + 1));
+  };
+  next(0);
+}
+// The extensions installed on the computer, in the Boundary dock.
+function extSectionHTML(cid) {
+  const mine = extSorted().filter(e => extStatus(e, cid) !== 'notInstalled');
+  const rows = mine.map(e => {
+    const st = extStatus(e, cid);
+    return `<div class="hr"><span class="h">${esc(e.name || e.id)}</span>${e.origin !== 'shipped' ? `<span class="og${e.origin === 'missing' ? ' miss' : ''}">${e.origin === 'missing' ? EXT.missing : EXT.importedOrigin}</span>` : ''}<span class="m"${st === 'disabled' ? ' style="color:var(--amber)"' : ''}>${st === 'installed' ? EXT.installed : EXT.disabled}</span></div>`;
+  }).join('') || `<div class="note" style="color:var(--ink3)">${HOSTS.empty}</div>`;
+  return `<div class="sec"><div class="sh">${EXT.title} <span class="n">${mine.length}</span><span class="grow"></span><button class="btn ghost sm" data-act="ext-open" style="letter-spacing:0;text-transform:none" title="${esc(EXT.openWhy)}">${EXT.openAll}</button></div><div class="hl">${rows}</div></div>`;
+}
+
+// The Extensions panel: the list on the left, the one picked on the right with every grant, what
+// it changes on the computer picked, and its files as Ravine ships them.
+function openExt() { closeMenu(); S.ext.open = true; if (S.view === 'computer') S.ext.computer = S.cid; renderExt(); }
+function closeExt() { S.ext.open = false; renderExt(); focusList(); }
+function extImport() {
+  // The file picker is the system's; the prototype imports a pack that asks for nothing.
+  if (!guard()) { S.ext.imp = { state: 'failed', text: OFFLINE_REFUSAL }; renderExt(); return; }
+  S.ext.busy.import = true; renderExt();
+  later(ENGINE_MS, () => {
+    delete S.ext.busy.import;
+    if (!extOf('acme-tools-v2')) S.ext.cat.push({ id: 'acme-tools-v2', origin: 'imported', name: 'Acme tools', status: 'notInstalled', installedOn: 0, hosts: ['api.acme.dev'], read: ['api.acme.dev'], secrets: [{ template: 'acme-token', envVar: 'ACME_TOKEN', hosts: ['api.acme.dev'], places: ['authorization:Bearer'], knownPrefix: 'acme_' }], rules: [], decoders: [], panels: [], on: {} });
+    S.ext.imp = { state: 'imported', id: 'acme-tools-v2' }; S.ext.sel = 'acme-tools-v2'; S.ext.file = 'manifest.json'; renderExt();
+  });
+}
+function extHarness(v) {
+  if (v === 'refused') { const r = SCENARIO('extensions-and-presets').importRefusal; S.ext.imp = S.ext.imp && S.ext.imp.state === 'refused' ? null : { state: 'refused', ...r }; S.ext.view = 'ready'; }
+  else S.ext.view = S.ext.view === v ? 'ready' : v;
+  if (!S.ext.open) S.ext.open = true;
+  if (S.view === 'computer') { renderLens(); renderDock(); }
+  renderExt();
+}
+function extAct(id, what) {
+  const e = extOf(id), cid = S.ext.computer; if (!e || !guard()) return;
+  S.ext.busy[id] = what; renderExt();
+  later(ENGINE_MS, () => {
+    delete S.ext.busy[id];
+    if (what === 'install' || what === 'enable') e.on = { ...e.on, [cid]: 'installed' };
+    if (what === 'disable') e.on = { ...e.on, [cid]: 'disabled' };
+    if (what === 'remove') { S.ext.cat = S.ext.cat.filter(x => x !== e); S.ext.sel = extSorted()[0] ? extSorted()[0].id : null; }
+    if (what !== 'remove' && comp(cid)) appendLine(cid, 'control', { action: what + '_extension', extension: id, by: 'you' }, 'fact', { quiet: true });
+    renderExt(); if (S.view === 'computer') { renderDock(); renderLens(); }
+  });
+}
+// A shipped file's first lines; the manifest is written out from the list.
+const FILE_TEXT = {
+  'messages.rvn': `# Anthropic's Messages: a request to a path ending in /v1/messages, and its reply as one JSON
+# document or as a stream of events.
+
+reading anthropic-messages
+route ends "/v1/messages"
+framing json, events, messages
+
+request {
+  scratch 256
+  doc slot tool.kind 64
+  doc text tool.name 128
+  declared name tool.name reset tool.kind, tool.name
+  …`,
+  'traffic.json': `{
+  "id": "anthropic-traffic",
+  "title": "Anthropic calls",
+  "where": "traffic",
+  "from": { "format": "anthropic-messages" },
+  "widgets": [
+    { "kind": "summary", "id": "totals", "items": [ … ] },
+    { "kind": "table", "id": "models", "group_by": "model_answered", … },
+    { "kind": "list", "id": "recent", "limit": 20, … }
+  ]
+}`,
+};
+function manifestText(e) {
+  const kind = m => m.endsWith('…') ? { versioned_prefix: m.slice(0, -1) } : { equals: m };
+  return JSON.stringify({
+    v: 1, kind: 'declarative', id: e.id, name: e.name,
+    presets: { hosts: e.hosts, read: e.read, secrets: e.secrets.map(t => ({ template: t.template, env_var: t.envVar, hosts: t.hosts, places: t.places, ...(t.knownPrefix ? { known_prefix: t.knownPrefix } : {}) })) },
+    rules: e.rules.map(r => ({ id: r.id, when: { host: r.host, fact: 'tool_declared', kind: kind(r.match) }, action: r.action, ...(r.ask ? { ask: r.ask } : {}) })),
+    decoders: e.decoders, panels: e.panels, tools: [],
+  }, null, 2);
+}
+function extDetailHTML(e, cid) {
+  const st = extStatus(e, cid), c = comp(cid), busy = S.ext.busy[e.id];
+  const list = xs => xs && xs.length ? `<span class="v">${xs.map(esc).join(', ')}</span>` : `<span class="v none">${EXT.none}</span>`;
+  const og = e.origin === 'shipped' ? `<span class="og">${EXT.shipped}</span>` : `<span class="og${e.origin === 'missing' ? ' miss' : ''}">${e.origin === 'missing' ? EXT.missing : EXT.importedOrigin}</span>`;
+  let body;
+  if (e.origin === 'missing') {
+    body = `<div class="hd"><span class="nm">${esc(e.id)}</span>${og}</div><div class="ab">${EXT.missingWhy}</div>`;
+  } else {
+    const temps = e.secrets.length ? `<span class="v">${e.secrets.map(t => `${esc(t.template)} → ${esc(t.envVar)}${t.knownPrefix ? ' · ' + esc(t.knownPrefix) + '…' : ''}`).join('<br>')}</span>` : `<span class="v none">${EXT.none}</span>`;
+    const rules = e.rules.length ? `<div class="v rl">${e.rules.map(r => `<div><div class="r1"><span class="rt ${r.action}">${r.action}</span><span class="h">${esc(r.match)}</span><span style="color:var(--ink3)">on ${esc(r.host)}</span></div>${r.ask ? `<div class="q">${esc(r.ask)}</div>` : ''}</div>`).join('')}</div>` : `<span class="v none">${EXT.none}</span>`;
+    // What installing or enabling it would change on the computer picked: `ExtensionPlan`.
+    const toAllow = c ? e.hosts.filter(h => !c.hosts.allowed.includes(h)) : [], toRead = c ? e.read.filter(h => !c.hosts.read.includes(h)) : [];
+    const delta = st === 'installed' ? `<span class="v none">${EXT.nothingChanges}</span>`
+      : `<span class="v">${[...toAllow.map(h => '+ allow ' + esc(h)), ...toRead.map(h => '+ read ' + esc(h)), ...e.rules.map(r => '+ ' + r.action + ' ' + esc(r.id))].join('<br>') || EXT.nothingChanges}</span>`;
+    // Reading a subscription's sign-in is warned of beside the change, before Install.
+    const signIn = st === 'installed' ? [] : toRead.filter(h => SIGN_IN_HOSTS.has(h));
+    const signInWarn = signIn.length ? `<span class="k"></span><div class="needs"><div class="warn" role="note">${ic('gate', 's12')}<span>${PRESETS.signInWarning} <span class="m">${signIn.map(esc).join(', ')}</span></span></div></div>` : '';
+    const files = ['manifest.json', ...e.decoders, ...e.panels];
+    const file = files.includes(S.ext.file) ? S.ext.file : 'manifest.json';
+    const text = file === 'manifest.json' ? manifestText(e) : (FILE_TEXT[file] || `# ${file}, as Ravine ships it`);
+    body = `<div class="hd"><span class="nm">${esc(e.name)}</span><span class="id">${esc(e.id)}</span>${og}<span class="og">${EXT.noComputer}</span></div>
+      <div class="ab">${esc(e.about || '')}</div>
+      <div class="sec"><div class="sh">${EXT.grants}</div><div class="gr">
+        <span class="k">${EXT.hostsToAllow}</span>${list(e.hosts)}
+        <span class="k">${EXT.hostsToRead}</span>${list(e.read)}
+        <span class="k">${EXT.secretTemplates}</span>${temps}
+        <span class="k">${EXT.rules}</span>${rules}
+        <span class="k">${EXT.decoders}</span>${list(e.decoders)}
+        <span class="k">${EXT.panels}</span>${list(e.panels)}
+      </div></div>
+      <div class="sec"><div class="sh">${EXT.changes} <span class="n">${esc(cid)}</span></div><div class="gr"><span class="k"></span>${delta}${signInWarn}</div></div>
+      <div class="sec"><div class="sh">${EXT.files} <span class="n">${files.length}</span></div>
+        <div class="tabs" role="tablist">${files.map(f => `<button role="tab" aria-selected="${f === file}" data-act="ext-file" data-file="${esc(f)}">${esc(f)}</button>`).join('')}</div>
+        <pre class="fv" tabindex="0" aria-label="${esc(file)}">${esc(text)}</pre></div>`;
+  }
+  const word = st === 'installed' ? EXT.installed : st === 'disabled' ? EXT.disabled : EXT.notInstalled;
+  const why = { install: EXT.installWhy, enable: EXT.enableWhy, disable: EXT.disableWhy, remove: EXT.removeWhy };
+  const acts = busy ? `<span class="stat"><span class="spin"></span>${PROGRESS[busy]}</span>`
+    : extOffers(e, cid).map(o => `<button class="btn${o === 'install' || o === 'enable' ? ' primary' : ''}" data-act="ext-act" data-id="${esc(e.id)}" data-do="${o}" data-mut title="${esc(why[o])}">${EXT[o]}</button>`).join('');
+  return `<div class="dts">${body}</div><div class="acts"><span class="sw">${EXT.on} <b>${esc(cid)}</b> · ${word}</span>${acts}</div>`;
+}
+function extPanelHTML() {
+  const X = S.ext, cid = X.computer, rows = extSorted();
+  const n = o => rows.filter(e => e.origin === o).length;
+  const counts = X.view === 'ready' ? `<span class="m">${n('shipped')} ${EXT.shipped} · ${n('imported')} ${EXT.importedOrigin}${n('missing') ? ' · ' + n('missing') + ' ' + EXT.missing : ''}</span>` : '';
+  const head = `<div class="ph"><span class="t">${EXT.title}${counts}</span><span style="font-size:12px;color:var(--ink3)">${EXT.on}</span>${pickBtn('x-computer', cid, 'Computer')}${X.busy.import ? `<span class="stat"><span class="spin"></span>${PROGRESS.importExtension}</span>` : `<button class="btn" data-act="ext-import" title="${esc(EXT.importWhy)}">${EXT.importFile}</button>`}<button class="btn ghost icon sm" data-act="ext-close" title="Close" aria-label="Close">${ic('x')}</button></div>`;
+  const imp = !X.imp ? '' : X.imp.state === 'refused'
+    ? `<div class="ferr" role="alert">${EXT.refused}: <span class="m">${esc(X.imp.reason)}</span>${X.imp.field ? ` at <span class="m">${esc(X.imp.field)}</span>` : ''}</div>`
+    : X.imp.state === 'imported' ? `<div class="note">${EXT.imported}</div>` : `<div class="ferr" role="alert">${esc(X.imp.text)}</div>`;
+  let list, detail;
+  if (X.view === 'loading') {
+    // Each row keeps its place while the list is read: nothing moves when it lands.
+    list = Array.from({ length: 8 }, (_, i) => `<div class="xr" aria-hidden="true"><span class="sk" style="width:${90 + (i * 37) % 70}px"></span><span class="sk" style="width:56px;margin-left:auto"></span></div>`).join('');
+    detail = `<div class="dts" aria-busy="true"><div class="hd"><span class="sk" style="width:160px;height:12px"></span></div><div class="ab"><span class="sk" style="width:80%"></span></div>${Array.from({ length: 6 }, () => `<div style="display:flex;gap:12px;margin-bottom:10px"><span class="sk" style="width:110px"></span><span class="sk" style="flex:1"></span></div>`).join('')}</div><div class="acts"><span class="sw"><span class="spin"></span> ${EXT.loading}</span></div>`;
+  } else if (X.view === 'error') {
+    list = imp;
+    detail = `<div class="empty"><b>${EXT.notRead}</b><span class="mono">engine_unreachable</span><button class="btn sm" data-act="ext-retry">${EXT.readAgain}</button></div>`;
+  } else if (X.view === 'empty' || !rows.length) {
+    list = imp;
+    detail = `<div class="empty"><b>${EXT.empty}</b><button class="btn sm" data-act="ext-import" title="${esc(EXT.importWhy)}">${EXT.importFile}</button></div>`;
+  } else {
+    if (!extOf(X.sel)) X.sel = rows[0].id;
+    list = imp + rows.map(e => {
+      const st = extStatus(e, cid);
+      const stw = st === 'installed' ? `<span class="st on">${EXT.installed}</span>` : st === 'disabled' ? `<span class="st off">${EXT.disabled}</span>` : `<span class="st">${EXT.notInstalled}</span>`;
+      const og = e.origin === 'shipped' ? '' : `<span class="og${e.origin === 'missing' ? ' miss' : ''}">${e.origin === 'missing' ? EXT.missing : EXT.importedOrigin}</span>`;
+      return `<button class="xr${e.id === X.sel ? ' act' : ''}" data-act="ext-sel" data-id="${esc(e.id)}" aria-pressed="${e.id === X.sel}"><span class="nm">${esc(e.name || e.id)}</span>${og}${stw}</button>`;
+    }).join('');
+    detail = extDetailHTML(extOf(X.sel), cid);
+  }
+  return `<div class="scrim" data-act="ext-close"></div><div class="xp" role="dialog" aria-label="${EXT.title}">${head}<div class="bd"><div class="ls">${list}</div><div class="dt">${detail}</div></div></div>`;
+}
+function renderExt() {
+  const layer = $('#layer'), old = layer.querySelector('.xp-host');
+  if (!S.ext || !S.ext.open) { old?.remove(); return; }
+  const host = old || document.createElement('div'); host.className = 'xp-host';
+  const keep = old && old.querySelector('.dts') ? old.querySelector('.dts').scrollTop : 0;
+  host.innerHTML = extPanelHTML(); if (!old) layer.appendChild(host);
+  const dts = host.querySelector('.dts'); if (dts && old) dts.scrollTop = keep;
+  if (old) host.querySelector('.xp').style.animation = 'none';
+}
+
+// A number as a panel shows it, as `PanelFormat.text` does: a whole one grouped by thin spaces; a
+// fraction to six significant digits without trailing zeros, so 0.0042 stays 0.0042; one too large
+// or too small for that in a short scientific form, so 1e300 stays narrow.
+function panelNum(v) {
+  if (!Number.isFinite(v)) return '—';
+  const m = Math.abs(v), sign = v < 0 ? '−' : '';
+  const group = digits => digits.replace(/\B(?=(\d{3})+(?!\d))/g, '\u2009');
+  if (m === 0) return '0';
+  if (Number.isInteger(v) && m < 1e15) return sign + group(String(m));
+  if (m >= 1e15 || m < 1e-4) {
+    const [mant, exp] = m.toExponential(2).split('e');
+    return sign + mant.replace(/\.?0+$/, '') + 'e' + (exp.startsWith('-') ? '-' : '+') + String(Math.abs(+exp));
+  }
+  const decimals = Math.max(0, 6 - (Math.floor(Math.log10(m)) + 1));
+  const [whole, frac] = m.toFixed(decimals).split('.');
+  const f2 = (frac || '').replace(/0+$/, '');
+  return sign + group(whole) + (f2 ? '.' + f2 : '');
+}
+// The most groups the engine keeps for a table (`spec.groups_max`): past it, more groups came
+// than it counted, so how many more is not known.
+const PANEL_GROUPS_MAX = 256;
+// The mark under a table or list the engine cut short, as `PanelMore.text` writes it: how many
+// rows it left out, `+N+` when the table reached the groups it keeps, and words alone when it is
+// cut short with no count left over.
+function panelMore(truncated, total, shown, capped) {
+  if (!truncated) return '';
+  const hidden = total > shown ? total - shown : 0;
+  if (!hidden) return PANELS.moreCapped;
+  return `+${hidden}${capped && total >= PANEL_GROUPS_MAX ? '+' : ''} ${PANELS.more}`;
+}
+
+// The Traffic panels of the extensions on the computer: what the engine folded from its record,
+// the same numbers `ravine panels show` prints.
+function panelsHTML(cid) {
+  const e = extOf('anthropic'); if (!e || extStatus(e, cid) !== 'installed') return '';
+  const f = SCENARIO('extensions-and-presets').panel;
+  const title = `<div class="pt"><b>${esc(f.title)}</b><span class="og">${esc(e.name || e.id)}</span>`;
+  if (S.ext.view === 'loading') return `<div class="pnl" aria-busy="true">${title}<span class="nt" style="color:var(--ink3)"><span class="spin"></span></span></div><div class="smy">${f.summary.map(() => `<span class="it"><span class="sk" style="width:110px"></span></span>`).join('')}</div>${Array.from({ length: 3 }, () => `<span class="sk" style="width:60%"></span>`).join('')}</div>`;
+  if (S.ext.view === 'error') return `<div class="pnl">${title}</div><div class="msg bad">${PANELS.notRead} · <span class="mono">engine_unreachable</span></div></div>`;
+  if (S.ext.view === 'empty') return `<div class="pnl">${title}</div><div class="msg">${PANELS.empty}</div></div>`;
+  // A sum priced from a table says how many rows found no price, as `ravine panels show` does.
+  const val = (v, unpriced) => v === null ? '<span class="v nil">—</span>' : `<span class="v">${typeof v === 'number' ? panelNum(v) : esc(v)}${unpriced ? ` <span class="nil">(${unpriced} ${PANELS.notPriced})</span>` : ''}</span>`;
+  const notes = [f.skipped ? `${f.skipped} unreadable line${f.skipped === 1 ? '' : 's'} skipped` : '', f.callsSplit ? `${f.callsSplit} call${f.callsSplit === 1 ? '' : 's'} split` : ''].filter(Boolean).join(' · ');
+  const cell = v => `<td class="${typeof v === 'number' ? 'n' : ''}">${v === null ? '—' : typeof v === 'number' ? panelNum(v) : esc(v)}</td>`;
+  const table = (t, more) => `<table><thead><tr>${t.columns.map((c, i) => `<th class="${i && typeof t.rows[0][i] === 'number' ? 'n' : ''}">${esc(c)}</th>`).join('')}</tr></thead><tbody>${t.rows.map(r => `<tr>${r.map(cell).join('')}</tr>`).join('')}</tbody></table>${more}`;
+  const mark = panelMore(f.table.truncated, f.table.groups, f.table.rows.length, true);
+  const more = mark ? `<div><span class="more" title="${esc(PANELS.moreWhy)}">${esc(mark)}</span></div>` : '';
+  return `<div class="pnl">${title}${notes ? `<span class="nt">${notes}</span>` : ''}</div>
+    <div class="smy">${f.summary.map(([l, v, unpriced]) => `<span class="it"><span class="l">${esc(l)}</span>${val(v, unpriced)}</span>`).join('')}</div>
+    ${table(f.table, more)}${table(f.list, '')}</div>`;
+}
+
 // ---------- render all ----------
 function renderAll() {
   if (!TC) readTheme();
@@ -4019,7 +4432,7 @@ function renderAll() {
   else renderComputer();
   layoutSides();
   winEl().classList.toggle('offline', isOffline());
-  renderMenu({ soft: true }); if (!S.ui.pal || !$('#layer .pal-host')) renderPalette(); drawAllAps();
+  renderMenu({ soft: true }); if (!S.ui.pal || !$('#layer .pal-host')) renderPalette(); if (!$('#layer .xp-host')) renderExt(); drawAllAps();
 }
 
 // ---------- harness ----------
@@ -4027,6 +4440,8 @@ function syncHarness() {
   $$('#hz [data-sc]').forEach(b => b.setAttribute('aria-pressed', +b.dataset.sc === S.sc));
   $$('#hz [data-theme]').forEach(b => b.setAttribute('aria-pressed', b.dataset.theme === S.theme));
   $('#hz-edge').hidden = S.sc !== 6; $('#hz').classList.toggle('sc6', S.sc === 6);
+  $('#hz-ext').hidden = S.sc !== 9;
+  $$('#hz [data-xv]').forEach(b => b.setAttribute('aria-pressed', b.dataset.xv === 'refused' ? !!(S.ext.imp && S.ext.imp.state === 'refused') : S.ext.view === b.dataset.xv));
   $$('#hz [data-edge]').forEach(b => b.setAttribute('aria-pressed', !!S.edge[b.dataset.edge]));
   $('#hz [data-tel="tamper"]').setAttribute('aria-pressed', S.tamper);
 }
@@ -4049,6 +4464,7 @@ function setScenario(n) {
   S.ov = { cross: null, hsel: null, hcol: false, hH: null, tags: [], q: '', shiftA: null, conf: null, msg: null, stepIdx: -1 };
   S.ui = { menu: null, pal: null, confirm: null, expanded: new Set(), copied: null, linkMore: false, delConf: null, secGhost: null, secHosts: [], secErr: {}, secPick: {}, attGhosts: [], needs: {}, forked: null };
   S.edge = { behind: n === 6, disc: false, rstop: false, unknown: false, empty: false, unknownCid: null };
+  S.ext = extWorld();
   S.rec = { behindFrom: n === 6 ? S.W.now - 45000 : null, stopN: null };
   AP.anim.clear(); AP.flash.clear(); AP.cache.clear(); REC.key = ''; LZ.key = ''; HIST.key = ''; SP.statKey = ''; OV.statKey = '';
   S.view = 'overview'; S.cid = null;
@@ -4060,6 +4476,22 @@ function setScenario(n) {
   }
   if (n === 6) { S.view = 'computer'; S.cid = 'fix-auth'; }
   if (n === 8) { const cid = SCENARIO('asks-unlisted').computer; S.view = 'computer'; S.cid = cid; ws(cid).dock = 'boundary'; }
+  if (n === 9) {
+    const f = SCENARIO('extensions-and-presets'), cid = f.computer, w = ws(cid);
+    S.view = 'computer'; S.cid = cid; w.dock = 'boundary'; w.lens = 'traffic';
+    // The preset the fixture picks fills the form as `HostPresetDraft` does.
+    w.hostDraft = hostDraft(cid, extOf(f.hostPreset));
+    for (const want of f.hostDraft) {
+      const got = w.hostDraft.rows.find(r => r.host === want.host);
+      if (!got || got.read !== want.read || got.signIn !== want.signIn) console.error('extensions-and-presets: host draft', want, got);
+    }
+    // A line a rule holds offers no Allow & add.
+    for (const l of SCENARIO('rule-held-asks').lines) {
+      const offered = askOffers(l).map(a => a[0]);
+      if (offered.join() !== l.offers.join()) console.error('rule-held-asks: line', l.line, 'offers', offered);
+      if (alwaysDenyScope(l.tool) !== l.alwaysDenyScope) console.error('rule-held-asks: line', l.line, 'always denies', alwaysDenyScope(l.tool));
+    }
+  }
   if (n === 7) {
     S.view = 'computer'; S.cid = 'dev-box'; const w = ws('dev-box'); w.dock = 'boundary'; w.attPick = 'stripe';
     // What each attach of the fixture needs is what the attach form offers.
@@ -4105,6 +4537,7 @@ function initHarness() {
     if (b.dataset.tel === 'deny') fireDeny();
     if (b.dataset.tel === 'gap') fireGap();
     if (b.dataset.tel === 'tamper') { S.tamper = !S.tamper; syncHarness(); }
+    if (b.dataset.xv) { extHarness(b.dataset.xv); syncHarness(); }
   });
   $('#hz-size').addEventListener('change', e => { S.size = e.target.value; applySize(); onWinResize(); });
   window.addEventListener('resize', () => { if (S.size !== 'fit') applySize(); });
@@ -4119,7 +4552,7 @@ function boot() {
   setBreakpoints(winEl(), winEl().offsetWidth);
   const sc = +(new URLSearchParams(location.search).get('sc') || 1), th = new URLSearchParams(location.search).get('theme');
   if (th === 'light' || th === 'dark') { S.theme = th; document.documentElement.dataset.theme = th; readTheme(); }
-  setScenario(sc >= 1 && sc <= 8 ? sc : 1);
+  setScenario(sc >= 1 && sc <= 9 ? sc : 1);
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { SP.statKey = ''; OV.statKey = ''; if (S.view === 'computer') spDraw(); else drawOverview(); });
 }
 window.RAVINE = { S, setScenario, fireBurst, fireDeny, fireGap, escUnwind, comp, ws, REC, AP, SP, OV, openReceipt, openComputer, lineageMarks, get VL() { return VL; } };

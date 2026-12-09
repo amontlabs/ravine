@@ -68,7 +68,7 @@ enum Wire {
             },
             "rules": p.rules.map(rule),
             "ask_lines": p.askLines.map(askLine),
-            "extensions": [[String: Any]](),
+            "extensions": p.extensions.map { ["computer": $0.computer, "id": $0.id, "digest": $0.digest, "enabled": $0.enabled] as [String: Any] },
         ]
     }
 
@@ -77,8 +77,18 @@ enum Wire {
         [
             "computer": r.computer,
             "rule": ["id": r.id, "action": r.action.rawValue, "host": r.host, "method": "", "path": "", "reason": "",
-                     "tool": ["kind": "none"], "extension": ""] as [String: Any],
+                     "tool": toolMatch(r.tool), "extension": ""] as [String: Any],
         ]
+    }
+
+    /// A rule's tools as the engine writes them: `{"kind":"equals","data":"web_fetch_20250910"}`.
+    static func toolMatch(_ m: ToolMatch) -> [String: Any] {
+        switch m {
+        case .none: ["kind": "none"]
+        case .any: ["kind": "any"]
+        case .equals(let k): ["kind": "equals", "data": k]
+        case .versionedPrefix(let k): ["kind": "versioned_prefix", "data": k]
+        }
     }
 
     static func askLine(_ l: FakeState.AskLine) -> [String: Any] {
@@ -86,7 +96,7 @@ enum Wire {
             "computer": l.computer, "fingerprint": l.fingerprint, "line": l.line, "host": l.host, "port": l.port,
             "method": l.method, "path": l.path, "body_sha256": NSNull(), "rule_version": 1, "status": l.status.rawValue,
             "answer": l.answer.map { $0.rawValue as Any } ?? NSNull(), "copies": l.copies, "revision": l.revision,
-            "rule": "", "tool": "",
+            "rule": l.rule, "tool": l.tool,
         ]
     }
 

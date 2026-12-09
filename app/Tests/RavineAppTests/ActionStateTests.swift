@@ -21,6 +21,9 @@ import Testing
         .setAskUnlisted(computer: 1, on: true),
         .answerAsk(computer: 1, fingerprint: String(repeating: "ab", count: 32), line: 6, action: .allowOnce, revision: 7),
         .dismissAsk(computer: 1, fingerprint: String(repeating: "ab", count: 32), line: 6),
+        .installExtension(computer: 1, id: "anthropic", shownDigest: String(repeating: "cd", count: 32)),
+        .enableExtension(computer: 1, id: "anthropic", shownDigest: String(repeating: "cd", count: 32)),
+        .disableExtension(computer: 1, id: "anthropic"), .removeExtension(id: "acme"),
     ]
 
     @Test func everyKindHasOneActionAndItsKey() {
@@ -41,7 +44,10 @@ import Testing
         #expect(keys[.askUnlisted(computer: 1)] == [.setAskUnlisted])
         // One answer or setting aside at a time per line of an ask; another line is another key.
         #expect(keys[.askLine(computer: 1, line: 6)] == [.answerAsk, .dismissAsk])
-        #expect(keys.count == 12)
+        // Installing, enabling and disabling share the key of the extension on the computer.
+        #expect(keys[.extensionOn(computer: 1, id: "anthropic")] == [.installExtension, .enableExtension, .disableExtension])
+        #expect(keys[.extension(id: "acme")] == [.removeExtension])
+        #expect(keys.count == 14)
         // Each key is of what it names: another computer, host or name is another key.
         #expect(UserAction.start(computer: 1).key != UserAction.start(computer: 2).key)
         #expect(UserAction.allowHost(computer: 1, host: "a.example").key != UserAction.allowHost(computer: 1, host: "b.example").key)

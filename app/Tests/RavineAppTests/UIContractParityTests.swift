@@ -33,7 +33,8 @@ import Testing
              .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
              .addSecret, .attachSecret, .detachSecret, .deleteSecret,
              .createCheckpoint, .restoreCheckpoint, .fork,
-             .approveLink, .denyLink, .closePort, .setAskUnlisted, .answerAsk, .dismissAsk:
+             .approveLink, .denyLink, .closePort, .setAskUnlisted, .answerAsk, .dismissAsk,
+             .installExtension, .enableExtension, .disableExtension, .removeExtension:
             .supported
         // B13 fixed: manual `ports.open` is refused with `not_supported_in_mvp` and removed from UI;
         // sign-in callbacks open atomically via `approveLink`.
@@ -56,7 +57,7 @@ import Testing
         }
         // Zero quarantined audit waivers remain (B2 + B13 closed).
         #expect(quarantined.isEmpty)
-        #expect(UserAction.Kind.allCases.count == 25)
+        #expect(UserAction.Kind.allCases.count == 29)
     }
 
     @Test func everyPortKindAndNetworkModeMatchesProtocolCodes() {

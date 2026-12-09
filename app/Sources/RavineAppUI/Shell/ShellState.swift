@@ -6,6 +6,8 @@ import SwiftUI
 enum ShellPanel: Hashable, Sendable {
     case newComputer
     case jumpTo
+    /// Every extension the engine holds: inspect, import, install, disable, enable, remove.
+    case extensions
 }
 
 /// What floats over the stage: nothing, the list of every computer, or one panel. One value
