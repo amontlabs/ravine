@@ -3304,6 +3304,7 @@ const unreached_quarantine = [_]struct { path: []const u8, reason: []const u8 }{
     .{ .path = "src/helper/decoders/unescape.zig", .reason = "the search for a secret's value does not read escaped text with it yet (`secret-values`)" },
     .{ .path = "src/helper/daemon/deadline.zig", .reason = "the engine does not end operations whose deadline passed through it yet; only the daemon's tests name it (`computers-linux-main-on-a-mac`)" },
     .{ .path = "src/helper/daemon/signin.zig", .reason = "the shipped helper opens a sign-in's port with src/helper/signin/ and runner/managed_signin.zig; this one is named only by the daemon's tests" },
+    .{ .path = "src/helper/runner/contract_probe.zig", .reason = "the probes of the helper's socket that runner_test.zig and test/driver_contract_test.zig run; it ships nothing" },
     .{ .path = "src/helper/runner/artifacts.zig", .reason = "the registry the tests hold the helper's files to; it writes nothing itself" },
     .{ .path = "src/helper/boundary/fuzz_targets.zig", .reason = "the boundary's fuzz targets, which only fuzz_test.zig runs" },
     .{ .path = "src/helper/boundary/test/relay_fuzz.zig", .reason = "a fuzz the boundary's tests run" },
