@@ -1,7 +1,9 @@
-//! The four model formats Ravine reads today, as reading maps: their readable text, shipped beside
-//! this file in `maps/`, compiled when they are loaded, and the route a request's path takes to
-//! one of them. Until the maps replace the hand-written decoders, both read every call in the
-//! tests, in lockstep (`parity_test.zig`).
+//! The four model formats Ravine reads today, as reading maps: their readable text, shipped in the
+//! extensions of their providers (`extensions/anthropic/messages.rvn`,
+//! `extensions/openai/responses.rvn`, `extensions/openai/chat.rvn`, `extensions/google/gemini.rvn`)
+//! and embedded from there by the build, compiled when they are loaded, and the route a request's
+//! path takes to one of them. Until the maps replace the hand-written decoders, both read every
+//! call in the tests, in lockstep (`parity_test.zig`).
 
 const std = @import("std");
 const facts = @import("../facts.zig");
@@ -9,10 +11,10 @@ const program = @import("program.zig");
 const compiler = @import("compiler.zig");
 
 pub const texts = [_]struct { facts.Format, []const u8 }{
-    .{ .anthropic_messages, @embedFile("maps/anthropic-messages.rvn") },
-    .{ .openai_responses, @embedFile("maps/openai-responses.rvn") },
-    .{ .openai_chat, @embedFile("maps/openai-chat.rvn") },
-    .{ .gemini, @embedFile("maps/gemini.rvn") },
+    .{ .anthropic_messages, @embedFile("map_anthropic_messages") },
+    .{ .openai_responses, @embedFile("map_openai_responses") },
+    .{ .openai_chat, @embedFile("map_openai_chat") },
+    .{ .gemini, @embedFile("map_gemini") },
 };
 
 /// The four maps, compiled. Large: keep it where it is made, such as on the heap.

@@ -1,0 +1,67 @@
+{
+  "id": "anthropic-traffic",
+  "title": "Anthropic calls",
+  "where": "traffic",
+  "from": { "format": "anthropic-messages" },
+  "widgets": [
+    {
+      "kind": "summary",
+      "id": "totals",
+      "items": [
+        { "id": "calls", "label": "Calls", "value": { "op": "count" } },
+        { "id": "input", "label": "Input tokens", "value": { "op": "sum", "field": "tokens.input" } },
+        { "id": "cache-read", "label": "Tokens read from cache", "value": { "op": "sum", "field": "tokens.cache_read" } },
+        { "id": "cache-write", "label": "Tokens written to cache", "value": { "op": "sum", "field": "tokens.cache_write" } },
+        { "id": "output", "label": "Output tokens", "value": { "op": "sum", "field": "tokens.output" } }
+      ]
+    },
+    {
+      "kind": "summary",
+      "id": "tools",
+      "items": [
+        { "id": "web-search", "label": "Requests turning on web_search", "value": { "op": "count_where", "field": "tool_declared.name", "eq": "web_search" } },
+        { "id": "web-fetch", "label": "Requests turning on web_fetch", "value": { "op": "count_where", "field": "tool_declared.name", "eq": "web_fetch" } },
+        { "id": "provider-calls", "label": "Tool calls Anthropic ran", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "provider" } },
+        { "id": "program-calls", "label": "Tool calls the program ran", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "program" } },
+        { "id": "unknown-tools", "label": "Tools of a kind Ravine does not know", "value": { "op": "count_where", "field": "tool_declared.runs", "eq": "unknown" } }
+      ]
+    },
+    {
+      "kind": "table",
+      "id": "models",
+      "group_by": "model_answered",
+      "order_by": { "column": "output", "dir": "desc" },
+      "columns": [
+        { "id": "model", "label": "Model", "value": { "op": "key" } },
+        { "id": "calls", "label": "Calls", "value": { "op": "count" } },
+        { "id": "input", "label": "Input", "value": { "op": "sum", "field": "tokens.input" } },
+        { "id": "cache-read", "label": "From cache", "value": { "op": "sum", "field": "tokens.cache_read" } },
+        { "id": "output", "label": "Output", "value": { "op": "sum", "field": "tokens.output" } },
+        { "id": "provider-calls", "label": "Tool calls Anthropic ran", "value": { "op": "count_where", "field": "tool_call.runs", "eq": "provider" } }
+      ]
+    },
+    {
+      "kind": "table",
+      "id": "stops",
+      "group_by": "stop",
+      "order_by": { "column": "calls", "dir": "desc" },
+      "limit": 10,
+      "columns": [
+        { "id": "stop", "label": "Why the reply stopped", "value": { "op": "key" } },
+        { "id": "calls", "label": "Calls", "value": { "op": "count" } }
+      ]
+    },
+    {
+      "kind": "list",
+      "id": "recent",
+      "limit": 20,
+      "fields": [
+        { "label": "Model", "field": "model_answered" },
+        { "label": "Input", "field": "tokens.input" },
+        { "label": "Output", "field": "tokens.output" },
+        { "label": "Stop", "field": "stop" },
+        { "label": "Error", "field": "failure" }
+      ]
+    }
+  ]
+}

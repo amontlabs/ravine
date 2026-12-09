@@ -5,7 +5,8 @@
 //! The program is then held to its bounds by `program.verify` before it is returned. Any text,
 //! however broken or hostile, ends in a program or a typed error, with the line it stopped on.
 //!
-//! What the text says is written up in `maps/README.md`, beside the maps that ship.
+//! What the text says is written up in `README.md`; the maps that ship are files of the
+//! extensions of their providers, under `extensions/`.
 
 const std = @import("std");
 const facts = @import("../facts.zig");

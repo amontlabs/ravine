@@ -1,0 +1,315 @@
+//! The files the shipped extensions name beside their manifests: each one a file it ships and no
+//! other, every reading map compiled and verified and the very text the decoders read, and every
+//! panel checked and shown over the record lines its own extension's reading maps write of a call.
+
+const std = @import("std");
+const decoders = @import("decoders");
+const panels = @import("panels");
+const manifest = @import("manifest.zig");
+const registry = @import("registry.zig");
+
+const rmap = decoders.rmap;
+const facts = decoders.facts;
+const testing = std.testing;
+const gpa = testing.allocator;
+
+fn hasFile(s: registry.Shipped, name: []const u8) bool {
+    for (s.files) |f| {
+        if (std.mem.eql(u8, f.name, name)) return true;
+    }
+    return false;
+}
+
+test "every decoder and panel a shipped manifest names is a file it ships, and it ships no other" {
+    for (registry.shipped) |s| {
+        var m = try manifest.parseAndValidate(gpa, s.bytes, null);
+        defer m.deinit();
+        for (m.decoders) |d| try testing.expect(hasFile(s, d));
+        for (m.panels) |p| switch (p) {
+            .file => |f| try testing.expect(hasFile(s, f)),
+            // A shipped panel is a file a person can read on its own.
+            .spec => return error.TestUnexpectedResult,
+        };
+        try testing.expectEqual(m.decoders.len + m.panels.len, s.files.len);
+        for (s.files, 0..) |f, i| {
+            for (s.files[0..i]) |other| try testing.expect(!std.mem.eql(u8, other.name, f.name));
+            try testing.expect(registry.shippedFile(s.id, f.name).?.ptr == f.bytes.ptr);
+        }
+    }
+    try testing.expectEqual(@as(?[]const u8, null), registry.shippedFile("anthropic", "manifest.json"));
+    try testing.expectEqual(@as(?[]const u8, null), registry.shippedFile("github", "traffic.json"));
+}
+
+/// The reading maps the extensions ship, compiled, with the extension of each.
+const Maps = struct {
+    programs: [8]rmap.Program,
+    ext: [8][]const u8,
+    n: usize,
+
+    fn load() !*Maps {
+        const maps = try gpa.create(Maps);
+        errdefer gpa.destroy(maps);
+        maps.n = 0;
+        for (registry.shipped) |s| {
+            for (s.files) |f| {
+                if (!std.mem.endsWith(u8, f.name, ".rvn")) continue;
+                var diag: rmap.compiler.Diag = .{};
+                rmap.compile(f.bytes, &maps.programs[maps.n], &diag) catch |err| {
+                    std.debug.print("{s}/{s}:{d}: {t}\n", .{ s.id, f.name, diag.line, err });
+                    return err;
+                };
+                try rmap.verify(&maps.programs[maps.n]);
+                maps.ext[maps.n] = s.id;
+                maps.n += 1;
+            }
+        }
+        return maps;
+    }
+
+    fn of(maps: *const Maps, format: []const u8) ?*const rmap.Program {
+        for (maps.programs[0..maps.n]) |*p| {
+            if (std.mem.eql(u8, p.formatName(), format)) return p;
+        }
+        return null;
+    }
+};
+
+test "every shipped reading map compiles, verifies, and is the one text the decoders read" {
+    const maps = try Maps.load();
+    defer gpa.destroy(maps);
+    // Each format the decoders read is one shipped file, byte for byte, and each file is one.
+    try testing.expectEqual(rmap.providers.texts.len, maps.n);
+    for (rmap.providers.texts) |t| {
+        var found: usize = 0;
+        for (registry.shipped) |s| {
+            for (s.files) |f| {
+                if (std.mem.eql(u8, f.bytes, t[1])) found += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), found);
+        const p = maps.of(t[0].name()) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(t[0].name(), p.formatName());
+    }
+    // Each map belongs to the extension of its provider.
+    for (maps.programs[0..maps.n], maps.ext[0..maps.n]) |*p, ext| {
+        const want: []const u8 = if (std.mem.startsWith(u8, p.formatName(), "anthropic-")) "anthropic" else if (std.mem.startsWith(u8, p.formatName(), "openai-")) "openai" else "google";
+        try testing.expectEqualStrings(want, ext);
+    }
+}
+
+/// The record's lines of what a reading map read, as `helper/runner/managed_record.zig` writes
+/// them: a fact about a tool is a `tool_call` line, any other a `model_call` line, and the
+/// program's account is no line of the call.
+const Lines = struct {
+    out: std.ArrayList(u8) = .empty,
+    id: u64,
+    side: facts.Side = .request,
+    failed: bool = false,
+
+    pub fn fact(l: *Lines, f: facts.Fact) void {
+        var buf: [2048]u8 = undefined;
+        const text = facts.asText(&buf, f) orelse return;
+        l.write(text) catch {
+            l.failed = true;
+        };
+    }
+
+    pub fn account(_: *Lines, _: facts.Account) void {}
+
+    fn write(l: *Lines, text: []const u8) !void {
+        const tool = std.mem.startsWith(u8, text, "tool_call") or std.mem.startsWith(u8, text, "tool_use");
+        var w: std.Io.Writer.Allocating = .fromArrayList(gpa, &l.out);
+        defer l.out = w.toArrayList();
+        var jw: std.json.Stringify = .{ .writer = &w.writer };
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write(if (tool) "tool_call" else "model_call");
+        try jw.objectField("id");
+        try jw.write(l.id);
+        try jw.objectField("request");
+        try jw.write(1);
+        try jw.objectField("side");
+        try jw.write(@tagName(l.side));
+        try jw.objectField("fact");
+        try jw.write(text);
+        try jw.endObject();
+        try w.writer.writeByte('\n');
+    }
+
+    /// The boundary's line of the request, which names the reading map its path took.
+    fn request(l: *Lines, format: []const u8, host: []const u8) !void {
+        try l.out.print(gpa, "{{\"kind\":\"request\",\"method\":\"POST\",\"path\":\"/\",\"format\":\"{s}\",\"id\":{d},\"request\":1,\"host\":\"{s}\"}}\n", .{ format, l.id, host });
+    }
+
+    fn read(l: *Lines, p: *const rmap.Program, side: facts.Side, bytes: []const u8) !void {
+        l.side = side;
+        const b = try gpa.create(rmap.Body(Lines));
+        defer gpa.destroy(b);
+        try b.init(p, side, .json, l);
+        b.plain(bytes);
+        b.finish();
+        try testing.expect(!l.failed);
+    }
+};
+
+/// One call of each format, as a program and its provider write it: the tools each provider runs
+/// for search and for reading pages, turned on, and a reply with its counts.
+const Sample = struct { format: []const u8, host: []const u8, request: []const u8, reply: []const u8 };
+const samples = [_]Sample{
+    .{
+        .format = "anthropic-messages",
+        .host = "api.anthropic.com",
+        .request =
+        \\{"model":"claude-fable-5-2","max_tokens":1024,"tools":[{"type":"web_search_20250305","name":"web_search"},{"type":"web_fetch_20250910","name":"web_fetch"},{"name":"read_file","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}
+        ,
+        .reply =
+        \\{"id":"msg_01","type":"message","role":"assistant","model":"claude-fable-5-2-20261101","content":[{"type":"server_tool_use","id":"srvtoolu_01","name":"web_search","input":{"query":"x"}},{"type":"tool_use","id":"toolu_01","name":"read_file","input":{}}],"stop_reason":"tool_use","usage":{"input_tokens":1200,"cache_read_input_tokens":800,"cache_creation_input_tokens":64,"output_tokens":340}}
+        ,
+    },
+    .{
+        .format = "openai-responses",
+        .host = "api.openai.com",
+        .request =
+        \\{"model":"gpt-6","tools":[{"type":"web_search"},{"type":"web_search_preview"},{"type":"function","name":"bash"}],"input":"hi"}
+        ,
+        .reply =
+        \\{"id":"resp_1","object":"response","status":"completed","model":"gpt-6-2026-10-01","output":[{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"x"}},{"type":"function_call","id":"fc_1","call_id":"call_1","name":"bash","arguments":"{}"}],"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40},"output_tokens":20,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":120}}
+        ,
+    },
+    .{
+        .format = "openai-chat",
+        .host = "api.openai.com",
+        .request =
+        \\{"model":"gpt-6","messages":[{"role":"user","content":"hi"}],"web_search_options":{},"tools":[{"type":"function","function":{"name":"bash"}}]}
+        ,
+        .reply =
+        \\{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-6-2026-10-01","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":40},"completion_tokens_details":{"reasoning_tokens":5}}}
+        ,
+    },
+    .{
+        .format = "gemini",
+        .host = "generativelanguage.googleapis.com",
+        .request =
+        \\{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"googleSearch":{}},{"urlContext":{}},{"functionDeclarations":[{"name":"bash"}]}]}
+        ,
+        .reply =
+        \\{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"bash","args":{}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20,"totalTokenCount":125,"cachedContentTokenCount":40,"thoughtsTokenCount":5},"modelVersion":"gemini-3-pro","responseId":"r1"}
+        ,
+    },
+};
+
+/// The value of item `item` of the widget `widget` of a panel's output.
+fn itemOf(out: std.json.Value, widget: []const u8, item: []const u8) ?std.json.Value {
+    for (out.object.get("widgets").?.array.items) |w| {
+        const id = w.object.get("id") orelse continue;
+        if (!std.mem.eql(u8, id.string, widget)) continue;
+        for (w.object.get("items").?.array.items) |i| {
+            if (std.mem.eql(u8, i.object.get("id").?.string, item)) return i.object.get("value").?;
+        }
+    }
+    return null;
+}
+
+/// What each shipped panel shows of its own format's call, beside a call of every other format:
+/// the widget, the item and its value.
+const Want = struct { panel: []const u8, widget: []const u8, item: []const u8, value: i64 };
+const wants = [_]Want{
+    .{ .panel = "anthropic-traffic", .widget = "totals", .item = "calls", .value = 1 },
+    .{ .panel = "anthropic-traffic", .widget = "totals", .item = "input", .value = 1200 },
+    .{ .panel = "anthropic-traffic", .widget = "totals", .item = "cache-read", .value = 800 },
+    .{ .panel = "anthropic-traffic", .widget = "totals", .item = "cache-write", .value = 64 },
+    .{ .panel = "anthropic-traffic", .widget = "totals", .item = "output", .value = 340 },
+    .{ .panel = "anthropic-traffic", .widget = "tools", .item = "web-search", .value = 1 },
+    .{ .panel = "anthropic-traffic", .widget = "tools", .item = "web-fetch", .value = 1 },
+    .{ .panel = "anthropic-traffic", .widget = "tools", .item = "provider-calls", .value = 1 },
+    .{ .panel = "anthropic-traffic", .widget = "tools", .item = "program-calls", .value = 1 },
+    .{ .panel = "anthropic-traffic", .widget = "tools", .item = "unknown-tools", .value = 0 },
+    .{ .panel = "openai-responses-traffic", .widget = "totals", .item = "calls", .value = 1 },
+    .{ .panel = "openai-responses-traffic", .widget = "totals", .item = "input", .value = 100 },
+    .{ .panel = "openai-responses-traffic", .widget = "totals", .item = "cache-read", .value = 40 },
+    .{ .panel = "openai-responses-traffic", .widget = "totals", .item = "output", .value = 20 },
+    .{ .panel = "openai-responses-traffic", .widget = "totals", .item = "reasoning", .value = 5 },
+    .{ .panel = "openai-responses-traffic", .widget = "tools", .item = "web-search", .value = 1 },
+    .{ .panel = "openai-responses-traffic", .widget = "tools", .item = "web-search-preview", .value = 1 },
+    .{ .panel = "openai-responses-traffic", .widget = "tools", .item = "searches", .value = 1 },
+    .{ .panel = "openai-responses-traffic", .widget = "tools", .item = "provider-calls", .value = 1 },
+    .{ .panel = "openai-responses-traffic", .widget = "tools", .item = "program-calls", .value = 1 },
+    .{ .panel = "openai-chat-traffic", .widget = "totals", .item = "calls", .value = 1 },
+    .{ .panel = "openai-chat-traffic", .widget = "totals", .item = "output", .value = 20 },
+    .{ .panel = "openai-chat-traffic", .widget = "totals", .item = "cache-read", .value = 40 },
+    .{ .panel = "openai-chat-traffic", .widget = "tools", .item = "web-search", .value = 1 },
+    .{ .panel = "openai-chat-traffic", .widget = "tools", .item = "program-calls", .value = 1 },
+    .{ .panel = "google-traffic", .widget = "totals", .item = "calls", .value = 1 },
+    .{ .panel = "google-traffic", .widget = "totals", .item = "input", .value = 100 },
+    .{ .panel = "google-traffic", .widget = "totals", .item = "output", .value = 20 },
+    .{ .panel = "google-traffic", .widget = "totals", .item = "reasoning", .value = 5 },
+    .{ .panel = "google-traffic", .widget = "tools", .item = "google-search", .value = 1 },
+    .{ .panel = "google-traffic", .widget = "tools", .item = "url-context", .value = 1 },
+    .{ .panel = "google-traffic", .widget = "tools", .item = "program-calls", .value = 1 },
+};
+
+test "every shipped panel is checked, keeps its own format's calls, and shows what its maps read" {
+    const maps = try Maps.load();
+    defer gpa.destroy(maps);
+    // Every sample's call, each on a connection of its own, read with its format's map.
+    var lines: Lines = .{ .id = 0 };
+    defer lines.out.deinit(gpa);
+    for (samples, 1..) |sample, id| {
+        const p = maps.of(sample.format) orelse return error.TestUnexpectedResult;
+        lines.id = id;
+        try lines.request(sample.format, sample.host);
+        try lines.read(p, .request, sample.request);
+        try lines.read(p, .reply, sample.reply);
+    }
+    // Two calls whose formats no shipped panel names: one read by an unknown map, one routed
+    // to none.
+    lines.id = 90;
+    try lines.request("ollama-chat", "localhost.example.org");
+    try lines.write("tokens.output=999");
+    lines.id = 91;
+    try lines.write("tokens.output=999");
+
+    const panel = try gpa.create(panels.Panel);
+    defer gpa.destroy(panel);
+    const scratch = try gpa.alloc(u8, panels.spec.scratch_min);
+    defer gpa.free(scratch);
+    const ev = try gpa.create(panels.Evaluator);
+    defer gpa.destroy(ev);
+    var shown: usize = 0;
+    for (registry.shipped) |s| {
+        for (s.files) |f| {
+            if (!std.mem.endsWith(u8, f.name, ".json")) continue;
+            try panels.parse(f.bytes, scratch, panel);
+            // Its format is one a map of its own extension reads.
+            const format = for (panel.from[0..panel.n_from]) |*flt| {
+                if (std.mem.eql(u8, panel.field(flt.field), "format")) break flt.eq.str.slice();
+            } else return error.TestUnexpectedResult;
+            const p = maps.of(format) orelse return error.TestUnexpectedResult;
+            try testing.expectEqualStrings(s.id, maps.ext[(@intFromPtr(p) - @intFromPtr(&maps.programs)) / @sizeOf(rmap.Program)]);
+            try testing.expectEqual(panels.spec.Where.traffic, panel.where);
+
+            ev.init(panel);
+            var it = std.mem.splitScalar(u8, lines.out.items, '\n');
+            while (it.next()) |l| ev.line(l);
+            ev.finish();
+            var out: std.Io.Writer.Allocating = .init(gpa);
+            defer out.deinit();
+            try ev.write(&out.writer);
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.written(), .{});
+            defer parsed.deinit();
+            const v = parsed.value;
+            try testing.expectEqual(@as(i64, 0), v.object.get("skipped").?.integer);
+            try testing.expectEqual(@as(i64, 1), v.object.get("counted").?.integer);
+            for (wants) |want| {
+                if (!std.mem.eql(u8, want.panel, panel.id.slice())) continue;
+                const got = itemOf(v, want.widget, want.item) orelse return error.TestUnexpectedResult;
+                testing.expectEqual(want.value, got.integer) catch |err| {
+                    std.debug.print("{s} {s}.{s}: {s}\n", .{ want.panel, want.widget, want.item, out.written() });
+                    return err;
+                };
+            }
+            shown += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 4), shown);
+}

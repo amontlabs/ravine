@@ -3,7 +3,7 @@
   "kind": "declarative",
   "id": "google",
   "name": "Google Gemini",
-  "about": "The Gemini API: its host and an API key template.",
+  "about": "The Gemini API: its host, an API key template, the reading map of its generateContent calls, rules for its search and page tools and a Traffic panel.",
   "presets": {
     "hosts": ["generativelanguage.googleapis.com"],
     "read": ["generativelanguage.googleapis.com"],
@@ -17,8 +17,31 @@
       }
     ]
   },
-  "rules": [],
-  "decoders": [],
-  "panels": [],
+  "rules": [
+    {
+      "id": "allow-google-search",
+      "when": { "host": "generativelanguage.googleapis.com", "fact": "tool_declared", "kind": { "versioned_prefix": "googleSearch" } },
+      "action": "allow"
+    },
+    {
+      "id": "allow-google-search-snake-case",
+      "when": { "host": "generativelanguage.googleapis.com", "fact": "tool_declared", "kind": { "versioned_prefix": "google_search" } },
+      "action": "allow"
+    },
+    {
+      "id": "hold-google-url-context",
+      "when": { "host": "generativelanguage.googleapis.com", "fact": "tool_declared", "kind": { "equals": "urlContext" } },
+      "action": "hold",
+      "ask": "Let Google fetch web pages for this call? The request turns on urlContext, which reads the addresses it names from Google's servers, outside the hosts this computer allows."
+    },
+    {
+      "id": "hold-google-url-context-snake-case",
+      "when": { "host": "generativelanguage.googleapis.com", "fact": "tool_declared", "kind": { "equals": "url_context" } },
+      "action": "hold",
+      "ask": "Let Google fetch web pages for this call? The request turns on url_context, which reads the addresses it names from Google's servers, outside the hosts this computer allows."
+    }
+  ],
+  "decoders": ["gemini.rvn"],
+  "panels": ["traffic.json"],
   "tools": []
 }

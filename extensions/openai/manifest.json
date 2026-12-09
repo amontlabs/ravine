@@ -3,7 +3,7 @@
   "kind": "declarative",
   "id": "openai",
   "name": "OpenAI",
-  "about": "The OpenAI API and ChatGPT: their hosts and an API key template.",
+  "about": "The OpenAI API and ChatGPT: their hosts, an API key template, the reading maps of Responses and Chat Completions, a rule for web search and Traffic panels.",
   "presets": {
     "hosts": ["api.openai.com", "chatgpt.com"],
     "read": ["api.openai.com", "chatgpt.com"],
@@ -17,8 +17,19 @@
       }
     ]
   },
-  "rules": [],
-  "decoders": [],
-  "panels": [],
+  "rules": [
+    {
+      "id": "allow-openai-web-search",
+      "when": { "host": "api.openai.com", "fact": "tool_declared", "kind": { "versioned_prefix": "web_search" } },
+      "action": "allow"
+    },
+    {
+      "id": "allow-chatgpt-web-search",
+      "when": { "host": "chatgpt.com", "fact": "tool_declared", "kind": { "versioned_prefix": "web_search" } },
+      "action": "allow"
+    }
+  ],
+  "decoders": ["responses.rvn", "chat.rvn"],
+  "panels": ["responses-traffic.json", "chat-traffic.json"],
   "tools": []
 }

@@ -355,7 +355,7 @@ test "every prefix of every shipped map, and random bytes, end in a program or a
     }
 }
 
-test "the map of maps/README.md reads what the page says" {
+test "the map of README.md reads what the page says" {
     const text =
         \\reading demo
         \\route ends "/v1/demo"

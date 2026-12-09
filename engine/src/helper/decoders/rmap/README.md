@@ -2,12 +2,15 @@
 
 A reading map says what Ravine reads from one model format: which keys of the JSON it looks at,
 what it keeps of them, and which facts it writes into the record. Ravine compiles a map when it
-loads it (`../compiler.zig`) and follows it over its own JSON and event readers (`../vm.zig`).
+loads it (`compiler.zig`) and follows it over its own JSON and event readers (`vm.zig`).
 Nothing in a map runs: it names keys, registers and facts.
 
-The four maps here read the formats Ravine reads today. Until they replace the hand-written
-decoders in `engine/src/helper/decoders/`, `../parity_test.zig` reads every sample, test case and
-fuzz seed of those decoders with both and checks that the facts are the same, byte for byte.
+The four maps of the formats Ravine reads today ship in the extensions of their providers, beside
+each `manifest.json`: `extensions/anthropic/messages.rvn`, `extensions/openai/responses.rvn`,
+`extensions/openai/chat.rvn` and `extensions/google/gemini.rvn`. The build embeds those files and
+nothing else (`providers.zig`). Until they replace the hand-written decoders in
+`engine/src/helper/decoders/`, `parity_test.zig` reads every sample, test case and fuzz seed of
+those decoders with both and checks that the facts are the same, byte for byte.
 
 ## A map, line by line
 
@@ -150,7 +153,7 @@ ended.
 | `reset A, B` | Sets registers back. |
 | `take S`, `other S`, `mark S` | Writes a slot: the value read (a string's piece, or any other value as no string), a value that is no string, or one write with no text. |
 | `capture` | On `begin`: the value's bytes, as written, go to `on raw`. |
-| `fact …`, `account …` | Writes a fact, or a line of the program's account (`../../facts.zig`). A fact of `text` that was cut is followed by `cut=` and its name. |
+| `fact …`, `account …` | Writes a fact, or a line of the program's account (`../facts.zig`). A fact of `text` that was cut is followed by `cut=` and its name. |
 | `declare RUNNER KIND` | Writes a `tool_declared` fact and counts the tool: `program`, `provider`, `unknown`, or a table's answer. |
 | `if … { } else if … { } else { }` | Runs one of them. |
 | `do NAME` | Runs a procedure declared before. |

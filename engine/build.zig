@@ -46,19 +46,21 @@ const modules = [_]Mod{
     .{ .name = "drivers", .root = "src/drivers/driver.zig", .imports = &.{ "engine", "io", "helper_daemon", "storage", "ssh", "signin" }, .step = "test-drivers", .about = "The drivers: the sink, the local and mock drivers, and the helper driver against fake helpers" },
     .{ .name = "recorder", .root = "src/recorder/recorder.zig", .imports = &.{ "engine", "io" }, .tiny = false, .step = "test-recorder", .about = "The recorder: its lines, segments, counts, queries and the kinds a stored line names" },
     .{ .name = "receipts", .root = "src/receipts/export.zig", .imports = &.{ "engine", "io" }, .tiny = false, .step = "test-receipts", .about = "Receipts: their sections, gaps and exports" },
+    // Panels: an extension's declarative views of the record, folded by the engine. No libc, no system, no other module.
+    .{ .name = "panels", .root = "src/panels/panels.zig", .imports = &.{}, .libc = false, .tiny = false, .step = "test-panels", .about = "Panels: their specs checked against fixed limits, the record folded into them, and their fuzz targets" },
+    // The helper's decoders of model calls: no libc, no system, no other module. The reading maps
+    // of the extensions Ravine ships are embedded from `extensions/` (`shipped_files`).
+    .{ .name = "decoders", .root = "src/helper/decoders/decoders.zig", .imports = &.{}, .libc = false, .tiny = false, .step = "test-decoders", .about = "The decoders of model calls: their facts, the program's account, the tools the provider runs, and their fuzz targets" },
     // Data-only extensions: their manifest, the grants it shows and the registry, with the
-    // manifests of `extensions/` that Ravine ships embedded. It imports no other module.
-    .{ .name = "extensions", .root = "src/extensions/extensions.zig", .imports = &.{}, .step = "test-extensions", .about = "Data-only extensions: every shipped manifest, imports that change nothing, refusals, limits and the manifest's fuzz target" },
+    // manifests of `extensions/` that Ravine ships and their files embedded. Its tests compile
+    // the shipped reading maps with the decoders and fold the record into the shipped panels.
+    .{ .name = "extensions", .root = "src/extensions/extensions.zig", .imports = &.{ "decoders", "panels" }, .step = "test-extensions", .about = "Data-only extensions: every shipped manifest and its reading maps and panels, imports that change nothing, refusals, limits, the manifest parity corpus and the manifest's fuzz target" },
     .{ .name = "loop", .root = "src/loop/server.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts" }, .step = "test-loop", .about = "The engine's loop: its server, the store, the record and its server, the vault, and its reads" },
     .{ .name = "client", .root = "src/client/client.zig", .imports = &.{ "engine", "io" } },
     .{ .name = "ravine_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client", "extensions" } },
     .{ .name = "main_engine", .root = "src/main_engine.zig", .imports = &.{ "io", "loop", "drivers" } },
     // `ravine`, the command, on the client.
     .{ .name = "command", .root = "src/command/command.zig", .imports = &.{ "engine", "io", "client", "ssh" } },
-    // Panels: an extension's declarative views of the record, folded by the engine. No libc, no system, no other module.
-    .{ .name = "panels", .root = "src/panels/panels.zig", .imports = &.{}, .libc = false, .tiny = false, .step = "test-panels", .about = "Panels: their specs checked against fixed limits, the record folded into them, and their fuzz targets" },
-    // The helper's decoders of model calls: no libc, no system, no other module.
-    .{ .name = "decoders", .root = "src/helper/decoders/decoders.zig", .imports = &.{}, .libc = false, .tiny = false, .step = "test-decoders", .about = "The decoders of model calls: their facts, the program's account, the tools the provider runs, and their fuzz targets" },
     // The helper's network boundary: TLS, HTTP/1.1, WebSocket, the secret swap and the search of
     // replies. It links OpenSSL, zstd, brotli and zlib (`linkBoundary`).
     .{ .name = "boundary", .root = "src/helper/boundary/boundary.zig", .imports = &.{}, .tiny = false, .native = true, .step = "test-boundary", .about = "The network boundary: TLS, HTTP/1.1, WebSocket, the secret swap, the search of replies, the policy's epochs, and the audits' exploits" },
@@ -98,6 +100,23 @@ const modules = [_]Mod{
     .{ .name = "e2e_engine", .root = "test/e2e_engine.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "loop", "client", "support" }, .step = "test-e2e-engine", .about = "The test-only E2E engine harness: its command line, its commands and its lifecycle" },
     // What reads of a large record cost the engine: a program that measures, and holds no test.
     .{ .name = "bench", .root = "test/read_bench.zig", .imports = &suite_imports, .tested = false },
+};
+
+/// The extensions Ravine ships, each a folder of `extensions/` holding its `manifest.json`.
+const shipped_extensions = [_][]const u8{ "anthropic", "openai", "google", "github", "npm", "pypi" };
+
+/// The files beside a shipped manifest that it names, each the one copy of its text: the
+/// extension, the file, and the name the modules embed it by. The decoders embed the reading
+/// maps (`rmap/providers.zig`), and the extensions' registry every file (`registry.zig`).
+const shipped_files = [_]struct { ext: []const u8, file: []const u8, embed: []const u8 }{
+    .{ .ext = "anthropic", .file = "messages.rvn", .embed = "map_anthropic_messages" },
+    .{ .ext = "anthropic", .file = "traffic.json", .embed = "panel_anthropic_traffic" },
+    .{ .ext = "openai", .file = "responses.rvn", .embed = "map_openai_responses" },
+    .{ .ext = "openai", .file = "chat.rvn", .embed = "map_openai_chat" },
+    .{ .ext = "openai", .file = "responses-traffic.json", .embed = "panel_openai_responses_traffic" },
+    .{ .ext = "openai", .file = "chat-traffic.json", .embed = "panel_openai_chat_traffic" },
+    .{ .ext = "google", .file = "gemini.rvn", .embed = "map_gemini" },
+    .{ .ext = "google", .file = "traffic.json", .embed = "panel_google_traffic" },
 };
 
 /// What the suites of `test/` import: every module of the engine.
@@ -367,8 +386,15 @@ fn makeModules(
             mod.addAnonymousImport("boundary_relay_text", .{ .root_source_file = relay });
         }
         if (std.mem.eql(u8, m.name, "extensions")) {
-            for ([_][]const u8{ "anthropic", "openai", "google", "github", "npm", "pypi" }) |id| {
+            for (shipped_extensions) |id| {
                 mod.addAnonymousImport(b.fmt("shipped_{s}", .{id}), .{ .root_source_file = b.path(b.fmt("../extensions/{s}/manifest.json", .{id})) });
+            }
+        }
+        if (std.mem.eql(u8, m.name, "extensions") or std.mem.eql(u8, m.name, "decoders")) {
+            for (shipped_files) |f| {
+                // The decoders take only the reading maps.
+                if (std.mem.eql(u8, m.name, "decoders") and !std.mem.endsWith(u8, f.file, ".rvn")) continue;
+                mod.addAnonymousImport(f.embed, .{ .root_source_file = b.path(b.fmt("../extensions/{s}/{s}", .{ f.ext, f.file })) });
             }
         }
         if (std.mem.eql(u8, m.name, "command")) {
