@@ -1433,6 +1433,31 @@ fn ruleReason(comptime text: []const u8) api.RuleReason {
 /// an answer to an older one is refused. Allow & add and Always deny add a rule for the host, and
 /// the answer carries that rule's number, so the helper takes it only under that rule
 /// (`AnswerVersionFence`).
+/// The rule an answer to `line` adds: `ask-<line>`, of `action`, on its host. A line a tool
+/// rule holds names the tool: Always deny denies that tool on the host, and the host's other
+/// calls go on. A kind no rule can name (`input.validToolKind`) is denied as any tool of the
+/// host.
+fn askRule(line: *const api.AskLineRow, action: api.RuleAction) api.Rule {
+    const tool: api.ToolMatch = if (line.tool.len == 0)
+        .none
+    else if (input.validToolKind(line.tool.slice()))
+        .{ .equals = line.tool }
+    else
+        .any;
+    return .{
+        .id = askRuleId(line.line),
+        .action = action,
+        .host = line.host,
+        .method = .{},
+        .path = .{},
+        .reason = switch (action) {
+            .allow => ruleReason("allowed from an ask"),
+            .hold, .deny => ruleReason("always denied from an ask"),
+        },
+        .tool = tool,
+    };
+}
+
 fn answerAsk(ctx: *Ctx, a: *const api.AskAnswer) Error!api.Reply {
     const state = ctx.state;
     const i = state_mod.indexOf(&state.computers, a.computer) orelse return refuse(.unknown_computer);
@@ -1445,6 +1470,12 @@ fn answerAsk(ctx: *Ctx, a: *const api.AskAnswer) Error!api.Reply {
     switch (state.ask_lines.items[at].status) {
         .held, .not_answered => {},
         .answered => return refuse(.operation_under_way),
+    }
+    // Allow & add lists a host that asking on unlisted hosts held. On a line a rule holds, the
+    // allow it adds would never win over that hold (`deny-beats-hold-beats-allow`): refused.
+    switch (a.action) {
+        .allow_and_add => if (state.ask_lines.items[at].rule.len > 0) return refuse(.invalid_input),
+        .allow_once, .deny, .always_deny => {},
     }
     var adds: ?api.RuleAction = switch (a.action) {
         .allow_and_add => .allow,
@@ -1463,17 +1494,7 @@ fn answerAsk(ctx: *Ctx, a: *const api.AskAnswer) Error!api.Reply {
     var version = answerVersion(state, a.computer, &state.ask_lines.items[at]);
     if (adds) |action| {
         const line = &state.ask_lines.items[at];
-        const rule: api.Rule = .{
-            .id = askRuleId(line.line),
-            .action = action,
-            .host = line.host,
-            .method = .{},
-            .path = .{},
-            .reason = switch (action) {
-                .allow => ruleReason("allowed from an ask"),
-                .hold, .deny => ruleReason("always denied from an ask"),
-            },
-        };
+        const rule = askRule(line, action);
         const edit: api.RuleEdit = .{ .add = rule };
         if (pendingRules(state, a.computer, &edit).same) return refuse(.operation_under_way);
         const narrowing = ruleEditNarrows(state, a.computer, &edit);

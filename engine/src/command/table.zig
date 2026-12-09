@@ -446,7 +446,7 @@ pub const specs = [_]Spec{
     .{
         .action = .network_answer_ask,
         .kind = "granting (allow) / protective (deny)",
-        .about = "Answers a line of a computer's ask, as network list-asks prints it: allow_once lets that request through once, allow_and_add allows its host from now on, deny refuses it, always_deny refuses its host from now on.",
+        .about = "Answers a line of a computer's ask, as network list-asks prints it: allow_once lets that request through once, allow_and_add allows its host from now on (only on a line held because its host is not listed), deny refuses it, always_deny refuses its host from now on, or only the tool a tool rule held it for.",
         .params = &.{
             computer,
             textArg("fingerprint", 64, .any, "The line's fingerprint, 64 hex digits."),

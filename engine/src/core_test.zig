@@ -3131,6 +3131,68 @@ test "an ask line shows the rule that holds its request, and the tool a tool rul
     try testing.expectError(error.InvalidInput, input.validate(&bad));
 }
 
+test "an Always deny on a line a tool rule holds denies that tool on its host, and an Allow & add on a line a rule holds is refused" {
+    const host = try api.Host.init("api.anthropic.com");
+    // Always deny: a deny of the tool alone, so the host's other model calls still go on.
+    {
+        var h = try Harness.init();
+        defer h.deinit();
+        h.state.ask_gather_ns = 0;
+        const m = try withRunning(&h);
+        var raw = try heldOf(m.base, genOf(&h, m.base), 1, "api.anthropic.com", 0, 1);
+        raw.observation.held.rule = try api.RuleId.init("hold-anthropic-web-fetch");
+        raw.observation.held.tool = try api.ToolKind.init("web_fetch_20250910");
+        try h.run(raw);
+        _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .always_deny));
+        var found: ?api.Rule = null;
+        for (h.state.rules.constSlice()) |*r| {
+            if (r.computer == m.base and std.mem.startsWith(u8, r.rule.id.slice(), "ask-")) found = r.rule;
+        }
+        const rule = found orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(api.RuleAction.deny, rule.action);
+        try testing.expect(rule.host.eql(&host));
+        switch (rule.tool) {
+            .equals => |*k| try testing.expectEqualStrings("web_fetch_20250910", k.slice()),
+            .none, .any, .versioned_prefix => return error.TestUnexpectedResult,
+        }
+        try testing.expect(rule.method.len == 0 and rule.path.len == 0);
+        try h.follow();
+    }
+    // Allow & add: an allow never wins over the hold that holds the line, so it adds nothing
+    // and is refused; on a line held as its host is not listed, it adds the host.
+    for ([_]struct { rule: []const u8, tool: []const u8 }{
+        .{ .rule = "hold-anthropic-web-fetch", .tool = "web_fetch_20250910" },
+        .{ .rule = "hold-messages", .tool = "" },
+    }) |held| {
+        var h = try Harness.init();
+        defer h.deinit();
+        h.state.ask_gather_ns = 0;
+        const m = try withRunning(&h);
+        var raw = try heldOf(m.base, genOf(&h, m.base), 1, "api.anthropic.com", 0, 1);
+        raw.observation.held.rule = try api.RuleId.init(held.rule);
+        raw.observation.held.tool = try api.ToolKind.init(held.tool);
+        try h.run(raw);
+        const rules = h.state.rules.len;
+        const ops = h.state.operations.len;
+        try testing.expectEqualDeep(api.Reply{ .refused = .invalid_input }, try answerLine(&h, m.session, m.next, m.base, 1, .allow_and_add));
+        try testing.expectEqual(rules, h.state.rules.len);
+        try testing.expectEqual(ops, h.state.operations.len);
+        try testing.expectEqual(api.AskLineStatus.held, (lineAt(&h, m.base, 1) orelse return error.TestUnexpectedResult).status);
+        // Allow once still answers it.
+        _ = try acceptedOf(try answerLine(&h, m.session, m.next + 1, m.base, 1, .allow_once));
+        try h.follow();
+    }
+    {
+        var h = try Harness.init();
+        defer h.deinit();
+        h.state.ask_gather_ns = 0;
+        const m = try withRunning(&h);
+        try h.run(try heldOf(m.base, genOf(&h, m.base), 1, "api.example.com", 0, 1));
+        _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .allow_and_add));
+        try h.follow();
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Extensions (`importing-an-extension`, `import-then-install`)
 // ---------------------------------------------------------------------------------------------
@@ -3138,7 +3200,6 @@ test "an ask line shows the rule that holds its request, and the tool a tool rul
 const acme_id = "acme";
 const acme_digest: [32]u8 = @splat(4);
 
-/// A rule of the extension `acme` on `host`.
 /// A rule of yours, of no extension.
 fn userRule(id: []const u8, action: api.RuleAction, host: []const u8, tool: api.ToolMatch) !api.Rule {
     var r = try acmeRule(id, action, host, tool);
@@ -3146,6 +3207,7 @@ fn userRule(id: []const u8, action: api.RuleAction, host: []const u8, tool: api.
     return r;
 }
 
+/// A rule of the extension `acme` on `host`.
 fn acmeRule(id: []const u8, action: api.RuleAction, host: []const u8, tool: api.ToolMatch) !api.Rule {
     return .{
         .id = try api.RuleId.init(id),

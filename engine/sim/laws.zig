@@ -2899,8 +2899,9 @@ fn askReason(comptime text: []const u8) api.RuleReason {
     return r;
 }
 
-/// What an answer does to the rules: adds the rule for its line's host, adds nothing, or meets
-/// that rule held with another action.
+/// What an answer does to the rules: adds the rule for its line's host, adds nothing, or cannot
+/// add it (`conflicts`): that rule held with another action, or an Allow & add on a line a rule
+/// holds, whose allow would never win over that hold.
 const AnswerRule = union(enum) { none, adds: api.Rule, conflicts };
 
 fn answerRule(before: *const Before, a: *const api.AskAnswer, line: *const api.AskLineRow) AnswerRule {
@@ -2909,19 +2910,25 @@ fn answerRule(before: *const Before, a: *const api.AskAnswer, line: *const api.A
         .always_deny => .deny,
         .allow_once, .deny => return .none,
     };
+    if (action == .allow and line.rule.len > 0) return .conflicts;
     const id = askRuleId(line.line);
     if (ruleBefore(before, a.computer, &id)) |held| return if (held.action == action) .none else .conflicts;
-    return .{ .adds = .{
-        .id = id,
-        .action = action,
-        .host = line.host,
-        .method = .{},
-        .path = .{},
-        .reason = switch (action) {
-            .allow => askReason("allowed from an ask"),
-            .hold, .deny => askReason("always denied from an ask"),
+    return .{
+        .adds = .{
+            .id = id,
+            .action = action,
+            .host = line.host,
+            .method = .{},
+            .path = .{},
+            .reason = switch (action) {
+                .allow => askReason("allowed from an ask"),
+                .hold, .deny => askReason("always denied from an ask"),
+            },
+            // A line a tool rule holds: the rule names its tool, or any tool of the host when no
+            // rule can name its kind.
+            .tool = if (line.tool.len == 0) .none else if (input.validToolKind(line.tool.slice())) .{ .equals = line.tool } else .any,
         },
-    } };
+    };
 }
 
 fn wideningUnderWay(before: *const Before, computer: ids.ComputerId) bool {
