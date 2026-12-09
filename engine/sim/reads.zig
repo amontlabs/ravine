@@ -419,6 +419,9 @@ test "every read is answered from the tables exactly when it is classed as the c
             }
         }
     }
+    // Of the core: engine.status, computers.list and get, network's three lists, secrets.list,
+    // links.list_pending and ports.list. Of the loop: engine.snapshot, computers.ssh_info,
+    // checkpoints' two, record's four, receipts' three, extensions' three and panels' two.
     try testing.expectEqual(@as(usize, 9), of_the_core);
-    try testing.expectEqual(@as(usize, 11), of_the_loop);
+    try testing.expectEqual(@as(usize, 16), of_the_loop);
 }
