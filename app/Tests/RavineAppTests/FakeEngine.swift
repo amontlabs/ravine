@@ -99,6 +99,8 @@ final class FakeEngine: @unchecked Sendable {
         /// A change of policy that widens what the computer may reach or read: an allow, a
         /// read, or a mode that opens it further.
         var widening = false
+        /// The line of the computer's ask an answer is for.
+        var line: UInt32? = nil
         /// Changes the state and returns the events of the operation's end.
         let finish: (FakeEngine, OperationOutcome) -> [(RavineEventKind, [String: Any])]
     }
@@ -652,14 +654,14 @@ final class FakeEngine: @unchecked Sendable {
     private func start(
         _ kind: OperationKind, computer: UInt64?, holds: Bool, host: String? = nil,
         first: [(RavineEventKind, [String: Any])] = [], after: [(RavineEventKind, [String: Any])] = [],
-        widening: Bool = false,
+        widening: Bool = false, line: UInt32? = nil,
         finish: @escaping (FakeEngine, OperationOutcome) -> [(RavineEventKind, [String: Any])]
     ) -> UInt64 {
         let op = id()
         startedKinds.append(kind)
         state.operations.append(.init(id: op, computer: computer, kind: kind))
         if holds, let computer, let i = index(computer) { state.computers[i].op = op }
-        running[op] = Running(kind: kind, computer: computer, host: host, widening: widening, finish: finish)
+        running[op] = Running(kind: kind, computer: computer, host: host, widening: widening, line: line, finish: finish)
         let started: (RavineEventKind, [String: Any]) = (.operationStarted, [
             "op": op, "computer": Wire.null(computer), "kind": kind.rawValue, "holds_computer": holds,
         ])
@@ -1081,7 +1083,7 @@ final class FakeEngine: @unchecked Sendable {
         state.askLines[at].status = .answered
         state.askLines[at].answer = action
         first.append(askLineChanged(at, computer: i))
-        let op = start(.answerAsk, computer: c, holds: false, first: first) { e, outcome in
+        let op = start(.answerAsk, computer: c, holds: false, first: first, line: line) { e, outcome in
             guard let i = e.index(c), let at = e.state.askLines.firstIndex(where: { $0.computer == c && $0.line == line }) else { return [] }
             // An answer whose outcome is not known may be written at the helper: its line stays
             // answered, as the core keeps it.
@@ -1138,12 +1140,12 @@ final class FakeEngine: @unchecked Sendable {
             state.askLines[at].answer = .deny
             first.append(askLineChanged(at, computer: i))
         }
-        // An answer on its way sends the Deny once it ends.
-        if state.operations.contains(where: { $0.kind == .answerAsk && $0.computer == c }) {
+        // An answer of this line on its way sends the Deny once it ends.
+        if running.values.contains(where: { $0.kind == .answerAsk && $0.computer == c && $0.line == line }) {
             input(first)
             return RavineAcceptedResult(computer: c)
         }
-        let op = start(.answerAsk, computer: c, holds: false, first: first) { e, outcome in
+        let op = start(.answerAsk, computer: c, holds: false, first: first, line: line) { e, outcome in
             guard outcome == .done, let i = e.index(c), let at = e.state.askLines.firstIndex(where: { $0.computer == c && $0.line == line })
             else { return [] }
             e.state.askLines.remove(at: at)

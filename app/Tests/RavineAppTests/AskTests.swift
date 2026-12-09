@@ -167,6 +167,35 @@ import Testing
         await h.stop()
     }
 
+    /// An answer on its way for one line holds back no other line's withdrawal: setting aside
+    /// an answered line sends its Deny while another line of the computer waits on its answer.
+    @Test func anAnswerOnItsWayHoldsBackNoOtherLinesWithdrawal() async throws {
+        let s = try await setup()
+        let h = s.h
+        let first = try #require(h.engine.holdRequest(s.computer, host: "registry.npmjs.org", path: "/left-pad"))
+        let second = try #require(h.engine.holdRequest(s.computer, host: "cdn.example.net", path: "/other"))
+        try await h.converge("held")
+        let one = try #require(h.store.projection?.askLines(of: s.computer).first { $0.line == first })
+        h.store.submit(
+            .answerAsk(computer: s.computer, fingerprint: one.fingerprint, line: first, action: .allowOnce, revision: try row(s).askRevision),
+            history: h.store.projection?.history)
+        try await h.eventually("first answer sent") { h.engine.runningOps.count == 1 }
+        h.engine.finish(try #require(h.engine.runningOps.first), outcome: .failed(.outcomeUnknown))
+        try await h.eventually("first answer ended") { h.store.actions[.askLine(computer: s.computer, line: first)] == nil }
+        let two = try #require(h.store.projection?.askLines(of: s.computer).first { $0.line == second })
+        h.store.submit(
+            .answerAsk(computer: s.computer, fingerprint: two.fingerprint, line: second, action: .allowOnce, revision: try row(s).askRevision),
+            history: h.store.projection?.history)
+        try await h.eventually("second answer sent") { h.engine.runningOps.count == 1 }
+        h.store.submit(.dismissAsk(computer: s.computer, fingerprint: one.fingerprint, line: first), history: h.store.projection?.history)
+        try await h.eventually("first withdrawn") { h.store.projection?.askLines(of: s.computer).first { $0.line == first }?.answer == .deny }
+        try await h.eventually("deny sent beside the second answer") { h.engine.runningOps.count == 2 }
+        h.engine.finishAll()
+        try await h.eventually("both lines closed") { h.store.projection?.askLines(of: s.computer).isEmpty == true }
+        h.checkConverged()
+        await h.stop()
+    }
+
     /// An answer the helper could not carry out opens its line again, to be answered anew.
     @Test func aFailedAnswerOpensItsLineAgain() async throws {
         let s = try await setup()
