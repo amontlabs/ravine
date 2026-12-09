@@ -1372,6 +1372,16 @@ const PipeLines = struct {
             try self.got.appendSlice(gpa, buf[0..n]);
         }
     }
+
+    /// Reads what is left until the writer closes its end, so what came ends on a whole line.
+    fn drain(self: *PipeLines) !void {
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = try sys.readSome(self.fd, &buf);
+            if (n == 0) return;
+            try self.got.appendSlice(gpa, buf[0..n]);
+        }
+    }
 };
 
 test "engine follow prints the whole state, each event, and a resync and the state again when the engine comes back" {
@@ -1435,6 +1445,9 @@ test "engine follow prints the whole state, each event, and a resync and the sta
     stop.store(true, .release);
     thread.join();
     joined = true;
+    // The waits above stop at their needle, which can lie before the end of the last line the
+    // pipe still holds; the follower closed its end, so the rest is read to the end.
+    try lines.drain();
     const ran = follow.ran orelse return error.TestUnexpectedResult;
     defer ran.deinit();
     try ran.expectCode(0);
