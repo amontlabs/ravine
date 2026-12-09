@@ -2854,7 +2854,7 @@ test "an Allow & add sent again carries the number of the rule it added" {
     try testing.expectEqual(first.version, again.version);
 }
 
-test "only a line whose request ended unanswered is set aside: an answered one is not" {
+test "an answered line set aside is withdrawn at the helper with a Deny, and closes once the helper used its yes up" {
     var h = try Harness.init();
     defer h.deinit();
     h.state.ask_gather_ns = 0;
@@ -2865,10 +2865,51 @@ test "only a line whose request ended unanswered is set aside: an answered one i
     try exhaustAnswer(&h, h.lastEffect());
     try h.run(.{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .how = .limit } } });
     const line = lineAt(&h, m.base, 1).?.line;
-    // Its yes may be kept at the helper: set aside, the same request sent again would pass
-    // without asking.
-    try testing.expectEqual(refused(.operation_under_way), try h.call(m.session, m.next + 1, .{ .network = .{ .dismiss_ask = .{ .computer = m.base, .fingerprint = @splat(1), .line = line } } }));
+    // Its yes may be kept at the helper: setting it aside sends a Deny that uses it up, so the
+    // same request sent again never passes without asking.
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .network = .{ .dismiss_ask = .{ .computer = m.base, .fingerprint = @splat(1), .line = line } } }));
+    const withdrawn = answerOut(&h) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(api.AskAction.deny, withdrawn.action);
+    try testing.expectEqual(line, withdrawn.line);
     try testing.expectEqual(api.AskLineStatus.answered, lineAt(&h, m.base, 1).?.status);
+    try h.finish(answerRow(&h).?, .ok);
+    try h.run(.{ .observation = .{ .yes_spent = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .line = line } } });
+    try testing.expect(lineAt(&h, m.base, 1) == null);
+    try h.follow();
+}
+
+test "a computer whose every line was answered and abandoned asks again once you set them aside" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    var number = m.next;
+    // Each of the computer's lines answered Allow once, the program gone before the yes was used.
+    for (0..limits.ask_lines_per_computer) |i| {
+        const fp: u8 = @intCast(i + 1);
+        try h.run(try heldOf(m.base, gen, fp, "api.example.com", 0, 1));
+        _ = try acceptedOf(try answerLine(&h, m.session, number, m.base, fp, .allow_once));
+        number += 1;
+        try h.finish(answerRow(&h).?, .ok);
+        try h.run(.{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(fp), .how = .closed } } });
+    }
+    // The ask is full: a new request opens no line.
+    const extra: u8 = @intCast(limits.ask_lines_per_computer + 1);
+    try h.run(try heldOf(m.base, gen, extra, "api.example.com", 0, 1));
+    try testing.expect(lineAt(&h, m.base, extra) == null);
+    // Set aside, each is withdrawn, and closes once the helper used its yes up.
+    for (0..limits.ask_lines_per_computer) |i| {
+        const fp: u8 = @intCast(i + 1);
+        const line = lineAt(&h, m.base, fp).?.line;
+        _ = try acceptedOf(try h.call(m.session, number, .{ .network = .{ .dismiss_ask = .{ .computer = m.base, .fingerprint = @splat(fp), .line = line } } }));
+        number += 1;
+        try h.finish(answerRow(&h).?, .ok);
+        try h.run(.{ .observation = .{ .yes_spent = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(fp), .line = line } } });
+    }
+    try h.run(try heldOf(m.base, gen, extra, "api.example.com", 0, 1));
+    try testing.expect(lineAt(&h, m.base, extra) != null);
+    try h.follow();
 }
 
 test "an Allow & add whose rule failed is withdrawn at the helper with a Deny of its line, never left to apply under a later rule" {

@@ -401,7 +401,7 @@ pub const specs = [_]Spec{
             arg("action", .{ .choice = words(api.RuleAction) }, "What the rule does."),
             host("A host name, such as pypi.org."),
             flag("method", .{ .text = api.RuleMethod.capacity }, "Only requests of this method, in capital letters, such as POST."),
-            flag("path", .{ .text = api.RulePath.capacity }, "Only requests whose path starts with this, such as /v1/."),
+            flag("path", .{ .text = api.RulePath.capacity }, "Only requests whose path starts with this, such as /v1/: no ;, escaped slash, or . or .. segment."),
             flag("reason", .{ .text = api.RuleReason.capacity }, "Why: a refusal says it to the program."),
         },
         .shape = .accepted,
@@ -440,7 +440,7 @@ pub const specs = [_]Spec{
     .{
         .action = .network_dismiss_ask,
         .kind = "protective",
-        .about = "Sets aside a line of a computer's ask whose request ended unanswered: it closes, and the same request sent again opens a new line. A line held or answered is refused as under way.",
+        .about = "Sets aside a line of a computer's ask: it closes, and the same request sent again opens a new line. An answered line is withdrawn first, its answer sent again as a deny that uses up any yes kept for it, and closes once the helper confirms. A line whose request still waits is refused as under way.",
         .params = &.{
             computer,
             textArg("fingerprint", 64, .any, "The line's fingerprint, 64 hex digits."),

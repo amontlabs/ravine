@@ -177,6 +177,8 @@ comptime {
     }
     if (links_per_computer > links or ports_per_computer > ports) @compileError("a computer cannot hold more than the table");
     if (ask_lines > api.ask_lines_max) @compileError("`network.list_asks` cannot hold every line");
+    // Every line at its longest fits in one frame: `network.list_asks` answers with all of them.
+    if (api.maxEncodedSize(api.AskList) > api.body_size_max) @compileError("`network.list_asks` with every line cannot fit in one frame");
     // Every computer's share fits at once: no computers together ever take another's lines.
     if (ask_lines < computers * ask_lines_per_computer) @compileError("every computer's share of ask lines must fit the table at once");
     if (read_events_max > events) @compileError("a read cannot hold more than the ring");

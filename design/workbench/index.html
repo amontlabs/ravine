@@ -2773,7 +2773,7 @@ function heldHTML({ cid, l }) {
   // would meet the first.
   const off = l.status === 'answered' ? ' disabled' : '';
   const b = (ans, label, why) => `<button class="btn" data-act="ask-answer" data-cid="${esc(cid)}" data-line="${l.line}" data-answer="${ans}" data-mut${off} title="${esc(why)}">${label}</button>`;
-  const aside = l.status !== 'not_answered' ? '' : `<button class="btn" data-act="ask-dismiss" data-cid="${esc(cid)}" data-line="${l.line}" data-mut title="${esc(ASKS.dismissWhy)}">${ASKS.dismiss}</button>`;
+  const aside = l.status === 'held' ? '' : `<button class="btn" data-act="ask-dismiss" data-cid="${esc(cid)}" data-line="${l.line}" data-mut title="${esc(ASKS.dismissWhy)}">${ASKS.dismiss}</button>`;
   const acts = busy ? `<span class="stat"><span class="spin"></span>${busy}</span>`
     : aside + b('deny', ASKS.deny, ASKS.denyWhy) + b('always_deny', ASKS.alwaysDeny, ASKS.alwaysDenyWhy) + b('allow_and_add', ASKS.allowAndAdd, ASKS.allowAndAddWhy) + b('allow_once', ASKS.allowOnce, ASKS.allowOnceWhy);
   const expired = l.expired ? `<div class="why bad" role="status">${esc(ASKS.expired)}</div>` : '';
@@ -3535,12 +3535,15 @@ function answerAsk(cid, line, answer) {
     });
   });
 }
-// A line whose request ended unanswered set aside: it closes, and the same request sent again
-// asks again. One held or answered is not: an answered one's yes may still pass that request.
+// A line set aside closes, and the same request sent again asks again. One answered is withdrawn
+// first: its answer becomes a Deny, which uses up any yes the helper keeps for that request. One
+// held is not set aside: it waits for your answer.
 function dismissAsk(cid, line) {
   const c = comp(cid), l = c && c.ask.lines.find(x => x.line === line), k = 'ask:' + cid + ':' + line;
-  if (!l || !guard() || S.busy[k] || l.status !== 'not_answered') return;
-  S.busy[k] = PROGRESS.dismissAsk; renderAsks();
+  if (!l || !guard() || S.busy[k] || l.status === 'held') return;
+  S.busy[k] = PROGRESS.dismissAsk;
+  if (l.status === 'answered' && l.answer !== 'deny' && l.answer !== 'always_deny') { l.answer = 'deny'; c.ask.rev += 1; }
+  renderAsks();
   later(ENGINE_MS, () => {
     delete S.busy[k];
     c.ask.lines = c.ask.lines.filter(x => x !== l); c.ask.rev += 1;

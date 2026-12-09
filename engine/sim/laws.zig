@@ -2856,14 +2856,14 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
             if (ruleEditUnderWay(before, a.computer, &edit)) return true;
             return !ruleEditNarrows(before, a.computer, &edit) and wideningUnderWay(before, a.computer);
         },
-        // A line whose request still waits, or whose answer is on its way.
+        // A line whose request still waits for your answer, or one answered of a computer
+        // being made or dropped, which takes no answer.
         .network_dismiss_ask => |*a| {
-            if (rowOf(&before.computers, a.computer) == null) return false;
+            const was = rowOf(&before.computers, a.computer) orelse return false;
             const line = dismissedLine(before, a) orelse return false;
-            // Only a line whose request ended unanswered is set aside: an answered one may have
-            // a yes kept at the helper, which would let the same request through unasked.
             return switch (line.status) {
-                .held, .answered => true,
+                .held => true,
+                .answered => moves.beingMadeOrDropped(was.state),
                 .not_answered => false,
             };
         },
@@ -2970,7 +2970,14 @@ fn noRoom(before: *const Before, call: *const input.Call) bool {
                 .conflicts => false,
             };
         },
-        .network_dismiss_ask => return false,
+        // An answered line is withdrawn by an answer of its own, unless one is on its way.
+        .network_dismiss_ask => |*a| {
+            const line = dismissedLine(before, a) orelse return false;
+            return switch (line.status) {
+                .answered => !answerUnderWayBefore(before, a.computer, line.line) and no_operation,
+                .held, .not_answered => false,
+            };
+        },
     }
 }
 
@@ -4387,10 +4394,30 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             return .{ .op = op };
         },
         // A line set aside closes.
+        // A line whose request ended unanswered closes. One answered is withdrawn: its answer
+        // a Deny (an Always deny stays one), sent unless an answer of it is on its way.
         .network_dismiss_ask => |*a| {
             c.computer = a.computer;
-            c.ask = .{ .dismissed = .{ .fingerprint = a.fingerprint, .line = a.line } };
-            return .{ .ask_dismissed = a.* };
+            const line = dismissedLine(before, a) orelse return null;
+            switch (line.status) {
+                .not_answered => {
+                    c.ask = .{ .dismissed = .{ .fingerprint = a.fingerprint, .line = a.line } };
+                    return .{ .ask_dismissed = a.* };
+                },
+                .held => return null,
+                .answered => {},
+            }
+            const was = line.answer orelse return null;
+            const denies = switch (was) {
+                .deny, .always_deny => true,
+                .allow_once, .allow_and_add => false,
+            };
+            const action: api.AskAction = if (denies) was else .deny;
+            const version = if (denies) keptAnswerVersion(before, line) else answerVersionOf(before, a.computer, line);
+            if (!denies) c.ask = .{ .answered = .{ .fingerprint = a.fingerprint, .action = .deny, .version = version } };
+            if (answerUnderWayBefore(before, a.computer, line.line)) return .{ .ask_dismissed = a.* };
+            c.started = .{ .answer_ask = .{ .computer = a.computer, .fingerprint = a.fingerprint, .line = a.line, .action = action, .version = version } };
+            return .{ .op = op };
         },
         // An answer starts on its way; Allow & add and Always deny first add the rule for the
         // line's host, and the answer carries that rule's number.

@@ -74,8 +74,8 @@ import Testing
         try await h.converge("answered")
         let answered = try #require(h.store.projection?.askLines(of: s.computer).first)
         #expect(answered.status == .answered && answered.answer == .allowAndAdd && !answered.awaitsAnswer)
-        // An answered line is never set aside: its yes may still pass the same request again.
-        #expect(!answered.mayBeSetAside)
+        // An answered line may be set aside: its answer is withdrawn at the helper.
+        #expect(answered.mayBeSetAside)
         #expect(h.store.projection?.rules(of: s.computer) == [Rule(id: "ask-\(line)", action: .allow, host: "registry.npmjs.org")])
 
         h.engine.finishAll()
@@ -137,6 +137,32 @@ import Testing
             .dismissAsk(computer: s.computer, fingerprint: held.fingerprint, line: line), history: h.store.projection?.history)
         try await h.eventually("line closed") { h.store.projection?.askLines(of: s.computer).isEmpty == true }
         try await h.eventually("action ended") { h.store.actions[key] == nil }
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// An answered line set aside is withdrawn: its answer becomes a Deny, sent to the helper, and
+    /// the line closes once that is done, freeing its place in the ask.
+    @Test func anAnsweredLineSetAsideIsWithdrawnAndCloses() async throws {
+        let s = try await setup()
+        let h = s.h
+        let line = try #require(h.engine.holdRequest(s.computer, host: "registry.npmjs.org", path: "/left-pad"))
+        try await h.converge("held")
+        let held = try #require(h.store.projection?.askLines(of: s.computer).first)
+        h.store.submit(
+            .answerAsk(computer: s.computer, fingerprint: held.fingerprint, line: line, action: .allowOnce, revision: try row(s).askRevision),
+            history: h.store.projection?.history)
+        try await h.eventually("answer sent") { h.engine.runningOps.count == 1 }
+        // Whether the helper wrote the answer is not known: the line stays answered.
+        h.engine.finish(try #require(h.engine.runningOps.first), outcome: .failed(.outcomeUnknown))
+        try await h.eventually("answer ended") { h.store.actions[.askLine(computer: s.computer, line: line)] == nil }
+        let answered = try #require(h.store.projection?.askLines(of: s.computer).first)
+        #expect(answered.status == .answered && answered.mayBeSetAside)
+        h.store.submit(.dismissAsk(computer: s.computer, fingerprint: answered.fingerprint, line: line), history: h.store.projection?.history)
+        try await h.eventually("withdrawn") { h.store.projection?.askLines(of: s.computer).first?.answer == .deny }
+        try await h.eventually("deny sent") { h.engine.runningOps.count == 1 }
+        h.engine.finishAll()
+        try await h.eventually("line closed") { h.store.projection?.askLines(of: s.computer).isEmpty == true }
         h.checkConverged()
         await h.stop()
     }

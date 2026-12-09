@@ -1103,24 +1103,47 @@ fn carryAskWidenings(ctx: *Ctx, computer: ids.ComputerId) Error!void {
     };
 }
 
-/// Sets a line of a computer's ask aside: one whose request ended unanswered, or whose answer
-/// was never confirmed spent. It closes, and the same request sent again opens a new line. A
-/// line whose request still waits, or whose answer is on its way, is not set aside.
+/// Sets a line of a computer's ask aside. One whose request ended unanswered closes, and the same
+/// request sent again opens a new line. One answered is withdrawn: its answer becomes a Deny (an
+/// Always deny stays one), sent to the helper, which uses up any yes it keeps for the line, so
+/// the same request sent again is never let through unasked; the line closes once the helper
+/// says so. One whose request still waits is not set aside: it waits for your answer.
 fn dismissAsk(ctx: *Ctx, a: *const api.AskDismiss) Error!api.Reply {
     const state = ctx.state;
     if (state_mod.indexOf(&state.computers, a.computer) == null) return refuse(.unknown_computer);
     const at = askLineIndex(state, a.computer, &a.fingerprint) orelse return refuse(.expired);
     const line = &state.ask_lines.items[at];
     if (line.line != a.line or !state.ask_times.items[at].shown) return refuse(.expired);
-    // Only a line whose request ended unanswered is set aside: one held waits for you, and an
-    // answered one's yes may be kept at the helper, which the same request sent again would
-    // pass on without asking.
     switch (line.status) {
         .not_answered => {},
-        .answered, .held => return refuse(.operation_under_way),
+        .held => return refuse(.operation_under_way),
+        .answered => return withdrawAnswer(ctx, at, a),
     }
     try closeLine(ctx, at);
     return accept(.{ .ask_dismissed = a.* });
+}
+
+/// Withdraws the answer of the answered line at `at`, set aside by `a`: see `dismissAsk`. An
+/// answer of the line on its way sends the Deny once it ends (`finish`).
+fn withdrawAnswer(ctx: *Ctx, at: usize, a: *const api.AskDismiss) Error!api.Reply {
+    const state = ctx.state;
+    const line = &state.ask_lines.items[at];
+    // A computer being made or dropped takes no answer, as `answerAsk` says.
+    if (moves.beingMadeOrDropped(rowOf(&state.computers, line.computer).state)) return refuse(.operation_under_way);
+    const under_way = answerUnderWay(state, line.computer, line.line);
+    if (!under_way and !roomForOperation(ctx)) return refuse(.table_full);
+    const action: api.AskAction = if (line.answer) |answer| switch (answer) {
+        .deny, .always_deny => answer,
+        .allow_once, .allow_and_add => .deny,
+    } else .deny;
+    if (line.answer != action) {
+        line.answer = action;
+        state.ask_times.items[at].answer_version = answerVersion(state, line.computer, line);
+        try emitLine(ctx, at);
+    }
+    if (under_way) return accept(.{ .ask_dismissed = a.* });
+    const work = answerAgain(state, at, action) orelse return accept(.{ .ask_dismissed = a.* });
+    return accept(.{ .op = try startOperation(ctx, work) });
 }
 
 /// How many lines `computer`'s ask holds.
@@ -2006,7 +2029,8 @@ fn retried(state: *const State, op: *const Operation, outcome: moves.Outcome) bo
         // `limits.retries_max` times while a helper may run and its line waits for it, never
         // reopened for a second answer that could meet the first (`YesSpentOnce`). One the
         // helper refused is not. Past the tries the line stays answered: the next copy of its
-        // request sends the answer again (`heldSeen`), or you set the line aside.
+        // request, or the helper reached again, sends the answer again (`heldSeen`,
+        // `helperListening`), and you may withdraw it by setting the line aside (`dismissAsk`).
         .answer_ask => |*w| {
             switch (outcome) {
                 .gave_up => {},
@@ -2326,9 +2350,10 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
         // Applied: the line closes once its yes is spent. Refused by the helper, or no helper to
         // take it: you may answer again. A reply lost on the way says nothing of whether the
         // helper wrote it: the line stays answered, its answer sent again while a helper runs
-        // (`retried`), or set aside by you.
+        // (`retried`), or withdrawn as a Deny when you set it aside (`dismissAsk`).
         .answer_ask => |*w| switch (outcome) {
-            // An answer withdrawn while this one was on its way goes now.
+            // An answer withdrawn while this one was on its way, by a failed Allow & add or by
+            // you setting the line aside, goes now.
             .done, .gave_up => if (askLineIndex(state, w.computer, &w.fingerprint)) |at| {
                 const line = &state.ask_lines.items[at];
                 if (line.line == w.line) if (line.answer) |now| if (now != w.action) switch (line.status) {

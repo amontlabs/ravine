@@ -1083,6 +1083,9 @@ final class FakeEngine: @unchecked Sendable {
         first.append(askLineChanged(at, computer: i))
         let op = start(.answerAsk, computer: c, holds: false, first: first) { e, outcome in
             guard let i = e.index(c), let at = e.state.askLines.firstIndex(where: { $0.computer == c && $0.line == line }) else { return [] }
+            // An answer whose outcome is not known may be written at the helper: its line stays
+            // answered, as the core keeps it.
+            if outcome == .failed(.outcomeUnknown) { return [] }
             guard outcome == .done else {
                 e.state.askLines[at].status = .held
                 e.state.askLines[at].answer = nil
@@ -1107,21 +1110,47 @@ final class FakeEngine: @unchecked Sendable {
         }
     }
 
-    /// As the core: a line whose request still waits, or that is answered, is not set aside
-    /// (`operation_under_way`); a line the ask does not hold is `expired`.
+    /// As the core: a line whose request still waits is not set aside (`operation_under_way`); a
+    /// line the ask does not hold is `expired`. One answered is withdrawn: its answer becomes a
+    /// Deny (an Always deny stays one), sent as an operation, and the line closes once it is done,
+    /// as it does when the helper says the yes is used up.
     func dismissAsk(_ c: UInt64, _ fingerprint: String, _ line: UInt32) throws(RavineError) -> RavineAcceptedResult {
         _ = try computer(c)
         guard let i = index(c), let at = state.askLines.firstIndex(where: { $0.computer == c && $0.fingerprint == fingerprint }),
               state.askLines[at].line == line
         else { throw .failed(.expired, message: "") }
         switch state.askLines[at].status {
-        case .held, .answered: throw .failed(.operationUnderWay, message: "")
-        default: break
+        case .held: throw .failed(.operationUnderWay, message: "")
+        case .answered: return withdraw(c, computer: i, at: at)
+        case .notAnswered: break
         }
         state.askLines.remove(at: at)
         let revision = nextAskRevision(i)
         input([(.askLineClosed, ["computer": c, "fingerprint": fingerprint, "line": line, "revision": revision])])
         return RavineAcceptedResult(computer: c)
+    }
+
+    private func withdraw(_ c: UInt64, computer i: Int, at: Int) -> RavineAcceptedResult {
+        let line = state.askLines[at].line
+        let fingerprint = state.askLines[at].fingerprint
+        var first: [(RavineEventKind, [String: Any])] = []
+        if state.askLines[at].answer != .alwaysDeny && state.askLines[at].answer != .deny {
+            state.askLines[at].answer = .deny
+            first.append(askLineChanged(at, computer: i))
+        }
+        // An answer on its way sends the Deny once it ends.
+        if state.operations.contains(where: { $0.kind == .answerAsk && $0.computer == c }) {
+            input(first)
+            return RavineAcceptedResult(computer: c)
+        }
+        let op = start(.answerAsk, computer: c, holds: false, first: first) { e, outcome in
+            guard outcome == .done, let i = e.index(c), let at = e.state.askLines.firstIndex(where: { $0.computer == c && $0.line == line })
+            else { return [] }
+            e.state.askLines.remove(at: at)
+            let revision = e.nextAskRevision(i)
+            return [(.askLineClosed, ["computer": c, "fingerprint": fingerprint, "line": line, "revision": revision])]
+        }
+        return RavineAcceptedResult(op: op, computer: c)
     }
 
     /// A program in computer `c` asks to open a browser sign-in link.

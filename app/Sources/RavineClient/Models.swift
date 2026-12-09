@@ -359,12 +359,13 @@ public struct AskLineRow: Hashable, Sendable, Decodable {
         }
     }
 
-    /// Whether you may set it aside: its request ended unanswered. One that waits is not, nor one
-    /// answered, whose yes the helper may keep for the same request sent again.
+    /// Whether you may set it aside: its request no longer waits. One answered is withdrawn at the
+    /// helper with a Deny, which uses up any yes kept for the same request sent again, and closes
+    /// once the helper says so.
     public var mayBeSetAside: Bool {
         switch status {
-        case .notAnswered: true
-        case .held, .answered: false
+        case .notAnswered, .answered: true
+        case .held: false
         }
     }
 }
