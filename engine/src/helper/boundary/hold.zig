@@ -59,11 +59,17 @@ pub const Fingerprint = struct {
     path_len: u16 = 0,
     /// The target was longer than the ask shows.
     path_cut: bool = false,
-    /// The path the rules match, normalized, without its query.
+    /// The path the rules match, without its query, as the request sent it. Kept in memory
+    /// only: it may hold a value of a secret.
     rule_buf: [rule_path_max]u8 = undefined,
     rule_len: u16 = 0,
     /// The rule path was longer than kept here.
     rule_cut: bool = false,
+    /// The rule path as the answers log keeps it: with every value of a secret written `*`.
+    logged_buf: [rule_path_max]u8 = undefined,
+    logged_len: u16 = 0,
+    /// The logged rule path was longer than kept here.
+    logged_cut: bool = false,
     /// The SHA-256 of the body; all zero on a connection Ravine does not read.
     body: [32]u8 = @splat(0),
     /// Whether Ravine read the request: false for a connection named by host and port alone.
@@ -98,11 +104,19 @@ pub const Fingerprint = struct {
         @memcpy(f.method_buf[0..f.method_len], shown[0..f.method_len]);
     }
 
-    /// The path the rules match.
+    /// The path the rules match, and the answers log keeps until `logRulePath` says otherwise.
     pub fn setRulePath(f: *Fingerprint, rule_path: []const u8) void {
         f.rule_cut = rule_path.len > rule_path_max;
         f.rule_len = if (f.rule_cut) 0 else @intCast(rule_path.len);
         @memcpy(f.rule_buf[0..f.rule_len], rule_path[0..f.rule_len]);
+        f.logRulePath(rule_path);
+    }
+
+    /// What the answers log keeps of the rule path, given already cleared of secrets.
+    pub fn logRulePath(f: *Fingerprint, cleared: []const u8) void {
+        f.logged_cut = cleared.len > rule_path_max;
+        f.logged_len = if (f.logged_cut) 0 else @intCast(cleared.len);
+        @memcpy(f.logged_buf[0..f.logged_len], cleared[0..f.logged_len]);
     }
 
     /// A request Ravine reads: the host, method, whole target and body hash make the key.
@@ -770,9 +784,12 @@ pub const Table = struct {
         t.lock();
         defer t.unlock();
         const i = t.findGoing(y.key, y.gen) orelse return false;
-        // Out of `going` whatever comes of it: a yes left there would be written back as a late
-        // yes when the log is written again. One not written spent is given back by the caller
-        // that forwards, and used up by the one a deny stopped.
+        // Out of `going` before it is written spent, whatever comes of the write: a yes left
+        // there would be written back as a late yes when the log is written again. When the
+        // write fails, the caller that forwards gives the yes back (`giveBack`), which keeps it
+        // as a late yes or spends it; the caller a deny stopped lets it go. When that write fails
+        // too, the table holds the yes nowhere: the engine, never told it was spent, sends the
+        // answer again, and the rules in force decide the copy it releases.
         _ = t.going.orderedRemove(i);
         if (t.isSpent(y.key, y.gen)) return false;
         try t.spendLocked(y.key, y.gen);
@@ -990,11 +1007,12 @@ const fp_text_max = 8 + 2 * (host_max + method_max + rule_path_max);
 
 /// What a late yes's line keeps of its request, so that the rules decide it after a restart
 /// before any copy comes: whether Ravine read it, then its host, method and the path the rules
-/// match, each in hex after an `x` (`-` for a path too long to keep). Empty when not known.
+/// match cleared of secrets (`logRulePath`), each in hex after an `x` (`-` for a path too long
+/// to keep). Empty when not known.
 fn fpText(fp: ?Fingerprint, buf: *[fp_text_max]u8) []const u8 {
     const f = fp orelse return "";
     return std.fmt.bufPrint(buf, " {s} x{x} x{x} {s}{x}", .{
-        if (f.read) "R" else "C", f.host(), f.method(), if (f.rule_cut) "-" else "x", f.rule_buf[0..f.rule_len],
+        if (f.read) "R" else "C", f.host(), f.method(), if (f.logged_cut) "-" else "x", f.logged_buf[0..f.logged_len],
     }) catch "";
 }
 
@@ -1009,6 +1027,7 @@ fn fpRead(key: Key, it: *std.mem.TokenIterator(u8, .scalar)) error{Bad}!?Fingerp
     const rule = it.next() orelse return error.Bad;
     if (std.mem.eql(u8, rule, "-")) {
         f.rule_cut = true;
+        f.logged_cut = true;
     } else {
         var rule_buf: [rule_path_max]u8 = undefined;
         f.setRulePath(try hexField(rule, &rule_buf));

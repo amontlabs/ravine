@@ -2313,8 +2313,8 @@ const Exchange = struct {
     /// Writes into `f` what an ask shows of a held request and what the answers log keeps of it:
     /// its method, whole target and the path the rules match, with every value of a secret of
     /// the computer in them written `*`, in any form a reply is searched for, before they are
-    /// cut to what an ask shows. A rule names no secret's value, so the path it matches is the
-    /// same up to the first one.
+    /// cut to what an ask shows. The rules still match the path as sent, kept in memory only: a
+    /// value with a slash in it, cleared, would change what the path names.
     fn clearShown(self: *Exchange, f: *hold.Fingerprint, method: []const u8, target: []const u8) error{OutOfMemory}!void {
         const set = self.applied.valuesSet() orelse return;
         var removals: redact.Removals = .{};
@@ -2325,7 +2325,7 @@ const Exchange = struct {
         }
         try escaped.redactAll(self.gpa, set, t, &removals, .{ .lines = false });
         f.show(t);
-        f.setRulePath(t[0 .. std.mem.findScalar(u8, t, '?') orelse t.len]);
+        f.logRulePath(t[0 .. std.mem.findScalar(u8, t, '?') orelse t.len]);
         const m = try self.gpa.dupe(u8, method);
         defer {
             std.crypto.secureZero(u8, m);
@@ -4106,6 +4106,70 @@ test "a held request's path keeps no value of a secret in the answers log: a lat
     const hex = std.fmt.bufPrint(&hex_buf, "{x}", .{value}) catch unreachable;
     try testing.expect(std.mem.find(u8, file, value) == null);
     try testing.expect(std.mem.find(u8, file, hex) == null);
+}
+
+test "a rule put in force during a hold matches the held path as sent, though a secret with a slash is cleared from what the answers log keeps" {
+    const slashed = "{\"name\":\"k\",\"computer\":\"c1\",\"placeholder\":\"PH-k-0123456789abcdef\",\"value\":\"VAL-k/0123456789abcdef\",\"hosts\":[\"api.example.com\"],\"places\":[\"header:x-api-key\"]}";
+    const head = "{\"computer\":\"c1\",\"mode\":\"limited\",\"allow\":[\"api.example.com\"],\"read\":[\"api.example.com\"],\"roots\":\"r\",\"secrets\":[" ++ slashed ++ "]";
+    const hold_posts = "{\"id\":\"posts\",\"action\":\"hold\",\"host\":\"api.example.com\",\"method\":\"POST\",\"reason\":\"money moves\"}";
+    const h = try Harness.create(head ++ ",\"epoch\":1,\"rules\":[" ++ hold_posts ++ "]}", null);
+    defer h.destroy();
+    var rnd: [6]u8 = undefined;
+    net.entropy(&rnd);
+    var dir_buf: [128]u8 = undefined;
+    const dir = try std.mem.printSentinel(&dir_buf, "/tmp/ravine-relay-log-{x}", .{rnd}, 0);
+    if (std.c.mkdir(dir.ptr, 0o700) != 0) return error.MkdirFailed;
+    var log_buf: [192]u8 = undefined;
+    const log_path = try std.mem.printSentinel(&log_buf, "{s}/{s}", .{ dir, hold.log_name }, 0);
+    defer {
+        _ = std.c.unlink(log_path.ptr);
+        _ = std.c.rmdir(dir.ptr);
+    }
+    try h.shared.useHoldLog(dir);
+    // As sent, the path is /v1/admin; with the value cleared, it would read as /admin.
+    const target = "/v1/charges/VAL-k/0123456789abcdef/../../../admin";
+    var pb: [4096]u8 = undefined;
+    {
+        // Held, then answered once it ended: the late yes is written to the answers log.
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(chargeTo(target));
+        try waitParked(h, 1);
+        h.shared.holds.endAll();
+        _ = try t.program.message(&pb);
+    }
+    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", target, hold.bodyHash(charge_body)).key;
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
+    {
+        // Held again under another body; a deny of /v1/admin comes into force during the hold.
+        const other = std.fmt.comptimePrint("POST " ++ target ++ " HTTP/1.1\r\nHost: api.example.com\r\nx-api-key: PH-k-0123456789abcdef\r\nContent-Length: 2\r\n\r\n{{}}", .{});
+        const t = try TestConn.open(h, "api.example.com");
+        defer t.close();
+        try t.program.write(other);
+        try waitParked(h, 1);
+        const deny_admin = "{\"id\":\"no-admin\",\"action\":\"deny\",\"host\":\"api.example.com\",\"path_prefix\":\"/v1/admin\",\"reason\":\"admin\"}";
+        try h.apply(head ++ ",\"epoch\":2,\"rules\":[" ++ hold_posts ++ "," ++ deny_admin ++ "]}", 2000);
+        const got = try t.program.message(&pb);
+        try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 403 "));
+        try testing.expect(std.mem.find(u8, got, "no-admin") != null);
+    }
+    // The same rule uses the late yes up: the copy it was kept for never passes.
+    try testing.expect(h.shared.holds.spentYes(key, 1));
+    var file_buf: [8192]u8 = undefined;
+    const fd = std.c.open(log_path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return error.OpenFailed;
+    defer _ = std.c.close(fd);
+    const got = std.c.read(fd, &file_buf, file_buf.len);
+    if (got < 0) return error.ReadFailed;
+    const file = file_buf[0..@intCast(got)];
+    try testing.expect(std.mem.find(u8, file, "L ") != null);
+    var hex_buf: [64]u8 = undefined;
+    for ([_][]const u8{ "VAL-k/0123456789abcdef", "VAL-k", "0123456789abcdef" }) |value| {
+        const hex = std.fmt.bufPrint(&hex_buf, "{x}", .{value}) catch unreachable;
+        try testing.expect(std.mem.find(u8, file, value) == null);
+        try testing.expect(std.mem.find(u8, file, hex) == null);
+    }
 }
 
 test "a request let go after its host closed the idle connection reaches it on a new one, or gives its yes back" {
