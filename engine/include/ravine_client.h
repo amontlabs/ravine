@@ -61,7 +61,7 @@ extern "C" {
 
 #define RAVINE_PROTOCOL_VERSION 6
 
-/* Named failures. 1 to 34 are the engine's own, with the numbers of protocol v2. 13 and 18 name
+/* Named failures. 1 to 45 are the engine's own, 1 to 34 with the numbers of protocol v2. 13, 18, 43 and 44 name
    nothing, so no number ever names two failures. */
 typedef enum RavineErrorCode {
     RAVINE_OK = 0,
@@ -97,6 +97,15 @@ typedef enum RavineErrorCode {
     RAVINE_STATE_DAMAGED = 32,
     RAVINE_LOG_DAMAGED = 33,
     RAVINE_DRIVER_FAILED = 34,
+    RAVINE_CHANGED_SINCE_SHOWN = 35,
+    RAVINE_UNKNOWN_EXTENSION = 36,
+    RAVINE_SHIPPED_WITH_RAVINE = 37,
+    RAVINE_EXTENSION_ENABLED = 38,
+    RAVINE_MANIFEST_REFUSED = 39,
+    RAVINE_ALREADY_IMPORTED = 40,
+    RAVINE_EXTENSION_INSTALLED = 41,
+    RAVINE_EXTENSION_NOT_INSTALLED = 42,
+    RAVINE_RULE_ID_TAKEN = 45,
 
     /* The client's own. */
     RAVINE_INVALID_HANDLE = 1001,
@@ -399,6 +408,27 @@ RavineStatus ravine_receipts_export_between(RavineClient client, uint64_t comput
  * status's message is {"error":"<reason>","field":"<path>"}: the reason, such as badHost, and
  * the path to the part refused, such as presets.hosts[1], empty for the manifest as a whole. */
 RavineStatus ravine_extension_manifest_read(RavineStr manifest_json, RavineBuf *out_json);
+
+/* extensions on the engine: import, install, disable, enable, remove. list and inspect answer
+ * JSON text. list: {"store":{"loaded":bool,"refused":null|"<why>"},"extensions":[{"id","origin"
+ * (shipped, imported or missing),"name","about","digest","grants":{...},"installations":
+ * [{"computer","digest","enabled"}]}]}. inspect: {"id","origin","digest","manifest":{...},
+ * "grants":{...},"grants_text":"<lines>","files":[{"name","text"}],"plan":null|{"computer",
+ * "installed","enabled","hosts_to_allow","hosts_to_read","rules_to_add","rules_replaced"}};
+ * computer 0 asks for no plan. import changes no computer: on RAVINE_OK out_json holds the
+ * extension's id and digest; a refused manifest is RAVINE_MANIFEST_REFUSED with the message
+ * {"error":"<reason>","field":"<path>"}, and RAVINE_ALREADY_IMPORTED, RAVINE_SHIPPED_WITH_RAVINE,
+ * RAVINE_TABLE_FULL and RAVINE_WRITE_FAILED carry the same form. Sent again after the connection
+ * drops, an import fails with RAVINE_OUTCOME_UNKNOWN. install and enable take the digest the
+ * grants showed, 64 hex digits: a manifest changed since is RAVINE_CHANGED_SINCE_SHOWN, and
+ * nothing changes. remove of an extension enabled on a computer is RAVINE_EXTENSION_ENABLED. */
+RavineStatus ravine_extensions_list(RavineClient client, RavineBuf *out_json);
+RavineStatus ravine_extensions_inspect(RavineClient client, RavineStr id, uint64_t computer, RavineBuf *out_json);
+RavineStatus ravine_extensions_import(RavineClient client, RavineStr manifest_json, RavineBuf *out_json);
+RavineStatus ravine_extensions_install(RavineClient client, uint64_t computer, RavineStr id, RavineStr shown_digest, RavineAccepted *out);
+RavineStatus ravine_extensions_enable(RavineClient client, uint64_t computer, RavineStr id, RavineStr shown_digest, RavineAccepted *out);
+RavineStatus ravine_extensions_disable(RavineClient client, uint64_t computer, RavineStr id, RavineAccepted *out);
+RavineStatus ravine_extensions_remove(RavineClient client, RavineStr id, RavineAccepted *out);
 
 #ifdef __cplusplus
 }

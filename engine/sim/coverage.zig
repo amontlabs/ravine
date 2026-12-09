@@ -190,7 +190,7 @@ pub const Coverage = struct {
                                     cov.met(.table_full);
                                     cov.fault(.table_full);
                                 },
-                                .engine_unreachable, .version_unsupported, .unauthenticated, .invalid_input, .session_evicted, .number_too_low => {},
+                                .engine_unreachable, .version_unsupported, .unauthenticated, .invalid_input, .session_evicted, .number_too_low, .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported, .extension_installed, .extension_not_installed, .rule_id_taken => {},
                                 .content_differs, .source_full, .record_behind, .outcome_unknown, .not_allowed => {},
                                 .disk_too_small, .unknown_computer, .invalid_state, .operation_under_way => {},
                                 .computer_running, .invalid_host, .duplicate_secret_name, .empty_hosts, .unknown_secret => {},
@@ -205,7 +205,7 @@ pub const Coverage = struct {
                         .request => |*r| if (t.out.changed) {
                             cov.calls.getPtr(std.meta.activeTag(r.call)).getPtr(how).* += 1;
                         },
-                        .register, .driver, .observation, .clock => {},
+                        .register, .driver, .observation, .clock, .extension_part => {},
                     }
                 },
             }
@@ -231,7 +231,7 @@ pub const Coverage = struct {
                 }
                 break :blk null;
             },
-            .register, .request, .observation, .clock => null,
+            .register, .request, .observation, .clock, .extension_part => null,
         };
 
         if (t.out.events) |range| {
@@ -248,7 +248,7 @@ pub const Coverage = struct {
                         .expired => switch (t.input.*) {
                             .clock => cov.met(.link_expired),
                             .observation => cov.fault(.links_full),
-                            .register, .request, .driver => {},
+                            .register, .request, .driver, .extension_part => {},
                         },
                         .approved, .denied, .cancelled => {},
                     },
@@ -274,13 +274,13 @@ pub const Coverage = struct {
                                 }
                             },
                             .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret => {},
-                            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => {},
+                            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => {},
                         }
                     },
                     .session_registered, .call_refused, .computer_added, .computer_state, .network_mode => {},
                     .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
                     .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started => {},
-                    .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
+                    .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => {},
                 }
             }
         }

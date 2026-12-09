@@ -306,7 +306,7 @@ pub const Reach = enum {
 
 pub fn reachOf(effect: *const core.Effect) Reach {
     return switch (effect.*) {
-        .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .attach_secret, .detach_secret, .delete_secret => .local,
+        .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .attach_secret, .detach_secret, .delete_secret => .local,
         // An answer reaches the helper that holds the request.
         .answer_ask => .helper,
         .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => .helper,
@@ -433,7 +433,7 @@ pub const MockDriver = struct {
                 .oneshot_callback => {},
             },
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
-            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
+            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
             .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .close_port => {},
         }
         const faults = if (self.faults) |*f| f else return .ok;
@@ -456,7 +456,7 @@ pub const MockDriver = struct {
                 return .ok;
             },
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
-            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
+            .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .apply_extension, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
             .open_link, .open_port, .close_port => {},
         }
         if (random.uintLessThan(u8, 100) >= faults.percent) return .ok;

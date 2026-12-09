@@ -103,6 +103,37 @@ pub const Store = struct {
     nonce: ?[8]u8 = null,
 };
 
+/// A store in a directory of the disk, `path`, read and written through an `Io` of its own: the
+/// engine's `<data>/extensions/`. The directory is made, private, when it is not there.
+pub const DiskStore = struct {
+    threaded: std.Io.Threaded = .init_single_threaded,
+    dir: ?std.Io.Dir = null,
+
+    pub const OpenError = std.Io.Dir.CreateDirError || std.Io.Dir.OpenError;
+
+    pub fn open(self: *DiskStore, gpa: std.mem.Allocator, path: []const u8) OpenError!void {
+        self.threaded = .init_single_threaded;
+        self.threaded.allocator = gpa;
+        const io = self.threaded.io();
+        std.Io.Dir.cwd().createDir(io, path, std.Io.File.Permissions.fromMode(0o700)) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => |e| return e,
+        };
+        self.dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    }
+
+    /// The store a registry reads and writes, once the directory is open.
+    pub fn store(self: *DiskStore) ?Store {
+        const dir = self.dir orelse return null;
+        return .{ .io = self.threaded.io(), .dir = dir };
+    }
+
+    pub fn close(self: *DiskStore) void {
+        if (self.dir) |d| d.close(self.threaded.io());
+        self.dir = null;
+    }
+};
+
 pub const Registry = struct {
     gpa: std.mem.Allocator,
     entries: [max_extensions]Entry = undefined,

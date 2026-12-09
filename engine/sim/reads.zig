@@ -61,6 +61,10 @@ pub fn answeredBy(call: *const api.ReadCall) Answerer {
         .receipts => |*r| switch (r.*) {
             .list, .get, .@"export" => .server_only,
         },
+        // What an extension is and grants is the registry's, which the core does not hold.
+        .extensions => |*e| switch (e.*) {
+            .list, .inspect, .import => .server_only,
+        },
     };
 }
 
@@ -245,6 +249,9 @@ pub fn answer(comptime Root: type, root: *const Root, call: *const api.ReadCall,
         },
         .receipts => |r| switch (r) {
             .list, .get, .@"export" => out.* = .outside_the_core,
+        },
+        .extensions => |e| switch (e) {
+            .list, .inspect, .import => out.* = .outside_the_core,
         },
     }
 }

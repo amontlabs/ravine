@@ -568,6 +568,7 @@ fn detailsOf(a: *const api.Accepted) Details {
         .link_denied => |link| .{ .link = link },
         .port => |x| .{ .op = x.op, .port = x.port, .host_port = x.host_port },
         .ask_dismissed => |x| .{ .computer = x.computer },
+        .extension_removed => .{},
     };
 }
 
@@ -575,7 +576,7 @@ fn detailsOf(a: *const api.Accepted) Details {
 fn aboutSecret(a: *const api.Accepted) bool {
     return switch (a.*) {
         .secret, .attachment => true,
-        .unchanged, .op, .computer, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed => false,
+        .unchanged, .op, .computer, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed => false,
     };
 }
 
@@ -667,6 +668,7 @@ fn readJson(h: RavineClient, out: ?*RavineBuf, c: *const api.ReadCall) RavineSta
         inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list => |tag| replyOut(o, r, tag),
         inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |tag| replyOut(o, r, tag),
         inline .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => |tag| replyOut(o, r, tag),
+        inline .extensions_list, .extensions_inspect, .extensions_import => |tag| replyOut(o, r, tag),
     };
 }
 
@@ -1461,8 +1463,156 @@ fn exportReceipt(h: RavineClient, target: api.ReceiptGet, format: i32, include_r
             .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => return failCode(.protocol_violation, "protocol_violation"),
             .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return failCode(.protocol_violation, "protocol_violation"),
             .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get => return failCode(.protocol_violation, "protocol_violation"),
+            .extensions_list, .extensions_inspect, .extensions_import => return failCode(.protocol_violation, "protocol_violation"),
         },
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extensions on the engine (`importing-an-extension`)
+// ---------------------------------------------------------------------------------------------
+
+/// A read whose answer is JSON text in parts: an extension's list or inspection.
+fn extensionText(h: RavineClient, out: ?*RavineBuf, c: *const api.ReadCall) RavineStatus {
+    const o = out orelse return invalidArg("out is NULL");
+    o.* = empty_buf;
+    var st: RavineStatus = undefined;
+    const e = acquire(h, &st) orelse return st;
+    defer release(e);
+    lockCall(e) catch |err| return fromError(err);
+    defer e.call_mutex.unlock();
+    const got = e.client.read(c) catch |err| return fromError(err);
+    defer got.deinit(g.gpa);
+    switch (got) {
+        .bytes => |text| return handOutText(o, text),
+        .reply => |r| switch (api.tagOf(api.ReadReply, r)) {
+            .refused => return refused(api.caseOf(api.ReadReply, "refused", r).*),
+            .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => return failCode(.protocol_violation, "protocol_violation"),
+            .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return failCode(.protocol_violation, "protocol_violation"),
+            .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => return failCode(.protocol_violation, "protocol_violation"),
+            .extensions_list, .extensions_inspect, .extensions_import => return failCode(.protocol_violation, "protocol_violation"),
+        },
+    }
+}
+
+/// Every extension the engine holds, shipped and imported, with what each brings and the
+/// computers it is installed on, as JSON.
+pub export fn ravine_extensions_list(h: RavineClient, out: ?*RavineBuf) RavineStatus {
+    return extensionText(h, out, &.{ .extensions = .list });
+}
+
+/// An extension's manifest, its grants, as JSON and as the lines a person reads, its digest and
+/// its files; with `computer` not 0, what installing or enabling it there would change.
+pub export fn ravine_extensions_inspect(h: RavineClient, id: RavineStr, computer: u64, out: ?*RavineBuf) RavineStatus {
+    if (out) |o| o.* = empty_buf;
+    const ext = textOf(api.ExtensionId, id) orelse return refused(.invalid_input);
+    const c: api.ReadCall = .{ .extensions = .{ .inspect = .{ .id = ext, .computer = if (computer == 0) null else idOf(api.ComputerId, computer) } } };
+    return extensionText(h, out, &c);
+}
+
+/// What a manifest refused for its size says, as the engine says it of any refused manifest.
+const too_large = "{\"error\":\"tooLarge\",\"field\":\"\"}";
+
+/// Imports a manifest into the engine: it changes no computer. On RAVINE_OK, `out` holds the
+/// extension's id and digest. A refusal is its code with `{"error":"<reason>","field":"<path>"}`
+/// as its message; a refused manifest's code is RAVINE_MANIFEST_REFUSED.
+pub export fn ravine_extensions_import(h: RavineClient, manifest_json: RavineStr, out: ?*RavineBuf) RavineStatus {
+    const o = out orelse return invalidArg("out is NULL");
+    o.* = empty_buf;
+    const bytes = strOf(manifest_json) orelse return invalidArg("manifest_json");
+    if (bytes.len > api.ManifestBytes.capacity) return fail(@intCast(@backingInt(api.ErrorCode.manifest_refused)), too_large);
+    var st: RavineStatus = undefined;
+    const e = acquire(h, &st) orelse return st;
+    defer release(e);
+    lockCall(e) catch |err| return fromError(err);
+    defer e.call_mutex.unlock();
+    // A manifest is up to a frame's body: it is built in place, never on the stack.
+    const c = g.gpa.create(api.ReadCall) catch return noMemory();
+    defer g.gpa.destroy(c);
+    c.* = .{ .extensions = .{ .import = .{ .manifest = .{} } } };
+    const m = &c.extensions.import.manifest;
+    @memcpy(m.bytes[0..bytes.len], bytes);
+    m.len = @intCast(bytes.len);
+    const r = e.client.readReply(c) catch |err| return fromError(err);
+    defer g.gpa.destroy(r);
+    switch (api.tagOf(api.ReadReply, r)) {
+        .refused => return refused(api.caseOf(api.ReadReply, "refused", r).*),
+        .extensions_import => switch (api.constCaseOf(api.ReadReply, "extensions_import", r).*) {
+            .imported => |*x| return handOut(o, api.ExtensionImported, x),
+            .refused => |*x| {
+                var aw: std.Io.Writer.Allocating = .init(g.gpa);
+                defer aw.deinit();
+                var jw: json.Stringify = .{ .writer = &aw.writer };
+                writeImportRefusal(&jw, x) catch |err| switch (err) {
+                    error.WriteFailed => return noMemory(),
+                };
+                return fail(@intCast(@backingInt(x.code)), aw.written());
+            },
+        },
+        .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => return failCode(.protocol_violation, "protocol_violation"),
+        .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return failCode(.protocol_violation, "protocol_violation"),
+        .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => return failCode(.protocol_violation, "protocol_violation"),
+        .extensions_list, .extensions_inspect => return failCode(.protocol_violation, "protocol_violation"),
+    }
+}
+
+fn writeImportRefusal(jw: *json.Stringify, x: *const api.ImportRefusal) std.Io.Writer.Error!void {
+    try jw.beginObject();
+    try jw.objectField("error");
+    try jw.write(if (x.reason.len == 0) @tagName(x.code) else x.reason.slice());
+    try jw.objectField("field");
+    try jw.write(x.field.slice());
+    try jw.endObject();
+}
+
+/// The digest an install or an enable confirms: 64 hex digits, as the grants show it.
+fn digestOf(s: RavineStr) ?[32]u8 {
+    const hex = strOf(s) orelse return null;
+    if (hex.len != 64) return null;
+    var out: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, hex) catch |err| switch (err) {
+        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return null,
+    };
+    return out;
+}
+
+/// Installs an extension on a computer, confirming the grants shown under `shown_digest`.
+pub export fn ravine_extensions_install(h: RavineClient, computer: u64, id: RavineStr, shown_digest: RavineStr, out: ?*RavineAccepted) RavineStatus {
+    clearAccepted(out);
+    const c: api.MutationCall = .{ .extensions = .{ .install = .{
+        .computer = idOf(api.ComputerId, computer),
+        .id = textOf(api.ExtensionId, id) orelse return refused(.invalid_input),
+        .shown_digest = digestOf(shown_digest) orelse return refused(.invalid_input),
+    } } };
+    return mutate(h, out, &c);
+}
+
+/// Enables an extension installed and disabled on a computer, confirming the grants shown.
+pub export fn ravine_extensions_enable(h: RavineClient, computer: u64, id: RavineStr, shown_digest: RavineStr, out: ?*RavineAccepted) RavineStatus {
+    clearAccepted(out);
+    const c: api.MutationCall = .{ .extensions = .{ .enable = .{
+        .computer = idOf(api.ComputerId, computer),
+        .id = textOf(api.ExtensionId, id) orelse return refused(.invalid_input),
+        .shown_digest = digestOf(shown_digest) orelse return refused(.invalid_input),
+    } } };
+    return mutate(h, out, &c);
+}
+
+/// Takes an extension's rules out of a computer; its hosts stay.
+pub export fn ravine_extensions_disable(h: RavineClient, computer: u64, id: RavineStr, out: ?*RavineAccepted) RavineStatus {
+    clearAccepted(out);
+    const c: api.MutationCall = .{ .extensions = .{ .disable = .{
+        .computer = idOf(api.ComputerId, computer),
+        .id = textOf(api.ExtensionId, id) orelse return refused(.invalid_input),
+    } } };
+    return mutate(h, out, &c);
+}
+
+/// Removes an imported extension that no computer has enabled.
+pub export fn ravine_extensions_remove(h: RavineClient, id: RavineStr, out: ?*RavineAccepted) RavineStatus {
+    clearAccepted(out);
+    const c: api.MutationCall = .{ .extensions = .{ .remove = .{ .id = textOf(api.ExtensionId, id) orelse return refused(.invalid_input) } } };
+    return mutate(h, out, &c);
 }
 
 // ---------------------------------------------------------------------------------------------

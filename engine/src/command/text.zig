@@ -265,6 +265,11 @@ pub fn Table(comptime Row: type) type {
 pub fn writeAccepted(w: *Writer, a: *const api.Accepted) Error!void {
     switch (a.*) {
         .unchanged => try w.writeAll("Nothing was started: it already is so.\n"),
+        .extension_removed => |*x| {
+            try w.writeAll("Removed extension ");
+            try writeEscaped(w, x.id.slice());
+            try w.writeAll(": Ravine no longer keeps it.\n");
+        },
         .op => |op| try w.print("Started operation {d}. ravine engine follow shows when it ends.\n", .{@backingInt(op)}),
         .computer => |x| try w.print("Started operation {d}: computer {d} is being made.\n", .{ @backingInt(x.op), @backingInt(x.computer) }),
         .secret => |*x| {

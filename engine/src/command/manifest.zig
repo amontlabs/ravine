@@ -87,7 +87,7 @@ fn isStructOrUnion(comptime T: type) bool {
 /// Whether `T` has a definition of its own in the manifest's `$defs`, which every other schema
 /// that holds it names: a struct or a union of the protocol, but a text or a list.
 fn isNamed(comptime T: type) bool {
-    if (T == api.HistoryId or T == []const u8 or T == table.RecordLine or T == table.OpinionLine) return false;
+    if (T == api.HistoryId or T == []const u8 or T == table.RecordLine or T == table.OpinionLine or T == table.ExtensionsLine) return false;
     return isStructOrUnion(T) and !isText(T) and !isList(T);
 }
 
@@ -163,6 +163,7 @@ const named_types = blk: {
 
 /// The name a type has in the manifest's `$defs`: its own name; a line's has `line.` before it.
 fn defName(comptime T: type) []const u8 {
+    @setEvalBranchQuota(100_000);
     const full = @typeName(T);
     const at = std.mem.lastIndexOfScalar(u8, full, '.') orelse return full;
     return full[at + 1 ..];
@@ -347,7 +348,7 @@ fn writeDefs(jw: *Stringify) Error!void {
     }
     inline for (line_types) |T| {
         try jw.objectField("line." ++ comptime defName(T));
-        if (T == table.RecordLine) try writeRecordLineSchema(jw) else if (T == table.OpinionLine) try writeOpinionLineSchema(jw) else try writeTypeSchema(jw, T, true);
+        if (T == table.RecordLine) try writeRecordLineSchema(jw) else if (T == table.OpinionLine) try writeOpinionLineSchema(jw) else if (T == table.ExtensionsLine) try writeExtensionsLineSchema(jw) else try writeTypeSchema(jw, T, true);
     }
     try jw.endObject();
 }
@@ -358,6 +359,33 @@ fn writeVersion(jw: *Stringify, version_of: u16) Error!void {
     try jw.beginObject();
     try jw.objectField("const");
     try jw.write(version_of);
+    try jw.endObject();
+}
+
+/// The schema of a line of `extensions list` or `extensions inspect`: the engine's own object,
+/// with `v` first.
+fn writeExtensionsLineSchema(jw: *Stringify) Error!void {
+    try jw.beginObject();
+    try jw.objectField("type");
+    try jw.write("object");
+    try jw.objectField("description");
+    try jw.write("An extension as the engine describes it: of extensions list, one per extension, with its id, origin (shipped, imported, or missing when the engine holds rows of an extension it no longer keeps), name, about, digest, grants and installations, each a computer with the digest installed and whether it is enabled; of extensions inspect, its id, origin, digest, manifest, grants, grants_text (the lines extensions inspect prints), files and, with --computer, the plan: what an install or an enable would add there.");
+    try jw.objectField("properties");
+    try jw.beginObject();
+    try writeVersion(jw, json.form_version);
+    inline for (.{ .{ "id", "string" }, .{ "origin", "string" }, .{ "digest", "string" } }) |f| {
+        try jw.objectField(f[0]);
+        try jw.beginObject();
+        try jw.objectField("type");
+        try jw.write(f[1]);
+        try jw.endObject();
+    }
+    try jw.endObject();
+    try jw.objectField("required");
+    try jw.beginArray();
+    try jw.write("v");
+    try jw.write("id");
+    try jw.endArray();
     try jw.endObject();
 }
 
@@ -682,6 +710,8 @@ fn writeErrors(jw: *Stringify) Error!void {
             null
         else if (std.mem.eql(u8, name, "usage"))
             failure.Failure{ .usage = .{ .scope = .{}, .problem = .no_group } }
+        else if (std.mem.eql(u8, name, "manifest_refused"))
+            failure.Failure{ .manifest_refused = .{ .code = .manifest_refused, .reason = .{}, .field = .{} } }
         else
             @unionInit(failure.Failure, name, {});
         if (f) |known| {

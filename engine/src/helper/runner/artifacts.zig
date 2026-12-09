@@ -355,10 +355,10 @@ pub fn orphanCount(items: []const Artifact) usize {
     return count;
 }
 
-/// What the engine itself keeps at the top of the data directory (`src/loop/datadir.zig`): not
-/// the helper's, so `verifyDataDir` passes over it. An entry ending in `/` is a directory taken
-/// whole.
-pub const engine_owned = [_][]const u8{ "LAYOUT", "engine/", "record/", "run/engine.sock" };
+/// What the engine itself keeps at the top of the data directory (`src/loop/datadir.zig`, and the
+/// imported extensions' store of `src/loop/server.zig`): not the helper's, so `verifyDataDir`
+/// passes over it. An entry ending in `/` is a directory taken whole.
+pub const engine_owned = [_][]const u8{ "LAYOUT", "engine/", "record/", "run/engine.sock", "extensions/" };
 
 pub const VerifyError = error{
     /// A file, directory or socket no registry pattern names, or one whose kind is not the one

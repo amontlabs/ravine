@@ -337,7 +337,7 @@ pub const Gen = struct {
                 .restore => |a| a.computer,
                 .create, .fork => null,
             },
-            .network, .secrets, .links, .ports => null,
+            .network, .secrets, .links, .ports, .extensions => null,
         };
     }
 
@@ -535,9 +535,10 @@ fn arbitraryText(comptime T: type, r: std.Random) T {
         .rule_path => text(T, path_pool[r.uintLessThan(usize, path_pool.len)]),
         .rule_reason => text(T, if (r.boolean()) "" else "not this one"),
         .tool_kind => text(T, tool_pool[r.uintLessThan(usize, tool_pool.len)]),
-        // Only an extension's install names one: a rule a caller adds names none.
-        .extension_id => text(T, ""),
+        // The extensions the simulated engine holds (`world.sim_extensions`).
+        .extension_id => numbered(T, "ext-", r.uintLessThan(u32, 3)),
         .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk => text(T, "x"),
+        .manifest, .manifest_reason, .manifest_field => text(T, "x"),
     };
 }
 
@@ -567,6 +568,27 @@ pub fn arbitrary(comptime T: type, r: std.Random) T {
         },
         // A request's fingerprint from a small pool, so the same request is held again.
         [32]u8 => return @splat(r.uintLessThan(u8, 3)),
+        // A rule you add names no extension, and one that matches tools names no method or
+        // path; most rules match requests.
+        api.Rule => {
+            var rule: api.Rule = .{
+                .id = arbitraryText(api.RuleId, r),
+                .action = r.enumValue(api.RuleAction),
+                .host = arbitraryText(api.Host, r),
+                .method = arbitraryText(api.RuleMethod, r),
+                .path = arbitraryText(api.RulePath, r),
+                .reason = arbitraryText(api.RuleReason, r),
+                .tool = if (r.uintLessThan(u8, 4) == 0) arbitrary(api.ToolMatch, r) else .none,
+            };
+            switch (rule.tool) {
+                .none => {},
+                .any, .equals, .versioned_prefix => {
+                    rule.method = .{};
+                    rule.path = .{};
+                },
+            }
+            return rule;
+        },
         else => {},
     }
     switch (@typeInfo(T)) {
@@ -667,6 +689,12 @@ test "the generator makes every kind of action, every call, every read the core 
                     .checkpoints => |x| .{ .checkpoints = x },
                     .links => |x| .{ .links = x },
                     .ports => |x| .{ .ports = x },
+                    .extensions => |*x| .{ .extensions = switch (x.*) {
+                        .install => |*a| .{ .install = .{ .computer = a.computer, .id = a.id, .digest = a.shown_digest, .total = 0 } },
+                        .disable => |a| .{ .disable = a },
+                        .enable => |*a| .{ .enable = .{ .computer = a.computer, .id = a.id, .digest = a.shown_digest, .total = 0 } },
+                        .remove => |a| .{ .remove = a },
+                    } },
                 };
                 var buf: [8192]u8 = undefined;
                 const request: api.SealedRequest = .{ .history = ids.make(ids.HistoryId, 1), .call = sealed };
@@ -683,7 +711,7 @@ test "the generator makes every kind of action, every call, every read the core 
                                 .fork => |*a| ids.raw(a.checkpoint),
                                 .create => return err,
                             },
-                            .computers, .network, .secrets, .links, .ports => return err,
+                            .computers, .network, .secrets, .links, .ports, .extensions => return err,
                         };
                         if (named != 0) return err;
                         checkpoints_zero += 1;
@@ -698,6 +726,7 @@ test "the generator makes every kind of action, every call, every read the core 
                     .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => {},
                     .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => {},
                     .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
+                    .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => {},
                 }
             },
             .observe => |*o| observations.getPtr(std.meta.activeTag(o.observation)).* += 1,

@@ -56,7 +56,7 @@ const modules = [_]Mod{
     // the shipped reading maps with the decoders and fold the record into the shipped panels. The
     // helper's adapters read the model hosts from it; it never touches the core's limits.
     .{ .name = "extensions", .root = "src/extensions/extensions.zig", .imports = &.{ "decoders", "panels" }, .tiny = false, .step = "test-extensions", .about = "Data-only extensions: every shipped manifest and its reading maps and panels, imports that change nothing, refusals, limits, the manifest parity corpus and the manifest's fuzz target" },
-    .{ .name = "loop", .root = "src/loop/server.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts" }, .step = "test-loop", .about = "The engine's loop: its server, the store, the record and its server, the vault, and its reads" },
+    .{ .name = "loop", .root = "src/loop/server.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts", "extensions" }, .step = "test-loop", .about = "The engine's loop: its server, the store, the record and its server, the vault, and its reads" },
     .{ .name = "client", .root = "src/client/client.zig", .imports = &.{ "engine", "io" } },
     .{ .name = "ravine_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client", "extensions" } },
     .{ .name = "main_engine", .root = "src/main_engine.zig", .imports = &.{ "io", "loop", "drivers" } },

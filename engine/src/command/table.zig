@@ -64,6 +64,13 @@ pub const Action = enum {
     receipts_list,
     receipts_get,
     receipts_export,
+    extensions_list,
+    extensions_inspect,
+    extensions_import,
+    extensions_install,
+    extensions_disable,
+    extensions_enable,
+    extensions_remove,
 };
 
 /// The kinds of id the engine hands out, which an argument can name.
@@ -654,7 +661,66 @@ pub const specs = [_]Spec{
         .shape = .export_text,
         .refusals = &.{ .unknown_computer, .unknown_checkpoint, .unknown_receipt, .invalid_input, .not_allowed, .write_failed },
     },
+    // extensions
+    .{
+        .action = .extensions_list,
+        .kind = "read",
+        .about = "Lists the extensions the engine holds, those Ravine ships and those you imported, each with the computers it is installed on, enabled or disabled.",
+        .shape = .rows,
+        .empty = "No extension.",
+    },
+    .{
+        .action = .extensions_inspect,
+        .kind = "read",
+        .about = "Prints what an extension grants: every host it allows and reads, its secret templates, rules, decoders and panels, and its digest, which an install or an enable confirms. With --computer, also what installing or enabling it there would add.",
+        .params = &.{ extension_id, flag("computer", .{ .id = .computer }, "The computer an install or an enable would change.") },
+        .shape = .one,
+        .refusals = &.{ .unknown_extension, .unknown_computer },
+    },
+    .{
+        .action = .extensions_import,
+        .kind = "read",
+        .about = "Imports an extension's manifest: Ravine keeps it, and changes no computer until you install it. Prints its id and digest.",
+        .params = &.{textArg("manifest", api.Path.capacity, .any, "The manifest's path, or - to read it from standard input.")},
+        .shape = .one,
+        .refusals = &.{ .manifest_refused, .already_imported, .shipped_with_ravine, .table_full, .write_failed },
+    },
+    .{
+        .action = .extensions_install,
+        .kind = "granting",
+        .about = "Installs an extension on a computer: every host it allows and reads that the computer lacks, and every rule it brings, at once. Without --digest it prints the grants and their digest and changes nothing: run it again with --digest to confirm them.",
+        .params = &.{ computer, extension_id, digest_flag },
+        .shape = .accepted,
+        .refusals = &.{ .unknown_extension, .changed_since_shown, .unknown_computer, .extension_installed, .rule_id_taken, .operation_under_way, .table_full },
+    },
+    .{
+        .action = .extensions_disable,
+        .kind = "protective",
+        .about = "Disables an extension on a computer: its rules are taken out, its hosts stay. Enable it again to put its rules back.",
+        .params = &.{ computer, extension_id },
+        .shape = .accepted,
+        .refusals = &.{ .unknown_computer, .extension_not_installed, .operation_under_way },
+    },
+    .{
+        .action = .extensions_enable,
+        .kind = "granting",
+        .about = "Enables an extension installed and disabled on a computer: what it brings that the computer lacks is added again. Without --digest it prints the grants and their digest and changes nothing: run it again with --digest to confirm them.",
+        .params = &.{ computer, extension_id, digest_flag },
+        .shape = .accepted,
+        .refusals = &.{ .unknown_extension, .changed_since_shown, .unknown_computer, .extension_not_installed, .extension_enabled, .rule_id_taken, .operation_under_way, .table_full },
+    },
+    .{
+        .action = .extensions_remove,
+        .kind = "protective",
+        .about = "Removes an extension you imported: Ravine no longer keeps it. One enabled on a computer is disabled first.",
+        .params = &.{extension_id},
+        .shape = .accepted,
+        .refusals = &.{ .unknown_extension, .shipped_with_ravine, .extension_enabled, .write_failed },
+    },
 };
+
+const extension_id = textArg("id", api.ExtensionId.capacity, .any, "The extension's id, such as anthropic.");
+const digest_flag = flag("digest", .{ .text = 64 }, "The digest the grants showed, 64 hex digits: what is installed is what was shown.");
 
 /// The flags every command takes.
 pub const global_params = [_]Param{
@@ -704,6 +770,7 @@ pub fn groupAbout(group: api.Group) []const u8 {
         .ports => "A computer's ports, opened on your Mac.",
         .record => "A computer's record, or the engine's own: the facts Ravine saw and the reports programs inside told it, as JSON lines.",
         .receipts => "What happened in a computer between two checkpoints, across forks, and its export.",
+        .extensions => "Extensions: import one, see what it grants, install it on a computer, disable and enable it there, and remove it.",
     };
 }
 
@@ -731,6 +798,9 @@ pub fn Line(comptime action: Action) type {
         .receipts_list => api.ReceiptSummary,
         .receipts_get => api.Receipt,
         .receipts_export => ExportLine,
+        .extensions_list, .extensions_inspect => ExtensionsLine,
+        .extensions_import => api.ExtensionImported,
+        .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => api.Accepted,
         .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => api.Accepted,
         .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host => api.Accepted,
         .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => api.Accepted,
@@ -751,6 +821,12 @@ pub const FollowLine = union(enum) {
 /// The line of `engine stop --json`.
 pub const EngineStopLine = struct {
     stopping: bool,
+};
+
+/// A line of `extensions list --json`, one per extension, or of `extensions inspect --json`: the
+/// engine's own JSON object, with `v` first.
+pub const ExtensionsLine = struct {
+    json: []const u8,
 };
 
 /// A line of `receipts export --json`: the export's text, or where the engine wrote it.

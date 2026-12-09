@@ -23,8 +23,9 @@ pub const Sealed = union(enum) {
 };
 
 /// Seals a request's body with `seal_key`: a `secrets.add` carries its value's digest in place of
-/// its value. One whose name or hosts hold its own value is refused: they enter the state and the
-/// log as they are. `body_buf` holds the sealed body, and `scratch` is wiped.
+/// its value, and an extension's install or enable the number of parts staged for it. One whose
+/// name or hosts hold its own value is refused: they enter the state and the log as they are.
+/// `body_buf` holds the sealed body, and `scratch` is wiped.
 pub fn seal(
     seal_key: *const [32]u8,
     origin: api.CallerOrigin,
@@ -32,8 +33,9 @@ pub fn seal(
     body: []const u8,
     body_buf: []u8,
     scratch: *api.Request,
+    staged: u16,
 ) Sealed {
-    const sealed = api.seal(seal_key, header, body, body_buf, scratch) catch |err| switch (err) {
+    const sealed = api.seal(seal_key, header, body, body_buf, scratch, staged) catch |err| switch (err) {
         error.BodyTooLarge, error.BodySizeMismatch, error.CrcMismatch => return .{ .refused = .invalid_input },
         error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return .{ .refused = .invalid_input },
         error.NoSpace => return .{ .refused = .invalid_input },
@@ -67,7 +69,7 @@ fn guardSecrets(sealed: api.Sealed) ?api.ErrorCode {
             },
             .attach, .detach, .delete => {},
         },
-        .computers, .network, .checkpoints, .links, .ports => {},
+        .computers, .network, .checkpoints, .links, .ports, .extensions => {},
     }
     return null;
 }
@@ -110,7 +112,7 @@ pub fn refused(state: *const core.State, vault: *const Vault, in: *const input.I
 pub fn isFreshRequest(state: *const core.State, in: *const input.Input) bool {
     const r = switch (in.body) {
         .request => |*req| req,
-        .register, .driver, .clock, .observation => return false,
+        .register, .driver, .clock, .observation, .extension_part => return false,
     };
     const idx = for (state.sessions.constSlice(), 0..) |*s, i| {
         if (s.id == r.session) break i;
@@ -133,7 +135,7 @@ fn callHoldsSecret(vault: *const Vault, call: *const api.SealedCall) bool {
         .network => |*n| switch (n.*) {
             .allow_host, .revoke_host, .read_host, .unread_host => |*h| textHolds(vault, &h.host),
             .add_rule => |*a| textHolds(vault, &a.rule.id) or textHolds(vault, &a.rule.host) or textHolds(vault, &a.rule.method) or
-                textHolds(vault, &a.rule.path) or textHolds(vault, &a.rule.reason),
+                textHolds(vault, &a.rule.path) or textHolds(vault, &a.rule.reason) or toolHolds(vault, &a.rule.tool),
             .remove_rule => |*r| textHolds(vault, &r.id),
             .set_mode, .ask_unlisted, .answer_ask, .dismiss_ask => false,
         },
@@ -153,6 +155,29 @@ fn callHoldsSecret(vault: *const Vault, call: *const api.SealedCall) bool {
         .ports => |pc| switch (pc) {
             .open, .close => false,
         },
+        // What an extension brings is checked by the engine as it stages it (`partHoldsSecret`).
+        .extensions => |*e| switch (e.*) {
+            .install, .enable => |*x| textHolds(vault, &x.id),
+            .disable => |*x| textHolds(vault, &x.id),
+            .remove => |*x| textHolds(vault, &x.id),
+        },
+    };
+}
+
+/// Whether text a part of an extension's install or enable brings into the state holds a value
+/// the vault holds: such a part is never staged, and the install is refused.
+pub fn partHoldsSecret(vault: *const Vault, item: *const input.ExtensionItem) bool {
+    return switch (item.*) {
+        .host, .read_host => |*h| textHolds(vault, h),
+        .rule => |*r| textHolds(vault, &r.id) or textHolds(vault, &r.host) or textHolds(vault, &r.reason) or
+            toolHolds(vault, &r.tool) or textHolds(vault, &r.extension),
+    };
+}
+
+fn toolHolds(vault: *const Vault, tool: *const api.ToolMatch) bool {
+    return switch (tool.*) {
+        .none, .any => false,
+        .equals, .versioned_prefix => |*kind| textHolds(vault, kind),
     };
 }
 
@@ -235,6 +260,8 @@ fn fromOutside(comptime kind: api.TextKind) bool {
         // A value never enters the state; the others are the engine's own words, or never in the
         // state.
         .secret_value, .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk => false,
+        // A manifest, and why one was refused, are never in the state.
+        .manifest, .manifest_reason, .manifest_field => false,
     };
 }
 
@@ -284,7 +311,7 @@ pub fn dropWhileGated(raw: *input.Raw) bool {
             },
             .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening => return false,
         },
-        .frame, .driver, .clock => return false,
+        .frame, .driver, .clock, .extension_part => return false,
     }
 }
 
@@ -311,7 +338,7 @@ pub fn redactObservation(gpa: std.mem.Allocator, vault: *const Vault, raw: *inpu
             },
             .port_finished, .computer_exited, .yes_spent, .hold_ended, .helper_listening => {},
         },
-        .frame, .driver, .clock => {},
+        .frame, .driver, .clock, .extension_part => {},
     }
     return .keep;
 }
@@ -425,6 +452,7 @@ pub fn followAndRecord(
             .secret_host, .secret_attached, .secret_detached, .link_requested => {},
             .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
             .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
+            .extension_row, .extension_row_removed => {},
         }
     }
     recording.record(state, range, wall_ns) catch |err| switch (err) {
@@ -453,7 +481,7 @@ pub fn keepRepeatedValue(state: *const core.State, vault: *Vault, reply: api.Rep
                     error.Full, error.TooLong => return error.WriteFailed,
                 };
             },
-            .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed => {},
+            .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed => {},
         },
         .refused => {},
     }
@@ -580,7 +608,7 @@ test "B20d: guardSecrets rejects values boundary swap and match refuse" {
         };
         var sealed_buf: [api.body_size_max]u8 = undefined;
         var scratch: api.Request = undefined;
-        switch (seal(&seal_key, .host, hdr, body, &sealed_buf, &scratch)) {
+        switch (seal(&seal_key, .host, hdr, body, &sealed_buf, &scratch, 0)) {
             .refused => |code| try testing.expectEqual(api.ErrorCode.invalid_input, code),
             .ok => {
                 std.debug.print("accepted bad secret value: {s}\n", .{v});

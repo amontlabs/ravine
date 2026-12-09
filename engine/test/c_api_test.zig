@@ -2167,7 +2167,9 @@ const exported = [_][]const u8{
     "ravine_record_opinions",     "ravine_receipts_list",           "ravine_receipts_get",            "ravine_receipts_get_between",
     "ravine_receipts_export",     "ravine_receipts_export_between", "ravine_extension_manifest_read", "ravine_network_add_rule",
     "ravine_network_remove_rule", "ravine_network_ask_unlisted",    "ravine_network_list_rules",      "ravine_network_list_asks",
-    "ravine_network_answer_ask",  "ravine_network_dismiss_ask",     "ravine_network_add_tool_rule",
+    "ravine_network_answer_ask",  "ravine_network_dismiss_ask",     "ravine_network_add_tool_rule",   "ravine_extensions_list",
+    "ravine_extensions_inspect",  "ravine_extensions_import",       "ravine_extensions_install",      "ravine_extensions_enable",
+    "ravine_extensions_disable",  "ravine_extensions_remove",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2192,7 +2194,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 59), exported.len);
+    try testing.expectEqual(@as(usize, 66), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -2931,6 +2933,68 @@ fn everyFunction() !void {
         try expectHolds(lists, "\"read\":[]");
     }
 
+    // extensions: imported, refused, inspected, installed, disabled, enabled and removed.
+    {
+        const imported = try takeText(lib("ravine_extensions_import")(a, str(test_manifest), &out), &out);
+        defer gpa.free(imported);
+        try expectHolds(imported, "\"id\":\"acme\"");
+        try expectCode(@backingInt(api.ErrorCode.already_imported), lib("ravine_extensions_import")(a, str(test_manifest), &out));
+        {
+            // A refused manifest says why and where.
+            var st = lib("ravine_extensions_import")(a, str(bad_host_manifest), &out);
+            defer _ = lib("ravine_buf_free")(&st.message);
+            try testing.expectEqual(@as(i32, @backingInt(api.ErrorCode.manifest_refused)), st.code);
+            try expectHolds(bufText(&st.message), "\"error\":\"badHost\",\"field\":\"presets.hosts[0]\"");
+        }
+        try expectCode(@backingInt(api.ErrorCode.shipped_with_ravine), lib("ravine_extensions_remove")(a, str("anthropic"), &acc));
+        try expectCode(@backingInt(api.ErrorCode.unknown_extension), lib("ravine_extensions_remove")(a, str("nobody"), &acc));
+        const listed = try takeText(lib("ravine_extensions_list")(a, &out), &out);
+        defer gpa.free(listed);
+        try expectHolds(listed, "\"id\":\"acme\",\"origin\":\"imported\"");
+        try expectHolds(listed, "\"id\":\"anthropic\",\"origin\":\"shipped\"");
+        const inspected = try takeText(lib("ravine_extensions_inspect")(a, str("acme"), main, &out), &out);
+        defer gpa.free(inspected);
+        try expectHolds(inspected, "\"hosts_to_allow\":[\"api.acme.dev\"]");
+        try expectHolds(inspected, "\"grants_text\":\"Acme API (acme): data only, makes no computer\\n");
+        const digest_at = std.mem.indexOf(u8, inspected, "\"digest\":\"") orelse return error.TestUnexpectedResult;
+        const digest = inspected[digest_at + "\"digest\":\"".len ..][0..64];
+        try expectCode(@backingInt(api.ErrorCode.changed_since_shown), lib("ravine_extensions_install")(a, main, str("acme"), str("0000000000000000000000000000000000000000000000000000000000000000"), &acc));
+        try expectOk(lib("ravine_extensions_install")(a, main, str("acme"), str(digest), &acc));
+        try testing.expect(acc.op != 0);
+        try support.waitIdle(data);
+        try expectCode(@backingInt(api.ErrorCode.extension_installed), lib("ravine_extensions_install")(a, main, str("acme"), str(digest), &acc));
+        {
+            const rules = try takeText(lib("ravine_network_list_rules")(a, main, &out), &out);
+            defer gpa.free(rules);
+            try expectHolds(rules, "hold-acme-delete");
+        }
+        try expectCode(@backingInt(api.ErrorCode.extension_enabled), lib("ravine_extensions_remove")(a, str("acme"), &acc));
+        try expectOk(lib("ravine_extensions_disable")(a, main, str("acme"), &acc));
+        try support.waitIdle(data);
+        {
+            const rules = try takeText(lib("ravine_network_list_rules")(a, main, &out), &out);
+            defer gpa.free(rules);
+            try testing.expect(std.mem.indexOf(u8, rules, "acme") == null);
+            // Its hosts stay.
+            const hosts = try takeText(lib("ravine_network_list_hosts")(a, main, &out), &out);
+            defer gpa.free(hosts);
+            try expectHolds(hosts, "api.acme.dev");
+        }
+        try expectOk(lib("ravine_extensions_enable")(a, main, str("acme"), str(digest), &acc));
+        try support.waitIdle(data);
+        {
+            const rules = try takeText(lib("ravine_network_list_rules")(a, main, &out), &out);
+            defer gpa.free(rules);
+            try expectHolds(rules, "allow-acme-search");
+        }
+        try expectOk(lib("ravine_extensions_disable")(a, main, str("acme"), &acc));
+        try support.waitIdle(data);
+        try expectOk(lib("ravine_extensions_remove")(a, str("acme"), &acc));
+        const after = try takeText(lib("ravine_extensions_list")(a, &out), &out);
+        defer gpa.free(after);
+        try testing.expect(std.mem.indexOf(u8, after, "\"acme\"") == null);
+    }
+
     {
         // Reaches no engine: answered as the engine reads the manifest, whatever runs.
         const shipped = ravine.extensions.registry.shipped[0].bytes;
@@ -2956,6 +3020,24 @@ fn everyFunction() !void {
     engine_stopped = true;
     try r.stop(gpa);
 }
+
+/// An extension of someone else's: a host it allows and reads, a rule that holds the deletes it
+/// runs, and one that allows the rest of its tools.
+const test_manifest =
+    \\{"v":1,"kind":"declarative","id":"acme","name":"Acme API",
+    \\ "presets":{"hosts":["api.acme.dev"],"read":["api.acme.dev"],"secrets":[]},
+    \\ "rules":[
+    \\  {"id":"hold-acme-delete","when":{"host":"api.acme.dev","fact":"tool_declared","kind":{"versioned_prefix":"delete_"}},"action":"hold","ask":"Allow a delete call?"},
+    \\  {"id":"allow-acme-search","when":{"host":"api.acme.dev","fact":"tool_declared"},"action":"allow"}],
+    \\ "decoders":[],"panels":[],"tools":[]}
+;
+
+/// The same, with a host that is no public name.
+const bad_host_manifest =
+    \\{"v":1,"kind":"declarative","id":"acme-bad","name":"Acme API",
+    \\ "presets":{"hosts":["localhost"],"read":[],"secrets":[]},
+    \\ "rules":[],"decoders":[],"panels":[],"tools":[]}
+;
 
 /// A snapshot or a follow on its own thread: the first call of a handle, which makes its
 /// follower.

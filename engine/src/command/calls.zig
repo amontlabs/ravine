@@ -120,6 +120,11 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .record_opinions => recordOpinions(s, p),
         .receipts_get => receiptsGet(s, p),
         .receipts_export => receiptsExport(s, p),
+        .extensions_list => extensionsList(s),
+        .extensions_inspect => extensionsInspect(s, p),
+        .extensions_import => extensionsImport(s, p),
+        .extensions_install => extensionsActivate(s, p, .install),
+        .extensions_enable => extensionsActivate(s, p, .enable),
         inline .engine_status,
         .computers_setup,
         .computers_list,
@@ -156,6 +161,8 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .record_head,
         .record_verify,
         .receipts_list,
+        .extensions_disable,
+        .extensions_remove,
         => |action| derived(s, action, p),
     };
 }
@@ -433,6 +440,270 @@ fn mutate(s: *Session, comptime action: Action, c: *const api.MutationCall) RunE
         },
     }
     return null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extensions
+// ---------------------------------------------------------------------------------------------
+
+/// The JSON text the engine answers a read of the extensions with, put together from its
+/// parts; the caller frees it.
+const ExtensionsText = union(enum) { text: []u8, refused: api.ErrorCode };
+
+fn extensionsText(s: *Session, c: *const api.ReadCall) RunError!ExtensionsText {
+    const got = try (try s.reads()).read(c);
+    switch (got) {
+        .bytes => |bytes| return .{ .text = bytes },
+        .reply => |r| {
+            defer s.world.gpa.destroy(r);
+            return switch (api.tagOf(api.ReadReply, r)) {
+                .refused => .{ .refused = api.caseOf(api.ReadReply, "refused", r).* },
+                .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => error.ProtocolViolation,
+                .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => error.ProtocolViolation,
+                .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
+                .extensions_list, .extensions_inspect, .extensions_import => error.ProtocolViolation,
+            };
+        },
+    }
+}
+
+/// The engine's JSON text, read: text that does not read is no answer the engine gives.
+fn parseExtensions(gpa: std.mem.Allocator, got: []const u8) RunError!std.json.Parsed(std.json.Value) {
+    return std.json.parseFromSlice(std.json.Value, gpa, got, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Overflow, error.InvalidCharacter, error.UnexpectedToken, error.InvalidNumber, error.InvalidEnumTag => return error.ProtocolViolation,
+        error.DuplicateField, error.UnknownField, error.MissingField, error.LengthMismatch, error.SyntaxError => return error.ProtocolViolation,
+        error.UnexpectedEndOfInput, error.BufferUnderrun, error.ValueTooLong => return error.ProtocolViolation,
+    };
+}
+
+/// Prints one JSON object of the engine's as a line, `v` first.
+fn extensionsLine(w: *Writer, value: *const std.json.Value) Writer.Error!void {
+    var jw: std.json.Stringify = .{ .writer = w };
+    try jw.beginObject();
+    try jw.objectField("v");
+    try jw.write(io.json.form_version);
+    switch (value.*) {
+        .object => |*o| {
+            var it = o.iterator();
+            while (it.next()) |entry| {
+                try jw.objectField(entry.key_ptr.*);
+                try jw.write(entry.value_ptr.*);
+            }
+        },
+        .null, .bool, .integer, .float, .number_string, .string, .array => {},
+    }
+    try jw.endObject();
+    try w.writeAll("\n");
+}
+
+/// A field of a JSON object of the engine's, or null.
+fn jsonField(value: *const std.json.Value, name: []const u8) ?*const std.json.Value {
+    return switch (value.*) {
+        .object => |*o| o.getPtr(name),
+        .null, .bool, .integer, .float, .number_string, .string, .array => null,
+    };
+}
+
+fn stringOf(value: ?*const std.json.Value) []const u8 {
+    const v = value orelse return "";
+    return switch (v.*) {
+        .string => |t| t,
+        .null, .bool, .integer, .float, .number_string, .object, .array => "",
+    };
+}
+
+fn itemsOf(value: ?*const std.json.Value) []const std.json.Value {
+    const v = value orelse return &.{};
+    return switch (v.*) {
+        .array => |a| a.items,
+        .null, .bool, .integer, .float, .number_string, .string, .object => &.{},
+    };
+}
+
+/// `extensions list`: every extension the engine holds, one line each.
+fn extensionsList(s: *Session) RunError!?Failure {
+    const got = switch (try extensionsText(s, &.{ .extensions = .list })) {
+        .text => |t| t,
+        .refused => |code| return .{ .refused = code },
+    };
+    defer s.world.gpa.free(got);
+    const parsed = try parseExtensions(s.world.gpa, got);
+    defer parsed.deinit();
+    const out = s.world.out;
+    const all = itemsOf(jsonField(&parsed.value, "extensions"));
+    for (all) |*ext| {
+        if (s.json) {
+            try extensionsLine(out, ext);
+            continue;
+        }
+        try out.print("{s}  {s}  {s}", .{ stringOf(jsonField(ext, "id")), stringOf(jsonField(ext, "origin")), stringOf(jsonField(ext, "name")) });
+        const rows = itemsOf(jsonField(ext, "installations"));
+        if (rows.len == 0) try out.writeAll("  installed nowhere");
+        for (rows, 0..) |*row, i| {
+            const computer = switch ((jsonField(row, "computer") orelse continue).*) {
+                .integer => |n| n,
+                .null, .bool, .float, .number_string, .string, .object, .array => continue,
+            };
+            const enabled = switch ((jsonField(row, "enabled") orelse continue).*) {
+                .bool => |b| b,
+                .null, .integer, .float, .number_string, .string, .object, .array => continue,
+            };
+            try out.print("{s}computer {d} {s}", .{ if (i == 0) "  on " else ", ", computer, if (enabled) "enabled" else "disabled" });
+        }
+        try out.writeAll("\n");
+    }
+    if (!s.json and all.len == 0) try out.print("{s}\n", .{table.specOf(.extensions_list).empty});
+    // Imports the engine could not read at its start are not listed: it says why.
+    if (jsonField(jsonField(&parsed.value, "store") orelse &parsed.value, "refused")) |why| switch (why.*) {
+        .string => |t| if (!s.json) try s.world.err.print("ravine: the engine could not read the extensions you imported: {s}. Only those Ravine ships are listed.\n", .{t}),
+        .null, .bool, .integer, .float, .number_string, .object, .array => {},
+    };
+    return null;
+}
+
+/// `extensions inspect`: what an extension grants, and with a computer what installing or
+/// enabling it there would add.
+fn extensionsInspect(s: *Session, p: *const Parsed) RunError!?Failure {
+    const action: Action = .extensions_inspect;
+    const id = api.ExtensionId.init(p.text(action, "id")) catch |err| switch (err) {
+        error.TooLong => return notTaken(action, .invalid_input),
+    };
+    const computer: ?api.ComputerId = if (p.optNumber(action, "computer")) |n| @fromBackingInt(n) else null;
+    return showExtension(s, id, computer);
+}
+
+fn showExtension(s: *Session, id: api.ExtensionId, computer: ?api.ComputerId) RunError!?Failure {
+    const got = switch (try extensionsText(s, &.{ .extensions = .{ .inspect = .{ .id = id, .computer = computer } } })) {
+        .text => |t| t,
+        .refused => |code| return .{ .refused = code },
+    };
+    defer s.world.gpa.free(got);
+    const parsed = try parseExtensions(s.world.gpa, got);
+    defer parsed.deinit();
+    const out = s.world.out;
+    if (s.json) {
+        try extensionsLine(out, &parsed.value);
+        return null;
+    }
+    // The grants, line for line as the engine renders them.
+    try out.writeAll(stringOf(jsonField(&parsed.value, "grants_text")));
+    try out.writeAll("Files:");
+    for (itemsOf(jsonField(&parsed.value, "files"))) |*f| try out.print(" {s}", .{stringOf(jsonField(f, "name"))});
+    try out.writeAll("\n");
+    const plan = jsonField(&parsed.value, "plan") orelse return null;
+    switch (plan.*) {
+        .object => {},
+        .null, .bool, .integer, .float, .number_string, .string, .array => return null,
+    }
+    const id_of = switch ((jsonField(plan, "computer") orelse return error.ProtocolViolation).*) {
+        .integer => |n| n,
+        .null, .bool, .float, .number_string, .string, .object, .array => return error.ProtocolViolation,
+    };
+    try out.print("On computer {d}:", .{id_of});
+    inline for (.{ .{ "hosts_to_allow", "allows" }, .{ "hosts_to_read", "reads" } }) |list| {
+        const hosts = itemsOf(jsonField(plan, list[0]));
+        try out.print(" {s}", .{list[1]});
+        if (hosts.len == 0) try out.writeAll(" nothing more");
+        for (hosts, 0..) |*h, i| try out.print("{s}{s}", .{ if (i == 0) " " else ", ", stringOf(h) });
+        try out.writeAll(";");
+    }
+    const rules = itemsOf(jsonField(plan, "rules_to_add"));
+    try out.writeAll(" adds");
+    if (rules.len == 0) try out.writeAll(" no rule");
+    for (rules, 0..) |*r, i| try out.print("{s}{s}", .{ if (i == 0) " " else ", ", stringOf(jsonField(r, "id")) });
+    try out.writeAll(".\n");
+    return null;
+}
+
+/// The most bytes of a manifest read: one more than the engine takes, to tell one too large.
+const manifest_read_max = @as(usize, api.ManifestBytes.capacity) + 1;
+
+/// `extensions import`: the manifest at a path, or on standard input, imported.
+fn extensionsImport(s: *Session, p: *const Parsed) RunError!?Failure {
+    const action: Action = .extensions_import;
+    const given = p.text(action, "manifest");
+    const gpa = s.world.gpa;
+    const bytes = if (std.mem.eql(u8, given, "-")) blk: {
+        const buf = try gpa.alloc(u8, manifest_read_max);
+        errdefer gpa.free(buf);
+        const n = sys.readFull(s.world.stdin, buf) catch |err| switch (err) {
+            error.ReadFailed => return .manifest_unreadable,
+        };
+        break :blk try gpa.realloc(buf, n);
+    } else blk: {
+        var path_buf: sys.PathBuf = undefined;
+        const path = sys.pathZ(&path_buf, "{s}", .{given}) catch |err| switch (err) {
+            error.NameTooLong => return .manifest_unreadable,
+        };
+        break :blk sys.readFileAlloc(gpa, path, manifest_read_max) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooLarge => return .{ .manifest_refused = .{ .code = .manifest_refused, .reason = textOf(api.ManifestReason, "tooLarge"), .field = .{} } },
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists, error.ReadFailed => return .manifest_unreadable,
+        };
+    };
+    defer gpa.free(bytes);
+    if (bytes.len > api.ManifestBytes.capacity) return .{ .manifest_refused = .{ .code = .manifest_refused, .reason = textOf(api.ManifestReason, "tooLarge"), .field = .{} } };
+    // A manifest is up to a frame's body: the read is built in place, never on the stack.
+    const c = try gpa.create(api.ReadCall);
+    defer gpa.destroy(c);
+    c.* = .{ .extensions = .{ .import = .{ .manifest = .{} } } };
+    const m = &c.extensions.import.manifest;
+    @memcpy(m.bytes[0..bytes.len], bytes);
+    m.len = @intCast(bytes.len);
+    const r = try (try s.reads()).readReply(c);
+    defer gpa.destroy(r);
+    const answer = switch (client_mod.replyAs(.extensions_import, r)) {
+        .answer => |x| x,
+        .refused => |code| return .{ .refused = code },
+        .other => return error.ProtocolViolation,
+    };
+    switch (answer.*) {
+        .refused => |x| return .{ .manifest_refused = x },
+        .imported => |*x| {
+            if (s.json) return blk: {
+                try jsonl.line(s.world.out, api.ExtensionImported, x);
+                break :blk null;
+            };
+            const hex = std.fmt.bytesToHex(x.digest, .lower);
+            try s.world.out.print("Imported {s}. It changes no computer until you install it:\n  ravine extensions install <computer> {s} --digest {s}\n", .{ x.id.slice(), x.id.slice(), &hex });
+        },
+    }
+    return null;
+}
+
+fn textOf(comptime T: type, t: []const u8) T {
+    return T.init(t) catch |err| switch (err) {
+        error.TooLong => .{},
+    };
+}
+
+/// `extensions install` and `extensions enable`: with `--digest`, the change, confirmed by the
+/// digest the grants showed; without it, the grants and their digest, and nothing changes.
+fn extensionsActivate(s: *Session, p: *const Parsed, comptime activation: enum { install, enable }) RunError!?Failure {
+    const action: Action = switch (activation) {
+        .install => .extensions_install,
+        .enable => .extensions_enable,
+    };
+    const id = api.ExtensionId.init(p.text(action, "id")) catch |err| switch (err) {
+        error.TooLong => return notTaken(action, .invalid_input),
+    };
+    const computer: api.ComputerId = @fromBackingInt(p.number(action, "computer"));
+    const hex = p.optText(action, "digest") orelse {
+        if (try showExtension(s, id, computer)) |f| return f;
+        return .digest_not_given;
+    };
+    var digest: [32]u8 = undefined;
+    if (hex.len != 64) return notTaken(action, .invalid_input);
+    _ = std.fmt.hexToBytes(&digest, hex) catch |err| switch (err) {
+        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return notTaken(action, .invalid_input),
+    };
+    const change: api.ExtensionInstall = .{ .computer = computer, .id = id, .shown_digest = digest };
+    const c: api.MutationCall = .{ .extensions = switch (activation) {
+        .install => .{ .install = change },
+        .enable => .{ .enable = change },
+    } };
+    return mutate(s, action, &c);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -911,7 +1182,7 @@ fn attachTaken(view: *const Projection, a: *const api.Attach) bool {
         .attach_secret => attaches += 1,
         .setup, .start, .stop, .pause, .@"resume", .drop, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
         .detach_secret, .delete_secret, .create_checkpoint, .restore_checkpoint, .fork, .open_link, .open_port, .close_port => {},
-        .change_rules, .answer_ask => {},
+        .change_rules, .answer_ask, .install_extension, .disable_extension, .enable_extension => {},
     };
     // Attachments under way count against the table, as the engine counts them.
     if (view.attachments.len + attaches >= engine.core.limits.secret_attachments) return false;
@@ -921,6 +1192,7 @@ fn attachTaken(view: *const Projection, a: *const api.Attach) bool {
         .delete_secret => return false,
         .setup, .start, .stop, .pause, .@"resume", .drop, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
         .create_checkpoint, .restore_checkpoint, .fork, .open_link, .open_port, .close_port, .change_rules, .answer_ask => {},
+        .install_extension, .disable_extension, .enable_extension => {},
     };
     for (view.attachments.constSlice()) |*row| {
         if (row.computer == a.computer and (row.secret == a.secret or row.env_var.eql(&a.env_var))) return false;
@@ -945,7 +1217,7 @@ fn inForce(s: *Session, f: *Follower, comptime change: enum { allow, read }, com
             break :blk switch (a.*) {
                 .unchanged => return null,
                 .op => |op| op,
-                .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed => return error.ProtocolViolation,
+                .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed => return error.ProtocolViolation,
             };
         },
     };
@@ -986,7 +1258,7 @@ fn endOf(event: *const api.Event) ?api.OperationFinished {
         .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint => null,
         .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached => null,
         .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .computer_epochs => null,
-        .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => null,
+        .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => null,
     };
 }
 

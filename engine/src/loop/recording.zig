@@ -372,7 +372,7 @@ pub const Recording = struct {
                                 .create_checkpoint, .restore_checkpoint, .drop => self.holdPendingCut(c, e.op),
                                 .setup, .start, .stop, .pause, .@"resume", .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
                                 .attach_secret, .detach_secret, .delete_secret, .fork, .open_link, .open_port, .close_port => {},
-                                .change_rules, .answer_ask => {},
+                                .change_rules, .answer_ask, .install_extension, .disable_extension, .enable_extension => {},
                             };
                             break :blk &.{};
                         },
@@ -386,7 +386,7 @@ pub const Recording = struct {
                             self.releasePendingCut(c, null);
                             break :blk &.{};
                         },
-                        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => &.{},
+                        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => &.{},
                     };
                     try self.writeEventCut(scope, wall_ns, seq, event, cutoffs);
                     try addTouched(&touched, scope);
@@ -400,7 +400,7 @@ pub const Recording = struct {
                 .computer_dropped => |e| dropped.appendBounded(@backingInt(e.computer)) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                 },
-                .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
+                .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => {},
             }
         }
         for (touched.items) |s| s.commit() catch |err| switch (err) {
@@ -624,7 +624,7 @@ fn ringHoldsAdded(state: *const core.State, computer: api.ComputerId) bool {
         const r = state.ring.get(seq) orelse continue;
         switch (r.event) {
             .computer_added => |e| if (e.computer == computer) return true,
-            .session_registered, .session_evicted, .call_refused, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
+            .session_registered, .session_evicted, .call_refused, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => {},
         }
     }
     return false;
@@ -636,7 +636,7 @@ fn unlabelled(out: *api.Event, event: *const api.Event) *const api.Event {
     out.* = event.*;
     switch (out.*) {
         .computer_checkpoint => |*e| e.label = null,
-        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed => {},
+        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .network_mode, .host_allowed, .host_revoked, .host_read, .host_unread, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs, .rule_added, .rule_removed, .ask_unlisted, .ask_line, .ask_line_closed, .extension_row, .extension_row_removed => {},
     }
     return out;
 }
@@ -663,6 +663,8 @@ fn computerOf(event: *const api.Event) ?u64 {
         .rule_added => |e| @backingInt(e.computer),
         .rule_removed => |e| @backingInt(e.computer),
         .ask_unlisted => |e| @backingInt(e.computer),
+        .extension_row => |e| @backingInt(e.computer),
+        .extension_row_removed => |e| @backingInt(e.computer),
         .ask_line => |e| @backingInt(e.computer),
         .ask_line_closed => |e| @backingInt(e.computer),
         .operation_started => |e| if (e.computer) |c| @backingInt(c) else null,

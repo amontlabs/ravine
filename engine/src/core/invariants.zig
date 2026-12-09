@@ -96,6 +96,9 @@ pub const InvariantError = error{
     /// Two lines of one computer's ask hold one request, a line's number was never handed out
     /// or is listed twice, or a line is newer than its computer's ask.
     AskLineWrong,
+    /// A computer holds two rows of one extension, a rule of an extension that is not enabled
+    /// on it, or more rules of one extension than one change adds.
+    ExtensionRowWrong,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -139,6 +142,8 @@ const state_fields: Fields(State) = .{
     .ask_lines = .table,
     .ask_times = .table,
     .ask_gather_ns = .scalar,
+    .extensions = .table,
+    .extension_staging = .table,
     .ring = .ring,
 };
 
@@ -153,6 +158,7 @@ const projection_fields: Fields(Projection) = .{
     .operations = .table,
     .rules = .table,
     .ask_lines = .table,
+    .extensions = .table,
 };
 
 /// What an id written in a row has to be.
@@ -226,6 +232,7 @@ const state_rules = [_]Rule{
     .{ .path = "operations.work.close_port.computer", .rule = .live },
     .{ .path = "operations.work.change_rules.change.computer", .rule = .live },
     .{ .path = "operations.work.answer_ask.computer", .rule = .live },
+    .{ .path = "operations.work.apply_extension.change.computer", .rule = .live },
     .{ .path = "failed_checkpoints", .rule = .issued },
     .{ .path = "secret_digests.id", .rule = .key },
     .{ .path = "computer_marks.id", .rule = .key },
@@ -234,6 +241,10 @@ const state_rules = [_]Rule{
     .{ .path = "rules.computer", .rule = .live },
     .{ .path = "ask_lines.computer", .rule = .live },
     .{ .path = "ask_times.computer", .rule = .live },
+    .{ .path = "extensions.computer", .rule = .live },
+    // Parts staged for a computer since dropped are dropped with the next part 0, or refused
+    // with the change they were staged for.
+    .{ .path = "extension_staging.computer", .rule = .issued },
 };
 
 const projection_rules = [_]Rule{
@@ -254,6 +265,7 @@ const projection_rules = [_]Rule{
     .{ .path = "operations.computer", .rule = .live },
     .{ .path = "rules.computer", .rule = .live },
     .{ .path = "ask_lines.computer", .rule = .live },
+    .{ .path = "extensions.computer", .rule = .live },
 };
 
 /// Where the rows an id names are kept, and the counter that hands it out.
@@ -554,7 +566,7 @@ fn held(c: *const api.ComputerRow, op: *const Operation) bool {
         .restore => |w| restoring(c.state) and moves.observedAndSettled(w.before),
         .create_checkpoint => moves.observedAndSettled(c.state),
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => false,
-        .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask => false,
+        .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => false,
     };
 }
 
@@ -601,6 +613,7 @@ fn widens(op: *const Operation) ?ids.ComputerId {
         .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => null,
         .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => null,
         .change_rules => |*w| if (w.narrowing) null else w.change.computer,
+        .apply_extension => |*w| if (w.narrowing) null else w.change.computer,
         .answer_ask => null,
     };
 }
@@ -618,6 +631,7 @@ fn computersOf(touch: Touch) [2]?ids.ComputerId {
         .port => |p| .{ p.computer, null },
         .rules => |r| .{ r.computer, null },
         .answer => |a| .{ a.computer, null },
+        .extension => |id| .{ id, null },
         .secret => .{ null, null },
     };
 }
@@ -633,7 +647,7 @@ fn attachmentRaces(other: Touch, secret: ids.SecretId, computer: ids.ComputerId,
         },
         .detach => |d| return d.secret == secret and d.computer == computer,
         .secret => |id| return id == secret,
-        .computer, .fork, .network_mode, .host, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => return false,
+        .computer, .fork, .network_mode, .host, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension => return false,
     }
 }
 
@@ -643,15 +657,15 @@ fn races(a: Touch, b: Touch) bool {
     switch (a) {
         .host => |x| switch (b) {
             .host => |y| return x.computer == y.computer and x.host.eql(y.host),
-            .computer, .fork, .network_mode, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => return false,
+            .computer, .fork, .network_mode, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension => return false,
         },
         .read => |x| switch (b) {
             .read => |y| return x.computer == y.computer and x.host.eql(y.host),
-            .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => return false,
+            .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension => return false,
         },
         .network_mode => |x| switch (b) {
             .network_mode => |y| return x == y,
-            .computer, .fork, .host, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => return false,
+            .computer, .fork, .host, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension => return false,
         },
         .attach => |x| return attachmentRaces(b, x.secret, x.computer, x.env_var),
         .detach => |x| return attachmentRaces(b, x.secret, x.computer, null),
@@ -659,23 +673,28 @@ fn races(a: Touch, b: Touch) bool {
             .secret => |y| return x == y,
             .attach => |y| return y.secret == x,
             .detach => |y| return y.secret == x,
-            .computer, .fork, .network_mode, .host, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => return false,
+            .computer, .fork, .network_mode, .host, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension => return false,
         },
         .checkpoint_being_made => |x| switch (b) {
             .checkpoint_being_made => |y| return x.checkpoint == y.checkpoint,
-            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .restore, .link, .port, .rules, .answer => return false,
+            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .restore, .link, .port, .rules, .answer, .extension => return false,
         },
         .port => |x| switch (b) {
             .port => |y| return x.port == y.port,
-            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .rules, .answer => return false,
+            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .rules, .answer, .extension => return false,
         },
         .rules => |x| switch (b) {
             .rules => |y| return x.computer == y.computer and sameRuleTarget(x.edit, y.edit),
-            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .answer => return false,
+            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .answer, .extension => return false,
         },
         .answer => |x| switch (b) {
             .answer => |y| return x.computer == y.computer and std.mem.eql(u8, x.fingerprint, y.fingerprint),
-            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules => return false,
+            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .extension => return false,
+        },
+        // One extension's change at a time, of every computer: its parts are staged in one place.
+        .extension => switch (b) {
+            .extension => return true,
+            .computer, .fork, .network_mode, .host, .read, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => return false,
         },
         .computer, .fork, .restore, .link => return false,
     }
@@ -751,7 +770,7 @@ fn checkOperations(state: *const State) InvariantError!void {
                         .host => |h| if (h.allows and h.computer == w.change.computer) {
                             allows += 1;
                         },
-                        .computer, .fork, .network_mode, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => {},
+                        .computer, .fork, .network_mode, .attach, .detach, .secret, .read, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension => {},
                     }
                 }
                 if (c.hosts.len + allows > limits.allowed_hosts_per_computer) return error.OperationCannotFinish;
@@ -768,7 +787,7 @@ fn checkOperations(state: *const State) InvariantError!void {
                         .read => |r| if (r.reads and r.computer == w.change.computer) {
                             reads += 1;
                         },
-                        .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer => {},
+                        .computer, .fork, .network_mode, .host, .attach, .detach, .secret, .checkpoint_being_made, .restore, .link, .port, .rules, .answer, .extension => {},
                     }
                 }
                 if (c.read_hosts.len + reads > limits.read_hosts_per_computer) return error.OperationCannotFinish;
@@ -811,6 +830,7 @@ fn checkOperations(state: *const State) InvariantError!void {
                     .held, .not_answered => return error.OperationCannotFinish,
                 };
             },
+            .apply_extension => |*w| try extensionChangeCanFinish(state, operations, w),
             .setup, .control, .set_mode, .delete_secret, .create_checkpoint => {},
             .open_link, .bind_callback, .open_port, .close_port => {},
         }
@@ -845,7 +865,7 @@ fn checkPortStates(state: *const State) InvariantError!void {
                     closing += 1;
                 },
                 .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
-                .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .change_rules, .answer_ask => {},
+                .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .change_rules, .answer_ask, .apply_extension => {},
             }
         }
         const as_it_is = switch (p.state) {
@@ -874,6 +894,7 @@ fn checkEpochs(state: *const State) InvariantError!void {
                 continue;
             },
             .change_rules => |*w| .{ w.change.computer, w.epoch },
+            .apply_extension => |*w| .{ w.change.computer, w.epoch },
             // An answer carries the rule version it was given under: the one of the rule it
             // adds, or the computer's own when it adds none, which may be 0.
             .answer_ask => |*w| {
@@ -977,7 +998,7 @@ fn checkHolders(state: *const State) InvariantError!void {
         .attach_secret => |*w| if (!holdsNothing(state, w.change.computer) and !holderListed(state, w.change.secret, w.change.computer)) return error.HolderMissing,
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .detach_secret => {},
         .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
-        .change_rules, .answer_ask => {},
+        .change_rules, .answer_ask, .apply_extension => {},
     };
 }
 
@@ -1073,7 +1094,8 @@ fn sameRuleRow(state: *const State, computer: ids.ComputerId, rule: *const api.R
     return r.eql(rule);
 }
 
-/// Every rule being added has its room, in the computer's share and in the table.
+/// Every rule being added has its room, in the computer's share and in the table: those of a
+/// widening, and those staged for an extension's install or enable.
 fn ruleAddHasRoom(state: *const State, operations: []const Operation, computer: ids.ComputerId) InvariantError!void {
     var here: usize = 0;
     var all: usize = 0;
@@ -1085,6 +1107,13 @@ fn ruleAddHasRoom(state: *const State, operations: []const Operation, computer: 
             },
             .remove, .ask_unlisted => {},
         },
+        .apply_extension => |*w| if (stagingOf(state, &w.change)) |staged| for (staged.items.constSlice()) |*item| switch (item.*) {
+            .rule => {
+                all += 1;
+                if (w.change.computer == computer) here += 1;
+            },
+            .host, .read_host => {},
+        },
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host => {},
         .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .answer_ask => {},
     };
@@ -1093,6 +1122,95 @@ fn ruleAddHasRoom(state: *const State, operations: []const Operation, computer: 
         if (r.computer == computer) count_here += 1;
     }
     if (count_here + here > limits.rules_per_computer or state.rules.len + all > limits.rules) return error.OperationCannotFinish;
+}
+
+/// The parts staged for an install or an enable: the staging names its computer, extension and
+/// digest, and holds all of them. Null for a disable, which stages nothing.
+fn stagingOf(state: *const State, change: *const effects.ExtensionChange) ?*const state_mod.ExtensionStaging {
+    switch (change.action) {
+        .install, .enable => {},
+        .disable => return null,
+    }
+    if (state.extension_staging.len == 0) return null;
+    const s = &state.extension_staging.items[0];
+    if (s.computer != change.computer or !s.id.eql(&change.id) or !std.mem.eql(u8, &s.digest, &change.digest)) return null;
+    if (s.items.len != s.total) return null;
+    return s;
+}
+
+fn extensionRow(rows: []const api.ExtensionRow, computer: ids.ComputerId, id: *const api.ExtensionId) ?*const api.ExtensionRow {
+    for (rows) |*row| {
+        if (row.computer == computer and row.id.eql(id)) return row;
+    }
+    return null;
+}
+
+/// An extension's change under way can still do what it was started to do. An install or an
+/// enable has all its parts staged, none of them on the computer yet, room for them all, and
+/// the row it needs: none for an install, one disabled for an enable. A disable has the row it
+/// disables: in force from its call on when it narrows, its rules gone and its row disabled;
+/// once applied when it widens, its row still enabled.
+fn extensionChangeCanFinish(state: *const State, operations: []const Operation, w: *const @FieldType(state_mod.Work, "apply_extension")) InvariantError!void {
+    const c = try computerOf(state, w.change.computer);
+    const row = extensionRow(state.extensions.constSlice(), w.change.computer, &w.change.id);
+    switch (w.change.action) {
+        .install, .enable => {
+            if (w.narrowing) return error.OperationCannotFinish;
+            switch (w.change.action) {
+                .install => if (row != null) return error.OperationCannotFinish,
+                .enable => {
+                    const r = row orelse return error.OperationCannotFinish;
+                    if (r.enabled) return error.OperationCannotFinish;
+                },
+                .disable => {},
+            }
+            const staged = stagingOf(state, &w.change) orelse return error.OperationCannotFinish;
+            var hosts: usize = 0;
+            var reads: usize = 0;
+            for (staged.items.constSlice()) |*item| switch (item.*) {
+                .host => |*h| {
+                    if (hostListed(c, h)) return error.OperationCannotFinish;
+                    hosts += 1;
+                },
+                .read_host => |*h| {
+                    if (hostRead(c, h)) return error.OperationCannotFinish;
+                    reads += 1;
+                },
+                .rule => |*r| if (ruleOf(state, w.change.computer, &r.id) != null) return error.OperationCannotFinish,
+            };
+            if (c.hosts.len + hosts > limits.allowed_hosts_per_computer or c.read_hosts.len + reads > limits.read_hosts_per_computer) return error.OperationCannotFinish;
+            try ruleAddHasRoom(state, operations, w.change.computer);
+        },
+        .disable => {
+            const r = row orelse return error.OperationCannotFinish;
+            if (w.narrowing) {
+                if (r.enabled) return error.OperationCannotFinish;
+                for (state.rules.constSlice()) |*rule| {
+                    if (rule.computer == w.change.computer and rule.rule.extension.eql(&w.change.id)) return error.OperationCannotFinish;
+                }
+            } else if (!r.enabled) return error.OperationCannotFinish;
+        },
+    }
+}
+
+/// One row per extension and computer, and every rule an extension brought is on a computer
+/// where that extension is enabled, no more of them than one change adds.
+fn checkExtensions(rows: []const api.ExtensionRow, rules: []const api.RuleRow) InvariantError!void {
+    for (rows, 0..) |*row, i| {
+        for (rows[0..i]) |*earlier| {
+            if (earlier.computer == row.computer and earlier.id.eql(&row.id)) return error.ExtensionRowWrong;
+        }
+        var brought: usize = 0;
+        for (rules) |*r| {
+            if (r.computer == row.computer and r.rule.extension.eql(&row.id)) brought += 1;
+        }
+        if (brought > limits.extension_items) return error.ExtensionRowWrong;
+    }
+    for (rules) |*r| {
+        if (r.rule.extension.len == 0) continue;
+        const row = extensionRow(rows, r.computer, &r.rule.extension) orelse return error.ExtensionRowWrong;
+        if (!row.enabled) return error.ExtensionRowWrong;
+    }
 }
 
 fn askLine(state: *const State, computer: ids.ComputerId, fingerprint: *const [32]u8) ?*const api.AskLineRow {
@@ -1150,6 +1268,7 @@ pub fn checkState(state: *const State) InvariantError!void {
     try checkMarks(state);
     try checkHolders(state);
     try checkRules(state.computers.constSlice(), state.rules.constSlice());
+    try checkExtensions(state.extensions.constSlice(), state.rules.constSlice());
     try checkAskLines(state.computers.constSlice(), state.ask_lines.constSlice(), state.next_ask_line);
     try checkAskTimes(state);
     try checkClocks(state);
@@ -1177,7 +1296,7 @@ fn passed(result: InvariantError!void) bool {
         error.PortStateMismatch, error.RingDamaged, error.FromTheFuture, error.WentBackwards => return false,
         error.ParentCheckpointWrong, error.CheckpointUnusable => return false,
         error.EpochAhead, error.RunOutlived, error.DigestMismatch, error.MarkMismatch, error.HolderMissing => return false,
-        error.RuleNotUnique, error.AskLineWrong => return false,
+        error.RuleNotUnique, error.AskLineWrong, error.ExtensionRowWrong => return false,
     };
     return true;
 }
@@ -1197,6 +1316,7 @@ fn shownHeld(c: *const api.ComputerRow, kind: api.OperationKind) bool {
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => return false,
         .open_link, .open_port, .close_port => return false,
         .change_rules, .answer_ask => return false,
+        .install_extension, .disable_extension, .enable_extension => return false,
     };
     return c.state == during;
 }
@@ -1210,6 +1330,7 @@ pub fn checkProjection(view: *const Projection) InvariantError!void {
     try checkAttachments(view.attachments.constSlice());
     try checkPorts(view.ports.constSlice());
     try checkRules(view.computers.constSlice(), view.rules.constSlice());
+    try checkExtensions(view.extensions.constSlice(), view.rules.constSlice());
     try checkAskLines(view.computers.constSlice(), view.ask_lines.constSlice(), null);
     for (view.computers.constSlice()) |*c| {
         var holder: ?*const api.OperationRow = null;
@@ -1327,6 +1448,9 @@ pub const Planted = enum {
     ask_line_never_numbered,
     two_ask_lines_of_one_request,
     rule_widening_already_in_force,
+    extension_installed_twice,
+    extension_rule_of_a_disabled_extension,
+    extension_change_without_its_parts,
 };
 
 /// The failure each planted violation is caught as.
@@ -1364,6 +1488,8 @@ pub fn caughtAs(fault: Planted) InvariantError {
         .rule_listed_twice => error.RuleNotUnique,
         .ask_line_never_numbered, .two_ask_lines_of_one_request => error.AskLineWrong,
         .rule_widening_already_in_force => error.OperationCannotFinish,
+        .extension_installed_twice, .extension_rule_of_a_disabled_extension => error.ExtensionRowWrong,
+        .extension_change_without_its_parts => error.OperationCannotFinish,
     };
 }
 
@@ -1565,6 +1691,18 @@ pub fn fixture(state: *State) void {
         .revision = 1,
     });
     state.ask_times.appendAssumeCapacity(.{ .computer = base, .line = 1, .first_ns = 0, .last_ns = 0, .shown = true });
+    // An extension installed on the base computer, its one rule there.
+    state.extensions.appendAssumeCapacity(.{ .computer = base, .id = fixtureText(api.ExtensionId, "acme"), .digest = @splat(4), .enabled = true });
+    state.rules.appendAssumeCapacity(.{ .computer = base, .rule = .{
+        .id = fixtureText(api.RuleId, "hold-acme-delete"),
+        .action = .hold,
+        .host = fixtureText(api.Host, "api.acme.dev"),
+        .method = .{},
+        .path = .{},
+        .reason = fixtureText(api.RuleReason, "Allow a delete?"),
+        .tool = .{ .versioned_prefix = fixtureText(api.ToolKind, "delete_") },
+        .extension = fixtureText(api.ExtensionId, "acme"),
+    } });
     fixtureEvent(&state.ring, 1, 1);
     fixtureEvent(&state.ring, 2, 2);
 }
@@ -1723,6 +1861,23 @@ pub fn plant(state: *State, fault: Planted) void {
             state.next.operation = 6;
             state.next.effect = 6;
             state.rules.appendAssumeCapacity(.{ .computer = computers[2].id, .rule = state.operations.items[4].work.change_rules.change.edit.add });
+        },
+        .extension_installed_twice => state.extensions.appendAssumeCapacity(state.extensions.items[0]),
+        .extension_rule_of_a_disabled_extension => state.extensions.items[0].enabled = false,
+        // An install under way on the stopped computer whose parts were never staged.
+        .extension_change_without_its_parts => {
+            state.operations.appendAssumeCapacity(.{
+                .id = ids.make(ids.OperationId, 5),
+                .effect = ids.make(ids.EffectId, 5),
+                .work = .{ .apply_extension = .{ .change = .{
+                    .computer = computers[2].id,
+                    .id = fixtureText(api.ExtensionId, "acme"),
+                    .digest = @splat(4),
+                    .action = .install,
+                }, .epoch = computers[2].policy_epoch } },
+            });
+            state.next.operation = 6;
+            state.next.effect = 6;
         },
     }
 }

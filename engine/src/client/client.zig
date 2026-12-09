@@ -288,6 +288,12 @@ pub const ReadClient = struct {
                 .@"export" => |e| e.dest_path != null,
                 .list, .get => false,
             },
+            // An import keeps the manifest in the engine's store: sent again after a drop, it
+            // would be refused as one already made.
+            .extensions => |x| switch (x) {
+                .import => true,
+                .list, .inspect => false,
+            },
             .engine, .computers, .network, .secrets, .checkpoints, .links, .ports, .record => false,
         };
         var sent = false;
@@ -703,6 +709,7 @@ fn snapshotOn(gpa: std.mem.Allocator, got: Answer) Error!Result(*Projection) {
             .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => error.ProtocolViolation,
             .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => error.ProtocolViolation,
             .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
+            .extensions_list, .extensions_inspect, .extensions_import => error.ProtocolViolation,
         },
         .bytes => |bytes| {
             const out = try gpa.create(Projection);
@@ -734,7 +741,7 @@ noinline fn secretInMeta(c: *const api.MutationCall) bool {
             },
             .attach, .detach, .delete => return false,
         },
-        .computers, .network, .checkpoints, .links, .ports => return false,
+        .computers, .network, .checkpoints, .links, .ports, .extensions => return false,
     }
 }
 
@@ -787,7 +794,7 @@ noinline fn refusedLocally(body: []const u8, session: u64, number: u64, check: *
     const key: [32]u8 = @splat(0);
     // `seal` wipes the decoded request; the sealed body is wiped here.
     defer std.crypto.secureZero(u8, &check.sealed);
-    const sealed = api.seal(&key, header, body, &check.sealed, &check.request) catch |err| switch (err) {
+    const sealed = api.seal(&key, header, body, &check.sealed, &check.request, 0) catch |err| switch (err) {
         error.BodyTooLarge, error.BodySizeMismatch, error.CrcMismatch => return .invalid_input,
         error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return .invalid_input,
         error.NoSpace => return .invalid_input,
@@ -802,7 +809,8 @@ noinline fn refusedLocally(body: []const u8, session: u64, number: u64, check: *
 /// The most bytes an answer in several messages may hold.
 const answer_size_max: usize = 64 << 20;
 
-/// The part of an export's text a reply carries, when it carries one.
+/// The part of an answer's text a reply carries, when it carries one: an export's, or an
+/// extension's.
 fn exportPart(reply: *const api.ReadReply) ?*const api.Chunk {
     return switch (api.tagOf(api.ReadReply, reply)) {
         .receipts_export => {
@@ -812,6 +820,9 @@ fn exportPart(reply: *const api.ReadReply) ?*const api.Chunk {
                 .written => null,
             };
         },
+        .extensions_list => api.constCaseOf(api.ReadReply, "extensions_list", reply),
+        .extensions_inspect => api.constCaseOf(api.ReadReply, "extensions_inspect", reply),
+        .extensions_import => null,
         .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => null,
         .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => null,
         .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .refused => null,
@@ -938,6 +949,7 @@ pub fn PageOf(comptime tag: std.meta.Tag(api.ReadReply)) type {
         .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list => {},
         .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => {},
         .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => {},
+        .extensions_list, .extensions_inspect, .extensions_import => {},
     }
     return @FieldType(api.ReadReply, @tagName(tag));
 }
@@ -956,6 +968,7 @@ pub fn replyAs(comptime tag: std.meta.Tag(api.ReadReply), r: *api.ReadReply) Rep
         inline .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
         inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
         inline .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
+        inline .extensions_list, .extensions_inspect, .extensions_import => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
     };
 }
 
@@ -985,6 +998,7 @@ fn cursorOf(comptime tag: std.meta.Tag(api.ReadReply), c: *api.ReadCall) *?NextO
         .receipts_list => &c.receipts.list.after,
         .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .ports_list => @compileError("not a read answered a page at a time: " ++ @tagName(tag)),
         .record_query, .record_head, .record_verify, .record_opinions, .receipts_get, .receipts_export, .refused => @compileError("not a read answered a page at a time: " ++ @tagName(tag)),
+        .extensions_list, .extensions_inspect, .extensions_import => @compileError("not a read answered a page at a time: " ++ @tagName(tag)),
     };
 }
 

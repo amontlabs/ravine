@@ -108,7 +108,7 @@ fn addedBy(reply: api.Reply) ?api.SecretId {
     return switch (reply) {
         .accepted => |acc| switch (acc) {
             .secret => |added| added.secret,
-            .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed => null,
+            .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed, .extension_removed => null,
         },
         .refused => null,
     };
@@ -417,6 +417,13 @@ pub const Runtime = struct {
     /// A register or a request, as it came on a socket of `origin`: a request's secret value is
     /// taken out, the call sealed, validated and guarded, then applied.
     pub fn call(rt: *Runtime, origin: api.CallerOrigin, header: api.Header, body: []const u8, sink: anytype) InputError!void {
+        return rt.callStaged(origin, header, body, 0, sink);
+    }
+
+    /// `call`, for an extension's install or enable whose `staged` parts the engine staged just
+    /// before it (`stage`): the count is sealed into the call, so the core takes the change only
+    /// with exactly those parts.
+    pub fn callStaged(rt: *Runtime, origin: api.CallerOrigin, header: api.Header, body: []const u8, staged: u16, sink: anytype) InputError!void {
         var frame: input.Frame = .{ .origin = origin, .header = header, .sealed = "" };
         // A secret's value is taken out of `secrets.add` before the core sees the call. It
         // points into `body`, which its owner wipes after the call.
@@ -428,7 +435,7 @@ pub const Runtime = struct {
         };
         defer std.crypto.secureZero(u8, rt.body_buf);
         defer std.crypto.secureZero(u8, std.mem.asBytes(rt.request));
-        if (is_request) switch (inputs.seal(&rt.seal_key, origin, header, body, rt.body_buf, rt.request)) {
+        if (is_request) switch (inputs.seal(&rt.seal_key, origin, header, body, rt.body_buf, rt.request, staged)) {
             .refused => |code| return rt.refuse(code, sink),
             .ok => |sealed| {
                 frame = sealed.frame;
@@ -527,6 +534,18 @@ pub const Runtime = struct {
                 return;
             },
         }
+        const in = input.validate(&raw) catch |err| switch (err) {
+            error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return,
+        };
+        try rt.applyInput(&in, null, sink);
+        try rt.publish(sink);
+    }
+
+    /// Stages one part of an extension's install or enable, made by the engine from a manifest it
+    /// holds: validated, applied and logged as any input, answered to nobody. A part refused by
+    /// validation is not staged, and the install that follows finds its parts short.
+    pub fn stage(rt: *Runtime, part: *const input.ExtensionPart, sink: anytype) InputError!void {
+        const raw: input.Raw = .{ .extension_part = part.* };
         const in = input.validate(&raw) catch |err| switch (err) {
             error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return,
         };

@@ -166,6 +166,7 @@ fn narrowingOf(effect: *const core.Effect) ?Narrowing {
         .update_network_mode => |e| if (e.narrowing) .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch } else null,
         .revoke_host, .unread_host => |e| .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch },
         .change_rules => |*e| if (e.narrowing) .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch } else null,
+        .apply_extension => |*e| if (e.narrowing) .{ .computer = @backingInt(e.change.computer), .epoch = e.epoch } else null,
         .detach_secret => |e| .{ .computer = @backingInt(e.change.computer), .secret = @backingInt(e.change.secret) },
         .allow_host, .read_host, .attach_secret, .delete_secret, .answer_ask => null,
         .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => null,
@@ -692,7 +693,7 @@ pub const HelperDriver = struct {
         switch (row.effect) {
             .stop_computer, .pause_computer, .resume_computer, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .answer_ask => return job,
             .setup_computer, .start_computer, .drop_computer, .update_network_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => {},
-            .attach_secret, .restore_checkpoint, .fork_computer, .open_port, .close_port => {},
+            .attach_secret, .restore_checkpoint, .fork_computer, .open_port, .close_port, .apply_extension => {},
         }
         const v = self.view orelse return error.NoView;
         const st = v.state();
@@ -727,6 +728,10 @@ pub const HelperDriver = struct {
             .change_rules => |*e| {
                 job.snap.policy = policyOf(st, e.change.computer);
                 if (job.snap.policy) |*p| editRules(p, &e.change.edit);
+            },
+            .apply_extension => |*e| {
+                job.snap.policy = policyOf(st, e.change.computer);
+                if (job.snap.policy) |*p| applyExtension(p, st, &e.change);
             },
             .attach_secret => |e| {
                 const one = try self.gpa.alloc(SecretCopy, 1);
@@ -845,6 +850,7 @@ pub const HelperDriver = struct {
             .read_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .unread_host => |e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .change_rules => |*e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
+            .apply_extension => |*e| self.applyPolicy(client, job, @backingInt(e.change.computer), e.epoch, e.narrowing),
             .answer_ask => |*e| self.answerAsk(client, e),
             .attach_secret => |e| self.attachSecret(client, job, @backingInt(e.change.computer), e.epoch),
             .detach_secret => |e| self.detachSecret(client, row.id, @backingInt(e.change.computer), @backingInt(e.change.secret), e.epoch),
@@ -2467,7 +2473,7 @@ fn attachedOrAttaching(st: *const core.State, computer: core.ids.ComputerId, sec
     for (st.operations.constSlice()) |*op| switch (op.work) {
         .attach_secret => |*w| if (w.change.computer == computer and w.change.secret == secret) return true,
         .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
-        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .detach_secret, .delete_secret => {},
+        .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .detach_secret, .delete_secret, .apply_extension => {},
     };
     return false;
 }
@@ -2550,6 +2556,30 @@ fn editRules(p: *PolicyCopy, edit: *const api.RuleEdit) void {
     }
 }
 
+/// Takes an extension's change into a policy copy, whether the row holds it already or not: an
+/// install or an enable adds every host, read host and rule the core staged for it; a disable
+/// takes out every rule of the extension.
+fn applyExtension(p: *PolicyCopy, st: *const core.State, change: *const core.effects.ExtensionChange) void {
+    switch (change.action) {
+        .install, .enable => {
+            // The parts stay staged while the change is under way; a change whose parts are not
+            // there has nothing of its own to add.
+            const staged = core.stagedOf(st, change) orelse return;
+            for (staged.items.constSlice()) |*item| switch (item.*) {
+                .host => |*h| addHost(p, h),
+                .read_host => |*h| addReadHost(p, h),
+                .rule => |*r| editRules(p, &.{ .add = r.* }),
+            };
+        },
+        .disable => {
+            var i: usize = 0;
+            while (i < p.rules.len) {
+                if (p.rules.items[i].extension.eql(&change.id)) p.rules.orderedRemove(i) else i += 1;
+            }
+        },
+    }
+}
+
 fn addReadHost(p: *PolicyCopy, host: *const api.Host) void {
     for (p.read_hosts.constSlice()) |*h| if (h.eql(host)) return;
     p.read_hosts.append(host.*) catch |err| switch (err) {
@@ -2600,7 +2630,7 @@ fn restartOf(st: *const core.State, op: core.ids.OperationId) Restart {
             .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => .none,
         },
         .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => .none,
-        .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => .none,
+        .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port, .apply_extension => .none,
     };
     return .none;
 }
@@ -2610,7 +2640,7 @@ fn linkOf(st: *const core.State, op: core.ids.OperationId) ?api.Url {
     for (st.operations.constSlice()) |*o| if (o.id == op) return switch (o.work) {
         .bind_callback => |*b| b.link.url,
         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => null,
-        .create_checkpoint, .open_link, .open_port, .close_port => null,
+        .create_checkpoint, .open_link, .open_port, .close_port, .apply_extension => null,
     };
     return null;
 }
@@ -2621,7 +2651,7 @@ fn portComputer(st: *const core.State, op: core.ids.OperationId, port: core.ids.
         switch (o.work) {
             .close_port => |w| return @backingInt(w.computer),
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => {},
-            .create_checkpoint, .open_link, .bind_callback, .open_port => {},
+            .create_checkpoint, .open_link, .bind_callback, .open_port, .apply_extension => {},
         }
     }
     for (st.ports.constSlice()) |*p| if (p.id == port) return @backingInt(p.computer);

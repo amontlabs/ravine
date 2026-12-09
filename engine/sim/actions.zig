@@ -91,6 +91,10 @@ pub const Fault = enum {
     table_full,
     sessions_full,
     links_full,
+    /// A part of an extension's install or enable staged out of its place: it is dropped.
+    part_out_of_place,
+    /// A part of an extension's install or enable left out: the call finds its parts short.
+    part_left_out,
 };
 
 /// An effect answered this many steps or more after it was asked was delayed.

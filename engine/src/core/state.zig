@@ -10,6 +10,7 @@ const events = @import("events.zig");
 const effects = @import("effects.zig");
 const moves = @import("moves.zig");
 const invariants = @import("invariants.zig");
+const input = @import("input.zig");
 
 /// A session's last request and its reply, kept to answer a repeat of it.
 pub const LastCall = struct {
@@ -259,6 +260,7 @@ pub const Work = union(enum(u8)) {
     unread_host: effects.Policy(api.HostChange) = 17,
     change_rules: effects.Policy(api.RulesChange) = 18,
     answer_ask: effects.AnswerAsk = 19,
+    apply_extension: effects.Policy(effects.ExtensionChange) = 20,
 };
 
 /// An operation under way, and the one effect it issued. One row holds both, so there is never
@@ -287,6 +289,11 @@ pub const Operation = struct {
             .unread_host => .unread_host,
             .change_rules => .change_rules,
             .answer_ask => .answer_ask,
+            .apply_extension => |*w| switch (w.change.action) {
+                .install => .install_extension,
+                .disable => .disable_extension,
+                .enable => .enable_extension,
+            },
             .attach_secret => .attach_secret,
             .detach_secret => .detach_secret,
             .delete_secret => .delete_secret,
@@ -307,6 +314,7 @@ pub const Operation = struct {
             .set_mode => |w| w.change.computer,
             .allow_host, .revoke_host, .read_host, .unread_host => |*w| w.change.computer,
             .change_rules => |*w| w.change.computer,
+            .apply_extension => |*w| w.change.computer,
             .answer_ask => |*w| w.computer,
             .attach_secret => |*w| w.change.computer,
             .detach_secret => |w| w.change.computer,
@@ -329,7 +337,7 @@ pub const Operation = struct {
             .restore => |w| w.computer,
             .create_checkpoint => |*w| w.computer,
             .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => null,
-            .open_link, .bind_callback, .open_port, .close_port => null,
+            .open_link, .bind_callback, .open_port, .close_port, .apply_extension => null,
         };
     }
 
@@ -341,7 +349,7 @@ pub const Operation = struct {
             .restore => |*w| if (w.save.taken) null else w.save.checkpoint,
             .control => |*w| if (w.save) |save| (if (save.taken) null else save.checkpoint) else null,
             .setup, .fork, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => null,
-            .open_link, .bind_callback, .open_port, .close_port => null,
+            .open_link, .bind_callback, .open_port, .close_port, .apply_extension => null,
         };
     }
 
@@ -354,6 +362,7 @@ pub const Operation = struct {
             .unread_host => |*w| &w.retry,
             // A narrowing of the rules, and an answer, are asked until they hold.
             .change_rules => |*w| if (w.narrowing) &w.retry else null,
+            .apply_extension => |*w| if (w.narrowing) &w.retry else null,
             .answer_ask => |*w| &w.retry,
             .detach_secret => |*w| &w.retry,
             .delete_secret => |*w| &w.retry,
@@ -396,6 +405,7 @@ fn effectOf(work: *const Work) effects.Effect {
         .read_host => |w| .{ .read_host = w },
         .unread_host => |w| .{ .unread_host = w },
         .change_rules => |w| .{ .change_rules = w },
+        .apply_extension => |w| .{ .apply_extension = w },
         .answer_ask => |w| .{ .answer_ask = w },
         .attach_secret => |w| .{ .attach_secret = w },
         .detach_secret => |w| .{ .detach_secret = w },
@@ -426,6 +436,7 @@ pub fn holdsComputer(kind: api.OperationKind) bool {
         .setup, .start, .stop, .pause, .@"resume", .drop, .create_checkpoint, .restore_checkpoint, .fork => true,
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules, .answer_ask, .attach_secret, .detach_secret, .delete_secret => false,
         .open_link, .open_port, .close_port => false,
+        .install_extension, .disable_extension, .enable_extension => false,
     };
 }
 
@@ -451,6 +462,8 @@ pub const Touch = union(enum) {
     rules: struct { computer: ids.ComputerId, edit: *const api.RuleEdit },
     /// An answer to a line of a computer's ask on its way.
     answer: struct { computer: ids.ComputerId, fingerprint: *const [32]u8, line: u32 },
+    /// An extension's change of a computer under way: one at a time, of every computer.
+    extension: ids.ComputerId,
 };
 
 pub fn touches(work: *const Work) Touch {
@@ -474,8 +487,21 @@ pub fn touches(work: *const Work) Touch {
         .close_port => |w| .{ .port = .{ .computer = w.computer, .port = w.port } },
         .change_rules => |*w| .{ .rules = .{ .computer = w.change.computer, .edit = &w.change.edit } },
         .answer_ask => |*w| .{ .answer = .{ .computer = w.computer, .fingerprint = &w.fingerprint, .line = w.line } },
+        .apply_extension => |*w| .{ .extension = w.change.computer },
     };
 }
+
+/// The parts staged for an extension's install or enable (`input.ExtensionPart`): the computer,
+/// the extension and the digest of the manifest they were read from, how many there are to be,
+/// and those staged so far, in order. One at a time, for every computer: the next part 0 starts
+/// it again, and it is kept while the change it was staged for is under way.
+pub const ExtensionStaging = struct {
+    computer: ids.ComputerId,
+    id: api.ExtensionId,
+    digest: [32]u8,
+    total: u16,
+    items: api.List(input.ExtensionItem, limits.extension_items),
+};
 
 /// The digest of a secret's value (`api.secretValueDigest`), kept by the secret's id.
 pub const SecretDigest = struct {
@@ -532,6 +558,11 @@ pub const State = struct {
     ask_times: api.List(AskTime, limits.ask_lines),
     /// How long a new line waits before it is shown (`limits.ask_gather_ns`).
     ask_gather_ns: u64,
+    /// The extensions installed on each computer, enabled or disabled
+    /// (`importing-an-extension`).
+    extensions: api.List(api.ExtensionRow, limits.extension_installs),
+    /// The parts staged for the next install or enable, or for the one under way: at most one.
+    extension_staging: api.List(ExtensionStaging, 1),
     ring: events.Ring,
 
     /// The number of the newest policy of `computer` its row holds whole: its last number, or
@@ -547,6 +578,7 @@ pub const State = struct {
                 .allow_host, .read_host => |*w| .{ w.change.computer, w.epoch },
                 .set_mode => |w| if (w.narrowing) continue else .{ w.change.computer, w.epoch },
                 .change_rules => |w| if (w.narrowing) continue else .{ w.change.computer, w.epoch },
+                .apply_extension => |w| if (w.narrowing) continue else .{ w.change.computer, w.epoch },
                 .revoke_host, .unread_host, .attach_secret, .detach_secret, .delete_secret, .answer_ask => continue,
                 .setup, .fork, .control, .restore, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => continue,
             };
@@ -578,6 +610,8 @@ pub const State = struct {
         self.ask_lines.len = 0;
         self.ask_times.len = 0;
         self.ask_gather_ns = limits.ask_gather_ns;
+        self.extensions.len = 0;
+        self.extension_staging.len = 0;
         self.ring.last = 0;
     }
 
