@@ -1182,6 +1182,8 @@ test "a policy whose apply timed out is not applied: its retry applies again, an
     try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
     try expectErr(.failed, try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } }));
     try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
+    // The connections the timed out applies cut have left.
+    drainLingering(run.r);
     try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } }));
     try testing.expectEqual(@as(u64, 2), (try status(run.r)).policy_epoch);
     {
@@ -1287,14 +1289,21 @@ test "a widening whose rollback fails before it is in force never comes back wit
         run.r.mutex.unlock();
         try expectErr(.failed, try ask(run.r, wider));
         try testing.expect(processGone(first));
+        // Its cut connections are gone: only the refused applies keep gvproxy down.
+        drainLingering(run.r);
         // The boundary still holds the failed widening: gvproxy does not start on it.
         sys.sleepMs(300);
         try testing.expect(!gvproxyRunningNow(run.r));
+        {
+            // The ticks tried to apply again, and the boundary refused each time.
+            run.r.mutex.lock();
+            defer run.r.mutex.unlock();
+            try testing.expect(run.r.net.test_faults < 1_000_000);
+        }
         try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
         // Once the boundary takes the policy applied back, gvproxy starts again on it.
         run.r.mutex.lock();
         run.r.net.test_faults = 0;
-        run.r.net.test_lingering = 0;
         run.r.mutex.unlock();
         _ = gvproxyOtherThan(run.r, first) orelse return error.TestUnexpectedResult;
         const other = try boundaryReads(run.r, "api.other.com");
