@@ -64,10 +64,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends libssl-dev libzstd-dev libbrotli-dev zlib1g-dev
       - run: tools/ci/check.sh
 
-  # The Mac app: its package, its tests and its signed bundle, which only macOS builds.
+  # The Mac app: its package, its tests and its signed bundle, which only macOS builds. The app
+  # calls macOS 26 SDK APIs (`.glassEffect`), so the runner must ship the macOS 26 SDK.
   app-macos:
     name: Mac app
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,4 +93,8 @@ jobs:
           test -f /opt/homebrew/opt/openssl@3.6/lib/libssl.a
           test -f /opt/homebrew/lib/libzstd.a
           test -f /opt/homebrew/lib/libbrotlidec.a
+      - name: Show the Swift and Xcode toolchain
+        run: |
+          swift --version
+          xcodebuild -version
       - run: tools/ci/check.sh app
