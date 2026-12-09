@@ -200,11 +200,15 @@ pub const Verdict = struct {
 /// How a rule's narrower facts compare with what is known, from the least to the most sure.
 const Match = enum(u2) { no, maybe, yes };
 
-/// The path of a request in each of the two ways a host may read it (`Reading`), each null when
-/// it is not a path, or not known.
-const Paths = struct { segments: ?[]const u8, separators: ?[]const u8 };
+/// The path of a request in every way a host may read it (`Reading`), each null when it is not a
+/// path, or not known.
+const Paths = struct {
+    /// One per reading that can differ for this path: `len` of them.
+    each: [readings_max]?[]const u8,
+    len: usize,
+};
 
-/// What the rules know of a request, its path read both ways.
+/// What the rules know of a request, its path read every way a host may read it.
 const Known = struct { host: []const u8, method: ?[]const u8, paths: ?Paths };
 
 fn matchOf(r: *const Rule, f: *const Known) Match {
@@ -217,19 +221,22 @@ fn matchOf(r: *const Rule, f: *const Known) Match {
     }
     if (r.path_prefix) |p| {
         // The prefix is read as the path is, so that `/a//b` names what `/a/b` does: a valid one
-        // reads the same both ways (`oneReading`). One that does not normalize may match any
+        // reads the same every way (`oneReading`). One that does not normalize may match any
         // path: it counts only when it refuses or holds.
         var prefix_buf: [path_max + 1]u8 = undefined;
         const want = normalizePath(p, &prefix_buf, .segments) orelse return .maybe;
         const paths = f.paths orelse return .maybe;
-        const a = prefixMatch(want, paths.segments);
-        const b = prefixMatch(want, paths.separators);
-        // An allow holds only where both readings fall under it; a refusal or a hold wherever
-        // either does.
-        const path_match: Match = if (r.action.allows())
-            @fromBackingInt(@intCast(@min(@backingInt(a), @backingInt(b))))
-        else
-            @fromBackingInt(@intCast(@max(@backingInt(a), @backingInt(b))));
+        // An allow holds only where every reading falls under it; a refusal or a hold wherever
+        // any does.
+        const allows = r.action.allows();
+        var path_match: Match = if (allows) .yes else .no;
+        for (paths.each[0..paths.len]) |path| {
+            const m = prefixMatch(want, path);
+            path_match = if (allows)
+                @fromBackingInt(@intCast(@min(@backingInt(path_match), @backingInt(m))))
+            else
+                @fromBackingInt(@intCast(@max(@backingInt(path_match), @backingInt(m))));
+        }
         switch (path_match) {
             .no => return .no,
             .maybe => out = .maybe,
@@ -239,18 +246,23 @@ fn matchOf(r: *const Rule, f: *const Known) Match {
     return out;
 }
 
-const PathBufs = struct { segments: [request_path_max]u8, separators: [request_path_max]u8 };
+const PathBufs = [readings_max][request_path_max]u8;
 
-/// What the rules know of `f`: its path normalized both ways, into `bufs`.
+/// What the rules know of `f`: its path normalized every way a host may read it, into `bufs`. A
+/// flag of `Reading` whose byte is not in the path reads it as the flag cleared does, so only the
+/// combinations of the flags whose bytes it holds are read: one reading for a path with none.
 fn knownOf(f: Facts, bufs: *PathBufs) Known {
-    return .{
-        .host = f.host,
-        .method = f.method,
-        .paths = if (f.path) |p| .{
-            .segments = normalizePath(p, &bufs.segments, .segments),
-            .separators = normalizePath(p, &bufs.separators, .separators),
-        } else null,
-    };
+    const p = f.path orelse return .{ .host = f.host, .method = f.method, .paths = null };
+    const present: u4 = @bitCast(Reading.triggeredBy(p));
+    var paths: Paths = .{ .each = undefined, .len = 0 };
+    var mask: u5 = 0;
+    while (mask < readings_max) : (mask += 1) {
+        const flags: u4 = @intCast(mask);
+        if (flags & ~present != 0) continue;
+        paths.each[paths.len] = normalizePath(p, &bufs[paths.len], @bitCast(flags));
+        paths.len += 1;
+    }
+    return .{ .host = f.host, .method = f.method, .paths = paths };
 }
 
 fn prefixMatch(want: []const u8, path: ?[]const u8) Match {
@@ -290,12 +302,51 @@ pub fn hostDenied(rules: []const Rule, host: []const u8) bool {
 /// The longest request path the rules read: a longer one is matched as one not known.
 pub const request_path_max = 4096;
 
-/// The two ways hosts read a path. `segments`, as RFC 3986 does: an escaped slash or back slash,
-/// a back slash and a `;` are bytes of their segment. `separators`: a back slash and an escaped
-/// slash or back slash are slashes, and each segment's path parameters (from a `;` to the
-/// segment's end) are taken out. They differ most before a `..`: `/a%2Fb/../v1` is `/v1` read by
-/// segments and `/a/v1` read by separators.
-pub const Reading = enum { segments, separators };
+/// How one host reads a path's separators: four questions hosts answer each their own way, so a
+/// path is read under every combination of the answers. With every flag cleared (`segments`), as
+/// RFC 3986 does: an escaped slash or back slash, a back slash and a `;` are bytes of their
+/// segment. With every flag set (`separators`): all of them are slashes, and each segment's path
+/// parameters are taken out. Real hosts mix them: a WHATWG URL parser (Node, Deno, Bun) reads a
+/// back slash as a slash and keeps `%2F`; nginx, WSGI and Go read `%2F` as a slash and keep a back
+/// slash; Tomcat takes out `;` parameters and keeps `%2F`. The readings differ most before a `..`:
+/// `/a%2Fb/../v1` is `/v1` with `%2F` kept and `/a/v1` with it read as a slash.
+pub const Reading = packed struct(u4) {
+    /// `\` is a slash.
+    backslash_as_slash: bool = false,
+    /// `%2F` and `%2f` are slashes.
+    pct2f_as_slash: bool = false,
+    /// `%5C` and `%5c` are slashes.
+    pct5c_as_slash: bool = false,
+    /// Each segment's path parameters, from a `;` to the segment's end, are taken out.
+    strip_semicolon_params: bool = false,
+
+    pub const segments: Reading = .{};
+    pub const separators: Reading = .{
+        .backslash_as_slash = true,
+        .pct2f_as_slash = true,
+        .pct5c_as_slash = true,
+        .strip_semicolon_params = true,
+    };
+
+    /// The flags whose byte `path` holds: the others read it as they do cleared.
+    fn triggeredBy(path: []const u8) Reading {
+        var r: Reading = .{};
+        for (path, 0..) |ch, i| switch (ch) {
+            '\\' => r.backslash_as_slash = true,
+            ';' => r.strip_semicolon_params = true,
+            '%' => if (path.len - i >= 3) {
+                const code = path[i + 1 .. i + 3];
+                if (std.ascii.eqlIgnoreCase(code, "2f")) r.pct2f_as_slash = true;
+                if (std.ascii.eqlIgnoreCase(code, "5c")) r.pct5c_as_slash = true;
+            },
+            else => {},
+        };
+        return r;
+    }
+};
+
+/// The number of combinations of `Reading`'s flags.
+const readings_max = 16;
 
 /// The path the rules match, as a host reading it by `reading` reads it: doubled slashes
 /// collapsed, `.` and `..` segments resolved, and the escapes of unreserved bytes (letters,
@@ -304,10 +355,8 @@ pub const Reading = enum { segments, separators };
 /// digits, a `..` above the root, no leading slash, or longer than `out` or `request_path_max`.
 pub fn normalizePath(raw_path: []const u8, out: []u8, reading: Reading) ?[]const u8 {
     var sep_buf: [request_path_max]u8 = undefined;
-    const path = switch (reading) {
-        .segments => if (raw_path.len > request_path_max) return null else raw_path,
-        .separators => separated(raw_path, &sep_buf) orelse return null,
-    };
+    if (raw_path.len > request_path_max) return null;
+    const path = if (@as(u4, @bitCast(reading)) == 0) raw_path else separated(raw_path, &sep_buf, reading) orelse return null;
     if (path.len == 0 or path[0] != '/') return null;
     var n: usize = 0;
     // Whether the path ends on a slash: after an empty segment, `.` or `..`.
@@ -371,16 +420,17 @@ pub fn normalizePath(raw_path: []const u8, out: []u8, reading: Reading) ?[]const
     return out[0..n];
 }
 
-/// `path` with every separator a host may read written `/`, and each segment's path parameters
-/// taken out. Null when longer than `out`.
-fn separated(path: []const u8, out: []u8) ?[]const u8 {
+/// `path` with every separator `reading` reads written `/`, and, when it takes them out, each
+/// segment's path parameters taken out. Null when longer than `out`.
+fn separated(path: []const u8, out: []u8, reading: Reading) ?[]const u8 {
     var n: usize = 0;
     var in_param = false;
     var i: usize = 0;
     while (i < path.len) {
-        const escaped_sep = path[i] == '%' and path.len - i >= 3 and
-            (std.ascii.eqlIgnoreCase(path[i + 1 .. i + 3], "2f") or std.ascii.eqlIgnoreCase(path[i + 1 .. i + 3], "5c"));
-        if (path[i] == '/' or path[i] == '\\' or escaped_sep) {
+        const code: []const u8 = if (path[i] == '%' and path.len - i >= 3) path[i + 1 .. i + 3] else "";
+        const escaped_sep = (reading.pct2f_as_slash and std.ascii.eqlIgnoreCase(code, "2f")) or
+            (reading.pct5c_as_slash and std.ascii.eqlIgnoreCase(code, "5c"));
+        if (path[i] == '/' or (reading.backslash_as_slash and path[i] == '\\') or escaped_sep) {
             in_param = false;
             if (n == out.len) return null;
             out[n] = '/';
@@ -388,7 +438,7 @@ fn separated(path: []const u8, out: []u8) ?[]const u8 {
             i += if (escaped_sep) 3 else 1;
             continue;
         }
-        if (path[i] == ';') in_param = true;
+        if (reading.strip_semicolon_params and path[i] == ';') in_param = true;
         if (!in_param) {
             if (n == out.len) return null;
             out[n] = path[i];
@@ -405,8 +455,8 @@ fn unreserved(byte: u8) bool {
 
 /// The strictest action among the rules that match `f`, and where it came from. Rules have no
 /// order: the result does not depend on the order of `rules` or of `list`. The request's path is
-/// matched normalized both ways a host may read it (`Reading`): a rule that refuses or holds
-/// counts when either reading falls under it, one that allows only when both do. A reading that
+/// matched normalized every way a host may read it (`Reading`): a rule that refuses or holds
+/// counts when any reading falls under it, one that allows only when every reading does. A reading that
 /// does not normalize is matched as a path not known, so that only the rules that refuse or hold
 /// count (fails closed).
 pub fn decide(mode: Mode, list: []const []const u8, ask_unlisted: bool, rules: []const Rule, raw: Facts) Verdict {
@@ -662,7 +712,7 @@ test "normalizing a path" {
     }
 }
 
-test "a path a host may read two ways is refused or held when either reading is, and allowed only when both are" {
+test "a path a host may read several ways is refused or held when any reading is, and allowed only when every one is" {
     const rules = [_]Rule{
         .{ .id = "d", .action = .deny, .host = "x.com", .path_prefix = "/v1/secret" },
         .{ .id = "h", .action = .hold, .host = "y.com", .path_prefix = "/v1/" },
@@ -677,7 +727,7 @@ test "a path a host may read two ways is refused or held when either reading is,
     for ([_][]const u8{ "/a%2Fb/../v1/x", "/v1%2Fx", "/a\\b/../v1/x" }) |p| {
         try testing.expectEqual(Action.hold, decide(.limited, &list, false, &rules, .{ .host = "y.com", .method = "GET", .path = p }).action.?);
     }
-    // An allow counts only when both readings fall under it.
+    // An allow counts only when every reading falls under it.
     try testing.expect(decide(.limited, &list, false, &rules, .{ .host = "z.com", .method = "GET", .path = "/v1/public/x" }).allows());
     for ([_][]const u8{ "/v1/public%2F..%2F..%2Fadmin", "/v1/public\\..\\..\\admin", "/v1/public%5C..%5Cadmin" }) |p| {
         try testing.expect(!decide(.limited, &list, false, &rules, .{ .host = "z.com", .method = "GET", .path = p }).allows());
@@ -690,5 +740,31 @@ test "a rule's path prefix has one reading: no path parameter, back slash, escap
     }
     for ([_][]const u8{ "/", "/v1/", "/a//b", "/a.b/c..d", "/%7euser", "/a/...", "/files%3Bpublic" }) |p| {
         try testing.expect((Rule{ .id = "r", .action = .allow, .host = "x.com", .path_prefix = p }).valid());
+    }
+}
+
+test "a path whose separators a host may read by mixed rules is refused when any reading is, and allowed only when every reading is" {
+    // A WHATWG parser reads a back slash as a slash and keeps `%2F`; nginx, WSGI and Go read
+    // `%2F` as a slash and keep a back slash; Tomcat strips `;` parameters and keeps `%2F`.
+    const deny_rules = [_]Rule{
+        .{ .id = "d1", .action = .deny, .host = "x.com", .path_prefix = "/v1/secret" },
+        .{ .id = "d2", .action = .deny, .host = "x.com", .path_prefix = "/v1/admin" },
+        .{ .id = "h", .action = .hold, .host = "y.com", .path_prefix = "/v1/admin" },
+    };
+    const listed_hosts = [_][]const u8{ "x.com", "y.com" };
+    for ([_][]const u8{ "/v1/a%2Fb/../s\\../secret", "/v1/x/..;/a%2Fb/../secret", "/v1/x/a\\b/..%2F..%2Fadmin" }) |p| {
+        try testing.expectEqual(Action.deny, decide(.limited, &listed_hosts, false, &deny_rules, .{ .host = "x.com", .method = "GET", .path = p }).action.?);
+    }
+    try testing.expectEqual(Action.hold, decide(.limited, &listed_hosts, false, &deny_rules, .{ .host = "y.com", .method = "GET", .path = "/v1/x/a\\b/..%2F..%2Fadmin" }).action.?);
+    const allow_rules = [_]Rule{.{ .id = "a", .action = .allow, .host = "z.com", .path_prefix = "/v1/public" }};
+    for ([_][]const u8{ "/v1/public/p%2Fq\\..\\..\\private", "/v1/public/p%2Fq/..;/../private" }) |p| {
+        try testing.expect(!decide(.limited, &.{}, false, &allow_rules, .{ .host = "z.com", .method = "GET", .path = p }).allows());
+    }
+    // Clean paths, and paths every reading puts under the rule, match as before.
+    for ([_][]const u8{ "/v1/public/x", "/v1/public/a;b", "/v1/public/a%2Fb", "/v1/public/a\\b", "/v1/public/a%5Cb/c" }) |p| {
+        try testing.expect(decide(.limited, &.{}, false, &allow_rules, .{ .host = "z.com", .method = "GET", .path = p }).allows());
+    }
+    for ([_][]const u8{ "/v1/other", "/v1/secrets-not/../ok" }) |p| {
+        try testing.expect(decide(.limited, &listed_hosts, false, &deny_rules, .{ .host = "x.com", .method = "GET", .path = p }).allows());
     }
 }
