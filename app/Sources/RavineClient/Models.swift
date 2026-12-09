@@ -96,6 +96,9 @@ public enum OperationKind: String, Codable, Sendable, CaseIterable {
     case closePort = "close_port"
     case changeRules = "change_rules"
     case answerAsk = "answer_ask"
+    case installExtension = "install_extension"
+    case disableExtension = "disable_extension"
+    case enableExtension = "enable_extension"
 }
 
 /// How an operation ended: `{"kind":"done"}`, or `{"kind":"failed","data":"<code>"}`.
@@ -247,6 +250,8 @@ public struct RavineProjection: Hashable, Sendable, Decodable {
     public let rules: [RuleRow]
     /// The open lines of every computer's ask, oldest first.
     public let askLines: [AskLineRow]
+    /// Every extension installed on a computer, one row per computer and extension.
+    public let extensions: [ExtensionRow]
 
     public var historyId: HistoryId? { HistoryId(hex: history) }
 
@@ -258,6 +263,11 @@ public struct RavineProjection: Hashable, Sendable, Decodable {
     /// The rules of `computer`, in the order each was added.
     public func rules(of computer: UInt64) -> [Rule] {
         rules.filter { $0.computer == computer }.map(\.rule)
+    }
+
+    /// The extensions installed on `computer`.
+    public func extensions(of computer: UInt64) -> [ExtensionRow] {
+        extensions.filter { $0.computer == computer }
     }
 }
 
@@ -276,8 +286,57 @@ public enum RuleAction: String, Codable, Sendable, CaseIterable {
     }
 }
 
+/// Which tools of a model call that the provider runs a rule matches (`tools-the-provider-runs`).
+/// `none`: the rule matches requests, by host, method and path, and no tool. Any other: the rule
+/// matches only the tools a read model call to its host turns on, and names no method or path.
+/// The engine writes it as `{"kind":"none"}`, `{"kind":"any"}`, or `{"kind":"equals","data":"<kind>"}`
+/// and `{"kind":"versioned_prefix","data":"<kind>"}`.
+public enum ToolMatch: Hashable, Sendable, Decodable {
+    case none
+    /// Every tool the provider runs. A tool whose kind Ravine does not know, or could not read,
+    /// is matched only by a rule that holds or denies.
+    case any
+    /// A tool whose kind is exactly this text.
+    case equals(String)
+    /// A tool whose kind begins with this text: `web_search_` matches `web_search_20250305`.
+    case versionedPrefix(String)
+
+    /// Its number in `ravine_client.h` (`RavineToolMatch`).
+    var rawCode: Int32 {
+        switch self {
+        case .none: 1
+        case .any: 2
+        case .equals: 3
+        case .versionedPrefix: 4
+        }
+    }
+
+    /// The text of the kind it matches; empty for `none` and `any`.
+    public var kind: String {
+        switch self {
+        case .none, .any: ""
+        case .equals(let k), .versionedPrefix(let k): k
+        }
+    }
+
+    private enum Keys: String, CodingKey { case kind, data }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        switch try c.decode(String.self, forKey: .kind) {
+        case "none": self = .none
+        case "any": self = .any
+        case "equals": self = .equals(try c.decode(String.self, forKey: .data))
+        case "versioned_prefix": self = .versionedPrefix(try c.decode(String.self, forKey: .data))
+        default: throw DecodingError.dataCorruptedError(forKey: .kind, in: c, debugDescription: "unknown tool match")
+        }
+    }
+}
+
 /// A rule of a computer: what it does, the host it names, and, when set, the method and the
-/// start of the path it names on that host. `reason` is the plain words a refusal by it says.
+/// start of the path it names on that host, or the tools of a model call to that host it
+/// matches. `reason` is the plain words a refusal by it says; `extension` names the extension
+/// that brought it, empty for a rule you added.
 public struct Rule: Hashable, Sendable, Decodable {
     public let id: String
     public let action: RuleAction
@@ -285,15 +344,25 @@ public struct Rule: Hashable, Sendable, Decodable {
     public let method: String
     public let path: String
     public let reason: String
+    public let tool: ToolMatch
+    public let `extension`: String
 
-    public init(id: String, action: RuleAction, host: String, method: String = "", path: String = "", reason: String = "") {
+    public init(
+        id: String, action: RuleAction, host: String, method: String = "", path: String = "", reason: String = "",
+        tool: ToolMatch = .none, extension: String = ""
+    ) {
         self.id = id
         self.action = action
         self.host = host
         self.method = method
         self.path = path
         self.reason = reason
+        self.tool = tool
+        self.extension = `extension`
     }
+
+    /// Whether it matches the tools of a model call rather than requests.
+    public var isToolRule: Bool { tool != .none }
 }
 
 public struct RuleRow: Hashable, Sendable, Decodable {
@@ -349,6 +418,11 @@ public struct AskLineRow: Hashable, Sendable, Decodable {
     public let answer: AskAction?
     public let copies: UInt16
     public let revision: UInt64
+    /// The id of the rule that holds the request; empty when asking on unlisted hosts holds it.
+    public let rule: String
+    /// The kind of the tool a tool rule holds the model call for; empty when a rule on the
+    /// request holds it, or the tool's kind could not be read.
+    public let tool: String
 
     /// Whether you may answer it now: it waits for you, or ended unanswered and waits for the
     /// same request sent again.
@@ -368,6 +442,16 @@ public struct AskLineRow: Hashable, Sendable, Decodable {
         case .held: false
         }
     }
+}
+
+/// An extension installed on a computer (`import-then-install`): the digest of the manifest whose
+/// grants were confirmed when it was last installed or enabled, 64 hex digits, and whether its
+/// rules are on the computer now.
+public struct ExtensionRow: Hashable, Sendable, Decodable {
+    public let computer: UInt64
+    public let id: String
+    public let digest: String
+    public let enabled: Bool
 }
 
 /// A line of an ask, by its computer, fingerprint and number, with the ask revision it closed at.
@@ -562,7 +646,7 @@ public enum ExportOutput: Hashable, Sendable {
     case written(path: String)
 
     /// Reads the answer of an export. Without a destination the answer is the export's own
-    /// text; with one it is `{"v":4,"kind":"written","data":"<path>"}`.
+    /// text; with one it is `{"v":6,"kind":"written","data":"<path>"}`.
     static func decode(_ data: Data, wroteToPath: Bool) throws(RavineError) -> ExportOutput {
         if !wroteToPath {
             guard let text = String(data: data, encoding: .utf8) else {

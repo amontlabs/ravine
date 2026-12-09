@@ -2127,6 +2127,9 @@ extension OperationKind {
         case .closePort: "Closing port"
         case .changeRules: "Changing rules"
         case .answerAsk: DesignCopy.Progress.answerAsk
+        case .installExtension: "Installing extension"
+        case .disableExtension: "Disabling extension"
+        case .enableExtension: "Enabling extension"
         }
     }
 }

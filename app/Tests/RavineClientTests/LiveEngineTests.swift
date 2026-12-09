@@ -109,7 +109,7 @@ extension FFI {
             let client = try engine.connect()
 
             let status = try client.engineStatus()
-            #expect(status.version == 5)
+            #expect(status.version == 6)
             let snapshot = try client.snapshot()
             #expect(snapshot.history == status.history)
             // The history the follow names is the one the state is written with.

@@ -38,7 +38,7 @@ enum Wire {
     /// The JSON a projection is written in, as `ravine_engine_snapshot` writes it.
     static func json(_ p: FakeState) -> [String: Any] {
         [
-            "v": 5, "history": p.history, "seq": p.seq,
+            "v": 6, "history": p.history, "seq": p.seq,
             "computers": p.computers.map { c in
                 [
                     "id": c.id, "name": c.name, "state": c.state.rawValue,
@@ -68,6 +68,7 @@ enum Wire {
             },
             "rules": p.rules.map(rule),
             "ask_lines": p.askLines.map(askLine),
+            "extensions": [[String: Any]](),
         ]
     }
 
@@ -75,7 +76,8 @@ enum Wire {
     static func rule(_ r: FakeState.Rule) -> [String: Any] {
         [
             "computer": r.computer,
-            "rule": ["id": r.id, "action": r.action.rawValue, "host": r.host, "method": "", "path": "", "reason": ""] as [String: Any],
+            "rule": ["id": r.id, "action": r.action.rawValue, "host": r.host, "method": "", "path": "", "reason": "",
+                     "tool": ["kind": "none"], "extension": ""] as [String: Any],
         ]
     }
 
@@ -84,6 +86,7 @@ enum Wire {
             "computer": l.computer, "fingerprint": l.fingerprint, "line": l.line, "host": l.host, "port": l.port,
             "method": l.method, "path": l.path, "body_sha256": NSNull(), "rule_version": 1, "status": l.status.rawValue,
             "answer": l.answer.map { $0.rawValue as Any } ?? NSNull(), "copies": l.copies, "revision": l.revision,
+            "rule": "", "tool": "",
         ]
     }
 

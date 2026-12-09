@@ -32,6 +32,8 @@ public enum RavineEventKind: String, Codable, Sendable, CaseIterable {
     case askUnlisted = "ask_unlisted"
     case askLine = "ask_line"
     case askLineClosed = "ask_line_closed"
+    case extensionRow = "extension_row"
+    case extensionRowRemoved = "extension_row_removed"
 }
 
 /// What happened: every change of the state a client sees is one of these.
@@ -76,6 +78,11 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
     case askLine(AskLineRow)
     /// A line of the computer's ask closed: its yes was spent, or it was refused.
     case askLineClosed(AskLineRef)
+    /// An extension's row on a computer was added or changed, whole: installed, disabled or
+    /// enabled.
+    case extensionRow(ExtensionRow)
+    /// An extension's row on a computer was removed: the extension was removed.
+    case extensionRowRemoved(computer: UInt64, id: String)
 
     public struct CallRefused: Hashable, Sendable, Decodable {
         public let session: UInt64
@@ -175,6 +182,8 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
         case .askUnlisted: .askUnlisted
         case .askLine: .askLine
         case .askLineClosed: .askLineClosed
+        case .extensionRow: .extensionRow
+        case .extensionRowRemoved: .extensionRowRemoved
         }
     }
 
@@ -196,6 +205,7 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
     private struct ComputerEpochs: Decodable { let computer: UInt64; let helperGen: UInt32; let policyEpoch: UInt64; let ackedEpoch: UInt64 }
     private struct RuleRef: Decodable { let computer: UInt64; let id: String }
     private struct AskUnlisted: Decodable { let computer: UInt64; let on: Bool }
+    private struct ExtensionRowRef: Decodable { let computer: UInt64; let id: String }
 
     /// `{"kind":"<case>","data":{...}}`.
     public init(from decoder: any Decoder) throws {
@@ -270,6 +280,10 @@ public enum RavineEvent: Hashable, Sendable, Decodable {
             self = .askUnlisted(computer: d.computer, on: d.on)
         case .askLine: self = .askLine(try data(AskLineRow.self))
         case .askLineClosed: self = .askLineClosed(try data(AskLineRef.self))
+        case .extensionRow: self = .extensionRow(try data(ExtensionRow.self))
+        case .extensionRowRemoved:
+            let d = try data(ExtensionRowRef.self)
+            self = .extensionRowRemoved(computer: d.computer, id: d.id)
         }
     }
 }
@@ -330,7 +344,7 @@ public enum FollowResult: Hashable, Sendable {
         let events: [EventRecord]
     }
 
-    /// `{"v":5,"events":[...]}`.
+    /// `{"v":6,"events":[...]}`.
     static func decodeEvents(_ data: Data) throws(RavineError) -> [EventRecord] {
         try RavineJSON.decode(Events.self, from: data).events
     }

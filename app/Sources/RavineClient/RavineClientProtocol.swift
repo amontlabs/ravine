@@ -36,7 +36,14 @@ public protocol RavineClientProtocol: Sendable {
     func networkReadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult
     func networkUnreadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult
     func networkListHosts(computer: UInt64) throws(RavineError) -> HostLists
+    /// A rule on requests, or, when `rule.tool` matches tools, a tool rule as
+    /// `networkAddToolRule` adds it.
     func networkAddRule(computer: UInt64, rule: Rule) throws(RavineError) -> RavineAcceptedResult
+    /// A tool rule: it matches the tools a limited computer's model call to `host` turns on that
+    /// the provider runs, and no request. `tool` is not `none`. `reason` may be empty.
+    func networkAddToolRule(
+        computer: UInt64, id: String, action: RuleAction, host: String, tool: ToolMatch, reason: String
+    ) throws(RavineError) -> RavineAcceptedResult
     func networkRemoveRule(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult
     func networkAskUnlisted(computer: UInt64, on: Bool) throws(RavineError) -> RavineAcceptedResult
     /// Your answer to line `line` of the ask line for `fingerprint`, on the ask as it was at
@@ -101,6 +108,34 @@ public protocol RavineClientProtocol: Sendable {
         computer: UInt64, from: UInt64, to: UInt64, format: ExportFormat, includeRecord: Bool, includeDiffs: Bool,
         destPath: String?
     ) throws(RavineError) -> ExportOutput
+
+    // extensions
+    /// Every extension the engine holds, shipped and imported, with where each is installed.
+    func extensionsList() throws(RavineError) -> ExtensionList
+    /// An extension's manifest, grants, digest and files; with `computer`, what installing or
+    /// enabling it there would change.
+    func extensionsInspect(id: String, computer: UInt64?) throws(RavineError) -> ExtensionInspect
+    /// Imports a manifest: it changes no computer. A manifest the engine refuses, or an id
+    /// already taken, is an answer (`ExtensionImportResult.refused`). Sent again after the
+    /// connection drops, it fails with `outcomeUnknown`.
+    func extensionsImport(manifest: Data) throws(RavineError) -> ExtensionImportResult
+    /// Installs an extension on a computer, confirming the grants shown under `shownDigest`, 64
+    /// hex digits: a manifest changed since is refused with `changedSinceShown`.
+    func extensionsInstall(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult
+    /// Enables an extension installed and disabled on a computer, confirming the grants shown.
+    func extensionsEnable(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult
+    /// Takes an extension's rules out of a computer; its hosts stay.
+    func extensionsDisable(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult
+    /// Removes an imported extension no computer has enabled.
+    func extensionsRemove(id: String) throws(RavineError) -> RavineAcceptedResult
+
+    // panels
+    /// Every panel of every extension the engine holds; with `where`, those of that screen only,
+    /// refused ones left out.
+    func panelsList(where: PanelWhere?) throws(RavineError) -> PanelList
+    /// Panel `panel` (its id, or its name in the manifest) of `extension` over the record of
+    /// `computer`.
+    func panelsShow(computer: UInt64, extension: String, panel: String) throws(RavineError) -> PanelView
 
     /// Closes the connection. Every later call fails with `handleClosed`.
     func close()

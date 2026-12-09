@@ -576,10 +576,10 @@ struct QuitPolicyTests {
             ]
         }
         return Wire.decode(RavineProjection.self, [
-            "v": 5, "history": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "seq": UInt64(1),
+            "v": 6, "history": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "seq": UInt64(1),
             "computers": rows, "secrets": [] as [Any], "attachments": [] as [Any],
             "links": [] as [Any], "ports": [] as [Any], "operations": ops,
-            "rules": [] as [Any], "ask_lines": [] as [Any],
+            "rules": [] as [Any], "ask_lines": [] as [Any], "extensions": [] as [Any],
         ] as [String: Any])
     }
 
