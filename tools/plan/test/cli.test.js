@@ -1207,3 +1207,33 @@ test('the check reads "docs(plan): agents take" as the evidence of a verdict wit
     assert.match((await run(root, ['check'])).out, /"owner" is not a value of by/);
   });
 });
+
+test('plan check refuses a TLA+ model file under engine/, committed or not, and ignores one git ignores', async () => {
+  await withRepo(async (root) => {
+    mkdirSync(join(root, 'engine', 'src'), { recursive: true });
+    writeFileSync(join(root, 'engine', 'src', 'main.zig'), 'pub fn main() void {}\n');
+    assert.equal((await run(root, ['check'])).code, 0);
+    writeFileSync(join(root, 'engine', '.gitignore'), '.zig-cache/\n');
+    mkdirSync(join(root, 'engine', '.zig-cache'), { recursive: true });
+    writeFileSync(join(root, 'engine', '.zig-cache', 'x.cfg'), 'x\n');
+    assert.equal((await run(root, ['check'])).code, 0);
+    writeFileSync(join(root, 'engine', 'src', 'Loop.tla'), '---- MODULE Loop ----\n====\n');
+    const untracked = await run(root, ['check']);
+    assert.equal(untracked.code, 1);
+    assert.match(untracked.out, /^engine\/src\/Loop\.tla: -: a TLA\+ model file under engine\//m);
+    git(root, 'add', '-A');
+    git(root, 'commit', '-q', '-m', 'model');
+    assert.equal((await run(root, ['check'])).code, 1);
+  });
+  // Outside git, the folder is walked.
+  const root = writePlan(basePlan());
+  try {
+    mkdirSync(join(root, 'engine', 'spec'), { recursive: true });
+    writeFileSync(join(root, 'engine', 'spec', 'Loop.cfg'), 'x\n');
+    const outside = await run(root, ['check']);
+    assert.equal(outside.code, 1);
+    assert.match(outside.out, /^engine\/spec\/Loop\.cfg: -: a TLA\+ model file under engine\//m);
+  } finally {
+    cleanup(root);
+  }
+});

@@ -216,7 +216,8 @@ pub fn build(gpa: std.mem.Allocator, secret: u32, value: []const u8, mask: []con
             i += 1;
         }
     }
-    std.debug.assert(i == count and used == size);
+    std.debug.assert(i == count);
+    std.debug.assert(used == size);
     return .{ .forms = list, .storage = storage };
 }
 

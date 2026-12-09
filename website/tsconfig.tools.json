@@ -1,0 +1,39 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": [
+      "ES2023",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strictNullChecks": true,
+    "noImplicitAny": false,
+    "skipLibCheck": true,
+    "types": [
+      "node"
+    ]
+  },
+  "include": [
+    "../tools/plan/**/*.js",
+    "../tools/workshop/**/*.js",
+    "../tools/design/**/*.mjs",
+    "../tools/ci/**/*.mjs",
+    "server/**/*.mjs",
+    "scripts/**/*.mjs",
+    "api/**/*.cjs"
+  ],
+  "exclude": [
+    "**/node_modules/**",
+    "../tools/*/test/**",
+    "**/*.test.js",
+    "**/*.test.mjs",
+    "../tools/**/*.test.js",
+    "../tools/**/*.test.mjs",
+    "scripts/fixtures/**"
+  ]
+}

@@ -50,9 +50,10 @@ const SWEEP_WIDTHS = [320, 360, 390, 480, 640, 641, 768, 900, 901, 1024, 1220, 1
 const browser = await ENGINES[BROWSERS[0]].launch();
 const problems = new Set();
 
+/** @param {number[]} screen @param {{ theme?: string, script?: boolean, query?: string }} [options] */
 async function open([width, height], { theme = 'light', script = true, query = '' } = {}) {
   const phone = width <= 640 && BROWSERS[0] !== 'firefox' ? { isMobile: true, hasTouch: true } : {};
-  const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme, javaScriptEnabled: script, ...phone });
+  const context = await browser.newContext({ viewport: { width, height }, colorScheme: /** @type {'light' | 'dark'} */ (theme), javaScriptEnabled: script, ...phone });
   const page = await context.newPage();
   page.on('pageerror', (error) => problems.add(`${width}x${height}: pageerror: ${error.message}`));
   await page.goto(URL_ + query, { waitUntil: 'networkidle' });
@@ -75,7 +76,7 @@ async function checkDiagrams(page, screenName, checkMinSize) {
       for (const el of svg.querySelectorAll('text')) {
         if (!el.textContent?.trim()) continue;
         const style = getComputedStyle(el);
-        const scale = el.getScreenCTM().a;
+        const scale = /** @type {DOMMatrix} */ (el.getScreenCTM()).a;
         const px = parseFloat(style.fontSize) * scale;
         const { left, right, top, bottom, height } = el.getBoundingClientRect();
         const width = el.getComputedTextLength() * scale;
@@ -140,7 +141,7 @@ try {
   // 1. Above-the-fold check on desktop screens
   for (const screen of ABOVE_FOLD) {
     const { page, close } = await open(screen);
-    const stageBottom = await page.evaluate(() => document.querySelector('[data-video-stage]').getBoundingClientRect().bottom);
+    const stageBottom = await page.evaluate(() => /** @type {HTMLElement} */ (document.querySelector('[data-video-stage]')).getBoundingClientRect().bottom);
     if (stageBottom > screen[1] + 2) {
       problems.add(`${screen.join('x')}: stage ends at ${Math.round(stageBottom)}px, below ${screen[1]}px fold`);
     }
@@ -178,10 +179,10 @@ try {
   }
 
   // 3. Preview text legibility check across both walkthrough films at 1440x900 and 1280x720
-  for (const [screen, floorPx] of [
+  for (const [screen, floorPx] of /** @type {[number[], number][]} */ ([
     [[1440, 900], 9.0],
     [[1280, 720], 7.0],
-  ]) {
+  ])) {
     const { page, close } = await open(screen);
     for (const id of ['overview', 'architecture']) {
       await page.click(`[data-video-tab="${id}"]`);
@@ -213,9 +214,9 @@ try {
     ]) {
       await page.click(`[data-video-tab="${id}"]`);
       const state = await page.evaluate(async () => {
-        const audio = document.querySelector('[data-stage-audio]');
+        const audio = /** @type {HTMLAudioElement} */ (document.querySelector('[data-stage-audio]'));
         const active = document.querySelector('.st-scene-layer.is-active');
-        const res = await fetch(audio.getAttribute('src'), { method: 'HEAD' });
+        const res = await fetch(/** @type {string} */ (audio.getAttribute('src')), { method: 'HEAD' });
         return {
           src: audio.getAttribute('src'),
           scene: active?.getAttribute('data-scene') ?? null,
@@ -240,7 +241,7 @@ try {
       const controls = document.querySelector('[data-stage-controls]');
       return {
         controlsVisibility: controls ? getComputedStyle(controls).visibility : 'missing',
-        rect: document.querySelector('[data-stage-viewport]').getBoundingClientRect().toJSON(),
+        rect: /** @type {HTMLElement} */ (document.querySelector('[data-stage-viewport]')).getBoundingClientRect().toJSON(),
       };
     });
     if (beforePlay.controlsVisibility !== 'hidden') {
@@ -251,9 +252,9 @@ try {
     const afterPlay = await page.evaluate(() => {
       const controls = document.querySelector('[data-stage-controls]');
       return {
-        isPlaying: document.querySelector('[data-video-stage]').classList.contains('is-playing'),
+        isPlaying: /** @type {HTMLElement} */ (document.querySelector('[data-video-stage]')).classList.contains('is-playing'),
         controlsVisibility: controls ? getComputedStyle(controls).visibility : 'missing',
-        rect: document.querySelector('[data-stage-viewport]').getBoundingClientRect().toJSON(),
+        rect: /** @type {HTMLElement} */ (document.querySelector('[data-stage-viewport]')).getBoundingClientRect().toJSON(),
       };
     });
     if (!afterPlay.isPlaying) problems.add('play click did not enter playing state');
@@ -266,7 +267,7 @@ try {
 
     // Active tab click preserves playback
     await page.click('#tab-overview');
-    if (!(await page.evaluate(() => document.querySelector('[data-video-stage]').classList.contains('is-playing')))) {
+    if (!(await page.evaluate(() => /** @type {HTMLElement} */ (document.querySelector('[data-video-stage]')).classList.contains('is-playing')))) {
       problems.add('clicking active tab interrupted playback');
     }
 
@@ -274,9 +275,9 @@ try {
     await page.click('[data-stage-speed]');
     await page.click('#tab-architecture');
     const persistedRate = await page.evaluate(() => ({
-      label: document.querySelector('[data-stage-speed]').textContent,
-      rate: document.querySelector('[data-stage-audio]').playbackRate,
-      defaultRate: document.querySelector('[data-stage-audio]').defaultPlaybackRate,
+      label: /** @type {HTMLElement} */ (document.querySelector('[data-stage-speed]')).textContent,
+      rate: /** @type {HTMLAudioElement} */ (document.querySelector('[data-stage-audio]')).playbackRate,
+      defaultRate: /** @type {HTMLAudioElement} */ (document.querySelector('[data-stage-audio]')).defaultPlaybackRate,
     }));
     if (persistedRate.label !== '1.25x' || persistedRate.rate !== 1.25 || persistedRate.defaultRate !== 1.25) {
       problems.add(`speed did not persist across film switch: ${JSON.stringify(persistedRate)}`);
@@ -291,9 +292,9 @@ try {
     await page.mouse.move(10, 10);
     await page.waitForTimeout(240);
     const scrubState = await page.evaluate(() => ({
-      isIdle: document.querySelector('[data-video-stage]').classList.contains('is-idle'),
-      subVisible: document.querySelector('[data-stage-subtitle]').classList.contains('is-visible'),
-      subText: document.querySelector('[data-stage-subtitle]').textContent,
+      isIdle: /** @type {HTMLElement} */ (document.querySelector('[data-video-stage]')).classList.contains('is-idle'),
+      subVisible: /** @type {HTMLElement} */ (document.querySelector('[data-stage-subtitle]')).classList.contains('is-visible'),
+      subText: /** @type {HTMLElement} */ (document.querySelector('[data-stage-subtitle]')).textContent,
     }));
     if (scrubState.isIdle || !scrubState.subVisible || !scrubState.subText) {
       problems.add(`scrub check failed: ${JSON.stringify(scrubState)}`);
@@ -334,7 +335,7 @@ try {
   // 7. Optional visual captures (desktop light/dark, laptop light/dark, phone light/dark, overview/arch, mid-playback)
   if (values.shots) {
     await mkdir(values.shots, { recursive: true });
-    for (const [screen, theme, full, query, suffix] of [
+    for (const [screen, theme, full, query, suffix] of /** @type {[number[], string, boolean, string, string][]} */ ([
       [[1440, 900], 'light', false, '', 'fold'],
       [[1440, 900], 'light', true, '', 'full'],
       [[1440, 900], 'dark', false, '', 'fold'],
@@ -347,7 +348,7 @@ try {
       [[1280, 720], 'dark', false, '', 'fold'],
       [[390, 844], 'light', false, '', 'fold'],
       [[390, 844], 'dark', false, '', 'fold'],
-    ]) {
+    ])) {
       const { page, close } = await open(screen, { theme, query });
       const tag = `${screen.join('x')}-${theme}-${suffix}.png`;
       await page.screenshot({ path: join(values.shots, tag), fullPage: full });

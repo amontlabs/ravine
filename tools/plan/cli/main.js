@@ -3,13 +3,13 @@
 
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { checkChange, checkFiles, formatProblem } from '../check/index.js';
+import { checkChange, checkEngineFiles, checkFiles, checkProtocolQuarantine, formatProblem } from '../check/index.js';
 import { entryStatus, hasSets, replacedBy, waitingFor } from '../model/status.js';
 import { BYS } from '../model/names.js';
 import { PlanError, parsePlan } from '../read/index.js';
 import { drop, take, verdictSubject } from '../write/index.js';
 import { Refused, UsageError, parseArgs } from './args.js';
-import { baseFiles, existsIn, findRoot, git, planFiles, ownerRuledIn, ownerTakesSince, ruledByOwner, uncommitted, unwatched } from './repo.js';
+import { baseFiles, engineFiles, existsIn, findRoot, git, planFiles, ownerRuledIn, ownerTakesSince, ruledByOwner, uncommitted, unwatched } from './repo.js';
 
 export const COMMANDS = [
   { name: '', usage: 'plan', what: 'What is next: the first entry with no verdict, the features being built, those ready to build, the features that wait and for what.' },
@@ -378,7 +378,11 @@ function check(ctx, argv) {
   if (positional.length) throw new UsageError('usage: plan check [--strict-contracts]');
   const root = findRoot(ctx.cwd);
   const files = planFiles(root);
-  const { errors, notes } = checkFiles(files, { exists: existsIn(root), strictContracts: flags.has('strict-contracts') });
+  const exists = existsIn(root);
+  const { errors, notes } = checkFiles(files, { exists, strictContracts: flags.has('strict-contracts') });
+  errors.push(...checkEngineFiles(engineFiles(root)));
+  // The quarantine names features of this repository's plan, which holds the engine.
+  if (exists('engine/build.zig')) errors.push(...checkProtocolQuarantine(files));
   const base = baseFiles(root);
   if (base) {
     const ownerRuledBefore = ownerRuledIn(root, base.ref);

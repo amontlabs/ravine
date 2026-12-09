@@ -36,7 +36,7 @@ const CLIP = /^voice\/[A-Za-z0-9_-]+\.mp3$/;
 const TEMPLATE = 'player/page.html';
 
 /** The files the pages share: published path under /films/ → source path under films/. Nothing is found by listing a folder. */
-const SHARED = new Map([
+const SHARED = new Map(/** @type {[string, string][]} */ ([
   ['player/player.css', 'kit/kit/player.css'],
   ['player/page.css', 'player/page.css'],
   ['player/voice.js', 'player/voice.js'],
@@ -44,7 +44,7 @@ const SHARED = new Map([
   ...VENDOR.map((name) => [`player/vendor/${name}`, `kit/kit/vendor/${name}`]),
   ...FONTS.map((name) => [`player/fonts/${name}`, `kit/kit/fonts/${name}`]),
   ...LICENCES.map((name) => [`player/licences/${name}`, `kit/licences/${name}`]),
-]);
+]));
 
 export class FilmError extends Error {}
 
@@ -129,7 +129,7 @@ function readJson(filmsDir, rel) {
   try {
     return { value: JSON.parse(readFileSync(path, 'utf8')) };
   } catch (error) {
-    throw problem(shown, '(file)', `is not JSON (${error.message})`, 'write it as JSON again');
+    throw problem(shown, '(file)', `is not JSON (${/** @type {Error} */ (error).message})`, 'write it as JSON again');
   }
 }
 
@@ -329,6 +329,7 @@ export function playerFiles(filmsDir = defaultFilmsDir()) {
 export function filmFiles(filmsDir = defaultFilmsDir()) {
   const ids = filmIds(filmsDir);
   if (!ids.length) return { ids, files: new Map() };
+  /** @type {Map<string, { from: string } | { text: string }>} */
   const files = new Map([...playerFiles(filmsDir)].map(([path, from]) => [path, { from }]));
   for (const id of ids) {
     const film = readFilm(filmsDir, id);

@@ -79,18 +79,23 @@ export function demoEntries(entries) {
 }
 
 // `planDir` is the plan whose entries the server knows, and the one the fake GitHub is seeded from.
+/**
+ * @param {{ fake?: boolean, planDir?: string, port?: number, host?: string, distDir?: string, env?: NodeJS.ProcessEnv, log?: (line: object) => void }} [options]
+ */
 export async function startDev({ fake = false, planDir = PLAN, port = 4174, host = '127.0.0.1', distDir = join(website, 'dist'), env = process.env, log } = {}) {
   const origin = `http://${host}:${port}`;
+  /** @type {ReturnType<typeof createFakeGitHub> | null} */
   let fakeGitHub = null;
   let config;
   if (fake) {
-    fakeGitHub = createFakeGitHub({ repo: 'amontlabs/ravine' });
-    await fakeGitHub.listen();
-    seedDemo(fakeGitHub, demoEntries(loadEntries(planDir)));
+    const github = createFakeGitHub({ repo: 'amontlabs/ravine' });
+    fakeGitHub = github;
+    await github.listen();
+    seedDemo(github, demoEntries(loadEntries(planDir)));
     // The first comment of the first thread has votes: one of the person who signs in as owner-fake, one of visitor-fake.
-    const first = fakeGitHub.state.issues.get(1)?.comments[0];
-    if (first) for (const login of ['visitor-fake', 'owner-fake']) fakeGitHub.reactToComment(first.id, login);
-    config = readConfig(fakeGitHub.workshopEnv(origin), { apiBase: fakeGitHub.url, webBase: fakeGitHub.url });
+    const first = github.state.issues.get(1)?.comments[0];
+    if (first) for (const login of ['visitor-fake', 'owner-fake']) github.reactToComment(first.id, login);
+    config = readConfig(github.workshopEnv(origin), { apiBase: github.url, webBase: github.url });
   } else {
     config = readConfig({ ...env, WORKSHOP_SITE_ORIGIN: origin });
   }
@@ -99,7 +104,7 @@ export async function startDev({ fake = false, planDir = PLAN, port = 4174, host
   const server = createServer(async (req, res) => {
     let pathname;
     try {
-      pathname = new URL(req.url, 'http://local.invalid').pathname;
+      pathname = new URL(/** @type {string} */ (req.url), 'http://local.invalid').pathname;
     } catch {
       pathname = null;
     }
@@ -129,7 +134,7 @@ export async function startDev({ fake = false, planDir = PLAN, port = 4174, host
   });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, host, resolve);
+    server.listen(port, host, () => resolve(undefined));
   });
   return {
     origin,
@@ -155,7 +160,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
   }
   const dev = await startDev({ fake, port, distDir });
   if (!fake && !dev.config.configured) console.log('WORKSHOP_* variables are not set: the API answers 503 not_configured. Use --fake for a fake GitHub.');
-  console.log(`Workshop: ${dev.origin}/workshop${fake ? ` (fake GitHub at ${dev.fakeGitHub.url}; users owner-fake and visitor-fake)` : ''}`);
+  console.log(`Workshop: ${dev.origin}/workshop${fake ? ` (fake GitHub at ${dev.fakeGitHub?.url}; users owner-fake and visitor-fake)` : ''}`);
   const stop = () => dev.close().then(() => process.exit(0));
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);

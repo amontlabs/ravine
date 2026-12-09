@@ -676,8 +676,11 @@ fn setup(ctx: *Ctx, a: *const api.Setup) Error!api.Reply {
 /// Adds the row of a computer being made. The caller checked the table has room.
 fn addComputer(ctx: *Ctx, row: *const api.ComputerRow) Error!void {
     // The event tells a client everything about the new row but these, which are empty.
-    std.debug.assert(row.last_checkpoint == null and row.hosts.len == 0);
-    std.debug.assert(row.helper_gen == 0 and row.policy_epoch == 0 and row.acked_epoch == 0);
+    std.debug.assert(row.last_checkpoint == null);
+    std.debug.assert(row.hosts.len == 0);
+    std.debug.assert(row.helper_gen == 0);
+    std.debug.assert(row.policy_epoch == 0);
+    std.debug.assert(row.acked_epoch == 0);
     ctx.state.computers.appendAssumeCapacity(row.*);
     // Both tables have `limits.computers` rows, one per computer.
     ctx.state.computer_marks.appendAssumeCapacity(.init(row.id));

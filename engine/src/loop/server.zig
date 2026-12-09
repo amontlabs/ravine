@@ -2667,7 +2667,8 @@ pub const bundle_marker_text = "ravine receipt bundle 1\n";
 /// directory reached through a link, or that cannot be read. The read stops at the first entry
 /// that is not a bundle's, so a large directory costs little.
 fn takesABundle(ops: *const sys.Sys, dir: [:0]const u8) bool {
-    comptime std.debug.assert(std.mem.eql(u8, bundle_files[0], bundle_marker) and std.mem.eql(u8, bundle_files[1], "receipt.md"));
+    comptime std.debug.assert(std.mem.eql(u8, bundle_files[0], bundle_marker));
+    comptime std.debug.assert(std.mem.eql(u8, bundle_files[1], "receipt.md"));
     const held = ops.filesAmong(dir, &bundle_files) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return false,
     } orelse return false;

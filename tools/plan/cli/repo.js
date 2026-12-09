@@ -1,7 +1,7 @@
 // The checkout the command works in: its root, its plan files, git.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { ruledKeysDiffer } from '../check/index.js';
 import { HISTORY_ENV, decidedVerdicts, ownerVerdicts, readVersions } from '../history/index.js';
@@ -47,6 +47,34 @@ export function git(root, args) {
   } catch {
     return null;
   }
+}
+
+/**
+ * The files under `engine/`, by path from the top: what git tracks there and what it would add
+ * (untracked, not ignored). Outside a git checkout, every file found walking `engine/`, skipping
+ * folders whose name starts with a dot and `zig-out`, the build's outputs.
+ * @param {string} root @returns {string[]}
+ */
+export function engineFiles(root) {
+  const listed = git(root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', 'engine']);
+  if (listed !== null) return [...new Set(listed.split('\0').filter(Boolean))];
+  const out = [];
+  const walk = (rel) => {
+    let names;
+    try {
+      names = readdirSync(join(root, rel), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const dirent of names) {
+      const path = `${rel}/${dirent.name}`;
+      if (dirent.isDirectory()) {
+        if (!dirent.name.startsWith('.') && dirent.name !== 'zig-out') walk(path);
+      } else out.push(path);
+    }
+  };
+  walk('engine');
+  return out;
 }
 
 /** @param {string} root @returns {Map<string, string>} the files of `plan/`, by path relative to it. */

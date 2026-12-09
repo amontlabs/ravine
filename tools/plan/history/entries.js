@@ -66,6 +66,7 @@ function compare(before, after) {
   if (was.started === undefined && now.started !== undefined) names.add('started');
   if (was.built === undefined && now.built !== undefined) names.add('built');
   const what = WHAT.filter((name) => names.has(name));
+  /** @type {{ text?: object, by?: unknown, agents?: true }} */
   const extra = {};
   if (names.has('text')) {
     const side = (value) => ({ title: value[titleKey] ?? null, body: value[bodyKey] ?? null });
@@ -113,7 +114,7 @@ function walk(steps, visit) {
     const path = tracked && paths.includes(tracked) ? tracked : paths[0];
     const value = parse(tree.get(path));
     if (!value) return undefined;
-    const info = entryPath(path);
+    const info = /** @type {NonNullable<ReturnType<typeof entryPath>>} */ (entryPath(path));
     const notes = tree.get(`${info.dir}${id}.md`) ?? null;
     return { path, part: info.part, kind: info.kind, value, notes };
   };

@@ -29,6 +29,6 @@ export function loadPlanEntries(url = new URL(`./${ENTRIES_FILE}`, import.meta.u
   try {
     return { entries: readPlanEntries(JSON.parse(readFileSync(url, 'utf8'))) };
   } catch (error) {
-    return { entries: new Map(), problem: error?.code === 'ENOENT' ? 'missing' : 'invalid' };
+    return { entries: new Map(), problem: /** @type {NodeJS.ErrnoException} */ (error)?.code === 'ENOENT' ? 'missing' : 'invalid' };
   }
 }

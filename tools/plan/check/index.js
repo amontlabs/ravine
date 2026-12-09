@@ -2,6 +2,8 @@
 //
 //   checkFiles(files, { exists })  rules 1 to 10, on a tree of files: { errors, notes }
 //   checkChange(files, baseFiles)  rule 11, against the merged plan: { errors }
+//   checkEngineFiles(paths)         no TLA+ model file under engine/: Problem[]
+//   checkProtocolQuarantine(files)  every quarantined id is a started or built feature: Problem[]
 //
 // A problem, error or note, is { file, field, message, fix }. `field` is `-` for the whole file.
 
@@ -20,6 +22,7 @@ import { isHidden } from '../read/index.js';
 /** @param {Problem} p */
 export const formatProblem = (p) => `${p.file}: ${p.field}: ${p.message}. Fix: ${p.fix}`;
 
+/** @param {unknown} value @returns {value is Record<string, any>} */
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isText = (value) => typeof value === 'string' && value.trim() !== '';
 const each = (fn) => (list) => (Array.isArray(list) ? list.map(fn) : list);
@@ -47,6 +50,55 @@ const PART_FILE = /^([^/]+)\/(README\.md|properties\.json)$/;
 const RESERVED_PARTS = new Set(['decisions', 'features']);
 
 const STATEMENT_KEYS = { word: WORD_KEYS, principle: PRINCIPLE_KEYS, property: PROPERTY_KEYS };
+
+/** A `## Protocol model` heading on a line of its own in a feature's notes. */
+const PROTOCOL_MODEL_HEADING = /^## Protocol model[ \t]*$/m;
+/** Features started or built before protocol-model-before-code-v2 whose notes have no protocol model yet. */
+export const PROTOCOL_MODEL_QUARANTINE = new Set(['engine-program-and-clients']);
+/** Files of a TLA+ model: they live under `research/`, never under `engine/` (protocol-model-before-code-v2). */
+const PROTOCOL_MODEL_FILE = /\.(?:tla|cfg)$/;
+
+/**
+ * protocol-model-before-code-v2: a TLA+ model's `.tla` and `.cfg` files are dated evidence under
+ * `research/`, never kept beside the engine's code.
+ * @param {string[]} paths the files under `engine/`, by path from the top of the repository
+ * @returns {Problem[]}
+ */
+export function checkEngineFiles(paths) {
+  return paths.filter((path) => PROTOCOL_MODEL_FILE.test(path)).sort().map((path) => ({
+    file: path,
+    field: '-',
+    message: 'a TLA+ model file under engine/',
+    fix: 'move the passing .tla and .cfg into a new dated folder under research/ and delete it from engine/',
+  }));
+}
+
+/**
+ * protocol-model-before-code-v2: every id of PROTOCOL_MODEL_QUARANTINE names a feature of the plan
+ * whose build started or ended. A row whose feature was renamed, deleted or never started holds
+ * nothing back, so it fails until it is removed and the set only shrinks. It reads the repository's
+ * own plan, which holds the quarantined features; a plan made for a test holds none of them.
+ * @param {Map<string, string>} files the files of `plan/`, by path relative to it
+ * @param {Set<string>} [quarantine] the quarantined ids
+ * @returns {Problem[]}
+ */
+export function checkProtocolQuarantine(files, quarantine = PROTOCOL_MODEL_QUARANTINE) {
+  const entries = entriesOf(files);
+  /** @type {Problem[]} */
+  const problems = [];
+  for (const id of [...quarantine].sort()) {
+    const entry = entries.get(id);
+    const isFeature = entry !== undefined && /(?:^|\/)features\//.test(entry.file);
+    if (isFeature && (Object.hasOwn(entry.value, 'started') || Object.hasOwn(entry.value, 'built'))) continue;
+    problems.push({
+      file: 'tools/plan/check/index.js',
+      field: 'PROTOCOL_MODEL_QUARANTINE',
+      message: `"${id}" is quarantined and is no feature whose build started or ended`,
+      fix: `remove "${id}" from PROTOCOL_MODEL_QUARANTINE`,
+    });
+  }
+  return problems;
+}
 
 /** The canonical form of a JSON file of the plan, by its path relative to `plan/`. */
 function canonicalOf(name) {
@@ -328,9 +380,10 @@ export function checkFiles(files, { exists, strictContracts: forceStrictContract
       const id = statementId(kind, item);
       if (typeof id !== 'string' || !ID_PATTERN.test(id)) return;
       const field = at(`sets[${index}]`, idField(kind));
+      const other = statementById.get(id);
       if (entries.has(id)) add(entry.file, field, `the id "${id}" is also ${entries.get(id).file}`, 'give the statement its own id');
       else if (kind !== 'word' && partIds.has(id)) add(entry.file, field, `the id "${id}" is also a part of plan/parts.json`, `give the ${kind} its own id`);
-      else if (statementById.has(id) && statementById.get(id).kind !== kind) add(entry.file, field, `the id "${id}" is already a ${statementById.get(id).kind} of ${statementById.get(id).list}`, `give the ${kind} its own id: a sets item replaces or moves a statement of its own kind only`);
+      else if (other && other.kind !== kind) add(entry.file, field, `the id "${id}" is already a ${other.kind} of ${other.list}`, `give the ${kind} its own id: a sets item replaces or moves a statement of its own kind only`);
     });
   }
 
@@ -524,7 +577,7 @@ export function checkFiles(files, { exists, strictContracts: forceStrictContract
       entry.needs.forEach((id, index) => {
         const need = entries.get(id);
         if (!need || id === entry.id) return;
-        if (position.has(id) && position.has(entry.id) && position.get(id) > position.get(entry.id)) add(orderFile, entry.id, `"${entry.id}" comes before "${id}", which it needs`, `move "${entry.id}" after "${id}" in order.json`);
+        if (position.has(id) && position.has(entry.id) && /** @type {number} */ (position.get(id)) > /** @type {number} */ (position.get(entry.id))) add(orderFile, entry.id, `"${entry.id}" comes before "${id}", which it needs`, `move "${entry.id}" after "${id}" in order.json`);
         if (entry.verdict !== 'drop' && need.verdict === 'drop') add(entry.file, `needs[${index}]`, `"${id}" is dropped`, 'drop this entry too, or remove the need');
       });
     }
@@ -658,6 +711,22 @@ export function checkFiles(files, { exists, strictContracts: forceStrictContract
       else if (contractProposed) notes.push(problem);
     }
   }
+  // protocol-model-before-code-v2: a feature whose build started or ended has a `## Protocol model`
+  // section in its notes, saying which TLA+ trial it rests on or why it needs none. A feature in
+  // PROTOCOL_MODEL_QUARANTINE predates the rule; the check fails once it gains the section, so the
+  // set only shrinks.
+  for (const entry of entries.values()) {
+    if (entry.kind !== 'feature' || !(Object.hasOwn(entry, 'started') || Object.hasOwn(entry, 'built'))) continue;
+    const notesName = entry.file.replace(/^plan\//, '').replace(/\.json$/, '.md');
+    const notesFile = `plan/${notesName}`;
+    const hasSection = PROTOCOL_MODEL_HEADING.test(files.get(notesName) ?? '');
+    if (PROTOCOL_MODEL_QUARANTINE.has(entry.id)) {
+      if (hasSection) add(notesFile, '-', `"${entry.id}" has its ## Protocol model section and is still quarantined`, `remove "${entry.id}" from PROTOCOL_MODEL_QUARANTINE in tools/plan/check/index.js`);
+    } else if (!hasSection) {
+      add(notesFile, '-', `the ${Object.hasOwn(entry, 'built') ? 'built' : 'started'} feature "${entry.id}" has no ## Protocol model section`, 'add a ## Protocol model section naming its dated TLA+ trial under research/, or why the feature crosses no boundary that needs one');
+    }
+  }
+
   if (Array.isArray(stageScenarios)) {
     stageScenarios.forEach((scenario, index) => {
       if (!isObject(scenario) || !Array.isArray(scenario.covers) || !scenario.covers.length) return;
@@ -884,7 +953,7 @@ export function checkChange(files, baseFiles, { ruledByOwner, ownerRuledBefore, 
   }
   if (!base.size) return { errors };
   // A decided entry stays in the plan: its file may move to another part, never go.
-  const present = new Set([...files.keys()].filter((name) => !isHidden(name)).map((name) => ENTRY_FILE.exec(name)).filter((match) => match && match[4] === 'json').map((match) => match[3]));
+  const present = new Set([...files.keys()].filter((name) => !isHidden(name)).map((name) => ENTRY_FILE.exec(name)).filter((match) => match !== null && match[4] === 'json').map((match) => /** @type {RegExpExecArray} */ (match)[3]));
   /** @type {Map<string, string>} each decided entry, by id, and the file it was last seen in */
   const decided = new Map();
   for (const [id, { file, value }] of base) if (VERDICTS.includes(value.verdict)) decided.set(id, file);
