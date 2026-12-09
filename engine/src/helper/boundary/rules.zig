@@ -253,11 +253,11 @@ const PathBufs = [readings_max][request_path_max]u8;
 /// combinations of the flags whose bytes it holds are read: one reading for a path with none.
 fn knownOf(f: Facts, bufs: *PathBufs) Known {
     const p = f.path orelse return .{ .host = f.host, .method = f.method, .paths = null };
-    const present: u4 = @bitCast(Reading.triggeredBy(p));
+    const present: u5 = @bitCast(Reading.triggeredBy(p));
     var paths: Paths = .{ .each = undefined, .len = 0 };
-    var mask: u5 = 0;
+    var mask: u6 = 0;
     while (mask < readings_max) : (mask += 1) {
-        const flags: u4 = @intCast(mask);
+        const flags: u5 = @intCast(mask);
         if (flags & ~present != 0) continue;
         paths.each[paths.len] = normalizePath(p, &bufs[paths.len], @bitCast(flags));
         paths.len += 1;
@@ -302,15 +302,17 @@ pub fn hostDenied(rules: []const Rule, host: []const u8) bool {
 /// The longest request path the rules read: a longer one is matched as one not known.
 pub const request_path_max = 4096;
 
-/// How one host reads a path's separators: four questions hosts answer each their own way, so a
-/// path is read under every combination of the answers. With every flag cleared (`segments`), as
-/// RFC 3986 does: an escaped slash or back slash, a back slash and a `;` are bytes of their
-/// segment. With every flag set (`separators`): all of them are slashes, and each segment's path
-/// parameters are taken out. Real hosts mix them: a WHATWG URL parser (Node, Deno, Bun) reads a
-/// back slash as a slash and keeps `%2F`; nginx, WSGI and Go read `%2F` as a slash and keep a back
-/// slash; Tomcat takes out `;` parameters and keeps `%2F`. The readings differ most before a `..`:
-/// `/a%2Fb/../v1` is `/v1` with `%2F` kept and `/a/v1` with it read as a slash.
-pub const Reading = packed struct(u4) {
+/// How one host reads a path's separators and empty segments: five questions hosts answer each
+/// their own way, so a path is read under every combination of the answers. With every flag
+/// cleared (`segments`), an escaped slash or back slash, a back slash and a `;` are bytes of their
+/// segment, and doubled slashes collapse before `..`. Real hosts mix them: a WHATWG URL parser
+/// (Node, Deno, Bun, Hono) reads a back slash as a slash, keeps `%2F`, and keeps empty segments
+/// while resolving `..`; nginx, WSGI and Go read `%2F` as a slash and keep a back slash; Tomcat
+/// takes out `;` parameters and keeps `%2F`. The readings differ most before a `..`:
+/// `/a%2Fb/../v1` is `/v1` with `%2F` kept and `/a/v1` with it read as a slash, and
+/// `/v1/admin//../x` is `/v1/x` with empty segments collapsed first and `/v1/admin/x` with them
+/// kept for `..`.
+pub const Reading = packed struct(u5) {
     /// `\` is a slash.
     backslash_as_slash: bool = false,
     /// `%2F` and `%2f` are slashes.
@@ -319,6 +321,9 @@ pub const Reading = packed struct(u4) {
     pct5c_as_slash: bool = false,
     /// Each segment's path parameters, from a `;` to the segment's end, are taken out.
     strip_semicolon_params: bool = false,
+    /// Empty segments stay in the path while `..` is resolved, as RFC 3986 and WHATWG URL parsers
+    /// do, and doubled slashes collapse only afterwards.
+    keep_empty_for_dots: bool = false,
 
     pub const segments: Reading = .{};
     pub const separators: Reading = .{
@@ -328,25 +333,39 @@ pub const Reading = packed struct(u4) {
         .strip_semicolon_params = true,
     };
 
-    /// The flags whose byte `path` holds: the others read it as they do cleared.
+    fn rewritesSeparators(r: Reading) bool {
+        return r.backslash_as_slash or r.pct2f_as_slash or r.pct5c_as_slash or r.strip_semicolon_params;
+    }
+
+    /// The flags that can change how `path` reads: the others read it as they do cleared.
     fn triggeredBy(path: []const u8) Reading {
         var r: Reading = .{};
+        var has_double_slash = false;
+        var dots: usize = 0;
         for (path, 0..) |ch, i| switch (ch) {
+            '/' => if (i > 0 and path[i - 1] == '/') {
+                has_double_slash = true;
+            },
             '\\' => r.backslash_as_slash = true,
             ';' => r.strip_semicolon_params = true,
+            '.' => dots += 1,
             '%' => if (path.len - i >= 3) {
                 const code = path[i + 1 .. i + 3];
                 if (std.ascii.eqlIgnoreCase(code, "2f")) r.pct2f_as_slash = true;
                 if (std.ascii.eqlIgnoreCase(code, "5c")) r.pct5c_as_slash = true;
+                if (std.ascii.eqlIgnoreCase(code, "2e")) dots += 1;
             },
             else => {},
         };
+        if (dots >= 2 and (has_double_slash or r.rewritesSeparators())) {
+            r.keep_empty_for_dots = true;
+        }
         return r;
     }
 };
 
 /// The number of combinations of `Reading`'s flags.
-const readings_max = 16;
+const readings_max = 32;
 
 /// The path the rules match, as a host reading it by `reading` reads it: doubled slashes
 /// collapsed, `.` and `..` segments resolved, and the escapes of unreserved bytes (letters,
@@ -356,7 +375,7 @@ const readings_max = 16;
 pub fn normalizePath(raw_path: []const u8, out: []u8, reading: Reading) ?[]const u8 {
     var sep_buf: [request_path_max]u8 = undefined;
     if (raw_path.len > request_path_max) return null;
-    const path = if (@as(u4, @bitCast(reading)) == 0) raw_path else separated(raw_path, &sep_buf, reading) orelse return null;
+    const path = if (!reading.rewritesSeparators()) raw_path else separated(raw_path, &sep_buf, reading) orelse return null;
     if (path.len == 0 or path[0] != '/') return null;
     var n: usize = 0;
     // Whether the path ends on a slash: after an empty segment, `.` or `..`.
@@ -365,6 +384,11 @@ pub fn normalizePath(raw_path: []const u8, out: []u8, reading: Reading) ?[]const
     while (it.next()) |raw| {
         trailing = false;
         if (raw.len == 0) {
+            if (reading.keep_empty_for_dots) {
+                if (n == out.len) return null;
+                out[n] = '/';
+                n += 1;
+            }
             trailing = true;
             continue;
         }
@@ -412,7 +436,16 @@ pub fn normalizePath(raw_path: []const u8, out: []u8, reading: Reading) ?[]const
             trailing = true;
         }
     }
-    if (n == 0 or trailing) {
+    if (reading.keep_empty_for_dots) {
+        var w: usize = 0;
+        for (out[0..n]) |b| {
+            if (b == '/' and w > 0 and out[w - 1] == '/') continue;
+            out[w] = b;
+            w += 1;
+        }
+        n = w;
+    }
+    if (n == 0 or (trailing and out[n - 1] != '/')) {
         if (n == out.len) return null;
         out[n] = '/';
         n += 1;
@@ -766,5 +799,64 @@ test "a path whose separators a host may read by mixed rules is refused when any
     }
     for ([_][]const u8{ "/v1/other", "/v1/secrets-not/../ok" }) |p| {
         try testing.expect(decide(.limited, &listed_hosts, false, &deny_rules, .{ .host = "x.com", .method = "GET", .path = p }).allows());
+    }
+}
+
+test "an empty segment before .. is read both collapsed and kept, as RFC 3986 and WHATWG hosts do" {
+    const deny_rules = [_]Rule{
+        .{ .id = "d", .action = .deny, .host = "x.com", .path_prefix = "/v1/admin" },
+        .{ .id = "h", .action = .hold, .host = "y.com", .path_prefix = "/v1/admin" },
+    };
+    const listed_hosts = [_][]const u8{ "x.com", "y.com" };
+    // A WHATWG URL parser keeps the empty segment before `..`, so `..` pops it and leaves `/v1/admin/x`.
+    for ([_][]const u8{
+        "/v1/admin//../x",
+        "/v1/admin/%2F../x",
+        "/v1/admin/;p/../x",
+        "/v1/admin/\\../x",
+        "/v1/admin//%2e%2e/x",
+        "/v1/admin//./../x",
+        "/v1/admin///../../x",
+        "/v1/admin//..",
+    }) |p| {
+        try testing.expectEqual(Action.deny, decide(.limited, &listed_hosts, false, &deny_rules, .{ .host = "x.com", .method = "GET", .path = p }).action.?);
+        try testing.expectEqual(Action.hold, decide(.limited, &listed_hosts, false, &deny_rules, .{ .host = "y.com", .method = "GET", .path = p }).action.?);
+    }
+    // Conversely, an allow rule never widens via an empty segment before `..`.
+    const allow_rules = [_]Rule{.{ .id = "a", .action = .allow, .host = "z.com", .path_prefix = "/v1/public" }};
+    for ([_][]const u8{
+        "/admin/x//../../v1/public/y",
+        "/admin/x/%2F../../v1/public/y",
+        "/x//../v1/public/y",
+    }) |p| {
+        try testing.expect(!decide(.limited, &.{}, false, &allow_rules, .{ .host = "z.com", .method = "GET", .path = p }).allows());
+    }
+    // Equivalence of triggeredBy fast-path with evaluating all 32 Reading combinations on mixed inputs.
+    for ([_][]const u8{
+        "/v1/admin//../x",
+        "/admin/x//../../v1/public/y",
+        "/v1/a%2Fb//../s\\../admin",
+        "/v1/public/a;p//../x",
+        "/v1/public/x",
+    }) |p| {
+        var all_bufs: [readings_max][request_path_max]u8 = undefined;
+        var all_paths: Paths = .{ .each = undefined, .len = 0 };
+        const Mask = @typeInfo(Reading).@"struct".backing_integer.?;
+        var m: usize = 0;
+        while (m < readings_max) : (m += 1) {
+            all_paths.each[m] = normalizePath(p, &all_bufs[m], @bitCast(@as(Mask, @intCast(m))));
+            all_paths.len += 1;
+        }
+        var fast_bufs: PathBufs = undefined;
+        const fast_known = knownOf(.{ .host = "x.com", .method = "GET", .path = p }, &fast_bufs);
+        const all_known: Known = .{ .host = "x.com", .method = "GET", .paths = all_paths };
+        for (&deny_rules) |*r| {
+            try testing.expectEqual(counts(r, &all_known), counts(r, &fast_known));
+        }
+        const fast_z = knownOf(.{ .host = "z.com", .method = "GET", .path = p }, &fast_bufs);
+        const all_z: Known = .{ .host = "z.com", .method = "GET", .paths = all_paths };
+        for (&allow_rules) |*r| {
+            try testing.expectEqual(counts(r, &all_z), counts(r, &fast_z));
+        }
     }
 }
