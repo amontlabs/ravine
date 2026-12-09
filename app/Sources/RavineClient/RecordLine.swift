@@ -79,8 +79,10 @@ public struct RecordQuery: Hashable, Sendable {
     }
 }
 
-/// The kind a record line names: an engine event, a kind Ravine records from outside the engine,
-/// or a kind this build does not know, kept as written.
+/// The kind a record line names: an engine event, a kind Ravine's own sources write (the
+/// recorder, the disk tap, the boundary), or a kind this build does not know, kept as written.
+/// The named kinds are those of the engine's `api.StoredKind` (`engine/src/protocol/api.zig`),
+/// which `UIContractParityTests` holds the same.
 public enum RecordLineKind: Hashable, Sendable {
     case event(RavineEventKind)
     case modelCall
@@ -88,9 +90,32 @@ public enum RecordLineKind: Hashable, Sendable {
     case fileChange
     case hostReached
     case control
+    /// Lines the recorder lost.
     case gap
+    /// Changes the disk tap could not see.
+    case diskGap
+    /// A source that said nothing when it should have.
+    case silence
     case report
+    /// The recorder's marks of where a count opens and ends.
+    case mark
+    /// Who called the engine, as the recorder writes it.
+    case caller
+    /// Where the engine keeps its keys, as the recorder writes it.
+    case keychainStore
+    /// A host the boundary saw named for the first time.
+    case firstSeenHost
+    /// A name the boundary looked up.
+    case lookup
+    /// A TLS handshake the boundary could not complete.
+    case handshakeFailed
     case other(String)
+
+    /// Every kind named here that is not an engine event or `other`, as written.
+    public static let named: [RecordLineKind] = [
+        .modelCall, .toolCall, .fileChange, .hostReached, .control, .gap, .diskGap, .silence, .report,
+        .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
+    ]
 
     /// The kind a line names. Only a line whose source is an engine event names an engine
     /// event: the same name on a line from outside the engine is kept as `other`, so nothing
@@ -100,16 +125,7 @@ public enum RecordLineKind: Hashable, Sendable {
             self = fromEngine ? .event(e) : .other(rawValue)
             return
         }
-        switch rawValue {
-        case "model_call": self = .modelCall
-        case "tool_call": self = .toolCall
-        case "file_change": self = .fileChange
-        case "host_reached": self = .hostReached
-        case "control": self = .control
-        case "gap": self = .gap
-        case "report": self = .report
-        default: self = .other(rawValue)
-        }
+        self = Self.named.first { $0.rawValue == rawValue } ?? .other(rawValue)
     }
 
     public var rawValue: String {
@@ -121,7 +137,15 @@ public enum RecordLineKind: Hashable, Sendable {
         case .hostReached: "host_reached"
         case .control: "control"
         case .gap: "gap"
+        case .diskGap: "disk_gap"
+        case .silence: "silence"
         case .report: "report"
+        case .mark: "mark"
+        case .caller: "caller"
+        case .keychainStore: "keychain_store"
+        case .firstSeenHost: "first_seen_host"
+        case .lookup: "lookup"
+        case .handshakeFailed: "handshake_failed"
         case .other(let s): s
         }
     }
