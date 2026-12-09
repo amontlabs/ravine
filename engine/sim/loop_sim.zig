@@ -946,7 +946,7 @@ pub const World = struct {
                         .secret => |added| if (w.adding) |i| {
                             if (w.proc) |p| w.holdValue(p.state(), i, added.secret);
                         },
-                        .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port => {},
+                        .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed => {},
                     },
                 },
             }
@@ -2004,6 +2004,7 @@ fn randomCall(w: *World) ?api.MutationCall {
             .remove_rule => random.removeRule(w),
             .ask_unlisted => random.askUnlisted(w),
             .answer_ask => random.answerAsk(w),
+            .dismiss_ask => random.dismissAsk(w),
         },
         .secrets => switch (randomTag(api.SecretsMutation, r)) {
             .add => switch (r.uintLessThan(u8, 5)) {
@@ -2060,6 +2061,7 @@ fn plainCall(w: *World) ?api.MutationCall {
             .remove_rule => random.removeRule(w),
             .ask_unlisted => random.askUnlisted(w),
             .answer_ask => random.answerAsk(w),
+            .dismiss_ask => random.dismissAsk(w),
         },
         .secrets => null,
         .checkpoints => switch (randomTag(api.CheckpointsMutation, r)) {
@@ -2139,6 +2141,13 @@ const random = struct {
         } else 0;
         const actions = comptime std.enums.values(api.AskAction);
         return .{ .network = .{ .answer_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line, .action = actions[r.uintLessThan(usize, actions.len)], .revision = revision } } };
+    }
+
+    fn dismissAsk(w: *World) ?api.MutationCall {
+        const st = w.proc.?.state();
+        if (st.ask_lines.len == 0) return null;
+        const l = &st.ask_lines.items[w.rng.random().uintLessThan(usize, st.ask_lines.len)];
+        return .{ .network = .{ .dismiss_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line } } };
     }
 };
 

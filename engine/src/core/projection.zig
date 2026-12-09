@@ -40,7 +40,11 @@ pub const Projection = struct {
             self.operations.appendAssumeCapacity(.{ .id = op.id, .computer = op.computer(), .kind = op.kind() });
         }
         self.rules = state.rules;
-        self.ask_lines = state.ask_lines;
+        // A line still gathered is on no ask yet (`asks-for-a-burst`).
+        self.ask_lines.len = 0;
+        for (state.ask_lines.constSlice(), state.ask_times.constSlice()) |*row, *t| {
+            if (t.shown) self.ask_lines.appendAssumeCapacity(row.*);
+        }
     }
 
     /// Makes this projection equal `other`, copying only the rows in use.
@@ -195,7 +199,10 @@ pub const Projection = struct {
             },
             .ask_unlisted => |e| (try self.computer(e.computer)).ask_unlisted = e.on,
             .ask_line => |*e| {
-                (try self.computer(e.computer)).ask_revision = e.revision;
+                // A line whose copies changed is told on the revision it had: the ask keeps its
+                // own, which is never older.
+                const row = try self.computer(e.computer);
+                row.ask_revision = @max(row.ask_revision, e.revision);
                 if (self.askLine(e.computer, &e.fingerprint)) |i| {
                     self.ask_lines.items[i] = e.*;
                 } else {

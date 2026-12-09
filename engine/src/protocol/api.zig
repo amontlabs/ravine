@@ -628,6 +628,9 @@ pub const AskUnlisted = struct { computer: ComputerId, on: bool };
 /// Your answer to line `line` of the ask line for `fingerprint`, given on the ask at
 /// `revision`.
 pub const AskAnswer = struct { computer: ComputerId, fingerprint: [32]u8, line: u32, action: AskAction, revision: u64 };
+/// A line of an ask set aside: one whose request ended unanswered, or whose answer was never
+/// confirmed spent. It closes; the same request sent again opens a new line.
+pub const AskDismiss = struct { computer: ComputerId, fingerprint: [32]u8, line: u32 };
 /// A change of a computer's rules: a rule added or removed, or asking on unlisted hosts turned
 /// on or off. Each is a policy change of its own.
 pub const RulesChange = struct { computer: ComputerId, edit: RuleEdit };
@@ -817,6 +820,7 @@ pub const NetworkMutation = union(enum(u8)) {
     remove_rule: RuleRef = 8,
     ask_unlisted: AskUnlisted = 9,
     answer_ask: AskAnswer = 10,
+    dismiss_ask: AskDismiss = 13,
 };
 pub const NetworkRead = union(enum(u8)) { list_hosts: ComputerRef = 4, list_rules: ComputerRef = 11, list_asks: ComputerFilter = 12 };
 pub const SecretsMutation = union(enum(u8)) { add: SecretAdd = 1, attach: Attach = 3, detach: Detach = 4, delete: SecretRef = 5 };
@@ -941,6 +945,8 @@ pub const Accepted = union(enum(u8)) {
     link_denied: LinkId = 9,
     /// `ports.open`.
     port: PortAccepted = 10,
+    /// `network.dismiss_ask`: the line set aside.
+    ask_dismissed: AskDismiss = 11,
 };
 
 pub const Reply = union(enum(u8)) {

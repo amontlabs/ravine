@@ -159,8 +159,13 @@ pub fn rewindState(to: *State, from: *const State) void {
 pub fn project(view: *core.projection.Projection, state: *const State) void {
     view.history = state.history;
     view.seq = state.lastEvent();
-    inline for (.{ "computers", "secrets", "attachments", "links", "ports", "rules", "ask_lines" }) |table| {
+    inline for (.{ "computers", "secrets", "attachments", "links", "ports", "rules" }) |table| {
         copyTable(&@field(view, table), &@field(state, table));
+    }
+    // A line still gathered is on no ask yet.
+    view.ask_lines.len = 0;
+    for (state.ask_lines.constSlice(), state.ask_times.constSlice()) |*row, *t| {
+        if (t.shown) view.ask_lines.appendAssumeCapacity(row.*);
     }
     view.operations.len = 0;
     // Both tables have as many rows.

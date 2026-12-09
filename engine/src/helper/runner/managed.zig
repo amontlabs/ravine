@@ -848,7 +848,7 @@ pub const Runner = struct {
 
     // --- Held requests, told to the engine.
 
-    fn heldEvent(ctx: *anyopaque, fp: *const boundary.hold.Fingerprint, version: u64) void {
+    fn heldEvent(ctx: *anyopaque, fp: *const boundary.hold.Fingerprint, version: u64, copies: u16) void {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         if (!r.serving) return;
         var key_hex: [64]u8 = undefined;
@@ -862,6 +862,7 @@ pub const Runner = struct {
             .path = fp.path(),
             .body_sha256 = body,
             .rule_version = version,
+            .copies = copies,
         } });
     }
 

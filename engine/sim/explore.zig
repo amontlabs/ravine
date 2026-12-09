@@ -127,6 +127,10 @@ const readings: std.enums.EnumFieldStruct(std.meta.FieldEnum(State), Reading, nu
     .ask_lines = .read,
     // The next line's number is a rule's id once an answer adds one, so it is read.
     .next_ask_line = .read,
+    // Only how long ago a line was first and last seen matters, read with the line's times.
+    .ask_times = .read,
+    // Set once, at the start.
+    .ask_gather_ns = .left_out,
     // What was said is past: the events decide nothing.
     .ring = .left_out,
 };
@@ -227,6 +231,16 @@ const Canon = struct {
                 c.value(?u16, &v.callback_port);
                 const age: u8 = @intCast(@min((c.state.awake_ns -| v.requested_awake_ns) / tick_ns, 2));
                 return c.put(&.{age});
+            },
+            // A line's times are read as how long ago each was, in moves of the clock, up to the
+            // gathering and the rejoining windows.
+            core.AskTime => {
+                c.value(ids.ComputerId, &v.computer);
+                c.value(u32, &v.line);
+                c.value(bool, &v.shown);
+                const first: u64 = @min((c.state.awake_ns -| v.first_ns) / tick_ns, limits.ask_gather_ns / tick_ns + 1);
+                const last: u64 = @min((c.state.awake_ns -| v.last_ns) / tick_ns, limits.ask_rejoin_ns / tick_ns + 1);
+                return c.put(std.mem.asBytes(&[2]u64{ first, last }));
             },
             // A request's fingerprint, or its body's digest: read whole.
             [32]u8 => return c.put(v),
@@ -441,7 +455,9 @@ fn build(root: Root, b: *Bench) BuildError!void {
             _ = try accepted(try b.call(.{ .network_add_rule = .{ .computer = base, .rule = deny } }));
             try b.drive(.ok);
             try b.observe(.{ .held = heldRequest(base, b.state.computers.items[0].helper_gen) });
-            if (b.state.ask_lines.len != 1) return error.RootNotBuilt;
+            // Its line is shown once its burst's time passed.
+            try b.tick(b.state.awake_ns + limits.ask_gather_ns);
+            if (b.state.ask_lines.len != 1 or !b.state.ask_times.items[0].shown) return error.RootNotBuilt;
         },
         .sessions_full => {
             // The search's session is the first of the table. Others fill it.
@@ -634,7 +650,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                 if (laws.refusedWith(reply, &.{.expired})) met(races, .answer_on_an_older_ask_refused);
                 break :blk null;
             },
-            .secrets_detach, .checkpoints_create, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted => null,
+            .secrets_detach, .checkpoints_create, .links_deny, .ports_open, .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_dismiss_ask => null,
         };
         if (asked) |checkpoint| {
             if (laws.refusedWith(reply, &.{.unknown_checkpoint})) {
@@ -1267,6 +1283,11 @@ const Moves = struct {
                 if (revision > 0) {
                     try m.call(.host, .{ .network_answer_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line, .action = .allow_once, .revision = revision - 1 } });
                 }
+            },
+            // Each line set aside, and a line number it no longer has.
+            .network_dismiss_ask => for (state.ask_lines.constSlice()) |*l| {
+                try m.call(.host, .{ .network_dismiss_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line } });
+                try m.call(.host, .{ .network_dismiss_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line + 1 } });
             },
         }
     }

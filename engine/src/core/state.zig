@@ -91,6 +91,17 @@ pub const EpochRange = struct { low: u64, high: u64 };
 /// number its helper confirmed, the highest a helper read whole when it started, the changes
 /// above that one its helper failed to apply, and whether its current helper exited while an
 /// operation held it, which the operation's end then takes in.
+/// When a line of an ask was raised and last joined by a copy of its request, in awake time,
+/// and whether it is shown: a line waits `ask_gather_ns` before it is, so that a burst of copies
+/// shows as one line.
+pub const AskTime = struct {
+    computer: ids.ComputerId,
+    line: u32,
+    first_ns: u64,
+    last_ns: u64,
+    shown: bool,
+};
+
 pub const ComputerMark = struct {
     id: ids.ComputerId,
     done_max: u64,
@@ -334,7 +345,7 @@ pub const Operation = struct {
             .unread_host => |*w| &w.retry,
             // A narrowing of the rules, and an answer, are asked until they hold.
             .change_rules => |*w| if (w.narrowing) &w.retry else null,
-            .answer_ask => null,
+            .answer_ask => |*w| &w.retry,
             .detach_secret => |*w| &w.retry,
             .delete_secret => |*w| &w.retry,
             .bind_callback => |*w| &w.retry,
@@ -507,6 +518,11 @@ pub const State = struct {
     rules: api.List(api.RuleRow, limits.rules),
     /// The lines of every computer's open ask (`held-requests-and-asks`).
     ask_lines: api.List(api.AskLineRow, limits.ask_lines),
+    /// When each line of `ask_lines`, at the same index, was raised and last joined, and whether
+    /// it is shown yet: the engine's own, never sent to a client.
+    ask_times: api.List(AskTime, limits.ask_lines),
+    /// How long a new line waits before it is shown (`limits.ask_gather_ns`).
+    ask_gather_ns: u64,
     ring: events.Ring,
 
     /// The number of the newest policy of `computer` its row holds whole: its last number, or
@@ -551,6 +567,8 @@ pub const State = struct {
         self.holders.len = 0;
         self.rules.len = 0;
         self.ask_lines.len = 0;
+        self.ask_times.len = 0;
+        self.ask_gather_ns = limits.ask_gather_ns;
         self.ring.last = 0;
     }
 

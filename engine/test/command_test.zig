@@ -1578,7 +1578,7 @@ test "a command line made from each action's schema reads, and one without a req
     // A group's schemas, and one action's.
     const group = try runArgs(&.{ "--schema", "network" }, .{});
     defer group.deinit();
-    try testing.expectEqual(@as(usize, 12), std.mem.count(u8, group.out, "\n"));
+    try testing.expectEqual(@as(usize, 13), std.mem.count(u8, group.out, "\n"));
 
     // A bundle needs --dest-path: the schema says it as the parser holds to it.
     const exported = try runArgs(&.{ "--schema", "receipts", "export" }, .{});

@@ -94,7 +94,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
                 mutation_count += 1;
             }
         }
-        if (mutation_count != 26) @compileError("expected 26 MutationCall variants; update contract matrix");
+        if (mutation_count != 27) @compileError("expected 27 MutationCall variants; update contract matrix");
 
         // Every ReadCall group + action is enumerated and classified.
         var read_count: usize = 0;

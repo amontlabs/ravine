@@ -450,7 +450,7 @@ pub const Shared = struct {
     /// Where the boundary tells the helper what the engine must know of held requests.
     pub const HoldEvents = struct {
         ctx: *anyopaque,
-        held: *const fn (ctx: *anyopaque, fp: *const hold.Fingerprint, version: u64) void,
+        held: *const fn (ctx: *anyopaque, fp: *const hold.Fingerprint, version: u64, copies: u16) void,
         spent: *const fn (ctx: *anyopaque, key: hold.Key, gen: u32) void,
         ended: *const fn (ctx: *anyopaque, key: hold.Key, why: hold.Ended) void,
     };
@@ -509,7 +509,7 @@ pub const Shared = struct {
         return .{ .ctx = self, .held = heldHook, .spent = spentHook, .decide = decideHook, .ended = endedHook };
     }
 
-    fn heldHook(ctx: *anyopaque, fp: *const hold.Fingerprint) void {
+    fn heldHook(ctx: *anyopaque, fp: *const hold.Fingerprint, copies: u16) void {
         const self: *Shared = @ptrCast(@alignCast(ctx));
         const version = self.holds.version;
         var esc_buf: [300]u8 = undefined;
@@ -517,7 +517,7 @@ pub const Shared = struct {
         self.record.write("\"kind\":\"held\",\"host\":\"{s}\",\"port\":{d},\"method\":\"{s}\",\"path\":\"{s}\",\"body_sha256\":\"{x}\",\"fingerprint\":\"{x}\",\"rule_version\":{d}", .{
             rec.esc(&esc_buf, fp.host()), fp.port, fp.method(), rec.esc(&path_buf, fp.path()), fp.body, fp.key, version,
         });
-        if (self.hold_events) |e| e.held(e.ctx, fp, version);
+        if (self.hold_events) |e| e.held(e.ctx, fp, version, copies);
     }
 
     fn spentHook(ctx: *anyopaque, key: hold.Key, gen: u32) void {
@@ -3890,7 +3890,7 @@ const HeldSeen = struct {
     fn events(self: *HeldSeen) Shared.HoldEvents {
         return .{ .ctx = self, .held = held, .spent = spent, .ended = ended };
     }
-    fn held(ctx: *anyopaque, fp: *const hold.Fingerprint, _: u64) void {
+    fn held(ctx: *anyopaque, fp: *const hold.Fingerprint, _: u64, _: u16) void {
         const self: *HeldSeen = @ptrCast(@alignCast(ctx));
         self.path_len = fp.path().len;
         @memcpy(self.path_buf[0..self.path_len], fp.path());

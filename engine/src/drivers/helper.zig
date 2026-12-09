@@ -2487,6 +2487,7 @@ fn holdObservation(computer: u64, gen: u32, r: control.Reply) ?driver_mod.Observ
                 .path = shownPath(h.path),
                 .body_sha256 = body,
                 .rule_version = h.rule_version,
+                .copies = h.copies,
             } };
         },
         .yes_spent => |y| return .{ .yes_spent = .{ .computer = id, .helper_gen = gen, .fingerprint = control.keyOf(y.fingerprint) orelse return null, .line = y.line } },

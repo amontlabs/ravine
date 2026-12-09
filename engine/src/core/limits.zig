@@ -27,6 +27,7 @@ const Sizes = struct {
     link_ttl_ns: comptime_int,
     rules: comptime_int,
     ask_lines: comptime_int,
+    ask_lines_per_computer: comptime_int,
 };
 
 const sizes: Sizes = switch (api.limits_profile) {
@@ -47,6 +48,7 @@ const sizes: Sizes = switch (api.limits_profile) {
         .link_ttl_ns = 10 * 60 * 1_000_000_000,
         .rules = 256,
         .ask_lines = 64,
+        .ask_lines_per_computer = 16,
     },
     .tiny => .{
         .sessions = 4,
@@ -65,6 +67,7 @@ const sizes: Sizes = switch (api.limits_profile) {
         .link_ttl_ns = 60 * 1_000_000_000,
         .rules = 4,
         .ask_lines = 3,
+        .ask_lines_per_computer = 2,
     },
 };
 
@@ -79,6 +82,15 @@ pub const rules: comptime_int = sizes.rules;
 pub const rules_per_computer = api.rules_per_computer;
 /// Lines of every computer's open ask together: one per request held by its fingerprint.
 pub const ask_lines: comptime_int = sizes.ask_lines;
+/// Lines of one computer's ask at most: a burst in one computer never takes the lines of
+/// another. Past it, the computer's oldest line not answered makes room.
+pub const ask_lines_per_computer: comptime_int = sizes.ask_lines_per_computer;
+/// How long the first copy of a request waits before its line is shown, so that a burst of
+/// copies shows as one line (`asks-for-a-burst`).
+pub const ask_gather_ns: u64 = 2 * 1_000_000_000;
+/// How long a line not answered stays open for the same request sent again: past it, the next
+/// copy opens a new line.
+pub const ask_rejoin_ns: u64 = 120 * 1_000_000_000;
 pub const secrets: comptime_int = sizes.secrets;
 pub const secret_attachments: comptime_int = sizes.secret_attachments;
 pub const links: comptime_int = sizes.links;
@@ -103,6 +115,7 @@ pub const events_worst = struct {
     /// (the bind's link expired, its port closed or its close started, and its end); and the
     /// one-shot ports it closes, two events each (the port closing, its close started), no more
     /// than the effects one input puts out. Effects asked again tell nothing.
+    /// The lines of asks it shows share the links' count.
     pub const tick = link_expiries_per_tick + 4 * waits_ended_per_tick + 2 * effects_per_input_max;
     /// A `secrets.add`: the secret and each of its hosts, and its operation.
     pub const secret_added = 2 + api.secret_hosts_max;

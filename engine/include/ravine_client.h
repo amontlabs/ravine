@@ -291,6 +291,8 @@ RavineStatus ravine_network_list_asks(RavineClient client, uint64_t computer, Ra
  * ask revision it was read at; RAVINE_EXPIRED when the ask changed since. action: RAVINE_ASK_*. */
 RavineStatus ravine_network_answer_ask(RavineClient client, uint64_t computer, RavineStr fingerprint, uint32_t line,
                                        int32_t action, uint64_t revision, RavineAccepted *out);
+RavineStatus ravine_network_dismiss_ask(RavineClient client, uint64_t computer, RavineStr fingerprint, uint32_t line,
+                                        RavineAccepted *out);
 
 /* secrets. ravine_secrets_add wipes value_len bytes at value before it returns, whatever the
  * outcome: the caller's copy of the secret is gone once the call is made. */

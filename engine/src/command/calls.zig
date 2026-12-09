@@ -115,6 +115,7 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .network_add_rule => networkAddRule(s, p),
         .network_ask_unlisted => networkAskUnlisted(s, p),
         .network_answer_ask => networkAnswerAsk(s, p),
+        .network_dismiss_ask => networkDismissAsk(s, p),
         .record_query => recordQuery(s, p),
         .record_opinions => recordOpinions(s, p),
         .receipts_get => receiptsGet(s, p),
@@ -486,6 +487,23 @@ fn networkAnswerAsk(s: *Session, p: *const Parsed) RunError!?Failure {
         .line = @intCast(p.number(action, "line")),
         .action = p.choice(action, "action", api.AskAction),
         .revision = p.number(action, "revision"),
+    } } };
+    return mutate(s, action, &c);
+}
+
+/// A line of an ask set aside, its fingerprint given as the hex digits list-asks prints.
+fn networkDismissAsk(s: *Session, p: *const Parsed) RunError!?Failure {
+    const action: Action = .network_dismiss_ask;
+    var fingerprint: [32]u8 = undefined;
+    const hex = p.text(action, "fingerprint");
+    if (hex.len != 64) return notTaken(action, .invalid_input);
+    _ = std.fmt.hexToBytes(&fingerprint, hex) catch |err| switch (err) {
+        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return notTaken(action, .invalid_input),
+    };
+    const c: api.MutationCall = .{ .network = .{ .dismiss_ask = .{
+        .computer = @fromBackingInt(p.number(action, "computer")),
+        .fingerprint = fingerprint,
+        .line = @intCast(p.number(action, "line")),
     } } };
     return mutate(s, action, &c);
 }
@@ -919,7 +937,7 @@ fn inForce(s: *Session, f: *Follower, comptime change: enum { allow, read }, com
             break :blk switch (a.*) {
                 .unchanged => return null,
                 .op => |op| op,
-                .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port => return error.ProtocolViolation,
+                .computer, .secret, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed => return error.ProtocolViolation,
             };
         },
     };

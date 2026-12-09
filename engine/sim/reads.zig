@@ -162,7 +162,11 @@ pub fn answer(comptime Root: type, root: *const Root, call: *const api.ReadCall,
                     revision = row.ask_revision;
                 }
                 out.* = .{ .asks = .{ .revision = revision, .rows = .{} } };
-                for (root.ask_lines.constSlice()) |*l| {
+                for (root.ask_lines.constSlice(), 0..) |*l, at| {
+                    // The state holds lines still gathered, which are on no ask yet.
+                    if (@hasField(Root, "ask_times")) {
+                        if (!root.ask_times.items[at].shown) continue;
+                    }
                     if (filter.computer) |id| {
                         if (l.computer != id) continue;
                     }

@@ -307,6 +307,8 @@ pub const Held = struct {
     /// Hex of the body's SHA-256; empty for a connection held whole.
     body_sha256: []const u8 = "",
     rule_version: u64,
+    /// How many copies of the request the helper holds now.
+    copies: u16 = 1,
 };
 
 /// What serves a helper's commands.

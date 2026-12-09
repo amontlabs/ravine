@@ -281,7 +281,7 @@ pub const Waiter = struct {
 pub const Hooks = struct {
     ctx: *anyopaque,
     /// A request is held: it opens or joins a line of the computer's open ask.
-    held: *const fn (ctx: *anyopaque, fp: *const Fingerprint) void,
+    held: *const fn (ctx: *anyopaque, fp: *const Fingerprint, copies: u16) void,
     /// A yes was spent, or used up by a deny: the engine marks its line done.
     spent: *const fn (ctx: *anyopaque, key: Key, gen: u32) void,
     /// The action the rules in force give a request with this fingerprint now, or null when no
@@ -299,6 +299,8 @@ pub const Action = enum { allow, hold, deny };
 pub const late_max = 256;
 pub const pending_max = 256;
 pub const parked_max = 64;
+/// How many of the yeses spent last a reconnected engine is told again.
+pub const reraised_spent_max = 64;
 /// The fingerprints of requests held lately, kept to decide an answer that comes after its
 /// hold ended.
 const seen_max = 64;
@@ -633,8 +635,19 @@ pub const Table = struct {
         t.head = w;
         t.parked_n += 1;
         t.remember(&w.fp);
-        t.hooks.held(t.hooks.ctx, &w.fp);
+        t.hooks.held(t.hooks.ctx, &w.fp, t.copiesOf(&w.fp.key));
         return .parked;
+    }
+
+    /// How many requests of fingerprint `key` are parked now: told with each, so a copy told
+    /// again is never counted twice.
+    fn copiesOf(t: *const Table, key: *const Key) u16 {
+        var n: u16 = 0;
+        var it = t.head;
+        while (it) |w| : (it = w.next) {
+            if (std.mem.eql(u8, &w.fp.key, key)) n +|= 1;
+        }
+        return n;
     }
 
     /// Whether `w` is parked: `admit` parked it, and it has not ended.
@@ -713,7 +726,11 @@ pub const Table = struct {
         t.lock();
         defer t.unlock();
         var it = t.head;
-        while (it) |w| : (it = w.next) t.hooks.held(t.hooks.ctx, &w.fp);
+        while (it) |w| : (it = w.next) t.hooks.held(t.hooks.ctx, &w.fp, t.copiesOf(&w.fp.key));
+        // The yeses spent last are told again: an answer whose confirmation was lost closes its
+        // line, and is never sent for a yes that cannot be given twice.
+        const told = t.spent.items[t.spent.items.len -| reraised_spent_max..];
+        for (told) |s| t.hooks.spent(t.hooks.ctx, s.key, s.gen);
     }
 
     // --- after a request was released

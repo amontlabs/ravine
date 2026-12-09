@@ -135,7 +135,7 @@ fn callHoldsSecret(vault: *const Vault, call: *const api.SealedCall) bool {
             .add_rule => |*a| textHolds(vault, &a.rule.id) or textHolds(vault, &a.rule.host) or textHolds(vault, &a.rule.method) or
                 textHolds(vault, &a.rule.path) or textHolds(vault, &a.rule.reason),
             .remove_rule => |*r| textHolds(vault, &r.id),
-            .set_mode, .ask_unlisted, .answer_ask => false,
+            .set_mode, .ask_unlisted, .answer_ask, .dismiss_ask => false,
         },
         .secrets => |*sc| switch (sc.*) {
             .add => |*a| textHolds(vault, &a.name) or hostsHold(vault, &a.allowed_hosts),
@@ -300,10 +300,10 @@ pub fn redactObservation(gpa: std.mem.Allocator, vault: *const Vault, raw: *inpu
                 }
                 return .keep;
             },
-            // A request held with a value in its host or path is not shown: it waits, and ends
-            // at Ravine's limit.
+            // A request held with a value in its host, method or path is not shown: it waits, and
+            // ends at Ravine's limit.
             .held => |*h| {
-                if (textHolds(vault, &h.host) or textHolds(vault, &h.path)) return wipeHeld(h);
+                if (textHolds(vault, &h.host) or textHolds(vault, &h.method) or textHolds(vault, &h.path)) return wipeHeld(h);
                 if (h.path.checkedSlice()) |text| {
                     if (escapedHoldsValue(vault, text)) return wipeHeld(h);
                 }
@@ -453,7 +453,7 @@ pub fn keepRepeatedValue(state: *const core.State, vault: *Vault, reply: api.Rep
                     error.Full, error.TooLong => return error.WriteFailed,
                 };
             },
-            .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port => {},
+            .unchanged, .op, .computer, .attachment, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed => {},
         },
         .refused => {},
     }

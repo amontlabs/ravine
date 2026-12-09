@@ -190,10 +190,11 @@ pub const Net = struct {
         // fork inherits them (`held-requests-and-asks`).
         var dir_z: sys.PathBuf = undefined;
         const dz = sys.pathZ(&dir_z, "{s}", .{dir}) catch return error.BadPath;
+        // Told before the log is read, so nothing the log brings back goes untold.
+        shared.hold_events = n.hold_events;
         shared.useHoldLog(dz) catch |err| switch (err) {
             error.Full, error.LogFailed => return error.BoundaryFailed,
         };
-        shared.hold_events = n.hold_events;
         try n.publishAuthority(dir, shared.authority.cert);
         n.decoders = adapters.decoders_adapter.Adapter.init(n.gpa);
         shared.decoders = n.decoders.decoders();

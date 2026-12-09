@@ -115,6 +115,12 @@ const Pressure = struct {
         /// that fails once its link's time passed ends, failed.
         late_jump,
         late_failures,
+        /// A request main's helper holds, the clock past its burst, an answer to its line, and
+        /// the answer's driver gives up: the same answer goes again.
+        ask_held,
+        ask_shown,
+        ask_answer,
+        ask_lost,
     };
 
     /// Rounds of requests and approvals until no operation has room.
@@ -170,6 +176,30 @@ const Pressure = struct {
             .request, .overflow_request => out.* = linkRequestOf(p.left, if (p.left % 2 == 0) url else plain_url),
             .late_jump => out.* = .{ .clock = .{ .advance_ns = limits.link_ttl_ns, .backwards = false, .around = actions.calm } },
             .late_failures => out.* = .{ .driver = .{ .pick = actions.asked_last, .outcome = if (p.left % 2 == 0) .{ .failed = .failed } else .gave_up, .around = actions.calm } },
+            .ask_held => out.* = .{ .observe = .{
+                .observation = .{ .held = .{
+                    .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId),
+                    .helper_gen = 0,
+                    .fingerprint = @splat(9),
+                    .host = text(api.Host, "pypi.org"),
+                    .port = 443,
+                    .method = text(api.RuleMethod, "GET"),
+                    .path = text(api.RulePath, "/simple/"),
+                    .body_sha256 = null,
+                    .rule_version = 0,
+                } },
+                .around = actions.calm,
+            } },
+            .ask_shown => out.* = .{ .clock = .{ .advance_ns = limits.ask_gather_ns, .backwards = false, .around = actions.calm } },
+            // The world answers the line it picks on the ask as it is now.
+            .ask_answer => out.* = call(.{ .network = .{ .answer_ask = .{
+                .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId),
+                .fingerprint = @splat(9),
+                .line = 1,
+                .action = .allow_once,
+                .revision = 0,
+            } } }),
+            .ask_lost => out.* = .{ .driver = .{ .pick = actions.asked_last, .outcome = .gave_up, .around = actions.calm } },
             .jump => out.* = .{ .clock = .{ .advance_ns = limits.link_ttl_ns, .backwards = false, .around = actions.calm } },
             .clear => out.* = .{ .clock = .{ .advance_ns = 0, .backwards = false, .around = actions.calm } },
             // The first caller approves the oldest pending link.
@@ -207,7 +237,11 @@ const Pressure = struct {
             .overflow_request => p.* = .{ .stage = .overflow_approve, .left = slack },
             .overflow_approve => p.* = .{ .stage = .late_jump, .left = 1 },
             .late_jump => p.* = .{ .stage = .late_failures, .left = limits.operations },
-            .late_failures => p.* = .{},
+            .late_failures => p.* = .{ .stage = .ask_held, .left = 1 },
+            .ask_held => p.* = .{ .stage = .ask_shown, .left = 1 },
+            .ask_shown => p.* = .{ .stage = .ask_answer, .left = 1 },
+            .ask_answer => p.* = .{ .stage = .ask_lost, .left = 1 },
+            .ask_lost => p.* = .{},
         }
     }
 
@@ -648,7 +682,7 @@ test "the generator makes every kind of action, every call, every read the core 
                     .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => {},
                     .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host, .secrets_add, .secrets_attach, .secrets_detach => {},
                     .secrets_delete, .checkpoints_create, .checkpoints_restore, .checkpoints_fork, .links_approve, .links_deny => {},
-                    .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask => {},
+                    .ports_close, .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => {},
                 }
             },
             .observe => |*o| observations.getPtr(std.meta.activeTag(o.observation)).* += 1,

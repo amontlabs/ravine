@@ -567,6 +567,7 @@ fn detailsOf(a: *const api.Accepted) Details {
         .link_callback => |x| .{ .op = x.op, .link = x.link, .port = x.port, .host_port = x.host_port },
         .link_denied => |link| .{ .link = link },
         .port => |x| .{ .op = x.op, .port = x.port, .host_port = x.host_port },
+        .ask_dismissed => |x| .{ .computer = x.computer },
     };
 }
 
@@ -574,7 +575,7 @@ fn detailsOf(a: *const api.Accepted) Details {
 fn aboutSecret(a: *const api.Accepted) bool {
     return switch (a.*) {
         .secret, .attachment => true,
-        .unchanged, .op, .computer, .checkpoint, .link, .link_callback, .link_denied, .port => false,
+        .unchanged, .op, .computer, .checkpoint, .link, .link_callback, .link_denied, .port, .ask_dismissed => false,
     };
 }
 
@@ -1094,6 +1095,20 @@ pub export fn ravine_network_answer_ask(h: RavineClient, computer: u64, fingerpr
         .action = std.enums.fromInt(api.AskAction, action) orelse return refused(.invalid_input),
         .revision = revision,
     } } };
+    return mutate(h, out, &c);
+}
+
+/// Sets aside line `line` of the ask line whose fingerprint is `fingerprint`, 64 hex digits: one
+/// whose request ended unanswered, or whose answer was never confirmed spent.
+pub export fn ravine_network_dismiss_ask(h: RavineClient, computer: u64, fingerprint: RavineStr, line: u32, out: ?*RavineAccepted) RavineStatus {
+    clearAccepted(out);
+    const hex = strOf(fingerprint) orelse return refused(.invalid_input);
+    var fp: [32]u8 = undefined;
+    if (hex.len != 64) return refused(.invalid_input);
+    _ = std.fmt.hexToBytes(&fp, hex) catch |err| switch (err) {
+        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return refused(.invalid_input),
+    };
+    const c: api.MutationCall = .{ .network = .{ .dismiss_ask = .{ .computer = idOf(api.ComputerId, computer), .fingerprint = fp, .line = line } } };
     return mutate(h, out, &c);
 }
 

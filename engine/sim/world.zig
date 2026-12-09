@@ -437,6 +437,9 @@ pub fn World(comptime core_fault: core.Planted) type {
         fn newHistory(w: *Self) !void {
             w.next_history += 1;
             w.state.init(ids.make(ids.HistoryId, w.next_history));
+            // Every other history shows each line of an ask at once, so answers meet lines as
+            // often as holds make them; the others gather lines for a burst.
+            if (w.next_history % 2 == 0) w.state.ask_gather_ns = 0;
             w.save_number = 0;
             try w.save();
             w.asked.clearRetainingCapacity();
@@ -650,11 +653,11 @@ pub fn World(comptime core_fault: core.Planted) type {
                 value.* = w.idOf(T, Pick.of(value.*));
                 return;
             }
-            // An answer, a yes spent or a hold ended names a line the state holds most of the
+            // An answer, a line set aside, a yes spent or a hold ended names a line the state holds most of the
             // time (but when the number made is a multiple of four), picked by it; an answer is then given on the ask as it is
             // now, but for one revision in eight, which stays as made.
             switch (T) {
-                api.AskAnswer, input.YesSpent, input.HoldEnded => {
+                api.AskAnswer, api.AskDismiss, input.YesSpent, input.HoldEnded => {
                     const lines = w.state.ask_lines.constSlice();
                     const pick: u32 = if (T == input.HoldEnded) @backingInt(value.how) else value.line;
                     if (lines.len > 0 and pick % 4 != 0) {

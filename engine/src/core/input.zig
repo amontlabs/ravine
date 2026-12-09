@@ -45,6 +45,7 @@ pub const Call = union(enum(u8)) {
     network_remove_rule: api.RuleRef = 24,
     network_ask_unlisted: api.AskUnlisted = 25,
     network_answer_ask: api.AskAnswer = 26,
+    network_dismiss_ask: api.AskDismiss = 27,
 };
 
 pub const Register = struct { origin: api.CallerOrigin };
@@ -92,6 +93,9 @@ pub const Held = struct {
     path: api.RulePath,
     body_sha256: ?[32]u8,
     rule_version: u64,
+    /// How many copies of the request the helper holds now, this one with them: told again, it
+    /// is the same count, so a request told twice is never counted twice.
+    copies: u16 = 1,
 };
 
 /// The yes of line `line` was spent, or used up by a deny: the line is done.
@@ -259,6 +263,7 @@ fn mutation(wire: *const api.SealedCall) Call {
             .remove_rule => |a| .{ .network_remove_rule = a },
             .ask_unlisted => |a| .{ .network_ask_unlisted = a },
             .answer_ask => |a| .{ .network_answer_ask = a },
+            .dismiss_ask => |a| .{ .network_dismiss_ask = a },
         },
         .secrets => |c| switch (c) {
             .add => |*a| .{ .secrets_add = .{
@@ -329,6 +334,9 @@ fn checkCall(call: *const Call) ValidationError!void {
             if (!validRuleId(try text(&a.id))) return error.InvalidInput;
         },
         .network_answer_ask => |a| {
+            if (a.line == 0) return error.InvalidInput;
+        },
+        .network_dismiss_ask => |a| {
             if (a.line == 0) return error.InvalidInput;
         },
         .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host => |*a| {

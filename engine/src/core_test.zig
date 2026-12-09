@@ -2567,3 +2567,244 @@ test "a tick that expires every link while binds waiting for them are due tells 
     try testing.expectEqual(@as(u16, 0), h.state.ports.len);
     try h.follow();
 }
+
+// ---------------------------------------------------------------------------------------------
+// Held requests and the lines of asks
+// ---------------------------------------------------------------------------------------------
+
+/// A request `computer`'s helper of `gen` holds, of fingerprint `fp` repeated, to `host`.
+fn heldOf(computer: ids.ComputerId, gen: u32, fp: u8, host: []const u8, version: u64, copies: u16) !input.Raw {
+    return .{ .observation = .{ .held = .{
+        .computer = computer,
+        .helper_gen = gen,
+        .fingerprint = @splat(fp),
+        .host = try api.Host.init(host),
+        .port = 443,
+        .method = try api.RuleMethod.init("GET"),
+        .path = try api.RulePath.init("/"),
+        .body_sha256 = null,
+        .rule_version = version,
+        .copies = copies,
+    } } };
+}
+
+fn genOf(h: *const Harness, computer: ids.ComputerId) u32 {
+    return h.state.computers.items[state_index(h, computer)].helper_gen;
+}
+
+fn askRevisionOf(h: *const Harness, computer: ids.ComputerId) u64 {
+    return h.state.computers.items[state_index(h, computer)].ask_revision;
+}
+
+fn lineAt(h: *const Harness, computer: ids.ComputerId, fp: u8) ?*const api.AskLineRow {
+    const key: [32]u8 = @splat(fp);
+    for (h.state.ask_lines.constSlice()) |*l| {
+        if (l.computer == computer and std.mem.eql(u8, &l.fingerprint, &key)) return l;
+    }
+    return null;
+}
+
+fn linesOf(h: *const Harness, computer: ids.ComputerId) usize {
+    var n: usize = 0;
+    for (h.state.ask_lines.constSlice()) |*l| n += @intFromBool(l.computer == computer);
+    return n;
+}
+
+/// Your answer to the line of `fp`, on the ask as it is now.
+fn answerLine(h: *Harness, s: ids.SessionId, number: u64, computer: ids.ComputerId, fp: u8, action: api.AskAction) !api.Reply {
+    const line = lineAt(h, computer, fp) orelse return error.TestUnexpectedResult;
+    return h.call(s, number, .{ .network = .{ .answer_ask = .{ .computer = computer, .fingerprint = @splat(fp), .line = line.line, .action = action, .revision = askRevisionOf(h, computer) } } });
+}
+
+fn answerOut(h: *const Harness) ?effects.AnswerAsk {
+    for (h.out.effects.constSlice()) |*row| switch (row.effect) {
+        .answer_ask => |a| return a,
+        else => {},
+    };
+    return null;
+}
+
+const effects = core.effects;
+
+test "an answer whose reply was lost stays answered and goes again, the same; one the helper refused may be given again" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    try h.run(try heldOf(m.base, genOf(&h, m.base), 1, "api.example.com", 0, 1));
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .allow_once));
+    const first = answerOut(&h) orelse return error.TestUnexpectedResult;
+    // The reply is lost: the helper may hold the answer. The line keeps it, and no second answer
+    // is taken that could meet the first (`YesSpentOnce`).
+    try h.finish(h.lastEffect(), .gave_up);
+    try testing.expectEqual(api.AskLineStatus.answered, lineAt(&h, m.base, 1).?.status);
+    try testing.expectEqual(refused(.operation_under_way), try answerLine(&h, m.session, m.next + 1, m.base, 1, .deny));
+    try tickToDeadline(&h);
+    const again = answerOut(&h) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(first.line, again.line);
+    try testing.expectEqual(first.action, again.action);
+    try testing.expectEqual(first.version, again.version);
+    // The helper refuses it: you may answer again.
+    try h.finish(h.lastEffect(), .{ .failed = .failed });
+    try testing.expectEqual(api.AskLineStatus.not_answered, lineAt(&h, m.base, 1).?.status);
+    try h.follow();
+}
+
+test "an Allow once after a secret was attached goes under the helper's rule version, not the computer's number" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const held_at = h.state.computers.items[state_index(&h, m.base)].policy_epoch;
+    try h.run(try heldOf(m.base, genOf(&h, m.base), 1, "api.example.com", held_at, 1));
+    const added = try acceptedOf(try h.call(m.session, m.next, try secretAdd("GH", "api.github.com", "ghp_value")));
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .secrets = .{ .attach = .{ .secret = added.secret.secret, .computer = m.base, .env_var = try api.EnvVar.init("GITHUB_TOKEN") } } }));
+    // The attachment raised the computer's number; the helper's rules did not change.
+    try testing.expect(h.state.computers.items[state_index(&h, m.base)].policy_epoch > held_at);
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next + 2, m.base, 1, .allow_once));
+    try testing.expectEqual(held_at, (answerOut(&h) orelse return error.TestUnexpectedResult).version);
+}
+
+test "a computer holding its share of lines never starves another, and a line set aside frees its place" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const other = (try acceptedOf(try h.call(m.session, m.next, try setupCall("other")))).computer.computer;
+    try h.driverOk();
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .computers = .{ .start = .{ .computer = other } } }));
+    try h.driverOk();
+    const gen = genOf(&h, m.base);
+    // Main holds a request for every line the table has: it shows only its share.
+    for (0..limits.ask_lines) |i| try h.run(try heldOf(m.base, gen, @intCast(i + 1), "api.example.com", 0, 1));
+    try testing.expectEqual(@as(usize, limits.ask_lines_per_computer), linesOf(&h, m.base));
+    try h.run(try heldOf(other, genOf(&h, other), 200, "api.example.com", 0, 1));
+    try testing.expectEqual(@as(usize, 1), linesOf(&h, other));
+    // A line whose request still waits is not set aside; once it ended unanswered, it is, and
+    // a new request takes its place.
+    const first = lineAt(&h, m.base, 1).?.line;
+    const dismiss: api.MutationCall = .{ .network = .{ .dismiss_ask = .{ .computer = m.base, .fingerprint = @splat(1), .line = first } } };
+    try testing.expectEqual(refused(.operation_under_way), try h.call(m.session, m.next + 2, dismiss));
+    try h.run(.{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .how = .limit } } });
+    _ = try acceptedOf(try h.call(m.session, m.next + 3, dismiss));
+    try testing.expect(lineAt(&h, m.base, 1) == null);
+    try testing.expectEqual(@as(usize, limits.ask_lines_per_computer - 1), linesOf(&h, m.base));
+    try h.run(try heldOf(m.base, gen, 250, "api.example.com", 0, 1));
+    try testing.expect(lineAt(&h, m.base, 250) != null);
+    // Full again, a new request takes the place of the oldest line not answered.
+    try h.run(.{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(2), .how = .limit } } });
+    try h.run(try heldOf(m.base, gen, 251, "api.example.com", 0, 1));
+    try testing.expect(lineAt(&h, m.base, 2) == null);
+    try testing.expect(lineAt(&h, m.base, 251) != null);
+    try h.follow();
+}
+
+test "a copy of a request whose answer was never confirmed sends the same answer again" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .allow_once));
+    try h.finish(h.lastEffect(), .gave_up);
+    for (0..limits.retries_max) |_| {
+        try tickToDeadline(&h);
+        try h.finish(h.lastEffect(), .gave_up);
+    }
+    // The answer is no longer under way; the line still holds it.
+    try testing.expect(answerOut(&h) == null);
+    try testing.expectEqual(api.AskLineStatus.answered, lineAt(&h, m.base, 1).?.status);
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    const again = answerOut(&h) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(api.AskAction.allow_once, again.action);
+    // The helper says the yes was spent: the line closes.
+    try h.run(.{ .observation = .{ .yes_spent = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .line = again.line } } });
+    try testing.expect(lineAt(&h, m.base, 1) == null);
+    try h.follow();
+}
+
+test "an Always deny that passes an Allow & add under way keeps the rule the Allow & add adds" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    try h.run(try heldOf(m.base, gen, 2, "ads.example.com", 0, 1));
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .allow_and_add));
+    var widening: ?core.EffectRow = null;
+    for (h.out.effects.constSlice()) |row| switch (row.effect) {
+        .change_rules => widening = row,
+        else => {},
+    };
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next + 1, m.base, 2, .always_deny));
+    // The widening, applied after the narrowing was asked, is in force.
+    try h.finish(widening orelse return error.TestUnexpectedResult, .ok);
+    var allows = false;
+    for (h.state.rules.constSlice()) |*r| {
+        if (r.computer == m.base and r.rule.action == .allow and r.rule.host.eql(&try api.Host.init("api.example.com"))) allows = true;
+    }
+    try testing.expect(allows);
+    try h.follow();
+}
+
+test "a copy joining a line keeps the ask's revision, and the same count told again changes nothing" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    const revision = askRevisionOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 2));
+    try testing.expectEqual(revision, askRevisionOf(&h, m.base));
+    try testing.expectEqual(@as(u16, 2), lineAt(&h, m.base, 1).?.copies);
+    // Told again on reconnecting: the same two copies.
+    const last = h.state.lastEvent();
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 2));
+    try testing.expectEqual(@as(u16, 2), lineAt(&h, m.base, 1).?.copies);
+    try testing.expectEqual(last, h.state.lastEvent());
+    // An answer given on the ask as it was when the copy joined still holds.
+    _ = try acceptedOf(try h.call(m.session, m.next, .{ .network = .{ .answer_ask = .{ .computer = m.base, .fingerprint = @splat(1), .line = lineAt(&h, m.base, 1).?.line, .action = .deny, .revision = revision } } }));
+    try h.follow();
+}
+
+test "a line is shown once its burst's time passed, and one left unanswered long ago is not joined" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    const revision = askRevisionOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    try h.run(try heldOf(m.base, gen, 2, "api.example.com", 0, 1));
+    // Gathered: on no ask yet, and not answered.
+    try testing.expectEqual(revision, askRevisionOf(&h, m.base));
+    try testing.expectEqual(refused(.expired), try answerLine(&h, m.session, m.next, m.base, 1, .deny));
+    try h.follow();
+    try testing.expectEqual(@as(usize, 0), h.follower.view().ask_lines.len);
+    try tickToDeadline(&h);
+    try testing.expect(askRevisionOf(&h, m.base) > revision);
+    try h.follow();
+    try testing.expectEqual(@as(usize, 2), h.follower.view().ask_lines.len);
+    // Ended unanswered, then sent again long after: a new line.
+    const first = lineAt(&h, m.base, 1).?.line;
+    try h.run(.{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .how = .limit } } });
+    try h.run(.{ .clock = .{ .awake_ns = h.state.awake_ns + limits.ask_rejoin_ns } });
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    try testing.expect(lineAt(&h, m.base, 1).?.line != first);
+    try h.follow();
+}
+
+test "a yes spent or a hold ended told by an older helper changes no line" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    const line = lineAt(&h, m.base, 1).?.line;
+    try h.run(.{ .observation = .{ .yes_spent = .{ .computer = m.base, .helper_gen = gen - 1, .fingerprint = @splat(1), .line = line } } });
+    try h.run(.{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = gen - 1, .fingerprint = @splat(1), .how = .limit } } });
+    try testing.expectEqual(api.AskLineStatus.held, lineAt(&h, m.base, 1).?.status);
+}

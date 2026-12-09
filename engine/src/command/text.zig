@@ -284,6 +284,7 @@ pub fn writeAccepted(w: *Writer, a: *const api.Accepted) Error!void {
         .link_callback => |x| try w.print("Started operation {d}: link {d} opens in your Mac's browser, and port {d}, at {d} on your Mac, takes its one response.\n", .{ @backingInt(x.op), @backingInt(x.link), @backingInt(x.port), x.host_port }),
         .link_denied => |link| try w.print("Denied link {d}.\n", .{@backingInt(link)}),
         .port => |x| try w.print("Started operation {d}: port {d} opens at {d} on your Mac.\n", .{ @backingInt(x.op), @backingInt(x.port), x.host_port }),
+        .ask_dismissed => |x| try w.print("Set aside line {d} of computer {d}'s ask.\n", .{ x.line, @backingInt(x.computer) }),
     }
 }
 

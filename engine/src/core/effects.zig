@@ -80,6 +80,9 @@ pub const AnswerAsk = struct {
     /// The rule version the answer is given under: an Allow & add or an Always deny carries the
     /// number of the rule change it makes (`AnswerVersionFence`).
     version: u64,
+    /// An answer whose reply was lost is sent again, the same, until the helper says it holds
+    /// it or refuses it.
+    retry: Retry = .{},
 };
 pub const Effect = union(enum(u8)) {
     setup_computer: SetupComputer = 1,

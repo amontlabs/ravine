@@ -1748,7 +1748,9 @@ pub const Engine = struct {
         if (!self.rt.vaultComplete()) return self.refuse(.not_allowed);
         self.reply.* = .{ .read = .{ .network_list_asks = .{ .revision = revision, .rows = .{} } } };
         const out = &self.reply.read.network_list_asks;
-        for (st.ask_lines.constSlice()) |*row| {
+        // A line still gathered is on no ask yet (`asks-for-a-burst`).
+        for (st.ask_lines.constSlice(), st.ask_times.constSlice()) |*row, *t| {
+            if (!t.shown) continue;
             if (computer) |id| if (row.computer != id) continue;
             out.rows.append(row.*) catch |err| switch (err) {
                 error.Full => break,

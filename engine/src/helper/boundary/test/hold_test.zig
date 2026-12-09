@@ -36,7 +36,7 @@ const Rules = struct {
     fn hooks(r: *Rules) hold.Hooks {
         return .{ .ctx = r, .held = held, .spent = spent, .decide = decide };
     }
-    fn held(ctx: *anyopaque, _: *const Fingerprint) void {
+    fn held(ctx: *anyopaque, _: *const Fingerprint, _: u16) void {
         const r: *Rules = @ptrCast(@alignCast(ctx));
         r.held_n += 1;
     }

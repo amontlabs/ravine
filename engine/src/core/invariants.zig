@@ -137,6 +137,8 @@ const state_fields: Fields(State) = .{
     .holders = .table,
     .rules = .table,
     .ask_lines = .table,
+    .ask_times = .table,
+    .ask_gather_ns = .scalar,
     .ring = .ring,
 };
 
@@ -231,6 +233,7 @@ const state_rules = [_]Rule{
     .{ .path = "holders.computer", .rule = .live },
     .{ .path = "rules.computer", .rule = .live },
     .{ .path = "ask_lines.computer", .rule = .live },
+    .{ .path = "ask_times.computer", .rule = .live },
 };
 
 const projection_rules = [_]Rule{
@@ -1012,6 +1015,23 @@ fn checkAskLines(computers: []const api.ComputerRow, lines: []const api.AskLineR
     }
 }
 
+/// Each line of an ask has its times at the same index, none from the future, and no computer
+/// holds more lines than its share.
+fn checkAskTimes(state: *const State) InvariantError!void {
+    if (state.ask_times.len != state.ask_lines.len) return error.AskLineWrong;
+    for (state.ask_lines.constSlice(), state.ask_times.constSlice()) |*l, *t| {
+        if (t.computer != l.computer or t.line != l.line) return error.AskLineWrong;
+        if (t.first_ns > t.last_ns or t.last_ns > state.awake_ns) return error.AskLineWrong;
+    }
+    for (state.computers.constSlice()) |*c| {
+        var n: usize = 0;
+        for (state.ask_lines.constSlice()) |*l| {
+            if (l.computer == c.id) n += 1;
+        }
+        if (n > limits.ask_lines_per_computer) return error.AskLineWrong;
+    }
+}
+
 /// Whether two rule changes of one computer change the same rule, or both asking on unlisted
 /// hosts.
 fn sameRuleTarget(a: *const api.RuleEdit, b: *const api.RuleEdit) bool {
@@ -1132,6 +1152,7 @@ pub fn checkState(state: *const State) InvariantError!void {
     try checkHolders(state);
     try checkRules(state.computers.constSlice(), state.rules.constSlice());
     try checkAskLines(state.computers.constSlice(), state.ask_lines.constSlice(), state.next_ask_line);
+    try checkAskTimes(state);
     try checkClocks(state);
     try checkRing(&state.ring);
 }
@@ -1544,6 +1565,7 @@ pub fn fixture(state: *State) void {
         .copies = 1,
         .revision = 1,
     });
+    state.ask_times.appendAssumeCapacity(.{ .computer = base, .line = 1, .first_ns = 0, .last_ns = 0, .shown = true });
     fixtureEvent(&state.ring, 1, 1);
     fixtureEvent(&state.ring, 2, 2);
 }
@@ -1680,6 +1702,9 @@ pub fn plant(state: *State, fault: Planted) void {
             copy.line = state.next_ask_line;
             state.next_ask_line += 1;
             state.ask_lines.appendAssumeCapacity(copy);
+            var times = state.ask_times.items[0];
+            times.line = copy.line;
+            state.ask_times.appendAssumeCapacity(times);
         },
         // An allow rule being added to the stopped computer is in its table before the helper
         // applied it.
