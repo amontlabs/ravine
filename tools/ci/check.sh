@@ -6,7 +6,8 @@
 #
 # The links part needs lychee 0.24.2: $LYCHEE when set, otherwise lychee on PATH.
 # The engine and app parts need zig 0.17.1: $ZIG when set, otherwise zig on PATH.
-# The app part runs on macOS only, with swift on PATH; elsewhere it says it is skipped and passes.
+# The app part checks the Swift boundary everywhere; the rest of it runs on macOS only, with swift
+# on PATH, and elsewhere it says it is skipped.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 LYCHEE_VERSION=0.24.2
@@ -570,10 +571,95 @@ swift_tests() {
   )
 }
 
-# The Mac app, on macOS only: the verdict's own check, the engine's library and its E2E harness
+# swift_strip_comments FILE: prints FILE with its Swift comments blanked out: line comments, and
+# block comments, which nest, each turned into one space and its own newlines, so every line keeps
+# its number. String literals are copied as they are, so a // or /* inside one opens no comment.
+swift_strip_comments() {
+  perl -e '
+    local $/; my $t = <>; my $o = ""; my $depth = 0; pos($t) = 0;
+    while (pos($t) < length $t) {
+      if ($depth) {
+        if ($t =~ /\G\/\*/gc) { $depth++ }
+        elsif ($t =~ /\G\*\//gc) { $depth--; $o .= " " if $depth == 0 }
+        elsif ($t =~ /\G\n/gc) { $o .= "\n" }
+        else { $t =~ /\G./gcs }
+      }
+      elsif ($t =~ /\G\/\*/gc) { $depth = 1 }
+      elsif ($t =~ /\G\/\/[^\n]*/gc) { }
+      elsif ($t =~ /\G(#*"""(?s:.*?)"""#*)/gc) { $o .= $1 }
+      elsif ($t =~ /\G(#*"(?:\\.|[^"\\\n])*"#*)/gc) { $o .= $1 }
+      else { $t =~ /\G(.)/gcs; $o .= $1 }
+    }
+    print $o;
+  ' "$1"
+}
+
+# swift_boundary_check SOURCES: fails when a Swift file anywhere under SOURCES/RavineClient or
+# SOURCES/RavineAppCore imports AppKit or SwiftUI, in any form Swift takes: with an attribute
+# (@preconcurrency), an access level (public, package, internal...), a kind (import struct
+# SwiftUI.Color) or a submodule (AppKit.NSImage). Those two targets hold no view, so the client
+# and the store build and test without the UI frameworks; a commented-out import does not count.
+swift_boundary_check() {
+  local sources=$1 dir file hits found=0
+  local pattern='^[[:space:]]*(@[A-Za-z_]+(\([^)]*\))?[[:space:]]+)*((public|package|internal|fileprivate|private|open)[[:space:]]+)?import[[:space:]]+((typealias|struct|class|enum|protocol|let|var|func)[[:space:]]+)?(AppKit|SwiftUI)([.[:space:]]|$)'
+  for dir in RavineClient RavineAppCore; do
+    if [ ! -d "$sources/$dir" ]; then
+      echo "swift boundary: no $sources/$dir" >&2
+      return 1
+    fi
+    while IFS= read -r -d '' file; do
+      hits=$(swift_strip_comments "$file" | grep -nE "$pattern") || continue
+      printf '%s\n' "$hits" | sed "s|^|${file#"$sources/"}:|" >&2
+      found=1
+    done < <(find "$sources/$dir" -type f -name '*.swift' -print0)
+  done
+  if [ "$found" -ne 0 ]; then
+    echo "swift boundary: RavineClient and RavineAppCore import neither AppKit nor SwiftUI" >&2
+    return 1
+  fi
+}
+
+# swift_boundary_selfcheck: the boundary check catches what it must (`check-must-catch-a-fault`).
+# It takes a tree whose only mentions of the two frameworks are in comments, nested comments,
+# strings and other imports, and refuses each form of import in either target, a file in a
+# subfolder, and a tree missing one of the targets.
+swift_boundary_selfcheck() {
+  local tree status=0
+  tree=$(mktemp -d "${TMPDIR:-/tmp}/ravine-boundary-selfcheck.XXXXXX") || return 1
+  clean_tree() {
+    rm -rf "$tree/RavineClient" "$tree/RavineAppCore"
+    mkdir -p "$tree/RavineClient" "$tree/RavineAppCore"
+    printf '%s\n' 'import Foundation' '// import AppKit' '/* outer /* inner */' 'import SwiftUI' '*/' \
+      'let glob = "src/*.swift" // a /* here opens nothing' 'import Observation' 'import AppKitLike' >"$tree/RavineClient/A.swift"
+    printf '%s\n' 'import Foundation' '  // @preconcurrency import SwiftUI' 'let s = "import AppKit"' >"$tree/RavineAppCore/B.swift"
+  }
+  refused() {
+    swift_boundary_check "$tree" >/dev/null 2>&1 && { echo "check.sh: the swift boundary took $1" >&2; status=1; }
+    clean_tree
+  }
+  clean_tree
+  swift_boundary_check "$tree" >/dev/null 2>&1 || { echo "check.sh: the swift boundary refused a clean tree" >&2; status=1; }
+  printf 'import AppKit\n' >>"$tree/RavineClient/A.swift"; refused "import AppKit"
+  printf 'import SwiftUI\n' >>"$tree/RavineAppCore/B.swift"; refused "import SwiftUI"
+  printf '@preconcurrency import AppKit\n' >>"$tree/RavineAppCore/B.swift"; refused "@preconcurrency import AppKit"
+  printf 'public import SwiftUI\n' >>"$tree/RavineClient/A.swift"; refused "public import SwiftUI"
+  printf 'import struct SwiftUI.Color\n' >>"$tree/RavineAppCore/B.swift"; refused "import struct SwiftUI.Color"
+  printf 'import AppKit.NSImage\n' >>"$tree/RavineClient/A.swift"; refused "import AppKit.NSImage"
+  printf '/* a */ import AppKit\n' >>"$tree/RavineClient/A.swift"; refused "an import after a closed comment"
+  mkdir -p "$tree/RavineAppCore/Deep" && printf 'import SwiftUI\n' >"$tree/RavineAppCore/Deep/C.swift"; refused "an import in a subfolder"
+  rm -rf "$tree/RavineAppCore"; refused "a tree with no RavineAppCore"
+  rm -rf "$tree"
+  return "$status"
+}
+
+# The Mac app: its Swift boundary everywhere (`swift_boundary_check`); then, on macOS only, the
+# verdict's own check, the engine's library and its E2E harness
 # into app/.zig-out, the package and its tests with every warning an error, every test, and the
 # signed bundle, built with the same flags so nothing is compiled twice.
 mac_app() {
+  # The boundary needs only perl, so it holds on every system the check runs on.
+  swift_boundary_selfcheck || return 1
+  swift_boundary_check "$ROOT/app/Sources" || return 1
   if [ "$(uname -s)" != "Darwin" ]; then
     echo "mac-app: skipped on $(uname -s) (macOS only)"
     return 0
@@ -605,14 +691,33 @@ plan_check() {
 
 plan() { step plan-check plan_check; }
 
+# acceptance_vm_out: the folder that holds the computer's kernel, libkrun and gvproxy. A linked
+# worktree has no app/.vm-out of its own until one is fetched into it, so when this checkout's is
+# missing one of the three, the main checkout's (the folder that holds the common git directory)
+# is used when it holds all three. Assets are taken from one folder only, never mixed.
+acceptance_vm_out() {
+  local own="$ROOT/app/.vm-out" common main
+  vm_out_complete() { [ -f "$1/Image" ] && [ -f "$1/libkrun.dylib" ] && [ -x "$1/gvproxy" ]; }
+  if ! vm_out_complete "$own" && common=$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+    main=$(dirname "$common")
+    if [ "$main/app/.vm-out" != "$own" ] && vm_out_complete "$main/app/.vm-out"; then
+      echo "acceptance: using $main/app/.vm-out" >&2
+      printf '%s\n' "$main/app/.vm-out"
+      return 0
+    fi
+  fi
+  printf '%s\n' "$own"
+}
+
 # Real-stack macOS VM acceptance scenarios and clause proof manifest verification.
 acceptance_check() {
   if [ "$(uname -s)" != "Darwin" ]; then
     echo "acceptance: skipped on $(uname -s) (macOS real-VM acceptance only)"
     return 0
   fi
-  local zig=${ZIG:-zig} manifest vm_out="$ROOT/app/.vm-out" cached_disk="$HOME/.cache/ravine/acceptance-base/disk.raw"
+  local zig=${ZIG:-zig} manifest vm_out cached_disk="$HOME/.cache/ravine/acceptance-base/disk.raw"
   zig_present "$zig" || return 1
+  vm_out=$(acceptance_vm_out) || return 1
   local base_disk=${RAVINE_BASE_DISK:-}
   local kernel=${RAVINE_KERNEL:-}
   local libkrun=${RAVINE_LIBKRUN:-}

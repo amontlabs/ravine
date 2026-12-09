@@ -63,3 +63,33 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libssl-dev libzstd-dev libbrotli-dev zlib1g-dev
       - run: tools/ci/check.sh
+
+  # The Mac app: its package, its tests and its signed bundle, which only macOS builds.
+  app-macos:
+    name: Mac app
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Zig
+        env:
+          ZIG_VERSION: 0.17.1
+          ZIG_SHA256: 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG_VERSION/zig-aarch64-macos-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | shasum -a 256 --check --strict -
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
+          test -x "$RUNNER_TEMP/zig/zig"
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      # On macOS the boundary links Homebrew's static OpenSSL, zstd and brotli from /opt/homebrew
+      # and the SDK's zlib (`linkBoundary` in engine/build.zig).
+      - name: Install the boundary's C libraries
+        run: |
+          brew install openssl@3.6 zstd brotli
+          test -f /opt/homebrew/opt/openssl@3.6/lib/libssl.a
+          test -f /opt/homebrew/lib/libzstd.a
+          test -f /opt/homebrew/lib/libbrotlidec.a
+      - run: tools/ci/check.sh app
