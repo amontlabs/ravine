@@ -8,6 +8,8 @@
 //! - `managed_record`: the computer's lines sent to the engine's recorder, and the matcher's
 //!   opinions kept apart from them;
 //! - `serve`: the control socket served to every connection at once;
+//! - `contract_probe`: the contract that socket keeps, run against the helper and the engine's
+//!   fake of it alike;
 //! - `process`: the program's own path, its libkrun, its stop signals and the console's pty.
 //!
 //! gvproxy's guard is `ravine-helper --gvproxy-guard`: `main_helper.zig` hands it to
@@ -19,6 +21,7 @@ pub const prep = @import("runner/prep.zig");
 pub const managed = @import("runner/managed.zig");
 pub const managed_record = @import("runner/managed_record.zig");
 pub const artifacts = @import("runner/artifacts.zig");
+pub const contract_probe = @import("runner/contract_probe.zig");
 
 test {
     _ = process;

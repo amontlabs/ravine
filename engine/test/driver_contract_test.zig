@@ -4,8 +4,13 @@
 //! 1. Comptime exhaustiveness tables guarantee every `api.MutationCall`, `api.ReadCall`,
 //!    `core.Effect`, `api.PortKind`, and `api.NetworkMode` variant is explicitly classified.
 //! 2. Runtime parity runs the same effect suite against BOTH `MockDriver` and `HelperDriver`
-//!    (backed by a fake helper control socket) and fails on any unquarantined accept/refuse
-//!    divergence.
+//!    and fails on any unquarantined accept/refuse divergence. The helper behind `HelperDriver`
+//!    is served by the real control socket server (`helper_runner.serve.Server`) and its
+//!    sessions, which refuse every command out of its bounds (`control.Command.valid`), over a
+//!    target that keeps a managed helper's state and answers as `managed.Runner` does. The
+//!    probes of that socket (`helper_runner.contract_probe`) run against this target here and
+//!    against a live `managed.Runner` in `src/helper/runner/runner_test.zig`; a planted fault
+//!    shows a target that answers every command `ok` fails them.
 //! 3. Audited divergences (from `research/2026-12-08-mvp-contract-audit/README.md`) are
 //!    quarantined with self-expiring assertions: fixing a quarantined bug forces deletion of
 //!    its waiver rather than silently leaving stale exemptions behind.
@@ -18,6 +23,7 @@ const drivers = @import("drivers");
 const helper_daemon = @import("helper_daemon");
 const storage = @import("storage");
 const signin = @import("signin");
+const helper_runner = @import("helper_runner");
 
 const core = engine.core;
 const api = engine.api;
@@ -28,6 +34,8 @@ const lease_mod = helper_daemon.lease;
 const lock_mod = helper_daemon.lock;
 const control = helper_daemon.control;
 const control_json = helper_daemon.control_json;
+const serve = helper_runner.serve;
+const contract_probe = helper_runner.contract_probe;
 const testing = std.testing;
 
 const Driver = drivers.Driver;
@@ -261,109 +269,229 @@ const StubOpener = struct {
     fn run(_: *anyopaque, _: []const u8, _: []const []const u8) signin.opener.RunError!void {}
 };
 
-/// Minimal in-process fake helper serving `control.sock` with `.ok` for valid helper commands.
+/// The state a managed helper keeps between commands, and its answers to them, as
+/// `managed.Runner.command` gives them (`fakes-share-contract-tests`, held to the same probes,
+/// `helper_runner.contract_probe`): a policy older than the one applied is a widening refused or
+/// a narrowing already in force; one at the epoch applied is applied only as far as both allow,
+/// and answered ok only when that is the policy sent; a checkpoint's id is newer than the last; a
+/// fork is of a checkpoint taken, onto a folder with no disk yet; a sign-in port is opened once,
+/// on a link that parses, whatever the machine's phase, as the runner takes ports before it
+/// looks at its state; pause and resume of a computer already there change nothing; a restore
+/// waits for the helper to be stopped; the lifeline is handed over once.
+const HelperModel = struct {
+    phase: control.Phase = .booted,
+    /// The policy the helper applies: the lease's when the helper starts.
+    applied: lease_mod.Policy = .{ .epoch = 1, .mode = .closed },
+    secrets: [lease_mod.secrets_max]u64 = @splat(0),
+    last_checkpoint: u64 = 0,
+    taken: [64]u64 = @splat(0),
+    taken_len: usize = 0,
+    ports: [16]u64 = @splat(0),
+    launches: usize = 0,
+
+    const ok: control.Reply = .ok;
+    const bad: control.Reply = .{ .err = .{ .code = .bad_command } };
+    const refused: control.Reply = .{ .err = .{ .code = .refused } };
+    const failed: control.Reply = .{ .err = .{ .code = .failed } };
+
+    fn decide(m: *HelperModel, computer_dir: []const u8, cmd: *const control.Command) control.Reply {
+        // Taken before the machine's phase, as the runner takes them before its lock.
+        switch (cmd.*) {
+            .ping => return ok,
+            .open_port => |o| {
+                _ = signin.url.parse(o.link_url) catch return refused;
+                if (o.port_id > std.math.maxInt(u32) or slotOf(&m.ports, o.port_id) != null) return refused;
+                const free = slotOf(&m.ports, 0) orelse return refused;
+                m.ports[free] = o.port_id;
+                return ok;
+            },
+            .close_port => |k| {
+                if (slotOf(&m.ports, k.port_id)) |i| m.ports[i] = 0;
+                return ok;
+            },
+            else => {},
+        }
+        switch (m.phase) {
+            .exited => return switch (cmd.*) {
+                .stop => ok,
+                .status => .{ .status = .{ .generation = 1, .phase = m.phase, .policy_epoch = m.applied.epoch } },
+                else => refused,
+            },
+            .waiting, .holding, .booted, .paused => {},
+        }
+        return switch (cmd.*) {
+            .ping, .open_port, .close_port => unreachable,
+            .register_launch => blk: {
+                m.launches += 1;
+                break :blk ok;
+            },
+            .status => .{ .status = .{ .generation = 1, .phase = m.phase, .policy_epoch = m.applied.epoch } },
+            .apply_policy => |a| blk: {
+                const policy = a.policy() orelse break :blk bad;
+                if (policy.epoch < m.applied.epoch) break :blk if (a.narrowing) ok else failed;
+                if (policy.epoch == m.applied.epoch) {
+                    if (lease_mod.samePayload(&m.applied, &policy)) break :blk ok;
+                    m.applied = lease_mod.narrowest(&m.applied, &policy);
+                    break :blk if (lease_mod.samePayload(&m.applied, &policy)) ok else failed;
+                }
+                m.applied = policy;
+                break :blk ok;
+            },
+            .attach_secret => |a| blk: {
+                if (slotOf(&m.secrets, a.id)) |_| break :blk ok;
+                const free = slotOf(&m.secrets, 0) orelse break :blk refused;
+                m.secrets[free] = a.id;
+                break :blk ok;
+            },
+            .detach_secret => |d| m.drop(d.id),
+            .wipe_secret => |w| m.drop(w.id),
+            .pause => switch (m.phase) {
+                .booted, .paused => blk: {
+                    m.phase = .paused;
+                    break :blk ok;
+                },
+                .waiting, .holding, .exited => refused,
+            },
+            .@"resume" => switch (m.phase) {
+                .booted, .paused => blk: {
+                    m.phase = .booted;
+                    break :blk ok;
+                },
+                .waiting, .holding, .exited => refused,
+            },
+            .checkpoint => |k| blk: {
+                if (k.id <= m.last_checkpoint or m.taken_len == m.taken.len) break :blk failed;
+                m.last_checkpoint = k.id;
+                m.taken[m.taken_len] = k.id;
+                m.taken_len += 1;
+                break :blk ok;
+            },
+            .fork => |f| m.fork(computer_dir, f.target_id, f.dest_dir),
+            .restore => refused,
+            .stop => blk: {
+                m.phase = .exited;
+                break :blk ok;
+            },
+            // Answered by the session with a descriptor or a refusal, never here.
+            .connect, .lifeline => refused,
+        };
+    }
+
+    fn slotOf(slots: []const u64, id: u64) ?usize {
+        return std.mem.indexOfScalar(u64, slots, id);
+    }
+
+    /// A detach of a secret the helper does not hold changes nothing and is answered ok.
+    fn drop(m: *HelperModel, id: u64) control.Reply {
+        if (slotOf(&m.secrets, id)) |i| m.secrets[i] = 0;
+        return ok;
+    }
+
+    /// Lays the computer's disk, as it is, in `dest_dir` with a token of the fork's own: enough
+    /// for the driver, which reads only that the disk is there.
+    fn fork(m: *HelperModel, computer_dir: []const u8, target: u64, dest_dir: []const u8) control.Reply {
+        if (slotOf(m.taken[0..m.taken_len], target) == null) return refused;
+        var db: sys.PathBuf = undefined;
+        const dest = sys.pathZ(&db, "{s}", .{dest_dir}) catch return refused;
+        var ddb: sys.PathBuf = undefined;
+        const dest_disk = sys.pathZ(&ddb, "{s}/disk.raw", .{dest_dir}) catch return refused;
+        if (sys.stat(dest_disk)) |_| return refused else |err| switch (err) {
+            error.NotFound => {},
+            else => return failed,
+        }
+        sys.mkdirPrivate(dest) catch {};
+        var sb: sys.PathBuf = undefined;
+        const src = sys.pathZ(&sb, "{s}/disk.raw", .{computer_dir}) catch return failed;
+        const bytes = sys.readFileAlloc(testing.allocator, src, 64 * 1024 * 1024) catch return failed;
+        defer testing.allocator.free(bytes);
+        sys.writeFileAtomic(dest, "disk.raw", bytes) catch return failed;
+        sys.writeFileAtomic(dest, "fork.token", "00000000000f0e01\n") catch return failed;
+        return ok;
+    }
+};
+
+/// An in-process helper for the contract: the computer's lock, and the real control socket
+/// server and sessions (`helper_runner.serve`) over `HelperModel`. A session refuses a frame that
+/// is no command, or a command out of its bounds, before the model sees it.
 const ContractFakeHelper = struct {
     data: []const u8,
     id: u64,
+    /// Answers every command `ok`, as the rubber stamp this fake replaced did: the planted fault.
+    rubber_stamp: bool = false,
     held: ?lock_mod.Lock = null,
-    listener: ?control.Listener = null,
-    quit: std.atomic.Value(bool) = .init(false),
-    thread: ?std.Thread = null,
-    conns: [16]?std.Thread = @splat(null),
-    ended: [16]std.atomic.Value(bool) = @splat(.init(false)),
+    server: serve.Server = undefined,
+    serving: bool = false,
+    mutex: sys.Mutex = .{},
+    model: HelperModel = .{},
+    dir_buf: sys.PathBuf = undefined,
+    dir_len: usize = 0,
     line_read: ?sys.Fd = null,
+    line_given: bool = false,
 
     fn start(f: *ContractFakeHelper) !void {
-        var dir_buf: sys.PathBuf = undefined;
-        const dir = try computerDir(&dir_buf, f.data, f.id);
+        const dir = try computerDir(&f.dir_buf, f.data, f.id);
+        f.dir_len = dir.len;
         var lb: sys.PathBuf = undefined;
         const lp = try sys.pathZ(&lb, "{s}/{s}", .{ dir, lock_mod.file_name });
         var held = (try lock_mod.tryTake(lp)) orelse return error.LockBusy;
         errdefer held.release();
+        if (lease_mod.read(dir)) |l| f.model.applied = l.policy else |_| {}
         var sb: [socket.path_len_max + 1]u8 = undefined;
         const sp = try control.socketPath(&sb, f.data, f.id);
-        f.listener = try control.Listener.open(sp);
+        f.server = .{
+            .gpa = testing.allocator,
+            .listener = try control.Listener.open(sp),
+            .target = .{ .ctx = f, .command_fn = command, .connect_fn = connect, .lifeline_fn = lifeline },
+            .uid = sys.geteuid(),
+        };
+        f.server.start() catch |err| {
+            f.server.listener.close();
+            return err;
+        };
+        f.serving = true;
         f.held = held;
-        f.thread = try std.Thread.spawn(.{}, acceptLoop, .{f});
     }
 
     fn stop(f: *ContractFakeHelper) void {
-        f.quit.store(true, .release);
-        if (f.thread) |th| th.join();
-        for (&f.conns) |*slot| if (slot.*) |th| {
-            th.join();
-            slot.* = null;
-        };
-        if (f.listener) |*l| l.close();
+        if (f.serving) f.server.stop();
+        f.serving = false;
         if (f.held) |*h| h.release();
+        f.held = null;
         if (f.line_read) |fd| sys.close(fd);
+        f.line_read = null;
     }
 
-    fn acceptLoop(f: *ContractFakeHelper) void {
-        while (!f.quit.load(.acquire)) {
-            const conn = if (f.listener) |*l| (l.accept() catch null) else null;
-            if (conn) |fd| {
-                const placed = for (&f.conns, &f.ended, 0..) |*t, *done, i| {
-                    if (t.*) |th| {
-                        if (!done.load(.acquire)) continue;
-                        th.join();
-                        t.* = null;
-                    }
-                    done.store(false, .release);
-                    t.* = std.Thread.spawn(.{}, serveAt, .{ f, fd, i }) catch null;
-                    break t.* != null;
-                } else false;
-                if (!placed) sys.close(fd);
-                continue;
-            }
-            sys.sleepMs(2);
-        }
+    fn socketPath(f: *const ContractFakeHelper, buf: *[socket.path_len_max + 1]u8) ![:0]const u8 {
+        return control.socketPath(buf, f.data, f.id);
     }
 
-    fn serveAt(f: *ContractFakeHelper, fd: sys.Fd, i: usize) void {
-        defer f.ended[i].store(true, .release);
-        defer sys.close(fd);
-        const buf = testing.allocator.alloc(u8, control.frame_max) catch return;
-        defer testing.allocator.free(buf);
-        const scratch = testing.allocator.alignedAlloc(u8, .fromByteUnits(control_json.scratch_align), control.scratch_size) catch return;
-        defer testing.allocator.free(scratch);
-        var len: usize = 0;
-        while (!f.quit.load(.acquire)) {
-            var pfd = [_]socket.PollFd{.{ .fd = fd, .events = socket.poll_in, .revents = 0 }};
-            if (c.poll(&pfd, 1, 10) <= 0) continue;
-            const got = socket.recvSome(fd, buf[len..]) catch return;
-            const n = got orelse continue;
-            if (n == 0) return;
-            len += n;
-            while (std.mem.indexOfScalar(u8, buf[0..len], '\n')) |nl| {
-                const cmd = control_json.parse(control.Command, buf[0..nl], scratch) catch return;
-                switch (cmd) {
-                    .lifeline => {
-                        var pipe: [2]c.fd_t = undefined;
-                        if (c.pipe(&pipe) == 0) {
-                            defer sys.close(pipe[1]);
-                            control.sendFd(fd, pipe[1]) catch {
-                                sys.close(pipe[0]);
-                                return;
-                            };
-                            if (f.line_read) |old| sys.close(old);
-                            f.line_read = pipe[0];
-                        }
-                        return;
-                    },
-                    else => {},
-                }
-                const reply: control.Reply = switch (cmd) {
-                    .status => .{ .status = .{ .generation = 1, .phase = .booted, .policy_epoch = 1 } },
-                    .ping, .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .checkpoint, .open_port, .close_port, .pause, .@"resume", .restore, .fork, .connect, .stop, .lifeline, .register_launch => .ok,
-                };
-                var out: [1024]u8 = undefined;
-                const line = control_json.writeLine(&out, reply) catch return;
-                socket.sendAll(fd, line) catch return;
-                std.mem.copyForwards(u8, buf[0 .. len - nl - 1], buf[nl + 1 .. len]);
-                len -= nl + 1;
-            }
-        }
+    fn command(ctx: *anyopaque, _: *serve.Conn, cmd: *const control.Command) control.Reply {
+        const f: *ContractFakeHelper = @ptrCast(@alignCast(ctx));
+        if (f.rubber_stamp) return switch (cmd.*) {
+            .status => .{ .status = .{ .generation = 1, .phase = .booted, .policy_epoch = 1 } },
+            else => .ok,
+        };
+        f.mutex.lock();
+        defer f.mutex.unlock();
+        return f.model.decide(f.dir_buf[0..f.dir_len], cmd);
+    }
+
+    /// No guest runs behind this helper: no port of it can be reached.
+    fn connect(_: *anyopaque, _: u16) ?serve.Fd {
+        return null;
+    }
+
+    /// The write end of a lifeline, handed over once, as a managed helper hands over gvproxy's.
+    fn lifeline(ctx: *anyopaque) ?serve.Fd {
+        const f: *ContractFakeHelper = @ptrCast(@alignCast(ctx));
+        f.mutex.lock();
+        defer f.mutex.unlock();
+        if (f.line_given) return null;
+        var pipe: [2]c.fd_t = undefined;
+        if (c.pipe(&pipe) != 0) return null;
+        f.line_read = pipe[0];
+        f.line_given = true;
+        return pipe[1];
     }
 };
 
@@ -568,4 +696,37 @@ test "planted fault: driver parity comparator catches unquarantined divergence a
         error.StaleQuarantineWaiver,
         assertDriverParity(.ok, .ok, true),
     );
+}
+
+test "planted fault: the contract helper's real socket server refuses invalid commands, absent resources and repeats, and a rubber stamp fails the probes" {
+    var tmp = try Tmp.make();
+    defer tmp.remove();
+    var cb: sys.PathBuf = undefined;
+    const dir = try computerDir(&cb, tmp.path(), 1);
+    var hb: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&hb, "computers"));
+    try sys.mkdirPrivate(try tmp.sub(&hb, "h"));
+    try sys.mkdirPrivate(dir);
+    var sb: [socket.path_len_max + 1]u8 = undefined;
+
+    // The contract fake answers every probe as a managed helper does.
+    {
+        var fake: ContractFakeHelper = .{ .data = tmp.path(), .id = 1 };
+        try fake.start();
+        defer fake.stop();
+        try contract_probe.probe(try fake.socketPath(&sb));
+        try contract_probe.expectAnswer(try fake.socketPath(&sb), .stop, .ok);
+        try contract_probe.probeStopped(try fake.socketPath(&sb));
+    }
+    // Planted fault: a target that answers every command it is handed `ok`, over the same server,
+    // is caught. The session still refuses what is out of bounds, so the probes it fails are the
+    // state's.
+    {
+        var stamp: ContractFakeHelper = .{ .data = tmp.path(), .id = 1, .rubber_stamp = true };
+        try stamp.start();
+        defer stamp.stop();
+        try testing.expectError(error.ContractAnswerWrong, contract_probe.probe(try stamp.socketPath(&sb)));
+        // What it lets through: a repeated checkpoint, a repeated port, a fork of nothing.
+        try testing.expectError(error.ContractAnswerWrong, contract_probe.expectAnswer(try stamp.socketPath(&sb), .{ .fork = .{ .target_id = 777, .dest_dir = "/nowhere/x" } }, .refused));
+    }
 }

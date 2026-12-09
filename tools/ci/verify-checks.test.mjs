@@ -3,7 +3,20 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { hasTestDeclaration, stripComments, verifyChecks } from './verify-checks.mjs';
+import { fileURLToPath } from 'node:url';
+import { loadDir, parsePlan } from '../plan/read/index.js';
+import {
+  GUEST_QUARANTINE,
+  extractCheckRefs,
+  hasTestDeclaration,
+  stripComments,
+  verifyChecks as verifyChecksWith,
+  verifyScenarioBindings,
+} from './verify-checks.mjs';
+
+// The sample plans hold none of the quarantined scenarios of the real plan, so their runs hold an
+// empty quarantine; the tests of the quarantine pass their own.
+const verifyChecks = (root, plan, options = {}) => verifyChecksWith(root, plan, { quarantine: [], ...options });
 
 function withTempRepo(fn) {
   const dir = mkdtempSync(join(process.env.ATELIER_TMP ?? tmpdir(), 'ravine-verify-checks-'));
@@ -210,4 +223,139 @@ test('manifestScope enforces manifest proof on scoped runner refs while statical
     assert.equal(emptyRes.ok, false);
     assert.match(emptyRes.errors[0].message, /matched zero check references/);
   });
+});
+
+const REPO = fileURLToPath(new URL('../..', import.meta.url));
+
+function realPlan() {
+  const { plan, problems } = parsePlan(loadDir(join(REPO, 'plan')));
+  assert.deepEqual(problems, []);
+  return plan;
+}
+
+/** A plan of one feature, built or not, holding `scenarios`, and of the stage `scenarios`. */
+function bindingPlan(scenarios, { built = '2026-12-09', stage = [] } = {}) {
+  return {
+    properties: [],
+    entries: { f: { id: 'f', kind: 'feature', part: 'p', built, scenarios } },
+    scenarios: stage,
+  };
+}
+
+function scenario(id, surfaces, at, kind = 'use') {
+  return { id, kind, surfaces, then: [], at };
+}
+
+function bindingErrors(plan, quarantine = []) {
+  return verifyScenarioBindings(extractCheckRefs(plan), quarantine).map((e) => `${e.at}: ${e.message}`);
+}
+
+test('the real plan holds every scenario binding, with exactly the nine quarantined guest scenarios', () => {
+  assert.equal(GUEST_QUARANTINE.length, 9);
+  assert.equal(new Set(GUEST_QUARANTINE).size, 9);
+  assert.deepEqual(bindingErrors(realPlan(), GUEST_QUARANTINE), []);
+});
+
+test('planted fault: helper, guest and boundary scenarios bound to mock-only tests are refused', () => {
+  const ok = bindingPlan([
+    scenario('engine-on-core', ['engine'], 'engine/src/core_test.zig::a'),
+    scenario('app-on-fake', ['app', 'engine'], 'app/Tests/RavineAppTests/FakeEngine.swift::b'),
+    scenario('app-boundary-lens', ['app', 'boundary'], 'app/Tests/RavineAppTests/UIContractParityTests.swift::c'),
+    scenario('record-over-helper-link', ['engine', 'helper'], 'engine/test/record_stream_test.zig::e'),
+    scenario('engine-on-mock', ['engine', 'cli'], 'engine/test/engine_test.zig::f'),
+    scenario('store-on-fake', ['app'], 'app/Tests/RavineAppTests/StoreStateMachineTests.swift::g'),
+    scenario('guest-on-runner', ['helper', 'guest'], 'engine/test/acceptance/acceptance_runner.zig::d'),
+  ]);
+  assert.deepEqual(bindingErrors(ok), []);
+
+  const cases = [
+    [['helper'], 'engine/src/core_test.zig::x', /helper is bound to engine\/src\/core_test\.zig/],
+    [['engine', 'boundary'], 'engine/src/core_test.zig::x', /boundary is bound to engine\/src\/core_test\.zig/],
+    [['app', 'boundary'], 'app/Tests/RavineAppTests/FakeEngine.swift::x', /boundary is bound to app\/Tests\/RavineAppTests\/FakeEngine\.swift/],
+    [['guest'], 'app/Tests/RavineAppTests/FakeEngine.swift::x', /guest scenario is bound to the app's unit tests \(app\/Tests\/RavineAppTests\/FakeEngine\.swift\)/],
+    [['app', 'guest'], 'app/Tests/RavineAppTests/StoreTests.swift::x', /guest scenario is bound to the app's unit tests/],
+    [['engine', 'helper'], 'engine/test/engine_test.zig::x', /helper is bound to engine\/test\/engine_test\.zig/],
+    [['guest'], 'engine/test/engine_test.zig::x', /guest is bound to engine\/test\/engine_test\.zig/],
+    [['app', 'boundary'], 'app/Tests/RavineAppTests/StoreStateMachineTests.swift::x', /boundary is bound to app\/Tests\/RavineAppTests\/StoreStateMachineTests\.swift/],
+    [['app', 'helper'], 'app/Tests/RavineAppTests/StoreStateMachineTests.swift::x', /helper is bound to app\/Tests\/RavineAppTests\/StoreStateMachineTests\.swift/],
+    [['app', 'helper'], 'app/Tests/RavineAppTests/UIContractParityTests.swift::x', /helper is bound to app\/Tests\/RavineAppTests\/UIContractParityTests\.swift/],
+    [['engine', 'helper'], 'engine/test/auth_hostile.zig::x', /helper is bound to engine\/test\/auth_hostile\.zig/],
+    [['engine', 'helper'], 'engine/test/c_api_test.zig::x', /helper is bound to engine\/test\/c_api_test\.zig/],
+    [['engine', 'helper'], 'engine/test/e2e_engine.zig::x', /helper is bound to engine\/test\/e2e_engine\.zig/],
+    [['engine', 'helper'], 'engine/test/oom_test.zig::x', /helper is bound to engine\/test\/oom_test\.zig/],
+    [['engine', 'helper'], 'engine/test/server_oom_test.zig::x', /helper is bound to engine\/test\/server_oom_test\.zig/],
+    [['engine', 'helper'], 'app/Tests/RavineE2ETests/MockEngineTests.swift::x', /helper is bound to app\/Tests\/RavineE2ETests\/MockEngineTests\.swift/],
+    [['boundary'], 'engine/test/future_mock_suite.zig::x', /boundary is bound to engine\/test\/future_mock_suite\.zig/],
+  ];
+  for (const [surfaces, at, message] of cases) {
+    for (const built of ['2026-12-09', null]) {
+      const errors = bindingErrors(bindingPlan([scenario('s', surfaces, at, 'failure')], { built }));
+      assert.equal(errors.length, 1, `${surfaces} on ${at}, built ${built}: ${errors}`);
+      assert.match(errors[0], message);
+    }
+  }
+});
+
+test('planted fault: a guest scenario of a built feature or a stage outside the acceptance runner is refused unless quarantined', () => {
+  const outside = 'engine/src/helper/runner/runner_test.zig::t';
+  // Not yet built: not held to the runner.
+  assert.deepEqual(bindingErrors(bindingPlan([scenario('s', ['helper', 'guest'], outside)], { built: null })), []);
+  // Not a guest scenario: not held to the runner.
+  assert.deepEqual(bindingErrors(bindingPlan([scenario('s', ['helper'], outside)])), []);
+
+  const built = bindingPlan([scenario('s', ['helper', 'guest'], outside)]);
+  assert.match(bindingErrors(built)[0], /bound outside engine\/test\/acceptance\//);
+  assert.deepEqual(bindingErrors(built, ['f/s']), []);
+
+  const stage = bindingPlan([], { stage: [{ ...scenario('j', ['guest'], outside), stage: 'mvp' }] });
+  assert.match(bindingErrors(stage)[0], /bound outside engine\/test\/acceptance\//);
+});
+
+test('planted fault: the quarantine expires: a listed scenario moved, unbuilt, no longer guest or gone fails until it leaves the list', () => {
+  const outside = 'engine/src/helper/runner/runner_test.zig::t';
+  const plans = {
+    moved: bindingPlan([scenario('s', ['helper', 'guest'], 'engine/test/acceptance/acceptance_runner.zig::t')]),
+    unbuilt: bindingPlan([scenario('s', ['helper', 'guest'], outside)], { built: null }),
+    'no longer guest': bindingPlan([scenario('s', ['helper'], outside)]),
+    gone: bindingPlan([]),
+  };
+  for (const [name, plan] of Object.entries(plans)) {
+    const errors = bindingErrors(plan, ['f/s']);
+    assert.equal(errors.length, 1, `${name}: ${errors}`);
+    assert.match(errors[0], /"f\/s" is quarantined but is no longer/);
+    assert.deepEqual(bindingErrors(plan, []), [], name);
+  }
+});
+
+test('planted fault: on the real plan, a tenth guest scenario outside the runner or one of the nine migrated fails', () => {
+  const tenth = realPlan();
+  const feature = tenth.entries['sign-in-from-a-computer'];
+  feature.scenarios = [
+    ...feature.scenarios,
+    scenario('signin-tenth', ['helper', 'guest'], 'engine/src/helper/signin/listener_test.zig::tenth'),
+  ];
+  const added = bindingErrors(tenth, GUEST_QUARANTINE);
+  assert.equal(added.length, 1, String(added));
+  assert.match(added[0], /bound outside engine\/test\/acceptance\//);
+
+  const migrated = realPlan();
+  const [featureId, scenarioId] = GUEST_QUARANTINE[0].split('/');
+  const moved = migrated.entries[featureId].scenarios.find((s) => s.id === scenarioId);
+  moved.at = 'engine/test/acceptance/acceptance_runner.zig::moved';
+  const expired = bindingErrors(migrated, GUEST_QUARANTINE);
+  assert.equal(expired.length, 1, String(expired));
+  assert.match(expired[0], /is quarantined but is no longer/);
+});
+
+test('planted fault: on the real plan, a scenario bound to engine_test.zig that claims the helper fails', () => {
+  const plan = realPlan();
+  const feature = Object.values(plan.entries).find(
+    (e) => e.kind === 'feature' && (e.scenarios ?? []).some((s) => s.at?.startsWith('engine/test/engine_test.zig::')),
+  );
+  assert.ok(feature, 'the real plan binds a scenario to engine/test/engine_test.zig');
+  const bound = feature.scenarios.find((s) => s.at.startsWith('engine/test/engine_test.zig::'));
+  bound.surfaces = [...(bound.surfaces ?? []), 'helper'];
+  const errors = bindingErrors(plan, GUEST_QUARANTINE);
+  assert.equal(errors.length, 1, String(errors));
+  assert.match(errors[0], /helper is bound to engine\/test\/engine_test\.zig/);
 });
