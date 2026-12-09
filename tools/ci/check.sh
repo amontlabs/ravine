@@ -491,14 +491,31 @@ swift_tests_verdict() {
   printf '%s\n' "${summary#✔ }"
 }
 
-# swift_tests_selfcheck: the verdict on a swift test run catches what it must
+# swift_tests_failures LOG: prints up to 80 lines of LOG that name what failed in a swift test run.
+# Progress lines (`◇`, `✔`, `➜`) are skipped first so parameterised test labels like `error:` in
+# `malformedManifestsAreRefused(from:to:error:)` never crowd out the real failures.
+swift_tests_failures() {
+  awk '
+    {
+      gsub(/\033\[[0-9;]*m/, "")
+      if ($0 ~ /^(◇|✔|➜) /) next
+      if ($0 ~ /^✘ |^[[:space:]]*↳ |recorded an issue|^Test Case \047.*\047 failed|(^|:[0-9]+: )error:|Fatal error:/) {
+        print
+        if (++n >= 80) exit
+      }
+    }
+  ' "$1"
+}
+
+# swift_tests_selfcheck: the verdict and failure filter on a swift test run catch what they must
 # (`check-must-catch-a-fault`). It takes a run whose tests all passed, with a test named with the
 # word skipped and a line a test printed with it. It refuses a run that held no test, one with a
 # skipped test, a skipped suite, a cancelled test, a known issue, a failed test, an XCTest test
 # skipped, an XCTest failure XCTExpectFailure expected, one with no summary, and one whose only
-# summary is a line a test printed. The lines are those swift test prints.
+# summary is a line a test printed. It also checks that `swift_tests_failures` drops parameterised
+# `◇` lines containing `error:` while keeping Swift Testing, XCTest, SwiftPM and fatal failures.
 swift_tests_selfcheck() {
-  local log status=0
+  local log status=0 out i
   log=$(mktemp "${TMPDIR:-/tmp}/ravine-app-selfcheck.XXXXXX") || return 1
   swift_run() {
     printf '\t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds\n'
@@ -540,6 +557,31 @@ swift_tests_selfcheck() {
     { echo "check.sh: a run with no summary was taken" >&2; status=1; }
   taken '✔ Test a() passed after 0.001 seconds.' 'engine: ✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.' &&
     { echo "check.sh: a run whose only summary a test printed was taken" >&2; status=1; }
+  : >"$log"
+  for i in $(seq 1 100); do
+    printf '◇ Test case passing 3 arguments from → "a", to → "b", error → badVersion at v to malformedManifestsAreRefused(from:to:error:) started.\n' >>"$log"
+    printf '✔ Test case passing 3 arguments from → "a", to → "b", error → badVersion at v to malformedManifestsAreRefused(from:to:error:) passed after 0.001 seconds.\n' >>"$log"
+  done
+  printf 'engine: error: expected negative check\n' >>"$log"
+  printf '\033[31m✘\033[0m Test foo() recorded an issue at T.swift:9:5: Expectation failed\n' >>"$log"
+  printf '↳ first sync timed out\n' >>"$log"
+  printf '✘ Test foo() failed after 5.001 seconds with 1 issue.\n' >>"$log"
+  printf 'T.swift:4: error: -[T.X testBad] : XCTAssertEqual failed\n' >>"$log"
+  printf "Test Case '-[T.X testBad]' failed (0.002 seconds).\n" >>"$log"
+  printf 'error: no tests found\n' >>"$log"
+  printf 'App.swift:12: Fatal error: unexpected nil\n' >>"$log"
+  out=$(swift_tests_failures "$log")
+  if printf '%s\n' "$out" | grep -qE '^(◇|✔|➜) |engine: error:'; then
+    echo "check.sh: swift_tests_failures kept a progress or benign log line" >&2
+    status=1
+  fi
+  for i in 'Test foo() recorded an issue' '↳ first sync timed out' 'Test foo() failed' \
+    'T.swift:4: error:' "Test Case '-[T.X testBad]' failed" 'error: no tests found' 'Fatal error: unexpected nil'; do
+    if ! printf '%s\n' "$out" | grep -Fq "$i"; then
+      echo "check.sh: swift_tests_failures missed: $i" >&2
+      status=1
+    fi
+  done
   rm -f "$log"
   return "$status"
 }
@@ -559,7 +601,7 @@ swift_tests() {
     status=$?
     if [ "$status" -ne 0 ]; then
       echo "swift test failed; what failed:" >&2
-      grep -E "^✘ |recorded an issue|^Test Case '.*' failed|error:" "$log" | head -n 40 >&2
+      swift_tests_failures "$log" >&2
       echo "the end of the run:" >&2
       tail -n 60 "$log" >&2
       exit "$status"
