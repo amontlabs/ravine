@@ -292,6 +292,28 @@ const refused = [_]struct { from: []const u8, to: []const u8, err: anyerror }{
     .{ .from = "[\"acme-calls.json\",", .to = "[\"acme-calls.json\",\"acme-calls.json\",", .err = error.DuplicateEntry },
     .{ .from = "{\"id\":\"acme-summary\"", .to = "{\"id\":\"../x\"", .err = error.BadId },
     .{ .from = "\"title\":\"Acme calls\"", .to = "\"title\":\"Acme\\u202ecalls\"", .err = error.BadText },
+    // Selectors, escaped or written as they are, hide what they follow.
+    .{ .from = "\"name\":\"Acme API\"", .to = "\"name\":\"Acme\\u180bAPI\"", .err = error.BadText },
+    .{ .from = "\"name\":\"Acme API\"", .to = "\"name\":\"Acme\xe1\xa0\x8dAPI\"", .err = error.BadText },
+    .{ .from = "\"name\":\"Acme API\"", .to = "\"name\":\"Acme\\udb40\\udd00API\"", .err = error.BadText },
+    .{ .from = "\"name\":\"Acme API\"", .to = "\"name\":\"Acme\xf3\xa0\x87\xafAPI\"", .err = error.BadText },
+    // An explicit null is a value of the wrong type, wherever the manifest reads one.
+    .{ .from = "\"name\":\"Acme API\"", .to = "\"name\":\"Acme API\",\"about\":null", .err = error.WrongType },
+    .{ .from = "\"tools\":[]", .to = "\"tools\":null", .err = error.WrongType },
+    .{ .from = "\"decoders\":[\"acme.rvn\"]", .to = "\"decoders\":null", .err = error.WrongType },
+    .{ .from = "{\"equals\":\"admin\"}", .to = "{\"equals\":null}", .err = error.WrongType },
+    .{ .from = "\"known_prefix\":\"acme_\"", .to = "\"known_prefix\":null", .err = error.WrongType },
+    // JSON is read strictly everywhere, a panel's own layout too.
+    .{ .from = "\"tools\":[]", .to = "\"tools\":[],", .err = error.NotJson },
+    .{ .from = "\"api.acme.dev\",\"cdn.acme.dev\"]", .to = "\"api.acme.dev\",\"cdn.acme.dev\",]", .err = error.NotJson },
+    .{ .from = "[{\"kind\":\"summary\"}]", .to = "[{\"kind\":\"\\q\"}]", .err = error.NotJson },
+    .{ .from = "[{\"kind\":\"summary\"}]", .to = "[{\"kind\":\"\\ud800\"}]", .err = error.NotJson },
+    .{ .from = "[{\"kind\":\"summary\"}]", .to = "[{\"kind\":\"a\tb\"}]", .err = error.NotJson },
+    .{ .from = "[{\"kind\":\"summary\"}]", .to = "[{\"kind\":01}]", .err = error.NotJson },
+    .{ .from = "[{\"kind\":\"summary\"}]", .to = "[{\"kind\":1.}]", .err = error.NotJson },
+    .{ .from = "[{\"kind\":\"summary\"}]", .to = "[{\"kind\":\"\xc0\xaf\"}]", .err = error.NotJson },
+    // A panel nested deeper than it may is refused, whatever it holds.
+    .{ .from = "[{\"kind\":\"summary\"}]", .to = "[[[[[[[1e9999]]]]]]]", .err = error.TooMany },
 };
 
 test "extension-import-inert-and-invalid-rejected" {
@@ -701,6 +723,15 @@ test "a refusal names its place, with every index" {
         .{ .from = "{\"id\":\"acme-summary\",", .to = "{", .at = "panels[1].id" },
         .{ .from = "\"tools\":[]", .to = "\"tools\":[7]", .at = "tools[0]" },
         .{ .from = "\"read\":[", .to = "\"reads\":[", .at = "presets.reads" },
+        .{ .from = "{\"equals\":\"admin\"}", .to = "{\"equals\":7}", .at = "rules[1].when.kind.equals" },
+        .{ .from = "{\"versioned_prefix\":\"delete_\"}", .to = "{\"versioned_prefix\":\"\"}", .at = "rules[0].when.kind.versioned_prefix" },
+        .{ .from = "\"action\":\"deny\"", .to = "\"action\":null", .at = "rules[1].action" },
+        // A key named twice is named by its whole path.
+        .{ .from = "\"hosts\":[\"api.acme.dev\",", .to = "\"hosts\":[],\"hosts\":[\"api.acme.dev\",", .at = "presets.hosts" },
+        .{ .from = "{\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\",\"kind\":{\"equals\"", .to = "{\"host\":\"api.acme.dev\",\"host\":\"x\",\"fact\":\"tool_declared\",\"kind\":{\"equals\"", .at = "rules[1].when.host" },
+        .{ .from = "[{\"kind\":\"summary\"}]", .to = "[{\"kind\":\"summary\"},{\"kind\":\"a\",\"kind\":\"b\"}]", .at = "panels[1].widgets[1].kind" },
+        // Of a key named twice inside the value of another, the inner one is met first.
+        .{ .from = "\"tools\":[]", .to = "\"tools\":[],\"tools\":{\"a\":1,\"a\":2}", .at = "tools.a" },
     };
     for (cases) |case| {
         const bad = try acmeWith(case.from, case.to);
@@ -741,4 +772,121 @@ test "an id Ravine ships is never read from the store, whether or not the shippe
     try testing.expectError(error.ShippedWithRavine, reg.loadStore());
     try testing.expectError(error.ShippedWithRavine, reg.importManifest(shadow, null));
     try testing.expectEqual(@as(usize, 0), reg.list().len);
+}
+
+fn failingSync(_: registry.Store) registry.StoreError!void {
+    return error.InputOutput;
+}
+
+test "a directory that cannot be synced leaves the store and the registry in agreement" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    // Import: the rename is done when the directory's sync fails. The import is refused, so
+    // the file is taken back, and a registry read from the store again finds nothing.
+    {
+        var reg = Registry.init(gpa);
+        defer reg.deinit();
+        reg.store = .{ .io = io, .dir = tmp.dir, .sync_dir = failingSync };
+        try testing.expectError(error.InputOutput, reg.importManifest(acme, null));
+        try testing.expectEqual(@as(usize, 0), reg.list().len);
+        var fresh = Registry.init(gpa);
+        defer fresh.deinit();
+        fresh.store = .{ .io = io, .dir = tmp.dir };
+        try fresh.loadStore();
+        try testing.expectEqual(@as(usize, 0), fresh.list().len);
+    }
+
+    // Remove: the file is gone when the directory's sync fails, so the registry no longer
+    // holds the extension either, and the failure is still said.
+    var reg = Registry.init(gpa);
+    defer reg.deinit();
+    reg.store = .{ .io = io, .dir = tmp.dir };
+    _ = try reg.importManifest(acme, null);
+    reg.store.?.sync_dir = failingSync;
+    try testing.expectError(error.RemovedWithoutSync, reg.remove("acme"));
+    try testing.expectEqual(@as(usize, 0), reg.list().len);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "acme.json", .{}));
+}
+
+/// Fails the directory's sync after making the directory read-only, so the import's file can
+/// be neither synced into it nor taken back out.
+fn lockingSync(s: registry.Store) registry.StoreError!void {
+    s.dir.setPermissions(s.io, .fromMode(0o555)) catch return error.AccessDenied;
+    return error.InputOutput;
+}
+
+test "an import that can be neither synced nor taken back is held, as the store holds it" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    var reg = Registry.init(gpa);
+    defer reg.deinit();
+    reg.store = .{ .io = io, .dir = tmp.dir, .sync_dir = lockingSync };
+    const failed = reg.importManifest(acme, null);
+    try tmp.dir.setPermissions(io, .fromMode(0o755));
+    try testing.expectError(error.ImportedWithoutSync, failed);
+    try testing.expectEqual(@as(usize, 1), reg.list().len);
+
+    var fresh = Registry.init(gpa);
+    defer fresh.deinit();
+    fresh.store = .{ .io = io, .dir = tmp.dir };
+    try fresh.loadStore();
+    try testing.expectEqual(@as(usize, 1), fresh.list().len);
+    try testing.expectEqualStrings(&manifest.digestHex(reg.list()[0].manifest.digest), &manifest.digestHex(fresh.list()[0].manifest.digest));
+}
+
+test "a file of the store the registry does not hold is never written over" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "acme.json", .data = "kept" });
+
+    var reg = Registry.init(gpa);
+    defer reg.deinit();
+    reg.store = .{ .io = io, .dir = tmp.dir };
+    try testing.expectError(error.AlreadyImported, reg.importManifest(acme, null));
+    try testing.expectEqual(@as(usize, 0), reg.list().len);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("kept", try tmp.dir.readFile(io, "acme.json", &buf));
+}
+
+test "a manifest in another encoding than UTF-8 is not JSON, whatever it holds" {
+    // UTF-16, little-endian with its byte order mark, of a manifest that also names a key
+    // twice and writes its version as 1.0.
+    const inner = try acmeWith("{\"v\":1,", "{\"v\":1.0,\"v\":1,");
+    defer gpa.free(inner);
+    const wide = try gpa.alloc(u8, 2 + 2 * inner.len);
+    defer gpa.free(wide);
+    wide[0] = 0xff;
+    wide[1] = 0xfe;
+    for (inner, 0..) |c, i| {
+        wide[2 + 2 * i] = c;
+        wide[3 + 2 * i] = 0;
+    }
+    try testing.expectError(error.NotJson, manifest.parseAndValidate(gpa, wide, null));
+    for ([_][]const u8{ "\xfe\xff", "\xff\xfe\x00\x00", "\x00\x00\xfe\xff", "\xef\xbb\xbf" }) |mark| {
+        const marked = try std.mem.concat(gpa, u8, &.{ mark, acme });
+        defer gpa.free(marked);
+        try testing.expectError(error.NotJson, manifest.parseAndValidate(gpa, marked, null));
+    }
+}
+
+test "a panel's layout is any JSON within its depth, its keys told apart by their bytes" {
+    const kept = [_][]const u8{
+        // The same letter composed and decomposed: two keys, not one named twice.
+        "[{\"kind\":\"summary\",\"\\u00e9\":1,\"e\\u0301\":2}]",
+        "[{\"kind\":\"summary\",\"\xc3\xa9\":1,\"e\xcc\x81\":2}]",
+        // A number too large for a float, and a null, are JSON a layout may hold.
+        "[[[[[[1e9999]]]]]]",
+        "[{\"kind\":null,\"at\":-0.5e+3,\"on\":true}]",
+    };
+    for (kept) |layout| {
+        const bytes = try acmeWith("[{\"kind\":\"summary\"}]", layout);
+        defer gpa.free(bytes);
+        var m = try manifest.parseAndValidate(gpa, bytes, null);
+        m.deinit();
+    }
 }

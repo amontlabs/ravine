@@ -398,7 +398,10 @@ pub fn parseAndValidate(gpa: std.mem.Allocator, bytes: []const u8, diag: ?*Diagn
         .max_value_len = limits.manifest_bytes,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.DuplicateField => return r.fail(error.DuplicateKey, "", .{}),
+        error.DuplicateField => {
+            if (diag) |d| try duplicateKeyAt(gpa, source, d);
+            return error.DuplicateKey;
+        },
         else => return r.fail(error.NotJson, "", .{}),
     };
 
@@ -453,6 +456,108 @@ pub fn parseAndValidate(gpa: std.mem.Allocator, bytes: []const u8, diag: ?*Diagn
         .source = source,
         .digest = digest,
     };
+}
+
+/// Writes into `d` where the first key named twice in `bytes` is, as a path such as
+/// `presets.hosts` or `panels[1].layout.x`. The tree's own parse refuses such a manifest without
+/// saying where, so this reads the bytes again, token by token, only when it has. Its nesting
+/// is already bounded by `limits.depth`.
+fn duplicateKeyAt(gpa: std.mem.Allocator, bytes: []const u8, d: *Diagnostic) error{OutOfMemory}!void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var frames: std.ArrayList(KeyFrame) = .empty;
+    var scanner = std.json.Scanner.initCompleteInput(a, bytes);
+    d.len = 0;
+    while (true) {
+        const token = scanner.nextAlloc(a, .alloc_always) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // The tree's parse met the key named twice before any other fault, so none is met
+            // here first; were one met, the path stays empty.
+            else => return,
+        };
+        switch (token) {
+            .object_begin => try frames.append(a, .{ .object = true }),
+            .array_begin => try frames.append(a, .{ .object = false }),
+            .object_end, .array_end => {
+                _ = frames.pop();
+                if (valueDone(frames.items, d)) return;
+            },
+            .allocated_string => |text| {
+                const n = frames.items.len;
+                if (n > 0 and frames.items[n - 1].object and frames.items[n - 1].awaiting_key) {
+                    const f = &frames.items[n - 1];
+                    for (f.keys.items) |k| {
+                        if (std.mem.eql(u8, k, text)) f.named_twice = true;
+                    }
+                    try f.keys.append(a, text);
+                    f.key = text;
+                    f.awaiting_key = false;
+                } else {
+                    if (valueDone(frames.items, d)) return;
+                }
+            },
+            .end_of_document => return,
+            else => if (valueDone(frames.items, d)) return,
+        }
+    }
+}
+
+/// An object or an array being read by `duplicateKeyAt`.
+const KeyFrame = struct {
+    object: bool,
+    keys: std.ArrayList([]const u8) = .empty,
+    key: []const u8 = "",
+    index: usize = 0,
+    awaiting_key: bool = true,
+    /// The key being read was named before in this object.
+    named_twice: bool = false,
+};
+
+/// The frame a value just ended in: an object waits for its next key, an array counts it. The
+/// tree's parse refuses a key named twice once its value is read, so a key named twice inside
+/// that value is the one refused first; the path of a key named twice is written here, when
+/// its value ends, and whether one was is returned.
+fn valueDone(frames: []KeyFrame, d: *Diagnostic) bool {
+    if (frames.len == 0) return false;
+    const f = &frames[frames.len - 1];
+    if (f.object) {
+        if (f.named_twice) {
+            writePath(d, frames[0 .. frames.len - 1], f.key);
+            return true;
+        }
+        f.awaiting_key = true;
+    } else {
+        f.index += 1;
+    }
+    return false;
+}
+
+/// `outer`'s path, each object by the key being read and each array by its index, then `key`,
+/// cut to the diagnostic's buffer.
+fn writePath(d: *Diagnostic, outer: []const KeyFrame, key: []const u8) void {
+    var len: usize = 0;
+    for (outer) |f| {
+        if (f.object) {
+            if (len > 0) len = appendCut(&d.buf, len, ".");
+            len = appendCut(&d.buf, len, printablePrefix(f.key));
+        } else {
+            var num: [24]u8 = undefined;
+            const text = std.fmt.bufPrint(&num, "[{d}]", .{f.index}) catch |err| switch (err) {
+                // A `usize` in brackets fits in 24 bytes.
+                error.NoSpaceLeft => "[]",
+            };
+            len = appendCut(&d.buf, len, text);
+        }
+    }
+    if (len > 0) len = appendCut(&d.buf, len, ".");
+    d.len = appendCut(&d.buf, len, printablePrefix(key));
+}
+
+fn appendCut(buf: []u8, len: usize, text: []const u8) usize {
+    const n = @min(text.len, buf.len - len);
+    @memcpy(buf[len..][0..n], text[0..n]);
+    return len + n;
 }
 
 /// How deeply `bytes` nests `[` and `{` outside strings, and how many `,`, `[` and `{` it holds
@@ -716,11 +821,15 @@ const Reader = struct {
                 if (kind.count() != 1) return self.fail(error.BadRule, "kind", .{});
                 const kind_mark = self.enter("kind.", .{});
                 try self.only(kind, &.{ "versioned_prefix", "equals" });
+                const key = kind.keys()[0];
+                const value = switch (kind.values()[0]) {
+                    .string => |given| given,
+                    else => return self.fail(error.WrongType, "{s}", .{key}),
+                };
+                if (!validMatch(value)) return self.fail(error.BadRule, "{s}", .{key});
                 self.leave(kind_mark);
-                const value = try self.string(kind.values()[0], "kind");
-                if (!validMatch(value)) return self.fail(error.BadRule, "kind", .{});
                 const copy = try self.a.dupe(u8, value);
-                match = if (std.mem.eql(u8, kind.keys()[0], "equals")) .{ .equals = copy } else .{ .versioned_prefix = copy };
+                match = if (std.mem.eql(u8, key, "equals")) .{ .equals = copy } else .{ .versioned_prefix = copy };
             }
             self.leave(when_mark);
             o.* = .{
@@ -829,16 +938,17 @@ pub fn validText(s: []const u8, max: usize) bool {
 }
 
 /// A code point that shows nothing or changes how the text around it reads: soft hyphen,
-/// combining grapheme joiner, Arabic letter mark, Mongolian vowel separator, Hangul fillers,
+/// combining grapheme joiner, Arabic letter mark, Mongolian variation selectors and vowel
+/// separator, Hangul fillers,
 /// zero-width and direction marks, line and paragraph separators, direction embeddings and
 /// isolates, word joiner and invisible operators, variation selectors, the byte order mark,
 /// interlinear annotations and tag characters.
 pub fn invisible(cp: u21) bool {
     const ranges = [_][2]u21{
-        .{ 0x00ad, 0x00ad }, .{ 0x034f, 0x034f },   .{ 0x061c, 0x061c }, .{ 0x115f, 0x1160 },
-        .{ 0x180e, 0x180e }, .{ 0x200b, 0x200f },   .{ 0x2028, 0x202e }, .{ 0x2060, 0x206f },
-        .{ 0x3164, 0x3164 }, .{ 0xfe00, 0xfe0f },   .{ 0xfeff, 0xfeff }, .{ 0xffa0, 0xffa0 },
-        .{ 0xfff9, 0xfffb }, .{ 0xe0000, 0xe007f },
+        .{ 0x00ad, 0x00ad }, .{ 0x034f, 0x034f },   .{ 0x061c, 0x061c },   .{ 0x115f, 0x1160 },
+        .{ 0x180b, 0x180e }, .{ 0x200b, 0x200f },   .{ 0x2028, 0x202e },   .{ 0x2060, 0x206f },
+        .{ 0x3164, 0x3164 }, .{ 0xfe00, 0xfe0f },   .{ 0xfeff, 0xfeff },   .{ 0xffa0, 0xffa0 },
+        .{ 0xfff9, 0xfffb }, .{ 0xe0000, 0xe007f }, .{ 0xe0100, 0xe01ef },
     };
     for (ranges) |r| {
         if (cp >= r[0] and cp <= r[1]) return true;

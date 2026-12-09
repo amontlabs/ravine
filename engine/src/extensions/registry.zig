@@ -51,12 +51,20 @@ pub const Error = manifest.Error || error{
     ShippedWithRavine,
     /// The manifest is not the one whose grants were shown: what was shown is shown again.
     ChangedSinceShown,
+    /// The import's file is in the store, and could neither be synced into its directory nor
+    /// taken back out: the registry holds it too, as the store does.
+    ImportedWithoutSync,
+    /// The removed extension's file is gone from the store but its directory was not synced:
+    /// the registry no longer holds it either, as the store does not.
+    RemovedWithoutSync,
 };
 
 /// Where imported manifests are kept on disk: one file a manifest, `<id>.json`, in `dir`.
 pub const Store = struct {
     io: std.Io,
     dir: std.Io.Dir,
+    /// How the store's directory is synced: `syncDir`, or a test's stand-in that fails.
+    sync_dir: *const fn (Store) StoreError!void = syncDir,
 };
 
 pub const Registry = struct {
@@ -105,11 +113,21 @@ pub const Registry = struct {
     pub fn importManifest(self: *Registry, bytes: []const u8, diag: ?*manifest.Diagnostic) (Error || StoreError)!*const Entry {
         if (self.len == max_extensions) return error.RegistryFull;
         var m = try manifest.parseAndValidate(self.gpa, bytes, diag);
-        errdefer m.deinit();
+        var held = false;
+        errdefer if (!held) m.deinit();
         if (isShippedId(m.id)) return error.ShippedWithRavine;
         if (self.find(m.id) != null) return error.AlreadyImported;
-        if (self.store) |s| try save(s, &m);
+        if (self.store) |s| save(s, &m) catch |err| switch (err) {
+            // The file stayed in the store, so the registry holds the manifest too.
+            error.ImportedWithoutSync => {
+                try self.add(m, .imported);
+                held = true;
+                return error.ImportedWithoutSync;
+            },
+            else => |e| return e,
+        };
         try self.add(m, .imported);
+        held = true;
         return &self.entries[self.len - 1];
     }
 
@@ -195,7 +213,18 @@ pub const Registry = struct {
             .shipped => return error.ShippedWithRavine,
             .imported => {},
         }
-        if (self.store) |s| try unsave(s, id);
+        if (self.store) |s| unsave(s, id) catch |err| switch (err) {
+            // The file is gone, so the registry lets the extension go too.
+            error.RemovedWithoutSync => {
+                self.drop(index);
+                return error.RemovedWithoutSync;
+            },
+            else => |e| return e,
+        };
+        self.drop(index);
+    }
+
+    fn drop(self: *Registry, index: usize) void {
         self.entries[index].manifest.deinit();
         std.mem.copyForwards(Entry, self.entries[index .. self.len - 1], self.entries[index + 1 .. self.len]);
         self.len -= 1;
@@ -215,16 +244,24 @@ pub const Registry = struct {
 };
 
 pub const StoreError = std.Io.Dir.WriteFileError || std.Io.Dir.RenameError || std.Io.Dir.DeleteFileError ||
-    std.Io.Dir.ReadFileAllocError || std.Io.Dir.Iterator.Error || std.Io.File.SyncError;
+    std.Io.Dir.ReadFileAllocError || std.Io.Dir.Iterator.Error || std.Io.File.SyncError || std.Io.Dir.AccessError;
 
 /// Writes the manifest's exact bytes to `<id>.json`, through a file of its own synced and then
 /// renamed over it, and syncs the directory after: a crash leaves the old file or the new one,
 /// never an empty or a cut one.
-fn save(s: Store, m: *const Manifest) StoreError!void {
+fn save(s: Store, m: *const Manifest) (Error || StoreError)!void {
     var tmp_buf: [file_name_bytes]u8 = undefined;
     var name_buf: [file_name_bytes]u8 = undefined;
     const tmp = fileName(&tmp_buf, m.id, ".json.tmp");
     const name = fileName(&name_buf, m.id, ".json");
+    // A file of this id the registry does not hold is never written over: the import is
+    // refused, and the file is the store's to read with `loadStore`.
+    if (s.dir.access(s.io, name, .{})) |_| {
+        return error.AlreadyImported;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => |e| return e,
+    }
     {
         const file = try s.dir.createFile(s.io, tmp, .{});
         defer file.close(s.io);
@@ -241,7 +278,20 @@ fn save(s: Store, m: *const Manifest) StoreError!void {
         else => {},
     };
     try s.dir.rename(tmp, s.dir, name, s.io);
-    try syncDir(s);
+    s.sync_dir(s) catch |sync_err| {
+        // The rename may not survive a crash, and the import is refused: the file is taken
+        // back out, so the store holds what the registry holds.
+        s.dir.deleteFile(s.io, name) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return error.ImportedWithoutSync,
+        };
+        s.sync_dir(s) catch |err| switch (err) {
+            // Should the removal not survive a crash either, the file comes back as an import
+            // `loadStore` reads whole, and the registry read from the store again holds it.
+            else => {},
+        };
+        return sync_err;
+    };
 }
 
 /// Syncs the store's directory, so a rename or a removal in it survives a crash.
@@ -251,14 +301,16 @@ fn syncDir(s: Store) StoreError!void {
     try dir.sync(s.io);
 }
 
-fn unsave(s: Store, id: []const u8) StoreError!void {
+fn unsave(s: Store, id: []const u8) (Error || StoreError)!void {
     var name_buf: [file_name_bytes]u8 = undefined;
     s.dir.deleteFile(s.io, fileName(&name_buf, id, ".json")) catch |err| switch (err) {
         // Already gone: what remove wants.
         error.FileNotFound => {},
         else => |e| return e,
     };
-    try syncDir(s);
+    s.sync_dir(s) catch |err| switch (err) {
+        else => return error.RemovedWithoutSync,
+    };
 }
 
 const file_name_bytes = manifest.limits.id_bytes + ".json.tmp".len;
