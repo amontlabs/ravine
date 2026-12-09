@@ -272,12 +272,20 @@ test('planted fault: helper, guest and boundary scenarios bound to mock-only tes
     [['helper'], 'engine/src/core_test.zig::x', /helper is bound to engine\/src\/core_test\.zig/],
     [['engine', 'boundary'], 'engine/src/core_test.zig::x', /boundary is bound to engine\/src\/core_test\.zig/],
     [['app', 'boundary'], 'app/Tests/RavineAppTests/FakeEngine.swift::x', /boundary is bound to app\/Tests\/RavineAppTests\/FakeEngine\.swift/],
-    [['guest'], 'app/Tests/RavineAppTests/FakeEngine.swift::x', /guest is bound to app\/Tests\/RavineAppTests\/FakeEngine\.swift/],
+    [['guest'], 'app/Tests/RavineAppTests/FakeEngine.swift::x', /guest scenario is bound to the app's unit tests \(app\/Tests\/RavineAppTests\/FakeEngine\.swift\)/],
     [['app', 'guest'], 'app/Tests/RavineAppTests/StoreTests.swift::x', /guest scenario is bound to the app's unit tests/],
     [['engine', 'helper'], 'engine/test/engine_test.zig::x', /helper is bound to engine\/test\/engine_test\.zig/],
     [['guest'], 'engine/test/engine_test.zig::x', /guest is bound to engine\/test\/engine_test\.zig/],
     [['app', 'boundary'], 'app/Tests/RavineAppTests/StoreStateMachineTests.swift::x', /boundary is bound to app\/Tests\/RavineAppTests\/StoreStateMachineTests\.swift/],
     [['app', 'helper'], 'app/Tests/RavineAppTests/StoreStateMachineTests.swift::x', /helper is bound to app\/Tests\/RavineAppTests\/StoreStateMachineTests\.swift/],
+    [['app', 'helper'], 'app/Tests/RavineAppTests/UIContractParityTests.swift::x', /helper is bound to app\/Tests\/RavineAppTests\/UIContractParityTests\.swift/],
+    [['engine', 'helper'], 'engine/test/auth_hostile.zig::x', /helper is bound to engine\/test\/auth_hostile\.zig/],
+    [['engine', 'helper'], 'engine/test/c_api_test.zig::x', /helper is bound to engine\/test\/c_api_test\.zig/],
+    [['engine', 'helper'], 'engine/test/e2e_engine.zig::x', /helper is bound to engine\/test\/e2e_engine\.zig/],
+    [['engine', 'helper'], 'engine/test/oom_test.zig::x', /helper is bound to engine\/test\/oom_test\.zig/],
+    [['engine', 'helper'], 'engine/test/server_oom_test.zig::x', /helper is bound to engine\/test\/server_oom_test\.zig/],
+    [['engine', 'helper'], 'app/Tests/RavineE2ETests/MockEngineTests.swift::x', /helper is bound to app\/Tests\/RavineE2ETests\/MockEngineTests\.swift/],
+    [['boundary'], 'engine/test/future_mock_suite.zig::x', /boundary is bound to engine\/test\/future_mock_suite\.zig/],
   ];
   for (const [surfaces, at, message] of cases) {
     for (const built of ['2026-12-09', null]) {

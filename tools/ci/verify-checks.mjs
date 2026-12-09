@@ -6,12 +6,12 @@
 // executed and passed.
 //
 // It also refuses a scenario bound to a test that cannot reach what the scenario says it
-// exercises: a `helper`, `guest` or `boundary` scenario bound to the engine's mock tests or the
-// app's fake engine, and a `guest` scenario bound to the app's unit tests. A `guest` scenario of a
-// built feature or of a stage is bound to the real-VM acceptance runner under
-// `engine/test/acceptance/`; the ones built before that rule are listed in `GUEST_QUARANTINE`,
-// which only shrinks: a new one outside the runner fails, and so does a listed one that no longer
-// needs its place.
+// exercises: a `helper`, `guest` or `boundary` scenario must bind to a test file known to run the
+// real helper, computer, or boundary stack (failing closed on `MockDriver`, `FakeEngine`, and any
+// new mock suite). A `guest` scenario of a built feature or of a stage is bound to the real-VM
+// acceptance runner under `engine/test/acceptance/`; the ones built before that rule are listed in
+// `GUEST_QUARANTINE`, which only shrinks: a new one outside the runner fails, and so does a listed
+// one that no longer needs its place.
 
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { extname, join, resolve, sep } from 'node:path';
@@ -32,28 +32,50 @@ import { loadDir, parsePlan } from '../plan/read/index.js';
  * }} CheckRef
  */
 
-/** The surfaces whose scenario the engine's mock tests and the app's fake engine never reach. */
+/** The surfaces whose scenarios must bind to real-stack suites (failing closed on mocks). */
 export const REAL_STACK_SURFACES = Object.freeze(['helper', 'guest', 'boundary']);
 
-/**
- * Test files that run against a stand-in for the helper and the computer (the engine's
- * `MockDriver`, the app's `FakeEngine`, or no engine at all), never the real ones. A file that
- * drives the helper's real code beside a stand-in, like `engine/test/record_stream_test.zig` with
- * the helper's record link, or that checks the app's words for the boundary against the engine's
- * contract, like `app/Tests/RavineAppTests/UIContractParityTests.swift`, is not listed.
- */
-export const MOCK_ONLY_FILES = Object.freeze([
-  'engine/src/core_test.zig',
-  'engine/test/engine_test.zig',
-  'engine/test/command_test.zig',
-  'engine/test/record_reads_test.zig',
-  'app/Tests/RavineAppTests/FakeEngine.swift',
-  'app/Tests/RavineAppTests/StoreStateMachineTests.swift',
-  'app/Tests/RavineAppTests/HistoryBuildTests.swift',
-  'app/Tests/RavineAppTests/HostReadingTests.swift',
-  'app/Tests/RavineAppTests/AppTracerTests.swift',
-  'app/Tests/RavineAppTests/UIStateMachineTests.swift',
+/** Directory prefixes of test suites that exercise the real helper, boundary, SSH, or VM stack. */
+export const REAL_STACK_PREFIXES = Object.freeze([
+  'engine/test/acceptance/',
+  'engine/src/helper/',
+  'engine/src/ssh/',
 ]);
+
+/** Specific test files outside `REAL_STACK_PREFIXES` that exercise real helper/boundary/disk code. */
+export const REAL_STACK_FILES = Object.freeze([
+  'engine/src/drivers/helper.zig',
+  'engine/src/drivers/helper_test.zig',
+  'engine/test/driver_contract_test.zig',
+  'engine/test/record_stream_test.zig',
+  'engine/test/persistence_test.zig',
+]);
+
+/**
+ * App-level boundary contract suites allowed only for `boundary` scenarios that do not claim
+ * `helper` or `guest` (e.g. verifying app parsing against real boundary wire formats).
+ */
+export const BOUNDARY_CONTRACT_FILES = Object.freeze([
+  'app/Tests/RavineAppTests/UIContractParityTests.swift',
+]);
+
+/**
+ * Returns true if `file` is allowed to prove a scenario with real-stack surfaces `realSurfaces`.
+ * @param {string} file
+ * @param {string[]} realSurfaces
+ * @returns {boolean}
+ */
+export function isRealStackFile(file, realSurfaces) {
+  if (REAL_STACK_PREFIXES.some((prefix) => file.startsWith(prefix))) return true;
+  if (REAL_STACK_FILES.includes(file)) return true;
+  if (
+    BOUNDARY_CONTRACT_FILES.includes(file) &&
+    realSurfaces.every((s) => s === 'boundary')
+  ) {
+    return true;
+  }
+  return false;
+}
 
 /** The app's unit tests: none of them starts a computer, so none binds a `guest` scenario. */
 export const APP_UNIT_TESTS_DIR = 'app/Tests/RavineAppTests/';
@@ -197,25 +219,25 @@ export function verifyScenarioBindings(refs, quarantine = GUEST_QUARANTINE) {
     if (!ref.scenario) continue;
     const { key, surfaces, builtOrStage } = ref.scenario;
     const real = surfaces.filter((x) => REAL_STACK_SURFACES.includes(x));
-    if (real.length > 0 && MOCK_ONLY_FILES.includes(ref.file)) {
-      errors.push({
-        source: ref.source,
-        at: ref.at,
-        message: `a scenario on ${real.join(', ')} is bound to ${ref.file}, which runs against a stand-in and never reaches them`,
-        fix: 'bind the scenario to a test that runs the real helper, computer or boundary',
-      });
+    if (real.length > 0 && !isRealStackFile(ref.file, real)) {
+      if (surfaces.includes('guest') && ref.file.startsWith(APP_UNIT_TESTS_DIR)) {
+        errors.push({
+          source: ref.source,
+          at: ref.at,
+          message: `a guest scenario is bound to the app's unit tests (${ref.file}), which start no computer`,
+          fix: `bind it to the real-VM acceptance runner under ${ACCEPTANCE_DIR}`,
+        });
+      } else {
+        errors.push({
+          source: ref.source,
+          at: ref.at,
+          message: `a scenario on ${real.join(', ')} is bound to ${ref.file}, which is not a real-stack test suite`,
+          fix: 'bind the scenario to a test that runs the real helper, computer or boundary',
+        });
+      }
       continue;
     }
     if (!surfaces.includes('guest')) continue;
-    if (ref.file.startsWith(APP_UNIT_TESTS_DIR)) {
-      errors.push({
-        source: ref.source,
-        at: ref.at,
-        message: `a guest scenario is bound to the app's unit tests (${ref.file}), which start no computer`,
-        fix: `bind it to the real-VM acceptance runner under ${ACCEPTANCE_DIR}`,
-      });
-      continue;
-    }
     if (!builtOrStage || ref.file.startsWith(ACCEPTANCE_DIR)) continue;
     if (listed.has(key)) {
       held.add(key);
