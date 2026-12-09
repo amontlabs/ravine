@@ -7,5 +7,6 @@
   "suggest": {
     "verdict": "drop",
     "why": "Obsolete: `network-modes-v4` and built `open-limited-or-closed` already enforce open, limited and closed network modes with outside recording on every computer."
-  }
+  },
+  "verdict": "drop"
 }
