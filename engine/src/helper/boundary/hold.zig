@@ -34,6 +34,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const model = @import("model.zig");
+const rules = @import("rules.zig");
 
 pub const Key = [32]u8;
 
@@ -74,9 +76,61 @@ pub const Fingerprint = struct {
     body: [32]u8 = @splat(0),
     /// Whether Ravine read the request: false for a connection named by host and port alone.
     read: bool = false,
+    /// The id of the rule that holds it, as its ask names it; empty when asking on unlisted
+    /// hosts holds it. Not part of the key: it is what the ask shows of why.
+    held_rule_buf: [rules.id_max]u8 = undefined,
+    held_rule_len: u8 = 0,
+    /// The kind of the tool a tool rule holds it for; empty when a rule on the request holds it,
+    /// or when the tool's kind could not be read.
+    held_tool_buf: [rules.tool_kind_max]u8 = undefined,
+    held_tool_len: u8 = 0,
+    /// Whether a tool rule holds it.
+    by_tool: bool = false,
+    /// A limited computer's model call: the tools it turns on that may run past the boundary,
+    /// which the tool rules decide again each time the request is (`tools_ruled`). They follow
+    /// from the body, which the key holds.
+    tools: [model.tools_max]model.DeclaredTool = undefined,
+    tools_len: u8 = 0,
+    /// It turns on more of them than are kept: no rule lets it through.
+    tools_overflow: bool = false,
+    /// Whether the tool rules decide it.
+    tools_ruled: bool = false,
 
     pub fn host(f: *const Fingerprint) []const u8 {
         return f.host_buf[0..f.host_len];
+    }
+    /// The id of the rule that holds it; empty when asking on unlisted hosts does.
+    pub fn heldRule(f: *const Fingerprint) []const u8 {
+        return f.held_rule_buf[0..f.held_rule_len];
+    }
+    /// The kind of the tool a tool rule holds it for.
+    pub fn heldTool(f: *const Fingerprint) []const u8 {
+        return f.held_tool_buf[0..f.held_tool_len];
+    }
+
+    /// Says which rule holds it, and, for a tool rule, the kind of the tool, each cut to what
+    /// is kept.
+    pub fn heldBy(f: *Fingerprint, rule_id: []const u8, tool: ?[]const u8) void {
+        f.held_rule_len = @intCast(@min(rule_id.len, f.held_rule_buf.len));
+        @memcpy(f.held_rule_buf[0..f.held_rule_len], rule_id[0..f.held_rule_len]);
+        const kind = tool orelse "";
+        f.by_tool = tool != null;
+        f.held_tool_len = @intCast(@min(kind.len, f.held_tool_buf.len));
+        @memcpy(f.held_tool_buf[0..f.held_tool_len], kind[0..f.held_tool_len]);
+    }
+
+    /// Keeps the tools of a model call for the tool rules to decide again.
+    pub fn ruleTools(f: *Fingerprint, tools: []const model.DeclaredTool, overflow: bool) void {
+        const n = @min(tools.len, f.tools.len);
+        @memcpy(f.tools[0..n], tools[0..n]);
+        f.tools_len = @intCast(n);
+        f.tools_overflow = overflow or tools.len > n;
+        f.tools_ruled = true;
+    }
+
+    /// The tools the tool rules decide, as they read them, in `buf`.
+    pub fn ruledTools(f: *const Fingerprint, buf: *[model.tools_max]rules.Tool) []const rules.Tool {
+        return model.ruledTools(f.tools[0..f.tools_len], buf);
     }
     pub fn method(f: *const Fingerprint) []const u8 {
         return f.method_buf[0..f.method_len];
@@ -1003,17 +1057,70 @@ pub const Table = struct {
 
 /// The longest line of the log: a late yes with its request's host, method and rule path in hex.
 const line_max = 160 + fp_text_max;
-const fp_text_max = 8 + 2 * (host_max + method_max + rule_path_max);
+const fp_text_max = 8 + 2 * (host_max + method_max + rule_path_max) + tools_text_max;
+/// The tools of a model call as a line keeps them: ` T`, `!` when there were more, and each
+/// tool's runner and kind in hex, with a comma between two.
+const tools_text_max = 3 + model.tools_max * (2 + 2 * model.tool_kind_max);
 
 /// What a late yes's line keeps of its request, so that the rules decide it after a restart
 /// before any copy comes: whether Ravine read it, then its host, method and the path the rules
 /// match cleared of secrets (`logRulePath`), each in hex after an `x` (`-` for a path too long
-/// to keep). Empty when not known.
+/// to keep), then, when the tool rules decide it, its tools (`toolsText`). Empty when not
+/// known.
 fn fpText(fp: ?Fingerprint, buf: *[fp_text_max]u8) []const u8 {
     const f = fp orelse return "";
-    return std.fmt.bufPrint(buf, " {s} x{x} x{x} {s}{x}", .{
+    const head = std.fmt.bufPrint(buf, " {s} x{x} x{x} {s}{x}", .{
         if (f.read) "R" else "C", f.host(), f.method(), if (f.logged_cut) "-" else "x", f.logged_buf[0..f.logged_len],
-    }) catch "";
+    }) catch return "";
+    if (!f.tools_ruled) return head;
+    const tools = toolsText(&f, buf[head.len..]) catch return "";
+    return buf[0 .. head.len + tools.len];
+}
+
+/// The tools the tool rules decide of `f`: ` T`, then `!` when it turns on more than are
+/// kept, then each tool as `p` (the provider runs it) or `u` (a kind Ravine does not know)
+/// and its kind in hex, a comma between two.
+fn toolsText(f: *const Fingerprint, out: []u8) error{NoSpaceLeft}![]const u8 {
+    var n: usize = 0;
+    const head = try std.fmt.bufPrint(out, " T{s}", .{if (f.tools_overflow) "!" else ""});
+    n += head.len;
+    for (f.tools[0..f.tools_len], 0..) |*t, i| {
+        const runs: []const u8 = switch (t.runs) {
+            .provider => "p",
+            .unknown => "u",
+        };
+        const one = try std.fmt.bufPrint(out[n..], "{s}{s}{x}", .{ if (i > 0) "," else "", runs, t.kind() });
+        n += one.len;
+    }
+    return out[0..n];
+}
+
+/// Reads back the tools `toolsText` wrote, without its leading space, into `f`.
+fn toolsRead(f: *Fingerprint, text: []const u8) error{Bad}!void {
+    if (text.len == 0 or text[0] != 'T') return error.Bad;
+    var rest = text[1..];
+    f.tools_ruled = true;
+    f.tools_len = 0;
+    f.tools_overflow = false;
+    if (rest.len > 0 and rest[0] == '!') {
+        f.tools_overflow = true;
+        rest = rest[1..];
+    }
+    if (rest.len == 0) return;
+    var it = std.mem.splitScalar(u8, rest, ',');
+    while (it.next()) |one| {
+        if (one.len == 0 or f.tools_len == model.tools_max) return error.Bad;
+        const runs: model.DeclaredTool.Runs = switch (one[0]) {
+            'p' => .provider,
+            'u' => .unknown,
+            else => return error.Bad,
+        };
+        var kind_buf: [model.tool_kind_max]u8 = undefined;
+        if ((one.len - 1) / 2 > kind_buf.len) return error.Bad;
+        const kind = std.fmt.hexToBytes(&kind_buf, one[1..]) catch return error.Bad;
+        f.tools[f.tools_len] = .of(runs, kind);
+        f.tools_len += 1;
+    }
 }
 
 /// Reads back what `fpText` wrote, if anything.
@@ -1032,6 +1139,8 @@ fn fpRead(key: Key, it: *std.mem.TokenIterator(u8, .scalar)) error{Bad}!?Fingerp
         var rule_buf: [rule_path_max]u8 = undefined;
         f.setRulePath(try hexField(rule, &rule_buf));
     }
+    // A line written before tools were kept has none: the tool rules do not decide it.
+    if (it.next()) |tools| try toolsRead(&f, tools);
     return f;
 }
 

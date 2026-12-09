@@ -1052,6 +1052,43 @@ pub export fn ravine_network_add_rule(
     return mutate(h, out, &c);
 }
 
+/// Adds a tool rule to a computer: `match` 2 matches every tool of a model call the provider
+/// runs, 3 a tool whose kind equals `kind`, 4 one whose kind starts with it; `kind` is empty
+/// for 2. `reason` may be empty.
+pub export fn ravine_network_add_tool_rule(
+    h: RavineClient,
+    computer: u64,
+    id: RavineStr,
+    action: i32,
+    host: RavineStr,
+    match: i32,
+    kind: RavineStr,
+    reason: RavineStr,
+    out: ?*RavineAccepted,
+) RavineStatus {
+    clearAccepted(out);
+    const hv = hostOf(host) orelse return refused(.invalid_host);
+    const kv = textOf(api.ToolKind, kind) orelse return refused(.invalid_input);
+    const tool: api.ToolMatch = switch (std.enums.fromInt(std.meta.Tag(api.ToolMatch), match) orelse return refused(.invalid_input)) {
+        // A rule that matches no tool is added by `ravine_network_add_rule`.
+        .none => return refused(.invalid_input),
+        .any => if (kv.len > 0) return refused(.invalid_input) else .any,
+        .equals => .{ .equals = kv },
+        .versioned_prefix => .{ .versioned_prefix = kv },
+    };
+    const rule: api.Rule = .{
+        .id = textOf(api.RuleId, id) orelse return refused(.invalid_input),
+        .action = std.enums.fromInt(api.RuleAction, action) orelse return refused(.invalid_input),
+        .host = hv,
+        .method = .{},
+        .path = .{},
+        .reason = textOf(api.RuleReason, reason) orelse return refused(.invalid_input),
+        .tool = tool,
+    };
+    const c: api.MutationCall = .{ .network = .{ .add_rule = .{ .computer = idOf(api.ComputerId, computer), .rule = rule } } };
+    return mutate(h, out, &c);
+}
+
 pub export fn ravine_network_remove_rule(h: RavineClient, computer: u64, id: RavineStr, out: ?*RavineAccepted) RavineStatus {
     clearAccepted(out);
     const rule_id = textOf(api.RuleId, id) orelse return refused(.invalid_input);

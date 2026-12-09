@@ -261,7 +261,7 @@ const Canon = struct {
                     // The search gives every new computer and secret a name no other has, and
                     // one label and one URL to all: none tells two states apart.
                     .computer_name, .secret_name, .label, .url => {},
-                    .host, .env_var, .rule_id, .rule_method, .rule_path, .rule_reason => {
+                    .host, .env_var, .rule_id, .rule_method, .rule_path, .rule_reason, .tool_kind, .extension_id => {
                         c.place(v.len);
                         c.put(v.slice());
                     },

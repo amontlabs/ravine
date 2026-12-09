@@ -151,6 +151,14 @@ typedef enum RavineRuleAction {
     RAVINE_RULE_DENY = 3
 } RavineRuleAction;
 
+/* Which tools of a model call a tool rule matches (tools-the-provider-runs). */
+typedef enum RavineToolMatch {
+    RAVINE_TOOL_NONE = 1,
+    RAVINE_TOOL_ANY = 2,
+    RAVINE_TOOL_EQUALS = 3,
+    RAVINE_TOOL_VERSIONED_PREFIX = 4
+} RavineToolMatch;
+
 typedef enum RavineAskAction {
     RAVINE_ASK_ALLOW_ONCE = 1,
     RAVINE_ASK_ALLOW_AND_ADD = 2,
@@ -279,6 +287,11 @@ RavineStatus ravine_network_list_hosts(RavineClient client, uint64_t computer, R
  * be empty; an id starting with "ask-" is kept for the rule an answer to an ask adds. */
 RavineStatus ravine_network_add_rule(RavineClient client, uint64_t computer, RavineStr id, int32_t action, RavineStr host,
                                      RavineStr method, RavineStr path, RavineStr reason, RavineAccepted *out);
+/* A tool rule: it matches the tools a limited computer's model call to host turns on that the
+ * provider runs, and no request. match: RAVINE_TOOL_ANY, or RAVINE_TOOL_EQUALS and
+ * RAVINE_TOOL_VERSIONED_PREFIX of kind, which is empty for RAVINE_TOOL_ANY. reason may be empty. */
+RavineStatus ravine_network_add_tool_rule(RavineClient client, uint64_t computer, RavineStr id, int32_t action, RavineStr host,
+                                          int32_t match, RavineStr kind, RavineStr reason, RavineAccepted *out);
 RavineStatus ravine_network_remove_rule(RavineClient client, uint64_t computer, RavineStr id, RavineAccepted *out);
 /* Whether a limited computer holds requests to hosts it does not list for your answer. */
 RavineStatus ravine_network_ask_unlisted(RavineClient client, uint64_t computer, bool on, RavineAccepted *out);

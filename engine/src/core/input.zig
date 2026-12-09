@@ -96,6 +96,10 @@ pub const Held = struct {
     /// How many copies of the request the helper holds now, this one with them: told again, it
     /// is the same count, so a request told twice is never counted twice.
     copies: u16 = 1,
+    /// The id of the rule that holds it; empty when asking on unlisted hosts does.
+    rule: api.RuleId = .{},
+    /// The kind of the tool a tool rule holds it for; empty otherwise.
+    tool: api.ToolKind = .{},
 };
 
 /// The yes of line `line` was spent, or used up by a deny: the line is done.
@@ -320,6 +324,9 @@ fn check(body: *const Body) ValidationError!void {
                 if (!validHost(try text(&h.host))) return error.InvalidHost;
                 if (!validMethod(try text(&h.method), true)) return error.InvalidInput;
                 if (!validRuleText(try text(&h.path))) return error.InvalidInput;
+                const rule = try text(&h.rule);
+                if (rule.len > 0 and !validRuleId(rule)) return error.InvalidInput;
+                if (!validRuleText(try text(&h.tool))) return error.InvalidInput;
             },
         },
         .clock => {},

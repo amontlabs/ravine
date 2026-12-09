@@ -651,6 +651,17 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try live.refused("network", "add-rule", &.{ m, "ask-1", "allow", "pypi.org" }, .invalid_input);
     _ = try live.one("network", "remove-rule", &.{ m, "no-ads" });
     try support.waitIdle(d);
+    // A tool rule: it names the tools of a model call it matches, and no method or path.
+    _ = try live.one("network", "add-rule", &.{ m, "hold-fetch", "hold", "api.anthropic.com", "--tool", "versioned_prefix", "--tool-kind", "web_fetch_" });
+    try support.waitIdle(d);
+    const tool_rule = (try live.one("network", "list-rules", &.{m})).get("rows").?.array.items[0].object;
+    try testing.expectEqualStrings("hold-fetch", str(tool_rule, "id"));
+    try testing.expectEqualStrings("versioned_prefix", str(tool_rule.get("tool").?.object, "kind"));
+    try testing.expectEqualStrings("web_fetch_", str(tool_rule.get("tool").?.object, "data"));
+    try live.refused("network", "add-rule", &.{ m, "t2", "deny", "api.anthropic.com", "--tool", "any", "--tool-kind", "x" }, .invalid_input);
+    try live.refused("network", "add-rule", &.{ m, "t3", "deny", "api.anthropic.com", "--tool", "any", "--method", "POST" }, .invalid_input);
+    _ = try live.one("network", "remove-rule", &.{ m, "hold-fetch" });
+    try support.waitIdle(d);
     _ = try live.one("network", "ask-unlisted", &.{ m, "on" });
     try support.waitIdle(d);
     try testing.expect((try live.one("network", "list-rules", &.{m})).get("ask_unlisted").?.bool);
@@ -1328,7 +1339,7 @@ test "receipts export prints the bytes libravine_client hands the app" {
         const ran = try runIn(d, &.{ "receipts", "export", "2", "--format", "bundle", "--include-record", "--include-diffs", "--dest-path", cmd_dest, "--json" }, .{});
         defer ran.deinit();
         try ran.expectCode(0);
-        try expectHolds(ran.out, "{\"v\":5,\"kind\":\"written\",\"data\":\"");
+        try expectHolds(ran.out, "{\"v\":6,\"kind\":\"written\",\"data\":\"");
     }
     for ([_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" }) |file| {
         var a_buf: sys.PathBuf = undefined;
@@ -1446,7 +1457,7 @@ test "engine follow prints the whole state, each event, and a resync and the sta
     };
 
     // The whole state first, then the events of a change.
-    try lines.waitFor("{\"v\":5,\"kind\":\"state\",\"data\":{\"history\":", 10_000);
+    try lines.waitFor("{\"v\":6,\"kind\":\"state\",\"data\":{\"history\":", 10_000);
     {
         const ran = try runIn(d, &.{ "network", "allow_host", "1", "crates.io" }, .{});
         defer ran.deinit();
@@ -1458,7 +1469,7 @@ test "engine follow prints the whole state, each event, and a resync and the sta
     stopped = true;
     r = try support.Running.start(gpa, .{ .data = d, .driver = mock.driver() });
     stopped = false;
-    try lines.waitFor("{\"v\":5,\"kind\":\"resync\",\"data\":{\"history\":", 20_000);
+    try lines.waitFor("{\"v\":6,\"kind\":\"resync\",\"data\":{\"history\":", 20_000);
     const after_resync = std.mem.indexOf(u8, lines.got.items, "\"kind\":\"resync\"").?;
     try lines.waitForAfter(after_resync + 1, "\"kind\":\"state\"", 10_000);
     try testing.expect(std.mem.lastIndexOf(u8, lines.got.items, "\"kind\":\"state\"").? > after_resync);

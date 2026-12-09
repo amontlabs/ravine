@@ -506,6 +506,8 @@ fn text(comptime T: type, s: []const u8) T {
 const method_pool = [_][]const u8{ "", "GET", "POST" };
 /// Paths a rule or a held request names: none, the root, or one under it.
 const path_pool = [_][]const u8{ "", "/", "/v1/" };
+/// Tool kinds a tool rule names, and a held model call's tool: a prefix and two kinds, one under it.
+const tool_pool = [_][]const u8{ "web_search_", "web_search_20250305", "web_fetch_20250910" };
 
 fn numbered(comptime T: type, comptime prefix: []const u8, n: u32) T {
     var buf: [32]u8 = undefined;
@@ -532,6 +534,9 @@ fn arbitraryText(comptime T: type, r: std.Random) T {
         .rule_method => text(T, method_pool[r.uintLessThan(usize, method_pool.len)]),
         .rule_path => text(T, path_pool[r.uintLessThan(usize, path_pool.len)]),
         .rule_reason => text(T, if (r.boolean()) "" else "not this one"),
+        .tool_kind => text(T, tool_pool[r.uintLessThan(usize, tool_pool.len)]),
+        // Only an extension's install names one: a rule a caller adds names none.
+        .extension_id => text(T, ""),
         .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk => text(T, "x"),
     };
 }
@@ -576,6 +581,14 @@ pub fn arbitrary(comptime T: type, r: std.Random) T {
             if (comptime meta.isList(T)) cannotMake(T);
             var out: T = undefined;
             inline for (s.field_names, s.field_types) |name, F| @field(out, name) = field(T, name, F, r);
+            // A rule that matches the tools of a model call names no method or path.
+            if (T == api.Rule) switch (out.tool) {
+                .none => {},
+                .any, .equals, .versioned_prefix => {
+                    out.method = .{};
+                    out.path = .{};
+                },
+            };
             return out;
         },
         .@"union" => |u| {

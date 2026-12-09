@@ -62,6 +62,10 @@ const File = struct {
         method: ?[]const u8 = null,
         path_prefix: ?[]const u8 = null,
         reason: []const u8 = "",
+        /// The tools of a model call a tool rule matches: `any`, `equals` or
+        /// `versioned_prefix`, the last two of `tool_kind`. None for a rule that matches requests.
+        tool: ?[]const u8 = null,
+        tool_kind: []const u8 = "",
     } = &.{},
     /// The version the rules are issued at: the engine's policy epoch. 0: the configuration's
     /// own epoch.
@@ -147,6 +151,21 @@ pub const Config = struct {
 
 pub const Error = error{ OutOfMemory, BadConfig, BadPlace, BadAddress, BadRule };
 
+/// The tools a rule matches, by the name of its match and the kind it names; a kind given to a
+/// match that names none, or none given to one that does, is no rule.
+fn toolMatchOf(match_name: ?[]const u8, kind: []const u8) Error!rules_mod.ToolMatch {
+    const name = match_name orelse {
+        if (kind.len > 0) return error.BadRule;
+        return .none;
+    };
+    const Name = enum { any, equals, versioned_prefix };
+    return switch (std.meta.stringToEnum(Name, name) orelse return error.BadRule) {
+        .any => if (kind.len > 0) error.BadRule else .any,
+        .equals => .{ .equals = kind },
+        .versioned_prefix => .{ .versioned_prefix = kind },
+    };
+}
+
 fn parsePlace(text: []const u8) Error!swap.Place {
     if (std.mem.eql(u8, text, "basic-password")) return .basic_password;
     if (std.mem.eql(u8, text, "path-segment")) return .path_segment;
@@ -192,6 +211,7 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) Error!Config {
             .method = r.method,
             .path_prefix = r.path_prefix,
             .reason = r.reason,
+            .tool = try toolMatchOf(r.tool, r.tool_kind),
         };
         if (!out.valid()) return error.BadRule;
     }
@@ -262,4 +282,30 @@ test "a configuration carries its rules and whether it asks on unlisted hosts, a
     try std.testing.expectError(error.BadRule, parse(std.testing.allocator,
         \\{"computer":"c1","roots":"r","rules":[{"id":"r1","action":"deny","host":"X.example"}]}
     ));
+}
+
+test "a configuration carries its tool rules, and refuses one that names a method or a kind it does not take" {
+    var cfg = try parse(std.testing.allocator,
+        \\{"computer":"c1","epoch":4,"mode":"limited","roots":"r","rules":[
+        \\ {"id":"s","action":"allow","host":"api.anthropic.com","tool":"versioned_prefix","tool_kind":"web_search_"},
+        \\ {"id":"f","action":"hold","host":"api.anthropic.com","tool":"equals","tool_kind":"web_fetch_20250910","reason":"Fetch?"},
+        \\ {"id":"a","action":"deny","host":"api.anthropic.com","tool":"any"}]}
+    );
+    defer cfg.deinit();
+    try std.testing.expectEqual(@as(usize, 3), cfg.rules.len);
+    try std.testing.expectEqualStrings("web_search_", cfg.rules[0].tool.versioned_prefix);
+    try std.testing.expectEqualStrings("web_fetch_20250910", cfg.rules[1].tool.equals);
+    try std.testing.expect(cfg.rules[2].isTool() and !cfg.rules[2].narrow());
+    for ([_][]const u8{
+        \\{"computer":"c1","roots":"r","rules":[{"id":"t","action":"deny","host":"x.example","tool":"every"}]}
+        ,
+        \\{"computer":"c1","roots":"r","rules":[{"id":"t","action":"deny","host":"x.example","tool":"equals"}]}
+        ,
+        \\{"computer":"c1","roots":"r","rules":[{"id":"t","action":"deny","host":"x.example","tool":"any","tool_kind":"x"}]}
+        ,
+        \\{"computer":"c1","roots":"r","rules":[{"id":"t","action":"deny","host":"x.example","tool_kind":"x"}]}
+        ,
+        \\{"computer":"c1","roots":"r","rules":[{"id":"t","action":"deny","host":"x.example","method":"POST","tool":"any"}]}
+        ,
+    }) |bad| try std.testing.expectError(error.BadRule, parse(std.testing.allocator, bad));
 }

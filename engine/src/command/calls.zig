@@ -443,14 +443,15 @@ fn mutate(s: *Session, comptime action: Action, c: *const api.MutationCall) RunE
 fn networkAddRule(s: *Session, p: *const Parsed) RunError!?Failure {
     const action: Action = .network_add_rule;
     const rule = ruleOf(p) catch |err| switch (err) {
-        error.TooLong => return notTaken(action, .invalid_input),
+        error.TooLong, error.KindWithoutTool => return notTaken(action, .invalid_input),
     };
     const c: api.MutationCall = .{ .network = .{ .add_rule = .{ .computer = @fromBackingInt(p.number(action, "computer")), .rule = rule } } };
     return mutate(s, action, &c);
 }
 
-fn ruleOf(p: *const Parsed) error{TooLong}!api.Rule {
+fn ruleOf(p: *const Parsed) error{ TooLong, KindWithoutTool }!api.Rule {
     const action: Action = .network_add_rule;
+    const kind = p.optText(action, "tool_kind");
     return .{
         .id = try api.RuleId.init(p.text(action, "id")),
         .action = p.choice(action, "action", api.RuleAction),
@@ -458,6 +459,13 @@ fn ruleOf(p: *const Parsed) error{TooLong}!api.Rule {
         .method = try api.RuleMethod.init(p.optText(action, "method") orelse ""),
         .path = try api.RulePath.init(p.optText(action, "path") orelse ""),
         .reason = try api.RuleReason.init(p.optText(action, "reason") orelse ""),
+        // A kind given to a rule that names none is refused rather than dropped.
+        .tool = switch (p.choice(action, "tool", std.meta.Tag(api.ToolMatch))) {
+            .none => if (kind != null) return error.KindWithoutTool else .none,
+            .any => if (kind != null) return error.KindWithoutTool else .any,
+            .equals => .{ .equals = try api.ToolKind.init(kind orelse "") },
+            .versioned_prefix => .{ .versioned_prefix = try api.ToolKind.init(kind orelse "") },
+        },
     };
 }
 

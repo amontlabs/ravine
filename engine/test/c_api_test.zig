@@ -126,6 +126,9 @@ test "W4A: every word and bit the header names has the protocol's number" {
     inline for (@typeInfo(api.AskAction).@"enum".field_names) |name| {
         try testing.expectEqual(@as(i64, @backingInt(@field(api.AskAction, name))), @as(i64, @field(h, "RAVINE_ASK_" ++ upper(name))));
     }
+    inline for (@typeInfo(std.meta.Tag(api.ToolMatch)).@"enum".field_names) |name| {
+        try testing.expectEqual(@as(i64, @backingInt(@field(std.meta.Tag(api.ToolMatch), name))), @as(i64, @field(h, "RAVINE_TOOL_" ++ upper(name))));
+    }
     inline for (@typeInfo(api.ExportFormat).@"enum".field_names) |name| {
         try testing.expectEqual(@as(i64, @backingInt(@field(api.ExportFormat, name))), @as(i64, @field(h, "RAVINE_EXPORT_" ++ upper(name))));
     }
@@ -2164,7 +2167,7 @@ const exported = [_][]const u8{
     "ravine_record_opinions",     "ravine_receipts_list",           "ravine_receipts_get",            "ravine_receipts_get_between",
     "ravine_receipts_export",     "ravine_receipts_export_between", "ravine_extension_manifest_read", "ravine_network_add_rule",
     "ravine_network_remove_rule", "ravine_network_ask_unlisted",    "ravine_network_list_rules",      "ravine_network_list_asks",
-    "ravine_network_answer_ask",  "ravine_network_dismiss_ask",
+    "ravine_network_answer_ask",  "ravine_network_dismiss_ask",     "ravine_network_add_tool_rule",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2189,7 +2192,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 58), exported.len);
+    try testing.expectEqual(@as(usize, 59), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -2441,7 +2444,7 @@ fn everyFunction() !void {
     {
         const status = try takeText(lib("ravine_engine_status")(a, &out), &out);
         defer gpa.free(status);
-        try expectHolds(status, "\"v\":5,\"version\":5,");
+        try expectHolds(status, "\"v\":6,\"version\":6,");
         try expectHolds(status, "\"computers_count\":0");
         // App-managed-only stop is refused on this unmanaged engine, proving the call works
         // on both the main stack and a 512 KiB app thread stack without stopping the test engine.
@@ -2523,6 +2526,20 @@ fn everyFunction() !void {
     try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("ravine_network_add_rule")(a, main, str("x"), 9, str("pypi.org"), str(""), str(""), str(""), &acc));
     try expectOk(lib("ravine_network_remove_rule")(a, main, str("no-ads"), &acc));
     try support.waitIdle(data);
+    // A tool rule, which names the tools of a model call it matches.
+    try expectOk(lib("ravine_network_add_tool_rule")(a, main, str("hold-fetch"), h.RAVINE_RULE_HOLD, str("api.anthropic.com"), h.RAVINE_TOOL_VERSIONED_PREFIX, str("web_fetch_"), str("Fetch pages?"), &acc));
+    try support.waitIdle(data);
+    {
+        const rules = try takeText(lib("ravine_network_list_rules")(a, main, &out), &out);
+        defer gpa.free(rules);
+        try expectHolds(rules, "\"id\":\"hold-fetch\"");
+        try expectHolds(rules, "web_fetch_");
+    }
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("ravine_network_add_tool_rule")(a, main, str("t"), h.RAVINE_RULE_DENY, str("api.anthropic.com"), h.RAVINE_TOOL_ANY, str("x"), str(""), &acc));
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("ravine_network_add_tool_rule")(a, main, str("t"), h.RAVINE_RULE_DENY, str("api.anthropic.com"), h.RAVINE_TOOL_NONE, str(""), str(""), &acc));
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), lib("ravine_network_add_tool_rule")(a, main, str("t"), h.RAVINE_RULE_DENY, str("api.anthropic.com"), h.RAVINE_TOOL_EQUALS, str(""), str(""), &acc));
+    try expectOk(lib("ravine_network_remove_rule")(a, main, str("hold-fetch"), &acc));
+    try support.waitIdle(data);
     try expectOk(lib("ravine_network_ask_unlisted")(a, main, true, &acc));
     try support.waitIdle(data);
     {
@@ -2575,7 +2592,7 @@ fn everyFunction() !void {
     {
         const list = try takeText(lib("ravine_secrets_list")(a, &out), &out);
         defer gpa.free(list);
-        try testing.expectEqualStrings("{\"v\":5,\"rows\":[]}", list);
+        try testing.expectEqualStrings("{\"v\":6,\"rows\":[]}", list);
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_secret), lib("ravine_secrets_delete")(a, secret, &acc));
 
@@ -2673,7 +2690,7 @@ fn everyFunction() !void {
         try expectHolds(of_main, "\"guest_port\":50946,\"host_port\":50946,\"kind\":\"oneshot_callback\",\"state\":\"open\"");
         const of_fork = try takeText(lib("ravine_ports_list")(a, fork, &out), &out);
         defer gpa.free(of_fork);
-        try testing.expectEqualStrings("{\"v\":5,\"rows\":[]}", of_fork);
+        try testing.expectEqualStrings("{\"v\":6,\"rows\":[]}", of_fork);
         const of_all = try takeText(lib("ravine_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
         try testing.expectEqualStrings(of_main, of_all);
@@ -2684,7 +2701,7 @@ fn everyFunction() !void {
     {
         const of_all = try takeText(lib("ravine_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
-        try testing.expectEqualStrings("{\"v\":5,\"rows\":[]}", of_all);
+        try testing.expectEqualStrings("{\"v\":6,\"rows\":[]}", of_all);
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("ravine_ports_close")(a, callback_port, &acc));
 

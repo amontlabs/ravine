@@ -43,6 +43,10 @@ pub const Why = union(enum) {
         host: []const u8,
         /// The rule's own words; empty when it has none.
         reason: []const u8 = "",
+        /// For a tool rule, the kind of the tool it refused a model call for
+        /// (`tools-the-provider-runs`), empty when its kind could not be read; null for a rule
+        /// on requests.
+        tool: ?[]const u8 = null,
     };
 };
 
@@ -57,8 +61,10 @@ pub fn text(why: Why, buf: *[text_max]u8) []const u8 {
     return switch (why) {
         .rule => |r| if (r.reason.len > 0)
             std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): {s}", .{ cut(r.id, 64), cut(r.reason, 200) }) catch "denied"
+        else if (r.tool) |kind| (if (kind.len > 0)
+            std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): the tool {s} that the provider at {s} runs", .{ cut(r.id, 64), cut(kind, 64), cut(r.host, 253) })
         else
-            std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): requests to {s}", .{ cut(r.id, 64), cut(r.host, 253) }) catch "denied",
+            std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): a tool the provider at {s} runs, whose kind could not be read", .{ cut(r.id, 64), cut(r.host, 253) })) catch "denied" else std.fmt.bufPrint(buf, "denied by a rule of this computer ({s}): requests to {s}", .{ cut(r.id, 64), cut(r.host, 253) }) catch "denied",
         .unlisted => |host| std.fmt.bufPrint(buf, "denied: {s} is not on this computer's list of hosts", .{cut(host, 253)}) catch "denied",
         .you_denied => |host| std.fmt.bufPrint(buf, "denied: the request to {s} was refused in Ravine", .{cut(host, 253)}) catch "denied",
         .held_not_answered => held_sentence,
@@ -170,6 +176,18 @@ test "a refusal by a rule names what it refused, with the status 403" {
     try testing.expectEqualStrings("denied by a rule of this computer (r8): requests to x.example\n", bodyOf(bare));
     // The length the head says is the body's.
     try testing.expect(std.mem.find(u8, bare, "Content-Length: 62\r\n") != null);
+    // A tool rule names the tool it refused, or says its kind could not be read.
+    var t: [text_max]u8 = undefined;
+    try testing.expectEqualStrings(
+        "denied by a rule of this computer (no-fetch): the tool web_fetch_20250910 that the provider at api.anthropic.com runs",
+        text(.{ .rule = .{ .id = "no-fetch", .host = "api.anthropic.com", .tool = "web_fetch_20250910" } }, &t),
+    );
+    try testing.expectEqualStrings(
+        "denied by a rule of this computer (no-tools): a tool the provider at api.anthropic.com runs, whose kind could not be read",
+        text(.{ .rule = .{ .id = "no-tools", .host = "api.anthropic.com", .tool = "" } }, &t),
+    );
+    // Its own words win, as any rule's do.
+    try testing.expectEqualStrings("denied by a rule of this computer (no-fetch): no fetching", text(.{ .rule = .{ .id = "no-fetch", .host = "h", .reason = "no fetching", .tool = "web_fetch_1" } }, &t));
 }
 
 test "a hold that ended says held and not answered, and that the ask is still open" {

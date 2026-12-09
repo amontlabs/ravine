@@ -3073,3 +3073,24 @@ test "an answer waiting out its pause goes at once, its tries from zero, when th
 test "every computer's share of ask lines fits the table at once" {
     try testing.expect(limits.ask_lines >= limits.computers * limits.ask_lines_per_computer);
 }
+
+test "an ask line shows the rule that holds its request, and the tool a tool rule holds a model call for" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    var raw = try heldOf(m.base, genOf(&h, m.base), 1, "api.anthropic.com", 0, 1);
+    raw.observation.held.rule = try api.RuleId.init("hold-anthropic-web-fetch");
+    raw.observation.held.tool = try api.ToolKind.init("web_fetch_20250910");
+    try h.run(raw);
+    const line = lineAt(&h, m.base, 1) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("hold-anthropic-web-fetch", line.rule.slice());
+    try testing.expectEqualStrings("web_fetch_20250910", line.tool.slice());
+    // A rule id or a tool kind an ask line cannot show as it is is refused.
+    var bad = raw;
+    bad.observation.held.rule = try api.RuleId.init("a b");
+    try testing.expectError(error.InvalidInput, input.validate(&bad));
+    bad = raw;
+    bad.observation.held.tool = try api.ToolKind.init("a\"b");
+    try testing.expectError(error.InvalidInput, input.validate(&bad));
+}

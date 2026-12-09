@@ -1331,6 +1331,8 @@ fn heldSeen(ctx: *Ctx, index: usize, h: *const input.Held) Error!void {
         .answer = null,
         .copies = @max(h.copies, 1),
         .revision = 0,
+        .rule = h.rule,
+        .tool = h.tool,
     });
     // Shown at once when nothing is gathered; else once the burst's time passed (`showGathered`).
     state.ask_times.appendAssumeCapacity(.{ .computer = h.computer, .line = line_no, .first_ns = state.awake_ns, .last_ns = state.awake_ns, .shown = state.ask_gather_ns == 0 });

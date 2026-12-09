@@ -394,7 +394,7 @@ pub const specs = [_]Spec{
     .{
         .action = .network_add_rule,
         .kind = "granting (allow) / protective (hold, deny)",
-        .about = "Adds a rule to a computer: it allows a host, holds its requests for your answer, or denies them, in every network mode. A rule that holds or denies wins over one that allows; with --method or --path it names only the requests Ravine reads that match.",
+        .about = "Adds a rule to a computer: it allows a host, holds its requests for your answer, or denies them, in every network mode. A rule that holds or denies wins over one that allows; with --method or --path it names only the requests Ravine reads that match. With --tool it matches instead the tools a limited computer's model call to the host turns on that the provider runs: a call goes on only when such rules allow every one of its tools.",
         .params = &.{
             computer,
             textArg("id", api.RuleId.capacity, .any, "The rule's id: letters, digits, -, _ and ., not starting with ask-, which names the rules your answers to asks add."),
@@ -403,6 +403,12 @@ pub const specs = [_]Spec{
             flag("method", .{ .text = api.RuleMethod.capacity }, "Only requests of this method, in capital letters, such as POST."),
             flag("path", .{ .text = api.RulePath.capacity }, "Only requests whose path starts with this, such as /v1/: no ;, escaped slash, or . or .. segment."),
             flag("reason", .{ .text = api.RuleReason.capacity }, "Why: a refusal says it to the program."),
+            flagOr("tool", .{ .choice = words(std.meta.Tag(api.ToolMatch)) }, "none", "The tools the provider runs it matches: any, those whose kind equals --tool-kind, or those whose kind starts with it, such as web_fetch_. none: it matches requests."),
+            flag("tool_kind", .{ .text = api.ToolKind.capacity }, "The kind --tool equals or starts with, such as web_search_ or googleSearch."),
+        },
+        .needs = &.{
+            .{ .choice = "tool", .word = "equals", .needs = "tool_kind", .why = "It names the kind a tool equals" },
+            .{ .choice = "tool", .word = "versioned_prefix", .needs = "tool_kind", .why = "It names the kind a tool starts with" },
         },
         .shape = .accepted,
         .refusals = &.{ .unknown_computer, .invalid_host, .invalid_input, .operation_under_way, .table_full },

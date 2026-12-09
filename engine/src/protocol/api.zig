@@ -482,7 +482,8 @@ pub const RuleAction = enum(u8) { allow = 1, hold = 2, deny = 3 };
 /// and names no method or path.
 pub const ToolMatch = union(enum(u8)) {
     none: void = 1,
-    /// Every tool the provider runs, and every tool of a kind Ravine does not know.
+    /// Every tool the provider runs. A tool of a kind Ravine does not know, or whose kind could
+    /// not be read, is matched only by a rule that holds or denies: no allow ever lets it through.
     any: void = 2,
     /// A tool whose kind is exactly this text.
     equals: ToolKind = 3,
@@ -565,6 +566,11 @@ pub const AskLineRow = struct {
     copies: u16,
     /// The computer's ask revision once this line was raised or changed (`ask_revision`).
     revision: u64,
+    /// The id of the rule that holds the request; empty when asking on unlisted hosts holds it.
+    rule: RuleId = .{},
+    /// The kind of the tool a tool rule holds the model call for (`tools-the-provider-runs`);
+    /// empty when a rule on the request holds it, or the tool's kind could not be read.
+    tool: ToolKind = .{},
 };
 pub const ClientRole = enum(u8) { command = 1, app = 2, recorder = 3 };
 pub const ExportFormat = enum(u8) { markdown = 1, jsonl = 2, bundle = 3 };
@@ -1268,7 +1274,8 @@ pub const LinkList = struct { rows: List(LinkRow, 32), next: ?LinkId };
 pub const PortList = struct { rows: List(PortRow, 128) };
 pub const rules_per_computer = 32;
 pub const RuleList = struct { ask_unlisted: bool, rows: List(Rule, rules_per_computer) };
-pub const ask_lines_max = 192;
+/// Every open line of every computer, each at its longest, in one frame (`core/limits.zig`).
+pub const ask_lines_max = 160;
 pub const AskList = struct { revision: u64, rows: List(AskLineRow, ask_lines_max) };
 pub const RecordHead = struct { seq: u64, hash: [32]u8, time_ns: i64 };
 pub const RecordVerify = struct { ok: bool, checked_lines: u64, first_bad_seq: ?u64 };

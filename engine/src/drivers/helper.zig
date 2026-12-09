@@ -889,7 +889,13 @@ pub const HelperDriver = struct {
                 .hold => .hold,
                 .deny => .deny,
             }, r.id.slice(), r.host.slice(), r.method.slice(), r.path.slice(), r.reason.slice()) catch return error.BadPolicy;
-            policy.rules.add(rule) catch return error.BadPolicy;
+            const ruled = switch (r.tool) {
+                .none => rule,
+                .any => rule.withTool(.any, ""),
+                .equals => |*k| rule.withTool(.equals, k.slice()),
+                .versioned_prefix => |*k| rule.withTool(.versioned_prefix, k.slice()),
+            } catch return error.BadPolicy;
+            policy.rules.add(ruled) catch return error.BadPolicy;
         }
         l.policy = policy;
     }
@@ -2496,10 +2502,12 @@ fn holdObservation(computer: u64, gen: u32, r: control.Reply) ?driver_mod.Observ
                 .host = api.Host.init(h.host) catch return null,
                 .port = h.port,
                 .method = api.RuleMethod.init(h.method) catch return null,
-                .path = shownPath(h.path),
+                .path = shown(api.RulePath, h.path),
                 .body_sha256 = body,
                 .rule_version = h.rule_version,
                 .copies = h.copies,
+                .rule = api.RuleId.init(h.rule) catch return null,
+                .tool = shown(api.ToolKind, h.tool),
             } };
         },
         .yes_spent => |y| return .{ .yes_spent = .{ .computer = id, .helper_gen = gen, .fingerprint = control.keyOf(y.fingerprint) orelse return null, .line = y.line } },
@@ -2513,12 +2521,12 @@ fn holdObservation(computer: u64, gen: u32, r: control.Reply) ?driver_mod.Observ
     }
 }
 
-/// A held request's path as an ask line shows it: its first bytes, each byte a line cannot show
-/// as it is written `?`.
-fn shownPath(path: []const u8) api.RulePath {
-    var out: api.RulePath = .{};
-    const n = @min(path.len, api.RulePath.capacity);
-    for (path[0..n], out.bytes[0..n]) |b, *o| o.* = if (b < 0x20 or b >= 0x7f or b == '"' or b == '\\') '?' else b;
+/// A held request's path, or the kind of the tool it is held for, as an ask line shows it: its
+/// first bytes, each byte a line cannot show as it is written `?`.
+fn shown(comptime T: type, text: []const u8) T {
+    var out: T = .{};
+    const n = @min(text.len, T.capacity);
+    for (text[0..n], out.bytes[0..n]) |b, *o| o.* = if (b < 0x20 or b >= 0x7f or b == '"' or b == '\\') '?' else b;
     out.len = @intCast(n);
     return out;
 }
@@ -2833,4 +2841,13 @@ test "a stop asked of a stale computer's helper starts again when another helper
     self.watch(7, 2, null, null);
     try std.testing.expectEqual(@as(?u64, null), self.stale[0].stop_asked_ns);
     try std.testing.expect(self.stale[0].used);
+}
+
+test "a held request reaches the engine with the rule that holds it and the tool, which an ask line shows" {
+    const fp = "9bfaebbed408ea186fc6656729f68d95eaf49bfe30956200d4f83edce0323064";
+    const o = holdObservation(1, 2, .{ .held = .{ .fingerprint = fp, .host = "api.anthropic.com", .method = "POST", .path = "/v1/messages", .body_sha256 = fp, .rule_version = 4, .rule = "hold-fetch", .tool = "web_fetch_\"x\x01" } }) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("hold-fetch", o.held.rule.slice());
+    try std.testing.expectEqualStrings("web_fetch_?x?", o.held.tool.slice());
+    // A rule id an engine never gives is no held request.
+    try std.testing.expect(holdObservation(1, 2, .{ .held = .{ .fingerprint = fp, .host = "a.example", .rule_version = 4, .rule = &(@as([api.RuleId.capacity + 1]u8, @splat(0x72))) } }) == null);
 }

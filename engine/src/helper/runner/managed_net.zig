@@ -37,7 +37,7 @@ comptime {
     // A rule the lease carries is one the boundary takes.
     const rules = boundary.rules;
     if (lease.rules_max > rules.rules_max or lease.rule_id_max > rules.id_max or lease.rule_method_max > rules.method_max or
-        lease.rule_path_max > rules.path_max or lease.rule_reason_max > rules.reason_max) @compileError("the lease's rules exceed the boundary's bounds");
+        lease.rule_path_max > rules.path_max or lease.rule_reason_max > rules.reason_max or lease.rule_tool_kind_max > rules.tool_kind_max) @compileError("the lease's rules exceed the boundary's bounds");
 }
 
 /// Where a secret's placeholder is swapped for its value: the places the providers' own
@@ -840,6 +840,15 @@ fn writeConfig(o: *Out, computer: []const u8, roots: []const u8, epoch: u64, pol
         }
         o.put(",\"reason\":");
         o.str(r.reason());
+        switch (r.tool) {
+            .none => {},
+            .any, .equals, .versioned_prefix => {
+                o.put(",\"tool\":");
+                o.str(@tagName(r.tool));
+                o.put(",\"tool_kind\":");
+                o.str(r.toolKind());
+            },
+        }
         o.put("}");
     }
     o.put("]");
@@ -1036,6 +1045,44 @@ test "an allowed, read provider host is held to the model-host rules, and anothe
             try testing.expect(std.mem.endsWith(u8, got.host, "a=b"));
             try testing.expect(std.mem.endsWith(u8, got.program, "ok"));
             try testing.expect(std.mem.find(u8, got.record, "request-refused") == null);
+        }
+    }
+}
+
+test "tool rules a lease carries decide a limited computer's model calls: Anthropic's web search goes on, its web fetch is held naming the rule and the tool, and a WebSocket stays refused" {
+    var adapter = adapters.decoders_adapter.Adapter.init(testing.allocator);
+    var p: lease.Policy = .{ .epoch = 1, .mode = .limited };
+    try p.hosts.add("api.anthropic.com");
+    try p.read_hosts.add("api.anthropic.com");
+    try p.rules.add(try (try lease.Rule.init(.allow, "allow-anthropic-web-search", "api.anthropic.com", "", "", "")).withTool(.versioned_prefix, "web_search_"));
+    try p.rules.add(try (try lease.Rule.init(.hold, "hold-anthropic-web-fetch", "api.anthropic.com", "", "", "Let Anthropic fetch web pages for this call?")).withTool(.versioned_prefix, "web_fetch_"));
+    // Even a rule that allows every tool lets no WebSocket message reach the provider unread.
+    try p.rules.add(try (try lease.Rule.init(.allow, "allow-every-tool", "api.anthropic.com", "", "", "")).withTool(.any, ""));
+    const search_body = "{\"model\":\"m\",\"max_tokens\":5,\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}],\"messages\":[]}";
+    const fetch_body = "{\"model\":\"m\",\"max_tokens\":5,\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"},{\"type\":\"web_fetch_20250910\",\"name\":\"web_fetch\"}],\"messages\":[]}";
+    const Case = struct { request: []const u8, sent: bool, record: []const u8, status: []const u8 = "HTTP/1.1 403 " };
+    const cases = [_]Case{
+        .{ .request = std.fmt.comptimePrint("POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{search_body.len}) ++ search_body, .sent = true, .record = "\"decision\":\"allow\"" },
+        .{ .request = std.fmt.comptimePrint("POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{fetch_body.len}) ++ fetch_body, .sent = false, .record = "\"rule\":\"hold-anthropic-web-fetch\",\"tool\":\"web_fetch_20250910\"", .status = "HTTP/1.1 400 " },
+        .{ .request = "GET /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", .sent = false, .record = "\"why\":\"websocket-not-read-before-sending\"" },
+    };
+    var hb: [4096]u8 = undefined;
+    var pb: [4096]u8 = undefined;
+    var rb: [8192]u8 = undefined;
+    for (cases) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.record});
+        var cfg = try configOf(testing.allocator, "00000000000000aa", "r", 1, &p, &.{}, &.{});
+        // A hold ends at once here: nobody answers it.
+        cfg.hold_limit_ms = 200;
+        const got = try relay.testing_probe.once(cfg, adapter.decoders(), "api.anthropic.com", case.request, &hb, &pb, &rb);
+        try testing.expect(std.mem.find(u8, got.record, case.record) != null);
+        if (case.sent) {
+            try testing.expect(std.mem.endsWith(u8, got.host, search_body));
+            try testing.expect(std.mem.endsWith(u8, got.program, "ok"));
+        } else {
+            try testing.expectEqual(@as(usize, 0), got.host.len);
+            try testing.expect(std.mem.startsWith(u8, got.program, case.status));
         }
     }
 }

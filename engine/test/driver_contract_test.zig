@@ -701,6 +701,22 @@ test "MockDriver vs HelperDriver live effect parity contract and self-expiring a
             try runDriverOutcome(helper_drv, helper_sink, &helper_id, answer_eff),
             false,
         );
+        // A tool rule: the helper's lease carries the tools it matches and the kind it names.
+        var tool_rule = try denyRule("hold-fetch", "api.anthropic.com");
+        tool_rule.action = .hold;
+        tool_rule.tool = .{ .versioned_prefix = try api.ToolKind.init("web_fetch_") };
+        const tool_eff: core.Effect = .{ .change_rules = .{ .change = .{ .computer = @fromBackingInt(1), .edit = .{ .add = tool_rule } }, .epoch = 13, .narrowing = true } };
+        try assertDriverParity(
+            try runDriverOutcome(mock_drv, mock_sink, &mock_id, tool_eff),
+            try runDriverOutcome(helper_drv, helper_sink, &helper_id, tool_eff),
+            false,
+        );
+        const tool_lease = try lease_mod.read(dir);
+        try testing.expectEqual(@as(u64, 13), tool_lease.policy.epoch);
+        const leased = tool_lease.policy.rules.slice()[tool_lease.policy.rules.slice().len - 1];
+        try testing.expectEqual(lease_mod.ToolMatch.versioned_prefix, leased.tool);
+        try testing.expectEqualStrings("web_fetch_", leased.toolKind());
+        try testing.expectEqualStrings("", leased.method());
     }
 
     // B13 fixed: link-driven `open_port(.oneshot_callback)` (via a `bind_callback` operation in

@@ -47,8 +47,8 @@ const sizes: Sizes = switch (api.limits_profile) {
         .read_events_max = 128,
         .link_ttl_ns = 10 * 60 * 1_000_000_000,
         .rules = 256,
-        .ask_lines = 192,
-        .ask_lines_per_computer = 6,
+        .ask_lines = 160,
+        .ask_lines_per_computer = 5,
     },
     .tiny => .{
         .sessions = 4,

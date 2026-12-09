@@ -3606,6 +3606,8 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
                 .answer = null,
                 .copies = @max(h.copies, 1),
                 .revision = 0,
+                .rule = h.rule,
+                .tool = h.tool,
             });
             m.times.appendAssumeCapacity(.{ .computer = id, .line = m.next_line, .first_ns = now, .last_ns = now, .shown = t.before.ask_gather_ns == 0 });
             m.next_line += 1;

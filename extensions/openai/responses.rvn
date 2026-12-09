@@ -128,9 +128,12 @@ reply {
 
   doc text event 64
   doc index output_index
-  # The item's type is a slot: written twice or as no string, it is unclear, and the item is told
-  # as a call of a kind no one knows rather than hidden.
-  doc slot kind 40
+  # The item's type is a slot: written twice or as no string, it is unclear, and longer than it
+  # keeps, cut; either way the item is told as a call of a kind no one knows rather than hidden.
+  # An event's `item` and a reply's `output` each have a slot of their own, so that a root key of
+  # one never writes the other's type.
+  doc slot item_kind 64
+  doc slot output_kind 64
   doc text item_id 128
   doc text call_id 128
   doc text name 128
@@ -149,43 +152,71 @@ reply {
   # The response object: at the root of a reply read whole, under `response` in an event.
   when whole_response = wrapped or not event.set
 
-  classify call of kind {
+  classify item_call of item_kind {
     # A shell call does not say where the shell ran.
     == "shell_call" -> unknown
     == "function_call" "custom_tool_call" "local_shell_call" "apply_patch_call" "computer_call" -> program
     == "web_search_call" "file_search_call" "mcp_call" "code_interpreter_call" "image_generation_call" -> provider
     else -> unknown
   }
+  classify output_call of output_kind {
+    == "shell_call" -> unknown
+    == "function_call" "custom_tool_call" "local_shell_call" "apply_patch_call" "computer_call" -> program
+    == "web_search_call" "file_search_call" "mcp_call" "code_interpreter_call" "image_generation_call" -> provider
+    else -> unknown
+  }
 
-  proc tell {
+  proc tell_item {
     if not told {
       set told
       if call_id.set {
-        fact tool_call index=i kind=kind id=call_id name=name runs=call cut=call_id.cut or item_id.cut or name.cut
+        fact tool_call index=i kind=item_kind id=call_id name=name runs=item_call cut=call_id.cut or item_id.cut or name.cut
       } else {
-        fact tool_call index=i kind=kind id=item_id name=name runs=call cut=call_id.cut or item_id.cut or name.cut
+        fact tool_call index=i kind=item_kind id=item_id name=name runs=item_call cut=call_id.cut or item_id.cut or name.cut
+      }
+    }
+  }
+  proc tell_output {
+    if not told {
+      set told
+      if call_id.set {
+        fact tool_call index=i kind=output_kind id=call_id name=name runs=output_call cut=call_id.cut or item_id.cut or name.cut
+      } else {
+        fact tool_call index=i kind=output_kind id=item_id name=name runs=output_call cut=call_id.cut or item_id.cut or name.cut
       }
     }
   }
 
-  on begin ^(item|output) if item and object { reset kind, item_id, call_id, name, told }
-  on begin ^(item|output).action if item {
+  on begin ^item if item and object { reset item_kind, item_id, call_id, name, told }
+  on begin ^output if item and object { reset output_kind, item_id, call_id, name, told }
+  on begin ^item.action if item {
     set i = output_index or at_root(1) or 0
-    do tell
+    do tell_item
     capture
   }
-  on end ^output if item and object and (kind ends "_call" or kind unclear) {
+  on begin ^output.action if item {
     set i = output_index or at_root(1) or 0
-    do tell
+    do tell_output
+    capture
+  }
+  on end ^output if item and object and (output_kind ends "_call" or output_kind unclear or output_kind cut) {
+    set i = output_index or at_root(1) or 0
+    do tell_output
     fact tool_call_end i
   }
-  on string begin number bool null ^(item|output).type { take kind }
+  on string begin number bool null ^item.type { take item_kind }
+  on string begin number bool null ^output.type { take output_kind }
   on string ^(item|output).id if item { add item_id piece }
   on string ^(item|output).call_id if item { add call_id piece }
   on string ^(item|output).name if item { add name piece }
-  on string ^(item|output).(arguments|input) if item {
+  on string ^item.(arguments|input) if item {
     set i = output_index or at_root(1) or 0
-    do tell
+    do tell_item
+    if not empty { fact tool_input i piece }
+  }
+  on string ^output.(arguments|input) if item {
+    set i = output_index or at_root(1) or 0
+    do tell_output
     if not empty { fact tool_input i piece }
   }
   on string ^(item|output).encrypted_content if item { add reasoning len }
@@ -242,9 +273,9 @@ reply {
 
   on document end {
     # An item closed by its event: the call is told if its input did not tell it already.
-    if done and (kind ends "_call" or kind unclear) {
+    if done and (item_kind ends "_call" or item_kind unclear or item_kind cut) {
       set i = output_index or 0
-      do tell
+      do tell_item
       fact tool_call_end i
     }
   }

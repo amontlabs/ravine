@@ -1110,3 +1110,67 @@ test "a late yes read back after a restart is used up by a deny rule, so removin
     try testing.expectEqual(hold.Admitted.parked, try t.admit(&copy, .hold));
     t.endAll();
 }
+
+/// What the rules were asked of a late yes's request: whether the tool rules decide it, and its
+/// tools.
+const ToolsSeen = struct {
+    ruled: bool = false,
+    overflow: bool = false,
+    kinds: [4][64]u8 = undefined,
+    lens: [4]usize = @splat(0),
+    unclear: [4]bool = @splat(false),
+    n: usize = 0,
+
+    fn hooks(s: *ToolsSeen) hold.Hooks {
+        return .{ .ctx = s, .held = held, .spent = spent, .decide = decide };
+    }
+    fn held(_: *anyopaque, _: *const Fingerprint, _: u16) void {}
+    fn spent(_: *anyopaque, _: hold.Key, _: u32) void {}
+    fn decide(ctx: *anyopaque, fp: *const Fingerprint) ?hold.Action {
+        const s: *ToolsSeen = @ptrCast(@alignCast(ctx));
+        s.ruled = fp.tools_ruled;
+        s.overflow = fp.tools_overflow;
+        s.n = fp.tools_len;
+        for (fp.tools[0..@min(fp.tools_len, s.kinds.len)], 0..) |*t, i| {
+            s.lens[i] = t.kind().len;
+            @memcpy(s.kinds[i][0..t.kind().len], t.kind());
+            s.unclear[i] = t.unclear;
+        }
+        return .hold;
+    }
+};
+
+test "a late yes's line keeps the tools of its model call, so that the tool rules decide it again after a restart" {
+    const model = @import("../model.zig");
+    for ([_]bool{ false, true }) |overflow| {
+        var dir: TmpDir = .{};
+        try dir.make(if (overflow) "late-tools-more" else "late-tools");
+        defer dir.remove();
+        var seen: ToolsSeen = .{};
+        var fp = request("api.anthropic.com", "b1");
+        const tools = [_]model.DeclaredTool{ .of(.provider, "web_fetch_20250910"), .of(.unknown, ""), .of(.unknown, "brand_new_2030") };
+        fp.ruleTools(&tools, overflow);
+        fp.heldBy("hold-anthropic-web-fetch", "web_fetch_20250910");
+        {
+            var t = try Table.init(testing.allocator, seen.hooks(), 1, dir.path);
+            defer t.deinit();
+            var w: Waiter = .{ .fp = fp };
+            _ = try t.admit(&w, .hold);
+            _ = t.wait(&w, 0, {}, never, 1);
+            _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+            try testing.expect(t.findLate(fp.key, 1) != null);
+        }
+        seen = .{};
+        var t = try Table.init(testing.allocator, seen.hooks(), 1, dir.path);
+        defer t.deinit();
+        try t.applyVersion(2);
+        try testing.expect(t.findLate(fp.key, 1) != null);
+        try testing.expect(seen.ruled);
+        try testing.expectEqual(overflow, seen.overflow);
+        try testing.expectEqual(@as(usize, 3), seen.n);
+        try testing.expectEqualStrings("web_fetch_20250910", seen.kinds[0][0..seen.lens[0]]);
+        try testing.expect(!seen.unclear[0] and seen.unclear[1] and seen.unclear[2]);
+        try testing.expectEqual(@as(usize, 0), seen.lens[1]);
+        try testing.expectEqualStrings("brand_new_2030", seen.kinds[2][0..seen.lens[2]]);
+    }
+}
