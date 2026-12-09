@@ -107,53 +107,127 @@ import Testing
         #expect(preview.lines.contains("Decoders: acme.rvn"))
     }
 
+    /// Each refusal is the engine's: the same reason, at the same path, as
+    /// `engine/src/extensions/extensions_test.zig` checks for its own copy of this manifest.
     @Test(arguments: [
-        ("\"tools\":[]}", "\"tools\":[]", ExtensionManifestError.malformed),
-        ("\"tools\":[]", "\"tools\":[\"read-record\"]", .unknownTool("read-record")),
-        ("\"tools\":[]", "\"tools\":[],\"exec\":\"sh\"", .unknownField("exec")),
-        ("\"v\":1", "\"v\":2", .badVersion),
-        ("\"kind\":\"declarative\"", "\"kind\":\"computer\"", .unsupportedKind),
-        ("\"cdn.acme.dev\"", "\"printer.local\"", .badHost("printer.local")),
-        ("\"cdn.acme.dev\"", "\"10.0.0.1\"", .badHost("10.0.0.1")),
-        ("\"cdn.acme.dev\"", "\"*.acme.dev\"", .badHost("*.acme.dev")),
-        ("\"read\":[\"api.acme.dev\"]", "\"read\":[\"evil.acme.io\"]", .hostNotListed("evil.acme.io")),
-        ("\"header:x-acme-key\"", "\"body\"", .badPlace("body")),
-        ("\"ACME_API_KEY\"", "\"LD_PRELOAD\"", .badEnvVar("LD_PRELOAD")),
-        ("\"action\":\"deny\"", "\"action\":\"pause\"", .badAction),
-        (",\"ask\":\"Allow a delete call?\"", "", .badAsk("hold-acme-delete")),
-        ("\"acme.rvn\"", "\"../acme.rvn\"", .badPath("../acme.rvn")),
-        ("\"acme-calls.json\"", "\"/etc/acme-calls.json\"", .badPath("/etc/acme-calls.json")),
-        // Keys named twice, however written.
-        ("{\"v\":1,", "{\"v\":1,\"v\":1,", .duplicateKey("v")),
-        ("\"read\":[\"api.acme.dev\"]", "\"read\":[\"api.acme.dev\"],\"ho\\u0073ts\":[]", .duplicateKey("hosts")),
-        ("\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\",\"kind\":{\"equals\"", "\"host\":\"api.acme.dev\",\"h\\u006fst\":\"x.acme.dev\",\"fact\":\"tool_declared\",\"kind\":{\"equals\"", .duplicateKey("host")),
-        // A version other than the integer 1, even one equal to it, and a byte order mark.
-        ("\"v\":1", "\"v\":1.0", .badVersion),
-        ("\"v\":1", "\"v\":1e0", .badVersion),
-        ("\"v\":1", "\"v\":10e-1", .badVersion),
-        ("{\"v\":1,", "\u{FEFF}{\"v\":1,", .malformed),
+        ("\"tools\":[]}", "\"tools\":[]", E(.notJson)),
+        ("\"tools\":[]", "\"tools\":[\"read-record\"]", E(.unknownTool, "tools[0]")),
+        ("\"tools\":[]", "\"tools\":[],\"exec\":\"sh\"", E(.unknownField, "exec")),
+        ("\"v\":1", "\"v\":2", E(.badVersion, "v")),
+        ("\"kind\":\"declarative\"", "\"kind\":\"computer\"", E(.unsupportedKind, "kind")),
+        ("\"cdn.acme.dev\"", "\"printer.local\"", E(.badHost, "presets.hosts[1]")),
+        ("\"cdn.acme.dev\"", "\"10.0.0.1\"", E(.badHost, "presets.hosts[1]")),
+        ("\"cdn.acme.dev\"", "\"*.acme.dev\"", E(.badHost, "presets.hosts[1]")),
+        ("\"read\":[\"api.acme.dev\"]", "\"read\":[\"evil.acme.io\"]", E(.hostNotListed, "presets.read[0]")),
+        ("\"header:x-acme-key\"", "\"body\"", E(.badPlace, "presets.secrets[0].places[0]")),
+        ("\"ACME_API_KEY\"", "\"LD_PRELOAD\"", E(.badEnvVar, "presets.secrets[0].env_var")),
+        ("\"action\":\"deny\"", "\"action\":\"pause\"", E(.badAction, "rules[1].action")),
+        (",\"ask\":\"Allow a delete call?\"", "", E(.badAsk, "rules[0].ask")),
+        ("\"acme.rvn\"", "\"../acme.rvn\"", E(.badPath, "decoders[0]")),
+        ("\"acme-calls.json\"", "\"/etc/acme-calls.json\"", E(.badPath, "panels[0]")),
+        // Keys named twice, however written, named by their whole path.
+        ("{\"v\":1,", "{\"v\":1,\"v\":1,", E(.duplicateKey, "v")),
+        ("\"read\":[\"api.acme.dev\"]", "\"read\":[\"api.acme.dev\"],\"ho\\u0073ts\":[]", E(.duplicateKey, "presets.hosts")),
+        ("\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\",\"kind\":{\"equals\"", "\"host\":\"api.acme.dev\",\"h\\u006fst\":\"x.acme.dev\",\"fact\":\"tool_declared\",\"kind\":{\"equals\"", E(.duplicateKey, "rules[1].when.host")),
+        ("\"where\":\"traffic\"", "\"where\":[0,{\"a\":1,\"a\":2}]", E(.duplicateKey, "panels[1].where[1].a")),
+        // Of a key named twice inside the value of another, the inner one is met first.
+        ("\"tools\":[]", "\"tools\":[],\"tools\":{\"a\":1,\"a\":2}", E(.duplicateKey, "tools.a")),
+        // A version other than the integer 1, even one equal to it.
+        ("\"v\":1", "\"v\":1.0", E(.badVersion, "v")),
+        ("\"v\":1", "\"v\":1e0", E(.badVersion, "v")),
+        ("\"v\":1", "\"v\":10e-1", E(.badVersion, "v")),
+        ("\"v\":1", "\"v\":\"1\"", E(.badVersion, "v")),
         // Text that hides or reorders what it says, or is empty.
-        ("\"name\":\"Acme API\"", "\"name\":\"Acme\\u2066API\"", .badText("name")),
-        ("\"name\":\"Acme API\"", "\"name\":\"Acme\\udb40\\udc41API\"", .badText("name")),
-        ("\"name\":\"Acme API\"", "\"name\":\"Acme\\nAPI\"", .badText("name")),
-        ("\"Allow a delete call?\"", "\"\"", .badText("ask")),
-        ("\"title\":\"Acme calls\"", "\"title\":\"Acme\\u202ecalls\"", .badText("panels.title")),
+        ("\"name\":\"Acme API\"", "\"name\":\"Acme\\u2066API\"", E(.badText, "name")),
+        ("\"name\":\"Acme API\"", "\"name\":\"Acme\\udb40\\udc41API\"", E(.badText, "name")),
+        ("\"name\":\"Acme API\"", "\"name\":\"Acme\\nAPI\"", E(.badText, "name")),
+        ("\"Allow a delete call?\"", "\"\"", E(.badText, "rules[0].ask")),
+        ("\"title\":\"Acme calls\"", "\"title\":\"Acme\\u202ecalls\"", E(.badText, "panels[1].title")),
+        // Mongolian variation selectors and the supplementary variation selectors, escaped or not.
+        ("\"name\":\"Acme API\"", "\"name\":\"Acme\\u180bAPI\"", E(.badText, "name")),
+        ("\"name\":\"Acme API\"", "\"name\":\"Acme\u{180D}API\"", E(.badText, "name")),
+        ("\"name\":\"Acme API\"", "\"name\":\"Acme\\udb40\\udd00API\"", E(.badText, "name")),
+        ("\"name\":\"Acme API\"", "\"name\":\"Acme\u{E01EF}API\"", E(.badText, "name")),
         // Facts, matches, prefixes, places, variables, panels and rule hosts.
-        ("\"fact\":\"tool_declared\",\"kind\":{\"equals\"", "\"fact\":\"Tool-Declared\",\"kind\":{\"equals\"", .badFact("Tool-Declared")),
-        ("{\"equals\":\"admin\"}", "{\"equals\":\"ad min\"}", .badMatch("ad min")),
-        ("\"places\":[\"header:x-acme-key\"]", "\"places\":[\"header:x-acme-key\"],\"known_prefix\":\"\"", .badPrefix("")),
-        ("\"places\":[\"header:x-acme-key\"]", "\"places\":[\"header:x-acme-key\"],\"known_prefix\":\"ac me\"", .badPrefix("ac me")),
-        ("[\"header:x-acme-key\"]", "[\"header:x-acme-key\",\"header:X-Acme-Key\"]", .duplicateEntry("header:X-Acme-Key")),
-        ("\"ACME_API_KEY\"", "\"NODE_OPTIONS\"", .badEnvVar("NODE_OPTIONS")),
-        ("[\"acme.rvn\"]", "[\"acme.rvn\",\"acme.rvn\"]", .duplicateEntry("acme.rvn")),
-        ("[\"acme-calls.json\",", "[\"acme-calls.json\",\"acme-calls.json\",", .duplicateEntry("acme-calls.json")),
-        ("{\"id\":\"acme-summary\"", "{\"id\":\"../x\"", .badId("../x")),
-        ("\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\",\"kind\":{\"equals\"", "\"host\":\"other.acme.io\",\"fact\":\"tool_declared\",\"kind\":{\"equals\"", .hostNotListed("other.acme.io")),
+        ("\"fact\":\"tool_declared\",\"kind\":{\"equals\"", "\"fact\":\"Tool-Declared\",\"kind\":{\"equals\"", E(.badRule, "rules[1].when.fact")),
+        ("{\"equals\":\"admin\"}", "{\"equals\":\"ad min\"}", E(.badRule, "rules[1].when.kind.equals")),
+        ("{\"equals\":\"admin\"}", "{\"equals\":7}", E(.wrongType, "rules[1].when.kind.equals")),
+        ("{\"versioned_prefix\":\"delete_\"}", "{\"versioned_prefix\":\"\"}", E(.badRule, "rules[0].when.kind.versioned_prefix")),
+        ("\"places\":[\"header:x-acme-key\"]", "\"places\":[\"header:x-acme-key\"],\"known_prefix\":\"\"", E(.badPrefix, "presets.secrets[0].known_prefix")),
+        ("\"places\":[\"header:x-acme-key\"]", "\"places\":[\"header:x-acme-key\"],\"known_prefix\":\"ac me\"", E(.badPrefix, "presets.secrets[0].known_prefix")),
+        ("[\"header:x-acme-key\"]", "[\"header:x-acme-key\",\"header:X-Acme-Key\"]", E(.duplicateEntry, "presets.secrets[0].places[1]")),
+        ("\"ACME_API_KEY\"", "\"NODE_OPTIONS\"", E(.badEnvVar, "presets.secrets[0].env_var")),
+        ("[\"acme.rvn\"]", "[\"acme.rvn\",\"acme.rvn\"]", E(.duplicateEntry, "decoders[1]")),
+        ("[\"acme-calls.json\",", "[\"acme-calls.json\",\"acme-calls.json\",", E(.duplicateEntry, "panels[1]")),
+        ("{\"id\":\"acme-summary\"", "{\"id\":\"../x\"", E(.badId, "panels[1].id")),
+        ("{\"id\":\"acme-summary\",", "{", E(.missingField, "panels[1].id")),
+        ("\"panels\":[", "\"panels\":[7,", E(.badPanel, "panels[0]")),
+        ("\"host\":\"api.acme.dev\",\"fact\":\"tool_declared\",\"kind\":{\"equals\"", "\"host\":\"other.acme.io\",\"fact\":\"tool_declared\",\"kind\":{\"equals\"", E(.hostNotListed, "rules[1].when.host")),
+        // An explicit null is a value of the wrong type, wherever the manifest reads one.
+        ("\"name\":\"Acme API\"", "\"name\":\"Acme API\",\"about\":null", E(.wrongType, "about")),
+        ("\"tools\":[]", "\"tools\":null", E(.wrongType, "tools")),
+        ("\"decoders\":[\"acme.rvn\"]", "\"decoders\":null", E(.wrongType, "decoders")),
+        ("{\"equals\":\"admin\"}", "{\"equals\":null}", E(.wrongType, "rules[1].when.kind.equals")),
+        ("\"action\":\"deny\"", "\"action\":null", E(.wrongType, "rules[1].action")),
+        ("\"read\":[\"api.acme.dev\"]", "\"read\":[null]", E(.wrongType, "presets.read[0]")),
+        // JSON is read strictly everywhere, a panel's own layout too.
+        ("\"tools\":[]}", "\"tools\":[],}", E(.notJson)),
+        ("\"api.acme.dev\",\"cdn.acme.dev\"]", "\"api.acme.dev\",\"cdn.acme.dev\",]", E(.notJson)),
+        ("\"where\":\"traffic\"", "\"where\":\"\\q\"", E(.notJson)),
+        ("\"where\":\"traffic\"", "\"where\":\"\\ud800\"", E(.notJson)),
+        ("\"where\":\"traffic\"", "\"where\":\"\\udc00\\ud800\"", E(.notJson)),
+        ("\"where\":\"traffic\"", "\"where\":\"\\u12\"", E(.notJson)),
+        ("\"where\":\"traffic\"", "\"where\":\"a\tb\"", E(.notJson)),
+        ("\"where\":\"traffic\"", "\"where\":01", E(.notJson)),
+        ("\"where\":\"traffic\"", "\"where\":1.", E(.notJson)),
+        ("\"where\":\"traffic\"", "\"where\":.5", E(.notJson)),
+        ("\"where\":\"traffic\"", "\"where\":+1", E(.notJson)),
+        ("\"where\":\"traffic\"", "\"where\":tru", E(.notJson)),
+        ("\"where\":\"traffic\"", "\"where\":[1,]", E(.notJson)),
+        ("\"tools\":[]}", "\"tools\":[]} {}", E(.notJson)),
+        // A panel nested deeper than it may is refused, whatever it holds.
+        ("\"where\":\"traffic\"", "\"where\":[[[[[[[1e9999]]]]]]]", E(.tooMany, "panels[1]")),
     ])
     func malformedManifestsAreRefused(from: String, to: String, error: ExtensionManifestError) throws {
         let bad = Self.acme.replacingOccurrences(of: from, with: to)
         #expect(bad != Self.acme, "the case changes the manifest")
         #expect(throws: error) { try ExtensionManifest.read(Data(bad.utf8)) }
+    }
+
+    /// A manifest in another encoding than UTF-8 is not JSON, whatever it holds: here UTF-16,
+    /// with its byte order mark, of a manifest that also names a key twice and writes `v: 1.0`.
+    @Test func onlyUTF8IsRead() throws {
+        let inner = Self.acme.replacingOccurrences(of: "{\"v\":1,", with: "{\"v\":1.0,\"v\":1,")
+        var wide = Data([0xff, 0xfe])
+        for c in inner.utf8 { wide.append(contentsOf: [c, 0]) }
+        #expect(throws: E(.notJson)) { try ExtensionManifest.read(wide) }
+        var big = Data([0xfe, 0xff])
+        for c in inner.utf8 { big.append(contentsOf: [0, c]) }
+        #expect(throws: E(.notJson)) { try ExtensionManifest.read(big) }
+        for mark: [UInt8] in [[0xef, 0xbb, 0xbf], [0xff, 0xfe, 0, 0], [0, 0, 0xfe, 0xff]] {
+            #expect(throws: E(.notJson)) { try ExtensionManifest.read(Data(mark) + Data(Self.acme.utf8)) }
+        }
+        // Overlong forms, encoded surrogates, code points past U+10FFFF, stray continuation
+        // bytes and cut sequences, in a string where any other text is taken.
+        for bytes: [UInt8] in [[0xc0, 0xaf], [0xed, 0xa0, 0x80], [0xf4, 0x90, 0x80, 0x80], [0x80], [0xe2, 0x82], [0xff]] {
+            let parts = Self.acme.components(separatedBy: "traffic")
+            let bad = Data(parts[0].utf8) + Data(bytes) + Data(parts[1].utf8)
+            #expect(throws: E(.notJson)) { try ExtensionManifest.read(bad) }
+        }
+    }
+
+    /// A panel's layout is any JSON within its depth, its keys told apart by their bytes: the
+    /// same letter composed and decomposed is two keys, as the engine reads them.
+    @Test(arguments: [
+        "\"where\":\"traffic\",\"\\u00e9\":1,\"e\\u0301\":2",
+        "\"where\":\"traffic\",\"\u{E9}\":1,\"e\u{301}\":2",
+        "\"where\":[[[[[[1e9999]]]]]]",
+        "\"where\":null,\"at\":-0.5e+3,\"on\":true,\"x\":\"\\ud83d\\ude00\\u0000\"",
+    ])
+    func panelLayoutsAreKept(layout: String) throws {
+        let bytes = Self.acme.replacingOccurrences(of: "\"where\":\"traffic\"", with: layout)
+        #expect(bytes != Self.acme)
+        #expect(try ExtensionManifest.read(Data(bytes.utf8)).panels.map(\.name) == ["acme-calls.json", "acme-summary"])
     }
 
     /// Every list is held to the engine's limit, and the manifest to its depth and values.
@@ -163,18 +237,18 @@ import Testing
             return "{\"v\":1,\"kind\":\"declarative\",\"id\":\"many\",\"name\":\"Many\",\"presets\":{\"hosts\":[\(hosts)]}}"
         }
         #expect(try ExtensionManifest.read(Data(manifest(hosts: 32).utf8)).presets.hosts.count == 32)
-        #expect(throws: ExtensionManifestError.tooMany("presets.hosts")) {
+        #expect(throws: E(.tooMany, "presets.hosts")) {
             try ExtensionManifest.read(Data(manifest(hosts: 33).utf8))
         }
         let deep = "{\"v\":1,\"kind\":\"declarative\",\"id\":\"deep\",\"name\":\"Deep\",\"panels\":[{\"id\":\"p\",\"title\":\"P\",\"x\":"
         func panel(_ k: Int) -> Data { Data((deep + String(repeating: "[", count: k) + String(repeating: "]", count: k) + "}]}").utf8) }
         #expect(try ExtensionManifest.read(panel(7)).panels.count == 1)
-        #expect(throws: ExtensionManifestError.tooMany("panels")) { try ExtensionManifest.read(panel(8)) }
+        #expect(throws: E(.tooMany, "panels[0]")) { try ExtensionManifest.read(panel(8)) }
         let wide = "[" + Array(repeating: "0", count: 4097).joined(separator: ",") + "]"
-        #expect(throws: ExtensionManifestError.tooMany("manifest")) { try ExtensionManifest.read(Data(wide.utf8)) }
+        #expect(throws: E(.tooMany)) { try ExtensionManifest.read(Data(wide.utf8)) }
         let tooDeep = String(repeating: "[", count: 13) + String(repeating: "]", count: 13)
-        #expect(throws: ExtensionManifestError.tooMany("manifest")) { try ExtensionManifest.read(Data(tooDeep.utf8)) }
-        #expect(throws: ExtensionManifestError.tooLarge) {
+        #expect(throws: E(.tooMany)) { try ExtensionManifest.read(Data(tooDeep.utf8)) }
+        #expect(throws: E(.tooLarge)) {
             try ExtensionManifest.read(Data(repeating: 0x20, count: ExtensionManifest.maxBytes + 1))
         }
     }
@@ -190,6 +264,10 @@ import Testing
         try FileManager.default.createDirectory(
             at: dir.appendingPathComponent("other"), withIntermediateDirectories: true)
         try Data(Self.acme.utf8).write(to: dir.appendingPathComponent("other/manifest.json"))
-        #expect(throws: ExtensionManifestError.badId("acme")) { try ExtensionPresetCatalog.load(directory: dir) }
+        #expect(throws: E(.badId, "id")) { try ExtensionPresetCatalog.load(directory: dir) }
     }
+}
+
+private func E(_ reason: ExtensionManifestError.Reason, _ at: String = "") -> ExtensionManifestError {
+    ExtensionManifestError(reason, at: at)
 }

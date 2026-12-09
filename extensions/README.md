@@ -88,12 +88,17 @@ A rule written in a manifest:
 ## What Ravine refuses
 
 Ravine reads a manifest whole or refuses it whole, and names the reason and where, such as
-`presets.hosts[2]`. It refuses a manifest that:
+`presets.hosts[2]`. The app refuses exactly what the engine refuses, for the same reason and at
+the same place. Ravine refuses a manifest that:
 
-- is larger than 64 KiB, is not JSON, starts with a byte order mark, or names one key twice in
-  an object, however the key is written (`"ho\u0073ts"` is `"hosts"`);
+- is larger than 64 KiB, or is not strict JSON in UTF-8, in its panels too: a trailing comma, an
+  escape JSON does not have, half of a surrogate pair, a number such as `01` or `1.`, a byte
+  order mark, or another encoding such as UTF-16 is refused;
+- names one key twice in an object, however the key is written (`"ho\u0073ts"` is `"hosts"`).
+  Keys are compared by their bytes, so `é` written as one character and as `e` with an accent
+  are two keys;
 - has a key this version does not have, a `v` other than the integer `1` (`1.0` and `1e0` are
-  refused), or a `kind` other than `declarative`;
+  refused), a `kind` other than `declarative`, or a value of the wrong type, `null` included;
 - has a name, description, question or panel title that is empty, too long, or holds a control,
   invisible or direction-changing character;
 - names any tool;
@@ -109,8 +114,8 @@ Ravine reads a manifest whole or refuses it whole, and names the reason and wher
   `query:<name>`, `cookie:<name>`, `basic-password` or `path-segment`;
 - gives a rule an action other than `allow`, `hold` or `deny`, or an `ask` where it does not hold;
 - points a decoder or panel at anything but a plain file name beside it, so neither `..` nor `/`;
-- goes over a limit: 32 hosts, 8 secret templates, 64 rules, 16 decoders, 16 panels, nesting 12
-  levels deep, or 4096 values;
+- goes over a limit: 32 hosts, 8 secret templates, 64 rules, 16 decoders, 16 panels, a panel
+  nesting 8 levels deep, the manifest 12 levels deep, or 4096 values;
 - takes the id of an extension Ravine ships.
 
 ## Importing and enabling
@@ -118,7 +123,10 @@ Ravine reads a manifest whole or refuses it whole, and names the reason and wher
 Importing an extension changes nothing. Ravine keeps the manifest and shows what it would grant:
 the hosts it allows and reads, its secret templates, each rule with its action and question, its
 decoders and panels, that it needs no computer, and the SHA-256 of the manifest. No host, reading
-default or rule is added to any computer.
+default or rule is added to any computer. An import is kept as a file of its own, and Ravine never
+writes over a file it did not import itself. When the file cannot be made to last, the import is
+undone and refused (or, if it cannot be undone either, kept, and the failure is said); a removal
+whose file is gone removes the extension even then.
 
 Enabling it on a computer first shows what that computer could then do that it cannot do now:
 the hosts it does not allow or read yet, and the rules it does not have. A rule whose id the
