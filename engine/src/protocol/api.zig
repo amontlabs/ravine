@@ -701,6 +701,15 @@ pub const StoredKind = enum {
     reply_rewritten,
     /// A WebSocket the boundary carried, and what of it the boundary did not read.
     websocket,
+    /// A request or connection the boundary held for your answer.
+    held,
+    /// A held request that ended without going on: at Ravine's limit, by its program, by a stop,
+    /// or by a rule.
+    hold_ended,
+    /// A yes the boundary spent on the request it let through.
+    yes_spent,
+    /// A host the boundary connected to again for a request it let through.
+    host_reconnected,
     /// A host the boundary reached, as records of the first version name it.
     network,
     /// The name of an engine event (`Event`).
@@ -716,6 +725,7 @@ pub const StoredKind = enum {
             .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed => return k,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => return k,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => return k,
+            .held, .hold_ended, .yes_spent, .host_reconnected => return k,
             // These two name no stored kind: a line that writes them is read as any other name.
             .event, .other => return .other,
         };
@@ -737,6 +747,7 @@ pub const StoredKind = enum {
             .control, .report, .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .event, .other => .control,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .control,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .control,
+            .held, .hold_ended, .yes_spent, .host_reconnected => .control,
         };
     }
 
@@ -751,6 +762,7 @@ pub const StoredKind = enum {
             .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed => .fact,
             .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .fact,
             .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .fact,
+            .held, .hold_ended, .yes_spent, .host_reconnected => .fact,
             .event => if (from_engine) .fact else .report,
             .report, .other => .report,
         };

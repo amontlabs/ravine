@@ -309,6 +309,10 @@ const HelperModel = struct {
                 if (slotOf(&m.ports, k.port_id)) |i| m.ports[i] = 0;
                 return ok;
             },
+            // As a helper's held-request table, which keeps its own lock: an answer to a request
+            // it does not hold is kept for the same request sent again, and nothing held is told
+            // again.
+            .answer, .ask_again => return ok,
             else => {},
         }
         switch (m.phase) {
@@ -320,7 +324,7 @@ const HelperModel = struct {
             .waiting, .holding, .booted, .paused => {},
         }
         return switch (cmd.*) {
-            .ping, .open_port, .close_port => unreachable,
+            .ping, .open_port, .close_port, .answer, .ask_again => unreachable,
             .register_launch => blk: {
                 m.launches += 1;
                 break :blk ok;

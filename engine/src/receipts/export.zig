@@ -412,6 +412,7 @@ fn sectionOf(l: *const Line) Section {
             .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped => .boundary,
             .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed => .boundary,
             .reply, .reply_rewritten, .websocket, .network => .boundary,
+            .held, .hold_ended, .yes_spent, .host_reconnected => .boundary,
         },
     };
 }
@@ -1625,9 +1626,10 @@ const SectionModel = struct {
     /// The kinds the boundary writes of the computer's traffic, named one by one.
     fn boundaryKind(k: api.StoredKind) bool {
         const names = [_][]const u8{
-            "first_seen_host",  "lookup",          "handshake_failed", "request_refused",       "foreign_credential", "secret_swapped",
-            "placeholder_seen", "request",         "reply_refused",    "request_body_not_read", "reply_cut",          "secret_removed",
-            "reply",            "reply_rewritten", "websocket",        "network",
+            "first_seen_host",  "lookup",           "handshake_failed", "request_refused",       "foreign_credential", "secret_swapped",
+            "placeholder_seen", "request",          "reply_refused",    "request_body_not_read", "reply_cut",          "secret_removed",
+            "reply",            "reply_rewritten",  "websocket",        "network",               "held",               "hold_ended",
+            "yes_spent",        "host_reconnected",
         };
         for (names) |n| if (std.mem.eql(u8, @tagName(k), n)) return true;
         return false;
@@ -1668,7 +1670,7 @@ fn checkSectionsAgainstModel(section: *const fn (*const Line) Section, seed: u64
         "{\"outside\":\"disk_tap\"}",
         "{\"inside\":\"probe\"}",
     };
-    // Deterministic sweep: every kind (all 16 boundary kinds included) x every source x fact/report.
+    // Deterministic sweep: every kind (all 20 boundary kinds included) x every source x fact/report.
     var seq: usize = 1;
     for (kinds) |kind| {
         for (sources) |src| {
@@ -1705,6 +1707,7 @@ test "planted: a receipt that sorts a line by its kind alone is caught" {
                 .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped => .boundary,
                 .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed => .boundary,
                 .reply, .reply_rewritten, .websocket, .network => .boundary,
+                .held, .hold_ended, .yes_spent, .host_reconnected => .boundary,
                 .control, .event, .mark, .caller, .keychain_store, .report, .other => .engine,
             };
         }

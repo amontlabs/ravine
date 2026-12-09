@@ -2162,9 +2162,9 @@ const exported = [_][]const u8{
     "ravine_links_deny",          "ravine_ports_list",              "ravine_ports_open",              "ravine_ports_close",
     "ravine_record_query",        "ravine_record_query_pages",      "ravine_record_head",             "ravine_record_verify",
     "ravine_record_opinions",     "ravine_receipts_list",           "ravine_receipts_get",            "ravine_receipts_get_between",
-    "ravine_receipts_export",     "ravine_receipts_export_between", "ravine_extension_manifest_read",
-    "ravine_network_add_rule", "ravine_network_remove_rule", "ravine_network_ask_unlisted", "ravine_network_list_rules",
-    "ravine_network_list_asks", "ravine_network_answer_ask", "ravine_network_dismiss_ask",
+    "ravine_receipts_export",     "ravine_receipts_export_between", "ravine_extension_manifest_read", "ravine_network_add_rule",
+    "ravine_network_remove_rule", "ravine_network_ask_unlisted",    "ravine_network_list_rules",      "ravine_network_list_asks",
+    "ravine_network_answer_ask",  "ravine_network_dismiss_ask",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2189,7 +2189,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 57), exported.len);
+    try testing.expectEqual(@as(usize, 58), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one

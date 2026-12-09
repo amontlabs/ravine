@@ -25,7 +25,7 @@ fn replyKind(r: control.Reply) ?Want {
             .failed => .failed,
             .frame_too_long => null,
         },
-        .status, .link_requested, .port_finished, .paused_by_fault => null,
+        .status, .link_requested, .port_finished, .paused_by_fault, .held, .yes_spent, .hold_ended => null,
     };
 }
 

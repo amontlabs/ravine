@@ -2224,18 +2224,22 @@ const Exchange = struct {
                 return .stop;
             },
             .go => |yes| {
-                const version = self.deniedNow(fp, yes, route, method, "hold-ended\",\"how\":\"rule") orelse return .stop;
+                const version = self.deniedNow(fp, yes, route, method, .release) orelse return .stop;
                 self.note("\"hold-ended\",\"how\":\"{s}\",\"fingerprint\":\"{x}\",\"rule_version\":{d}", .{ if (yes) |_| "allowed-by-you" else "allowed-by-rule", fp.key, version });
                 return .{ .go = yes };
             },
         }
     }
 
+    /// Where a rule is checked again on a request let through: when an answer releases it, or
+    /// right before it goes on to its host.
+    const DeniedAt = enum { release, forward };
+
     /// Decides again, by the rules in force now, a request a hold let go. Returns the rule
     /// version it still goes on under, or null when a deny, or no rule that lets it through any
-    /// more, stops it: its yes is then used up, the record says so under `kind`, and the program
+    /// more, stops it: its yes is then used up, the record says so as `at` names, and the program
     /// is told why (`DenyAlwaysWins`).
-    fn deniedNow(self: *Exchange, fp: *const hold.Fingerprint, yes: ?hold.Yes, route: ?model.Route, method: []const u8, comptime kind: []const u8) ?u64 {
+    fn deniedNow(self: *Exchange, fp: *const hold.Fingerprint, yes: ?hold.Yes, route: ?model.Route, method: []const u8, at: DeniedAt) ?u64 {
         const facts: rules.Facts = .{ .host = self.conn.host, .method = method, .path = fp.rulePath() };
         var rule_text: policy.RuleText = undefined;
         const now = self.conn.registry().verdict(facts, false, &rule_text);
@@ -2244,7 +2248,10 @@ const Exchange = struct {
         if (yes) |y| _ = self.conn.shared.holds.spend(y) catch |err| switch (err) {
             error.Full, error.LogFailed => false,
         };
-        self.note("\"" ++ kind ++ "\",\"fingerprint\":\"{x}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ fp.key, now.rule, now.version });
+        switch (at) {
+            .release => self.note("\"hold-ended\",\"how\":\"rule\",\"fingerprint\":\"{x}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ fp.key, now.rule, now.version }),
+            .forward => self.note("\"request-refused\",\"why\":\"denied-by-rule\",\"fingerprint\":\"{x}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ fp.key, now.rule, now.version }),
+        }
         self.refuseRequest(route, self.whyOf(now.rule, rule_text.reasonText()));
         return null;
     }
@@ -2266,7 +2273,7 @@ const Exchange = struct {
         }
         // Decided again once the host's side is ready: a deny put in force while it was
         // reached again uses the yes up.
-        _ = self.deniedNow(fp, yes, route, method, "request-refused\",\"why\":\"denied-by-rule") orelse return false;
+        _ = self.deniedNow(fp, yes, route, method, .forward) orelse return false;
         const y = yes orelse return true;
         const fresh = shared.holds.spend(y) catch |err| switch (err) {
             error.Full, error.LogFailed => {

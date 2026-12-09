@@ -108,7 +108,8 @@ import Testing
     /// `network`.
     static let boundaryKinds = [
         "request_refused", "foreign_credential", "secret_swapped", "placeholder_seen", "request", "reply_refused",
-        "request_body_not_read", "reply_cut", "secret_removed", "reply", "reply_rewritten", "websocket", "network",
+        "request_body_not_read", "reply_cut", "secret_removed", "reply", "reply_rewritten", "websocket",
+        "held", "hold_ended", "yes_spent", "host_reconnected", "network",
     ]
 
     /// What the boundary writes of a request or a reply is a fact, never demoted to a report, and

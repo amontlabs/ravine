@@ -80,7 +80,8 @@ enum RecordPill: String, Hashable, Identifiable, CaseIterable, Sendable {
             }
         case .control, .gap, .diskGap, .silence, .report, .other, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
-             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket, .network:
+             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
+             .held, .holdEnded, .yesSpent, .hostReconnected, .network:
             return .control
         }
     }
@@ -125,7 +126,8 @@ enum WorkspaceRecordText {
             parts.append(line.kind == EpistemicClassifier.agentSummaryOfOldRecords ? "agent summary" : name)
         case .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
-             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket, .network:
+             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
+             .held, .holdEnded, .yesSpent, .hostReconnected, .network:
             parts.append(line.kind.rawValue)
         default: break
         }
@@ -232,7 +234,8 @@ enum WorkbenchRecordFormatter {
         case .gap, .diskGap, .silence: return DesignCopy.KindLabel.gap
         case .control, .event, .other, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
-             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket, .network: return DesignCopy.KindLabel.control
+             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
+             .held, .holdEnded, .yesSpent, .hostReconnected, .network: return DesignCopy.KindLabel.control
         }
     }
 
@@ -417,7 +420,8 @@ enum WorkbenchRecordFormatter {
         // Lines of these kinds read as the record holds them, by their fields.
         case .control, .event, .other, .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
-             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket, .network:
+             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
+             .held, .holdEnded, .yesSpent, .hostReconnected, .network:
             return controlText(line)
         case .report:
             return (f["text"]?.stringValue ?? WorkspaceRecordText.summary(line)) + " unverified report"
@@ -548,7 +552,8 @@ enum WorkbenchRecordFormatter {
             }
         case .control, .event, .other, .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
              .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
-             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket, .network:
+             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket,
+             .held, .holdEnded, .yesSpent, .hostReconnected, .network:
             append(controlText(line), font: sans, color: ink)
             if let by = f["by"]?.stringValue {
                 append(" · \(by == "you" ? "by you" : "by Ravine")", font: sans, color: ink3)

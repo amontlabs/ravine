@@ -4,10 +4,10 @@ import Testing
 @testable import RavineClient
 
 /// The files of `Fixtures/` are the answers of the engines as built, taken through
-/// `libravine_client` with protocol v4 by `RavineE2ETests/WireFixtureTests.swift`, which fails when
+/// `libravine_client` with protocol v5 by `RavineE2ETests/WireFixtureTests.swift`, which fails when
 /// the engine's answers no longer have their fields, or the types of their values, and says how to
 /// take them again. All but one are those of `ravine-engine` (history
-/// `7f6e2cd64bda4720c2881d0a16ebfd14`), whose driver fails every effect a helper carries out on a
+/// `f85c6a4ddf4a4f30ba8d6df15547c666`), whose driver fails every effect a helper carries out on a
 /// Mac with no helper. `record_query_outside.jsonl` is a computer's record of `ravine-e2e-engine`,
 /// whose mock driver completes every effect, less the engine's own lines: no boundary, disk tap or
 /// probe ran there. The test harness wrote each of its lines through the real recorder, naming the
@@ -36,11 +36,11 @@ func json(_ text: String) -> Data { Data(text.utf8) }
 
     @Test func aRealSnapshotDecodes() throws {
         let p = try RavineJSON.decode(RavineProjection.self, from: fixture("snapshot_after.json"))
-        #expect(p.history == "7f6e2cd64bda4720c2881d0a16ebfd14")
+        #expect(p.history == "f85c6a4ddf4a4f30ba8d6df15547c666")
         #expect(p.seq == 10)
         #expect(p.secrets == [SecretRow(id: 1, name: "github", hosts: ["api.github.com"])])
         #expect(p.computers.isEmpty && p.attachments.isEmpty && p.links.isEmpty && p.ports.isEmpty && p.operations.isEmpty)
-        #expect(p.historyId == HistoryId(hi: 0x7f6e_2cd6_4bda_4720, lo: 0xc288_1d0a_16eb_fd14))
+        #expect(p.historyId == HistoryId(hi: 0xf85c_6a4d_df4a_4f30, lo: 0xba8d_6df1_5547_c666))
         let empty = try RavineJSON.decode(RavineProjection.self, from: fixture("snapshot_empty.json"))
         #expect(empty.seq == 1)
     }
@@ -250,7 +250,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
 @Suite struct ReadModelTests {
     @Test func realReadsDecode() throws {
         let status = try RavineJSON.decode(EngineStatus.self, from: fixture("engine_status.json"))
-        #expect(status == EngineStatus(version: 4, history: "7f6e2cd64bda4720c2881d0a16ebfd14", eventSeq: 1, recorderAckedSeq: 1, recorderState: .running, computersCount: 0))
+        #expect(status == EngineStatus(version: 5, history: "f85c6a4ddf4a4f30ba8d6df15547c666", eventSeq: 1, recorderAckedSeq: 1, recorderState: .running, computersCount: 0))
         #expect(try RavineJSON.rows(ComputerSummary.self, from: fixture("computers_list.json")).isEmpty)
         #expect(try RavineJSON.rows(CheckpointRow.self, from: fixture("checkpoints_list.json")).isEmpty)
         #expect(try RavineJSON.rows(LinkRow.self, from: fixture("links_list_pending.json")).isEmpty)
@@ -259,7 +259,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         #expect(try RavineJSON.rows(SecretSummary.self, from: fixture("secrets_list.json"))
             == [SecretSummary(id: 1, name: "github", allowedHosts: ["api.github.com"], attachedComputers: [])])
         let head = try RavineJSON.decode(RecordHead.self, from: fixture("record_head.json"))
-        #expect(head.seq == 4 && head.hash.count == 64 && head.timeNs == 1_796_818_432_347_671_000)
+        #expect(head.seq == 4 && head.hash.count == 64 && head.timeNs == 1_796_825_043_486_516_000)
         #expect(try RavineJSON.decode(RecordVerify.self, from: fixture("record_verify.json")) == RecordVerify(ok: true, checkedLines: 4, firstBadSeq: nil))
     }
 
@@ -410,10 +410,10 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         let first = lines[0]
         #expect(first.v == 1)
         #expect(first.prev == String(repeating: "0", count: 64))
-        #expect(first.timeString == "2026-12-09T12:13:52.306093000Z")
-        #expect(first.timeNs == 1_796_818_432_306_093_000)
+        #expect(first.timeString == "2026-12-09T14:04:03.450100000Z")
+        #expect(first.timeNs == 1_796_825_043_450_100_000)
         #expect(first.computer == .computer(1))
-        #expect(first.source == .engineEvent(seq: 2, history: "7f6e2cd64bda4720c2881d0a16ebfd14"))
+        #expect(first.source == .engineEvent(seq: 2, history: "f85c6a4ddf4a4f30ba8d6df15547c666"))
         #expect(first.is == .fact)
         #expect(first.kind == .event(.computerAdded))
         #expect(first.computerId == 1)
@@ -428,7 +428,7 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         // A line of `operation_finished` does not hold its computer: the scope it is in names it.
         #expect(try lines[3].engineEvent() == .operationFinished(op: 1, outcome: .failed(.driverFailed), computer: 1))
         // The time, to the microsecond a Date holds.
-        #expect(abs(first.time.timeIntervalSince1970 - 1_796_818_432.306093) < 0.000_001)
+        #expect(abs(first.time.timeIntervalSince1970 - 1_796_825_043.450100) < 0.000_001)
         #expect(first.raw.hasPrefix(#"{"v":1,"seq":1,"#))
     }
 
