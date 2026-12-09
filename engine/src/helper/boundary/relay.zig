@@ -2507,6 +2507,28 @@ const Exchange = struct {
         f.showMethod(m);
     }
 
+    /// `kind`, a tool's kind as the request sent it, with every value of a secret of the
+    /// computer in it written `*`, in any form a reply is searched for, in `out`.
+    fn clearKind(self: *Exchange, kind: []const u8, out: *[rules.tool_kind_max]u8) error{OutOfMemory}![]const u8 {
+        const n = @min(kind.len, out.len);
+        @memcpy(out[0..n], kind[0..n]);
+        const set = self.applied.valuesSet() orelse return out[0..n];
+        var removals: redact.Removals = .{};
+        try escaped.redactAll(self.gpa, set, out[0..n], &removals, .{ .lines = false });
+        return out[0..n];
+    }
+
+    /// Marks each tool of `f` whose kind holds a value of a secret of the computer, so that the
+    /// answers log keeps it as a tool whose kind could not be read (`Fingerprint.hideTool`).
+    fn clearTools(self: *Exchange, f: *hold.Fingerprint) error{OutOfMemory}!void {
+        for (f.tools[0..f.tools_len], 0..) |*t, i| {
+            var buf: [rules.tool_kind_max]u8 = undefined;
+            const cleared = try self.clearKind(t.kind(), &buf);
+            defer std.crypto.secureZero(u8, &buf);
+            if (!std.mem.eql(u8, cleared, t.kind())) f.hideTool(i);
+        }
+    }
+
     /// Answers the program itself, in place of the host, and ends the connection.
     fn answer(self: *Exchange, status: []const u8, why: []const u8) void {
         var buf: [512]u8 = undefined;
@@ -2807,9 +2829,20 @@ const Exchange = struct {
                 // The tool rules decide it again whenever it is: at its release, before it goes
                 // on, and on each new rule version while it waits.
                 if (read_tools) |*r| fp.ruleTools(r.tools(), r.toolsOverflow());
-                // Its ask names the rule that holds it: a tool rule, with the tool, when one does.
+                // Its ask names the rule that holds it: a tool rule, with the tool, when one does,
+                // its kind cleared of secrets as the target is. The tool rules decide on the
+                // kinds as sent, kept in memory only.
                 fp.heldBy(ruled.rule, null);
-                if (tools_hold) if (tools_now) |*t| fp.heldBy(t.rule, t.kind orelse "");
+                if (tools_hold) if (tools_now) |*t| {
+                    var shown_buf: [rules.tool_kind_max]u8 = undefined;
+                    const shown = self.clearKind(t.kind orelse "", &shown_buf) catch |err| switch (err) {
+                        error.OutOfMemory => return error.Cut,
+                    };
+                    fp.heldBy(t.rule, shown);
+                };
+                self.clearTools(&fp) catch |err| switch (err) {
+                    error.OutOfMemory => return error.Cut,
+                };
                 const yes = switch (try self.holdRequest(&fp, route, method_copy[0..method_len])) {
                     .stop => return false,
                     .go => |y| y,
@@ -4349,6 +4382,59 @@ test "a model call a tool rule holds waits for your yes on an ask naming the rul
     try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     try testing.expect(std.mem.endsWith(u8, try t.program.message(&pb), "ok"));
     try testing.expect(h.shared.holds.spentYes(key, 1));
+}
+
+test "a held tool whose kind carries a value of a secret shows it cleared on the ask and the record, and the answers log keeps no byte of it" {
+    const h = try Harness.create(toolPolicy("1", allow_search_rule ++ "," ++ hold_fetch_rule), FakeDecoders.decoders());
+    defer h.destroy();
+    var seen: HeldSeen = .{};
+    h.shared.hold_events = seen.events();
+    var rnd: [6]u8 = undefined;
+    net.entropy(&rnd);
+    var dir_buf: [128]u8 = undefined;
+    const dir = try std.mem.printSentinel(&dir_buf, "/tmp/ravine-relay-tool-{x}", .{rnd}, 0);
+    if (std.c.mkdir(dir.ptr, 0o700) != 0) return error.MkdirFailed;
+    var log_buf: [192]u8 = undefined;
+    const log_path = try std.mem.printSentinel(&log_buf, "{s}/{s}", .{ dir, hold.log_name }, 0);
+    defer {
+        _ = std.c.unlink(log_path.ptr);
+        _ = std.c.rmdir(dir.ptr);
+    }
+    try h.shared.useHoldLog(dir);
+    const value = "VAL-ant-0123456789abc";
+    const body = "{\"model\":\"m\",\"tools\":[{\"type\":\"web_fetch_" ++ value ++ "\",\"name\":\"f\"}],\"messages\":[]}";
+    var pb: [4096]u8 = undefined;
+    {
+        const t = try TestConn.open(h, "api.anthropic.com");
+        defer t.close();
+        try t.program.write(modelCall(body));
+        try waitParked(h, 1);
+        // Held by the rule that names the tool: its ask shows the kind with the value cleared.
+        const shown = seen.tool_buf[0..seen.tool_len];
+        try testing.expectEqualStrings("hold-fetch", seen.rule_buf[0..seen.rule_len]);
+        try testing.expect(std.mem.startsWith(u8, shown, "web_fetch_"));
+        try testing.expect(std.mem.find(u8, shown, "VAL-ant") == null);
+        h.shared.holds.endAll();
+        _ = try t.program.message(&pb);
+    }
+    // A yes given once the hold ended is written down with the tools, and keeps no byte of the
+    // value, as it is or in hex.
+    const key = hold.Fingerprint.ofRequest("api.anthropic.com", "POST", "/v1/messages", hold.bodyHash(body)).key;
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
+    var file_buf: [8192]u8 = undefined;
+    const fd = std.c.open(log_path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return error.OpenFailed;
+    defer _ = std.c.close(fd);
+    const got = std.c.read(fd, &file_buf, file_buf.len);
+    if (got < 0) return error.ReadFailed;
+    const file = file_buf[0..@intCast(got)];
+    try testing.expect(std.mem.find(u8, file, " T") != null);
+    var hex_buf: [64]u8 = undefined;
+    const hex = std.fmt.bufPrint(&hex_buf, "{x}", .{value}) catch unreachable;
+    try testing.expect(std.mem.find(u8, file, value) == null);
+    try testing.expect(std.mem.find(u8, file, hex) == null);
+    try testing.expect(std.mem.find(u8, try h.lines(), "VAL-ant") == null);
 }
 
 test "a deny tool rule put in force while a model call is held wins over your yes, and so does taking away the rule that held it" {

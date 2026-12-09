@@ -329,11 +329,15 @@ pub fn redactObservation(gpa: std.mem.Allocator, vault: *const Vault, raw: *inpu
                 }
                 return .keep;
             },
-            // A request held with a value in its host, method or path is not shown: it waits, and
-            // ends at Ravine's limit.
+            // A request held with a value in its host, method, path or the kind of the tool that
+            // holds it is not shown: it waits, and ends at Ravine's limit. The helper clears
+            // them before it tells; this is the engine's own search.
             .held => |*h| {
-                if (textHolds(vault, &h.host) or textHolds(vault, &h.method) or textHolds(vault, &h.path)) return wipeHeld(h);
+                if (textHolds(vault, &h.host) or textHolds(vault, &h.method) or textHolds(vault, &h.path) or textHolds(vault, &h.tool)) return wipeHeld(h);
                 if (h.path.checkedSlice()) |text| {
+                    if (escapedHoldsValue(vault, text)) return wipeHeld(h);
+                }
+                if (h.tool.checkedSlice()) |text| {
                     if (escapedHoldsValue(vault, text)) return wipeHeld(h);
                 }
                 return .keep;
@@ -393,12 +397,17 @@ fn percentDecode(url: []const u8, out: *[api.Url.capacity]u8, plus_is_space: boo
     return out[0..o];
 }
 
-/// Zeroes every byte of a URL that held a secret's value, and drops the observation it came in.
+/// Zeroes every byte of a held request's host, method, path and tool, one of which held a
+/// secret's value, and drops the observation it came in.
 fn wipeHeld(h: *input.Held) Taken {
     std.crypto.secureZero(u8, &h.host.bytes);
     h.host.len = 0;
+    std.crypto.secureZero(u8, &h.method.bytes);
+    h.method.len = 0;
     std.crypto.secureZero(u8, &h.path.bytes);
     h.path.len = 0;
+    std.crypto.secureZero(u8, &h.tool.bytes);
+    h.tool.len = 0;
     return .drop;
 }
 
@@ -618,4 +627,52 @@ test "B20d: guardSecrets rejects values boundary swap and match refuse" {
             },
         }
     }
+}
+
+test "a held request whose method, path or tool holds a secret's value is dropped, and every byte of them is wiped" {
+    var vault = try Vault.init(testing.allocator);
+    defer vault.deinit();
+    try vault.put(@fromBackingInt(1), "hunter22");
+    const Case = struct { method: []const u8, path: []const u8, tool: []const u8 };
+    for ([_]Case{
+        .{ .method = "POST", .path = "/v1/messages", .tool = "web_fetch_hunter22" },
+        .{ .method = "POST", .path = "/v1/messages", .tool = "web_fetch_hunter%32%32" },
+        .{ .method = "hunter22", .path = "/v1/messages", .tool = "web_fetch_20250910" },
+    }) |c| {
+        var raw: input.Raw = .{ .observation = .{ .held = .{
+            .computer = @fromBackingInt(1),
+            .helper_gen = 1,
+            .fingerprint = @splat(7),
+            .host = try api.Host.init("api.anthropic.com"),
+            .port = 443,
+            .method = try api.RuleMethod.init(c.method),
+            .path = try api.RulePath.init(c.path),
+            .body_sha256 = null,
+            .rule_version = 1,
+            .rule = try api.RuleId.init("hold-anthropic-web-fetch"),
+            .tool = try api.ToolKind.init(c.tool),
+        } } };
+        errdefer std.debug.print("case: {s} {s} {s}\n", .{ c.method, c.path, c.tool });
+        try testing.expectEqual(Taken.drop, redactObservation(testing.allocator, &vault, &raw));
+        const h = &raw.observation.held;
+        try testing.expect(h.host.len == 0 and std.mem.allEqual(u8, &h.host.bytes, 0));
+        try testing.expect(h.method.len == 0 and std.mem.allEqual(u8, &h.method.bytes, 0));
+        try testing.expect(h.path.len == 0 and std.mem.allEqual(u8, &h.path.bytes, 0));
+        try testing.expect(h.tool.len == 0 and std.mem.allEqual(u8, &h.tool.bytes, 0));
+    }
+    // A tool with no value in it is kept as it is.
+    var clean: input.Raw = .{ .observation = .{ .held = .{
+        .computer = @fromBackingInt(1),
+        .helper_gen = 1,
+        .fingerprint = @splat(7),
+        .host = try api.Host.init("api.anthropic.com"),
+        .port = 443,
+        .method = try api.RuleMethod.init("POST"),
+        .path = try api.RulePath.init("/v1/messages"),
+        .body_sha256 = null,
+        .rule_version = 1,
+        .tool = try api.ToolKind.init("web_fetch_20250910"),
+    } } };
+    try testing.expectEqual(Taken.keep, redactObservation(testing.allocator, &vault, &clean));
+    try testing.expectEqualStrings("web_fetch_20250910", clean.observation.held.tool.slice());
 }

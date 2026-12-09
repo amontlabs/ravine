@@ -95,6 +95,10 @@ pub const Fingerprint = struct {
     tools_overflow: bool = false,
     /// Whether the tool rules decide it.
     tools_ruled: bool = false,
+    /// The tools whose kind holds a value of a secret of the computer: the answers log keeps
+    /// each as a tool whose kind could not be read, so that no byte of the value is written down
+    /// and, after a restart, only a deny matches it.
+    tools_hidden: [model.tools_max]bool = @splat(false),
 
     pub fn host(f: *const Fingerprint) []const u8 {
         return f.host_buf[0..f.host_len];
@@ -126,6 +130,12 @@ pub const Fingerprint = struct {
         f.tools_len = @intCast(n);
         f.tools_overflow = overflow or tools.len > n;
         f.tools_ruled = true;
+        f.tools_hidden = @splat(false);
+    }
+
+    /// Says the kind of tool `i` holds a value of a secret (`tools_hidden`).
+    pub fn hideTool(f: *Fingerprint, i: usize) void {
+        f.tools_hidden[i] = true;
     }
 
     /// The tools the tool rules decide, as they read them, in `buf`.
@@ -1085,11 +1095,13 @@ fn toolsText(f: *const Fingerprint, out: []u8) error{NoSpaceLeft}![]const u8 {
     const head = try std.fmt.bufPrint(out, " T{s}", .{if (f.tools_overflow) "!" else ""});
     n += head.len;
     for (f.tools[0..f.tools_len], 0..) |*t, i| {
-        const runs: []const u8 = switch (t.runs) {
+        const hidden = f.tools_hidden[i];
+        const runs: []const u8 = if (hidden) "u" else switch (t.runs) {
             .provider => "p",
             .unknown => "u",
         };
-        const one = try std.fmt.bufPrint(out[n..], "{s}{s}{x}", .{ if (i > 0) "," else "", runs, t.kind() });
+        const kind = if (hidden) "" else t.kind();
+        const one = try std.fmt.bufPrint(out[n..], "{s}{s}{x}", .{ if (i > 0) "," else "", runs, kind });
         n += one.len;
     }
     return out[0..n];
