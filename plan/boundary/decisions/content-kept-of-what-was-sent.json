@@ -4,20 +4,8 @@
   "replaces": [
     "what-was-sent-to-a-host"
   ],
-  "sets": [
-    {
-      "in": "boundary/properties",
-      "id": "record-shows-what-was-sent",
-      "says": "The record shows what was sent for the model traffic Ravine reads, the method, host, path and bounded reading-map items of every other request it reads, and the sizes for everything else, not only which hosts were reached.",
-      "kind": "safety",
-      "check": [
-        "live check"
-      ],
-      "at": [
-        "engine/src/helper/boundary/relay.zig::an open computer records the address it dials as a fact, apart from the name claimed",
-        "engine/src/helper/adapters/decoders_adapter.zig::each format's request is routed, read and written as lines, the account apart from the facts",
-        "engine/src/helper/adapters/decoders_adapter.zig::a reply is read as JSON, as events and as WebSocket messages"
-      ]
-    }
-  ]
+  "adds": [
+    "record-shows-what-was-sent"
+  ],
+  "verdict": "take"
 }
