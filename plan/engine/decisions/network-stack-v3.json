@@ -4,19 +4,8 @@
   "replaces": [
     "network-stack-v2"
   ],
-  "sets": [
-    {
-      "in": "engine/properties",
-      "id": "nothing-inside-reaches-the-stack",
-      "says": "Nothing inside a computer reaches a control API of the network stack, or any gateway port Ravine did not open for it (only DNS on port 53 when enabled).",
-      "kind": "safety",
-      "check": [
-        "hostile test"
-      ],
-      "at": [
-        "engine/src/helper/daemon/gvproxy.zig::hostile: nothing inside reaches a control API or an unopened gateway port under any policy",
-        "vm/gvproxy/verify-patches.sh"
-      ]
-    }
-  ]
+  "adds": [
+    "nothing-inside-reaches-the-stack"
+  ],
+  "verdict": "take"
 }
