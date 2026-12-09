@@ -10,21 +10,36 @@ struct ReadTrafficSwitch: View {
     var closed = false
     let action: @MainActor () -> Void
 
-    @State private var hovering = false
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.palette) private var palette
-
     /// Whether the switch shows reading on: never on a closed computer.
     var shownOn: Bool { isOn && !closed }
 
     var body: some View {
+        BoundarySwitch(
+            isOn: shownOn, help: closed ? DesignCopy.Hosts.readClosed : DesignCopy.Hosts.readColumn,
+            label: "\(DesignCopy.Hosts.readToggle) \(host)", action: action)
+    }
+}
+
+/// A 26×16pt switch matching `.tg` in the HTML workbench: Clay with its knob at the end when
+/// on, a machined recess when off.
+struct BoundarySwitch: View {
+    let isOn: Bool
+    let help: String
+    let label: String
+    let action: @MainActor () -> Void
+
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.palette) private var palette
+
+    var body: some View {
         Button(action: action) {
-            ZStack(alignment: shownOn ? .trailing : .leading) {
+            ZStack(alignment: isOn ? .trailing : .leading) {
                 Capsule()
-                    .fill(shownOn ? palette.clay : .clear)
-                    .background { if !shownOn { Color.clear.machinedRecess(radius: 8) } }
+                    .fill(isOn ? palette.clay : .clear)
+                    .background { if !isOn { Color.clear.machinedRecess(radius: 8) } }
                 Circle()
-                    .fill(shownOn ? palette.invInk : (hovering && isEnabled ? palette.e4 : palette.e3))
+                    .fill(isOn ? palette.invInk : (hovering && isEnabled ? palette.e4 : palette.e3))
                     .frame(width: 12, height: 12)
                     .padding(2)
             }
@@ -33,12 +48,12 @@ struct ReadTrafficSwitch: View {
         }
         .buttonStyle(.plain)
         .opacity(isEnabled ? 1 : Metrics.disabledOpacity)
-        .help(closed ? DesignCopy.Hosts.readClosed : DesignCopy.Hosts.readColumn)
-        .accessibilityLabel("\(DesignCopy.Hosts.readToggle) \(host)")
-        .accessibilityValue(shownOn ? "on" : "off")
+        .help(help)
+        .accessibilityLabel(label)
+        .accessibilityValue(isOn ? "on" : "off")
         .accessibilityAddTraits(.isToggle)
         .onHover { hovering = $0 }
-        .ravineAnimation(Motion.select, value: shownOn)
+        .ravineAnimation(Motion.select, value: isOn)
     }
 }
 

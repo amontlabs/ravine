@@ -38,7 +38,7 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
     /// Records keep their own version, 1, whatever the protocol's (`old-records-stay-readable`).
     @Test func recordsKeepTheirOwnVersion() {
         #expect(RecordLine.formatVersion == 1)
-        #expect(RavineJSON.version == 4)
+        #expect(RavineJSON.version == 5)
     }
 
     @Test func theFrozenFirstVersionStillReads() throws {
@@ -137,7 +137,7 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
             #expect(throws: RavineError.self, "\(parent)") { try line.engineEvent() }
         }
         let live = #"{"seq":3,"ends_input":true,"event":{"kind":"computer_added","data":{"computer":4,"name":"old","state":"setting_up","network_mode":"open","parent_checkpoint":11,"op":null}}}"#
-        #expect(throws: RavineError.self) { try FollowResult.decodeEvents(Data(#"{"v":4,"events":[\#(live)]}"#.utf8)) }
+        #expect(throws: RavineError.self) { try FollowResult.decodeEvents(Data(#"{"v":5,"events":[\#(live)]}"#.utf8)) }
     }
 
     @Test func onlyAnEventsOwnKindFieldIsRenamedBack() throws {
@@ -261,12 +261,12 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
             }
         }
         do {
-            _ = try RavineJSON.decode(SecretAcceptedDetails.self, from: Data(#"{"v":4,"\#(secretish)":{"x":[1,"#.utf8))
+            _ = try RavineJSON.decode(SecretAcceptedDetails.self, from: Data(#"{"v":5,"\#(secretish)":{"x":[1,"#.utf8))
         } catch {
             #expect(!"\(error)".contains(secretish))
         }
         do {
-            _ = try ExportOutput.decode(Data(#"{"v":4,"kind":"\#(secretish)","data":"p"}"#.utf8), wroteToPath: true)
+            _ = try ExportOutput.decode(Data(#"{"v":5,"kind":"\#(secretish)","data":"p"}"#.utf8), wroteToPath: true)
         } catch {
             #expect(!"\(error)".contains(secretish))
         }

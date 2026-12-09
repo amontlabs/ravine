@@ -1029,46 +1029,64 @@ private struct HealthStripRow<Leading: View, Message: View, Trailing: View>: Vie
 
 // MARK: - Waiting asks strip
 
-/// Browser sign-in link requests waiting for the owner, global on Overview and scoped to the
-/// active computer in Workspace. Capped at 3 visible rows with an expand row for the rest.
+/// What waits for the owner: requests a limited computer held for an answer, then browser
+/// sign-in links. Global on Overview and scoped to the active computer in Workspace. Capped at
+/// 3 visible rows with an expand row for the rest.
 private struct ShellWaitingAsksStrip: View {
     let store: RavineStore
     let narrow: Bool
 
     @State private var showAll = false
     @State private var expandedIds: Set<UInt64> = []
-    @State private var lastLinks: [LinkRow] = []
+    @State private var lastItems: [WaitingItem] = []
     @Environment(\.palette) private var palette
 
     private static let maxCollapsed = 3
 
-    private var visibleLinks: [LinkRow] {
-        guard let p = store.projection, !p.computers.isEmpty else { return [] }
-        if let activeId = store.activeComputerId {
-            return p.links.filter { $0.computer == activeId }
+    /// One row of the strip: a line of a computer's ask, or a sign-in link.
+    enum WaitingItem: Hashable, Identifiable {
+        case held(AskLineRow)
+        case link(LinkRow)
+
+        var id: String {
+            switch self {
+            case .held(let row): "ask:\(row.computer):\(row.line)"
+            case .link(let row): "link:\(row.id)"
+            }
         }
-        return p.links
+    }
+
+    private var visibleItems: [WaitingItem] {
+        guard let p = store.projection, !p.computers.isEmpty else { return [] }
+        let scoped = { (computer: UInt64) in store.activeComputerId.map { $0 == computer } ?? true }
+        let held = p.askLines.filter { scoped($0.computer) && $0.status != .done }
+        return held.map(WaitingItem.held) + p.links.filter { scoped($0.computer) }.map(WaitingItem.link)
     }
 
     var body: some View {
-        let current = visibleLinks
-        let rendered = current.isEmpty ? lastLinks : current
+        let current = visibleItems
+        let rendered = current.isEmpty ? lastItems : current
         let shown = showAll ? rendered : Array(rendered.prefix(Self.maxCollapsed))
         let remaining = max(0, rendered.count - shown.count)
 
         CollapsibleStrip(isOpen: !current.isEmpty) {
             VStack(spacing: 0) {
-                ForEach(shown, id: \.id) { link in
-                    WaitingAskRow(
-                        store: store,
-                        link: link,
-                        narrow: narrow,
-                        expanded: expandedIds.contains(link.id)
-                    ) {
-                        if expandedIds.contains(link.id) {
-                            expandedIds.remove(link.id)
-                        } else {
-                            expandedIds.insert(link.id)
+                ForEach(shown) { item in
+                    switch item {
+                    case .held(let row):
+                        HeldRequestRow(store: store, row: row, narrow: narrow)
+                    case .link(let link):
+                        WaitingAskRow(
+                            store: store,
+                            link: link,
+                            narrow: narrow,
+                            expanded: expandedIds.contains(link.id)
+                        ) {
+                            if expandedIds.contains(link.id) {
+                                expandedIds.remove(link.id)
+                            } else {
+                                expandedIds.insert(link.id)
+                            }
                         }
                     }
                 }
@@ -1082,12 +1100,159 @@ private struct ShellWaitingAsksStrip: View {
         }
         .onChange(of: current, initial: true) { _, next in
             if !next.isEmpty {
-                lastLinks = next
+                lastItems = next
             } else {
                 showAll = false
             }
         }
     }
+}
+
+/// A request a limited computer held for your answer: its host, what was held, how many copies
+/// a burst grouped on its line, where it stands, and the four answers. An answer is given on the
+/// ask as it is shown: one the computer's ask moved past since is refused, and the row says so.
+private struct HeldRequestRow: View {
+    let store: RavineStore
+    let row: AskLineRow
+    let narrow: Bool
+
+    @State private var hovering = false
+    @Environment(\.palette) private var palette
+
+    private var computer: ComputerRow? { store.projection?.computer(row.computer) }
+
+    private var status: String {
+        switch row.status {
+        case .held, .done: DesignCopy.Asks.held
+        case .notAnswered: DesignCopy.Asks.notAnswered
+        case .answered: DesignCopy.Asks.answered
+        }
+    }
+
+    var body: some View {
+        let live = store.connectionState.isLive
+        let key = ActionKey.askLine(computer: row.computer, line: row.line)
+        let underWay = store.actions[key]
+        let problem = Self.problem(store, key)
+        let name = computer?.name ?? "Computer #\(row.computer)"
+        let history = store.projection?.history
+
+        HStack(alignment: .center, spacing: 12) {
+            Text(verbatim: name)
+                .font(.ravine(.body, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(width: 104, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 8) {
+                    Text(verbatim: row.host)
+                        .font(RavineFonts.font(size: 13.5, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Group {
+                        if row.port != 0 {
+                            Text(verbatim: "\(DesignCopy.Asks.connection) :\(row.port)")
+                                .foregroundStyle(palette.ink3)
+                        } else {
+                            Text(verbatim: "\(row.method) \(row.path)")
+                                .foregroundStyle(palette.ink2)
+                        }
+                    }
+                    .font(RavineFonts.monoFont(size: 12))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    if row.copies > 1 {
+                        Text(verbatim: "×\(row.copies)")
+                            .font(RavineFonts.monoFont(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.amberText)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
+                                    .strokeBorder(palette.amberText, lineWidth: 1)
+                            }
+                            .help("\(row.copies) copies of the same request")
+                            .accessibilityLabel("\(row.copies) copies")
+                    }
+                }
+                Text(status)
+                    .font(RavineFonts.font(size: 11.5))
+                    .foregroundStyle(palette.ink3)
+                    .lineLimit(2)
+                if let problem {
+                    Text(problem)
+                        .font(RavineFonts.font(size: 11.5))
+                        .foregroundStyle(palette.carmine)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(minWidth: 60, maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 6) {
+                if let underWay {
+                    HStack(spacing: 8) {
+                        BusySpinner(size: 11, color: palette.ink2)
+                        Text(underWay.kind.progressText)
+                            .font(RavineFonts.font(size: 12.5, weight: .medium))
+                            .foregroundStyle(palette.ink2)
+                            .lineLimit(1)
+                    }
+                    .frame(height: 26)
+                } else {
+                    ForEach(Self.answers, id: \.action) { answer in
+                        Button(answer.action.title) {
+                            store.submit(
+                                .answerAsk(
+                                    computer: row.computer, fingerprint: row.fingerprint, line: row.line,
+                                    action: answer.action, revision: computer?.askRevision ?? row.revision),
+                                history: history)
+                        }
+                        .buttonStyle(TitlebarMachinedButtonStyle())
+                        .disabled(!live || !row.awaitsAnswer)
+                        .help(answer.why)
+                        .accessibilityIdentifier("ask.\(row.line).\(answer.action.rawValue)")
+                    }
+                }
+            }
+            .fixedSize()
+        }
+        .padding(.vertical, 7)
+        .padding(.leading, 14)
+        .padding(.trailing, 10)
+        .background(hovering ? palette.e2.opacity(0.6) : palette.e1)
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(palette.amber)
+                .frame(width: 2)
+                .allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
+        .onHover { hovering = $0 }
+        .ravineAnimation(Motion.hover, value: hovering)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(DesignCopy.Asks.title): \(row.host) from \(name)")
+    }
+
+    /// Why the last answer on this line was not taken. The engine refuses with `expired` an
+    /// answer given on an ask that changed since it was shown, and says so in the ask's words.
+    @MainActor
+    static func problem(_ store: RavineStore, _ key: ActionKey) -> String? {
+        guard store.actions[key] == nil, let end = store.actions.lastEnd(key)?.end else { return nil }
+        if case .refused(let error) = end, error.code == .expired { return DesignCopy.Asks.expired }
+        return end.text
+    }
+
+    /// The answers in the order the row offers them, the narrowest first.
+    private static let answers: [(action: AskAction, why: String)] = [
+        (.deny, DesignCopy.Asks.denyWhy),
+        (.alwaysDeny, DesignCopy.Asks.alwaysDenyWhy),
+        (.allowAndAdd, DesignCopy.Asks.allowAndAddWhy),
+        (.allowOnce, DesignCopy.Asks.allowOnceWhy),
+    ]
 }
 
 private struct WaitingAskRow: View {

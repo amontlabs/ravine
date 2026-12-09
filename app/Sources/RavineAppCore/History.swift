@@ -325,8 +325,29 @@ public enum HistoryBuilder {
             case .portClosed(let p, let computer):
                 guard let port = portComputers[p] else { return make(.boundary, computer, "Closed a port of \(name(computer))") }
                 return make(.boundary, port.computer, "Closed port \(port.guestPort) of \(name(port.computer))")
+            case .ruleAdded(let row):
+                let r = row.rule
+                let what = [r.method, r.path].filter { !$0.isEmpty }.joined(separator: " ")
+                let named = what.isEmpty ? r.host : "\(what) on \(r.host)"
+                return make(.boundary, row.computer, "Added a rule that \(r.action.verb) \(named) on \(name(row.computer))")
+            case .ruleRemoved(let c, let id):
+                return make(.boundary, c, "Removed rule \(id) of \(name(c))")
+            case .askUnlisted(let c, let on):
+                return make(.boundary, c, on ? "Turned asking on unlisted hosts on for \(name(c))" : "Turned asking on unlisted hosts off for \(name(c))")
+            case .askLine(let row):
+                // A line is told once when it is first held and once when it is answered; the
+                // copies a burst adds and the steps between are not.
+                switch row.status {
+                case .held where row.copies == 1:
+                    return make(.boundary, row.computer, "Held a request to \(row.host) on \(name(row.computer)) for your answer")
+                case .answered:
+                    guard let answer = row.answer else { return nil }
+                    return make(.boundary, row.computer, "\(answer.title) for \(row.host) on \(name(row.computer))")
+                case .held, .notAnswered, .done:
+                    return nil
+                }
             case .sessionRegistered, .sessionEvicted, .callRefused, .secretHost, .linkRequested, .portState,
-                 .operationStarted, .operationFinished, .computerEpochs:
+                 .operationStarted, .operationFinished, .computerEpochs, .askLineClosed:
                 return nil
             }
         }

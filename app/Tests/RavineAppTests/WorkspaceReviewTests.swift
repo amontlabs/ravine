@@ -79,7 +79,7 @@ import Testing
             ]),
         ]
         let computer = Wire.decode(ComputerRow.self, [
-            "id": 1, "name": "main", "state": "running", "network_mode": "limited", "last_checkpoint": 1, "hosts": [], "read_hosts": [],
+            "id": 1, "name": "main", "state": "running", "network_mode": "limited", "last_checkpoint": 1, "hosts": [], "read_hosts": [], "ask_unlisted": false, "ask_revision": 0,
         ])
         let ancestry = CheckpointSpineView.ancestry(computer: computer, checkpoints: checkpoints)
         #expect(SpineReadout.liveSince(scope: .live, ancestry: ancestry) == 1)

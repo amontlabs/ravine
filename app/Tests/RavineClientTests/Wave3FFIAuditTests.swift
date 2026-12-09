@@ -7,7 +7,7 @@ import Testing
 
 /// The protocol version the engine and this library speak (`RAVINE_PROTOCOL_VERSION`): a
 /// hostile engine answers in it, so that what it gets wrong is not its version.
-private let protocolVersion: UInt16 = 4
+private let protocolVersion: UInt16 = 5
 
 // ---------------------------------------------------------------------------------------------
 // A hostile engine: a Unix socket of this process that speaks protocol 2's framing and answers

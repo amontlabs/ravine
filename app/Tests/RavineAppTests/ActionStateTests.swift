@@ -18,6 +18,8 @@ import Testing
         .deleteSecret(secret: 2), .createCheckpoint(computer: 1), .restoreCheckpoint(computer: 1, checkpoint: 3),
         .fork(computer: 1, checkpoint: 3, name: "dev"), .approveLink(link: 4), .denyLink(link: 4),
         .openPort(computer: 1, guestPort: 3000, kind: .forward), .closePort(port: 5),
+        .setAskUnlisted(computer: 1, on: true),
+        .answerAsk(computer: 1, fingerprint: String(repeating: "ab", count: 32), line: 6, action: .allowOnce, revision: 7),
     ]
 
     @Test func everyKindHasOneActionAndItsKey() {
@@ -35,7 +37,10 @@ import Testing
         #expect(keys[.link(4)] == [.approveLink, .denyLink])
         #expect(keys[.newPort(computer: 1, guestPort: 3000)] == [.openPort])
         #expect(keys[.port(5)] == [.closePort])
-        #expect(keys.count == 10)
+        #expect(keys[.askUnlisted(computer: 1)] == [.setAskUnlisted])
+        // One answer at a time per line of an ask; another line is another key.
+        #expect(keys[.askLine(computer: 1, line: 6)] == [.answerAsk])
+        #expect(keys.count == 12)
         // Each key is of what it names: another computer, host or name is another key.
         #expect(UserAction.start(computer: 1).key != UserAction.start(computer: 2).key)
         #expect(UserAction.allowHost(computer: 1, host: "a.example").key != UserAction.allowHost(computer: 1, host: "b.example").key)

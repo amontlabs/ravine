@@ -94,6 +94,8 @@ public enum OperationKind: String, Codable, Sendable, CaseIterable {
     case openLink = "open_link"
     case openPort = "open_port"
     case closePort = "close_port"
+    case changeRules = "change_rules"
+    case answerAsk = "answer_ask"
 }
 
 /// How an operation ended: `{"kind":"done"}`, or `{"kind":"failed","data":"<code>"}`.
@@ -137,10 +139,16 @@ public struct ComputerRow: Hashable, Sendable, Decodable {
     /// The hosts whose encrypted traffic the boundary ends and reads, in every mode. Reading is
     /// apart from allowing: in limited mode a read host is reached only if it is in `hosts` too.
     public let readHosts: [String]
+    /// Whether, in limited mode, a request to a host it does not list is held for your answer
+    /// rather than refused at once (`limited-ask-unlisted-hosts`).
+    public let askUnlisted: Bool
+    /// The number of its open ask as it is now: each line raised or changed takes the next, and
+    /// an answer is given on the number it was read at.
+    public let askRevision: UInt64
 }
 
 extension ComputerRow {
-    private enum Keys: String, CodingKey { case id, name, state, networkMode, lastCheckpoint, op, hosts, readHosts }
+    private enum Keys: String, CodingKey { case id, name, state, networkMode, lastCheckpoint, op, hosts, readHosts, askUnlisted, askRevision }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -155,6 +163,8 @@ extension ComputerRow {
         op = try c.decodeIfPresent(UInt64.self, forKey: .op)
         hosts = try c.decode([String].self, forKey: .hosts)
         readHosts = try c.decode([String].self, forKey: .readHosts)
+        askUnlisted = try c.decode(Bool.self, forKey: .askUnlisted)
+        askRevision = try c.decode(UInt64.self, forKey: .askRevision)
     }
 }
 
@@ -233,8 +243,130 @@ public struct RavineProjection: Hashable, Sendable, Decodable {
     public let links: [LinkRow]
     public let ports: [PortRow]
     public let operations: [OperationRow]
+    /// Every computer's rules, in the order each was added.
+    public let rules: [RuleRow]
+    /// The open lines of every computer's ask, oldest first.
+    public let askLines: [AskLineRow]
 
     public var historyId: HistoryId? { HistoryId(hex: history) }
+
+    /// The open lines of `computer`'s ask, oldest first.
+    public func askLines(of computer: UInt64) -> [AskLineRow] {
+        askLines.filter { $0.computer == computer }
+    }
+
+    /// The rules of `computer`, in the order each was added.
+    public func rules(of computer: UInt64) -> [Rule] {
+        rules.filter { $0.computer == computer }.map(\.rule)
+    }
+}
+
+/// What a rule does with what it names (`allow-hold-or-deny`).
+public enum RuleAction: String, Codable, Sendable, CaseIterable {
+    case allow
+    case hold
+    case deny
+
+    var rawCode: Int32 {
+        switch self {
+        case .allow: 1
+        case .hold: 2
+        case .deny: 3
+        }
+    }
+}
+
+/// A rule of a computer: what it does, the host it names, and, when set, the method and the
+/// start of the path it names on that host. `reason` is the plain words a refusal by it says.
+public struct Rule: Hashable, Sendable, Decodable {
+    public let id: String
+    public let action: RuleAction
+    public let host: String
+    public let method: String
+    public let path: String
+    public let reason: String
+
+    public init(id: String, action: RuleAction, host: String, method: String = "", path: String = "", reason: String = "") {
+        self.id = id
+        self.action = action
+        self.host = host
+        self.method = method
+        self.path = path
+        self.reason = reason
+    }
+}
+
+public struct RuleRow: Hashable, Sendable, Decodable {
+    public let computer: UInt64
+    public let rule: Rule
+}
+
+/// Your answer to one line of an ask. Allow once lets that one request pass; Allow & add also
+/// adds a rule that allows its host; Deny refuses it; Always deny also adds a rule that denies
+/// its host.
+public enum AskAction: String, Codable, Sendable, CaseIterable {
+    case allowOnce = "allow_once"
+    case allowAndAdd = "allow_and_add"
+    case deny
+    case alwaysDeny = "always_deny"
+
+    var rawCode: Int32 {
+        switch self {
+        case .allowOnce: 1
+        case .allowAndAdd: 2
+        case .deny: 3
+        case .alwaysDeny: 4
+        }
+    }
+}
+
+/// Where a line of an ask is. `held`: a request waits for your answer. `notAnswered`: it ended
+/// unanswered; the line stays open, so the same request sent again passes once you allow it.
+/// `answered`: your answer is on its way, or waits for a copy of the request. `done`: its yes was
+/// spent, or it was refused.
+public enum AskLineStatus: String, Codable, Sendable, CaseIterable {
+    case held
+    case notAnswered = "not_answered"
+    case answered
+    case done
+}
+
+/// One line of a computer's open ask: one request or connection held, by its fingerprint. A
+/// burst of copies of the same request is one line, counted in `copies`.
+public struct AskLineRow: Hashable, Sendable, Decodable {
+    public let computer: UInt64
+    /// 64 lowercase hex digits.
+    public let fingerprint: String
+    public let line: UInt32
+    public let host: String
+    /// The port of a connection held whole; 0 for a request Ravine read.
+    public let port: UInt16
+    public let method: String
+    public let path: String
+    /// The SHA-256 of a read request's body, 64 hex digits: a yes lets that body alone pass.
+    public let bodySha256: String?
+    public let ruleVersion: UInt64
+    public let status: AskLineStatus
+    public let answer: AskAction?
+    public let copies: UInt16
+    public let revision: UInt64
+
+    /// Whether you may answer it now: it waits for you, or ended unanswered and waits for the
+    /// same request sent again.
+    public var awaitsAnswer: Bool {
+        switch status {
+        case .held, .notAnswered: true
+        case .answered, .done: false
+        }
+    }
+}
+
+/// A line of an ask, by its computer, fingerprint and number, with the ask revision it closed at.
+public struct AskLineRef: Hashable, Sendable, Decodable {
+    public let computer: UInt64
+    public let fingerprint: String
+    public let line: UInt32
+    public let revision: UInt64
 }
 
 // ---------------------------------------------------------------------------------------------

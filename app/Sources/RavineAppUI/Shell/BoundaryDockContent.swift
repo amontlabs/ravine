@@ -55,6 +55,9 @@ struct BoundaryDockContent: View {
                             WorkspaceNotice(symbol: "hourglass", text: store.computerBusyTitle(row), tone: .attention)
                         }
                         BoundaryModeSection(store: store, computer: row, ghosts: ghosts, held: held)
+                        if row.networkMode == .limited {
+                            BoundaryAskUnlistedSection(store: store, computer: row)
+                        }
                         BoundaryHostsSection(
                             store: store, computer: row, ghosts: ghosts, highlightedHost: highlightedHost)
                         BoundarySeenSection(
@@ -362,6 +365,51 @@ private struct BoundaryModeSection: View {
             .disabled(!store.connectionState.isLive || held)
             .help(computer.networkMode.summary)
             .accessibilityLabel("Network mode")
+            if let problem = store.lastProblem(key) {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
+            }
+        }
+    }
+}
+
+/// Whether the limited computer holds a request to a host off its list for your answer rather
+/// than refusing it at once. Shown only in limited mode: open reaches every host and closed none.
+private struct BoundaryAskUnlistedSection: View {
+    let store: RavineStore
+    let computer: ComputerRow
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let key = ActionKey.askUnlisted(computer: computer.id)
+        let underWay = store.actions[key]
+        let history = store.projection?.history
+        VStack(alignment: .leading, spacing: 4) {
+            BoundaryRow(twoLine: true) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(DesignCopy.Asks.toggle)
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink)
+                    Text(DesignCopy.Asks.toggleWhy)
+                        .font(RavineFonts.font(size: 11.5))
+                        .foregroundStyle(palette.ink3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } trailing: {
+                if let underWay {
+                    BusySpinner(size: 11, color: palette.ink3)
+                        .frame(width: 26, height: 16)
+                        .help(underWay.kind.progressText)
+                } else {
+                    BoundarySwitch(
+                        isOn: computer.askUnlisted, help: DesignCopy.Asks.toggleLimitedOnly, label: DesignCopy.Asks.toggle
+                    ) {
+                        store.submit(.setAskUnlisted(computer: computer.id, on: !computer.askUnlisted), history: history)
+                    }
+                    .disabled(!store.connectionState.isLive)
+                    .accessibilityIdentifier("boundary.askUnlisted")
+                }
+            }
             if let problem = store.lastProblem(key) {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
             }

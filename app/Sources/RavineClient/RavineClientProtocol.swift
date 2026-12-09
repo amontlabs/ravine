@@ -36,6 +36,12 @@ public protocol RavineClientProtocol: Sendable {
     func networkReadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult
     func networkUnreadHost(computer: UInt64, host: String) throws(RavineError) -> RavineAcceptedResult
     func networkListHosts(computer: UInt64) throws(RavineError) -> HostLists
+    func networkAddRule(computer: UInt64, rule: Rule) throws(RavineError) -> RavineAcceptedResult
+    func networkRemoveRule(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult
+    func networkAskUnlisted(computer: UInt64, on: Bool) throws(RavineError) -> RavineAcceptedResult
+    /// Your answer to line `line` of the ask line for `fingerprint`, on the ask as it was at
+    /// `revision`: refused with `expired` when the ask changed since.
+    func networkAnswerAsk(computer: UInt64, fingerprint: String, line: UInt32, action: AskAction, revision: UInt64) throws(RavineError) -> RavineAcceptedResult
 
     // secrets
     /// `value` is wiped before this returns, whatever the outcome.

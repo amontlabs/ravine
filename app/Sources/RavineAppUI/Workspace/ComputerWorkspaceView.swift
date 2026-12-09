@@ -2125,6 +2125,8 @@ extension OperationKind {
         case .openLink: "Opening link"
         case .openPort: "Opening port"
         case .closePort: "Closing port"
+        case .changeRules: "Changing rules"
+        case .answerAsk: DesignCopy.Progress.answerAsk
         }
     }
 }
