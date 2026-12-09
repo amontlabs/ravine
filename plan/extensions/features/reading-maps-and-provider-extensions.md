@@ -65,3 +65,23 @@ An agent's part, 9 December 2026. Two capabilities belong on top of the shipped 
 ## Local Model preset and host-service reading maps (9 December 2026)
 
 An agent's part, 9 December 2026. The shipped **Local Model** declarative preset runs with zero VMs (`declarative-extensions-need-no-computer`) on top of `host-service-channel` and this reading-map engine. It combines default local-server ports, NDJSON and OpenAI-compatible reading maps, inference route allowlists (`/api/chat`, `/v1/chat/completions`, `GET /api/tags`), and explicit model-name allowlists, denying over-limit, admin (`/api/pull`, `/api/delete`, `/api/create`) or cloud-relay (`*-cloud`) requests rather than rewriting JSON request bodies (`no-silent-change-to-traffic`).
+
+## Protocol model
+
+An agent's part, 9 December 2026. None of the four binary triggers in `guides/engineering.md`
+applies to a new TLA+ trial:
+
+1. **Cross-process or cross-machine protocol:** Compiled reading maps are immutable data loaded
+   with the boundary policy over the existing monotonic `policy_epoch` / lease / confirmation
+   protocol already verified in `RavineBoundary` and `HoldsAndUnlistedHosts`. Panel projections are
+   pure stateless folds in `ravine-engine` over the existing append-only record stream served over
+   the existing authenticated engine API.
+2. **Multi-step crash recovery or reconciliation:** None added; extension manifests and files on
+   disk use single-step atomic `renamePreserve` + `fsync` (`engine/src/extensions/registry.zig`),
+   and enabling/disabling an extension applies through a single monotonic policy epoch.
+3. **Racing external actors on shared state:** None added; reading maps execute per connection in
+   bounded zero-allocation helper memory strictly on pre-swap request bytes and post-redaction reply
+   bytes, and panel folds read immutable record lines.
+4. **Non-trivial temporal liveness:** None added; every reading map is statically verified
+   loop-free with bounded per-event work and step counts, and every panel fold is strictly bounded
+   in groups, rows, and steps.
