@@ -440,6 +440,9 @@ private struct BoundaryHostsSection: View {
     @State private var draft: HostPresetDraft?
     /// The steps the preset's form sent, one after the other.
     @State private var draftSent: SequenceID?
+    /// The sign-in host whose `Read traffic` switch was turned on, waiting for the warning to be
+    /// confirmed before reading is sent (`google-sign-in-unread`).
+    @State private var confirmingRead: String?
     @Environment(\.palette) private var palette
 
     var body: some View {
@@ -509,11 +512,17 @@ private struct BoundaryHostsSection: View {
                                     .frame(width: 26, height: 16)
                                     .help(underWay.kind.progressText)
                             } else {
-                                ReadTrafficSwitch(isOn: isRead, host: host, closed: closed) {
-                                    let action: UserAction = isRead
-                                        ? .unreadHost(computer: computer.id, host: host)
-                                        : .readHost(computer: computer.id, host: host)
-                                    store.submit(action, history: history)
+                                ReadTrafficSwitch(isOn: isRead || confirmingRead == host, host: host, closed: closed) {
+                                    if isRead {
+                                        store.submit(.unreadHost(computer: computer.id, host: host), history: history)
+                                    } else if confirmingRead == host {
+                                        confirmingRead = nil
+                                    } else if SubscriptionSignIn.warnsBeforeReading(host, read: true) {
+                                        // A subscription's sign-in: warned of, and read only once confirmed.
+                                        confirmingRead = host
+                                    } else {
+                                        store.submit(.readHost(computer: computer.id, host: host), history: history)
+                                    }
                                 }
                                 .disabled(!live || underWay != nil || closed)
                             }
@@ -531,6 +540,16 @@ private struct BoundaryHostsSection: View {
                         }
                     }
                     .id("host:\(bare)")
+                    if confirmingRead == host, !isRead {
+                        SignInReadWarning(
+                            cancelTitle: DesignCopy.Presets.keepUnread, onCancel: { confirmingRead = nil },
+                            onConfirm: {
+                                confirmingRead = nil
+                                store.submit(.readHost(computer: computer.id, host: host), history: history)
+                            })
+                            .disabled(!live)
+                            .padding(.top, 4)
+                    }
                     if let problem = store.lastProblem(key) {
                         WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
                             .padding(.top, 4)
@@ -565,7 +584,15 @@ private struct BoundaryHostsSection: View {
                 ) {
                     add(history: history, read: addsRead)
                 }
-                .disabled(trimmed.isEmpty || !live)
+                .disabled(trimmed.isEmpty || !live || addWarns)
+            }
+            // A subscription's sign-in typed where adding reads it: warned of before anything is
+            // sent, with the choice to add it unread or read it anyway.
+            if addWarns {
+                SignInReadWarning(
+                    cancelTitle: DesignCopy.Presets.addUnread, onCancel: { add(history: history, read: false, confirmed: true) },
+                    onConfirm: { add(history: history, read: true, confirmed: true) })
+                    .disabled(!live || busy)
             }
             if let text = sent?.text {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
@@ -575,7 +602,7 @@ private struct BoundaryHostsSection: View {
                     draft: Binding(get: { draft }, set: { self.draft = $0 }), computer: computer, live: live,
                     onClear: { self.draft = nil },
                     onAdd: {
-                        let steps = draft.steps(computer: computer.id, networkMode: computer.networkMode)
+                        let steps = draft.steps(computer: computer)
                         guard !steps.isEmpty else { return }
                         draftSent = store.submitInOrder(steps, history: history)
                         self.draft = nil
@@ -585,8 +612,8 @@ private struct BoundaryHostsSection: View {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
             }
         }
-        // The preset's form belongs to the computer it was filled for.
-        .onChange(of: computer.id) { draft = nil; draftSent = nil }
+        // The preset's form, and a warning waiting, belong to the computer they were for.
+        .onChange(of: computer.id) { draft = nil; draftSent = nil; confirmingRead = nil }
         // The field is cleared once the host is on the list, and only if it still holds that
         // host; on a refusal it keeps the text.
         .onChange(of: sent?.isDone == true) { _, done in
@@ -601,6 +628,11 @@ private struct BoundaryHostsSection: View {
 
     private var trimmed: String { newHost.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    /// The host typed carries a subscription's sign-in and adding it would read it.
+    private var addWarns: Bool {
+        SubscriptionSignIn.warnsBeforeReading(trimmed, read: computer.networkMode == .open)
+    }
+
     /// Why the steps the preset's form sent stopped, if they did.
     private var draftProblem: String? {
         draftSent.flatMap { store.text(of: store.sequences[$0]) }
@@ -611,8 +643,10 @@ private struct BoundaryHostsSection: View {
         store.sent(mine)?.isBusy == true || store.actions[.host(computer: computer.id, host: trimmed)] != nil
     }
 
-    private func add(history: String?, read: Bool) {
+    /// Adds the host typed. Reading a subscription's sign-in waits for the warning's choice.
+    private func add(history: String?, read: Bool, confirmed: Bool = false) {
         guard !busy, !trimmed.isEmpty else { return }
+        if !confirmed, SubscriptionSignIn.warnsBeforeReading(trimmed, read: read) { return }
         let action: UserAction = read
             ? .readHost(computer: computer.id, host: trimmed)
             : .allowHost(computer: computer.id, host: trimmed)
@@ -1004,7 +1038,7 @@ private struct HostPresetDraftView: View {
 
     var body: some View {
         let closed = computer.networkMode == .closed
-        let steps = draft.steps(computer: computer.id, networkMode: computer.networkMode)
+        let steps = draft.steps(computer: computer)
         VStack(alignment: .leading, spacing: 6) {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(draft.rows) { row in
@@ -1016,7 +1050,7 @@ private struct HostPresetDraftView: View {
                             .truncationMode(.middle)
                     } trailing: {
                         HStack(spacing: 8) {
-                            if row.alreadyAllowed {
+                            if HostPresetDraft.allowed(row.host, on: computer) {
                                 Text(DesignCopy.Presets.listed)
                                     .font(RavineFonts.monoFont(size: 11))
                                     .foregroundStyle(palette.ink3)
@@ -1054,6 +1088,25 @@ private struct HostPresetDraftView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(DesignCopy.Presets.pick): \(draft.presetName)")
+    }
+}
+
+/// The warning before reading a subscription's sign-in (`google-sign-in-unread`), with the way out
+/// and the way to read it anyway. Nothing is sent until one is pressed.
+private struct SignInReadWarning: View {
+    let cancelTitle: String
+    let onCancel: @MainActor () -> Void
+    let onConfirm: @MainActor () -> Void
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 6) {
+            WorkspaceNotice(symbol: "exclamationmark.triangle", text: DesignCopy.Presets.signInWarning, tone: .attention)
+            HStack(spacing: 6) {
+                ActionButton(title: cancelTitle, role: .secondary, size: .compact, action: onCancel)
+                ActionButton(title: DesignCopy.Presets.readAnyway, role: .secondary, size: .compact, action: onConfirm)
+            }
+        }
+        .accessibilityElement(children: .contain)
     }
 }
 

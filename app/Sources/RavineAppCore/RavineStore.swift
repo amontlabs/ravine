@@ -203,6 +203,9 @@ public final class RavineStore {
     public private(set) var panelViews: [PanelKey: LoadState<PanelView>] = [:]
     /// The last import of a manifest asked from the app.
     public private(set) var extensionImport: ExtensionImportState = .idle
+    /// The panels a view shows now, with how many views show each: only these are folded again
+    /// as a computer's record grows.
+    @ObservationIgnored private var shownPanels: [PanelKey: Int] = [:]
     /// The name of every computer seen in this history, dropped ones too.
     public private(set) var observedComputerNames: [UInt64: String] = [:]
     /// The name each computer was set up with, as the events History is built from say: a
@@ -1129,7 +1132,13 @@ public final class RavineStore {
         syncBaseImagePolling()
         // A removed extension leaves the list, and its panels with it, whether or not a computer
         // had a row of it to send an event for.
+        // What was read of it goes too: it is never read again (`unknown_extension`), and the same
+        // id imported again never shows the old manifest's grants and files while it is read.
         if ended.kind == .removeExtension, case .done = ended.end {
+            if case .extension(let id) = ended.key {
+                drop(&extensionInspects) { $0.id == id }
+                drop(&panelViews) { $0.extension == id }
+            }
             refresh(.extensions)
             refresh(.trafficPanels)
         }
@@ -1455,6 +1464,46 @@ public final class RavineStore {
             if Self.readLostItsConnection(error) { replaceConnection(c.id, reason: Self.replacementReason(error)) }
         }
         return extensionImport
+    }
+
+    /// Imports the manifest file at `url`, read off the main actor and never past the most the
+    /// engine takes (`ManifestFile`). A file too large is refused as the engine refuses one; a
+    /// file not read says why.
+    @discardableResult
+    public func importExtension(file url: URL) async -> ExtensionImportState {
+        guard extensionImport != .importing else { return extensionImport }
+        switch await ManifestFile.read(url) {
+        case .success(let data):
+            return await importExtension(manifest: data)
+        case .failure(.tooLarge):
+            extensionImport = .refused(ExtensionImportRefusal(code: .manifestRefused, reason: "tooLarge", field: ""))
+        case .failure(.unreadable(let why)):
+            extensionImport = .unreadable(why)
+        }
+        return extensionImport
+    }
+
+    /// The file picker could not hand over the file picked.
+    public func noteImportUnreadable(_ why: String) {
+        if extensionImport != .importing { extensionImport = .unreadable(why) }
+    }
+
+    /// A view shows panel `key` from now on: it is folded again as the record grows.
+    public func panelShown(_ key: PanelKey) {
+        shownPanels[key, default: 0] += 1
+    }
+
+    /// A view stopped showing panel `key`.
+    public func panelHidden(_ key: PanelKey) {
+        guard let n = shownPanels[key] else { return }
+        shownPanels[key] = n > 1 ? n - 1 : nil
+    }
+
+    /// The panels of `computer` listed now are `keys`: what was read of any other is dropped, with
+    /// its read, so a panel no longer listed, or of an extension no longer enabled there, is
+    /// never read again.
+    public func keepPanels(of computer: UInt64, _ keys: Set<PanelKey>) {
+        drop(&panelViews) { $0.computer == computer && !keys.contains($0) }
     }
 
     /// Forgets what the last import said.
@@ -1823,8 +1872,8 @@ public final class RavineStore {
         guard keeps(.records(computer)) else { return }
         lastRecordVersion += 1
         recordVersionByComputer[computer] = lastRecordVersion
-        // A panel is a fold of the record: the panels a view asked for are folded again.
-        for key in panelViews.keys where key.computer == computer { refresh(.panel(key)) }
+        // A panel is a fold of the record: the panels a view shows now are folded again.
+        for key in panelViews.keys where key.computer == computer && shownPanels[key] != nil { refresh(.panel(key)) }
     }
 
     /// A receipt as the app shows it, once read.

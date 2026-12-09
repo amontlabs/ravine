@@ -24,13 +24,15 @@ struct ExtensionPanelsStrip: View {
         let list = store.trafficPanels.value
         let keys = Self.keys(list, projection: store.projection, computer: computerId)
         let titles = Dictionary((list?.panels ?? []).map { ("\($0.extension)/\($0.panel)", $0.title ?? $0.panel) }, uniquingKeysWith: { a, _ in a })
+        let names = Self.names(store.extensionList.value)
         Group {
             if !keys.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         ForEach(keys, id: \.self) { key in
                             ExtensionPanelView(
-                                store: store, key: key, title: titles["\(key.extension)/\(key.panel)"] ?? key.panel)
+                                store: store, key: key, title: titles["\(key.extension)/\(key.panel)"] ?? key.panel,
+                                badge: names[key.extension] ?? key.extension)
                         }
                     }
                     .padding(.leading, 14)
@@ -42,11 +44,22 @@ struct ExtensionPanelsStrip: View {
                 .overlay(alignment: .bottom) { Hairline().allowsHitTesting(false) }
             }
         }
-        // The list read before shows at once; it is read again when the extensions held change.
-        .task(id: store.projection?.extensions(of: computerId)) {
+        // The list read before shows at once; it is read again when the extensions held change,
+        // and on every connection, state read again or history changed.
+        .task(id: WorkspaceReload(id: store.projection?.extensions(of: computerId), store: store)) {
             guard store.connectionState.isLive else { return }
             await store.loadTrafficPanels()
         }
+        // A panel no longer listed, or of an extension no longer enabled here, is let go.
+        .onChange(of: keys, initial: true) { _, keys in
+            guard store.trafficPanels.value != nil else { return }
+            store.keepPanels(of: computerId, Set(keys))
+        }
+    }
+
+    /// Each extension's name as the engine lists it, by id: what a panel's badge says.
+    static func names(_ list: ExtensionList?) -> [String: String] {
+        Dictionary((list?.extensions ?? []).map { ($0.id, $0.name ?? $0.id) }, uniquingKeysWith: { a, _ in a })
     }
 }
 
@@ -56,6 +69,8 @@ struct ExtensionPanelView: View {
     let store: RavineStore
     let key: PanelKey
     let title: String
+    /// The name of the extension that brings it, its id when the list does not name it.
+    let badge: String
 
     @Environment(\.palette) private var palette
 
@@ -67,7 +82,7 @@ struct ExtensionPanelView: View {
                     .font(.ravine(.small, weight: .semibold))
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
-                Text(verbatim: key.extension)
+                Text(verbatim: badge)
                     .font(RavineFonts.monoFont(size: 9.5, weight: .medium))
                     .textCase(.uppercase)
                     .tracking(0.6)
@@ -93,6 +108,11 @@ struct ExtensionPanelView: View {
                 }
             }
             if let view = state?.value {
+                if let error = state?.error {
+                    StaleNotice(text: "\(DesignCopy.Panels.stale) · \(error.userMessage)") {
+                        Task { await store.loadPanel(key) }
+                    }
+                }
                 PanelWidgets(view: view)
             } else if let error = state?.error {
                 Text("\(DesignCopy.Panels.notRead) · \(error.userMessage)")
@@ -113,10 +133,13 @@ struct ExtensionPanelView: View {
                 .accessibilityLabel(DesignCopy.Panels.loading)
             }
         }
-        .task(id: key) {
+        .task(id: WorkspaceReload(id: key, store: store)) {
             guard store.connectionState.isLive else { return }
             await store.loadPanel(key)
         }
+        // Only a panel shown is folded again as the record grows.
+        .onAppear { store.panelShown(key) }
+        .onDisappear { store.panelHidden(key) }
     }
 }
 
@@ -128,7 +151,7 @@ struct PanelWidgets: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        if view.counted == 0 && view.widgets.allSatisfy(Self.isEmpty) {
+        if Self.showsEmpty(view) {
             Text(DesignCopy.Panels.empty)
                 .font(.ravine(.small))
                 .foregroundStyle(palette.ink3)
@@ -137,21 +160,60 @@ struct PanelWidgets: View {
                 ForEach(Array(view.widgets.enumerated()), id: \.offset) { _, widget in
                     switch widget {
                     case .summary(let s): PanelSummaryStrip(widget: s)
-                    case .table(let t): PanelGrid(columns: t.columns, rows: t.rows, hidden: t.truncated ? t.groups - UInt64(t.rows.count) : 0)
-                    case .list(let l): PanelGrid(columns: l.columns, rows: l.rows, hidden: l.truncated ? l.seen - UInt64(l.rows.count) : 0)
+                    case .table(let t):
+                        PanelGrid(
+                            columns: t.columns, rows: t.rows,
+                            more: PanelMore.text(truncated: t.truncated, total: t.groups, shown: t.rows.count, capped: true))
+                    case .list(let l):
+                        PanelGrid(
+                            columns: l.columns, rows: l.rows,
+                            more: PanelMore.text(truncated: l.truncated, total: l.seen, shown: l.rows.count, capped: false))
                     }
                 }
             }
         }
     }
 
-    /// A table or list with no rows; a summary is never empty.
+    /// A panel with no calls counted and nothing in it shows one `No calls yet`, as the workbench
+    /// does, never rows of zeros over an empty line per table.
+    static func showsEmpty(_ view: PanelView) -> Bool {
+        view.counted == 0 && view.widgets.allSatisfy(isEmpty)
+    }
+
+    /// A table or list with no rows; a summary whose every value is zero or null.
     static func isEmpty(_ widget: PanelWidget) -> Bool {
         switch widget {
-        case .summary: false
+        case .summary(let s): s.items.allSatisfy { isZero($0.value) }
         case .table(let t): t.rows.isEmpty
         case .list(let l): l.rows.isEmpty
         }
+    }
+
+    private static func isZero(_ value: JSONValue) -> Bool {
+        switch value {
+        case .null: true
+        case .int(let n): n == 0
+        case .uint(let n): n == 0
+        case .double(let d): d == 0
+        case .bool, .string, .array, .object: false
+        }
+    }
+}
+
+/// The mark under a table or list the engine cut short: how many rows it left out, `+N+` once a
+/// table reached the most groups the engine keeps (`spec.groups_max`), past which how many more
+/// came is not known, and words alone when it is cut short with no count left over. Nil when
+/// nothing was left out. Matches `panelMore` in the workbench.
+enum PanelMore {
+    /// The most groups the engine keeps for a table.
+    static let groupsMax: UInt64 = 256
+
+    static func text(truncated: Bool, total: UInt64, shown: Int, capped: Bool) -> String? {
+        guard truncated else { return nil }
+        let rows = UInt64(shown)
+        let hidden = total > rows ? total - rows : 0
+        guard hidden > 0 else { return DesignCopy.Panels.moreCapped }
+        return "+\(hidden)\(capped && total >= groupsMax ? "+" : "") \(DesignCopy.Panels.more)"
     }
 }
 
@@ -173,11 +235,24 @@ struct PanelSummaryStrip: View {
                         .font(RavineFonts.monoFont(size: 12.5, weight: .medium))
                         .foregroundStyle(item.value == .null ? palette.ink3 : palette.ink)
                         .lineLimit(1)
+                    if let unpriced = Self.unpriced(item) {
+                        Text(verbatim: unpriced)
+                            .font(RavineFonts.monoFont(size: 11))
+                            .foregroundStyle(palette.ink3)
+                            .lineLimit(1)
+                    }
                 }
                 .fixedSize()
                 .accessibilityElement(children: .combine)
             }
         }
+    }
+
+    /// `(2 not priced)`: a sum priced from a table, with how many rows found no price, as
+    /// `ravine panels show` writes it. Nil when every row was priced.
+    static func unpriced(_ item: PanelSummaryWidget.Item) -> String? {
+        guard let n = item.unpriced, n > 0 else { return nil }
+        return "(\(n) \(DesignCopy.Panels.notPriced))"
     }
 }
 
@@ -186,8 +261,8 @@ struct PanelSummaryStrip: View {
 struct PanelGrid: View {
     let columns: [PanelColumn]
     let rows: [[JSONValue]]
-    /// How many rows the engine left out.
-    let hidden: UInt64
+    /// The mark of rows the engine left out (`PanelMore`), if it left any out.
+    let more: String?
 
     @Environment(\.palette) private var palette
 
@@ -227,8 +302,8 @@ struct PanelGrid: View {
                 }
                 .textSelection(.enabled)
             }
-            if hidden > 0 {
-                Text(verbatim: "+\(hidden) \(DesignCopy.Panels.more)")
+            if let more {
+                Text(verbatim: more)
                     .font(RavineFonts.monoFont(size: 10, weight: .semibold))
                     .foregroundStyle(palette.ink3)
                     .padding(.horizontal, 5)

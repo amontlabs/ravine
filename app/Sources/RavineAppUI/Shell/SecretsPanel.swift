@@ -103,7 +103,12 @@ struct SecretsDockContent: View {
             if done { cancelAdd() }
         }
         // An edit of the form clears what it said of the add before.
-        .onChange(of: newName) { if !sendingOwn { mine = nil } }
+        .onChange(of: newName) {
+            if !sendingOwn { mine = nil }
+            // A name edited away from the template's is no longer the template's: its variable,
+            // places and beginning are not said under it.
+            if !Self.keepsTemplate(preset, name: newName) { preset = nil }
+        }
         .onChange(of: hosts) { if !sendingOwn { mine = nil } }
         .onChange(of: hostDraft) { if !sendingOwn { mine = nil } }
         .onChange(of: secretHandle.characterCount) { if !sendingOwn { mine = nil } }
@@ -366,10 +371,18 @@ struct SecretsDockContent: View {
             guard !Task.isCancelled else { return }
             addNameFocused = true
         }
-        // The templates come from the engine's list: one read before shows at once.
-        .task {
-            if store.extensionList.answer == nil { await store.loadExtensions() }
+        // The templates come from the engine's list: one read before shows at once. It is read
+        // again on every connection, state read again or history changed.
+        .task(id: WorkspaceReload(id: "extensions", store: store)) {
+            guard store.connectionState.isLive else { return }
+            await store.loadExtensions()
         }
+    }
+
+    /// Whether the template that filled the form still names it: the name is the template's.
+    static func keepsTemplate(_ preset: SecretPresetOption?, name: String) -> Bool {
+        guard let preset else { return true }
+        return name.trimmingCharacters(in: .whitespacesAndNewlines) == preset.template.template
     }
 
     /// `Read as ANTHROPIC_API_KEY · Sent in header:x-api-key, authorization:Bearer · Begins with sk-ant-`

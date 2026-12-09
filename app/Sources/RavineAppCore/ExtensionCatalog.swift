@@ -77,12 +77,26 @@ public enum SubscriptionSignIn {
     public static let hosts: Set<String> = ["cloudcode-pa.googleapis.com"]
 
     public static func isSignInHost(_ host: String) -> Bool {
-        hosts.contains(host.lowercased())
+        hosts.contains(host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    /// Whether turning reading on for `host` is warned of first: it carries a subscription's
+    /// sign-in. The Boundary switch, the Add Host field and the preset's form all ask this.
+    public static func warnsBeforeReading(_ host: String, read: Bool) -> Bool {
+        read && isSignInHost(host)
+    }
+
+    /// The sign-in hosts that installing or enabling an extension would turn reading on for, as
+    /// the engine's plan names them: the Extensions panel warns of each beside the change.
+    public static func reads(in plan: ExtensionPlan) -> [String] {
+        plan.hostsToRead.filter(isSignInHost)
     }
 }
 
-/// The Add Host form filled from a preset: each host it allows, whether its `Read traffic` box is
-/// ticked, and what the computer holds of it already. Nothing is sent until the person adds it.
+/// The Add Host form filled from a preset: each host it allows and whether its `Read traffic` box
+/// is ticked. What the computer holds of each host is read from the computer as it is now, never
+/// kept from when the form was filled, so a host allowed, revoked or read meanwhile counts. Nothing
+/// is sent until the person adds it.
 public struct HostPresetDraft: Equatable, Sendable {
     public let presetId: String
     public let presetName: String
@@ -94,8 +108,6 @@ public struct HostPresetDraft: Equatable, Sendable {
         public var read: Bool
         /// The preset reads it by default; never for a subscription's sign-in.
         public let readByDefault: Bool
-        public let alreadyAllowed: Bool
-        public let alreadyRead: Bool
         /// It carries a subscription's sign-in (`SubscriptionSignIn`).
         public let signIn: Bool
 
@@ -110,17 +122,24 @@ public struct HostPresetDraft: Equatable, Sendable {
     public init(option: ExtensionPresetOption, computer: ComputerRow) {
         presetId = option.id
         presetName = option.name
-        let allowed = Set(computer.hosts.map { $0.lowercased() })
         let read = Set(computer.readHosts.map { $0.lowercased() })
         let presetRead = Set(option.read.map { $0.lowercased() })
         rows = option.hosts.map { host in
             let key = host.lowercased()
             let signIn = SubscriptionSignIn.isSignInHost(key)
             let byDefault = presetRead.contains(key) && !signIn
-            return Row(
-                host: key, read: read.contains(key) || byDefault, readByDefault: byDefault,
-                alreadyAllowed: allowed.contains(key), alreadyRead: read.contains(key), signIn: signIn)
+            return Row(host: key, read: read.contains(key) || byDefault, readByDefault: byDefault, signIn: signIn)
         }
+    }
+
+    /// Whether `computer` allows `host` now.
+    public static func allowed(_ host: String, on computer: ComputerRow) -> Bool {
+        computer.hosts.contains { $0.lowercased() == host }
+    }
+
+    /// Whether `computer` reads `host` now.
+    public static func read(_ host: String, on computer: ComputerRow) -> Bool {
+        computer.readHosts.contains { $0.lowercased() == host }
     }
 
     public mutating func setRead(_ host: String, _ on: Bool) {
@@ -135,14 +154,15 @@ public struct HostPresetDraft: Equatable, Sendable {
     /// Whether any row warns.
     public var warns: Bool { rows.contains(where: \.warns) }
 
-    /// What adding the form sends, in order: every host not allowed yet is allowed, then reading
-    /// is turned on or off where the box differs from the computer. A closed computer's reading
-    /// is not changed from here, as its switches are off.
-    public func steps(computer: UInt64, networkMode: NetworkMode) -> [UserAction] {
-        var steps: [UserAction] = rows.filter { !$0.alreadyAllowed }.map { .allowHost(computer: computer, host: $0.host) }
-        guard networkMode != .closed else { return steps }
-        for row in rows where row.read != row.alreadyRead {
-            steps.append(row.read ? .readHost(computer: computer, host: row.host) : .unreadHost(computer: computer, host: row.host))
+    /// What adding the form sends to `computer` as it is now, in order: every host it does not
+    /// allow yet is allowed, then reading is turned on or off where the box differs from it. A
+    /// closed computer's reading is not changed from here, as its switches are off.
+    public func steps(computer: ComputerRow) -> [UserAction] {
+        let c = computer.id
+        var steps: [UserAction] = rows.filter { !Self.allowed($0.host, on: computer) }.map { .allowHost(computer: c, host: $0.host) }
+        guard computer.networkMode != .closed else { return steps }
+        for row in rows where row.read != Self.read(row.host, on: computer) {
+            steps.append(row.read ? .readHost(computer: c, host: row.host) : .unreadHost(computer: c, host: row.host))
         }
         return steps
     }
@@ -252,14 +272,52 @@ public enum ExtensionCatalog {
     }
 }
 
-/// What the person sees of an import: nothing yet, under way, kept, or refused with the engine's
-/// reason and the path to the part refused.
+/// What the person sees of an import: nothing yet, under way, kept, refused with the engine's
+/// reason and the path to the part refused, failed, or a file that could not be read.
 public enum ExtensionImportState: Equatable, Sendable {
     case idle
     case importing
     case imported(id: String, digest: String)
     case refused(ExtensionImportRefusal)
     case failed(RavineError)
+    /// The file picked was not read, with why.
+    case unreadable(String)
+}
+
+/// Reading a manifest file picked in the app, as `ravine extensions import <path>` reads one: never
+/// more than one byte past the most the engine takes (`api.ManifestBytes`), so a huge or slow file
+/// never fills memory, and never on the main actor.
+public enum ManifestFile {
+    /// The most bytes of a manifest the engine takes.
+    public static let limit = 65_535
+
+    public enum Problem: Error, Equatable, Sendable {
+        /// Larger than the engine takes: refused as the engine refuses it, `tooLarge`.
+        case tooLarge
+        /// Not opened or not read, with the system's reason.
+        case unreadable(String)
+    }
+
+    /// The bytes of the file at `url`, at most `limit + 1` of them read, inside the access the
+    /// file picker granted to it.
+    public static func read(_ url: URL, limit: Int = ManifestFile.limit) async -> Result<Data, Problem> {
+        await Task.detached(priority: .userInitiated) { () -> Result<Data, Problem> in
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
+                var data = Data()
+                while data.count <= limit {
+                    guard let chunk = try handle.read(upToCount: limit + 1 - data.count), !chunk.isEmpty else { break }
+                    data.append(chunk)
+                }
+                return data.count > limit ? .failure(.tooLarge) : .success(data)
+            } catch {
+                return .failure(.unreadable(error.localizedDescription))
+            }
+        }.value
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -301,9 +359,36 @@ public enum PanelFormat {
         case .string(let s): s.isEmpty ? "—" : s
         case .int(let n): grouped(n.magnitude, negative: n < 0)
         case .uint(let n): grouped(n, negative: false)
-        case .double(let d): d.isFinite ? String(format: "%.2f", d) : "—"
+        case .double(let d): decimal(d)
         case .array, .object: "—"
         }
+    }
+
+    /// A number that is not an integer on the wire, as `ravine panels show` writes it, short: a
+    /// whole one grouped as an integer; a fraction to six significant digits without trailing
+    /// zeros, so `0.0042` stays `0.0042`; one too large or too small for that as `1e+300` or
+    /// `4.2e-5`, so no value is wider than a few characters. Matches `panelNum` in the workbench.
+    static func decimal(_ d: Double) -> String {
+        guard d.isFinite else { return "—" }
+        let m = d.magnitude
+        let sign = d < 0 ? "−" : ""
+        if m == 0 { return "0" }
+        if m < 1e15, m == m.rounded() { return grouped(UInt64(m), negative: d < 0) }
+        if m >= 1e15 || m < 1e-4 {
+            // `4.20e-05` → `4.2e-5`
+            let parts = String(format: "%.2e", m).split(separator: "e")
+            var mantissa = String(parts[0])
+            while mantissa.hasSuffix("0") { mantissa.removeLast() }
+            if mantissa.hasSuffix(".") { mantissa.removeLast() }
+            let exponent = Int(parts[1]) ?? 0
+            return "\(sign)\(mantissa)e\(exponent < 0 ? "-" : "+")\(exponent.magnitude)"
+        }
+        let decimals = max(0, 6 - (Int(log10(m).rounded(.down)) + 1))
+        let parts = String(format: "%.\(decimals)f", m).split(separator: ".", omittingEmptySubsequences: false)
+        var fraction = parts.count > 1 ? String(parts[1]) : ""
+        while fraction.hasSuffix("0") { fraction.removeLast() }
+        let whole = grouped(UInt64(parts[0]) ?? 0, negative: d < 0)
+        return fraction.isEmpty ? whole : "\(whole).\(fraction)"
     }
 
     /// `1 234 567`, grouped by thin spaces.

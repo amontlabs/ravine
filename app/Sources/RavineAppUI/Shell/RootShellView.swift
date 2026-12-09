@@ -1288,16 +1288,26 @@ private struct HeldRequestRow: View {
 
 /// The answers a held line offers, in the order the row shows them, the narrowest first. A line a
 /// rule holds offers no Allow & add: the engine refuses it there, since a hold beats an allow. On
-/// a line a tool rule holds, Always deny refuses that tool on the host, not every request to it.
+/// a line a tool rule holds, Always deny refuses that tool on the host, not every request to it;
+/// when the tool's kind is masked or one no rule can name, it refuses every tool on the host, and
+/// says so (`AskDenyScope`).
 enum AskAnswers {
     static func offered(for row: AskLineRow) -> [(action: AskAction, why: String)] {
         var out: [(action: AskAction, why: String)] = [
             (.deny, DesignCopy.Asks.denyWhy),
-            (.alwaysDeny, row.tool.isEmpty ? DesignCopy.Asks.alwaysDenyWhy : DesignCopy.Asks.toolAlwaysDenyWhy),
+            (.alwaysDeny, alwaysDenyWhy(row.tool)),
         ]
         if row.rule.isEmpty { out.append((.allowAndAdd, DesignCopy.Asks.allowAndAddWhy)) }
         out.append((.allowOnce, DesignCopy.Asks.allowOnceWhy))
         return out
+    }
+    /// What Always deny says it refuses, as the rule it adds matches.
+    static func alwaysDenyWhy(_ tool: String) -> String {
+        switch AskDenyScope.toolMatch(of: tool) {
+        case .none: DesignCopy.Asks.alwaysDenyWhy
+        case .equals, .versionedPrefix: DesignCopy.Asks.toolAlwaysDenyWhy
+        case .any: DesignCopy.Asks.anyToolAlwaysDenyWhy
+        }
     }
 }
 

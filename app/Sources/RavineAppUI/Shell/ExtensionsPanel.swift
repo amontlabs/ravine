@@ -13,7 +13,8 @@ struct ExtensionsPanel: View {
     let store: RavineStore
     let onClose: @MainActor () -> Void
 
-    @State private var computer: UInt64?
+    /// The computer picked; `computer` is the one shown, which falls back when it is dropped.
+    @State private var picked: UInt64?
     @State private var selected: String?
     @State private var file = "manifest.json"
     @State private var choosingFile = false
@@ -25,7 +26,16 @@ struct ExtensionsPanel: View {
     init(store: RavineStore, computer: UInt64?, onClose: @escaping @MainActor () -> Void) {
         self.store = store
         self.onClose = onClose
-        _computer = State(initialValue: computer ?? store.projection?.computers.first?.id)
+        _picked = State(initialValue: computer ?? store.projection?.computers.first?.id)
+    }
+
+    /// The computer shown: the one picked while the state shown has it, else the first one, else
+    /// none, so a dropped computer never leaves every row "Not installed".
+    private var computer: UInt64? { Self.shown(picked: picked, computers: store.projection?.computers.map(\.id) ?? []) }
+
+    static func shown(picked: UInt64?, computers: [UInt64]) -> UInt64? {
+        if let picked, computers.contains(picked) { return picked }
+        return computers.first
     }
 
     private var rows: [ExtensionCatalogRow] {
@@ -61,17 +71,24 @@ struct ExtensionsPanel: View {
             store.clearExtensionImport()
             AppKitTracerBridge.shared.notePanelMounted(.extensions, mounted: false)
         }
-        // The list read before shows at once; it is read again each time the panel opens.
-        .task { await store.loadExtensions() }
+        // The list read before shows at once; it is read again each time the panel opens, and on
+        // every connection, state read again or history changed, as the workspace's reads are.
+        .task(id: WorkspaceReload(id: "extensions", store: store)) {
+            guard store.connectionState.isLive else { return }
+            await store.loadExtensions()
+        }
+        // The computer picked was dropped: the one shown in its place becomes the one picked.
+        .onChange(of: computer) { _, shown in if picked != shown { picked = shown } }
         .onChange(of: store.extensionImport) { _, state in
             if case .imported(let id, _) = state { selected = id }
         }
+        // The file is read off the main actor, never past the most the engine takes; a file not
+        // read says why in the list's notice.
         .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.json]) { result in
-            guard case .success(let url) = result else { return }
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url) else { return }
-            Task { await store.importExtension(manifest: data) }
+            switch result {
+            case .success(let url): Task { await store.importExtension(file: url) }
+            case .failure(let error): store.noteImportUnreadable(error.localizedDescription)
+            }
         }
     }
 
@@ -94,7 +111,7 @@ struct ExtensionsPanel: View {
                 .font(.ravine(.small))
                 .foregroundStyle(palette.ink3)
             MachinedMenuPicker(
-                selection: $computer,
+                selection: Binding(get: { computer }, set: { picked = $0 }),
                 items: computers.map { .init(value: $0.id, title: $0.name, detail: $0.networkMode.rawValue) },
                 placeholder: "Computer", compact: false, maxWidth: 150, accessibilityTitle: DesignCopy.Extensions.pickComputer)
             ActionButton(
@@ -276,6 +293,13 @@ struct ExtensionImportNotice: View {
                 .foregroundStyle(palette.carmine)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(6)
+        case .unreadable(let why):
+            Text(verbatim: "\(DesignCopy.Extensions.unreadable): \(why)")
+                .font(.ravine(.small))
+                .foregroundStyle(palette.carmine)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .padding(6)
         }
     }
 
@@ -320,6 +344,9 @@ private struct ExtensionDetail: View {
                         if let grants = inspect?.value?.grants ?? row.grants {
                             ExtensionGrantsView(grants: grants)
                         }
+                        if let error = inspect?.error, inspect?.value != nil {
+                            StaleNotice(text: "\(DesignCopy.Extensions.stale) · \(error.userMessage)") { readAgain() }
+                        }
                         changes
                         files
                     }
@@ -333,11 +360,16 @@ private struct ExtensionDetail: View {
             ExtensionActionsBar(store: store, row: row, computer: computer, inspect: inspect?.value)
         }
         // The inspection read before shows at once; it is read again whenever the extension or
-        // the computer picked changes, and the store keeps it fresh from their events.
-        .task(id: ExtensionInspectKey(id: row.id, computer: computer)) {
+        // the computer picked changes, on every connection, state read again or history changed,
+        // and the store keeps it fresh from their events.
+        .task(id: WorkspaceReload(id: ExtensionInspectKey(id: row.id, computer: computer), store: store)) {
             guard row.origin != .missing, store.connectionState.isLive else { return }
             await store.loadExtensionInspect(id: row.id, computer: computer)
         }
+    }
+
+    private func readAgain() {
+        Task { await store.loadExtensionInspect(id: row.id, computer: computer) }
     }
 
     private var title: some View {
@@ -386,8 +418,18 @@ private struct ExtensionDetail: View {
                             ForEach(lines, id: \.self) { Text(verbatim: $0).foregroundStyle(palette.ink) }
                         }
                     }
+                    // Reading a subscription's sign-in is warned of beside the change, before
+                    // Install or Enable turns it on (`google-sign-in-unread`).
+                    let signIn = SubscriptionSignIn.reads(in: plan)
+                    if !signIn.isEmpty {
+                        WorkspaceNotice(
+                            symbol: "exclamationmark.triangle",
+                            text: "\(DesignCopy.Presets.signInWarning) \(signIn.joined(separator: ", "))", tone: .attention)
+                            .font(.ravine(.small))
+                            .accessibilityIdentifier(RavineAccessibilityID.panelExtensionsSignInWarning)
+                    }
                 } else if let error = inspect?.error {
-                    Text(error.userMessage).foregroundStyle(palette.carmine)
+                    ReadFailure(text: error.userMessage) { readAgain() }
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
                         SkeletonBar(width: 220)
@@ -407,7 +449,15 @@ private struct ExtensionDetail: View {
         VStack(alignment: .leading, spacing: 0) {
             ExtensionSectionTitle(title: DesignCopy.Extensions.files, detail: shown.isEmpty ? nil : "\(shown.count)")
                 .padding(.bottom, 8)
-            if shown.isEmpty {
+            if shown.isEmpty, inspect?.value == nil, let error = inspect?.error {
+                // Not read, and nothing read before: say so, never bars that wait forever.
+                ReadFailure(text: error.userMessage) { readAgain() }
+                    .font(RavineFonts.monoFont(size: 12))
+            } else if shown.isEmpty, inspect?.value != nil {
+                Text(DesignCopy.Extensions.none)
+                    .font(RavineFonts.monoFont(size: 12))
+                    .foregroundStyle(palette.ink3)
+            } else if shown.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     SkeletonBar(width: 260)
                     SkeletonBar(width: 200)
@@ -608,7 +658,7 @@ private struct ExtensionFileTab: View {
 /// The foot of the detail: where the extension stands on the computer picked, and the actions it
 /// offers there. Installing and enabling send the digest of the inspection shown, and are
 /// offered only once it is read.
-private struct ExtensionActionsBar: View {
+struct ExtensionActionsBar: View {
     let store: RavineStore
     let row: ExtensionCatalogRow
     let computer: UInt64?
@@ -622,7 +672,7 @@ private struct ExtensionActionsBar: View {
         let onKey = computer.map { ActionKey.extensionOn(computer: $0, id: row.id) }
         let removeKey = ActionKey.extension(id: row.id)
         let underWay = onKey.flatMap { store.actions[$0] } ?? store.actions[removeKey]
-        let problem = onKey.flatMap { store.lastProblem($0) } ?? store.lastProblem(removeKey)
+        let problem = onKey.flatMap { Self.problem(store, $0) } ?? Self.problem(store, removeKey)
         HStack(spacing: 6) {
             if let computer, let status = row.status {
                 HStack(spacing: 4) {
@@ -676,6 +726,16 @@ private struct ExtensionActionsBar: View {
         }
     }
 
+    /// Why the last action on `key` stopped: a manifest changed since it was shown says to read it
+    /// again, in the panel's own words.
+    static func problem(_ store: RavineStore, _ key: ActionKey) -> String? {
+        guard let text = store.lastProblem(key) else { return nil }
+        if case .refused(let error)? = store.actions.lastEnd(key)?.end, error.code == .changedSinceShown {
+            return DesignCopy.Extensions.changedSinceShown
+        }
+        return text
+    }
+
     static func title(_ offer: ExtensionLifecycle) -> String {
         switch offer {
         case .install: DesignCopy.Extensions.install
@@ -717,6 +777,48 @@ private struct ExtensionSectionTitle: View {
                     .foregroundStyle(palette.ink3)
                     .lineLimit(1)
             }
+        }
+    }
+}
+
+/// A value read before, kept in place while reading it again failed: why, and a way to read it
+/// again.
+struct StaleNotice: View {
+    let text: String
+    let onRetry: @MainActor () -> Void
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(palette.amberText)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.ravine(.small))
+                .foregroundStyle(palette.ink3)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            ActionButton(title: DesignCopy.Extensions.readAgain, role: .secondary, size: .compact, action: onRetry)
+        }
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// A read that failed with nothing read before: why, and a way to read it again.
+private struct ReadFailure: View {
+    let text: String
+    let onRetry: @MainActor () -> Void
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(text)
+                .foregroundStyle(palette.carmine)
+                .fixedSize(horizontal: false, vertical: true)
+            ActionButton(title: DesignCopy.Extensions.readAgain, role: .secondary, size: .compact, action: onRetry)
         }
     }
 }

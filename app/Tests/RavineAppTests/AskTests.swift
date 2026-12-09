@@ -274,13 +274,18 @@ import Testing
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("design/fixtures/scenarios.json")
         let fixture = try #require(try JSONDecoder().decode(AskScenarioTests.Scenarios.self, from: Data(contentsOf: url)).scenarios.first { $0.id == "rule-held-asks" })
-        for l in try #require(fixture.lines) {
+        let why = ["host": DesignCopy.Asks.alwaysDenyWhy, "tool": DesignCopy.Asks.toolAlwaysDenyWhy, "anyTool": DesignCopy.Asks.anyToolAlwaysDenyWhy]
+        let fixtureLines = try #require(fixture.lines)
+        #expect(fixtureLines.contains { $0.alwaysDenyScope == "anyTool" }, "the fixture holds a masked tool")
+        for l in fixtureLines {
             let row = Wire.decode(AskLineRow.self, [
                 "computer": 1, "fingerprint": String(repeating: "0", count: 64), "line": l.line, "host": l.host, "port": l.port,
                 "method": l.method, "path": l.path, "body_sha256": NSNull(), "rule_version": 1, "status": l.status,
                 "answer": NSNull(), "copies": l.copies, "revision": 1, "rule": l.rule ?? "", "tool": l.tool ?? "",
             ] as [String: Any])
             #expect(AskAnswers.offered(for: row).map(\.action.rawValue) == l.offers, "line \(l.line)")
+            let scope = try #require(l.alwaysDenyScope)
+            #expect(AskAnswers.offered(for: row).first { $0.action == .alwaysDeny }?.why == why[scope], "line \(l.line)")
         }
 
         // The engine refuses Allow & add on a line a rule holds; the row never offers it.
@@ -295,6 +300,50 @@ import Testing
             return
         }
         #expect(h.engine.currentState.rules.isEmpty)
+        await h.stop()
+    }
+
+    /// Always deny on a line a tool rule holds denies what the core's `askRule` denies: that tool
+    /// when a rule can name its kind, every tool on the host when it is masked of a secret, has a
+    /// byte replaced or is no kind a rule can name, and every request to the host with no tool.
+    /// The row's words say the same.
+    @Test func alwaysDenyOfAMaskedToolDeniesEveryToolOnTheHost() async throws {
+        #expect(AskDenyScope.toolMatch(of: "") == .none)
+        #expect(AskDenyScope.toolMatch(of: "web_fetch_20250910") == .equals("web_fetch_20250910"))
+        #expect(AskDenyScope.toolMatch(of: "web_fetch_****") == .any)
+        #expect(AskDenyScope.toolMatch(of: "web_?etch") == .any)
+        #expect(AskDenyScope.toolMatch(of: "web fetch") == .any)
+        #expect(AskDenyScope.toolMatch(of: "web\"fetch") == .any)
+        #expect(AskDenyScope.toolMatch(of: "web\\fetch") == .any)
+        #expect(AskDenyScope.toolMatch(of: "café") == .any)
+        #expect(AskDenyScope.toolMatch(of: String(repeating: "a", count: 64)) == .equals(String(repeating: "a", count: 64)))
+        #expect(AskDenyScope.toolMatch(of: String(repeating: "a", count: 65)) == .any)
+        #expect(AskAnswers.alwaysDenyWhy("") == DesignCopy.Asks.alwaysDenyWhy)
+        #expect(AskAnswers.alwaysDenyWhy("web_fetch_20250910") == DesignCopy.Asks.toolAlwaysDenyWhy)
+        #expect(AskAnswers.alwaysDenyWhy("web_fetch_****") == DesignCopy.Asks.anyToolAlwaysDenyWhy)
+        #expect(DesignCopy.Asks.anyToolAlwaysDenyWhy.split(separator: " ").count <= 6)
+
+        let s = try await setup()
+        let h = s.h
+        let masked = try #require(h.engine.holdRequest(
+            s.computer, host: "api.anthropic.com", method: "POST", path: "/v1/messages", rule: "hold-anthropic-web-fetch",
+            tool: "web_fetch_****"))
+        let named = try #require(h.engine.holdRequest(
+            s.computer, host: "api.anthropic.com", method: "POST", path: "/v1/messages/batches", rule: "hold-anthropic-web-fetch",
+            tool: "web_fetch_20250910"))
+        let unlisted = try #require(h.engine.holdRequest(s.computer, host: "registry.npmjs.org", path: "/left-pad"))
+        try await h.converge("held")
+        for line in [masked, named, unlisted] {
+            let l = try #require(h.store.projection?.askLines(of: s.computer).first { $0.line == line })
+            await h.store.submitAnswered(
+                .answerAsk(computer: s.computer, fingerprint: l.fingerprint, line: line, action: .alwaysDeny, revision: try row(s).askRevision),
+                history: h.store.projection?.history)
+            try await h.converge("denied \(line)")
+        }
+        let rules = try #require(h.store.projection?.rules)
+        #expect(rules.first { $0.rule.id == "ask-\(masked)" }?.rule.tool == .any, "every tool on the host")
+        #expect(rules.first { $0.rule.id == "ask-\(named)" }?.rule.tool == .equals("web_fetch_20250910"), "that one tool")
+        #expect(rules.first { $0.rule.id == "ask-\(unlisted)" }?.rule.tool == ToolMatch.none, "every request to the host")
         await h.stop()
     }
 }
@@ -317,6 +366,7 @@ import Testing
         let rule: String?
         let tool: String?
         let offers: [String]?
+        let alwaysDenyScope: String?
         let port: UInt16
         let method: String
         let path: String

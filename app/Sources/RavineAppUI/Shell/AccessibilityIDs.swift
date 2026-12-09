@@ -36,6 +36,7 @@ enum RavineAccessibilityID {
     static let panelExtensions = "ravine.panel.extensions"
     static let panelExtensionsClose = "ravine.panel.extensions.close"
     static let panelExtensionsImport = "ravine.panel.extensions.import"
+    static let panelExtensionsSignInWarning = "ravine.panel.extensions.signInWarning"
     static let boundaryExtensionsOpen = "ravine.dock.boundary.extensions"
 
     // The layers over the window, and the menu bar panel.

@@ -45,6 +45,8 @@ struct FakeState: Hashable, Sendable {
         var id: String
         var action: RuleAction
         var host: String
+        /// The tools it matches; `none` for a rule on requests.
+        var tool: ToolMatch = .none
     }
 
     /// A line of a computer's open ask, as the core's `ask_lines` table holds it.
@@ -1097,7 +1099,10 @@ final class FakeEngine: @unchecked Sendable {
         case .allowOnce, .deny: nil
         }
         if let ruleAction {
-            let rule = FakeState.Rule(computer: c, id: "ask-\(line)", action: ruleAction, host: host)
+            // As the core's `askRule`: a line a tool rule holds is answered on that tool when a
+            // rule can name its kind, else on every tool of the host.
+            let rule = FakeState.Rule(
+                computer: c, id: "ask-\(line)", action: ruleAction, host: host, tool: AskDenyScope.toolMatch(of: state.askLines[at].tool))
             state.rules.append(rule)
             first.append((.ruleAdded, Wire.rule(rule)))
         }

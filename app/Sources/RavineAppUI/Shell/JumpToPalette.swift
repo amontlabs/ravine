@@ -523,7 +523,7 @@ struct JumpToPalette: View {
         })
         out.append(JumpItem(
             id: "panel-extensions",
-            title: DesignCopy.Extensions.title,
+            title: DesignCopy.Extensions.open,
             section: .goTo
         ) {
             shell.open(.extensions)
