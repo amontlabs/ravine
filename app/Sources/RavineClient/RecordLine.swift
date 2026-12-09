@@ -324,6 +324,7 @@ public struct RecordLine: Hashable, Sendable {
             throw fail("no computer")
         }
         guard case .object(let sourceObject)? = object["source"] else { throw fail("no source") }
+        guard hasCanonicalSource(in: bytes) else { throw fail("unknown source") }
         let source: RecordSource
         if let name = sourceObject["outside"]?.stringValue, sourceObject.count == 1 {
             source = .outside(name)
@@ -371,6 +372,190 @@ public struct RecordLine: Hashable, Sendable {
             lines.append(try decode(line: String(line)))
         }
         return lines
+    }
+
+    /// Checks the raw JSON bytes of a decoded record line so top-level `"source"` appears once,
+    /// holds no repeated keys, and when `"engine_event"` is present it is written as an integer
+    /// token (no `.`, `e`, or `E`, which `JSONDecoder` converts to `Int64`/`UInt64` for `3.0`,
+    /// `3e0`, or `-0.0`, while Zig's `std.json` reads them as floats).
+    private static func hasCanonicalSource(in bytes: Data) -> Bool {
+        let raw = Array(bytes)
+        var i = 0
+
+        func skipWS() {
+            while i < raw.count {
+                switch raw[i] {
+                case 0x20, 0x09, 0x0A, 0x0D: i += 1
+                default: return
+                }
+            }
+        }
+
+        func readString() -> String? {
+            skipWS()
+            guard i < raw.count, raw[i] == UInt8(ascii: "\"") else { return nil }
+            let open = i
+            i += 1
+            var hasEscape = false
+            while i < raw.count {
+                let b = raw[i]
+                if b == UInt8(ascii: "\\") {
+                    hasEscape = true
+                    i += 2
+                    continue
+                }
+                if b == UInt8(ascii: "\"") {
+                    let close = i
+                    i += 1
+                    if !hasEscape {
+                        return String(decoding: raw[(open + 1)..<close], as: UTF8.self)
+                    }
+                    return try? JSONDecoder().decode(String.self, from: Data(raw[open...close]))
+                }
+                i += 1
+            }
+            return nil
+        }
+
+        func skipString() -> Bool {
+            skipWS()
+            guard i < raw.count, raw[i] == UInt8(ascii: "\"") else { return false }
+            i += 1
+            while i < raw.count {
+                let b = raw[i]
+                if b == UInt8(ascii: "\\") {
+                    i += 2
+                    continue
+                }
+                if b == UInt8(ascii: "\"") {
+                    i += 1
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+
+        func skipValue() -> Bool {
+            skipWS()
+            guard i < raw.count else { return false }
+            switch raw[i] {
+            case UInt8(ascii: "\""):
+                return skipString()
+            case UInt8(ascii: "{"), UInt8(ascii: "["):
+                var depth = 0
+                while i < raw.count {
+                    let b = raw[i]
+                    if b == UInt8(ascii: "\"") {
+                        guard skipString() else { return false }
+                        continue
+                    }
+                    if b == UInt8(ascii: "{") || b == UInt8(ascii: "[") {
+                        depth += 1
+                    } else if b == UInt8(ascii: "}") || b == UInt8(ascii: "]") {
+                        depth -= 1
+                        if depth == 0 {
+                            i += 1
+                            return true
+                        }
+                    }
+                    i += 1
+                }
+                return false
+            default:
+                let start = i
+                while i < raw.count {
+                    switch raw[i] {
+                    case UInt8(ascii: ","), UInt8(ascii: "}"), UInt8(ascii: "]"), 0x20, 0x09, 0x0A, 0x0D:
+                        return i > start
+                    default:
+                        i += 1
+                    }
+                }
+                return i > start
+            }
+        }
+
+        func scanSourceObject() -> Bool {
+            skipWS()
+            guard i < raw.count, raw[i] == UInt8(ascii: "{") else { return false }
+            i += 1
+            var seenKeys: Set<String> = []
+            skipWS()
+            if i < raw.count, raw[i] == UInt8(ascii: "}") {
+                i += 1
+                return false
+            }
+            while true {
+                guard let key = readString() else { return false }
+                guard seenKeys.insert(key).inserted else { return false }
+                skipWS()
+                guard i < raw.count, raw[i] == UInt8(ascii: ":") else { return false }
+                i += 1
+                skipWS()
+                if key == "engine_event" {
+                    let start = i
+                    while i < raw.count {
+                        switch raw[i] {
+                        case UInt8(ascii: ","), UInt8(ascii: "}"), UInt8(ascii: "]"), 0x20, 0x09, 0x0A, 0x0D:
+                            break
+                        default:
+                            i += 1
+                            continue
+                        }
+                        break
+                    }
+                    let token = raw[start..<i]
+                    guard !token.isEmpty,
+                          token.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }) else {
+                        return false
+                    }
+                } else {
+                    guard skipValue() else { return false }
+                }
+                skipWS()
+                guard i < raw.count else { return false }
+                if raw[i] == UInt8(ascii: ",") {
+                    i += 1
+                    continue
+                }
+                if raw[i] == UInt8(ascii: "}") {
+                    i += 1
+                    return true
+                }
+                return false
+            }
+        }
+
+        skipWS()
+        guard i < raw.count, raw[i] == UInt8(ascii: "{") else { return false }
+        i += 1
+        var sources = 0
+        skipWS()
+        if i < raw.count, raw[i] == UInt8(ascii: "}") { return false }
+        while true {
+            guard let key = readString() else { return false }
+            skipWS()
+            guard i < raw.count, raw[i] == UInt8(ascii: ":") else { return false }
+            i += 1
+            if key == "source" {
+                sources += 1
+                guard sources == 1 else { return false }
+                guard scanSourceObject() else { return false }
+            } else {
+                guard skipValue() else { return false }
+            }
+            skipWS()
+            guard i < raw.count else { return false }
+            if raw[i] == UInt8(ascii: ",") {
+                i += 1
+                continue
+            }
+            if raw[i] == UInt8(ascii: "}") {
+                return sources == 1
+            }
+            return false
+        }
     }
 }
 

@@ -698,7 +698,7 @@ pub const World = struct {
             var stretch: std.ArrayList(u64) = .empty;
             var own: std.AutoHashMapUnmanaged(u64, []const u64) = .empty;
             for (lines) |*l| {
-                const is_cp = l.is_fact and std.mem.eql(u8, l.kind, "computer_checkpoint");
+                const is_cp = receipts.fromEngine(l) and std.mem.eql(u8, l.kind, "computer_checkpoint");
                 const cp = if (is_cp) receipts.intField(l.object, "checkpoint") else null;
                 if (cp == null) {
                     if (receipts.countedOf(l) == null) stretch.append(arena, l.seq) catch @panic("out of memory");
@@ -805,7 +805,7 @@ pub const World = struct {
     }
 
     /// The plant `parent_rewritten`: a checkpoint's line in `main`'s record that names a parent
-    /// `main` never stood on.
+    /// `main` never stood on, written as the engine writes one, at the scope's last event.
     fn writeWrongParent(w: *World, p: *Runtime) void {
         const main_id = computerNamed(p.state(), "main") orelse return;
         const scope = p.recording.scopeFor(@backingInt(main_id)) catch return;
@@ -822,7 +822,8 @@ pub const World = struct {
             }
         };
         const now = w.ops.wallNs() catch return;
-        scope.append(@max(now, scope.last_time_ns orelse now), "computer_checkpoint", .{ .outside_fact = .recorder }, Fields{}) catch return;
+        const source: recorder.Source = .{ .engine_event = .{ .seq = scope.last_engine_event, .history = @backingInt(p.state().history) } };
+        scope.append(@max(now, scope.last_time_ns orelse now), "computer_checkpoint", source, Fields{}) catch return;
         scope.commit() catch return;
     }
 

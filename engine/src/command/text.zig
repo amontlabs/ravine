@@ -460,22 +460,7 @@ fn writeLineContent(arena: std.mem.Allocator, w: *Writer, raw: []const u8) (Erro
         try w.writeAll(" ");
         try writeJsonValue(arena, w, entry.value_ptr.*);
     }
-    return markOf(is, kind, fromEngine(obj));
-}
-
-/// Whether a line's source is an engine event: `{"engine_event":<number>}`, as the recorder
-/// writes it and the app's `RecordLine` reads it. An `engine_event` that is not a number, `null`
-/// among them, is not the engine.
-fn fromEngine(obj: std.json.ObjectMap) bool {
-    const source = switch (obj.get("source") orelse return false) {
-        .object => |o| o,
-        .null, .bool, .integer, .float, .number_string, .string, .array => return false,
-    };
-    return switch (source.get("engine_event") orelse return false) {
-        .integer => |n| n >= 0,
-        .number_string => |s| if (std.fmt.parseInt(u64, s, 10)) |_| true else |_| false,
-        .null, .bool, .float, .string, .array, .object => false,
-    };
+    return markOf(is, kind, json.isEngineSource(obj));
 }
 
 fn unreadLine(w: *Writer, raw: []const u8) Error!Mark {
@@ -871,10 +856,19 @@ test "a line's mark reads its source: an event's name from outside the engine is
     try testing.expectEqual(Mark.report, try writeLineContent(arena, &aw.writer, from_boundary));
     // A source that names `engine_event` with no number in it is not the engine, as the app's
     // `RecordLine` does not read it as one.
-    for ([_][]const u8{ "null", "\"3\"", "-1", "1.5", "true", "[3]", "{}" }) |not_a_number| {
+    for ([_][]const u8{ "null", "\"3\"", "-1", "-0", "1.5", "3.0", "3e0", "3E0", "-0.0", "true", "[3]", "{}" }) |not_a_number| {
         const line = try std.fmt.allocPrint(arena, "{{\"v\":1,\"seq\":3,\"prev\":\"00\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{{\"engine_event\":{s}}},\"is\":\"fact\",\"kind\":\"computer_checkpoint\"}}", .{not_a_number});
         try testing.expectEqual(Mark.report, try writeLineContent(arena, &aw.writer, line));
     }
+    // Nor is one with a history the engine does not write, or a key beside its number.
+    for ([_][]const u8{ ",\"history\":\"00\"", ",\"history\":\"0123456789ABCDEF0123456789abcdef\"", ",\"history\":7", ",\"outside\":\"boundary\"" }) |extra| {
+        const line = try std.fmt.allocPrint(arena, "{{\"v\":1,\"seq\":3,\"prev\":\"00\",\"time\":\"t\",\"computer\":\"c1\",\"source\":{{\"engine_event\":3{s}}},\"is\":\"fact\",\"kind\":\"computer_checkpoint\"}}", .{extra});
+        try testing.expectEqual(Mark.report, try writeLineContent(arena, &aw.writer, line));
+    }
+    const with_history =
+        \\{"v":1,"seq":3,"prev":"00","time":"t","computer":"c1","source":{"engine_event":3,"history":"0123456789abcdef0123456789abcdef"},"is":"fact","kind":"computer_checkpoint"}
+    ;
+    try testing.expectEqual(Mark.fact, try writeLineContent(arena, &aw.writer, with_history));
     // A number past what a signed integer holds is still an event's number.
     const big =
         \\{"v":1,"seq":4,"prev":"00","time":"t","computer":"c1","source":{"engine_event":18446744073709551615},"is":"fact","kind":"computer_checkpoint"}

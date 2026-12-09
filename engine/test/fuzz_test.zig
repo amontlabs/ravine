@@ -601,7 +601,7 @@ fn sameJson(a: std.mem.Allocator, x: []const u8, y: []const u8) !bool {
 }
 
 /// The headings a receipt's Markdown has of its own, each once.
-const own_headings = [_][]const u8{ "## Facts", "### Model calls", "### Tool calls", "### File changes", "### Hosts", "### Gaps in the record", "### Changes made by Ravine", "## Reports (unverified)", "## Diffs", "## Record" };
+const own_headings = [_][]const u8{ "## Facts", "### Model calls", "### Tool calls", "### File changes", "### Hosts", "### Gaps in the record", "### Boundary", "### Changes made by Ravine", "## Reports (unverified)", "## Diffs", "## Record" };
 
 /// The lines of a receipt's Markdown that are neither a heading, an item, a row nor in a fence.
 const own_prose = [_][]const u8{ "", "None.", "Seen by Ravine from outside the computer.", "What programs inside the computer said about themselves. Ravine has not checked them." };

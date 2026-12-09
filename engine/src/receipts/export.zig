@@ -20,7 +20,7 @@ const json = io.json;
 const printable = io.printable;
 const Value = std.json.Value;
 
-pub const format_version: u16 = 2;
+pub const format_version: u16 = 3;
 
 pub const Format = enum { markdown, jsonl, bundle };
 
@@ -41,7 +41,7 @@ pub const ParseError = error{ Damaged, OutOfMemory };
 /// Reads stored lines, one per line of `text`. Everything points into `text` or `arena`. A line
 /// is damage unless it is an object with no field twice at any depth, with a number, a time
 /// `json.rfc3339` writes, a statement that is a fact or a report, and a kind; and a checkpoint's
-/// fact names its checkpoint.
+/// fact written of the engine's event names its checkpoint.
 pub fn parseLines(arena: std.mem.Allocator, text: []const u8) ParseError![]Line {
     var out: std.ArrayList(Line) = .empty;
     var it = std.mem.splitScalar(u8, text, '\n');
@@ -62,7 +62,10 @@ pub fn parseLines(arena: std.mem.Allocator, text: []const u8) ParseError![]Line 
         const is = strField(obj, "is") orelse return error.Damaged;
         const is_fact = if (std.mem.eql(u8, is, "fact")) true else if (std.mem.eql(u8, is, "report")) false else return error.Damaged;
         const kind = strField(obj, "kind") orelse return error.Damaged;
-        if (is_fact and std.mem.eql(u8, kind, "computer_checkpoint") and intField(obj, "checkpoint") == null) return error.Damaged;
+        // Only the engine's own checkpoint line is a checkpoint: one from another source is
+        // shown as a report, whatever it holds (`never-shown-as-a-fact`).
+        const engine_checkpoint = is_fact and json.isEngineSource(obj) and std.mem.eql(u8, kind, "computer_checkpoint");
+        if (engine_checkpoint and intField(obj, "checkpoint") == null) return error.Damaged;
         try out.append(arena, .{
             .raw = raw,
             .seq = seq,
@@ -101,12 +104,13 @@ pub const Mark = struct {
     time_ns: i64,
 };
 
-/// The checkpoints the record of one computer shows, oldest first. Every checkpoint's fact that
-/// `parseLines` read names its checkpoint.
+/// The checkpoints the record of one computer shows, oldest first: those of the engine's own
+/// checkpoint lines, each of which `parseLines` read names its checkpoint. A line of the same
+/// kind from any other source is no checkpoint.
 pub fn marks(arena: std.mem.Allocator, lines: []const Line) error{OutOfMemory}![]Mark {
     var out: std.ArrayList(Mark) = .empty;
     for (lines, 0..) |*l, i| {
-        if (!l.is_fact or !std.mem.eql(u8, l.kind, "computer_checkpoint")) continue;
+        if (!fromEngine(l) or !std.mem.eql(u8, l.kind, "computer_checkpoint")) continue;
         const cp = intField(l.object, "checkpoint") orelse continue;
         try out.append(arena, .{ .checkpoint = cp, .index = i, .time = l.time, .time_ns = l.time_ns });
     }
@@ -285,13 +289,15 @@ pub const Causal = struct {
 };
 
 /// The checkpoints of `lines` taken, oldest first, each with its parent. A line of a checkpoint
-/// with no `taken`, or with `taken` false, says the computer went back to it.
+/// with no `taken`, or with `taken` false, says the computer went back to it. Only the engine's
+/// own checkpoint lines are read: one from any other source neither takes a checkpoint nor goes
+/// back to one.
 pub fn causalMarks(arena: std.mem.Allocator, lines: []const Line) ParseError![]Causal {
     var out: std.ArrayList(Causal) = .empty;
     var restored_at: ?usize = null;
     var restored_to: ?u64 = null;
     for (lines, 0..) |*l, i| {
-        if (!l.is_fact or !std.mem.eql(u8, l.kind, "computer_checkpoint")) continue;
+        if (!fromEngine(l) or !std.mem.eql(u8, l.kind, "computer_checkpoint")) continue;
         const cp = intField(l.object, "checkpoint") orelse continue;
         const taken = if (l.object.get("taken")) |v| v == .bool and v.bool else false;
         if (!taken) {
@@ -382,8 +388,9 @@ pub fn receiptAlong(arena: std.mem.Allocator, computer: []const u8, lines: []con
     };
 }
 
-/// Where a line goes in a receipt: one section of its facts, or its reports.
-const Section = enum { model_calls, tool_calls, file_diffs, hosts, gaps, engine, reports };
+/// Where a line goes in a receipt: one section of its facts, or its reports. `boundary` holds
+/// what the boundary saw and did on the computer's traffic; `engine` the changes Ravine made.
+const Section = enum { model_calls, tool_calls, file_diffs, hosts, gaps, boundary, engine, reports };
 
 /// The section of `l`, as `api.StoredKind.shown` sorts it, as the command and the app show the
 /// same line. A line shown as a report goes with the reports whatever it says it is: a fact of a
@@ -401,9 +408,10 @@ fn sectionOf(l: *const Line) Section {
             .host_reached => .hosts,
             .gap, .disk_gap, .silence => .gaps,
             .report, .other => .reports,
-            .control, .event, .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed => .engine,
-            .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .engine,
-            .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .engine,
+            .control, .event, .mark, .caller, .keychain_store => .engine,
+            .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped => .boundary,
+            .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed => .boundary,
+            .reply, .reply_rewritten, .websocket, .network => .boundary,
         },
     };
 }
@@ -496,7 +504,7 @@ pub fn writeReceiptJsonFrom(arena: std.mem.Allocator, jw: *json.Stringify, r: *c
     try writeText(jw, r.to_time);
     try jw.objectField("facts");
     try jw.beginObject();
-    inline for (.{ .model_calls, .tool_calls, .file_diffs, .gaps, .engine }) |s| {
+    inline for (.{ .model_calls, .tool_calls, .file_diffs, .gaps, .boundary, .engine }) |s| {
         try jw.objectField(@tagName(s));
         try writeSection(jw, src, s);
     }
@@ -584,7 +592,9 @@ fn writeFactMd(w: *std.Io.Writer, arena: std.mem.Allocator, l: *const Line) (std
     try w.writeAll("- ");
     try writeProse(w, l.time);
     try w.writeAll(" ");
-    if (l.is_fact and std.mem.eql(u8, l.kind, "computer_checkpoint")) {
+    // Only the engine's own checkpoint line says the computer went back: the same words from any
+    // other source are shown as it wrote them.
+    if (fromEngine(l) and std.mem.eql(u8, l.kind, "computer_checkpoint")) {
         const taken = l.object.get("taken");
         if (taken != null and taken.? == .bool and !taken.?.bool) {
             if (intField(l.object, "checkpoint")) |checkpoint| {
@@ -748,6 +758,7 @@ pub fn writeMarkdownFrom(w: *std.Io.Writer, arena: std.mem.Allocator, r: *const 
         }
     }
     try writeMdSection(w, src, "Gaps in the record", .gaps);
+    try writeMdSection(w, src, "Boundary", .boundary);
     try writeMdSection(w, src, "Changes made by Ravine", .engine);
 
     try w.writeAll("\n## Reports (unverified)\n\nWhat programs inside the computer said about themselves. Ravine has not checked them.\n\n");
@@ -820,7 +831,7 @@ pub fn writeRecordFrom(w: *std.Io.Writer, src: anytype) !void {
     }
 }
 
-/// A bundle's `diffs.json`: `{"v":2,"diffs":[...]}` and a newline.
+/// A bundle's `diffs.json`: `{"v":3,"diffs":[...]}` and a newline.
 pub fn writeDiffsFrom(w: *std.Io.Writer, src: anytype) !void {
     var jw: json.Stringify = .{ .writer = w };
     try jw.beginObject();
@@ -884,22 +895,11 @@ fn isEnvelope(key: []const u8) bool {
     return false;
 }
 
-/// Whether a line was written of an event of the engine: a fact whose source is
-/// `engine_event`. Every other line, a report or a fact seen from outside, is text from outside
-/// the engine in every field but the envelope.
-fn fromEngine(l: *const Line) bool {
-    if (!l.is_fact) return false;
-    const source = switch (l.object.get("source") orelse return false) {
-        .object => |o| o,
-        .null, .bool, .integer, .float, .number_string, .string, .array => return false,
-    };
-    // The event's number, as the recorder writes it: an `engine_event` that is not one, `null`
-    // among them, is not the engine.
-    return switch (source.get("engine_event") orelse return false) {
-        .integer => |n| n >= 0,
-        .number_string => |n| if (std.fmt.parseInt(u64, n, 10)) |_| true else |_| false,
-        .null, .bool, .float, .string, .array, .object => false,
-    };
+/// Whether a line was written of an event of the engine: a fact whose source is the engine's,
+/// as `json.isEngineSource` and the app's `RecordLine` read one. Every other line, a report or a
+/// fact seen from outside, is text from outside the engine in every field but the envelope.
+pub fn fromEngine(l: *const Line) bool {
+    return l.is_fact and json.isEngineSource(l.object);
 }
 
 /// Whether the text a line took from outside holds text `holds` finds. A line of an event of
@@ -993,7 +993,7 @@ test "a receipt keeps facts apart from what programs said, whatever kind of repo
     const in_reports = parsed.object.get("reports").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), in_reports.len);
     try std.testing.expectEqualStrings("agent_summary", in_reports[0].object.get("kind").?.string);
-    try std.testing.expect(std.mem.startsWith(u8, jl, "{\"v\":2,\"kind\":\"receipt\""));
+    try std.testing.expect(std.mem.startsWith(u8, jl, "{\"v\":3,\"kind\":\"receipt\""));
     // The same record gives the same bytes.
     try std.testing.expectEqualStrings(md, try render(arena, &r, .markdown, false, false));
 }
@@ -1193,9 +1193,9 @@ test "the same record gives the same bytes, in every form" {
     const r = try receiptEndingAt("c1", lines, all, 2);
     const jl = try render(arena, &r, .jsonl, false, false);
     try std.testing.expectEqualStrings(
-        "{\"v\":2,\"kind\":\"receipt\",\"receipt\":2,\"computer\":\"c1\",\"from_checkpoint\":1,\"to_checkpoint\":2," ++
+        "{\"v\":3,\"kind\":\"receipt\",\"receipt\":2,\"computer\":\"c1\",\"from_checkpoint\":1,\"to_checkpoint\":2," ++
             "\"from_time\":\"2026-11-28T10:00:00.000000000Z\",\"to_time\":\"2026-11-28T10:04:00.000000000Z\"," ++
-            "\"facts\":{\"model_calls\":[],\"tool_calls\":[],\"file_diffs\":[],\"gaps\":[],\"engine\":[" ++
+            "\"facts\":{\"model_calls\":[],\"tool_calls\":[],\"file_diffs\":[],\"gaps\":[],\"boundary\":[],\"engine\":[" ++
             "{\"v\":1,\"seq\":5,\"prev\":\"00\",\"time\":\"2026-11-28T10:04:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"engine_event\":5},\"is\":\"fact\",\"kind\":\"computer_checkpoint\",\"checkpoint\":2}]," ++
             "\"hosts\":[{\"host\":\"pypi.org\",\"bytes_out\":11,\"bytes_in\":22}]}," ++
             "\"reports\":[{\"v\":1,\"seq\":4,\"prev\":\"00\",\"time\":\"2026-11-28T10:03:00.000000000Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"test\"},\"is\":\"report\",\"kind\":\"progress\",\"text\":\"half way\"}]}\n",
@@ -1213,7 +1213,7 @@ test "the same record gives the same bytes, in every form" {
     const b2 = try bundle(arena, &r2, true, true);
     try std.testing.expectEqualStrings(b1.receipt_md, b2.receipt_md);
     try std.testing.expectEqualStrings(b1.record_jsonl.?, b2.record_jsonl.?);
-    try std.testing.expectEqualStrings("{\"v\":2,\"diffs\":[]}\n", b1.diffs_json.?);
+    try std.testing.expectEqualStrings("{\"v\":3,\"diffs\":[]}\n", b1.diffs_json.?);
 }
 
 /// The Markdown of a receipt of `rows`, ending at checkpoint 1, which follows them.
@@ -1240,7 +1240,7 @@ fn expectOwnHeadings(md: []const u8) !void {
     var facts: usize = 0;
     while (it.next()) |l| {
         if (!std.mem.startsWith(u8, std.mem.trimStart(u8, l, " "), "#")) continue;
-        const own = for ([_][]const u8{ "## Facts", "### Model calls", "### Tool calls", "### File changes", "### Hosts", "### Gaps in the record", "### Changes made by Ravine", "## Reports (unverified)", "## Diffs", "## Record" }) |h| {
+        const own = for ([_][]const u8{ "## Facts", "### Model calls", "### Tool calls", "### File changes", "### Hosts", "### Gaps in the record", "### Boundary", "### Changes made by Ravine", "## Reports (unverified)", "## Diffs", "## Record" }) |h| {
             if (std.mem.eql(u8, l, h)) break true;
         } else std.mem.startsWith(u8, l, "# Receipt ");
         if (!own) {
@@ -1583,7 +1583,8 @@ fn oneLine(arena: std.mem.Allocator, text: []const u8) !*const Line {
 
 /// A line of kind `kind` saying `is`, from `source`.
 fn sourcedLine(arena: std.mem.Allocator, seq: u64, source: []const u8, is: []const u8, kind: []const u8) error{OutOfMemory}![]const u8 {
-    return std.fmt.allocPrint(arena, "{{\"v\":1,\"seq\":{d},\"prev\":\"00\",\"time\":\"2026-11-28T10:01:00.000000000Z\",\"computer\":\"c1\",\"source\":{s},\"is\":\"{s}\",\"kind\":\"{s}\"}}\n", .{ seq, source, is, kind });
+    const extra = if (std.mem.eql(u8, kind, "computer_checkpoint")) ",\"checkpoint\":1" else "";
+    return std.fmt.allocPrint(arena, "{{\"v\":1,\"seq\":{d},\"prev\":\"00\",\"time\":\"2026-11-28T10:01:00.000000000Z\",\"computer\":\"c1\",\"source\":{s},\"is\":\"{s}\",\"kind\":\"{s}\"{s}}}\n", .{ seq, source, is, kind, extra });
 }
 
 test "B9: receipt export places gap, disk_gap, and silence in gaps section" {
@@ -1610,13 +1611,26 @@ const SectionModel = struct {
                     .tool_call => .tool_calls,
                     .file_change => .file_diffs,
                     .host_reached => .hosts,
-                    else => .engine,
+                    else => if (boundaryKind(k)) .boundary else .engine,
                 };
                 try std.testing.expectEqual(want, got);
             },
         }
-        // What is not the engine's never reads as a change the engine made by an event's name.
-        if (api.StoredKind.of(l.kind) == .event and !fromEngine(l)) try std.testing.expect(got != .engine);
+        // What is not the engine's never reads as a change the engine made by an event's name,
+        // and what the boundary saw is never one of them either.
+        if (k == .event and !fromEngine(l)) try std.testing.expect(got != .engine);
+        if (boundaryKind(k)) try std.testing.expect(got != .engine);
+    }
+
+    /// The kinds the boundary writes of the computer's traffic, named one by one.
+    fn boundaryKind(k: api.StoredKind) bool {
+        const names = [_][]const u8{
+            "first_seen_host",  "lookup",          "handshake_failed", "request_refused",       "foreign_credential", "secret_swapped",
+            "placeholder_seen", "request",         "reply_refused",    "request_body_not_read", "reply_cut",          "secret_removed",
+            "reply",            "reply_rewritten", "websocket",        "network",
+        };
+        for (names) |n| if (std.mem.eql(u8, @tagName(k), n)) return true;
+        return false;
     }
 };
 
@@ -1626,20 +1640,51 @@ fn checkSectionsAgainstModel(section: *const fn (*const Line) Section, seed: u64
     const arena = arena_state.allocator();
     var prng = std.Random.DefaultPrng.init(seed);
     const r = prng.random();
-    const kinds = [_][]const u8{
-        "model_call",     "tool_call",      "file_change", "host_reached",    "control",         "gap",           "disk_gap",
-        "silence",        "report",         "mark",        "first_seen_host", "request_refused", "reply",         "network",
-        "computer_state", "computer_added", "future_gap",  "event",           "other",           "agent_summary",
+    // Every `StoredKind` tag name, real engine event names, and unknown names.
+    const stored_names = comptime blk: {
+        const vals = std.enums.values(api.StoredKind);
+        var names: [vals.len][]const u8 = undefined;
+        for (vals, 0..) |v, idx| names[idx] = @tagName(v);
+        break :blk names;
     };
+    const extra_names = [_][]const u8{
+        "computer_state", "computer_added", "computer_checkpoint", "future_gap", "agent_summary",
+    };
+    const kinds = stored_names ++ extra_names;
     const sources = [_][]const u8{
-        "{\"engine_event\":3}",       "{\"engine_event\":3,\"history\":\"00\"}", "{\"engine_event\":null}",
-        "{\"engine_event\":\"3\"}",   "{\"outside\":\"boundary\"}",              "{\"outside\":\"recorder\"}",
-        "{\"outside\":\"disk_tap\"}", "{\"inside\":\"probe\"}",
+        "{\"engine_event\":3}",
+        "{\"engine_event\":3,\"history\":\"0123456789abcdef0123456789abcdef\"}",
+        "{\"engine_event\":3,\"history\":\"00\"}",
+        "{\"engine_event\":3,\"history\":\"0123456789ABCDEF0123456789abcdef\"}",
+        "{\"engine_event\":3,\"outside\":\"boundary\"}",
+        "{\"engine_event\":3.0}",
+        "{\"engine_event\":3e0}",
+        "{\"engine_event\":-0}",
+        "{\"engine_event\":-0.0}",
+        "{\"engine_event\":null}",
+        "{\"engine_event\":\"3\"}",
+        "{\"outside\":\"boundary\"}",
+        "{\"outside\":\"recorder\"}",
+        "{\"outside\":\"disk_tap\"}",
+        "{\"inside\":\"probe\"}",
     };
-    for (0..2000) |i| {
-        const text = try sourcedLine(arena, i + 1, sources[r.uintLessThan(usize, sources.len)], if (r.boolean()) "fact" else "report", kinds[r.uintLessThan(usize, kinds.len)]);
+    // Deterministic sweep: every kind (all 16 boundary kinds included) x every source x fact/report.
+    var seq: usize = 1;
+    for (kinds) |kind| {
+        for (sources) |src| {
+            for ([_][]const u8{ "fact", "report" }) |is| {
+                const text = try sourcedLine(arena, seq, src, is, kind);
+                const l = try oneLine(arena, text);
+                try SectionModel.expect(l, section(l));
+                seq += 1;
+            }
+        }
+    }
+    for (0..2000) |_| {
+        const text = try sourcedLine(arena, seq, sources[r.uintLessThan(usize, sources.len)], if (r.boolean()) "fact" else "report", kinds[r.uintLessThan(usize, kinds.len)]);
         const l = try oneLine(arena, text);
         try SectionModel.expect(l, section(l));
+        seq += 1;
     }
 }
 
@@ -1657,7 +1702,10 @@ test "planted: a receipt that sorts a line by its kind alone is caught" {
                 .file_change => .file_diffs,
                 .host_reached => .hosts,
                 .gap, .disk_gap, .silence => .gaps,
-                else => .engine,
+                .first_seen_host, .lookup, .handshake_failed, .request_refused, .foreign_credential, .secret_swapped => .boundary,
+                .placeholder_seen, .request, .reply_refused, .request_body_not_read, .reply_cut, .secret_removed => .boundary,
+                .reply, .reply_rewritten, .websocket, .network => .boundary,
+                .control, .event, .mark, .caller, .keychain_store, .report, .other => .engine,
             };
         }
     };
@@ -1685,19 +1733,76 @@ test "a kind no reader knows, or an event's name from outside the engine, is nev
     const facts = parsed.object.get("facts").?.object;
     var engine_seqs: std.ArrayList(i64) = .empty;
     for (facts.get("engine").?.array.items) |v| try engine_seqs.append(arena, v.object.get("seq").?.integer);
-    // The engine's own event, the boundary's own kind and the checkpoint the receipt ends at.
-    try std.testing.expectEqualSlices(i64, &.{ 5, 6, 7 }, engine_seqs.items);
+    // The engine's own event and the checkpoint the receipt ends at.
+    try std.testing.expectEqualSlices(i64, &.{ 5, 7 }, engine_seqs.items);
+    // The boundary's own kind is what the boundary saw, never a change made by Ravine.
+    var boundary_seqs: std.ArrayList(i64) = .empty;
+    for (facts.get("boundary").?.array.items) |v| try boundary_seqs.append(arena, v.object.get("seq").?.integer);
+    try std.testing.expectEqualSlices(i64, &.{6}, boundary_seqs.items);
     var report_seqs: std.ArrayList(i64) = .empty;
     for (parsed.object.get("reports").?.array.items) |v| try report_seqs.append(arena, v.object.get("seq").?.integer);
     try std.testing.expectEqualSlices(i64, &.{ 2, 3, 4 }, report_seqs.items);
     try std.testing.expectEqual(@as(usize, 0), facts.get("gaps").?.array.items.len);
 
     const md = try render(arena, &r, .markdown, false, false);
+    const boundary = std.mem.indexOf(u8, md, "### Boundary").?;
     const changes = std.mem.indexOf(u8, md, "### Changes made by Ravine").?;
     const reports = std.mem.indexOf(u8, md, "## Reports (unverified)").?;
+    try std.testing.expect(boundary < changes);
     for ([_][]const u8{ "unknown-kind", "boundary-state", "null-event" }) |said| {
         try std.testing.expect(std.mem.indexOf(u8, md[0..reports], said) == null);
         try std.testing.expect(std.mem.indexOfPos(u8, md, reports, said) != null);
     }
-    try std.testing.expect(std.mem.indexOf(u8, md[changes..reports], "boundary-refused") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md[boundary..changes], "boundary-refused") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md[changes..], "boundary-refused") == null);
+}
+
+test "a checkpoint's or a computer's line from outside the engine takes no checkpoint, goes back to none, and is shown as a report" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Lines 2 to 6 name the engine's kinds from sources that are not the engine's: a source of
+    // the boundary, a history the engine does not write, a key beside the event's number.
+    const text =
+        \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"engine_event":3,"history":"0123456789abcdef0123456789abcdef"},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":1,"parent":null,"taken":true}
+        \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:01:00.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":9,"parent":1,"taken":true}
+        \\{"v":1,"seq":3,"prev":"00","time":"2026-11-28T10:01:01.000000000Z","computer":"c1","source":{"engine_event":4,"history":"00"},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":1,"parent":9,"taken":false}
+        \\{"v":1,"seq":4,"prev":"00","time":"2026-11-28T10:01:02.000000000Z","computer":"c1","source":{"engine_event":5,"outside":"boundary"},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":8,"parent":1,"taken":true}
+        \\{"v":1,"seq":5,"prev":"00","time":"2026-11-28T10:01:03.000000000Z","computer":"c1","source":{"outside":"recorder"},"is":"fact","kind":"computer_checkpoint"}
+        \\{"v":1,"seq":6,"prev":"00","time":"2026-11-28T10:01:04.000000000Z","computer":"c1","source":{"engine_event":6,"history":"0123456789ABCDEF0123456789abcdef"},"is":"fact","kind":"computer_added","computer_id":1,"name":"spoofed"}
+        \\{"v":1,"seq":7,"prev":"00","time":"2026-11-28T10:03:00.000000000Z","computer":"c1","source":{"engine_event":9,"history":"0123456789abcdef0123456789abcdef"},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":2,"parent":1,"taken":true}
+        \\
+    ;
+    // A spoofed checkpoint's line that names no checkpoint is not damage: it is no checkpoint.
+    const lines = try parseLines(arena, text);
+    const all = try marks(arena, lines);
+    try std.testing.expectEqual(@as(usize, 2), all.len);
+    try std.testing.expectEqual(@as(u64, 1), all[0].checkpoint);
+    try std.testing.expectEqual(@as(u64, 2), all[1].checkpoint);
+    const causal = try causalMarks(arena, lines);
+    try std.testing.expectEqual(@as(usize, 2), causal.len);
+    // Checkpoint 2 was taken after 1, with no going back between them: its receipt holds every
+    // line after 1.
+    try std.testing.expectEqual(@as(?usize, null), causal[1].restored_at);
+    try std.testing.expectEqual(@as(?u64, 1), causal[1].parent);
+    const r = try receiptAlong(arena, "c1", lines, causal, null, 2);
+    try std.testing.expectEqual(@as(usize, 6), r.lines.len);
+    const md = try render(arena, &r, .markdown, false, false);
+    try std.testing.expect(std.mem.indexOf(u8, md, "went back to") == null);
+    const reports = std.mem.indexOf(u8, md, "## Reports (unverified)").?;
+    for ([_][]const u8{ "\"checkpoint\":9", "\"parent\":9", "\"checkpoint\":8", "spoofed" }) |said| {
+        std.testing.expect(std.mem.indexOf(u8, md[0..reports], said) == null) catch |err| {
+            std.debug.print("before the reports: {s}\n{s}\n", .{ said, md });
+            return err;
+        };
+        try std.testing.expect(std.mem.indexOfPos(u8, md, reports, said) != null);
+    }
+    // The engine's own line that says the computer went back is shown so.
+    const back = try parseLines(arena,
+        \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"engine_event":3},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":1,"parent":3,"taken":false}
+        \\
+    );
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    try writeFactMd(&aw.writer, arena, &back[0]);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "went back to `#1` from `#3`") != null);
 }

@@ -51,7 +51,7 @@ pub const Index = struct {
     upto: u64 = 0,
     /// The checkpoints taken, oldest first.
     taken: std.ArrayList(Taken) = .empty,
-    /// The first fact `computer_added`, if the record holds one.
+    /// The first fact `computer_added` the engine wrote, if the record holds one.
     added: ?recorder.Located = null,
     /// The time of the record's first line.
     first_time_ns: ?i64 = null,
@@ -117,7 +117,9 @@ const Reader = struct {
             return false;
         }
         const l = &lines[0];
-        if (l.is_fact and std.mem.eql(u8, l.kind, "computer_checkpoint")) {
+        // A checkpoint's line, or a computer's first, counts only from the engine: the same kind
+        // from any other source takes no checkpoint, goes back to none, and adds no computer.
+        if (receipts.fromEngine(l) and std.mem.eql(u8, l.kind, "computer_checkpoint")) {
             const checkpoint = receipts.intField(l.object, "checkpoint").?;
             if (takenMark(l)) {
                 const parent = if (l.object.get("parent")) |value| switch (value) {
@@ -143,7 +145,7 @@ const Reader = struct {
                 index.restored_to = checkpoint;
             }
         }
-        if (index.added == null and l.is_fact and std.mem.eql(u8, l.kind, "computer_added")) index.added = line.at;
+        if (index.added == null and receipts.fromEngine(l) and std.mem.eql(u8, l.kind, "computer_added")) index.added = line.at;
         if (l.is_fact and std.mem.eql(u8, l.kind, "host_reached")) {
             if (receipts.strField(l.object, "host")) |host| {
                 const list = if (deniedLine(l)) &index.denied else &index.seen;

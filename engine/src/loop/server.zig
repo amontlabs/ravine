@@ -3240,9 +3240,9 @@ test "a checkpoint's line names its parent, and one that does not falls back" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const lines = try receipts.parseLines(arena.allocator(),
-        \\{"v":1,"seq":1,"prev":"","time":"2026-01-01T00:00:00.000000000Z","source":"engine","is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":1,"parent":null,"taken":true,"label":null}
-        \\{"v":1,"seq":2,"prev":"","time":"2026-01-01T00:00:01.000000000Z","source":"engine","is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":3,"parent":1,"taken":true,"label":null}
-        \\{"v":1,"seq":3,"prev":"","time":"2026-01-01T00:00:02.000000000Z","source":"engine","is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":4,"taken":true,"label":null}
+        \\{"v":1,"seq":1,"prev":"","time":"2026-01-01T00:00:00.000000000Z","source":{"engine_event":1},"is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":1,"parent":null,"taken":true,"label":null}
+        \\{"v":1,"seq":2,"prev":"","time":"2026-01-01T00:00:01.000000000Z","source":{"engine_event":1},"is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":3,"parent":1,"taken":true,"label":null}
+        \\{"v":1,"seq":3,"prev":"","time":"2026-01-01T00:00:02.000000000Z","source":{"engine_event":1},"is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":4,"taken":true,"label":null}
         \\
     );
     try std.testing.expectEqual(@as(usize, 3), lines.len);
@@ -3258,7 +3258,7 @@ test "a parent that is there and does not read is damage, never a line written b
     const bad = [_][]const u8{ "0", "-1", "\"x\"", "\"1\"", "true", "false", "1.5", "{}", "[1]" };
     for (bad) |value| {
         const text = try std.fmt.allocPrint(arena.allocator(),
-            \\{{"v":1,"seq":1,"prev":"","time":"2026-01-01T00:00:00.000000000Z","source":"engine","is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":2,"parent":{s},"taken":true,"label":null}}
+            \\{{"v":1,"seq":1,"prev":"","time":"2026-01-01T00:00:00.000000000Z","source":{{"engine_event":1}},"is":"fact","kind":"computer_checkpoint","computer":1,"checkpoint":2,"parent":{s},"taken":true,"label":null}}
             \\
         , .{value});
         const lines = try receipts.parseLines(arena.allocator(), text);
@@ -3942,7 +3942,7 @@ test "a span across forks exports as the engine renders it" {
         };
         defer gpa.free(text);
         var want: [128]u8 = undefined;
-        try std.testing.expect(std.mem.startsWith(u8, text, try std.fmt.bufPrint(&want, "{{\"v\":2,\"kind\":\"receipt\",\"receipt\":11,\"computer\":\"c6\",\"from_checkpoint\":{d},", .{span[1]})));
+        try std.testing.expect(std.mem.startsWith(u8, text, try std.fmt.bufPrint(&want, "{{\"v\":3,\"kind\":\"receipt\",\"receipt\":11,\"computer\":\"c6\",\"from_checkpoint\":{d},", .{span[1]})));
         // `main`'s lines are in the span from 1 only.
         try std.testing.expectEqual(span[1] == 1, std.mem.indexOf(u8, text, "\"computer\":\"c1\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "\"computer\":\"c5\"") == null);
@@ -3965,13 +3965,20 @@ const TestFields = struct {
     }
 };
 
+/// The source of a line a test writes as the engine writes its events' lines: the engine's last
+/// event, of its history.
+fn engineSource(e: *Engine) recorder.Source {
+    const st = e.rt.state();
+    return .{ .engine_event = .{ .seq = st.ring.last, .history = @backingInt(st.history) } };
+}
+
 /// A record for `computer` the engine never made: its `computer_added` line with `added`, if
-/// any, then checkpoint `taken` taken of it.
+/// any, then checkpoint `taken` taken of it, both written as the engine writes them.
 fn writeRecord(e: *Engine, computer: u64, added: ?[]const struct { []const u8, std.json.Value }, taken: u64) !void {
     const scope = try e.rt.recording.scopeFor(computer);
     const time_ns: i64 = 1_800_000_000_000_000_000;
-    if (added) |fields| try scope.append(time_ns, "computer_added", .{ .outside_fact = .recorder }, TestFields{ .fields = fields });
-    try scope.append(time_ns, "computer_checkpoint", .{ .outside_fact = .recorder }, TestFields{ .fields = &.{
+    if (added) |fields| try scope.append(time_ns, "computer_added", engineSource(e), TestFields{ .fields = fields });
+    try scope.append(time_ns, "computer_checkpoint", engineSource(e), TestFields{ .fields = &.{
         .{ "checkpoint", .{ .integer = @intCast(taken) } },
         .{ "taken", .{ .bool = true } },
     } });
@@ -4020,7 +4027,7 @@ fn lineageReads(gpa: std.mem.Allocator) !void {
     // that took 114.
     {
         const scope = try e.rt.recording.scopeFor(63);
-        try scope.append(1_800_000_000_000_000_000, "computer_checkpoint", .{ .outside_fact = .recorder }, TestFields{ .fields = &.{} });
+        try scope.append(1_800_000_000_000_000_000, "computer_checkpoint", engineSource(e), TestFields{ .fields = &.{} });
         try scope.commit();
     }
     try writeRecord(e, 64, null, 114);
@@ -4767,6 +4774,57 @@ const RawFields = struct {
     }
 };
 
+test "the index takes a checkpoint, goes back to one, and finds a computer's first line only from the engine's own lines" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    _ = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    const scope = try e.rt.recording.scopeFor(80);
+    const t: i64 = 1_800_000_000_000_000_000;
+    const boundary: recorder.Source = .{ .outside_fact = .boundary };
+    const rec: recorder.Source = .{ .outside_fact = .recorder };
+    // The engine's kinds from other sources: a computer added, a checkpoint taken, one gone back
+    // to, and one that names no checkpoint at all.
+    try scope.append(t, "computer_added", boundary, RawFields{ .text = "computer_id=80;parent_computer=1;parent_checkpoint=1" });
+    try scope.append(t, "computer_checkpoint", rec, RawFields{ .text = "checkpoint=801;parent=null;taken=true" });
+    try scope.append(t, "computer_checkpoint", boundary, RawFields{ .text = "checkpoint=801;parent=802;taken=false" });
+    try scope.append(t, "computer_checkpoint", rec, RawFields{ .text = "taken=true" });
+    try scope.append(t, "computer_checkpoint", engineSource(e), RawFields{ .text = "checkpoint=802;parent=null;taken=true" });
+    try scope.append(t, "computer_checkpoint", boundary, RawFields{ .text = "checkpoint=803;parent=802;taken=true" });
+    try scope.commit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const read = try e.indexed(arena, @fromBackingInt(80));
+    const p = switch (read) {
+        .ok => |p| p,
+        .refused => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(usize, 1), p.index.taken.items.len);
+    const only = p.index.taken.items[0];
+    try std.testing.expectEqual(@as(u64, 802), only.checkpoint);
+    try std.testing.expectEqual(@as(?u64, null), only.parent);
+    try std.testing.expectEqual(@as(u64, 0), only.restored_at);
+    try std.testing.expectEqual(@as(?recorder.Located, null), p.index.added);
+    try std.testing.expectEqual(@as(?u64, null), p.index.restored_to);
+    // The engine's own `computer_added` line is the computer's first.
+    try scope.append(t, "computer_added", engineSource(e), RawFields{ .text = "computer_id=80" });
+    try scope.commit();
+    const again = switch (try e.indexed(arena, @fromBackingInt(80))) {
+        .ok => |q| q,
+        .refused => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(u64, 7), again.index.added.?.seq);
+}
+
 test "the engine cuts a source's lines at the numbers a checkpoint names, as the receipts module reads the whole record" {
     const gpa = std.testing.allocator;
     var sim: io.sim_sys.SimSys = .init(gpa, .{});
@@ -4785,7 +4843,7 @@ test "the engine cuts a source's lines at the numbers a checkpoint names, as the
     const scope = try e.rt.recording.scopeFor(70);
     const t: i64 = 1_800_000_000_000_000_000;
     const boundary: recorder.Source = .{ .outside_fact = .boundary };
-    const rec: recorder.Source = .{ .outside_fact = .recorder };
+    const rec = engineSource(e);
     try scope.append(t, "computer_checkpoint", rec, RawFields{ .text = "checkpoint=701;parent=null;taken=true;source_counts=[{\"count\":1,\"last\":0}]" });
     try scope.append(t, "host_reached", boundary, RawFields{ .text = "host=\"a.example\";count={\"id\":1,\"n\":1}" });
     try scope.append(t, "host_reached", boundary, RawFields{ .text = "host=\"b.example\";count={\"id\":1,\"n\":2}" });
@@ -4831,12 +4889,12 @@ test "the engine cuts a count that closes between two checkpoints as the receipt
     const scope = try e.rt.recording.scopeFor(71);
     const t: i64 = 1_800_000_000_000_000_000;
     const boundary: recorder.Source = .{ .outside_fact = .boundary };
-    const rec: recorder.Source = .{ .outside_fact = .recorder };
+    const rec = engineSource(e);
     try scope.append(t, "computer_checkpoint", rec, RawFields{ .text = "checkpoint=711;parent=null;taken=true;source_counts=[{\"count\":1,\"last\":0}]" });
     try scope.append(t, "host_reached", boundary, RawFields{ .text = "host=\"a.example\";count={\"id\":1,\"n\":1}" });
     try scope.append(t, "host_reached", boundary, RawFields{ .text = "host=\"b.example\";count={\"id\":1,\"n\":2}" });
     try scope.append(t, "computer_checkpoint", rec, RawFields{ .text = "checkpoint=712;parent=711;taken=true;source_counts=[{\"count\":1,\"last\":1}]" });
-    try scope.append(t, "mark", rec, RawFields{ .text = "mark=\"count_end\";count={\"id\":1,\"n\":2}" });
+    try scope.append(t, "mark", .{ .outside_fact = .recorder }, RawFields{ .text = "mark=\"count_end\";count={\"id\":1,\"n\":2}" });
     try scope.append(t, "computer_checkpoint", rec, RawFields{ .text = "checkpoint=713;parent=712;taken=true" });
     try scope.commit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
