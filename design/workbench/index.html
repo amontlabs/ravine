@@ -138,6 +138,9 @@ svg.i.s12{width:12px;height:12px}
 .ask .at{font:11.5px var(--mono);color:var(--ink3);flex:none;white-space:nowrap}
 .ask .acts{display:flex;gap:6px;justify-content:flex-end;flex:none;width:214px}
 .ask .acts .stat{width:214px;justify-content:flex-end}
+.ask.held .acts{width:auto}
+.ask .burst{font:600 11px/1 var(--mono);color:var(--amber);box-shadow:inset 0 0 0 1px currentColor;padding:3px 5px 2px;border-radius:4px;white-space:nowrap}
+.ask .path{font:12px var(--mono);color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .win.nar .ask .at{display:none}
 .ask.leaving{opacity:.0;transition:opacity 200ms var(--ease)}
 .ask.more{width:100%;color:var(--ink2);font-size:12px;font-weight:500;padding:5px 14px;gap:6px}
@@ -335,6 +338,7 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
 .hr.two{height:auto;min-height:30px;padding-top:6px;padding-bottom:6px}
 .hr.two .col{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
 .hr.two .col .m{font-size:11px}
+.hr.two .col .why{font-size:11.5px;color:var(--ink3);white-space:normal}
 .hr.lit{background:var(--e3)}
 .hr.lit::before{content:"";position:absolute;left:0;top:5px;bottom:5px;width:2px;background:var(--clay)}
 .hr.ghost{background:none;color:var(--ink2);outline:1px dashed var(--ink3);outline-offset:-1px}
@@ -576,6 +580,7 @@ details.raw pre{margin-top:8px;font:11.5px/1.5 var(--mono);color:var(--ink2);bac
     <button class="b" data-sc="5"><span class="n">5</span>Scale<span class="long"> · 12 Peers · 50k</span></button>
     <button class="b" data-sc="6"><span class="n">6</span>Edge<span class="long"> States</span></button>
     <button class="b" data-sc="7"><span class="n">7</span>Hosts<span class="long"> &amp; Reading</span></button>
+    <button class="b" data-sc="8"><span class="n">8</span>Asks<span class="long"> on unlisted hosts</span></button>
   </div>
   <div class="g" id="hz-edge" hidden><span class="lb">Edge</span>
     <button class="b" data-edge="behind">Recorder behind</button>
@@ -734,6 +739,7 @@ const callbackPort = url => { const m = /127\.0\.0\.1(?::|%3A)(\d{2,5})/i.exec(u
 const CONSEQUENCE = CP.consequences;
 const PROGRESS = CP.progress;
 const HOSTS = CP.hosts;
+const ASKS = CP.asks;
 
 // ---------- line kinds from design/copy.json ----------
 const KIND = Object.fromEntries(Object.entries(CP.kinds).map(([k, v]) => [k, { label: v.label, st: v.stratum }]));
@@ -932,6 +938,12 @@ function buildWorld(sc) {
     };
     reindex(c);
     W.comps.set(c.id, c); W.order.push(c.id);
+  }
+  // Each computer's open ask: whether it asks on unlisted hosts, its revision and its lines.
+  for (const c of W.comps.values()) c.ask = { on: false, rev: 0, lines: [] };
+  if (sc === 8) {
+    const f = SCENARIO('asks-unlisted'), c = W.comps.get(f.computer);
+    if (c) { c.mode = f.networkMode; c.ask = { on: f.askUnlisted, rev: f.askRevision, lines: f.lines.map(l => ({ ...l })) }; }
   }
   // first-seen hosts and refusals, from the lines
   for (const c of W.comps.values()) for (const l of c.lines) if (l.k === 'host_reached') { const h = l.f.host.replace(/:\d+$/, ''); if (!(h in c.hosts.first)) c.hosts.first[h] = l.t; }
@@ -1800,6 +1812,8 @@ function ctlText(f) {
     case 'revoke_host': return 'Revoked ' + f.host;
     case 'read_host': return 'Turned reading on for ' + f.host;
     case 'unread_host': return 'Turned reading off for ' + f.host;
+    case 'ask_unlisted': return 'Turned asking on unlisted hosts ' + (f.on ? 'on' : 'off');
+    case 'answer_ask': return ({ allow_once: ASKS.allowOnce, allow_and_add: ASKS.allowAndAdd, deny: ASKS.deny, always_deny: ASKS.alwaysDeny })[f.answer] + ' for ' + f.host;
     case 'set_mode': return 'Network mode set to ' + f.mode + (f.was ? ' (was ' + f.was + ')' : '');
     case 'attach_secret': return 'Attached secret ' + f.secret + (f.env ? ' as ' + f.env : '');
     case 'detach_secret': return 'Detached secret ' + f.secret + (f.env ? ' (' + f.env + ')' : '');
@@ -2562,7 +2576,7 @@ function elbow(x, fx, fy, tx, ty, dashed) {
 
 // ---------- History ----------
 const HIST = { key: '', all: [] };
-const CAT = a => a === 'checkpoint' || a === 'restore' ? 'Checkpoint' : ['set_mode', 'allow_host', 'revoke_host', 'read_host', 'unread_host', 'open_port', 'close_port'].includes(a) ? 'Network' : ['attach_secret', 'detach_secret'].includes(a) ? 'Secret' : a.startsWith('link') ? 'Link' : 'Lifecycle';
+const CAT = a => a === 'checkpoint' || a === 'restore' ? 'Checkpoint' : ['set_mode', 'allow_host', 'revoke_host', 'read_host', 'unread_host', 'ask_unlisted', 'answer_ask', 'open_port', 'close_port'].includes(a) ? 'Network' : ['attach_secret', 'detach_secret'].includes(a) ? 'Secret' : a.startsWith('link') ? 'Link' : 'Lifecycle';
 function historyAll() {
   if (HIST.key === S.W.ver) return HIST.all;
   const out = [];
@@ -2746,12 +2760,30 @@ function renderHealth() {
   if (w && w.verify && w.verify.state === 'fail') h.push(`<div class="health bad" role="alert"><span class="dot"></span><span class="msg"><b>Verify failed at line ${fmtN(w.verify.seq)}</b></span><button class="btn sm" data-act="verify-show">Show</button></div>`);
   setStrip('#healthWrap', el, h.join(''));
 }
+// One held line of a computer's ask: its host, what was held, the copies a burst grouped on it,
+// where it stands, and the four answers.
+function heldHTML({ cid, l }) {
+  const k = 'ask:' + cid + ':' + l.line, busy = S.busy[k];
+  const what = l.port ? `<span class="cb">${ASKS.connection} :${l.port}</span>` : `<span class="path" title="${esc(l.method + ' ' + l.path)}">${esc(l.method)} ${esc(l.path)}</span>`;
+  const burst = l.copies > 1 ? `<span class="burst" title="${l.copies} copies of the same request">×${l.copies}</span>` : '';
+  const word = l.status === 'not_answered' ? ASKS.notAnswered : l.status === 'answered' ? ASKS.answered : ASKS.held;
+  const b = (ans, label, why) => `<button class="btn" data-act="ask-answer" data-cid="${esc(cid)}" data-line="${l.line}" data-answer="${ans}" data-mut title="${esc(why)}">${label}</button>`;
+  const acts = busy ? `<span class="stat"><span class="spin"></span>${busy}</span>`
+    : b('deny', ASKS.deny, ASKS.denyWhy) + b('always_deny', ASKS.alwaysDeny, ASKS.alwaysDenyWhy) + b('allow_and_add', ASKS.allowAndAdd, ASKS.allowAndAddWhy) + b('allow_once', ASKS.allowOnce, ASKS.allowOnceWhy);
+  return `<div class="ask held" tabindex="0" data-ask="${esc(cid)}:${l.line}" aria-label="${esc(ASKS.title)}: ${esc(l.host)} from ${esc(cid)}"><span class="who">${esc(cid)}</span>
+    <div class="main"><div class="l1"><span class="host">${esc(l.host)}</span>${what}${burst}</div><div class="why">${esc(word)}</div></div>
+    <div class="acts">${acts}</div></div>`;
+}
 function renderAsks() {
-  const all = S.view === 'computer' ? S.W.links.filter(L => L.cid === S.cid) : S.W.links;
+  const scope = S.view === 'computer' ? [S.cid] : S.W.order;
+  const held = scope.flatMap(cid => (comp(cid)?.ask.lines || []).filter(l => l.status !== 'done').map(l => ({ cid, l })));
+  const links = S.view === 'computer' ? S.W.links.filter(L => L.cid === S.cid) : S.W.links;
+  const all = [...held.map(h => ({ held: h })), ...links];
   const el = $('#asks');
   if (!all.length || S.edge.empty) { setStrip('#asksWrap', el, ''); return; }
   const shown = S.ui.linkMore ? all : all.slice(0, 3);
   setStrip('#asksWrap', el, shown.map(L => {
+    if (L.held) return heldHTML(L.held);
     const ex = S.ui.expanded.has(L.id);
     const l1 = L.host ? `<span class="host">${esc(L.host)}</span>` : `<span class="nph" title="Link hides its real host">NO PLAIN HOST</span>`;
     const acts = L.pending ? `<span class="stat"><span class="spin"></span>${PROGRESS[L.pending]}</span>`
@@ -2920,11 +2952,17 @@ function boundaryHTML(cid) {
     + S.ui.attGhosts.filter(g => g.cid === cid).map(g => `<div class="hr ghost"><span class="h">${esc(g.name)} <span class="m">→</span> ${esc(g.env)}</span>${ghostStat(g.step || PROGRESS.attach)}</div>`).join('');
   const free = S.W.secrets.filter(s => !s.attached.some(a => a.cid === cid) && !S.ui.attGhosts.some(g => g.cid === cid && g.name === s.name));
   if (w.attPick && !free.some(s => s.name === w.attPick)) w.attPick = null;
+  // Asking on unlisted hosts acts only in limited mode: open reaches every host, closed none.
+  const ak = 'askun:' + cid;
+  const askTg = busy(ak) ? `<span class="tgw" title="${esc(busy(ak))}"><span class="spin"></span></span>`
+    : `<button class="tg" role="switch" aria-checked="${c.ask.on}" data-act="ask-tg" data-mut aria-label="${ASKS.toggle}"></button>`;
+  const askRow = c.mode === 'limited' ? `<div class="sec"><div class="hl"><div class="hr two"><div class="col"><span>${ASKS.toggle}</span><span class="why">${ASKS.toggleWhy}</span></div>${askTg}</div></div></div>` : '';
   return `<div class="ph"><span class="t">Boundary<span class="m">${esc(cid)}</span></span><button class="btn ghost icon sm" data-act="dock-close" title="Close (B)" aria-label="Close">${ic('x')}</button></div>
   <div class="pb">
     <div class="sec"><div class="sh">Network mode</div>
       <div class="seg3" role="radiogroup" aria-label="Network mode"><span class="gk${gi >= 0 ? ' on' : ''}" style="transform:translateX(${Math.max(gi, 0) * 100}%)"></span><span class="knob" style="transform:translateX(${ri * 100}%)"></span>
       ${modes.map(m => `<button role="radio" aria-checked="${m === c.mode}" class="${m === c.mode ? 'cur' : ''}" data-act="mode" data-mode="${m}" data-mut ${w.ghostMode ? 'disabled' : ''}>${w.ghostMode === m ? '<span class="spin"></span>' : ''}${m}</button>`).join('')}</div></div>
+    ${askRow}
     <div class="sec"><div class="sh">${HOSTS.title} <span class="n">${listed.length}</span>${listed.length ? `<span class="grow"></span><span class="col">${HOSTS.readColumn}</span>` : ''}</div><div class="hl">${rows}${gh}${none}</div>
       <div class="addrow"><label class="inp${w.err.allow ? ' bad' : ''}"><input id="allowIn" placeholder="host.example.com" autocomplete="off" spellcheck="false" aria-label="${addRead ? 'Host to read' : 'Host to allow'}"></label><button class="btn" data-act="${addRead ? 'read-add' : 'allow'}" data-mut>${addRead ? HOSTS.readHost : HOSTS.allowHost}</button></div>${ferr(w.err.allow)}</div>
     <div class="sec"><div class="sh">Seen, not on the list</div><div class="hl">${seen}</div></div>
@@ -3455,6 +3493,33 @@ function readTyped(cid, raw) {
   return true;
 }
 // Turns reading of one host on or off. `done(ok)` runs once the engine answered.
+// Turning asking off narrows what the computer may do, so it is in force from the call on;
+// turning it on widens it, so it is in force once the helper applies it.
+function setAskUnlisted(cid, on) {
+  const c = comp(cid), k = 'askun:' + cid; if (!c || !guard() || S.busy[k] || c.ask.on === on) return;
+  S.busy[k] = PROGRESS.askUnlisted;
+  if (!on) { c.ask.on = false; appendLine(cid, 'control', { action: 'ask_unlisted', on: false, by: 'you' }); }
+  renderDock();
+  later(on ? ENGINE_MS : ENGINE_MS - 150, () => {
+    delete S.busy[k];
+    if (on) { c.ask.on = true; appendLine(cid, 'control', { action: 'ask_unlisted', on: true, by: 'you' }); }
+    renderDock();
+  });
+}
+// An answer is given on the line as it was read; Allow & add lists the host, Always deny adds a
+// rule that denies it. The line closes once its yes is spent or it is refused.
+function answerAsk(cid, line, answer) {
+  const c = comp(cid), l = c && c.ask.lines.find(x => x.line === line), k = 'ask:' + cid + ':' + line;
+  if (!l || !guard() || S.busy[k]) return;
+  S.busy[k] = PROGRESS.answerAsk; l.status = 'answered'; l.answer = answer; renderAsks();
+  later(ENGINE_MS, () => {
+    delete S.busy[k];
+    c.ask.lines = c.ask.lines.filter(x => x !== l); c.ask.rev += 1;
+    if (answer === 'allow_and_add' && !c.hosts.allowed.includes(l.host)) c.hosts.allowed = [...c.hosts.allowed, l.host];
+    appendLine(cid, 'control', { action: 'answer_ask', host: l.host, answer, by: 'you' });
+    renderAsks(); renderDock();
+  });
+}
 function setRead(cid, host, on, hid, done) {
   const c = comp(cid), k = 'read:' + cid + ':' + host; if (!c || !guard() || S.busy[k]) return false;
   if (on === c.hosts.read.includes(host)) { done && done(true); return true; }
@@ -3703,6 +3768,8 @@ const ACT = {
   revoke: a => revokeHost(S.cid, a.dataset.host),
   'read-add': () => { const i = $('#allowIn'); if (readTyped(S.cid, i && i.value)) clearField('#allowIn'); },
   'read-tg': a => setRead(S.cid, a.dataset.host, a.getAttribute('aria-checked') !== 'true', null),
+  'ask-tg': a => setAskUnlisted(S.cid, a.getAttribute('aria-checked') !== 'true'),
+  'ask-answer': a => answerAsk(a.dataset.cid, +a.dataset.line, a.dataset.answer),
   need: a => { const o = S.ui.needs[a.dataset.key] || (S.ui.needs[a.dataset.key] = { read: false, allow: false }); o[a.dataset.need] = !o[a.dataset.need]; renderDock(); },
   'port-kind': a => { ws(S.cid).portKind = a.dataset.pk; renderDock(); },
   'open-port': () => { const i = $('#portIn'); if (openPort(S.cid, i && i.value, ws(S.cid).portKind)) clearField('#portIn'); },
@@ -3960,6 +4027,7 @@ function setScenario(n) {
     const d = netData('fix-auth'); const i = d.findIndex(e => e.host.startsWith('api.anthropic.com')); w.sel.network = Math.max(0, i); w.lit = 'api.anthropic.com';
   }
   if (n === 6) { S.view = 'computer'; S.cid = 'fix-auth'; }
+  if (n === 8) { const cid = SCENARIO('asks-unlisted').computer; S.view = 'computer'; S.cid = cid; ws(cid).dock = 'boundary'; }
   if (n === 7) {
     S.view = 'computer'; S.cid = 'dev-box'; const w = ws('dev-box'); w.dock = 'boundary'; w.attPick = 'stripe';
     // What each attach of the fixture needs is what the attach form offers.
@@ -4019,7 +4087,7 @@ function boot() {
   setBreakpoints(winEl(), winEl().offsetWidth);
   const sc = +(new URLSearchParams(location.search).get('sc') || 1), th = new URLSearchParams(location.search).get('theme');
   if (th === 'light' || th === 'dark') { S.theme = th; document.documentElement.dataset.theme = th; readTheme(); }
-  setScenario(sc >= 1 && sc <= 7 ? sc : 1);
+  setScenario(sc >= 1 && sc <= 8 ? sc : 1);
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { SP.statKey = ''; OV.statKey = ''; if (S.view === 'computer') spDraw(); else drawOverview(); });
 }
 window.RAVINE = { S, setScenario, fireBurst, fireDeny, fireGap, escUnwind, comp, ws, REC, AP, SP, OV, openReceipt, openComputer, lineageMarks, get VL() { return VL; } };

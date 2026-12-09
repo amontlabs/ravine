@@ -280,6 +280,8 @@ enum DesignCopy {
         static let deny = "Denying link"
         static let openPort = "Opening port"
         static let closePort = "Closing port"
+        static let askUnlisted = "Changing asking"
+        static let answerAsk = "Answering"
     }
 
     enum StateWord {
@@ -310,6 +312,26 @@ enum DesignCopy {
         static let attachAllow = "Allow"
         static let attachAllowWhy = "Limited mode refuses every host not on the list."
         static let attachClosed = "The network is closed, so the secret reaches no host until you change the mode."
+    }
+
+    enum Asks {
+        static let toggle = "Ask on unlisted hosts"
+        static let toggleWhy = "A request to a host not on the list waits for your answer instead of being refused."
+        static let toggleLimitedOnly = "Only in limited mode: open reaches every host and closed reaches none."
+        static let title = "Held for your answer"
+        static let held = "waiting"
+        static let notAnswered = "ended unanswered: allow it, and the same request passes when sent again"
+        static let answered = "answer sent"
+        static let connection = "connection"
+        static let allowOnce = "Allow once"
+        static let allowOnceWhy = "Lets this request through, once."
+        static let allowAndAdd = "Allow & add"
+        static let allowAndAddWhy = "Lets it through and adds the host to the list."
+        static let deny = "Deny"
+        static let denyWhy = "Refuses this request."
+        static let alwaysDeny = "Always deny"
+        static let alwaysDenyWhy = "Refuses it and every later request to the host."
+        static let expired = "The ask changed since you read it: read it again and answer."
     }
 
     enum PortKindLabel {
