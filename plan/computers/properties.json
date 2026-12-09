@@ -1,7 +1,7 @@
 [
   {
     "id": "nothing-shared-from-your-device",
-    "says": "Nothing from your device is shared into a computer.",
+    "says": "Nothing from your device is shared into a computer except through a named boundary channel you explicitly grant.",
     "kind": "safety",
     "check": [
       "hostile test"
