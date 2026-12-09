@@ -383,9 +383,14 @@ pub const Datagram = struct { n: usize, from: Address };
 
 /// `recvFrom`, ended by `cancel` as `waitOr` is.
 pub fn recvFromOr(fd: Fd, buf: []u8, timeout_ms: i32, cancel: Fd) Error!Datagram {
+    return recvFromEither(fd, buf, timeout_ms, cancel, -1);
+}
+
+/// `recvFromOr`, ended by `cancel` or by `also` alike.
+pub fn recvFromEither(fd: Fd, buf: []u8, timeout_ms: i32, cancel: Fd, also: Fd) Error!Datagram {
     const deadline = deadlineIn(timeout_ms);
     while (true) {
-        try waitUntil(fd, true, deadline, cancel);
+        try waitUntilEither(fd, true, deadline, cancel, also);
         var storage = std.mem.zeroes(c.sockaddr.storage);
         var len: c.socklen_t = @sizeOf(c.sockaddr.storage);
         const rc = c.recvfrom(fd, buf.ptr, buf.len, 0, @ptrCast(&storage), &len);
@@ -694,14 +699,20 @@ pub fn leftMs(deadline: i64) Error!i32 {
 
 /// `waitOr`, by an absolute `deadline` on the monotonic clock.
 pub fn waitUntil(fd: Fd, for_read: bool, deadline: i64, cancel: Fd) Error!void {
-    var fds = [2]c.pollfd{
+    return waitUntilEither(fd, for_read, deadline, cancel, -1);
+}
+
+/// `waitUntil`, ended by `cancel` or by `also` alike; -1 for either is none.
+pub fn waitUntilEither(fd: Fd, for_read: bool, deadline: i64, cancel: Fd, also: Fd) Error!void {
+    var fds = [3]c.pollfd{
         .{ .fd = fd, .events = if (for_read) c.POLL.IN else c.POLL.OUT, .revents = 0 },
         .{ .fd = cancel, .events = c.POLL.IN, .revents = 0 },
+        .{ .fd = also, .events = c.POLL.IN, .revents = 0 },
     };
     while (true) {
-        const rc = c.poll(&fds, 2, try leftMs(deadline));
+        const rc = c.poll(&fds, 3, try leftMs(deadline));
         if (rc > 0) {
-            if (fds[1].revents != 0) return error.Closed;
+            if (fds[1].revents != 0 or fds[2].revents != 0) return error.Closed;
             return;
         }
         if (rc == 0) return error.TimedOut;

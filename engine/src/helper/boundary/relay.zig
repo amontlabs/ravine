@@ -408,6 +408,9 @@ pub const Policies = struct {
     }
 };
 
+/// A function a test has called at one point of a connection.
+pub const TestHook = struct { ctx: *anyopaque, f: *const fn (*anyopaque) void };
+
 pub const Shared = struct {
     gpa: std.mem.Allocator,
     record: *rec.Record,
@@ -435,6 +438,12 @@ pub const Shared = struct {
     /// Tests only: a limited computer's connection handed over to an address on loopback is not
     /// held to `resolved`, which no test fixture's address is in.
     test_any_resolved: bool = false,
+    /// Tests only: called once a connection reached its host again, before anything is sent on
+    /// it, so a test acts in that window.
+    test_reconnected: ?TestHook = null,
+    /// Tests only: called once a connection a hold let go has its address, before it is decided
+    /// again and forwarded.
+    test_resolved: ?TestHook = null,
     /// Limits on each phase of a connection.
     timeouts: Timeouts = .{},
     /// The placeholder addresses Ravine's resolver gave names not on the list.
@@ -1150,7 +1159,7 @@ const Connection = struct {
             .open => self.asked orelse cfg.addressOf(self.host) orelse self.lookUp(host, &hello) orelse return,
             .limited, .closed => cfg.addressOf(self.host) orelse if (self.asked) |a| a: {
                 if (placeholders.isPlaceholder(a) and self.shared.placeholders.standsFor(a, self.host)) {
-                    break :a self.lookUp(host, &hello) orelse return;
+                    break :a self.lookUpWithin(host, &hello, self.registry().limits().resolve_ms) orelse return;
                 }
                 if (!self.shared.resolvedFor(a, self.host)) {
                     self.dialed = a;
@@ -1166,6 +1175,7 @@ const Connection = struct {
             self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, &hello);
             return;
         }
+        if (builtin.is_test and held) if (self.shared.test_resolved) |hook| hook.f(hook.ctx);
         // Decided again before it is forwarded: a deny in force now uses the yes up
         // (`DenyAlwaysWins`).
         if (yes) |y| {
@@ -1198,26 +1208,29 @@ const Connection = struct {
             self.refuse("policy-narrowed", clienthello.alert_access_denied, &hello);
             return;
         }
-        // The yes is written spent before any byte of the connection goes on (`YesSpentOnce`).
-        // One already spent, or used up by a deny meanwhile, lets nothing through.
-        if (yes) |y| {
-            const fresh = self.shared.holds.spend(y) catch |err| switch (err) {
-                error.Full, error.LogFailed => {
-                    self.giveBack(yes);
-                    self.endUpstream(false);
-                    self.refuse("yes-not-written", clienthello.alert_internal_error, &hello);
-                    return;
-                },
-            };
-            if (!fresh) {
-                self.endUpstream(false);
-                self.refuse("yes-already-used", clienthello.alert_access_denied, &hello);
-                return;
-            }
-        }
         switch (then) {
-            .pass => self.pass(&hello),
-            .read => self.endTls(applied, &hello, host),
+            .pass => {
+                // The yes is written spent before any byte of the connection goes on
+                // (`YesSpentOnce`). One already spent, or used up by a deny meanwhile, lets
+                // nothing through.
+                if (yes) |y| {
+                    const fresh = self.shared.holds.spend(y) catch |err| switch (err) {
+                        error.Full, error.LogFailed => {
+                            self.giveBack(yes);
+                            self.endUpstream(false);
+                            self.refuse("yes-not-written", clienthello.alert_internal_error, &hello);
+                            return;
+                        },
+                    };
+                    if (!fresh) {
+                        self.endUpstream(false);
+                        self.refuse("yes-already-used", clienthello.alert_access_denied, &hello);
+                        return;
+                    }
+                }
+                self.pass(&hello);
+            },
+            .read => self.endTls(applied, &hello, host, yes),
             .refuse, .hold => {
                 self.endUpstream(false);
                 self.refuse("held", clienthello.alert_access_denied, &hello);
@@ -1351,6 +1364,7 @@ const Connection = struct {
         }
         var esc_buf: [300]u8 = undefined;
         self.shared.record.write("\"kind\":\"host-reconnected\",\"id\":{d},\"host\":\"{s}\"", .{ self.id, rec.esc(&esc_buf, self.host) });
+        if (builtin.is_test) if (self.shared.test_reconnected) |hook| hook.f(hook.ctx);
         return true;
     }
 
@@ -1365,7 +1379,26 @@ const Connection = struct {
         var up = self.shared.upstream;
         if (limit_ms) |ms| up = up.within(ms);
         up.cancel = self.cancel;
-        return switch (dns.resolveHost(up, host, self.port)) {
+        // A cut ends the lookup at once: the registry shuts down one end of a pair while the
+        // lookup waits on the other, so a newer policy that refuses the connection never waits
+        // on a slow resolver for it to leave.
+        var wake: [2]c.fd_t = .{ -1, -1 };
+        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &wake) != 0) wake = .{ -1, -1 };
+        defer for (wake) |fd| if (fd >= 0) net.close(fd);
+        if (wake[0] >= 0) {
+            if (!self.registry().attach(&self.entry, upstream_slot, wake[0])) {
+                self.refuse("policy-narrowed", clienthello.alert_access_denied, hello);
+                return null;
+            }
+            up.cut = wake[1];
+        }
+        const resolved = dns.resolveHost(up, host, self.port);
+        if (wake[0] >= 0) self.registry().detach(&self.entry, upstream_slot);
+        if (!self.registry().check(&self.entry)) {
+            self.refuse("policy-narrowed", clienthello.alert_access_denied, hello);
+            return null;
+        }
+        return switch (resolved) {
             .found => |a| a,
             .refused => {
                 self.refuse("name-is-a-private-address", clienthello.alert_access_denied, hello);
@@ -1394,8 +1427,11 @@ const Connection = struct {
         self.endUpstream(false);
     }
 
-    fn endTls(self: *Connection, applied: *Applied, hello: *const clienthello.Hello, host_z: [:0]const u8) void {
+    fn endTls(self: *Connection, applied: *Applied, hello: *const clienthello.Hello, host_z: [:0]const u8, yes: ?hold.Yes) void {
         const shared = self.shared;
+        // A yes not yet spent when the connection ends goes back for the next copy.
+        var keep = yes;
+        defer self.giveBack(keep);
         var esc_buf: [300]u8 = undefined;
         const host_esc = rec.esc(&esc_buf, self.host);
 
@@ -1459,6 +1495,24 @@ const Connection = struct {
             self.endClient(false);
             self.endUpstream(true);
             return;
+        }
+        // The yes is written spent once both sides are ready, before any byte of the program
+        // goes on (`YesSpentOnce`): a handshake that failed keeps it for the next copy. One
+        // already spent, or used up by a deny meanwhile, lets nothing through.
+        if (keep) |y| {
+            keep = null;
+            const fresh = shared.holds.spend(y) catch |err| switch (err) {
+                error.Full, error.LogFailed => no: {
+                    keep = y;
+                    break :no false;
+                },
+            };
+            if (!fresh) {
+                shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"way\":\"refused\",\"why\":\"{s}\"", .{ self.id, host_esc, if (keep != null) "yes-not-written" else "yes-already-used" });
+                self.endClient(false);
+                self.endUpstream(true);
+                return;
+            }
         }
         var addr_buf: [64]u8 = undefined;
         shared.record.write("\"kind\":\"connection\",\"id\":{d},\"host\":\"{s}\",\"address\":\"{s}\",\"way\":\"ended\",\"ech\":{},\"inside\":\"{s} {s}\",\"outside\":\"{s} {s}\"", .{
@@ -2170,29 +2224,36 @@ const Exchange = struct {
                 return .stop;
             },
             .go => |yes| {
-                var rule_text: policy.RuleText = undefined;
-                const now = self.conn.registry().verdict(facts, false, &rule_text);
-                const denied = if (self.actionOf(now.v)) |a| a.denies() else true;
-                if (denied) {
-                    // A deny in force uses the yes up.
-                    if (yes) |y| _ = shared.holds.spend(y) catch |err| switch (err) {
-                        error.Full, error.LogFailed => false,
-                    };
-                    self.note("\"hold-ended\",\"how\":\"rule\",\"fingerprint\":\"{x}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ fp.key, now.rule, now.version });
-                    self.refuseRequest(route, self.whyOf(now.rule, rule_text.reasonText()));
-                    return .stop;
-                }
-                self.note("\"hold-ended\",\"how\":\"{s}\",\"fingerprint\":\"{x}\",\"rule_version\":{d}", .{ if (yes) |_| "allowed-by-you" else "allowed-by-rule", fp.key, now.version });
+                const version = self.deniedNow(fp, yes, route, method, "hold-ended\",\"how\":\"rule") orelse return .stop;
+                self.note("\"hold-ended\",\"how\":\"{s}\",\"fingerprint\":\"{x}\",\"rule_version\":{d}", .{ if (yes) |_| "allowed-by-you" else "allowed-by-rule", fp.key, version });
                 return .{ .go = yes };
             },
         }
+    }
+
+    /// Decides again, by the rules in force now, a request a hold let go. Returns the rule
+    /// version it still goes on under, or null when a deny, or no rule that lets it through any
+    /// more, stops it: its yes is then used up, the record says so under `kind`, and the program
+    /// is told why (`DenyAlwaysWins`).
+    fn deniedNow(self: *Exchange, fp: *const hold.Fingerprint, yes: ?hold.Yes, route: ?model.Route, method: []const u8, comptime kind: []const u8) ?u64 {
+        const facts: rules.Facts = .{ .host = self.conn.host, .method = method, .path = fp.rulePath() };
+        var rule_text: policy.RuleText = undefined;
+        const now = self.conn.registry().verdict(facts, false, &rule_text);
+        const denied = if (self.actionOf(now.v)) |a| a.denies() else true;
+        if (!denied) return now.version;
+        if (yes) |y| _ = self.conn.shared.holds.spend(y) catch |err| switch (err) {
+            error.Full, error.LogFailed => false,
+        };
+        self.note("\"" ++ kind ++ "\",\"fingerprint\":\"{x}\",\"rule\":\"{s}\",\"rule_version\":{d}", .{ fp.key, now.rule, now.version });
+        self.refuseRequest(route, self.whyOf(now.rule, rule_text.reasonText()));
+        return null;
     }
 
     /// Readies a request let go after its hold to be sent. The host may have closed its side
     /// while the request waited: it is opened again first, under the policy in force. Only then
     /// is the yes it carries written spent (`YesSpentOnce`); a request that cannot be sent gives
     /// its yes back for the next exact copy (`YesNeverLost`). Returns whether it is sent.
-    fn readyAfterHold(self: *Exchange, fp: *const hold.Fingerprint, yes: ?hold.Yes, route: ?model.Route) bool {
+    fn readyAfterHold(self: *Exchange, fp: *const hold.Fingerprint, yes: ?hold.Yes, route: ?model.Route, method: []const u8) bool {
         const shared = self.conn.shared;
         if (!self.upstreamOpen()) {
             if (yes) |y| shared.holds.giveBack(y, fp) catch |err| switch (err) {
@@ -2203,6 +2264,9 @@ const Exchange = struct {
             self.answer("502 Bad Gateway", "its host could not be reached again once it was let go");
             return false;
         }
+        // Decided again once the host's side is ready: a deny put in force while it was
+        // reached again uses the yes up.
+        _ = self.deniedNow(fp, yes, route, method, "request-refused\",\"why\":\"denied-by-rule") orelse return false;
         const y = yes orelse return true;
         const fresh = shared.holds.spend(y) catch |err| switch (err) {
             error.Full, error.LogFailed => {
@@ -2217,7 +2281,7 @@ const Exchange = struct {
         // A yes already spent, or used up by a deny meanwhile, lets nothing through.
         if (!fresh) {
             self.note("\"request-refused\",\"why\":\"yes-already-used\"", .{});
-            self.refuseRequest(route, .held_not_answered);
+            self.refuseRequest(route, .yes_used);
             return false;
         }
         return true;
@@ -2526,7 +2590,7 @@ const Exchange = struct {
                     .stop => return false,
                     .go => |y| y,
                 };
-                if (!self.readyAfterHold(&fp, yes, route)) return false;
+                if (!self.readyAfterHold(&fp, yes, route, method_copy[0..method_len])) return false;
             }
             const sent = upstream.writeAll(out_head, timeouts.idle_ms);
             self.wipeHead(swapped_len);
@@ -3767,6 +3831,38 @@ const charge_body = "{\"amount\":100}";
 const charge = std.fmt.comptimePrint("POST /v1/charges HTTP/1.1\r\nHost: api.example.com\r\nx-api-key: PH-k-0123456789abcdef\r\nContent-Length: {d}\r\n\r\n", .{charge_body.len}) ++ charge_body;
 const hold_charges = ",\"rules\":[{\"id\":\"charges\",\"action\":\"hold\",\"host\":\"api.example.com\",\"method\":\"POST\",\"path_prefix\":\"/v1/charges\",\"reason\":\"money moves\"}]";
 
+/// Applies a policy on its own thread from inside a connection, and returns once it is in force.
+const ApplyMeanwhile = struct {
+    h: *Harness,
+    cfg: []const u8,
+    version: u64,
+    thread: ?std.Thread = null,
+    failed: ?anyerror = null,
+
+    fn hook(self: *ApplyMeanwhile) TestHook {
+        return .{ .ctx = self, .f = fire };
+    }
+    fn fire(ctx: *anyopaque) void {
+        const self: *ApplyMeanwhile = @ptrCast(@alignCast(ctx));
+        if (self.thread != null) return;
+        self.thread = std.Thread.spawn(.{}, run, .{self}) catch return;
+        var tries: usize = 0;
+        while (self.h.shared.policies.registry.ruleVersion() != self.version and tries < 400) : (tries += 1) {
+            var ts: c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+            _ = c.nanosleep(&ts, null);
+        }
+    }
+    fn run(self: *ApplyMeanwhile) void {
+        self.h.apply(self.cfg, 3000) catch |err| {
+            self.failed = err;
+        };
+    }
+    fn join(self: *ApplyMeanwhile) !void {
+        if (self.thread) |t| t.join();
+        if (self.failed) |err| return err;
+    }
+};
+
 /// Waits until `n` requests are parked in `h`'s held-request table.
 fn waitParked(h: *Harness, n: usize) !void {
     var tries: usize = 0;
@@ -3992,6 +4088,43 @@ test "a request let go after its host closed the idle connection reaches it on a
     }
 }
 
+test "a request let go is decided again on its path once its host is reached again: a deny put in force meanwhile wins" {
+    const h = try Harness.create(ruledPolicy("1", hold_charges), null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    var pb: [4096]u8 = undefined;
+    const key = hold.Fingerprint.ofRequest("api.example.com", "POST", "/v1/charges", hold.bodyHash(charge_body)).key;
+    const listener = try net.listenTcp(net.Address.loopback(0));
+    defer net.close(listener);
+    var meanwhile: ApplyMeanwhile = .{
+        .h = h,
+        .version = 2,
+        .cfg = ruledPolicy("2", ",\"rules\":[{\"id\":\"charges\",\"action\":\"hold\",\"host\":\"api.example.com\",\"method\":\"POST\",\"path_prefix\":\"/v1/charges\",\"reason\":\"money moves\"},{\"id\":\"freeze\",\"action\":\"deny\",\"host\":\"api.example.com\",\"method\":\"POST\",\"path_prefix\":\"/v1/charges\",\"reason\":\"frozen\"}]"),
+    };
+    h.shared.test_reconnected = meanwhile.hook();
+    const t = try TestConn.open(h, "api.example.com");
+    defer t.close();
+    t.conn.dialed = net.Address.loopback(net.boundPort(listener));
+    try t.program.write(charge);
+    try waitParked(h, 1);
+    // The host closes its side while the request waits; the deny comes while it is reached again.
+    _ = c.shutdown(t.host.fd, c.SHUT.RDWR);
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+    var pfd = [1]c.pollfd{.{ .fd = listener, .events = c.POLL.IN, .revents = 0 }};
+    try testing.expect(c.poll(&pfd, 1, 5000) == 1);
+    const fresh = net.accept(listener) orelse return error.NoAccept;
+    defer net.close(fresh);
+    const refused = try t.program.message(&pb);
+    try testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 403 "));
+    try testing.expect(std.mem.find(u8, refused, "frozen") != null);
+    // Nothing reached the host, and the deny used the yes up.
+    var got: [64]u8 = undefined;
+    var dfd = [1]c.pollfd{.{ .fd = fresh, .events = c.POLL.IN, .revents = 0 }};
+    if (c.poll(&dfd, 1, 200) == 1) try testing.expect(c.read(fresh, &got, got.len) <= 0);
+    try testing.expect(h.shared.holds.spentYes(key, 1));
+    try meanwhile.join();
+}
+
 test "an Allow & add on a held unlisted host keeps its connection: the rule that lists it lets it go on" {
     var host: MockHost = .{};
     try host.start();
@@ -4071,16 +4204,14 @@ const GatedResolver = struct {
     }
 };
 
-test "a held connection a yes let go is decided again once its address is found: a deny put in force during the lookup wins" {
+test "a held connection a yes let go is decided again once its address is found: a deny put in force then wins" {
     const dns_fd = try net.listenUdp(net.Address.loopback(0));
     defer net.close(dns_fd);
     // A public address: the boundary would dial it if nothing stopped it first.
     var resolver: GatedResolver = .{ .fd = dns_fd, .address = .{ 93, 184, 216, 34 } };
+    resolver.go.store(true, .release);
     const rt = try std.Thread.spawn(.{}, GatedResolver.run, .{&resolver});
-    defer {
-        resolver.go.store(true, .release);
-        rt.join();
-    }
+    defer rt.join();
     const h = try Harness.create(
         \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"roots":"r"}
     , null);
@@ -4089,6 +4220,13 @@ test "a held connection a yes let go is decided again once its address is found:
     h.shared.test_any_resolved = true;
     h.shared.upstream = .{ .address = net.Address.loopback(net.boundPort(dns_fd)), .dial = .{ .test_unchecked = true }, .timeout_ms = 2000, .tries = 1 };
     h.shared.timeouts.connect_ms = 200;
+    // The deny comes once the address is found, before the connection goes on.
+    var meanwhile: ApplyMeanwhile = .{
+        .h = h,
+        .version = 2,
+        .cfg = "{\"computer\":\"c1\",\"epoch\":2,\"mode\":\"limited\",\"ask_unlisted\":true,\"roots\":\"r\",\"rules\":[{\"id\":\"no-new\",\"action\":\"deny\",\"host\":\"new.example\",\"reason\":\"not this one\"}]}",
+    };
+    h.shared.test_resolved = meanwhile.hook();
     var path_buf: [128]u8 = undefined;
     const path = try testSocketPath(&path_buf, "denyresolved");
     var l: HandoffListener = undefined;
@@ -4104,35 +4242,8 @@ test "a held connection a yes let go is decided again once its address is found:
     try waitParked(h, 1);
     const key = hold.Fingerprint.ofConnection("new.example", 9).key;
     try testing.expectEqual(hold.Table.Applied.applied, try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 }));
-    // The yes let it go, and its address is being looked up.
-    var tries: usize = 0;
-    while (!resolver.asked.load(.acquire)) : (tries += 1) {
-        if (tries == 400) return error.TimedOut;
-        var ts: c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
-        _ = c.nanosleep(&ts, null);
-    }
-    // A deny comes into force meanwhile; the resolver answers once it is.
-    const Apply = struct {
-        fn run(hh: *Harness, failed: *?anyerror) void {
-            hh.apply(
-                \\{"computer":"c1","epoch":2,"mode":"limited","ask_unlisted":true,"roots":"r","rules":[{"id":"no-new","action":"deny","host":"new.example","reason":"not this one"}]}
-            , 3000) catch |err| {
-                failed.* = err;
-            };
-        }
-    };
-    var apply_failed: ?anyerror = null;
-    const at = try std.Thread.spawn(.{}, Apply.run, .{ h, &apply_failed });
-    tries = 0;
-    while (h.shared.policies.registry.ruleVersion() != 2) : (tries += 1) {
-        if (tries == 400) return error.TimedOut;
-        var ts: c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
-        _ = c.nanosleep(&ts, null);
-    }
-    resolver.go.store(true, .release);
-    at.join();
-    try testing.expect(apply_failed == null);
     th.join();
+    try meanwhile.join();
     const lines = try h.lines();
     try testing.expect(std.mem.find(u8, lines, "\"why\":\"denied-by-rule\"") != null);
     try testing.expect(std.mem.find(u8, lines, "no-new") != null);
@@ -4140,6 +4251,97 @@ test "a held connection a yes let go is decided again once its address is found:
     // The deny used the yes up: it lets no later copy through.
     try testing.expect(h.shared.holds.spentYes(key, 1));
     try testing.expect(h.shared.holds.findLate(key, 1) == null);
+}
+
+test "a deny put in force while a connection a yes let go waits on a silent resolver ends that lookup at once" {
+    // A resolver that never answers: each try waits its whole time.
+    const silent = try net.listenUdp(net.Address.loopback(0));
+    defer net.close(silent);
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    h.shared.test_any_resolved = true;
+    h.shared.upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 2000, .tries = 2 };
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "silentcut");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    const Program = struct {
+        fn run(p: []const u8, out: *[4096]u8) void {
+            _ = handOff(p, net.Address.loopback(9), "new.example", out) catch "";
+        }
+    };
+    var buf: [4096]u8 = undefined;
+    const th = try std.Thread.spawn(.{}, Program.run, .{ path, &buf });
+    try waitParked(h, 1);
+    const key = hold.Fingerprint.ofConnection("new.example", 9).key;
+    _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+    // The lookup has asked the resolver.
+    var pfd = [1]c.pollfd{.{ .fd = silent, .events = c.POLL.IN, .revents = 0 }};
+    try testing.expect(c.poll(&pfd, 1, 3000) == 1);
+    const started = net.monotonicMs();
+    try h.apply(
+        \\{"computer":"c1","epoch":2,"mode":"limited","ask_unlisted":true,"roots":"r","rules":[{"id":"no-new","action":"deny","host":"new.example","reason":"not this one"}]}
+    , 1500);
+    try testing.expect(net.monotonicMs() - started < 1000);
+    th.join();
+    // The deny used the yes up: it lets no later copy through.
+    try testing.expect(h.shared.holds.spentYes(key, 1));
+    try testing.expect(std.mem.find(u8, try h.lines(), "host-out-of-reach") == null);
+}
+
+test "a connection a yes let go whose lookup passes Ravine's limit gives the yes back, and the next copy goes on with it once the host is reached" {
+    const silent = try net.listenUdp(net.Address.loopback(0));
+    defer net.close(silent);
+    var host: MockHost = .{};
+    try host.start();
+    defer host.stop();
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","ask_unlisted":true,"roots":"r","resolve_limit_ms":300}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    h.shared.test_any_resolved = true;
+    h.shared.upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true }, .timeout_ms = 2000, .tries = 2 };
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "resolvelimit");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    defer l.stop();
+    const Program = struct {
+        fn run(p: []const u8, port: u16, out: *[4096]u8, got: *[]const u8) void {
+            got.* = handOff(p, net.Address.loopback(port), "new.example", out) catch "";
+        }
+    };
+    const key = hold.Fingerprint.ofConnection("new.example", host.port).key;
+    {
+        var buf: [4096]u8 = undefined;
+        var got: []const u8 = "";
+        const th = try std.Thread.spawn(.{}, Program.run, .{ path, host.port, &buf, &got });
+        try waitParked(h, 1);
+        const started = net.monotonicMs();
+        _ = try h.shared.holds.answer(.{ .key = key, .gen = 1, .answer = .once, .version = 1 });
+        th.join();
+        // The resolver said nothing within the limit: the yes went back for the next copy.
+        try testing.expect(net.monotonicMs() - started < 1500);
+        try testing.expect(std.mem.find(u8, try h.lines(), "host-out-of-reach") != null);
+        try testing.expect(!h.shared.holds.spentYes(key, 1));
+        try testing.expectEqual(@as(usize, 1), h.shared.holds.counts().late);
+    }
+    // The host can be reached now: the next copy goes on with the yes, once.
+    var second_buf: [512]u8 = undefined;
+    const second = try std.fmt.bufPrint(&second_buf, "{{\"computer\":\"c1\",\"epoch\":2,\"mode\":\"limited\",\"ask_unlisted\":true,\"roots\":\"r\",\"resolve\":[{{\"host\":\"new.example\",\"address\":\"127.0.0.1:{d}\"}}]}}", .{host.port});
+    try h.apply(second, 2000);
+    var buf: [4096]u8 = undefined;
+    var got: []const u8 = "";
+    const th = try std.Thread.spawn(.{}, Program.run, .{ path, host.port, &buf, &got });
+    th.join();
+    try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nok"));
+    try testing.expectEqual(@as(u32, 1), host.served.load(.acquire));
+    try testing.expect(h.shared.holds.spentYes(key, 1));
 }
 
 fn chargeWithId(comptime body: []const u8) []const u8 {

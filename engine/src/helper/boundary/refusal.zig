@@ -33,6 +33,8 @@ pub const Why = union(enum) {
     other_copy,
     /// Too many requests of the computer wait for an answer already: it was not held.
     too_many_held,
+    /// Your yes let it go, but that yes was spent already, or a deny used it up meanwhile.
+    yes_used,
     /// A precaution refused it: nothing more is said.
     precaution,
 
@@ -62,6 +64,7 @@ pub fn text(why: Why, buf: *[text_max]u8) []const u8 {
         .held_not_answered => held_sentence,
         .other_copy => "not sent: a newer copy of this exact request went on with the answer it was given in Ravine",
         .too_many_held => "not sent: too many requests of this computer are waiting for an answer in Ravine; send it again later",
+        .yes_used => "not sent: the answer that let this exact request go in Ravine was used already",
         .precaution => "denied",
     };
 }
@@ -180,6 +183,10 @@ test "a copy a newer one went on in place of, and a request past the most held, 
     var buf: [reply_max]u8 = undefined;
     try testing.expect(std.mem.find(u8, bodyOf(plain(.other_copy, &buf)), "a newer copy of this exact request went on") != null);
     try testing.expect(std.mem.find(u8, bodyOf(plain(.too_many_held, &buf)), "too many requests") != null);
+    // A yes used already says so, and never that an ask is still open.
+    const used = bodyOf(plain(.yes_used, &buf));
+    try testing.expect(std.mem.find(u8, used, "used already") != null);
+    try testing.expect(std.mem.find(u8, used, "still open") == null);
 }
 
 test "a refusal by a precaution says only denied: nothing of what watches the computer" {

@@ -318,6 +318,23 @@ const Spent = struct { key: Key, gen: u32 };
 
 pub const Error = error{ Full, LogFailed };
 
+/// Tests only: faults planted in the table, so that a test of the protocol's laws shows each
+/// law is checked on what the table does. Outside tests none is ever on.
+pub const Faults = struct {
+    /// An answer is applied before the helper holds its rule version.
+    ignore_version: bool = false,
+    /// A yes releases a request a deny in force matches.
+    release_under_deny: bool = false,
+    /// A hold past Ravine's limit stays parked.
+    keep_parked: bool = false,
+    /// A yes given after its hold ended is dropped.
+    forget_late: bool = false,
+    /// A yes releases nothing.
+    hold_released: bool = false,
+    /// A newer rule version is never taken.
+    stale_version: bool = false,
+};
+
 pub const Table = struct {
     mutex: c.pthread_mutex_t = .{},
     changed: c.pthread_cond_t = .{},
@@ -340,7 +357,10 @@ pub const Table = struct {
     log_bytes: usize = 0,
     /// The log's size when it was last written again.
     compacted_bytes: usize = 0,
-    compacting: bool = false,
+    /// Past this size, and twice `compacted_bytes`, the log is written again.
+    compact_bytes: usize = log_compact_bytes,
+    /// Tests only (`Faults`).
+    faults: Faults = .{},
 
     /// A table at rule version `version`, with what `dir/answers.log` holds read back. `dir`
     /// null keeps nothing on disk.
@@ -383,6 +403,7 @@ pub const Table = struct {
         _ = c.pthread_mutex_lock(&t.mutex);
     }
     fn unlock(t: *Table) void {
+        t.compactIfGrown();
         _ = c.pthread_mutex_unlock(&t.mutex);
     }
 
@@ -453,69 +474,68 @@ pub const Table = struct {
             try answers.append(t.gpa, .{ .key = key, .gen = gen, .answer = given, .version = version });
         } else if (std.mem.eql(u8, kind, "L")) {
             const version = try std.fmt.parseInt(u64, it.next() orelse return error.Bad, 10);
-            try lates.append(t.gpa, .{ .key = key, .gen = gen, .version = version });
+            try lates.append(t.gpa, .{ .key = key, .gen = gen, .version = version, .fp = try fpRead(key, &it) });
         } else return error.Bad;
+    }
+
+    /// Appends one line to `text`.
+    fn addLine(t: *Table, text: *std.ArrayList(u8), comptime fmt: []const u8, args: anytype) Error!void {
+        var buf: [line_max]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, fmt ++ "\n", args) catch return error.LogFailed;
+        text.appendSlice(t.gpa, line) catch return error.Full;
     }
 
     /// Appends one line to the log and makes it durable before returning.
     fn append(t: *Table, comptime fmt: []const u8, args: anytype) Error!void {
         if (t.log_fd < 0) return;
-        var buf: [256]u8 = undefined;
+        var buf: [line_max]u8 = undefined;
         const line = std.fmt.bufPrint(&buf, fmt ++ "\n", args) catch return error.LogFailed;
-        var off: usize = 0;
-        while (off < line.len) {
-            const n = c.write(t.log_fd, line[off..].ptr, line.len - off);
-            if (n <= 0) return error.LogFailed;
-            off += @intCast(n);
-        }
-        if (!flush(t.log_fd)) return error.LogFailed;
+        if (!writeAll(t.log_fd, line) or !flush(t.log_fd)) return error.LogFailed;
         t.log_bytes += line.len;
-        // Written again with only what is live once it doubled: what was just written is durable
-        // either way.
-        if (!t.compacting and t.log_bytes > log_compact_bytes and t.log_bytes / 2 > t.compacted_bytes) {
-            t.compact() catch |err| switch (err) {
-                error.LogFailed, error.Full => {},
-            };
-            t.compacted_bytes = t.log_bytes;
-        }
     }
 
+    /// Writes the log again with only what is live, once it doubled since it was last written
+    /// again. Called as the lock is let go, so that it writes what the table holds once a change
+    /// is whole: a yes just spent is written spent, never as the late yes it was a moment before.
+    fn compactIfGrown(t: *Table) void {
+        if (t.log_fd < 0 or t.log_bytes <= t.compact_bytes or t.log_bytes / 2 <= t.compacted_bytes) return;
+        t.compact() catch |err| switch (err) {
+            error.LogFailed, error.Full => {},
+        };
+        t.compacted_bytes = t.log_bytes;
+    }
+
+    /// Writes what is live to a new file, makes it durable once, puts it in the log's place and
+    /// makes the folder's new entry durable.
     fn compact(t: *Table) Error!void {
         const dir = t.log_dir orelse return;
-        t.compacting = true;
-        defer t.compacting = false;
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(t.gpa);
+        for (t.spent.items) |sp| try t.addLine(&text, "S {x} {d}", .{ sp.key, sp.gen });
+        var fp_buf: [fp_text_max]u8 = undefined;
+        for (t.late.items) |l| try t.addLine(&text, "L {x} {d} {d}{s}", .{ l.key, l.gen, l.version, fpText(l.fp, &fp_buf) });
+        // A yes a released request carries comes back as a late yes if the helper crashes
+        // before it is spent: the answer that gave it is not written again.
+        for (t.going.items) |y| try t.addLine(&text, "L {x} {d} {d}{s}", .{ y.key, y.gen, y.version, fpText(t.seenFp(y.key), &fp_buf) });
+        for (t.pending.items) |a| try t.addLine(&text, "A {x} {d} {s} {d}", .{ a.key, a.gen, a.answer.name(), a.version });
         var tmp_buf: [1024]u8 = undefined;
         var path_buf: [1024]u8 = undefined;
         const tmp = std.mem.printSentinel(&tmp_buf, "{s}/{s}.new", .{ dir, log_name }, 0) catch return error.LogFailed;
         const path = std.mem.printSentinel(&path_buf, "{s}/{s}", .{ dir, log_name }, 0) catch return error.LogFailed;
         const fd = c.open(tmp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .APPEND = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
         if (fd < 0) return error.LogFailed;
-        const old = t.log_fd;
-        const old_bytes = t.log_bytes;
-        t.log_fd = fd;
-        t.log_bytes = 0;
-        var ok = true;
-        for (t.spent.items) |s| t.append("S {x} {d}", .{ s.key, s.gen }) catch {
-            ok = false;
-        };
-        for (t.late.items) |l| t.append("L {x} {d} {d}", .{ l.key, l.gen, l.version }) catch {
-            ok = false;
-        };
-        // A yes a released request carries comes back as a late yes if the helper crashes
-        // before it is spent: the answer that gave it is not written again.
-        for (t.going.items) |y| t.append("L {x} {d} {d}", .{ y.key, y.gen, y.version }) catch {
-            ok = false;
-        };
-        for (t.pending.items) |a| t.append("A {x} {d} {s} {d}", .{ a.key, a.gen, a.answer.name(), a.version }) catch {
-            ok = false;
-        };
-        if (!ok or c.rename(tmp.ptr, path.ptr) != 0) {
+        if (!writeAll(fd, text.items) or !flush(fd) or c.rename(tmp.ptr, path.ptr) != 0) {
             _ = c.close(fd);
-            t.log_fd = old;
-            t.log_bytes = old_bytes;
+            _ = c.unlink(tmp.ptr);
             return error.LogFailed;
         }
-        _ = c.close(old);
+        _ = c.close(t.log_fd);
+        t.log_fd = fd;
+        t.log_bytes = text.items.len;
+        const dfd = c.open(dir.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
+        if (dfd < 0) return error.LogFailed;
+        defer _ = c.close(dfd);
+        if (!flush(dfd)) return error.LogFailed;
     }
 
     // --- the sets
@@ -554,8 +574,10 @@ pub const Table = struct {
     /// Keeps a yes for the next exact copy, written durably first.
     fn keepLate(t: *Table, key: Key, gen: u32, version: u64, fp: ?Fingerprint) Error!void {
         if (t.isSpent(key, gen) or t.findLate(key, gen) != null) return;
+        if (builtin.is_test and t.faults.forget_late) return;
         if (t.late.items.len == late_max) return error.Full;
-        try t.append("L {x} {d} {d}", .{ key, gen, version });
+        var fp_buf: [fp_text_max]u8 = undefined;
+        try t.append("L {x} {d} {d}{s}", .{ key, gen, version, fpText(fp, &fp_buf) });
         t.late.append(t.gpa, .{ .key = key, .gen = gen, .version = version, .fp = fp }) catch return error.Full;
     }
 
@@ -694,6 +716,10 @@ pub const Table = struct {
             }
             const now = monotonicMs();
             if (now >= deadline_ms) {
+                if (builtin.is_test and t.faults.keep_parked) {
+                    t.unlock();
+                    return .{ .refuse = .limit };
+                }
                 t.end(w, .{ .refuse = .limit });
                 t.unlock();
                 return .{ .refuse = .limit };
@@ -725,12 +751,13 @@ pub const Table = struct {
     pub fn reraise(t: *Table) void {
         t.lock();
         defer t.unlock();
+        // The yeses spent last are told first: an answer whose confirmation was lost closes its
+        // line, and is never sent for a yes that cannot be given twice. A request still held is
+        // told after, so it opens a line of its own rather than joining one about to close.
+        const told = t.spent.items[t.spent.items.len -| reraised_spent_max..];
+        for (told) |sp| t.hooks.spent(t.hooks.ctx, sp.key, sp.gen);
         var it = t.head;
         while (it) |w| : (it = w.next) t.hooks.held(t.hooks.ctx, &w.fp, t.copiesOf(&w.fp.key));
-        // The yeses spent last are told again: an answer whose confirmation was lost closes its
-        // line, and is never sent for a yes that cannot be given twice.
-        const told = t.spent.items[t.spent.items.len -| reraised_spent_max..];
-        for (told) |s| t.hooks.spent(t.hooks.ctx, s.key, s.gen);
     }
 
     // --- after a request was released
@@ -749,6 +776,9 @@ pub const Table = struct {
         }
         try t.spendLocked(y.key, y.gen);
         _ = t.going.orderedRemove(i);
+        // A copy parked while the yes was on its way: the yes's line is done, so the copy asks
+        // again, on a line of its own.
+        if (t.newestParked(y.key)) |w| t.hooks.held(t.hooks.ctx, &w.fp, t.copiesOf(&w.fp.key));
         return true;
     }
 
@@ -762,6 +792,8 @@ pub const Table = struct {
         if (t.findGoing(y.key, y.gen)) |i| _ = t.going.orderedRemove(i);
         if (t.isSpent(y.key, y.gen) or t.findLate(y.key, y.gen) != null) return;
         if (t.rulesDecide(fp)) return t.spendLocked(y.key, y.gen);
+        // A copy parked while the yes was on its way goes on with it now.
+        if (t.newestParked(y.key)) |w| return t.release(w, y);
         try t.keepLate(y.key, y.gen, y.version, fp.*);
     }
 
@@ -786,14 +818,28 @@ pub const Table = struct {
             t.hooks.spent(t.hooks.ctx, g.key, g.gen);
             return .spent;
         }
-        if (t.findLate(g.key, g.gen) != null) return .applied;
+        // A Deny on a line whose yes is kept for the next copy, or waits for its version, uses
+        // that yes up: the same line answered again is never let through by the earlier answer.
+        if (t.findLate(g.key, g.gen)) |i| {
+            if (!g.answer.yes()) {
+                try t.spendLocked(g.key, g.gen);
+                _ = t.late.orderedRemove(i);
+            }
+            return .applied;
+        }
         // The line's yes is on its way with a released request: the same answer again, or
         // another one, changes nothing until it is spent or given back.
         if (t.findGoing(g.key, g.gen) != null) return .applied;
-        for (t.pending.items) |p| if (p.gen == g.gen and std.mem.eql(u8, &p.key, &g.key)) return .waiting;
+        for (t.pending.items, 0..) |p, i| if (p.gen == g.gen and std.mem.eql(u8, &p.key, &g.key)) {
+            if (g.answer.yes() or !p.answer.yes()) return .waiting;
+            try t.spendLocked(g.key, g.gen);
+            _ = t.pending.orderedRemove(i);
+            t.endKey(g.key, .{ .refuse = .you }, null);
+            return .applied;
+        };
         if (t.pending.items.len == pending_max) return error.Full;
         try t.append("A {x} {d} {s} {d}", .{ g.key, g.gen, g.answer.name(), g.version });
-        if (g.version > t.version) {
+        if (g.version > t.version and !(builtin.is_test and t.faults.ignore_version)) {
             t.pending.append(t.gpa, g) catch return error.Full;
             return .waiting;
         }
@@ -804,13 +850,7 @@ pub const Table = struct {
     fn applyLocked(t: *Table, g: Given) Error!void {
         // The requests this line holds: every parked copy with its fingerprint. The newest is
         // the one a yes lets through.
-        var newest: ?*Waiter = null;
-        var it = t.head;
-        while (it) |w| : (it = w.next) {
-            if (!std.mem.eql(u8, &w.fp.key, &g.key)) continue;
-            const older = if (newest) |n| w.since_ms < n.since_ms else false;
-            if (!older) newest = w;
-        }
+        const newest = t.newestParked(g.key);
         switch (g.answer) {
             .deny, .always => {
                 t.endKey(g.key, .{ .refuse = .you }, null);
@@ -825,22 +865,39 @@ pub const Table = struct {
                     if (fp) |*f| if (t.rulesDecide(f)) return t.spendLocked(g.key, g.gen);
                     return t.keepLate(g.key, g.gen, g.version, fp);
                 };
-                // Decided again at release: a deny in force uses the yes up.
-                const now = t.hooks.decide(t.hooks.ctx, &w.fp) orelse .hold;
+                // Decided again at release: a deny in force, or no rule that matches any more,
+                // uses the yes up.
+                const now = t.hooks.decide(t.hooks.ctx, &w.fp) orelse .deny;
                 switch (now) {
-                    .deny => {
+                    .deny => if (!(builtin.is_test and t.faults.release_under_deny)) {
                         t.endKey(g.key, .{ .refuse = .rule }, null);
                         return t.spendLocked(g.key, g.gen);
                     },
                     .allow, .hold => {},
                 }
-                // The newest copy goes on with the yes; the others parked with it end.
-                const y: Yes = .{ .key = g.key, .gen = g.gen, .version = g.version };
-                t.going.append(t.gpa, y) catch return error.Full;
-                t.endKey(g.key, .{ .refuse = .other_copy }, w);
-                t.end(w, .{ .go = y });
+                if (builtin.is_test and t.faults.hold_released) return;
+                try t.release(w, .{ .key = g.key, .gen = g.gen, .version = g.version });
             },
         }
+    }
+
+    /// The newest copy parked with fingerprint `key`: the one a yes lets through.
+    fn newestParked(t: *const Table, key: Key) ?*Waiter {
+        var newest: ?*Waiter = null;
+        var it = t.head;
+        while (it) |w| : (it = w.next) {
+            if (!std.mem.eql(u8, &w.fp.key, &key)) continue;
+            const older = if (newest) |n| w.since_ms < n.since_ms else false;
+            if (!older) newest = w;
+        }
+        return newest;
+    }
+
+    /// Lets `w` go on with yes `y`; the other copies parked with it end.
+    fn release(t: *Table, w: *Waiter, y: Yes) Error!void {
+        t.going.append(t.gpa, y) catch return error.Full;
+        t.endKey(y.key, .{ .refuse = .other_copy }, w);
+        t.end(w, .{ .go = y });
     }
 
     /// Ends every parked request with fingerprint `key` but `except`.
@@ -860,12 +917,13 @@ pub const Table = struct {
         t.lock();
         defer t.unlock();
         if (version <= t.version) return;
+        if (builtin.is_test and t.faults.stale_version) return;
         t.version = version;
         var it = t.head;
         while (it) |w| {
             const next = w.next;
             switch (t.hooks.decide(t.hooks.ctx, &w.fp) orelse .deny) {
-                .deny => t.end(w, .{ .refuse = .rule }),
+                .deny => t.end(w, if (builtin.is_test and t.faults.release_under_deny) .{ .go = null } else .{ .refuse = .rule }),
                 .allow => t.end(w, .{ .go = null }),
                 .hold => {},
             }
@@ -901,6 +959,54 @@ pub const Table = struct {
         return t.isSpent(key, gen);
     }
 };
+
+/// The longest line of the log: a late yes with its request's host, method and rule path in hex.
+const line_max = 160 + fp_text_max;
+const fp_text_max = 8 + 2 * (host_max + method_max + rule_path_max);
+
+/// What a late yes's line keeps of its request, so that the rules decide it after a restart
+/// before any copy comes: whether Ravine read it, then its host, method and the path the rules
+/// match, each in hex after an `x` (`-` for a path too long to keep). Empty when not known.
+fn fpText(fp: ?Fingerprint, buf: *[fp_text_max]u8) []const u8 {
+    const f = fp orelse return "";
+    return std.fmt.bufPrint(buf, " {s} x{x} x{x} {s}{x}", .{
+        if (f.read) "R" else "C", f.host(), f.method(), if (f.rule_cut) "-" else "x", f.rule_buf[0..f.rule_len],
+    }) catch "";
+}
+
+/// Reads back what `fpText` wrote, if anything.
+fn fpRead(key: Key, it: *std.mem.TokenIterator(u8, .scalar)) error{Bad}!?Fingerprint {
+    const kind = it.next() orelse return null;
+    var f: Fingerprint = .{ .key = key, .read = std.mem.eql(u8, kind, "R") };
+    var host_buf: [host_max]u8 = undefined;
+    f.setHost(try hexField(it.next(), &host_buf));
+    const m = try hexField(it.next(), &f.method_buf);
+    f.method_len = @intCast(m.len);
+    const rule = it.next() orelse return error.Bad;
+    if (std.mem.eql(u8, rule, "-")) {
+        f.rule_cut = true;
+    } else {
+        var rule_buf: [rule_path_max]u8 = undefined;
+        f.setRulePath(try hexField(rule, &rule_buf));
+    }
+    return f;
+}
+
+fn hexField(field: ?[]const u8, out: []u8) error{Bad}![]u8 {
+    const text = field orelse return error.Bad;
+    if (text.len == 0 or text[0] != 'x' or (text.len - 1) / 2 > out.len) return error.Bad;
+    return std.fmt.hexToBytes(out, text[1..]) catch return error.Bad;
+}
+
+fn writeAll(fd: c.fd_t, bytes: []const u8) bool {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = c.write(fd, bytes[off..].ptr, bytes.len - off);
+        if (n <= 0) return false;
+        off += @intCast(n);
+    }
+    return true;
+}
 
 /// Makes what was written to `fd` durable: `F_FULLFSYNC` on macOS, whose plain `fsync` leaves
 /// data in the drive's cache.

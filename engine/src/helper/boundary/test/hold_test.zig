@@ -22,6 +22,17 @@ const Rules = struct {
     spent_told: usize = 0,
     /// The copies the engine was told last.
     copies: u16 = 0,
+    /// What the engine was told, in order: 'h' for held, 's' for spent.
+    told: [16]u8 = @splat(0),
+    told_n: usize = 0,
+
+    fn tell(r: *Rules, what: u8) void {
+        if (r.told_n < r.told.len) r.told[r.told_n] = what;
+        r.told_n += 1;
+    }
+    fn toldSoFar(r: *const Rules) []const u8 {
+        return r.told[0..@min(r.told_n, r.told.len)];
+    }
 
     fn has(list: []const ?[]const u8, host: []const u8) bool {
         for (list) |h| if (h) |x| if (std.mem.eql(u8, x, host)) return true;
@@ -42,12 +53,14 @@ const Rules = struct {
         const r: *Rules = @ptrCast(@alignCast(ctx));
         r.held_n += 1;
         r.copies = copies;
+        r.tell('h');
     }
     fn spent(ctx: *anyopaque, key: hold.Key, gen: u32) void {
         const r: *Rules = @ptrCast(@alignCast(ctx));
         _ = key;
         _ = gen;
         r.spent_told += 1;
+        r.tell('s');
     }
     fn decide(ctx: *anyopaque, fp: *const Fingerprint) ?hold.Action {
         const r: *Rules = @ptrCast(@alignCast(ctx));
@@ -142,6 +155,13 @@ const Laws = struct {
     /// Once the newest version reached the helper, it holds it and no answer waits.
     fn settled(l: *Laws, version: u64, issued: u64, pending: usize) void {
         if (version != issued or pending != 0) l.broken.insert(.policy_converges);
+    }
+    /// The table let a request go with a yes while the rules in force give its host `action`.
+    fn released(l: *Laws, action: hold.Action) void {
+        switch (action) {
+            .deny => l.broken.insert(.deny_always_wins),
+            .allow, .hold => {},
+        }
     }
     /// You answered fingerprint `fi` with a yes while a copy of it was parked, with no fault.
     fn answeredParked(l: *Laws, fi: usize) void {
@@ -369,265 +389,317 @@ test "YesSpentOnce and YesNeverLost across a helper crash: the log keeps spent y
 
 // A random history of requests, answers, rule versions, limits and crashes, checked after every
 // step against the model's safety invariants, and at the end against `YesNeverLost`.
-/// Forwards what parked requests ended with, as the relay would: a go without a yes at once, a
-/// go with a yes carried until the history forwards or gives it back.
+/// What the relay does with the requests the table lets go, with faults planted in it: each
+/// breaks a law the relay keeps.
+const RelayFaults = struct {
+    /// Forwards a released request a second time, its yes not spent again.
+    forward_twice: bool = false,
+    /// Forwards a parked request as if it were let go.
+    forward_parked: bool = false,
+    /// Forwards a released request's yes with another body.
+    forward_other_body: bool = false,
+    /// Forwards a released request without deciding it again.
+    skip_deny_check: bool = false,
+};
+
+const Planted = struct { table: hold.Faults = .{}, relay: RelayFaults = .{} };
+
+/// Sees what parked requests ended with. A yes the table lets go is checked against the rules
+/// at once (`DenyAlwaysWins` at release), then carried until the history forwards it or gives
+/// it back; a go without a yes is forwarded at once, as the relay would.
 fn collect(waiters: []Waiter, waiter_fp: []const usize, live: []bool, carried: []?hold.Yes, carried_fp: []usize, laws: *Laws, rules: *const Rules, version: u64) void {
     for (waiters, 0..) |*w, s| if (live[s]) if (w.outcome) |outcome| {
         live[s] = false;
         const fi = waiter_fp[s];
+        const action = rules.action(model_hosts[fi / 2]);
         switch (outcome) {
             .go => |y| if (y) |yes| {
+                laws.released(action);
                 carried[s] = yes;
                 carried_fp[s] = fi;
-            } else laws.forward(fi, null, rules.action(model_hosts[fi / 2]), rules.denied[fi / 2] != null, version),
+            } else laws.forward(fi, null, action, rules.denied[fi / 2] != null, version),
             .refuse => {},
         }
     };
+}
+
+/// What happens at one step of a random history; arriving and answering come twice as often.
+const Step = enum { arrive, arrive_too, answer, answer_too, version, rule, end, forward, crash };
+
+/// One random history from `seed`, with `planted` faults: the laws it broke.
+fn history(dir: *TmpDir, seed: u64, planted: Planted) !Laws {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var laws: Laws = .{};
+    // The log is the helper's for one computer: a new history starts from none.
+    dir.remove();
+    if (std.c.mkdir(dir.path.ptr, 0o700) != 0) return error.MkdirFailed;
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    t.faults = planted.table;
+    var version: u64 = 1;
+    var issued: u64 = 1;
+    var waiters: [6]Waiter = undefined;
+    var waiter_fp: [6]usize = @splat(0);
+    var live: [6]bool = @splat(false);
+    // Allow once answers given, per (fingerprint, generation), and the next generation.
+    var onces: [4][8]bool = @splat(@splat(false));
+    var gens: [4]u32 = @splat(1);
+    // Released requests still carrying their yes, as the relay would hold them.
+    var carried: [6]?hold.Yes = @splat(null);
+    var carried_fp: [6]usize = @splat(0);
+
+    var step: usize = 0;
+    while (step < 200) : (step += 1) {
+        switch (r.enumValue(Step)) {
+            // A request arrives.
+            .arrive, .arrive_too => if (freeSlot(&live, &carried)) |s| {
+                const fi = r.uintLessThan(usize, 4);
+                waiters[s] = .{ .fp = modelFp(fi) };
+                waiter_fp[s] = fi;
+                const action = rules.action(model_hosts[fi / 2]);
+                switch (try t.admit(&waiters[s], action)) {
+                    .go => |y| if (y) |yes| {
+                        carried[s] = yes;
+                        carried_fp[s] = fi;
+                    } else laws.forward(fi, null, action, rules.denied[fi / 2] != null, t.version),
+                    .refuse => {},
+                    .parked => live[s] = true,
+                }
+            },
+            // You answer the line of a fingerprint.
+            .answer, .answer_too => {
+                const fi = r.uintLessThan(usize, 4);
+                // Mostly Allow once, so that late yeses and copies meet often.
+                const a: hold.Answer = switch (r.uintLessThan(u8, 10)) {
+                    0...4 => .once,
+                    5, 6 => .deny,
+                    7, 8 => .add,
+                    else => .always,
+                };
+                const g = gens[fi];
+                gens[fi] += 1;
+                if (g >= 8) continue;
+                // Allow & add and Always deny change the rules, at a new version.
+                switch (a) {
+                    .once => onces[fi][g] = true,
+                    .deny => {},
+                    .add => {
+                        issued += 1;
+                        rules.listed[fi / 2] = model_hosts[fi / 2];
+                    },
+                    .always => {
+                        issued += 1;
+                        rules.denied[fi / 2] = model_hosts[fi / 2];
+                    },
+                }
+                const va = issued;
+                _ = try t.answer(.{ .key = modelFp(fi).key, .gen = g, .answer = a, .version = va });
+            },
+            // A newer version reaches the helper.
+            .version => if (version < issued) {
+                version += 1;
+                try t.applyVersion(version);
+            },
+            // You add a deny rule outside an ask, or take a rule away.
+            .rule => {
+                issued += 1;
+                switch (r.uintLessThan(u8, 3)) {
+                    0 => rules.denied[2 + r.uintLessThan(usize, 2)] = model_hosts[r.uintLessThan(usize, 2)],
+                    1 => rules.denied[r.uintLessThan(usize, 4)] = null,
+                    else => rules.listed[r.uintLessThan(usize, 2)] = null,
+                }
+            },
+            // A parked request's limit passes, or its program leaves: its hold ends.
+            .end => if (std.mem.indexOfScalar(bool, &live, true)) |s| {
+                if (planted.relay.forward_parked) {
+                    const fi = waiter_fp[s];
+                    laws.forward(fi, null, rules.action(model_hosts[fi / 2]), rules.denied[fi / 2] != null, t.version);
+                }
+                const leave = r.boolean();
+                _ = t.wait(&waiters[s], if (leave) hold.monotonicMs() + 1000 else 0, leave, flag, 1);
+                laws.holdEnded(waiters[s].outcome != null and !t.parked(&waiters[s]));
+            },
+            // A released request is forwarded, the relay deciding it again first, or ends
+            // without it.
+            .forward => for (&carried, 0..) |*cy, s| if (cy.*) |y| {
+                const fi = if (planted.relay.forward_other_body) carried_fp[s] ^ 1 else carried_fp[s];
+                const host = model_hosts[fi / 2];
+                const denied = switch (rules.action(host)) {
+                    .deny => !planted.relay.skip_deny_check,
+                    .allow, .hold => false,
+                };
+                if (r.boolean()) {
+                    if (denied) {
+                        // A deny before forwarding uses the yes up.
+                        _ = try t.spend(y);
+                    } else if (try t.spend(y) or planted.relay.forward_twice) {
+                        // Forwarded only by a yes spent now.
+                        laws.forward(fi, y, rules.action(host), rules.denied[fi / 2] != null, t.version);
+                        if (planted.relay.forward_twice) break;
+                    }
+                } else {
+                    const fp = modelFp(fi);
+                    try t.giveBack(y, &fp);
+                }
+                cy.* = null;
+                break;
+            },
+            // The helper crashes and starts again: parked requests end, released ones end
+            // without their yes being spent, and the table is read back from its log.
+            .crash => if (r.uintLessThan(u8, 6) == 0) {
+                t.endAll();
+                live = @splat(false);
+                carried = @splat(null);
+                const v = t.version;
+                t.deinit();
+                t = try Table.init(testing.allocator, rules.hooks(), v, dir.path);
+                t.faults = planted.table;
+            },
+        }
+        collect(&waiters, &waiter_fp, &live, &carried, &carried_fp, &laws, &rules, t.version);
+    }
+    // The newest version reaches the helper and every hold ends.
+    while (version < issued) {
+        version += 1;
+        try t.applyVersion(version);
+    }
+    laws.settled(t.version, issued, t.counts().pending);
+    collect(&waiters, &waiter_fp, &live, &carried, &carried_fp, &laws, &rules, t.version);
+    t.endAll();
+    laws.holdEnded(t.counts().parked == 0);
+    collect(&waiters, &waiter_fp, &live, &carried, &carried_fp, &laws, &rules, t.version);
+    // YesNeverLost: every Allow once given is spent, kept for the next copy, or carried by a
+    // released request.
+    for (0..4) |fi| for (1..8) |g| if (onces[fi][g]) {
+        const key = modelFp(fi).key;
+        const gen: u32 = @intCast(g);
+        var kept = t.spentYes(key, gen) or t.findLate(key, gen) != null;
+        for (carried) |cy| if (cy) |y| {
+            kept = kept or (y.gen == gen and std.mem.eql(u8, &y.key, &key));
+        };
+        laws.yesKept(kept);
+    };
+    return laws;
 }
 
 test "random histories keep every law of the protocol model, through crashes, limits and late versions" {
     var dir: TmpDir = .{};
     try dir.make("model");
     defer dir.remove();
-    var prng = std.Random.DefaultPrng.init(0x20261208);
-    const r = prng.random();
-
-    var seed_round: usize = 0;
-    while (seed_round < 12) : (seed_round += 1) {
-        var rules: Rules = .{};
-        defer rules.deinit();
-        var laws: Laws = .{};
-        // The log is the helper's for one computer: a new history starts from none.
-        dir.remove();
-        if (std.c.mkdir(dir.path.ptr, 0o700) != 0) return error.MkdirFailed;
-        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
-        defer t.deinit();
-        var version: u64 = 1;
-        var issued: u64 = 1;
-        var waiters: [6]Waiter = undefined;
-        var waiter_fp: [6]usize = @splat(0);
-        var live: [6]bool = @splat(false);
-        // Allow once answers given, per (fingerprint, generation), and the next generation.
-        var onces: [4][8]bool = @splat(@splat(false));
-        var gens: [4]u32 = @splat(1);
-        // Released requests still carrying their yes, as the relay would hold them.
-        var carried: [6]?hold.Yes = @splat(null);
-        var carried_fp: [6]usize = @splat(0);
-
-        var step: usize = 0;
-        while (step < 200) : (step += 1) {
-            switch (r.uintLessThan(u8, 9)) {
-                // A request arrives.
-                0, 1 => if (freeSlot(&live, &carried)) |s| {
-                    const fi = r.uintLessThan(usize, 4);
-                    waiters[s] = .{ .fp = modelFp(fi) };
-                    waiter_fp[s] = fi;
-                    const action = rules.action(model_hosts[fi / 2]);
-                    switch (try t.admit(&waiters[s], action)) {
-                        .go => |y| if (y) |yes| {
-                            carried[s] = yes;
-                            carried_fp[s] = fi;
-                        } else laws.forward(fi, null, action, rules.denied[fi / 2] != null, t.version),
-                        .refuse => {},
-                        .parked => live[s] = true,
-                    }
-                },
-                // You answer the line of a fingerprint.
-                2, 3 => {
-                    const fi = r.uintLessThan(usize, 4);
-                    // Mostly Allow once, so that late yeses and copies meet often.
-                    const a: hold.Answer = switch (r.uintLessThan(u8, 10)) {
-                        0...4 => .once,
-                        5, 6 => .deny,
-                        7, 8 => .add,
-                        else => .always,
-                    };
-                    const g = gens[fi];
-                    gens[fi] += 1;
-                    if (g >= 8) continue;
-                    var va = issued;
-                    if (a == .add or a == .always) {
-                        issued += 1;
-                        va = issued;
-                        const host = model_hosts[fi / 2];
-                        if (a == .add) rules.listed[fi / 2] = host else rules.denied[fi / 2] = host;
-                    }
-                    if (a == .once) onces[fi][g] = true;
-                    _ = try t.answer(.{ .key = modelFp(fi).key, .gen = g, .answer = a, .version = va });
-                },
-                // A newer version reaches the helper.
-                4 => if (version < issued) {
-                    version += 1;
-                    try t.applyVersion(version);
-                },
-                // You add a deny rule outside an ask, or take a rule away.
-                5 => {
-                    issued += 1;
-                    switch (r.uintLessThan(u8, 3)) {
-                        0 => rules.denied[2 + r.uintLessThan(usize, 2)] = model_hosts[r.uintLessThan(usize, 2)],
-                        1 => rules.denied[r.uintLessThan(usize, 4)] = null,
-                        else => rules.listed[r.uintLessThan(usize, 2)] = null,
-                    }
-                },
-                // A parked request's limit passes, or its program leaves: its hold ends.
-                6 => if (std.mem.indexOfScalar(bool, &live, true)) |s| {
-                    const leave = r.boolean();
-                    _ = t.wait(&waiters[s], if (leave) hold.monotonicMs() + 1000 else 0, leave, flag, 1);
-                    laws.holdEnded(waiters[s].outcome != null and !t.parked(&waiters[s]));
-                },
-                // A released request is forwarded (decided again first) or ends without it.
-                7 => for (&carried, 0..) |*cy, s| if (cy.*) |y| {
-                    const fi = carried_fp[s];
-                    const host = model_hosts[fi / 2];
-                    if (r.boolean()) {
-                        if (rules.action(host) == .deny) {
-                            // A deny before forwarding uses the yes up.
-                            _ = try t.spend(y);
-                        } else if (try t.spend(y)) {
-                            // Forwarded only by a yes spent now.
-                            laws.forward(fi, y, rules.action(host), rules.denied[fi / 2] != null, t.version);
-                        }
-                    } else {
-                        const fp = modelFp(fi);
-                        try t.giveBack(y, &fp);
-                    }
-                    cy.* = null;
-                    break;
-                },
-                // The helper crashes and starts again: parked requests end, released ones end
-                // without their yes being spent, and the table is read back from its log.
-                8 => if (r.uintLessThan(u8, 6) == 0) {
-                    t.endAll();
-                    live = @splat(false);
-                    carried = @splat(null);
-                    const v = t.version;
-                    t.deinit();
-                    t = try Table.init(testing.allocator, rules.hooks(), v, dir.path);
-                },
-                else => unreachable,
-            }
-            collect(&waiters, &waiter_fp, &live, &carried, &carried_fp, &laws, &rules, t.version);
-            try laws.check();
-        }
-        // The newest version reaches the helper and every hold ends.
-        while (version < issued) {
-            version += 1;
-            try t.applyVersion(version);
-        }
-        laws.settled(t.version, issued, t.counts().pending);
-        collect(&waiters, &waiter_fp, &live, &carried, &carried_fp, &laws, &rules, t.version);
-        t.endAll();
-        laws.holdEnded(t.counts().parked == 0);
-        collect(&waiters, &waiter_fp, &live, &carried, &carried_fp, &laws, &rules, t.version);
-        // YesNeverLost: every Allow once given is spent, kept for the next copy, or carried by
-        // a released request.
-        for (0..4) |fi| for (1..8) |g| if (onces[fi][g]) {
-            const key = modelFp(fi).key;
-            const gen: u32 = @intCast(g);
-            var kept = t.spentYes(key, gen) or t.findLate(key, gen) != null;
-            for (carried) |cy| if (cy) |y| {
-                kept = kept or (y.gen == gen and std.mem.eql(u8, &y.key, &key));
-            };
-            laws.yesKept(kept);
-        };
+    for (0..12) |round| {
+        const laws = try history(&dir, 0x20261208 + round, .{});
         try laws.check();
     }
 }
 
-test "with no fault, no limit and no deny, every parked request you answer with a yes is forwarded (NoFaultProgress)" {
-    var prng = std.Random.DefaultPrng.init(0x20261209);
+/// One history with no fault, no limit and no deny, from `seed`: every released request is
+/// forwarded at once, and every new version reaches the helper at once.
+fn progress(seed: u64, faults: hold.Faults) !Laws {
+    var prng = std.Random.DefaultPrng.init(seed);
     const r = prng.random();
-    var seed_round: usize = 0;
-    while (seed_round < 12) : (seed_round += 1) {
-        var rules: Rules = .{};
-        defer rules.deinit();
-        var laws: Laws = .{};
-        var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
-        defer t.deinit();
-        var issued: u64 = 1;
-        var waiters: [6]Waiter = undefined;
-        var waiter_fp: [6]usize = @splat(0);
-        var live: [6]bool = @splat(false);
-        var gens: [4]u32 = @splat(1);
-        var carried: [6]?hold.Yes = @splat(null);
-        var carried_fp: [6]usize = @splat(0);
-        var step: usize = 0;
-        while (step < 120) : (step += 1) {
-            if (r.boolean()) {
-                if (freeSlot(&live, &carried)) |s| {
-                    const fi = r.uintLessThan(usize, 4);
-                    waiters[s] = .{ .fp = modelFp(fi) };
-                    waiter_fp[s] = fi;
-                    const action = rules.action(model_hosts[fi / 2]);
-                    switch (try t.admit(&waiters[s], action)) {
-                        .go => |y| if (y) |yes| {
-                            carried[s] = yes;
-                            carried_fp[s] = fi;
-                        } else laws.forward(fi, null, action, false, t.version),
-                        .refuse => {},
-                        .parked => live[s] = true,
-                    }
-                }
-            } else {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var laws: Laws = .{};
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    t.faults = faults;
+    var issued: u64 = 1;
+    var waiters: [6]Waiter = undefined;
+    var waiter_fp: [6]usize = @splat(0);
+    var live: [6]bool = @splat(false);
+    var gens: [4]u32 = @splat(1);
+    var carried: [6]?hold.Yes = @splat(null);
+    var carried_fp: [6]usize = @splat(0);
+    var step: usize = 0;
+    while (step < 120) : (step += 1) {
+        if (r.boolean()) {
+            if (freeSlot(&live, &carried)) |s| {
                 const fi = r.uintLessThan(usize, 4);
-                const g = gens[fi];
-                gens[fi] += 1;
-                const add = r.uintLessThan(u8, 4) == 0;
-                if (add) {
-                    issued += 1;
-                    rules.listed[fi / 2] = model_hosts[fi / 2];
+                waiters[s] = .{ .fp = modelFp(fi) };
+                waiter_fp[s] = fi;
+                const action = rules.action(model_hosts[fi / 2]);
+                switch (try t.admit(&waiters[s], action)) {
+                    .go => |y| if (y) |yes| {
+                        carried[s] = yes;
+                        carried_fp[s] = fi;
+                    } else laws.forward(fi, null, action, false, t.version),
+                    .refuse => {},
+                    .parked => live[s] = true,
                 }
-                var parked = false;
-                for (&waiters, 0..) |*w, s| parked = parked or (live[s] and std.mem.eql(u8, &w.fp.key, &modelFp(fi).key));
-                if (parked) laws.answeredParked(fi);
-                _ = try t.answer(.{ .key = modelFp(fi).key, .gen = g, .answer = if (add) .add else .once, .version = issued });
-                // The new version reaches the helper with no fault.
-                try t.applyVersion(issued);
             }
-            collect(&waiters, &waiter_fp, &live, &carried, &carried_fp, &laws, &rules, t.version);
-            // Every released request is forwarded at once: its upstream answers.
-            for (&carried, 0..) |*cy, s| if (cy.*) |y| {
-                const fi = carried_fp[s];
-                if (try t.spend(y)) laws.forward(fi, y, rules.action(model_hosts[fi / 2]), false, t.version);
-                cy.* = null;
-            };
-            laws.progressed();
-            try laws.check();
+        } else {
+            const fi = r.uintLessThan(usize, 4);
+            const g = gens[fi];
+            gens[fi] += 1;
+            const add = r.uintLessThan(u8, 4) == 0;
+            if (add) {
+                issued += 1;
+                rules.listed[fi / 2] = model_hosts[fi / 2];
+            }
+            var parked = false;
+            for (&waiters, 0..) |*w, s| parked = parked or (live[s] and std.mem.eql(u8, &w.fp.key, &modelFp(fi).key));
+            if (parked) laws.answeredParked(fi);
+            _ = try t.answer(.{ .key = modelFp(fi).key, .gen = g, .answer = if (add) .add else .once, .version = issued });
+            try t.applyVersion(issued);
         }
-        t.endAll();
+        collect(&waiters, &waiter_fp, &live, &carried, &carried_fp, &laws, &rules, t.version);
+        // Every released request is forwarded at once: its upstream answers.
+        for (&carried, 0..) |*cy, s| if (cy.*) |y| {
+            const fi = carried_fp[s];
+            if (try t.spend(y)) laws.forward(fi, y, rules.action(model_hosts[fi / 2]), false, t.version);
+            cy.* = null;
+        };
+        laws.progressed();
+    }
+    t.endAll();
+    return laws;
+}
+
+test "with no fault, no limit and no deny, every parked request you answer with a yes is forwarded (NoFaultProgress)" {
+    for (0..12) |round| {
+        const laws = try progress(0x20261209 + round, .{});
+        try laws.check();
     }
 }
 
-test "each law reports a history planted to break it" {
-    const fp0 = modelFp(0).key;
-    const fp1 = modelFp(1).key;
-    const yes: hold.Yes = .{ .key = fp0, .gen = 1, .version = 1 };
-    const Plant = struct { law: Law, laws: Laws };
-    var plants: [std.EnumSet(Law).len]Plant = undefined;
-    for (&plants, 0..) |*p, i| p.* = .{ .law = @fromBackingInt(@intCast(i)), .laws = .{} };
-    for (&plants) |*p| {
-        const l = &p.laws;
-        switch (p.law) {
-            .no_unlisted_upstream => l.forward(0, null, .hold, false, 1),
-            .deny_always_wins => l.forward(0, yes, .deny, false, 1),
-            .approval_binds_exact_body => l.forward(0, .{ .key = fp1, .gen = 1, .version = 1 }, .hold, false, 1),
-            .yes_spent_once => {
-                l.forward(0, yes, .hold, false, 1);
-                l.forward(0, yes, .hold, false, 1);
-            },
-            .answer_version_fence => l.forward(0, .{ .key = fp0, .gen = 1, .version = 3 }, .hold, false, 2),
-            .always_deny_no_upstream => l.forward(0, yes, .hold, true, 1),
-            .every_hold_ends => l.holdEnded(false),
-            .policy_converges => l.settled(1, 2, 0),
-            .yes_never_lost => l.yesKept(false),
-            .no_fault_progress => {
-                l.answeredParked(0);
-                l.progressed();
-            },
+test "each law reports a history whose table or relay was planted with a fault that breaks it" {
+    var dir: TmpDir = .{};
+    try dir.make("planted");
+    defer dir.remove();
+    const cases = [_]struct { law: Law, planted: Planted }{
+        .{ .law = .answer_version_fence, .planted = .{ .table = .{ .ignore_version = true } } },
+        .{ .law = .deny_always_wins, .planted = .{ .table = .{ .release_under_deny = true } } },
+        .{ .law = .every_hold_ends, .planted = .{ .table = .{ .keep_parked = true } } },
+        .{ .law = .yes_never_lost, .planted = .{ .table = .{ .forget_late = true } } },
+        .{ .law = .policy_converges, .planted = .{ .table = .{ .stale_version = true } } },
+        .{ .law = .yes_spent_once, .planted = .{ .relay = .{ .forward_twice = true } } },
+        .{ .law = .no_unlisted_upstream, .planted = .{ .relay = .{ .forward_parked = true } } },
+        .{ .law = .approval_binds_exact_body, .planted = .{ .relay = .{ .forward_other_body = true } } },
+        .{ .law = .always_deny_no_upstream, .planted = .{ .relay = .{ .skip_deny_check = true } } },
+    };
+    for (cases) |case| {
+        var found = false;
+        for (0..12) |round| {
+            const laws = try history(&dir, 0x20261208 + round, case.planted);
+            if (laws.broken.contains(case.law)) {
+                found = true;
+                break;
+            }
         }
-        const only: std.EnumSet(Law) = .initOne(p.law);
-        try testing.expect(l.broken.eql(only));
+        try testing.expect(found);
     }
+    var found = false;
+    for (0..12) |round| {
+        const laws = try progress(0x20261209 + round, .{ .hold_released = true });
+        if (laws.broken.contains(.no_fault_progress)) {
+            found = true;
+            break;
+        }
+    }
+    try testing.expect(found);
 }
 
 // --- Round-1 review: each case below failed before its fix.
@@ -854,5 +926,170 @@ test "each held copy is told with how many are parked, the same count told again
     // An answer to the spent line is told it was spent, and lets nothing else through.
     try testing.expectEqual(Table.Applied.spent, try t.answer(.{ .key = c.fp.key, .gen = 1, .answer = .once, .version = 1 }));
     try testing.expectEqual(told + 2, rules.spent_told);
+    t.endAll();
+}
+
+// --- Round-2 review: each case below failed before its fix.
+
+test "a yes spent as the log is written again stays spent after a restart, and lets no second copy through" {
+    var dir: TmpDir = .{};
+    try dir.make("compact");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    const fp = request("h1.example", "b1");
+    {
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        var w: Waiter = .{ .fp = fp };
+        _ = try t.admit(&w, .hold);
+        _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+        const y = w.outcome.?.go.?;
+        // The next line written takes the log past the size at which it is written again.
+        t.compact_bytes = 1;
+        t.compacted_bytes = 0;
+        try testing.expect(try t.spend(y));
+    }
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    try testing.expect(t.spentYes(fp.key, 1));
+    try testing.expect(t.findLate(fp.key, 1) == null);
+    var again: Waiter = .{ .fp = fp };
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&again, .hold));
+    t.endAll();
+}
+
+test "an answer written as the log is written again is applied after a restart" {
+    var dir: TmpDir = .{};
+    try dir.make("compact-answer");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    const fp = request("h1.example", "b1");
+    {
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        t.compact_bytes = 1;
+        t.compacted_bytes = 0;
+        // Waits for rule version 2.
+        try testing.expectEqual(Table.Applied.waiting, try t.answer(.{ .key = fp.key, .gen = 1, .answer = .add, .version = 2 }));
+    }
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    try testing.expectEqual(@as(usize, 1), t.counts().pending);
+}
+
+test "a Deny on a line whose yes is kept for the next copy, or waits for its version, uses the yes up" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    const fp = request("h1.example", "b1");
+    var w: Waiter = .{ .fp = fp };
+    _ = try t.admit(&w, .hold);
+    _ = t.wait(&w, 0, {}, never, 1);
+    // An Allow once after the hold ended is kept for the next copy; a Deny on the same line
+    // then uses it up.
+    _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+    try testing.expect(t.findLate(fp.key, 1) != null);
+    _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .deny, .version = 1 });
+    try testing.expect(t.findLate(fp.key, 1) == null);
+    try testing.expect(t.spentYes(fp.key, 1));
+    var copy: Waiter = .{ .fp = fp };
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&copy, .hold));
+    // An Allow & add waiting for its version, then a Deny on its line: the copy it holds is
+    // refused, and the version comes with nothing to let go.
+    try testing.expectEqual(Table.Applied.waiting, try t.answer(.{ .key = fp.key, .gen = 2, .answer = .add, .version = 2 }));
+    _ = try t.answer(.{ .key = fp.key, .gen = 2, .answer = .deny, .version = 1 });
+    try testing.expectEqual(@as(usize, 0), t.counts().pending);
+    try testing.expect(t.spentYes(fp.key, 2));
+    try testing.expectEqual(hold.Outcome{ .refuse = .you }, copy.outcome.?);
+    try t.applyVersion(2);
+    try testing.expectEqual(@as(usize, 0), t.counts().late);
+}
+
+test "on reconnecting, the engine is told the yeses spent before the requests still held" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    const a = request("h1.example", "b1");
+    const b = request("h2.example", "b2");
+    var wa: Waiter = .{ .fp = a };
+    _ = try t.admit(&wa, .hold);
+    _ = try t.answer(.{ .key = a.key, .gen = 1, .answer = .deny, .version = 1 });
+    var wb: Waiter = .{ .fp = b };
+    _ = try t.admit(&wb, .hold);
+    rules.told_n = 0;
+    t.reraise();
+    try testing.expectEqualStrings("sh", rules.toldSoFar());
+    t.endAll();
+}
+
+test "a yes given back goes at once to a copy parked while it was on its way" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    const fp = request("h1.example", "b1");
+    var first: Waiter = .{ .fp = fp };
+    _ = try t.admit(&first, .hold);
+    _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+    const y = first.outcome.?.go.?;
+    var second: Waiter = .{ .fp = fp };
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&second, .hold));
+    try t.giveBack(y, &fp);
+    try testing.expect(!t.parked(&second));
+    try testing.expectEqual(hold.Outcome{ .go = y }, second.outcome.?);
+    try testing.expect(t.findLate(fp.key, 1) == null);
+    try testing.expect(try t.spend(y));
+}
+
+test "a copy parked while a yes was on its way is told held again once the yes is spent" {
+    var rules: Rules = .{};
+    defer rules.deinit();
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, null);
+    defer t.deinit();
+    const fp = request("h1.example", "b1");
+    var first: Waiter = .{ .fp = fp };
+    _ = try t.admit(&first, .hold);
+    _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+    const y = first.outcome.?.go.?;
+    var second: Waiter = .{ .fp = fp };
+    _ = try t.admit(&second, .hold);
+    rules.told_n = 0;
+    try testing.expect(try t.spend(y));
+    // Its line is done: the copy still held asks again, on a line of its own.
+    try testing.expectEqualStrings("sh", rules.toldSoFar());
+    try testing.expect(t.parked(&second));
+    t.endAll();
+}
+
+test "a late yes read back after a restart is used up by a deny rule, so removing the rule brings no yes back" {
+    var dir: TmpDir = .{};
+    try dir.make("late-fp");
+    defer dir.remove();
+    var rules: Rules = .{};
+    defer rules.deinit();
+    const fp = request("h1.example", "b1");
+    {
+        var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+        defer t.deinit();
+        var w: Waiter = .{ .fp = fp };
+        _ = try t.admit(&w, .hold);
+        _ = t.wait(&w, 0, {}, never, 1);
+        _ = try t.answer(.{ .key = fp.key, .gen = 1, .answer = .once, .version = 1 });
+        try testing.expect(t.findLate(fp.key, 1) != null);
+    }
+    var t = try Table.init(testing.allocator, rules.hooks(), 1, dir.path);
+    defer t.deinit();
+    rules.denied[0] = "h1.example";
+    try t.applyVersion(2);
+    try testing.expect(t.findLate(fp.key, 1) == null);
+    try testing.expect(t.spentYes(fp.key, 1));
+    rules.denied[0] = null;
+    try t.applyVersion(3);
+    var copy: Waiter = .{ .fp = fp };
+    try testing.expectEqual(hold.Admitted.parked, try t.admit(&copy, .hold));
     t.endAll();
 }

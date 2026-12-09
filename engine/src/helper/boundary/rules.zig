@@ -178,8 +178,13 @@ fn matchOf(r: *const Rule, f: Facts) Match {
         } else out = .maybe;
     }
     if (r.path_prefix) |p| {
-        if (f.path) |fp| {
-            if (!std.mem.startsWith(u8, fp, p)) return .no;
+        // The prefix is read as the path is, so that `/a//b` names what `/a/b` does. One that
+        // does not normalize may match any path: it counts only when it refuses or holds.
+        var prefix_buf: [path_max + 1]u8 = undefined;
+        if (normalizePath(p, &prefix_buf)) |want| {
+            if (f.path) |fp| {
+                if (!std.mem.startsWith(u8, fp, want)) return .no;
+            } else out = .maybe;
         } else out = .maybe;
     }
     return out;
@@ -217,11 +222,17 @@ pub fn hostDenied(rules: []const Rule, host: []const u8) bool {
 /// The longest request path the rules read: a longer one is matched as one not known.
 pub const request_path_max = 4096;
 
-/// The path the rules match, as a host reads it: doubled slashes collapsed, `.` and `..`
-/// segments resolved, and the escapes of unreserved bytes (letters, digits, `-._~`) decoded;
-/// other escapes are kept, in uppercase. Null for a path that is not one: an escape that is not
-/// two hex digits, a `..` above the root, no leading slash, or longer than `out`.
-pub fn normalizePath(path: []const u8, out: []u8) ?[]const u8 {
+/// The path the rules match, as a host may read it: a back slash and an escaped slash or back
+/// slash read as a slash, each segment's path parameters (from a `;` to the segment's end) taken
+/// out, doubled slashes collapsed, `.` and `..` segments resolved, and the escapes of unreserved
+/// bytes (letters, digits, `-._~`) decoded; other escapes are kept, in uppercase. Hosts differ on
+/// the first two: reading them as the strictest host does lets a rule on `/admin/secret` match
+/// `/admin%2Fsecret` and `/admin;v=1/secret` alike. Null for a path that is not one: an escape
+/// that is not two hex digits, a `..` above the root, no leading slash, or longer than `out` or
+/// `request_path_max`.
+pub fn normalizePath(raw_path: []const u8, out: []u8) ?[]const u8 {
+    var sep_buf: [request_path_max]u8 = undefined;
+    const path = separated(raw_path, &sep_buf) orelse return null;
     if (path.len == 0 or path[0] != '/') return null;
     var n: usize = 0;
     // Whether the path ends on a slash: after an empty segment, `.` or `..`.
@@ -277,6 +288,34 @@ pub fn normalizePath(path: []const u8, out: []u8) ?[]const u8 {
         if (n == out.len) return null;
         out[n] = '/';
         n += 1;
+    }
+    return out[0..n];
+}
+
+/// `path` with every separator a host may read written `/`, and each segment's path parameters
+/// taken out. Null when longer than `out`.
+fn separated(path: []const u8, out: []u8) ?[]const u8 {
+    var n: usize = 0;
+    var in_param = false;
+    var i: usize = 0;
+    while (i < path.len) {
+        const escaped_sep = path[i] == '%' and path.len - i >= 3 and
+            (std.ascii.eqlIgnoreCase(path[i + 1 .. i + 3], "2f") or std.ascii.eqlIgnoreCase(path[i + 1 .. i + 3], "5c"));
+        if (path[i] == '/' or path[i] == '\\' or escaped_sep) {
+            in_param = false;
+            if (n == out.len) return null;
+            out[n] = '/';
+            n += 1;
+            i += if (escaped_sep) 3 else 1;
+            continue;
+        }
+        if (path[i] == ';') in_param = true;
+        if (!in_param) {
+            if (n == out.len) return null;
+            out[n] = path[i];
+            n += 1;
+        }
+        i += 1;
     }
     return out[0..n];
 }
@@ -501,8 +540,22 @@ test "a path is matched as the host reads it: doubled slashes, dot segments and 
     // Other paths are as they were.
     try testing.expect(decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "POST", .path = "/v1/refunds" }).allows());
     try testing.expectEqual(Action.hold, decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "GET", .path = "/x/../admin/users" }).action.?);
-    // An escaped slash is not a slash.
-    try testing.expect(decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "POST", .path = "/v1%2Fcharges" }).allows());
+    // A path parameter kept escaped is part of its segment.
+    try testing.expect(decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "POST", .path = "/v1/charges%3Bx" }).action.? == .deny);
+    try testing.expect(decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "POST", .path = "/v1%3B/charges" }).allows());
+}
+
+test "a path with escaped or back slashes, path parameters, or a rule prefix with doubled slashes is matched as a host may read it" {
+    const rules = [_]Rule{
+        .{ .id = "d", .action = .deny, .host = "x.com", .path_prefix = "/admin/secret" },
+        .{ .id = "e", .action = .deny, .host = "x.com", .path_prefix = "/a//b" },
+    };
+    const list = [_][]const u8{"x.com"};
+    for ([_][]const u8{ "/admin%2Fsecret", "/admin%2fsecret", "/admin\\secret", "/admin%5Csecret", "/admin;v=1/secret", "/x/..;/admin/secret", "/admin/secret;jsessionid=1", "/a/b/c", "/a//b" }) |p| {
+        const v = decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "GET", .path = p });
+        try testing.expectEqual(Action.deny, v.action.?);
+    }
+    try testing.expect(decide(.limited, &list, false, &rules, .{ .host = "x.com", .method = "GET", .path = "/admin/public" }).allows());
 }
 
 test "normalizing a path" {
@@ -514,7 +567,8 @@ test "normalizing a path" {
         .{ .in = "/a/.", .out = "/a/" },
         .{ .in = "/a/..", .out = "/" },
         .{ .in = "/a/b/../c", .out = "/a/c" },
-        .{ .in = "/%7euser/%2f", .out = "/~user/%2F" },
+        .{ .in = "/%7euser/%2f", .out = "/~user/" },
+        .{ .in = "/a\\b;p=1/c", .out = "/a/b/c" },
         .{ .in = "/..", .out = null },
         .{ .in = "/a/%g1", .out = null },
         .{ .in = "relative", .out = null },

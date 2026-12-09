@@ -77,6 +77,8 @@ pub const Upstream = struct {
     tries: u8 = 2,
     /// Ends every wait on the resolver when readable (`net.waitOr`): the server stops. -1 for none.
     cancel: net.Fd = -1,
+    /// Ends the lookup as `cancel` does: the connection it is for was cut. -1 for none.
+    cut: net.Fd = -1,
 
     /// How long one exchange may take in all: every try over UDP, then one over TCP.
     pub fn budgetMs(up: Upstream) i64 {
@@ -746,7 +748,7 @@ fn askUdp(up: Upstream, id: u16, q: *const Query, query: []const u8, buf: []u8, 
         const try_deadline = @min(net.monotonicMs() + up.timeout_ms, deadline);
         while (true) {
             const left = leftOf(try_deadline) catch break;
-            const got = net.recvFromOr(fd, buf, left, up.cancel) catch |err| switch (err) {
+            const got = net.recvFromEither(fd, buf, left, up.cancel, up.cut) catch |err| switch (err) {
                 error.TimedOut => break,
                 error.Closed => return error.Unreachable,
             };
@@ -765,6 +767,8 @@ fn askUdp(up: Upstream, id: u16, q: *const Query, query: []const u8, buf: []u8, 
 }
 
 fn askTcp(up: Upstream, query: []const u8, buf: []u8, deadline: i64) ExchangeError![]const u8 {
+    // A lookup whose connection was cut asks nothing more.
+    if (readableNow(up.cut)) return error.Unreachable;
     var dial = up.dial;
     dial.cancel = up.cancel;
     const fd = net.connectTcpWith(up.address, leftOf(deadline) catch return error.Unreachable, dial) catch return error.Unreachable;
@@ -779,6 +783,13 @@ fn askTcp(up: Upstream, query: []const u8, buf: []u8, deadline: i64) ExchangeErr
     if (len > buf.len) return error.Malformed;
     readFull(&s, buf[0..len], deadline) catch return error.Unreachable;
     return buf[0..len];
+}
+
+/// Whether `fd` is readable now: the wake end of a cut connection is. False for -1.
+fn readableNow(fd: net.Fd) bool {
+    if (fd < 0) return false;
+    var p = [1]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
+    return c.poll(&p, 1, 0) > 0;
 }
 
 /// The milliseconds left until `deadline`, on the monotonic clock.
