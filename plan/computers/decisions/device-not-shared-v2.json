@@ -12,6 +12,12 @@
       "kind": "safety",
       "check": [
         "hostile test"
+      ],
+      "at": [
+        "engine/src/helper/daemon/krun.zig::a machine with every device builds, runs until its event loop fails, and frees all it made",
+        "engine/src/ssh/guard.zig::live: the agent, X11, remote forwards, tunnels and shared connections are refused",
+        "engine/src/ssh/guard.zig::live: variables of the Mac sent to the computer are refused and the pattern is named",
+        "vm/kernel/check-config.sh"
       ]
     }
   ]

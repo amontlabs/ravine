@@ -12,6 +12,11 @@
       "kind": "safety",
       "check": [
         "live check"
+      ],
+      "at": [
+        "engine/src/helper/boundary/relay.zig::an open computer records the address it dials as a fact, apart from the name claimed",
+        "engine/src/helper/adapters/decoders_adapter.zig::each format's request is routed, read and written as lines, the account apart from the facts",
+        "engine/src/helper/adapters/decoders_adapter.zig::a reply is read as JSON, as events and as WebSocket messages"
       ]
     }
   ]
