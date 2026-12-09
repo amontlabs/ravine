@@ -1719,6 +1719,24 @@ test "a helper that exits while an operation holds its computer leaves it stoppe
     }
 }
 
+test "a restore of a stopped computer whose swap gave up leaves it stopped: no helper was launched to run" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const cp = (try acceptedOf(try h.call(m.session, m.next, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }))).checkpoint.checkpoint;
+    try h.driverOk();
+    // The helper exits: the computer is stopped, and its helper is known gone.
+    try h.run(exitOf(&h, m.base));
+    try testing.expectEqual(api.ComputerState.stopped, stateOf(&h, m.base));
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .checkpoints = .{ .restore = .{ .computer = m.base, .checkpoint = cp } } }));
+    try h.driverOk();
+    // The swap of a stopped computer starts nothing again, whether or not it ran.
+    try h.finish(h.lastEffect(), .gave_up);
+    try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+    try testing.expectEqual(api.ComputerState.stopped, stateOf(&h, m.base));
+    try h.follow();
+}
+
 test "an exit of the helper a restore replaced does not stop the computer the restore started again" {
     var h = try Harness.init();
     defer h.deinit();

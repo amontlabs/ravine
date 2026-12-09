@@ -1349,11 +1349,11 @@ fn computersMoveByTheTable(t: *const Transition, its_case: *bool) ?[]const u8 {
             .failed, .gave_up => .removed,
         },
         .control => |w| moves.end(w.control, w.before, outcome),
-        // Restored or not, the computer is in the state it was in; a swap that gave up leaves
-        // it not observed.
+        // Restored or not, the computer is in the state it was in; a swap that gave up, of a
+        // computer it would start again, leaves it not observed.
         .restore => |w| switch (outcome) {
             .done, .failed => .{ .state = w.before },
-            .gave_up => .{ .state = if (w.save.taken) .not_observed else w.before },
+            .gave_up => .{ .state = if (swapRan(&w, outcome)) .not_observed else w.before },
         },
         .create_checkpoint => .{ .state = was.state },
         .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .delete_secret => return null,
@@ -5327,12 +5327,12 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 .removed => c.removed = w.computer,
             }
         },
-        // Restored or not, the computer is in the state it was in; a swap that gave up leaves it
-        // not observed.
+        // Restored or not, the computer is in the state it was in; a swap that gave up, of a
+        // computer it would start again, leaves it not observed.
         .restore => |w| {
             c.computer = w.computer;
             c.hold = .released;
-            const to: api.ComputerState = if (moved == .gave_up and w.save.taken) .not_observed else w.before;
+            const to: api.ComputerState = if (moved == .gave_up and swapRan(&w, moved)) .not_observed else w.before;
             // A swap that ran, or may have, leaves the computer under the helper it launched.
             if (swapRan(&w, moved)) c.helper_gen = w.helper_gen;
             c.state = land(exited, to);

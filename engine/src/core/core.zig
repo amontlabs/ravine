@@ -2646,8 +2646,9 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                 },
                 .failed => try setComputerState(ctx, w.computer, landing(ctx, w.before)),
                 // A swap that gave up may or may not have run, and a restart may have
-                // followed: where the computer is is not known.
-                .gave_up => try setComputerState(ctx, w.computer, landing(ctx, if (w.save.taken) .not_observed else w.before)),
+                // followed: where the computer is is not known. A computer that was not
+                // running or paused is restarted by none, and stays as it was.
+                .gave_up => try setComputerState(ctx, w.computer, landing(ctx, if (swapped) .not_observed else w.before)),
             }
             try endExited(ctx, w.computer);
             // A computer left running or not observed has, or may have, a helper handed its
