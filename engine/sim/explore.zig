@@ -523,6 +523,11 @@ pub const Race = enum {
     failed_answer_reopens_its_line,
     /// An answer given on an ask that changed since was refused.
     answer_on_an_older_ask_refused,
+    /// An answer of a line whose earlier answer the helper may hold was refused: the line keeps
+    /// its answer.
+    refused_answer_keeps_a_taken_line,
+    /// The only answer of a line you set aside was refused: the line closes.
+    refused_answer_closes_a_line_set_aside,
 };
 
 /// Whether a search of this build meets `race`. A table of the size `prod` gives it does not
@@ -540,6 +545,7 @@ pub fn raceIsMet(race: Race) bool {
         .callback_port_busy, .register_pushed_a_session_out, .evicted_session_refused => true,
         .second_computer_set_up, .source_dropped_while_its_fork_stays => true,
         .failed_answer_reopens_its_line, .answer_on_an_older_ask_refused => true,
+        .refused_answer_keeps_a_taken_line, .refused_answer_closes_a_line_set_aside => true,
     };
 }
 
@@ -593,7 +599,14 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
             .open_port => |*w| if (w.port_finished and !failed) met(races, .port_finished_before_it_opened),
             .bind_callback => |*w| if (w.port_finished and !failed) met(races, .port_finished_before_it_opened),
             .close_port => |w| if (w.port_finished and failed) met(races, .port_finished_while_its_closing_failed),
-            .answer_ask => if (failed) met(races, .failed_answer_reopens_its_line),
+            .answer_ask => |*w| if (failed) {
+                met(races, .failed_answer_reopens_its_line);
+                const refused = (laws.resultOf(t) orelse return).outcome == .failed;
+                for (before.ask_lines.constSlice(), before.ask_times.constSlice()) |*l, *time| {
+                    if (!refused or l.computer != w.computer or l.line != w.line) continue;
+                    if (time.taken) met(races, .refused_answer_keeps_a_taken_line) else if (time.set_aside) met(races, .refused_answer_closes_a_line_set_aside);
+                }
+            },
             .set_mode, .delete_secret, .allow_host, .revoke_host, .read_host, .unread_host, .attach_secret, .detach_secret, .open_link => {},
             .change_rules => {},
         }

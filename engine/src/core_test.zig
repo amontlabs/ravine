@@ -2626,7 +2626,7 @@ fn answerOut(h: *const Harness) ?effects.AnswerAsk {
 
 const effects = core.effects;
 
-test "an answer whose reply was lost stays answered and goes again, the same; one the helper refused may be given again" {
+test "an answer whose reply was lost stays answered and goes again, the same, even once the helper refuses a copy" {
     var h = try Harness.init();
     defer h.deinit();
     h.state.ask_gather_ns = 0;
@@ -2644,9 +2644,12 @@ test "an answer whose reply was lost stays answered and goes again, the same; on
     try testing.expectEqual(first.line, again.line);
     try testing.expectEqual(first.action, again.action);
     try testing.expectEqual(first.version, again.version);
-    // The helper refuses it: you may answer again.
+    // The helper refuses the copy: it may still hold the first, so the line keeps its answer
+    // and takes no other.
     try h.finish(h.lastEffect(), .{ .failed = .failed });
-    try testing.expectEqual(api.AskLineStatus.not_answered, lineAt(&h, m.base, 1).?.status);
+    try testing.expectEqual(api.AskLineStatus.answered, lineAt(&h, m.base, 1).?.status);
+    try testing.expectEqual(api.AskAction.allow_once, lineAt(&h, m.base, 1).?.answer.?);
+    try testing.expectEqual(refused(.operation_under_way), try answerLine(&h, m.session, m.next + 2, m.base, 1, .deny));
     try h.follow();
 }
 
@@ -2875,6 +2878,64 @@ test "an answered line set aside is withdrawn at the helper with a Deny, and clo
     try h.finish(answerRow(&h).?, .ok);
     try h.run(.{ .observation = .{ .yes_spent = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .line = line } } });
     try testing.expect(lineAt(&h, m.base, 1) == null);
+    try h.follow();
+}
+
+test "a Deny withdrawing a yes the helper took, refused by the helper, keeps the line answered until a Deny reaches it" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    const line = lineAt(&h, m.base, 1).?.line;
+    _ = try acceptedOf(try answerLine(&h, m.session, m.next, m.base, 1, .allow_once));
+    // The helper took the yes; the program went before using it.
+    try h.finish(answerRow(&h).?, .ok);
+    try h.run(.{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .how = .closed } } });
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .network = .{ .dismiss_ask = .{ .computer = m.base, .fingerprint = @splat(1), .line = line } } }));
+    // The helper refuses the Deny (its answers log failed, or its boundary is down): it still
+    // keeps the yes, so the line stays answered Deny, never reopened or dropped.
+    try h.finish(answerRow(&h).?, .{ .failed = .failed });
+    try testing.expectEqual(api.AskLineStatus.answered, lineAt(&h, m.base, 1).?.status);
+    try testing.expectEqual(api.AskAction.deny, lineAt(&h, m.base, 1).?.answer.?);
+    // Set aside again: the Deny goes again, and the line waits for the helper.
+    _ = try acceptedOf(try h.call(m.session, m.next + 2, .{ .network = .{ .dismiss_ask = .{ .computer = m.base, .fingerprint = @splat(1), .line = line } } }));
+    try testing.expectEqual(api.AskAction.deny, (answerOut(&h) orelse return error.TestUnexpectedResult).action);
+    try testing.expect(lineAt(&h, m.base, 1) != null);
+    try h.finish(answerRow(&h).?, .{ .failed = .failed });
+    // A copy of the request sends it too.
+    try h.run(try heldOf(m.base, gen, 1, "api.example.com", 0, 1));
+    try testing.expectEqual(api.AskAction.deny, (answerOut(&h) orelse return error.TestUnexpectedResult).action);
+    try h.finish(answerRow(&h).?, .ok);
+    try h.run(.{ .observation = .{ .yes_spent = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(1), .line = line } } });
+    try testing.expect(lineAt(&h, m.base, 1) == null);
+    try h.follow();
+}
+
+test "a line set aside while its first answer is on its way closes when the helper refuses that answer" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.state.ask_gather_ns = 0;
+    const m = try withRunning(&h);
+    const gen = genOf(&h, m.base);
+    var number = m.next;
+    for ([_]api.AskAction{ .allow_once, .deny }, 1..) |action, i| {
+        const fp: u8 = @intCast(i);
+        try h.run(try heldOf(m.base, gen, fp, "api.example.com", 0, 1));
+        const line = lineAt(&h, m.base, fp).?.line;
+        _ = try acceptedOf(try answerLine(&h, m.session, number, m.base, fp, action));
+        number += 1;
+        const answer = answerRow(&h).?;
+        try h.run(.{ .observation = .{ .hold_ended = .{ .computer = m.base, .helper_gen = gen, .fingerprint = @splat(fp), .how = .closed } } });
+        _ = try acceptedOf(try h.call(m.session, number, .{ .network = .{ .dismiss_ask = .{ .computer = m.base, .fingerprint = @splat(fp), .line = line } } }));
+        number += 1;
+        // The helper refuses the only answer it was sent: it holds nothing of the line, and the
+        // line you set aside closes, with nothing more sent.
+        try h.finish(answer, .{ .failed = .failed });
+        try testing.expect(answerRow(&h) == null);
+        try testing.expect(lineAt(&h, m.base, fp) == null);
+    }
     try h.follow();
 }
 

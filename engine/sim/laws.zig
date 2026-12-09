@@ -2615,6 +2615,14 @@ fn answerChangedSince(before: *const Before, op: *const Operation, w: *const @Fi
     return null;
 }
 
+/// Whether the helper may hold an answer of the line `w` answers (`AskTime.taken`).
+fn lineTaken(before: *const Before, w: *const @FieldType(core.Work, "answer_ask")) bool {
+    for (before.ask_lines.constSlice(), before.ask_times.constSlice()) |*line, *time| {
+        if (line.computer == w.computer and std.mem.eql(u8, &line.fingerprint, &w.fingerprint) and line.line == w.line) return time.taken;
+    }
+    return false;
+}
+
 /// The Allow & add a failed widening of `computer` adding rule `id` withdraws: its line is
 /// answered Deny under the version a Deny goes out under now, sent unless an answer of the
 /// line is on its way.
@@ -3310,8 +3318,13 @@ const AskChange = union(enum) {
     held: input.Held,
     /// Your answer to a line, on its way to the helper.
     answered: struct { fingerprint: [32]u8, action: api.AskAction, version: u64 },
-    /// An answer the helper never took: the line it answered waits for another.
-    reopened: struct { fingerprint: [32]u8, line: u32 },
+    /// An answer the helper took, or whose reply was lost: the helper may hold it.
+    taken: LineRef,
+    /// An answer the helper refused, or that had no helper to take it: unless the helper may
+    /// hold an earlier one, the line closes when you set it aside, and else waits for another.
+    refused: LineRef,
+    /// An answered line you set aside: its answer becomes a Deny under `deny`, when set.
+    withdrawn: struct { fingerprint: [32]u8, line: u32, deny: ?u64 },
     /// A yes spent, or a deny used up: the line closes.
     closed: LineRef,
     /// A line you set aside: it closes.
@@ -3533,7 +3546,7 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
     const run_ended: ?RunEnded = if (c.run_ended) |e| (if (e.ports) e else null) else null;
     const id: ids.ComputerId = if (run_ended) |e| e.computer else switch (c.ask) {
         .none => return m,
-        .held, .answered, .reopened, .closed, .dismissed, .ended => c.computer orelse return m,
+        .held, .answered, .taken, .refused, .withdrawn, .closed, .dismissed, .ended => c.computer orelse return m,
     };
     const row = rowOf(&t.before.computers, id) orelse return m;
     m.computer = id;
@@ -3604,16 +3617,31 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
             m.times.items[at].answer_version = a.version;
             m.told_line(at, false);
         },
-        .reopened => |r| if (m.index(id, &r.fingerprint)) |at| {
+        .taken => |r| if (m.index(id, &r.fingerprint)) |at| {
+            if (m.lines.items[at].line == r.line) switch (m.lines.items[at].status) {
+                .answered => m.times.items[at].taken = true,
+                .held, .not_answered => {},
+            };
+        },
+        .refused => |r| if (m.index(id, &r.fingerprint)) |at| {
             const l = &m.lines.items[at];
+            const time = &m.times.items[at];
             if (l.line == r.line) switch (l.status) {
-                .answered => {
+                .answered => if (time.taken) {} else if (time.set_aside) m.close(at) else {
                     l.status = .not_answered;
                     l.answer = null;
                     m.told_line(at, false);
                 },
                 .held, .not_answered => {},
             };
+        },
+        .withdrawn => |r| if (m.index(id, &r.fingerprint)) |at| if (m.lines.items[at].line == r.line) {
+            m.times.items[at].set_aside = true;
+            if (r.deny) |version| {
+                m.lines.items[at].answer = .deny;
+                m.times.items[at].answer_version = version;
+                m.told_line(at, false);
+            }
         },
         .closed, .dismissed => |r| if (m.index(id, &r.fingerprint)) |at| if (m.lines.items[at].line == r.line) m.close(at),
         .ended => |e| if (m.index(id, &e.fingerprint)) |at| switch (e.how) {
@@ -4414,7 +4442,7 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             };
             const action: api.AskAction = if (denies) was else .deny;
             const version = if (denies) keptAnswerVersion(before, line) else answerVersionOf(before, a.computer, line);
-            if (!denies) c.ask = .{ .answered = .{ .fingerprint = a.fingerprint, .action = .deny, .version = version } };
+            c.ask = .{ .withdrawn = .{ .fingerprint = a.fingerprint, .line = a.line, .deny = if (denies) null else version } };
             if (answerUnderWayBefore(before, a.computer, line.line)) return .{ .ask_dismissed = a.* };
             c.started = .{ .answer_ask = .{ .computer = a.computer, .fingerprint = a.fingerprint, .line = a.line, .action = action, .version = version } };
             return .{ .op = op };
@@ -4721,7 +4749,12 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
             },
             .close_port => |*w| waits(&w.retry, before.awake_ns),
             .change_rules => |*w| waits(&w.retry, before.awake_ns),
-            .answer_ask => |*w| waits(&w.retry, before.awake_ns),
+            // Its reply lost: the helper may hold it.
+            .answer_ask => |*w| {
+                waits(&w.retry, before.awake_ns);
+                c.computer = w.computer;
+                c.ask = .{ .taken = .{ .fingerprint = w.fingerprint, .line = w.line } };
+            },
             .setup, .fork, .allow_host, .read_host, .attach_secret => {},
             .create_checkpoint, .open_link, .open_port => {},
         }
@@ -4844,14 +4877,21 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
             };
         },
         // An answer the helper refused, or that had no helper to take it, leaves its line
-        // waiting for another. One whose reply was lost stays answered: the same answer goes
+        // waiting for another, or closes the line you set aside, unless the helper may hold an
+        // earlier answer of it. One whose reply was lost stays answered: the same answer goes
         // again, or the line is set aside.
-        .answer_ask => |*w| if (moved == .failed) {
+        .answer_ask => |*w| {
             c.computer = w.computer;
-            c.ask = .{ .reopened = .{ .fingerprint = w.fingerprint, .line = w.line } };
-        } else {
-            // An answer withdrawn while this one was on its way goes now.
-            c.started = answerChangedSince(before, op, w);
+            if (moved == .failed) {
+                c.ask = .{ .refused = .{ .fingerprint = w.fingerprint, .line = w.line } };
+                // An answer withdrawn while this one was on its way goes now, when the helper may
+                // hold an earlier one.
+                if (lineTaken(before, w)) c.started = answerChangedSince(before, op, w);
+            } else {
+                c.ask = .{ .taken = .{ .fingerprint = w.fingerprint, .line = w.line } };
+                // An answer withdrawn while this one was on its way goes now.
+                c.started = answerChangedSince(before, op, w);
+            }
         },
         .attach_secret => |*w| {
             if (done) c.attached = &w.change;

@@ -1124,7 +1124,8 @@ fn dismissAsk(ctx: *Ctx, a: *const api.AskDismiss) Error!api.Reply {
 }
 
 /// Withdraws the answer of the answered line at `at`, set aside by `a`: see `dismissAsk`. An
-/// answer of the line on its way sends the Deny once it ends (`finish`).
+/// answer of the line on its way sends the Deny once it ends, or, refused while the helper holds
+/// nothing of the line, closes it (`finish`).
 fn withdrawAnswer(ctx: *Ctx, at: usize, a: *const api.AskDismiss) Error!api.Reply {
     const state = ctx.state;
     const line = &state.ask_lines.items[at];
@@ -1136,6 +1137,10 @@ fn withdrawAnswer(ctx: *Ctx, at: usize, a: *const api.AskDismiss) Error!api.Repl
         .deny, .always_deny => answer,
         .allow_once, .allow_and_add => .deny,
     } else .deny;
+    if (!state.ask_times.items[at].set_aside) {
+        state.ask_times.items[at].set_aside = true;
+        ctx.out.changed = true;
+    }
     if (line.answer != action) {
         line.answer = action;
         state.ask_times.items[at].answer_version = answerVersion(state, line.computer, line);
@@ -1878,6 +1883,10 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
             .failed => .failed,
             .gave_up => .gave_up,
         };
+        switch (outcome) {
+            .done, .gave_up => answerTaken(state, &state.operations.items[i].work),
+            .failed => {},
+        }
         // An operation of more than one step goes on with its next effect, in the same row.
         if (try advance(ctx, i, outcome)) return;
         var finished: api.OperationOutcome = switch (r.outcome) {
@@ -2078,6 +2087,25 @@ fn bindStillWanted(state: *const State, w: *const state_mod.Binding) bool {
         .closed => false,
         .open, .limited => true,
     };
+}
+
+/// Marks the line an answer that the helper took, or whose reply was lost, was sent for: the
+/// helper may hold it (`AskTime.taken`).
+fn answerTaken(state: *State, work: *const Work) void {
+    const w = switch (work.*) {
+        .answer_ask => |*w| w,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .read_host, .unread_host, .change_rules => return,
+        .attach_secret, .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => return,
+    };
+    if (askLineIndex(state, w.computer, &w.fingerprint)) |at| {
+        if (state.ask_lines.items[at].line != w.line) return;
+        switch (state.ask_lines.items[at].status) {
+            .answered => state.ask_times.items[at].taken = true,
+            .held, .not_answered => {},
+        }
+    } else {
+        // A line already closed holds nothing to mark.
+    }
 }
 
 /// Moves the operation at `index` to its next step when its driver's answer calls for one, and
@@ -2348,9 +2376,13 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
             },
         },
         // Applied: the line closes once its yes is spent. Refused by the helper, or no helper to
-        // take it: you may answer again. A reply lost on the way says nothing of whether the
-        // helper wrote it: the line stays answered, its answer sent again while a helper runs
-        // (`retried`), or withdrawn as a Deny when you set it aside (`dismissAsk`).
+        // take it, when the helper holds no answer of the line: you may answer again, or the
+        // line you set aside closes. A reply lost on the way says nothing of whether the helper
+        // wrote it: the line stays answered, its answer sent again while a helper runs
+        // (`retried`), or withdrawn as a Deny when you set it aside (`dismissAsk`). So does a
+        // refusal once the helper may hold an earlier answer (`AskTime.taken`): the answer goes
+        // again with the next copy of the request, once the helper is reached again, or when you
+        // set the line aside again.
         .answer_ask => |*w| switch (outcome) {
             // An answer withdrawn while this one was on its way, by a failed Allow & add or by
             // you setting the line aside, goes now.
@@ -2363,8 +2395,14 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
             },
             .failed => if (askLineIndex(state, w.computer, &w.fingerprint)) |at| {
                 const line = &state.ask_lines.items[at];
+                const t = &state.ask_times.items[at];
                 if (line.line == w.line) switch (line.status) {
-                    .answered => {
+                    .answered => if (t.taken) {
+                        // An answer withdrawn while this one was on its way goes now.
+                        if (line.answer) |now| if (now != w.action) return answerAgain(state, at, now);
+                    } else if (t.set_aside) {
+                        try closeLine(ctx, at);
+                    } else {
                         line.status = .not_answered;
                         line.answer = null;
                         try emitLine(ctx, at);

@@ -103,6 +103,12 @@ pub const AskTime = struct {
     /// The rule version the line's answer was given under, sent again the same with it: an
     /// Allow & add or an Always deny carries the number of the rule it added.
     answer_version: u64 = 0,
+    /// Whether the helper may hold an answer of the line: it took one, or the reply to one was
+    /// lost. A later answer the helper refuses then says nothing of that one, and the line is
+    /// never reopened for another answer that could meet it (`YesSpentOnce`).
+    taken: bool = false,
+    /// Whether you set the answered line aside: it closes once the helper holds nothing of it.
+    set_aside: bool = false,
 };
 
 pub const ComputerMark = struct {
