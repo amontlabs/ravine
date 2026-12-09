@@ -44,14 +44,14 @@ const modules = [_]Mod{
     // The drivers: the local one, the mock of the tests, and the helper driver, which carries
     // effects out with the helpers, their storage, the SSH entries and the sign-in's opener.
     .{ .name = "drivers", .root = "src/drivers/driver.zig", .imports = &.{ "engine", "io", "helper_daemon", "storage", "ssh", "signin" }, .step = "test-drivers", .about = "The drivers: the sink, the local and mock drivers, and the helper driver against fake helpers" },
-    .{ .name = "recorder", .root = "src/recorder/recorder.zig", .imports = &.{ "engine", "io" }, .tiny = false },
-    .{ .name = "receipts", .root = "src/receipts/export.zig", .imports = &.{"io"}, .tiny = false },
+    .{ .name = "recorder", .root = "src/recorder/recorder.zig", .imports = &.{ "engine", "io" }, .tiny = false, .step = "test-recorder", .about = "The recorder: its lines, segments, counts, queries and the kinds a stored line names" },
+    .{ .name = "receipts", .root = "src/receipts/export.zig", .imports = &.{ "engine", "io" }, .tiny = false, .step = "test-receipts", .about = "Receipts: their sections, gaps and exports" },
     // Data-only extensions: their manifest, the grants it shows and the registry, with the
     // manifests of `extensions/` that Ravine ships embedded. It imports no other module.
     .{ .name = "extensions", .root = "src/extensions/extensions.zig", .imports = &.{}, .step = "test-extensions", .about = "Data-only extensions: every shipped manifest, imports that change nothing, refusals, limits and the manifest's fuzz target" },
     .{ .name = "loop", .root = "src/loop/server.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts" }, .step = "test-loop", .about = "The engine's loop: its server, the store, the record and its server, the vault, and its reads" },
     .{ .name = "client", .root = "src/client/client.zig", .imports = &.{ "engine", "io" } },
-    .{ .name = "ravine_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client" } },
+    .{ .name = "ravine_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client", "extensions" } },
     .{ .name = "main_engine", .root = "src/main_engine.zig", .imports = &.{ "io", "loop", "drivers" } },
     // `ravine`, the command, on the client.
     .{ .name = "command", .root = "src/command/command.zig", .imports = &.{ "engine", "io", "client", "ssh" } },
@@ -359,6 +359,12 @@ fn makeModules(
         if (std.mem.eql(u8, m.name, "source_check")) mod.addOptions("paths", paths);
         if (std.mem.eql(u8, m.name, "drivers")) {
             mod.addAnonymousImport("guest_setup_sh", .{ .root_source_file = b.path("../vm/image/guest-setup.sh") });
+        }
+        if (std.mem.eql(u8, m.name, "recorder")) {
+            // The boundary's relay as text, so that the recorder's test reads every kind it
+            // writes from the file itself. A copy, not the file: it is not a module of its own.
+            const relay = b.addWriteFiles().addCopyFile(b.path("src/helper/boundary/relay.zig"), "relay.zig.txt");
+            mod.addAnonymousImport("boundary_relay_text", .{ .root_source_file = relay });
         }
         if (std.mem.eql(u8, m.name, "extensions")) {
             for ([_][]const u8{ "anthropic", "openai", "google", "github", "npm", "pypi" }) |id| {

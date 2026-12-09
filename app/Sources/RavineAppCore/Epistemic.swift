@@ -75,19 +75,29 @@ public enum EpistemicClassifier {
     /// summary of itself an older record may hold), a gap, or a fact. Anything that is not
     /// plainly a fact is not one.
     ///
-    /// Who said it comes before the kind it names, as in the recorder (`recorder.zig`,
-    /// `kindIndex`): a report that names the kind `gap` is a report. A gap is the recorder's own
-    /// word that lines are missing, and a program inside never speaks in it.
+    /// Who said it comes before the kind it names, as in the engine (`api.zig`,
+    /// `StoredKind.shown`): a report that names the kind `gap` is a report. A gap is the
+    /// recorder's own word that lines are missing, and a program inside never speaks in it.
     public static func classify(recordLine line: RecordLine) -> EpistemicKind {
-        if line.is == .report || line.kind == .report || line.kind == agentSummaryOfOldRecords { return .report }
-        if Self.isGapKind(line.kind) { return .gap }
-        return .fact
+        if line.is == .report { return .report }
+        switch line.kind {
+        case .gap, .diskGap, .silence: return .gap
+        case .report: return .report
+        case .event, .modelCall, .toolCall, .fileChange, .hostReached, .control,
+             .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
+             .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
+             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket, .network:
+            return .fact
+        // A kind this build does not know, such as the agent's summary of itself an older record
+        // holds or a kind written after this build, is never shown as a fact.
+        case .other: return .report
+        }
     }
 
     /// Record line kinds written by the recorder, disk tap, or count watchdog to mark missing
     /// observations: never shown as ordinary facts (`B9`).
-    public static let diskGapKind = RecordLineKind.other("disk_gap")
-    public static let silenceKind = RecordLineKind.other("silence")
+    public static let diskGapKind = RecordLineKind.diskGap
+    public static let silenceKind = RecordLineKind.silence
 
     public static func isGapKind(_ kind: RecordLineKind) -> Bool {
         kind == .gap || kind == diskGapKind || kind == silenceKind

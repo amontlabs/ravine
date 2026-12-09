@@ -1,0 +1,414 @@
+import CRavineClient
+import Foundation
+import Testing
+
+@testable import RavineAppCore
+@testable import RavineClient
+
+// ---------------------------------------------------------------------------------------------
+// The wire fixtures of `RavineClientTests`, taken from the engines themselves
+// ---------------------------------------------------------------------------------------------
+//
+// `app/Tests/RavineClientTests/Fixtures/` holds the answers of a real engine, as
+// `libravine_client` hands them out, for the unit tests that read them with no engine running.
+// These tests take the same answers again, from `ravine-engine` and `ravine-e2e-engine` as built
+// now, and fail when the fields of one differ from its fixture's: a change of the protocol shows
+// here, not in the app. With `RAVINE_WRITE_FIXTURES=1` they write the answers they took over the
+// fixtures instead:
+//
+//     app/Scripts/build-engine-lib.sh safe
+//     (cd engine && zig build e2e-engine --prefix ../app/.zig-out)
+//     (cd app && RAVINE_WRITE_FIXTURES=1 swift test --filter WireFixtures)
+//
+// and `WireModelTests` is then brought to what they hold.
+
+/// The answers of one engine, by the name of the fixture each is kept as.
+struct TakenAnswers {
+    var files: [(name: String, data: Data)] = []
+
+    mutating func keep(_ name: String, _ data: Data) {
+        files.append((name, data))
+    }
+}
+
+enum WireFixture {
+    static var directory: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()  // RavineE2ETests
+            .deletingLastPathComponent()  // Tests
+            .appendingPathComponent("RavineClientTests/Fixtures")
+    }
+
+    static var writing: Bool { ProcessInfo.processInfo.environment["RAVINE_WRITE_FIXTURES"] == "1" }
+
+    /// The JSON type of a value as the wire carries it: `null`, `bool`, `number`, `string`,
+    /// `array` or `object`.
+    static func typeName(_ value: Any) -> String {
+        if value is NSNull { return "null" }
+        if let number = value as? NSNumber { return CFGetTypeID(number) == CFBooleanGetTypeID() ? "bool" : "number" }
+        if value is String { return "string" }
+        if value is [String: Any] { return "object" }
+        if value is [Any] { return "array" }
+        return "unknown"
+    }
+
+    /// The shape of one value: every path in it with the type of what it holds, an array's
+    /// elements all under `[]`.
+    static func shape(_ value: Any, _ path: String = "$", into out: inout Set<String>) {
+        out.insert("\(path): \(typeName(value))")
+        if let object = value as? [String: Any] {
+            for (key, child) in object { shape(child, "\(path).\(key)", into: &out) }
+        } else if let array = value as? [Any] {
+            for child in array { shape(child, path + "[]", into: &out) }
+        }
+    }
+
+    static func shapeText(_ value: Any) -> String {
+        var paths: Set<String> = []
+        shape(value, into: &paths)
+        return paths.sorted().joined(separator: ", ")
+    }
+
+    /// The records of one answer, each with the name of what it is: a line of the record by what
+    /// it says it is and its kind, an event by its kind, the rest of a follow's answer as its
+    /// envelope, and any other answer as one document.
+    static func records(of data: Data, name: String) throws -> [(key: String, value: Any)] {
+        if name.hasSuffix(".jsonl") {
+            return try String(decoding: data, as: UTF8.self).split(separator: "\n").map { line in
+                let value = try JSONSerialization.jsonObject(with: Data(line.utf8))
+                let object = value as? [String: Any]
+                return ("line \(object?["is"] ?? "?") \(object?["kind"] ?? "?")", value)
+            }
+        }
+        let value = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        guard name.hasPrefix("follow_events_"), var envelope = value as? [String: Any],
+              let events = envelope["events"] as? [Any] else { return [("document", value)] }
+        envelope["events"] = [Any]()
+        var out: [(key: String, value: Any)] = [("envelope", envelope)]
+        for event in events {
+            let kind = ((event as? [String: Any])?["event"] as? [String: Any])?["kind"] ?? "?"
+            out.append(("event \(kind)", event))
+        }
+        return out
+    }
+
+    /// The schema of answers: for each kind of record, every distinct shape a record of it has.
+    static func schema(_ files: [(name: String, data: Data)]) throws -> [String: Set<String>] {
+        var schema: [String: Set<String>] = [:]
+        for (name, data) in files {
+            for record in try records(of: data, name: name) {
+                schema[record.key, default: []].insert(shapeText(record.value))
+            }
+        }
+        return schema
+    }
+
+    /// The fixtures whose name starts with `prefix`.
+    static func committed(_ prefix: String) throws -> [(name: String, data: Data)] {
+        try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix(prefix) }.sorted()
+            .map { ($0, try Data(contentsOf: directory.appendingPathComponent($0))) }
+    }
+
+    /// Where two schemas differ, kind of record by kind of record.
+    static func schemaDrift(taken: [String: Set<String>], kept: [String: Set<String>]) -> [String] {
+        var drift: [String] = []
+        for key in Set(taken.keys).union(kept.keys).sorted() {
+            let t = taken[key] ?? [], k = kept[key] ?? []
+            for shape in t.subtracting(k).sorted() { drift.append("\(key): the engine answers {\(shape)}") }
+            for shape in k.subtracting(t).sorted() { drift.append("\(key): the fixture holds {\(shape)}") }
+        }
+        return drift
+    }
+
+    /// Writes the answers over their fixtures, or checks that each kind of record in them has the
+    /// fields, and the types of values, of its fixture. Follow events are checked together, since
+    /// how a run splits them into answers depends on when the engine's events arrive; written,
+    /// they replace every follow fixture there was.
+    static func settle(_ answers: TakenAnswers, sourceLocation: SourceLocation = #_sourceLocation) throws {
+        var groups: [String: [(name: String, data: Data)]] = [:]
+        for (name, data) in answers.files {
+            groups[name.hasPrefix("follow_events_") ? "follow_events_" : name, default: []].append((name, data))
+        }
+        if writing {
+            for stale in try committed("follow_events_") where groups["follow_events_"] != nil {
+                try FileManager.default.removeItem(at: directory.appendingPathComponent(stale.name))
+            }
+            for (name, data) in answers.files {
+                try data.write(to: directory.appendingPathComponent(name))
+            }
+            return
+        }
+        for (group, files) in groups.sorted(by: { $0.key < $1.key }) {
+            let drift = schemaDrift(taken: try schema(files), kept: try schema(try committed(group)))
+            #expect(
+                drift.isEmpty,
+                "\(group) differs from its fixture: \(drift.joined(separator: "; ")); write the fixtures again (WireFixtureTests.swift says how)",
+                sourceLocation: sourceLocation)
+        }
+    }
+}
+
+/// Calls of `libravine_client` that keep the JSON it hands out as it is, which the client's own
+/// calls decode at once.
+struct RawCalls {
+    let client: LiveRavineClient
+
+    func read(_ call: (UInt64, UnsafeMutablePointer<RavineBuf>) -> RavineStatus) throws -> Data {
+        let raw = try client.handle.openRaw()
+        return try RavineLibrary.withActiveCall { () throws(RavineError) -> Data in
+            var out = emptyBuf
+            let status = call(raw, &out)
+            RavineLibrary.afterCall()
+            let data = consumeBuffer(&out)
+            try checkStatus(status)
+            return data
+        }
+    }
+
+    /// A mutating call, whatever it answers: its `details_json`, and whether it was taken.
+    @discardableResult
+    func mutate(_ call: (UInt64, UnsafeMutablePointer<RavineAccepted>) -> RavineStatus) throws -> (taken: Bool, details: Data) {
+        let raw = try client.handle.openRaw()
+        return try RavineLibrary.withActiveCall { () throws(RavineError) -> (Bool, Data) in
+            var out = RavineAccepted()
+            let status = call(raw, &out)
+            RavineLibrary.afterCall()
+            let details = consumeBuffer(&out.details_json)
+            // A refusal is an answer here too: its message is freed and the call goes on.
+            let taken = (try? checkStatus(status)) != nil
+            return (taken, details)
+        }
+    }
+
+    /// Every batch of events the engine hands out until `done` holds of the events so far, or
+    /// none comes for a second. Fails when no batch came, or `done` never held.
+    func follow(
+        until done: ([EventRecord]) -> Bool, sourceLocation: SourceLocation = #_sourceLocation
+    ) throws -> [Data] {
+        let raw = try client.handle.openRaw()
+        var batches: [Data] = []
+        var events: [EventRecord] = []
+        var quiet = 0
+        while !done(events), quiet < 5 {
+            let (kind, data) = try RavineLibrary.withActiveCall { () throws(RavineError) -> (Int32, Data) in
+                var out = RavineFollow()
+                let status = ravine_engine_follow(raw, 200, &out)
+                RavineLibrary.afterCall()
+                let data = consumeBuffer(&out.events_json)
+                try checkStatus(status)
+                return (out.kind, data)
+            }
+            if kind == 1, !data.isEmpty {
+                batches.append(data)
+                events += try FollowResult.decodeEvents(data)
+                quiet = 0
+            } else {
+                quiet += 1
+            }
+        }
+        #expect(done(events), "the events awaited never came", sourceLocation: sourceLocation)
+        if batches.isEmpty { throw NoEvents() }
+        return batches
+    }
+
+    struct NoEvents: Error {}
+}
+
+/// Runs `body` against a fresh engine of `kind` with a client of its own, with no store: the
+/// events it follows are those of the test's calls alone. The engine is stopped, the library
+/// shut down with nothing left open, and the folder removed, whatever `body` does.
+func withBareEngine(_ kind: EngineKind, _ body: (EngineProcess, LiveRavineClient) throws -> Void) throws {
+    if RavineLibrary.isInitialized { try RavineLibrary.shutdown() }
+    let folder = try E2EFolder()
+    var failure: (any Error)?
+    var engine: EngineProcess?
+    do {
+        engine = try EngineProcess(kind, dataDirectory: folder.data)
+        let client = try LiveRavineClient.open(dataDirectory: folder.data)
+        do { try body(engine!, client) } catch { failure = error }
+        client.close()
+    } catch {
+        failure = error
+    }
+    engine?.terminate()
+    if RavineLibrary.isInitialized {
+        #expect(throws: Never.self, "the library found a handle or a buffer left open") { try RavineLibrary.shutdown() }
+    }
+    #expect(throws: Never.self, "the test folder was not removed") { try folder.remove() }
+    if let failure { throw failure }
+}
+
+extension RavineE2ETests {
+    @Suite struct WireFixtures {
+        /// Planted: a value of another type in one record, or a field one record lost while
+        /// another record of its kind keeps it, is caught, where the fields of every record taken
+        /// together are the same.
+        @Test func plantedChangeOfOneRecordIsCaught() throws {
+            func lines(_ texts: [String]) -> [(name: String, data: Data)] {
+                [("record_query.jsonl", Data(texts.joined(separator: "\n").utf8))]
+            }
+            let kept = lines([
+                #"{"is":"fact","kind":"host_reached","id":7,"way":"closed"}"#,
+                #"{"is":"fact","kind":"host_reached","id":8,"way":"passed"}"#,
+            ])
+            #expect(WireFixture.schemaDrift(taken: try WireFixture.schema(kept), kept: try WireFixture.schema(kept)).isEmpty)
+            let retyped = lines([
+                #"{"is":"fact","kind":"host_reached","id":"7","way":"closed"}"#,
+                #"{"is":"fact","kind":"host_reached","id":8,"way":"passed"}"#,
+            ])
+            #expect(!WireFixture.schemaDrift(taken: try WireFixture.schema(retyped), kept: try WireFixture.schema(kept)).isEmpty)
+            let lost = lines([
+                #"{"is":"fact","kind":"host_reached","id":7}"#,
+                #"{"is":"fact","kind":"host_reached","id":8,"way":"passed"}"#,
+            ])
+            #expect(!WireFixture.schemaDrift(taken: try WireFixture.schema(lost), kept: try WireFixture.schema(kept)).isEmpty)
+            let nulled = lines([
+                #"{"is":"fact","kind":"host_reached","id":7,"way":null}"#,
+                #"{"is":"fact","kind":"host_reached","id":8,"way":"passed"}"#,
+            ])
+            #expect(!WireFixture.schemaDrift(taken: try WireFixture.schema(nulled), kept: try WireFixture.schema(kept)).isEmpty)
+            let flag = lines([#"{"is":"fact","kind":"host_reached","id":7,"way":true}"#])
+            let number = lines([#"{"is":"fact","kind":"host_reached","id":7,"way":1}"#])
+            #expect(!WireFixture.schemaDrift(taken: try WireFixture.schema(flag), kept: try WireFixture.schema(number)).isEmpty)
+        }
+
+        /// `ravine-engine`, whose driver fails every effect on a Mac with no helper: its answers
+        /// to a computer that cannot be set up, to calls on a computer it does not have, and to
+        /// a secret added and deleted.
+        @MainActor @Test func theRealEnginesAnswersHaveTheFieldsOfTheFixtures() throws {
+            var answers = TakenAnswers()
+            try withBareEngine(.local) { _, client in
+                let c = RawCalls(client: client)
+                answers.keep("engine_status.json", try c.read { ravine_engine_status($0, $1) })
+                answers.keep("snapshot_empty.json", try c.read { ravine_engine_snapshot($0, $1) })
+                var batches: [Data] = []
+
+                // A computer the driver cannot set up: added, then dropped.
+                let setUp = try withRavineStr("main") { name in
+                    try c.mutate { ravine_computers_setup($0, name, NetworkMode.open.rawCode, $1) }
+                }
+                #expect(setUp.taken)
+                batches += try c.follow { $0.contains { if case .operationFinished = $0.event { true } else { false } } }
+
+                // Calls on the computer the engine no longer has.
+                try c.mutate { ravine_computers_start($0, 1, $1) }
+                try c.mutate { ravine_network_set_mode($0, 1, NetworkMode.limited.rawCode, $1) }
+                try c.mutate { ravine_computers_start($0, 1, $1) }
+                batches += try c.follow { $0.filter { if case .callRefused = $0.event { true } else { false } }.count == 3 }
+
+                // A secret, added: what the engine holds of it, never its value.
+                let added = try withRavineStr("github") { name in
+                    try withRavineStrs(["api.github.com"]) { hosts in
+                        var bytes = Array("ravine-fixture-value".utf8)
+                        return try bytes.withUnsafeMutableBufferPointer { value in
+                            try c.mutate { ravine_secrets_add($0, name, hosts.baseAddress, hosts.count, value.baseAddress, value.count, $1) }
+                        }
+                    }
+                }
+                #expect(added.taken)
+                answers.keep("accepted_secrets_add.json", added.details)
+                batches += try c.follow { $0.contains { if case .secretHost = $0.event { true } else { false } } }
+
+                answers.keep("snapshot_after.json", try c.read { ravine_engine_snapshot($0, $1) })
+                answers.keep("secrets_list.json", try c.read { ravine_secrets_list($0, $1) })
+                answers.keep("computers_list.json", try c.read { ravine_computers_list($0, $1) })
+                answers.keep("links_list_pending.json", try c.read { ravine_links_list_pending($0, $1) })
+                answers.keep("ports_list.json", try c.read { ravine_ports_list($0, 0, $1) })
+                answers.keep("checkpoints_list.json", try c.read { ravine_checkpoints_list($0, 1, $1) })
+                let anyTime = RavineOptI64(present: false, value: 0)
+                answers.keep("receipts_list.json", try c.read { ravine_receipts_list($0, 1, anyTime, anyTime, $1) })
+                answers.keep("record_head.json", try c.read { ravine_record_head($0, 1, $1) })
+                answers.keep("record_verify.json", try c.read { ravine_record_verify($0, 1, $1) })
+                let none = RavineOptI64(present: false, value: 0)
+                answers.keep("record_query.jsonl", try c.read {
+                    ravine_record_query(
+                        $0, 1, none, none, RavineOptU64(present: false, value: 0), RecordFilter.all.rawCode,
+                        RavineOptU32(present: false, value: 0), RavineOptU64(present: false, value: 0), $1)
+                })
+
+                // The secret, deleted.
+                try c.mutate { ravine_secrets_delete($0, 1, $1) }
+                batches += try c.follow { $0.contains { if case .secretDeleted = $0.event { true } else { false } } }
+                for (i, batch) in batches.enumerated() { answers.keep("follow_events_\(i + 1).json", batch) }
+
+                // Each answer reads as the app reads it.
+                for (name, data) in answers.files where name.hasPrefix("follow_events_") {
+                    #expect(throws: Never.self, "\(name)") { try FollowResult.decodeEvents(data) }
+                }
+                let lines = try RecordLine.decodeLines(try #require(answers.files.first { $0.name == "record_query.jsonl" }?.data))
+                #expect(!lines.isEmpty)
+                for line in lines { #expect(try line.engineEvent() != nil, "\(line.kind)") }
+            }
+            try WireFixture.settle(answers)
+        }
+
+        /// `ravine-e2e-engine`, whose mock driver completes every effect: a computer's record as
+        /// its sources write it, read back through the client and shown as what Ravine knows.
+        @MainActor @Test func liveRecordLinesDecodeAndAreShownAsWhatRavineKnows() throws {
+            var answers = TakenAnswers()
+            try withBareEngine(.mock) { engine, client in
+                let c = RawCalls(client: client)
+                // A follow hands out events only after a snapshot: before one it says to read one.
+                _ = try c.read { ravine_engine_snapshot($0, $1) }
+                let setUp = try withRavineStr("main") { name in
+                    try c.mutate { ravine_computers_setup($0, name, NetworkMode.limited.rawCode, $1) }
+                }
+                #expect(setUp.taken)
+                _ = try c.follow { $0.contains { if case .operationFinished = $0.event { true } else { false } } }
+                let snapshot = try RavineJSON.decode(RavineProjection.self, from: try c.read { ravine_engine_snapshot($0, $1) })
+                let main = try #require(snapshot.computers.first { $0.name == "main" }?.id)
+
+                let boundary = RecordSource.outside("boundary"), diskTap = RecordSource.outside("disk_tap")
+                let recorder = RecordSource.outside("recorder"), probe = RecordSource.inside("probe")
+                let lines: [(is: String, kind: String, payload: String, shown: EpistemicKind, source: RecordSource)] = [
+                    ("fact", "model_call", #"{"request":1,"side":"request","host":"api.anthropic.com","fact":"model_asked=\"claude-sonnet-4\""}"#, .fact, boundary),
+                    ("fact", "tool_call", #"{"request":1,"side":"reply","fact":"tool_call index=0 runs=client name=\"bash\""}"#, .fact, boundary),
+                    ("fact", "host_reached", #"{"id":7,"host":"api.anthropic.com","way":"closed","bytes_out":400,"bytes_in":900}"#, .fact, boundary),
+                    ("fact", "file_change", #"{"path":"/work/a.txt","op":"write"}"#, .fact, diskTap),
+                    ("fact", "disk_gap", #"{"reason":"ring_full","block":0,"commit":0,"ino":0}"#, .gap, diskTap),
+                    ("fact", "silence", #"{"detail":"no_probe"}"#, .gap, recorder),
+                    ("fact", "gap", #"{"dropped":2}"#, .gap, recorder),
+                    ("report", "model_call", #"{"model":"report-says-model","tokens_in":1}"#, .report, probe),
+                    ("report", "disk_gap", #"{"reason":"spoofed"}"#, .report, probe),
+                    ("report", "agent_summary", #"{"text":"I fixed the tests."}"#, .report, probe),
+                ]
+                for line in lines {
+                    #expect(try engine.command("record \(main) \(line.is) \(line.kind) \(line.payload)") == "ok", "\(line.is) \(line.kind)")
+                }
+
+                let none = RavineOptI64(present: false, value: 0)
+                let raw = try c.read {
+                    ravine_record_query(
+                        $0, main, none, none, RavineOptU64(present: false, value: 0), RecordFilter.all.rawCode,
+                        RavineOptU32(present: false, value: 0), RavineOptU64(present: false, value: 0), $1)
+                }
+                answers.keep("record_query_outside.jsonl", Data(
+                    String(decoding: raw, as: UTF8.self).split(separator: "\n")
+                        .filter { !$0.contains(#""engine_event""#) }
+                        .map { $0 + "\n" }.joined().utf8))
+
+                // Through the client: every line read, none unreadable.
+                let entries = try client.recordEntries(RecordQuery(computer: main))
+                let read = entries.compactMap { if case .line(let l) = $0 { l } else { nil } }
+                #expect(read.count == entries.count)
+                let fromSources = read.filter { if case .engineEvent = $0.source { false } else { true } }
+                #expect(fromSources.count == lines.count)
+                for (line, want) in zip(fromSources, lines) {
+                    #expect(line.kind.rawValue == want.kind)
+                    #expect(line.is.rawValue == want.is)
+                    #expect(EpistemicClassifier.classify(recordLine: line) == want.shown, "\(want.is) \(want.kind)")
+                    #expect(PresentedRecordLine(line).visual.isVerifiedFact == (want.shown == .fact))
+                }
+                // Each named kind is read as its own, from the source that writes it in a real
+                // computer's record.
+                #expect(fromSources.map(\.source) == lines.map(\.source))
+                #expect(fromSources[4].kind == .diskGap && fromSources[5].kind == .silence)
+                // The engine's own lines are facts.
+                for line in read where !fromSources.contains(line) {
+                    #expect(EpistemicClassifier.classify(recordLine: line) == .fact, "\(line.kind)")
+                }
+            }
+            try WireFixture.settle(answers)
+        }
+    }
+}

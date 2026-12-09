@@ -175,6 +175,110 @@ pub const Manifest = struct {
         self.arena.deinit();
     }
 
+    /// The manifest as it was read, as the app takes it (`ravine_extension_manifest_read`): one
+    /// JSON object of the manifest's own fields in its own form, every field always written and
+    /// always in this order, with `digest` after `about`. A field the manifest leaves out is
+    /// written as what reading it gave: `null` for `about`, a rule's `ask` and `kind` and a
+    /// secret's `known_prefix`, an empty list for a list.
+    pub fn writeJson(self: *const Manifest, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        var s: std.json.Stringify = .{ .writer = w };
+        try s.beginObject();
+        try s.objectField("v");
+        try s.write(version);
+        try s.objectField("kind");
+        try s.write("declarative");
+        try s.objectField("id");
+        try s.write(self.id);
+        try s.objectField("name");
+        try s.write(self.name);
+        try s.objectField("about");
+        // A text is never empty (`validText`): an empty one is one the manifest left out.
+        try s.write(if (self.about.len == 0) null else self.about);
+        try s.objectField("digest");
+        try s.write(&digestHex(self.digest));
+        try s.objectField("presets");
+        try s.beginObject();
+        try s.objectField("hosts");
+        try s.write(self.hosts);
+        try s.objectField("read");
+        try s.write(self.read);
+        try s.objectField("secrets");
+        try s.beginArray();
+        for (self.secrets) |t| {
+            try s.beginObject();
+            try s.objectField("template");
+            try s.write(t.template);
+            try s.objectField("env_var");
+            try s.write(t.env_var);
+            try s.objectField("hosts");
+            try s.write(t.hosts);
+            try s.objectField("places");
+            try s.write(t.places);
+            try s.objectField("known_prefix");
+            // A prefix is never empty (`validPrefix`): an empty one is one left out.
+            try s.write(if (t.known_prefix.len == 0) null else t.known_prefix);
+            try s.endObject();
+        }
+        try s.endArray();
+        try s.endObject();
+        try s.objectField("rules");
+        try s.beginArray();
+        for (self.rules) |r| {
+            try s.beginObject();
+            try s.objectField("id");
+            try s.write(r.id);
+            try s.objectField("when");
+            try s.beginObject();
+            try s.objectField("host");
+            try s.write(r.host);
+            try s.objectField("fact");
+            try s.write(r.fact);
+            try s.objectField("kind");
+            switch (r.match) {
+                .any => try s.write(null),
+                .versioned_prefix => |p| {
+                    try s.beginObject();
+                    try s.objectField("versioned_prefix");
+                    try s.write(p);
+                    try s.endObject();
+                },
+                .equals => |e| {
+                    try s.beginObject();
+                    try s.objectField("equals");
+                    try s.write(e);
+                    try s.endObject();
+                },
+            }
+            try s.endObject();
+            try s.objectField("action");
+            try s.write(@tagName(r.action));
+            try s.objectField("ask");
+            try s.write(r.ask);
+            try s.endObject();
+        }
+        try s.endArray();
+        try s.objectField("decoders");
+        try s.write(self.decoders);
+        try s.objectField("panels");
+        try s.beginArray();
+        for (self.panels) |p| switch (p) {
+            .file => |f| try s.write(f),
+            .spec => |spec| {
+                try s.beginObject();
+                try s.objectField("id");
+                try s.write(spec.id);
+                try s.objectField("title");
+                try s.write(spec.title);
+                try s.endObject();
+            },
+        };
+        try s.endArray();
+        try s.objectField("tools");
+        try s.beginArray();
+        try s.endArray();
+        try s.endObject();
+    }
+
     /// Everything enabling this extension would grant, as it is shown before it is enabled.
     pub fn grants(self: *const Manifest) GrantSummary {
         var counts: RuleCounts = .{};
@@ -359,6 +463,66 @@ pub fn parseDigest(hex: []const u8) ?[32]u8 {
         error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return null,
     };
     return out;
+}
+
+/// A refusal's reason as the app names it: the error's name with its first letter in lower
+/// case, such as `badHost` for `error.BadHost`.
+pub fn reasonName(err: Error) []const u8 {
+    return switch (err) {
+        inline else => |e| comptime lowerFirst(@errorName(e)),
+    };
+}
+
+fn lowerFirst(comptime name: []const u8) *const [name.len]u8 {
+    var out: [name.len]u8 = name[0..name.len].*;
+    out[0] = std.ascii.toLower(out[0]);
+    const done = out;
+    return &done;
+}
+
+/// A refusal as the app reads it: `{"error":"<reason>","field":"<path>"}`, the reason as
+/// `reasonName` writes it and the path as `diag` names it, empty for the manifest as a whole.
+pub fn writeRefusal(err: Error, diag: *const Diagnostic, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    var s: std.json.Stringify = .{ .writer = w };
+    try s.beginObject();
+    try s.objectField("error");
+    try s.write(reasonName(err));
+    try s.objectField("field");
+    try s.write(diag.field());
+    try s.endObject();
+}
+
+/// What the app is answered for the bytes of a manifest: the manifest read, as
+/// `Manifest.writeJson` writes it, or why it was refused, as `writeRefusal` writes it. The text
+/// is the caller's, allocated with the allocator given to `answer`.
+pub const Answer = union(enum) {
+    manifest: []u8,
+    refused: []u8,
+};
+
+/// Reads `bytes` as `parseAndValidate` does and answers as the app takes it. Only running out
+/// of memory fails it: a refusal is an answer.
+pub fn answer(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Answer {
+    var diag: Diagnostic = .{};
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    if (parseAndValidate(gpa, bytes, &diag)) |read| {
+        var m = read;
+        defer m.deinit();
+        m.writeJson(&out.writer) catch |err| switch (err) {
+            // The writer writes into memory: it fails only when there is none.
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        return .{ .manifest = try out.toOwnedSlice() };
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |refusal| {
+            writeRefusal(refusal, &diag, &out.writer) catch |e| switch (e) {
+                error.WriteFailed => return error.OutOfMemory,
+            };
+            return .{ .refused = try out.toOwnedSlice() };
+        },
+    }
 }
 
 fn writeList(w: *std.Io.Writer, label: []const u8, items: []const []const u8) std.Io.Writer.Error!void {

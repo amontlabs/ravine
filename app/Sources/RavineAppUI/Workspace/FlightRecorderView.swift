@@ -78,7 +78,9 @@ enum RecordPill: String, Hashable, Identifiable, CaseIterable, Sendable {
             default:
                 return .control
             }
-        case .control, .gap, .report, .other:
+        case .control, .gap, .diskGap, .silence, .report, .other, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
+             .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
+             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket, .network:
             return .control
         }
     }
@@ -121,6 +123,10 @@ enum WorkspaceRecordText {
         case .event(let e): parts.append(e.rawValue.replacingOccurrences(of: "_", with: " "))
         case .other(let name):
             parts.append(line.kind == EpistemicClassifier.agentSummaryOfOldRecords ? "agent summary" : name)
+        case .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
+             .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
+             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket, .network:
+            parts.append(line.kind.rawValue)
         default: break
         }
         let keys = line.fields.keys.filter { $0 != "computer_id" }.sorted { a, b in
@@ -223,8 +229,10 @@ enum WorkbenchRecordFormatter {
         case .fileChange: return DesignCopy.KindLabel.fileChange
         case .hostReached: return DesignCopy.KindLabel.hostReached
         case .report: return DesignCopy.KindLabel.report
-        case .gap: return DesignCopy.KindLabel.gap
-        case .control, .event, .other: return DesignCopy.KindLabel.control
+        case .gap, .diskGap, .silence: return DesignCopy.KindLabel.gap
+        case .control, .event, .other, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
+             .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
+             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket, .network: return DesignCopy.KindLabel.control
         }
     }
 
@@ -406,7 +414,10 @@ enum WorkbenchRecordFormatter {
             let host = f["host"]?.stringValue ?? ""
             let denied = f["denied"]?.boolValue == true
             return "\(host) \(denied ? "refused" : "reached")"
-        case .control, .event, .other:
+        // Lines of these kinds read as the record holds them, by their fields.
+        case .control, .event, .other, .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
+             .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
+             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket, .network:
             return controlText(line)
         case .report:
             return (f["text"]?.stringValue ?? WorkspaceRecordText.summary(line)) + " unverified report"
@@ -535,7 +546,9 @@ enum WorkbenchRecordFormatter {
             } else {
                 append(" reached", font: sans, color: ink3)
             }
-        case .control, .event, .other:
+        case .control, .event, .other, .diskGap, .silence, .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
+             .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
+             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket, .network:
             append(controlText(line), font: sans, color: ink)
             if let by = f["by"]?.stringValue {
                 append(" · \(by == "you" ? "by you" : "by Ravine")", font: sans, color: ink3)

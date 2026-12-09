@@ -45,10 +45,14 @@ import Testing
         #expect(EpistemicVisualSpec.of(.gap).badgeText == "RECORD GAP")
     }
 
-    /// A line is a fact only when the recorder says it is one and it is neither a gap nor a
-    /// report of any kind. A report stays a report whatever kind it names, `gap` too.
+    /// A line is a fact only when the recorder says it is one and it names a kind Ravine's own
+    /// sources write that is neither a gap nor a report. A report stays a report whatever kind
+    /// it names, `gap` too, and a kind this build does not know is never a fact.
     @Test func recordLinesAreClassifiedByWhatTheRecorderSays() {
-        let kinds = ["model_call", "tool_call", "file_change", "host_reached", "control", "gap", "report", "agent_summary", "something_new"]
+        let kinds = [
+            "model_call", "tool_call", "file_change", "host_reached", "control", "gap", "disk_gap", "silence",
+            "report", "agent_summary", "something_new", "future_gap", "mark", "lookup",
+        ]
         var seq: UInt64 = 1
         for kind in kinds {
             for isText in ["fact", "report"] {
@@ -57,10 +61,10 @@ import Testing
                 let got = EpistemicClassifier.classify(recordLine: line)
                 let presented = PresentedRecordLine(line)
                 #expect(presented.kind == got)
-                if isText == "report" || kind == "report" || kind == "agent_summary" {
+                if isText == "report" || ["report", "agent_summary", "something_new", "future_gap"].contains(kind) {
                     #expect(got == .report, "\(kind) is \(isText) shown as \(got)")
                     #expect(!presented.visual.isVerifiedFact)
-                } else if kind == "gap" {
+                } else if ["gap", "disk_gap", "silence"].contains(kind) {
                     #expect(got == .gap)
                 } else {
                     #expect(got == .fact)
@@ -72,6 +76,98 @@ import Testing
             seq: 99, history: Self.h, eventSeq: 4, computer: 1, timeNs: 1_764_000_000_000_000_000,
             kind: "computer_state", fields: ["computer_id": 1, "state": "running"])
         #expect(EpistemicClassifier.classify(recordLine: event) == .fact)
+    }
+
+    /// A kind written after this build, a gap's name among them, is never shown as a fact,
+    /// whoever wrote it (`never-shown-as-a-fact`).
+    @Test func aKindThisBuildDoesNotKnowIsNeverAFact() {
+        for (i, outside) in ["recorder", "disk_tap", "boundary"].enumerated() {
+            let line = Self.line(UInt64(200 + i), kind: "future_gap", is: "fact", outside: outside)
+            #expect(line.kind == .other("future_gap"))
+            #expect(EpistemicClassifier.classify(recordLine: line) == .report)
+            #expect(!PresentedRecordLine(line).visual.isVerifiedFact)
+        }
+        // An engine event's name from outside the engine is not the engine's.
+        let forged = Self.line(210, kind: "computer_state", is: "fact", outside: "boundary")
+        #expect(forged.kind == .other("computer_state"))
+        #expect(EpistemicClassifier.classify(recordLine: forged) == .report)
+    }
+
+    /// The reference of `classify`, written out name by name.
+    static func expected(kind: String, is isText: String) -> EpistemicKind {
+        if isText == "report" { return .report }
+        if ["gap", "disk_gap", "silence"].contains(kind) { return .gap }
+        let facts = [
+            "model_call", "tool_call", "file_change", "host_reached", "control",
+            "mark", "caller", "keychain_store", "first_seen_host", "lookup", "handshake_failed",
+        ] + boundaryKinds
+        return facts.contains(kind) ? .fact : .report
+    }
+
+    /// The kinds the boundary's relay writes of a request or a reply, and the first version's
+    /// `network`.
+    static let boundaryKinds = [
+        "request_refused", "foreign_credential", "secret_swapped", "placeholder_seen", "request", "reply_refused",
+        "request_body_not_read", "reply_cut", "secret_removed", "reply", "reply_rewritten", "websocket", "network",
+    ]
+
+    /// What the boundary writes of a request or a reply is a fact, never demoted to a report, and
+    /// so is the first version's `network`; a program inside that names one is still a report.
+    @Test func everyBoundaryKindIsAFact() {
+        for (i, kind) in Self.boundaryKinds.enumerated() {
+            let fact = Self.line(UInt64(300 + i), kind: kind, is: "fact", outside: "boundary")
+            #expect(fact.kind != .other(kind), "\(kind) reads as other")
+            #expect(fact.kind.rawValue == kind)
+            #expect(EpistemicClassifier.classify(recordLine: fact) == .fact, "\(kind)")
+            #expect(RecordLineTag.of(fact) == kind)
+            let report = Self.line(UInt64(400 + i), kind: kind, is: "report")
+            #expect(EpistemicClassifier.classify(recordLine: report) == .report, "\(kind)")
+        }
+        #expect(Set(RecordLineKind.boundary.map(\.rawValue)) == Set(Self.boundaryKinds))
+    }
+
+    /// The frozen record of the first version: its boundary's `network` line is a fact.
+    @Test func theFirstVersionsNetworkLineIsAFact() throws {
+        let v1 = #"{"v":1,"seq":2,"prev":"84b22e001ce7dce3a35566b05634a97aa2ffaafe02529fe76ab21a8ebe3db9ef","time":"2025-11-28T00:00:01.000000000Z","computer":"c1","source":{"outside":"boundary"},"is":"fact","kind":"network","host":"pypi.org"}"#
+        let line = try #require(try RecordLine.decodeLines(Data(v1.utf8)).first)
+        #expect(line.kind == .network)
+        #expect(EpistemicClassifier.classify(recordLine: line) == .fact)
+    }
+
+    static func checkAgainstReference(_ classify: (RecordLine) -> EpistemicKind, seed: UInt64) -> [String] {
+        var rng = SplitMix64(seed: seed)
+        let pool = [
+            "model_call", "tool_call", "file_change", "host_reached", "control", "gap", "disk_gap", "silence",
+            "report", "mark", "caller", "keychain_store", "first_seen_host", "lookup", "handshake_failed",
+            "agent_summary", "process", "connection", "first-seen-host", "Gap", "gap_", "",
+            "request-refused", "replies", "future_gap",
+        ] + boundaryKinds
+        let letters = Array("abcdeglmnoprst_")
+        var wrong: [String] = []
+        for n in 0..<2000 {
+            let kind = rng.next() % 2 == 0
+                ? pool[Int(rng.next() % UInt64(pool.count))]
+                : String((0..<Int(rng.next() % 12)).map { _ in letters[Int(rng.next() % UInt64(letters.count))] })
+            let isText = rng.next() % 2 == 0 ? "fact" : "report"
+            let line = Self.line(UInt64(1000 + n), kind: kind, is: isText, outside: isText == "report" ? "probe" : "boundary")
+            let want = expected(kind: kind, is: isText)
+            if classify(line) != want { wrong.append("\(kind) \(isText)") }
+        }
+        return wrong
+    }
+
+    /// Random kinds, known or not, against the reference: the classifier agrees on every one.
+    @Test func everyKindIsClassifiedAsTheReferenceSays() {
+        #expect(Self.checkAgainstReference(EpistemicClassifier.classify(recordLine:), seed: 0x5EED).isEmpty)
+    }
+
+    /// Planted: a classifier that lets a kind it does not know through as a fact is caught.
+    @Test func plantedFactForAnUnknownKindIsCaught() {
+        let planted: (RecordLine) -> EpistemicKind = { line in
+            if line.is == .fact, case .other = line.kind { return .fact }
+            return EpistemicClassifier.classify(recordLine: line)
+        }
+        #expect(!Self.checkAgainstReference(planted, seed: 0x5EED).isEmpty)
     }
 
     /// A receipt shows what Ravine saw: facts, and gaps where it saw nothing, and nothing beside
@@ -182,3 +278,4 @@ import Testing
         await h.stop()
     }
 }
+

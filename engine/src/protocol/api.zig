@@ -562,6 +562,118 @@ pub const RecordKind = enum(u6) {
     gap = 5,
     report = 6,
 };
+/// The kind a stored record line names, as everything that reads the record sorts it: the
+/// recorder's query bits, a receipt's sections and the command's marks. It names every kind
+/// Ravine's own sources write: the recorder, the disk tap, the boundary and the engine. The app's
+/// `RecordLineKind` (`app/Sources/RavineClient/RecordLine.swift`) holds the same names, which
+/// `UIContractParityTests` reads from here.
+pub const StoredKind = enum {
+    model_call,
+    tool_call,
+    file_change,
+    host_reached,
+    control,
+    /// Lines the recorder lost.
+    gap,
+    /// Changes the disk tap could not see.
+    disk_gap,
+    /// A source that said nothing when it should have.
+    silence,
+    report,
+    /// The recorder's marks of where a count opens and ends.
+    mark,
+    /// Who called the engine, as the recorder writes it.
+    caller,
+    /// Where the engine keeps its keys, as the recorder writes it.
+    keychain_store,
+    /// A host the boundary saw named for the first time.
+    first_seen_host,
+    /// A name the boundary looked up.
+    lookup,
+    /// A TLS handshake the boundary could not complete.
+    handshake_failed,
+    /// A request the boundary refused to send.
+    request_refused,
+    /// A credential that is not the computer's own, sent to a secret's host.
+    foreign_credential,
+    /// A placeholder the boundary swapped for its secret.
+    secret_swapped,
+    /// A secret's placeholder the boundary saw and did not swap.
+    placeholder_seen,
+    /// A request the boundary sent.
+    request,
+    /// A reply the boundary refused to pass on.
+    reply_refused,
+    /// A request whose body the boundary sent without reading it.
+    request_body_not_read,
+    /// A reply the boundary cut short.
+    reply_cut,
+    /// A secret's value the boundary removed from a reply before the computer read it.
+    secret_removed,
+    /// A reply the boundary passed on.
+    reply,
+    /// A reply the boundary changed before passing it on.
+    reply_rewritten,
+    /// A WebSocket the boundary carried, and what of it the boundary did not read.
+    websocket,
+    /// A host the boundary reached, as records of the first version name it.
+    network,
+    /// The name of an engine event (`Event`).
+    event,
+    /// Any other name, as a source wrote it.
+    other,
+
+    /// The kind `name` names. An engine event's name is `.event` whoever wrote it: `shown` says
+    /// whether such a line is a fact.
+    pub fn of(name: []const u8) StoredKind {
+        if (std.meta.stringToEnum(StoredKind, name)) |k| switch (k) {
+            .model_call, .tool_call, .file_change, .host_reached, .control, .gap, .disk_gap, .silence, .report => return k,
+            .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed => return k,
+            .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => return k,
+            .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => return k,
+            // These two name no stored kind: a line that writes them is read as any other name.
+            .event, .other => return .other,
+        };
+        if (std.meta.stringToEnum(std.meta.Tag(Event), name) != null) return .event;
+        return .other;
+    }
+
+    /// The bit a query asks for this kind by. Reports are one kind whatever they name, and every
+    /// name that is not one of the six kinds of fact is `control`, as records always held: the
+    /// boundary's own kinds and the first version's `network` among them.
+    pub fn queryKind(k: StoredKind, is_report: bool) RecordKind {
+        if (is_report) return .report;
+        return switch (k) {
+            .model_call => .model_call,
+            .tool_call => .tool_call,
+            .file_change => .file_change,
+            .host_reached => .host_reached,
+            .gap, .disk_gap, .silence => .gap,
+            .control, .report, .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed, .event, .other => .control,
+            .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .control,
+            .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .control,
+        };
+    }
+
+    /// What a line of this kind is shown as. Who said it comes first: a report is a report
+    /// whatever its kind. A fact that names a kind no reader knows, or an engine event's name
+    /// from a source that is not the engine, is never shown as a fact (`never-shown-as-a-fact`).
+    pub fn shown(k: StoredKind, is_report: bool, from_engine: bool) Shown {
+        if (is_report) return .report;
+        return switch (k) {
+            .gap, .disk_gap, .silence => .gap,
+            .model_call, .tool_call, .file_change, .host_reached, .control => .fact,
+            .mark, .caller, .keychain_store, .first_seen_host, .lookup, .handshake_failed => .fact,
+            .request_refused, .foreign_credential, .secret_swapped, .placeholder_seen, .request, .reply_refused => .fact,
+            .request_body_not_read, .reply_cut, .secret_removed, .reply, .reply_rewritten, .websocket, .network => .fact,
+            .event => if (from_engine) .fact else .report,
+            .report, .other => .report,
+        };
+    }
+};
+/// What a stored line is shown as: something Ravine saw, something a program said, or the
+/// record's own word that something is missing.
+pub const Shown = enum { fact, report, gap };
 /// Whether a query returns facts Ravine saw, reports from inside the computer, or both.
 pub const RecordIs = enum(u8) { all = 1, fact = 2, report = 3 };
 pub const RecordQuery = struct {

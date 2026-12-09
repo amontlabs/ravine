@@ -12,8 +12,11 @@ public enum RecordLineTag {
         case .fileChange: "File"
         case .hostReached: "Host"
         case .control: "Control"
-        case .gap: EpistemicClassifier.classify(recordLine: line) == .gap ? "Gap" : "Report"
+        case .gap, .diskGap, .silence: EpistemicClassifier.classify(recordLine: line) == .gap ? "Gap" : "Report"
         case .report: "Report"
+        case .mark, .caller, .keychainStore, .firstSeenHost, .lookup, .handshakeFailed,
+             .requestRefused, .foreignCredential, .secretSwapped, .placeholderSeen, .request, .replyRefused,
+             .requestBodyNotRead, .replyCut, .secretRemoved, .reply, .replyRewritten, .websocket, .network: line.kind.rawValue
         case .other(let name): line.kind == EpistemicClassifier.agentSummaryOfOldRecords ? "Report" : name
         }
     }

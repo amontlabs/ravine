@@ -7,6 +7,9 @@
  * Rules every caller keeps:
  *
  * - Call ravine_client_init once before anything else, and ravine_client_deinit once at the end.
+ *   ravine_extension_manifest_read is the one call that needs neither: it reaches no engine, and
+ *   ravine_buf_free takes back the buffers it fills whether the library is started or not.
+ *   ravine_client_deinit neither frees them nor counts them as left open.
  * - Every function returns a RavineStatus. code is RAVINE_OK on success; otherwise it names the
  *   failure, and message holds a short text the caller frees with ravine_buf_free. The status of
  *   one call never changes the status of another: there is no global error.
@@ -217,7 +220,8 @@ typedef struct RavineFollow {
 /* Start and stop. */
 RavineStatus ravine_client_init(void);
 RavineStatus ravine_client_deinit(void);
-/* Frees a buffer the library filled, and sets it to { NULL, 0 }. */
+/* Frees a buffer the library filled, and sets it to { NULL, 0 }. A buffer it did not fill, or one
+ * freed already, is RAVINE_INVALID_BUFFER whether the library is started or not. */
 RavineStatus ravine_buf_free(RavineBuf *buf);
 
 /* Connects to the engine whose data directory is data_dir, and opens a session. */
@@ -335,6 +339,17 @@ RavineStatus ravine_receipts_export(RavineClient client, uint64_t receipt, int32
                                 RavineStr dest_path, RavineBuf *out);
 RavineStatus ravine_receipts_export_between(RavineClient client, uint64_t computer, uint64_t from, uint64_t to, int32_t format,
                                         bool include_record, bool include_diffs, RavineStr dest_path, RavineBuf *out);
+
+/* extensions. Reads manifest_json as the engine reads a data-only extension's manifest, with no
+ * engine, no handle and no ravine_client_init. On RAVINE_OK, out_json holds the manifest read, as
+ * {"v":1,"kind":"declarative","id":...,"name":...,"about":...,"digest":...,"presets":{...},
+ * "rules":[...],"decoders":[...],"panels":[...],"tools":[]}, every field always there and in this
+ * order: digest is the SHA-256 of manifest_json in 64 lower-case hex digits, and a field the
+ * manifest leaves out is null (about, a rule's ask and when.kind, a secret's known_prefix) or an
+ * empty list. A refused manifest is RAVINE_INVALID_INPUT, out_json is { NULL, 0 }, and the
+ * status's message is {"error":"<reason>","field":"<path>"}: the reason, such as badHost, and
+ * the path to the part refused, such as presets.hosts[1], empty for the manifest as a whole. */
+RavineStatus ravine_extension_manifest_read(RavineStr manifest_json, RavineBuf *out_json);
 
 #ifdef __cplusplus
 }

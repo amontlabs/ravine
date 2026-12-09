@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const io = @import("io");
+const api = @import("engine").api;
 
 pub const segment = @import("segment.zig");
 pub const counts = @import("counts.zig");
@@ -1118,17 +1119,13 @@ pub const Query = struct {
     check_head: bool = true,
 };
 
-/// The kinds of line a query can ask for, by bit (`api.RecordKind`): what a computer did, seen
-/// from outside, what Ravine did, and what a program inside reported.
-pub const KindIndex = enum(u6) { model_call = 0, tool_call = 1, file_change = 2, host_reached = 3, control = 4, gap = 5, report = 6 };
+/// The kinds of line a query can ask for, by bit: what a computer did, seen from outside, what
+/// Ravine did, and what a program inside reported.
+pub const KindIndex = api.RecordKind;
 
+/// The bit of a line that says `is_report` and names `kind`, as `api.StoredKind` sorts it.
 pub fn kindIndex(is_report: bool, kind: []const u8) KindIndex {
-    if (is_report) return .report;
-    inline for (.{ .model_call, .tool_call, .file_change, .host_reached, .gap }) |k| {
-        if (std.mem.eql(u8, kind, @tagName(k))) return k;
-    }
-    if (std.mem.eql(u8, kind, "disk_gap") or std.mem.eql(u8, kind, "silence")) return .gap;
-    return .control;
+    return api.StoredKind.of(kind).queryKind(is_report);
 }
 
 pub const Page = struct {
@@ -2397,4 +2394,187 @@ test "B9: kindIndex classifies gap, disk_gap, and silence as gap for facts and r
     try testing.expectEqual(KindIndex.gap, kindIndex(false, "silence"));
     try testing.expectEqual(KindIndex.report, kindIndex(true, "disk_gap"));
     try testing.expectEqual(KindIndex.report, kindIndex(true, "silence"));
+}
+
+test "a query's kind bits keep their numbers, and every other name is control" {
+    // The numbers are the protocol's (`api.RecordKind`): a client asks for kinds by them.
+    const numbers = [_]struct { KindIndex, u6 }{
+        .{ .model_call, 0 }, .{ .tool_call, 1 }, .{ .file_change, 2 }, .{ .host_reached, 3 },
+        .{ .control, 4 },    .{ .gap, 5 },       .{ .report, 6 },
+    };
+    for (numbers) |n| try testing.expectEqual(n[1], @backingInt(n[0]));
+    for ([_][]const u8{ "model_call", "tool_call", "file_change", "host_reached" }) |name| {
+        try testing.expectEqualStrings(name, @tagName(kindIndex(false, name)));
+    }
+    for ([_][]const u8{ "control", "computer_added", "computer_checkpoint", "mark", "caller", "lookup", "report", "event", "other", "", "GAP", "gap " }) |name| {
+        try testing.expectEqual(KindIndex.control, kindIndex(false, name));
+        try testing.expectEqual(KindIndex.report, kindIndex(true, name));
+    }
+}
+
+/// The reference of how a stored line is sorted, written out name by name: what
+/// `api.StoredKind` must agree with on every name.
+const KindModel = struct {
+    const facts = [_][]const u8{
+        "model_call", "tool_call",       "file_change",           "host_reached",   "control",
+        "mark",       "keychain_store",  "first_seen_host",       "lookup",         "handshake_failed",
+        "caller",     "request_refused", "foreign_credential",    "secret_swapped", "placeholder_seen",
+        "request",    "reply_refused",   "request_body_not_read", "reply_cut",      "secret_removed",
+        "reply",      "reply_rewritten", "websocket",             "network",
+    };
+    const gaps = [_][]const u8{ "gap", "disk_gap", "silence" };
+
+    fn among(list: []const []const u8, name: []const u8) bool {
+        for (list) |l| if (std.mem.eql(u8, l, name)) return true;
+        return false;
+    }
+
+    fn isEvent(name: []const u8) bool {
+        for (std.meta.fieldNames(api.Event)) |f| if (std.mem.eql(u8, f, name)) return true;
+        return false;
+    }
+
+    fn shown(name: []const u8, is_report: bool, from_engine: bool) api.Shown {
+        if (is_report) return .report;
+        if (among(&gaps, name)) return .gap;
+        if (among(&facts, name)) return .fact;
+        if (isEvent(name) and from_engine) return .fact;
+        return .report;
+    }
+
+    fn bit(name: []const u8, is_report: bool) KindIndex {
+        if (is_report) return .report;
+        if (among(&gaps, name)) return .gap;
+        if (std.mem.eql(u8, name, "model_call")) return .model_call;
+        if (std.mem.eql(u8, name, "tool_call")) return .tool_call;
+        if (std.mem.eql(u8, name, "file_change")) return .file_change;
+        if (std.mem.eql(u8, name, "host_reached")) return .host_reached;
+        return .control;
+    }
+};
+
+fn checkKindAgainstModel(shown: *const fn (api.StoredKind, bool, bool) api.Shown, seed: u64) !void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    const pool = KindModel.facts ++ KindModel.gaps ++ [_][]const u8{
+        "report", "event",  "other", "computer_added", "computer_checkpoint", "host_read", "mark",
+        "caller", "silenc", "gap_",  "Disk_gap",       "agent_summary",       "process",   "",
+    };
+    var name_buf: [12]u8 = undefined;
+    for (0..4000) |_| {
+        const name: []const u8 = if (r.boolean()) pool[r.uintLessThan(usize, pool.len)] else blk: {
+            // A name no one wrote yet: lower-case letters and `_`, as a source may write one.
+            const len = r.uintAtMost(usize, name_buf.len);
+            for (name_buf[0..len]) |*c| c.* = "abcdeglmnoprst_"[r.uintLessThan(usize, 15)];
+            break :blk name_buf[0..len];
+        };
+        const is_report = r.boolean();
+        const from_engine = r.boolean();
+        const k = api.StoredKind.of(name);
+        try testing.expectEqual(KindModel.shown(name, is_report, from_engine), shown(k, is_report, from_engine));
+        try testing.expectEqual(KindModel.bit(name, is_report), k.queryKind(is_report));
+        try testing.expectEqual(KindModel.bit(name, is_report), kindIndex(is_report, name));
+    }
+}
+
+test "every stored kind, known or not, is sorted as the reference sorts it" {
+    try checkKindAgainstModel(&api.StoredKind.shown, 0x5eed_6a9);
+}
+
+test "planted: a sorting that lets a kind no reader knows through as a fact is caught" {
+    const Planted = struct {
+        fn shown(k: api.StoredKind, is_report: bool, from_engine: bool) api.Shown {
+            if (k == .other and !is_report) return .fact;
+            return k.shown(is_report, from_engine);
+        }
+    };
+    try testing.expectError(error.TestExpectedEqual, checkKindAgainstModel(&Planted.shown, 0x5eed_6a9));
+}
+
+/// Every kind the boundary's relay writes in `source`, its own code before its tests, as the
+/// helper's runner names it in the record (`managed_record.boundaryLine`): `connection` and
+/// `closed` are `host_reached`, `model` is `model_call` or `tool_call`, and any other kind keeps
+/// its name, `-` written `_`. The relay writes a kind as `\"kind\":\"<kind>\"` or as the first
+/// text of a `note`.
+fn relayKinds(arena: std.mem.Allocator, source: []const u8) ![]const []const u8 {
+    const code = source[0 .. std.mem.indexOf(u8, source, "\ntest \"") orelse source.len];
+    var out: std.ArrayList([]const u8) = .empty;
+    for ([_][]const u8{ "\\\"kind\\\":\\\"", "note(\"\\\"" }) |opens| {
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, code, at, opens)) |i| {
+            const start = i + opens.len;
+            const end = std.mem.indexOfPos(u8, code, start, "\\\"") orelse return error.TestUnexpectedResult;
+            at = end;
+            const raw = code[start..end];
+            const names: []const []const u8 = if (std.mem.eql(u8, raw, "connection") or std.mem.eql(u8, raw, "closed"))
+                &.{"host_reached"}
+            else if (std.mem.eql(u8, raw, "model"))
+                &.{ "model_call", "tool_call" }
+            else
+                &.{try std.mem.replaceOwned(u8, arena, raw, "-", "_")};
+            for (names) |name| {
+                for (out.items) |seen| {
+                    if (std.mem.eql(u8, seen, name)) break;
+                } else try out.append(arena, name);
+            }
+        }
+    }
+    return out.items;
+}
+
+/// The kinds of `kinds` that a stored line of the boundary would not show as a fact.
+fn notFacts(arena: std.mem.Allocator, kinds: []const []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (kinds) |k| {
+        switch (api.StoredKind.of(k).shown(false, false)) {
+            .fact => {},
+            .report, .gap => try out.append(arena, k),
+        }
+    }
+    return out.items;
+}
+
+test "every kind the boundary's relay writes is a fact of the record, never a report" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const kinds = try relayKinds(arena, @embedFile("boundary_relay_text"));
+    // The scan reads the relay as it is: every kind it is known to write is found.
+    for ([_][]const u8{
+        "request_refused",       "foreign_credential", "secret_swapped", "placeholder_seen", "request",         "reply_refused",
+        "request_body_not_read", "reply_cut",          "secret_removed", "reply",            "reply_rewritten", "websocket",
+        "host_reached",          "model_call",         "tool_call",      "first_seen_host",  "lookup",          "handshake_failed",
+    }) |want| {
+        for (kinds) |k| {
+            if (std.mem.eql(u8, k, want)) break;
+        } else {
+            std.debug.print("the scan of the relay did not find {s}\n", .{want});
+            return error.TestExpectedEqual;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), (try notFacts(arena, kinds)).len);
+    // The first version's boundary wrote `network`: it is still a fact.
+    try testing.expectEqual(api.Shown.fact, api.StoredKind.of("network").shown(false, false));
+    try testing.expectEqual(api.RecordKind.control, api.StoredKind.of("network").queryKind(false));
+}
+
+test "planted: a kind the relay starts writing that the record does not know is caught" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const planted =
+        \\        self.note("\"request-refused\",\"why\":\"{s}\"", .{why});
+        \\        self.note("\"reply-delayed\",\"ms\":{d}", .{ms});
+        \\        shared.record.write("\"kind\":\"connection\",\"id\":{d}", .{id});
+        \\        shared.record.write("\"kind\":\"tunnel-opened\",\"id\":{d}", .{id});
+        \\test "x" {
+        \\    self.note("\"only-in-a-test\"", .{});
+        \\}
+    ;
+    const kinds = try relayKinds(arena, planted);
+    try testing.expectEqual(@as(usize, 4), kinds.len);
+    const missed = try notFacts(arena, kinds);
+    try testing.expectEqual(@as(usize, 2), missed.len);
+    try testing.expectEqualStrings("tunnel_opened", missed[0]);
+    try testing.expectEqualStrings("reply_delayed", missed[1]);
 }

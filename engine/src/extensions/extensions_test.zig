@@ -490,6 +490,40 @@ test "every allocation of a manifest read and an import, failed" {
     }.run, .{});
 }
 
+test "the app's answer is the manifest read or its refusal, and every allocation of it failed frees all" {
+    const read = try manifest.answer(gpa, acme);
+    defer switch (read) {
+        .manifest, .refused => |text| gpa.free(text),
+    };
+    const text = switch (read) {
+        .manifest => |t| t,
+        .refused => return error.TestUnexpectedResult,
+    };
+    try testing.expect(std.mem.startsWith(u8, text, "{\"v\":1,\"kind\":\"declarative\",\"id\":\"acme\",\"name\":\"Acme API\",\"about\":null,\"digest\":\""));
+    try testing.expect(std.mem.endsWith(u8, text, "\"panels\":[\"acme-calls.json\",{\"id\":\"acme-summary\",\"title\":\"Acme calls\"}],\"tools\":[]}"));
+    const bad = try std.mem.replaceOwned(u8, gpa, acme, "\"cdn.acme.dev\"", "\"10.0.0.1\"");
+    defer gpa.free(bad);
+    const refusal = try manifest.answer(gpa, bad);
+    defer switch (refusal) {
+        .manifest, .refused => |t| gpa.free(t),
+    };
+    try testing.expectEqualStrings("{\"error\":\"badHost\",\"field\":\"presets.hosts[1]\"}", switch (refusal) {
+        .refused => |t| t,
+        .manifest => return error.TestUnexpectedResult,
+    });
+    try testing.expectEqualStrings("outOfMemory", manifest.reasonName(error.OutOfMemory));
+    try testing.expectEqualStrings("duplicateEntry", manifest.reasonName(error.DuplicateEntry));
+    for ([_][]const u8{ acme, bad }) |bytes| {
+        try testing.checkAllAllocationFailures(gpa, struct {
+            fn run(a: std.mem.Allocator, b: []const u8) !void {
+                switch (try manifest.answer(a, b)) {
+                    .manifest, .refused => |t| a.free(t),
+                }
+            }
+        }.run, .{bytes});
+    }
+}
+
 /// The memory one read of a manifest may take, whatever its bytes: a manifest is at most
 /// `limits.manifest_bytes`, and a read that needs more fails the test.
 const read_memory = 64 * manifest.limits.manifest_bytes;
