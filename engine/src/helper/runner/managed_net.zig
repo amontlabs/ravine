@@ -146,6 +146,10 @@ pub const Net = struct {
     /// Tests only: faults the next boundary applies fail with, one each and in order, before
     /// `test_faults` are counted.
     test_fault_list: []const ApplyError = &.{},
+    /// Tests only: older policies a planted `TimedOut` leaves lingering, as its cut connections
+    /// do, until a test clears it. While it is above zero `lingering` counts it, so gvproxy
+    /// stays down as after a real timeout.
+    test_lingering: usize = 0,
 
     /// Starts the boundary with `policy` and `secrets`, Ravine's resolver and the hand-off socket
     /// in `dir`, and gvproxy when `gv` is given. `lifeline` is the engine's: without one, the
@@ -293,7 +297,10 @@ pub const Net = struct {
                 fault = n.test_fault;
             }
             if (fault) |f| switch (f) {
-                error.TimedOut => planted = error.TimedOut,
+                error.TimedOut => {
+                    planted = error.TimedOut;
+                    n.test_lingering += 1;
+                },
                 error.OutOfMemory, error.Refused, error.Failed => return f,
             };
         }
@@ -362,8 +369,9 @@ pub const Net = struct {
     /// Older policies the boundary still holds for connections that have not left: a narrowing
     /// whose apply timed out, until its cut connections are gone.
     pub fn lingering(n: *Net) usize {
-        const shared = n.shared orelse return 0;
-        return shared.policies.lingering.items.len;
+        const planted: usize = if (builtin.is_test) n.test_lingering else 0;
+        const shared = n.shared orelse return planted;
+        return shared.policies.lingering.items.len + planted;
     }
 
     /// Whether gvproxy runs under the helper and ended: reaped, and with it what it confirmed and

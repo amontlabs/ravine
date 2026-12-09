@@ -1112,11 +1112,29 @@ test "a server serves every connection at once, sends events to monitors alone, 
     for (clients) |cl| try testing.expectError(error.Closed, cl.next());
 }
 
+/// Plants `faults` boundary applies failing with `fault`, under the runner's mutex: its tick
+/// thread runs applies of its own.
+fn plantFault(r: *managed.Runner, fault: managed.Net.ApplyError, faults: u32) void {
+    r.mutex.lock();
+    defer r.mutex.unlock();
+    r.net.test_fault = fault;
+    r.net.test_faults = faults;
+}
+
+/// The cut connections a planted `TimedOut` left are gone: gvproxy may start again.
+fn drainLingering(r: *managed.Runner) void {
+    r.mutex.lock();
+    defer r.mutex.unlock();
+    r.net.test_lingering = 0;
+}
+
 fn heldValue(r: *managed.Runner, id: u64) ?[]const u8 {
     return r.vault.get(&r.attached, id);
 }
 
 fn boundaryValue(r: *managed.Runner, placeholder: []const u8) ?[]const u8 {
+    r.mutex.lock();
+    defer r.mutex.unlock();
     const shared = r.net.shared orelse return null;
     for (shared.policies.current.cfg.secrets) |s| {
         if (std.mem.eql(u8, s.placeholder, placeholder)) return s.value;
@@ -1132,8 +1150,7 @@ test "a detach the boundary failed is no detach: its retry applies again, and on
     defer run.end();
     try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "value-five-0123456789" } }));
     for ([_]managed.Net.ApplyError{ error.Failed, error.TimedOut }) |fault| {
-        run.r.net.test_fault = fault;
-        run.r.net.test_faults = 2;
+        plantFault(run.r, fault, 2);
         try expectErr(.failed, try ask(run.r, .{ .detach_secret = .{ .id = 5 } }));
         // The retry is a detach again, and fails again: never an ok while it is not done.
         try expectErr(.failed, try ask(run.r, .{ .wipe_secret = .{ .id = 5 } }));
@@ -1160,15 +1177,36 @@ test "a policy whose apply timed out is not applied: its retry applies again, an
     var run: Running = undefined;
     try run.start(&w, 1);
     defer run.end();
-    run.r.net.test_fault = error.TimedOut;
-    run.r.net.test_faults = 2;
+    plantFault(run.r, error.TimedOut, 2);
     try expectErr(.failed, try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } }));
     try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
     try expectErr(.failed, try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } }));
     try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
     try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } }));
     try testing.expectEqual(@as(u64, 2), (try status(run.r)).policy_epoch);
-    try testing.expectEqual(boundaryMode(.closed), run.r.net.shared.?.policies.current.cfg.mode);
+    {
+        run.r.mutex.lock();
+        defer run.r.mutex.unlock();
+        try testing.expectEqual(boundaryMode(.closed), run.r.net.shared.?.policies.current.cfg.mode);
+    }
+    try run.stop();
+}
+
+test "gvproxy that ended stays down while a timed out apply still has connections leaving, and starts once they are gone" {
+    if (!is_darwin) return;
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    plantFault(run.r, error.TimedOut, 1);
+    try expectErr(.failed, try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } }));
+    // Many ticks pass: none applies the policy in force at the boundary, nor starts gvproxy.
+    sys.sleepMs(150);
+    try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
+    try testing.expect(!gvproxyRunningNow(run.r));
+    drainLingering(run.r);
+    _ = gvproxyOtherThan(run.r, null) orelse return error.TestUnexpectedResult;
     try run.stop();
 }
 
@@ -1182,24 +1220,30 @@ test "a read-host widening whose apply timed out is rolled back: nothing is read
     const first = gvproxyOtherThan(run.r, null) orelse return error.TestUnexpectedResult;
     const widening: control.Command = .{ .apply_policy = .{ .epoch = 2, .mode = .limited, .hosts = &.{"api.example.com"}, .read_hosts = &.{"api.example.com"}, .narrowing = false } };
     // The widening times out; the boundary takes the policy in force back.
-    run.r.net.test_fault = error.TimedOut;
-    run.r.net.test_faults = 1;
+    plantFault(run.r, error.TimedOut, 1);
     try expectErr(.failed, try ask(run.r, widening));
     try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
-    try testing.expectEqual(@as(usize, 0), run.r.net.shared.?.policies.current.cfg.read.len);
-    try testing.expectEqual(@as(u8, 0), run.r.helper.applied.read_hosts.len);
-    try testing.expectEqual(@as(u8, 0), run.r.net.in_force.read_hosts.len);
+    {
+        run.r.mutex.lock();
+        defer run.r.mutex.unlock();
+        try testing.expectEqual(@as(usize, 0), run.r.net.shared.?.policies.current.cfg.read.len);
+        try testing.expectEqual(@as(u8, 0), run.r.helper.applied.read_hosts.len);
+        try testing.expectEqual(@as(u8, 0), run.r.net.in_force.read_hosts.len);
+    }
     // gvproxy was not cut: what the computer reached before, it still reaches.
     try testing.expectEqual(first, gvproxyOtherThan(run.r, null).?);
     // Its retry applies it.
     try expectOk(try ask(run.r, widening));
     try testing.expectEqual(@as(u64, 2), (try status(run.r)).policy_epoch);
-    try testing.expectEqual(@as(usize, 1), run.r.net.shared.?.policies.current.cfg.read.len);
+    {
+        run.r.mutex.lock();
+        defer run.r.mutex.unlock();
+        try testing.expectEqual(@as(usize, 1), run.r.net.shared.?.policies.current.cfg.read.len);
+    }
     try testing.expectEqual(first, gvproxyOtherThan(run.r, null).?);
     // A widening whose rollback fails too ends the network: reading could not be taken back.
     const wider: control.Command = .{ .apply_policy = .{ .epoch = 3, .mode = .limited, .hosts = &.{ "api.example.com", "api.other.com" }, .read_hosts = &.{ "api.example.com", "api.other.com" }, .narrowing = false } };
-    run.r.net.test_fault = error.TimedOut;
-    run.r.net.test_faults = 2;
+    plantFault(run.r, error.TimedOut, 2);
     try expectErr(.failed, try ask(run.r, wider));
     try testing.expectEqual(@as(u64, 2), (try status(run.r)).policy_epoch);
     try testing.expect(processGone(first));
@@ -1250,6 +1294,7 @@ test "a widening whose rollback fails before it is in force never comes back wit
         // Once the boundary takes the policy applied back, gvproxy starts again on it.
         run.r.mutex.lock();
         run.r.net.test_faults = 0;
+        run.r.net.test_lingering = 0;
         run.r.mutex.unlock();
         _ = gvproxyOtherThan(run.r, first) orelse return error.TestUnexpectedResult;
         const other = try boundaryReads(run.r, "api.other.com");
@@ -1319,8 +1364,7 @@ test "a new value for a secret the boundary refused leaves the old one held, at 
     try run.start(&w, 1);
     defer run.end();
     try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "first-value-0123456789" } }));
-    run.r.net.test_fault = error.Failed;
-    run.r.net.test_faults = 1;
+    plantFault(run.r, error.Failed, 1);
     try expectErr(.failed, try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "second-value-0123456789" } }));
     try testing.expectEqualStrings("first-value-0123456789", heldValue(run.r, 5).?);
     try testing.expectEqualStrings("first-value-0123456789", boundaryValue(run.r, "ravine-secret-0000000000000005").?);
@@ -1421,8 +1465,7 @@ test "a secret whose attach timed out is held at the boundary, and a detach of i
     var run: Running = undefined;
     try run.start(&w, 1);
     defer run.end();
-    run.r.net.test_fault = error.TimedOut;
-    run.r.net.test_faults = 1;
+    plantFault(run.r, error.TimedOut, 1);
     try expectErr(.failed, try ask(run.r, .{ .attach_secret = .{ .id = 8, .hosts = &.{"api.anthropic.com"}, .value = "value-eight-0123456789" } }));
     // In force at the boundary, not acknowledged: the helper never took it.
     try testing.expect(heldValue(run.r, 8) == null);
