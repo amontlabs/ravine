@@ -414,12 +414,10 @@ fn walk(gpa: std.mem.Allocator, items: []const Artifact, data_dir: [:0]const u8,
         @memcpy(rel[rel_len..][0..name.len], name);
         var pb: sys.PathBuf = undefined;
         const full = sys.pathZ(&pb, "{s}/{s}", .{ data_dir, rel[0..len] }) catch return error.NameTooLong;
-        const info = sys.stat(full) catch return error.ReadFailed;
-        const shape: ?Shape = switch (info.kind) {
-            .file => .file,
-            .directory => .directory,
-            .socket => .socket,
-            .symlink, .other => null,
+        const shape: ?Shape = switch (try entryAt(full, name)) {
+            .pass => continue,
+            .check => |sh| sh,
+            .refuse => null,
         };
         const path = rel[0..len];
         if (shape) |sh| {
@@ -439,6 +437,30 @@ fn walk(gpa: std.mem.Allocator, items: []const Artifact, data_dir: [:0]const u8,
         }
         return error.UnregisteredArtifact;
     }
+}
+
+/// What `walk` does with one entry of a directory: pass over it, check it against the registry as
+/// what it is, or refuse it.
+const Entry = union(enum) { pass, check: Shape, refuse };
+
+/// What `walk` does with the entry `name` at `full`. The new file `sys.writeFileAtomic` writes
+/// beside its target (`sys.isNewFileName`) is passed over while it is there and once it is renamed
+/// onto its target between the listing and this look, so a scan of a helper at work never fails on
+/// one; it names no artifact of its own. Any other entry that goes between the two is a failed
+/// read, a new file's name on anything but a regular file is checked as any other entry, and
+/// symbolic links and other kinds of file are refused.
+fn entryAt(full: [:0]const u8, name: []const u8) VerifyError!Entry {
+    const new_file = sys.isNewFileName(name);
+    const info = sys.stat(full) catch |err| return switch (err) {
+        error.NotFound => if (new_file) .pass else error.ReadFailed,
+        else => error.ReadFailed,
+    };
+    return switch (info.kind) {
+        .file => if (new_file) .pass else .{ .check = .file },
+        .directory => .{ .check = .directory },
+        .socket => .{ .check = .socket },
+        .symlink, .other => .refuse,
+    };
 }
 
 /// What a pattern names: a directory (ends in `/`), a socket (ends in `.sock`) or a file.
@@ -691,6 +713,36 @@ test "planted fault: verifyDataDir refuses an unlisted file, a wrong kind, a str
         .{ .plant = c ++ "authority.pem", .remove = c ++ "authority.pem" },
     };
     for (faults) |f| {
+        try plant(dir.path(), f.plant);
+        var o: Offender = .{};
+        try std.testing.expectError(error.UnregisteredArtifact, scanDataDir(gpa, &registry, dir.path(), id, &o));
+        try std.testing.expect(std.mem.startsWith(u8, f.plant, o.path()));
+        var pb: sys.PathBuf = undefined;
+        removeTree(try sys.pathZ(&pb, "{s}/{s}", .{ dir.path(), f.remove }));
+        try verifyDataDir(gpa, dir.path(), id);
+    }
+
+    // The new file of a `sys.writeFileAtomic` under way, beside its target, is passed over, here
+    // and at the top, and so is one renamed onto its target between the listing and the look at it.
+    try plant(dir.path(), c ++ ".new-0123456789abcdef");
+    try plant(dir.path(), ".new-1f");
+    try verifyDataDir(gpa, dir.path(), id);
+    var gone: sys.PathBuf = undefined;
+    try std.testing.expectEqual(Entry.pass, try entryAt(try sys.pathZ(&gone, "{s}/{s}.new-2a", .{ dir.path(), c }), ".new-2a"));
+    // A permanent file that goes between the listing and the look at it is a failed read.
+    try std.testing.expectError(error.ReadFailed, entryAt(try sys.pathZ(&gone, "{s}/{s}lease2", .{ dir.path(), c }), "lease2"));
+
+    // Only the names `sys.writeFileAtomic` gives, and only on regular files: anything else is
+    // refused as before.
+    const near = [_]Fault{
+        .{ .plant = c ++ ".new-xyz", .remove = c ++ ".new-xyz" },
+        .{ .plant = c ++ ".new-", .remove = c ++ ".new-" },
+        .{ .plant = c ++ ".new-ABCD", .remove = c ++ ".new-ABCD" },
+        .{ .plant = c ++ ".new-0123456789abcdef0", .remove = c ++ ".new-0123456789abcdef0" },
+        .{ .plant = c ++ "lease.new-1f", .remove = c ++ "lease.new-1f" },
+        .{ .plant = c ++ ".new-3b/x", .remove = c ++ ".new-3b" },
+    };
+    for (near) |f| {
         try plant(dir.path(), f.plant);
         var o: Offender = .{};
         try std.testing.expectError(error.UnregisteredArtifact, scanDataDir(gpa, &registry, dir.path(), id, &o));

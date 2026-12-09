@@ -1103,7 +1103,7 @@ const new_file_prefix = ".new-";
 
 /// Whether `name` is one `Sys.writeFileAtomic` gives a new file: the prefix, then the 64 random
 /// bits of `Sys.uniqueName` in lower-case hex.
-fn isNewFileName(name: []const u8) bool {
+pub fn isNewFileName(name: []const u8) bool {
     if (!std.mem.startsWith(u8, name, new_file_prefix)) return false;
     const hex = name[new_file_prefix.len..];
     if (hex.len == 0 or hex.len > 16) return false;
