@@ -59,7 +59,7 @@
 extern "C" {
 #endif
 
-#define RAVINE_PROTOCOL_VERSION 5
+#define RAVINE_PROTOCOL_VERSION 6
 
 /* Named failures. 1 to 34 are the engine's own, with the numbers of protocol v2. 13 and 18 name
    nothing, so no number ever names two failures. */

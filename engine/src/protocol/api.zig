@@ -26,7 +26,10 @@ pub const HistoryId = ids.HistoryId;
 /// are built with the same one.
 pub const limits_profile = @import("build_options").limits_profile;
 
-/// The protocol version this definition describes. Version 5: a computer has rules that allow,
+/// The protocol version this definition describes. Version 6: a rule may match the tools a model
+/// call turns on that the provider runs (`Rule.tool`), and names the extension that brought it
+/// (`Rule.extension`); a rule's reason holds 200 bytes, an extension's question whole. Version 5:
+/// a computer has rules that allow,
 /// hold or deny (`allow-hold-or-deny`), may ask on unlisted hosts, and holds an open ask of the
 /// requests held for your answer, which you answer by line (`held-requests-and-asks`). Version 4:
 /// a computer's row and its host lists
@@ -34,9 +37,9 @@ pub const limits_profile = @import("build_options").limits_profile;
 /// of its own. Version 3 had none of them; it carried, as version 4 does, the nonce a `welcome`
 /// gives every later message, and the states, events and outcomes of a helper's generation and
 /// policy numbers, which version 2 had not.
-pub const version: u16 = 5;
+pub const version: u16 = 6;
 /// The versions a reader of this build accepts. Any other is refused with `version_unsupported`.
-pub const versions_read = [_]u16{5};
+pub const versions_read = [_]u16{6};
 
 // ---------------------------------------------------------------------------------------------
 // Framing
@@ -264,6 +267,8 @@ pub const TextKind = enum {
     rule_method,
     rule_path,
     rule_reason,
+    tool_kind,
+    extension_id,
 };
 
 /// Text of kind `kind`, of at most `max` bytes, held in place. Bytes past `len` are always zero.
@@ -408,7 +413,12 @@ pub const RuleMethod = Text(16, .rule_method);
 /// A path prefix a rule matches, or a held request's path as an ask line shows it.
 pub const RulePath = Text(256, .rule_path);
 /// What a refusal by a rule says, in plain words.
-pub const RuleReason = Text(160, .rule_reason);
+pub const RuleReason = Text(200, .rule_reason);
+/// The kind of a tool a model call turns on, in the provider's word (`web_search_20250305`), or
+/// the part of one a rule matches.
+pub const ToolKind = Text(64, .tool_kind);
+/// The id of an extension (`extensions.manifest.validId`).
+pub const ExtensionId = Text(64, .extension_id);
 pub const secret_hosts_max = 8;
 pub const SecretHosts = List(Host, secret_hosts_max);
 
@@ -466,8 +476,44 @@ pub const OperationKind = enum(u8) {
 
 pub const RuleAction = enum(u8) { allow = 1, hold = 2, deny = 3 };
 
+/// Which tools a model call turns on that the provider runs a rule matches
+/// (`tools-the-provider-runs`). `none`: the rule matches requests, by host, method and path, and
+/// no tool. Any other: the rule matches only the tools a read model call to its host turns on,
+/// and names no method or path.
+pub const ToolMatch = union(enum(u8)) {
+    none: void = 1,
+    /// Every tool the provider runs, and every tool of a kind Ravine does not know.
+    any: void = 2,
+    /// A tool whose kind is exactly this text.
+    equals: ToolKind = 3,
+    /// A tool whose kind begins with this text: `web_search_` matches `web_search_20250305`.
+    versioned_prefix: ToolKind = 4,
+
+    pub fn eql(a: *const ToolMatch, b: *const ToolMatch) bool {
+        return switch (a.*) {
+            .none => switch (b.*) {
+                .none => true,
+                .any, .equals, .versioned_prefix => false,
+            },
+            .any => switch (b.*) {
+                .any => true,
+                .none, .equals, .versioned_prefix => false,
+            },
+            .equals => |*x| switch (b.*) {
+                .equals => |*y| x.eql(y),
+                .none, .any, .versioned_prefix => false,
+            },
+            .versioned_prefix => |*x| switch (b.*) {
+                .versioned_prefix => |*y| x.eql(y),
+                .none, .any, .equals => false,
+            },
+        };
+    }
+};
+
 /// A rule of a computer, as data (`rules-are-data`): what it does, the host it names, and, on a
-/// request Ravine reads, the method and the path prefix it names; empty when it names none.
+/// request Ravine reads, the method and the path prefix it names, empty when it names none, or
+/// the tools a model call turns on that it matches.
 pub const Rule = struct {
     id: RuleId,
     action: RuleAction,
@@ -475,6 +521,16 @@ pub const Rule = struct {
     method: RuleMethod,
     path: RulePath,
     reason: RuleReason,
+    tool: ToolMatch = .none,
+    /// The extension that brought the rule, empty for a rule you added: disabling the extension
+    /// takes out its rules and no other.
+    extension: ExtensionId = .{},
+
+    /// Whether two rules are the same in every field.
+    pub fn eql(a: *const Rule, b: *const Rule) bool {
+        return a.id.eql(&b.id) and a.action == b.action and a.host.eql(&b.host) and a.method.eql(&b.method) and
+            a.path.eql(&b.path) and a.reason.eql(&b.reason) and a.tool.eql(&b.tool) and a.extension.eql(&b.extension);
+    }
 };
 
 pub const RuleRow = struct { computer: ComputerId, rule: Rule };

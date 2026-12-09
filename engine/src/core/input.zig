@@ -389,6 +389,27 @@ fn checkRule(r: *const api.Rule) ValidationError!void {
     if (!validMethod(try text(&r.method), true)) return error.InvalidInput;
     if (!validRulePath(try text(&r.path))) return error.InvalidInput;
     if (!validRuleText(try text(&r.reason))) return error.InvalidInput;
+    // A rule you add names no extension: only enabling an extension adds one that does.
+    if ((try text(&r.extension)).len != 0) return error.InvalidInput;
+    try checkToolMatch(r);
+}
+
+/// A rule that matches tools names a kind of 1 to 64 visible bytes, or none for `any`, and no
+/// method or path: it matches a model call's tools, not its request line.
+pub fn checkToolMatch(r: *const api.Rule) ValidationError!void {
+    switch (r.tool) {
+        .none => return,
+        .any => {},
+        .equals, .versioned_prefix => |*k| if (!validToolKind(try text(k))) return error.InvalidInput,
+    }
+    if ((try text(&r.method)).len != 0 or (try text(&r.path)).len != 0) return error.InvalidInput;
+}
+
+/// A tool's kind as a rule names it: 1 to 64 bytes, each visible ASCII other than `"` and `\`.
+pub fn validToolKind(kind: []const u8) bool {
+    if (kind.len == 0 or kind.len > api.ToolKind.capacity) return false;
+    for (kind) |c| if (c <= 0x20 or c >= 0x7f or c == '"' or c == '\\') return false;
+    return true;
 }
 
 /// The start of the id of a rule an answer to an ask adds: `ask-<line>`.

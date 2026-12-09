@@ -50,7 +50,7 @@ pub const rules_max = 32;
 pub const rule_id_max = 64;
 pub const rule_method_max = 16;
 pub const rule_path_max = 256;
-pub const rule_reason_max = 160;
+pub const rule_reason_max = 200;
 /// One rule at its longest: action, then id, host, method, path and reason, each with its length.
 pub const rule_encoded_max = 1 + (1 + rule_id_max) + (1 + host_len_max) + (1 + rule_method_max) + (2 + rule_path_max) + (1 + rule_reason_max);
 

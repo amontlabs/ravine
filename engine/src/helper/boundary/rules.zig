@@ -71,7 +71,7 @@ pub const Action = enum(u8) {
 pub const id_max = 64;
 pub const method_max = 16;
 pub const path_max = 256;
-pub const reason_max = 160;
+pub const reason_max = 200;
 /// The most rules one computer holds.
 pub const rules_max = 32;
 

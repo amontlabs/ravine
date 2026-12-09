@@ -1070,8 +1070,7 @@ fn ruleListed(state: *const State, computer: ids.ComputerId, edit: *const api.Ru
 
 fn sameRuleRow(state: *const State, computer: ids.ComputerId, rule: *const api.Rule) bool {
     const r = ruleOf(state, computer, &rule.id) orelse return false;
-    return r.action == rule.action and r.host.eql(&rule.host) and r.method.eql(&rule.method) and
-        r.path.eql(&rule.path) and r.reason.eql(&rule.reason);
+    return r.eql(rule);
 }
 
 /// Every rule being added has its room, in the computer's share and in the table.

@@ -898,8 +898,7 @@ fn ruleIndex(state: *const State, computer: ids.ComputerId, id: *const api.RuleI
 }
 
 fn sameRule(a: *const api.Rule, b: *const api.Rule) bool {
-    return a.id.eql(&b.id) and a.action == b.action and a.host.eql(&b.host) and a.method.eql(&b.method) and
-        a.path.eql(&b.path) and a.reason.eql(&b.reason);
+    return a.eql(b);
 }
 
 /// Whether a rule edit narrows what the computer may do: a rule that holds or denies added, an
