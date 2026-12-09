@@ -1,0 +1,21 @@
+# Refreshes the sponsor logos in README.md from GitHub Sponsors tiers ($250+).
+name: Sponsors
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sponsors
+  cancel-in-progress: false
+
+jobs:
+  update:
+    uses: amontlabs/.github/.github/workflows/sponsors-readme.yml@main
+    with:
+      file: README.md
+    secrets: inherit
