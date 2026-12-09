@@ -1070,8 +1070,15 @@ pub const Engine = struct {
             },
             .remove => |*r| {
                 if (fresh) {
+                    // An extension the engine holds no manifest of, whose rows the state still
+                    // holds, left the store by hand: the core takes its rows out, or refuses
+                    // while one is enabled, and there is no manifest to let go.
                     const entry = self.registry.find(r.id.slice()) orelse {
-                        self.callRefused(c, msg, .unknown_extension);
+                        if (!installedAnywhere(st, &r.id)) {
+                            self.callRefused(c, msg, .unknown_extension);
+                            return true;
+                        }
+                        try self.rt.call(self.opts.origin, msg.header, msg.body, RemoveSink{ .call = sink, .id = r.id });
                         return true;
                     };
                     switch (entry.origin) {
@@ -1095,7 +1102,8 @@ pub const Engine = struct {
 
     /// A remove's answer: once the core accepted it, the manifest leaves the store, and so the
     /// registry. A store that fails to let it go answers `write_failed`: the extension stays
-    /// imported, installed nowhere, and the same remove sent again lets it go.
+    /// imported, installed nowhere, and the same remove sent again lets it go. One whose file left
+    /// the store, though its directory was not synced, is removed: the registry let it go too.
     const RemoveSink = struct {
         call: CallSink,
         id: api.ExtensionId,
@@ -1130,7 +1138,10 @@ pub const Engine = struct {
             .imported => {},
         }
         if (self.store_refused != null) return error.StoreFailed;
-        self.registry.remove(id) catch return error.StoreFailed;
+        self.registry.remove(id) catch |err| switch (err) {
+            error.RemovedWithoutSync => {},
+            else => return error.StoreFailed,
+        };
     }
 
     /// `extensions.import`: the manifest is read, held to every rule of the manifest, and kept in
@@ -1148,7 +1159,10 @@ pub const Engine = struct {
             error.BadVersion, error.UnsupportedKind, error.BadId, error.BadText, error.BadHost, error.HostNotListed => |e| return self.importRefused(.manifest_refused, extensions.manifest.reasonName(e), diag.field()),
             error.BadEnvVar, error.BadPlace, error.BadPrefix, error.BadAction, error.BadAsk, error.BadRule, error.BadPath => |e| return self.importRefused(.manifest_refused, extensions.manifest.reasonName(e), diag.field()),
             error.BadPanel, error.UnknownTool, error.TooMany, error.DuplicateEntry => |e| return self.importRefused(.manifest_refused, extensions.manifest.reasonName(e), diag.field()),
-            // The store could not keep it, or keep it durably: written nowhere it stays.
+            // Its file is in the store, though its directory was not synced, and the registry
+            // holds it, the last it took in: imported, as an import sent again would say.
+            error.ImportedWithoutSync => &self.registry.list()[self.registry.list().len - 1],
+            // The store could not keep it: written nowhere it stays.
             else => return self.importRefused(.write_failed, @errorName(err), ""),
         };
         self.reply.* = .{ .read = .{ .extensions_import = .{ .imported = .{
@@ -3428,6 +3442,14 @@ fn ruleOfManifest(extension_id: []const u8, r: *const extensions.manifest.Rule) 
 }
 
 /// The rows of extension `id`, one per computer it is installed on.
+/// Whether the state holds a row of extension `id` on any computer, enabled or not.
+fn installedAnywhere(st: *const core.State, id: *const api.ExtensionId) bool {
+    for (st.extensions.constSlice()) |*row| {
+        if (row.id.eql(id)) return true;
+    }
+    return false;
+}
+
 fn writeInstallations(s: *std.json.Stringify, st: *const core.State, id: []const u8) std.Io.Writer.Error!void {
     try s.beginArray();
     for (st.extensions.constSlice()) |*row| {
@@ -6056,4 +6078,54 @@ test "a panel that would hand out a secret's value is refused, and none is read 
     // The list reads no record.
     const listed = (try panelAnswer(e, &.{ .panels = .{ .list = .{ .where = .traffic } } })).?;
     gpa.free(listed);
+}
+
+/// A small manifest of someone else's, for the store's tests.
+const store_test_manifest =
+    \\{"v":1,"kind":"declarative","id":"acme","name":"Acme API",
+    \\ "presets":{"hosts":["api.acme.dev"],"read":[],"secrets":[]},
+    \\ "rules":[],"decoders":[],"panels":[],"tools":[]}
+;
+
+fn failingDirSync(_: extensions.registry.Store) extensions.registry.StoreError!void {
+    return error.InputOutput;
+}
+
+/// Fails the directory's sync after making it read-only, so an import's file can be neither
+/// synced into it nor taken back out.
+fn lockingDirSync(s: extensions.registry.Store) extensions.registry.StoreError!void {
+    s.dir.setPermissions(s.io, .fromMode(0o555)) catch return error.AccessDenied;
+    return error.InputOutput;
+}
+
+test "a store whose directory does not sync: an import it keeps is answered imported, and a remove whose file is gone is done" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const tio = std.testing.io;
+    var e: Engine = undefined;
+    e.registry = .init(std.testing.allocator);
+    defer e.registry.deinit();
+    e.store_refused = null;
+    e.reply = try std.testing.allocator.create(api.ReplyBody);
+    defer std.testing.allocator.destroy(e.reply);
+
+    // The import's file stays in the store, and the registry holds it: imported, as a second
+    // import would say.
+    e.registry.store = .{ .io = tio, .dir = tmp.dir, .sync_dir = lockingDirSync };
+    const q = try std.testing.allocator.create(api.ExtensionImport);
+    defer std.testing.allocator.destroy(q);
+    q.* = .{ .manifest = try api.ManifestBytes.init(store_test_manifest) };
+    _ = try e.extensionImport(q);
+    try tmp.dir.setPermissions(tio, .fromMode(0o755));
+    switch (e.reply.read.extensions_import) {
+        .imported => |*x| try std.testing.expectEqualStrings("acme", x.id.slice()),
+        .refused => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(e.registry.find("acme") != null);
+
+    // The remove's file is gone though its directory did not sync: the registry let it go, and
+    // the remove is done, not a failure a retry could never undo.
+    e.registry.store.?.sync_dir = failingDirSync;
+    try e.letGo("acme");
+    try std.testing.expect(e.registry.find("acme") == null);
 }
