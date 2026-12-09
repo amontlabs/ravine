@@ -7,5 +7,6 @@
   ],
   "replaces": [
     "purge-offer"
-  ]
+  ],
+  "verdict": "take"
 }
