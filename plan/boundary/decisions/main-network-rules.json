@@ -4,5 +4,6 @@
   "suggest": {
     "verdict": "drop",
     "why": "Superseded by `computers-are-peers` and `network-modes-v4`, which settle that every peer computer carries its own network mode and rules."
-  }
+  },
+  "verdict": "drop"
 }
