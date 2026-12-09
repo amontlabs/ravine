@@ -388,6 +388,12 @@ ${dictEnum('Hosts', copy.hosts)}
 
 ${dictEnum('Asks', copy.asks)}
 
+${dictEnum('Presets', copy.presets)}
+
+${dictEnum('Extensions', copy.extensions)}
+
+${dictEnum('Panels', copy.panels)}
+
 ${dictEnum('PortKindLabel', copy.portKinds)}
 
 ${dictEnum('EpistemicBadge', copy.epistemicBadges)}

@@ -80,6 +80,57 @@
       ]
     },
     {
+      "id": "rule-held-asks",
+      "name": "Asks held by rules",
+      "description": "A line a rule holds offers no Allow & add, since a hold beats an allow. A line a tool rule holds names the tool, and its Always deny refuses that tool on the host rather than every request to it.",
+      "computer": "dev-box",
+      "networkMode": "limited",
+      "askRevision": 9,
+      "lines": [
+        { "line": 11, "host": "api.anthropic.com", "port": 0, "method": "POST", "path": "/v1/messages", "copies": 1, "status": "held", "rule": "hold-anthropic-web-fetch", "tool": "web_fetch_20250910", "offers": ["deny", "always_deny", "allow_once"], "alwaysDenyScope": "tool" },
+        { "line": 12, "host": "uploads.example.net", "port": 0, "method": "POST", "path": "/v1/files", "copies": 1, "status": "held", "rule": "hold-uploads", "tool": "", "offers": ["deny", "always_deny", "allow_once"], "alwaysDenyScope": "host" },
+        { "line": 13, "host": "registry.npmjs.org", "port": 0, "method": "GET", "path": "/left-pad", "copies": 3, "status": "held", "rule": "", "tool": "", "offers": ["deny", "always_deny", "allow_and_add", "allow_once"], "alwaysDenyScope": "host" }
+      ]
+    },
+    {
+      "id": "extensions-and-presets",
+      "name": "Extensions & presets",
+      "description": "Shipped and imported extensions fill the Add Host and Add Secret forms without sending anything. The Extensions panel shows each one's grants and files before it is installed, and its place on the computer picked. A subscription's sign-in host is never read by default.",
+      "computer": "dev-box",
+      "networkMode": "limited",
+      "allowedHosts": ["api.anthropic.com", "index.crates.io", "static.crates.io"],
+      "readHosts": ["api.anthropic.com"],
+      "extensions": [
+        { "id": "anthropic", "origin": "shipped", "name": "Anthropic", "status": "installed", "installedOn": 2, "hosts": ["api.anthropic.com"], "read": ["api.anthropic.com"], "secrets": [{ "template": "anthropic-api-key", "envVar": "ANTHROPIC_API_KEY", "hosts": ["api.anthropic.com"], "places": ["header:x-api-key", "authorization:Bearer"], "knownPrefix": "sk-ant-" }], "rules": [{ "id": "allow-anthropic-web-search", "action": "allow", "host": "api.anthropic.com", "match": "web_search_…" }, { "id": "hold-anthropic-web-fetch", "action": "hold", "host": "api.anthropic.com", "match": "web_fetch_…", "ask": "Let Anthropic fetch web pages for this call? The request turns on web_fetch, which reads any address from Anthropic's servers, outside the hosts this computer allows." }], "decoders": ["messages.rvn"], "panels": ["traffic.json"] },
+        { "id": "google", "origin": "shipped", "name": "Google Gemini", "status": "disabled", "installedOn": 1, "hosts": ["generativelanguage.googleapis.com"], "read": ["generativelanguage.googleapis.com"], "secrets": [{ "template": "google-ai-api-key", "envVar": "GEMINI_API_KEY", "hosts": ["generativelanguage.googleapis.com"], "places": ["header:x-goog-api-key", "query:key"], "knownPrefix": "AIza" }], "rules": [{ "id": "allow-google-search", "action": "allow", "host": "generativelanguage.googleapis.com", "match": "googleSearch" }, { "id": "hold-google-url-context", "action": "hold", "host": "generativelanguage.googleapis.com", "match": "urlContext", "ask": "Let Google fetch web pages for this call? The request turns on urlContext, which reads the addresses it names from Google's servers, outside the hosts this computer allows." }], "decoders": ["gemini.rvn"], "panels": ["traffic.json"] },
+        { "id": "github", "origin": "shipped", "name": "GitHub", "status": "notInstalled", "installedOn": 0, "hosts": ["github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com"], "read": ["api.github.com"], "secrets": [{ "template": "github-token", "envVar": "GITHUB_TOKEN", "hosts": ["api.github.com", "github.com"], "places": ["authorization:Bearer", "basic-password"], "knownPrefix": "" }], "rules": [], "decoders": [], "panels": [] },
+        { "id": "npm", "origin": "shipped", "name": "npm", "status": "notInstalled", "installedOn": 0, "hosts": ["registry.npmjs.org"], "read": [], "secrets": [{ "template": "npm-token", "envVar": "NPM_TOKEN", "hosts": ["registry.npmjs.org"], "places": ["authorization:Bearer"], "knownPrefix": "npm_" }], "rules": [], "decoders": [], "panels": [] },
+        { "id": "openai", "origin": "shipped", "name": "OpenAI", "status": "notInstalled", "installedOn": 0, "hosts": ["api.openai.com", "chatgpt.com"], "read": ["api.openai.com", "chatgpt.com"], "secrets": [{ "template": "openai-api-key", "envVar": "OPENAI_API_KEY", "hosts": ["api.openai.com"], "places": ["authorization:Bearer"], "knownPrefix": "sk-" }], "rules": [{ "id": "allow-openai-web-search", "action": "allow", "host": "api.openai.com", "match": "web_search…" }, { "id": "allow-openai-search-model", "action": "allow", "host": "api.openai.com", "match": "search_model" }, { "id": "allow-chatgpt-web-search", "action": "allow", "host": "chatgpt.com", "match": "web_search…" }], "decoders": ["responses.rvn", "chat.rvn"], "panels": ["responses-traffic.json", "chat-traffic.json"] },
+        { "id": "pypi", "origin": "shipped", "name": "PyPI", "status": "notInstalled", "installedOn": 0, "hosts": ["pypi.org", "upload.pypi.org", "files.pythonhosted.org"], "read": [], "secrets": [{ "template": "pypi-token", "envVar": "PYPI_TOKEN", "hosts": ["pypi.org", "upload.pypi.org"], "places": ["authorization:Bearer", "basic-password"], "knownPrefix": "pypi-" }], "rules": [], "decoders": [], "panels": [] },
+        { "id": "gemini-cli", "origin": "imported", "name": "Gemini CLI", "status": "notInstalled", "installedOn": 0, "hosts": ["cloudcode-pa.googleapis.com", "oauth2.googleapis.com"], "read": ["cloudcode-pa.googleapis.com"], "secrets": [], "rules": [], "decoders": [], "panels": [] },
+        { "id": "acme-tools", "origin": "missing", "status": "disabled", "installedOn": 1 }
+      ],
+      "hostPreset": "gemini-cli",
+      "hostDraft": [
+        { "host": "cloudcode-pa.googleapis.com", "read": false, "signIn": true },
+        { "host": "oauth2.googleapis.com", "read": false, "signIn": false }
+      ],
+      "secretPreset": "anthropic-api-key",
+      "importRefusal": { "reason": "unknownTool", "field": "tools[0]" },
+      "panel": {
+        "extension": "anthropic",
+        "id": "anthropic-traffic",
+        "title": "Anthropic calls",
+        "read": 212,
+        "skipped": 1,
+        "counted": 38,
+        "callsSplit": 2,
+        "summary": [["Calls", 38], ["Input tokens", 1284310], ["Tokens read from cache", 902114], ["Output tokens", 61208], ["Calls turning on web fetch", null]],
+        "table": { "columns": ["Model", "Calls", "Input", "Output"], "rows": [["claude-fable-5-2", 31, 1190220, 58010], ["claude-haiku-5-5", 7, 94090, 3198]], "groups": 14, "truncated": true },
+        "list": { "columns": ["Model", "Input", "Output", "Stop"], "rows": [["claude-fable-5-2", 41200, 1880, "tool_use"], ["claude-fable-5-2", 43090, 612, "end_turn"], ["claude-haiku-5-5", 9010, 220, "end_turn"]] }
+      }
+    },
+    {
       "id": "scale-12-peers",
       "name": "Scale · 12 Peers",
       "computerCount": 12,
