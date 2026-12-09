@@ -17,8 +17,8 @@
 //! ring (`Numbered`). A line that finds the ring full is dropped and keeps its number, so the
 //! recorder writes an exact gap for it (`record-under-a-flood`): no line is lost unsaid, and none
 //! already kept is pushed out for a newer one. A quarter of each ring is kept for the lines a
-//! flood of others must not crowd out (`Class.kept`): the boundary's decisions and model traffic,
-//! the disk tap's gaps, and the kernel's process lifecycle, which the runs are built from. The
+//! flood of others must not crowd out (`Class.kept`): the boundary's decisions, its model traffic
+//! and the requests it routed to a reading map, the disk tap's gaps, and the kernel's process lifecycle, which the runs are built from. The
 //! boundary, whose decisions they are, has the largest ring.
 //!
 //! The link (`Link`) runs on a thread of its own. It says hello for each source, sends the lines
@@ -567,7 +567,7 @@ pub const Link = struct {
             l.streams[indexOf(.program_account)].putAs(m.kind, m.fields, .ordinary);
         } else {
             const line_n = l.streams[indexOf(.boundary)].next_n;
-            l.streams[indexOf(.boundary)].putAs(m.kind, m.fields, boundaryClass(m.kind));
+            l.streams[indexOf(.boundary)].putAs(m.kind, m.fields, m.class);
             if (m.connection) |conn| conn_out.* = .{ .conn = conn, .line_n = line_n };
         }
         return true;
@@ -872,13 +872,19 @@ pub const Mapped = struct {
     is_report: bool = false,
     /// Non-null when this line is an established boundary connection fact for `Matcher.connection` (`B15`).
     connection: ?types.Connection = null,
+    /// Whether the line keeps room of its own (`boundaryClass`).
+    class: Numbered.Class = .ordinary,
 };
 
-/// The boundary's lines that keep room of their own: its decisions on connections and the model
-/// traffic it read.
-fn boundaryClass(kind: []const u8) Numbered.Class {
+/// The boundary's lines that keep room of their own: its decisions on connections, the model
+/// traffic it read, and each request it routed to a reading map, which names the call's format
+/// for the panels that read only that format.
+fn boundaryClass(kind: []const u8, o: *const std.json.ObjectMap) Numbered.Class {
     for ([_][]const u8{ "host_reached", "model_call", "tool_call" }) |k| {
         if (std.mem.eql(u8, k, kind)) return .kept;
+    }
+    if (std.mem.eql(u8, kind, "request")) {
+        if (strOf(o.get("format"))) |format| if (format.len > 0) return .kept;
     }
     return .ordinary;
 }
@@ -948,6 +954,7 @@ pub fn boundaryLine(scratch: []u8, out: []u8, kind_buf: *[64]u8, text: []const u
         .fields = w.buffered(),
         .is_report = is_report,
         .connection = if (!is_report and std.mem.eql(u8, raw_kind, "connection")) parseBoundaryConnection(o) else null,
+        .class = boundaryClass(kind, &o),
     };
 }
 
@@ -1685,6 +1692,20 @@ test "a flood of the kernel's file reports never crowds out a process's life, an
     try testing.expectEqual(@as(usize, 256), bnd.entries.len);
     try testing.expect(bnd.dropped > 0);
     try testing.expectEqual(@as(u64, 401), bnd.at(bnd.len - 1).n);
+}
+
+test "a request the boundary routed to a reading map keeps its room after a flood of other lines; one it did not route does not" {
+    const link = try Link.create(testing.allocator, "/nowhere-ravine-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64 });
+    defer link.destroy();
+    const hook = link.boundaryHook();
+    for (0..400) |_| hook.line_fn(hook.ctx, "{\"t\":1,\"computer\":\"x\",\"kind\":\"lookup\",\"name\":\"a.example\",\"type\":1,\"answer\":\"allowed\"}");
+    hook.line_fn(hook.ctx, "{\"t\":1,\"computer\":\"x\",\"id\":3,\"request\":1,\"kind\":\"request\",\"method\":\"GET\",\"path\":\"/v1/models\",\"path_bytes\":10,\"swaps\":0,\"format\":\"\"}");
+    hook.line_fn(hook.ctx, "{\"t\":1,\"computer\":\"x\",\"id\":3,\"request\":2,\"kind\":\"request\",\"method\":\"POST\",\"path\":\"/v1/messages\",\"path_bytes\":12,\"swaps\":0,\"format\":\"anthropic-messages\"}");
+    const bnd = link.snapshot(.boundary);
+    try testing.expect(bnd.dropped > 0);
+    try testing.expectEqual(@as(u64, 402), bnd.at(bnd.len - 1).n);
+    try testing.expect(std.mem.indexOf(u8, bnd.body(bnd.at(bnd.len - 1)), "\"format\":\"anthropic-messages\"") != null);
+    try testing.expect(std.mem.indexOf(u8, bnd.body(bnd.at(bnd.len - 2)), "\"format\":\"\"") == null);
 }
 
 test "kept lines never waste room an ordinary line could take, and ordinary lines never take the kept quarter" {

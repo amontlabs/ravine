@@ -19,18 +19,20 @@
 //! What a row is, the panel says (`rows`):
 //!
 //! - `lines`: each line of the record;
-//! - `calls`: each model call, joined from its lines of kind `model_call` and `tool_call`, and
-//!   the boundary's `request` line that routed it to a reading map (one connection's `id` and
-//!   `request`, on one computer). A field of a call is the last value its lines gave it, as
-//!   `facts.zig` says the record keeps a fact given twice; `count_where` alone counts every line
-//!   of the call that gives its field the value, so a call that declares two tools the provider
-//!   runs counts two. Its `kind` is `model_call`, its `host` is the one the connection's
-//!   `host_reached` line names, and its `format` is the reading map's name its `request` line
-//!   gives (`anthropic-messages`, `openai-responses`, `openai-chat`, `gemini`); these three are
-//!   the call's own, and `count_where` counts a call once for them. At most `calls_open_max`
-//!   calls are open at once: past that, the one written to longest ago is folded and its later
-//!   lines, if any, make a call of their own, which the output counts (`calls_split`). The rest
-//!   are folded at `finish`, in the order they began.
+//! - `calls`: each model call, joined from its lines of kind `model_call` and `tool_call` (one
+//!   connection's `id` and `request`, on one computer). A field of a call is the last value its
+//!   lines gave it, as `facts.zig` says the record keeps a fact given twice; `count_where` alone
+//!   counts every line of the call that gives its field the value, so a call that declares two
+//!   tools the provider runs counts two. Its `kind` is `model_call`, its `host` is the one the
+//!   connection's `host_reached` line names, and its `format` is the one a line of the call names,
+//!   else the reading map's name the boundary's `request` line gave the call (`anthropic-messages`,
+//!   `openai-responses`, `openai-chat`, `gemini`); these three are the call's own, and
+//!   `count_where` counts a call once for them. A `request` line makes no call: a request whose
+//!   map read nothing of it is no model call. The last `requests_max` routed requests are kept,
+//!   so a call folded early and opened again by its later lines still has its format. At most
+//!   `calls_open_max` calls are open at once: past that, the one written to longest ago is
+//!   folded and its later lines, if any, make a call of their own, which the output counts
+//!   (`calls_split`). The rest are folded at `finish`, in the order they began.
 //!
 //! The host of a connection is kept from its `host_reached` line until the connection is
 //! `closed`, for the calls whose lines come after. Of `conns_max` connections kept, the ones
@@ -58,6 +60,8 @@ pub const line_max = 64 << 10;
 pub const scratch_size = 512 << 10;
 pub const calls_open_max = 64;
 pub const conns_max = 256;
+/// Requests the boundary routed to a reading map, kept for the format and host of their calls.
+pub const requests_max = 256;
 /// Calls folded lately, kept to tell a call whose lines came after it was folded.
 pub const folded_max = 256;
 /// The fields of a fact's text, past its name.
@@ -92,6 +96,13 @@ const CallKey = struct {
     fn eql(a: *const CallKey, b: *const CallKey) bool {
         return a.id == b.id and a.request == b.request and a.computer.eql(&b.computer);
     }
+};
+
+/// A request the boundary routed to a reading map: the call it begins, its format and its host.
+const Routed = struct {
+    key: CallKey,
+    format: Scalar,
+    host: Scalar,
 };
 
 const Call = struct {
@@ -358,6 +369,9 @@ pub const Evaluator = struct {
     folded: [folded_max]CallKey,
     n_folded: u16,
     folded_next: u16,
+    routed: [requests_max]Routed,
+    n_routed: u16,
+    routed_next: u16,
     /// The panel's fields named `kind`, `host` and `format`, which a call sets itself.
     kind_field: ?Field,
     host_field: ?Field,
@@ -379,6 +393,8 @@ pub const Evaluator = struct {
         ev.conn_tick = 0;
         ev.n_folded = 0;
         ev.folded_next = 0;
+        ev.n_routed = 0;
+        ev.routed_next = 0;
         ev.kind_field = null;
         ev.host_field = null;
         ev.format_field = null;
@@ -441,13 +457,17 @@ pub const Evaluator = struct {
                     if (o.get("host")) |h| ev.connection(computer, id, scalarOfJson(h), strField(o, "way"));
                     return;
                 }
-                // The boundary's line of a request it routed to a reading map: the call's format.
-                // A request no map reads names none, and is no model call.
+                const request = intField(o, "request") orelse return;
+                // The boundary's line of a request it routed to a reading map names the call's
+                // format; a request no map reads names none. It makes no call of its own.
                 if (std.mem.eql(u8, kind, "request")) {
                     const f = strField(o, "format") orelse return;
                     if (f.len == 0) return;
-                } else if (!std.mem.eql(u8, kind, "model_call") and !std.mem.eql(u8, kind, "tool_call")) return;
-                const request = intField(o, "request") orelse return;
+                    const host: Scalar = if (o.get("host")) |h| scalarOfJson(h) else .null;
+                    ev.route(.{ .computer = computer, .id = id, .request = request }, .{ .str = Str.of(f) }, host);
+                    return;
+                }
+                if (!std.mem.eql(u8, kind, "model_call") and !std.mem.eql(u8, kind, "tool_call")) return;
                 const call = ev.callOf(.{ .computer = computer, .id = id, .request = request });
                 var got: Row = undefined;
                 for (0..ev.panel.n_fields) |f| {
@@ -527,11 +547,51 @@ pub const Evaluator = struct {
         return victim;
     }
 
+    /// Keeps a routed request's format and host, the oldest forgotten first, and gives them to
+    /// its call if it is open.
+    fn route(ev: *Evaluator, key: CallKey, format: Scalar, host: Scalar) void {
+        const r = for (ev.routed[0..ev.n_routed]) |*r| {
+            if (r.key.eql(&key)) break r;
+        } else blk: {
+            const r = &ev.routed[ev.routed_next];
+            ev.routed_next = (ev.routed_next + 1) % requests_max;
+            if (ev.n_routed < requests_max) ev.n_routed += 1;
+            break :blk r;
+        };
+        r.* = .{ .key = key, .format = format, .host = host };
+        for (ev.calls[0..ev.n_calls]) |*c| {
+            if (c.key.eql(&key)) ev.fillCall(c);
+        }
+    }
+
+    fn routedOf(ev: *const Evaluator, key: *const CallKey) ?*const Routed {
+        for (ev.routed[0..ev.n_routed]) |*r| {
+            if (r.key.eql(key)) return r;
+        }
+        return null;
+    }
+
+    /// The host of a call's connection, else the one its routed request named.
     fn hostOf(ev: *const Evaluator, key: *const CallKey) Scalar {
         for (ev.conns[0..ev.n_conns]) |*c| {
             if (c.id == key.id and c.computer.eql(&key.computer)) return c.host;
         }
+        if (ev.routedOf(key)) |r| return r.host;
         return .null;
+    }
+
+    /// Gives a call the host and format it has none of yet.
+    fn fillCall(ev: *const Evaluator, c: *Call) void {
+        if (ev.host_field) |h| switch (c.row[h]) {
+            .null => c.row[h] = ev.hostOf(&c.key),
+            .num, .str, .bool => {},
+        };
+        if (ev.format_field) |f| switch (c.row[f]) {
+            .null => if (ev.routedOf(&c.key)) |r| {
+                c.row[f] = r.format;
+            },
+            .num, .str, .bool => {},
+        };
     }
 
     fn callOf(ev: *Evaluator, key: CallKey) *Call {
@@ -561,7 +621,7 @@ pub const Evaluator = struct {
         c.row = @splat(.null);
         c.hits = @splat(@splat(0));
         // The host is taken now: the connection may be forgotten among many before the call ends.
-        if (ev.host_field) |h| c.row[h] = ev.hostOf(&key);
+        ev.fillCall(c);
         c.touched = ev.tick;
         c.opened = ev.tick;
         return c;
@@ -569,10 +629,7 @@ pub const Evaluator = struct {
 
     fn foldCall(ev: *Evaluator, i: usize) void {
         const c = &ev.calls[i];
-        if (ev.host_field) |h| switch (c.row[h]) {
-            .null => c.row[h] = ev.hostOf(&c.key),
-            .num, .str, .bool => {},
-        };
+        ev.fillCall(c);
         ev.offer(&c.row, &c.hits);
         ev.folded[ev.folded_next] = c.key;
         ev.folded_next = (ev.folded_next + 1) % folded_max;

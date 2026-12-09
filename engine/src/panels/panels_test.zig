@@ -412,6 +412,36 @@ test "more calls open at once than are kept: the oldest is folded, and its late 
     try testing.expect(std.mem.indexOf(u8, got, "{\"label\":\"Out\",\"value\":65}") != null);
 }
 
+const anthropic_format =
+    \\{"id":"p","title":"T","where":"traffic","from":{"format":"anthropic-messages"},"widgets":[{"kind":"summary","items":[{"label":"Calls","value":{"op":"count"}},{"label":"In","value":{"op":"sum","field":"tokens.input"}}]}]}
+;
+
+test "a call split past the calls kept open keeps the format its request line named" {
+    var r: Record = .{};
+    defer r.deinit();
+    try r.requestLine("c1", 1, 1, "/v1/messages", "anthropic-messages", "api.anthropic.com");
+    try r.fact("c1", 1, 1, "reply", "tokens.output=1");
+    for (0..eval.calls_open_max) |i| try r.fact("c1", i + 2, 1, "reply", "tokens.output=1");
+    // The first call's line comes after it was folded to make room.
+    try r.fact("c1", 1, 1, "reply", "tokens.input=5");
+    const got = try show(anthropic_format, r.text.items);
+    defer gpa.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "\"counted\":2,\"calls_split\":1,") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "{\"label\":\"In\",\"value\":5}") != null);
+}
+
+test "a request line with no fact after it is no call, and a model line may name its own format" {
+    var r: Record = .{};
+    defer r.deinit();
+    // A routed request whose call the map read nothing of, such as a GET with a query.
+    try r.requestLine("c1", 1, 1, "/v1/messages?limit=10", "anthropic-messages", "api.anthropic.com");
+    try r.line("{\"kind\":\"model_call\",\"computer\":\"c1\",\"id\":2,\"request\":1,\"format\":\"anthropic-messages\",\"fact\":\"tokens.input=7\"}");
+    const got = try show(anthropic_format, r.text.items);
+    defer gpa.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "\"counted\":1,") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "{\"label\":\"In\",\"value\":7}") != null);
+}
+
 test "every spec that breaks a rule or a limit is refused with the rule's name" {
     const w = "\"widgets\":[{\"kind\":\"summary\",\"items\":[{\"label\":\"N\",\"value\":{\"op\":\"count\"}}]}]";
     const Case = struct { []const u8, spec.Error };
