@@ -669,6 +669,9 @@ fn readJson(h: RavineClient, out: ?*RavineBuf, c: *const api.ReadCall) RavineSta
         inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |tag| replyOut(o, r, tag),
         inline .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => |tag| replyOut(o, r, tag),
         inline .extensions_list, .extensions_inspect, .extensions_import => |tag| replyOut(o, r, tag),
+        // The panels' JSON text comes in parts, which `readText` puts together: one part alone
+        // answers no read of one reply.
+        .panels_list, .panels_show => failCode(.protocol_violation, "protocol_violation"),
     };
 }
 
@@ -1464,6 +1467,56 @@ fn exportReceipt(h: RavineClient, target: api.ReceiptGet, format: i32, include_r
             .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return failCode(.protocol_violation, "protocol_violation"),
             .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get => return failCode(.protocol_violation, "protocol_violation"),
             .extensions_list, .extensions_inspect, .extensions_import => return failCode(.protocol_violation, "protocol_violation"),
+            .panels_list, .panels_show => return failCode(.protocol_violation, "protocol_violation"),
+        },
+    }
+}
+
+// panels ---------------------------------------------------------------------------------------
+
+/// The panels of every extension the engine knows, as the JSON text the engine writes
+/// (`loop/panels_read.zig`): `where` 0 for every screen, else a `RavinePanelWhere`.
+pub export fn ravine_panels_list(h: RavineClient, where: i32, out_json: ?*RavineBuf) RavineStatus {
+    const o = out_json orelse return invalidArg("out_json is NULL");
+    o.* = empty_buf;
+    const w: ?api.PanelWhere = if (where == 0) null else std.enums.fromInt(api.PanelWhere, where) orelse return refused(.invalid_input);
+    return readText(h, o, &.{ .panels = .{ .list = .{ .where = w } } });
+}
+
+/// What panel `panel` of extension `extension` shows of the record of `computer`, as the JSON
+/// text the engine's evaluator writes (`panels.eval`), byte for byte.
+pub export fn ravine_panels_show(h: RavineClient, computer: u64, extension: RavineStr, panel: RavineStr, out_json: ?*RavineBuf) RavineStatus {
+    const o = out_json orelse return invalidArg("out_json is NULL");
+    o.* = empty_buf;
+    const ext = api.ExtensionId.init(strOf(extension) orelse return invalidArg("extension")) catch |err| switch (err) {
+        error.TooLong => return refused(.unknown_panel),
+    };
+    const id = api.PanelId.init(strOf(panel) orelse return invalidArg("panel")) catch |err| switch (err) {
+        error.TooLong => return refused(.unknown_panel),
+    };
+    return readText(h, o, &.{ .panels = .{ .show = .{ .computer = idOf(api.ComputerId, computer), .extension = ext, .panel = id } } });
+}
+
+/// A read answered with text in several replies, handed out as the engine wrote it.
+fn readText(h: RavineClient, out: ?*RavineBuf, c: *const api.ReadCall) RavineStatus {
+    const o = out orelse return invalidArg("out_json is NULL");
+    o.* = empty_buf;
+    var st: RavineStatus = undefined;
+    const e = acquire(h, &st) orelse return st;
+    defer release(e);
+    lockCall(e) catch |err| return fromError(err);
+    defer e.call_mutex.unlock();
+    const got = e.client.read(c) catch |err| return fromError(err);
+    defer got.deinit(g.gpa);
+    switch (got) {
+        .bytes => |text| return handOutText(o, text),
+        .reply => |r| switch (api.tagOf(api.ReadReply, r)) {
+            .refused => return refused(api.caseOf(api.ReadReply, "refused", r).*),
+            // Text comes in parts: any other reply answers no such read.
+            .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => return failCode(.protocol_violation, "protocol_violation"),
+            .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return failCode(.protocol_violation, "protocol_violation"),
+            .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => return failCode(.protocol_violation, "protocol_violation"),
+            .panels_list, .panels_show, .extensions_list, .extensions_inspect, .extensions_import => return failCode(.protocol_violation, "protocol_violation"),
         },
     }
 }
@@ -1490,7 +1543,7 @@ fn extensionText(h: RavineClient, out: ?*RavineBuf, c: *const api.ReadCall) Ravi
             .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => return failCode(.protocol_violation, "protocol_violation"),
             .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return failCode(.protocol_violation, "protocol_violation"),
             .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => return failCode(.protocol_violation, "protocol_violation"),
-            .extensions_list, .extensions_inspect, .extensions_import => return failCode(.protocol_violation, "protocol_violation"),
+            .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => return failCode(.protocol_violation, "protocol_violation"),
         },
     }
 }
@@ -1552,7 +1605,7 @@ pub export fn ravine_extensions_import(h: RavineClient, manifest_json: RavineStr
         .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => return failCode(.protocol_violation, "protocol_violation"),
         .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => return failCode(.protocol_violation, "protocol_violation"),
         .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => return failCode(.protocol_violation, "protocol_violation"),
-        .extensions_list, .extensions_inspect => return failCode(.protocol_violation, "protocol_violation"),
+        .extensions_list, .extensions_inspect, .panels_list, .panels_show => return failCode(.protocol_violation, "protocol_violation"),
     }
 }
 

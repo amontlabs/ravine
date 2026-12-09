@@ -196,6 +196,7 @@ pub const Coverage = struct {
                                 .computer_running, .invalid_host, .duplicate_secret_name, .empty_hosts, .unknown_secret => {},
                                 .unknown_checkpoint, .unknown_link, .port_busy, .expired, .unknown_port, .not_supported_in_mvp => {},
                                 .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .driver_failed => {},
+                                .unknown_panel, .panel_refused => {},
                             }
                             break :blk .refused;
                         },

@@ -87,7 +87,7 @@ fn isStructOrUnion(comptime T: type) bool {
 /// Whether `T` has a definition of its own in the manifest's `$defs`, which every other schema
 /// that holds it names: a struct or a union of the protocol, but a text or a list.
 fn isNamed(comptime T: type) bool {
-    if (T == api.HistoryId or T == []const u8 or T == table.RecordLine or T == table.OpinionLine or T == table.ExtensionsLine) return false;
+    if (T == api.HistoryId or T == []const u8 or T == table.RecordLine or T == table.OpinionLine or T == table.ExtensionsLine or T == table.PanelLine) return false;
     return isStructOrUnion(T) and !isText(T) and !isList(T);
 }
 
@@ -348,7 +348,7 @@ fn writeDefs(jw: *Stringify) Error!void {
     }
     inline for (line_types) |T| {
         try jw.objectField("line." ++ comptime defName(T));
-        if (T == table.RecordLine) try writeRecordLineSchema(jw) else if (T == table.OpinionLine) try writeOpinionLineSchema(jw) else if (T == table.ExtensionsLine) try writeExtensionsLineSchema(jw) else try writeTypeSchema(jw, T, true);
+        if (T == table.RecordLine) try writeRecordLineSchema(jw) else if (T == table.OpinionLine) try writeOpinionLineSchema(jw) else if (T == table.ExtensionsLine) try writeExtensionsLineSchema(jw) else if (T == table.PanelLine) try writePanelLineSchema(jw) else try writeTypeSchema(jw, T, true);
     }
     try jw.endObject();
 }
@@ -466,6 +466,170 @@ fn writeOpinionLineSchema(jw: *Stringify) Error!void {
     try jw.endArray();
     try jw.objectField("additionalProperties");
     try jw.write(true);
+    try jw.endObject();
+}
+
+fn typeOnly(jw: *Stringify, comptime t: []const u8) Error!void {
+    try jw.beginObject();
+    try jw.objectField("type");
+    try jw.write(t);
+    try jw.endObject();
+}
+
+fn nonNegative(jw: *Stringify) Error!void {
+    try jw.beginObject();
+    try jw.objectField("type");
+    try jw.write("integer");
+    try jw.objectField("minimum");
+    try jw.write(0);
+    try jw.endObject();
+}
+
+/// The columns of a table or a list: each a label, and an id when the spec gives one.
+fn writePanelColumnsSchema(jw: *Stringify) Error!void {
+    try jw.beginObject();
+    try jw.objectField("type");
+    try jw.write("array");
+    try jw.objectField("items");
+    try jw.beginObject();
+    try jw.objectField("type");
+    try jw.write("object");
+    try jw.objectField("properties");
+    try jw.beginObject();
+    try jw.objectField("id");
+    try typeOnly(jw, "string");
+    try jw.objectField("label");
+    try typeOnly(jw, "string");
+    try jw.endObject();
+    try jw.objectField("required");
+    try jw.beginArray();
+    try jw.write("label");
+    try jw.endArray();
+    try jw.objectField("additionalProperties");
+    try jw.write(false);
+    try jw.endObject();
+    try jw.endObject();
+}
+
+/// A widget of one `kind`: its own fields, each of any value where the record gives it.
+fn writePanelWidgetSchema(jw: *Stringify, comptime kind: []const u8, comptime fields: []const [2][]const u8) Error!void {
+    try jw.beginObject();
+    try jw.objectField("type");
+    try jw.write("object");
+    try jw.objectField("properties");
+    try jw.beginObject();
+    try jw.objectField("kind");
+    try jw.beginObject();
+    try jw.objectField("const");
+    try jw.write(kind);
+    try jw.endObject();
+    try jw.objectField("id");
+    try typeOnly(jw, "string");
+    inline for (fields) |f| {
+        try jw.objectField(f[0]);
+        if (comptime std.mem.eql(u8, f[1], "columns")) {
+            try writePanelColumnsSchema(jw);
+        } else if (comptime std.mem.eql(u8, f[1], "count")) {
+            try nonNegative(jw);
+        } else if (comptime std.mem.eql(u8, f[1], "rows")) {
+            // Each row holds a value for each column: a number, a string, a boolean or null.
+            try jw.beginObject();
+            try jw.objectField("type");
+            try jw.write("array");
+            try jw.objectField("items");
+            try typeOnly(jw, "array");
+            try jw.endObject();
+        } else if (comptime std.mem.eql(u8, f[1], "items")) {
+            try jw.beginObject();
+            try jw.objectField("type");
+            try jw.write("array");
+            try jw.objectField("items");
+            try jw.beginObject();
+            try jw.objectField("type");
+            try jw.write("object");
+            try jw.objectField("properties");
+            try jw.beginObject();
+            try jw.objectField("id");
+            try typeOnly(jw, "string");
+            try jw.objectField("label");
+            try typeOnly(jw, "string");
+            try jw.objectField("value");
+            try jw.beginObject();
+            try jw.endObject();
+            try jw.objectField("unpriced");
+            try nonNegative(jw);
+            try jw.endObject();
+            try jw.objectField("required");
+            try jw.beginArray();
+            try jw.write("label");
+            try jw.write("value");
+            try jw.endArray();
+            try jw.objectField("additionalProperties");
+            try jw.write(false);
+            try jw.endObject();
+            try jw.endObject();
+        } else try typeOnly(jw, f[1]);
+    }
+    try jw.endObject();
+    try jw.objectField("required");
+    try jw.beginArray();
+    try jw.write("kind");
+    inline for (fields) |f| try jw.write(f[0]);
+    try jw.endArray();
+    try jw.objectField("additionalProperties");
+    try jw.write(false);
+    try jw.endObject();
+}
+
+/// The schema of a line of `panels show`: the engine's JSON of the panel, after `v`.
+fn writePanelLineSchema(jw: *Stringify) Error!void {
+    try jw.beginObject();
+    try jw.objectField("type");
+    try jw.write("object");
+    try jw.objectField("description");
+    try jw.write("A panel over a computer's record, as the engine folded it: what it read, skipped and counted, and its widgets, each a summary, a table or a list.");
+    try jw.objectField("properties");
+    try jw.beginObject();
+    try writeVersion(jw, json.form_version);
+    try jw.objectField("id");
+    try typeOnly(jw, "string");
+    try jw.objectField("title");
+    try typeOnly(jw, "string");
+    try jw.objectField("where");
+    try writeTypeSchema(jw, api.PanelWhere, false);
+    try jw.objectField("rows");
+    try jw.beginObject();
+    try jw.objectField("enum");
+    try jw.beginArray();
+    try jw.write("calls");
+    try jw.write("lines");
+    try jw.endArray();
+    try jw.endObject();
+    inline for (.{ "read", "skipped", "counted", "calls_split" }) |name| {
+        try jw.objectField(name);
+        try nonNegative(jw);
+    }
+    try jw.objectField("widgets");
+    try jw.beginObject();
+    try jw.objectField("type");
+    try jw.write("array");
+    try jw.objectField("items");
+    try jw.beginObject();
+    try jw.objectField("oneOf");
+    try jw.beginArray();
+    try writePanelWidgetSchema(jw, "summary", &.{.{ "items", "items" }});
+    try writePanelWidgetSchema(jw, "table", &.{ .{ "columns", "columns" }, .{ "rows", "rows" }, .{ "groups", "count" }, .{ "truncated", "boolean" } });
+    try writePanelWidgetSchema(jw, "list", &.{ .{ "columns", "columns" }, .{ "rows", "rows" }, .{ "seen", "count" }, .{ "truncated", "boolean" } });
+    try jw.endArray();
+    try jw.endObject();
+    try jw.endObject();
+    try jw.endObject();
+    try jw.objectField("required");
+    try jw.beginArray();
+    inline for (.{ "v", "id", "title", "where", "rows", "read", "skipped", "counted", "calls_split", "widgets" }) |name| try jw.write(name);
+    try jw.endArray();
+    try jw.objectField("additionalProperties");
+    try jw.write(false);
     try jw.endObject();
 }
 

@@ -294,7 +294,7 @@ pub const ReadClient = struct {
                 .import => true,
                 .list, .inspect => false,
             },
-            .engine, .computers, .network, .secrets, .checkpoints, .links, .ports, .record => false,
+            .engine, .computers, .network, .secrets, .checkpoints, .links, .ports, .record, .panels => false,
         };
         var sent = false;
         var attempt: u32 = 0;
@@ -710,6 +710,7 @@ fn snapshotOn(gpa: std.mem.Allocator, got: Answer) Error!Result(*Projection) {
             .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => error.ProtocolViolation,
             .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
             .extensions_list, .extensions_inspect, .extensions_import => error.ProtocolViolation,
+            .panels_list, .panels_show => error.ProtocolViolation,
         },
         .bytes => |bytes| {
             const out = try gpa.create(Projection);
@@ -809,8 +810,8 @@ noinline fn refusedLocally(body: []const u8, session: u64, number: u64, check: *
 /// The most bytes an answer in several messages may hold.
 const answer_size_max: usize = 64 << 20;
 
-/// The part of an answer's text a reply carries, when it carries one: an export's, or an
-/// extension's.
+/// The part of an answer in several replies a reply carries, when it carries one: of an
+/// export's text, or of the JSON text of an extensions or a panels read.
 fn exportPart(reply: *const api.ReadReply) ?*const api.Chunk {
     return switch (api.tagOf(api.ReadReply, reply)) {
         .receipts_export => {
@@ -823,6 +824,8 @@ fn exportPart(reply: *const api.ReadReply) ?*const api.Chunk {
         .extensions_list => api.constCaseOf(api.ReadReply, "extensions_list", reply),
         .extensions_inspect => api.constCaseOf(api.ReadReply, "extensions_inspect", reply),
         .extensions_import => null,
+        .panels_list => api.constCaseOf(api.ReadReply, "panels_list", reply),
+        .panels_show => api.constCaseOf(api.ReadReply, "panels_show", reply),
         .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => null,
         .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list => null,
         .record_query, .record_head, .record_verify, .record_opinions, .receipts_list, .receipts_get, .refused => null,
@@ -857,7 +860,7 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, c: *const
                         .read => api.caseOf(api.ReplyBody, "read", r),
                         .call, .stop_engine => return error.ProtocolViolation,
                     };
-                    // An export's text comes in parts, each a reply.
+                    // An export's text and a panels read's come in parts, each a reply.
                     if (exportPart(rr)) |chunk| {
                         if (chunk.index != index) return error.ProtocolViolation;
                         if (index == 0) expected = chunk.count;
@@ -949,7 +952,7 @@ pub fn PageOf(comptime tag: std.meta.Tag(api.ReadReply)) type {
         .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list => {},
         .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => {},
         .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => {},
-        .extensions_list, .extensions_inspect, .extensions_import => {},
+        .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => {},
     }
     return @FieldType(api.ReadReply, @tagName(tag));
 }
@@ -969,6 +972,7 @@ pub fn replyAs(comptime tag: std.meta.Tag(api.ReadReply), r: *api.ReadReply) Rep
         inline .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
         inline .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
         inline .extensions_list, .extensions_inspect, .extensions_import => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
+        inline .panels_list, .panels_show => |got| if (comptime got == tag) .{ .answer = api.caseOf(api.ReadReply, @tagName(tag), r) } else .other,
     };
 }
 
@@ -999,6 +1003,7 @@ fn cursorOf(comptime tag: std.meta.Tag(api.ReadReply), c: *api.ReadCall) *?NextO
         .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .ports_list => @compileError("not a read answered a page at a time: " ++ @tagName(tag)),
         .record_query, .record_head, .record_verify, .record_opinions, .receipts_get, .receipts_export, .refused => @compileError("not a read answered a page at a time: " ++ @tagName(tag)),
         .extensions_list, .extensions_inspect, .extensions_import => @compileError("not a read answered a page at a time: " ++ @tagName(tag)),
+        .panels_list, .panels_show => @compileError("not a read answered a page at a time: " ++ @tagName(tag)),
     };
 }
 
@@ -2044,7 +2049,7 @@ const RebuiltEngine = struct {
                 } }),
                 .snapshot => self.sendWhole(fd, historyId(h)),
             },
-            .computers, .network, .secrets, .checkpoints, .links, .ports, .record, .receipts => self.sendRead(fd, .{ .refused = .not_supported_in_mvp }),
+            .computers, .network, .secrets, .checkpoints, .links, .ports, .record, .receipts, .panels => self.sendRead(fd, .{ .refused = .not_supported_in_mvp }),
         };
     }
 
@@ -2124,6 +2129,7 @@ fn statusHistory(c: anytype) Error!api.HistoryId {
         .refused, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks, .secrets_list => error.ProtocolViolation,
         .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => error.ProtocolViolation,
         .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
+        .panels_list, .panels_show => error.ProtocolViolation,
     };
 }
 

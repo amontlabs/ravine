@@ -65,6 +65,9 @@ pub fn answeredBy(call: *const api.ReadCall) Answerer {
         .extensions => |*e| switch (e.*) {
             .list, .inspect, .import => .server_only,
         },
+        .panels => |*p| switch (p.*) {
+            .list, .show => .server_only,
+        },
     };
 }
 
@@ -252,6 +255,9 @@ pub fn answer(comptime Root: type, root: *const Root, call: *const api.ReadCall,
         },
         .extensions => |e| switch (e) {
             .list, .inspect, .import => out.* = .outside_the_core,
+        },
+        .panels => |p| switch (p) {
+            .list, .show => out.* = .outside_the_core,
         },
     }
 }

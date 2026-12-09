@@ -537,7 +537,7 @@ fn arbitraryText(comptime T: type, r: std.Random) T {
         .tool_kind => text(T, tool_pool[r.uintLessThan(usize, tool_pool.len)]),
         // The extensions the simulated engine holds (`world.sim_extensions`).
         .extension_id => numbered(T, "ext-", r.uintLessThan(u32, 3)),
-        .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk => text(T, "x"),
+        .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk, .panel_id => text(T, "x"),
         .manifest, .manifest_reason, .manifest_field => text(T, "x"),
     };
 }
@@ -635,6 +635,9 @@ fn field(comptime Parent: type, comptime name: []const u8, comptime F: type, r: 
     if (F == u32 and comptime std.mem.eql(u8, name, "line")) return 1 + r.uintLessThan(u32, 4);
     // Mostly the kind of port the engine opens.
     if (F == api.PortKind) return mostlyFirst(F, r, 70);
+    // A rule on the HTTP requests it matches: the simulator's model of validation holds no rule
+    // on the tools a provider runs, which names no method and no path.
+    if (F == api.ToolMatch) return .none;
     if (F == ?u16 and comptime std.mem.eql(u8, name, "callback_port")) {
         return if (r.uintLessThan(u8, 10) < 6) port_pool[r.uintLessThan(usize, port_pool.len)] else null;
     }

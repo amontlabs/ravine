@@ -97,6 +97,7 @@ pub fn exitOfCode(code: api.ErrorCode) Exit {
         .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged, .log_damaged, .driver_failed => .refused,
         .changed_since_shown, .unknown_extension, .shipped_with_ravine, .extension_enabled, .manifest_refused, .already_imported => .refused,
         .extension_installed, .extension_not_installed, .rule_id_taken => .refused,
+        .unknown_panel, .panel_refused => .refused,
     };
 }
 
@@ -159,6 +160,8 @@ pub fn aboutCode(code: api.ErrorCode) []const u8 {
         .extension_installed => "The extension is already installed on this computer: enable it instead.",
         .extension_not_installed => "The extension is not installed on this computer.",
         .rule_id_taken => "A rule the extension brings has the id of a rule the computer already has.",
+        .unknown_panel => "No panel has this id in this extension, or no extension has this id.",
+        .panel_refused => "The panel's spec breaks a rule of panels, or names a file the engine does not hold.",
     };
 }
 

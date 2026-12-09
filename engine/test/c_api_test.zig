@@ -39,6 +39,8 @@ const api = engine.api;
 const sys = io.sys;
 const testing = std.testing;
 const gpa = testing.allocator;
+/// The form's version, `"v"`, as JSON writes it.
+const form_v = std.fmt.comptimePrint("{d}", .{io.json.form_version});
 
 fn str(s: []const u8) ravine.RavineStr {
     return .{ .ptr = s.ptr, .len = s.len };
@@ -135,6 +137,11 @@ test "W4A: every word and bit the header names has the protocol's number" {
     inline for (@typeInfo(api.RecordIs).@"enum".field_names) |name| {
         try testing.expectEqual(@as(i64, @backingInt(@field(api.RecordIs, name))), @as(i64, @field(h, "RAVINE_RECORD_" ++ upper(name))));
     }
+    inline for (@typeInfo(api.PanelWhere).@"enum".field_names) |name| {
+        try testing.expectEqual(@as(i64, @backingInt(@field(api.PanelWhere, name))), @as(i64, @field(h, "RAVINE_PANEL_" ++ upper(name))));
+    }
+    // Every screen is not one of them.
+    inline for (@typeInfo(api.PanelWhere).@"enum".field_names) |name| try testing.expect(@backingInt(@field(api.PanelWhere, name)) != h.RAVINE_PANEL_ALL);
     inline for (@typeInfo(api.RecordKind).@"enum".field_names) |name| {
         try testing.expectEqual(@as(u64, 1) << @backingInt(@field(api.RecordKind, name)), @as(u64, @field(h, "RAVINE_RECORD_KIND_" ++ upper(name))));
     }
@@ -1069,6 +1076,92 @@ test "a receipt exports from the C interface as the engine renders it" {
     }
     try expectNothingStaged(out_dir.path());
     try expectCode(@backingInt(api.ErrorCode.unknown_receipt), ravine.ravine_receipts_export(a, 99, h.RAVINE_EXPORT_MARKDOWN, false, false, no_str, &out));
+    stopped = true;
+    try r.stop(gpa);
+}
+
+test "a panel shows a computer's record from the C interface as the engine folds it, the bytes the client reads" {
+    try begin();
+    defer endChecked();
+    var tmp = try support.TmpDir.make("c-panels");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    // A computer, then the boundary's lines of its model calls, written while the engine is away.
+    const history = blk: {
+        const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+        var stopped = false;
+        errdefer if (!stopped) r.stop(gpa) catch {};
+        var a: ravine.RavineClient = 0;
+        try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+        var acc: ravine.RavineAccepted = undefined;
+        try expectOk(ravine.ravine_computers_setup(a, str("main"), h.RAVINE_NETWORK_LIMITED, &acc));
+        try testing.expectEqual(@as(u64, 1), acc.computer);
+        try support.waitIdle(tmp.path());
+        try expectOk(ravine.ravine_client_close(a));
+        const history: u128 = @backingInt(r.engine.state().history);
+        stopped = true;
+        try r.stop(gpa);
+        break :blk history;
+    };
+    try support.writeModelCalls(gpa, tmp.path(), history, 1);
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+    var a: ravine.RavineClient = 0;
+    try expectOk(ravine.ravine_client_open(str(tmp.path()), &a));
+    defer _ = ravine.ravine_client_close(a);
+    var out: ravine.RavineBuf = .{ .ptr = null, .len = 0 };
+    defer _ = ravine.ravine_buf_free(&out);
+
+    try expectOk(ravine.ravine_panels_show(a, 1, str("anthropic"), str("anthropic-traffic"), &out));
+    const shown = try gpa.dupe(u8, bufText(&out));
+    defer gpa.free(shown);
+    try expectOk(ravine.ravine_buf_free(&out));
+    try testing.expect(std.mem.startsWith(u8, shown, "{\"id\":\"anthropic-traffic\",\"title\":\"Anthropic calls\",\"where\":\"traffic\",\"rows\":\"calls\","));
+    try testing.expect(std.mem.indexOf(u8, shown, "\"skipped\":0,\"counted\":2,\"calls_split\":0,") != null);
+    try testing.expect(std.mem.indexOf(u8, shown, "{\"id\":\"output\",\"label\":\"Output tokens\",\"value\":360}") != null);
+    try testing.expect(std.mem.indexOf(u8, shown, support.model_calls_models_rows) != null);
+    // The client the command links reads the same bytes, and the panel named by its file too.
+    {
+        const rc = try client_mod.ReadClient.open(gpa, tmp.path(), .{});
+        defer rc.close();
+        const got = try rc.read(&.{ .panels = .{ .show = .{ .computer = @fromBackingInt(1), .extension = try api.ExtensionId.init("anthropic"), .panel = try api.PanelId.init("anthropic-traffic") } } });
+        defer got.deinit(gpa);
+        switch (got) {
+            .bytes => |b| try testing.expectEqualStrings(shown, b),
+            .reply => return error.TestUnexpectedResult,
+        }
+    }
+    try expectOk(ravine.ravine_panels_show(a, 1, str("anthropic"), str("traffic.json"), &out));
+    try testing.expectEqualStrings(shown, bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+
+    // The list: every panel, those of one screen, none of a screen with none.
+    try expectOk(ravine.ravine_panels_list(a, h.RAVINE_PANEL_ALL, &out));
+    const all = try gpa.dupe(u8, bufText(&out));
+    defer gpa.free(all);
+    try expectOk(ravine.ravine_buf_free(&out));
+    try testing.expect(std.mem.startsWith(u8, all, "{\"panels\":[{\"extension\":\"anthropic\",\"panel\":\"anthropic-traffic\",\"title\":\"Anthropic calls\",\"where\":\"traffic\",\"refused\":null},"));
+    try expectOk(ravine.ravine_panels_list(a, h.RAVINE_PANEL_TRAFFIC, &out));
+    try testing.expectEqualStrings(all, bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+    try expectOk(ravine.ravine_panels_list(a, h.RAVINE_PANEL_OVERVIEW, &out));
+    try testing.expectEqualStrings("{\"panels\":[]}", bufText(&out));
+    try expectOk(ravine.ravine_buf_free(&out));
+
+    // Refusals, each with nothing handed out.
+    try expectCode(@backingInt(api.ErrorCode.unknown_computer), ravine.ravine_panels_show(a, 99, str("anthropic"), str("anthropic-traffic"), &out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_panel), ravine.ravine_panels_show(a, 1, str("nobody"), str("anthropic-traffic"), &out));
+    try expectCode(@backingInt(api.ErrorCode.unknown_panel), ravine.ravine_panels_show(a, 1, str("anthropic"), str("nothing"), &out));
+    const long: [api.PanelId.capacity + 1]u8 = @splat('p');
+    try expectCode(@backingInt(api.ErrorCode.unknown_panel), ravine.ravine_panels_show(a, 1, str("anthropic"), str(&long), &out));
+    try expectCode(@backingInt(api.ErrorCode.invalid_input), ravine.ravine_panels_list(a, 9, &out));
+    try testing.expect(out.ptr == null);
+    try expectCode(@backingInt(ravine.Code.invalid_argument), ravine.ravine_panels_list(a, 0, null));
+    try expectCode(@backingInt(ravine.Code.invalid_argument), ravine.ravine_panels_show(a, 1, str("anthropic"), str("anthropic-traffic"), null));
+    try expectCode(@backingInt(ravine.Code.invalid_argument), ravine.ravine_panels_show(a, 1, .{ .ptr = null, .len = 3 }, str("anthropic-traffic"), &out));
+    try expectCode(@backingInt(ravine.Code.invalid_handle), ravine.ravine_panels_list(a + 100, 0, &out));
+
     stopped = true;
     try r.stop(gpa);
 }
@@ -2169,7 +2262,7 @@ const exported = [_][]const u8{
     "ravine_network_remove_rule", "ravine_network_ask_unlisted",    "ravine_network_list_rules",      "ravine_network_list_asks",
     "ravine_network_answer_ask",  "ravine_network_dismiss_ask",     "ravine_network_add_tool_rule",   "ravine_extensions_list",
     "ravine_extensions_inspect",  "ravine_extensions_import",       "ravine_extensions_install",      "ravine_extensions_enable",
-    "ravine_extensions_disable",  "ravine_extensions_remove",
+    "ravine_extensions_disable",  "ravine_extensions_remove",       "ravine_panels_list",             "ravine_panels_show",
 };
 
 fn isExported(comptime name: []const u8) bool {
@@ -2194,7 +2287,7 @@ test "the library exports the functions the header declares, and no other" {
             if (std.mem.startsWith(u8, name, "ravine_") and !isExported(name)) @compileError("the header declares a function the library does not export: " ++ name);
         }
     }
-    try testing.expectEqual(@as(usize, 66), exported.len);
+    try testing.expectEqual(@as(usize, 68), exported.len);
 }
 
 /// Whether the library's type `Z` and the header's type `C` are the same to C: integers of one
@@ -2446,7 +2539,7 @@ fn everyFunction() !void {
     {
         const status = try takeText(lib("ravine_engine_status")(a, &out), &out);
         defer gpa.free(status);
-        try expectHolds(status, "\"v\":6,\"version\":6,");
+        try expectHolds(status, "\"v\":" ++ form_v ++ ",\"version\":" ++ form_v ++ ",");
         try expectHolds(status, "\"computers_count\":0");
         // App-managed-only stop is refused on this unmanaged engine, proving the call works
         // on both the main stack and a 512 KiB app thread stack without stopping the test engine.
@@ -2594,7 +2687,7 @@ fn everyFunction() !void {
     {
         const list = try takeText(lib("ravine_secrets_list")(a, &out), &out);
         defer gpa.free(list);
-        try testing.expectEqualStrings("{\"v\":6,\"rows\":[]}", list);
+        try testing.expectEqualStrings("{\"v\":" ++ form_v ++ ",\"rows\":[]}", list);
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_secret), lib("ravine_secrets_delete")(a, secret, &acc));
 
@@ -2692,7 +2785,7 @@ fn everyFunction() !void {
         try expectHolds(of_main, "\"guest_port\":50946,\"host_port\":50946,\"kind\":\"oneshot_callback\",\"state\":\"open\"");
         const of_fork = try takeText(lib("ravine_ports_list")(a, fork, &out), &out);
         defer gpa.free(of_fork);
-        try testing.expectEqualStrings("{\"v\":6,\"rows\":[]}", of_fork);
+        try testing.expectEqualStrings("{\"v\":" ++ form_v ++ ",\"rows\":[]}", of_fork);
         const of_all = try takeText(lib("ravine_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
         try testing.expectEqualStrings(of_main, of_all);
@@ -2703,7 +2796,7 @@ fn everyFunction() !void {
     {
         const of_all = try takeText(lib("ravine_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
-        try testing.expectEqualStrings("{\"v\":6,\"rows\":[]}", of_all);
+        try testing.expectEqualStrings("{\"v\":" ++ form_v ++ ",\"rows\":[]}", of_all);
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("ravine_ports_close")(a, callback_port, &acc));
 
@@ -2993,6 +3086,16 @@ fn everyFunction() !void {
         const after = try takeText(lib("ravine_extensions_list")(a, &out), &out);
         defer gpa.free(after);
         try testing.expect(std.mem.indexOf(u8, after, "\"acme\"") == null);
+    }
+    // The panels the engine serves, and one over `main`'s record, which holds no model call.
+    {
+        const listed = try takeText(lib("ravine_panels_list")(a, h.RAVINE_PANEL_TRAFFIC, &out), &out);
+        defer gpa.free(listed);
+        try expectHolds(listed, "{\"extension\":\"anthropic\",\"panel\":\"anthropic-traffic\",");
+        const shown = try takeText(lib("ravine_panels_show")(a, main, str("anthropic"), str("anthropic-traffic"), &out), &out);
+        defer gpa.free(shown);
+        try expectHolds(shown, "\"skipped\":0,\"counted\":0,\"calls_split\":0,");
+        try expectCode(@backingInt(api.ErrorCode.unknown_panel), lib("ravine_panels_show")(a, main, str("anthropic"), str("nothing"), &out));
     }
 
     {

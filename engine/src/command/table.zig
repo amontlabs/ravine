@@ -71,6 +71,8 @@ pub const Action = enum {
     extensions_disable,
     extensions_enable,
     extensions_remove,
+    panels_list,
+    panels_show,
 };
 
 /// The kinds of id the engine hands out, which an argument can name.
@@ -187,6 +189,11 @@ pub const Shape = enum {
     follow,
     /// The export's own bytes; with `--json`, one line that holds them.
     export_text,
+    /// One line for each panel, as the engine lists them.
+    panel_list,
+    /// What a panel shows, as the engine folded it: its widgets as text; with `--json`, one line
+    /// that holds the engine's JSON as it wrote it.
+    panel,
 };
 
 pub const Spec = struct {
@@ -717,6 +724,27 @@ pub const specs = [_]Spec{
         .shape = .accepted,
         .refusals = &.{ .unknown_extension, .shipped_with_ravine, .extension_enabled, .write_failed },
     },
+    // panels
+    .{
+        .action = .panels_list,
+        .kind = "read",
+        .about = "Lists the panels of every extension the engine knows: its extension, its id, its title and the screen it is shown on. A panel whose spec is refused is listed by its name in the manifest, with the rule it breaks.",
+        .params = &.{flag("where", .{ .choice = words(api.PanelWhere) }, "Only the panels shown on this screen.")},
+        .shape = .panel_list,
+        .empty = "No panel.",
+    },
+    .{
+        .action = .panels_show,
+        .kind = "read",
+        .about = "Shows a panel of an extension over a computer's record, as the engine folds it: its summaries, tables and lists, the same the app shows.",
+        .params = &.{
+            computer,
+            textArg("extension", api.ExtensionId.capacity, .any, "The extension's id, such as anthropic."),
+            textArg("panel", api.PanelId.capacity, .any, "The panel's id, such as anthropic-traffic, or its name in the extension's manifest."),
+        },
+        .shape = .panel,
+        .refusals = &.{ .unknown_computer, .unknown_panel, .panel_refused, .not_allowed },
+    },
 };
 
 const extension_id = textArg("id", api.ExtensionId.capacity, .any, "The extension's id, such as anthropic.");
@@ -771,6 +799,7 @@ pub fn groupAbout(group: api.Group) []const u8 {
         .record => "A computer's record, or the engine's own: the facts Ravine saw and the reports programs inside told it, as JSON lines.",
         .receipts => "What happened in a computer between two checkpoints, across forks, and its export.",
         .extensions => "Extensions: import one, see what it grants, install it on a computer, disable and enable it there, and remove it.",
+        .panels => "What extensions show of a computer's record: summaries, tables and lists the engine folds from it.",
     };
 }
 
@@ -801,6 +830,8 @@ pub fn Line(comptime action: Action) type {
         .extensions_list, .extensions_inspect => ExtensionsLine,
         .extensions_import => api.ExtensionImported,
         .extensions_install, .extensions_disable, .extensions_enable, .extensions_remove => api.Accepted,
+        .panels_list => PanelRow,
+        .panels_show => PanelLine,
         .computers_setup, .computers_start, .computers_stop, .computers_pause, .computers_resume, .computers_drop => api.Accepted,
         .network_set_mode, .network_allow_host, .network_revoke_host, .network_read_host, .network_unread_host => api.Accepted,
         .network_add_rule, .network_remove_rule, .network_ask_unlisted, .network_answer_ask, .network_dismiss_ask => api.Accepted,
@@ -833,6 +864,31 @@ pub const ExtensionsLine = struct {
 pub const ExportLine = union(enum) {
     text: []const u8,
     written: api.Path,
+};
+
+/// A line of `panels list`: a panel, and the screen it is shown on, or why its spec is refused.
+pub const PanelRow = struct {
+    extension: []const u8,
+    /// The id its spec gives; for a panel whose spec is refused, its name in the manifest.
+    panel: []const u8,
+    title: ?[]const u8,
+    /// The screen it is shown on; none for a panel whose spec is refused.
+    where: ?api.PanelWhere,
+    /// The rule of the spec it breaks, or `MissingFile`; none for a panel the engine shows.
+    refused: ?[]const u8,
+};
+
+/// A line of `panels show --json`: what the engine wrote of the panel, its fields as it wrote
+/// them after `v`. `widgets` follows them, each a summary, a table or a list.
+pub const PanelLine = struct {
+    id: []const u8,
+    title: []const u8,
+    where: api.PanelWhere,
+    rows: []const u8,
+    read: u64,
+    skipped: u64,
+    counted: u64,
+    calls_split: u64,
 };
 
 /// A line of the record, as the recorder writes it. The fields after `kind` depend on the kind.

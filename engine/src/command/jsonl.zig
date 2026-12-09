@@ -58,6 +58,7 @@ fn isPlainStruct(comptime T: type) bool {
 
 /// Writes `v` as `json.write` does, with each time's text beside it.
 fn writeValue(jw: *json.Stringify, comptime T: type, v: *const T) Error!void {
+    if (T == []const u8) return writeString(jw, v.*);
     if (comptime text_mod.isList(T)) {
         try jw.beginArray();
         for (v.constSlice()) |*item| try writeValue(jw, T.Item, item);
@@ -174,6 +175,18 @@ pub fn exportText(w: *Writer, text: []const u8) Error!void {
 
 pub fn exportWritten(w: *Writer, path: []const u8) Error!void {
     try caseLine(w, "written", writeString, path);
+}
+
+/// The line of `panels show --json`: the engine's JSON of the panel, the form's `"v"` first and
+/// its own fields after, as the engine wrote them but for what must not reach a terminal, which
+/// is escaped in their strings: the JSON means the same.
+pub fn panelLine(w: *Writer, panel_json: []const u8) Error!void {
+    std.debug.assert(panel_json.len >= 2);
+    std.debug.assert(panel_json[0] == '{');
+    try w.print("{{\"v\":{d}", .{json.form_version});
+    if (panel_json[1] != '}') try w.writeAll(",");
+    try io.printable.writeSafeJson(w, panel_json[1..]);
+    try w.writeAll("\n");
 }
 
 /// The line an error prints on standard error: `table.ErrorLine`.

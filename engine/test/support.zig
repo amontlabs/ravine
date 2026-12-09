@@ -7,6 +7,7 @@ const io = @import("io");
 const loop = @import("loop");
 const drivers = @import("drivers");
 const client_mod = @import("client");
+const recorder = @import("recorder");
 
 const api = engine.api;
 const core = engine.core;
@@ -194,6 +195,65 @@ pub fn waitIdle(data: []const u8) !void {
         if (tries > 1000) return error.Timeout;
         sys.sleepMs(5);
     }
+}
+
+/// The lines the boundary writes of model calls, as `managed_record.zig` maps them: the line of
+/// each request, which names the reading map that read it, then each fact the map read of it,
+/// as `facts.asText` writes it. Two calls to Anthropic on one connection, the first turning on
+/// web search and the second web fetch, and one call to OpenAI's Responses on another.
+pub const model_calls = [_]struct { kind: []const u8, fields: []const u8 }{
+    .{ .kind = "request", .fields = "method=\"POST\";path=\"/v1/messages\";format=\"anthropic-messages\";id=1;request=1;host=\"api.anthropic.com\"" },
+    .{ .kind = "model_call", .fields = "id=1;request=1;side=\"request\";fact=\"model_asked=claude-fable-5-2\"" },
+    .{ .kind = "model_call", .fields = "id=1;request=1;side=\"request\";fact=\"tool_declared index=0 runs=provider kind=web_search_20250305 name=web_search\"" },
+    .{ .kind = "model_call", .fields = "id=1;request=1;side=\"reply\";fact=\"model_answered=claude-fable-5-2-20261101\"" },
+    .{ .kind = "model_call", .fields = "id=1;request=1;side=\"reply\";fact=\"tokens.input=1200\"" },
+    .{ .kind = "model_call", .fields = "id=1;request=1;side=\"reply\";fact=\"tokens.cache_read=800\"" },
+    .{ .kind = "model_call", .fields = "id=1;request=1;side=\"reply\";fact=\"tokens.output=340\"" },
+    .{ .kind = "tool_call", .fields = "id=1;request=1;side=\"reply\";fact=\"tool_call index=0 runs=provider kind=server_tool_use id=srvtoolu_01 name=web_search\"" },
+    .{ .kind = "model_call", .fields = "id=1;request=1;side=\"reply\";fact=\"stop=end_turn\"" },
+    .{ .kind = "request", .fields = "method=\"POST\";path=\"/v1/messages\";format=\"anthropic-messages\";id=1;request=2;host=\"api.anthropic.com\"" },
+    .{ .kind = "model_call", .fields = "id=1;request=2;side=\"request\";fact=\"tool_declared index=0 runs=provider kind=web_fetch_20250910 name=web_fetch\"" },
+    .{ .kind = "model_call", .fields = "id=1;request=2;side=\"reply\";fact=\"model_answered=claude-sonnet-5-5\"" },
+    .{ .kind = "model_call", .fields = "id=1;request=2;side=\"reply\";fact=\"tokens.input=100\"" },
+    .{ .kind = "model_call", .fields = "id=1;request=2;side=\"reply\";fact=\"tokens.output=20\"" },
+    .{ .kind = "tool_call", .fields = "id=1;request=2;side=\"reply\";fact=\"tool_call index=0 runs=program kind=tool_use id=toolu_01 name=read_file\"" },
+    .{ .kind = "model_call", .fields = "id=1;request=2;side=\"reply\";fact=\"stop=tool_use\"" },
+    .{ .kind = "request", .fields = "method=\"POST\";path=\"/v1/responses\";format=\"openai-responses\";id=2;request=1;host=\"api.openai.com\"" },
+    .{ .kind = "model_call", .fields = "id=2;request=1;side=\"reply\";fact=\"model_answered=gpt-6\"" },
+    .{ .kind = "model_call", .fields = "id=2;request=1;side=\"reply\";fact=\"tokens.output=999\"" },
+};
+
+/// What the shipped Anthropic panel (`extensions/anthropic/traffic.json`) shows of
+/// `model_calls`: its table of models, as the engine writes it.
+pub const model_calls_models_rows = "\"rows\":[[\"claude-fable-5-2-20261101\",1,1200,800,340,1],[\"claude-sonnet-5-5\",1,100,0,20,0]]";
+
+/// Fields of a line, `name=value;...`, each value written as it is: JSON.
+const RawFields = struct {
+    text: []const u8,
+
+    pub fn writeFields(f: RawFields, jw: *io.json.Stringify) io.json.Error!void {
+        var it = std.mem.splitScalar(u8, f.text, ';');
+        while (it.next()) |pair| {
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+            try jw.objectField(pair[0..eq]);
+            try jw.beginWriteRaw();
+            try jw.writer.writeAll(pair[eq + 1 ..]);
+            jw.endWriteRaw();
+        }
+    }
+};
+
+/// Appends `model_calls` to the record of `computer`, in the data at `data` of the engine of
+/// `history`, which is stopped: the engine reads them when it starts again, as lines a helper
+/// sent while it was away.
+pub fn writeModelCalls(gpa: std.mem.Allocator, data: []const u8, history: u128, computer: u64) !void {
+    var buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&buf, "{s}/record/h{x:0>32}/c{d}", .{ data, history, computer });
+    var scope = try recorder.Scope.open(gpa, dir, computer);
+    defer scope.close();
+    const t: i64 = 1_800_000_000_000_000_000;
+    for (model_calls) |l| try scope.append(t, l.kind, .{ .outside_fact = .boundary }, RawFields{ .text = l.fields });
+    try scope.commit();
 }
 
 /// What a `FakeEngine` does with one request it gets.

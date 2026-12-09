@@ -8,7 +8,8 @@
 //! over, a drought. The steps: the engine started, on no data and on data; a connection taken
 //! and its `hello`, among as many idle connections as the engine holds and alone; a `register`;
 //! the requests `computers.setup`, `secrets.add` and `network.set_mode`; a driver's result;
-//! thirteen reads, among them the whole state, the record, checkpoints, receipts and exports; a
+//! fifteen reads, among them the whole state, the record, checkpoints, receipts, exports and a
+//! panel folded over a computer's record; a
 //! `follow` of four hundred events; a call's events fanned out to three followers; a peer gone
 //! before its answer, one that closed its side after its read, and one that reads nothing while
 //! its answers pile up. After each:
@@ -319,6 +320,7 @@ fn complete(want: Want, msg: *const socket.Message) !bool {
                             .text => |t| t.index + 1 == t.count,
                             .written => true,
                         },
+                        .panels_list, .panels_show => |t| t.index + 1 == t.count,
                         else => true,
                     },
                     .call, .stop_engine => true,
@@ -1324,6 +1326,8 @@ const read_calls = [_]api.ReadCall{
     .{ .receipts = .{ .get = .{ .between = .{ .computer = Rig.side, .from = @fromBackingInt(1), .to = @fromBackingInt(3) } } } },
     .{ .receipts = .{ .@"export" = .{ .target = .{ .by_id = @fromBackingInt(2) }, .format = .markdown, .include_record = true, .include_diffs = false, .dest_path = null } } },
     .{ .receipts = .{ .@"export" = .{ .target = .{ .between = .{ .computer = Rig.side, .from = @fromBackingInt(1), .to = @fromBackingInt(3) } }, .format = .jsonl, .include_record = true, .include_diffs = false, .dest_path = null } } },
+    .{ .panels = .{ .list = .{ .where = null } } },
+    .{ .panels = .{ .show = .{ .computer = Rig.main, .extension = api.ExtensionId.init("anthropic") catch unreachable, .panel = api.PanelId.init("anthropic-traffic") catch unreachable } } },
 };
 
 test "the server on its socket, every allocation of every step failed, alone and with every one after it" {

@@ -125,6 +125,8 @@ fn act(s: *Session, p: *const Parsed) RunError!?Failure {
         .extensions_import => extensionsImport(s, p),
         .extensions_install => extensionsActivate(s, p, .install),
         .extensions_enable => extensionsActivate(s, p, .enable),
+        .panels_list => panelsList(s, p),
+        .panels_show => panelsShow(s, p),
         inline .engine_status,
         .computers_setup,
         .computers_list,
@@ -340,7 +342,7 @@ fn derived(s: *Session, comptime action: Action, p: *const Parsed) RunError!?Fai
         .read => switch (comptime table.specOf(action).shape) {
             .one => readOne(s, action, &c),
             .rows => if (comptime @hasField(client_mod.PageOf(replyOf(action)), "next")) listPages(s, action, c) else listOne(s, action, &c),
-            .accepted, .record, .follow, .export_text => @compileError(@tagName(action) ++ " is no read printed by its shape"),
+            .accepted, .record, .follow, .export_text, .panel_list, .panel => @compileError(@tagName(action) ++ " is no read printed by its shape"),
         },
         .follow => @compileError("engine follow is no call"),
         .control => @compileError("engine stop is no call"),
@@ -461,7 +463,7 @@ fn extensionsText(s: *Session, c: *const api.ReadCall) RunError!ExtensionsText {
                 .engine_status, .computers_list, .computers_get, .computers_ssh_info, .network_list_hosts, .network_list_rules, .network_list_asks => error.ProtocolViolation,
                 .secrets_list, .checkpoints_list, .checkpoints_diff, .links_list_pending, .ports_list, .record_query, .record_head => error.ProtocolViolation,
                 .record_verify, .record_opinions, .receipts_list, .receipts_get, .receipts_export => error.ProtocolViolation,
-                .extensions_list, .extensions_inspect, .extensions_import => error.ProtocolViolation,
+                .extensions_list, .extensions_inspect, .extensions_import, .panels_list, .panels_show => error.ProtocolViolation,
             };
         },
     }
@@ -1044,6 +1046,92 @@ fn receiptsExport(s: *Session, p: *const Parsed) RunError!?Failure {
     return null;
 }
 
+/// The JSON text of a panels read, as the engine wrote it, or the engine's refusal.
+fn panelText(s: *Session, comptime action: Action, c: *const api.ReadCall) RunError!union(enum) { text: []u8, refused: api.ErrorCode } {
+    const got = try (try s.reads()).read(c);
+    switch (got) {
+        .bytes => |bytes| return .{ .text = bytes },
+        .reply => |r| {
+            defer s.world.gpa.destroy(r);
+            return switch (client_mod.replyAs(replyOf(action), r)) {
+                .refused => |code| .{ .refused = code },
+                // The text comes in parts, which the client puts together.
+                .answer, .other => error.ProtocolViolation,
+            };
+        },
+    }
+}
+
+/// `panels list`: a line for each panel the engine lists, or a table of them.
+fn panelsList(s: *Session, p: *const Parsed) RunError!?Failure {
+    const c: api.ReadCall = .{ .panels = .{ .list = .{ .where = p.optChoice(.panels_list, "where", api.PanelWhere) } } };
+    const bytes = switch (try panelText(s, .panels_list, &c)) {
+        .text => |t| t,
+        .refused => |code| return .{ .refused = code },
+    };
+    defer s.world.gpa.free(bytes);
+    var arena: std.heap.ArenaAllocator = .init(s.world.gpa);
+    defer arena.deinit();
+    const answer = std.json.parseFromSliceLeaky(struct { panels: []const table.PanelRow }, arena.allocator(), bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // The engine writes the list it answers with: any other text is no answer.
+        error.SyntaxError,
+        error.UnexpectedEndOfInput,
+        error.BufferUnderrun,
+        error.ValueTooLong,
+        error.Overflow,
+        error.InvalidCharacter,
+        error.InvalidNumber,
+        error.InvalidEnumTag,
+        error.DuplicateField,
+        error.UnknownField,
+        error.MissingField,
+        error.LengthMismatch,
+        error.UnexpectedToken,
+        => return error.ProtocolViolation,
+    };
+    var t: text.Table(table.PanelRow) = .init(s.world.gpa);
+    defer t.deinit();
+    for (answer.panels) |*row| {
+        if (s.json) try jsonl.line(s.world.out, table.PanelRow, row) else try t.add(row);
+    }
+    if (!s.json) try t.print(s.world.out, table.specOf(.panels_list).empty);
+    return null;
+}
+
+/// `panels show`: the panel as the engine folded it; with `--json`, one line of its JSON as the
+/// engine wrote it, the form's `"v"` first.
+fn panelsShow(s: *Session, p: *const Parsed) RunError!?Failure {
+    const payload: api.PanelShow = .{
+        .computer = @fromBackingInt(p.number(.panels_show, "computer")),
+        // The parser held each text to the bound of its field.
+        .extension = api.ExtensionId.init(p.text(.panels_show, "extension")) catch |err| switch (err) {
+            error.TooLong => return notTaken(.panels_show, .invalid_input),
+        },
+        .panel = api.PanelId.init(p.text(.panels_show, "panel")) catch |err| switch (err) {
+            error.TooLong => return notTaken(.panels_show, .invalid_input),
+        },
+    };
+    const c = callOf(.panels_show, &payload);
+    const bytes = switch (try panelText(s, .panels_show, &c)) {
+        .text => |t| t,
+        .refused => |code| return .{ .refused = code },
+    };
+    defer s.world.gpa.free(bytes);
+    // The engine writes one JSON object: any other text is no answer.
+    if (bytes.len < 2 or bytes[0] != '{') return error.ProtocolViolation;
+    if (s.json) {
+        try jsonl.panelLine(s.world.out, bytes);
+        return null;
+    }
+    text.writePanel(s.world.gpa, s.world.out, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.WriteFailed => return error.WriteFailed,
+        error.NotAPanel => return error.ProtocolViolation,
+    };
+    return null;
+}
+
 /// Where an export is written, as the engine takes a path: absolute, with no `.`, `..` or
 /// trailing `/`, and through no link, as `realpath` finds the directory of what `given` names,
 /// from `cwd` when it is relative.
@@ -1394,7 +1482,7 @@ test "every read the command prints whole is answered by the reply named as its 
                 inline else => try testing.expect(client_mod.PageOf(replyOf(action)) == table.Line(action)),
             },
             .rows => try testing.expect(@FieldType(client_mod.PageOf(replyOf(action)), "rows").Item == table.Line(action)),
-            .accepted, .record, .follow, .export_text => {},
+            .accepted, .record, .follow, .export_text, .panel_list, .panel => {},
         }
     }
 }

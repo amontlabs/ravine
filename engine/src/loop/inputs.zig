@@ -262,6 +262,8 @@ fn fromOutside(comptime kind: api.TextKind) bool {
         .secret_value, .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk => false,
         // A manifest, and why one was refused, are never in the state.
         .manifest, .manifest_reason, .manifest_field => false,
+        // The panel a read names is never in the state either.
+        .panel_id => false,
     };
 }
 

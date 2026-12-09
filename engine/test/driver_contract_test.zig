@@ -79,6 +79,7 @@ fn classifyRead(comptime group: []const u8, comptime action: []const u8) ReadCap
     if (std.mem.eql(u8, group, "checkpoints") and std.mem.eql(u8, action, "diff")) {
         return .driver_capability;
     }
+    // Every other read, the panels' among them, which fold the record the engine holds.
     return .engine_only;
 }
 
@@ -106,7 +107,7 @@ test "comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, Po
                 read_count += 1;
             }
         }
-        if (read_count != 23) @compileError("expected 23 ReadCall variants; update contract matrix");
+        if (read_count != 25) @compileError("expected 25 ReadCall variants; update contract matrix");
 
         // Every core.Effect variant is explicitly handled with no wildcard fallback.
         const e_info = @typeInfo(core.Effect).@"union";

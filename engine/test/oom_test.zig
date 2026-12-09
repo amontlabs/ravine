@@ -16,7 +16,8 @@
 //! interface opened with no engine; a client's call, read of the whole state and read against a
 //! live engine, after which the same client must carry on as if nothing had failed; and the
 //! `ravine` command against a live engine: its reads of the status, the whole state, rows, pages,
-//! the record of a computer and the engine's own, a receipt and its exports, and a mutating call,
+//! the record of a computer and the engine's own, a receipt and its exports, the panels listed and
+//! one folded over a computer's record, and a mutating call,
 //! each with nothing leaked, its JSON lines whole, the engine's events moved by what it carried
 //! out alone, never an unknown outcome, and the command run again unfailed after. The server's
 //! answers to reads and exports are run so by a test of
@@ -648,6 +649,10 @@ test "the command against a live engine, every allocation failed, then carrying 
         .{ .args = &.{ "receipts", "get", "2" } },
         .{ .args = &.{ "receipts", "export", "2" } },
         .{ .args = &.{ "receipts", "export", "2", "--dest-path", dest, "--json" }, .json = api.version },
+        .{ .args = &.{ "panels", "list" } },
+        .{ .args = &.{ "panels", "list", "--json" }, .json = api.version },
+        .{ .args = &.{ "panels", "show", "1", "anthropic", "anthropic-traffic" } },
+        .{ .args = &.{ "panels", "show", "1", "anthropic", "anthropic-traffic", "--json" }, .json = api.version },
         .{ .args = &.{ "network", "allow_host", "1", "pypi.org", "--json" }, .json = api.version, .mutates = true },
         .{ .args = &.{ "network", "read_host", "1", "pypi.org", "--json" }, .json = api.version, .mutates = true },
     };

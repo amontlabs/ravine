@@ -1410,7 +1410,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                         .unknown_computer, .invalid_state, .operation_under_way, .computer_running, .invalid_host => .invalid_input,
                         .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy => .invalid_input,
                         .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged => .invalid_input,
-                        .log_damaged, .driver_failed => .invalid_input,
+                        .log_damaged, .driver_failed, .unknown_panel, .panel_refused => .invalid_input,
                     };
                     // Planted: the input is refused, and one byte of the state changes all the
                     // same, with no number, no event and no slot of the log to tell.

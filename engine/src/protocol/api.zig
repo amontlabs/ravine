@@ -259,6 +259,10 @@ pub const ErrorCode = enum(u16) {
     extension_not_installed = 42,
     /// A rule the extension brings has the id of a rule the computer already has.
     rule_id_taken = 45,
+    /// No panel of that id is in the extension named, or no extension has that id.
+    unknown_panel = 43,
+    /// The panel is there, and its spec is refused (`panels.spec.Error`), or its file is not held.
+    panel_refused = 44,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -293,6 +297,7 @@ pub const TextKind = enum {
     manifest,
     manifest_reason,
     manifest_field,
+    panel_id,
 };
 
 /// Text of kind `kind`, of at most `max` bytes, held in place. Bytes past `len` are always zero.
@@ -428,7 +433,8 @@ pub const SshCommand = Text(256, .ssh_command);
 pub const RecordText = Text(60000, .record_lines);
 pub const ReceiptTitle = Text(128, .receipt_title);
 pub const FactText = Text(512, .fact);
-/// One part of an answer sent in several messages: the whole state, or an export's text.
+/// One part of an answer sent in several messages: the whole state, an export's text, or the JSON
+/// text of a panel read.
 pub const ChunkBytes = Text(60000, .chunk);
 /// A rule's id: what a refusal and the record name it by.
 pub const RuleId = Text(64, .rule_id);
@@ -451,6 +457,9 @@ pub const ManifestBytes = Text(65535, .manifest);
 pub const ManifestReason = Text(32, .manifest_reason);
 /// Where a manifest was refused, as a path into it: `presets.hosts[2]`.
 pub const ManifestField = Text(96, .manifest_field);
+/// The id of a panel of an extension: the `id` its spec gives, or the name of its file
+/// (`extensions.manifest.Panel.name`).
+pub const PanelId = Text(64, .panel_id);
 pub const secret_hosts_max = 8;
 pub const SecretHosts = List(Host, secret_hosts_max);
 
@@ -701,6 +710,7 @@ pub const Group = enum(u8) {
     record = 8,
     receipts = 9,
     extensions = 10,
+    panels = 11,
 };
 
 pub const ComputerRef = struct { computer: ComputerId };
@@ -983,6 +993,13 @@ pub const ExtensionsRead = union(enum(u8)) {
     inspect: ExtensionInspect = 6,
     import: ExtensionImport = 7,
 };
+/// The screen a panel is shown on (`panels.spec.Where`).
+pub const PanelWhere = enum(u8) { traffic = 1, computer = 2, overview = 3 };
+/// Every panel of every extension the engine knows, or those of one screen.
+pub const PanelsList = struct { where: ?PanelWhere };
+/// One panel of an extension, over a computer's record.
+pub const PanelShow = struct { computer: ComputerId, extension: ExtensionId, panel: PanelId };
+pub const PanelsRead = union(enum(u8)) { list: PanelsList = 1, show: PanelShow = 2 };
 
 /// A call that changes the state: the only kind that is an input of the core.
 pub const MutationCall = union(enum(u8)) {
@@ -1007,6 +1024,7 @@ pub const ReadCall = union(enum(u8)) {
     record: RecordRead = 8,
     receipts: ReceiptsRead = 9,
     extensions: ExtensionsRead = 10,
+    panels: PanelsRead = 11,
 };
 
 /// The body of a `request`: the mutating call, and the history its session belongs to. A session
@@ -1432,6 +1450,10 @@ pub const ReadReply = union(enum(u8)) {
     extensions_list: Chunk = 21,
     extensions_inspect: Chunk = 22,
     extensions_import: ImportReply = 25,
+    /// The panels, as JSON text, in parts (`loop/panels_read.zig`).
+    panels_list: Chunk = 23,
+    /// What a panel shows of a computer's record, as the evaluator writes it, in parts.
+    panels_show: Chunk = 24,
 };
 
 /// An extension imported: its id, and the digest of its manifest, which installing it shows.

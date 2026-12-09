@@ -483,6 +483,8 @@ pub const reach: std.EnumArray(api.ErrorCode, Reach) = .init(.{
     .extension_installed = .{ .reply = true },
     .extension_not_installed = .{ .reply = true },
     .rule_id_taken = .{ .reply = true },
+    .unknown_panel = .{ .outside = "the loop, of the panels it serves" },
+    .panel_refused = .{ .outside = "the loop, of a panel's spec" },
 });
 
 comptime {
@@ -1314,7 +1316,7 @@ fn computersMoveByTheTable(t: *const Transition, its_case: *bool) ?[]const u8 {
                         .disk_too_small, .unknown_computer, .invalid_state, .operation_under_way, .computer_running, .invalid_host => return "a control the table lets through was refused with a failure that is not its own",
                         .duplicate_secret_name, .empty_hosts, .unknown_secret, .unknown_checkpoint, .unknown_link, .port_busy => return "a control the table lets through was refused with a failure that is not its own",
                         .expired, .unknown_port, .not_supported_in_mvp, .unknown_receipt, .write_failed, .state_damaged => return "a control the table lets through was refused with a failure that is not its own",
-                        .log_damaged, .driver_failed => return "a control the table lets through was refused with a failure that is not its own",
+                        .log_damaged, .driver_failed, .unknown_panel, .panel_refused => return "a control the table lets through was refused with a failure that is not its own",
                     },
                     .accepted => {
                         if (was.op != null) return "a control started on a computer an operation holds";
@@ -3270,6 +3272,7 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
             },
             else => return false,
         },
+        .unknown_panel, .panel_refused => return false,
         .table_full => return noRoom(before, call),
         .operation_under_way => return underWay(before, call),
         .invalid_input => switch (call.*) {

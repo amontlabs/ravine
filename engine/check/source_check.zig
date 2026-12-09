@@ -3298,9 +3298,6 @@ const production_roots = [_][]const u8{ "src/main_engine.zig", "src/main_helper.
 /// the list only shrinks.
 const unreached_quarantine = [_]struct { path: []const u8, reason: []const u8 }{
     .{ .path = "src/helper/boundary/quic.zig", .reason = "the boundary does not refuse QUIC datagrams with it yet: vm/gvproxy sends only header-only UDP denial notices, and it is an RFC 9001/9369 parser that fuzz targets run (`ending-the-encrypted-connection`)" },
-    .{ .path = "src/panels/panels.zig", .reason = "no program folds the record into panels yet (`declarative-extensions-need-no-computer`)" },
-    .{ .path = "src/panels/spec.zig", .reason = "a part of panels.zig" },
-    .{ .path = "src/panels/eval.zig", .reason = "a part of panels.zig" },
     .{ .path = "src/helper/daemon/deadline.zig", .reason = "the engine does not end operations whose deadline passed through it yet; only the daemon's tests and sim/helper_sim.zig name it (`computers-linux-main-on-a-mac`)" },
     .{ .path = "src/helper/daemon/signin.zig", .reason = "the shipped helper opens a sign-in's port with src/helper/signin/ and runner/managed_signin.zig; this one is named only by the daemon's tests and sim/helper_sim.zig" },
     .{ .path = "src/helper/runner/contract_probe.zig", .reason = "the probes of the helper's socket that runner_test.zig and test/driver_contract_test.zig run; it ships nothing" },

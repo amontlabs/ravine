@@ -61,8 +61,8 @@ extern "C" {
 
 #define RAVINE_PROTOCOL_VERSION 6
 
-/* Named failures. 1 to 45 are the engine's own, 1 to 34 with the numbers of protocol v2. 13, 18, 43 and 44 name
-   nothing, so no number ever names two failures. */
+/* Named failures. 1 to 45 are the engine's own: 1 to 34 with the numbers of protocol v2. 13 and 18
+   name nothing, so no number ever names two failures. */
 typedef enum RavineErrorCode {
     RAVINE_OK = 0,
     RAVINE_ENGINE_UNREACHABLE = 1,
@@ -106,6 +106,8 @@ typedef enum RavineErrorCode {
     RAVINE_EXTENSION_INSTALLED = 41,
     RAVINE_EXTENSION_NOT_INSTALLED = 42,
     RAVINE_RULE_ID_TAKEN = 45,
+    RAVINE_UNKNOWN_PANEL = 43,
+    RAVINE_PANEL_REFUSED = 44,
 
     /* The client's own. */
     RAVINE_INVALID_HANDLE = 1001,
@@ -180,6 +182,14 @@ typedef enum RavineExportFormat {
     RAVINE_EXPORT_JSONL = 2,
     RAVINE_EXPORT_BUNDLE = 3
 } RavineExportFormat;
+
+/* The screen a panel is shown on. 0, for ravine_panels_list, is every screen. */
+typedef enum RavinePanelWhere {
+    RAVINE_PANEL_ALL = 0,
+    RAVINE_PANEL_TRAFFIC = 1,
+    RAVINE_PANEL_COMPUTER = 2,
+    RAVINE_PANEL_OVERVIEW = 3
+} RavinePanelWhere;
 
 /* What an accepted mutating call returns. A field the call does not fill is 0. */
 typedef struct RavineAccepted {
@@ -397,6 +407,26 @@ RavineStatus ravine_receipts_export(RavineClient client, uint64_t receipt, int32
                                 RavineStr dest_path, RavineBuf *out);
 RavineStatus ravine_receipts_export_between(RavineClient client, uint64_t computer, uint64_t from, uint64_t to, int32_t format,
                                         bool include_record, bool include_diffs, RavineStr dest_path, RavineBuf *out);
+
+/* panels. What an extension shows of a computer's record, folded by the engine.
+ *
+ * ravine_panels_list: every panel of every extension the engine knows, or those of one screen
+ * (where, a RavinePanelWhere; 0 for all), as {"panels":[{"extension":"anthropic",
+ * "panel":"anthropic-traffic","title":"Anthropic calls","where":"traffic","refused":null},...]}.
+ * A panel whose spec is refused is named by its name in the manifest, with "where":null and
+ * "refused" the rule it breaks (such as "BadItemCount", or "MissingFile" for a file the engine
+ * does not hold); a list of one screen leaves it out.
+ *
+ * ravine_panels_show: panel (its id, or its name in the manifest) of extension, over the record
+ * of computer, as the engine folded it: {"id":...,"title":...,"where":...,"rows":...,"read":N,
+ * "skipped":N,"counted":N,"calls_split":N,"widgets":[...]}, each widget a summary
+ * ({"kind":"summary","items":[{"id":...,"label":...,"value":...}]}), a table ({"kind":"table",
+ * "columns":[...],"rows":[[...]],"groups":N,"truncated":bool}) or a list ({"kind":"list",
+ * "columns":[...],"rows":[[...]],"seen":N,"truncated":bool}). The same record gives the same
+ * bytes. RAVINE_UNKNOWN_PANEL when no such extension or panel, RAVINE_PANEL_REFUSED when its spec
+ * is refused, RAVINE_UNKNOWN_COMPUTER when no such computer. */
+RavineStatus ravine_panels_list(RavineClient client, int32_t where, RavineBuf *out_json);
+RavineStatus ravine_panels_show(RavineClient client, uint64_t computer, RavineStr extension, RavineStr panel, RavineBuf *out_json);
 
 /* extensions. Reads manifest_json as the engine reads a data-only extension's manifest, with no
  * engine, no handle and no ravine_client_init. On RAVINE_OK, out_json holds the manifest read, as

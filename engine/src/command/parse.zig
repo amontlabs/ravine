@@ -163,6 +163,15 @@ pub const Parsed = struct {
         return std.enums.values(E)[s.values[0].word];
     }
 
+    /// The word given to a choice of the words of `E`, or null when it was not given.
+    pub fn optChoice(self: *const Parsed, comptime action: Action, comptime name: []const u8, comptime E: type) ?E {
+        const p = comptime paramOf(action, name);
+        comptime requireReader(p, .word, .optional);
+        comptime requireWords(p, E);
+        const s = self.slot(action, name);
+        return if (s.len == 0) null else std.enums.values(E)[s.values[0].word];
+    }
+
     /// Every word given to a list of the words of `E`, in order.
     pub fn choices(self: *const Parsed, comptime action: Action, comptime name: []const u8, comptime E: type, out: *[most_max]E) []const E {
         comptime requireReader(paramOf(action, name), .word, .list);
