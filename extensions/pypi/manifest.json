@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "kind": "declarative",
+  "id": "pypi",
+  "name": "PyPI",
+  "about": "The Python Package Index, its upload host and its file host, with a token template for uploads.",
+  "presets": {
+    "hosts": ["pypi.org", "upload.pypi.org", "files.pythonhosted.org"],
+    "read": [],
+    "secrets": [
+      {
+        "template": "pypi-token",
+        "env_var": "PYPI_TOKEN",
+        "hosts": ["pypi.org", "upload.pypi.org"],
+        "places": ["authorization:Bearer", "basic-password"],
+        "known_prefix": "pypi-"
+      }
+    ]
+  },
+  "rules": [],
+  "decoders": [],
+  "panels": [],
+  "tools": []
+}

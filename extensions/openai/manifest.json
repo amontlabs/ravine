@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "kind": "declarative",
+  "id": "openai",
+  "name": "OpenAI",
+  "about": "The OpenAI API and ChatGPT: their hosts and an API key template.",
+  "presets": {
+    "hosts": ["api.openai.com", "chatgpt.com"],
+    "read": ["api.openai.com", "chatgpt.com"],
+    "secrets": [
+      {
+        "template": "openai-api-key",
+        "env_var": "OPENAI_API_KEY",
+        "hosts": ["api.openai.com"],
+        "places": ["authorization:Bearer"],
+        "known_prefix": "sk-"
+      }
+    ]
+  },
+  "rules": [],
+  "decoders": [],
+  "panels": [],
+  "tools": []
+}

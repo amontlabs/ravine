@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "kind": "declarative",
+  "id": "google",
+  "name": "Google Gemini",
+  "about": "The Gemini API: its host and an API key template.",
+  "presets": {
+    "hosts": ["generativelanguage.googleapis.com"],
+    "read": ["generativelanguage.googleapis.com"],
+    "secrets": [
+      {
+        "template": "google-ai-api-key",
+        "env_var": "GEMINI_API_KEY",
+        "hosts": ["generativelanguage.googleapis.com"],
+        "places": ["header:x-goog-api-key", "query:key"],
+        "known_prefix": "AIza"
+      }
+    ]
+  },
+  "rules": [],
+  "decoders": [],
+  "panels": [],
+  "tools": []
+}

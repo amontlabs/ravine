@@ -1,0 +1,23 @@
+{
+  "v": 1,
+  "kind": "declarative",
+  "id": "github",
+  "name": "GitHub",
+  "about": "GitHub for git, its API and downloads, with a token template. Only the API is read by default.",
+  "presets": {
+    "hosts": ["github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com"],
+    "read": ["api.github.com"],
+    "secrets": [
+      {
+        "template": "github-token",
+        "env_var": "GITHUB_TOKEN",
+        "hosts": ["api.github.com", "github.com"],
+        "places": ["authorization:Bearer", "basic-password"]
+      }
+    ]
+  },
+  "rules": [],
+  "decoders": [],
+  "panels": [],
+  "tools": []
+}
