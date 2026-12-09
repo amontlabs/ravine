@@ -292,6 +292,13 @@ pub const registry = [_]Artifact{
         .consumer = "gvproxy (-outbound-handoff)",
         .purpose = "Hand-off socket over which gvproxy passes outbound connections to the boundary",
     },
+    .{
+        .pattern = "computers/<id>/answers.log",
+        .kind = .internal_state,
+        .writer = "src/helper/boundary/hold.zig (via src/helper/runner/managed_net.zig)",
+        .consumer = "src/helper/boundary/hold.zig on the helper's next start -> held/yes_spent events -> src/drivers/helper.zig",
+        .purpose = "Your answers to held requests and every yes spent, flushed before a request goes on (YesSpentOnce); beside the disk, so no checkpoint holds it and no fork inherits it",
+    },
 };
 
 /// Validates a registry slice: unique patterns, non-empty metadata, and every non-orphan entry

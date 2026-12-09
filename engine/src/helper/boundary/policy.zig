@@ -532,7 +532,7 @@ pub const Registry = struct {
             },
             .list, .open, .ask_unlisted, .closed, .none => {},
         }
-        return .{ .v = v, .version = r.policy.epoch, .rule = text.id[0..id.len] };
+        return .{ .v = v, .version = r.policy.rule_version, .rule = text.id[0..id.len] };
     }
 
     /// Whether `host` is listed by the policy in force: an open computer lists every host.
@@ -640,6 +640,13 @@ pub const Registry = struct {
         r.lock();
         defer r.unlock();
         return r.policy.epoch;
+    }
+
+    /// The version of the rules in force: the engine's policy epoch they were issued at.
+    pub fn ruleVersion(r: *Registry) u64 {
+        r.lock();
+        defer r.unlock();
+        return r.policy.rule_version;
     }
 
     /// How many connections are registered, and how many of them are cut.

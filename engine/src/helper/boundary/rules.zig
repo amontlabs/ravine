@@ -70,10 +70,10 @@ pub const Action = enum(u8) {
 /// The longest id, method, path prefix and reason a rule may carry.
 pub const id_max = 64;
 pub const method_max = 16;
-pub const path_max = 1024;
-pub const reason_max = 200;
+pub const path_max = 256;
+pub const reason_max = 160;
 /// The most rules one computer holds.
-pub const rules_max = 128;
+pub const rules_max = 32;
 
 pub const Rule = struct {
     /// Stable, chosen by the engine: what the record and a refusal name.

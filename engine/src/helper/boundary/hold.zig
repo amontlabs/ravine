@@ -247,6 +247,8 @@ pub const Hooks = struct {
     /// Whether the host is listed by the rules in force: a yes given back is then spent, since the
     /// rule lets the next copy through anyway.
     listed: *const fn (ctx: *anyopaque, host: []const u8) bool,
+    /// A held request ended without going on: its line stays open, and shows how it ended.
+    ended: ?*const fn (ctx: *anyopaque, fp: *const Fingerprint, why: Ended) void = null,
 };
 
 pub const Action = enum { allow, hold, deny };
@@ -525,6 +527,10 @@ pub const Table = struct {
     fn end(t: *Table, w: *Waiter, o: Outcome) void {
         t.unlink(w);
         w.outcome = o;
+        switch (o) {
+            .refuse => |why| if (t.hooks.ended) |f| f(t.hooks.ctx, &w.fp, why),
+            .go => {},
+        }
         _ = c.pthread_cond_broadcast(&t.changed);
     }
 

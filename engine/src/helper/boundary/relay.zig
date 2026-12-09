@@ -349,7 +349,7 @@ pub const Policies = struct {
         // Every held request is decided again by the new rules, and every answer that waited
         // for this rule version applied (`AnswerVersionFence`). One the table could not write
         // down stays waiting, and is sent again by the engine.
-        if (self.holds) |h| h.applyVersion(next.cfg.epoch) catch |err| switch (err) {
+        if (self.holds) |h| h.applyVersion(next.cfg.rule_version) catch |err| switch (err) {
             error.Full, error.LogFailed => {},
         };
         // Connections cut by `next` may still write lines while they end: searched with the
@@ -452,6 +452,7 @@ pub const Shared = struct {
         ctx: *anyopaque,
         held: *const fn (ctx: *anyopaque, fp: *const hold.Fingerprint, version: u64) void,
         spent: *const fn (ctx: *anyopaque, key: hold.Key, gen: u32) void,
+        ended: *const fn (ctx: *anyopaque, key: hold.Key, why: hold.Ended) void,
     };
 
     pub const InitError = error{ OutOfMemory, TlsSetupFailed, BadSecrets, KeyFailed, TooLong, BadHost };
@@ -487,14 +488,14 @@ pub const Shared = struct {
     /// Starts the held-request table, keeping nothing on disk until the helper names its folder
     /// (`useHoldLog`). `self` stays where it is from here on: the table's hooks point at it.
     fn startHolds(self: *Shared) hold.Error!void {
-        self.holds = try hold.Table.init(self.gpa, self.holdHooks(), self.policies.registry.epoch(), null);
+        self.holds = try hold.Table.init(self.gpa, self.holdHooks(), self.policies.registry.ruleVersion(), null);
         self.policies.holds = &self.holds;
     }
 
     /// Keeps the held requests' answers in `dir/answers.log`, read back first: the helper's own
     /// folder, outside every checkpoint. Called before any connection is served.
     pub fn useHoldLog(self: *Shared, dir: [:0]const u8) hold.Error!void {
-        const next = try hold.Table.init(self.gpa, self.holdHooks(), self.policies.registry.epoch(), dir);
+        const next = try hold.Table.init(self.gpa, self.holdHooks(), self.policies.registry.ruleVersion(), dir);
         self.holds.deinit();
         self.holds = next;
     }
@@ -505,7 +506,7 @@ pub const Shared = struct {
     }
 
     fn holdHooks(self: *Shared) hold.Hooks {
-        return .{ .ctx = self, .held = heldHook, .spent = spentHook, .decide = decideHook, .listed = listedHook };
+        return .{ .ctx = self, .held = heldHook, .spent = spentHook, .decide = decideHook, .listed = listedHook, .ended = endedHook };
     }
 
     fn heldHook(ctx: *anyopaque, fp: *const hold.Fingerprint) void {
@@ -523,6 +524,11 @@ pub const Shared = struct {
         const self: *Shared = @ptrCast(@alignCast(ctx));
         self.record.write("\"kind\":\"yes-spent\",\"fingerprint\":\"{x}\",\"line\":{d}", .{ key, gen });
         if (self.hold_events) |e| e.spent(e.ctx, key, gen);
+    }
+
+    fn endedHook(ctx: *anyopaque, fp: *const hold.Fingerprint, why: hold.Ended) void {
+        const self: *Shared = @ptrCast(@alignCast(ctx));
+        if (self.hold_events) |e| e.ended(e.ctx, fp.key, why);
     }
 
     fn decideHook(ctx: *anyopaque, fp: *const hold.Fingerprint) ?hold.Action {

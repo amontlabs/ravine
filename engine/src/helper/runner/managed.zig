@@ -38,6 +38,7 @@ const matcher_mod = @import("matcher");
 const serve = @import("serve.zig");
 const process = @import("process.zig");
 const net_mod = @import("managed_net.zig");
+const boundary = @import("boundary");
 const signin_mod = @import("managed_signin.zig");
 const ssh_mod = @import("managed_ssh.zig");
 const ring_map = @import("ring_map.zig");
@@ -300,6 +301,7 @@ pub const Runner = struct {
         try r.startRecord();
         try r.startStorage();
         r.net_started = true;
+        r.net.hold_events = .{ .ctx = r, .held = heldEvent, .spent = spentEvent, .ended = endedEvent };
         try r.net.start(r.dir(), &r.helper.applied, &.{}, r.opts.gvproxy, r.opts.lifeline, &r.helper.leased.policy, &r.helper.applied);
         try r.buildMachine();
         try r.startControl();
@@ -844,6 +846,43 @@ pub const Runner = struct {
         }
     }
 
+    // --- Held requests, told to the engine.
+
+    fn heldEvent(ctx: *anyopaque, fp: *const boundary.hold.Fingerprint, version: u64) void {
+        const r: *Runner = @ptrCast(@alignCast(ctx));
+        if (!r.serving) return;
+        var key_hex: [64]u8 = undefined;
+        var body_hex: [64]u8 = undefined;
+        const body: []const u8 = if (fp.read) hexOf(&body_hex, fp.body) else "";
+        r.server.push(.{ .held = .{
+            .fingerprint = hexOf(&key_hex, fp.key),
+            .host = fp.host(),
+            .port = fp.port,
+            .method = fp.method(),
+            .path = fp.path(),
+            .body_sha256 = body,
+            .rule_version = version,
+        } });
+    }
+
+    fn spentEvent(ctx: *anyopaque, key: boundary.hold.Key, gen: u32) void {
+        const r: *Runner = @ptrCast(@alignCast(ctx));
+        if (!r.serving) return;
+        var key_hex: [64]u8 = undefined;
+        r.server.push(.{ .yes_spent = .{ .fingerprint = hexOf(&key_hex, key), .line = gen } });
+    }
+
+    fn endedEvent(ctx: *anyopaque, key: boundary.hold.Key, why: boundary.hold.Ended) void {
+        const r: *Runner = @ptrCast(@alignCast(ctx));
+        if (!r.serving) return;
+        var key_hex: [64]u8 = undefined;
+        r.server.push(.{ .hold_ended = .{ .fingerprint = hexOf(&key_hex, key), .how = @tagName(why) } });
+    }
+
+    fn hexOf(buf: *[64]u8, bytes: [32]u8) []const u8 {
+        return std.fmt.bufPrint(buf, "{x}", .{bytes}) catch buf[0..0];
+    }
+
     // --- Commands.
 
     fn command(ctx: *anyopaque, _: *serve.Conn, cmd: *const control.Command) control.Reply {
@@ -857,6 +896,19 @@ pub const Runner = struct {
             },
             .close_port => |k| {
                 r.ports.close(k.port_id);
+                return .ok;
+            },
+            // The held-request table keeps its own lock: an answer never waits on a slow command,
+            // and a request it releases goes on at once.
+            .answer => |a| {
+                r.net.answer(&a) catch |err| return switch (err) {
+                    error.Refused => refused,
+                    error.Failed => failed,
+                };
+                return .ok;
+            },
+            .ask_again => {
+                r.net.askAgain();
                 return .ok;
             },
             else => {},
@@ -883,7 +935,7 @@ pub const Runner = struct {
             .fork => |f| r.fork(f.target_id, f.dest_dir, f.fork_id),
             .register_launch => |l| r.registerLaunch(l.run, l.name, l.token),
             // Taken before the lock, by `command`.
-            .open_port, .close_port => refused,
+            .open_port, .close_port, .answer, .ask_again => refused,
             .stop => if (r.requestStop()) .ok else failed,
             // Answered by `connect_fn` and `lifeline_fn`, never here.
             .connect, .lifeline => refused,
@@ -1147,6 +1199,8 @@ pub const Runner = struct {
         }
         h.pauseWait(pause_timeout_ms, null) catch return failed;
         r.phase = .paused;
+        // A paused computer's held requests end, saying so; their asks stay open.
+        r.net.endHolds();
         r.drain();
         return .ok;
     }

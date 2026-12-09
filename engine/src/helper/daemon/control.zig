@@ -50,7 +50,7 @@ pub const scratch_size = 4 * frame_max;
 comptime {
     // The longest `apply_policy` the engine sends fits one frame: its keys, epoch and mode in
     // well under 256 bytes, and each host and read host at its longest, quoted, with a comma.
-    const policy_frame_max = 256 + 2 * lease.hosts_max * (lease.host_len_max + 3);
+    const policy_frame_max = 256 + 2 * lease.hosts_max * (lease.host_len_max + 3) + lease.rules_max * rule_text_max;
     if (policy_frame_max > frame_max) @compileError("the longest apply_policy does not fit a frame");
 }
 const Scratch = [scratch_size]u8;
@@ -66,6 +66,28 @@ pub fn socketPath(buf: *[socket.path_len_max + 1]u8, data_dir: []const u8, compu
     return socket.helperSocketPath(buf, data_dir, computer);
 }
 
+/// The longest rule as a frame carries it: its six texts at their longest, five tabs written
+/// `\t`, the quotes and a comma.
+pub const rule_text_max = 8 + lease.rule_id_max + lease.host_len_max + lease.rule_method_max + lease.rule_path_max + lease.rule_reason_max + 5 * 2 + 3;
+
+/// A rule as one text: `action\tid\thost\tmethod\tpath\treason`, an empty method or path naming
+/// none. A rule's texts hold no control byte, so a tab never stands inside one.
+pub fn ruleOf(text: []const u8) ?lease.Rule {
+    var it = std.mem.splitScalar(u8, text, '\t');
+    var parts: [6][]const u8 = undefined;
+    for (&parts) |*part| part.* = it.next() orelse return null;
+    if (it.next() != null) return null;
+    const action = std.meta.stringToEnum(lease.RuleAction, parts[0]) orelse return null;
+    return lease.Rule.init(action, parts[1], parts[2], parts[3], parts[4], parts[5]) catch |err| switch (err) {
+        error.BadRule => null,
+    };
+}
+
+/// Writes `r` as `ruleOf` reads it.
+pub fn ruleText(buf: *[rule_text_max]u8, r: *const lease.Rule) []const u8 {
+    return std.fmt.bufPrint(buf, "{t}\t{s}\t{s}\t{s}\t{s}\t{s}", .{ r.action, r.id(), r.host(), r.method(), r.path(), r.reason() }) catch buf[0..0];
+}
+
 pub const ApplyPolicy = struct {
     epoch: u64,
     mode: lease.Mode,
@@ -78,13 +100,20 @@ pub const ApplyPolicy = struct {
     /// policy in force; a narrowing that fails cuts the computer's network. A frame that does
     /// not say is read as a narrowing, the safer of the two.
     narrowing: bool = true,
+    /// The computer's rules, each as `ruleOf` reads it (`allow-hold-or-deny`); issued at `epoch`,
+    /// which is their rule version.
+    rules: []const []const u8 = &.{},
+    /// In a limited computer, whether a host off its list is held for your answer.
+    ask_unlisted: bool = false,
 
-    /// The policy it names; null when a host or read host is not a host name or there are too
-    /// many.
+    /// The policy it names; null when a host or read host is not a host name, a rule cannot be
+    /// read, or there are too many.
     pub fn policy(a: *const ApplyPolicy) ?lease.Policy {
-        var p: lease.Policy = .{ .epoch = a.epoch, .mode = a.mode };
+        var p: lease.Policy = .{ .epoch = a.epoch, .mode = a.mode, .ask_unlisted = a.ask_unlisted };
         for (a.hosts) |h| p.hosts.add(h) catch return null;
         for (a.read_hosts) |h| p.read_hosts.add(h) catch return null;
+        if (a.rules.len > lease.rules_max) return null;
+        for (a.rules) |text| p.rules.add(ruleOf(text) orelse return null) catch return null;
         return p;
     }
 };
@@ -124,6 +153,33 @@ pub const RegisterLaunch = struct {
     token: []const u8,
 };
 
+/// How you answer an ask line.
+pub const AnswerKind = enum { allow_once, allow_and_add, deny, always_deny };
+
+pub const Answer = struct {
+    /// The held request's fingerprint, 64 lowercase hex digits.
+    fingerprint: []const u8,
+    /// The engine's number of the line for this fingerprint: a line answered and done opens a
+    /// new one for the next copy.
+    line: u32,
+    answer: AnswerKind,
+    rule_version: u64,
+
+    /// The fingerprint's bytes; null when it is not 64 lowercase hex digits.
+    pub fn key(a: *const Answer) ?[32]u8 {
+        return keyOf(a.fingerprint);
+    }
+};
+
+/// A fingerprint's bytes from its 64 lowercase hex digits.
+pub fn keyOf(text: []const u8) ?[32]u8 {
+    if (text.len != 64) return null;
+    for (text) |b| if (!((b >= '0' and b <= '9') or (b >= 'a' and b <= 'f'))) return null;
+    var out: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, text) catch return null;
+    return out;
+}
+
 /// What the engine asks a helper. The slices of a command point into the frame, which is wiped
 /// once it is handled: a handler copies what it keeps.
 pub const Command = union(enum) {
@@ -142,6 +198,13 @@ pub const Command = union(enum) {
     open_port: struct { port_id: u64, link_url: []const u8 },
     close_port: struct { port_id: u64 },
     register_launch: RegisterLaunch,
+    /// Your answer to the ask line of a held request (`held-requests-and-asks`): the helper writes
+    /// it durably before it answers `ok`, and applies it once it holds rule version
+    /// `rule_version`.
+    answer: Answer,
+    /// Asks the helper to send `held` again for every request it holds now: the engine came
+    /// back, and raises its asks again from them. Sent on the monitor's connection, after `ping`.
+    ask_again: void,
     stop: void,
     status: void,
     ping: void,
@@ -164,7 +227,8 @@ pub const Command = union(enum) {
             .close_port => |k| k.port_id != 0,
             .open_port => |o| o.port_id != 0 and o.link_url.len > 0 and plainText(o.link_url),
             .register_launch => |l| l.run != 0 and l.name.len > 0 and l.token.len > 0 and labelValid(l.name) and labelValid(l.token),
-            .pause, .@"resume", .stop, .status, .ping, .lifeline => true,
+            .answer => |a| a.key() != null and a.line != 0,
+            .pause, .@"resume", .stop, .status, .ping, .lifeline, .ask_again => true,
         };
     }
 };
@@ -221,6 +285,28 @@ pub const Reply = union(enum) {
     port_finished: struct { port_id: u64 },
     /// The helper paused the computer after a storage copy/flush fault (`B20f`).
     paused_by_fault: void,
+    /// A request or connection is held for your answer (`held-requests-and-asks`): what the
+    /// engine shows on its ask line. Sent again for every held request when the engine
+    /// reconnects.
+    held: Held,
+    /// The yes of ask line `line` was spent: written durably before its request went on, or
+    /// used up by a deny.
+    yes_spent: struct { fingerprint: []const u8, line: u32 },
+    /// A held request ended without going on: `how` says why (`limit`, `closed`, `stopped`,
+    /// `rule`, `you`, `other_copy`). Its ask line stays open.
+    hold_ended: struct { fingerprint: []const u8, how: []const u8 },
+};
+
+pub const Held = struct {
+    fingerprint: []const u8,
+    host: []const u8,
+    /// The port of a connection held whole; 0 for a request Ravine read.
+    port: u16 = 0,
+    method: []const u8 = "",
+    path: []const u8 = "",
+    /// Hex of the body's SHA-256; empty for a connection held whole.
+    body_sha256: []const u8 = "",
+    rule_version: u64,
 };
 
 /// What serves a helper's commands.
@@ -1743,4 +1829,54 @@ test "a failed reply send shuts down the socket before releasing write_lock" {
     }
     const event = "{\"port_finished\":{\"port_id\":1}}\n";
     try testing.expect(c.send(p.fds[1], event.ptr, event.len, c.MSG.DONTWAIT) < 0);
+}
+
+test "a policy's rules travel as texts, read back whole, and one that cannot be read refuses the policy" {
+    var out: [2048]u8 = undefined;
+    var scratch: Scratch align(json.scratch_align) = undefined;
+    defer std.crypto.secureZero(u8, &scratch);
+    const hold_rule = try lease.Rule.init(.hold, "charges", "api.example.com", "POST", "/v1/charges", "money moves");
+    const deny_rule = try lease.Rule.init(.deny, "no-ads", "ads.example", "", "", "");
+    var a: [rule_text_max]u8 = undefined;
+    var b: [rule_text_max]u8 = undefined;
+    const texts = [_][]const u8{ ruleText(&a, &hold_rule), ruleText(&b, &deny_rule) };
+    const line = try json.writeLine(&out, Command{ .apply_policy = .{ .epoch = 4, .mode = .limited, .rules = &texts, .ask_unlisted = true } });
+    const cmd = try json.parse(Command, line[0 .. line.len - 1], &scratch);
+    try testing.expect(cmd.valid());
+    const p = cmd.apply_policy.policy() orelse return error.TestUnexpectedResult;
+    try testing.expect(p.ask_unlisted);
+    try testing.expect(p.rules.has(&hold_rule) and p.rules.has(&deny_rule));
+    // A rule of five fields, an unknown action, a host in capitals.
+    for ([_][]const u8{ "hold\tr\ta.example\t\t", "block\tr\ta.example\t\t\t", "deny\tr\tA.example\t\t\t" }) |bad| {
+        const policy_cmd: Command = .{ .apply_policy = .{ .epoch = 4, .mode = .limited, .rules = &.{bad} } };
+        try testing.expect(!policy_cmd.valid());
+    }
+    // The longest rule fits its bound.
+    var id: [lease.rule_id_max]u8 = @splat('i');
+    var host: [lease.host_len_max]u8 = @splat('h');
+    var path: [lease.rule_path_max]u8 = @splat('p');
+    path[0] = '/';
+    const longest = try lease.Rule.init(.allow, &id, &host, &(@as([lease.rule_method_max]u8, @splat('M'))), &path, &(@as([lease.rule_reason_max]u8, @splat('r'))));
+    try testing.expect(ruleText(&a, &longest).len > 0);
+}
+
+test "an answer names a fingerprint of 64 hex digits and a line, and a held event reaches the engine" {
+    var out: [1024]u8 = undefined;
+    var scratch: Scratch align(json.scratch_align) = undefined;
+    defer std.crypto.secureZero(u8, &scratch);
+    const fp = "9bfaebbed408ea186fc6656729f68d95eaf49bfe30956200d4f83edce0323064";
+    const line = try json.writeLine(&out, Command{ .answer = .{ .fingerprint = fp, .line = 2, .answer = .allow_and_add, .rule_version = 9 } });
+    const cmd = try json.parse(Command, line[0 .. line.len - 1], &scratch);
+    try testing.expect(cmd.valid());
+    try testing.expectEqual(AnswerKind.allow_and_add, cmd.answer.answer);
+    try testing.expectEqual(@as(u8, 0x9b), (cmd.answer.key() orelse return error.TestUnexpectedResult)[0]);
+    for ([_]Command{
+        .{ .answer = .{ .fingerprint = fp[0..63], .line = 1, .answer = .deny, .rule_version = 1 } },
+        .{ .answer = .{ .fingerprint = "9BFAEBBED408EA186FC6656729F68D95EAF49BFE30956200D4F83EDCE0323064", .line = 1, .answer = .deny, .rule_version = 1 } },
+        .{ .answer = .{ .fingerprint = fp, .line = 0, .answer = .deny, .rule_version = 1 } },
+    }) |bad| try testing.expect(!bad.valid());
+    const held = try json.writeLine(&out, Reply{ .held = .{ .fingerprint = fp, .host = "api.example.com", .method = "POST", .path = "/v1/charges", .body_sha256 = fp, .rule_version = 9 } });
+    const back = try json.parse(Reply, held[0 .. held.len - 1], &scratch);
+    try testing.expectEqualStrings("/v1/charges", back.held.path);
+    try testing.expectEqual(@as(u16, 0), back.held.port);
 }

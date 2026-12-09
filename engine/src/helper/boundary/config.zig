@@ -63,6 +63,9 @@ const File = struct {
         path_prefix: ?[]const u8 = null,
         reason: []const u8 = "",
     } = &.{},
+    /// The version the rules are issued at: the engine's policy epoch. 0: the configuration's
+    /// own epoch.
+    rule_version: u64 = 0,
     /// In a limited computer, whether a host not on the list is held for your answer rather than
     /// refused at once (`limited-ask-unlisted-hosts`). Off unless the engine turns it on.
     ask_unlisted: bool = false,
@@ -94,6 +97,8 @@ pub const Config = struct {
     tls13_only_inside: bool,
     rules: []const rules_mod.Rule,
     ask_unlisted: bool,
+    /// The version the rules are issued at (`rule_version`): what every decision is stamped with.
+    rule_version: u64,
     hold_limit_ms: u32,
     resolve_limit_ms: u32,
 
@@ -212,6 +217,7 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) Error!Config {
         .tls13_only_inside = file.tls13_only_inside,
         .rules = rules,
         .ask_unlisted = file.ask_unlisted,
+        .rule_version = if (file.rule_version == 0) file.epoch else file.rule_version,
         .hold_limit_ms = file.hold_limit_ms,
         .resolve_limit_ms = file.resolve_limit_ms,
     };
