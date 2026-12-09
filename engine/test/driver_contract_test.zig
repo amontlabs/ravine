@@ -7,8 +7,10 @@
 //!    and fails on any unquarantined accept/refuse divergence. The helper behind `HelperDriver`
 //!    is served by the real control socket server (`helper_runner.serve.Server`) and its
 //!    sessions, which refuse every command out of its bounds (`control.Command.valid`), over a
-//!    target that keeps a managed helper's state and answers as `managed.Runner.decide` does; a
-//!    planted fault shows a target that answers every command `ok` fails its probes.
+//!    target that keeps a managed helper's state and answers as `managed.Runner` does. The
+//!    probes of that socket (`helper_runner.contract_probe`) run against this target here and
+//!    against a live `managed.Runner` in `src/helper/runner/runner_test.zig`; a planted fault
+//!    shows a target that answers every command `ok` fails them.
 //! 3. Audited divergences (from `research/2026-12-08-mvp-contract-audit/README.md`) are
 //!    quarantined with self-expiring assertions: fixing a quarantined bug forces deletion of
 //!    its waiver rather than silently leaving stale exemptions behind.
@@ -33,6 +35,7 @@ const lock_mod = helper_daemon.lock;
 const control = helper_daemon.control;
 const control_json = helper_daemon.control_json;
 const serve = helper_runner.serve;
+const contract_probe = helper_runner.contract_probe;
 const testing = std.testing;
 
 const Driver = drivers.Driver;
@@ -267,14 +270,18 @@ const StubOpener = struct {
 };
 
 /// The state a managed helper keeps between commands, and its answers to them, as
-/// `managed.Runner.decide` gives them (`fakes-share-contract-tests`): a policy older than the one
-/// applied is a widening refused or a narrowing already in force; a checkpoint's id is newer than
-/// the last; a fork is of a checkpoint taken, onto a folder with no disk yet; a sign-in port is
-/// opened once, on a link that parses; pause and resume of a computer already there change
-/// nothing; a restore waits for the helper to be stopped; the lifeline is handed over once.
+/// `managed.Runner.command` gives them (`fakes-share-contract-tests`, held to the same probes,
+/// `helper_runner.contract_probe`): a policy older than the one applied is a widening refused or
+/// a narrowing already in force; one at the epoch applied is applied only as far as both allow,
+/// and answered ok only when that is the policy sent; a checkpoint's id is newer than the last; a
+/// fork is of a checkpoint taken, onto a folder with no disk yet; a sign-in port is opened once,
+/// on a link that parses, whatever the machine's phase, as the runner takes ports before it
+/// looks at its state; pause and resume of a computer already there change nothing; a restore
+/// waits for the helper to be stopped; the lifeline is handed over once.
 const HelperModel = struct {
     phase: control.Phase = .booted,
-    policy_epoch: u64 = 1,
+    /// The policy the helper applies: the lease's when the helper starts.
+    applied: lease_mod.Policy = .{ .epoch = 1, .mode = .closed },
     secrets: [lease_mod.secrets_max]u64 = @splat(0),
     last_checkpoint: u64 = 0,
     taken: [64]u64 = @splat(0),
@@ -288,25 +295,46 @@ const HelperModel = struct {
     const failed: control.Reply = .{ .err = .{ .code = .failed } };
 
     fn decide(m: *HelperModel, computer_dir: []const u8, cmd: *const control.Command) control.Reply {
+        // Taken before the machine's phase, as the runner takes them before its lock.
+        switch (cmd.*) {
+            .ping => return ok,
+            .open_port => |o| {
+                _ = signin.url.parse(o.link_url) catch return refused;
+                if (o.port_id > std.math.maxInt(u32) or slotOf(&m.ports, o.port_id) != null) return refused;
+                const free = slotOf(&m.ports, 0) orelse return refused;
+                m.ports[free] = o.port_id;
+                return ok;
+            },
+            .close_port => |k| {
+                if (slotOf(&m.ports, k.port_id)) |i| m.ports[i] = 0;
+                return ok;
+            },
+            else => {},
+        }
         switch (m.phase) {
             .exited => return switch (cmd.*) {
-                .ping, .stop => ok,
-                .status => .{ .status = .{ .generation = 1, .phase = m.phase, .policy_epoch = m.policy_epoch } },
+                .stop => ok,
+                .status => .{ .status = .{ .generation = 1, .phase = m.phase, .policy_epoch = m.applied.epoch } },
                 else => refused,
             },
             .waiting, .holding, .booted, .paused => {},
         }
         return switch (cmd.*) {
-            .ping => ok,
+            .ping, .open_port, .close_port => unreachable,
             .register_launch => blk: {
                 m.launches += 1;
                 break :blk ok;
             },
-            .status => .{ .status = .{ .generation = 1, .phase = m.phase, .policy_epoch = m.policy_epoch } },
+            .status => .{ .status = .{ .generation = 1, .phase = m.phase, .policy_epoch = m.applied.epoch } },
             .apply_policy => |a| blk: {
                 const policy = a.policy() orelse break :blk bad;
-                if (policy.epoch < m.policy_epoch) break :blk if (a.narrowing) ok else failed;
-                m.policy_epoch = policy.epoch;
+                if (policy.epoch < m.applied.epoch) break :blk if (a.narrowing) ok else failed;
+                if (policy.epoch == m.applied.epoch) {
+                    if (lease_mod.samePayload(&m.applied, &policy)) break :blk ok;
+                    m.applied = lease_mod.narrowest(&m.applied, &policy);
+                    break :blk if (lease_mod.samePayload(&m.applied, &policy)) ok else failed;
+                }
+                m.applied = policy;
                 break :blk ok;
             },
             .attach_secret => |a| blk: {
@@ -340,17 +368,6 @@ const HelperModel = struct {
             },
             .fork => |f| m.fork(computer_dir, f.target_id, f.dest_dir),
             .restore => refused,
-            .open_port => |o| blk: {
-                _ = signin.url.parse(o.link_url) catch break :blk refused;
-                if (o.port_id > std.math.maxInt(u32) or slotOf(&m.ports, o.port_id) != null) break :blk refused;
-                const free = slotOf(&m.ports, 0) orelse break :blk refused;
-                m.ports[free] = o.port_id;
-                break :blk ok;
-            },
-            .close_port => |k| blk: {
-                if (slotOf(&m.ports, k.port_id)) |i| m.ports[i] = 0;
-                break :blk ok;
-            },
             .stop => blk: {
                 m.phase = .exited;
                 break :blk ok;
@@ -418,6 +435,7 @@ const ContractFakeHelper = struct {
         const lp = try sys.pathZ(&lb, "{s}/{s}", .{ dir, lock_mod.file_name });
         var held = (try lock_mod.tryTake(lp)) orelse return error.LockBusy;
         errdefer held.release();
+        if (lease_mod.read(dir)) |l| f.model.applied = l.policy else |_| {}
         var sb: [socket.path_len_max + 1]u8 = undefined;
         const sp = try control.socketPath(&sb, f.data, f.id);
         f.server = .{
@@ -476,76 +494,6 @@ const ContractFakeHelper = struct {
         return pipe[1];
     }
 };
-
-/// What a probe of the helper's socket is answered: the reply's kind.
-const Want = enum { ok, bad_command, refused, failed };
-
-fn replyKind(r: control.Reply) ?Want {
-    return switch (r) {
-        .ok => .ok,
-        .err => |e| switch (e.code) {
-            .bad_command => .bad_command,
-            .refused => .refused,
-            .failed => .failed,
-            .frame_too_long => null,
-        },
-        .status, .link_requested, .port_finished, .paused_by_fault => null,
-    };
-}
-
-/// Sends `cmd` on a connection of its own and fails unless its answer is of kind `want`.
-fn expectAnswer(path: []const u8, cmd: control.Command, want: Want) !void {
-    var cl: control.Client = undefined;
-    try cl.open(path, sys.geteuid(), 5000);
-    defer cl.close();
-    try cl.send(cmd);
-    const got = replyKind(try cl.next()) orelse return error.TestUnexpectedResult;
-    if (got != want) return error.ContractAnswerWrong;
-}
-
-/// The contract a helper's socket keeps, probe by probe: a frame that is no command, and every
-/// command out of its bounds, is `bad_command`; a resource that is not there, an operation done
-/// twice, or a command the helper's state forbids, is refused or failed; each is set beside the
-/// valid command it differs from, answered ok.
-fn probeHelperContract(path: []const u8) !void {
-    // Not a command at all.
-    {
-        const fd = try socket.connect(path);
-        defer sys.close(fd);
-        socket.setTimeouts(fd, 5000);
-        try socket.sendAll(fd, "{\"no_such_command\":{}}\n");
-        var buf: [256]u8 = undefined;
-        const n = (try socket.recvSome(fd, &buf)) orelse return error.TestUnexpectedResult;
-        if (std.mem.indexOf(u8, buf[0..n], "bad_command") == null) return error.ContractAnswerWrong;
-    }
-    // Out of their bounds, refused by the session before any target sees them.
-    try expectAnswer(path, .{ .checkpoint = .{ .id = 0 } }, .bad_command);
-    try expectAnswer(path, .{ .restore = .{ .checkpoint_id = 0 } }, .bad_command);
-    try expectAnswer(path, .{ .detach_secret = .{ .id = 0 } }, .bad_command);
-    try expectAnswer(path, .{ .close_port = .{ .port_id = 0 } }, .bad_command);
-    try expectAnswer(path, .{ .fork = .{ .target_id = 1, .dest_dir = "relative/fork" } }, .bad_command);
-    try expectAnswer(path, .{ .attach_secret = .{ .id = 9, .value = "v", .hosts = &.{"api.openai.com"}, .env_var = "lower_case" } }, .bad_command);
-    try expectAnswer(path, .{ .apply_policy = .{ .epoch = 5, .mode = .limited, .hosts = &.{"not a host"} } }, .bad_command);
-    try expectAnswer(path, .{ .open_port = .{ .port_id = 7, .link_url = "https://a.example/\x01" } }, .bad_command);
-
-    // Held by its state: a checkpoint's id is newer than the last.
-    try expectAnswer(path, .{ .checkpoint = .{ .id = 40 } }, .ok);
-    try expectAnswer(path, .{ .checkpoint = .{ .id = 40 } }, .failed);
-    try expectAnswer(path, .{ .checkpoint = .{ .id = 39 } }, .failed);
-    // A policy older than the one applied: a widening fails, a narrowing is already in force.
-    try expectAnswer(path, .{ .apply_policy = .{ .epoch = 50, .mode = .limited } }, .ok);
-    try expectAnswer(path, .{ .apply_policy = .{ .epoch = 49, .mode = .open, .narrowing = false } }, .failed);
-    try expectAnswer(path, .{ .apply_policy = .{ .epoch = 49, .mode = .closed, .narrowing = true } }, .ok);
-    // A sign-in port opens once, on a link that parses.
-    try expectAnswer(path, .{ .open_port = .{ .port_id = 41, .link_url = "https://auth.example.com/o?redirect_uri=http://127.0.0.1:8123/cb" } }, .ok);
-    try expectAnswer(path, .{ .open_port = .{ .port_id = 41, .link_url = "https://auth.example.com/o?redirect_uri=http://127.0.0.1:8123/cb" } }, .refused);
-    try expectAnswer(path, .{ .open_port = .{ .port_id = 42, .link_url = "not a link" } }, .refused);
-    try expectAnswer(path, .{ .close_port = .{ .port_id = 41 } }, .ok);
-    // A fork of a checkpoint never taken forks nothing.
-    try expectAnswer(path, .{ .fork = .{ .target_id = 777, .dest_dir = "/nowhere/c-00000000000f0e09" } }, .refused);
-    // The engine restores while the helper is stopped.
-    try expectAnswer(path, .{ .restore = .{ .checkpoint_id = 40 } }, .refused);
-}
 
 fn runDriverOutcome(d: Driver, sink: *Sink, id_counter: *u64, effect: core.Effect) !Outcome {
     id_counter.* += 1;
@@ -766,7 +714,9 @@ test "planted fault: the contract helper's real socket server refuses invalid co
         var fake: ContractFakeHelper = .{ .data = tmp.path(), .id = 1 };
         try fake.start();
         defer fake.stop();
-        try probeHelperContract(try fake.socketPath(&sb));
+        try contract_probe.probe(try fake.socketPath(&sb));
+        try contract_probe.expectAnswer(try fake.socketPath(&sb), .stop, .ok);
+        try contract_probe.probeStopped(try fake.socketPath(&sb));
     }
     // Planted fault: a target that answers every command it is handed `ok`, over the same server,
     // is caught. The session still refuses what is out of bounds, so the probes it fails are the
@@ -775,8 +725,8 @@ test "planted fault: the contract helper's real socket server refuses invalid co
         var stamp: ContractFakeHelper = .{ .data = tmp.path(), .id = 1, .rubber_stamp = true };
         try stamp.start();
         defer stamp.stop();
-        try testing.expectError(error.ContractAnswerWrong, probeHelperContract(try stamp.socketPath(&sb)));
+        try testing.expectError(error.ContractAnswerWrong, contract_probe.probe(try stamp.socketPath(&sb)));
         // What it lets through: a repeated checkpoint, a repeated port, a fork of nothing.
-        try testing.expectError(error.ContractAnswerWrong, expectAnswer(try stamp.socketPath(&sb), .{ .fork = .{ .target_id = 777, .dest_dir = "/nowhere/x" } }, .refused));
+        try testing.expectError(error.ContractAnswerWrong, contract_probe.expectAnswer(try stamp.socketPath(&sb), .{ .fork = .{ .target_id = 777, .dest_dir = "/nowhere/x" } }, .refused));
     }
 }

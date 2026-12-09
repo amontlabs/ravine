@@ -16,6 +16,7 @@ const serve = @import("serve.zig");
 const signin_mod = @import("managed_signin.zig");
 const ring_map = @import("ring_map.zig");
 const artifacts = @import("artifacts.zig");
+const contract_probe = @import("contract_probe.zig");
 
 const c = std.c;
 const sys = io.sys;
@@ -993,6 +994,18 @@ test "a callback port opens on the link's port, and its end reaches the monitors
     // Closing it again is no error, and says nothing more.
     try expectOk(try ask(run.r, .{ .close_port = .{ .port_id = 9 } }));
     try run.stop();
+}
+
+test "the helper's control socket keeps the contract the engine's fake of it is held to" {
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    try contract_probe.probe(run.r.socketPath());
+    try run.stopMachine();
+    try contract_probe.probeStopped(run.r.socketPath());
+    try run.finish();
 }
 
 test "a stop libkrun cannot pass on is answered failed, and the plain line shutdown stops it after" {
