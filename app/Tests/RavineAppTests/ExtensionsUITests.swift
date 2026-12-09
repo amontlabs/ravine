@@ -1,0 +1,481 @@
+import Foundation
+import RavineClient
+import Testing
+
+@testable import RavineAppCore
+@testable import RavineAppUI
+
+/// Presets, the Extensions panel and the Traffic panels, on the real store against `FakeEngine`
+/// (`extension-manifest-and-presets`, `import-then-install`, `reading-maps-and-provider-extensions`).
+@Suite @MainActor struct ExtensionsUITests {
+    struct Setup {
+        let h: Harness
+        let computer: UInt64
+    }
+
+    /// A limited computer, set up and settled, with the engine's list of extensions read.
+    func setup() async throws -> Setup {
+        let h = Harness()
+        try await h.start()
+        h.engine.autoFinish = true
+        await h.store.submitAnswered(.setUpComputer(name: "dev-box", networkMode: .limited))
+        try await h.converge("set up")
+        let c = try #require(h.store.projection?.computers.first { $0.name == "dev-box" }?.id)
+        #expect(await h.store.loadExtensions())
+        return Setup(h: h, computer: c)
+    }
+
+    func row(_ s: Setup) throws -> ComputerRow { try #require(s.h.store.projection?.computer(s.computer)) }
+
+    static func manifest(_ object: [String: Any]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    }
+
+    /// A manifest of a pack for Gemini CLI signed in with a Google account: its author marked
+    /// Code Assist read, which a subscription's sign-in never is by default.
+    static func geminiCLI() throws -> Data {
+        try manifest([
+            "v": 1, "kind": "declarative", "id": "gemini-cli", "name": "Gemini CLI",
+            "presets": ["hosts": ["cloudcode-pa.googleapis.com", "oauth2.googleapis.com"], "read": ["cloudcode-pa.googleapis.com"], "secrets": []],
+            "rules": [], "decoders": [], "panels": [], "tools": [],
+        ])
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Presets
+    // -----------------------------------------------------------------------------------------
+
+    /// Picking a preset fills the Add Host form, and nothing reaches the engine until it is
+    /// added: then each host is allowed and the ticked ones read, in order.
+    @Test func aHostPresetPrefillsTheFormAndSendsNothingUntilAdded() async throws {
+        let s = try await setup()
+        let h = s.h
+        let options = ExtensionPresets.hostOptions(h.store.extensionList.value)
+        #expect(options.map(\.id) == ["anthropic", "github", "google", "npm", "openai", "pypi"], "shipped presets by name")
+        let github = try #require(options.first { $0.id == "github" })
+        let seq = h.engine.currentState.seq
+        let calls = h.engine.clientCalls
+
+        var draft = HostPresetDraft(option: github, computer: try row(s))
+        #expect(draft.rows.map(\.host) == github.hosts)
+        #expect(draft.rows.filter(\.read).map(\.host) == ["api.github.com"], "only what the preset reads starts ticked")
+        #expect(draft.rows.allSatisfy { !$0.alreadyAllowed && !$0.signIn })
+        draft.setRead("github.com", true)
+        draft.remove("raw.githubusercontent.com")
+        #expect(h.engine.currentState.seq == seq && h.engine.clientCalls == calls, "filling the form sends nothing")
+
+        let steps = draft.steps(computer: s.computer, networkMode: .limited)
+        #expect(steps.map(\.kind) == [.allowHost, .allowHost, .allowHost, .allowHost, .readHost, .readHost])
+        let sequence = h.store.submitInOrder(steps, history: h.store.projection?.history)
+        try await h.eventually("added") { h.store.sequences[sequence]?.isDone == true }
+        try await h.converge("hosts shown")
+        let after = try row(s)
+        #expect(Set(after.hosts) == Set(["github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com"]))
+        #expect(Set(after.readHosts) == Set(["github.com", "api.github.com"]))
+        // A host already on the list is shown so and adds nothing again.
+        let again = HostPresetDraft(option: github, computer: after)
+        #expect(again.rows.filter(\.alreadyAllowed).count == 4)
+        #expect(again.steps(computer: s.computer, networkMode: .limited).map(\.kind) == [.allowHost])
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// A subscription's sign-in host starts unread even when a pack reads it, and the form warns
+    /// once reading is turned on for it. The shared fixture draws the same form.
+    @Test func aSubscriptionSignInIsNeverReadByDefault() async throws {
+        let s = try await setup()
+        let h = s.h
+        guard case .imported = await h.store.importExtension(manifest: try Self.geminiCLI()) else {
+            Issue.record("the pack was not imported")
+            return
+        }
+        try await h.eventually("list read again") { ExtensionPresets.hostOptions(h.store.extensionList.value).contains { $0.id == "gemini-cli" } }
+        let option = try #require(ExtensionPresets.hostOptions(h.store.extensionList.value).first { $0.id == "gemini-cli" })
+        #expect(option.origin == .imported)
+        var draft = HostPresetDraft(option: option, computer: try row(s))
+        let fixture = try Self.scenario()
+        #expect(fixture.hostPreset == "gemini-cli")
+        for want in fixture.hostDraft {
+            let got = try #require(draft.rows.first { $0.host == want.host })
+            #expect(got.read == want.read && got.signIn == want.signIn, "\(want.host)")
+        }
+        #expect(!draft.warns)
+        draft.setRead("cloudcode-pa.googleapis.com", true)
+        #expect(draft.warns)
+        #expect(draft.steps(computer: s.computer, networkMode: .limited).contains { if case .readHost(_, "cloudcode-pa.googleapis.com") = $0 { true } else { false } })
+        await h.stop()
+    }
+
+    /// A secret template fills the name and the hosts and says the variable, the places and the
+    /// beginning of its value; it never holds a value.
+    @Test func aSecretTemplatePrefillsTheFormWithNoValue() async throws {
+        let s = try await setup()
+        let h = s.h
+        let seq = h.engine.currentState.seq
+        let options = ExtensionPresets.secretOptions(h.store.extensionList.value)
+        let anthropic = try #require(options.first { $0.template.template == "anthropic-api-key" })
+        let draft = anthropic.draft
+        #expect(draft.name == "anthropic-api-key" && draft.hosts == ["api.anthropic.com"] && draft.envVar == "ANTHROPIC_API_KEY")
+        #expect(draft.places == ["header:x-api-key", "authorization:Bearer"] && draft.knownPrefix == "sk-ant-")
+        #expect(SecretsDockContent.templateHint(draft)
+            == "Read as ANTHROPIC_API_KEY · Sent in header:x-api-key, authorization:Bearer · Begins with sk-ant-")
+        // GitHub's tokens begin in several ways: no beginning is said.
+        let github = try #require(options.first { $0.template.template == "github-token" })
+        #expect(github.draft.knownPrefix == nil)
+        #expect(!SecretsDockContent.templateHint(github.draft).contains("Begins with"))
+        // Nothing of a draft is a value: its fields are names, hosts and hints only.
+        #expect(Mirror(reflecting: draft).children.allSatisfy { !($0.value is SecretBytes) })
+        #expect(ExtensionPresets.envVar(forSecretNamed: "anthropic-api-key", in: h.store.extensionList.value) == "ANTHROPIC_API_KEY")
+        #expect(ExtensionPresets.envVar(forSecretNamed: "stripe", in: h.store.extensionList.value) == nil)
+        #expect(h.engine.currentState.seq == seq && h.engine.currentState.secrets.isEmpty, "filling the form sends nothing")
+        await h.stop()
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Import, inspect and the lifecycle
+    // -----------------------------------------------------------------------------------------
+
+    /// Importing keeps the manifest and changes no computer (`importing-changes-nothing`); a
+    /// manifest that asks for a tool is refused with the engine's reason and the path to it.
+    @Test func importIsInertAndAMalformedManifestIsRefusedWithItsField() async throws {
+        let s = try await setup()
+        let h = s.h
+        let before = h.engine.currentState
+        let result = await h.store.importExtension(manifest: try Self.geminiCLI())
+        guard case .imported(let id, let digest) = result else {
+            Issue.record("not imported: \(result)")
+            return
+        }
+        #expect(id == "gemini-cli" && digest.count == 64)
+        let after = h.engine.currentState
+        #expect(after.seq == before.seq, "no event")
+        #expect(after.computers == before.computers && after.rules == before.rules && after.extensions.isEmpty)
+        try await h.eventually("listed") { h.store.extensionList.value?.extensions.contains { $0.id == "gemini-cli" } == true }
+        let listed = ExtensionCatalog.rows(list: h.store.extensionList.value, projection: h.store.projection, computer: s.computer)
+        let row = try #require(listed.first { $0.id == "gemini-cli" })
+        #expect(row.origin == .imported && row.status == .notInstalled && row.offers == [.install, .remove])
+
+        var tools = try JSONSerialization.jsonObject(with: Self.geminiCLI()) as? [String: Any] ?? [:]
+        tools["id"] = "asks-for-a-tool"
+        tools["tools"] = ["shell"]
+        let refused = await h.store.importExtension(manifest: try Self.manifest(tools))
+        guard case .refused(let refusal) = refused else {
+            Issue.record("not refused: \(refused)")
+            return
+        }
+        #expect(refusal.code == .manifestRefused && refusal.reason == "unknownTool" && refusal.field == "tools[0]")
+        #expect(ExtensionImportNotice.refusalText(refusal) == "Refused: unknownTool at tools[0]")
+        let notJSON = await h.store.importExtension(manifest: Data("{".utf8))
+        #expect(notJSON == .refused(ExtensionImportRefusal(code: .manifestRefused, reason: "notJson", field: "")))
+        #expect(ExtensionImportNotice.refusalText(ExtensionImportRefusal(code: .manifestRefused, reason: "notJson", field: "")) == "Refused: notJson")
+        // A shipped id is refused, not replaced.
+        tools["id"] = "anthropic"
+        tools["tools"] = []
+        guard case .refused(let shipped) = await h.store.importExtension(manifest: try Self.manifest(tools)) else {
+            Issue.record("a shipped id was imported")
+            return
+        }
+        #expect(shipped.code == .shippedWithRavine)
+        #expect(h.engine.currentState.seq == before.seq, "no refusal changed anything")
+        await h.stop()
+    }
+
+    /// The inspection of a computer shows every grant, the files as Ravine ships them, and what
+    /// installing would change there.
+    @Test func inspectShowsReadableFilesGrantsAndWhatInstallingChanges() async throws {
+        let s = try await setup()
+        let h = s.h
+        #expect(await h.store.loadExtensionInspect(id: "anthropic", computer: s.computer))
+        let inspect = try #require(h.store.extensionInspect(id: "anthropic", computer: s.computer)?.value)
+        #expect(inspect.files.map(\.name).first == "manifest.json")
+        #expect(inspect.files.contains { $0.name == "messages.rvn" && !$0.text.isEmpty })
+        #expect(inspect.grants.hostsToAllow == ["api.anthropic.com"] && !inspect.grants.needsComputer)
+        #expect(inspect.grants.rules.list.map(\.action) == [.allow, .hold])
+        #expect(inspect.grants.rules.list.first { $0.action == .hold }?.ask?.isEmpty == false)
+        let plan = try #require(inspect.plan)
+        #expect(ExtensionPlanLines.lines(plan) == [
+            "+ allow api.anthropic.com", "+ read api.anthropic.com",
+            "+ allow allow-anthropic-web-search on api.anthropic.com", "+ hold hold-anthropic-web-fetch on api.anthropic.com",
+        ])
+        #expect(ExtensionGrantsView.matchText(.versionedPrefix("web_fetch_")) == "web_fetch_…")
+        #expect(ExtensionGrantsView.templateLine(inspect.grants.secretTemplates[0])
+            == "anthropic-api-key → ANTHROPIC_API_KEY · header:x-api-key, authorization:Bearer · sk-ant-…")
+        await h.stop()
+    }
+
+    /// Installing confirms the digest of the inspection shown and makes no computer; its hosts
+    /// and reading defaults are on the computer once the engine says so.
+    @Test func installSendsTheShownDigestAndCreatesNoComputer() async throws {
+        let s = try await setup()
+        let h = s.h
+        #expect(await h.store.loadExtensionInspect(id: "anthropic", computer: s.computer))
+        let digest = try #require(h.store.extensionInspect(id: "anthropic", computer: s.computer)?.value?.digest)
+        let computers = h.engine.currentState.computers.count
+        // Without a shown digest there is nothing to install.
+        #expect(ExtensionCatalog.action(.install, id: "anthropic", computer: s.computer, shownDigest: nil) == nil)
+        let install = try #require(ExtensionCatalog.action(.install, id: "anthropic", computer: s.computer, shownDigest: digest))
+        await h.store.submitAnswered(install, history: h.store.projection?.history)
+        try await h.eventually("installed") { h.store.projection?.extensions(of: s.computer).first?.enabled == true }
+        try await h.converge("installed shown")
+        #expect(h.engine.extensionCalls.contains("install:\(s.computer):anthropic:\(digest)"))
+        #expect(h.engine.currentState.computers.count == computers, "no computer made")
+        #expect(try row(s).hosts.contains("api.anthropic.com") && row(s).readHosts.contains("api.anthropic.com"))
+        let listed = ExtensionCatalog.rows(list: h.store.extensionList.value, projection: h.store.projection, computer: s.computer)
+        #expect(listed.first { $0.id == "anthropic" }?.status == .installed)
+        #expect(listed.first { $0.id == "anthropic" }?.offers == [.disable], "a shipped extension is never removed")
+        // The inspection asked for is read again from the extension's event.
+        try await h.eventually("plan read again") {
+            h.store.extensionInspect(id: "anthropic", computer: s.computer)?.value?.plan?.installed == true
+        }
+        try await h.eventually("list read again") {
+            h.store.extensionList.value?.extensions.first { $0.id == "anthropic" }?.installations.count == 1
+        }
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// A digest other than the engine's is refused: the manifest changed since it was shown.
+    @Test func installOfAManifestChangedSinceShownIsRefused() async throws {
+        let s = try await setup()
+        let h = s.h
+        let stale = String(repeating: "0", count: 64)
+        await h.store.submitAnswered(
+            .installExtension(computer: s.computer, id: "anthropic", shownDigest: stale), history: h.store.projection?.history)
+        let key = ActionKey.extensionOn(computer: s.computer, id: "anthropic")
+        try await h.eventually("refused") { h.store.actions.lastEnd(key) != nil }
+        guard case .refused(let error)? = h.store.actions.lastEnd(key)?.end else {
+            Issue.record("not refused")
+            return
+        }
+        #expect(error.code == .changedSinceShown)
+        #expect(h.store.lastProblem(key)?.contains("changed since") == true)
+        #expect(h.engine.currentState.extensions.isEmpty)
+        await h.stop()
+    }
+
+    /// Disable takes the rules off and keeps the hosts; enable confirms the digest shown again;
+    /// an imported extension is removed only once no computer has it enabled, a shipped one never.
+    @Test func disableEnableAndRemoveFollowTheLifecycle() async throws {
+        let s = try await setup()
+        let h = s.h
+        let history = h.store.projection?.history
+        guard case .imported(let id, let digest) = await h.store.importExtension(manifest: try Self.geminiCLI()) else {
+            Issue.record("not imported")
+            return
+        }
+        func listed() -> ExtensionCatalogRow? {
+            ExtensionCatalog.rows(list: h.store.extensionList.value, projection: h.store.projection, computer: s.computer)
+                .first { $0.id == id }
+        }
+        await h.store.submitAnswered(.installExtension(computer: s.computer, id: id, shownDigest: digest), history: history)
+        try await h.eventually("installed") { listed()?.status == .installed }
+        #expect(listed()?.offers == [.disable], "not removable while enabled")
+
+        await h.store.submitAnswered(.removeExtension(id: id), history: history)
+        try await h.eventually("remove refused") { h.store.actions.lastEnd(.extension(id: id)) != nil }
+        guard case .refused(let enabled)? = h.store.actions.lastEnd(.extension(id: id))?.end else {
+            Issue.record("removed while enabled")
+            return
+        }
+        #expect(enabled.code == .extensionEnabled)
+
+        await h.store.submitAnswered(.disableExtension(computer: s.computer, id: id), history: history)
+        try await h.eventually("disabled") { listed()?.status == .disabled }
+        #expect(listed()?.offers == [.enable, .remove])
+        #expect(try row(s).hosts.contains("oauth2.googleapis.com"), "its hosts stay")
+
+        await h.store.submitAnswered(.enableExtension(computer: s.computer, id: id, shownDigest: digest), history: history)
+        try await h.eventually("enabled") { listed()?.status == .installed }
+        #expect(h.engine.extensionCalls.contains("enable:\(s.computer):\(id):\(digest)"))
+
+        await h.store.submitAnswered(.disableExtension(computer: s.computer, id: id), history: history)
+        try await h.eventually("disabled again") { listed()?.status == .disabled }
+        await h.store.submitAnswered(.removeExtension(id: id), history: history)
+        try await h.eventually("removed") {
+            h.store.extensionList.value?.extensions.contains { $0.id == id } == false && h.store.projection?.extensions.isEmpty == true
+        }
+
+        await h.store.submitAnswered(.removeExtension(id: "anthropic"), history: history)
+        try await h.eventually("shipped refused") { h.store.actions.lastEnd(.extension(id: "anthropic")) != nil }
+        guard case .refused(let shipped)? = h.store.actions.lastEnd(.extension(id: "anthropic"))?.end else {
+            Issue.record("a shipped extension was removed")
+            return
+        }
+        #expect(shipped.code == .shippedWithRavine)
+        h.checkConverged()
+        await h.stop()
+    }
+
+    /// What each extension offers, by origin and place, as the panel's buttons show it.
+    @Test func lifecycleOffersFollowImportThenInstall() {
+        #expect(ExtensionCatalog.offers(origin: .shipped, status: .notInstalled, enabledAnywhere: false) == [.install])
+        #expect(ExtensionCatalog.offers(origin: .shipped, status: .disabled, enabledAnywhere: false) == [.enable])
+        #expect(ExtensionCatalog.offers(origin: .shipped, status: .installed, enabledAnywhere: true) == [.disable])
+        #expect(ExtensionCatalog.offers(origin: .imported, status: .notInstalled, enabledAnywhere: true) == [.install])
+        #expect(ExtensionCatalog.offers(origin: .imported, status: .disabled, enabledAnywhere: false) == [.enable, .remove])
+        #expect(ExtensionCatalog.offers(origin: .missing, status: .disabled, enabledAnywhere: false) == [.remove])
+        #expect(ExtensionCatalog.offers(origin: .missing, status: .installed, enabledAnywhere: true) == [.disable])
+        #expect(ExtensionCatalog.offers(origin: .imported, status: nil, enabledAnywhere: false) == [.remove])
+        // The words are the ones `import-then-install` keeps apart.
+        #expect(UserAction.Kind.installExtension.title == DesignCopy.Extensions.install)
+        #expect(UserAction.Kind.enableExtension.title == DesignCopy.Extensions.enable)
+        #expect(UserAction.Kind.disableExtension.title == DesignCopy.Extensions.disable)
+        #expect(UserAction.Kind.removeExtension.title == DesignCopy.Extensions.remove)
+    }
+
+    /// The list the store holds is shown at once and kept while it is read again: no blank.
+    @Test func theCachedListStaysWhileItIsReadAgain() async throws {
+        let s = try await setup()
+        let h = s.h
+        let first = try #require(h.store.extensionList.value)
+        h.engine.locked { h.engine.gateReads = true }
+        let again = Task { await h.store.loadExtensions() }
+        try await h.eventually("read under way") { h.engine.locked { h.engine.gatedReads.contains { $0.key == "extensions" } } }
+        #expect(h.store.extensionList.isLoading && h.store.extensionList.value == first, "the last list stays in place")
+        let gates = h.engine.locked {
+            h.engine.gateReads = false
+            return h.engine.gatedReads
+        }
+        for gate in gates { h.engine.releaseRead(gate.id) }
+        #expect(await again.value)
+        await h.stop()
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Panels
+    // -----------------------------------------------------------------------------------------
+
+    /// The Traffic panels of the extensions enabled on the computer, as the engine folded them.
+    @Test func trafficPanelsShowTheEnginesFold() async throws {
+        let s = try await setup()
+        let h = s.h
+        #expect(await h.store.loadTrafficPanels())
+        #expect(ExtensionPanelsStrip.keys(h.store.trafficPanels.value, projection: h.store.projection, computer: s.computer).isEmpty,
+                "no panel before an extension is enabled")
+        let digest = try #require(h.store.extensionList.value?.extensions.first { $0.id == "anthropic" }?.digest)
+        await h.store.submitAnswered(.installExtension(computer: s.computer, id: "anthropic", shownDigest: digest), history: h.store.projection?.history)
+        try await h.eventually("installed") { h.store.projection?.extensions(of: s.computer).first?.enabled == true }
+        let keys = ExtensionPanelsStrip.keys(h.store.trafficPanels.value, projection: h.store.projection, computer: s.computer)
+        #expect(keys == [PanelKey(computer: s.computer, extension: "anthropic", panel: "anthropic-traffic")])
+
+        let key = keys[0]
+        #expect(await h.store.loadPanel(key))
+        let view = try #require(h.store.panelViews[key]?.value)
+        #expect(view.title == "Anthropic calls" && view.where == .traffic)
+        guard case .summary(let totals) = view.widgets.first else {
+            Issue.record("no summary first")
+            return
+        }
+        #expect(totals.items.map { PanelFormat.text($0.value) } == ["2", "1\u{2009}300", "0", "0", "360"])
+        guard case .table(let models)? = view.widgets.first(where: { if case .table = $0 { true } else { false } }) else {
+            Issue.record("no table")
+            return
+        }
+        #expect(models.columns.first?.label == "Model" && models.rows.count == 2 && !models.truncated)
+        #expect(view.widgets.contains { if case .list = $0 { true } else { false } })
+        #expect(PanelFormat.notes(view).isEmpty)
+        await h.stop()
+    }
+
+    /// A panel a view asked for is folded again once the computer's record holds more lines.
+    @Test func aPanelIsFoldedAgainWhenTheRecordGrows() async throws {
+        let s = try await setup()
+        let h = s.h
+        let key = PanelKey(computer: s.computer, extension: "anthropic", panel: "anthropic-traffic")
+        #expect(await h.store.loadRecords(computer: s.computer))
+        #expect(await h.store.loadPanel(key))
+        let before = try #require(h.store.panelViews[key]?.value?.read)
+        await h.store.submitAnswered(.allowHost(computer: s.computer, host: "pypi.org"), history: h.store.projection?.history)
+        try await h.converge("allowed")
+        #expect(await h.store.loadRecords(computer: s.computer))
+        try await h.eventually("folded again") { (h.store.panelViews[key]?.value?.read ?? 0) > before }
+        await h.stop()
+    }
+
+    /// A panel not read keeps its place with its error; the value read before, if any, stays.
+    @Test func aPanelNotReadSaysSoInItsPlace() async throws {
+        let s = try await setup()
+        let h = s.h
+        let key = PanelKey(computer: s.computer, extension: "anthropic", panel: "anthropic-traffic")
+        h.engine.failNextRead["panel:\(s.computer):anthropic:anthropic-traffic"] = .failed(.unknownPanel, message: "unknown_panel")
+        #expect(await h.store.loadPanel(key))
+        #expect(h.store.panelViews[key]?.value == nil && h.store.panelViews[key]?.error?.code == .unknownPanel)
+        #expect(await h.store.loadPanel(key))
+        let read = try #require(h.store.panelViews[key]?.value)
+        h.engine.failNextRead["panel:\(s.computer):anthropic:anthropic-traffic"] = .failed(.panelRefused, message: "panel_refused")
+        #expect(await h.store.loadPanel(key))
+        #expect(h.store.panelViews[key]?.value == read && h.store.panelViews[key]?.error != nil, "the fold read before stays")
+        await h.stop()
+    }
+
+    /// Values as a panel shows them, a table cut short, and the marks under a panel.
+    @Test func panelValuesTruncationAndNotes() throws {
+        #expect(PanelFormat.text(.null) == "—")
+        #expect(PanelFormat.text(.string("")) == "—")
+        #expect(PanelFormat.text(.string("end_turn")) == "end_turn")
+        #expect(PanelFormat.text(.uint(1_284_310)) == "1\u{2009}284\u{2009}310")
+        #expect(PanelFormat.text(.int(-42)) == "−42")
+        #expect(PanelFormat.text(.double(0.5)) == "0.50")
+        #expect(PanelFormat.text(.bool(true)) == "yes")
+        #expect(PanelFormat.isNumber(.uint(1)) && !PanelFormat.isNumber(.string("1")) && !PanelFormat.isNumber(.null))
+
+        let view = Wire.decode(PanelView.self, [
+            "id": "p", "title": "Calls", "where": "traffic", "rows": "calls", "read": 212, "skipped": 1, "counted": 38, "calls_split": 2,
+            "widgets": [
+                ["kind": "summary", "id": "t", "items": [["id": "spend", "label": "Spend", "value": NSNull()]]],
+                ["kind": "table", "id": "m", "columns": [["id": "model", "label": "Model"], ["id": "calls", "label": "Calls"]],
+                 "rows": [["claude-fable-5-2", 31], ["claude-haiku-5-5", 7]], "groups": 14, "truncated": true],
+                ["kind": "list", "id": "r", "columns": [["id": "stop", "label": "Stop"]], "rows": [[String]](), "seen": 0, "truncated": false],
+            ],
+        ] as [String: Any])
+        #expect(PanelFormat.notes(view) == ["1 unreadable line skipped", "2 calls split"])
+        guard case .table(let table) = view.widgets[1], case .list(let list) = view.widgets[2] else {
+            Issue.record("widgets out of order")
+            return
+        }
+        #expect(table.truncated && table.groups - UInt64(table.rows.count) == 12)
+        #expect(PanelWidgets.isEmpty(.list(list)) && !PanelWidgets.isEmpty(view.widgets[1]) && !PanelWidgets.isEmpty(view.widgets[0]))
+        guard case .summary(let summary) = view.widgets[0] else { return }
+        #expect(summary.items[0].value == .null && PanelFormat.text(summary.items[0].value) == "—")
+
+        // An empty fold: no rows counted and nothing in its tables.
+        let empty = Wire.decode(PanelView.self, [
+            "id": "p", "title": "Calls", "where": "traffic", "rows": "calls", "read": 0, "skipped": 0, "counted": 0, "calls_split": 0,
+            "widgets": [["kind": "table", "id": "m", "columns": [["id": "model", "label": "Model"]], "rows": [[String]](), "groups": 0, "truncated": false]],
+        ] as [String: Any])
+        #expect(empty.widgets.allSatisfy(PanelWidgets.isEmpty) && empty.counted == 0)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The shared fixture
+    // -----------------------------------------------------------------------------------------
+
+    struct Scenarios: Decodable {
+        let scenarios: [Scenario]
+    }
+
+    struct Scenario: Decodable {
+        let id: String
+        let hostPreset: String?
+        let hostDraft: [Draft]?
+    }
+
+    struct Draft: Decodable {
+        let host: String
+        let read: Bool
+        let signIn: Bool
+    }
+
+    struct PresetScenario {
+        let hostPreset: String
+        let hostDraft: [Draft]
+    }
+
+    static func scenario() throws -> PresetScenario {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("design/fixtures/scenarios.json")
+        let all = try JSONDecoder().decode(Scenarios.self, from: Data(contentsOf: url)).scenarios
+        let s = try #require(all.first { $0.id == "extensions-and-presets" })
+        return PresetScenario(hostPreset: try #require(s.hostPreset), hostDraft: try #require(s.hostDraft))
+    }
+}

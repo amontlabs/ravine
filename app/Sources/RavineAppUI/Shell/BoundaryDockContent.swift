@@ -66,6 +66,9 @@ struct BoundaryDockContent: View {
                         BoundarySecretsSection(store: store, computer: row, ghosts: ghosts) {
                             shell.openDock(.secrets(returnToBoundary: true), for: .computer(row.id))
                         }
+                        BoundaryExtensionsSection(store: store, computer: row) {
+                            shell.open(.extensions)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.top, 12)
@@ -91,6 +94,9 @@ struct BoundaryDockContent: View {
         .task(id: WorkspaceReload(id: computer.id, store: store)) {
             guard store.connectionState.isLive else { return }
             await store.loadHosts(computer: computer.id)
+            // The presets and the extensions section read the engine's list; a list read before
+            // is shown at once and kept fresh by its events.
+            if store.extensionList.answer == nil { await store.loadExtensions() }
         }
     }
 }
@@ -430,6 +436,10 @@ private struct BoundaryHostsSection: View {
     @State private var newHost = ""
     /// The host this form sent, until the field is edited again.
     @State private var mine: Submission?
+    /// The form filled from a preset: nothing is sent until the person adds it.
+    @State private var draft: HostPresetDraft?
+    /// The steps the preset's form sent, one after the other.
+    @State private var draftSent: SequenceID?
     @Environment(\.palette) private var palette
 
     var body: some View {
@@ -532,6 +542,20 @@ private struct BoundaryHostsSection: View {
                 }
             }
             HStack(spacing: 6) {
+                PresetChooser(
+                    options: ExtensionPresets.hostOptions(store.extensionList.value).map {
+                        .init(
+                            value: $0.id, title: $0.name,
+                            detail: $0.origin == .imported
+                                ? DesignCopy.Presets.imported : "\($0.hosts.count) \($0.hosts.count == 1 ? "host" : "hosts")")
+                    },
+                    loading: store.extensionList.value == nil && store.extensionList.isLoading,
+                    selection: draft?.presetId
+                ) { id in
+                    guard let option = ExtensionPresets.hostOptions(store.extensionList.value).first(where: { $0.id == id }) else { return }
+                    draft = HostPresetDraft(option: option, computer: computer)
+                }
+                .disabled(!live)
                 RavineTextField(placeholder: "host.example.com", text: $newHost, compact: false, monospaced: true, blurOnEscape: true) {
                     add(history: history, read: addsRead)
                 }
@@ -546,7 +570,23 @@ private struct BoundaryHostsSection: View {
             if let text = sent?.text {
                 WorkspaceNotice(symbol: "exclamationmark.triangle", text: text, tone: .alert)
             }
+            if let draft {
+                HostPresetDraftView(
+                    draft: Binding(get: { draft }, set: { self.draft = $0 }), computer: computer, live: live,
+                    onClear: { self.draft = nil },
+                    onAdd: {
+                        let steps = draft.steps(computer: computer.id, networkMode: computer.networkMode)
+                        guard !steps.isEmpty else { return }
+                        draftSent = store.submitInOrder(steps, history: history)
+                        self.draft = nil
+                    })
+            }
+            if let problem = draftProblem {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: problem, tone: .alert)
+            }
         }
+        // The preset's form belongs to the computer it was filled for.
+        .onChange(of: computer.id) { draft = nil; draftSent = nil }
         // The field is cleared once the host is on the list, and only if it still holds that
         // host; on a refusal it keeps the text.
         .onChange(of: sent?.isDone == true) { _, done in
@@ -560,6 +600,11 @@ private struct BoundaryHostsSection: View {
     }
 
     private var trimmed: String { newHost.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// Why the steps the preset's form sent stopped, if they did.
+    private var draftProblem: String? {
+        draftSent.flatMap { store.text(of: store.sequences[$0]) }
+    }
 
     /// Busy while this form's host is being added, or the host typed is being changed.
     private var busy: Bool {
@@ -919,6 +964,188 @@ extension PortKind {
         switch self {
         case .forward: "Forward"
         case .oneshotCallback: "Callback"
+        }
+    }
+}
+
+// MARK: - Presets
+
+/// The `Presets` picker beside a form: the extensions whose presets fill it. Picking one fills
+/// the form; nothing is sent.
+struct PresetChooser: View {
+    let options: [MachinedMenuPicker<String>.Item]
+    /// The engine's list is being read and none was read before.
+    var loading = false
+    let selection: String?
+    let onPick: @MainActor (String) -> Void
+
+    var body: some View {
+        MachinedMenuPicker(
+            selection: Binding(get: { selection }, set: { value in if let value { onPick(value) } }),
+            items: options, placeholder: loading ? DesignCopy.Presets.loading : DesignCopy.Presets.pick, compact: false,
+            maxWidth: 112, accessibilityTitle: DesignCopy.Presets.pick
+        )
+        .disabled(options.isEmpty)
+        .help(options.isEmpty && !loading ? DesignCopy.Presets.none : DesignCopy.Presets.pickWhy)
+    }
+}
+
+/// The Add Host form filled from a preset: one row per host, with its `Read traffic` switch and a
+/// button to leave it out, a warning when a subscription's sign-in would be read, and the button
+/// that sends it.
+private struct HostPresetDraftView: View {
+    @Binding var draft: HostPresetDraft
+    let computer: ComputerRow
+    let live: Bool
+    let onClear: @MainActor () -> Void
+    let onAdd: @MainActor () -> Void
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let closed = computer.networkMode == .closed
+        let steps = draft.steps(computer: computer.id, networkMode: computer.networkMode)
+        VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(draft.rows) { row in
+                    BoundaryRow {
+                        Text(row.host)
+                            .font(RavineFonts.monoFont(size: 12))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } trailing: {
+                        HStack(spacing: 8) {
+                            if row.alreadyAllowed {
+                                Text(DesignCopy.Presets.listed)
+                                    .font(RavineFonts.monoFont(size: 11))
+                                    .foregroundStyle(palette.ink3)
+                                    .lineLimit(1)
+                            }
+                            ReadTrafficSwitch(isOn: row.read, host: row.host, closed: closed) {
+                                draft.setRead(row.host, !row.read)
+                            }
+                            .disabled(closed)
+                            BoundaryRemoveButton(title: "Leave out \(row.host)") {
+                                draft.remove(row.host)
+                                if draft.rows.isEmpty { onClear() }
+                            }
+                        }
+                    }
+                }
+            }
+            if draft.warns {
+                WorkspaceNotice(symbol: "exclamationmark.triangle", text: DesignCopy.Presets.signInWarning, tone: .attention)
+            }
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+                ActionButton(title: DesignCopy.Presets.clear, role: .secondary, size: .regular, action: onClear)
+                ActionButton(title: DesignCopy.Presets.addHosts, role: .primary, size: .regular, action: onAdd)
+                    .disabled(steps.isEmpty || !live)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background {
+            RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous).fill(palette.e1)
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: Metrics.Radius.control, style: .continuous).strokeBorder(palette.line, lineWidth: 1)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(DesignCopy.Presets.pick): \(draft.presetName)")
+    }
+}
+
+// MARK: - Extensions
+
+/// The extensions installed on the computer, each with whether its rules are on, and the way to
+/// every extension the engine holds.
+private struct BoundaryExtensionsSection: View {
+    let store: RavineStore
+    let computer: ComputerRow
+    let openAll: @MainActor () -> Void
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let rows = ExtensionCatalog.rows(list: store.extensionList.value, projection: store.projection, computer: computer.id)
+            .filter { $0.status == .installed || $0.status == .disabled }
+        // Before the list is read, the rows of the state shown stand in, by id.
+        let installed = store.projection?.extensions(of: computer.id) ?? []
+        let shown: [(id: String, name: String, origin: ExtensionOrigin?, enabled: Bool)] = store.extensionList.value == nil
+            ? installed.map { ($0.id, $0.id, nil, $0.enabled) }
+            : rows.map { ($0.id, $0.name, $0.origin, $0.status == .installed) }
+        VStack(alignment: .leading, spacing: 6) {
+            BoundarySectionTitle(title: DesignCopy.Extensions.title, count: shown.count) {
+                Button(action: openAll) {
+                    Text(DesignCopy.Extensions.openAll)
+                        .font(.ravine(.small, weight: .medium))
+                        .foregroundStyle(palette.ink2)
+                }
+                .buttonStyle(.plain)
+                .help(DesignCopy.Extensions.openWhy)
+                .accessibilityIdentifier(RavineAccessibilityID.boundaryExtensionsOpen)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                if shown.isEmpty {
+                    Text(DesignCopy.Hosts.empty)
+                        .font(.ravine(.small))
+                        .foregroundStyle(palette.ink3)
+                        .padding(.vertical, 2)
+                }
+                ForEach(shown, id: \.id) { row in
+                    BoundaryRow {
+                        Text(row.name)
+                            .font(RavineFonts.monoFont(size: 12))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+                    } trailing: {
+                        HStack(spacing: 8) {
+                            if let origin = row.origin, origin != .shipped {
+                                ExtensionOriginMark(origin: origin)
+                            }
+                            Text(row.enabled ? DesignCopy.Extensions.installed : DesignCopy.Extensions.disabled)
+                                .font(RavineFonts.monoFont(size: 11))
+                                .foregroundStyle(row.enabled ? palette.ink3 : palette.amberText)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Where an extension comes from, as a small outlined mark: shipped, imported or missing.
+struct ExtensionOriginMark: View {
+    let origin: ExtensionOrigin
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        let missing = origin == .missing
+        let color = missing ? palette.amberText : palette.ink3
+        Text(Self.word(origin))
+            .font(RavineFonts.monoFont(size: 9.5, weight: .medium))
+            .textCase(.uppercase)
+            .tracking(0.6)
+            .foregroundStyle(color)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2.5)
+            .overlay {
+                RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
+                    .strokeBorder(missing ? color : palette.line2, lineWidth: 1)
+            }
+            .fixedSize()
+            .help(missing ? DesignCopy.Extensions.missingWhy : Self.word(origin))
+    }
+
+    static func word(_ origin: ExtensionOrigin) -> String {
+        switch origin {
+        case .shipped: DesignCopy.Extensions.shipped
+        case .imported: DesignCopy.Extensions.importedOrigin
+        case .missing: DesignCopy.Extensions.missing
         }
     }
 }

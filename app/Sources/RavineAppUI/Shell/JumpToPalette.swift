@@ -521,6 +521,13 @@ struct JumpToPalette: View {
             shell.close(.jumpTo)
             shell.showSecrets(for: host)
         })
+        out.append(JumpItem(
+            id: "panel-extensions",
+            title: DesignCopy.Extensions.title,
+            section: .goTo
+        ) {
+            shell.open(.extensions)
+        })
 
         // 2. Computers
         for computer in store.fleetSummary.computers {

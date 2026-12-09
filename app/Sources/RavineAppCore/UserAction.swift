@@ -35,6 +35,15 @@ public enum UserAction: Sendable {
     /// Sets aside a line of the computer's ask whose request ended unanswered, or whose answer
     /// was never confirmed spent: it closes, and the same request sent again opens a new line.
     case dismissAsk(computer: UInt64, fingerprint: String, line: UInt32)
+    /// Installs an extension on the computer the first time, confirming the grants of the
+    /// inspection shown under `shownDigest`: the engine refuses a manifest changed since.
+    case installExtension(computer: UInt64, id: String, shownDigest: String)
+    /// Turns an installed extension's rules back on, confirming the grants shown.
+    case enableExtension(computer: UInt64, id: String, shownDigest: String)
+    /// Takes an installed extension's rules off the computer; its hosts stay.
+    case disableExtension(computer: UInt64, id: String)
+    /// Removes an imported extension that no computer has enabled.
+    case removeExtension(id: String)
 
     /// Which action it is, without any value it carries.
     public enum Kind: String, Hashable, Sendable, CaseIterable {
@@ -44,6 +53,7 @@ public enum UserAction: Sendable {
         case createCheckpoint, restoreCheckpoint, fork
         case approveLink, denyLink, openPort, closePort
         case setAskUnlisted, answerAsk, dismissAsk
+        case installExtension, enableExtension, disableExtension, removeExtension
     }
 
     public var kind: Kind {
@@ -73,6 +83,10 @@ public enum UserAction: Sendable {
         case .setAskUnlisted: .setAskUnlisted
         case .answerAsk: .answerAsk
         case .dismissAsk: .dismissAsk
+        case .installExtension: .installExtension
+        case .enableExtension: .enableExtension
+        case .disableExtension: .disableExtension
+        case .removeExtension: .removeExtension
         }
     }
 
@@ -97,7 +111,8 @@ public enum UserAction: Sendable {
         case .createCheckpoint(_, let name): .createCheckpoint(name: name)
         case .restoreCheckpoint(_, let checkpoint): .restoreCheckpoint(checkpoint: checkpoint)
         case .start, .stop, .pause, .resume, .drop: .lifecycle(kind)
-        case .approveLink, .denyLink, .setAskUnlisted, .answerAsk, .dismissAsk: nil
+        case .approveLink, .denyLink, .setAskUnlisted, .answerAsk, .dismissAsk, .installExtension, .enableExtension,
+             .disableExtension, .removeExtension: nil
         }
     }
 
@@ -131,6 +146,10 @@ public enum UserAction: Sendable {
             .askUnlisted(computer: c)
         case .answerAsk(let c, _, let line, _, _), .dismissAsk(let c, _, let line):
             .askLine(computer: c, line: line)
+        case .installExtension(let c, let id, _), .enableExtension(let c, let id, _), .disableExtension(let c, let id):
+            .extensionOn(computer: c, id: id)
+        case .removeExtension(let id):
+            .extension(id: id)
         }
     }
 
@@ -164,6 +183,14 @@ public enum UserAction: Sendable {
             try client.networkAnswerAsk(computer: c, fingerprint: fingerprint, line: line, action: action, revision: revision)
         case .dismissAsk(let c, let fingerprint, let line):
             try client.networkDismissAsk(computer: c, fingerprint: fingerprint, line: line)
+        case .installExtension(let c, let id, let digest):
+            try client.extensionsInstall(computer: c, id: id, shownDigest: digest)
+        case .enableExtension(let c, let id, let digest):
+            try client.extensionsEnable(computer: c, id: id, shownDigest: digest)
+        case .disableExtension(let c, let id):
+            try client.extensionsDisable(computer: c, id: id)
+        case .removeExtension(let id):
+            try client.extensionsRemove(id: id)
         }
     }
 
@@ -185,11 +212,11 @@ public enum UserAction: Sendable {
     /// classed when it is added.
     public var namesByNumber: Bool {
         switch self {
-        case .setUpComputer, .addSecret:
+        case .setUpComputer, .addSecret, .removeExtension:
             false
         case .start, .stop, .pause, .resume, .drop, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
              .attachSecret, .detachSecret, .deleteSecret, .createCheckpoint, .restoreCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort,
-             .setAskUnlisted, .answerAsk, .dismissAsk:
+             .setAskUnlisted, .answerAsk, .dismissAsk, .installExtension, .enableExtension, .disableExtension:
             true
         }
     }
@@ -226,7 +253,8 @@ extension UserAction.Kind {
             true
         case .setUpComputer, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
              .addSecret, .attachSecret,
-             .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort, .setAskUnlisted, .answerAsk, .dismissAsk:
+             .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort, .setAskUnlisted, .answerAsk, .dismissAsk,
+             .installExtension, .enableExtension, .disableExtension, .removeExtension:
             false
         }
     }
@@ -240,7 +268,8 @@ extension UserAction.Kind {
         case .drop, .deleteSecret: "This cannot be undone."
         case .setUpComputer, .start, .pause, .resume, .setNetworkMode, .allowHost, .revokeHost, .readHost, .unreadHost,
              .addSecret, .attachSecret,
-             .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort, .setAskUnlisted, .answerAsk, .dismissAsk:
+             .detachSecret, .createCheckpoint, .fork, .approveLink, .denyLink, .openPort, .closePort, .setAskUnlisted, .answerAsk, .dismissAsk,
+             .installExtension, .enableExtension, .disableExtension, .removeExtension:
             nil
         }
     }
@@ -273,6 +302,10 @@ extension UserAction.Kind {
         case .setAskUnlisted: "Ask on unlisted hosts"
         case .answerAsk: "Answer ask"
         case .dismissAsk: "Set aside"
+        case .installExtension: "Install"
+        case .enableExtension: "Enable"
+        case .disableExtension: "Disable"
+        case .removeExtension: "Remove"
         }
     }
 
@@ -304,6 +337,10 @@ extension UserAction.Kind {
         case .setAskUnlisted: "Changing asking on unlisted hosts"
         case .answerAsk: "Answering"
         case .dismissAsk: "Setting aside"
+        case .installExtension: "Installing"
+        case .enableExtension: "Enabling"
+        case .disableExtension: "Disabling"
+        case .removeExtension: "Removing"
         }
     }
 }

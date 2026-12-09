@@ -49,12 +49,20 @@ enum ReadKey: Hashable, Sendable {
     case receipts(ReceiptQueryKey)
     case receipt(ReceiptKey)
     case diff(DiffKey)
+    /// Every extension the engine holds.
+    case extensions
+    case extensionInspect(ExtensionInspectKey)
+    /// The panels of every extension that show on the Traffic screen.
+    case trafficPanels
+    case panel(PanelKey)
 
     /// The computer the read is of: its answer is kept only while the store keeps that
     /// computer's reads. Nil for a read of the engine as a whole.
     var computer: UInt64? {
         switch self {
-        case .engineStatus, .engineRecord: nil
+        case .engineStatus, .engineRecord, .extensions, .trafficPanels: nil
+        case .extensionInspect(let key): key.computer
+        case .panel(let key): key.computer
         case .checkpoints(let c), .records(let c), .recordHead(let c), .recordVerify(let c), .opinions(let c), .hosts(let c), .sshInfo(let c): c
         case .receipts(let query): query.computer
         case .receipt(.receipt): nil
@@ -67,7 +75,8 @@ enum ReadKey: Hashable, Sendable {
     var feedsHistory: Bool {
         switch self {
         case .engineRecord, .records: true
-        case .engineStatus, .checkpoints, .recordHead, .recordVerify, .opinions, .hosts, .sshInfo, .receipts, .receipt, .diff: false
+        case .engineStatus, .checkpoints, .recordHead, .recordVerify, .opinions, .hosts, .sshInfo, .receipts, .receipt, .diff,
+             .extensions, .extensionInspect, .trafficPanels, .panel: false
         }
     }
 
@@ -86,6 +95,10 @@ enum ReadKey: Hashable, Sendable {
         case .receipts: "receipts"
         case .receipt: "receipt"
         case .diff: "diff"
+        case .extensions: "extensions"
+        case .extensionInspect: "extensionInspect"
+        case .trafficPanels: "trafficPanels"
+        case .panel: "panel"
         }
     }
 }
@@ -178,6 +191,18 @@ public final class RavineStore {
     public static let detailCacheCapacity = 64
     public private(set) var receiptDetailCache = LRUCache<ReceiptKey, LoadState<ReceiptDetail>>(capacity: detailCacheCapacity)
     public private(set) var diffCache = LRUCache<DiffKey, LoadState<[DiffRow]>>(capacity: detailCacheCapacity)
+    /// Every extension the engine holds, shipped, imported and missing: what the preset pickers
+    /// and the Extensions panel show. Where each is installed now is the state shown's.
+    public private(set) var extensionList: LoadState<ExtensionList> = .idle
+    /// Each extension's manifest, grants and files, with what installing it on a computer would
+    /// change there when one is named.
+    public private(set) var extensionInspects: [ExtensionInspectKey: LoadState<ExtensionInspect>] = [:]
+    /// The panels of the Traffic screen, of every extension the engine holds.
+    public private(set) var trafficPanels: LoadState<PanelList> = .idle
+    /// Each panel of a computer, as the engine folded it from the computer's record.
+    public private(set) var panelViews: [PanelKey: LoadState<PanelView>] = [:]
+    /// The last import of a manifest asked from the app.
+    public private(set) var extensionImport: ExtensionImportState = .idle
     /// The name of every computer seen in this history, dropped ones too.
     public private(set) var observedComputerNames: [UInt64: String] = [:]
     /// The name each computer was set up with, as the events History is built from say: a
@@ -591,6 +616,11 @@ public final class RavineStore {
             case .askLine(let c, let line):
                 previous.askLines.first { $0.computer == c && $0.line == line }
                     != next.askLines.first { $0.computer == c && $0.line == line }
+            case .extensionOn(let c, let id):
+                previous.extensions.first { $0.computer == c && $0.id == id }
+                    != next.extensions.first { $0.computer == c && $0.id == id }
+            case .extension(let id):
+                previous.extensions.contains { $0.id == id } != next.extensions.contains { $0.id == id }
             }
         }
     }
@@ -649,6 +679,8 @@ public final class RavineStore {
         keep(&scopeByComputer)
         keep(&lensByComputer)
         drop(&receiptsByQuery) { !present.contains($0.computer) }
+        drop(&extensionInspects) { key in key.computer.map { !present.contains($0) } ?? false }
+        drop(&panelViews) { !present.contains($0.computer) }
         if diffCache.keys.contains(where: { !present.contains($0.computer) }) {
             retire(diffCache.removeAll { !present.contains($0.computer) })
         }
@@ -719,6 +751,12 @@ public final class RavineStore {
         receiptsByQuery = [:]
         receiptDetailCache.removeAll()
         diffCache.removeAll()
+        // Where extensions are installed, and what a panel folds, belong to the old history.
+        extensionList = .idle
+        extensionInspects = [:]
+        trafficPanels = .idle
+        panelViews = [:]
+        if extensionImport != .importing { extensionImport = .idle }
         completedOpsInHistory = CompletedOps()
         observedComputerNames = [:]
         historyComputerNames = [:]
@@ -755,6 +793,10 @@ public final class RavineStore {
         idle(&hostsByComputer)
         idle(&sshInfoByComputer)
         idle(&receiptsByQuery)
+        if extensionList.isLoading { _ = extensionList.abandon() }
+        idle(&extensionInspects)
+        if trafficPanels.isLoading { _ = trafficPanels.abandon() }
+        idle(&panelViews)
         if receiptDetailCache.keys.contains(where: { receiptDetailCache.peek($0)?.isLoading == true }) {
             receiptDetailCache.modifyAll { _ = $0.abandon() }
         }
@@ -1085,6 +1127,12 @@ public final class RavineStore {
     private func end(_ id: ActionID, _ end: ActionEnd) {
         guard case .underWay(let action) = actions[id], let ended = actions.end(id, end) else { return }
         syncBaseImagePolling()
+        // A removed extension leaves the list, and its panels with it, whether or not a computer
+        // had a row of it to send an event for.
+        if ended.kind == .removeExtension, case .done = ended.end {
+            refresh(.extensions)
+            refresh(.trafficPanels)
+        }
         if actionEnded(ended, from: action.phase) { toasts.push(.warning, UserText.unknownActionOutcome) }
         sequenceStepEnded(ended)
     }
@@ -1357,6 +1405,63 @@ public final class RavineStore {
     @discardableResult
     public func loadDiff(_ key: DiffKey) async -> Bool { await read(.diff(key)) }
 
+    @discardableResult
+    public func loadExtensions() async -> Bool { await read(.extensions) }
+
+    @discardableResult
+    public func loadExtensionInspect(id: String, computer: UInt64?) async -> Bool {
+        await read(.extensionInspect(ExtensionInspectKey(id: id, computer: computer)))
+    }
+
+    @discardableResult
+    public func loadTrafficPanels() async -> Bool { await read(.trafficPanels) }
+
+    @discardableResult
+    public func loadPanel(_ key: PanelKey) async -> Bool { await read(.panel(key)) }
+
+    /// The inspection of `id` with what it would change on `computer`, if read.
+    public func extensionInspect(id: String, computer: UInt64?) -> LoadState<ExtensionInspect>? {
+        extensionInspects[ExtensionInspectKey(id: id, computer: computer)]
+    }
+
+    /// Imports a manifest's bytes. Importing changes no computer (`importing-changes-nothing`):
+    /// the extension is kept, installed nowhere. A manifest the engine refuses comes back with
+    /// its reason and the path to the part refused. Once kept, the list and the panels are read
+    /// again.
+    @discardableResult
+    public func importExtension(manifest: Data) async -> ExtensionImportState {
+        guard case .live(let c) = phase, projection != nil else {
+            extensionImport = .failed(.failed(.engineUnreachable, message: ""))
+            toasts.push(.warning, UserText.notConnectedForAction)
+            return extensionImport
+        }
+        guard extensionImport != .importing else { return extensionImport }
+        extensionImport = .importing
+        let client = c.client
+        let answer = await tracked {
+            await c.calls.submit(.action) { () throws(RavineError) -> ExtensionImportResult in
+                try client.extensionsImport(manifest: manifest)
+            }
+        }
+        switch answer {
+        case .success(.imported(let id, let digest)):
+            extensionImport = .imported(id: id, digest: digest)
+            refresh(.extensions)
+            refresh(.trafficPanels)
+        case .success(.refused(let refusal)):
+            extensionImport = .refused(refusal)
+        case .failure(let error):
+            extensionImport = .failed(error)
+            if Self.readLostItsConnection(error) { replaceConnection(c.id, reason: Self.replacementReason(error)) }
+        }
+        return extensionImport
+    }
+
+    /// Forgets what the last import said.
+    public func clearExtensionImport() {
+        if extensionImport != .importing { extensionImport = .idle }
+    }
+
     /// Asks for `key` and waits until the read that answers the ask ends. True when its answer
     /// was kept (a value, an error or "unsupported"); false when the read was refused or
     /// dropped. Every ask returns: a dropped read tells its waiters at once.
@@ -1399,6 +1504,10 @@ public final class RavineStore {
         case .receipts(let query): asked = ask(slot(\.receiptsByQuery, query), full)
         case .receipt(let receipt): asked = ask(receiptSlot(receipt), full)
         case .diff(let diff): asked = ask(diffSlot(diff), full)
+        case .extensions: asked = ask(slot(\.extensionList), full)
+        case .extensionInspect(let k): asked = ask(slot(\.extensionInspects, k), full)
+        case .trafficPanels: asked = ask(slot(\.trafficPanels), full)
+        case .panel(let k): asked = ask(slot(\.panelViews, k), full)
         }
         if case .start(let n, let full) = asked { dispatch(key, n, full: full, on: c) }
         return asked.number
@@ -1474,6 +1583,18 @@ public final class RavineStore {
         case .diff(let d):
             carry(key, n, c, diffSlot(d)) { client throws(RavineError) in
                 try client.checkpointsDiff(computer: d.computer, from: d.from, to: d.to)
+            }
+        case .extensions:
+            carry(key, n, c, slot(\.extensionList)) { client throws(RavineError) in try client.extensionsList() }
+        case .extensionInspect(let k):
+            carry(key, n, c, slot(\.extensionInspects, k)) { client throws(RavineError) in
+                try client.extensionsInspect(id: k.id, computer: k.computer)
+            }
+        case .trafficPanels:
+            carry(key, n, c, slot(\.trafficPanels)) { client throws(RavineError) in try client.panelsList(where: .traffic) }
+        case .panel(let k):
+            carry(key, n, c, slot(\.panelViews, k)) { client throws(RavineError) in
+                try client.panelsShow(computer: k.computer, extension: k.extension, panel: k.panel)
             }
         }
     }
@@ -1647,6 +1768,10 @@ public final class RavineStore {
         for (q, s) in receiptsByQuery { note("receipts:\(q)", s) }
         for k in receiptDetailCache.keys { note("receipt:\(k)", receiptDetailCache.peek(k)) }
         for k in diffCache.keys { note("diff:\(k)", diffCache.peek(k)) }
+        note("extensions", extensionList)
+        for (k, s) in extensionInspects { note("extensionInspect:\(k)", s) }
+        note("trafficPanels", trafficPanels)
+        for (k, s) in panelViews { note("panel:\(k)", s) }
         return (byEntry, Set(readWaiters.keys))
     }
 
@@ -1698,6 +1823,8 @@ public final class RavineStore {
         guard keeps(.records(computer)) else { return }
         lastRecordVersion += 1
         recordVersionByComputer[computer] = lastRecordVersion
+        // A panel is a fold of the record: the panels a view asked for are folded again.
+        for key in panelViews.keys where key.computer == computer { refresh(.panel(key)) }
     }
 
     /// A receipt as the app shows it, once read.
@@ -1819,6 +1946,8 @@ public final class RavineStore {
                  .networkMode(let c, _), .ruleRemoved(let c, _):
                 // Only lists a view asked for are kept fresh.
                 if hostsByComputer[c] != nil { refresh(.hosts(c)) }
+                // What installing an extension there would change depends on its hosts and rules.
+                refreshInspects(computer: c)
             case .secretAdded, .secretDeleted:
                 // Only the engine's own record holds a secret's events.
                 refresh(.engineRecord)
@@ -1834,14 +1963,28 @@ public final class RavineStore {
             case .ruleAdded(let row):
                 // A rule that allows a host lists it.
                 if hostsByComputer[row.computer] != nil { refresh(.hosts(row.computer)) }
+                refreshInspects(computer: row.computer)
+            case .extensionRow(let row):
+                // Where it is installed is the state shown's; the list and inspections say it too.
+                if extensionList.answer != nil || extensionList.isLoading { refresh(.extensions) }
+                refreshInspects(computer: row.computer)
+            case .extensionRowRemoved(let c, _):
+                if extensionList.answer != nil || extensionList.isLoading { refresh(.extensions) }
+                refreshInspects(computer: c)
             case .computerState, .secretHost, .secretAttached, .secretDetached, .linkRequested, .linkResolved,
                  .portOpening, .portState, .portClosed, .operationStarted, .computerEpochs, .askUnlisted, .askLine,
-                 .askLineClosed, .extensionRow, .extensionRowRemoved:
+                 .askLineClosed:
                 // The state shown holds them; a computer's record is read again once the
                 // operation that wrote them ends.
                 break
             }
         }
+    }
+
+    /// Reads again the inspections a view asked for with `computer` named: what installing an
+    /// extension there would change.
+    private func refreshInspects(computer c: UInt64) {
+        for key in extensionInspects.keys where key.computer == c { refresh(.extensionInspect(key)) }
     }
 
     // -----------------------------------------------------------------------------------------

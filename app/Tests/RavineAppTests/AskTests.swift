@@ -3,6 +3,7 @@ import RavineClient
 import Testing
 
 @testable import RavineAppCore
+@testable import RavineAppUI
 
 /// Asking on unlisted hosts and answering what a limited computer held, on the real store
 /// against `FakeEngine` (`held-requests-and-asks`, `limited-ask-unlisted-hosts`).
@@ -242,6 +243,60 @@ import Testing
         #expect(titles.contains { $0.hasPrefix("Added a rule that denies registry.npmjs.org") })
         await h.stop()
     }
+
+    /// A line a rule holds offers no Allow & add, and the engine refuses one, since a hold beats
+    /// an allow. A line a tool rule holds names the tool, and its Always deny says it refuses
+    /// that tool rather than every request to the host.
+    @Test func aLineARuleHoldsOffersNoAllowAndAdd() async throws {
+        let s = try await setup()
+        let h = s.h
+        let tool = try #require(h.engine.holdRequest(
+            s.computer, host: "api.anthropic.com", method: "POST", path: "/v1/messages", rule: "hold-anthropic-web-fetch",
+            tool: "web_fetch_20250910"))
+        let path = try #require(h.engine.holdRequest(
+            s.computer, host: "uploads.example.net", method: "POST", path: "/v1/files", rule: "hold-uploads"))
+        let unlisted = try #require(h.engine.holdRequest(s.computer, host: "registry.npmjs.org", path: "/left-pad"))
+        try await h.converge("held")
+        let lines = try #require(h.store.projection?.askLines(of: s.computer))
+        let byTool = try #require(lines.first { $0.line == tool })
+        let byRule = try #require(lines.first { $0.line == path })
+        let asked = try #require(lines.first { $0.line == unlisted })
+        #expect(byTool.rule == "hold-anthropic-web-fetch" && byTool.tool == "web_fetch_20250910")
+
+        #expect(AskAnswers.offered(for: byTool).map(\.action) == [.deny, .alwaysDeny, .allowOnce])
+        #expect(AskAnswers.offered(for: byRule).map(\.action) == [.deny, .alwaysDeny, .allowOnce])
+        #expect(AskAnswers.offered(for: asked).map(\.action) == [.deny, .alwaysDeny, .allowAndAdd, .allowOnce])
+        #expect(AskAnswers.offered(for: byTool).first { $0.action == .alwaysDeny }?.why == DesignCopy.Asks.toolAlwaysDenyWhy)
+        #expect(AskAnswers.offered(for: byRule).first { $0.action == .alwaysDeny }?.why == DesignCopy.Asks.alwaysDenyWhy)
+        #expect(AskAnswers.offered(for: asked).first { $0.action == .alwaysDeny }?.why == DesignCopy.Asks.alwaysDenyWhy)
+
+        // The shared fixture's lines offer the same answers.
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("design/fixtures/scenarios.json")
+        let fixture = try #require(try JSONDecoder().decode(AskScenarioTests.Scenarios.self, from: Data(contentsOf: url)).scenarios.first { $0.id == "rule-held-asks" })
+        for l in try #require(fixture.lines) {
+            let row = Wire.decode(AskLineRow.self, [
+                "computer": 1, "fingerprint": String(repeating: "0", count: 64), "line": l.line, "host": l.host, "port": l.port,
+                "method": l.method, "path": l.path, "body_sha256": NSNull(), "rule_version": 1, "status": l.status,
+                "answer": NSNull(), "copies": l.copies, "revision": 1, "rule": l.rule ?? "", "tool": l.tool ?? "",
+            ] as [String: Any])
+            #expect(AskAnswers.offered(for: row).map(\.action.rawValue) == l.offers, "line \(l.line)")
+        }
+
+        // The engine refuses Allow & add on a line a rule holds; the row never offers it.
+        await h.store.submitAnswered(
+            .answerAsk(computer: s.computer, fingerprint: byRule.fingerprint, line: path, action: .allowAndAdd,
+                       revision: try row(s).askRevision),
+            history: h.store.projection?.history)
+        let key = ActionKey.askLine(computer: s.computer, line: path)
+        try await h.eventually("refused") { h.store.actions.lastEnd(key) != nil }
+        guard case .refused? = h.store.actions.lastEnd(key)?.end else {
+            Issue.record("Allow & add was taken on a line a rule holds")
+            return
+        }
+        #expect(h.engine.currentState.rules.isEmpty)
+        await h.stop()
+    }
 }
 
 /// The workbench's `asks-unlisted` scenario is what the app reads: each held line of
@@ -259,6 +314,9 @@ import Testing
     struct Line: Decodable {
         let line: UInt32
         let host: String
+        let rule: String?
+        let tool: String?
+        let offers: [String]?
         let port: UInt16
         let method: String
         let path: String

@@ -222,6 +222,9 @@ struct RootShellView<OverviewContent: View, WorkspaceContent: View>: View {
         case .jumpTo:
             JumpToPalette(store: store, shell: shell)
                 .transition(PanelFade())
+        case .extensions:
+            ExtensionsPanel(store: store, computer: store.activeComputerId) { shell.close(.extensions) }
+                .transition(PanelFade())
         case nil:
             EmptyView()
         }
@@ -1180,6 +1183,29 @@ private struct HeldRequestRow: View {
                             .help("\(row.copies) copies of the same request")
                             .accessibilityLabel("\(row.copies) copies")
                     }
+                    if !row.tool.isEmpty {
+                        Text(verbatim: row.tool)
+                            .font(RavineFonts.monoFont(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.amberText)
+                            .lineLimit(1)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: Metrics.Radius.badge, style: .continuous)
+                                    .strokeBorder(palette.amberText, lineWidth: 1)
+                            }
+                            .fixedSize()
+                            .help(DesignCopy.Asks.tool)
+                            .accessibilityLabel("\(DesignCopy.Asks.tool) \(row.tool)")
+                    }
+                    if !row.rule.isEmpty {
+                        Text(verbatim: "\(DesignCopy.Asks.rule) \(row.rule)")
+                            .font(RavineFonts.monoFont(size: 11.5))
+                            .foregroundStyle(palette.ink3)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(DesignCopy.Asks.ruleWhy)
+                    }
                 }
                 Text(status)
                     .font(RavineFonts.font(size: 11.5))
@@ -1215,7 +1241,7 @@ private struct HeldRequestRow: View {
                         .help(DesignCopy.Asks.dismissWhy)
                         .accessibilityIdentifier("ask.\(row.line).dismiss")
                     }
-                    ForEach(Self.answers, id: \.action) { answer in
+                    ForEach(AskAnswers.offered(for: row), id: \.action) { answer in
                         Button(answer.action.title) {
                             store.submit(
                                 .answerAsk(
@@ -1258,13 +1284,21 @@ private struct HeldRequestRow: View {
         return end.text
     }
 
-    /// The answers in the order the row offers them, the narrowest first.
-    private static let answers: [(action: AskAction, why: String)] = [
-        (.deny, DesignCopy.Asks.denyWhy),
-        (.alwaysDeny, DesignCopy.Asks.alwaysDenyWhy),
-        (.allowAndAdd, DesignCopy.Asks.allowAndAddWhy),
-        (.allowOnce, DesignCopy.Asks.allowOnceWhy),
-    ]
+}
+
+/// The answers a held line offers, in the order the row shows them, the narrowest first. A line a
+/// rule holds offers no Allow & add: the engine refuses it there, since a hold beats an allow. On
+/// a line a tool rule holds, Always deny refuses that tool on the host, not every request to it.
+enum AskAnswers {
+    static func offered(for row: AskLineRow) -> [(action: AskAction, why: String)] {
+        var out: [(action: AskAction, why: String)] = [
+            (.deny, DesignCopy.Asks.denyWhy),
+            (.alwaysDeny, row.tool.isEmpty ? DesignCopy.Asks.alwaysDenyWhy : DesignCopy.Asks.toolAlwaysDenyWhy),
+        ]
+        if row.rule.isEmpty { out.append((.allowAndAdd, DesignCopy.Asks.allowAndAddWhy)) }
+        out.append((.allowOnce, DesignCopy.Asks.allowOnceWhy))
+        return out
+    }
 }
 
 private struct WaitingAskRow: View {

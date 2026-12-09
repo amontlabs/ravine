@@ -33,6 +33,10 @@ enum RavineAccessibilityID {
     static let panelNewComputerProgress = "ravine.panel.newComputer.progress"
     static let panelJumpTo = "ravine.panel.jumpTo"
     static let panelJumpToField = "ravine.panel.jumpTo.field"
+    static let panelExtensions = "ravine.panel.extensions"
+    static let panelExtensionsClose = "ravine.panel.extensions.close"
+    static let panelExtensionsImport = "ravine.panel.extensions.import"
+    static let boundaryExtensionsOpen = "ravine.dock.boundary.extensions"
 
     // The layers over the window, and the menu bar panel.
     static let switcherList = "ravine.switcher.list"

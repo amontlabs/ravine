@@ -15,6 +15,15 @@ struct FakeState: Hashable, Sendable {
     var operations: [Operation] = []
     var rules: [Rule] = []
     var askLines: [AskLine] = []
+    /// Every extension installed on a computer, as the core's `extension_rows` table holds it.
+    var extensions: [ExtensionInstall] = []
+
+    struct ExtensionInstall: Hashable, Sendable {
+        var computer: UInt64
+        var id: String
+        var digest: String
+        var enabled: Bool
+    }
 
     struct Computer: Hashable, Sendable {
         var id: UInt64
@@ -51,6 +60,10 @@ struct FakeState: Hashable, Sendable {
         var answer: AskAction?
         var copies: UInt16
         var revision: UInt64
+        /// The rule that holds it, empty when asking on unlisted hosts does; and the tool a tool
+        /// rule holds the call for.
+        var rule: String = ""
+        var tool: String = ""
     }
 
     struct Secret: Hashable, Sendable {
@@ -133,6 +146,10 @@ final class FakeEngine: @unchecked Sendable {
     var extraRecordLines: [UInt64: [RecordLine]] = [:]
     /// Matcher opinions injected by tests, keyed by computer id.
     var opinionsByComputer: [UInt64: [MatcherOpinion]] = [:]
+    /// The extensions the engine holds, apart from where they are installed. Guarded by `cond`.
+    var extensionStore = FakeExtensionStore()
+    /// Every extension call of a client, in order, with what it confirmed: `install:<c>:<id>:<digest>`.
+    var extensionCalls: [String] = []
     /// The seqs of the lines each record read handed out, in order, by the read's key.
     var recordAnswers: [String: [[UInt64]]] = [:]
     private var callNumber: UInt64 = 0
@@ -651,7 +668,7 @@ final class FakeEngine: @unchecked Sendable {
     }
 
     /// Starts an operation: its row, and the computer it holds.
-    private func start(
+    func start(
         _ kind: OperationKind, computer: UInt64?, holds: Bool, host: String? = nil,
         first: [(RavineEventKind, [String: Any])] = [], after: [(RavineEventKind, [String: Any])] = [],
         widening: Bool = false, line: UInt32? = nil,
@@ -1012,7 +1029,9 @@ final class FakeEngine: @unchecked Sendable {
     /// The helper of computer `c` holds a request to `host` for an answer, as its `held` report:
     /// a copy of a request already held is counted on its line, a new one opens the next line.
     @discardableResult
-    func holdRequest(_ c: UInt64, host: String, method: String = "GET", path: String = "/", port: UInt16 = 0) -> UInt32? {
+    func holdRequest(
+        _ c: UInt64, host: String, method: String = "GET", path: String = "/", port: UInt16 = 0, rule: String = "", tool: String = ""
+    ) -> UInt32? {
         locked {
             guard let i = index(c) else { return nil }
             let fingerprint = String(repeating: String(format: "%02x", host.utf8.count + path.utf8.count), count: 32)
@@ -1032,7 +1051,7 @@ final class FakeEngine: @unchecked Sendable {
             nextAskLine += 1
             state.askLines.append(.init(
                 computer: c, fingerprint: fingerprint, line: nextAskLine, host: host, port: port, method: method, path: path,
-                status: .held, answer: nil, copies: 1, revision: 0))
+                status: .held, answer: nil, copies: 1, revision: 0, rule: rule, tool: tool))
             input([askLineChanged(state.askLines.count - 1, computer: i)])
             return nextAskLine
         }
@@ -1068,6 +1087,8 @@ final class FakeEngine: @unchecked Sendable {
         guard state.askLines[at].status == .held || state.askLines[at].status == .notAnswered else {
             throw .failed(.invalidInput, message: "")
         }
+        // As the core: a line a rule holds is never allowed and added, since a hold beats an allow.
+        if action == .allowAndAdd, !state.askLines[at].rule.isEmpty { throw .failed(.invalidInput, message: "") }
         var first: [(RavineEventKind, [String: Any])] = []
         let host = state.askLines[at].host
         let ruleAction: RuleAction? = switch action {
@@ -1594,15 +1615,41 @@ final class FakeClient: RavineClientProtocol, @unchecked Sendable {
     func networkAddToolRule(
         computer: UInt64, id: String, action: RuleAction, host: String, tool: ToolMatch, reason: String
     ) throws(RavineError) -> RavineAcceptedResult { try notHere() }
-    func extensionsList() throws(RavineError) -> ExtensionList { try notHere() }
-    func extensionsInspect(id: String, computer: UInt64?) throws(RavineError) -> ExtensionInspect { try notHere() }
-    func extensionsImport(manifest: Data) throws(RavineError) -> ExtensionImportResult { try notHere() }
-    func extensionsInstall(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult { try notHere() }
-    func extensionsEnable(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult { try notHere() }
-    func extensionsDisable(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult { try notHere() }
-    func extensionsRemove(id: String) throws(RavineError) -> RavineAcceptedResult { try notHere() }
-    func panelsList(where: PanelWhere?) throws(RavineError) -> PanelList { try notHere() }
-    func panelsShow(computer: UInt64, extension: String, panel: String) throws(RavineError) -> PanelView { try notHere() }
+    func extensionsList() throws(RavineError) -> ExtensionList {
+        try engine.read(self, key: "extensions") { e in e.extensionList() }
+    }
+    func extensionsInspect(id: String, computer: UInt64?) throws(RavineError) -> ExtensionInspect {
+        try engine.read(self, key: "extensionInspect:\(id):\(computer.map(String.init) ?? "-")") { e throws(RavineError) in
+            try e.extensionInspect(id: id, computer: computer)
+        }
+    }
+    func extensionsImport(manifest: Data) throws(RavineError) -> ExtensionImportResult {
+        try engine.importExtension(self, manifest)
+    }
+    func extensionsInstall(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult {
+        engine.locked { engine.extensionCalls.append("install:\(computer):\(id):\(shownDigest)") }
+        return try engine.mutate(self) { e throws(RavineError) in try e.installExtension(computer, id, shownDigest) }
+    }
+    func extensionsEnable(computer: UInt64, id: String, shownDigest: String) throws(RavineError) -> RavineAcceptedResult {
+        engine.locked { engine.extensionCalls.append("enable:\(computer):\(id):\(shownDigest)") }
+        return try engine.mutate(self) { e throws(RavineError) in try e.enableExtension(computer, id, shownDigest) }
+    }
+    func extensionsDisable(computer: UInt64, id: String) throws(RavineError) -> RavineAcceptedResult {
+        engine.locked { engine.extensionCalls.append("disable:\(computer):\(id)") }
+        return try engine.mutate(self) { e throws(RavineError) in try e.disableExtension(computer, id) }
+    }
+    func extensionsRemove(id: String) throws(RavineError) -> RavineAcceptedResult {
+        engine.locked { engine.extensionCalls.append("remove:\(id)") }
+        return try engine.mutate(self) { e throws(RavineError) in try e.removeExtension(id) }
+    }
+    func panelsList(where: PanelWhere?) throws(RavineError) -> PanelList {
+        try engine.read(self, key: "panels") { e in e.panelList(where: `where`) }
+    }
+    func panelsShow(computer: UInt64, extension: String, panel: String) throws(RavineError) -> PanelView {
+        try engine.read(self, key: "panel:\(computer):\(`extension`):\(panel)") { e throws(RavineError) in
+            try e.panelView(computer: computer, extension: `extension`, panel: panel)
+        }
+    }
 
     func close() {
         engine.close(self)

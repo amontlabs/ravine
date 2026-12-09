@@ -68,7 +68,7 @@ enum Wire {
             },
             "rules": p.rules.map(rule),
             "ask_lines": p.askLines.map(askLine),
-            "extensions": [[String: Any]](),
+            "extensions": p.extensions.map { ["computer": $0.computer, "id": $0.id, "digest": $0.digest, "enabled": $0.enabled] as [String: Any] },
         ]
     }
 
@@ -86,7 +86,7 @@ enum Wire {
             "computer": l.computer, "fingerprint": l.fingerprint, "line": l.line, "host": l.host, "port": l.port,
             "method": l.method, "path": l.path, "body_sha256": NSNull(), "rule_version": 1, "status": l.status.rawValue,
             "answer": l.answer.map { $0.rawValue as Any } ?? NSNull(), "copies": l.copies, "revision": l.revision,
-            "rule": "", "tool": "",
+            "rule": l.rule, "tool": l.tool,
         ]
     }
 

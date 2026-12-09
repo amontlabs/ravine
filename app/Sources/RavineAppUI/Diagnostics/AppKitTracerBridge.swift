@@ -1001,6 +1001,7 @@ extension ShellPanel {
         switch self {
         case .newComputer: "newComputer"
         case .jumpTo: "jumpTo"
+        case .extensions: "extensions"
         }
     }
 
@@ -1009,6 +1010,7 @@ extension ShellPanel {
         switch self {
         case .newComputer: RavineAccessibilityID.panelNewComputer
         case .jumpTo: RavineAccessibilityID.panelJumpTo
+        case .extensions: RavineAccessibilityID.panelExtensions
         }
     }
 }
