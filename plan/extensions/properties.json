@@ -30,6 +30,12 @@
     "kind": "safety",
     "check": [
       "bounded exhaustive test"
+    ],
+    "at": [
+      "engine/src/extensions/extensions_test.zig::extension-import-inert-and-invalid-rejected",
+      "engine/src/extensions/extensions_test.zig::a digest shown is the digest enabled, and a changed rule of one id is a new rule",
+      "engine/src/extensions/extensions_test.zig::every shipped extension is read, makes no computer, and brings exactly its presets",
+      "app/Tests/RavineAppTests/ExtensionsUITests.swift::importIsInertAndAMalformedManifestIsRefusedWithItsField"
     ]
   },
   {

@@ -66,6 +66,7 @@
     "at": [
       "engine/src/helper/boundary/rules.zig::deny beats hold beats allow, and a request no rule allows is denied",
       "engine/src/helper/boundary/rules.zig::StrictestWinsOrderFree: every set of rules over two hosts, in every order, gives the strictest verdict",
+      "engine/src/helper/boundary/rules.zig::StrictestWinsOrderFree: every set of tool rules, in every order, gives each call the strictest verdict and names the same rule",
       "engine/src/helper/boundary/test/hold_test.zig::a deny rule wins at release and on a late yes, and uses the yes up"
     ]
   },
@@ -78,6 +79,7 @@
     ],
     "at": [
       "engine/src/helper/boundary/rules.zig::StrictestWinsOrderFree: every set of rules over two hosts, in every order, gives the strictest verdict",
+      "engine/src/helper/boundary/rules.zig::StrictestWinsOrderFree: every set of tool rules, in every order, gives each call the strictest verdict and names the same rule",
       "engine/src/helper/daemon/lease.zig::the narrowest of two random policies lets through and reads exactly what both do, and a payload is the same in any order"
     ]
   },

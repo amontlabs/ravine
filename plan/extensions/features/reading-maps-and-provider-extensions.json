@@ -33,7 +33,8 @@
           "id": "secret-ordering-and-panels",
           "check": "Reading maps run strictly on pre-swap request bytes and post-redaction reply bytes, and engine-side declarative panels project matching summary and table widgets for both CLI and Mac app."
         }
-      ]
+      ],
+      "at": "engine/src/helper/runner/managed_net.zig::tool rules a lease carries decide a limited computer's model calls: Anthropic's web search goes on, its web fetch is held naming the rule and the tool, and a WebSocket stays refused"
     },
     {
       "id": "reading-map-ambiguous-json-fails-closed",
@@ -54,12 +55,14 @@
           "id": "unsafe-reading-map-rejected",
           "check": "The load-time verifier rejects looping, oversized, or out-of-bounds reading maps before installation."
         }
-      ]
+      ],
+      "at": "engine/src/helper/decoders/rmap/maps_test.zig::an Anthropic block that opens a call with its type written twice, in either order, is a call of a kind no one knows"
     }
   ],
   "suggest": {
     "verdict": "take",
     "why": "Proves the extension architecture on Ravine's real AI traffic immediately, removes all hardcoded provider code from core, and unlocks configurable provider-tool rules and custom data panels with zero VMs."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "built": "2026-12-09"
 }

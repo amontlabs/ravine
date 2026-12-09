@@ -8,6 +8,8 @@
     ],
     "at": [
       "engine/src/helper/boundary/relay.zig::B19: WebSocket permessage-deflate is decoded in place, never stripped, secret leaks cut, unknown extensions refused",
+      "engine/src/helper/boundary/relay.zig::a request's reading map sees its placeholders, never the value swapped in, and a reply's only what the program receives once an echoed value is replaced",
+      "engine/src/helper/boundary/relay.zig::a WebSocket reply's reading map sees a message only once a value echoed in it is replaced",
       "engine/src/helper/boundary/swap.zig::a named header: the value goes in, every other byte stays"
     ]
   }
