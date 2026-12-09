@@ -37,7 +37,11 @@
 //! The host of a connection is kept from its `host_reached` line until the connection is
 //! `closed`, for the calls whose lines come after. Of `conns_max` connections kept, the ones
 //! that carry no call are forgotten first when another comes: closed, passed unread, refused,
-//! or with no host. So no number of refused datagrams pushes out a connection still open.
+//! or with no host; then the one whose line, or whose call's line, came longest ago. A connection
+//! not kept whose first line already ends it (a refused datagram, a `closed` line whose opening
+//! line was not read) takes no place: it gives its host to its calls under way, and pushes out no
+//! open connection. A line that says a kept connection is open opens it again, as when the
+//! helper starts again and numbers its connections from 1.
 //!
 //! A line that is not a JSON object with no member twice, or that is longer than `line_max`, is
 //! counted as skipped and read no further. Nothing grows with what is read: every table has a
@@ -458,6 +462,7 @@ pub const Evaluator = struct {
                     return;
                 }
                 const request = intField(o, "request") orelse return;
+                ev.touchConn(computer, id);
                 // The boundary's line of a request it routed to a reading map names the call's
                 // format; a request no map reads names none. It makes no call of its own.
                 if (std.mem.eql(u8, kind, "request")) {
@@ -511,27 +516,45 @@ pub const Evaluator = struct {
 
     fn connection(ev: *Evaluator, computer: Str, id: i64, host: Scalar, way: ?[]const u8) void {
         ev.conn_tick += 1;
-        const done = connDone(way, host);
         const known: ?usize = for (ev.conns[0..ev.n_conns], 0..) |*c, i| {
             if (c.id == id and c.computer.eql(&computer)) break i;
         } else null;
-        const c = &ev.conns[known orelse ev.connSlot()];
-        if (known == null) {
-            if (ev.n_conns < conns_max) ev.n_conns += 1;
-            c.* = .{ .computer = computer, .id = id, .host = host, .done = done, .seen = ev.conn_tick };
-        } else {
+        var named = host;
+        if (known) |i| {
+            const c = &ev.conns[i];
             // A later line with no host, such as a refusal, keeps the host named before.
             if (!connDone(null, host)) c.host = host;
-            c.done = c.done or done;
+            named = c.host;
+            // The line says what the connection is now: an id used again, as after the helper
+            // starts again, is open again.
+            c.done = connDone(way, c.host);
             c.seen = ev.conn_tick;
+        } else if (!connDone(way, host)) {
+            const i = ev.connSlot();
+            if (ev.n_conns < conns_max) ev.n_conns += 1;
+            ev.conns[i] = .{ .computer = computer, .id = id, .host = host, .done = false, .seen = ev.conn_tick };
         }
-        // A call whose lines came before its connection's takes its host now.
+        // A connection that ends unknown takes no place, which an open one may need; its calls
+        // take its host all the same. A call whose lines came before its connection's takes its
+        // host now.
+        if (connDone(null, named)) return;
         if (ev.host_field) |h| for (ev.calls[0..ev.n_calls]) |*call| {
             if (call.key.id == id and call.key.computer.eql(&computer)) switch (call.row[h]) {
-                .null => call.row[h] = c.host,
+                .null => call.row[h] = named,
                 .num, .str, .bool => {},
             };
         };
+    }
+
+    /// A call's line came on connection `id`: it is in use, and forgotten after idle ones.
+    fn touchConn(ev: *Evaluator, computer: Str, id: i64) void {
+        for (ev.conns[0..ev.n_conns]) |*c| {
+            if (c.id == id and c.computer.eql(&computer)) {
+                ev.conn_tick += 1;
+                c.seen = ev.conn_tick;
+                return;
+            }
+        }
     }
 
     /// Where a connection not kept yet goes: a free place, else the place of the one seen

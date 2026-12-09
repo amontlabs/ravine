@@ -31,7 +31,8 @@ const Record = struct {
         try r.text.print(gpa, ",\"id\":{d},\"request\":{d},\"side\":\"{s}\",\"fact\":\"{s}\"}}\n", .{ id, request, side, text });
     }
 
-    /// The connection's line, written when it ends.
+    /// The line of a connection the boundary passed unread, written when it ends; a call's
+    /// lines before it take its host.
     fn host(r: *Record, computer: []const u8, id: u64, name: []const u8) !void {
         try r.head(computer, "host_reached");
         try r.text.print(gpa, ",\"id\":{d},\"host\":\"{s}\",\"address\":\"160.79.104.10:443\",\"way\":\"passed\",\"ech\":false,\"bytes_out\":2048,\"bytes_in\":9000}}\n", .{ id, name });
@@ -371,6 +372,62 @@ test "connections already closed are forgotten before one still open" {
     try testing.expect(std.mem.indexOf(u8, got, "\"counted\":1,") != null);
 }
 
+test "a connection id used again is open again, and outlives refused datagrams and closed connections" {
+    var r: Record = .{};
+    defer r.deinit();
+    // The helper starts again and numbers its connections from 1 again.
+    try r.conn("c1", 1, "api.anthropic.com", "ended");
+    try r.conn("c1", 1, "api.anthropic.com", "closed");
+    try r.conn("c1", 1, "api.anthropic.com", "ended");
+    for (0..eval.conns_max) |i| try r.conn("c1", i + 2, "", "refused");
+    for (0..eval.conns_max) |i| {
+        try r.conn("c1", i + 1000, "api.openai.com", "ended");
+        try r.conn("c1", i + 1000, "api.openai.com", "closed");
+    }
+    try r.fact("c1", 1, 1, "reply", "tokens.output=5");
+    const got = try show(by_host, r.text.items);
+    defer gpa.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "\"counted\":1,") != null);
+}
+
+test "a refused datagram never pushes out one of as many open connections as are kept" {
+    var r: Record = .{};
+    defer r.deinit();
+    for (0..eval.conns_max) |i| try r.conn("c1", i + 1, if (i == 0) "api.anthropic.com" else "api.openai.com", "ended");
+    try r.conn("c1", eval.conns_max + 1, "", "refused");
+    try r.fact("c1", 1, 1, "reply", "tokens.output=5");
+    const got = try show(by_host, r.text.items);
+    defer gpa.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "\"counted\":1,") != null);
+}
+
+test "a connection that carries calls outlives connections opened after it and left idle" {
+    var r: Record = .{};
+    defer r.deinit();
+    try r.conn("c1", 1, "api.anthropic.com", "ended");
+    for (1..eval.conns_max) |i| try r.conn("c1", i + 1, "api.openai.com", "ended");
+    // The first connection is kept alive and carries a call; then one more connection opens.
+    try r.fact("c1", 1, 1, "reply", "tokens.output=5");
+    try r.conn("c1", eval.conns_max + 1, "api.openai.com", "ended");
+    try r.fact("c1", 1, 2, "reply", "tokens.output=6");
+    const got = try show(by_host, r.text.items);
+    defer gpa.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "\"counted\":2,") != null);
+}
+
+test "a connection that ends unknown gives its calls their host and pushes out no open one" {
+    var r: Record = .{};
+    defer r.deinit();
+    for (0..eval.conns_max) |i| try r.conn("c1", i + 1, if (i == 0) "api.anthropic.com" else "api.openai.com", "ended");
+    // A call on a connection whose opening line was dropped, then its closing line.
+    try r.fact("c1", 900, 1, "reply", "tokens.output=5");
+    try r.conn("c1", 900, "api.anthropic.com", "closed");
+    try r.fact("c1", 1, 1, "reply", "tokens.output=6");
+    const got = try show(by_host, r.text.items);
+    defer gpa.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "\"counted\":2,") != null);
+}
+
 test "count_where counts every fact of a call that holds the value, not only its last" {
     var r: Record = .{};
     defer r.deinit();
@@ -675,7 +732,7 @@ test "sums and ratios past f64's range give nothing, and a table sorted by them 
 test "a call keeps its host when many connections end before the panel ends" {
     var r: Record = .{};
     defer r.deinit();
-    try r.host("c1", 1, "api.anthropic.com");
+    try r.conn("c1", 1, "api.anthropic.com", "ended");
     try r.fact("c1", 1, 1, "reply", "tokens.output=1000000");
     for (0..300) |i| try r.host("c1", 100 + i, "registry.npmjs.org");
     try expectShows(
