@@ -9,11 +9,10 @@ const std = @import("std");
 const decoders = @import("decoders.zig");
 const trace = @import("trace.zig");
 const facts = decoders.facts;
-const tools = decoders.tools;
-const anthropic = decoders.anthropic;
-const responses = decoders.responses;
-const chat = decoders.chat;
-const gemini = decoders.gemini;
+const anthropic = decoders.samples.anthropic;
+const responses = decoders.samples.responses;
+const chat = decoders.samples.chat;
+const gemini = decoders.samples.gemini;
 const Format = decoders.Format;
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -27,10 +26,11 @@ const Read = struct {
     lines: Lines,
     body: *LinesBody,
 
-    fn init(r: *Read, format: Format, side: decoders.Side, framing: decoders.Framing) error{OutOfMemory}!void {
+    fn init(r: *Read, format: Format, side: decoders.Side, framing: decoders.Framing) (LinesBody.InitError || error{OutOfMemory})!void {
         r.* = .{ .lines = undefined, .body = try gpa.create(LinesBody) };
+        errdefer gpa.destroy(r.body);
         r.lines = .{ .out = &r.out, .gpa = gpa };
-        r.body.init(format, side, framing, &r.lines);
+        try r.body.init(format, side, framing, &r.lines);
     }
 
     fn deinit(r: *Read) void {
@@ -51,7 +51,7 @@ const Read = struct {
 
 /// Reads a request whole and in pieces, and returns what the whole reading gave. Both readings
 /// must agree, on the facts and on the verdict.
-fn request(format: Format, bytes: []const u8, out: *std.ArrayList(u8)) (decoders.Unreadable || error{ OutOfMemory, TestUnexpectedResult, TestExpectedEqual, TestExpectedError, TestUnexpectedError })!decoders.RequestRead {
+fn request(format: Format, bytes: []const u8, out: *std.ArrayList(u8)) (decoders.Unreadable || LinesBody.InitError || error{ OutOfMemory, TestUnexpectedResult, TestExpectedEqual, TestExpectedError, TestUnexpectedError })!decoders.RequestRead {
     var prng = std.Random.DefaultPrng.init(bytes.len);
     var whole: Read = undefined;
     try whole.init(format, .request, .json);
@@ -246,7 +246,7 @@ fn withTools(comptime format: Format, comptime list: []const u8) []const u8 {
 test "the tools a request turns on, and who runs them, in every format" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    const Case = struct { Format, []const u8, tools.Count };
+    const Case = struct { Format, []const u8, decoders.Count };
     const cases = [_]Case{
         // Anthropic: a tool with no type is the program's; a type the provider runs, a type
         // Ravine does not know, and a type written so two readers could read it differently.
@@ -329,6 +329,75 @@ test "the calls a reply says the provider ran are told as the provider's" {
     }
 }
 
+test "each format's kinds of tool and of call, and a kind that only looks like the program's" {
+    // A request turning on one tool: who runs it.
+    const Tool = struct { Format, []const u8, decoders.Runner };
+    const tools = [_]Tool{
+        .{ .anthropic_messages, "{\"name\":\"t\",\"input_schema\":{}}", .program },
+        .{ .anthropic_messages, "{\"type\":\"custom\"}", .program },
+        .{ .anthropic_messages, "{\"type\":\"bash_20250124\"}", .program },
+        .{ .anthropic_messages, "{\"type\":\"computer_20251124\"}", .program },
+        .{ .anthropic_messages, "{\"type\":\"bash_20250124x\"}", .unknown },
+        .{ .anthropic_messages, "{\"type\":\"bash_\"}", .unknown },
+        .{ .anthropic_messages, "{\"type\":\"web_search_20250305\"}", .provider },
+        .{ .anthropic_messages, "{\"type\":\"web_fetch_20250910\"}", .provider },
+        .{ .anthropic_messages, "{\"type\":\"code_execution_20250825\"}", .provider },
+        .{ .anthropic_messages, "{\"type\":\"mcp_toolset\"}", .provider },
+        .{ .anthropic_messages, "{\"type\":\"a_new_kind_20270101\"}", .unknown },
+        .{ .anthropic_messages, "{\"type\":\"custom\",\"type\":\"web_search_20250305\"}", .unknown },
+        .{ .anthropic_messages, "{\"type\":\"cus\\u0074om\"}", .program },
+        .{ .openai_responses, "{\"type\":\"function\",\"name\":\"f\"}", .program },
+        .{ .openai_responses, "{\"type\":\"web_search_preview_2025_03_11\"}", .provider },
+        .{ .openai_responses, "{\"type\":\"mcp\"}", .provider },
+        .{ .openai_responses, "{\"name\":\"f\"}", .unknown },
+        .{ .openai_responses, "{\"type\":\"functions\"}", .unknown },
+        .{ .openai_responses, "{\"type\":\"" ++ @as([80]u8, @splat('a')) ++ "\"}", .unknown },
+        .{ .openai_chat, "{\"type\":\"function\",\"function\":{\"name\":\"f\"}}", .program },
+        .{ .openai_chat, "{\"type\":\"web_search\"}", .unknown },
+        .{ .openai_chat, "{\"function\":{\"name\":\"f\"}}", .unknown },
+        .{ .gemini, "{\"functionDeclarations\":[{\"name\":\"a\"}]}", .program },
+        .{ .gemini, "{\"google_search\":{}}", .provider },
+        .{ .gemini, "{\"urlContext\":{}}", .provider },
+        .{ .gemini, "{\"somethingNew\":{}}", .unknown },
+    };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    for (tools, 0..) |t, i| {
+        errdefer std.debug.print("tool case {d}\n", .{i});
+        buf.clearRetainingCapacity();
+        try buf.appendSlice(gpa, switch (t[0]) {
+            .gemini => "{\"contents\":[],\"tools\":[",
+            .openai_responses => "{\"model\":\"m\",\"input\":[],\"tools\":[",
+            .anthropic_messages, .openai_chat => "{\"model\":\"m\",\"messages\":[],\"tools\":[",
+        });
+        try buf.appendSlice(gpa, t[1]);
+        try buf.appendSlice(gpa, "]}");
+        var want: decoders.Count = .{};
+        want.add(t[2]);
+        try expectTools(t[0], buf.items, want);
+    }
+    // A call a reply tells: who runs it.
+    const Call = struct { Format, []const u8, []const u8 };
+    const calls = [_]Call{
+        .{ .anthropic_messages, "{\"content\":[{\"type\":\"tool_use\",\"id\":\"i\",\"name\":\"n\",\"input\":{}}]}", "runs=program kind=tool_use" },
+        .{ .anthropic_messages, "{\"content\":[{\"type\":\"server_tool_use\",\"id\":\"i\",\"name\":\"n\",\"input\":{}}]}", "runs=provider kind=server_tool_use" },
+        .{ .anthropic_messages, "{\"content\":[{\"type\":\"mcp_tool_use\",\"id\":\"i\",\"name\":\"n\",\"input\":{}}]}", "runs=provider kind=mcp_tool_use" },
+        .{ .anthropic_messages, "{\"content\":[{\"type\":\"new_tool_use\",\"id\":\"i\",\"name\":\"n\",\"input\":{}}]}", "runs=unknown kind=new_tool_use" },
+        .{ .openai_responses, "{\"output\":[{\"type\":\"function_call\",\"call_id\":\"c\",\"arguments\":\"{}\"}]}", "runs=program kind=function_call" },
+        .{ .openai_responses, "{\"output\":[{\"type\":\"web_search_call\",\"id\":\"w\",\"action\":{}}]}", "runs=provider kind=web_search_call" },
+        .{ .openai_responses, "{\"output\":[{\"type\":\"new_call\",\"id\":\"w\"}]}", "runs=unknown kind=new_call" },
+    };
+    for (calls, 0..) |c, i| {
+        errdefer std.debug.print("call case {d}\n", .{i});
+        var r: Read = undefined;
+        try r.init(c[0], .reply, .json);
+        defer r.deinit();
+        r.feed(c[1], null);
+        r.body.finish();
+        try testing.expect(std.mem.find(u8, r.out.items, c[2]) != null);
+    }
+}
+
 /// Counts what a decoder gives on each side of the line.
 const Sides = struct {
     facts: u64 = 0,
@@ -358,7 +427,7 @@ test "a request's turns and tool results are the program's account, and a reply 
         var sides: Sides = .{};
         const body = try gpa.create(decoders.Body(Sides));
         defer gpa.destroy(body);
-        body.init(case[0], .request, .json, &sides);
+        try body.init(case[0], .request, .json, &sides);
         body.plain(case[1]);
         body.finish();
         _ = try body.request();
@@ -366,7 +435,7 @@ test "a request's turns and tool results are the program's account, and a reply 
         try testing.expect(sides.accounts > case[3]);
         // A reply is what the provider answered: all of it is facts.
         var answered: Sides = .{};
-        body.init(case[0], .reply, .json, &answered);
+        try body.init(case[0], .reply, .json, &answered);
         body.plain(case[2]);
         body.finish();
         try testing.expectEqual(@as(u64, 0), answered.accounts);
@@ -386,7 +455,7 @@ test "what a decoder holds is fixed: a string of any length passes in pieces" {
     var sink: Discard = .{};
     const body = try gpa.create(decoders.Body(Discard));
     defer gpa.destroy(body);
-    body.init(.anthropic_messages, .request, .json, &sink);
+    try body.init(.anthropic_messages, .request, .json, &sink);
     body.plain("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"");
     const chunk: [4096]u8 = @splat('a');
     for (0..512) |_| body.plain(&chunk);
@@ -395,7 +464,7 @@ test "what a decoder holds is fixed: a string of any length passes in pieces" {
     const read = try body.request();
     try testing.expectEqual(@as(u32, 1), read.tools.provider);
     // An event's data of any length passes the same way.
-    body.init(.openai_chat, .reply, .events, &sink);
+    try body.init(.openai_chat, .reply, .events, &sink);
     body.plain("data: {\"id\":\"");
     for (0..512) |_| body.plain(&chunk);
     body.plain("\"}\n\n");
@@ -408,7 +477,7 @@ test "what a decoder holds is fixed: a string of any length passes in pieces" {
 // ---------------------------------------------------------------------------------------------
 
 /// Reads `bytes` as a request of `format`, and says what it turns on past the boundary.
-fn expectTools(format: Format, bytes: []const u8, want: tools.Count) !void {
+fn expectTools(format: Format, bytes: []const u8, want: decoders.Count) !void {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     const read = try request(format, bytes, &out);

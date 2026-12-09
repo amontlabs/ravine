@@ -7,12 +7,12 @@
 //!   forward jumps only, every index within bounds, every table of choices failing closed, each
 //!   event's steps and each stream's bytes bounded;
 //! - `vm.zig` follows a program over one side of a call, with `walk.zig`, the walker of the
-//!   decoders with the map's keys known at load time, and `body.zig` frames a body as the
-//!   decoders' `Body` does, or through a wire reader for a body that is no JSON (Git's
+//!   decoders with the map's keys known at load time, and `body.zig` frames a body: JSON
+//!   documents, events or WebSocket messages, or through a wire reader for a body that is no JSON (Git's
 //!   pkt-lines, a form, a JSON Web Token), read as JSON's events (`wire_test.zig`);
-//! - `providers.zig` holds the four maps of the formats Ravine reads today, and
-//!   `parity_test.zig` reads every sample, test case and fuzz seed of the decoders with both, in
-//!   lockstep, byte for byte.
+//! - `providers.zig` holds the four maps of the formats Ravine reads today, the only decoders of
+//!   model calls, and `parity_test.zig` holds every sample, test case and fuzz seed to what the
+//!   hand-written decoders the maps replaced read of it, byte for byte.
 //!
 //! Nothing here allocates. A map's text is data: it names keys, registers and facts, and nothing
 //! in it runs.

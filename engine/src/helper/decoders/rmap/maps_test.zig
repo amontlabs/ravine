@@ -1,7 +1,7 @@
 //! What the shipped reading map of OpenAI's Responses writes of the WebSocket messages that steer a
 //! response under way (`response.steer`, answered by `response.steer.accepted` or
-//! `response.steer.failed`). `parity_test.zig` shows the hand-written decoder reads them the same;
-//! these tests say what both write.
+//! `response.steer.failed`). `parity_test.zig` shows the hand-written decoder the map replaced read
+//! them the same; these tests say what the map writes.
 
 const std = @import("std");
 const facts = @import("../facts.zig");

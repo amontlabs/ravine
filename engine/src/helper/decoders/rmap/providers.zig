@@ -2,8 +2,9 @@
 //! extensions of their providers (`extensions/anthropic/messages.rvn`,
 //! `extensions/openai/responses.rvn`, `extensions/openai/chat.rvn`, `extensions/google/gemini.rvn`)
 //! and embedded from there by the build, compiled when they are loaded, and the route a request's
-//! path takes to one of them. Until the maps replace the hand-written decoders, both read every
-//! call in the tests, in lockstep (`parity_test.zig`).
+//! path takes to one of them. They are the only decoders of model calls: `decoders.Body` reads
+//! every call with one (`../decoders.zig`), and `parity_test.zig` holds them to what the
+//! hand-written decoders they replaced read.
 
 const std = @import("std");
 const facts = @import("../facts.zig");

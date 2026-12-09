@@ -8,9 +8,9 @@ Nothing in a map runs: it names keys, registers and facts.
 The four maps of the formats Ravine reads today ship in the extensions of their providers, beside
 each `manifest.json`: `extensions/anthropic/messages.rvn`, `extensions/openai/responses.rvn`,
 `extensions/openai/chat.rvn` and `extensions/google/gemini.rvn`. The build embeds those files and
-nothing else (`providers.zig`). Until they replace the hand-written decoders in
-`engine/src/helper/decoders/`, `parity_test.zig` reads every sample, test case and fuzz seed of
-those decoders with both and checks that the facts are the same, byte for byte.
+nothing else (`providers.zig`). They are the only decoders of model calls: the boundary reads every
+call with the map of its format (`../decoders.zig`). `parity_test.zig` holds every sample, test
+case and fuzz seed to what the hand-written decoders the maps replaced read of it, byte for byte.
 
 ## A map, line by line
 

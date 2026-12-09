@@ -3288,17 +3288,6 @@ const unreached_quarantine = [_]struct { path: []const u8, reason: []const u8 }{
     .{ .path = "src/panels/panels.zig", .reason = "no program folds the record into panels yet (`declarative-extensions-need-no-computer`)" },
     .{ .path = "src/panels/spec.zig", .reason = "a part of panels.zig" },
     .{ .path = "src/panels/eval.zig", .reason = "a part of panels.zig" },
-    .{ .path = "src/extensions/registry.zig", .reason = "no program uses the extension registry yet (`extension-manifest-and-presets`)" },
-    .{ .path = "src/helper/decoders/rmap/rmap.zig", .reason = "no reader of traffic follows a reading map yet (`declarative-extensions-need-no-computer`)" },
-    .{ .path = "src/helper/decoders/rmap/body.zig", .reason = "a part of rmap.zig" },
-    .{ .path = "src/helper/decoders/rmap/vm.zig", .reason = "a part of rmap.zig" },
-    .{ .path = "src/helper/decoders/rmap/compiler.zig", .reason = "a part of rmap.zig" },
-    .{ .path = "src/helper/decoders/rmap/program.zig", .reason = "a part of rmap.zig" },
-    .{ .path = "src/helper/decoders/rmap/providers.zig", .reason = "a part of rmap.zig" },
-    .{ .path = "src/helper/decoders/rmap/walk.zig", .reason = "a part of rmap.zig" },
-    .{ .path = "src/helper/decoders/git_pktline.zig", .reason = "read only by rmap/body.zig" },
-    .{ .path = "src/helper/decoders/jwt_claim.zig", .reason = "read only by rmap/body.zig" },
-    .{ .path = "src/helper/decoders/form_urlencoded.zig", .reason = "read only by the decoders' tests" },
     .{ .path = "src/helper/decoders/unescape.zig", .reason = "the search for a secret's value does not read escaped text with it yet (`secret-values`)" },
     .{ .path = "src/helper/daemon/deadline.zig", .reason = "the engine does not end operations whose deadline passed through it yet; only the daemon's tests name it (`computers-linux-main-on-a-mac`)" },
     .{ .path = "src/helper/daemon/signin.zig", .reason = "the shipped helper opens a sign-in's port with src/helper/signin/ and runner/managed_signin.zig; this one is named only by the daemon's tests" },
@@ -3309,7 +3298,6 @@ const unreached_quarantine = [_]struct { path: []const u8, reason: []const u8 }{
     .{ .path = "src/helper/boundary/test/guard_fuzz.zig", .reason = "a fuzz the boundary's tests run" },
     .{ .path = "src/helper/decoders/rmap/lockstep.zig", .reason = "what the tests and fuzz targets compare the reading maps with" },
     .{ .path = "src/helper/decoders/trace.zig", .reason = "the readings as text the tests and fuzz targets compare" },
-    .{ .path = "src/helper/decoders/events.zig", .reason = "the sink the tests of the wire readers share" },
 };
 
 /// The file that declares `Command`, what the engine asks a helper.
