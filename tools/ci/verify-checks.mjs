@@ -4,6 +4,14 @@
 // declaration in the repository, and—when `--manifest <path>` is given—that every referenced test
 // and every scenario `then[].id` clause (plus `contrast_checked` on `failure` scenarios) actually
 // executed and passed.
+//
+// It also refuses a scenario bound to a test that cannot reach what the scenario says it
+// exercises: a `helper`, `guest` or `boundary` scenario bound to the engine's mock tests or the
+// app's fake engine, and a `guest` scenario bound to the app's unit tests. A `guest` scenario of a
+// built feature or of a stage is bound to the real-VM acceptance runner under
+// `engine/test/acceptance/`; the ones built before that rule are listed in `GUEST_QUARANTINE`,
+// which only shrinks: a new one outside the runner fails, and so does a listed one that no longer
+// needs its place.
 
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { extname, join, resolve, sep } from 'node:path';
@@ -20,8 +28,38 @@ import { loadDir, parsePlan } from '../plan/read/index.js';
  *   test: string,
  *   kind: 'property' | 'use' | 'failure',
  *   clauses: string[],
+ *   scenario?: { key: string, surfaces: string[], builtOrStage: boolean },
  * }} CheckRef
  */
+
+/** The surfaces whose scenario the engine's mock tests and the app's fake engine never reach. */
+export const REAL_STACK_SURFACES = Object.freeze(['helper', 'guest', 'boundary']);
+
+/** Test files that run against a stand-in for the helper and the computer, never the real ones. */
+export const MOCK_ONLY_FILES = Object.freeze(['engine/src/core_test.zig', 'app/Tests/RavineAppTests/FakeEngine.swift']);
+
+/** The app's unit tests: none of them starts a computer, so none binds a `guest` scenario. */
+export const APP_UNIT_TESTS_DIR = 'app/Tests/RavineAppTests/';
+
+/** Where a `guest` scenario of a built feature or a stage is bound: the real-VM acceptance runner. */
+export const ACCEPTANCE_DIR = 'engine/test/acceptance/';
+
+/**
+ * The `guest` scenarios of built features bound outside `ACCEPTANCE_DIR` when that rule came,
+ * as `<feature>/<scenario>`. Each leaves the list when its scenario moves to the runner; the list
+ * never grows.
+ */
+export const GUEST_QUARANTINE = Object.freeze([
+  'computers-linux-main-on-a-mac/vm-boots-locked-down-without-host-shares',
+  'computers-linux-main-on-a-mac/vm-setup-prepares-base-disk-and-pins-ssh',
+  'processes-in-the-record/processes-drain-final-ring-reports-on-vm-exit',
+  'processes-in-the-record/processes-emit-exit-code-and-structured-rename-reports',
+  'processes-in-the-record/processes-file-report-flood-never-crowds-out-lifecycle',
+  'secrets-held-outside/secrets-expose-only-fixed-width-placeholder-to-guest-env',
+  'sign-in-from-a-computer/signin-bindfirst-holds-port-before-browser-opens',
+  'sign-in-from-a-computer/signin-forwards-single-callback-to-guest',
+  'sign-in-from-a-computer/signin-refuses-mismatched-state-callback',
+]);
 
 /** @param {string} text */
 function escapeRegExp(text) {
@@ -114,6 +152,77 @@ export function hasTestDeclaration(filePath, source, testName, fullAt) {
   return new RegExp(`"${esc}"|'${esc}'`).test(clean);
 }
 
+/** @param {any} scenario @returns {string[]} */
+function surfacesOf(scenario) {
+  return Array.isArray(scenario.surfaces) ? scenario.surfaces.filter((x) => typeof x === 'string') : [];
+}
+
+/** @param {any} entry */
+function isBuilt(entry) {
+  return typeof entry.built === 'string' ? entry.built.trim() !== '' : Boolean(entry.built);
+}
+
+/**
+ * Refuses scenario bindings that cannot reach the surfaces their scenario names (see the head of
+ * this file), and holds `quarantine` to exactly the `guest` scenarios of built features bound
+ * outside `ACCEPTANCE_DIR`.
+ * @param {CheckRef[]} refs
+ * @param {readonly string[]} [quarantine]
+ * @returns {VerificationError[]}
+ */
+export function verifyScenarioBindings(refs, quarantine = GUEST_QUARANTINE) {
+  /** @type {VerificationError[]} */
+  const errors = [];
+  const listed = new Set(quarantine);
+  /** @type {Set<string>} */
+  const held = new Set();
+  for (const ref of refs) {
+    if (!ref.scenario) continue;
+    const { key, surfaces, builtOrStage } = ref.scenario;
+    const real = surfaces.filter((x) => REAL_STACK_SURFACES.includes(x));
+    if (real.length > 0 && MOCK_ONLY_FILES.includes(ref.file)) {
+      errors.push({
+        source: ref.source,
+        at: ref.at,
+        message: `a scenario on ${real.join(', ')} is bound to ${ref.file}, which runs against a stand-in and never reaches them`,
+        fix: 'bind the scenario to a test that runs the real helper, computer or boundary',
+      });
+      continue;
+    }
+    if (!surfaces.includes('guest')) continue;
+    if (ref.file.startsWith(APP_UNIT_TESTS_DIR)) {
+      errors.push({
+        source: ref.source,
+        at: ref.at,
+        message: `a guest scenario is bound to the app's unit tests (${ref.file}), which start no computer`,
+        fix: `bind it to the real-VM acceptance runner under ${ACCEPTANCE_DIR}`,
+      });
+      continue;
+    }
+    if (!builtOrStage || ref.file.startsWith(ACCEPTANCE_DIR)) continue;
+    if (listed.has(key)) {
+      held.add(key);
+      continue;
+    }
+    errors.push({
+      source: ref.source,
+      at: ref.at,
+      message: `a guest scenario of a built feature or a stage is bound outside ${ACCEPTANCE_DIR}`,
+      fix: `bind it to the real-VM acceptance runner under ${ACCEPTANCE_DIR}; the quarantine in tools/ci/verify-checks.mjs never grows`,
+    });
+  }
+  for (const key of listed) {
+    if (held.has(key)) continue;
+    errors.push({
+      source: 'tools/ci/verify-checks.mjs (GUEST_QUARANTINE)',
+      at: key,
+      message: `"${key}" is quarantined but is no longer a built feature's guest scenario bound outside ${ACCEPTANCE_DIR}`,
+      fix: `remove "${key}" from GUEST_QUARANTINE`,
+    });
+  }
+  return errors;
+}
+
 /**
  * Extracts all `file::test_name` check references from a parsed plan object.
  * @param {any} plan @returns {CheckRef[]}
@@ -145,6 +254,7 @@ export function extractCheckRefs(plan) {
         test: parsed.test,
         kind: s.kind === 'failure' ? 'failure' : 'use',
         clauses,
+        scenario: { key: `${entry.id}/${s.id}`, surfaces: surfacesOf(s), builtOrStage: isBuilt(entry) },
       });
     }
   }
@@ -160,6 +270,7 @@ export function extractCheckRefs(plan) {
       test: parsed.test,
       kind: s.kind === 'failure' ? 'failure' : 'use',
       clauses,
+      scenario: { key: `${s.stage ?? 'stage'}/${s.id}`, surfaces: surfacesOf(s), builtOrStage: true },
     });
   }
   return refs;
@@ -218,14 +329,15 @@ export function parseManifest(text) {
  * verification still covers every reference in the plan.
  * @param {string} repoRoot
  * @param {any} plan
- * @param {{ manifestText?: string, manifestScope?: string }} [options]
+ * `quarantine` replaces `GUEST_QUARANTINE`, for tests.
+ * @param {{ manifestText?: string, manifestScope?: string, quarantine?: readonly string[] }} [options]
  * @returns {{ ok: boolean, checked: number, errors: VerificationError[] }}
  */
 export function verifyChecks(repoRoot, plan, options = {}) {
   const top = realpathSync(repoRoot);
   const refs = extractCheckRefs(plan);
   /** @type {VerificationError[]} */
-  const errors = [];
+  const errors = verifyScenarioBindings(refs, options.quarantine);
   /** @type {Map<string, string | null>} */
   const fileCache = new Map();
 
