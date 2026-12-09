@@ -87,6 +87,7 @@ window.RAVINE_COPY = Object.freeze({
     "dismiss": "Set aside",
     "dismissWhy": "Closes this line. The same request sent again asks again.",
     "toolAlwaysDenyWhy": "Refuses it and every later call that turns on this tool.",
+    "anyToolAlwaysDenyWhy": "Deny every tool on this host.",
     "tool": "tool",
     "rule": "held by rule",
     "ruleWhy": "A rule holds it, so Allow & add is not offered."
@@ -103,14 +104,17 @@ window.RAVINE_COPY = Object.freeze({
     "signInWarning": "A subscription sign-in: reading it can get the account suspended.",
     "envVar": "Read as",
     "places": "Sent in",
-    "prefix": "Begins with"
+    "prefix": "Begins with",
+    "readAnyway": "Read anyway",
+    "keepUnread": "Keep unread",
+    "addUnread": "Add unread"
   },
   "extensions": {
     "title": "Extensions",
     "open": "Extensions",
-    "openWhy": "Inspect, install and import extensions",
+    "openWhy": "See every extension Ravine holds",
     "importFile": "Import…",
-    "importWhy": "Import a manifest: it changes no computer until you install it",
+    "importWhy": "Changes no computer until installed",
     "imported": "Imported. Nothing changes until you install it.",
     "refused": "Refused",
     "shipped": "shipped",
@@ -123,7 +127,7 @@ window.RAVINE_COPY = Object.freeze({
     "enable": "Enable",
     "disable": "Disable",
     "remove": "Remove",
-    "installWhy": "Adds its hosts, reading defaults and rules to this computer",
+    "installWhy": "Adds its hosts and rules here",
     "enableWhy": "Puts its rules back on this computer",
     "disableWhy": "Takes its rules off this computer; its hosts stay",
     "removeWhy": "Deletes the imported extension",
@@ -149,14 +153,19 @@ window.RAVINE_COPY = Object.freeze({
     "changedSinceShown": "It changed since you read it. Read it again, then confirm.",
     "pickComputer": "Pick a computer to install on",
     "openAll": "All extensions",
-    "readAgain": "Read again"
+    "readAgain": "Read again",
+    "stale": "Not read again",
+    "unreadable": "File not read"
   },
   "panels": {
     "loading": "Reading panel",
     "empty": "No calls yet",
     "notRead": "Panel not read",
     "more": "more",
-    "moreWhy": "More groups than shown"
+    "moreWhy": "More groups than shown",
+    "moreCapped": "More not shown",
+    "notPriced": "not priced",
+    "stale": "Not read again"
   },
   "portKinds": {
     "forward": "forward",

@@ -239,7 +239,7 @@ window.RAVINE_SCENARIOS = Object.freeze({
     {
       "id": "rule-held-asks",
       "name": "Asks held by rules",
-      "description": "A line a rule holds offers no Allow & add, since a hold beats an allow. A line a tool rule holds names the tool, and its Always deny refuses that tool on the host rather than every request to it.",
+      "description": "A line a rule holds offers no Allow & add, since a hold beats an allow. A line a tool rule holds names the tool, and its Always deny refuses that tool on the host rather than every request to it. A tool kind no rule can name, or one masked of a secret, is denied as every tool on the host.",
       "computer": "dev-box",
       "networkMode": "limited",
       "askRevision": 9,
@@ -295,6 +295,23 @@ window.RAVINE_SCENARIOS = Object.freeze({
             "allow_once"
           ],
           "alwaysDenyScope": "host"
+        },
+        {
+          "line": 14,
+          "host": "api.anthropic.com",
+          "port": 0,
+          "method": "POST",
+          "path": "/v1/messages",
+          "copies": 1,
+          "status": "held",
+          "rule": "hold-anthropic-web-fetch",
+          "tool": "web_fetch_****",
+          "offers": [
+            "deny",
+            "always_deny",
+            "allow_once"
+          ],
+          "alwaysDenyScope": "anyTool"
         }
       ]
     },
@@ -629,6 +646,11 @@ window.RAVINE_SCENARIOS = Object.freeze({
           [
             "Calls turning on web fetch",
             null
+          ],
+          [
+            "Cost at list price, USD",
+            4.0042,
+            2
           ]
         ],
         "table": {

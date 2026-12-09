@@ -341,6 +341,7 @@ enum DesignCopy {
         static let dismiss = "Set aside"
         static let dismissWhy = "Closes this line. The same request sent again asks again."
         static let toolAlwaysDenyWhy = "Refuses it and every later call that turns on this tool."
+        static let anyToolAlwaysDenyWhy = "Deny every tool on this host."
         static let tool = "tool"
         static let rule = "held by rule"
         static let ruleWhy = "A rule holds it, so Allow & add is not offered."
@@ -359,14 +360,17 @@ enum DesignCopy {
         static let envVar = "Read as"
         static let places = "Sent in"
         static let prefix = "Begins with"
+        static let readAnyway = "Read anyway"
+        static let keepUnread = "Keep unread"
+        static let addUnread = "Add unread"
     }
 
     enum Extensions {
         static let title = "Extensions"
         static let open = "Extensions"
-        static let openWhy = "Inspect, install and import extensions"
+        static let openWhy = "See every extension Ravine holds"
         static let importFile = "Import…"
-        static let importWhy = "Import a manifest: it changes no computer until you install it"
+        static let importWhy = "Changes no computer until installed"
         static let imported = "Imported. Nothing changes until you install it."
         static let refused = "Refused"
         static let shipped = "shipped"
@@ -379,7 +383,7 @@ enum DesignCopy {
         static let enable = "Enable"
         static let disable = "Disable"
         static let remove = "Remove"
-        static let installWhy = "Adds its hosts, reading defaults and rules to this computer"
+        static let installWhy = "Adds its hosts and rules here"
         static let enableWhy = "Puts its rules back on this computer"
         static let disableWhy = "Takes its rules off this computer; its hosts stay"
         static let removeWhy = "Deletes the imported extension"
@@ -406,6 +410,8 @@ enum DesignCopy {
         static let pickComputer = "Pick a computer to install on"
         static let openAll = "All extensions"
         static let readAgain = "Read again"
+        static let stale = "Not read again"
+        static let unreadable = "File not read"
     }
 
     enum Panels {
@@ -414,6 +420,9 @@ enum DesignCopy {
         static let notRead = "Panel not read"
         static let more = "more"
         static let moreWhy = "More groups than shown"
+        static let moreCapped = "More not shown"
+        static let notPriced = "not priced"
+        static let stale = "Not read again"
     }
 
     enum PortKindLabel {

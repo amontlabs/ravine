@@ -82,14 +82,15 @@
     {
       "id": "rule-held-asks",
       "name": "Asks held by rules",
-      "description": "A line a rule holds offers no Allow & add, since a hold beats an allow. A line a tool rule holds names the tool, and its Always deny refuses that tool on the host rather than every request to it.",
+      "description": "A line a rule holds offers no Allow & add, since a hold beats an allow. A line a tool rule holds names the tool, and its Always deny refuses that tool on the host rather than every request to it. A tool kind no rule can name, or one masked of a secret, is denied as every tool on the host.",
       "computer": "dev-box",
       "networkMode": "limited",
       "askRevision": 9,
       "lines": [
         { "line": 11, "host": "api.anthropic.com", "port": 0, "method": "POST", "path": "/v1/messages", "copies": 1, "status": "held", "rule": "hold-anthropic-web-fetch", "tool": "web_fetch_20250910", "offers": ["deny", "always_deny", "allow_once"], "alwaysDenyScope": "tool" },
         { "line": 12, "host": "uploads.example.net", "port": 0, "method": "POST", "path": "/v1/files", "copies": 1, "status": "held", "rule": "hold-uploads", "tool": "", "offers": ["deny", "always_deny", "allow_once"], "alwaysDenyScope": "host" },
-        { "line": 13, "host": "registry.npmjs.org", "port": 0, "method": "GET", "path": "/left-pad", "copies": 3, "status": "held", "rule": "", "tool": "", "offers": ["deny", "always_deny", "allow_and_add", "allow_once"], "alwaysDenyScope": "host" }
+        { "line": 13, "host": "registry.npmjs.org", "port": 0, "method": "GET", "path": "/left-pad", "copies": 3, "status": "held", "rule": "", "tool": "", "offers": ["deny", "always_deny", "allow_and_add", "allow_once"], "alwaysDenyScope": "host" },
+        { "line": 14, "host": "api.anthropic.com", "port": 0, "method": "POST", "path": "/v1/messages", "copies": 1, "status": "held", "rule": "hold-anthropic-web-fetch", "tool": "web_fetch_****", "offers": ["deny", "always_deny", "allow_once"], "alwaysDenyScope": "anyTool" }
       ]
     },
     {
@@ -125,7 +126,7 @@
         "skipped": 1,
         "counted": 38,
         "callsSplit": 2,
-        "summary": [["Calls", 38], ["Input tokens", 1284310], ["Tokens read from cache", 902114], ["Output tokens", 61208], ["Calls turning on web fetch", null]],
+        "summary": [["Calls", 38], ["Input tokens", 1284310], ["Tokens read from cache", 902114], ["Output tokens", 61208], ["Calls turning on web fetch", null], ["Cost at list price, USD", 4.0042, 2]],
         "table": { "columns": ["Model", "Calls", "Input", "Output"], "rows": [["claude-fable-5-2", 31, 1190220, 58010], ["claude-haiku-5-5", 7, 94090, 3198]], "groups": 14, "truncated": true },
         "list": { "columns": ["Model", "Input", "Output", "Stop"], "rows": [["claude-fable-5-2", 41200, 1880, "tool_use"], ["claude-fable-5-2", 43090, 612, "end_turn"], ["claude-haiku-5-5", 9010, 220, "end_turn"]] }
       }

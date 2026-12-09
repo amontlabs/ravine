@@ -3334,7 +3334,7 @@ function palItems(q) {
     go.push({ label: 'Boundary', kbd: 'B', run: () => openDock('boundary') });
   }
   go.push({ label: 'Secrets', kbd: '⌘5', run: () => openDock('secrets') });
-  go.push({ label: EXT.title, run: () => openExt() });
+  go.push({ label: EXT.open, run: () => openExt() });
   for (const it of go) if (hit(it.label)) out.push({ sec: 'Go to', ...it });
   for (const id of S.W.order) { const c = comp(id); if (hit(id)) out.push({ sec: 'Computers', label: id, m: (STATE_WORD[c.state] || c.state) + ' · ' + c.mode, run: () => openComputer(id) }); }
   const cps = []; for (const c of S.W.comps.values()) for (const m of c.cps) cps.push(m);
@@ -4155,10 +4155,21 @@ function extOffers(e, cid) {
 }
 const presetOptions = () => extSorted().filter(e => e.origin !== 'missing' && e.hosts && e.hosts.length);
 const secretPresets = () => extSorted().filter(e => e.origin !== 'missing').flatMap(e => (e.secrets || []).map(t => ({ e, t })));
+// What Always deny of a line denies, as the core's `askRule` names it: the host when no tool rule
+// holds it; that one tool when its kind is one a rule can name (`validToolKind`: 1 to 64 bytes of
+// visible ASCII other than `"` and `\`) with no byte replaced (`?`) or masked (`*`); otherwise every
+// tool on the host, so the deny never misses.
+function alwaysDenyScope(tool) {
+  if (!tool) return 'host';
+  const b = new TextEncoder().encode(tool);
+  const named = b.length >= 1 && b.length <= 64 && b.every(c => c > 0x20 && c < 0x7f && c !== 0x22 && c !== 0x5c && c !== 0x3f && c !== 0x2a);
+  return named ? 'tool' : 'anyTool';
+}
 // The answers a held line offers, narrowest first: no Allow & add on a line a rule holds, since
 // a hold beats an allow; Always deny of a line a tool rule holds refuses that tool on the host.
 function askOffers(l) {
-  const out = [['deny', ASKS.deny, ASKS.denyWhy], ['always_deny', ASKS.alwaysDeny, l.tool ? ASKS.toolAlwaysDenyWhy : ASKS.alwaysDenyWhy]];
+  const why = { host: ASKS.alwaysDenyWhy, tool: ASKS.toolAlwaysDenyWhy, anyTool: ASKS.anyToolAlwaysDenyWhy }[alwaysDenyScope(l.tool)];
+  const out = [['deny', ASKS.deny, ASKS.denyWhy], ['always_deny', ASKS.alwaysDeny, why]];
   if (!l.rule) out.push(['allow_and_add', ASKS.allowAndAdd, ASKS.allowAndAddWhy]);
   out.push(['allow_once', ASKS.allowOnce, ASKS.allowOnceWhy]);
   return out;
@@ -4291,6 +4302,9 @@ function extDetailHTML(e, cid) {
     const toAllow = c ? e.hosts.filter(h => !c.hosts.allowed.includes(h)) : [], toRead = c ? e.read.filter(h => !c.hosts.read.includes(h)) : [];
     const delta = st === 'installed' ? `<span class="v none">${EXT.nothingChanges}</span>`
       : `<span class="v">${[...toAllow.map(h => '+ allow ' + esc(h)), ...toRead.map(h => '+ read ' + esc(h)), ...e.rules.map(r => '+ ' + r.action + ' ' + esc(r.id))].join('<br>') || EXT.nothingChanges}</span>`;
+    // Reading a subscription's sign-in is warned of beside the change, before Install.
+    const signIn = st === 'installed' ? [] : toRead.filter(h => SIGN_IN_HOSTS.has(h));
+    const signInWarn = signIn.length ? `<span class="k"></span><div class="needs"><div class="warn" role="note">${ic('gate', 's12')}<span>${PRESETS.signInWarning} <span class="m">${signIn.map(esc).join(', ')}</span></span></div></div>` : '';
     const files = ['manifest.json', ...e.decoders, ...e.panels];
     const file = files.includes(S.ext.file) ? S.ext.file : 'manifest.json';
     const text = file === 'manifest.json' ? manifestText(e) : (FILE_TEXT[file] || `# ${file}, as Ravine ships it`);
@@ -4304,7 +4318,7 @@ function extDetailHTML(e, cid) {
         <span class="k">${EXT.decoders}</span>${list(e.decoders)}
         <span class="k">${EXT.panels}</span>${list(e.panels)}
       </div></div>
-      <div class="sec"><div class="sh">${EXT.changes} <span class="n">${esc(cid)}</span></div><div class="gr"><span class="k"></span>${delta}</div></div>
+      <div class="sec"><div class="sh">${EXT.changes} <span class="n">${esc(cid)}</span></div><div class="gr"><span class="k"></span>${delta}${signInWarn}</div></div>
       <div class="sec"><div class="sh">${EXT.files} <span class="n">${files.length}</span></div>
         <div class="tabs" role="tablist">${files.map(f => `<button role="tab" aria-selected="${f === file}" data-act="ext-file" data-file="${esc(f)}">${esc(f)}</button>`).join('')}</div>
         <pre class="fv" tabindex="0" aria-label="${esc(file)}">${esc(text)}</pre></div>`;
@@ -4356,22 +4370,55 @@ function renderExt() {
   if (old) host.querySelector('.xp').style.animation = 'none';
 }
 
+// A number as a panel shows it, as `PanelFormat.text` does: a whole one grouped by thin spaces; a
+// fraction to six significant digits without trailing zeros, so 0.0042 stays 0.0042; one too large
+// or too small for that in a short scientific form, so 1e300 stays narrow.
+function panelNum(v) {
+  if (!Number.isFinite(v)) return '—';
+  const m = Math.abs(v), sign = v < 0 ? '−' : '';
+  const group = digits => digits.replace(/\B(?=(\d{3})+(?!\d))/g, '\u2009');
+  if (m === 0) return '0';
+  if (Number.isInteger(v) && m < 1e15) return sign + group(String(m));
+  if (m >= 1e15 || m < 1e-4) {
+    const [mant, exp] = m.toExponential(2).split('e');
+    return sign + mant.replace(/\.?0+$/, '') + 'e' + (exp.startsWith('-') ? '-' : '+') + String(Math.abs(+exp));
+  }
+  const decimals = Math.max(0, 6 - (Math.floor(Math.log10(m)) + 1));
+  const [whole, frac] = m.toFixed(decimals).split('.');
+  const f2 = (frac || '').replace(/0+$/, '');
+  return sign + group(whole) + (f2 ? '.' + f2 : '');
+}
+// The most groups the engine keeps for a table (`spec.groups_max`): past it, more groups came
+// than it counted, so how many more is not known.
+const PANEL_GROUPS_MAX = 256;
+// The mark under a table or list the engine cut short, as `PanelMore.text` writes it: how many
+// rows it left out, `+N+` when the table reached the groups it keeps, and words alone when it is
+// cut short with no count left over.
+function panelMore(truncated, total, shown, capped) {
+  if (!truncated) return '';
+  const hidden = total > shown ? total - shown : 0;
+  if (!hidden) return PANELS.moreCapped;
+  return `+${hidden}${capped && total >= PANEL_GROUPS_MAX ? '+' : ''} ${PANELS.more}`;
+}
+
 // The Traffic panels of the extensions on the computer: what the engine folded from its record,
 // the same numbers `ravine panels show` prints.
 function panelsHTML(cid) {
   const e = extOf('anthropic'); if (!e || extStatus(e, cid) !== 'installed') return '';
   const f = SCENARIO('extensions-and-presets').panel;
-  const title = `<div class="pt"><b>${esc(f.title)}</b><span class="og">${esc(e.name)}</span>`;
+  const title = `<div class="pt"><b>${esc(f.title)}</b><span class="og">${esc(e.name || e.id)}</span>`;
   if (S.ext.view === 'loading') return `<div class="pnl" aria-busy="true">${title}<span class="nt" style="color:var(--ink3)"><span class="spin"></span></span></div><div class="smy">${f.summary.map(() => `<span class="it"><span class="sk" style="width:110px"></span></span>`).join('')}</div>${Array.from({ length: 3 }, () => `<span class="sk" style="width:60%"></span>`).join('')}</div>`;
   if (S.ext.view === 'error') return `<div class="pnl">${title}</div><div class="msg bad">${PANELS.notRead} · <span class="mono">engine_unreachable</span></div></div>`;
   if (S.ext.view === 'empty') return `<div class="pnl">${title}</div><div class="msg">${PANELS.empty}</div></div>`;
-  const val = v => v === null ? '<span class="v nil">—</span>' : `<span class="v">${typeof v === 'number' ? fmtN(v) : esc(v)}</span>`;
+  // A sum priced from a table says how many rows found no price, as `ravine panels show` does.
+  const val = (v, unpriced) => v === null ? '<span class="v nil">—</span>' : `<span class="v">${typeof v === 'number' ? panelNum(v) : esc(v)}${unpriced ? ` <span class="nil">(${unpriced} ${PANELS.notPriced})</span>` : ''}</span>`;
   const notes = [f.skipped ? `${f.skipped} unreadable line${f.skipped === 1 ? '' : 's'} skipped` : '', f.callsSplit ? `${f.callsSplit} call${f.callsSplit === 1 ? '' : 's'} split` : ''].filter(Boolean).join(' · ');
-  const cell = v => `<td class="${typeof v === 'number' ? 'n' : ''}">${v === null ? '—' : typeof v === 'number' ? fmtN(v) : esc(v)}</td>`;
+  const cell = v => `<td class="${typeof v === 'number' ? 'n' : ''}">${v === null ? '—' : typeof v === 'number' ? panelNum(v) : esc(v)}</td>`;
   const table = (t, more) => `<table><thead><tr>${t.columns.map((c, i) => `<th class="${i && typeof t.rows[0][i] === 'number' ? 'n' : ''}">${esc(c)}</th>`).join('')}</tr></thead><tbody>${t.rows.map(r => `<tr>${r.map(cell).join('')}</tr>`).join('')}</tbody></table>${more}`;
-  const more = f.table.truncated ? `<div><span class="more" title="${esc(PANELS.moreWhy)}">+${f.table.groups - f.table.rows.length} ${PANELS.more}</span></div>` : '';
+  const mark = panelMore(f.table.truncated, f.table.groups, f.table.rows.length, true);
+  const more = mark ? `<div><span class="more" title="${esc(PANELS.moreWhy)}">${esc(mark)}</span></div>` : '';
   return `<div class="pnl">${title}${notes ? `<span class="nt">${notes}</span>` : ''}</div>
-    <div class="smy">${f.summary.map(([l, v]) => `<span class="it"><span class="l">${esc(l)}</span>${val(v)}</span>`).join('')}</div>
+    <div class="smy">${f.summary.map(([l, v, unpriced]) => `<span class="it"><span class="l">${esc(l)}</span>${val(v, unpriced)}</span>`).join('')}</div>
     ${table(f.table, more)}${table(f.list, '')}</div>`;
 }
 
@@ -4442,6 +4489,7 @@ function setScenario(n) {
     for (const l of SCENARIO('rule-held-asks').lines) {
       const offered = askOffers(l).map(a => a[0]);
       if (offered.join() !== l.offers.join()) console.error('rule-held-asks: line', l.line, 'offers', offered);
+      if (alwaysDenyScope(l.tool) !== l.alwaysDenyScope) console.error('rule-held-asks: line', l.line, 'always denies', alwaysDenyScope(l.tool));
     }
   }
   if (n === 7) {
