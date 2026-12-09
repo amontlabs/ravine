@@ -1,0 +1,54 @@
+---
+title: CLI Reference
+description: Command groups and machine-readable discovery flags for the ravine CLI.
+---
+
+# CLI Reference
+
+The `ravine` binary talks to `ravine-engine` over the same authenticated protocol as `Ravine.app`. Every group, action, argument and flag is defined once in `engine/src/command/table.zig`, so human help and machine-readable schemas stay in sync.
+
+## Discovery flags
+
+```sh
+# Human-readable usage for the CLI, a group or an action
+ravine --help
+ravine computers --help
+ravine checkpoints fork --help
+
+# Compact JSON command summary for LLM agents
+ravine --llms
+
+# Full JSON schema of every group, action, parameter and value rule
+ravine --schema
+```
+
+## Command groups
+
+| Group | Actions |
+| --- | --- |
+| `engine` | `status`, `snapshot`, `follow`, `stop` |
+| `computers` | `setup`, `list`, `get`, `start`, `stop`, `pause`, `resume`, `drop`, `ssh-info` |
+| `network` | `set-mode`, `allow-host`, `revoke-host`, `read-host`, `unread-host`, `list-hosts` |
+| `secrets` | `add`, `list`, `attach`, `detach`, `delete` |
+| `checkpoints` | `create`, `list`, `restore`, `fork`, `diff` |
+| `links` | `list-pending`, `approve`, `deny` |
+| `ports` | `list`, `open`, `close` |
+| `record` | `query`, `head`, `verify`, `opinions` |
+| `receipts` | `list`, `get`, `export` |
+
+## Common examples
+
+```sh
+# Check engine state and list computers
+ravine engine status
+ravine computers list
+
+# Restrict a computer to a single host and inspect its record
+ravine network set-mode 1 limited
+ravine network allow-host 1 api.anthropic.com
+ravine record query 1
+
+# Checkpoint and fork into a parallel computer
+ravine checkpoints create 1
+ravine checkpoints fork 1
+```

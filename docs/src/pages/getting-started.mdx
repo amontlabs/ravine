@@ -1,0 +1,68 @@
+---
+title: Getting Started
+description: Build the Zig engine, run deterministic simulators, and launch Ravine.app from source.
+---
+
+# Getting Started
+
+Ravine currently runs from source on Apple Silicon Macs. This page shows how to build the Zig engine and CLI, run the test suites and fault simulators, and launch `Ravine.app`.
+
+## Prerequisites
+
+- **macOS on Apple Silicon** for `Ravine.app` and Linux guest VMs
+- **Zig `0.17.1`** for `engine/`
+- **Xcode / Swift toolchain** for `app/`
+- **Node.js `26`** for repository tooling, the website and these docs
+
+For preparing the arm64 Linux 6.12 kernel, patched `libkrun`, `gvproxy` and Ubuntu base image required to boot real Linux computers, follow `vm/README.md` in the [amontlabs/ravine](https://github.com/amontlabs/ravine/blob/main/vm/README.md) repository.
+
+## Build the engine and CLI
+
+Clone the repository and build `ravine-engine`, `ravine-helper`, the `ravine` CLI and the C client library:
+
+```sh
+git clone https://github.com/amontlabs/ravine.git
+cd ravine
+
+(cd engine && zig build)
+```
+
+Built binaries are written under `engine/zig-out/bin/`:
+
+- `ravine-engine` — single-threaded Zig daemon that owns the state machine, recorder and protocol
+- `ravine-helper` — per-computer host process that owns one VM, its userspace network stack and its attached secrets
+- `ravine` — command-line client for humans, scripts and agents
+
+## Run tests and fault simulators
+
+```sh
+# Unit and boundary test suites
+(cd engine && zig build test)
+
+# Deterministic fault simulators (crashes, OOM, full disks, dropped facts, lying reports)
+(cd engine && zig build sims)
+```
+
+## Build and launch Ravine.app
+
+You can launch `Ravine.app` against a mock engine to inspect the interface without VM artifacts, or against the real engine once `vm/` artifacts are prepared:
+
+```sh
+# Build the debug app bundle
+app/Scripts/bundle-app.sh debug
+
+# Launch with full tracing enabled against the mock engine
+app/Scripts/launch-traced.sh --build --engine mock --trace full
+```
+
+## Inspect the CLI
+
+Every `ravine` group and action comes from one table in `engine/src/command/table.zig`, so `--help`, `--llms` and `--schema` always match the protocol:
+
+```sh
+./engine/zig-out/bin/ravine --help
+./engine/zig-out/bin/ravine --llms
+./engine/zig-out/bin/ravine --schema
+```
+
+See the [CLI reference](/reference/cli) for the full list of command groups.

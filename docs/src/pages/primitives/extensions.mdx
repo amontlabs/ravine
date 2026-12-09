@@ -1,0 +1,32 @@
+---
+title: Extensions
+description: Composable workflows built on Ravine's core through manifests and isolated computers.
+---
+
+# Extensions
+
+Ravine's core holds only primitives — computers, the outside record, boundary rules and secrets, checkpoints and forks — and leaves domain workflows to **extensions**.
+
+:::info[Status]
+Extension manifests, preset packs, classifiers and isolated extension computers are being designed and built incrementally. Track current progress in the [Workshop](https://ravine.sh/workshop#area/extensions).
+:::
+
+## How extensions fit the model
+
+An **extension** is rules, an isolated computer, or both, declared through a **manifest**. The manifest states:
+
+- The rules the extension adds
+- The recipe of its computer (if it runs code)
+- What **wakes** that computer
+- The scoped tools and **panels** it may use
+
+Because an extension that runs code runs inside its own isolated computer with a scoped API, faulty extension code cannot widen another computer's access or corrupt Ravine's state.
+
+## Rules vs precautions
+
+Ravine ties what an automated action may do to how certain its input is:
+
+- A **rule** triggers on a **fact** observed outside the VM. It is exact and can `allow`, `hold` or `deny`.
+- A **precaution** triggers on an unverified **report** or a classifier **opinion**. Because it can be wrong, a precaution may only take **protective** actions — actions that grant nothing and destroy nothing (such as holding a request, taking a checkpoint, pausing a computer or alerting you).
+
+Examples built as extensions rather than hardcoded into core include spend budgets, package-age checks, claim-versus-receipt audits, and deploy verification in disposable forks.

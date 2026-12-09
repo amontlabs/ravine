@@ -1,0 +1,31 @@
+---
+title: Rewind & Forks
+description: Copy-on-write checkpoints, instant restore, and parallel forks with scoped secrets.
+---
+
+# Rewind & Forks
+
+Git tracks source files, but agents also install system packages, modify configuration files, populate local databases and leave build caches behind. Ravine takes whole-computer copy-on-write **checkpoints** from outside the VM so you can inspect, rewind or branch the entire machine state.
+
+## Checkpoints and restore
+
+Checkpoints capture the computer's virtual disk at a point in time without copying unchanged blocks:
+
+```sh
+ravine checkpoints create <computer>
+ravine checkpoints list <computer>
+ravine checkpoints diff <from-checkpoint> <to-checkpoint>
+ravine checkpoints restore <computer> <checkpoint>
+```
+
+If an agent breaks the environment or wipes a workspace, restoring an earlier checkpoint returns the disk to that exact state. If the host disk fills up, Ravine pauses the computer with existing checkpoints intact.
+
+## Parallel forks
+
+You can **fork** any checkpoint into a new peer computer to run experiments or parallel tasks against the same starting state:
+
+```sh
+ravine checkpoints fork <checkpoint>
+```
+
+Each fork has its own attached secrets and boundary settings, so trying an untrusted tool in a fork does not expose credentials attached to another computer. When you finish with a fork, drop it (`ravine computers drop <computer>`) to send it to the bin.

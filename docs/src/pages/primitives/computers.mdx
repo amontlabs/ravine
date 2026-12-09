@@ -1,0 +1,38 @@
+---
+title: Computers
+description: Isolated Linux and macOS virtual machines managed from outside the guest.
+---
+
+# Computers
+
+A **computer** is an isolated virtual machine created and controlled by Ravine. Inside a computer, an agent has full access (`sudo`, local packages, Docker, browsers or build tools) without asking for per-command approval and without reaching your host files, host ports or local network unless you open a channel.
+
+## Process isolation
+
+Each computer runs inside its own host-side **helper** process (`ravine-helper`):
+
+- The helper owns the virtual machine, its userspace network stack (`gvproxy`), virtual disk interception, boundary TLS inspection for configured endpoints, and any secrets attached to that computer.
+- If a helper crashes, only its computer stops. Other computers and `ravine-engine` keep running.
+- All computers are peers. A forked computer has the same status and lifecycle as the computer it was forked from.
+
+## Built vs planned
+
+| Capability | Status |
+| --- | --- |
+| Linux arm64 guest VMs on Apple Silicon (`libkrun` + Linux 6.12 + `gvproxy`) | Built |
+| Per-computer `ravine-helper` boundary and SSH access (`ravine computers ssh-info`) | Built |
+| Opened host-to-computer port forwarding (`ravine ports open` / `close`) | Built |
+| macOS guest VMs (Apple Virtualization framework) | Planned |
+| Plain-text computer recipes (`recipe`) | Planned |
+
+## Managing computers from the CLI
+
+```sh
+ravine computers list
+ravine computers start <computer>
+ravine computers pause <computer>
+ravine computers stop <computer>
+ravine computers drop <computer>
+```
+
+A dropped computer moves to the **bin** rather than disappearing immediately.

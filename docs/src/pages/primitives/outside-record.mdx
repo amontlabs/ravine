@@ -1,0 +1,41 @@
+---
+title: Outside Record
+description: Untamperable disk and network facts kept separate from guest reports and classifier opinions.
+---
+
+# Outside Record
+
+The **record** is written outside the computer by the host-side **recorder**. Because it lives outside the guest address space, an agent with `root` inside the VM cannot edit, silence or forge what Ravine recorded.
+
+## Facts, reports and opinions
+
+Ravine never mixes what it saw itself with what a guest process claimed or what a classifier inferred:
+
+- **Fact** — Something Ravine observed directly from outside the computer, such as disk writes parsed from the virtual disk journal or network connections and model traffic observed on the wire. Written once and hash-chained.
+- **Report** — Something told to Ravine by the small guest `probe` running inside the computer (for example, which process executed a command). Always marked **unverified**, because an agent with full access inside the computer can interfere with the guest.
+- **Opinion** — A judgment produced by a **classifier** (or by you) about facts and reports, such as `matched` (facts agree with a report) or `mismatch` (facts disagree). Even when matched, a report stays unverified.
+- **Gap** — Missing facts or reports recorded explicitly when a source drops data or cannot see an event.
+
+## What Ravine cannot see from outside
+
+Ravine records only what crosses the boundary or lands on the virtual disk. It cannot observe:
+
+- Private model reasoning that a provider does not send on the wire
+- Server-side tools executed inside a provider's infrastructure
+- Payload contents of encrypted connections to hosts Ravine is not configured to read
+- Files read without modifying the disk, or files kept only in memory (`tmpfs`) and removed before flushing
+
+## Querying the record and receipts
+
+A **receipt** compares an ancestor checkpoint and a descendant checkpoint on the same computer or a fork, combining the record with the actual disk diff.
+
+```sh
+# Query recorded lines as JSON lines
+ravine record query <computer>
+ravine record head <computer>
+ravine record verify <computer>
+
+# Inspect and export receipts
+ravine receipts list <computer>
+ravine receipts export <receipt>
+```
