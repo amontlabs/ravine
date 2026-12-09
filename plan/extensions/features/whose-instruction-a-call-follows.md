@@ -35,3 +35,7 @@ An agent's part.
   new since the last reply and its provider holds the rest of the conversation, so what you asked
   has to come from the record.
 - A harmful action cut into steps that each look fine passes it.
+
+## Original user turns across compaction (9 December 2026)
+
+An agent's part, 9 December 2026. After a long conversation compacts, "what you asked" is assembled strictly from the original pre-compaction user wire turns preserved in Ravine's record across the joined conversation (`recognising-a-conversation`), never from compaction summaries. An agent-generated compaction summary was produced while untrusted tool results were in context — feeding it to the classifier would break the tool-result-blind separation — and provider-encrypted compaction items (such as Codex's) cannot be read at the boundary at all.

@@ -26,3 +26,11 @@ The eighth item of the list of built-in classifiers. The record's list is
 Proposed; the line's own mark is "Agreed: the map only, see 5.7" (record l.666, l.682). What
 polarzero agreed is the map, not that Ravine ships a classifier for heat. The map, "Ravine ships that map"
 (record l.972–973), is the taken decision `hot-files`, in the part `views`.
+
+## Cross-fork overlap as a fact
+
+An agent's part, 9 December 2026. Per-run heat inside one computer stays an opinion because it
+rests on `which-run-did-it`. Under `computers-are-peers`, however, overlapping paths modified across
+sibling forks from a shared ancestor checkpoint require no attribution guesswork: Ravine computes
+them directly from each fork's `file` facts and `checkpoints.diff` against the shared ancestor, and
+shows that cross-fork overlap as a fact.

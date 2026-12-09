@@ -1,8 +1,6 @@
 {
   "asks": "Does the record show what went to an allowed host?",
   "answer": "An allowed host is still a way out.",
-  "adds": [
-    "record-shows-what-was-sent"
-  ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "content-kept-of-what-was-sent"
 }

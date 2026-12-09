@@ -2,6 +2,7 @@
   "name": "Linux and macOS peer computers together",
   "what": "Beside a macOS computer, Ravine makes a Linux computer from a recipe, never as a copy of the macOS disk, and code moves between them as a commit. On a Mac it runs arm64 Linux from one Ubuntu image, downloaded once.",
   "needs": [
+    "computers-linux-main-on-a-mac",
     "computers-main-on-a-mac",
     "linux-beside-a-macos-main",
     "main-on-macos-first",
@@ -15,7 +16,7 @@
     "linux-vm-engine",
     "work-on-top-of-libkrun",
     "libkrun-patches",
-    "network-stack-v2",
+    "network-stack-v3",
     "made-from-a-recipe",
     "storage-between-computers",
     "engine-patch-review"

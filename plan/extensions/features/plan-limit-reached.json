@@ -1,0 +1,18 @@
+{
+  "name": "When a plan's limit is reached",
+  "what": "Shipped in the Spend & Budgets extension: when a provider reading map's plan-limit or overage slot reports that your plan's included allowance is reached (whether via HTTP 429 or an HTTP 200 transition into paid overage or credit drawdown), a rule takes a checkpoint, alerts you and alerts you again at the reset time the provider gave.",
+  "needs": [
+    "model-traffic-read",
+    "checkpoints-taken-on-their-own",
+    "alerts-on-a-change",
+    "rule-actions-on-the-computer",
+    "reading-maps-and-provider-extensions",
+    "spend-and-budgets-ship-as-an-extension",
+    "budgets-in-dollars-or-a-window"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Moves plan-limit and overage-transition alerts into the Spend & Budgets extension through provider reading maps, covering both HTTP 429 rejections and HTTP 200 transitions into paid overage while telling you when the window resets."
+  },
+  "verdict": "take"
+}

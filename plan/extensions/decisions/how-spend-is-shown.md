@@ -109,3 +109,7 @@ state:
 
 The estimate is shown apart from the report and never as a fact. A lower bound from sizes alone is
 not shown: it came to a twentieth of the bill, and an image in a prompt breaks it.
+
+## Spend versus context-window fill (9 December 2026)
+
+An agent's part, 9 December 2026. "Spend is never shown as raw tokens" governs **spend**. Per-conversation context-window fill — latest turn prompt tokens against the answering model's context limit — is a separate capacity meter projected by provider extensions from wire token facts and extension model metadata (`reading-maps-and-provider-extensions`), shown as unknown when the model's context limit is missing.

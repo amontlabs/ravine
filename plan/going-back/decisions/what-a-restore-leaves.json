@@ -2,7 +2,7 @@
   "asks": "When you restore a computer, what stays as it is now?",
   "answer": "A restore puts the computer's disk and conversations back to the chosen checkpoint while keeping everything outside unchanged (the record, spend, rules, precautions, and grants) and preserving the computer's current known agent-program login files (copied off-image safely without following guest symlinks) so restoring past an OAuth token rotation does not revoke the active login.",
   "needs": [
-    "whole-computer-grain"
+    "whole-computer-grain-v2"
   ],
   "sets": [
     {

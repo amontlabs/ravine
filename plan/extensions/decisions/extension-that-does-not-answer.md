@@ -35,3 +35,16 @@ notes of `classifier-wait-limit`.
 A second case: the extension's own lines wake it. Its opinion, its ended command, a refused call and
 a skipped wake are each a line, and with its computer stopped every wake is skipped and every skip
 wakes it, for ever. The rule against it is proposed in the notes of `what-wakes-an-extension`.
+
+## Line-count cadence and scope of opinion wakes (9 December 2026)
+
+An agent's part, 9 December 2026.
+
+- **Line-count cadence on `wakes on`.** A manifest may specify waking on every Nth matching record
+  line (for example, every fifth tool call or every tenth model reply) rather than on every single
+  line or only on a wall-clock timer. Periodic trajectory classifiers can then sample work in
+  proportion to actual activity without waking on idle computers or firing on every line.
+- **Opinion wakes stay in `extensions-in-sequence` (`later`).** Waking an extension on a
+  classifier's opinion — along with the fixed wake-depth bound and per-extension wake-rate limits
+  needed to prevent wake loops and wake storms — belongs to `extensions-in-sequence` in `later`
+  rather than riding into core inside this timeout decision.

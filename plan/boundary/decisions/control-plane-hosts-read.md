@@ -33,3 +33,9 @@ registries, and it is the only option that catches a token the agent found by it
 - Railway also answers on `backboard.railway.com` and on `/graphql/internal`, so a set names
   every host of an API, not one. `details/detector.md`.
 - The research behind this entry is in `research/2026-11-24-destructive-calls/`.
+
+## Alignment with explicit per-host reading (9 December 2026)
+
+An agent's part, 9 December 2026. Updated `needs` and wording to match
+`ending-the-encrypted-connection-v3`: control-plane hosts are read only when you switch on a rule
+set or preset that names them on that computer, and pass encrypted and unread by default otherwise.

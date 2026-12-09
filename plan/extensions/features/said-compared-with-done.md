@@ -96,3 +96,12 @@ use is itself a line, so without the filter in the audit notes of `extension-tha
 itself for ever, and each wake is a model call billed to your key. The computer it watches also
 writes the lines that wake it, so a hostile computer can run up that bill by writing files: the
 extension starts with a budget of wakes.
+
+## Compaction drift, instruction-file provenance, and multi-computer spans (9 December 2026)
+
+An agent's part, 9 December 2026.
+
+- **Compaction-drift check promoted into `what`.** The 2 December 2026 constraint-drift check across compaction is now part of the feature description: comparing constraints from original pre-compaction user wire turns against post-compaction actions, without trusting compaction summaries.
+- **Edit provenance on instruction, skill, memory, and test files.** Combining `you-or-an-agent` with disk-change facts flags agent-authored edits to instruction, skill, memory, and test files separately from your own edits, pairing directly with targeted rollback through `a-path-from-a-checkpoint`.
+- **Multi-computer audit spans.** Because related work often spans peer computers and forks (`computers-are-peers`, `computer-overseeing-others`), the Audit lens can audit spans across multiple computers for which you have explicitly granted the extension read access (`read-grant-names-its-part`).
+- **Filtered `file`-line wakes instead of core file-change rules.** Tracking edits to sensitive paths (`AGENTS.md`, skills, memory and test files) lives in Audit via filtered `file`-line wakes (using path filters and per-extension wake-rate limits so heavy builds do not cause wake storms) rather than adding file-change rules to core.

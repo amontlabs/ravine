@@ -1,12 +1,15 @@
 {
   "name": "Budgets on rates and on usage outside a plan",
-  "what": "You set a budget as a rate, such as spend per hour. You also set a budget on the metered usage that is billed outside your plan. A limit on a count, such as new conversations per minute, is set as a rule and is not a budget.",
+  "what": "You set a budget as a rate, such as spend per hour. You also set a budget on the metered usage that is billed outside your plan, including a $0 spillover cap that denies further metered requests once a read reply's provider reading-map slot reports overage in use or credit drawdown. A limit on a count, such as new conversations per minute, is set as a counting rule and is not a budget.",
   "needs": [
     "budget-on-a-computer",
-    "budget-as-a-rate"
+    "budget-as-a-rate",
+    "reading-maps-and-provider-extensions",
+    "counting-rules"
   ],
   "suggest": {
     "verdict": "take",
     "why": "A rate catches a runaway early, and usage billed beyond a plan is paid per call and needs a cap of its own."
-  }
+  },
+  "verdict": "take"
 }

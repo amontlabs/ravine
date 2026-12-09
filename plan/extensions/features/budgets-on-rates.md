@@ -54,3 +54,18 @@ limits and how much of them is used, per window, and whether a request was paid 
 Ravine reads them from the reply and needs no account of its own. What stays to check is on a real
 subscription: that the headers come on every reply and mean what the programs take them to mean.
 It answers the same question for `spend-split-and-forecast`.
+
+## Zero-dollar spillover cap and bad paths (9 December 2026)
+
+An agent's part, 9 December 2026. The outside-plan usage budget supports a `$0` spillover cap: once
+a provider reading map (`reading-maps-and-provider-extensions`) fills its overage-in-use or
+credit-drawdown slot on a read reply, the counting rule (`counting-rules`) denies further metered
+requests.
+
+Bad paths stated plainly (`true-and-readable`, `what-a-budget-promises`):
+
+- Providers report overage or credit drawdown in the reply, not before the request leaves. The
+  crossing call that triggered overage and any calls already in flight when that reply arrives may
+  still bill on the provider side before denial takes effect on subsequent calls.
+- On unread hosts, Ravine cannot read reply headers or bodies, so an overage or `$0` spillover cap
+  cannot trigger there and Ravine says so.

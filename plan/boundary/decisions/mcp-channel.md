@@ -66,3 +66,7 @@ Pitfalls in `iron-proxy` to avoid: evaluate MCP policy before secret injection s
 not enter MCP argument logs, decompress or refuse compressed `tools/list` replies instead of failing
 open on `gzip`, handle JSON-RPC batches inside SSE events, correlate `tools/list` IDs across `GET`
 SSE listener streams by session, and cover `resources/*` and `prompts/*` alongside `tools/*`.
+
+## Non-HTTP credentialed messaging clients (9 December 2026)
+
+An agent's part, 9 December 2026. Alongside databases and issue trackers, credentialed messaging clients that rely on non-HTTP protocols or local session stores — where raw API keys or session tokens cannot use HTTP placeholder swaps (`secret-placeholder-v2`) — are a concrete fit for an isolated outside MCP computer. The messaging client and its credentials stay inside that extension computer, while the boundary MCP channel exposes only the allowed messaging tools to the agent's computer and records each call and reply as facts.

@@ -1,0 +1,10 @@
+{
+  "asks": "Which kind of action is running a check in a disposable closed-network fork?",
+  "answer": "Protective. It grants nothing because the disposable fork runs with its network closed, no secrets attached, no rotating logins, scheduled jobs off and no channel back to the target computer. It destroys nothing because the target computer is untouched and the disposable fork is ephemeral check work discarded on exit without entering the bin, not user state.",
+  "needs": [
+    "kinds-of-action-v2",
+    "extension-tools",
+    "fork-run-closed"
+  ],
+  "verdict": "take"
+}

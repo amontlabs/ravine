@@ -29,3 +29,11 @@ data-only manifests, preset templates, and rule-pack inspection run locally in t
 with no VM created, no cross-process protocol beyond existing policy epochs and `allow-hold-or-deny`
 rule versions (`research/2026-12-08-holds-and-unlisted-hosts-tla/README.md`), and no new multi-step
 crash-recovery state (`importing-changes-nothing`).
+
+## Consumer subscription OAuth defaults (9 December 2026)
+
+An agent's part, 9 December 2026. Shipped data-only presets keep consumer subscription OAuth hosts with active proxy enforcement set to `read: false` by default (while marking API-key and enterprise hosts such as Gemini API and Vertex AI `read: true`), and warn you clearly before you manually override `read` on those OAuth hosts (`google-sign-in-unread`, `explicit-hosts-and-reading`).
+
+## Local Model declarative preset (9 December 2026)
+
+An agent's part, 9 December 2026. The shipped **Local Model** preset is a data-only declarative extension that needs no computer (`declarative-extensions-need-no-computer`). It pairs `host-service-channel` with default local-server loopback ports, NDJSON and OpenAI-compatible reading maps, inference-only route allowlists (`/api/chat`, `/v1/chat/completions`, `GET /api/tags`), and explicit model-name allowlists. Requests that exceed limits or target management or cloud-relay endpoints (`/api/pull`, `/api/delete`, `/api/create`, `*-cloud`) are denied fail-closed rather than rewriting JSON request bodies (`no-silent-change-to-traffic`).

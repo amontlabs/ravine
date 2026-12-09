@@ -43,3 +43,12 @@ whoever builds it.
   does not flip back and forth. Ravine's short ranked list of what needs you must not reorder itself,
   and a computer near a limit must not blink between two states, between two refreshes.
   ([source](https://github.com/evmts/guillotine-mini/blob/edafd394bc0aa48a9691b037da36b6f36525121a/docs/context/%5Bpass%202/5%5D%20phase-5-txpool%20%28Transaction%20Pool%29.md?plain=1#L13))
+
+## Alignment with Overview as first screen (9 December 2026)
+
+An agent's part, 9 December 2026. `first-screen` was replaced by `first-screen-branching-timeline`
+and then by `first-screen-overview-v2`, which polarzero took: the app opens on Overview (a
+collapsible strip of waiting asks above the branching peer timeline and History pane), not on a
+standalone queue screen. This feature now depends on `first-screen-overview-v2` and describes the
+single ranked attention list across all computers surfaced in Overview's waiting-asks strip and in
+the queue view, without overriding Overview as the first screen.

@@ -1,0 +1,20 @@
+{
+  "name": "Rules that count facts over totals or windows",
+  "what": "You set exact rules that count matched facts or reading-map slots over a running total or a monotonic rolling time window, weighted from the rule's data, and take protective actions (deny, hold, checkpoint, pause or alert) when a limit is reached. Core stays vocabulary-blind: named caps (such as requests per minute, new conversations per minute on read or unread hosts, or repeated tool calls) ship as a declarative rules-only Runaway caps preset using provider reading maps.",
+  "needs": [
+    "allow-hold-or-deny",
+    "rule-may-count",
+    "rule-actions-on-the-computer",
+    "reading-maps-and-provider-extensions"
+  ],
+  "keeps": [
+    "rule-reads-only-facts",
+    "deny-beats-hold-beats-allow",
+    "inside-cannot-change-rules"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Activates rule-may-count once for both Spend & Budgets and declarative runaway caps, stopping request bursts and tool loops synchronously at the boundary without putting provider or domain cap names in core."
+  },
+  "verdict": "take"
+}

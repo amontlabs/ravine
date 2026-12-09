@@ -21,3 +21,7 @@ cause.
 
 - The record marks the line "(Notes, in the words of section 2)".
 - The line ends "Your yes is a grant.": see `kinds-of-action`.
+
+## Display contract and anti-truncation (9 December 2026)
+
+An agent's part, 9 December 2026. Every ask shows its summary first and offers full structured inspection of the held request: decoded URL and query parameters, formatted JSON or command arguments, and visibly escaped control bytes, with explicit byte length. Nothing is silently truncated; if a body exceeds the boundary inspection limit, the ask states the exact total bytes versus the inspected prefix bytes so prefix padding cannot conceal a payload tail (`holds-when-known`, `yours-to-know`).

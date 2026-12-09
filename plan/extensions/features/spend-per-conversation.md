@@ -23,3 +23,11 @@ Spend per computer comes from `network-place`, a decision of What you see, not f
 
 An agent's note, 25 November 2026: where prices come from is now asked by the open decision
 `where-prices-come-from`, with the options measured in `research/2026-11-25-model-prices`.
+
+## Spend over a receipt span
+
+An agent's part, 9 December 2026. Beyond per-conversation and per-computer totals, the spend
+extension can also project and export spend over any causal receipt span (from an ancestor
+checkpoint to a descendant checkpoint), both in its panel and in `ravine` JSON output. Presenting
+that spend projection alongside core receipt diffs and check outcomes pairs spend with verified
+output without putting productivity scoring in Ravine's core (`mechanism-not-use`).

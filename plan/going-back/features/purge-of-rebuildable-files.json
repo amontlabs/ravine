@@ -1,9 +1,9 @@
 {
   "name": "Purge",
-  "what": "Ravine offers to purge what a rebuild would bring back, such as dependencies, build output and package caches, biggest first. It never offers to purge what is only here.",
+  "what": "Ravine offers two separate groups to purge, biggest first, and deletes nothing without your confirmation: first, what a rebuild would bring back, such as dependencies, build output and package caches; second, idle paths with no live run that Ravine's opinion marks as what a pull brings back, shown explicitly as an opinion and offered only when boundary push facts agree and nothing under the path is marked only here. It never offers to purge what is only here.",
   "needs": [
     "only-here-list",
-    "purge-offer",
+    "purge-offer-v2",
     "what-would-bring-it-back",
     "ecosystem-data",
     "kinds-of-other-actions"
@@ -13,6 +13,6 @@
   ],
   "suggest": {
     "verdict": "take",
-    "why": "Build output and caches are most of what fills a computer's disk, and Ravine's list of what a rebuild brings back can offer them without touching what is only here."
+    "why": "Build output, caches and idle pushed checkouts are most of what fills a computer's disk, and separating rebuildable paths from opinion-marked idle pullable paths that agree with push facts lets you reclaim space in one confirmed step without touching what is only here."
   }
 }

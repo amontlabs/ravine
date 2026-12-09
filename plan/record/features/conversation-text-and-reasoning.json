@@ -1,0 +1,23 @@
+{
+  "name": "Conversation text and provider-sent reasoning in the record",
+  "what": "The recorder retains the text of read model requests and replies once on your Mac by keyed hash (`message-identity-keyed`, `bulky-content-once`), storing each request's system instructions and tool definitions by hash alongside incremental messages so mid-session instruction changes show clearly between turns. For replies on read hosts, the recorder stores three generic reasoning slots filled by provider reading maps (`reasoning_text`, `reasoning_summary` shown explicitly as a provider summary and never as a fact about intent or execution, and `sealed_reasoning_bytes` as a byte count only, never opened). Retained text is surfaced in Traffic, receipts and `ravine` clearly apart from facts, and evicted right after recordings under `size-limit-on-the-record`.",
+  "needs": [
+    "model-calls-in-the-record",
+    "reading-maps-and-provider-extensions",
+    "conversation-text-kept",
+    "message-identity-keyed",
+    "hidden-reasoning-stays-closed",
+    "bulky-content-once",
+    "size-limit-on-the-record"
+  ],
+  "keeps": [
+    "report-never-stored-as-fact",
+    "never-shown-as-a-fact",
+    "secret-never-written-down"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Closes the gap left by conversation-text-kept and hidden-reasoning-stays-closed: only the boundary sees wire bytes as facts, strips secrets and serves receipts, while provider reading maps supply every wire JSON path."
+  },
+  "verdict": "take"
+}

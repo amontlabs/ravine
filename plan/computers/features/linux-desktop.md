@@ -17,3 +17,11 @@ The options:
 
 Recommended: build it, in its later stage. Agents that test through a browser or a screen are
 common, and Linux screens are the ones a Mac can run several of.
+
+## Moved from `later` to `after-mvp` (9 December 2026)
+
+An agent's part, 9 December 2026. Moved from `later` into `after-mvp` right after `linux-screen`.
+Moving Linux desktop forward unlocks isolated Linux browser and GUI computer use without waiting for
+macOS VMs, Apple's two-VM cap, or macOS TCC approvals. The explicit core cost of this move is
+pulling `linux-screen`'s non-upstream `virtio-gpu` display-channel work (cursor responsiveness and
+dynamic window-size tracking) forward ahead of building `linux-desktop`.

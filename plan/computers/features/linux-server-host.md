@@ -60,3 +60,10 @@ can be decided one by one:
   administrator can read both, and Ravine says so.
 - Spend: `pooled-budget-ledger`, exact on one host.
 - Size: `team-host-size`, 128 GB, 16 cores and 4 TB for five.
+
+## Provider reputation scoring on datacenter hosts
+
+An agent's part, 9 December 2026. Model providers apply stricter reputation scoring to consumer
+subscription logins originating from cloud and datacenter IP ranges than to native macOS peer
+computers running on a personal Mac (`computers-main-on-a-mac`, `where-computers-run`). API keys
+therefore remain the primary authentication path on remote Linux server hosts.

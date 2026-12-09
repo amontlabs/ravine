@@ -1,0 +1,11 @@
+{
+  "asks": "Is anything from your device shared into a computer?",
+  "answer": "Nothing from your device is shared into a computer except through a named boundary channel you explicitly grant (`channel-list`). Host files, environment variables, SSH agents, keychains and arbitrary loopback or local-network services stay unshared and unreachable.",
+  "replaces": [
+    "device-not-shared"
+  ],
+  "adds": [
+    "nothing-shared-from-your-device"
+  ],
+  "verdict": "take"
+}

@@ -4,5 +4,6 @@
   "needs": [
     "what-would-bring-it-back"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "purge-offer-v2"
 }

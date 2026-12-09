@@ -23,3 +23,15 @@ line.
 
 Marked Notes in the design record. The state of a run is given by the feature
 `how-each-run-is-going`, in `opinions`.
+
+## Runs that exit abnormally
+
+An agent's part, 9 December 2026. The answer above has every ended run leave `Now`. When a run
+exits abnormally — with a non-zero exit code, from a signal, or while a model request or tool call
+is unanswered — removing it when the process dies hides a crash until you look for its receipt.
+
+An abnormally ended run should stay visibly flagged in `Now` and surface in `What needs you`
+(`what-needs-you`) as an abnormal-exit report rather than vanishing silently. Because process exit
+status comes from inside the computer, it is a report and never a fact: a precaution in
+`precautions-you-set` can trigger on it to alert you or take a checkpoint and pause the computer,
+never a rule.

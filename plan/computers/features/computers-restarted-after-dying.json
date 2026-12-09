@@ -2,13 +2,13 @@
   "name": "A computer that stops by itself",
   "what": "When a computer stops by itself, the engine starts it again and alerts you. After a few failures in a row, it stops trying and alerts you.",
   "needs": [
-    "computers-main-on-a-mac",
+    "computers-linux-main-on-a-mac",
     "computer-stops-by-itself",
     "engine-reconciles",
     "engine-matches-wanted"
   ],
   "suggest": {
     "verdict": "take",
-    "why": "A long-lived main has to come back after a crash without you, and a limit on tries keeps a broken one from looping."
+    "why": "A running computer has to come back after a crash without you, and a limit on tries keeps a broken one from looping."
   }
 }

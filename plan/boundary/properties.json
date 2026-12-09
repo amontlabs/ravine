@@ -1,7 +1,7 @@
 [
   {
     "id": "record-shows-what-was-sent",
-    "says": "The record shows what was sent to each host for the traffic Ravine opens, and the sizes for the rest, not only which hosts were reached.",
+    "says": "The record shows what was sent for the model traffic Ravine reads, the method, host, path and bounded reading-map items of every other request it reads, and the sizes for everything else, not only which hosts were reached.",
     "kind": "safety",
     "check": [
       "live check"
@@ -93,6 +93,14 @@
     "kind": "liveness",
     "check": [
       "simulator"
+    ]
+  },
+  {
+    "id": "computer-cannot-reach-your-device",
+    "says": "An open network does not include your device, your local network or your VPN. No rule opens cloud metadata.",
+    "kind": "safety",
+    "check": [
+      "hostile test"
     ]
   }
 ]

@@ -75,3 +75,7 @@ racing guest cancels / retries / rule changes / answers, and bounded-hold & prog
   `YesNeverLost` (including returning an unspent yes when a resolving request cancels, times out, or
   fails lookup), `NoFaultProgress`, and fencing stale ask messages via `asks-for-a-burst` list
   numbering. See the full Zig check mapping table in the trial's `README.md`.
+
+## Ask inspection and anti-truncation contract (9 December 2026)
+
+An agent's part, 9 December 2026. Every ask shows its summary first and offers full structured inspection of the held request — decoded URL and query parameters, formatted JSON or command arguments, and visibly escaped control bytes — together with its explicit byte length. Nothing is silently truncated; when a request body exceeds the boundary inspection limit, the ask states the exact total byte length versus the inspected prefix bytes so prefix padding cannot conceal a payload tail (`what-an-ask-shows`, `holds-when-known`, `yours-to-know`).

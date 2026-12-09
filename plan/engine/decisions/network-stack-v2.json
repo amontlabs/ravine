@@ -4,8 +4,6 @@
   "replaces": [
     "network-stack"
   ],
-  "adds": [
-    "nothing-inside-reaches-the-stack"
-  ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "network-stack-v3"
 }

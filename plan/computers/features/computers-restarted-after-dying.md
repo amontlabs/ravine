@@ -26,3 +26,10 @@ An agent's part, 2 December 2026, from `research/2026-12-01-linux-vm-hostile-des
   computer since the stop, or a drop you made meanwhile races it.
 - The stop has to be the guest's or the helper's. If a passed deadline let the engine kill a helper
   that was only slow, that kill would be reported as a computer that stopped by itself.
+
+## Alignment with peer Linux computers (9 December 2026)
+
+An agent's part, 9 December 2026. Under `computers-are-peers` there is no privileged main computer,
+and under `computers-linux-main-on-a-mac` Linux peer computers run on a Mac first. Automatic
+restart applies to any running computer that stops by itself, starting with Linux computers rather
+than waiting on `computers-main-on-a-mac`.

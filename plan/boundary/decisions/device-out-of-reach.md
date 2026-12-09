@@ -44,3 +44,13 @@ The answer holds only with three things built:
 - **Local names.** `nas.home.arpa` can be allowed as a host and given a secret today, though the
   stack refuses the private address it names. Proposed: refuse a name of one label, `home.arpa` and
   `internal`, as `local` is refused. What a host is, is polarzero's choice.
+
+## Named host-service channel for Mac loopback (9 December 2026)
+
+An agent's part, 9 December 2026. Generic network rules never open arbitrary Mac loopback ports,
+keeping `network-modes-v4`'s post-lookup refusal of loopback unconditional for general traffic. A
+named loopback service on your Mac (such as a local model server or host MCP server) is reached
+only through an explicit, opt-in `host-service-channel`, granted one computer and one loopback port
+at a time under `device-not-shared-v2`, with `Host`-header pinning, `Origin` stripping, fail-closed
+operation rules and per-call facts. Generic network rules can still open one named local-network
+address and port by name.

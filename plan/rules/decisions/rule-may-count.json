@@ -1,7 +1,7 @@
 {
   "asks": "May a rule count?",
-  "answer": "Yes. A rule may compare a sum of numbers taken from facts with a limit, each number weighted from a table in the rule's data. A budget is such a rule, on the token counts of model calls and a table of prices.",
+  "answer": "Yes. A rule may compare a sum of numbers taken from facts or extracted reading-map slots — either as a running total or over a monotonic rolling time window — with a limit, each number weighted from a table in the rule's data (weight 1 for plain counts). A budget is such a rule on model-call token counts and a table of prices, and rate or call-count caps use the same single mechanism. Under `no-detour`, a counting rule takes protective actions only (deny, hold, checkpoint, pause, alert), never destructive stop.",
   "needs": [
-    "budget-rule-or-precaution"
+    "budgets-in-dollars-or-a-window"
   ]
 }

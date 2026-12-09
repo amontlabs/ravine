@@ -52,3 +52,14 @@ source of 25 November and Gemini CLI 0.71.1:
 A computer whose Claude traffic passes unread (#393's `claude-key-or-plan`) sends none of this to
 Ravine, so the feature cannot fire there. Claude Code's own report (`program-reports-its-own-spend`)
 carries the status 429 but no reset time.
+
+## Moved into Spend & Budgets with reading-map slots (9 December 2026)
+
+An agent's part, 9 December 2026. Moved from `part: traffic` to `part: extensions` so this ships
+inside the Spend & Budgets extension (`spend-and-budgets-ship-as-an-extension`) instead of putting
+provider header names or status-code logic in core (`grammars-in-core-vocabularies-in-extensions`).
+Every provider header and error field lives strictly in its declarative provider reading map
+(`reading-maps-and-provider-extensions`), filling generic plan-limit, overage and reset-time slots.
+The rule covers both HTTP 429 limit rejections and HTTP 200 replies where a provider transitions
+from included plan allowance into paid overage or credit drawdown. On unread hosts, Ravine cannot
+read those replies, so the rule does not fire and Ravine says so.

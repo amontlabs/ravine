@@ -1,15 +1,11 @@
 {
   "asks": "Can a computer reach your device?",
-  "answer": "A computer cannot reach your device, your local network or your VPN, even when its network is open. A rule you set can open one address and port there, by name. Cloud metadata is never reachable, and no rule opens it.",
-  "sets": [
-    {
-      "in": "boundary/properties",
-      "id": "computer-cannot-reach-your-device",
-      "says": "An open network does not include your device, your local network or your VPN. No rule opens cloud metadata.",
-      "kind": "safety",
-      "check": [
-        "hostile test"
-      ]
-    }
-  ]
+  "answer": "A computer cannot reach your device, your local network or your VPN, even when its network is open. A named loopback service on your Mac (such as a local model server or host MCP server) is reached only through an explicit, opt-in host-service channel (`host-service-channel`), granted one computer and one loopback port at a time. A rule you set can still open one named local-network address and port by name. Cloud metadata is never reachable, and no rule opens it.",
+  "needs": [
+    "device-not-shared-v2"
+  ],
+  "adds": [
+    "computer-cannot-reach-your-device"
+  ],
+  "verdict": "take"
 }

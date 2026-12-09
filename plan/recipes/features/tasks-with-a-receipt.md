@@ -33,3 +33,15 @@ An agent's part, 2 December 2026, from `research/2026-12-02-wave4e-counter-and-r
   check computer is made from the recipe Ravine stores for the repository, a commit that changes the
   recipe is checked only after your yes to the new one, and the receipt names every changed file
   the check's command reads for its configuration (`engine-runs-task-checks`).
+
+## Host-monotonic task time limit (9 December 2026)
+
+An agent's part, 9 December 2026. Stopping a task computer when its time limit expires is a
+destructive action (`kinds-of-action-v2`), which no extension tool may perform
+(`no-tool-grants-or-destroys`). Placing the host-monotonic task time limit directly in
+`tasks-with-a-receipt` keeps that bounded stop inside the task lifecycle: measured on the host's
+monotonic clock outside the guest's reach, persisting remaining time across engine restarts,
+excluding host sleep, taking a checkpoint first, stopping the task computer and marking the
+receipt as ended at its time limit. Interactive session deadlines on long-lived computers stay
+outside core, handled through interval triggers (`checkpoint-trigger-rules` and
+`rule-actions-on-the-computer`) or timer-woken extensions.

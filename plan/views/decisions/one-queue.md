@@ -20,3 +20,9 @@ comes from.
 ## Notes
 
 Marked Notes in the design record.
+
+## Alignment with Overview as first screen (9 December 2026)
+
+An agent's part, 9 December 2026. Updated the proposed answer so it aligns with
+`first-screen-overview-v2`: the single queue across all computers surfaces in Overview's collapsible
+waiting strip and queue view rather than replacing Overview as the first screen.

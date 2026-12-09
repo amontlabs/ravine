@@ -28,3 +28,12 @@ It holds three classifiers that ship with Ravine: the state of a run, its stretc
 A run is stuck when it makes no model call and shows no process activity, while one of its processes
 sleeps or waits for input. The stretches of a run are read from exit codes and from what was read
 and written. That line comes from the plan's notes before 18 November 2026.
+
+## Abnormal exits
+
+An agent's part, 9 December 2026. A run that exits abnormally — with a non-zero exit code, from a
+signal, or while a model request or tool call is still unanswered — should not disappear silently
+when its process dies. It stays visibly flagged in `Now` (`now-place`) and `What needs you`
+(`what-needs-you`) as an abnormal-exit report. Because process exit state comes from inside the
+computer, it is recorded as a report rather than a fact, so a precaution (`precautions-you-set`)
+can trigger on it to alert you or take a checkpoint and pause the computer, never a rule.
