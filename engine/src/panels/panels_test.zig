@@ -37,6 +37,27 @@ const Record = struct {
         try r.text.print(gpa, ",\"id\":{d},\"host\":\"{s}\",\"address\":\"160.79.104.10:443\",\"way\":\"passed\",\"ech\":false,\"bytes_out\":2048,\"bytes_in\":9000}}\n", .{ id, name });
     }
 
+    /// The boundary's line of a request, written when its head is read: `format` names the
+    /// reading map the request's path took, empty for a request no map reads.
+    fn requestLine(r: *Record, computer: []const u8, id: u64, request_n: u64, path: []const u8, format: []const u8, host_name: []const u8) !void {
+        try r.head(computer, "request");
+        try r.text.print(gpa, ",\"method\":\"POST\",\"path\":\"{s}\",\"path_bytes\":{d},\"swaps\":1,\"format\":\"{s}\",\"id\":{d},\"request\":{d},\"host\":\"{s}\"}}\n", .{ path, path.len, format, id, request_n, host_name });
+    }
+
+    /// A connection's line as the record maps the boundary's (`managed_record.boundaryLine`):
+    /// `ended` when both encrypted sides are ended at the boundary, `refused` with no host for a
+    /// datagram the boundary refuses, and `closed` when a connection read ends.
+    fn conn(r: *Record, computer: []const u8, id: u64, name: []const u8, way: []const u8) !void {
+        try r.head(computer, "host_reached");
+        if (std.mem.eql(u8, way, "closed")) {
+            try r.text.print(gpa, ",\"id\":{d},\"host\":\"{s}\",\"requests\":1,\"bytes_out\":2048,\"bytes_in\":9000,\"way\":\"closed\"}}\n", .{ id, name });
+        } else if (std.mem.eql(u8, way, "refused")) {
+            try r.text.print(gpa, ",\"id\":{d},\"host\":\"{s}\",\"address\":\"10.0.0.9:53\",\"way\":\"refused\",\"why\":\"udp-refused\",\"ech\":false,\"denied\":true}}\n", .{ id, name });
+        } else {
+            try r.text.print(gpa, ",\"id\":{d},\"host\":\"{s}\",\"address\":\"160.79.104.10:443\",\"way\":\"{s}\",\"ech\":false}}\n", .{ id, name, way });
+        }
+    }
+
     fn line(r: *Record, text: []const u8) !void {
         try r.text.appendSlice(gpa, text);
         try r.text.append(gpa, '\n');
@@ -150,8 +171,8 @@ test "the Anthropic panel of the research, over the record's lines, by host" {
     );
 }
 
-test "the Anthropic panel as the research writes it reads no row: the record names no format" {
-    // `from.format` names a field no line of the record holds today, so every call fails it.
+test "the Anthropic panel as the research writes it reads no row without the boundary's request lines" {
+    // Only the boundary's `request` line names a call's format: with none, every call fails it.
     var r: Record = .{};
     defer r.deinit();
     try traffic(&r);
@@ -292,6 +313,91 @@ test "lines that are not the record's are skipped and counted, and never stop th
     );
 }
 
+test "the Anthropic panel as the research writes it keeps the calls its reading map read" {
+    var r: Record = .{};
+    defer r.deinit();
+    // The boundary's request lines come before the facts of their calls; one request on the
+    // Anthropic host takes no reading map, and is no model call.
+    try r.requestLine("c1", 1, 1, "/v1/messages", "anthropic-messages", "api.anthropic.com");
+    try r.requestLine("c1", 2, 1, "/v1/messages?beta=true", "anthropic-messages", "api.anthropic.com");
+    try r.requestLine("c1", 1, 2, "/v1/messages", "anthropic-messages", "api.anthropic.com");
+    try r.requestLine("c1", 3, 1, "/v1/responses", "openai-responses", "api.openai.com");
+    try r.requestLine("c1", 4, 1, "/v1/models", "", "api.anthropic.com");
+    try traffic(&r);
+    const got = try show(carbon_panel, r.text.items);
+    defer gpa.free(got);
+    try testing.expectEqualStrings(
+        \\{"id":"anthropic-traffic","title":"Anthropic Calls","where":"traffic","rows":"calls","read":28,"skipped":0,"counted":3,"calls_split":0,"widgets":[{"kind":"summary","items":[{"label":"Calls","value":3},{"label":"Input","value":1800},{"label":"Cache Read","value":800},{"label":"Output","value":410}]},{"kind":"table","columns":[{"id":"model","label":"Model"},{"id":"calls","label":"Calls"},{"id":"cached","label":"Cached"},{"id":"output_tokens","label":"Output"},{"id":"provider_tools","label":"Provider Tools"}],"rows":[["claude-fable-5-2-20261101",2,800,390,1],["claude-sonnet-5-5",1,0,20,0]],"groups":2,"truncated":false}]}
+    , got);
+    // The same calls by format, counted in a table of formats.
+    try expectShows(
+        \\{"id":"f","title":"F","where":"overview","widgets":[{"kind":"table","group_by":"format","columns":[{"id":"f","label":"Format","value":{"op":"key"}},{"id":"n","label":"Calls","value":{"op":"count"}},{"id":"a","label":"Anthropic","value":{"op":"count_where","field":"format","eq":"anthropic-messages"}}]}]}
+    , r.text.items,
+        \\{"id":"f","title":"F","where":"overview","rows":"calls","read":28,"skipped":0,"counted":4,"calls_split":0,"widgets":[{"kind":"table","columns":[{"id":"f","label":"Format"},{"id":"n","label":"Calls"},{"id":"a","label":"Anthropic"}],"rows":[["anthropic-messages",3,3],["openai-responses",1,0]],"groups":2,"truncated":false}]}
+    );
+}
+
+const by_host =
+    \\{"id":"p","title":"T","where":"traffic","from":{"host":"api.anthropic.com"},"widgets":[{"kind":"summary","items":[{"label":"Calls","value":{"op":"count"}}]}]}
+;
+
+test "refused connections never push out a connection still open before its first call" {
+    var r: Record = .{};
+    defer r.deinit();
+    // A connection read to its end opens first, as the boundary writes it.
+    try r.conn("c1", 1, "api.anthropic.com", "ended");
+    // A computer that floods the boundary with refused UDP and ICMP before the call's request.
+    for (0..eval.conns_max) |i| try r.conn("c1", i + 2, "", "refused");
+    try r.fact("c1", 1, 1, "request", "model_asked=claude-fable-5-2");
+    try r.fact("c1", 1, 1, "reply", "tokens.output=5");
+    // The panel is shown while the connection is still open: no `closed` line names its host
+    // again.
+    const got = try show(by_host, r.text.items);
+    defer gpa.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "\"counted\":1,") != null);
+}
+
+test "connections already closed are forgotten before one still open" {
+    var r: Record = .{};
+    defer r.deinit();
+    try r.conn("c1", 1, "api.anthropic.com", "ended");
+    for (0..eval.conns_max) |i| {
+        try r.conn("c1", i + 2, "api.openai.com", "ended");
+        try r.conn("c1", i + 2, "api.openai.com", "closed");
+    }
+    try r.fact("c1", 1, 1, "reply", "tokens.output=5");
+    const got = try show(by_host, r.text.items);
+    defer gpa.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "\"counted\":1,") != null);
+}
+
+test "count_where counts every fact of a call that holds the value, not only its last" {
+    var r: Record = .{};
+    defer r.deinit();
+    // One call declares three tools, two the provider runs, and calls two of them.
+    try r.fact("c1", 1, 1, "request", "tool_declared index=0 runs=provider kind=web_search_20250305 name=web_search");
+    try r.fact("c1", 1, 1, "request", "tool_declared index=1 runs=provider kind=web_fetch_20250910 name=web_fetch");
+    try r.fact("c1", 1, 1, "request", "tool_declared index=2 runs=program kind=custom name=read_file");
+    try r.fact("c1", 1, 1, "reply", "model_answered=claude-fable-5-2");
+    try r.fact("c1", 1, 1, "reply", "tool_call index=0 runs=provider kind=server_tool_use id=srvtoolu_01 name=web_search");
+    try r.fact("c1", 1, 1, "reply", "tool_call index=1 runs=provider kind=server_tool_use id=srvtoolu_02 name=web_fetch");
+    // Another call holds none.
+    try r.fact("c1", 2, 1, "reply", "model_answered=claude-fable-5-2");
+    try r.host("c1", 1, "api.anthropic.com");
+    try r.host("c1", 2, "api.anthropic.com");
+    try expectShows(
+        \\{"id":"p","title":"T","where":"traffic","widgets":[{"kind":"summary","items":[
+        \\ {"label":"Provider tools declared","value":{"op":"count_where","field":"tool_declared.runs","eq":"provider"}},
+        \\ {"label":"Provider calls","value":{"op":"count_where","field":"tool_call.runs","eq":"provider"}},
+        \\ {"label":"Anthropic calls","value":{"op":"count_where","field":"host","eq":"api.anthropic.com"}},
+        \\ {"label":"Model calls","value":{"op":"count_where","field":"kind","eq":"model_call"}}]},
+        \\ {"kind":"table","group_by":"model_answered","columns":[{"id":"m","label":"M","value":{"op":"key"}},
+        \\  {"id":"p","label":"P","value":{"op":"count_where","field":"tool_call.name","eq":"web_fetch"}}]}]}
+    , r.text.items,
+        \\{"id":"p","title":"T","where":"traffic","rows":"calls","read":9,"skipped":0,"counted":2,"calls_split":0,"widgets":[{"kind":"summary","items":[{"label":"Provider tools declared","value":2},{"label":"Provider calls","value":2},{"label":"Anthropic calls","value":2},{"label":"Model calls","value":2}]},{"kind":"table","columns":[{"id":"m","label":"M"},{"id":"p","label":"P"}],"rows":[["claude-fable-5-2",1]],"groups":1,"truncated":false}]}
+    );
+}
+
 test "more calls open at once than are kept: the oldest is folded, and its late lines counted" {
     var r: Record = .{};
     defer r.deinit();
@@ -323,6 +429,16 @@ test "every spec that breaks a rule or a limit is refused with the rule's name" 
         .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"a..b\":1}," ++ w ++ "}", error.BadPath },
         .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"a.b.c.d.e\":1}," ++ w ++ "}", error.BadPath },
         .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"a\":[1]}," ++ w ++ "}", error.BadValue },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":7}," ++ w ++ "}", error.BadFormat },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":null}," ++ w ++ "}", error.BadFormat },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":true}," ++ w ++ "}", error.BadFormat },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":[\"gemini\"]}," ++ w ++ "}", error.BadFormat },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":\"\"}," ++ w ++ "}", error.BadFormat },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":\"Anthropic-Messages\"}," ++ w ++ "}", error.BadFormat },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":\"openai--chat\"}," ++ w ++ "}", error.BadFormat },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":\"-gemini\"}," ++ w ++ "}", error.BadFormat },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":\"gemini \"}," ++ w ++ "}", error.BadFormat },
+        .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"format\":\"anthropic_messages\"}," ++ w ++ "}", error.BadFormat },
         .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"from\":{\"a\":1,\"b\":1,\"c\":1,\"d\":1,\"e\":1,\"f\":1,\"g\":1,\"h\":1,\"i\":1}," ++ w ++ "}", error.TooManyFilters },
         .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[]}", error.BadWidgetCount },
         .{ "{\"id\":\"p\",\"title\":\"T\",\"where\":\"traffic\",\"widgets\":[{\"kind\":\"chart\"}]}", error.BadKind },
