@@ -2783,7 +2783,7 @@ function heldHTML({ cid, l }) {
 }
 function renderAsks() {
   const scope = S.view === 'computer' ? [S.cid] : S.W.order;
-  const held = scope.flatMap(cid => (comp(cid)?.ask.lines || []).filter(l => l.status !== 'done').map(l => ({ cid, l })));
+  const held = scope.flatMap(cid => (comp(cid)?.ask.lines || []).map(l => ({ cid, l })));
   const links = S.view === 'computer' ? S.W.links.filter(L => L.cid === S.cid) : S.W.links;
   const all = [...held.map(h => ({ held: h })), ...links];
   const el = $('#asks');

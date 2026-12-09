@@ -1235,11 +1235,16 @@ test "a helper the monitor reaches again is said to listen again, of its generat
     };
     try waitSeen(b.sink, &b.seen, Listening.once);
     try testing.expectEqual(@as(usize, 1), Listening.count(&b.seen));
+    // The driver says so once it connected; the fake serves the connection once it took it in,
+    // which it shows by being asked again of what it holds.
+    var waited: u32 = 0;
+    while (f.asked(.ask_again) < 1 and waited < 5_000) : (waited += 5) sys.sleepMs(5);
+    try testing.expectEqual(@as(usize, 1), f.asked(.ask_again));
     // The helper runs on and drops the monitor's connection: the monitor comes back, and the
     // engine is told the helper listens again, so the answers it never confirmed go again.
     f.hangUp();
     try waitSeen(b.sink, &b.seen, Listening.twice);
-    var waited: u32 = 0;
+    waited = 0;
     while (f.asked(.ask_again) < 2 and waited < 5_000) : (waited += 5) sys.sleepMs(5);
     try testing.expectEqual(@as(usize, 2), f.asked(.ask_again));
     try testing.expect(b.seen.exitOf(4) == null);

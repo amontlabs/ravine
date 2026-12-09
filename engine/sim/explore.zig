@@ -1278,7 +1278,7 @@ const Moves = struct {
                     .held, .not_answered => for (std.enums.values(api.AskAction)) |action| {
                         try m.call(.host, .{ .network_answer_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line, .action = action, .revision = revision } });
                     },
-                    .answered, .done => try m.call(.host, .{ .network_answer_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line, .action = .deny, .revision = revision } }),
+                    .answered => try m.call(.host, .{ .network_answer_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line, .action = .deny, .revision = revision } }),
                 }
                 if (revision > 0) {
                     try m.call(.host, .{ .network_answer_ask = .{ .computer = l.computer, .fingerprint = l.fingerprint, .line = l.line, .action = .allow_once, .revision = revision - 1 } });

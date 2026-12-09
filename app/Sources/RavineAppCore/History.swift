@@ -343,7 +343,7 @@ public enum HistoryBuilder {
                 case .answered:
                     guard let answer = row.answer else { return nil }
                     return make(.boundary, row.computer, "\(answer.title) for \(row.host) on \(name(row.computer))")
-                case .held, .notAnswered, .done:
+                case .held, .notAnswered:
                     return nil
                 }
             case .sessionRegistered, .sessionEvicted, .callRefused, .secretHost, .linkRequested, .portState,

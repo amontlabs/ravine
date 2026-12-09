@@ -475,7 +475,7 @@ fn endRun(ctx: *Ctx, computer: ids.ComputerId) Error!void {
                 line.status = .not_answered;
                 try emitCopies(ctx, at);
             },
-            .not_answered, .answered, .done => {},
+            .not_answered, .answered => {},
         }
     }
     // A close waiting to be asked again whose helper the run took with it ends now; one the end
@@ -1116,7 +1116,7 @@ fn dismissAsk(ctx: *Ctx, a: *const api.AskDismiss) Error!api.Reply {
     // answered one's yes may be kept at the helper, which the same request sent again would
     // pass on without asking.
     switch (line.status) {
-        .not_answered, .done => {},
+        .not_answered => {},
         .answered, .held => return refuse(.operation_under_way),
     }
     try closeLine(ctx, at);
@@ -1140,7 +1140,7 @@ fn oldestNotAnswered(state: *const State, computer: ids.ComputerId) ?usize {
         if (l.computer != computer) continue;
         switch (l.status) {
             .not_answered => {},
-            .held, .answered, .done => continue,
+            .held, .answered => continue,
         }
         if (oldest) |o| {
             if (t.last_ns >= state.ask_times.items[o].last_ns) continue;
@@ -1219,7 +1219,7 @@ fn withdrawAdd(ctx: *Ctx, computer: ids.ComputerId, id: *const api.RuleId) Error
         if (line.computer != computer or !askRuleId(line.line).eql(id)) continue;
         switch (line.status) {
             .answered => {},
-            .held, .not_answered, .done => return null,
+            .held, .not_answered => return null,
         }
         // Only an Allow & add waits on its rule; any other answer stands.
         const added = if (line.answer) |answer| switch (answer) {
@@ -1250,7 +1250,7 @@ fn heldSeen(ctx: *Ctx, index: usize, h: *const input.Held) Error!void {
         const t = &state.ask_times.items[at];
         const stale = switch (line.status) {
             .not_answered => checked.subClamped(state.awake_ns, t.last_ns) >= limits.ask_rejoin_ns,
-            .held, .answered, .done => false,
+            .held, .answered => false,
         };
         if (!stale) {
             t.last_ns = state.awake_ns;
@@ -1261,14 +1261,14 @@ fn heldSeen(ctx: *Ctx, index: usize, h: *const input.Held) Error!void {
                     line.status = .held;
                     return emitCopies(ctx, at);
                 },
-                .held, .answered, .done => {},
+                .held, .answered => {},
             }
             if (more) try emitCopies(ctx, at) else ctx.out.changed = true;
             switch (line.status) {
                 // Your answer is on its way, or its yes was never confirmed spent: it is sent
                 // again, and the helper says which.
                 .answered => if (line.answer) |action| try resendAnswer(ctx, at, action),
-                .held, .not_answered, .done => {},
+                .held, .not_answered => {},
             }
             return;
         }
@@ -1342,7 +1342,7 @@ fn holdEnded(ctx: *Ctx, at: usize, e: *const input.HoldEnded) Error!void {
             line.status = .not_answered;
             try emitCopies(ctx, at);
         },
-        .not_answered, .answered, .done => {},
+        .not_answered, .answered => {},
     }
 }
 
@@ -1381,7 +1381,7 @@ fn answerAsk(ctx: *Ctx, a: *const api.AskAnswer) Error!api.Reply {
     if (!state.ask_times.items[at].shown) return refuse(.expired);
     switch (state.ask_lines.items[at].status) {
         .held, .not_answered => {},
-        .answered, .done => return refuse(.operation_under_way),
+        .answered => return refuse(.operation_under_way),
     }
     var adds: ?api.RuleAction = switch (a.action) {
         .allow_and_add => .allow,
@@ -2018,7 +2018,7 @@ fn retried(state: *const State, op: *const Operation, outcome: moves.Outcome) bo
             if (line.line != w.line or line.answer != w.action) return false;
             switch (line.status) {
                 .answered => {},
-                .held, .not_answered, .done => return false,
+                .held, .not_answered => return false,
             }
         },
         .detach_secret => |w| if (!mayRun(state, w.change.computer)) return false,
@@ -2333,7 +2333,7 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                 const line = &state.ask_lines.items[at];
                 if (line.line == w.line) if (line.answer) |now| if (now != w.action) switch (line.status) {
                     .answered => return answerAgain(state, at, now),
-                    .held, .not_answered, .done => {},
+                    .held, .not_answered => {},
                 };
             },
             .failed => if (askLineIndex(state, w.computer, &w.fingerprint)) |at| {
@@ -2344,7 +2344,7 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                         line.answer = null;
                         try emitLine(ctx, at);
                     },
-                    .held, .not_answered, .done => {},
+                    .held, .not_answered => {},
                 };
             },
         },
@@ -2616,7 +2616,7 @@ fn helperListening(ctx: *Ctx, l: *const input.HelperListening) Error!void {
         if (line.computer != l.computer) continue;
         switch (line.status) {
             .answered => if (line.answer) |action| try resendAnswer(ctx, at, action),
-            .held, .not_answered, .done => {},
+            .held, .not_answered => {},
         }
     }
 }

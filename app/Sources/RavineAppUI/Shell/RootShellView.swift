@@ -1059,7 +1059,7 @@ private struct ShellWaitingAsksStrip: View {
     private var visibleItems: [WaitingItem] {
         guard let p = store.projection, !p.computers.isEmpty else { return [] }
         let scoped = { (computer: UInt64) in store.activeComputerId.map { $0 == computer } ?? true }
-        let held = p.askLines.filter { scoped($0.computer) && $0.status != .done }
+        let held = p.askLines.filter { scoped($0.computer) }
         return held.map(WaitingItem.held) + p.links.filter { scoped($0.computer) }.map(WaitingItem.link)
     }
 
@@ -1123,7 +1123,7 @@ private struct HeldRequestRow: View {
 
     private var status: String {
         switch row.status {
-        case .held, .done: DesignCopy.Asks.held
+        case .held: DesignCopy.Asks.held
         case .notAnswered: DesignCopy.Asks.notAnswered
         case .answered: DesignCopy.Asks.answered
         }

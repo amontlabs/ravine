@@ -2136,7 +2136,7 @@ fn askLinesFollowTheHelper(t: *const Transition, its_case: *bool) ?[]const u8 {
                                 } };
                             }
                         },
-                        .held, .not_answered, .done => {},
+                        .held, .not_answered => {},
                     },
                     .none, .stale => {},
                 }
@@ -2560,7 +2560,7 @@ fn answerResent(before: *const Before, w: *const @FieldType(core.Work, "answer_a
     if (line.line != w.line or line.answer != w.action) return false;
     return switch (line.status) {
         .answered => true,
-        .held, .not_answered, .done => false,
+        .held, .not_answered => false,
     };
 }
 
@@ -2573,7 +2573,7 @@ fn resentOnListening(before: *const Before, computer: ids.ComputerId, out: *[lim
         if (line.computer != computer) continue;
         switch (line.status) {
             .answered => {},
-            .held, .not_answered, .done => continue,
+            .held, .not_answered => continue,
         }
         const action = line.answer orelse continue;
         if (n == out.len or before.operations.len + n >= limits.operations) break;
@@ -2601,7 +2601,7 @@ fn answerChangedSince(before: *const Before, op: *const Operation, w: *const @Fi
         if (line.computer != w.computer or !std.mem.eql(u8, &line.fingerprint, &w.fingerprint) or line.line != w.line) continue;
         switch (line.status) {
             .answered => {},
-            .held, .not_answered, .done => return null,
+            .held, .not_answered => return null,
         }
         const now = line.answer orelse return null;
         if (now == w.action) return null;
@@ -2623,7 +2623,7 @@ fn withdrawnAdd(before: *const Before, c: *Change, computer: ids.ComputerId, id:
         if (line.computer != computer or !askRuleId(line.line).eql(id)) continue;
         switch (line.status) {
             .answered => {},
-            .held, .not_answered, .done => return,
+            .held, .not_answered => return,
         }
         const answer = line.answer orelse return;
         switch (answer) {
@@ -2845,7 +2845,7 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
             if (beingMadeOrDropped(before, a.computer)) return true;
             const line = answeredLine(before, a) orelse return false;
             switch (line.status) {
-                .answered, .done => return true,
+                .answered => return true,
                 .held, .not_answered => {},
             }
             const rule = switch (answerRule(before, a, line)) {
@@ -2864,7 +2864,7 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
             // a yes kept at the helper, which would let the same request through unasked.
             return switch (line.status) {
                 .held, .answered => true,
-                .not_answered, .done => false,
+                .not_answered => false,
             };
         },
     }
@@ -3024,7 +3024,7 @@ pub fn reasonHolds(before: *const Before, call: *const input.Call, code: api.Err
                 const line = answeredLine(before, a) orelse return false;
                 return switch (line.status) {
                     .held, .not_answered => answerRule(before, a, line) == .conflicts,
-                    .answered, .done => false,
+                    .answered => false,
                 };
             },
             .network_dismiss_ask => return false,
@@ -3486,7 +3486,7 @@ const AskModel = struct {
             if (l.computer != computer) continue;
             switch (l.status) {
                 .not_answered => {},
-                .held, .answered, .done => continue,
+                .held, .answered => continue,
             }
             if (oldest) |o| if (t.last_ns >= m.times.items[o].last_ns) continue;
             oldest = i;
@@ -3504,7 +3504,7 @@ fn joinsLine(before: *const Before, h: *const input.Held) Joins {
         if (l.computer != h.computer or !std.mem.eql(u8, &l.fingerprint, &h.fingerprint)) continue;
         return switch (l.status) {
             .not_answered => if (before.awake_ns -| t.last_ns >= limits.ask_rejoin_ns) .stale else .joins,
-            .held, .answered, .done => .joins,
+            .held, .answered => .joins,
         };
     }
     return .none;
@@ -3539,7 +3539,7 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
                 l.status = .not_answered;
                 m.told_same(at, true);
             },
-            .not_answered, .answered, .done => {},
+            .not_answered, .answered => {},
         }
     };
     const now = t.before.awake_ns;
@@ -3559,7 +3559,7 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
                             m.told_same(at, false);
                             return m;
                         },
-                        .held, .answered, .done => {},
+                        .held, .answered => {},
                     }
                     // More copies are told on the revision the ask has.
                     if (more and m.times.items[at].shown) m.tell(.{ .ask_line = l.* }, false);
@@ -3605,7 +3605,7 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
                     l.answer = null;
                     m.told_line(at, false);
                 },
-                .held, .not_answered, .done => {},
+                .held, .not_answered => {},
             };
         },
         .closed, .dismissed => |r| if (m.index(id, &r.fingerprint)) |at| if (m.lines.items[at].line == r.line) m.close(at),
@@ -3615,7 +3615,7 @@ fn askModel(t: *const Transition, c: *const Change) AskModel {
                     m.lines.items[at].status = .not_answered;
                     m.told_same(at, false);
                 },
-                .not_answered, .answered, .done => {},
+                .not_answered, .answered => {},
             },
             .rule, .you, .other_copy => {},
         },

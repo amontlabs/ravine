@@ -808,7 +808,7 @@ fn checkOperations(state: *const State) InvariantError!void {
             .answer_ask => |*w| if (askLine(state, w.computer, &w.fingerprint)) |line| {
                 if (line.line == w.line) switch (line.status) {
                     .answered => {},
-                    .held, .not_answered, .done => return error.OperationCannotFinish,
+                    .held, .not_answered => return error.OperationCannotFinish,
                 };
             },
             .setup, .control, .set_mode, .delete_secret, .create_checkpoint => {},

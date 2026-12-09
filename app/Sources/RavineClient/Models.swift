@@ -322,13 +322,12 @@ public enum AskAction: String, Codable, Sendable, CaseIterable {
 
 /// Where a line of an ask is. `held`: a request waits for your answer. `notAnswered`: it ended
 /// unanswered; the line stays open, so the same request sent again passes once you allow it.
-/// `answered`: your answer is on its way, or waits for a copy of the request. `done`: its yes was
-/// spent, or it was refused.
+/// `answered`: your answer is on its way, or waits for a copy of the request. A line whose yes was
+/// spent, or that was refused, closes.
 public enum AskLineStatus: String, Codable, Sendable, CaseIterable {
     case held
     case notAnswered = "not_answered"
     case answered
-    case done
 }
 
 /// One line of a computer's open ask: one request or connection held, by its fingerprint. A
@@ -356,7 +355,7 @@ public struct AskLineRow: Hashable, Sendable, Decodable {
     public var awaitsAnswer: Bool {
         switch status {
         case .held, .notAnswered: true
-        case .answered, .done: false
+        case .answered: false
         }
     }
 
@@ -364,7 +363,7 @@ public struct AskLineRow: Hashable, Sendable, Decodable {
     /// answered, whose yes the helper may keep for the same request sent again.
     public var mayBeSetAside: Bool {
         switch status {
-        case .notAnswered, .done: true
+        case .notAnswered: true
         case .held, .answered: false
         }
     }

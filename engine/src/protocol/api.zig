@@ -485,8 +485,8 @@ pub const AskAction = enum(u8) { allow_once = 1, allow_and_add = 2, deny = 3, al
 /// Where a line of an ask is. `held`: a request waits for your answer. `not_answered`: it ended
 /// unanswered, at Ravine's limit or because its program left; the line stays open so the same
 /// request sent again passes once you allow it. `answered`: your answer is on its way to the
-/// helper, or waits for a copy of the request. `done`: the yes was spent or the line refused.
-pub const AskLineStatus = enum(u8) { held = 1, not_answered = 2, answered = 3, done = 4 };
+/// helper, or waits for a copy of the request. A line whose yes was spent or refused closes.
+pub const AskLineStatus = enum(u8) { held = 1, not_answered = 2, answered = 3 };
 
 /// One line of a computer's open ask: one request or connection held, by its fingerprint.
 pub const AskLineRow = struct {
