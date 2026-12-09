@@ -8,9 +8,9 @@ Nothing in a map runs: it names keys, registers and facts.
 The four maps of the formats Ravine reads today ship in the extensions of their providers, beside
 each `manifest.json`: `extensions/anthropic/messages.rvn`, `extensions/openai/responses.rvn`,
 `extensions/openai/chat.rvn` and `extensions/google/gemini.rvn`. The build embeds those files and
-nothing else (`providers.zig`). Until they replace the hand-written decoders in
-`engine/src/helper/decoders/`, `parity_test.zig` reads every sample, test case and fuzz seed of
-those decoders with both and checks that the facts are the same, byte for byte.
+nothing else (`providers.zig`). They are the only decoders of model calls: the boundary reads every
+call with the map of its format (`../decoders.zig`). `parity_test.zig` holds every sample, test
+case and fuzz seed to what the hand-written decoders the maps replaced read of it, byte for byte.
 
 ## A map, line by line
 
@@ -76,7 +76,9 @@ The kinds of register:
 | `bits` | 64 bits, one for each call under way. |
 
 A `slot` is how a map reads a field that decides what a request may do, such as the `type` of a
-tool. `{"type":"custom","type":"web_search_20250305"}` makes the slot `unclear`, and a slot in any
+tool, or whether a block of a reply is a call, such as the `type` of Anthropic's content block or of
+an item of OpenAI's Responses: a reply's block whose type is unclear is told as a call of a kind no
+one knows rather than hidden. `{"type":"custom","type":"web_search_20250305"}` makes the slot `unclear`, and a slot in any
 state but `one` matches no string, in a condition or in a table, so only the `else` arm of a table
 holds for it, which must say `unknown`. Three rules keep a map from letting a duplicate key, a
 number in place of a string or a cut text pass as a known kind:

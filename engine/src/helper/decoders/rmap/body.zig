@@ -1,7 +1,8 @@
-//! Reads the body of one side of a call with a reading map, as `decoders.Body` reads it with a
-//! hand-written decoder: the same framings, the same `[DONE]` held back, the same documents
-//! counted and refused, and the same verdict on a request. Only the reader under it differs: the
-//! evaluator of a compiled map (`vm.zig`).
+//! Reads the body of one side of a call with a reading map: `decoders.Body` reads every model call
+//! with one, the shipped map of its format. It frames the body (one JSON document, server-sent
+//! events, WebSocket messages), holds back the `[DONE]` that ends OpenAI's streams, counts the
+//! documents read and refused, and gives the verdict on a request; the evaluator of the compiled
+//! map (`vm.zig`) reads each document.
 //!
 //! A map may also read a body that is no JSON, through one of the wire readers: Git's pkt-lines
 //! (`../git_pktline.zig`), a form (`../form_urlencoded.zig`) or a JSON Web Token
@@ -46,13 +47,8 @@ pub const Framing = enum {
     }
 };
 
-/// Why a request could not be read: the decoders' reasons, and the wire readers'.
-pub const Unreadable = decoders.Unreadable || error{
-    /// The body broke its wire reader's grammar.
-    Malformed,
-    /// A part of the body was longer than its wire reader takes.
-    TooLong,
-};
+/// Why a request could not be read: JSON's reasons, and the wire readers'.
+pub const Unreadable = decoders.Unreadable;
 pub const RequestRead = decoders.RequestRead;
 pub const ReplyRead = decoders.ReplyRead;
 

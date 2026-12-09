@@ -1,11 +1,16 @@
-//! The acid test of the reading maps: every sample of the four decoders, every case of
-//! `decoders_test.zig` and every seed of `fuzz_test.zig`, read by the hand-written decoders and by
-//! the four shipped maps in lockstep (`lockstep.zig`), whole, in pieces of 1, 3 and 7 bytes and in
-//! random pieces, and found the same byte for byte: every fact in order, every piece of every
-//! call's input, every end of a call, every line of the program's account, what was read of a
-//! reply and the verdict on a request. Then the same inputs, mutated at random, in every format,
-//! side and framing. A planted test shows the comparison catches one fact that differs
-//! (`check-must-catch-a-fault`).
+//! The acid test of the reading maps, the only decoders of model calls. Every sample of the four
+//! formats, every case of `decoders_test.zig` and every seed of `fuzz_test.zig` is read with the
+//! four shipped maps and found the same, byte for byte, as the hand-written decoders the maps
+//! replaced read it: each reading's digest (`lockstep.digest`) was taken from those decoders, in
+//! lockstep with the maps, the day they were removed, and is kept in `parity_digests_test.zig`.
+//! Each reading is the same whole, in pieces of 1, 3 and 7 bytes and in random pieces. Then the
+//! same inputs, mutated at random, in every format, side and framing, and every text and slot at
+//! its capacity. Planted tests show a difference of one fact is caught, and so is a map changed by
+//! one byte of a capacity (`check-must-catch-a-fault`).
+//!
+//! A map changed on purpose reads some cases differently: the test names each digest that
+//! changed and prints the list as it now reads, to put in `parity_digests_test.zig` once each
+//! change is the one meant.
 
 const std = @import("std");
 const decoders = @import("../decoders.zig");
@@ -16,11 +21,12 @@ const compiler = @import("compiler.zig");
 const program = @import("program.zig");
 const vm = @import("vm.zig");
 const body = @import("body.zig");
+const frozen = @import("parity_digests_test.zig");
 
-const anthropic = decoders.anthropic;
-const responses = decoders.responses;
-const chat = decoders.chat;
-const gemini = decoders.gemini;
+const anthropic = decoders.samples.anthropic;
+const responses = decoders.samples.responses;
+const chat = decoders.samples.chat;
+const gemini = decoders.samples.gemini;
 const Format = decoders.Format;
 const Side = decoders.Side;
 const Framing = decoders.Framing;
@@ -31,7 +37,7 @@ const formats = [_]Format{ .anthropic_messages, .openai_responses, .openai_chat,
 const sides = [_]Side{ .request, .reply };
 const framings = [_]Framing{ .json, .events, .messages };
 
-fn loadSet() !*providers.Set {
+pub fn loadSet() !*providers.Set {
     const set = try gpa.create(providers.Set);
     errdefer gpa.destroy(set);
     var which: usize = 0;
@@ -41,7 +47,7 @@ fn loadSet() !*providers.Set {
 }
 
 /// One reading the decoders' tests make.
-const Case = struct {
+pub const Case = struct {
     format: Format,
     side: Side,
     framing: Framing,
@@ -226,19 +232,37 @@ const messages = [_]struct { Format, []const []const u8, ?[]const u8 }{
     .{ .anthropic_messages, &.{ "{\"tools\":[{\"name\":\"left", "{\"tools\":[\"x\"]}" }, null },
 };
 
-const paths = [_][]const u8{
-    "/v1/messages",                                     "/v1/responses",                                     "/backend-api/codex/responses",
-    "/v1/chat/completions",                             "/v1beta/models/gemini-3-pro:streamGenerateContent", "/v1beta/models/gemini-3-pro:generateContent",
-    "/v1/messages/count_tokens",                        "/v1//messages",                                     "/v1/models",
-    "/api/anthropic/v1/messages",                       "/v1/messages/batches",                              "/v1/messages/batches/msgbatch_1/results",
-    "/v1beta/models/gemini-3-pro:batchGenerateContent", "/v1beta/cachedContents",                            "/v1/assistants",
-    "/v1/threads/thread_1/runs",                        "/v1/responses/resp_1/cancel",                       "/v1/completions",
-    "/v1/messages/",                                    "",                                                  "/models/:generateContent",
-    "/v1/models/a:b/models/c:generateContent",          ":generateContent",                                  "/x/models/m:streamGenerateContent",
+/// Paths, and the format and the model each picks: a path that only holds a format's ending, or
+/// ends with something else, is read by no map.
+const paths = [_]struct { []const u8, ?[]const u8, ?[]const u8 }{
+    .{ "/v1/messages", "anthropic-messages", null },
+    .{ "/v1/responses", "openai-responses", null },
+    .{ "/backend-api/codex/responses", "openai-responses", null },
+    .{ "/v1/chat/completions", "openai-chat", null },
+    .{ "/v1beta/models/gemini-3-pro:streamGenerateContent", "gemini", "gemini-3-pro" },
+    .{ "/v1beta/models/gemini-3-pro:generateContent", "gemini", "gemini-3-pro" },
+    .{ "/v1/messages/count_tokens", null, null },
+    .{ "/v1//messages", null, null },
+    .{ "/v1/models", null, null },
+    .{ "/api/anthropic/v1/messages", "anthropic-messages", null },
+    .{ "/v1/messages/batches", null, null },
+    .{ "/v1/messages/batches/msgbatch_1/results", null, null },
+    .{ "/v1beta/models/gemini-3-pro:batchGenerateContent", null, null },
+    .{ "/v1beta/cachedContents", null, null },
+    .{ "/v1/assistants", null, null },
+    .{ "/v1/threads/thread_1/runs", null, null },
+    .{ "/v1/responses/resp_1/cancel", null, null },
+    .{ "/v1/completions", null, null },
+    .{ "/v1/messages/", null, null },
+    .{ "", null, null },
+    .{ "/models/:generateContent", "gemini", null },
+    .{ "/v1/models/a:b/models/c:generateContent", "gemini", "c" },
+    .{ ":generateContent", "gemini", null },
+    .{ "/x/models/m:streamGenerateContent", "gemini", "m" },
 };
 
 /// Every case of the decoders' own tests, in their own format, side and framing.
-fn decoderCases(a: std.mem.Allocator, list: *std.ArrayList(Case)) !void {
+pub fn decoderCases(a: std.mem.Allocator, list: *std.ArrayList(Case)) !void {
     const samples = [_]struct { Format, []const u8, []const u8, []const []const u8, bool }{
         .{ .anthropic_messages, anthropic.sample_request, anthropic.sample_reply, &anthropic.sample_stream, false },
         .{ .openai_responses, responses.sample_request, responses.sample_reply, &responses.sample_stream, false },
@@ -315,7 +339,7 @@ fn decoderCases(a: std.mem.Allocator, list: *std.ArrayList(Case)) !void {
 }
 
 /// The bodies of every case and every fuzz seed, to be read in every format, side and framing.
-fn bodies(a: std.mem.Allocator, cases: []const Case, list: *std.ArrayList([]const u8)) !void {
+pub fn bodies(a: std.mem.Allocator, cases: []const Case, list: *std.ArrayList([]const u8)) !void {
     for (cases) |c| switch (c.input) {
         .body => |b| try list.append(a, b),
         .messages => |m| for (m.docs) |d| try list.append(a, d),
@@ -323,87 +347,9 @@ fn bodies(a: std.mem.Allocator, cases: []const Case, list: *std.ArrayList([]cons
     for (fuzz.format_seeds) |s| try list.append(a, s);
 }
 
-const Tally = struct {
-    runs: usize = 0,
-    same: usize = 0,
-};
-
-/// Reads one case in lockstep. On a difference, `why` holds the case and the two logs.
-fn check(set: *const providers.Set, c: Case, cuts: lockstep.Cuts, tally: *Tally, why: *std.ArrayList(u8)) !void {
-    tally.runs += 1;
-    lockstep.run(gpa, set, c.format, c.side, c.framing, c.input, cuts, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        error.LogDiffers, error.ReplyDiffers, error.RequestDiffers, error.MapRefused => {
-            var x: std.ArrayList(u8) = .empty;
-            defer x.deinit(gpa);
-            var y: std.ArrayList(u8) = .empty;
-            defer y.deinit(gpa);
-            lockstep.explain(gpa, set, c.format, c.side, c.framing, c.input, cuts, &x, &y) catch |e| switch (e) {
-                error.OutOfMemory, error.MapRefused => {},
-            };
-            const shown = switch (c.input) {
-                .body => |b| b[0..@min(b.len, 300)],
-                .messages => |m| if (m.docs.len > 0) m.docs[0][0..@min(m.docs[0].len, 300)] else "",
-            };
-            try why.print(gpa, "{t}: {t} {t} {t} cuts {any}\ninput: {s}\ndecoder:\n{s}\nmap:\n{s}\n", .{ err, c.format, c.side, c.framing, cuts, shown, x.items, y.items });
-            return err;
-        },
-    };
-    tally.same += 1;
-}
-
-test "every case of the decoders' tests reads the same with the maps, byte for byte, in any pieces" {
-    const set = try loadSet();
-    defer gpa.destroy(set);
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var cases: std.ArrayList(Case) = .empty;
-    try decoderCases(a, &cases);
-    var tally: Tally = .{};
-    var why: std.ArrayList(u8) = .empty;
-    defer why.deinit(gpa);
-    errdefer std.debug.print("{s}", .{why.items});
-    for (cases.items, 0..) |c, i| {
-        for (lockstep.allCuts(i + 1)) |cuts| try check(set, c, cuts, &tally, &why);
-    }
-    try testing.expectEqual(tally.runs, tally.same);
-    std.debug.print("rmap parity: decoders' cases {d}/{d} readings the same byte for byte ({d} cases x 5 cuts)\n", .{ tally.same, tally.runs, cases.items.len });
-}
-
-test "every body of the tests and every fuzz seed reads the same in every format, side and framing" {
-    const set = try loadSet();
-    defer gpa.destroy(set);
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var cases: std.ArrayList(Case) = .empty;
-    try decoderCases(a, &cases);
-    var list: std.ArrayList([]const u8) = .empty;
-    try bodies(a, cases.items, &list);
-    var tally: Tally = .{};
-    var why: std.ArrayList(u8) = .empty;
-    defer why.deinit(gpa);
-    errdefer std.debug.print("{s}", .{why.items});
-    for (list.items, 0..) |b, i| {
-        const one = [_][]const u8{b};
-        for (formats) |f| for (sides) |s| for (framings) |fr| {
-            const input: lockstep.Input = switch (fr) {
-                .json, .events => .{ .body = b },
-                .messages => .{ .messages = .{ .docs = &one } },
-            };
-            const c: Case = .{ .format = f, .side = s, .framing = fr, .input = input };
-            try check(set, c, .whole, &tally, &why);
-            try check(set, c, .{ .random = i *% 31 + 7 }, &tally, &why);
-        };
-    }
-    try testing.expectEqual(tally.runs, tally.same);
-    std.debug.print("rmap parity: bodies across formats {d}/{d} readings the same ({d} bodies)\n", .{ tally.same, tally.runs, list.items.len });
-}
-
 /// Breaks a body at random: a byte changed, dropped or doubled, a piece moved, or a piece of JSON
 /// that the formats read put in.
-fn mutate(r: std.Random, from: []const u8, buf: []u8) []const u8 {
+pub fn mutate(r: std.Random, from: []const u8, buf: []u8) []const u8 {
     const words = [_][]const u8{
         "{",            "}",           "[",          "]",               ",",             ":",                               "\"",                                     "\\u0000",            "\\ud800",           "null",           "true",                    "1e999",                      "18446744073709551616", "-1",
         "\"type\":",    "\"tools\":[", "\"index\":", "\"model\":\"m\"", "\"content\":[", "\"tool_calls\":[{",               "\"parts\":[{",                           "\"functionCall\":{", "\"name\":\"n\"",    "\"input\":{",    "\"arguments\":\"",        "\"response\":{",             "\"message\":{",        "\"item\":{",
@@ -445,106 +391,9 @@ fn mutate(r: std.Random, from: []const u8, buf: []u8) []const u8 {
     return buf[0..n];
 }
 
-test "bodies broken at random read the same with the maps in every format, side and framing" {
-    const set = try loadSet();
-    defer gpa.destroy(set);
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var cases: std.ArrayList(Case) = .empty;
-    try decoderCases(a, &cases);
-    var list: std.ArrayList([]const u8) = .empty;
-    try bodies(a, cases.items, &list);
-    var prng = std.Random.DefaultPrng.init(20261208);
-    const r = prng.random();
-    var buf: [8192]u8 = undefined;
-    var tally: Tally = .{};
-    var why: std.ArrayList(u8) = .empty;
-    defer why.deinit(gpa);
-    errdefer std.debug.print("{s}", .{why.items});
-    for (0..6000) |i| {
-        const from = list.items[r.uintLessThan(usize, list.items.len)];
-        const b = mutate(r, from, &buf);
-        const fr = framings[r.uintLessThan(usize, framings.len)];
-        const two = [_][]const u8{ b, b };
-        const input: lockstep.Input = switch (fr) {
-            .json, .events => .{ .body = b },
-            .messages => .{ .messages = .{ .docs = &two } },
-        };
-        const c: Case = .{ .format = formats[r.uintLessThan(usize, 4)], .side = sides[r.uintLessThan(usize, 2)], .framing = fr, .input = input };
-        try check(set, c, if (i % 2 == 0) .whole else .{ .random = i }, &tally, &why);
-    }
-    try testing.expectEqual(tally.runs, tally.same);
-    std.debug.print("rmap parity: mutated bodies {d}/{d} readings the same\n", .{ tally.same, tally.runs });
-}
-
-test "a path picks the same format, and the same model, through the maps" {
-    const set = try loadSet();
-    defer gpa.destroy(set);
-    for (paths) |path| {
-        const want = decoders.route(path);
-        const got = set.route(path);
-        if (want) |w| {
-            const g = got orelse return error.TestUnexpectedResult;
-            try testing.expectEqualStrings(w.format.name(), g.program.formatName());
-            if (w.model) |m| {
-                try testing.expectEqualStrings(m, g.model orelse return error.TestUnexpectedResult);
-            } else try testing.expect(g.model == null);
-        } else try testing.expect(got == null);
-    }
-}
-
-test "planted: the lockstep comparison catches one fact the map drops" {
-    const set = try loadSet();
-    defer gpa.destroy(set);
-    // The same reading with no fault is the same, so the fault alone is what is caught.
-    try lockstep.run(gpa, set, .anthropic_messages, .reply, .json, .{ .body = anthropic.sample_reply }, .whole, .{});
-    for (0..5) |n| {
-        try testing.expectError(error.LogDiffers, lockstep.run(gpa, set, .anthropic_messages, .reply, .json, .{ .body = anthropic.sample_reply }, .whole, .{ .drop_fact = n }));
-    }
-}
-
-test "planted: a map that reads one fact differently is caught" {
-    const set = try loadSet();
-    defer gpa.destroy(set);
-    // The chat map with its finish reason read as a failure.
-    const text = providers.texts[@backingInt(Format.openai_chat)][1];
-    const at = std.mem.find(u8, text, "fact stop text") orelse return error.TestUnexpectedResult;
-    const broken = try std.mem.concat(gpa, u8, &.{ text[0..at], "fact failure text", text[at + "fact stop text".len ..] });
-    defer gpa.free(broken);
-    var diag: compiler.Diag = .{};
-    try compiler.compile(broken, &set.programs[@backingInt(Format.openai_chat)], &diag);
-    try testing.expectError(error.LogDiffers, lockstep.run(gpa, set, .openai_chat, .reply, .json, .{ .body = chat.sample_reply }, .whole, .{}));
-}
-
-test "what a stream of a map holds is fixed, and of the order of a decoder's" {
-    const Discard = struct {
-        pub fn fact(_: *@This(), _: decoders.Fact) void {}
-        pub fn account(_: *@This(), _: decoders.Account) void {}
-    };
-    const state = @sizeOf(vm.State);
-    const reader = @sizeOf(vm.Reader(Discard));
-    const mapped = @sizeOf(body.Body(Discard));
-    const decoded = @sizeOf(decoders.Body(Discard));
-    comptime std.debug.assert(@sizeOf(vm.State) <= 4 * 1024);
-    comptime std.debug.assert(@sizeOf(body.Body(Discard)) <= 2 * @sizeOf(decoders.Body(Discard)));
-    std.debug.print("rmap sizes: State {d} B, Reader {d} B, Body {d} B; decoders.Body {d} B; Program {d} B\n", .{ state, reader, mapped, decoded, @sizeOf(program.Program) });
-    // The pools the four maps use, each side within `pool_max`.
-    const set = try loadSet();
-    defer gpa.destroy(set);
-    for (&set.programs) |*p| {
-        try testing.expect(p.request.pool <= program.pool_max);
-        try testing.expect(p.reply.pool <= program.pool_max);
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Capacities, at their bounds
-// ---------------------------------------------------------------------------------------------
-
 /// A text or a slot of a shipped map, the line that declares it, and a reading that writes it
 /// with a text of a given length.
-const Capacity = struct {
+pub const Capacity = struct {
     format: Format,
     side: Side,
     framing: Framing,
@@ -562,7 +411,7 @@ const Capacity = struct {
     observable: bool = true,
 };
 
-const capacities = [_]Capacity{
+pub const capacities = [_]Capacity{
     .{ .format = .anthropic_messages, .side = .request, .framing = .json, .line = "doc slot tool.kind 64", .cap = 64, .before = "{\"tools\":[{\"type\":\"", .lead = "web_search_", .after = "\"}]}" },
     .{ .format = .anthropic_messages, .side = .request, .framing = .json, .line = "doc text tool.name 128", .cap = 128, .before = "{\"tools\":[{\"name\":\"", .lead = "n", .after = "\"}]}" },
     .{ .format = .anthropic_messages, .side = .reply, .framing = .events, .line = "doc text event 40", .cap = 40, .before = "data: {\"type\":\"", .lead = "content_block_stop", .after = "\",\"index\":0}\n\n", .observable = false },
@@ -575,7 +424,7 @@ const capacities = [_]Capacity{
 };
 
 /// The readings of a capacity: its text `cap - 1`, `cap` and `cap + 1` bytes long.
-fn boundaryInputs(a: std.mem.Allocator, c: Capacity) ![3][]const u8 {
+pub fn boundaryInputs(a: std.mem.Allocator, c: Capacity) ![3][]const u8 {
     var out: [3][]const u8 = undefined;
     for (&out, 0..) |*o, k| {
         const len = c.cap - 1 + k;
@@ -589,11 +438,283 @@ fn boundaryInputs(a: std.mem.Allocator, c: Capacity) ![3][]const u8 {
     return out;
 }
 
-test "every text and slot of the maps reads the same as the decoders one byte short of, at and past its capacity" {
+// ---------------------------------------------------------------------------------------------
+// Readings, as the decoders read them, whole and in pieces
+// ---------------------------------------------------------------------------------------------
+
+const Tally = struct {
+    runs: usize = 0,
+    same: usize = 0,
+};
+
+/// Reads `c` whole with its shipped map, and its digest.
+pub fn wholeDigest(set: *const providers.Set, c: Case) !u64 {
+    var o = try lockstep.read(gpa, .{ .program = set.of(c.format) }, c.side, c.framing, c.input);
+    defer o.deinit();
+    return lockstep.digest(&o);
+}
+
+/// Reads one case whole and cut as `cuts` says, which must read the same. On a difference, `why`
+/// holds the case and the two logs.
+fn check(set: *const providers.Set, c: Case, cuts: lockstep.Cuts, tally: *Tally, why: *std.ArrayList(u8)) !void {
+    tally.runs += 1;
+    const p = set.of(c.format);
+    const whole: lockstep.Reading = .{ .program = p };
+    const cut: lockstep.Reading = .{ .program = p, .cuts = cuts };
+    lockstep.run(gpa, whole, cut, c.side, c.framing, c.input) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.LogDiffers, error.ReplyDiffers, error.RequestDiffers, error.MapRefused => {
+            var x: std.ArrayList(u8) = .empty;
+            defer x.deinit(gpa);
+            var y: std.ArrayList(u8) = .empty;
+            defer y.deinit(gpa);
+            lockstep.explain(gpa, whole, cut, c.side, c.framing, c.input, &x, &y) catch |e| switch (e) {
+                error.OutOfMemory, error.MapRefused => {},
+            };
+            try why.print(gpa, "{t}: {t} {t} {t} cuts {any}\ninput: {s}\nwhole:\n{s}\ncut:\n{s}\n", .{ err, c.format, c.side, c.framing, cuts, shown(c.input), x.items, y.items });
+            return err;
+        },
+    };
+    tally.same += 1;
+}
+
+fn shown(input: lockstep.Input) []const u8 {
+    return switch (input) {
+        .body => |b| b[0..@min(b.len, 300)],
+        .messages => |m| if (m.docs.len > 0) m.docs[0][0..@min(m.docs[0].len, 300)] else "",
+    };
+}
+
+/// Fails unless each digest is the frozen one, writing to `why` each that is not, and the list as
+/// it now reads.
+fn expectFrozen(what: []const u8, got: []const u64, want: []const u64, why: *std.ArrayList(u8)) !void {
+    var differ: usize = 0;
+    for (got, 0..) |g, i| {
+        if (i >= want.len or g != want[i]) differ += 1;
+    }
+    if (differ == 0 and got.len == want.len) return;
+    try why.print(gpa, "rmap parity: {s}: {d} of {d} readings differ from the decoders' ({d} frozen); as they now read:\npub const {s} = [_]u64{{\n", .{ what, differ, got.len, want.len, what });
+    for (got, 0..) |g, i| {
+        const mark = if (i >= want.len or g != want[i]) " // differs" else "";
+        try why.print(gpa, "    0x{x:0>16},{s}\n", .{ g, mark });
+    }
+    try why.appendSlice(gpa, "};\n");
+    return error.TestExpectedEqual;
+}
+
+test "every case of the decoders' tests reads as the decoders read it, byte for byte, in any pieces" {
     const set = try loadSet();
     defer gpa.destroy(set);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
+    const a = arena.allocator();
+    var cases: std.ArrayList(Case) = .empty;
+    try decoderCases(a, &cases);
+    var digests: std.ArrayList(u64) = .empty;
+    var tally: Tally = .{};
+    var why: std.ArrayList(u8) = .empty;
+    defer why.deinit(gpa);
+    errdefer std.debug.print("{s}", .{why.items});
+    for (cases.items, 0..) |c, i| {
+        try digests.append(a, try wholeDigest(set, c));
+        for (lockstep.allCuts(i + 1)[1..]) |cuts| try check(set, c, cuts, &tally, &why);
+    }
+    try testing.expectEqual(tally.runs, tally.same);
+    try expectFrozen("cases", digests.items, &frozen.cases, &why);
+    std.debug.print("rmap parity: decoders' cases {d}/{d} as the decoders read them, and {d}/{d} in pieces the same\n", .{ digests.items.len, cases.items.len, tally.same, tally.runs });
+}
+
+/// The digest of a body read whole in every format, side and framing, in that order.
+pub fn acrossDigest(set: *const providers.Set, b: []const u8) !u64 {
+    var h = std.hash.Wyhash.init(0);
+    const one = [_][]const u8{b};
+    for (formats) |f| for (sides) |s| for (framings) |fr| {
+        const input: lockstep.Input = switch (fr) {
+            .json, .events => .{ .body = b },
+            .messages => .{ .messages = .{ .docs = &one } },
+        };
+        const d = try wholeDigest(set, .{ .format = f, .side = s, .framing = fr, .input = input });
+        h.update(std.mem.asBytes(&d));
+    };
+    return h.final();
+}
+
+test "every body of the tests and every fuzz seed reads as the decoders read it in every format, side and framing" {
+    const set = try loadSet();
+    defer gpa.destroy(set);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cases: std.ArrayList(Case) = .empty;
+    try decoderCases(a, &cases);
+    var list: std.ArrayList([]const u8) = .empty;
+    try bodies(a, cases.items, &list);
+    var digests: std.ArrayList(u64) = .empty;
+    var tally: Tally = .{};
+    var why: std.ArrayList(u8) = .empty;
+    defer why.deinit(gpa);
+    errdefer std.debug.print("{s}", .{why.items});
+    for (list.items, 0..) |b, i| {
+        try digests.append(a, try acrossDigest(set, b));
+        const one = [_][]const u8{b};
+        for (formats) |f| for (sides) |s| for (framings) |fr| {
+            const input: lockstep.Input = switch (fr) {
+                .json, .events => .{ .body = b },
+                .messages => .{ .messages = .{ .docs = &one } },
+            };
+            try check(set, .{ .format = f, .side = s, .framing = fr, .input = input }, .{ .random = i *% 31 + 7 }, &tally, &why);
+        };
+    }
+    try testing.expectEqual(tally.runs, tally.same);
+    try expectFrozen("bodies", digests.items, &frozen.bodies, &why);
+    std.debug.print("rmap parity: bodies across formats {d} as the decoders read them, and {d}/{d} in pieces the same\n", .{ list.items.len, tally.same, tally.runs });
+}
+
+/// How many bodies broken at random are read, and how many of them each frozen digest holds.
+pub const mutations = 6000;
+pub const mutations_per_digest = 100;
+
+/// The `i`th body broken at random, and how it is read.
+pub const Mutated = struct {
+    prng: std.Random.DefaultPrng = std.Random.DefaultPrng.init(20261208),
+    buf: [8192]u8 = undefined,
+    two: [2][]const u8 = undefined,
+
+    pub fn next(m: *Mutated, list: []const []const u8) Case {
+        const r = m.prng.random();
+        const from = list[r.uintLessThan(usize, list.len)];
+        const b = mutate(r, from, &m.buf);
+        const fr = framings[r.uintLessThan(usize, framings.len)];
+        m.two = .{ b, b };
+        const input: lockstep.Input = switch (fr) {
+            .json, .events => .{ .body = b },
+            .messages => .{ .messages = .{ .docs = &m.two } },
+        };
+        return .{ .format = formats[r.uintLessThan(usize, 4)], .side = sides[r.uintLessThan(usize, 2)], .framing = fr, .input = input };
+    }
+};
+
+test "bodies broken at random read as the decoders read them, and the same in pieces, in every format, side and framing" {
+    const set = try loadSet();
+    defer gpa.destroy(set);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cases: std.ArrayList(Case) = .empty;
+    try decoderCases(a, &cases);
+    var list: std.ArrayList([]const u8) = .empty;
+    try bodies(a, cases.items, &list);
+    const m = try gpa.create(Mutated);
+    defer gpa.destroy(m);
+    m.* = .{};
+    var digests: std.ArrayList(u64) = .empty;
+    var group = std.hash.Wyhash.init(0);
+    var tally: Tally = .{};
+    var why: std.ArrayList(u8) = .empty;
+    defer why.deinit(gpa);
+    errdefer std.debug.print("{s}", .{why.items});
+    for (0..mutations) |i| {
+        const c = m.next(list.items);
+        const d = try wholeDigest(set, c);
+        group.update(std.mem.asBytes(&d));
+        if ((i + 1) % mutations_per_digest == 0) {
+            try digests.append(a, group.final());
+            group = std.hash.Wyhash.init(0);
+        }
+        try check(set, c, .{ .random = i }, &tally, &why);
+    }
+    try testing.expectEqual(tally.runs, tally.same);
+    try expectFrozen("mutated", digests.items, &frozen.mutated, &why);
+    std.debug.print("rmap parity: mutated bodies {d} as the decoders read them, and {d}/{d} in pieces the same\n", .{ mutations, tally.same, tally.runs });
+}
+
+test "a path picks its format, and the model it names, through the maps" {
+    const set = try loadSet();
+    defer gpa.destroy(set);
+    for (paths) |p| {
+        const got = set.route(p[0]);
+        const via = decoders.route(p[0]);
+        if (p[1]) |name| {
+            const g = got orelse return error.TestUnexpectedResult;
+            const v = via orelse return error.TestUnexpectedResult;
+            try testing.expectEqualStrings(name, g.program.formatName());
+            try testing.expectEqualStrings(name, v.format.name());
+            if (p[2]) |model| {
+                try testing.expectEqualStrings(model, g.model orelse return error.TestUnexpectedResult);
+                try testing.expectEqualStrings(model, v.model orelse return error.TestUnexpectedResult);
+            } else {
+                try testing.expect(g.model == null);
+                try testing.expect(v.model == null);
+            }
+        } else {
+            try testing.expect(got == null);
+            try testing.expect(via == null);
+        }
+    }
+}
+
+test "planted: the lockstep comparison catches one fact a reading drops" {
+    const set = try loadSet();
+    defer gpa.destroy(set);
+    const p = set.of(.anthropic_messages);
+    const input: lockstep.Input = .{ .body = anthropic.sample_reply };
+    // The same reading with no fault is the same, so the fault alone is what is caught.
+    try lockstep.run(gpa, .{ .program = p }, .{ .program = p }, .reply, .json, input);
+    for (0..5) |n| {
+        try testing.expectError(error.LogDiffers, lockstep.run(gpa, .{ .program = p }, .{ .program = p, .fault = .{ .drop_fact = n } }, .reply, .json, input));
+    }
+}
+
+test "planted: a map that reads one fact differently is caught" {
+    const set = try loadSet();
+    defer gpa.destroy(set);
+    // The chat map with its finish reason read as a failure.
+    const text = providers.texts[@backingInt(Format.openai_chat)][1];
+    const at = std.mem.find(u8, text, "fact stop text") orelse return error.TestUnexpectedResult;
+    const broken_text = try std.mem.concat(gpa, u8, &.{ text[0..at], "fact failure text", text[at + "fact stop text".len ..] });
+    defer gpa.free(broken_text);
+    const broken = try gpa.create(program.Program);
+    defer gpa.destroy(broken);
+    var diag: compiler.Diag = .{};
+    try compiler.compile(broken_text, broken, &diag);
+    try testing.expectError(error.LogDiffers, lockstep.run(gpa, .{ .program = set.of(.openai_chat) }, .{ .program = broken }, .reply, .json, .{ .body = chat.sample_reply }));
+}
+
+/// The size of the hand-written decoders' `Body`, with a sink that holds nothing, the day the maps
+/// replaced them: what a stream of a map holds is of its order.
+const decoders_body_size = 5728;
+
+test "what a stream of a map holds is fixed, and of the order of the decoders' it replaced" {
+    const Discard = struct {
+        pub fn fact(_: *@This(), _: decoders.Fact) void {}
+        pub fn account(_: *@This(), _: decoders.Account) void {}
+    };
+    const state = @sizeOf(vm.State);
+    const reader = @sizeOf(vm.Reader(Discard));
+    const mapped = @sizeOf(body.Body(Discard));
+    comptime std.debug.assert(@sizeOf(vm.State) <= 4 * 1024);
+    comptime std.debug.assert(@sizeOf(body.Body(Discard)) <= 2 * decoders_body_size);
+    comptime std.debug.assert(@sizeOf(decoders.Body(Discard)) <= 2 * decoders_body_size);
+    std.debug.print("rmap sizes: State {d} B, Reader {d} B, Body {d} B; the decoders' Body was {d} B; Program {d} B\n", .{ state, reader, mapped, decoders_body_size, @sizeOf(program.Program) });
+    // The pools the four maps use, each side within `pool_max`.
+    const set = try loadSet();
+    defer gpa.destroy(set);
+    for (&set.programs) |*p| {
+        try testing.expect(p.request.pool <= program.pool_max);
+        try testing.expect(p.reply.pool <= program.pool_max);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Capacities, at their bounds: as the decoders read them, and a capacity one byte off caught
+// ---------------------------------------------------------------------------------------------
+
+test "every text and slot of the maps reads as the decoders read it one byte short of, at and past its capacity" {
+    const set = try loadSet();
+    defer gpa.destroy(set);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var digests: std.ArrayList(u64) = .empty;
     var tally: Tally = .{};
     var why: std.ArrayList(u8) = .empty;
     defer why.deinit(gpa);
@@ -603,11 +724,14 @@ test "every text and slot of the maps reads the same as the decoders one byte sh
         const text = providers.texts[@backingInt(c.format)][1];
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, c.line));
         for (try boundaryInputs(arena.allocator(), c)) |b| {
-            for (lockstep.allCuts(i + 1)) |cuts| try check(set, .{ .format = c.format, .side = c.side, .framing = c.framing, .input = .{ .body = b } }, cuts, &tally, &why);
+            const one: Case = .{ .format = c.format, .side = c.side, .framing = c.framing, .input = .{ .body = b } };
+            try digests.append(arena.allocator(), try wholeDigest(set, one));
+            for (lockstep.allCuts(i + 1)[1..]) |cuts| try check(set, one, cuts, &tally, &why);
         }
     }
     try testing.expectEqual(tally.runs, tally.same);
-    std.debug.print("rmap parity: capacities at their bounds {d}/{d} readings the same ({d} capacities x 3 lengths x 5 cuts)\n", .{ tally.same, tally.runs, capacities.len });
+    try expectFrozen("capacities", digests.items, &frozen.capacities, &why);
+    std.debug.print("rmap parity: capacities at their bounds {d} readings as the decoders read them ({d} capacities x 3 lengths), {d}/{d} in pieces the same\n", .{ digests.items.len, capacities.len, tally.same, tally.runs });
 }
 
 test "planted: a capacity one byte off is caught at its bound, unless no reading can show it" {
@@ -616,25 +740,25 @@ test "planted: a capacity one byte off is caught at its bound, unless no reading
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
+    const broken = try gpa.create(program.Program);
+    defer gpa.destroy(broken);
     var caught: usize = 0;
     var unseen: usize = 0;
     for (capacities) |c| {
         for ([_]i8{ -1, 1 }) |delta| {
-            const at = @backingInt(c.format);
-            const text = providers.texts[at][1];
+            const text = providers.texts[@backingInt(c.format)][1];
             const line_at = std.mem.find(u8, text, c.line) orelse return error.TestUnexpectedResult;
             const wrong = try std.fmt.allocPrint(a, "{s}{d}", .{ c.line[0 .. c.line.len - std.fmt.count("{d}", .{c.cap})], @as(i64, @intCast(c.cap)) + delta });
-            const broken = try std.mem.concat(a, u8, &.{ text[0..line_at], wrong, text[line_at + c.line.len ..] });
+            const broken_text = try std.mem.concat(a, u8, &.{ text[0..line_at], wrong, text[line_at + c.line.len ..] });
             var diag: compiler.Diag = .{};
-            try compiler.compile(broken, &set.programs[at], &diag);
+            try compiler.compile(broken_text, broken, &diag);
             var differs = false;
             for (try boundaryInputs(a, c)) |b| {
-                lockstep.run(gpa, set, c.format, c.side, c.framing, .{ .body = b }, .whole, .{}) catch |err| switch (err) {
+                lockstep.run(gpa, .{ .program = set.of(c.format) }, .{ .program = broken }, c.side, c.framing, .{ .body = b }) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     error.LogDiffers, error.ReplyDiffers, error.RequestDiffers, error.MapRefused => differs = true,
                 };
             }
-            try compiler.compile(text, &set.programs[at], &diag);
             try testing.expectEqual(c.observable, differs);
             if (differs) caught += 1 else unseen += 1;
         }
@@ -647,6 +771,8 @@ test "planted: a capacity one byte off is caught at its bound, unless no reading
 test "planted: each way two readings differ is caught, every time" {
     const set = try loadSet();
     defer gpa.destroy(set);
+    const only_json = try gpa.create(program.Program);
+    defer gpa.destroy(only_json);
     const samples = [_]struct { Format, []const u8, []const u8 }{
         .{ .anthropic_messages, anthropic.sample_request, anthropic.sample_reply },
         .{ .openai_responses, responses.sample_request, responses.sample_reply },
@@ -655,35 +781,34 @@ test "planted: each way two readings differ is caught, every time" {
     };
     var caught: [4]usize = @splat(0);
     for (samples) |s| {
+        const p: lockstep.Reading = .{ .program = set.of(s[0]) };
         // Unbroken, each reading is the same.
-        try lockstep.run(gpa, set, s[0], .reply, .json, .{ .body = s[2] }, .whole, .{});
-        try lockstep.run(gpa, set, s[0], .request, .json, .{ .body = s[1] }, .whole, .{});
-        lockstep.run(gpa, set, s[0], .reply, .json, .{ .body = s[2] }, .whole, .{ .drop_fact = 0 }) catch |err| switch (err) {
+        try lockstep.run(gpa, p, p, .reply, .json, .{ .body = s[2] });
+        try lockstep.run(gpa, p, p, .request, .json, .{ .body = s[1] });
+        lockstep.run(gpa, p, .{ .program = p.program, .fault = .{ .drop_fact = 0 } }, .reply, .json, .{ .body = s[2] }) catch |err| switch (err) {
             error.LogDiffers => caught[0] += 1,
             else => return err,
         };
-        lockstep.run(gpa, set, s[0], .reply, .json, .{ .body = s[2] }, .whole, .{ .reply_unread = true }) catch |err| switch (err) {
+        lockstep.run(gpa, p, .{ .program = p.program, .fault = .{ .reply_unread = true } }, .reply, .json, .{ .body = s[2] }) catch |err| switch (err) {
             error.ReplyDiffers => caught[1] += 1,
             else => return err,
         };
-        lockstep.run(gpa, set, s[0], .request, .json, .{ .body = s[1] }, .whole, .{ .request_unknown = true }) catch |err| switch (err) {
+        lockstep.run(gpa, p, .{ .program = p.program, .fault = .{ .request_unknown = true } }, .request, .json, .{ .body = s[1] }) catch |err| switch (err) {
             error.RequestDiffers => caught[2] += 1,
             else => return err,
         };
-        // A map that does not declare the framing the decoder reads.
-        const at = @backingInt(s[0]);
-        const text = providers.texts[at][1];
+        // A map that does not declare a framing the other reads.
+        const text = providers.texts[@backingInt(s[0])][1];
         const framing_line = "framing json, events, messages";
         const line_at = std.mem.find(u8, text, framing_line) orelse return error.TestUnexpectedResult;
-        const only_json = try std.mem.concat(gpa, u8, &.{ text[0..line_at], "framing json", text[line_at + framing_line.len ..] });
-        defer gpa.free(only_json);
+        const only_json_text = try std.mem.concat(gpa, u8, &.{ text[0..line_at], "framing json", text[line_at + framing_line.len ..] });
+        defer gpa.free(only_json_text);
         var diag: compiler.Diag = .{};
-        try compiler.compile(only_json, &set.programs[at], &diag);
-        lockstep.run(gpa, set, s[0], .reply, .events, .{ .body = "data: {}\n\n" }, .whole, .{}) catch |err| switch (err) {
+        try compiler.compile(only_json_text, only_json, &diag);
+        lockstep.run(gpa, p, .{ .program = only_json }, .reply, .events, .{ .body = "data: {}\n\n" }) catch |err| switch (err) {
             error.MapRefused => caught[3] += 1,
             else => return err,
         };
-        try compiler.compile(text, &set.programs[at], &diag);
     }
     try testing.expectEqual([4]usize{ 4, 4, 4, 4 }, caught);
 }

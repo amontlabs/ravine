@@ -10,7 +10,6 @@
 
 const std = @import("std");
 const facts = @import("../facts.zig");
-const tools = @import("../tools.zig");
 
 /// Keys a program names, besides `unknown` (id 0): each is one bit of a walker's `u128` of keys
 /// seen in an object.
@@ -76,7 +75,7 @@ pub const RegKind = enum {
     /// not fit is cut (`facts.Text`).
     text,
     /// A text of four states (`absent`, `one`, `cut`, `unclear`): the first value written is
-    /// kept, a second one or a value that is no string makes it unclear (`tools.Tool`).
+    /// kept, a second one or a value that is no string makes it unclear.
     slot,
     /// A `u32` that may be absent, set from a number of the document.
     index,
@@ -182,7 +181,7 @@ pub const Text = union(enum) {
 };
 
 pub const RunnerExpr = union(enum) {
-    lit: tools.Runner,
+    lit: facts.Runner,
     table: u8,
 };
 

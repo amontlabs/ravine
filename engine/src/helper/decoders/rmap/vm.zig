@@ -13,7 +13,6 @@
 const std = @import("std");
 const json = @import("../json.zig");
 const facts = @import("../facts.zig");
-const tools = @import("../tools.zig");
 const program = @import("program.zig");
 const rwalk = @import("walk.zig");
 
@@ -40,8 +39,8 @@ pub const State = struct {
     regs: [program.regs_max]RegState = @splat(.{}),
     pool: [program.pool_max]u8 = undefined,
     /// The tools the document under way turns on, and those of the whole body.
-    declared_now: tools.Count = .{},
-    declared: tools.Count = .{},
+    declared_now: facts.Count = .{},
+    declared: facts.Count = .{},
 };
 
 /// What the event being read is, for the operations that take it.
@@ -499,7 +498,7 @@ pub fn Reader(comptime Sink: type) type {
             };
         }
 
-        fn runner(self: *const Self, r: program.RunnerExpr, ctx: *const Ctx) tools.Runner {
+        fn runner(self: *const Self, r: program.RunnerExpr, ctx: *const Ctx) facts.Runner {
             var at: usize = switch (r) {
                 .lit => |lit| return lit,
                 .table => |t| t,
@@ -692,7 +691,7 @@ pub fn Reader(comptime Sink: type) type {
             self.st.regs[r].other = true;
         }
 
-        fn declare(self: *Self, runs: tools.Runner, kind: []const u8) void {
+        fn declare(self: *Self, runs: facts.Runner, kind: []const u8) void {
             const s = self.side;
             const name_reg = s.declare_name orelse return;
             const index: u32 = @intCast(@min(self.st.declared_now.total(), std.math.maxInt(u32)));

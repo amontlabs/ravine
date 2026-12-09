@@ -1,6 +1,7 @@
 //! Every reader of the decoders, as a fuzz target (`fuzz-untrusted-parsers`): the JSON
-//! tokenizer, the four format decoders on both sides of a call, the event reader under them, and
-//! the reader's view of escaped text. A target takes any bytes without a crash, a hang or a broken
+//! tokenizer, the four shipped reading maps on both sides of a call, the event reader under them,
+//! the reading-map compiler, compiled maps broken at random, the wire readers, and the reader's
+//! view of escaped text. A target takes any bytes without a crash, a hang or a broken
 //! assertion, and checks what it reads against something else: Zig's own JSON scanner, or the
 //! same reader fed the same bytes in other pieces. `zig build test` runs each on its corpus;
 //! `zig build test-decoders --fuzz` fuzzes them where the system supports it.
@@ -20,12 +21,11 @@ const decoders = @import("decoders.zig");
 const trace = @import("trace.zig");
 const json = decoders.json;
 const sse = decoders.sse;
-const tools = decoders.tools;
 const unescape = decoders.unescape;
-const anthropic = decoders.anthropic;
-const responses = decoders.responses;
-const chat = decoders.chat;
-const gemini = decoders.gemini;
+const anthropic = decoders.samples.anthropic;
+const responses = decoders.samples.responses;
+const chat = decoders.samples.chat;
+const gemini = decoders.samples.gemini;
 const Format = decoders.Format;
 const Smith = std.testing.Smith;
 const testing = std.testing;
@@ -179,7 +179,7 @@ fn runBody(format: Format, side: decoders.Side, framing: decoders.Framing, data:
     defer lines.deinit();
     const body = try gpa.create(Body);
     defer gpa.destroy(body);
-    body.init(format, side, framing, &lines);
+    try body.init(format, side, framing, &lines);
     var at: usize = 0;
     while (at < data.len) {
         const n = if (r) |x| piece(x, data.len - at, 9) else data.len - at;
@@ -427,7 +427,7 @@ test "the view is the same in any pieces and through either sink, on random text
 // ---------------------------------------------------------------------------------------------
 
 /// A tool as a request writes it, and what a reader must count of it.
-const Written = struct { text: []const u8, count: tools.Count };
+const Written = struct { text: []const u8, count: decoders.Count };
 
 const anthropic_tools = [_]Written{
     .{ .text = "{\"name\":\"t\",\"input_schema\":{\"type\":\"object\"}}", .count = .{ .program = 1 } },
@@ -486,8 +486,8 @@ fn writtenOf(format: Format) []const Written {
 }
 
 /// The reference model: what a request with these tools turns on, counted by who runs them.
-fn modelCount(list: []const Written) tools.Count {
-    var c: tools.Count = .{};
+fn modelCount(list: []const Written) decoders.Count {
+    var c: decoders.Count = .{};
     for (list) |w| {
         c.program += w.count.program;
         c.provider += w.count.provider;
@@ -520,9 +520,9 @@ fn writeRequest(format: Format, list: []const Written, split: usize, out: *std.A
 }
 
 /// How a request's tools are counted: by the decoders, or broken on purpose by a planted test.
-const CountTools = *const fn (format: Format, request: []const u8, rnd: std.Random) anyerror!tools.Count;
+const CountTools = *const fn (format: Format, request: []const u8, rnd: std.Random) anyerror!decoders.Count;
 
-fn countByDecoder(format: Format, request: []const u8, rnd: std.Random) anyerror!tools.Count {
+fn countByDecoder(format: Format, request: []const u8, rnd: std.Random) anyerror!decoders.Count {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     const outcome = try runBody(format, .request, .json, request, rnd, feedAsTheyCome, &out);
@@ -576,7 +576,7 @@ test "who runs each tool, on random lists of tools in every spelling, against a 
 
 test "planted: a reader that takes a kind Ravine does not know for the program's is caught" {
     const lenient = struct {
-        fn count(format: Format, request: []const u8, rnd: std.Random) anyerror!tools.Count {
+        fn count(format: Format, request: []const u8, rnd: std.Random) anyerror!decoders.Count {
             var c = try countByDecoder(format, request, rnd);
             c.program += c.unknown;
             c.unknown = 0;
@@ -681,14 +681,16 @@ fn inputOf(data: []const u8, v: Variant, m: *Messages) lockstep.Input {
     };
 }
 
-/// Reads any bytes with a format's decoder and with its map, in lockstep, whole and in random
-/// pieces: the knob picks the variant.
+/// Reads any bytes with a format's map whole and in random pieces, in lockstep: the same facts,
+/// the same input of each call, the same account and the same verdicts. The knob picks the
+/// variant; a fault is planted in the reading in pieces.
 fn checkLockstep(set: *const rmap.providers.Set, data: []const u8, knob: u64, fault: lockstep.Fault) anyerror!void {
     const v = Variant.of(knob);
     var m: Messages = .{};
     const input = inputOf(data, v, &m);
-    try lockstep.run(gpa, set, v.format, v.side, v.framing, input, .whole, fault);
-    try lockstep.run(gpa, set, v.format, v.side, v.framing, input, .{ .random = knob }, fault);
+    const p = set.of(v.format);
+    try lockstep.run(gpa, .{ .program = p }, .{ .program = p, .cuts = .{ .size = 1 + knob % 7 }, .fault = fault }, v.side, v.framing, input);
+    try lockstep.run(gpa, .{ .program = p }, .{ .program = p, .cuts = .{ .random = knob }, .fault = fault }, v.side, v.framing, input);
 }
 
 fn fuzzLockstep(set: *const rmap.providers.Set, smith: *Smith) anyerror!void {
@@ -708,7 +710,7 @@ fn lockstepCorpus(list: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
     }
 }
 
-test "fuzz: the decoders and the maps in lockstep" {
+test "fuzz: the maps in lockstep, whole and in pieces, in every format, side, framing and ending" {
     const set = try loadMaps();
     defer gpa.destroy(set);
     var corpus: std.ArrayList([]const u8) = .empty;
@@ -728,7 +730,7 @@ test "the knob of the lockstep target reaches every format, side, framing and en
     for (seen) |s| try testing.expect(s);
 }
 
-test "planted: the lockstep target catches a map that drops one fact, each time a fact was given" {
+test "planted: the lockstep target catches a reading that drops one fact, each time a fact was given" {
     const set = try loadMaps();
     defer gpa.destroy(set);
     var caught: usize = 0;
@@ -740,8 +742,9 @@ test "planted: the lockstep target catches a map that drops one fact, each time 
             const v = Variant.of(knob);
             var m: Messages = .{};
             const input = inputOf(seed, v, &m);
-            if (try lockstep.factsOf(gpa, v.format, v.side, v.framing, input, .whole) > 0) droppable += 1;
-            lockstep.run(gpa, set, v.format, v.side, v.framing, input, .whole, .{ .drop_fact = 0 }) catch |err| switch (err) {
+            const p = set.of(v.format);
+            if (try lockstep.factsOf(gpa, .{ .program = p }, v.side, v.framing, input) > 0) droppable += 1;
+            lockstep.run(gpa, .{ .program = p }, .{ .program = p, .fault = .{ .drop_fact = 0 } }, v.side, v.framing, input) catch |err| switch (err) {
                 error.LogDiffers => caught += 1,
                 else => return err,
             };
@@ -1105,7 +1108,7 @@ test "fuzz: compiled maps broken at random are refused, or read safely" {
     }
 }
 
-test "who runs each tool, through the maps, on random lists of tools, against the model and the decoders" {
+test "who runs each tool, through the maps, on random lists of tools, against the model, whole and in pieces" {
     const set = try loadMaps();
     defer gpa.destroy(set);
     var prng = std.Random.DefaultPrng.init(20261208);
@@ -1129,7 +1132,8 @@ test "who runs each tool, through the maps, on random lists of tools, against th
         for (0..n + 1) |step| {
             const split = rnd.uintAtMost(usize, step);
             try writeRequest(format, list[0..step], split, &request);
-            try lockstep.run(gpa, set, format, .request, .json, .{ .body = request.items }, .{ .random = round *% 977 + step }, .{});
+            const p = set.of(format);
+            try lockstep.run(gpa, .{ .program = p }, .{ .program = p, .cuts = .{ .random = round *% 977 + step } }, .request, .json, .{ .body = request.items });
             var log: lockstep.Log = .{ .gpa = gpa };
             defer log.deinit();
             try b.init(set.of(format), .request, .json, &log);

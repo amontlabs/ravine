@@ -1,7 +1,6 @@
 //! The walker of `../walk.zig`, with the keys a reading map names known only when the map is
 //! loaded: a key is the `u8` id the map gave it, 0 for any other. Everything else is the same,
-//! line for line, so that a map reads a document exactly as the hand-written decoders do: the
-//! same path with the levels of arrays left out, the same index of each element, the same text of
+//! line for line, so that a map reads a document exactly as that walker does: the same path with the levels of arrays left out, the same index of each element, the same text of
 //! the last key, the same bytes of a value taken as written, and the same `u128` of keys already
 //! seen in each object, which tells a key written twice.
 //!

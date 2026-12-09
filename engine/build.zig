@@ -50,11 +50,12 @@ const modules = [_]Mod{
     .{ .name = "panels", .root = "src/panels/panels.zig", .imports = &.{}, .libc = false, .tiny = false, .step = "test-panels", .about = "Panels: their specs checked against fixed limits, the record folded into them, and their fuzz targets" },
     // The helper's decoders of model calls: no libc, no system, no other module. The reading maps
     // of the extensions Ravine ships are embedded from `extensions/` (`shipped_files`).
-    .{ .name = "decoders", .root = "src/helper/decoders/decoders.zig", .imports = &.{}, .libc = false, .tiny = false, .step = "test-decoders", .about = "The decoders of model calls: their facts, the program's account, the tools the provider runs, and their fuzz targets" },
+    .{ .name = "decoders", .root = "src/helper/decoders/decoders.zig", .imports = &.{}, .libc = false, .tiny = false, .step = "test-decoders", .about = "The decoders of model calls, read with the shipped reading maps: their facts, the program's account, the tools the provider runs, the readings of the decoders they replaced, and their fuzz targets" },
     // Data-only extensions: their manifest, the grants it shows and the registry, with the
     // manifests of `extensions/` that Ravine ships and their files embedded. Its tests compile
-    // the shipped reading maps with the decoders and fold the record into the shipped panels.
-    .{ .name = "extensions", .root = "src/extensions/extensions.zig", .imports = &.{ "decoders", "panels" }, .step = "test-extensions", .about = "Data-only extensions: every shipped manifest and its reading maps and panels, imports that change nothing, refusals, limits, the manifest parity corpus and the manifest's fuzz target" },
+    // the shipped reading maps with the decoders and fold the record into the shipped panels. The
+    // helper's adapters read the model hosts from it; it never touches the core's limits.
+    .{ .name = "extensions", .root = "src/extensions/extensions.zig", .imports = &.{ "decoders", "panels" }, .tiny = false, .step = "test-extensions", .about = "Data-only extensions: every shipped manifest and its reading maps and panels, imports that change nothing, refusals, limits, the manifest parity corpus and the manifest's fuzz target" },
     .{ .name = "loop", .root = "src/loop/server.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts" }, .step = "test-loop", .about = "The engine's loop: its server, the store, the record and its server, the vault, and its reads" },
     .{ .name = "client", .root = "src/client/client.zig", .imports = &.{ "engine", "io" } },
     .{ .name = "ravine_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client", "extensions" } },
@@ -68,10 +69,11 @@ const modules = [_]Mod{
     .{ .name = "source_check", .root = "check/source_check.zig", .imports = &.{}, .libc = false, .tiny = false },
     .{ .name = "sim", .root = "sim/sim.zig", .imports = &.{"engine"}, .libc = false },
     .{ .name = "matcher_sim", .root = "sim/matcher_sim.zig", .imports = &.{"matcher"}, .libc = false, .tiny = false, .step = "test-matcher-sim", .about = "The matcher's simulator's fixed seeds, scripted traces and planted faults" },
-    // The helper's adapters: the decoders as the boundary reaches them, the report rings and
-    // the journal's observer fed to the matcher, and the write hook over the delta store. It
-    // links no C of its own: the boundary's comes with its module.
-    .{ .name = "helper_adapters", .root = "src/helper/adapters/adapters.zig", .imports = &.{ "decoders", "boundary", "helper_daemon", "matcher", "storage", "io" }, .tiny = false, .step = "test-helper-adapters", .about = "The helper's adapters: decoders for the boundary, report rings and the observer into the matcher, and the write hook over the delta store" },
+    // The helper's adapters: the decoders as the boundary reaches them, with the model hosts of
+    // the shipped extensions that hold a reading map, the report rings and the journal's observer
+    // fed to the matcher, and the write hook over the delta store. It links no C of its own: the
+    // boundary's comes with its module.
+    .{ .name = "helper_adapters", .root = "src/helper/adapters/adapters.zig", .imports = &.{ "decoders", "extensions", "boundary", "helper_daemon", "matcher", "storage", "io" }, .tiny = false, .step = "test-helper-adapters", .about = "The helper's adapters: decoders for the boundary with the shipped extensions' reading maps and model hosts, report rings and the observer into the matcher, and the write hook over the delta store" },
     // `ravine-helper`'s runs: the prep boot, a computer's managed helper, the control socket served
     // to every connection, and the process's own path, libkrun, signals and pty.
     .{ .name = "helper_runner", .root = "src/helper/runner.zig", .imports = &.{ "io", "helper_daemon", "helper_adapters", "boundary", "decoders", "storage", "matcher", "signin", "ssh" }, .tiny = false, .step = "test-helper-runner", .about = "ravine-helper's runs: the prep boot, the managed helper against a stand-in libkrun, its control socket, boundary, storage and gvproxy" },

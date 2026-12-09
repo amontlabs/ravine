@@ -104,10 +104,12 @@ reply {
   scratch 160
   twice model, id, stop_reason, usage, input_tokens, output_tokens, content, type, name, input
 
-  # Of the document being read: the event's type, its index, and the block it describes.
+  # Of the document being read: the event's type, its index, and the block it describes. The
+  # block's type is a slot: written twice or as no string, it is unclear, and the block is told as
+  # a call of a kind no one knows rather than hidden.
   doc text event 40
   doc index index
-  doc text kind 32
+  doc slot kind 32
   doc text id 128
   doc text name 128
   doc flag told
@@ -139,7 +141,7 @@ reply {
   }
   on begin content_block if object { reset kind, id, name, told }
   on end content if object and at(1) {
-    if kind ends "tool_use" {
+    if kind ends "tool_use" or kind unclear {
       set i = at(1) or 0
       do tell
       unset open[i]
@@ -153,7 +155,7 @@ reply {
   on string usage.service_tier { whole { fact tier_answered text } }
   on string error.type { whole { fact failure text } }
   on string ^type { add event piece }
-  on string (content_block|content).type { add kind piece }
+  on string begin number bool null (content_block|content).type { take kind }
   on string (content_block|content).id { add id piece }
   on string (content_block|content).name { add name piece }
   on string delta.partial_json { if not empty { fact tool_input index or 0 piece } }
@@ -174,7 +176,7 @@ reply {
   on raw { fact tool_input at_root(1) or 0 raw }
 
   on document end {
-    if event == "content_block_start" and kind ends "tool_use" {
+    if event == "content_block_start" and (kind ends "tool_use" or kind unclear) {
       set i = index or 0
       do tell
     } else if event == "content_block_stop" {

@@ -10,7 +10,6 @@
 
 const std = @import("std");
 const facts = @import("../facts.zig");
-const tools = @import("../tools.zig");
 const program = @import("program.zig");
 
 const Program = program.Program;
@@ -575,7 +574,7 @@ const Parser = struct {
 
     fn runner(ps: *Parser) Error!program.RunnerExpr {
         const w = try ps.takeWord();
-        if (std.meta.stringToEnum(tools.Runner, w)) |r| return .{ .lit = r };
+        if (std.meta.stringToEnum(facts.Runner, w)) |r| return .{ .lit = r };
         const t = ps.table(w) orelse return error.UnknownName;
         // A table of the string read whole chooses only where one was read.
         if (ps.readsWhole(t) and !ps.in_whole) return error.WrongPlace;

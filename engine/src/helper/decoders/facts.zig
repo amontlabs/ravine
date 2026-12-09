@@ -21,7 +21,6 @@
 
 const std = @import("std");
 const json = @import("json.zig");
-const tools = @import("tools.zig");
 const shown = @import("shown.zig");
 
 pub const Format = enum {
@@ -41,6 +40,48 @@ pub const Format = enum {
 };
 
 pub const Side = enum { request, reply };
+
+/// Who runs a tool a model call names (`tools-the-provider-runs`). Some tools run at the model
+/// provider, not in the computer: a web search, a page fetched by URL, code run in the provider's
+/// container, a remote MCP server the provider connects to itself. They reach the internet from
+/// the provider, past the computer's boundary. A tool the program runs is defined in the request
+/// by its name and the shape of its input, or is one of the provider's tools whose every action
+/// comes back to the program to perform in the computer. Each reading map's tables say which
+/// kinds are which (`rmap/README.md`).
+pub const Runner = enum {
+    /// The program runs it, in the computer.
+    program,
+    /// The provider runs it, past the computer's boundary.
+    provider,
+    /// A kind Ravine does not know, or one written so that two readers could read it differently.
+    unknown,
+};
+
+/// How many tools of each runner a request turns on.
+pub const Count = struct {
+    program: u32 = 0,
+    provider: u32 = 0,
+    unknown: u32 = 0,
+
+    pub fn add(c: *Count, r: Runner) void {
+        switch (r) {
+            .program => c.program +|= 1,
+            .provider => c.provider +|= 1,
+            .unknown => c.unknown +|= 1,
+        }
+    }
+
+    /// Whether the request turns on a tool that may run past the computer's boundary: one the
+    /// provider runs, or one of a kind Ravine does not know. A limited or closed computer refuses
+    /// such a request before it is sent.
+    pub fn pastBoundary(c: Count) bool {
+        return c.provider > 0 or c.unknown > 0;
+    }
+
+    pub fn total(c: Count) u64 {
+        return @as(u64, c.program) + c.provider + c.unknown;
+    }
+};
 
 pub const Tokens = enum {
     input,
@@ -62,7 +103,7 @@ pub const ToolCall = struct {
     id: []const u8,
     name: []const u8,
     /// Who runs it: the program in the computer, or the provider (`tools-the-provider-runs`).
-    runs: tools.Runner,
+    runs: Runner,
     /// Whether the id or the name was longer than what is kept, and is cut.
     cut: bool = false,
 };
@@ -72,7 +113,7 @@ pub const ToolDeclared = struct {
     /// Its place among the tools the request turns on.
     index: u32,
     /// Who runs it. `unknown` is a kind Ravine does not know.
-    runs: tools.Runner,
+    runs: Runner,
     /// The provider's word for its kind: a `type`, or a key in Google's format. Empty for a tool
     /// the program defines by its name and input alone.
     kind: []const u8,

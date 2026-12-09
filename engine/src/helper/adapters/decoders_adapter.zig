@@ -1,11 +1,13 @@
 //! The decoders as the boundary reaches them (`adapters-follow-formats`,
 //! `tools-the-provider-runs`, `foreign-credential-on-a-secret-host`): `boundary.model.Decoders`
-//! over the `decoders` module.
+//! over the `decoders` module, whose bodies are read with the reading maps the shipped
+//! extensions hold (`declarative-extensions-need-no-computer`).
 //!
 //! - `route` gives a path's format as the decoders' own number for it and its name, with the
-//!   model a Gemini path names.
+//!   model a path names, for the map that names one there.
 //! - `open` makes a reader of one side of one call: a `dec.Body` on the heap, whose facts and
-//!   account lines go to the boundary's `Sink` as text. A line of the program's account starts
+//!   account lines go to the boundary's `Sink` as text. A side no map can read opens no reader:
+//!   a request with none is not sent. A line of the program's account starts
 //!   with `program.`, so a record never reads what the program wrote of its own conversation as a
 //!   fact: both have lines named alike (`previous_reply=`, `conversation=`).
 //! - `finishRequest` fails closed: every reason a request could not be read is `Unreadable`, and
@@ -13,13 +15,15 @@
 //! - `accountOf` reads the ChatGPT account a sign-in's access token names, on OpenAI's hosts
 //!   only and from a token written strictly: Codex renews the token, and the account in it stays
 //!   (`foreign-credential-on-a-secret-host`, 25 November 2026).
-//! - `isModelHost` names the provider hosts these decoders read calls to. The boundary holds a
-//!   limited computer's requests to one to its model-host rules only once the host is allowed and
-//!   marked read: it never makes a host reachable or read (`explicit-hosts-and-reading`).
+//! - `isModelHost` names the provider hosts these decoders read calls to: the hosts of each
+//!   extension Ravine ships with a reading map (`ModelHosts`). The boundary holds a limited
+//!   computer's requests to one to its model-host rules only once the host is allowed and marked
+//!   read: it never makes a host reachable or read (`explicit-hosts-and-reading`).
 
 const std = @import("std");
 const dec = @import("decoders");
 const boundary = @import("boundary");
+const extensions = @import("extensions");
 
 const model = boundary.model;
 const facts = dec.facts;
@@ -34,9 +38,13 @@ pub const account_prefix = "program.";
 
 pub const Adapter = struct {
     gpa: std.mem.Allocator,
+    hosts: ModelHosts,
 
+    /// Reads the model hosts from the shipped manifests, and compiles the shipped maps once for
+    /// the process, here rather than on the first connection's thread.
     pub fn init(gpa: std.mem.Allocator) Adapter {
-        return .{ .gpa = gpa };
+        _ = dec.shipped();
+        return .{ .gpa = gpa, .hosts = .ofShipped(gpa) };
     }
 
     /// The table the boundary is handed. It points at `self`, which must not move while the
@@ -59,36 +67,111 @@ pub const Adapter = struct {
         const reader = self.gpa.create(Reader) catch |err| switch (err) {
             error.OutOfMemory => return null,
         };
-        reader.init(self.gpa, format, side, framing, sink);
+        reader.init(self.gpa, format, side, framing, sink) catch |err| switch (err) {
+            error.MapsRefused, error.SideNotRead, error.FramingNotDeclared, error.Unverified, error.RawNotRead => {
+                self.gpa.destroy(reader);
+                return null;
+            },
+        };
         return .{ .ptr = reader, .vtable = &Reader.vtable };
     }
 
-    fn accountOf(_: *anyopaque, host: []const u8, credential: []const u8) ?[]const u8 {
+    fn accountOf(ptr: *anyopaque, host: []const u8, credential: []const u8) ?[]const u8 {
+        const self: *Adapter = @ptrCast(@alignCast(ptr));
         // Each provider's subscription sign-in token is accepted strictly on that provider's own
         // hosts (`foreign-credential-on-a-secret-host`, B5).
         if (isOpenAiHost(host)) return chatgptAccount(credential, &account_buf);
         if (isAnthropicHost(host)) return anthropicAccount(credential, &account_buf);
-        if (isGeminiHost(host)) return geminiAccount(credential, &account_buf);
+        if (self.hosts.hasOf(google_extension, host)) return geminiAccount(credential, &account_buf);
         return null;
     }
 
-    fn isModelHost(_: *anyopaque, host: []const u8) bool {
-        return isModelApiHost(host);
+    fn isModelHost(ptr: *anyopaque, host: []const u8) bool {
+        const self: *Adapter = @ptrCast(@alignCast(ptr));
+        return self.hosts.has(host);
     }
 };
 
-/// The model hosts the decoders here read calls to: the boundary holds a limited computer's
-/// requests to one of them to its model-host rules once the host is allowed and marked read.
-/// It never makes a host reachable or read (`explicit-hosts-and-reading`).
-pub const model_api_hosts = [_][]const u8{ "api.anthropic.com", "api.openai.com", "chatgpt.com", "generativelanguage.googleapis.com" };
+/// The shipped extension whose hosts take a Google sign-in's token: the Gemini API's.
+const google_extension = "google";
 
-/// Whether `host` is one of `model_api_hosts`, in any case, with or without the final dot.
-pub fn isModelApiHost(host: []const u8) bool {
-    const h = if (std.mem.endsWith(u8, host, ".")) host[0 .. host.len - 1] else host;
-    for (model_api_hosts) |m| {
-        if (std.ascii.eqlIgnoreCase(h, m)) return true;
+/// The most model hosts kept, across the shipped extensions with a reading map.
+pub const model_hosts_max = 16;
+/// The longest host name (`extensions.manifest.validHost`).
+const host_bytes_max = 253;
+
+/// The model hosts the decoders here read calls to: the hosts each shipped extension that holds a
+/// reading map (`decoders` in its manifest) allows (`presets.hosts`), read from the manifests the
+/// build embeds. The boundary holds a limited computer's requests to one of them to its
+/// model-host rules once the host is allowed and marked read. It never makes a host reachable or
+/// read (`explicit-hosts-and-reading`).
+pub const ModelHosts = struct {
+    names: [model_hosts_max][host_bytes_max]u8 = undefined,
+    lens: [model_hosts_max]u8 = undefined,
+    /// The id of the shipped extension that names each host.
+    owners: [model_hosts_max][]const u8 = undefined,
+    n: usize = 0,
+    /// Why the shipped manifests could not be read, if they could not. Every host is then a model
+    /// host: a limited computer holds every request to a host it reads to the model-host rules
+    /// rather than let one pass unread. No host then takes a sign-in's token by its extension.
+    unread: ?ReadError = null,
+
+    pub const ReadError = extensions.manifest.Error || error{
+        /// The shipped extensions with a reading map allow more hosts than are kept.
+        TooManyHosts,
+    };
+
+    /// The model hosts of the extensions Ravine ships. `gpa` holds each manifest while it is read.
+    pub fn ofShipped(gpa: std.mem.Allocator) ModelHosts {
+        var hosts: ModelHosts = .{};
+        hosts.read(gpa) catch |err| {
+            hosts.n = 0;
+            hosts.unread = err;
+        };
+        return hosts;
     }
-    return false;
+
+    fn read(hosts: *ModelHosts, gpa: std.mem.Allocator) ReadError!void {
+        for (extensions.registry.shipped) |s| {
+            var m = try extensions.manifest.parseAndValidate(gpa, s.bytes, null);
+            defer m.deinit();
+            if (m.decoders.len == 0) continue;
+            for (m.hosts) |h| {
+                if (hosts.n == model_hosts_max or h.len > host_bytes_max) return error.TooManyHosts;
+                @memcpy(hosts.names[hosts.n][0..h.len], h);
+                hosts.lens[hosts.n] = @intCast(h.len);
+                hosts.owners[hosts.n] = s.id;
+                hosts.n += 1;
+            }
+        }
+    }
+
+    fn name(hosts: *const ModelHosts, i: usize) []const u8 {
+        return hosts.names[i][0..hosts.lens[i]];
+    }
+
+    /// Whether `host` is a model host, in any case, with or without the final dot.
+    pub fn has(hosts: *const ModelHosts, host: []const u8) bool {
+        if (hosts.unread != null) return true;
+        const h = withoutFinalDot(host);
+        for (0..hosts.n) |i| {
+            if (std.ascii.eqlIgnoreCase(h, hosts.name(i))) return true;
+        }
+        return false;
+    }
+
+    /// Whether `host` is one the shipped extension `id` allows and reads calls to.
+    pub fn hasOf(hosts: *const ModelHosts, id: []const u8, host: []const u8) bool {
+        const h = withoutFinalDot(host);
+        for (0..hosts.n) |i| {
+            if (std.mem.eql(u8, hosts.owners[i], id) and std.ascii.eqlIgnoreCase(h, hosts.name(i))) return true;
+        }
+        return false;
+    }
+};
+
+fn withoutFinalDot(host: []const u8) []const u8 {
+    return if (std.mem.endsWith(u8, host, ".")) host[0 .. host.len - 1] else host;
 }
 
 /// The decoders' number for a format, as `Route.format` carries it.
@@ -161,11 +244,11 @@ const Reader = struct {
         .release = release,
     };
 
-    fn init(self: *Reader, gpa: std.mem.Allocator, format: dec.Format, side: model.Side, framing: model.Framing, sink: model.Sink) void {
+    fn init(self: *Reader, gpa: std.mem.Allocator, format: dec.Format, side: model.Side, framing: model.Framing, sink: model.Sink) Body.InitError!void {
         self.gpa = gpa;
         self.lines = .{ .sink = sink, .side = side };
         self.finished = false;
-        self.body.init(format, sideOf(side), framingOf(framing), &self.lines);
+        try self.body.init(format, sideOf(side), framingOf(framing), &self.lines);
     }
 
     fn of(ptr: *anyopaque) *Reader {
@@ -194,7 +277,7 @@ const Reader = struct {
         const self = of(ptr);
         self.finish();
         const read = self.body.request() catch |err| switch (err) {
-            error.NotJson, error.TooDeep, error.NumberTooLong, error.CutShort, error.NoDocument => return error.Unreadable,
+            error.NotJson, error.TooDeep, error.NumberTooLong, error.CutShort, error.NoDocument, error.Malformed, error.TooLong => return error.Unreadable,
         };
         return .{ .documents = read.documents, .lone_halves = read.lone_halves, .tools_past_boundary = read.toolsPastBoundary() };
     }
@@ -307,14 +390,8 @@ pub fn isAnthropicHost(host: []const u8) bool {
     return hostInDomains(host, &.{"anthropic.com"});
 }
 
-/// Whether `host` is Google's Gemini API host (`generativelanguage.googleapis.com`).
-pub fn isGeminiHost(host: []const u8) bool {
-    const h = if (std.mem.endsWith(u8, host, ".")) host[0 .. host.len - 1] else host;
-    return std.ascii.eqlIgnoreCase(h, "generativelanguage.googleapis.com");
-}
-
 fn hostInDomains(host: []const u8, domains: []const []const u8) bool {
-    const h = if (std.mem.endsWith(u8, host, ".")) host[0 .. host.len - 1] else host;
+    const h = withoutFinalDot(host);
     for (domains) |domain| {
         if (std.ascii.eqlIgnoreCase(h, domain)) return true;
         if (h.len > domain.len + 1 and h[h.len - domain.len - 1] == '.' and std.ascii.eqlIgnoreCase(h[h.len - domain.len ..], domain)) return true;
@@ -659,10 +736,10 @@ test "each format's request is routed, read and written as lines, the account ap
     const d = adapter.decoders();
     // The Responses sample turns on `web_search`, which OpenAI runs.
     const cases = [_]struct { path: []const u8, name: []const u8, body: []const u8, want: []const u8, past: bool }{
-        .{ .path = "/v1/messages", .name = "anthropic-messages", .body = dec.anthropic.sample_request, .want = "request model_asked=claude-fable-5-2\n", .past = false },
-        .{ .path = "/v1/responses", .name = "openai-responses", .body = dec.responses.sample_request, .want = "request tool_declared index=2 runs=provider kind=web_search name=\n", .past = true },
-        .{ .path = "/v1/chat/completions", .name = "openai-chat", .body = dec.chat.sample_request, .want = "request model_asked=", .past = false },
-        .{ .path = "/v1beta/models/gemini-3-pro:generateContent", .name = "gemini", .body = dec.gemini.sample_request, .want = "request ", .past = false },
+        .{ .path = "/v1/messages", .name = "anthropic-messages", .body = dec.samples.anthropic.sample_request, .want = "request model_asked=claude-fable-5-2\n", .past = false },
+        .{ .path = "/v1/responses", .name = "openai-responses", .body = dec.samples.responses.sample_request, .want = "request tool_declared index=2 runs=provider kind=web_search name=\n", .past = true },
+        .{ .path = "/v1/chat/completions", .name = "openai-chat", .body = dec.samples.chat.sample_request, .want = "request model_asked=", .past = false },
+        .{ .path = "/v1beta/models/gemini-3-pro:generateContent", .name = "gemini", .body = dec.samples.gemini.sample_request, .want = "request ", .past = false },
     };
     for (cases) |case| {
         const r = d.route(case.path) orelse return error.TestUnexpectedResult;
@@ -693,6 +770,32 @@ test "the model hosts are exactly the providers' API hosts, in any case, with or
     for ([_][]const u8{ "anthropic.com", "console.anthropic.com", "openai.com", "auth.openai.com", "www.chatgpt.com", "googleapis.com", "api.typeform.com", "api.github.com", "", "." }) |host| {
         try testing.expect(!d.isModelHost(host));
     }
+}
+
+test "the model hosts are the hosts of each shipped extension with a reading map, and no other" {
+    var adapter = Adapter.init(testing.allocator);
+    const d = adapter.decoders();
+    try testing.expectEqual(@as(?ModelHosts.ReadError, null), adapter.hosts.unread);
+    var with_maps: usize = 0;
+    for (extensions.registry.shipped) |s| {
+        var m = try extensions.manifest.parseAndValidate(testing.allocator, s.bytes, null);
+        defer m.deinit();
+        for (m.hosts) |h| try testing.expectEqual(m.decoders.len > 0, d.isModelHost(h));
+        if (m.decoders.len > 0) with_maps += m.hosts.len;
+    }
+    try testing.expectEqual(with_maps, adapter.hosts.n);
+    // A Google sign-in's token goes to the hosts of Google's extension alone.
+    try testing.expect(adapter.hosts.hasOf("google", "generativelanguage.googleapis.com."));
+    try testing.expect(!adapter.hosts.hasOf("google", "api.openai.com"));
+    try testing.expect(!adapter.hosts.hasOf("openai", "generativelanguage.googleapis.com"));
+}
+
+test "planted: model hosts that cannot be read make every host a model host, and none take a token by its extension" {
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const hosts = ModelHosts.ofShipped(failing.allocator());
+    try testing.expectEqual(@as(?ModelHosts.ReadError, error.OutOfMemory), hosts.unread);
+    for ([_][]const u8{ "api.anthropic.com", "api.github.com", "example.org" }) |h| try testing.expect(hosts.has(h));
+    try testing.expect(!hosts.hasOf("google", "generativelanguage.googleapis.com"));
 }
 
 test "a route keeps the format's number and the model a Gemini path names" {
@@ -759,7 +862,7 @@ test "a request that cannot be read is refused, whatever the reason" {
     const r = d.route("/v1/messages") orelse return error.TestUnexpectedResult;
     const reply = d.open(r, .reply, .json, lines.sink()) orelse return error.TestUnexpectedResult;
     defer reply.release();
-    reply.plain(dec.anthropic.sample_reply);
+    reply.plain(dec.samples.anthropic.sample_reply);
     try testing.expectError(error.Unreadable, reply.finishRequest());
 }
 
@@ -771,7 +874,7 @@ test "a reply is read as JSON, as events and as WebSocket messages" {
     var json_lines: Lines = .{};
     defer json_lines.deinit();
     const one = d.open(r, .reply, .json, json_lines.sink()) orelse return error.TestUnexpectedResult;
-    one.plain(dec.anthropic.sample_reply);
+    one.plain(dec.samples.anthropic.sample_reply);
     const read_one = one.finishReply();
     one.release();
     try testing.expectEqual(@as(u64, 1), read_one.documents);
@@ -781,7 +884,7 @@ test "a reply is read as JSON, as events and as WebSocket messages" {
 
     var stream: std.ArrayList(u8) = .empty;
     defer stream.deinit(testing.allocator);
-    for (dec.anthropic.sample_stream) |doc| {
+    for (dec.samples.anthropic.sample_stream) |doc| {
         try stream.appendSlice(testing.allocator, "event: message\ndata: ");
         try stream.appendSlice(testing.allocator, doc);
         try stream.appendSlice(testing.allocator, "\n\n");
@@ -795,14 +898,14 @@ test "a reply is read as JSON, as events and as WebSocket messages" {
     // A second finish answers as the first did.
     try testing.expectEqual(read_events, events.finishReply());
     events.release();
-    try testing.expectEqual(@as(u64, dec.anthropic.sample_stream.len), read_events.documents);
+    try testing.expectEqual(@as(u64, dec.samples.anthropic.sample_stream.len), read_events.documents);
     try testing.expectEqual(@as(u64, 0), read_events.unread);
     try testing.expect(event_lines.has("reply model_answered=claude-fable-5-2-20261101\n"));
 
     var ws_lines: Lines = .{};
     defer ws_lines.deinit();
     const ws = d.open(r, .reply, .messages, ws_lines.sink()) orelse return error.TestUnexpectedResult;
-    for (dec.anthropic.sample_stream) |doc| {
+    for (dec.samples.anthropic.sample_stream) |doc| {
         ws.plain(doc);
         ws.endDocument();
     }
@@ -810,7 +913,7 @@ test "a reply is read as JSON, as events and as WebSocket messages" {
     ws.endDocument();
     const read_ws = ws.finishReply();
     ws.release();
-    try testing.expectEqual(@as(u64, dec.anthropic.sample_stream.len + 1), read_ws.documents);
+    try testing.expectEqual(@as(u64, dec.samples.anthropic.sample_stream.len + 1), read_ws.documents);
     try testing.expectEqual(@as(u64, 1), read_ws.unread);
     try testing.expectEqualStrings(event_lines.out.items, ws_lines.out.items);
 }
