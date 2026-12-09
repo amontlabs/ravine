@@ -2103,6 +2103,7 @@ const RedactedBody = struct {
             r.content(rest[0..n]) catch |err| switch (err) {
                 error.HeldTooMuch => {
                     t.failed = true;
+                    t.body.not_given += 1;
                     return;
                 },
             };
@@ -3238,8 +3239,9 @@ const Exchange = struct {
         var to_body: ToBody = .{ .body = reader };
         defer if (reader.reader) |rd| {
             const read = rd.finishReply();
+            const unread = read.unread + reader.not_given;
             reader.release();
-            if (read.unread > 0 or read.lone_halves > 0) self.note("\"model\",\"side\":\"reply\",\"documents\":{d},\"not_read\":{d},\"lone_utf16_halves\":{d}", .{ read.documents, read.unread, read.lone_halves });
+            if (unread > 0 or read.lone_halves > 0) self.note("\"model\",\"side\":\"reply\",\"documents\":{d},\"not_read\":{d},\"lone_utf16_halves\":{d}", .{ read.documents, unread, read.lone_halves });
         };
 
         const hs = self.host_set orelse {
@@ -6358,4 +6360,22 @@ test "slow upstream reply header succeeds within response_header_ms even when it
     try t.host.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     const got = try t.program.message(&pb);
     try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nok"));
+}
+
+test "a reply's content the search cannot hold is not read, and is said not read" {
+    const value = "0123456789abcdefghijklmnopqrstuvwxyz";
+    const mask_: [value.len]u8 = @splat('-');
+    const secrets = [_]match.SecretIn{.{ .value = value, .mask = &mask_ }};
+    var set = try redact.Set.init(testing.allocator, &secrets, .{ .mode = .runs });
+    defer set.deinit(testing.allocator);
+    // A search that holds less than one piece the body hands it.
+    var r = try redact.Redactor.init(testing.allocator, &set, 64);
+    defer r.deinit(testing.allocator);
+    var reader: model.MaybeReader = .{ .reader = FakeDecoders.open(undefined, .{ .format = 1, .name = "messages" }, .request, .json, undefined) orelse return error.OutOfMemory };
+    defer reader.release();
+    var body: RedactedBody = .of(&r, &reader);
+    const content: [RedactedBody.piece_max]u8 = @splat('a');
+    body.plain(&content);
+    body.finish();
+    try testing.expectEqual(@as(u64, 1), reader.not_given);
 }

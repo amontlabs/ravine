@@ -203,6 +203,9 @@ pub const Decoders = struct {
 /// A reader that may be absent: what the relay holds for each side.
 pub const MaybeReader = struct {
     reader: ?Reader = null,
+    /// Documents the relay could not hand the reader whole, which it did not read: said with
+    /// what the reader itself could not read.
+    not_given: u64 = 0,
 
     pub fn plain(m: *MaybeReader, bytes: []const u8) void {
         if (m.reader) |r| r.plain(bytes);
@@ -214,5 +217,6 @@ pub const MaybeReader = struct {
     pub fn release(m: *MaybeReader) void {
         if (m.reader) |r| r.release();
         m.reader = null;
+        m.not_given = 0;
     }
 };
