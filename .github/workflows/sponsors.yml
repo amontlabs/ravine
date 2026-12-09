@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 concurrency:
   group: sponsors
@@ -18,4 +19,5 @@ jobs:
     uses: amontlabs/.github/.github/workflows/sponsors-readme.yml@main
     with:
       file: README.md
+      open_pr: true
     secrets: inherit
