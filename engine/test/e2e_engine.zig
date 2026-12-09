@@ -139,8 +139,17 @@ pub const Parsed = union(enum) {
     refused: Refusal,
 };
 
-/// The kinds of fact a computer's record takes from outside: what it did, seen from outside.
-const fact_kinds = [_][]const u8{ "model_call", "tool_call", "file_change", "host_reached", "gap" };
+/// The kinds of fact a computer's record takes from outside: what it did, seen from outside, and
+/// where the disk tap or the recorder saw nothing.
+const fact_kinds = [_][]const u8{ "model_call", "tool_call", "file_change", "host_reached", "gap", "disk_gap", "silence" };
+
+/// Who writes a fact of `kind` in a real computer's record: the disk tap its `disk_gap`, the
+/// recorder its `silence`, and the boundary every other kind the harness takes.
+fn factSource(kind: []const u8) recorder.Source.Outside {
+    if (std.mem.eql(u8, kind, "disk_gap")) return .disk_tap;
+    if (std.mem.eql(u8, kind, "silence")) return .recorder;
+    return .boundary;
+}
 
 /// The fields every record line carries, which a payload may not name again.
 const reserved_fields = [_][]const u8{ "v", "seq", "prev", "time", "computer", "source", "is", "kind" };
@@ -488,7 +497,7 @@ pub const Harness = struct {
         // A scope's lines never go back in time, even when the wall clock does.
         const time_ns = @max(now, scope.last_time_ns orelse now);
         scope.append(time_ns, kind, switch (is) {
-            .fact => .{ .outside_fact = .boundary },
+            .fact => .{ .outside_fact = factSource(kind) },
             .report => .{ .inside_report = .probe },
         }, fields) catch |err| switch (err) {
             error.OutOfMemory => return .out_of_memory,
