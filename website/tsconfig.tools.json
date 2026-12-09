@@ -32,6 +32,8 @@
     "../tools/*/test/**",
     "**/*.test.js",
     "**/*.test.mjs",
+    "../tools/**/*.test.js",
+    "../tools/**/*.test.mjs",
     "scripts/fixtures/**"
   ]
 }
