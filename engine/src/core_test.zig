@@ -3368,3 +3368,43 @@ test "an extension's parts staged and no change after them, as after a crash bef
     try testing.expectEqual(@as(usize, 0), back.computers.items[0].hosts.len);
     try testing.expectEqual(@as(usize, 2), back.extension_staging.items[0].items.len);
 }
+
+test "an extension's install is refused while a revoke or an unread of a host it adds is under way, and taken once that is done" {
+    const Case = struct { on: enum { allow, read }, off: enum { revoke, unread }, item: input.ExtensionItem };
+    const host = try api.Host.init("api.acme.dev");
+    const cases = [_]Case{
+        .{ .on = .allow, .off = .revoke, .item = .{ .host = host } },
+        .{ .on = .read, .off = .unread, .item = .{ .read_host = host } },
+    };
+    for (cases) |case| {
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withComputer(&h);
+        var n = m.next;
+        _ = try acceptedOf(try h.call(m.session, n, switch (case.on) {
+            .allow => try hostCall(.allow, m.base, "api.acme.dev"),
+            .read => try hostCall(.read, m.base, "api.acme.dev"),
+        }));
+        n += 1;
+        try h.driverOk();
+        // The narrowing is in force from its call on, and its helper has not applied it yet.
+        _ = try acceptedOf(try h.call(m.session, n, switch (case.off) {
+            .revoke => try hostCall(.revoke, m.base, "api.acme.dev"),
+            .unread => try hostCall(.unread, m.base, "api.acme.dev"),
+        }));
+        n += 1;
+        const narrowing = h.lastEffect();
+        // Taken in, the host would be back on the computer while the narrowing that took it
+        // out is still under way.
+        try stage(&h, m.base, &.{case.item});
+        try testing.expectEqualDeep(refused(.operation_under_way), try activate(&h, m.session, n, .install, m.base, 1));
+        n += 1;
+        try testing.expectEqual(@as(usize, 0), h.state.extensions.len);
+        try h.finish(narrowing, .ok);
+        try stage(&h, m.base, &.{case.item});
+        _ = try acceptedOf(try activate(&h, m.session, n, .install, m.base, 1));
+        try h.driverOk();
+        try testing.expectEqual(@as(usize, 1), h.state.extensions.len);
+        try h.follow();
+    }
+}

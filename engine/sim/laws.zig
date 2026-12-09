@@ -2448,6 +2448,18 @@ fn editId(edit: *const api.RuleEdit) ?*const api.RuleId {
     };
 }
 
+/// Whether an allow or a revoke of `host` on `computer` is under way, or, with `reads`, a read
+/// or an unread of it.
+fn hostChangeUnderWay(before: *const Before, computer: ids.ComputerId, host: *const api.Host, comptime reads: bool) bool {
+    for (before.operations.constSlice()) |*op| switch (op.work) {
+        .allow_host, .revoke_host => |*w| if (!reads and w.change.computer == computer and w.change.host.eql(host)) return true,
+        .read_host, .unread_host => |*w| if (reads and w.change.computer == computer and w.change.host.eql(host)) return true,
+        .setup, .fork, .control, .restore, .set_mode, .attach_secret, .detach_secret, .delete_secret, .create_checkpoint => {},
+        .open_link, .bind_callback, .open_port, .close_port, .change_rules, .answer_ask, .apply_extension => {},
+    };
+    return false;
+}
+
 /// Whether a rule change of `computer` under way names the same rule as `edit`, or asking on
 /// unlisted hosts too.
 fn ruleEditUnderWay(before: *const Before, computer: ids.ComputerId, edit: *const api.RuleEdit) bool {
@@ -3073,14 +3085,15 @@ pub fn underWay(before: *const Before, call: *const input.Call) bool {
                 .not_answered => false,
             };
         },
-        // An extension's change of any computer under way, a widening of this one, or a rule
-        // change under way that names a rule it stages.
+        // An extension's change of any computer under way, a widening of this one, or a change
+        // under way of a host, a host read or a rule it stages.
         .extensions_install, .extensions_enable => |*a| {
             if (beingMadeOrDropped(before, a.computer) or extensionChangeBefore(before) or wideningUnderWay(before, a.computer)) return true;
             const staged = stagedForCall(before, a) orelse return false;
             for (staged.items.constSlice()) |*item| switch (item.*) {
                 .rule => |*r| if (ruleEditUnderWay(before, a.computer, &.{ .add = r.* })) return true,
-                .host, .read_host => {},
+                .host => |*h| if (hostChangeUnderWay(before, a.computer, h, false)) return true,
+                .read_host => |*h| if (hostChangeUnderWay(before, a.computer, h, true)) return true,
             };
             return false;
         },

@@ -1596,12 +1596,16 @@ fn changeExtension(ctx: *Ctx, a: *const api.SealedExtensionChange, activation: A
             if (sameItem(earlier, item)) return refuse(.invalid_input);
         }
         switch (item.*) {
+            // A host a revoke or an unread under way took out stays out until it is done, as
+            // for an allow or a read of it (`allowHost`, `readHost`).
             .host => |*h| {
                 if (hostIndex(c, h) != null) return refuse(.invalid_input);
+                if (pendingHost(state, a.computer, h).same) return refuse(.operation_under_way);
                 hosts += 1;
             },
             .read_host => |*h| {
                 if (readIndex(c, h) != null) return refuse(.invalid_input);
+                if (pendingReadHost(state, a.computer, h).same) return refuse(.operation_under_way);
                 reads += 1;
             },
             .rule => |*r| {
