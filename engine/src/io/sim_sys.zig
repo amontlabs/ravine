@@ -234,7 +234,8 @@ pub const SimSys = struct {
 
     /// A machine with only its root directory, already on disk.
     pub fn init(gpa: Allocator, opts: Options) SimSys {
-        std.debug.assert(opts.cwd.len > 0 and opts.cwd[0] == '/');
+        std.debug.assert(opts.cwd.len > 0);
+        std.debug.assert(opts.cwd[0] == '/');
         var s: SimSys = .{ .gpa = gpa, .wall_ns = opts.wall_ns, .prng = .init(opts.seed), .cwd = opts.cwd };
         s.nodes.append(gpa, .{ .kind = .directory, .mode = 0o755, .uid = s.uid, .mtime_ns = s.wall_ns }) catch oom();
         return s;
@@ -376,7 +377,8 @@ pub const SimSys = struct {
     /// Makes the directories of `path`, an absolute path, already on disk, as a machine where
     /// they were made long ago. Not counted, and never struck by a fault.
     pub fn mkdirDurable(self: *SimSys, path: []const u8) void {
-        std.debug.assert(path.len > 0 and path[0] == '/');
+        std.debug.assert(path.len > 0);
+        std.debug.assert(path[0] == '/');
         var at = root_node;
         var it = std.mem.tokenizeScalar(u8, path, '/');
         while (it.next()) |name| {

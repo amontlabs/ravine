@@ -43,12 +43,20 @@
 //!     (`lines-bypass-the-core`), and `build.zig` gives the module of the core, `engine`, no
 //!     module to import;
 //!   - building an `Input`, or holding one that can be changed, anywhere but in `input.zig`;
+//!   - a function that calls itself, by its name or as a method of its own type: the core has
+//!     no recursion, so its stack has a bound. A call that gives a `comptime` type parameter
+//!     another type is another function, which the compiler makes, and passes;
 //! - the protocol (`src/protocol/`) holds the core's rules for states, failures and stops, and its
 //!   rules for `std` and for what writes record lines: the core imports it. It imports only
-//!   `std`, its own files, the core's and the build's options;
-//! - every other file never swallows a failure (`catch {}`, an empty `else |err|`, `catch
+//!   `std`, its own files, the core's and the build's options. What it sends holds no `usize` or
+//!   `isize`, whose size is the machine's word: no field, union payload or enum tag type of its
+//!   containers but its codec's cursors (`protocol_cursors`);
+//! - the recorder's `extern` and `packed` structs, whose bytes are what it writes, hold no `usize`
+//!   or `isize` either;
+//! - every file that ships never swallows a failure (`catch {}`, an empty `else |err|`, `catch
 //!   unreachable`), never turns a failed parse or read into 0, even in a `switch` on its failure,
-//!   never turns its safety checks off, has no `TODO`, and never builds an `Input`;
+//!   never turns its safety checks off, has no `TODO`, never builds an `Input`, and never asserts
+//!   two conditions at once (`assert(a and b)`): a stop says which condition broke;
 //! - the loop, the recorder, the drivers and the client never compare tags;
 //! - the command (`src/command/`) never compares tags, not even through `std.meta.eql`, has no
 //!   `else` or `_` prong in a `switch`, never stops with a bare `unreachable` or `@panic`, and
@@ -84,9 +92,19 @@
 //! of its file: one inside a container runs only when a test names the container, and `zig build
 //! test` says nothing of it otherwise. A test skipped on purpose is listed below with its reason.
 //!
-//! `check/planted/` holds files of refused forms, each named for its rule, and this check's own
-//! test fails unless it refuses every one of them in every place its rule holds, and unless every
-//! rule has one (`check-must-catch-a-fault`).
+//! What ships is checked over the whole tree: every file of `src/` that is not a test is built
+//! into the engine, the helper, its guard, the command or the client's library, through imports
+//! whose names are used (the compiler reads nothing else), and every command of the helper's
+//! control protocol is sent by one of them. What is not yet is listed with its reason, and the
+//! check fails once a listed one is, so the lists only shrink.
+//!
+//! A refused form in a file other work owns is listed with its count in `quarantined_findings`;
+//! the check fails once the count changes.
+//!
+//! `check/planted/` holds files of refused forms, each named for its rule, and trees of files for
+//! the rules of what ships, each named for its rule; this check's own test fails unless it refuses
+//! every one of them in every place its rule holds, and unless every rule has one
+//! (`check-must-catch-a-fault`).
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -131,6 +149,16 @@ pub const Rule = enum {
     /// An `@import` of the recorder, the loop, the receipts or the engine's module: what writes
     /// record lines, which never pass through the core (`lines-bypass-the-core`).
     record_line_import,
+    /// A function of the core that calls itself, by its name or through its own type: the core
+    /// has no recursion (`tigerstyle-by-place`), so its stack has a bound.
+    direct_recursion,
+    /// `assert(a and b)`: two conditions in one assertion, so a stop on it does not say which
+    /// broke. Each condition is its own `assert`.
+    compound_assert,
+    /// A `usize` or `isize` in a field of a type the protocol sends, or of an `extern` or `packed`
+    /// struct of the recorder, whose bytes are what it writes: a layout that depends on the
+    /// machine's word (`formats-carry-versions`).
+    arch_sized_int_in_wire,
 };
 
 /// Where a file is, which decides the rules it is held to.
@@ -178,20 +206,22 @@ pub fn applies(zone: Zone, rule: Rule) bool {
     // What no file that ships does: swallow a failure, turn a failed read into 0, turn its
     // safety checks off, leave a marker, or build an `Input`.
     const shipped = switch (rule) {
-        .catch_unreachable, .catch_empty, .set_runtime_safety, .todo_marker, .failure_as_zero, .input_built_outside => true,
+        .catch_unreachable, .catch_empty, .set_runtime_safety, .todo_marker, .failure_as_zero, .input_built_outside, .compound_assert => true,
         else => false,
     };
     return switch (zone) {
         .core => switch (rule) {
-            .direct_os_call, .projection_mutation => false,
+            .direct_os_call, .projection_mutation, .arch_sized_int_in_wire => false,
             else => true,
         },
         .protocol => shipped or switch (rule) {
             .else_prong, .underscore_prong, .tag_comparison, .catch_wildcard, .bare_unreachable, .panic => true,
             .print_or_log, .io_import, .inferred_error_set, .std_unlisted, .record_line_import, .foreign_import => true,
+            .arch_sized_int_in_wire => true,
             else => false,
         },
-        .loop, .recorder => shipped or rule == .tag_comparison or rule == .direct_os_call,
+        .loop => shipped or rule == .tag_comparison or rule == .direct_os_call,
+        .recorder => shipped or rule == .tag_comparison or rule == .direct_os_call or rule == .arch_sized_int_in_wire,
         .drivers => shipped or rule == .tag_comparison,
         .client => shipped or rule == .tag_comparison or rule == .projection_mutation,
         .command => shipped or switch (rule) {
@@ -291,6 +321,11 @@ const real_machine_calls = [_][2][]const u8{
 };
 /// The file of the loop that holds the pipe that wakes its wait.
 const server_file = "loop/server.zig";
+
+/// The protocol's codec cursors: the buffer the encoder writes into and the reader the decoder
+/// reads from. They hold a position in memory and are never encoded, so a `usize` in them is no
+/// layout of the wire.
+const protocol_cursors = [_][]const u8{ "BufferWriter", "Reader" };
 
 /// A name a file gives to `std`, to one of its parts, to itself or to a file it imports.
 const Quoted = std.AutoHashMapUnmanaged(Ast.TokenIndex, []const u8);
@@ -395,6 +430,12 @@ const Checker = struct {
     tests: std.ArrayList([2]Ast.TokenIndex) = .empty,
     /// The top-level `comptime` blocks.
     comptimes: std.ArrayList([2]Ast.TokenIndex) = .empty,
+    /// The functions the file declares, for a call that names the function it is in.
+    fns: std.ArrayList(Ast.Node.Index) = .empty,
+    /// The containers bound to a constant, `const Tree = struct { ... }`: their tokens and name.
+    containers: std.ArrayList(struct { first: Ast.TokenIndex, last: Ast.TokenIndex, name: []const u8 }) = .empty,
+    /// Names bound to `@This()`: `const Self = @This();`.
+    this_names: Names = .empty,
 
     fn report(c: *Checker, rule: Rule, token: Ast.TokenIndex) !void {
         if (!applies(c.zone, rule)) return;
@@ -996,6 +1037,217 @@ const Checker = struct {
         }
     }
 
+    /// Collects the functions, the named containers and the names of `@This()` the check of
+    /// recursion reads.
+    fn collectFunctions(c: *Checker) !void {
+        const tree = c.tree;
+        for (0..tree.nodes.len) |i| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+            if (node == .root) continue;
+            if (tree.nodeTag(node) == .fn_decl) {
+                try c.fns.append(c.gpa, node);
+                continue;
+            }
+            const var_decl = tree.fullVarDecl(node) orelse continue;
+            const init = c.unwrap(var_decl.ast.init_node.unwrap() orelse continue);
+            const name = c.slice(var_decl.ast.mut_token + 1);
+            var buf: [2]Ast.Node.Index = undefined;
+            if (tree.fullContainerDecl(&buf, init) != null) {
+                try c.containers.append(c.gpa, .{ .first = tree.firstToken(init), .last = tree.lastToken(init), .name = name });
+            } else if (c.isThis(init)) {
+                try c.this_names.put(c.gpa, name, {});
+            }
+        }
+    }
+
+    /// Whether `node` is `@This()`.
+    fn isThis(c: *const Checker, node: Ast.Node.Index) bool {
+        const n = c.unwrap(node);
+        return switch (c.tree.nodeTag(n)) {
+            .builtin_call_two, .builtin_call_two_comma => std.mem.eql(u8, c.slice(c.tree.nodeMainToken(n)), "@This"),
+            else => false,
+        };
+    }
+
+    /// The innermost function whose body holds `token`.
+    fn enclosingFn(c: *const Checker, token: Ast.TokenIndex) ?Ast.Node.Index {
+        const tree = c.tree;
+        var best: ?Ast.Node.Index = null;
+        var best_len: usize = std.math.maxInt(usize);
+        for (c.fns.items) |f| {
+            const body = tree.nodeData(f).node_and_node[1];
+            const first = tree.firstToken(body);
+            const last = tree.lastToken(body);
+            if (token < first or token > last) continue;
+            if (last - first < best_len) {
+                best = f;
+                best_len = last - first;
+            }
+        }
+        return best;
+    }
+
+    /// The name of the innermost container bound to a constant that holds `token`.
+    fn enclosingContainer(c: *const Checker, token: Ast.TokenIndex) ?[]const u8 {
+        var best: ?[]const u8 = null;
+        var best_len: usize = std.math.maxInt(usize);
+        for (c.containers.items) |k| {
+            if (token < k.first or token > k.last) continue;
+            if (k.last - k.first < best_len) {
+                best = k.name;
+                best_len = k.last - k.first;
+            }
+        }
+        return best;
+    }
+
+    /// Whether `node`, a type, is the container the function at `at` is declared in: `Self`,
+    /// `@This()`, a name bound to it, or the container's own name, behind pointers and `?`.
+    fn namesOwnType(c: *const Checker, node: Ast.Node.Index, at: Ast.TokenIndex) bool {
+        const tree = c.tree;
+        var n = c.unwrap(node);
+        var depth: usize = 0;
+        while (depth < 8) : (depth += 1) {
+            switch (tree.nodeTag(n)) {
+                .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => n = c.unwrap(tree.fullPtrType(n).?.ast.child_type),
+                .optional_type => n = c.unwrap(tree.nodeData(n).node),
+                else => break,
+            }
+        }
+        if (c.isThis(n)) return true;
+        if (tree.nodeTag(n) != .identifier) return false;
+        const name = c.slice(tree.nodeMainToken(n));
+        if (c.this_names.contains(name)) return true;
+        const own = c.enclosingContainer(at) orelse return false;
+        return std.mem.eql(u8, name, own);
+    }
+
+    /// Whether `name` is bound again between `from` and `to`, by a constant, a variable or a
+    /// capture: a call of it there calls the new binding, not the function.
+    fn rebound(c: *const Checker, name: []const u8, from: Ast.TokenIndex, to: Ast.TokenIndex) bool {
+        const tree = c.tree;
+        var t = from + 1;
+        while (t < to) : (t += 1) {
+            if (tree.tokenTag(t) != .identifier or !std.mem.eql(u8, c.slice(t), name)) continue;
+            const prev = tree.tokenTag(t - 1);
+            if (prev == .keyword_const or prev == .keyword_var or prev == .pipe) return true;
+            if (prev == .asterisk and tree.tokenTag(t - 2) == .pipe) return true;
+            if (prev == .comma and t + 1 < tree.tokens.len and tree.tokenTag(t + 1) == .pipe) return true;
+        }
+        return false;
+    }
+
+    /// Whether the call `node` calls the function it is written in, at run time: by the
+    /// function's name, or as a method of the function's own type, through its first parameter or
+    /// the type's name. A call that gives a `comptime` parameter of type `type` another type than
+    /// its own is another function, made by the compiler, and its depth is the type's: not one.
+    fn callsItself(c: *const Checker, node: Ast.Node.Index, fn_expr: Ast.Node.Index, args: []const Ast.Node.Index) bool {
+        const tree = c.tree;
+        const at = tree.nodeMainToken(node);
+        const f = c.enclosingFn(at) orelse return false;
+        var buf: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buf, tree.nodeData(f).node_and_node[0]) orelse return false;
+        const name_token = proto.name_token orelse return false;
+        const name = c.slice(name_token);
+        const callee = c.unwrap(fn_expr);
+        // The parameter the first argument is given to: the second for a call through an instance.
+        const offset: usize = switch (tree.nodeTag(callee)) {
+            .identifier => blk: {
+                if (!std.mem.eql(u8, c.slice(tree.nodeMainToken(callee)), name)) return false;
+                if (c.rebound(name, tree.firstToken(f), at)) return false;
+                break :blk 0;
+            },
+            .field_access => blk: {
+                const lhs, const field = tree.nodeData(callee).node_and_token;
+                if (!std.mem.eql(u8, c.slice(field), name)) return false;
+                const owner = c.unwrap(lhs);
+                if (c.isThis(owner)) break :blk 0;
+                if (tree.nodeTag(owner) != .identifier) return false;
+                const owner_name = c.slice(tree.nodeMainToken(owner));
+                if (c.rebound(owner_name, tree.lastToken(tree.nodeData(f).node_and_node[0]), at)) return false;
+                if (c.namesOwnType(owner, name_token)) break :blk 0;
+                // The first parameter, when its type is the function's own: `self.walk(...)`.
+                var params = proto.iterate(tree);
+                const first = params.next() orelse return false;
+                const param_name = first.name_token orelse return false;
+                if (!std.mem.eql(u8, c.slice(param_name), owner_name)) return false;
+                const param_type = first.type_expr orelse return false;
+                if (!c.namesOwnType(param_type, name_token)) return false;
+                break :blk 1;
+            },
+            else => return false,
+        };
+        var params = proto.iterate(tree);
+        var index: usize = 0;
+        while (params.next()) |param| : (index += 1) {
+            const keyword = param.comptime_noalias orelse continue;
+            if (tree.tokenTag(keyword) != .keyword_comptime) continue;
+            const param_type = param.type_expr orelse continue;
+            const param_name = param.name_token orelse continue;
+            if (!c.isIdentifier(c.unwrap(param_type), "type") or index < offset or index - offset >= args.len) continue;
+            if (!c.isIdentifier(c.unwrap(args[index - offset]), c.slice(param_name))) return false;
+        }
+        return true;
+    }
+
+    /// Whether `node`, a field of a container, holds a `usize` or `isize` in its type.
+    fn archSizedField(c: *const Checker, node: Ast.Node.Index) ?Ast.TokenIndex {
+        const tree = c.tree;
+        const field = tree.fullContainerField(node) orelse return null;
+        const type_expr = field.ast.type_expr.unwrap() orelse return null;
+        var t = tree.firstToken(type_expr);
+        const last = tree.lastToken(type_expr);
+        while (t <= last) : (t += 1) {
+            if (tree.tokenTag(t) != .identifier) continue;
+            const name = c.slice(t);
+            if (std.mem.eql(u8, name, "usize") or std.mem.eql(u8, name, "isize")) return t;
+        }
+        return null;
+    }
+
+    /// Whether the fields of the container `node` are what the zone sends or stores as they are:
+    /// every container of the protocol but its codec's cursors, and the `extern` and `packed` ones
+    /// of the recorder.
+    fn wireContainer(c: *const Checker, node: Ast.Node.Index) bool {
+        var buf: [2]Ast.Node.Index = undefined;
+        const decl = c.tree.fullContainerDecl(&buf, node) orelse return false;
+        return switch (c.zone) {
+            .protocol => !c.isProtocolCursor(node),
+            .recorder => decl.layout_token != null,
+            else => false,
+        };
+    }
+
+    /// Whether the container `node` is bound to one of `protocol_cursors`.
+    fn isProtocolCursor(c: *const Checker, node: Ast.Node.Index) bool {
+        const first = c.tree.firstToken(node);
+        for (c.containers.items) |k| {
+            if (k.first != first) continue;
+            for (protocol_cursors) |cursor| {
+                if (std.mem.eql(u8, k.name, cursor)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// The fields, and the type of the tag, of a container the zone sends or stores as it is.
+    fn checkWireFields(c: *Checker, node: Ast.Node.Index) !void {
+        if (!c.wireContainer(node)) return;
+        const tree = c.tree;
+        var buf: [2]Ast.Node.Index = undefined;
+        const decl = tree.fullContainerDecl(&buf, node).?;
+        if (decl.ast.arg.unwrap()) |arg| {
+            const n = c.unwrap(arg);
+            if (tree.nodeTag(n) == .identifier) {
+                const name = c.slice(tree.nodeMainToken(n));
+                if (std.mem.eql(u8, name, "usize") or std.mem.eql(u8, name, "isize")) try c.report(.arch_sized_int_in_wire, tree.nodeMainToken(n));
+            }
+        }
+        for (decl.ast.members) |member| {
+            if (c.archSizedField(member)) |t| try c.report(.arch_sized_int_in_wire, t);
+        }
+    }
+
     fn checkNode(c: *Checker, node: Ast.Node.Index) !void {
         const tree = c.tree;
         const main_token = tree.nodeMainToken(node);
@@ -1061,11 +1313,13 @@ const Checker = struct {
             // An extern or packed union reads the bits of one field as another: a `@bitCast`
             // with no builtin.
             .container_decl, .container_decl_trailing, .container_decl_two, .container_decl_two_trailing, .container_decl_arg, .container_decl_arg_trailing => {
+                try c.checkWireFields(node);
                 if (c.may_cast or tree.tokenTag(main_token) != .keyword_union) return;
                 var buf: [2]Ast.Node.Index = undefined;
                 const decl = tree.fullContainerDecl(&buf, node).?;
                 if (decl.layout_token) |layout| try c.report(.unchecked_cast, layout);
             },
+            .tagged_union, .tagged_union_trailing, .tagged_union_two, .tagged_union_two_trailing, .tagged_union_enum_tag, .tagged_union_enum_tag_trailing => try c.checkWireFields(node),
             .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
                 var buf: [1]Ast.Node.Index = undefined;
                 const proto = tree.fullFnProto(&buf, node).?;
@@ -1105,7 +1359,12 @@ const Checker = struct {
             .call_one, .call_one_comma, .call, .call_comma => {
                 var buf: [1]Ast.Node.Index = undefined;
                 const call = tree.fullCall(&buf, node).?;
+                if (c.callsItself(node, call.ast.fn_expr, call.ast.params)) try c.report(.direct_recursion, main_token);
                 const callee = c.lastName(call.ast.fn_expr) orelse return;
+                // Two conditions in one assertion: a stop on it does not say which broke.
+                if (std.mem.eql(u8, callee, "assert") and call.ast.params.len == 1 and tree.nodeTag(c.unwrap(call.ast.params[0])) == .bool_and) {
+                    try c.report(.compound_assert, main_token);
+                }
                 // A function that takes no machine, called bare from beside it.
                 if (tree.nodeTag(call.ast.fn_expr) == .identifier) for (real_machine_calls) |rc| {
                     if (std.mem.eql(u8, callee, rc[1])) try c.report(.direct_os_call, main_token);
@@ -1717,6 +1976,9 @@ pub fn checkSourceWith(
     defer c.aliases.deinit(gpa);
     defer c.std_lhs.deinit(gpa);
     defer c.std_decls.deinit(gpa);
+    defer c.fns.deinit(gpa);
+    defer c.containers.deinit(gpa);
+    defer c.this_names.deinit(gpa);
     for (tree.rootDecls()) |decl| {
         switch (tree.nodeTag(decl)) {
             .test_decl => try c.tests.append(gpa, .{ tree.firstToken(decl), tree.lastToken(decl) }),
@@ -1726,6 +1988,7 @@ pub fn checkSourceWith(
     }
     try c.collectNames();
     try c.collectInputs();
+    try c.collectFunctions();
     for (0..tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         if (node == .root) continue;
@@ -1753,9 +2016,38 @@ fn checkCommentedTests(gpa: std.mem.Allocator, zone: Zone, source: []const u8, f
     }
 }
 
+/// Refused forms in a file of `src/` that other work owns, with how many it holds. The check passes
+/// them while the count is exact and fails once it changes, either way: the list only shrinks, and
+/// whoever fixes one removes its row.
+const quarantined_findings = [_]struct { path: []const u8, rule: Rule, count: usize, reason: []const u8 }{
+    .{ .path = "recorder/recorder.zig", .rule = .compound_assert, .count = 1, .reason = "recorder.zig is being changed by other work, which splits this assertion" },
+};
+
+/// The row of `quarantined_findings` that holds `rule` in the file at `path`, under `src/`.
+fn quarantinedFinding(path: []const u8, rule: Rule) ?usize {
+    for (quarantined_findings, 0..) |q, i| {
+        if (q.rule == rule and std.mem.eql(u8, q.path, path)) return i;
+    }
+    return null;
+}
+
+/// The rows of `quarantined_findings` whose file does not hold exactly their count: `seen[i]` is
+/// how many of row `i`'s rule its file holds.
+fn staleFindingRows(seen: *const [quarantined_findings.len]usize, src_path: []const u8, say: bool) usize {
+    var stale: usize = 0;
+    for (quarantined_findings, seen) |q, n| {
+        if (n == q.count) continue;
+        stale += 1;
+        if (say) std.debug.print("{s}/{s}: holds {d} of {s}, and the quarantine lists {d}: fix the new ones, or set the row to what is left and remove it at 0\n", .{ src_path, q.path, n, @tagName(q.rule), q.count });
+    }
+    return stale;
+}
+
 pub const Report = struct {
     /// Refused forms found in the files of `src/`.
     src_findings: usize = 0,
+    /// Rows of `quarantined_findings` whose file no longer holds exactly their count.
+    quarantine_stale: usize = 0,
     src_files: usize = 0,
     /// Files of `src/` by zone.
     zone_files: std.EnumArray(Zone, usize) = .initFill(0),
@@ -1764,8 +2056,12 @@ pub const Report = struct {
     planted_count: usize = 0,
     /// The rules some planted file is planted for.
     planted_rules: std.EnumSet(Rule) = .empty,
+    /// The rules of what ships some planted tree is planted for.
+    planted_tree_rules: std.EnumSet(TreeRule) = .empty,
     /// What the check of every test found.
     tests: TreeReport = .{},
+    /// What the check of what ships found.
+    ships: ShipsReport = .{},
 };
 
 /// The rule a planted file is planted for: its name up to the first `-` or `.`.
@@ -1813,6 +2109,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, src_path: []const u8, engine_path
         }
     }
 
+    var quarantine_seen: [quarantined_findings.len]usize = @splat(0);
     var walker = try src_dir.walk(gpa);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
@@ -1837,15 +2134,28 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, src_path: []const u8, engine_path
         report.src_files += 1;
         report.zone_files.getPtr(zone).* += 1;
         for (findings.items) |f| {
+            if (quarantinedFinding(entry.path, f.rule)) |q| {
+                quarantine_seen[q] += 1;
+                continue;
+            }
             report.src_findings += 1;
             std.debug.print("{s}/{s}:{d}:{d}: refused: {s}\n", .{ src_path, entry.path, f.line, f.column, @tagName(f.rule) });
         }
     }
+    report.quarantine_stale = staleFindingRows(&quarantine_seen, src_path, true);
 
     var planted_dir = try cwd.openDir(io, planted_path, .{ .iterate = true });
     defer planted_dir.close(io);
     var pit = planted_dir.iterate();
     while (try pit.next(io)) |entry| {
+        if (entry.kind == .directory) {
+            report.planted_count += 1;
+            if (!try plantedTreeCaught(gpa, io, planted_dir, entry.name, &report.planted_tree_rules)) {
+                report.planted_missed += 1;
+                std.debug.print("{s}/{s}/: not refused for the rule of what ships its name gives\n", .{ planted_path, entry.name });
+            }
+            continue;
+        }
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
         report.planted_count += 1;
         const rule = plantedRule(entry.name) orelse {
@@ -1878,12 +2188,44 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, src_path: []const u8, engine_path
     defer files.deinit(gpa);
     try files.readTree(gpa, io, engine_dir);
     report.tests = try checkTree(gpa, &files, true);
+    report.ships = try checkShipped(gpa, &files, .full, true);
     return report;
+}
+
+/// Whether the planted tree `name` under the planted directory, a tree of files named by their
+/// path under the engine's directory, is refused for the rule of what ships its name gives (up to
+/// the first `-`), checked alone.
+fn plantedTreeCaught(gpa: std.mem.Allocator, io: std.Io, planted_dir: std.Io.Dir, name: []const u8, rules: *std.EnumSet(TreeRule)) !bool {
+    const end = std.mem.indexOfScalar(u8, name, '-') orelse name.len;
+    const rule = std.meta.stringToEnum(TreeRule, name[0..end]) orelse return false;
+    rules.insert(rule);
+    var dir = try planted_dir.openDir(io, name, .{ .iterate = true });
+    defer dir.close(io);
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    var walker = try dir.walk(gpa);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+        const source = try readZ(gpa, io, dir, entry.path);
+        defer gpa.free(source);
+        try files.add(gpa, entry.path, source);
+    }
+    const found = try checkShipped(gpa, &files, .initOne(rule), false);
+    return switch (rule) {
+        .unreached_prod_file => found.unreached != 0,
+        .uncalled_control_command => found.unsent != 0,
+    };
 }
 
 /// The rules with no planted file, but `parse_error`.
 fn rulesWithoutPlant(report: *const Report) usize {
     var missing: usize = 0;
+    for (std.enums.values(TreeRule)) |rule| {
+        if (report.planted_tree_rules.contains(rule)) continue;
+        std.debug.print("no planted tree for {s}\n", .{@tagName(rule)});
+        missing += 1;
+    }
     for (std.enums.values(Rule)) |rule| {
         switch (rule) {
             .parse_error => {},
@@ -2724,6 +3066,400 @@ pub fn checkTree(gpa: std.mem.Allocator, files: *const Files, say: bool) !TreeRe
     return report;
 }
 
+// ---------------------------------------------------------------------------------------------
+// What ships: every file of `src/` is built into what Ravine ships, and every command is sent
+// ---------------------------------------------------------------------------------------------
+
+/// The checks of what ships, read over the whole tree rather than one file. Each has planted
+/// trees under `check/planted/<rule>/`, which the check must refuse (`check-must-catch-a-fault`).
+pub const TreeRule = enum {
+    /// A file of `src/`, not a test, that nothing Ravine ships imports: code that is checked,
+    /// reviewed and tested, and never runs.
+    unreached_prod_file,
+    /// A command of the helper's control protocol (`control.Command`) that nothing Ravine ships
+    /// sends: a handler no engine reaches.
+    uncalled_control_command,
+};
+
+/// The roots of what Ravine ships, under the engine's directory: the engine, the helper and its
+/// guard of gvproxy, the command and the client's library.
+const production_roots = [_][]const u8{ "src/main_engine.zig", "src/main_helper.zig", "src/helper/daemon/gvguard_main.zig", "src/command/command.zig", "src/client/c.zig" };
+
+/// Files of `src/`, not named as tests, that nothing that ships builds in, each with why. The
+/// compiler reads a declaration only when something uses it, so a file imported by a constant
+/// nothing names is not built in. The check fails once a listed file is built in, or is gone, so
+/// the list only shrinks.
+const unreached_quarantine = [_]struct { path: []const u8, reason: []const u8 }{
+    .{ .path = "src/helper/boundary/quic.zig", .reason = "the boundary does not refuse QUIC datagrams with it yet (`ending-the-encrypted-connection`)" },
+    .{ .path = "src/panels/panels.zig", .reason = "no program folds the record into panels yet (`declarative-extensions-need-no-computer`)" },
+    .{ .path = "src/panels/spec.zig", .reason = "a part of panels.zig" },
+    .{ .path = "src/panels/eval.zig", .reason = "a part of panels.zig" },
+    .{ .path = "src/extensions/extensions.zig", .reason = "no program reads an extension's manifest yet (`extension-manifest-and-presets`)" },
+    .{ .path = "src/extensions/manifest.zig", .reason = "a part of extensions.zig" },
+    .{ .path = "src/extensions/registry.zig", .reason = "a part of extensions.zig" },
+    .{ .path = "src/helper/decoders/rmap/rmap.zig", .reason = "no reader of traffic follows a reading map yet (`declarative-extensions-need-no-computer`)" },
+    .{ .path = "src/helper/decoders/rmap/body.zig", .reason = "a part of rmap.zig" },
+    .{ .path = "src/helper/decoders/rmap/vm.zig", .reason = "a part of rmap.zig" },
+    .{ .path = "src/helper/decoders/rmap/compiler.zig", .reason = "a part of rmap.zig" },
+    .{ .path = "src/helper/decoders/rmap/program.zig", .reason = "a part of rmap.zig" },
+    .{ .path = "src/helper/decoders/rmap/providers.zig", .reason = "a part of rmap.zig" },
+    .{ .path = "src/helper/decoders/rmap/walk.zig", .reason = "a part of rmap.zig" },
+    .{ .path = "src/helper/decoders/git_pktline.zig", .reason = "read only by rmap/body.zig" },
+    .{ .path = "src/helper/decoders/jwt_claim.zig", .reason = "read only by rmap/body.zig" },
+    .{ .path = "src/helper/decoders/form_urlencoded.zig", .reason = "read only by the decoders' tests" },
+    .{ .path = "src/helper/decoders/unescape.zig", .reason = "the search for a secret's value does not read escaped text with it yet (`secret-values`)" },
+    .{ .path = "src/helper/daemon/signin.zig", .reason = "the shipped helper opens a sign-in's port with src/helper/signin/ and runner/managed_signin.zig; this one is named only by the daemon's tests" },
+    .{ .path = "src/helper/runner/artifacts.zig", .reason = "the registry the tests hold the helper's files to; it writes nothing itself" },
+    .{ .path = "src/helper/boundary/fuzz_targets.zig", .reason = "the boundary's fuzz targets, which only fuzz_test.zig runs" },
+    .{ .path = "src/helper/boundary/test/relay_fuzz.zig", .reason = "a fuzz the boundary's tests run" },
+    .{ .path = "src/helper/boundary/test/guard_fuzz.zig", .reason = "a fuzz the boundary's tests run" },
+    .{ .path = "src/helper/decoders/rmap/lockstep.zig", .reason = "what the tests and fuzz targets compare the reading maps with" },
+    .{ .path = "src/helper/decoders/trace.zig", .reason = "the readings as text the tests and fuzz targets compare" },
+    .{ .path = "src/helper/decoders/events.zig", .reason = "the sink the tests of the wire readers share" },
+};
+
+/// The file that declares `Command`, what the engine asks a helper.
+const control_file = "src/helper/daemon/control.zig";
+
+/// Commands of `control.Command` that nothing that ships sends yet, each with why. The check
+/// fails once one is sent, or is gone, so the list only shrinks.
+const unsent_quarantine = [_]struct { name: []const u8, reason: []const u8 }{
+    .{ .name = "register_launch", .reason = "the engine does not register a run's launch token with the helper's matcher yet (`B15`)" },
+};
+
+/// What the check of what ships found: the problems, and the rows of a quarantine that no longer
+/// hold.
+pub const ShipsReport = struct {
+    unreached: usize = 0,
+    unsent: usize = 0,
+    stale: usize = 0,
+
+    pub fn failed(self: *const ShipsReport) bool {
+        return self.unreached != 0 or self.unsent != 0 or self.stale != 0;
+    }
+};
+
+/// Whether `path` is a file of tests: named `_test.zig`, or the core's file of tests.
+fn isTestFile(path: []const u8) bool {
+    return std.mem.endsWith(u8, path, "_test.zig") or std.mem.eql(u8, path, "src/core_test.zig");
+}
+
+/// The first and last tokens of each test at the top of the file.
+fn testRanges(gpa: std.mem.Allocator, tree: *const Ast) !std.ArrayList([2]Ast.TokenIndex) {
+    var out: std.ArrayList([2]Ast.TokenIndex) = .empty;
+    for (tree.rootDecls()) |decl| {
+        if (tree.nodeTag(decl) == .test_decl) try out.append(gpa, .{ tree.firstToken(decl), tree.lastToken(decl) });
+    }
+    return out;
+}
+
+fn inRanges(ranges: []const [2]Ast.TokenIndex, token: Ast.TokenIndex) bool {
+    for (ranges) |r| {
+        if (token >= r[0] and token <= r[1]) return true;
+    }
+    return false;
+}
+
+/// The file an `@import` of `target` in the file at `from` names: a path beside it, or the root
+/// of a module of `build.zig`. Null for `std`, the build's options and anything not in `files`.
+fn importTarget(gpa: std.mem.Allocator, files: *const Files, modules: []const Module, from: []const u8, target: []const u8) !?[]const u8 {
+    if (std.mem.endsWith(u8, target, ".zig")) {
+        const dir = std.fs.path.dirname(from) orelse "";
+        const joined = try std.fs.path.resolveAllocPosix(gpa, &.{ dir, target });
+        defer gpa.free(joined);
+        for (files.paths.items) |p| {
+            if (std.mem.eql(u8, p, joined)) return p;
+        }
+        return null;
+    }
+    for (modules) |m| {
+        if (!std.mem.eql(u8, m.name, target)) continue;
+        for (files.paths.items) |p| {
+            if (std.mem.eql(u8, p, m.root)) return p;
+        }
+    }
+    return null;
+}
+
+/// An `@import` of a file outside the tests: the file it names, and the name of the top-level
+/// constant it is bound to, if it is one. The compiler reads a top-level declaration only when
+/// something uses it, so such an import counts only once its name is used.
+const Import = struct {
+    target: []const u8,
+    name: ?[]const u8,
+    public: bool,
+    decl: [2]Ast.TokenIndex,
+    followed: bool = false,
+};
+
+/// A file of the walk: its imports, and the names it uses outside its tests, bare and as a field.
+const Walked = struct {
+    imports: std.ArrayList(Import) = .empty,
+    /// Identifiers outside the tests, with their tokens.
+    names: std.ArrayList(struct { name: []const u8, token: Ast.TokenIndex }) = .empty,
+    /// Names written after a `.` outside the tests: `boundary.quic`.
+    fields: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn deinit(self: *Walked, gpa: std.mem.Allocator) void {
+        self.imports.deinit(gpa);
+        self.names.deinit(gpa);
+        self.fields.deinit(gpa);
+    }
+
+    /// Whether the file uses `name` outside the declaration at `decl`.
+    fn uses(self: *const Walked, name: []const u8, decl: [2]Ast.TokenIndex) bool {
+        for (self.names.items) |n| {
+            if (n.token >= decl[0] and n.token <= decl[1]) continue;
+            if (std.mem.eql(u8, n.name, name)) return true;
+        }
+        return false;
+    }
+};
+
+fn walkFile(gpa: std.mem.Allocator, files: *const Files, modules: []const Module, path: []const u8, source: [:0]const u8) !Walked {
+    var w: Walked = .{};
+    errdefer w.deinit(gpa);
+    var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
+    defer tree.deinit(gpa);
+    var tests = try testRanges(gpa, &tree);
+    defer tests.deinit(gpa);
+    // Names are slices of `source`, which outlives the walk.
+    for (0..tree.tokens.len) |i| {
+        const t: Ast.TokenIndex = @intCast(i);
+        if (tree.tokenTag(t) != .identifier or inRanges(tests.items, t)) continue;
+        const name = tree.tokenSlice(t);
+        if (t > 0 and tree.tokenTag(t - 1) == .period) {
+            try w.fields.put(gpa, name, {});
+        } else {
+            try w.names.append(gpa, .{ .name = name, .token = t });
+        }
+    }
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        if (node == .root) continue;
+        switch (tree.nodeTag(node)) {
+            .builtin_call_two, .builtin_call_two_comma => {},
+            else => continue,
+        }
+        const at = tree.nodeMainToken(node);
+        if (!std.mem.eql(u8, tree.tokenSlice(at), "@import") or inRanges(tests.items, at)) continue;
+        var buf: [2]Ast.Node.Index = undefined;
+        const params = tree.builtinCallParams(&buf, node).?;
+        if (params.len != 1 or tree.nodeTag(params[0]) != .string_literal) continue;
+        const literal = tree.tokenSlice(tree.nodeMainToken(params[0]));
+        const target = (try importTarget(gpa, files, modules, path, literal[1 .. literal.len - 1])) orelse continue;
+        var import: Import = .{ .target = target, .name = null, .public = false, .decl = .{ at, at } };
+        for (tree.rootDecls()) |decl| {
+            const var_decl = tree.fullVarDecl(decl) orelse continue;
+            if (at < tree.firstToken(decl) or at > tree.lastToken(decl)) continue;
+            import.name = tree.tokenSlice(var_decl.ast.mut_token + 1);
+            import.public = var_decl.visib_token != null;
+            import.decl = .{ tree.firstToken(decl), tree.lastToken(decl) };
+        }
+        try w.imports.append(gpa, import);
+    }
+    return w;
+}
+
+/// The files of the tree that what ships is built from: from the roots, every import outside the
+/// tests whose name is used, in its file or, when it is `pub`, as a field in a file reached.
+fn reachShipped(gpa: std.mem.Allocator, files: *const Files, modules: []const Module, reached: *std.StringHashMapUnmanaged(void)) !void {
+    var walked: std.StringHashMapUnmanaged(Walked) = .empty;
+    defer {
+        var it = walked.valueIterator();
+        while (it.next()) |w| w.deinit(gpa);
+        walked.deinit(gpa);
+    }
+    var roots: std.StringHashMapUnmanaged(void) = .empty;
+    defer roots.deinit(gpa);
+    for (production_roots) |root| {
+        for (files.paths.items) |p| {
+            if (!std.mem.eql(u8, p, root)) continue;
+            try reached.put(gpa, p, {});
+            try roots.put(gpa, p, {});
+        }
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        // Every file reached is walked once.
+        var keys = reached.keyIterator();
+        var fresh: std.ArrayList([]const u8) = .empty;
+        defer fresh.deinit(gpa);
+        while (keys.next()) |k| {
+            if (!walked.contains(k.*)) try fresh.append(gpa, k.*);
+        }
+        for (fresh.items) |path| {
+            try walked.put(gpa, path, try walkFile(gpa, files, modules, path, files.get(path).?));
+            changed = true;
+        }
+        var it = walked.iterator();
+        while (it.next()) |entry| {
+            for (entry.value_ptr.imports.items) |*import| {
+                if (import.followed) continue;
+                const used = if (import.name) |name| blk: {
+                    // A root's declarations are what it gives: `main`, or the library's exports.
+                    if (roots.contains(entry.key_ptr.*) and import.public) break :blk true;
+                    if (entry.value_ptr.uses(name, import.decl)) break :blk true;
+                    if (!import.public) break :blk false;
+                    var others = walked.valueIterator();
+                    while (others.next()) |other| {
+                        if (other.fields.contains(name)) break :blk true;
+                    }
+                    break :blk false;
+                } else true;
+                if (!used) continue;
+                import.followed = true;
+                changed = true;
+                try reached.put(gpa, import.target, {});
+            }
+        }
+    }
+}
+
+/// The files of `src/`, not tests, that nothing that ships reaches, but those of
+/// `unreached_quarantine`; and the rows of the quarantine that no longer hold.
+fn unreachedFiles(files: *const Files, reached: *const std.StringHashMapUnmanaged(void), say: bool, report: *ShipsReport) void {
+    for (files.paths.items) |path| {
+        if (!std.mem.startsWith(u8, path, "src/") or isTestFile(path) or reached.contains(path)) continue;
+        const quarantined = for (unreached_quarantine) |q| {
+            if (std.mem.eql(u8, q.path, path)) break true;
+        } else false;
+        if (quarantined) continue;
+        report.unreached += 1;
+        if (say) std.debug.print("{s}: nothing Ravine ships imports it: import it where it is used, make it a test, or delete it\n", .{path});
+    }
+    for (unreached_quarantine) |q| {
+        if (files.get(q.path) != null and !reached.contains(q.path)) continue;
+        report.stale += 1;
+        if (say) std.debug.print("{s}: listed as unreached, and it is reached or gone: remove it from unreached_quarantine\n", .{q.path});
+    }
+}
+
+/// Whether the file sends `name`, a command, outside its tests: as a frame written out,
+/// `"{\"name\":...}"`, anywhere; and, in a file that names `control`, as the one field of a
+/// union's value, `.{ .name = ... }`, or as a bare value outside a `switch` prong and a
+/// comparison, `.name`.
+fn sends(gpa: std.mem.Allocator, source: [:0]const u8, name: []const u8, names_control: bool) !bool {
+    var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
+    defer tree.deinit(gpa);
+    var tests = try testRanges(gpa, &tree);
+    defer tests.deinit(gpa);
+    const frame = try std.fmt.allocPrint(gpa, "{{\\\"{s}\\\":", .{name});
+    defer gpa.free(frame);
+    for (0..tree.tokens.len) |i| {
+        const t: Ast.TokenIndex = @intCast(i);
+        if (tree.tokenTag(t) != .string_literal or inRanges(tests.items, t)) continue;
+        if (std.mem.indexOf(u8, tree.tokenSlice(t), frame) != null) return true;
+    }
+    if (!names_control) return false;
+    // The enum literals a `switch` prong or a comparison names: they read a command, not send one.
+    var reads: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty;
+    defer reads.deinit(gpa);
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        if (node == .root) continue;
+        switch (tree.nodeTag(node)) {
+            .switch_case_one, .switch_case_inline_one, .switch_case, .switch_case_inline => {
+                for (tree.fullSwitchCase(node).?.ast.values) |value| try reads.put(gpa, value, {});
+            },
+            .equal_equal, .bang_equal => {
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                try reads.put(gpa, unwrapGrouped(&tree, lhs), {});
+                try reads.put(gpa, unwrapGrouped(&tree, rhs), {});
+            },
+            else => {},
+        }
+    }
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        if (node == .root or inRanges(tests.items, tree.nodeMainToken(node))) continue;
+        switch (tree.nodeTag(node)) {
+            .enum_literal => {
+                if (reads.contains(node)) continue;
+                if (std.mem.eql(u8, std.mem.trim(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@\""), name)) return true;
+            },
+            .struct_init_dot_two, .struct_init_dot_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init_one, .struct_init_one_comma, .struct_init, .struct_init_comma => {
+                var buf: [2]Ast.Node.Index = undefined;
+                const init = tree.fullStructInit(&buf, node).?;
+                if (init.ast.fields.len != 1) continue;
+                const field = tree.tokenSlice(tree.firstToken(init.ast.fields[0]) - 2);
+                if (std.mem.eql(u8, std.mem.trim(u8, field, "@\""), name)) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// The commands of `control.Command` that no file that ships and names `control` sends, but those
+/// of `unsent_quarantine`; and the rows of the quarantine that no longer hold.
+fn unsentCommands(gpa: std.mem.Allocator, files: *const Files, reached: *const std.StringHashMapUnmanaged(void), say: bool, report: *ShipsReport) !void {
+    const control = files.get(control_file) orelse {
+        report.unsent += 1;
+        if (say) std.debug.print("{s}: not found: the check of the helper's commands reads Command there\n", .{control_file});
+        return;
+    };
+    var commands: Names = .empty;
+    defer freeNames(gpa, &commands);
+    try collectUnionFields(gpa, control, "Command", &commands);
+    if (commands.count() == 0) {
+        report.unsent += 1;
+        if (say) std.debug.print("{s}: declares no Command union\n", .{control_file});
+        return;
+    }
+    var it = commands.keyIterator();
+    while (it.next()) |command| {
+        const name = command.*;
+        var sent = false;
+        for (files.paths.items, files.sources.items) |path, source| {
+            if (!reached.contains(path) or isTestFile(path)) continue;
+            const names_control = std.mem.eql(u8, path, control_file) or std.mem.indexOf(u8, source, "control") != null;
+            if (try sends(gpa, source, name, names_control)) {
+                sent = true;
+                break;
+            }
+        }
+        const quarantined = for (unsent_quarantine) |q| {
+            if (std.mem.eql(u8, q.name, name)) break true;
+        } else false;
+        if (sent and quarantined) {
+            report.stale += 1;
+            if (say) std.debug.print("{s}: Command.{s} is sent: remove it from unsent_quarantine\n", .{ control_file, name });
+        } else if (!sent and !quarantined) {
+            report.unsent += 1;
+            if (say) std.debug.print("{s}: nothing Ravine ships sends Command.{s}: send it where it is needed, or remove it and its handlers\n", .{ control_file, name });
+        }
+    }
+    for (unsent_quarantine) |q| {
+        if (commands.contains(q.name)) continue;
+        report.stale += 1;
+        if (say) std.debug.print("{s}: Command.{s} is listed as unsent and is gone: remove it from unsent_quarantine\n", .{ control_file, q.name });
+    }
+}
+
+/// The checks of what ships over the tree: `rules` says which run, all of them for the real tree
+/// and one for a planted tree.
+pub fn checkShipped(gpa: std.mem.Allocator, files: *const Files, rules: std.EnumSet(TreeRule), say: bool) !ShipsReport {
+    var report: ShipsReport = .{};
+    var modules: std.ArrayList(Module) = .empty;
+    defer {
+        for (modules.items) |*m| m.deinit(gpa);
+        modules.deinit(gpa);
+    }
+    if (files.get("build.zig")) |build| {
+        var build_tree = try Ast.parse(gpa, build, .{ .mode = .zig });
+        defer build_tree.deinit(gpa);
+        try modulesOf(gpa, &build_tree, &modules);
+    }
+    var reached: std.StringHashMapUnmanaged(void) = .empty;
+    defer reached.deinit(gpa);
+    try reachShipped(gpa, files, modules.items, &reached);
+    if (rules.contains(.unreached_prod_file)) unreachedFiles(files, &reached, say, &report);
+    if (rules.contains(.uncalled_control_command)) try unsentCommands(gpa, files, &reached, say, &report);
+    return report;
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 4) {
@@ -2743,7 +3479,9 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("every check runs: {d} modules, {d} run their tests, {d} of them reaching none; {d} files hold tests, {d} that nothing runs; {d} skips not listed; {d} tests inside a container; {d} links\n", .{
         t.modules, t.test_roots, t.empty_roots, t.test_files, t.orphans, t.unlisted_skips, t.nested_tests, t.links,
     });
-    if (report.src_files == 0 or report.src_findings != 0 or report.planted_missed != 0 or missing != 0 or t.failed()) {
+    const ships = report.ships;
+    std.debug.print("what ships: {d} files of src nothing ships imports, {d} commands nothing sends, {d} rows of a quarantine that no longer hold\n", .{ ships.unreached, ships.unsent, ships.stale });
+    if (report.src_files == 0 or report.src_findings != 0 or report.quarantine_stale != 0 or report.planted_missed != 0 or missing != 0 or t.failed() or ships.failed()) {
         std.process.exit(1);
     }
 }
@@ -2766,10 +3504,12 @@ test "the tree passes, every planted file is refused for its rule in every zone,
     try testing.expect(report.src_files > 0);
     for (std.enums.values(Zone)) |zone| try testing.expect(report.zone_files.get(zone) > 0);
     try testing.expectEqual(@as(usize, 0), report.src_findings);
+    try testing.expectEqual(@as(usize, 0), report.quarantine_stale);
     try testing.expectEqual(@as(usize, 0), report.planted_missed);
     try testing.expectEqual(@as(usize, 0), rulesWithoutPlant(&report));
     try testing.expect(report.tests.test_roots > 0 and report.tests.test_files > 0);
     try testing.expect(!report.tests.failed());
+    try testing.expect(!report.ships.failed());
 }
 
 test "words in comments and strings are not code, and allowed forms pass" {
@@ -3966,3 +4706,262 @@ test "tiny-profile exclusions are refused whenever a module or protocol depends 
 const TmpBase = struct {
     const path = ".zig-cache/tmp";
 };
+
+fn countIn(zone: Zone, path: []const u8, source: [:0]const u8, rule: Rule) !usize {
+    var findings = try findingsIn(zone, path, source);
+    defer findings.deinit(testing.allocator);
+    var n: usize = 0;
+    for (findings.items) |f| n += @intFromBool(f.rule == rule);
+    return n;
+}
+
+test "a function of the core that calls itself is refused, by its name or through its own type" {
+    const refused = [_][:0]const u8{
+        "pub fn depth(n: u32) u32 {\n    if (n == 0) return 0;\n    return 1 + depth(n - 1);\n}\n",
+        "pub const T = struct {\n    const Self = @This();\n    kids: []const Self,\n    pub fn size(self: *const Self) u32 {\n        return self.size();\n    }\n};\n",
+        "pub const T = struct {\n    pub fn size(t: T, n: u32) u32 {\n        return T.size(t, n);\n    }\n};\n",
+        "pub const T = struct {\n    pub fn size(t: ?*T) u32 {\n        return @This().size(t);\n    }\n};\n",
+        // The same type handed on is the same function: it recurses at run time.
+        "fn walk(comptime T: type, v: u32) u32 {\n    return walk(T, v);\n}\n",
+        // Through a nested block and a capture of another name.
+        "fn f(x: ?u32) u32 {\n    if (x) |y| {\n        return f(y);\n    }\n    return 0;\n}\n",
+    };
+    for (refused) |source| {
+        try testing.expectEqual(@as(usize, 1), try countIn(.core, "core.zig", source, .direct_recursion));
+        // Only the core is held to it.
+        for ([_]Zone{ .protocol, .loop, .recorder, .helper, .command, .program, .tests }) |zone| {
+            try testing.expectEqual(@as(usize, 0), try countIn(zone, "planted.zig", source, .direct_recursion));
+        }
+    }
+    const passes = [_][:0]const u8{
+        // Another function of the same name, on another type.
+        "pub const A = struct {\n    pub fn size(a: A, b: B) u32 {\n        _ = a;\n        return b.size();\n    }\n};\npub const B = struct {\n    pub fn size(b: B) u32 {\n        _ = b;\n        return 0;\n    }\n};\n",
+        // A method of a field, which is another value's.
+        "pub const T = struct {\n    inner: *T,\n    pub fn size(self: *const T) u32 {\n        return self.inner.size();\n    }\n};\n",
+        // Another type for a `comptime` type parameter is another function, made by the compiler.
+        "fn walk(comptime T: type, v: u32) u32 {\n    return switch (@typeInfo(T)) {\n        .optional => |o| walk(o.child, v),\n        else => v,\n    };\n}\n",
+        // A name bound again by a capture is that value, not the function.
+        "fn f(xs: []const *const fn () u32) u32 {\n    for (xs) |f| {\n        return f();\n    }\n    return 0;\n}\n",
+        // A test may recurse: it does not ship.
+        "fn g() u32 {\n    return 0;\n}\ntest \"t\" {\n    _ = g();\n}\nfn h(n: u32) u32 {\n    return n;\n}\n",
+    };
+    for (passes) |source| try testing.expectEqual(@as(usize, 0), try countIn(.core, "core.zig", source, .direct_recursion));
+}
+
+test "an assertion of two conditions is refused wherever the engine ships, and one each is not" {
+    const refused = [_][:0]const u8{
+        "const std = @import(\"std\");\npub fn f(a: bool, b: bool) void {\n    std.debug.assert(a and b);\n}\n",
+        "const std = @import(\"std\");\nconst assert = std.debug.assert;\npub fn f(a: bool, b: bool) void {\n    assert((a and b));\n}\n",
+        "const std = @import(\"std\");\npub fn f(a: u32) void {\n    comptime std.debug.assert(a > 0 and a < 9);\n}\n",
+    };
+    for (refused) |source| {
+        for ([_]Zone{ .core, .protocol, .loop, .recorder, .drivers, .client, .command, .receipts, .io, .helper, .program }) |zone| {
+            try testing.expectEqual(@as(usize, 1), try countIn(zone, plantedPath(zone), source, .compound_assert));
+        }
+        try testing.expectEqual(@as(usize, 0), try countIn(.tests, "core_test.zig", source, .compound_assert));
+    }
+    const passes = [_][:0]const u8{
+        "const std = @import(\"std\");\npub fn f(a: bool, b: bool) void {\n    std.debug.assert(a);\n    std.debug.assert(b);\n}\n",
+        "const std = @import(\"std\");\npub fn f(a: bool, b: bool) void {\n    std.debug.assert(a or b);\n}\n",
+        "const std = @import(\"std\");\npub fn f(a: bool, b: bool) bool {\n    return a and b;\n}\ntest \"t\" {\n    std.debug.assert(f(true, true) and true);\n}\n",
+    };
+    for (passes) |source| try testing.expectEqual(@as(usize, 0), try countIn(.helper, "helper/x.zig", source, .compound_assert));
+}
+
+test "a usize or isize is refused in what the protocol sends and in the recorder's laid-out structs" {
+    // Every container of the protocol is sent as it is: a struct's field, a union's payload, an
+    // enum's tag type.
+    const protocol_refused = [_][:0]const u8{
+        "pub const A = struct {\n    len: usize,\n};\n",
+        "pub const A = struct {\n    lens: []const isize,\n};\n",
+        "pub const E = union(enum) {\n    gap: usize,\n    line: u64,\n};\n",
+        "pub const K = enum(usize) {\n    a,\n    b,\n};\n",
+        "pub const A = struct {\n    at: ?usize = null,\n};\n",
+    };
+    for (protocol_refused) |source| {
+        try testing.expectEqual(@as(usize, 1), try countIn(.protocol, "protocol/api.zig", source, .arch_sized_int_in_wire));
+        // The recorder writes only its `extern` and `packed` structs as they are; the core sends nothing.
+        try testing.expectEqual(@as(usize, 0), try countIn(.recorder, "recorder/r.zig", source, .arch_sized_int_in_wire));
+        try testing.expectEqual(@as(usize, 0), try countIn(.core, "core.zig", source, .arch_sized_int_in_wire));
+    }
+    for ([_][:0]const u8{
+        "pub const H = extern struct {\n    len: usize,\n};\n",
+        "pub const H = packed struct {\n    at: isize,\n};\n",
+    }) |source| {
+        try testing.expectEqual(@as(usize, 1), try countIn(.recorder, "recorder/r.zig", source, .arch_sized_int_in_wire));
+        try testing.expectEqual(@as(usize, 1), try countIn(.protocol, "protocol/api.zig", source, .arch_sized_int_in_wire));
+        try testing.expectEqual(@as(usize, 0), try countIn(.loop, "loop/l.zig", source, .arch_sized_int_in_wire));
+    }
+    // The codec's cursors are never encoded; a usize in a default, a function or a local is no field.
+    const passes =
+        \\pub const BufferWriter = struct {
+        \\    buf: []u8,
+        \\    pos: usize = 0,
+        \\};
+        \\pub const Reader = struct {
+        \\    bytes: []const u8,
+        \\    pos: usize = 0,
+        \\};
+        \\pub const A = struct {
+        \\    len: u32 = @as(u32, @intCast(@sizeOf(usize))),
+        \\    pub fn at(a: A, i: usize) usize {
+        \\        const j: usize = i;
+        \\        return a.len + j;
+        \\    }
+        \\};
+        \\
+    ;
+    try testing.expectEqual(@as(usize, 0), try countIn(.protocol, "protocol/api.zig", passes, .arch_sized_int_in_wire));
+}
+
+test "a quarantined count holds only while the file holds exactly that many" {
+    var seen: [quarantined_findings.len]usize = undefined;
+    for (quarantined_findings, &seen) |q, *n| n.* = q.count;
+    try testing.expectEqual(@as(usize, 0), staleFindingRows(&seen, "src", false));
+    // One more: a new one is refused. One fewer: the row must shrink, and go at 0.
+    seen[0] += 1;
+    try testing.expectEqual(@as(usize, 1), staleFindingRows(&seen, "src", false));
+    seen[0] -= 2;
+    try testing.expectEqual(@as(usize, 1), staleFindingRows(&seen, "src", false));
+    try testing.expectEqual(@as(?usize, 0), quarantinedFinding("recorder/recorder.zig", .compound_assert));
+    try testing.expectEqual(@as(?usize, null), quarantinedFinding("recorder/recorder.zig", .tag_comparison));
+    try testing.expectEqual(@as(?usize, null), quarantinedFinding("loop/server.zig", .compound_assert));
+}
+
+fn shippedTree(extra: []const [2][]const u8, rules: std.EnumSet(TreeRule)) !ShipsReport {
+    const gpa = testing.allocator;
+    var files: Files = .{};
+    defer files.deinit(gpa);
+    for (extra) |e| try files.add(gpa, e[0], e[1]);
+    return checkShipped(gpa, &files, rules, false);
+}
+
+test "a file of src that nothing shipped builds in is refused; one imported and used is not" {
+    const only: std.EnumSet(TreeRule) = .initOne(.unreached_prod_file);
+    const root =
+        \\const used = @import("used.zig");
+        \\const unused = @import("unused.zig");
+        \\const mod = @import("mod");
+        \\pub fn main() void {
+        \\    used.run();
+        \\    mod.part.run();
+        \\}
+        \\test {
+        \\    _ = @import("tested.zig");
+        \\}
+        \\
+    ;
+    const base = [_][2][]const u8{
+        .{ "build.zig", "const modules = [_]Mod{\n    .{ .name = \"mod\", .root = \"src/mod/mod.zig\", .imports = &.{} },\n};\n" },
+        .{ "src/main_engine.zig", root },
+        .{ "src/used.zig", "pub fn run() void {}\n" },
+        .{ "src/mod/mod.zig", "pub const part = @import(\"part.zig\");\npub const idle = @import(\"idle.zig\");\n" },
+        .{ "src/mod/part.zig", "pub fn run() void {}\n" },
+        .{ "src/mod/part_test.zig", "test \"a\" {}\n" },
+    };
+    // A module named through build.zig, and a `pub` import named as a field elsewhere, are built in.
+    try testing.expectEqual(@as(usize, 0), (try shippedTree(&base, only)).unreached);
+    // Imported by a constant nothing names, by a test only, or by nothing: refused, each.
+    for ([_][2][]const u8{
+        .{ "src/unused.zig", "pub fn run() void {}\n" },
+        .{ "src/tested.zig", "pub fn run() void {}\n" },
+        .{ "src/orphan.zig", "pub fn run() void {}\n" },
+        .{ "src/mod/idle.zig", "pub fn run() void {}\n" },
+    }) |file| {
+        const with = base ++ [_][2][]const u8{file};
+        try testing.expectEqual(@as(usize, 1), (try shippedTree(&with, only)).unreached);
+    }
+    // Every root counts: the helper, its guard, the command and the client's library.
+    for ([_][]const u8{ "src/main_helper.zig", "src/helper/daemon/gvguard_main.zig", "src/command/command.zig", "src/client/c.zig" }) |other_root| {
+        const lib = try std.fs.path.join(testing.allocator, &.{ std.fs.path.dirname(other_root).?, "lib.zig" });
+        defer testing.allocator.free(lib);
+        const with = [_][2][]const u8{ .{ other_root, "pub const lib = @import(\"lib.zig\");\n" }, .{ lib, "pub fn run() void {}\n" } };
+        try testing.expectEqual(@as(usize, 0), (try shippedTree(&with, only)).unreached);
+    }
+}
+
+test "the unreached quarantine expires once a listed file is built in, or gone" {
+    const only: std.EnumSet(TreeRule) = .initOne(.unreached_prod_file);
+    const quic = "src/helper/boundary/quic.zig";
+    const unreached = [_][2][]const u8{
+        .{ "src/main_helper.zig", "pub fn main() void {}\n" },
+        .{ quic, "pub fn classify() void {}\n" },
+    };
+    const reached = [_][2][]const u8{
+        .{ "src/main_helper.zig", "const quic = @import(\"helper/boundary/quic.zig\");\npub fn main() void {\n    quic.classify();\n}\n" },
+        .{ quic, "pub fn classify() void {}\n" },
+    };
+    const gone = [_][2][]const u8{.{ "src/main_helper.zig", "pub fn main() void {}\n" }};
+    const at_rest = try shippedTree(&unreached, only);
+    try testing.expectEqual(@as(usize, 0), at_rest.unreached);
+    try testing.expectEqual(at_rest.stale + 1, (try shippedTree(&reached, only)).stale);
+    try testing.expectEqual(at_rest.stale + 1, (try shippedTree(&gone, only)).stale);
+}
+
+test "a command of the helper that nothing shipped sends is refused; one sent in any form is not" {
+    const only: std.EnumSet(TreeRule) = .initOne(.uncalled_control_command);
+    const control =
+        \\pub const Command = union(enum) {
+        \\    ping: void,
+        \\    stop: void,
+        \\    @"resume": void,
+        \\    fork: struct { id: u64 },
+        \\    register_launch: struct { run: u32 },
+        \\};
+        \\pub const take = "{\"stop\":{}}\n";
+        \\
+    ;
+    const sender =
+        \\const control = @import("helper/daemon/control.zig");
+        \\pub fn main() void {
+        \\    send(.ping);
+        \\    send(.@"resume");
+        \\    send(.{ .fork = .{ .id = 1 } });
+        \\    _ = control.take;
+        \\}
+        \\fn send(cmd: control.Command) void {
+        \\    _ = cmd;
+        \\}
+        \\
+    ;
+    const all = [_][2][]const u8{ .{ control_file, control }, .{ "src/main_engine.zig", sender } };
+    const at_rest = try shippedTree(&all, only);
+    try testing.expectEqual(@as(usize, 0), at_rest.unsent);
+    try testing.expectEqual(@as(usize, 0), at_rest.stale);
+    // Read in a prong or a comparison, sent by a test, or sent by a file nothing ships: not sent.
+    const reads =
+        \\const control = @import("helper/daemon/control.zig");
+        \\pub fn main() void {
+        \\    send(.ping);
+        \\    send(.@"resume");
+        \\    _ = control.take;
+        \\}
+        \\fn send(cmd: control.Command) void {
+        \\    switch (cmd) {
+        \\        .fork => {},
+        \\        else => {},
+        \\    }
+        \\    if (cmd == .fork) return;
+        \\}
+        \\test "t" {
+        \\    send(.{ .fork = .{ .id = 1 } });
+        \\}
+        \\
+    ;
+    const unsent = [_][2][]const u8{
+        .{ control_file, control },
+        .{ "src/main_engine.zig", reads },
+        .{ "src/other.zig", "const control = @import(\"helper/daemon/control.zig\");\npub fn f() void {\n    _ = control.Command{ .fork = .{ .id = 1 } };\n}\n" },
+    };
+    try testing.expectEqual(@as(usize, 1), (try shippedTree(&unsent, only)).unsent);
+    // The quarantined command, once sent, must leave the list.
+    const sent_launch = [_][2][]const u8{
+        .{ control_file, control },
+        .{ "src/main_engine.zig", sender },
+        .{ "src/launch.zig", "pub const frame = \"{\\\"register_launch\\\":{\\\"run\\\":1}}\\n\";\n" },
+        .{ "src/main_helper.zig", "pub const launch = @import(\"launch.zig\");\n" },
+    };
+    try testing.expectEqual(@as(usize, 1), (try shippedTree(&sent_launch, only)).stale);
+    // Without the file that declares the commands, the check cannot pass.
+    try testing.expectEqual(@as(usize, 1), (try shippedTree(&.{.{ "src/main_engine.zig", sender }}, only)).unsent);
+}

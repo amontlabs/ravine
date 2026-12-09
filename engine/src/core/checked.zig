@@ -39,7 +39,8 @@ pub fn present(value: anytype) @typeInfo(@TypeOf(value)).optional.child {
 /// The slot of `seq` in a ring of `capacity` slots. The result is always below `capacity`, so it
 /// fits in `usize`.
 pub fn ringSlot(seq: u64, comptime capacity: u64) usize {
-    comptime std.debug.assert(capacity > 0 and capacity <= std.math.maxInt(u32));
+    comptime std.debug.assert(capacity > 0);
+    comptime std.debug.assert(capacity <= std.math.maxInt(u32));
     // SAFETY: the remainder is below `capacity`, which fits in u32 and so in usize.
     return @intCast(seq % capacity);
 }
