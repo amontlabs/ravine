@@ -70,5 +70,5 @@
     "why": "Fixes the allowlist bypass in limited mode and clears hardcoded vendor hosts out of the boundary before rules and extensions build on top."
   },
   "verdict": "take",
-  "started": "2026-12-08"
+  "built": "2026-12-09"
 }
