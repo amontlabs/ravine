@@ -2530,14 +2530,37 @@ fn ruleEditEffect(before: *const Before, computer: ids.ComputerId, edit: *const 
     };
 }
 
-/// Whether a rule edit narrows what `computer` may do: a hold or deny added, an allow removed,
-/// asking on unlisted hosts turned off.
+/// Whether a rule edit narrows what `computer` may do: a deny added, a hold on requests added,
+/// a rule taken out that lets nothing more through once gone (`ruleOutWidensBefore`), asking on
+/// unlisted hosts turned off. A tool rule that allows or holds, added, widens: a tool no rule
+/// matches is denied.
 fn ruleEditNarrows(before: *const Before, computer: ids.ComputerId, edit: *const api.RuleEdit) bool {
     return switch (edit.*) {
-        .add => |*r| r.action != .allow,
-        .remove => |*id| if (ruleBefore(before, computer, id)) |r| r.action == .allow else false,
+        .add => |*r| r.action == .deny or (r.action == .hold and r.tool == .none),
+        .remove => |*id| if (ruleBefore(before, computer, id)) |r|
+            !ruleOutWidensBefore(before, computer, r, .{ .rule = id })
+        else
+            false,
         .ask_unlisted => |on| !on,
     };
+}
+
+/// Whether taking rule `taken` out of `computer`, with the others of `out`, lets more through:
+/// never for an allow; always for a hold or deny on requests; for a hold or deny on tools, when
+/// a tool rule left on its host is weaker, as a tool no rule matches is denied.
+fn ruleOutWidensBefore(before: *const Before, computer: ids.ComputerId, taken: *const api.Rule, out: union(enum) { rule: *const api.RuleId, extension: *const api.ExtensionId }) bool {
+    if (taken.action == .allow) return false;
+    if (taken.tool == .none) return true;
+    for (before.rules.constSlice()) |*left| {
+        const gone = switch (out) {
+            .rule => |id| left.rule.id.eql(id),
+            .extension => |id| left.rule.extension.eql(id),
+        };
+        if (left.computer != computer or gone or !left.rule.host.eql(&taken.host) or left.rule.tool == .none) continue;
+        if (left.rule.action == .allow) return true;
+        if (left.rule.action == .hold and taken.action == .deny) return true;
+    }
+    return false;
 }
 
 /// The row of extension `id` on `computer` before the input.

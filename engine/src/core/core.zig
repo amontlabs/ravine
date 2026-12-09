@@ -910,19 +910,25 @@ fn sameRule(a: *const api.Rule, b: *const api.Rule) bool {
     return a.eql(b);
 }
 
-/// Whether a rule edit narrows what the computer may do: a rule that holds or denies added, an
-/// allow rule removed, asking on unlisted hosts turned off. A narrowing is in force from the call
-/// on; a widening once the helper applied it.
+/// Whether a rule edit narrows what the computer may do. A narrowing is in force from the call
+/// on; a widening once the helper applied it. A rule on requests that holds or denies added
+/// narrows. A tool rule that denies added narrows; one that allows or holds widens, as a tool no
+/// rule matches is denied. A rule taken out narrows unless what it held or denied can then pass
+/// (`ruleOutWidens`). Asking on unlisted hosts turned off narrows.
 fn ruleEditNarrows(state: *const State, computer: ids.ComputerId, edit: *const api.RuleEdit) bool {
     return switch (edit.*) {
         .add => |*r| switch (r.action) {
             .allow => false,
-            .hold, .deny => true,
+            .hold => switch (r.tool) {
+                .none => true,
+                .any, .equals, .versioned_prefix => false,
+            },
+            .deny => true,
         },
-        .remove => |*id| if (ruleIndex(state, computer, id)) |i| switch (state.rules.items[i].rule.action) {
-            .allow => true,
-            .hold, .deny => false,
-        } else false,
+        .remove => |*id| if (ruleIndex(state, computer, id)) |i|
+            !ruleOutWidens(state, computer, &state.rules.items[i].rule, .{ .rule = id })
+        else
+            false,
         .ask_unlisted => |on| !on,
     };
 }
@@ -1700,32 +1706,55 @@ fn takeExtension(ctx: *Ctx, change: *const effects.ExtensionChange) Error!void {
 pub fn disableNarrows(state: *const State, computer: ids.ComputerId, id: *const api.ExtensionId) bool {
     for (state.rules.constSlice()) |*taken| {
         if (taken.computer != computer or !taken.rule.extension.eql(id)) continue;
-        switch (taken.rule.action) {
-            .allow => continue,
-            .hold, .deny => {},
-        }
-        switch (taken.rule.tool) {
-            .none => return false,
-            .any, .equals, .versioned_prefix => {},
-        }
-        for (state.rules.constSlice()) |*left| {
-            if (left.computer != computer or left.rule.extension.eql(id) or !left.rule.host.eql(&taken.rule.host)) continue;
-            switch (left.rule.tool) {
-                .none => continue,
-                .any, .equals, .versioned_prefix => {},
-            }
-            const weaker = switch (left.rule.action) {
-                .allow => true,
-                .hold => switch (taken.rule.action) {
-                    .deny => true,
-                    .allow, .hold => false,
-                },
-                .deny => false,
-            };
-            if (weaker) return false;
-        }
+        if (ruleOutWidens(state, computer, &taken.rule, .{ .extension = id })) return false;
     }
     return true;
+}
+
+/// The rules a change takes out of a computer together: one rule, or every rule of an extension.
+const RulesOut = union(enum) {
+    rule: *const api.RuleId,
+    extension: *const api.ExtensionId,
+
+    fn has(out: RulesOut, r: *const api.Rule) bool {
+        return switch (out) {
+            .rule => |id| r.id.eql(id),
+            .extension => |id| r.extension.eql(id),
+        };
+    }
+};
+
+/// Whether taking rule `taken` out of `computer`, with the rules of `out`, can let through what
+/// it held or denied. A rule that allows never can. One that holds or denies requests always
+/// can. One that holds or denies tools can only when a tool rule left on its host is weaker:
+/// one that allows, or one that holds where a deny is taken out; a tool no rule matches is
+/// denied.
+fn ruleOutWidens(state: *const State, computer: ids.ComputerId, taken: *const api.Rule, out: RulesOut) bool {
+    switch (taken.action) {
+        .allow => return false,
+        .hold, .deny => {},
+    }
+    switch (taken.tool) {
+        .none => return true,
+        .any, .equals, .versioned_prefix => {},
+    }
+    for (state.rules.constSlice()) |*left| {
+        if (left.computer != computer or out.has(&left.rule) or !left.rule.host.eql(&taken.host)) continue;
+        switch (left.rule.tool) {
+            .none => continue,
+            .any, .equals, .versioned_prefix => {},
+        }
+        const weaker = switch (left.rule.action) {
+            .allow => true,
+            .hold => switch (taken.action) {
+                .deny => true,
+                .allow, .hold => false,
+            },
+            .deny => false,
+        };
+        if (weaker) return true;
+    }
+    return false;
 }
 
 /// Takes the rules of extension `id` out of `computer`, and marks its row disabled.

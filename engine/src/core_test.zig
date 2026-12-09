@@ -3139,6 +3139,13 @@ const acme_id = "acme";
 const acme_digest: [32]u8 = @splat(4);
 
 /// A rule of the extension `acme` on `host`.
+/// A rule of yours, of no extension.
+fn userRule(id: []const u8, action: api.RuleAction, host: []const u8, tool: api.ToolMatch) !api.Rule {
+    var r = try acmeRule(id, action, host, tool);
+    r.extension = .{};
+    return r;
+}
+
 fn acmeRule(id: []const u8, action: api.RuleAction, host: []const u8, tool: api.ToolMatch) !api.Rule {
     return .{
         .id = try api.RuleId.init(id),
@@ -3314,6 +3321,63 @@ test "an extension's disable is in force from its call when no rule it takes out
         try testing.expectEqual(@as(usize, if (case.narrows) 0 else case.rules.len), rulesOfAcme(&h));
         try h.driverOk();
         try testing.expectEqual(@as(usize, 0), rulesOfAcme(&h));
+        try h.follow();
+    }
+}
+
+test "a tool rule added or removed is in force from its call when it can only narrow, as a tool no rule matches is denied, and once applied when it can widen" {
+    const Edit = union(enum) { add: api.Rule, remove: []const u8 };
+    const Case = struct { before: []const api.Rule, edit: Edit, narrows: bool };
+    const host = "api.acme.dev";
+    const allow = try userRule("allow-search", .allow, host, .{ .versioned_prefix = try api.ToolKind.init("web_search_") });
+    const hold = try userRule("hold-fetch", .hold, host, .{ .versioned_prefix = try api.ToolKind.init("web_fetch_") });
+    const deny = try userRule("deny-fetch", .deny, host, .{ .equals = try api.ToolKind.init("web_fetch_20250910") });
+    const other_host_allow = try userRule("allow-elsewhere", .allow, "api.other.dev", .any);
+    const cases = [_]Case{
+        // Added: a tool rule that allows or holds lets a tool through that was denied by none.
+        .{ .before = &.{}, .edit = .{ .add = allow }, .narrows = false },
+        .{ .before = &.{}, .edit = .{ .add = hold }, .narrows = false },
+        // Added: a tool rule that denies only narrows.
+        .{ .before = &.{ allow, hold }, .edit = .{ .add = deny }, .narrows = true },
+        // Taken out alone: what an allow or a hold let through is denied by none.
+        .{ .before = &.{allow}, .edit = .{ .remove = "allow-search" }, .narrows = true },
+        .{ .before = &.{hold}, .edit = .{ .remove = "hold-fetch" }, .narrows = true },
+        .{ .before = &.{ hold, other_host_allow }, .edit = .{ .remove = "hold-fetch" }, .narrows = true },
+        // Taken out with a weaker tool rule left on its host: what it held or denied may pass.
+        .{ .before = &.{ hold, allow }, .edit = .{ .remove = "hold-fetch" }, .narrows = false },
+        .{ .before = &.{ deny, hold }, .edit = .{ .remove = "deny-fetch" }, .narrows = false },
+        // A deny taken out with none weaker left: a tool it denied is denied by none.
+        .{ .before = &.{deny}, .edit = .{ .remove = "deny-fetch" }, .narrows = true },
+    };
+    for (cases, 0..) |case, ci| {
+        errdefer std.debug.print("case {d}\n", .{ci});
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withComputer(&h);
+        var n = m.next;
+        for (case.before) |r| {
+            _ = try acceptedOf(try h.call(m.session, n, .{ .network = .{ .add_rule = .{ .computer = m.base, .rule = r } } }));
+            n += 1;
+            try h.driverOk();
+        }
+        const held = h.state.rules.len;
+        const mark = h.state.computer_marks.items[0].last_narrowing;
+        _ = try acceptedOf(try h.call(m.session, n, switch (case.edit) {
+            .add => |r| .{ .network = .{ .add_rule = .{ .computer = m.base, .rule = r } } },
+            .remove => |id| .{ .network = .{ .remove_rule = .{ .computer = m.base, .id = try api.RuleId.init(id) } } },
+        }));
+        const op = h.state.operations.items[h.state.operations.len - 1];
+        try testing.expectEqual(case.narrows, op.work.change_rules.narrowing);
+        // In force from the call when it narrows, and the computer's last narrowing moves with
+        // it; a widening changes neither until it is applied.
+        const changed: usize = switch (case.edit) {
+            .add => held + 1,
+            .remove => held - 1,
+        };
+        try testing.expectEqual(if (case.narrows) changed else held, h.state.rules.len);
+        try testing.expectEqual(case.narrows, h.state.computer_marks.items[0].last_narrowing != mark);
+        try h.driverOk();
+        try testing.expectEqual(changed, h.state.rules.len);
         try h.follow();
     }
 }
