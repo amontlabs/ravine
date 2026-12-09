@@ -1,8 +1,8 @@
 //! Every reader of the decoders, as a fuzz target (`fuzz-untrusted-parsers`): the JSON
 //! tokenizer, the four shipped reading maps on both sides of a call, the event reader under them,
-//! the reading-map compiler, compiled maps broken at random, the wire readers, and the reader's
-//! view of escaped text. A target takes any bytes without a crash, a hang or a broken
-//! assertion, and checks what it reads against something else: Zig's own JSON scanner, or the
+//! the reading-map compiler, compiled maps broken at random, and the wire readers. A target takes
+//! any bytes without a crash, a hang or a broken assertion, and checks what it reads against
+//! something else: Zig's own JSON scanner, or the
 //! same reader fed the same bytes in other pieces. `zig build test` runs each on its corpus;
 //! `zig build test-decoders --fuzz` fuzzes them where the system supports it.
 //!
@@ -21,7 +21,6 @@ const decoders = @import("decoders.zig");
 const trace = @import("trace.zig");
 const json = decoders.json;
 const sse = decoders.sse;
-const unescape = decoders.unescape;
 const anthropic = decoders.samples.anthropic;
 const responses = decoders.samples.responses;
 const chat = decoders.samples.chat;
@@ -320,106 +319,6 @@ test "fuzz: events" {
     defer freeCorpus(&corpus);
     try corpusOf(&corpus, &event_seeds);
     try testing.fuzz({}, fuzzEvents, .{ .corpus = corpus.items });
-}
-
-// ---------------------------------------------------------------------------------------------
-// The reader's view of escaped text
-// ---------------------------------------------------------------------------------------------
-
-const ViewByte = struct { b: u8, from: u64, to: u64, escaped: bool };
-
-/// A sink that takes the view byte by byte.
-const Bytes = struct {
-    out: std.ArrayList(ViewByte) = .empty,
-    failed: bool = false,
-    pub fn view(s: *Bytes, b: u8, from: u64, to: u64, esc: bool) void {
-        s.out.append(gpa, .{ .b = b, .from = from, .to = to, .escaped = esc }) catch |err| switch (err) {
-            error.OutOfMemory => s.failed = true,
-        };
-    }
-};
-
-/// A sink that also takes runs, as the boundary's own sinks do.
-const Runs = struct {
-    out: std.ArrayList(ViewByte) = .empty,
-    failed: bool = false,
-    pub fn view(s: *Runs, b: u8, from: u64, to: u64, esc: bool) void {
-        s.out.append(gpa, .{ .b = b, .from = from, .to = to, .escaped = esc }) catch |err| switch (err) {
-            error.OutOfMemory => s.failed = true,
-        };
-    }
-    pub fn viewRun(s: *Runs, run: []const u8, from: u64, dropped: bool) void {
-        for (run, 0..) |b, k| s.view(b, from + k, from + k + 1, dropped and k == 0);
-    }
-};
-
-fn viewInPieces(comptime Sink: type, text: []const u8, nest: bool, rnd: ?std.Random) anyerror!std.ArrayList(ViewByte) {
-    var sink: Sink = .{};
-    var u: unescape.Unescaper = .{ .opts = .{ .nest = nest } };
-    var at: usize = 0;
-    while (at < text.len) {
-        const n = if (rnd) |r| @min(text.len - at, 1 + r.uintLessThan(usize, 9)) else text.len;
-        u.feed(text[at..][0..n], &sink);
-        at += n;
-    }
-    u.finish(&sink);
-    if (sink.failed) {
-        sink.out.deinit(gpa);
-        return error.OutOfMemory;
-    }
-    return sink.out;
-}
-
-fn checkView(text: []const u8, knob: u64) anyerror!void {
-    var prng = std.Random.DefaultPrng.init(knob);
-    for ([_]bool{ false, true }) |nest| {
-        var whole = try viewInPieces(Bytes, text, nest, null);
-        defer whole.deinit(gpa);
-        var pieces = try viewInPieces(Runs, text, nest, prng.random());
-        defer pieces.deinit(gpa);
-        try testing.expectEqualSlices(ViewByte, whole.items, pieces.items);
-        // Each byte names text no longer than the bound, in order: the bytes of one escape
-        // name the same text, and the next byte starts where they end.
-        for (whole.items, 0..) |v, i| {
-            try testing.expect(v.to > v.from and v.to - v.from <= unescape.Unescaper.text_per_byte);
-            if (i > 0) {
-                const p = whole.items[i - 1];
-                try testing.expect((v.from == p.from and v.to == p.to) or v.from >= p.to);
-            }
-        }
-    }
-}
-
-fn fuzzView(_: void, smith: *Smith) anyerror!void {
-    var buf: [1024]u8 = undefined;
-    const in = take(smith, &buf);
-    try checkView(in.data, in.knob);
-}
-
-const view_seeds = [_][]const u8{
-    "a%5C%2Fb %5Cu002Bc a\\u00252Fb a%25252Fb a&amp;#x2F;b %26%2347%3Bc",
-    "a&#x000000002F;b&#0000000043;c a&#43b&#x2F;c&#61 a&sol;b&plus;c&equals;d",
-    "\xff\xfek\x00e\x00y\x00=\x00a\x00/\x00b\x00 data: x\r\ndata: y\n\\n\\r",
-};
-
-test "fuzz: the view of escaped text" {
-    var corpus: std.ArrayList([]const u8) = .empty;
-    defer freeCorpus(&corpus);
-    try corpusOf(&corpus, &view_seeds);
-    try testing.fuzz({}, fuzzView, .{ .corpus = corpus.items });
-}
-
-test "the view is the same in any pieces and through either sink, on random text of escapes" {
-    // Wave 5's bounded fuzzing of the view, kept as a test.
-    const alphabet = "%%%\\\\\\&&&#;xXuU0123456789abcdefABCDEF/+=nrtd:a s\r\n\x00lgtamp";
-    var prng = std.Random.DefaultPrng.init(20261202);
-    const rnd = prng.random();
-    var text: [240]u8 = undefined;
-    for (0..2_000) |i| {
-        const len = 1 + rnd.uintLessThan(usize, text.len);
-        for (text[0..len]) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
-        try checkView(text[0..len], i);
-    }
 }
 
 // ---------------------------------------------------------------------------------------------

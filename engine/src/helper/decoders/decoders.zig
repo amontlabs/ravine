@@ -32,7 +32,6 @@ pub const json = @import("json.zig");
 pub const walk = @import("walk.zig");
 pub const sse = @import("sse.zig");
 pub const facts = @import("facts.zig");
-pub const unescape = @import("unescape.zig");
 /// Reading maps: what each format's decoding reads, written as readable tables and compiled when
 /// they are loaded.
 pub const rmap = @import("rmap/rmap.zig");
@@ -215,7 +214,6 @@ test {
     _ = walk;
     _ = sse;
     _ = facts;
-    _ = unescape;
     _ = rmap;
     _ = samples;
     _ = git_pktline;

@@ -621,7 +621,7 @@ const Fake = struct {
                 f.fork_dir_len = k.dest_dir.len;
             },
             .pause => r = f.pause_reply,
-            .@"resume", .restore, .connect, .stop, .lifeline, .register_launch => {},
+            .@"resume", .connect, .stop, .lifeline, .register_launch => {},
         }
         var out: [1024]u8 = undefined;
         const line = control_json.writeLine(&out, r) catch |err| switch (err) {
@@ -636,7 +636,7 @@ const Fake = struct {
         return switch (cmd) {
             .stop => true,
             .ping, .status, .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .checkpoint => false,
-            .open_port, .close_port, .pause, .@"resume", .restore, .fork, .connect, .lifeline, .register_launch => false,
+            .open_port, .close_port, .pause, .@"resume", .fork, .connect, .lifeline, .register_launch => false,
         };
     }
 

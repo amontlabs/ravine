@@ -577,7 +577,9 @@ pub const Scope = struct {
     /// The block that holds line `seq`, which the scope holds.
     fn blockOf(self: *const Scope, seq: u64) usize {
         const blocks = self.blocks.items;
-        std.debug.assert(blocks.len > 0 and seq >= 1 and seq < self.next_seq);
+        std.debug.assert(blocks.len > 0);
+        std.debug.assert(seq >= 1);
+        std.debug.assert(seq < self.next_seq);
         var lo: usize = 0;
         var hi: usize = blocks.len;
         // The last block whose first line is at or before `seq`.

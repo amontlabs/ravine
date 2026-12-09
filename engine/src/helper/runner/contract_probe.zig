@@ -39,6 +39,18 @@ pub fn expectAnswer(path: []const u8, cmd: control.Command, want: Want) !void {
     if (got != want) return error.ContractAnswerWrong;
 }
 
+/// Sends the raw `frame` on a connection of its own and fails unless the helper answers
+/// `bad_command`.
+pub fn expectBadFrame(path: []const u8, frame: []const u8) !void {
+    const fd = try socket.connect(path);
+    defer sys.close(fd);
+    socket.setTimeouts(fd, 5000);
+    try socket.sendAll(fd, frame);
+    var buf: [256]u8 = undefined;
+    const n = (try socket.recvSome(fd, &buf)) orelse return error.UnexpectedReply;
+    if (std.mem.indexOf(u8, buf[0..n], "bad_command") == null) return error.ContractAnswerWrong;
+}
+
 /// The policy epoch the helper's `status` says it applies.
 pub fn policyEpoch(path: []const u8) !u64 {
     var cl: control.Client = undefined;
@@ -57,19 +69,12 @@ pub fn policyEpoch(path: []const u8) !u64 {
 /// the valid command it differs from, answered ok. The helper must be running, with no checkpoint
 /// at or past id 40 and a policy applied older than epoch 50.
 pub fn probe(path: []const u8) !void {
-    // Not a command at all.
-    {
-        const fd = try socket.connect(path);
-        defer sys.close(fd);
-        socket.setTimeouts(fd, 5000);
-        try socket.sendAll(fd, "{\"no_such_command\":{}}\n");
-        var buf: [256]u8 = undefined;
-        const n = (try socket.recvSome(fd, &buf)) orelse return error.UnexpectedReply;
-        if (std.mem.indexOf(u8, buf[0..n], "bad_command") == null) return error.ContractAnswerWrong;
-    }
+    // Not a command at all, and a command the protocol no longer has: the engine restores a
+    // checkpoint's disk itself and starts a new helper.
+    try expectBadFrame(path, "{\"no_such_command\":{}}\n");
+    try expectBadFrame(path, "{\"restore\":{\"checkpoint_id\":1}}\n");
     // Out of their bounds, refused by the session before any target sees them.
     try expectAnswer(path, .{ .checkpoint = .{ .id = 0 } }, .bad_command);
-    try expectAnswer(path, .{ .restore = .{ .checkpoint_id = 0 } }, .bad_command);
     try expectAnswer(path, .{ .detach_secret = .{ .id = 0 } }, .bad_command);
     try expectAnswer(path, .{ .close_port = .{ .port_id = 0 } }, .bad_command);
     try expectAnswer(path, .{ .fork = .{ .target_id = 1, .dest_dir = "relative/fork" } }, .bad_command);
@@ -105,8 +110,6 @@ pub fn probe(path: []const u8) !void {
     try expectAnswer(path, .{ .close_port = .{ .port_id = 41 } }, .ok);
     // A fork of a checkpoint never taken forks nothing.
     try expectAnswer(path, .{ .fork = .{ .target_id = 777, .dest_dir = "/nowhere/c-00000000000f0e09" } }, .refused);
-    // The engine restores while the helper is stopped.
-    try expectAnswer(path, .{ .restore = .{ .checkpoint_id = 40 } }, .refused);
 }
 
 /// The probes for a helper whose machine has stopped and that still serves its socket: it still
