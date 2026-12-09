@@ -176,7 +176,10 @@ struct ShellStateTests {
         try await h.converge("secret added")
         let s = try #require(h.store.projection?.secrets.first { $0.name == "github" }?.id)
 
-        h.engine.locked { h.engine.holdActions = true }
+        h.engine.locked {
+            h.engine.autoFinish = true
+            h.engine.holdActions = true
+        }
         let attach = try started(h.store.submit(.attachSecret(secret: s, computer: c, envVar: "TOKEN")))
         #expect(h.store.underWay(.attachment(secret: s, computer: c), kind: .attachSecret)?.id == attach)
         #expect(h.store.underWay(.attachment(secret: s, computer: c), kind: .detachSecret) == nil)
@@ -184,7 +187,7 @@ struct ShellStateTests {
         #expect(h.store.actions[.secret(s)]?.id == delete)
         // A second attach from a row drawn again finds the first under way.
         #expect(h.store.blocked(.attachment(secret: s, computer: c)) == .alreadyUnderWay(attach))
-        h.engine.autoFinish = true
+        try await h.eventually("action held") { h.engine.locked { h.engine.actionsWaiting } >= 1 }
         h.engine.locked { h.engine.holdActions = false }
         h.engine.releaseActions()
         try await h.eventually("both ended") { endOf(h, attach) != nil && endOf(h, delete) != nil }
